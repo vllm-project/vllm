@@ -48,7 +48,8 @@ from vllm.v1.utils import (
 
 logger = init_logger(__name__)
 
-# Time Python API servers get to return final responses after the engines exit.
+# Time API servers (Python or Rust) get to return final responses after the
+# engines exit.
 _API_SERVER_FLUSH_S = 5.0
 
 DESCRIPTION = """Launch a local OpenAI-compatible API server to serve LLM
@@ -495,24 +496,20 @@ def run_multi_api_server(args: argparse.Namespace):
                 deadline if deadline is None else max(deadline - time.monotonic(), 0.0)
             )
 
-        if isinstance(api_server_manager, APIServerProcessManager):
-            # Stopping Python API servers closes their engine sockets and fails
-            # their in-flight requests, so drain the engines first. The Rust
-            # frontend drains itself and is stopped first, as before.
-            if shutdown_requested:
-                api_server_manager.start_draining()
-            if local_engine_manager:
-                # Time past the drain deadline to deliver the aborts.
-                local_engine_manager.shutdown(
-                    timeout=timeout + _ENGINE_TEARDOWN_S if timeout else timeout
-                )
-            # Time to return the final responses (None uses the default grace).
-            api_server_manager.shutdown(
-                timeout=None if timeout is None else _API_SERVER_FLUSH_S
+        # Stopping the frontends first would close their engine sockets and fail
+        # their in-flight requests, so let the engines drain first. Both
+        # frontends keep serving while the engines drain, then get a bounded
+        # window to return the final responses.
+        if shutdown_requested:
+            api_server_manager.start_draining()
+        if local_engine_manager:
+            # Time past the drain deadline to deliver the final errors.
+            local_engine_manager.shutdown(
+                timeout=timeout + _ENGINE_TEARDOWN_S if timeout else timeout
             )
-        else:
-            api_server_manager.shutdown(timeout=timeout)
-            if local_engine_manager:
-                local_engine_manager.shutdown(timeout=to_timeout(shutdown_by))
+        # Time to return the final responses (None uses the default grace).
+        api_server_manager.shutdown(
+            timeout=None if timeout is None else _API_SERVER_FLUSH_S
+        )
         if coordinator:
             coordinator.shutdown(timeout=to_timeout(shutdown_by))

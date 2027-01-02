@@ -75,6 +75,25 @@ pub fn shutdown_signal() -> CancellationToken {
     token
 }
 
+/// Cancellation token tripped by SIGUSR1, which the launcher sends before it
+/// drains the engines and stops this frontend.
+pub(crate) fn drain_signal() -> CancellationToken {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let token = CancellationToken::new();
+    let drain = token.clone();
+    let mut sigusr1 =
+        signal(SignalKind::user_defined1()).expect("failed to install SIGUSR1 handler");
+
+    tokio::spawn(async move {
+        sigusr1.recv().await;
+        info!("received drain signal (SIGUSR1), keeping the frontend up while the engines exit...");
+        drain.cancel();
+    });
+
+    token
+}
+
 /// Open-file soft limit the API server raises to, as Python's `set_ulimit`.
 ///
 /// Not the hard limit: the managed engine and its workers inherit it, and
@@ -115,6 +134,34 @@ mod tests {
     use super::*;
 
     const SIGNAL_CHILD_ENV: &str = "VLLM_TEST_SHUTDOWN_SIGNAL_CHILD";
+    const DRAIN_CHILD_ENV: &str = "VLLM_TEST_DRAIN_SIGNAL_CHILD";
+
+    #[test]
+    fn drain_signal_installs_handler_before_returning() {
+        if env::var_os(DRAIN_CHILD_ENV).is_some() {
+            let runtime =
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let token = runtime.block_on(async { drain_signal() });
+            assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGUSR1) }, 0);
+            runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), token.cancelled())
+                    .await
+                    .expect("drain signal did not cancel the token");
+            });
+            return;
+        }
+
+        let status = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "process::tests::drain_signal_installs_handler_before_returning",
+                "--nocapture",
+            ])
+            .env(DRAIN_CHILD_ENV, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "SIGUSR1 was not handled: {status}");
+    }
 
     #[test]
     fn shutdown_signal_installs_handlers_before_returning() {

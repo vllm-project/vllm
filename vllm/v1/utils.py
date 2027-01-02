@@ -538,6 +538,13 @@ class RustFrontendProcessManager:
             self._listeners,
         )
 
+    def start_draining(self) -> None:
+        """Tell the Rust frontend that the engines are draining (SIGUSR1)."""
+        for proc in self.processes:
+            if proc.pid is not None and proc.is_alive():
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(proc.pid, signal.SIGUSR1)
+
     def shutdown(self, timeout: float | None = None) -> None:
         if self._finalizer.detach() is not None:
             _shutdown_subprocesses_and_cleanup_listeners(

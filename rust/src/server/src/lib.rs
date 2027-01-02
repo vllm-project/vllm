@@ -84,6 +84,18 @@ const GRPC_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 /// under `--shutdown-timeout 0`: they have already failed, and only their error
 /// responses are left to send.
 const UNHEALTHY_MIN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Time active connections get after the shutdown deadline to finish sending
+/// responses already produced, when the launcher has drained the engines.
+/// Matches the Python launcher's API-server flush budget.
+const SHUTDOWN_FLUSH_GRACE: Duration = Duration::from_secs(5);
+
+fn shutdown_flush_grace(drain: Option<&CancellationToken>) -> Duration {
+    if drain.is_some_and(CancellationToken::is_cancelled) {
+        SHUTDOWN_FLUSH_GRACE
+    } else {
+        Duration::ZERO
+    }
+}
 
 /// Hidden entry point for `benches/validate_media_uri.rs`.
 #[doc(hidden)]
@@ -95,24 +107,52 @@ async fn monitor_llm_health(
     mut health: watch::Receiver<bool>,
     shutdown: CancellationToken,
     keep_alive: bool,
+    drain: Option<CancellationToken>,
 ) -> Result<()> {
     if keep_alive {
         shutdown.cancelled().await;
         return Ok(());
     }
 
-    let health_result = tokio::select! {
+    enum HealthWake {
+        Unhealthy,
+        ChannelClosed(tokio::sync::watch::error::RecvError),
+        Drained,
+        Shutdown,
+    }
+
+    let wake = tokio::select! {
         biased;
 
-        result = health.wait_for(|healthy| !*healthy) => result,
-        _ = shutdown.cancelled() => return Ok(()),
+        result = health.wait_for(|healthy| !*healthy) => match result {
+            Ok(_) => HealthWake::Unhealthy,
+            Err(error) => HealthWake::ChannelClosed(error),
+        },
+        // The launcher drains the engines before it stops this frontend, so
+        // their exit is expected. Keep serving until the shutdown signal.
+        _ = async {
+            match drain.as_ref() {
+                Some(drain) => drain.cancelled().await,
+                None => std::future::pending().await,
+            }
+        } => HealthWake::Drained,
+        _ = shutdown.cancelled() => HealthWake::Shutdown,
     };
-    let health_channel_error = health_result.err();
 
-    shutdown.cancel();
-    match health_channel_error {
-        None => bail!("LLM became permanently unhealthy"),
-        Some(error) => Err(error).context("LLM health channel closed"),
+    match wake {
+        HealthWake::Shutdown => Ok(()),
+        HealthWake::Drained => {
+            shutdown.cancelled().await;
+            Ok(())
+        }
+        HealthWake::Unhealthy => {
+            shutdown.cancel();
+            bail!("LLM became permanently unhealthy");
+        }
+        HealthWake::ChannelClosed(error) => {
+            shutdown.cancel();
+            Err(error).context("LLM health channel closed")
+        }
     }
 }
 
@@ -387,6 +427,7 @@ pub struct Server {
     registry: ModelRegistry,
     extend_router: RouterExtension,
     mm_processor_cache: Option<Arc<MmProcessorCache>>,
+    drain: Option<CancellationToken>,
 }
 
 impl Server {
@@ -399,6 +440,7 @@ impl Server {
             registry,
             extend_router: Box::new(|router| router),
             mm_processor_cache: None,
+            drain: None,
         }
     }
 
@@ -425,6 +467,15 @@ impl Server {
         self
     }
 
+    /// Mark engine exit as expected once `drain` is cancelled (the launcher's
+    /// SIGUSR1). The server keeps serving while the engines drain and, after
+    /// its shutdown deadline, gives active connections a bounded window to
+    /// finish sending responses already produced.
+    pub fn with_drain_signal(mut self, drain: CancellationToken) -> Self {
+        self.drain = Some(drain);
+        self
+    }
+
     /// Run the startup checks of [`Self::serve`] that need neither a listener
     /// nor the [`Llm`], then return without listening or connecting to
     /// engine-core.
@@ -441,6 +492,7 @@ impl Server {
             self.mm_processor_cache,
             shutdown,
             self.extend_router,
+            self.drain,
         )
         .await
     }
@@ -453,6 +505,7 @@ async fn serve(
     mm_processor_cache: Option<Arc<MmProcessorCache>>,
     shutdown: CancellationToken,
     extend_router: RouterExtension,
+    drain: Option<CancellationToken>,
 ) -> Result<()> {
     // Also check shutdown during the (potentially long) model loading, startup
     // handshake and static LoRA loading.
@@ -537,6 +590,7 @@ async fn serve(
         state.llm().subscribe_health(),
         server_shutdown.clone(),
         config.keep_alive_on_engine_death,
+        drain.clone(),
     );
 
     // Spawn a task to trigger `force_shutdown` after shutdown deadline elapses.
@@ -546,14 +600,16 @@ async fn serve(
         let shutdown_deadline = shutdown_deadline.clone();
         let mut shutdown_timeout = config.shutdown_timeout;
         let health = state.llm().subscribe_health();
+        let drain = drain.clone();
 
         async move {
             shutdown.cancelled().await;
             if !*health.borrow() {
                 shutdown_timeout = shutdown_timeout.max(UNHEALTHY_MIN_DRAIN_TIMEOUT);
             }
+            let flush_grace = shutdown_flush_grace(drain.as_ref());
             let deadline = Instant::now() + shutdown_timeout;
-            let _ = shutdown_deadline.set(deadline);
+            let _ = shutdown_deadline.set(deadline + flush_grace);
 
             if shutdown_timeout.is_zero() {
                 force_shutdown.cancel();
@@ -580,12 +636,14 @@ async fn serve(
         let shutdown = server_shutdown.child_token();
         let server_shutdown = server_shutdown.clone();
         let force_shutdown = force_shutdown.clone();
+        let drain = drain.clone();
         async move {
             let listener = match http_tls {
                 Some(context) => MaybeTlsListener::tls(listener, context),
                 None => MaybeTlsListener::plain(listener),
             };
             let server = serve_connections(listener, app, shutdown.cancelled_owned(), timeouts);
+            tokio::pin!(server);
 
             info!(
                 bind_address,
@@ -593,12 +651,25 @@ async fn serve(
             );
 
             let result = tokio::select! {
-                result = server => {
+                result = &mut server => {
                     result.context("HTTP server failed")
                 }
                 _ = force_shutdown.cancelled() => {
-                    warn!("HTTP graceful shutdown deadline elapsed; aborting server");
-                    Ok(())
+                    let flush_grace = shutdown_flush_grace(drain.as_ref());
+                    if flush_grace.is_zero() {
+                        warn!("HTTP graceful shutdown deadline elapsed; aborting server");
+                        Ok(())
+                    } else {
+                        // The engines have already ended their requests; let
+                        // final responses flush before closing connections.
+                        tokio::select! {
+                            result = &mut server => result.context("HTTP server failed"),
+                            _ = tokio::time::sleep(flush_grace) => {
+                                warn!("HTTP graceful shutdown deadline elapsed; aborting server");
+                                Ok(())
+                            }
+                        }
+                    }
                 }
             };
 
@@ -611,6 +682,7 @@ async fn serve(
         let shutdown = server_shutdown.child_token();
         let server_shutdown = server_shutdown.clone();
         let force_shutdown = force_shutdown.clone();
+        let drain = drain.clone();
         async move {
             let Some((addr, grpc_listener, svc, grpc_tls, health_monitor)) = grpc_setup else {
                 // No gRPC configured: just wait for shutdown so we do not race the
@@ -623,7 +695,14 @@ async fn serve(
                 Some(context) => MaybeTlsListener::tls(grpc_listener, context),
                 None => MaybeTlsListener::plain(grpc_listener),
             };
-            let server = health_monitor.serve(shutdown, force_shutdown.cancelled(), |stop| {
+            let force = async move {
+                force_shutdown.cancelled().await;
+                let flush_grace = shutdown_flush_grace(drain.as_ref());
+                if !flush_grace.is_zero() {
+                    tokio::time::sleep(flush_grace).await;
+                }
+            };
+            let server = health_monitor.serve(shutdown, force, |stop| {
                 let server = svc.serve_with_incoming_shutdown(incoming, stop);
                 async move {
                     let result = server.await.context("gRPC server failed");
@@ -750,7 +829,7 @@ mod tests {
     async fn unhealthy_llm_cancels_server_shutdown_and_returns_error() {
         let (health_tx, health) = watch::channel(true);
         let shutdown = CancellationToken::new();
-        let mut monitor = Box::pin(monitor_llm_health(health, shutdown.clone(), false));
+        let mut monitor = Box::pin(monitor_llm_health(health, shutdown.clone(), false, None));
 
         assert!(futures::poll!(&mut monitor).is_pending());
         health_tx.send(false).expect("publish unhealthy LLM");
@@ -773,7 +852,7 @@ mod tests {
         health_tx.send(false).expect("publish unhealthy LLM");
         shutdown.cancel();
 
-        let result = monitor_llm_health(health, shutdown, false).await;
+        let result = monitor_llm_health(health, shutdown, false, None).await;
         assert_eq!(
             result.unwrap_err().to_string(),
             "LLM became permanently unhealthy"
@@ -784,7 +863,7 @@ mod tests {
     async fn keep_alive_ignores_unhealthy_llm_until_shutdown() {
         let (health_tx, health) = watch::channel(true);
         let shutdown = CancellationToken::new();
-        let mut monitor = Box::pin(monitor_llm_health(health, shutdown.clone(), true));
+        let mut monitor = Box::pin(monitor_llm_health(health, shutdown.clone(), true, None));
 
         assert!(futures::poll!(&mut monitor).is_pending());
         health_tx.send(false).expect("publish unhealthy LLM");
@@ -796,5 +875,56 @@ mod tests {
             panic!("health monitor did not finish during shutdown");
         };
         result.expect("keep-alive shutdown is graceful");
+    }
+
+    #[tokio::test]
+    async fn unhealthy_llm_before_drain_is_still_fatal() {
+        let (health_tx, health) = watch::channel(true);
+        let shutdown = CancellationToken::new();
+        let drain = CancellationToken::new();
+        let mut monitor = Box::pin(monitor_llm_health(
+            health,
+            shutdown.clone(),
+            false,
+            Some(drain),
+        ));
+
+        assert!(futures::poll!(&mut monitor).is_pending());
+        health_tx.send(false).expect("publish unhealthy LLM");
+
+        let Poll::Ready(result) = futures::poll!(&mut monitor) else {
+            panic!("health monitor did not react to an unhealthy LLM");
+        };
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "LLM became permanently unhealthy"
+        );
+        assert!(shutdown.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn drained_engine_exit_is_expected_until_shutdown() {
+        let (health_tx, health) = watch::channel(true);
+        let shutdown = CancellationToken::new();
+        let drain = CancellationToken::new();
+        let mut monitor = Box::pin(monitor_llm_health(
+            health,
+            shutdown.clone(),
+            false,
+            Some(drain.clone()),
+        ));
+
+        assert!(futures::poll!(&mut monitor).is_pending());
+        drain.cancel();
+        assert!(futures::poll!(&mut monitor).is_pending());
+        health_tx.send(false).expect("publish engine exit");
+        assert!(futures::poll!(&mut monitor).is_pending());
+        assert!(!shutdown.is_cancelled());
+
+        shutdown.cancel();
+        let Poll::Ready(result) = futures::poll!(&mut monitor) else {
+            panic!("health monitor did not finish during shutdown");
+        };
+        result.expect("drained engine exit is expected");
     }
 }
