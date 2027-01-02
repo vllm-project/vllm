@@ -389,6 +389,7 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
     def __init__(self, config, role, kv_cache_config):
         super().__init__(config, role, kv_cache_config)
         self.options = config.kv_transfer_config.kv_connector_extra_config
+        self.retained_hit_group_ids = self.options.get("retained_hit_group_ids", ())
         self.loads = []
         self.last_blocks: KVCacheBlocks | None = None
         self.lookups = []
@@ -583,6 +584,36 @@ def _range_cache(kind="full", *, num_blocks=1000, sliding_window=32):
     return KVCacheConfig(
         num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=groups
     )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_only_top_level_connector_retains_longer_hit(wrapped):
+    options = {"retained_hit_group_ids": (0,)}
+    config = (
+        _range_config([options])
+        if wrapped
+        else create_vllm_config(
+            kv_connector="RangeTransport",
+            kv_role="kv_both",
+            kv_connector_extra_config=options,
+        )
+    )
+    scheduler = create_scheduler(config, kv_cache_config=_range_cache("mamba"))
+    try:
+        cache = scheduler.kv_cache_manager
+        producer = create_request(num_tokens=32, common_prefix_len=32)
+        assert cache.allocate_slots(producer, 32) is not None
+        attention, state = cache.get_block_ids(producer.request_id)
+        cache.free(producer)
+        cache.evict_blocks({state[-1]})
+
+        request = create_request(num_tokens=33, common_prefix_len=32)
+        blocks, hit, _ = cache.get_computed_blocks(request)
+        assert hit == 0
+        assert blocks.get_block_ids()[0] == ([] if wrapped else attention)
+    finally:
+        scheduler.shutdown()
 
 
 def _range_loads(connector: MultiConnector):
@@ -2954,8 +2985,11 @@ def test_multi_connector_overrides_all_base_methods(mc):
         "update_state_after_alloc_for_range",
         # MultiConnector coordinates range loaders, but is not itself one.
         "get_loadable_window_group_ids",
+        # The child chosen to load a hit can change from request to request.
+        "retained_hit_group_ids",
     }
 
+    assert mc.retained_hit_group_ids == ()
     assert not mc.supports_load_range
     assert mc.get_loadable_window_group_ids(create_request(num_tokens=160), 96) == ()
 

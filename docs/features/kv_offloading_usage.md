@@ -94,6 +94,13 @@ count as several.
 
 ## Hybrid attention and recurrent models
 
+With one full-attention group and prefix-cached recurrent groups on the
+same block and hash boundaries, the standalone `OffloadingConnector` can
+reuse attention blocks on the GPU and load only the missing recurrent
+states. This requires `blocks_per_chunk: 1` and all groups to participate
+in offloading. If a required state is missing, the engine falls back to
+the longest prefix covered by all groups.
+
 With prefix caching enabled, the CPU tier can
 restore retained prompt-tail checkpoints between full-attention block
 boundaries, including with decode context parallelism (DCP). Use

@@ -423,6 +423,7 @@ class LoadPlanInputs(NamedTuple):
     """What a committed load plan was computed from; a change re-plans."""
 
     num_computed_tokens: int
+    local_attention_tokens: int
     max_num_new_tokens: int | None
     max_load_tokens: int | None
     num_block_hashes: int
@@ -518,6 +519,7 @@ class RequestOffloadState:
     max_offload_tokens: int | None = None
     # number of hits in the GPU cache
     num_locally_computed_tokens: int = 0
+    local_attention_tokens: int = 0
     # Set while lookup is deferred or restarted, until the first scheduled step.
     admission_pending: bool = False
     # Offload tokens beyond the locally computed prefix that this admission's
@@ -613,10 +615,27 @@ class RequestOffloadState:
     def freeze_context(self) -> None:
         self.finished_context = self.make_req_context()
 
+    def read_only_prefix(self, local_tokens: int) -> int:
+        # A resumed async load can reuse attention beyond the common GPU hit.
+        if self.local_attention_tokens > local_tokens:
+            retained = min(self.local_attention_tokens, self.req.num_computed_tokens)
+            return max(local_tokens, retained)
+        return local_tokens
+
+    def first_load_chunk(self, group: GroupOffloadConfig) -> int:
+        local = self.num_locally_computed_tokens
+        if (
+            self.local_attention_tokens > local
+            and group.sliding_window_size_in_chunks is None
+        ):
+            local = self.local_attention_tokens
+        return local // group.tokens_per_chunk
+
     def load_plan_inputs(self, max_num_new_tokens: int | None) -> LoadPlanInputs:
         hashes = self.req.block_hashes
         return LoadPlanInputs(
             num_computed_tokens=self.num_locally_computed_tokens,
+            local_attention_tokens=self.local_attention_tokens,
             max_num_new_tokens=max_num_new_tokens,
             max_load_tokens=self.max_load_tokens,
             num_block_hashes=len(hashes),

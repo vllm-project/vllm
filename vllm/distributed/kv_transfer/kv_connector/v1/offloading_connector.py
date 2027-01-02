@@ -115,10 +115,29 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
             self.connector_scheduler = OffloadingConnectorScheduler(
                 spec, vllm_config, kv_cache_config
             )
+            self.retained_hit_group_ids = self._retained_attention_groups()
         elif role == KVConnectorRole.WORKER:
             self.connector_worker = OffloadingConnectorWorker(
                 spec, vllm_config, kv_cache_config
             )
+
+    def _retained_attention_groups(self) -> tuple[int, ...]:
+        # With one full-attention group and aligned recurrent states, a
+        # divergent shared prefix ends exactly at the GPU attention hit.
+        config = self.scheduler.config
+        groups = config.kv_group_configs
+        if (
+            len(groups) < 2
+            or len(groups) != len(self._kv_cache_config.kv_cache_groups)
+            or config.blocks_per_chunk != 1
+            or config.supports_partial_tail
+            or any(g.tokens_per_block != config.tokens_per_hash for g in groups)
+        ):
+            return ()
+        attention = [g for g in groups if not g.requires_cow_source]
+        if len(attention) != 1 or attention[0].manager_cls is not FullAttentionManager:
+            return ()
+        return (attention[0].group_idx,)
 
     def shutdown(self) -> None:
         if self.connector_worker is not None:
@@ -325,6 +344,11 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
     def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
         self._kv_cache_manager = kv_cache_manager
         if self.connector_scheduler is not None:
+            # Only the top-level connector selects groups for retention.
+            retained = self.retained_hit_group_ids
+            self.connector_scheduler.reuse_attention = bool(
+                retained and retained == kv_cache_manager.retained_hit_group_ids
+            )
             self.connector_scheduler.bind_core_block_ids(kv_cache_manager.get_block_ids)
 
             def cached_block_ids(
