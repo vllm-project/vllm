@@ -25,6 +25,7 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
@@ -258,8 +259,11 @@ def _warmup_expert_gemms(
         layer.activation,
     )
     workspace_dtype = experts.workspace_dtype(act_dtype)
-    workspace13 = torch.zeros(workspace13_shape, device=device, dtype=workspace_dtype)
-    workspace2 = torch.zeros(workspace2_shape, device=device, dtype=workspace_dtype)
+    # Serving's own workspace: Triton's ROCm backend compiles another variant
+    # once the storage behind a view exceeds 2 GiB.
+    workspace13, workspace2 = current_workspace_manager().get_simultaneous(
+        (workspace13_shape, workspace_dtype), (workspace2_shape, workspace_dtype)
+    )
     output = torch.zeros(output_shape, device=device, dtype=act_dtype)
 
     for num_tokens in m_values:

@@ -81,12 +81,14 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt8StaticTensorSym,
     quantize_weights,
 )
+from vllm.model_executor.warmup.jit_warmup_triton_helper import triton_ptr_range
 from vllm.platforms import current_platform
 from vllm.scalar_type import ScalarType, scalar_types
 from vllm.triton_utils import tl
 from vllm.utils.import_utils import has_deep_ep_v2
 from vllm.utils.math_utils import next_power_of_2
 from vllm.utils.torch_utils import set_random_seed
+from vllm.v1.worker.workspace import current_workspace_manager
 
 DEVICE_TYPE = current_platform.device_type
 requires_deep_ep_v2 = pytest.mark.skipif(
@@ -236,6 +238,59 @@ def test_triton_moe_launcher_passes_scalar_scale_as_pointer(monkeypatch) -> None
     assert a_scale.ndim == 0
     assert captured_scale.shape == (1,)
     assert captured_scale.data_ptr() == a_scale.data_ptr()
+
+
+@pytest.mark.parametrize("use_int4_w4a16", [False, True])
+def test_triton_moe_launchers_bound_the_input_view_on_rocm(
+    use_int4_w4a16: bool, monkeypatch
+) -> None:
+    """Triton must see the size of the input view, not of the workspace behind it:
+    its ROCm backend drops the buffer loads for tensors over 2 GiB."""
+    captured: list[torch.Tensor] = []
+
+    class FakeKernel:
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: captured.append(args[0])
+
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    m, n, k, group_size = 16, 32, 64, 32
+    workspace = torch.empty(2**31 + 4096, dtype=torch.uint8)
+    a = workspace[2048 : 2048 + 2 * m * k].view(torch.bfloat16).view(m, k)
+    kwargs: dict[str, Any] = dict(
+        A=a,
+        C=torch.empty((m, 1, n), dtype=torch.bfloat16),
+        topk_weights=None,
+        sorted_token_ids=torch.zeros(m, dtype=torch.int32),
+        expert_ids=torch.zeros(1, dtype=torch.int32),
+        num_tokens_post_padded=torch.ones(1, dtype=torch.int32),
+        mul_routed_weight=False,
+        top_k=1,
+        config={"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 32},
+        compute_type=tl.bfloat16,
+        use_int8_w8a16=False,
+        use_int4_w4a16=use_int4_w4a16,
+    )
+    if use_int4_w4a16:
+        monkeypatch.setattr(fused_moe_module, "fused_moe_kernel_gptq_awq", FakeKernel())
+        fused_moe_module.invoke_fused_moe_wna16_triton_kernel(
+            B=torch.empty((1, n, k // 2), dtype=torch.uint8),
+            B_scale=torch.empty((1, n, k // group_size)),
+            B_zp=None,
+            block_shape=[0, group_size],
+            **kwargs,
+        )
+    else:
+        monkeypatch.setattr(fused_moe_module, "fused_moe_kernel", FakeKernel())
+        fused_moe_module.invoke_fused_moe_triton_kernel(
+            B=torch.empty((1, n, k), dtype=torch.bfloat16),
+            A_scale=None,
+            B_scale=None,
+            use_fp8_w8a8=False,
+            use_int8_w8a8=False,
+            per_channel_quant=False,
+            **kwargs,
+        )
+    assert triton_ptr_range(captured[0]) == a.nbytes
 
 
 def test_triton_moe_launcher_defaults_weight_layout_to_activation_layout(
@@ -636,6 +691,37 @@ def test_fused_moe(
             use_compile=use_compile,
             use_cudagraph=use_cudagraph,
         )
+
+
+@pytest.mark.parametrize("m", [16, 222])
+def test_fused_moe_in_a_workspace_over_2_gib(m: int, workspace_init) -> None:
+    """The experts' output does not depend on how large the shared workspace is."""
+    set_random_seed(7)
+    n, k, e, topk = 1024, 512, 8, 2
+    dtype = torch.bfloat16
+    current_workspace_manager().get_simultaneous(((2**31 + 2**20,), torch.uint8))
+    a = torch.randn((m, k), device=DEVICE_TYPE, dtype=dtype) / 10
+    w1 = torch.randn((e, 2 * n, k), device=DEVICE_TYPE, dtype=dtype) / 10
+    w2 = torch.randn((e, k, n), device=DEVICE_TYPE, dtype=dtype) / 10
+    score = torch.randn((m, e), device=DEVICE_TYPE, dtype=dtype)
+    experts = modular_triton_fused_moe(
+        make_dummy_moe_config(), FUSED_MOE_UNQUANTIZED_CONFIG
+    )
+    with set_current_vllm_config(vllm_config):
+        expected = iterative_moe(a, w1, w2, score, topk, e)
+        topk_weights, topk_ids, _ = fused_topk(a, score, topk, False)
+        output = experts.apply(
+            a,
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=e,
+            expert_map=None,
+            apply_router_weight_on_input=False,
+        )
+    torch.testing.assert_close(output, expected, atol=2e-2, rtol=0)
 
 
 def test_fused_shared_expert_alignment(workspace_init):
