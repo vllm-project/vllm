@@ -21,6 +21,10 @@ from PIL import Image
 from transformers import AutoTokenizer
 
 from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
+from vllm.model_executor.models.deepencoder import (
+    ImageEncoderViT,
+    window_unpartition,
+)
 from vllm.model_executor.models.deepseek_ocr import (
     DeepseekOCRForCausalLM,
     DeepseekOCRImagePixelInputs,
@@ -173,6 +177,71 @@ class TestDeepseekOCRInputValidation:
     def test_missing_images_raises_value_error(self, processor):
         with pytest.raises(ValueError, match="prompt and images"):
             processor(prompt="<image>\nDescribe this image.", images=None)
+
+    @pytest.mark.parametrize(
+        ("base_size", "image_size"),
+        [
+            (7, 640),
+            (1024, 0),
+            (-16, 640),
+            (1024, 15),
+            (500, 640),
+            (1024, 650),
+            (True, 640),
+            (1024, 640.0),
+        ],
+    )
+    def test_invalid_processor_view_sizes_raise_value_error(
+        self, processor, base_size, image_size
+    ):
+        with pytest.raises(ValueError):
+            DeepseekOCRProcessor(
+                tokenizer=processor.tokenizer,
+                base_size=base_size,
+                image_size=image_size,
+            )
+
+    @pytest.mark.usefixtures("default_vllm_config")
+    @pytest.mark.parametrize(
+        "model_id",
+        [MODEL_ID, "deepseek-ai/DeepSeek-OCR-2", "baidu/Unlimited-OCR"],
+    )
+    @pytest.mark.parametrize(
+        "invalid_kwargs",
+        [{"base_size": 7}, {"base_size": 528}, {"image_size": 528}],
+    )
+    def test_processing_info_rejects_unsupported_view_size_tiers(
+        self, model_id, invalid_kwargs
+    ):
+        ctx = build_model_context(model_id, limit_mm_per_prompt={"image": 1})
+        mm_processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+        with pytest.raises(ValueError):
+            mm_processor.info.get_hf_processor(**invalid_kwargs)
+
+    @pytest.mark.usefixtures("default_vllm_config")
+    def test_deepencoder_subpatch_inputs_raise_value_error(self):
+        encoder = ImageEncoderViT(
+            img_size=64,
+            patch_size=16,
+            embed_dim=32,
+            depth=1,
+            num_heads=4,
+            out_chans=32,
+            window_size=14,
+            last_conv_output=32,
+        )
+        with pytest.raises(ValueError):
+            encoder(torch.zeros(1, 3, 7, 7))
+        with pytest.raises(ValueError):
+            assert encoder.pos_embed is not None
+            encoder.get_abs_pos(encoder.pos_embed, 0)
+        with pytest.raises(ValueError):
+            window_unpartition(
+                torch.empty((0, 14, 14, 8)),
+                window_size=14,
+                pad_hw=(0, 0),
+                hw=(0, 0),
+            )
 
 
 def _balanced_normalized_pixels(
