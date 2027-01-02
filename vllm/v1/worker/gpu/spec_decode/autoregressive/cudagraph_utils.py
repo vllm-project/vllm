@@ -6,7 +6,10 @@ from dataclasses import dataclass, replace
 import torch
 
 from vllm.config.compilation import CUDAGraphMode
-from vllm.config.speculative import build_dynamic_sd_schedule_lookup
+from vllm.config.speculative import (
+    build_dynamic_sd_acceptance_caps,
+    build_dynamic_sd_schedule_lookup,
+)
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import (
@@ -63,19 +66,41 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
             plan = self.prepare_capture()
             speculative_config = self.vllm_config.speculative_config
             assert speculative_config is not None
-            dense_schedule = build_dynamic_sd_schedule_lookup(
-                speculative_config.num_speculative_tokens_per_batch_size,
-                vllm_max_batch_size=self.max_num_reqs,
-                vllm_num_speculative_tokens=self.vllm_config.num_speculative_tokens,
+            max_k = self.vllm_config.num_speculative_tokens
+            if speculative_config.num_speculative_tokens_per_batch_size is not None:
+                dense_schedule = build_dynamic_sd_schedule_lookup(
+                    speculative_config.num_speculative_tokens_per_batch_size,
+                    vllm_max_batch_size=self.max_num_reqs,
+                    vllm_num_speculative_tokens=max_k,
+                )
+            else:
+                dense_schedule = [0, *([max_k] * self.max_num_reqs)]
+            acceptance_schedule = (
+                speculative_config.num_speculative_tokens_per_draft_acceptance_rate
             )
-            # K follows the unpadded scheduled request count, so one graph
-            # size can need several widths.
+            acceptance_caps = (
+                {
+                    cap_k
+                    for _, cap_k in build_dynamic_sd_acceptance_caps(
+                        acceptance_schedule,
+                        vllm_num_speculative_tokens=max_k,
+                    )
+                }
+                if acceptance_schedule is not None
+                else {max_k}
+            )
+            # K follows the unpadded scheduled request count and any active
+            # acceptance-rate cap, so one graph size can need several widths.
             reachable = {
-                (plan.match(n, n, uniform_token_count=1, effective_num_loras=0), k)
-                for n, k in enumerate(dense_schedule)
-                if k > 1
+                (
+                    plan.match(n, n, uniform_token_count=1, effective_num_loras=0),
+                    capped_k,
+                )
+                for n, base_k in enumerate(dense_schedule)
+                for cap_k in acceptance_caps
+                if (capped_k := min(base_k, cap_k)) > 1
             }
-            widths = sorted(set(dense_schedule), reverse=True)
+            widths = sorted({k for _, k in reachable}, reverse=True)
             capture_descs = {
                 mode: [
                     SpeculatorBatchDescriptor(**vars(desc), num_speculative_tokens=k)

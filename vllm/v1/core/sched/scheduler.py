@@ -49,6 +49,7 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
+from vllm.v1.core.sched.dynamic_sd import DynamicSDAcceptanceCap
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -376,15 +377,19 @@ class Scheduler(SchedulerInterface):
         # lookahead slots.
         self.can_skip_drafts = self.num_lookahead_tokens > 0
         self.dynamic_sd_lookup: list[int] | None = None
-        if (
-            speculative_config is not None
-            and speculative_config.num_speculative_tokens_per_batch_size
-        ):
-            self.dynamic_sd_lookup = build_dynamic_sd_schedule_lookup(
-                speculative_config.num_speculative_tokens_per_batch_size,
-                vllm_max_batch_size=self.scheduler_config.max_num_seqs,
-                vllm_num_speculative_tokens=self.num_spec_tokens,
-            )
+        self.dynamic_sd_acceptance_cap: DynamicSDAcceptanceCap | None = None
+        if speculative_config is not None:
+            if speculative_config.num_speculative_tokens_per_batch_size:
+                self.dynamic_sd_lookup = build_dynamic_sd_schedule_lookup(
+                    speculative_config.num_speculative_tokens_per_batch_size,
+                    vllm_max_batch_size=self.scheduler_config.max_num_seqs,
+                    vllm_num_speculative_tokens=self.num_spec_tokens,
+                )
+            if speculative_config.num_speculative_tokens_per_draft_acceptance_rate:
+                self.dynamic_sd_acceptance_cap = DynamicSDAcceptanceCap(
+                    speculative_config.num_speculative_tokens_per_draft_acceptance_rate,
+                    vllm_num_speculative_tokens=self.num_spec_tokens,
+                )
 
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
 
@@ -1522,7 +1527,11 @@ class Scheduler(SchedulerInterface):
                     # preserve full cudagraph for this step.
                     # Not for diffusion where draft tokens can't be padded.
                     if (
-                        (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
+                        (
+                            self.num_spec_tokens > 0
+                            and self.dynamic_sd_lookup is None
+                            and self.dynamic_sd_acceptance_cap is None
+                        )
                         and self.num_sampled_tokens_per_step > 0
                         and num_new_tokens == 1
                         and not prefill_scheduled
@@ -2003,10 +2012,15 @@ class Scheduler(SchedulerInterface):
 
         # Dynamic speculative decoding: compute optimal K
         num_spec_tokens_to_schedule = self.num_spec_tokens
-        if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
-            num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
-                len(num_scheduled_tokens)
-            ]
+        if len(num_scheduled_tokens) > 0:
+            if self.dynamic_sd_lookup is not None:
+                num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
+                    len(num_scheduled_tokens)
+                ]
+            if self.dynamic_sd_acceptance_cap is not None:
+                num_spec_tokens_to_schedule = self.dynamic_sd_acceptance_cap.cap(
+                    num_spec_tokens_to_schedule
+                )
 
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
@@ -2765,6 +2779,8 @@ class Scheduler(SchedulerInterface):
         # Updates dropped on arrival precede outputs of any later update.
         self._emit_dropped_streaming_updates(outputs)
         spec_decoding_stats: SpecDecodingStats | None = None
+        num_first_drafts = 0
+        num_first_drafts_accepted = 0
 
         failed_kv_load_req_ids: set[str] = set()
         if kv_connector_output and self.kv_checksum is not None:
@@ -2862,6 +2878,10 @@ class Scheduler(SchedulerInterface):
                 num_sampled = self.num_sampled_tokens_per_step
                 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
                 num_rejected = len(scheduled_spec_token_ids) - num_accepted
+                if num_draft_tokens > 0:
+                    num_first_drafts += 1
+                    if num_accepted > 0:
+                        num_first_drafts_accepted += 1
                 # Rejections roll back num_computed_tokens (and, under async
                 # scheduling, num_output_placeholders, which covers the spec
                 # tokens). A stale rejection count predates the preemption
@@ -3072,6 +3092,11 @@ class Scheduler(SchedulerInterface):
                     outputs[request.client_index].append(
                         EngineCoreOutput(req_id, [], remaining_prefill_tokens=remaining)
                     )
+
+        if self.dynamic_sd_acceptance_cap is not None and num_first_drafts > 0:
+            self.dynamic_sd_acceptance_cap.observe(
+                num_first_drafts, num_first_drafts_accepted
+            )
 
         # Remove stopped requests from their queues, then enqueue the ones
         # that continue, so each ends up in exactly one queue.

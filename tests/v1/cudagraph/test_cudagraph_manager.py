@@ -690,6 +690,7 @@ def _create_decode_vllm_config(
     capture_sizes: list[int],
     num_speculative_tokens: int = 0,
     dynamic_spec_schedule: list[tuple[int, int, int]] | None = None,
+    dynamic_spec_acceptance_caps: list[tuple[float, int]] | None = None,
     max_num_seqs: int = 8,
     use_kda_recoverssm: bool = False,
     decode_sizes: list[int] | None = None,
@@ -721,12 +722,15 @@ def _create_decode_vllm_config(
     vllm_config.cache_config = SimpleNamespace(use_kda_recoverssm=use_kda_recoverssm)
     vllm_config.num_speculative_tokens = num_speculative_tokens
     vllm_config.num_spec_tokens_for_verification = num_speculative_tokens
-    if dynamic_spec_schedule is None:
+    if dynamic_spec_schedule is None and dynamic_spec_acceptance_caps is None:
         vllm_config.speculative_config = None
     else:
         speculative_config = MagicMock()
         speculative_config.uses_dynamic_speculative_decoding.return_value = True
         speculative_config.num_speculative_tokens_per_batch_size = dynamic_spec_schedule
+        speculative_config.num_speculative_tokens_per_draft_acceptance_rate = (
+            dynamic_spec_acceptance_caps
+        )
         speculative_config.enable_adaptive_verification = False
         vllm_config.speculative_config = speculative_config
     _split_capture_sizes(vllm_config, legacy_sizes=decode_sizes is None)
@@ -1632,6 +1636,59 @@ def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize):
                 assert desc.cg_mode == CUDAGraphMode.NONE
                 assert desc.num_tokens == 4
         manager.release_graphs()
+
+
+def test_speculator_cudagraph_specializes_acceptance_capped_widths(monkeypatch):
+    """SpeculatorCudaGraphManager captures draft widths from acceptance caps."""
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils.current_platform, "get_global_graph_pool", lambda: object()
+    )
+    monkeypatch.setattr(gpu_cudagraph_utils, "get_offloader", MagicMock)
+    monkeypatch.setattr(
+        spec_cudagraph_utils, "prepare_inputs_to_capture", lambda *a, **kw: ({}, {})
+    )
+    forward = MagicMock()
+
+    def capture(manager, create_forward_fn, progress_bar_desc, *, capture_descs):
+        for desc in capture_descs[CUDAGraphMode.FULL]:
+            create_forward_fn(desc)(CUDAGraphMode.FULL)
+            manager.graphs[desc] = MagicMock()
+        manager._graphs_captured = True
+
+    monkeypatch.setattr(gpu_cudagraph_utils.CudaGraphManager, "capture", capture)
+    manager = spec_cudagraph_utils.SpeculatorCudaGraphManager(
+        _create_decode_vllm_config(
+            capture_sizes=[8],
+            num_speculative_tokens=7,
+            dynamic_spec_schedule=[(1, 2, 7), (3, 4, 3), (5, 8, 0)],
+            dynamic_spec_acceptance_caps=[(0.0, 3), (0.75, 5), (0.9, 7)],
+            decode_sizes=[1, 4, 8],
+        ),
+        device=torch.device("cpu"),
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        decode_query_lens={1: 8},
+    )
+    manager.capture(
+        forward,
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        [],
+        MagicMock(),
+        specialize_spec_tokens=True,
+    )
+    captured = [
+        (c.args[0], c.kwargs["num_speculative_steps"]) for c in forward.call_args_list
+    ]
+    # Batch size 1 uses graph 1 (base K=7 -> caps {7, 5, 3}).
+    # Batch size 2..4 uses graph 4 (bs 2 has base K=7 -> {7, 5, 3}; bs 3..4 has K=3).
+    # Batch size 5..8 uses graph 8 (base K=0 -> never enters multi-step decode).
+    assert captured == [(4, 7), (4, 5), (4, 3), (1, 7), (1, 5), (1, 3)]
 
 
 @pytest.mark.parametrize(

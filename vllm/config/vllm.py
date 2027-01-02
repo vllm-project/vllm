@@ -65,7 +65,7 @@ from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig
 from .profiler import ProfilerConfig
 from .reasoning import ReasoningConfig
 from .scheduler import SchedulerConfig
-from .speculative import SpeculativeConfig, build_dynamic_sd_schedule_lookup
+from .speculative import SpeculativeConfig, get_dynamic_sd_max_batch_size_per_k
 from .structured_outputs import StructuredOutputsConfig
 from .utils import (
     CompileFactors,
@@ -859,16 +859,15 @@ class VllmConfig:
             or num_new_sampled_tokens <= 0
         ):
             return {decode_query_len: max_num_seqs}
-        dense_schedule = build_dynamic_sd_schedule_lookup(
+        max_bs_per_k = get_dynamic_sd_max_batch_size_per_k(
             speculative_config.num_speculative_tokens_per_batch_size,
+            speculative_config.num_speculative_tokens_per_draft_acceptance_rate,
             vllm_max_batch_size=max_num_seqs,
             vllm_num_speculative_tokens=self.num_speculative_tokens,
         )
-        # By ascending batch size, so each query length keeps its widest batch.
         return {
             k + num_new_sampled_tokens: batch_size
-            for batch_size, k in enumerate(dense_schedule)
-            if batch_size > 0
+            for k, batch_size in max_bs_per_k.items()
         }
 
     def get_draft_decode_cudagraph_request_sizes(self) -> list[int]:
@@ -1301,11 +1300,12 @@ class VllmConfig:
             "Dynamic speculative decoding is not supported with data "
             "parallelism for MoE models because data-parallel ranks can select "
             "different speculative-token counts, causing DP divergence and "
-            "deadlocks. Disabling num_speculative_tokens_per_batch_size and "
+            "deadlocks. Disabling dynamic speculative decoding and "
             "falling back to static num_speculative_tokens=%d.",
             speculative_config.num_speculative_tokens,
         )
         speculative_config.num_speculative_tokens_per_batch_size = None
+        speculative_config.num_speculative_tokens_per_draft_acceptance_rate = None
 
     def _normalize_piecewise_cudagraph_mode(
         self, *, breakable_cudagraph_enabled: bool
