@@ -101,6 +101,20 @@ def use_replicated_offload_layout(
     """Whether the TP ranks on a host can share one CPU copy of KV that is
     identical across `kv_tp_replicas` consecutive ranks."""
     parallel_config = vllm_config.parallel_config
+    backend = parallel_config.distributed_executor_backend
+    # mp and Ray world size is one engine. External launcher folds DP into
+    # world size, and each of those engines still owns one TP group.
+    engine_world_size = parallel_config.world_size
+    if backend == "external_launcher":
+        engine_world_size //= parallel_config.data_parallel_size
+    engine_workers = (
+        parallel_config.tensor_parallel_size
+        * parallel_config.pipeline_parallel_size
+        * parallel_config.prefill_context_parallel_size
+    )
+    host_engine_workers = (
+        engine_workers * parallel_config.local_world_size // parallel_config.world_size
+    )
     return (
         vllm_config.model_config.use_mla
         and kv_tp_replicas == parallel_config.tensor_parallel_size
@@ -108,9 +122,9 @@ def use_replicated_offload_layout(
         and parallel_config.pipeline_parallel_size == 1
         and parallel_config.prefill_context_parallel_size == 1
         and parallel_config.max_dcp_size == 1
-        and parallel_config.world_size == parallel_config.tensor_parallel_size
-        and parallel_config.distributed_executor_backend == "mp"
-        and parallel_config.local_world_size > 1
+        and engine_world_size == parallel_config.tensor_parallel_size
+        and backend in ("mp", "ray", "external_launcher")
+        and host_engine_workers > 1
     )
 
 

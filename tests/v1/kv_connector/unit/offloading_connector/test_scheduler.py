@@ -324,6 +324,7 @@ def test_swa_offload_window_covers_unaligned_hit(
     manager = CPUOffloadingManager(num_chunks=100)
     spec = SimpleNamespace(
         config=SimpleNamespace(
+            parallel=SimpleNamespace(per_rank_engine=False),
             groups=tuple(
                 SimpleNamespace(
                     group_id=i,
@@ -5658,6 +5659,32 @@ def test_async_init_waits_for_every_worker(request_runner):
         assert scheduler._offloading_enabled == enabled
 
 
+def test_external_launcher_async_init_ready_after_one_local_rank(request_runner):
+    """async_init on an external-launcher rank must enable offloading after
+    that rank's one local worker reports ready, even when world_size > 1."""
+    block_size = 4
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=100,
+        async_scheduling=False,
+        worker_count=2,
+        distributed_executor_backend="external_launcher",
+        extra_config_overrides={"async_init": True},
+    )
+    ready = False
+    runner.offloading_spec.handler.is_ready = lambda: ready
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+
+    runner.new_request(token_ids=[0] * block_size * 2)
+    runner.run(decoded_tokens=[0, 0])
+    runner.manager.prepare_store.assert_not_called()
+
+    ready = True
+    runner.run(decoded_tokens=[0, 0, 0], expected_stored=(0, 1))
+
+
 def test_scheduler_reports_lookup_sync_delay(request_runner):
     runner = request_runner(
         block_size=4,
@@ -8760,6 +8787,26 @@ def test_complete_store_waits_for_all_worker_acks(
     )
     assert runner.manager.complete_store.call_count == 1
     assert job_id not in runner.connector_scheduler._job_statuses
+
+
+def test_external_launcher_store_completes_on_one_local_worker_ack(request_runner):
+    """Each external-launcher rank is its own engine and sees one worker.
+    A store must finish after that worker's single ack, even when
+    world_size is greater than 1."""
+    block_size = 4
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=100,
+        async_scheduling=False,
+        worker_count=2,
+        distributed_executor_backend="external_launcher",
+    )
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+    runner.new_request(token_ids=[0] * block_size * 2)
+    runner.run(decoded_tokens=[0, 0], expected_stored=(0, 1))
+    assert not runner.connector_scheduler.has_pending_push_work()
 
 
 @pytest.mark.parametrize("async_scheduling", [True, False])
