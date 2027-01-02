@@ -289,22 +289,16 @@ def _scaffold(
         text = tokenizer.apply_chat_template(_conv(msgs, m1, m2), **template_kwargs)
     except Exception:
         try:
-            if not twice:
-                conv = _conv(msgs, m1, None)
-                if conv[-2].get("role") != "user":
-                    raise ValueError("last turn is not a user turn")
-                conv = conv[:-2] + [
-                    {
-                        **conv[-2],
-                        "content": _join(conv[-2]["content"], conv[-1]["content"]),
-                    }
-                ]
-            else:
-                conv = _merge_adjacent(_conv(msgs, m1, m2))
+            conv = _merge_adjacent(_conv(msgs, m1, m2))
             text = tokenizer.apply_chat_template(conv, **template_kwargs)
         except Exception:
-            msgs = [{"role": "user", "content": render_value(state)}]
-            text = tokenizer.apply_chat_template(_conv(msgs, m1, m2), **template_kwargs)
+            flat = _conv([{"role": "user", "content": render_value(state)}], m1, m2)
+            try:
+                text = tokenizer.apply_chat_template(flat, **template_kwargs)
+            except Exception:
+                text = tokenizer.apply_chat_template(
+                    _merge_adjacent(flat), **template_kwargs
+                )
     if not isinstance(text, str):
         raise StructuredDecisionError("the chat template must render text")
     if text.count(m1) != 1 or (m2 is not None and text.count(m2) != 1):
