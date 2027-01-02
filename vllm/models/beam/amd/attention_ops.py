@@ -159,7 +159,7 @@ def _qk_norm_rope_kernel(
             tl.fma(y, cos, -other * sin),
         )
         y = tl.where(c[None, :] < ROTARY, rotated, y)
-    elif SSMAX:
+    elif SSMAX:  # noqa: SIM102 - keep the constexpr branch separate.
         if head < Q_HEADS:
             # (1 + (position + 1) / 2048) ** 0.1
             p = tl.load(POS + token, token < M, 0).to(tl.float32) + 1
@@ -172,7 +172,7 @@ def _qk_norm_rope_kernel(
         address = (
             slot[:, None] // PAGE_SIZE * CACHE_BLOCK_STRIDE
             + slot[:, None] % PAGE_SIZE * CACHE_TOKEN_STRIDE
-            + (head - Q_HEADS) * CACHE_HEAD_STRIDE
+            + (head - Q_HEADS).to(tl.int64) * CACHE_HEAD_STRIDE
             + c[None, :]
         )
         tl.store(KV_CACHE + address, y, cache_mask)
