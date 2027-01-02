@@ -49,7 +49,7 @@
 
 mod grammar;
 
-use vllm_tokenizer::{DecodedText, DynTokenizer, Tokenizer};
+use vllm_tokenizer::{DecodedText, DynTokenizer, TokenAnchor, Tokenizer};
 use winnow::ascii::{multispace0 as ws0, multispace1 as ws1};
 use winnow::combinator::{alt, eof, preceded, repeat, seq, terminated};
 use winnow::error::{ContextError, ErrMode, ModalResult, StrContext};
@@ -500,13 +500,19 @@ impl UnifiedParser for KimiK3UnifiedParser {
         let mut output = UnifiedParserOutput::default();
 
         match &self.mode {
-            KimiK3Mode::Idle | KimiK3Mode::Response => {
-                output.push_text(self.buffer.take());
+            // The scanner has already emitted the text before any partial marker.
+            KimiK3Mode::Idle | KimiK3Mode::Response | KimiK3Mode::Epilogue | KimiK3Mode::Done => {
+                self.buffer.clear();
             }
             KimiK3Mode::Reasoning | KimiK3Mode::PrefilledReasoning { .. } => {
-                output.push_reasoning(self.buffer.take());
+                // Count the sampled reasoning tokens without showing the marker.
+                let mut tail = self.buffer.take();
+                tail.text.clear();
+                for token in &mut tail.attributions {
+                    token.anchor = TokenAnchor::ZeroWidth { byte_offset: 0 };
+                }
+                output.push_reasoning(tail);
             }
-            KimiK3Mode::Epilogue | KimiK3Mode::Done => self.buffer.clear(),
             // A tools channel truncated between complete calls loses only its
             // closing markers; keep the calls already emitted.
             KimiK3Mode::Tools if self.buffer.text.is_empty() => {}
@@ -1531,6 +1537,94 @@ mod tests {
         output.append(parser.finish().unwrap());
 
         assert_eq!(output.normal_text(), "answer<|clo");
+    }
+
+    #[test]
+    fn kimi_k3_finish_only_discards_structural_prefixes_in_the_current_channel() {
+        use super::MESSAGE_CLOSE;
+
+        let opens = [THINK_OPEN, RESPONSE_OPEN, TOOLS_OPEN];
+        let response = [RESPONSE_CLOSE, MESSAGE_CLOSE, TOOLS_OPEN, END_OF_MSG];
+        let think = [
+            THINK_CLOSE,
+            THINK_OPEN,
+            RESPONSE_OPEN,
+            RESPONSE_CLOSE,
+            END_OF_MSG,
+        ];
+        for (prompt, prefix, markers, expected) in [
+            (RESPONSE_OPEN, "ok<", &response[..], ("ok<", "")),
+            ("", "", &opens, ("", "")),
+            ("", "", &[MESSAGE_CLOSE, END_OF_MSG], ("", "")),
+            (THINK_OPEN, "why", &think, ("", "why")),
+            (
+                "",
+                "<|open|>think<|sep|>why",
+                &[THINK_CLOSE, END_OF_MSG],
+                ("", "why"),
+            ),
+        ] {
+            for marker in markers {
+                let full = decode_ids(&structural(&format!("{prefix}{marker}")));
+                for cut in prefix.len() + 1..full.text.len() {
+                    for split in 0..=cut {
+                        let mut parser = test_parser();
+                        parser.initialize(&structural(prompt)).unwrap();
+                        let mut rest = full.clone().drain_prefix(cut);
+                        let mut out = UnifiedParserOutput::default();
+                        parser.parse_into(rest.drain_prefix(split), &mut out).unwrap();
+                        out.append(parse_decoded(&mut parser, rest));
+                        assert_eq!(out.normal_text(), expected.0, "{marker} {cut} {split}");
+                        assert_eq!(out.reasoning_text(), expected.1, "{marker} {cut} {split}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn kimi_k3_finish_preserves_ordinary_marker_spellings_and_mismatches() {
+        let partial = [
+            "结果是 42。",
+            "return a < b",
+            "展示 `<|close|>response<|sep|>`",
+            r#"{"marker":"<|close|>"}"#,
+            "<|open|>tools",
+            "<|close|>",
+        ];
+        let close = ["<|close|>response", RESPONSE_CLOSE, THINK_CLOSE];
+        for text in partial.into_iter().chain(close) {
+            for (prompt, answer, why) in [(RESPONSE_OPEN, text, ""), (THINK_OPEN, "", text)] {
+                let mut parser = test_parser();
+                parser.initialize(&structural(prompt)).unwrap();
+                let out = parse_decoded(&mut parser, decode_ids(&ordinary(text)));
+                assert_eq!(out.normal_text(), answer);
+                assert_eq!(out.reasoning_text(), why);
+            }
+        }
+        let mut parser = test_parser();
+        parser.initialize(&structural(RESPONSE_OPEN)).unwrap();
+        let out = collect_stream(&mut parser, &["Hi!<|close|>resp", "onsX"]);
+        assert_eq!(out.normal_text(), "Hi!<|close|>responsX");
+    }
+
+    #[test]
+    fn kimi_k3_finish_counts_truncated_reasoning_without_showing_it() {
+        let mut parser = test_parser();
+        start_in_reasoning(&mut parser);
+        let ids = structural("<|close|>think");
+        let output = parse_decoded(&mut parser, decode_ids(&ids));
+        let [UnifiedParserEvent::Reasoning(tail)] = output.events.as_slice() else {
+            panic!("expected a reasoning token attribution");
+        };
+        assert!(tail.text.is_empty());
+        assert_eq!(tail.attributions.len(), ids.len());
+        for token in &tail.attributions {
+            assert_eq!(
+                token.anchor,
+                vllm_tokenizer::TokenAnchor::ZeroWidth { byte_offset: 0 }
+            );
+        }
     }
 
     #[test]
