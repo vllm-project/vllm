@@ -89,8 +89,12 @@ def test_eviction_keeps_ids_exact():
     cache = ptc.PrefixTokenCache.maybe_create(tok, 2000)
     assert cache is not None
     for text in _turns(8) + _turns(3):
-        assert cache.encode(text) == tok.encode(text, add_special_tokens=False)
-    assert cache._tokens <= 2000 or len(cache._entries) == 1
+        previous_tokens = cache._tokens
+        ids = cache.encode(text)
+        assert ids == tok.encode(text, add_special_tokens=False)
+        assert cache._tokens <= 2000
+        if len(ids) > 2000:
+            assert cache._tokens == previous_tokens
 
 
 def test_superseded_turn_is_dropped():
