@@ -300,6 +300,74 @@ async def test_basic_audio(mary_had_lamb, model_name):
         )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_dummy_weights", [True, False], ids=["dummy", "real"])
+async def test_fireredasr2_short_audio(use_dummy_weights):
+    model_name = "vllm/FireRedASR2-LLM-vllm"
+    server_args = [
+        "--enforce-eager",
+        "--dtype",
+        "float32" if use_dummy_weights else "half",
+        "--max-model-len",
+        "1024",
+        "--max-num-batched-tokens",
+        "1024",
+        "--max-num-seqs",
+        "1",
+        "--no-enable-prefix-caching",
+    ]
+    overrides = {
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 1,
+        "num_key_value_heads": 1,
+        "audio_encoder_conf": {
+            "idim": 80,
+            "n_layers_enc": 1,
+            "n_head": 1,
+            "d_model": 32,
+            "kernel_size": 3,
+            "pe_maxlen": 5000,
+        },
+    }
+    if use_dummy_weights:
+        server_args += ["--load-format", "dummy"]
+    with RemoteOpenAIServer(
+        model_name,
+        server_args,
+        override_hf_configs=overrides if use_dummy_weights else None,
+    ) as remote_server:
+        async with remote_server.get_async_client() as client:
+            # Send each clip separately so batch padding cannot hide short inputs.
+            for samples in (16000, 800, 160, 1039, 1040, 16000):
+                clip = BytesIO()
+                sf.write(clip, np.zeros(samples), 16000, format="WAV")
+                clip.seek(0)
+                response = await client.audio.transcriptions.create(
+                    model=model_name,
+                    file=("audio.wav", clip),
+                    language="en",
+                    temperature=0.0,
+                    extra_body={"max_completion_tokens": 1},
+                )
+                assert isinstance(response.text, str)
+                assert response.usage.type == "duration"
+                assert response.usage.seconds == 1
+
+            if not use_dummy_weights:
+                audio_path = AudioAsset("mary_had_lamb").get_local_path()
+                with audio_path.open("rb") as clip:
+                    response = await client.audio.transcriptions.create(
+                        model=model_name,
+                        file=clip,
+                        language="en",
+                        temperature=0.0,
+                        extra_body={"max_completion_tokens": 64},
+                    )
+                assert "maryhadalittlelamb" in "".join(response.text.lower().split())
+
+
 def test_chat_rejects_audio_preprocessing_over_budget():
     model_name = "Qwen/Qwen3-ASR-0.6B"
     audio_url = encode_audio_url(np.zeros(16000, dtype=np.float32), 16000)
