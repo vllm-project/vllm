@@ -236,6 +236,21 @@ packed_gelu_tanh_kernel(const packed_t& val, const float /*alpha*/) {
 
 }  // namespace vllm
 
+static int64_t checked_activation_num_tokens(const torch::stable::Tensor& input,
+                                             const torch::stable::Tensor& out,
+                                             bool gated) {
+  STD_TORCH_CHECK(input.is_contiguous(), "activation input must be contiguous");
+  STD_TORCH_CHECK(out.is_contiguous(), "activation output must be contiguous");
+  const int64_t numel = input.numel();
+  if (numel == 0) {
+    return 0;
+  }
+  const int64_t width = input.size(-1);
+  STD_TORCH_CHECK(!gated || width % 2 == 0,
+                  "gated activation input must have an even last dimension");
+  return numel / width;
+}
+
 // Launch activation and gating kernel.
 // Use ACT_FIRST (bool) indicating whether to apply the activation function
 // first. HAS_CLAMP (bool) enables pre-activation clamping: gate input is
@@ -245,7 +260,8 @@ packed_gelu_tanh_kernel(const packed_t& val, const float /*alpha*/) {
                                       HAS_CLAMP, LIMIT, ALPHA, BETA)           \
   auto dtype = input.scalar_type();                                            \
   int d = input.size(-1) / 2;                                                  \
-  int64_t num_tokens = input.numel() / input.size(-1);                         \
+  int64_t num_tokens =                                                         \
+      checked_activation_num_tokens(input, out, /*gated=*/true);               \
   if (num_tokens == 0) {                                                       \
     return;                                                                    \
   }                                                                            \
@@ -951,7 +967,8 @@ __global__ void masked_activation_kernel(
 #define LAUNCH_ACTIVATION_GATE_KERNEL_WITH_PARAM(KERNEL, PACKED_KERNEL, PARAM) \
   auto dtype = input.scalar_type();                                            \
   int d = input.size(-1) / 2;                                                  \
-  int64_t num_tokens = input.numel() / input.size(-1);                         \
+  int64_t num_tokens =                                                         \
+      checked_activation_num_tokens(input, out, /*gated=*/true);               \
   if (num_tokens == 0) {                                                       \
     return;                                                                    \
   }                                                                            \
@@ -1010,7 +1027,11 @@ __global__ void masked_activation_kernel(
 
 #define LAUNCH_SIGLUOAI_AND_MUL(KERNEL, ALPHA, LIMIT)                         \
   int d = input.size(-1) / 2;                                                 \
-  int64_t num_tokens = input.numel() / input.size(-1);                        \
+  int64_t num_tokens =                                                        \
+      checked_activation_num_tokens(input, out, /*gated=*/true);              \
+  if (num_tokens == 0) {                                                      \
+    return;                                                                   \
+  }                                                                           \
   dim3 grid(num_tokens);                                                      \
   dim3 block(std::min(d, 1024));                                              \
   const torch::stable::accelerator::DeviceGuard device_guard(                 \
@@ -1042,7 +1063,8 @@ void situ_and_mul(torch::stable::Tensor& out,    // [..., d]
                   torch::stable::Tensor& input,  // [..., 2 * d]
                   double beta, double linear_beta) {
   int d = input.size(-1) / 2;
-  int64_t num_tokens = input.numel() / input.size(-1);
+  int64_t num_tokens =
+      checked_activation_num_tokens(input, out, /*gated=*/true);
   if (num_tokens == 0) {
     return;
   }
@@ -1181,6 +1203,8 @@ void situ_and_mul_quant(torch::stable::Tensor& out,    // [..., d]  (fp8)
       input.scalar_type() == torch::headeronly::ScalarType::Half ||
           input.scalar_type() == torch::headeronly::ScalarType::BFloat16,
       "situ_and_mul_quant input must be FP16 or BF16");
+  STD_TORCH_CHECK(scale.is_contiguous(),
+                  "situ_and_mul_quant scale must be contiguous");
   STD_TORCH_CHECK(scale.scalar_type() == torch::headeronly::ScalarType::Float,
                   "situ_and_mul_quant scale must be float32");
   STD_TORCH_CHECK(input.is_cuda() && out.is_cuda() && scale.is_cuda() &&
@@ -1189,7 +1213,8 @@ void situ_and_mul_quant(torch::stable::Tensor& out,    // [..., d]  (fp8)
                   "situ_and_mul_quant: input, out and scale must be CUDA "
                   "tensors on the same device");
   int d = input.size(-1) / 2;
-  int64_t num_tokens = input.numel() / input.size(-1);
+  int64_t num_tokens =
+      checked_activation_num_tokens(input, out, /*gated=*/true);
   if (num_tokens == 0) {
     return;
   }
@@ -1327,7 +1352,8 @@ __global__ void activation_kernel(
 #define LAUNCH_ACTIVATION_KERNEL(KERNEL)                                       \
   auto dtype = input.scalar_type();                                            \
   int d = input.size(-1);                                                      \
-  int64_t num_tokens = input.numel() / input.size(-1);                         \
+  int64_t num_tokens =                                                         \
+      checked_activation_num_tokens(input, out, /*gated=*/false);              \
   if (num_tokens == 0) {                                                       \
     return;                                                                    \
   }                                                                            \
