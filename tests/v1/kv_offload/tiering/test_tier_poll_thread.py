@@ -888,6 +888,44 @@ class _RecordingParent(OffloadingParent):
         self.requests.append(req_id)
 
 
+def test_poll_retries_remaining_lookups_without_another_hit(manager_lock):
+    class WakeupTier(_FakeTier):
+        poll_wakeup = threading.Event()
+
+    class FlakyParent(_RecordingParent):
+        def refresh_request(self, req_id: str) -> None:
+            super().refresh_request(req_id)
+            if len(self.requests) == 1:
+                raise RuntimeError("transient")
+            refreshed.set()
+
+    refreshed = threading.Event()
+    parent = FlakyParent()
+    manager, tier = _make_manager(
+        manager_lock, tier_cls=WakeupTier, offloading_parent=parent
+    )
+    try:
+        assert tier.served.wait(_SETTLE_S)
+        with manager.lock:
+            for req_id in ("a", "b"):
+                manager.on_new_request(ReqContext(req_id=req_id))
+                manager._tier_parents[tier].refresh_request(req_id)
+            tier.poll_wakeup.set()
+        assert refreshed.wait(_SETTLE_S * 10)
+        assert sorted(parent.requests) == ["a", "b"]
+    finally:
+        manager.shutdown()
+
+
+def test_lookup_without_offloading_parent_is_not_queued(manager_and_tier):
+    manager, tier = manager_and_tier
+    with manager.lock:
+        manager.on_new_request(_CTX)
+        tier.on_serve = lambda parent: parent.refresh_request(_CTX.req_id)
+        manager.on_schedule_end(_EMPTY_SCHEDULE_END)
+        assert not manager._ready_lookups
+
+
 def test_tier_request_lookup_reaches_offloading_parent():
     """A tier's signal is issued once and stays issued for later flushes."""
     parent = _RecordingParent()

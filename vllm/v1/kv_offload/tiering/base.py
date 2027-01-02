@@ -344,6 +344,11 @@ class SecondaryTierManager(ABC):
     # the tier tolerates those calls off the scheduler thread.
     tolerates_off_thread_polling: ClassVar[bool] = False
 
+    # A tier driven solely by local lookups can signal its own ready work.
+    # Such a tier cannot create work while idle; its jobs still need steps
+    # for event delivery. Leave unset for tiers serving external requests.
+    poll_wakeup: threading.Event | None = None
+
     # Direction(s) in which this tier may transfer data. The default keeps an
     # instance built without __init__ (a stub, a test double) readable as
     # readwrite instead of raising; __init__ overrides it from config.
@@ -585,13 +590,14 @@ class SecondaryTierManager(ABC):
         return
 
     def serve_external_requests(self, parent: ParentManager) -> None:
-        """Process remotely-originated requests using the parent manager.
+        """Serve peer requests or signal completed lookups to the parent.
 
         Called once per scheduler step, BEFORE _flush_pending_promotions(), and
         additionally once per tier-poll round for tiers that set
         tolerates_off_thread_polling. The _flush_pending_promotions() ordering
-        holds only for the per-step call: a promotion this method initiates from
-        a tier-poll round is submitted at the next on_schedule_end().
+        holds only for the per-step call. A peer claim waits for the next
+        on_schedule_end(); refresh_request can flush a local request's
+        promotions in the same poll round.
 
         The parent handle is valid only for the duration of this call, and the
         caller holds the manager lock throughout it -- so a lookup() HIT taken

@@ -16,6 +16,7 @@ File naming:  <base_path>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash_hex>.bin
 
 import json
 import os
+import threading
 from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -39,6 +40,7 @@ from vllm.v1.kv_offload.tiering.base import (
     JobId,
     JobResult,
     ParentContext,
+    ParentManager,
     ScheduleEndContext,
     SecondaryTierManager,
     TransferJob,
@@ -90,6 +92,7 @@ class FileSystemTierManager(SecondaryTierManager):
     """
 
     allows_deferred_primary: ClassVar[bool] = True
+    tolerates_off_thread_polling: ClassVar[bool] = True
     medium: ClassVar[Medium] = Medium.STORAGE
     backpressure_profile: ClassVar[str | None] = "fs"
 
@@ -193,6 +196,8 @@ class FileSystemTierManager(SecondaryTierManager):
         )
 
         self._lookup_manager = FsAsyncLookupManager(self.file_mapper, self.tier_type)
+        self.poll_wakeup = threading.Event()
+        self._lookup_manager.hits_ready = self.poll_wakeup
         # Set while drain_jobs() / shutdown waits on the pool
         self._draining = False
 
@@ -287,9 +292,9 @@ class FileSystemTierManager(SecondaryTierManager):
     @override
     def get_finished_jobs(self) -> Iterable[JobResult]:
         """Collect finished jobs; a failed promotion marks only its failed keys
-        as a miss here (scheduler thread)."""
+        as a miss under the manager lock."""
         if self._job_errors:
-            # Raise allocation errors in scheduler thread.
+            # Keep the error visible to the scheduler even if a poll sees it first.
             raise next(iter(self._job_errors.values()))
         results = []
         for finished in self._pool.get_finished():
@@ -377,6 +382,11 @@ class FileSystemTierManager(SecondaryTierManager):
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         self._lookup_manager.cleanup(req_context.req_id)
+
+    @override
+    def serve_external_requests(self, parent: ParentManager) -> None:
+        for req_id in self._lookup_manager.take_ready_requests():
+            parent.refresh_request(req_id)
 
     @override
     def on_schedule_end(self, context: ScheduleEndContext) -> None:

@@ -468,7 +468,8 @@ class _SecondaryTierFacingParent(ParentManager):
         self._m.primary_tier.on_demand(keys, at)
 
     def refresh_request(self, req_id: str) -> None:
-        self._m._ready_lookups.add(req_id)
+        if self._m._offloading_parent is not None:
+            self._m._ready_lookups.add(req_id)
 
 
 class TieringOffloadingManager(OffloadingManager):
@@ -576,17 +577,29 @@ class TieringOffloadingManager(OffloadingManager):
             tier: i for i, tier in enumerate(self.secondary_tiers)
         }
 
-        # Tiers that serve external requests, and so must also be serviced
-        # between engine steps.
-        self._polled_tiers: list[SecondaryTierManager] = [
-            tier for tier in self.secondary_tiers if tier.tolerates_off_thread_polling
-        ]
         # A refresh walks every readable tier; run it off-thread only when
         # they all tolerate that.
         self._refresh_off_thread = all(
             tier.tolerates_off_thread_polling
             for tier in self.secondary_tiers
             if tier.access_mode.can_read
+        )
+        # Local lookups cannot create new work while the engine is idle.
+        poll_lookups = self._refresh_off_thread and offloading_parent is not None
+        self._polled_tiers: list[SecondaryTierManager] = []
+        self._polls_peers = False
+        for tier in self.secondary_tiers:
+            if not tier.tolerates_off_thread_polling:
+                continue
+            if tier.poll_wakeup is None:
+                self._polls_peers = True
+            elif not (poll_lookups and tier.access_mode.can_read):
+                continue
+            self._polled_tiers.append(tier)
+        # A single event can replace periodic polling only when it covers
+        # every source of work. Mixed tiers keep the existing poll cadence.
+        self._tier_poll_wakeup = (
+            self._polled_tiers[0].poll_wakeup if len(self._polled_tiers) == 1 else None
         )
         self._tier_poll_interval_s = tier_poll_interval_s
         self._tier_poll_stop = threading.Event()
@@ -639,6 +652,8 @@ class TieringOffloadingManager(OffloadingManager):
         and closing one underneath it can crash the process rather than raise.
         """
         self._tier_poll_stop.set()
+        if self._tier_poll_wakeup is not None:
+            self._tier_poll_wakeup.set()
         thread = self._tier_poll_thread
         if thread is None:
             return
@@ -721,7 +736,13 @@ class TieringOffloadingManager(OffloadingManager):
             # Yield unconditionally, and only after release(). Python locks are
             # not fair, so a release-then-reacquire loop could starve the
             # scheduler thread; this pause is what bounds its wait to one round.
-            self._tier_poll_stop.wait(self._tier_poll_interval_s)
+            if self._tier_poll_stop.wait(self._tier_poll_interval_s):
+                break
+            # A failed round can leave work queued without another wakeup.
+            if self._tier_poll_wakeup is not None and failing_since is None:
+                self._tier_poll_wakeup.wait()
+                # Clear before the next drain so a hit during it wakes us again.
+                self._tier_poll_wakeup.clear()
 
     def poll_tiers(self) -> None:
         """Advance the control plane of tiers that cannot wait for a step.
@@ -2390,11 +2411,10 @@ class TieringOffloadingManager(OffloadingManager):
     def has_pending_work(self) -> bool:
         """Report whether outstanding work needs an engine step to finish.
 
-        Work a live tier-poll thread finishes on its own, other than
-        promotions, is excluded, so an engine that only serves peers can go
-        idle.
+        A peer-only engine can idle while its thread serves peers. Storage
+        jobs still need a step to deliver their stored events.
         """
-        if self._polled_tiers:
+        if self._polls_peers:
             # Without a live thread, or with another tier a peer lookup can
             # promote from, only a step makes progress.
             thread = self._tier_poll_thread
