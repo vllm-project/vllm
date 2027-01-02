@@ -139,3 +139,27 @@ The following table shows "families" of modular kernels that are intended to wor
 | deepep_high_throughput | `DeepEPHTPrepareAndFinalize` | `DeepGemmExperts`,</br>`TritonExperts`,</br>`TritonOrDeepGemmExperts`,</br>`CutlassExpertsFp8`, </br>`MarlinExperts` |
 | deepep_low_latency | `DeepEPLLPrepareAndFinalize` | `BatchedDeepGemmExperts`,</br>`BatchedTritonExperts`,</br>`CutlassBatchedExpertsFp8`,</br>`BatchedMarlinExperts`,</br>`FlashInferCuteDSLBatchedExperts` |
 | flashinfer | `FlashInferCutlassMoEPrepareAndFinalize` | `FlashInferExperts` |
+
+## Optional FP8 expert kernels for DiffusionGemma on Hopper
+
+For DiffusionGemma with compressed-tensors FP8 weights, use
+`--moe-backend cutlass` and set `VLLM_SM90_FP8_EXPERT_PAIRS=1` before loading
+the model. This opt-in requires CUDA Python bindings and NVRTC with SM90a
+support. It targets 132-SM Hopper devices, TP1 without expert parallelism,
+EPLB or LoRA, 128 experts, top-8 routing, hidden size 2816, intermediate size
+704, per-token activation scales, per-channel weight scales and BF16 output.
+
+The down projection retains an additional packed weight for wide stores:
+242 MiB per layer, about 7.09 GiB for 30 layers. This reduces the memory
+available for KV cache. The original weights remain available to CUTLASS.
+Use static inference weights; do not modify weights in place during serving.
+
+For 4,097–131,072 expanded rows (tokens times top-k), the two projections
+build their worklists on the GPU from the live routing offsets, including
+on CUDA graph replay. Smaller and larger batches use the existing CUTLASS
+path. Activation, quantization and unpermutation are unchanged.
+
+If the layer or GPU is unsupported, NVRTC rejects the kernel source or
+options, or the compiled kernel fails the register or thread limit checks,
+the FP8 experts log a warning and retain CUTLASS without packing weights.
+Execution errors after launch are not retried.
