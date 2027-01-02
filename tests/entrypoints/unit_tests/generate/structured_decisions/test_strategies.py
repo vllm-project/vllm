@@ -3478,6 +3478,21 @@ async def test_nemotron_split_request_answers_each_question(nemotron):
     # Two engine requests: their prompts and one sampled token each.
     assert response.usage.input_tokens == sum(map(len, reads))
     assert response.usage.output_tokens == 2
+    engine.check_admission.assert_called_with(len(reads))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["systemone", "decisions"])
+async def test_nemotron_admission_counts_reads(nemotron, endpoint):
+    """The queue must fit the reads a decision submits, not all its questions."""
+    engine = nemotron.engine
+    for layout, expected in ((NEMOTRON_READ_PACKED, 1), (NEMOTRON_READ_EACH, 3)):
+        engine.check_admission.reset_mock()
+        response = await nemotron_request(nemotron, endpoint, layout)
+        assert len(response.answers) == 3
+        prompts, _ = nemotron_reads(nemotron)
+        assert len(prompts) == response.usage.output_tokens == expected
+        assert max(c.args[0] for c in engine.check_admission.call_args_list) == expected
 
 
 async def nemotron_request(nemotron, endpoint, read_kwargs):
