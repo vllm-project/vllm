@@ -599,6 +599,23 @@ def bmm_kernel(
     tl.store(c_ptrs, c, mask=c_mask)
 
 
+_SOFTMAX_LOG_BLOCK_SIZE = 1024
+_SOFTMAX_MAX_FUSED_SIZE = 8192
+_SOFTMAX_ONLINE_BLOCK_SIZE = 4096
+_RMS_NORM_MAX_FUSED_SIZE = 8192
+_RMS_NORM_LOOP_BLOCK_SIZE = 4096
+
+
+def _row_reduction_num_warps(block_size: int) -> int:
+    if block_size <= 256:
+        return 1
+    if block_size <= 512:
+        return 2
+    if block_size <= 2048:
+        return 4
+    return 8
+
+
 @triton.jit
 def _softmax_kernel(
     input_ptr,
@@ -609,62 +626,152 @@ def _softmax_kernel(
     n_cols,
     BLOCK_SIZE: tl.constexpr,
     LOG: tl.constexpr = False,
+    SINGLE_PASS: tl.constexpr = False,
+    ONLINE: tl.constexpr = False,
 ):
     """Compute softmax, or log_softmax when `LOG`, along the last dimension of a
-    2D tensor. Each block handles one row of the input tensor, in a fixed block
-    order, so the result never depends on the row count.
+    2D tensor. Each block handles one row with a launch config depending only on
+    `n_cols` (never row count), preserving batch invariance.
     """
-    # Get the row index for this block
     row_idx = tl.program_id(0).to(tl.int64)
-
-    # Compute base pointers for input and output rows
     row_start_ptr = input_ptr + row_idx * input_row_stride
     output_row_start_ptr = output_ptr + row_idx * output_row_stride
 
-    # Step 1: Find maximum value in the row for numerical stability
-    max_val = -float("inf")
-    for col_offset in range(0, n_cols, BLOCK_SIZE):
-        col_idx = col_offset + tl.arange(0, BLOCK_SIZE)
+    if SINGLE_PASS:
+        col_idx = tl.arange(0, BLOCK_SIZE).to(tl.int64)
         mask = col_idx < n_cols
-
-        # Load values
         vals = tl.load(
             row_start_ptr + col_idx * input_col_stride, mask=mask, other=-float("inf")
+        ).to(tl.float32)
+        max_val = tl.max(vals, axis=0)
+        exp_vals = tl.exp(vals - max_val)
+        sum_exp = tl.sum(tl.where(mask, exp_vals, 0.0), axis=0)
+        output = vals - max_val - tl.log(sum_exp) if LOG else exp_vals / sum_exp
+        tl.store(output_row_start_ptr + col_idx, output, mask=mask)
+    elif ONLINE:
+        # Per-lane online softmax avoids cross-warp barriers inside the loop and
+        # reduces global memory reads from three passes to two.
+        row_max = tl.full([BLOCK_SIZE], -float("inf"), dtype=tl.float32)
+        row_sum = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+        for col_offset in range(0, n_cols, BLOCK_SIZE):
+            col_idx = tl.cast(col_offset, tl.int64) + tl.arange(0, BLOCK_SIZE).to(
+                tl.int64
+            )
+            mask = col_idx < n_cols
+            vals = tl.load(
+                row_start_ptr + col_idx * input_col_stride,
+                mask=mask,
+                other=-float("inf"),
+            ).to(tl.float32)
+            m_new = tl.maximum(row_max, vals, propagate_nan=tl.PropagateNan.ALL)
+            alpha = tl.where(m_new > row_max, tl.exp(row_max - m_new), 1.0)
+            p = tl.where(vals == -float("inf"), 0.0, tl.exp(vals - m_new))
+            row_sum = row_sum * alpha + p
+            row_max = m_new
+
+        max_val = tl.max(row_max, axis=0)
+        scaled = tl.where(
+            row_max == -float("inf"), 0.0, row_sum * tl.exp(row_max - max_val)
+        )
+        sum_exp = tl.sum(scaled, axis=0)
+        for col_offset in range(0, n_cols, BLOCK_SIZE):
+            col_idx = tl.cast(col_offset, tl.int64) + tl.arange(0, BLOCK_SIZE).to(
+                tl.int64
+            )
+            mask = col_idx < n_cols
+            vals = tl.load(row_start_ptr + col_idx * input_col_stride, mask=mask).to(
+                tl.float32
+            )
+            output = tl.exp(vals - max_val) / sum_exp
+            tl.store(output_row_start_ptr + col_idx, output, mask=mask)
+    else:
+        # LOG=True with n_cols > 1024 keeps the exact BLOCK_SIZE=1024 block-order
+        # reduction to match _topk_log_softmax_kernel bit-for-bit
+        # (see batch_invariance.md).
+        max_val = -float("inf")
+        for col_offset in range(0, n_cols, BLOCK_SIZE):
+            col_idx = tl.cast(col_offset, tl.int64) + tl.arange(0, BLOCK_SIZE).to(
+                tl.int64
+            )
+            mask = col_idx < n_cols
+            vals = tl.load(
+                row_start_ptr + col_idx * input_col_stride,
+                mask=mask,
+                other=-float("inf"),
+            )
+            max_val = tl.max(tl.maximum(vals, max_val))
+
+        sum_exp = 0.0
+        for col_offset in range(0, n_cols, BLOCK_SIZE):
+            col_idx = tl.cast(col_offset, tl.int64) + tl.arange(0, BLOCK_SIZE).to(
+                tl.int64
+            )
+            mask = col_idx < n_cols
+            vals = tl.load(
+                row_start_ptr + col_idx * input_col_stride, mask=mask, other=0.0
+            )
+            exp_vals = tl.exp(vals - max_val)
+            sum_exp += tl.sum(tl.where(mask, exp_vals, 0.0))
+
+        log_sum_exp = tl.log(sum_exp) if LOG else 0.0
+        for col_offset in range(0, n_cols, BLOCK_SIZE):
+            col_idx = tl.cast(col_offset, tl.int64) + tl.arange(0, BLOCK_SIZE).to(
+                tl.int64
+            )
+            mask = col_idx < n_cols
+            vals = tl.load(row_start_ptr + col_idx * input_col_stride, mask=mask)
+            if LOG:
+                output = vals - max_val - log_sum_exp
+            else:
+                output = tl.exp(vals - max_val) / sum_exp
+            tl.store(output_row_start_ptr + col_idx, output, mask=mask)
+
+
+def _launch_softmax(input: torch.Tensor, dim: int, log: bool) -> torch.Tensor:
+    if dim != -1 and dim != input.ndim - 1:
+        op_name = "log_softmax" if log else "softmax"
+        raise ValueError(
+            f"This implementation only supports {op_name} along the last dimension"
         )
 
-        # Update maximum
-        max_val = tl.max(tl.maximum(vals, max_val))
+    original_shape = input.shape
+    if input.numel() == 0:
+        return torch.empty(original_shape, dtype=input.dtype, device=input.device)
 
-    # Step 2: Compute sum of exp(x - max_val)
-    sum_exp = 0.0
-    for col_offset in range(0, n_cols, BLOCK_SIZE):
-        col_idx = col_offset + tl.arange(0, BLOCK_SIZE)
-        mask = col_idx < n_cols
+    input_2d = input.reshape(-1, original_shape[-1])
+    n_rows, n_cols = input_2d.shape
+    output = torch.empty((n_rows, n_cols), dtype=input_2d.dtype, device=input_2d.device)
 
-        # Load values
-        vals = tl.load(row_start_ptr + col_idx * input_col_stride, mask=mask, other=0.0)
+    if log:
+        block_size = _SOFTMAX_LOG_BLOCK_SIZE
+        single_pass = n_cols <= block_size
+        online = False
+        num_warps = 4
+    elif n_cols <= _SOFTMAX_MAX_FUSED_SIZE:
+        block_size = max(32, triton.next_power_of_2(n_cols))
+        single_pass = True
+        online = False
+        num_warps = _row_reduction_num_warps(block_size)
+    else:
+        block_size = _SOFTMAX_ONLINE_BLOCK_SIZE
+        single_pass = False
+        online = True
+        num_warps = 16
 
-        # Compute exp(x - max_val) and accumulate
-        exp_vals = tl.exp(vals - max_val)
-        sum_exp += tl.sum(tl.where(mask, exp_vals, 0.0))
-
-    log_sum_exp = tl.log(sum_exp) if LOG else 0.0
-
-    # Step 3: normalise
-    for col_offset in range(0, n_cols, BLOCK_SIZE):
-        col_idx = col_offset + tl.arange(0, BLOCK_SIZE)
-        mask = col_idx < n_cols
-
-        # Load values
-        vals = tl.load(row_start_ptr + col_idx * input_col_stride, mask=mask)
-
-        if LOG:
-            output = vals - max_val - log_sum_exp
-        else:
-            output = tl.exp(vals - max_val) / sum_exp
-
-        # Store results
-        tl.store(output_row_start_ptr + col_idx, output, mask=mask)
+    _softmax_kernel[(n_rows,)](
+        input_2d,
+        output,
+        input_2d.stride(0),
+        input_2d.stride(1),
+        output.stride(0),
+        n_cols,
+        BLOCK_SIZE=block_size,
+        LOG=log,
+        SINGLE_PASS=single_pass,
+        ONLINE=online,
+        num_warps=num_warps,
+    )
+    return output.reshape(original_shape)
 
 
 def log_softmax(input: torch.Tensor, dim: int = -1) -> torch.Tensor:
@@ -679,61 +786,12 @@ def log_softmax(input: torch.Tensor, dim: int = -1) -> torch.Tensor:
         Tensor with log_softmax applied along the specified dimension
 
     """
-    if dim != -1 and dim != input.ndim - 1:
-        raise ValueError(
-            "This implementation only supports log_softmax along the last dimension"
-        )
-
-    # Flatten all dimensions except the last one
-    original_shape = input.shape
-    input_2d = input.reshape(-1, input.shape[-1])
-
-    n_rows, n_cols = input_2d.shape
-
-    # Allocate output tensor
-    output = torch.empty((n_rows, n_cols), dtype=input_2d.dtype, device=input_2d.device)
-
-    # Choose block size based on the number of columns
-    BLOCK_SIZE = 1024
-
-    # Launch kernel with one block per row
-    grid = (n_rows,)
-    _softmax_kernel[grid](
-        input_2d,
-        output,
-        input_2d.stride(0),
-        input_2d.stride(1),
-        output.stride(0),
-        n_cols,
-        BLOCK_SIZE=BLOCK_SIZE,
-        LOG=True,
-    )
-    # Reshape output back to original shape
-    return output.reshape(original_shape)
+    return _launch_softmax(input, dim=dim, log=True)
 
 
 def softmax(input: torch.Tensor, dim: int = -1) -> torch.Tensor:
     """Compute softmax along the last dimension using a Triton kernel."""
-    if dim != -1 and dim != input.ndim - 1:
-        raise ValueError(
-            "This implementation only supports softmax along the last dimension"
-        )
-
-    original_shape = input.shape
-    input_2d = input.reshape(-1, input.shape[-1])
-    n_rows, n_cols = input_2d.shape
-    output = torch.empty((n_rows, n_cols), dtype=input_2d.dtype, device=input_2d.device)
-
-    _softmax_kernel[(n_rows,)](
-        input_2d,
-        output,
-        input_2d.stride(0),
-        input_2d.stride(1),
-        output.stride(0),
-        n_cols,
-        BLOCK_SIZE=1024,
-    )
-    return output.reshape(original_shape)
+    return _launch_softmax(input, dim=dim, log=False)
 
 
 @triton.jit
@@ -1165,50 +1223,68 @@ def _rms_norm_kernel(
     weight_ptr,
     output_ptr,
     input_row_stride,
+    input_head_stride,
     output_row_stride,
     n_cols,
     eps,
     BLOCK_SIZE: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
+    SINGLE_PASS: tl.constexpr,
+    STRIDE_3D: tl.constexpr,
 ):
-    """Compute RMS normalization along the last dimension of a 2D tensor.
-    RMS Norm: y = x / sqrt(mean(x^2) + eps) * weight
-    Each block handles one row of the input tensor.
+    """Compute RMS normalization along the last dimension.
+    Each program handles one row with a launch config depending only on `n_cols`
+    (never row count), preserving batch invariance.
     """
     row_idx = tl.program_id(0).to(tl.int64)
-    row_start_ptr = input_ptr + row_idx * input_row_stride
-    output_row_start_ptr = output_ptr + row_idx * output_row_stride
+    if STRIDE_3D:
+        head_idx = tl.program_id(1).to(tl.int64)
+        row_start_ptr = (
+            input_ptr + row_idx * input_row_stride + head_idx * input_head_stride
+        )
+        output_row_start_ptr = (
+            output_ptr + row_idx * output_row_stride + head_idx * n_cols
+        )
+    else:
+        row_start_ptr = input_ptr + row_idx * input_row_stride
+        output_row_start_ptr = output_ptr + row_idx * output_row_stride
 
-    # Step 1: Compute sum of squares in float32 to avoid overflow
-    sum_sq = tl.zeros([1], dtype=tl.float32)
-    for col_offset in range(0, n_cols, BLOCK_SIZE):
-        col_idx = col_offset + tl.arange(0, BLOCK_SIZE)
-        mask = col_idx < n_cols
-
-        vals = tl.load(row_start_ptr + col_idx, mask=mask, other=0.0)
-        # Convert to float32 for accumulation to prevent overflow
-        vals_f32 = vals.to(tl.float32)
-        sq_vals = vals_f32 * vals_f32
-        sum_sq += tl.sum(tl.where(mask, sq_vals, 0.0))
-
-    # Step 2: Compute RMS (root mean square) in float32
-    mean_sq = sum_sq / n_cols
-    rms = tl.sqrt(mean_sq + eps)
-    inv_rms = 1.0 / rms
-
-    # Step 3: Normalize and apply weight
-    for col_offset in range(0, n_cols, BLOCK_SIZE):
-        col_idx = col_offset + tl.arange(0, BLOCK_SIZE)
+    if SINGLE_PASS:
+        col_idx = tl.arange(0, BLOCK_SIZE)
         mask = col_idx < n_cols
         vals = tl.load(row_start_ptr + col_idx, mask=mask, other=0.0)
-        # Compute in float32 then convert back to input dtype
         vals_f32 = vals.to(tl.float32)
+        mean_sq = tl.sum(vals_f32 * vals_f32, axis=0) / n_cols
+        inv_rms = 1.0 / tl.sqrt(mean_sq + eps)
         output_f32 = vals_f32 * inv_rms
         if HAS_WEIGHT:
             weight = tl.load(weight_ptr + col_idx, mask=mask, other=1.0)
             output_f32 = output_f32 * weight.to(tl.float32)
-        output = output_f32.to(vals.dtype)
-        tl.store(output_row_start_ptr + col_idx, output, mask=mask)
+        tl.store(output_row_start_ptr + col_idx, output_f32.to(vals.dtype), mask=mask)
+    else:
+        acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+        for col_offset in range(0, n_cols, BLOCK_SIZE):
+            col_idx = col_offset + tl.arange(0, BLOCK_SIZE)
+            mask = col_idx < n_cols
+            vals_f32 = tl.load(row_start_ptr + col_idx, mask=mask, other=0.0).to(
+                tl.float32
+            )
+            acc += vals_f32 * vals_f32
+
+        mean_sq = tl.sum(acc, axis=0) / n_cols
+        inv_rms = 1.0 / tl.sqrt(mean_sq + eps)
+
+        for col_offset in range(0, n_cols, BLOCK_SIZE):
+            col_idx = col_offset + tl.arange(0, BLOCK_SIZE)
+            mask = col_idx < n_cols
+            vals = tl.load(row_start_ptr + col_idx, mask=mask, other=0.0)
+            output_f32 = vals.to(tl.float32) * inv_rms
+            if HAS_WEIGHT:
+                weight = tl.load(weight_ptr + col_idx, mask=mask, other=1.0)
+                output_f32 = output_f32 * weight.to(tl.float32)
+            tl.store(
+                output_row_start_ptr + col_idx, output_f32.to(vals.dtype), mask=mask
+            )
 
 
 def rms_norm_batch_invariant(
@@ -1248,26 +1324,67 @@ def rms_norm_batch_invariant(
         )
         weight = weight.contiguous()
 
-    # Flatten all dimensions except the last one
     original_shape = input.shape
-    input_2d = input.reshape(-1, input.shape[-1])
-    input_2d = input_2d.contiguous()
+    n_cols = original_shape[-1]
+    if input.numel() == 0:
+        return torch.empty(original_shape, dtype=input.dtype, device=input.device)
 
-    n_rows, n_cols = input_2d.shape
+    if n_cols <= _RMS_NORM_MAX_FUSED_SIZE:
+        block_size = max(32, triton.next_power_of_2(n_cols))
+        single_pass = True
+        num_warps = _row_reduction_num_warps(block_size)
+    else:
+        block_size = _RMS_NORM_LOOP_BLOCK_SIZE
+        single_pass = False
+        num_warps = 8
 
-    output = torch.empty_like(input_2d)
-    BLOCK_SIZE = 1024
-    grid = (n_rows,)
-    _rms_norm_kernel[grid](
+    # Handle QK-Norm's non-contiguous (tokens, heads, head_dim) QKV slices directly
+    # to avoid materializing a contiguous copy before normalization.
+    if (
+        input.ndim == 3
+        and not input.is_contiguous()
+        and input.stride(2) == 1
+        and input.shape[1] <= 65535
+    ):
+        n_rows, n_heads, _ = input.shape
+        output = torch.empty(original_shape, dtype=input.dtype, device=input.device)
+        _rms_norm_kernel[(n_rows, n_heads)](
+            input,
+            weight if weight is not None else input,
+            output,
+            input.stride(0),
+            input.stride(1),
+            output.stride(0),
+            n_cols,
+            eps,
+            BLOCK_SIZE=block_size,
+            HAS_WEIGHT=weight is not None,
+            SINGLE_PASS=single_pass,
+            STRIDE_3D=True,
+            num_warps=num_warps,
+        )
+        return output
+
+    input_2d = input.reshape(-1, n_cols)
+    if input_2d.stride(1) != 1:
+        input_2d = input_2d.contiguous()
+
+    n_rows = input_2d.shape[0]
+    output = torch.empty((n_rows, n_cols), dtype=input_2d.dtype, device=input_2d.device)
+    _rms_norm_kernel[(n_rows,)](
         input_2d,
         weight if weight is not None else input_2d,
         output,
         input_2d.stride(0),
+        0,
         output.stride(0),
         n_cols,
         eps,
-        BLOCK_SIZE=BLOCK_SIZE,
+        BLOCK_SIZE=block_size,
         HAS_WEIGHT=weight is not None,
+        SINGLE_PASS=single_pass,
+        STRIDE_3D=False,
+        num_warps=num_warps,
     )
     return output.reshape(original_shape)
 
