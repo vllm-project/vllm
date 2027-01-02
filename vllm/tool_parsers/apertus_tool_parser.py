@@ -308,6 +308,10 @@ class ApertusToolParser(ToolParser):
         if not delta_text:
             return None
 
+        # Keep `current_text` aligned with the released `delta_text` by
+        # dropping any partial tag still held back by `_buffer_delta_text`.
+        current_text = current_text.removesuffix(self.buffered_delta_text)
+
         # Fast path: normal text generation before any tools are invoked
         if TOOL_CALLS_PREFIX not in current_text:
             return DeltaMessage(content=delta_text)
@@ -394,7 +398,7 @@ class ApertusToolParser(ToolParser):
         if tool_calls or content_str:
             return DeltaMessage(
                 content=content_str if content_str else None,
-                tool_calls=tool_calls if tool_calls else None,
+                tool_calls=tool_calls,
             )
 
         return None

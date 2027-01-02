@@ -452,3 +452,136 @@ class TestStreamingExtraction:
         assert len(tc) == 1
         assert tc[0]["name"] == "get_weather"
         assert json.loads(tc[0]["arguments"]) == {"location": "London"}
+
+    # ---------------------------------------------------------------------------
+    # Content deltas without new tool calls, and partial suffix buffering
+    # ---------------------------------------------------------------------------
+
+    def test_streaming_leading_text_with_prefix_in_same_chunk(
+        self, parser, mock_request
+    ):
+        # Leading text arrives together with the prefix before any tool call
+        # has been parsed, so the delta carries content but no tool calls.
+        chunks = ["Hello <|tools_prefix|>", '[{"f": {"a": 1}}]', "<|tools_suffix|>"]
+
+        results = self._simulate_streaming(parser, mock_request, chunks)
+
+        assert self._collect_content(results) == "Hello "
+        tcs = self._collect_tool_calls(results)
+        assert len(tcs) == 1
+        assert tcs[0]["name"] == "f"
+        assert json.loads(tcs[0]["arguments"]) == {"a": 1}
+
+    def test_streaming_trailing_text_with_suffix_in_same_chunk(
+        self, parser, mock_request
+    ):
+        # Trailing text arrives together with the suffix after the tool call
+        # was already streamed, so the delta carries content but no tool calls.
+        chunks = [
+            '<|tools_prefix|>[{"f": {"a": 1}}]',
+            "<|tools_suffix|> Bye",
+        ]
+
+        results = self._simulate_streaming(parser, mock_request, chunks)
+
+        assert self._collect_content(results) == " Bye"
+        tcs = self._collect_tool_calls(results)
+        assert len(tcs) == 1
+        assert tcs[0]["name"] == "f"
+        assert json.loads(tcs[0]["arguments"]) == {"a": 1}
+
+    def test_streaming_trailing_text_without_suffix(self, parser, mock_request):
+        # No suffix is emitted at all; trailing text after the closed JSON
+        # array must still be streamed as content.
+        chunks = ['<|tools_prefix|>[{"f": {"a": 1}}]', " Hello"]
+
+        results = self._simulate_streaming(parser, mock_request, chunks)
+
+        assert self._collect_content(results) == " Hello"
+        tcs = self._collect_tool_calls(results)
+        assert len(tcs) == 1
+        assert json.loads(tcs[0]["arguments"]) == {"a": 1}
+
+    @pytest.mark.parametrize(
+        ("chunks", "expected_content"),
+        [
+            (
+                ['<|tools_prefix|>[{"f": {"a": 1}}]<|tools_suffi', "x|> Done."],
+                " Done.",
+            ),
+            (
+                ['<|tools_prefix|>[{"f": {"a": 1}}]<|tools_suffi', "x|>"],
+                "",
+            ),
+            (
+                ['<|tools_prefix|>[{"f": {"a": 1}}]<|tools', "_suffi", "x|> ok"],
+                " ok",
+            ),
+            (
+                ['<|tools_prefix|>[{"f": {"a": 1}}] <|tools_suffi', "x|> ok"],
+                "  ok",
+            ),
+            (
+                list('<|tools_prefix|>[{"f": {"a": 1}}]<|tools_suffix|> Done.'),
+                " Done.",
+            ),
+        ],
+    )
+    def test_streaming_partial_suffix_after_implicit_json_completion(
+        self, parser, mock_request, chunks, expected_content
+    ):
+        # The JSON array closes before the full suffix has arrived, and the
+        # suffix is split across chunks. Partial suffix fragments must not
+        # leak into the content.
+        results = self._simulate_streaming(parser, mock_request, chunks)
+
+        content = self._collect_content(results)
+        assert content == expected_content
+        assert "<" not in content
+        assert "|" not in content
+
+        tcs = self._collect_tool_calls(results)
+        assert len(tcs) == 1
+        assert tcs[0]["name"] == "f"
+        assert json.loads(tcs[0]["arguments"]) == {"a": 1}
+
+    def test_streaming_trailing_text_ending_with_partial_tag(
+        self, parser, mock_request
+    ):
+        # Trailing text that ends with a possible tag start is held back
+        # until the next chunk, and must be emitted exactly once.
+        chunks = ['<|tools_prefix|>[{"f": {"a": 1}}]', " hi <", "b"]
+
+        results = self._simulate_streaming(parser, mock_request, chunks)
+
+        assert self._collect_content(results) == " hi <b"
+
+    def test_streaming_partial_suffix_inside_unclosed_json(self, parser, mock_request):
+        # A partial suffix arrives while the JSON is still unclosed. The
+        # held-back fragment must not leak into the streamed arguments.
+        chunks = ['<|tools_prefix|>[{"f": {"a": "1<|tools_suf', "fix|>"]
+
+        results = self._simulate_streaming(parser, mock_request, chunks)
+
+        tcs = self._collect_tool_calls(results)
+        assert len(tcs) == 1
+        assert tcs[0]["name"] == "f"
+        assert tcs[0]["arguments"] == '{"a": "1"}'
+        assert "<|tools_suf" not in tcs[0]["arguments"]
+
+    def test_streaming_false_alarm_partial_tag_inside_unclosed_json(
+        self, parser, mock_request
+    ):
+        # A partial tag inside a string value turns out not to be a tag.
+        # Once released, it must be part of the streamed arguments.
+        chunks = [
+            '<|tools_prefix|>[{"f": {"a": "1<|tools_suf',
+            'x"}}]<|tools_suffix|>',
+        ]
+
+        results = self._simulate_streaming(parser, mock_request, chunks)
+
+        tcs = self._collect_tool_calls(results)
+        assert len(tcs) == 1
+        assert tcs[0]["name"] == "f"
+        assert json.loads(tcs[0]["arguments"]) == {"a": "1<|tools_sufx"}
