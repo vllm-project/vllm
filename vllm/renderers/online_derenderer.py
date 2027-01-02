@@ -97,7 +97,7 @@ class OnlineDerenderer:
         self._model_eos_token_ids = frozenset(model_eos_ids)
 
         # Detokenization, logprob resolution and parsing are CPU-bound;
-        # offload them in one hop to keep the event loop responsive.
+        # offload them to keep the event loop responsive.
         self._derender_chat_async = make_async(
             self._derender_chat, executor=renderer._executor
         )
@@ -109,6 +109,9 @@ class OnlineDerenderer:
         )
         self._detokenize_delta_async = make_async(
             self._detokenize_delta, executor=renderer._executor
+        )
+        self._resolve_logprobs_async = make_async(
+            _resolve_logprobs, executor=renderer._executor
         )
         # Replay is O(n) per chunk, so it must not run on the event loop.
         self._derender_chat_stream_parsed_async = make_async(
@@ -759,7 +762,7 @@ class OnlineDerenderer:
 
             resolved_logprobs = None
             if choice.logprobs is not None:
-                resolved_logprobs = _resolve_logprobs(
+                resolved_logprobs = await self._resolve_logprobs_async(
                     choice.logprobs,
                     tokenizer,
                     initial_context_token_ids=state.logprob_context_token_ids,
@@ -1227,7 +1230,7 @@ class OnlineDerenderer:
 
             completion_logprobs = None
             if choice.logprobs is not None:
-                resolved = _resolve_logprobs(
+                resolved = await self._resolve_logprobs_async(
                     choice.logprobs,
                     tokenizer,
                     initial_context_token_ids=state.logprob_context_token_ids,

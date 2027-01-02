@@ -22,6 +22,7 @@ from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.inputs import EngineInput
 from vllm.logger import init_logger
 from vllm.renderers.online_derenderer import OnlineDerenderer, resolve_prompt_tokens
+from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS
 
 from ..token_in_token_out.mm_features import extract_mm_features
 from ..token_in_token_out.protocol import (
@@ -30,7 +31,10 @@ from ..token_in_token_out.protocol import (
     DerenderCompletionRequest,
     DerenderCompletionStreamRequest,
     DerenderStreamState,
+    GenerateTokensChoice,
     GenerateTokensResponse,
+    GenerateTokensStreamChoice,
+    GenerateTokensStreamResponse,
     MultiModalFeatures,
 )
 
@@ -87,8 +91,6 @@ class ServingDerender(BaseServing):
         """
         max_n = envs.VLLM_MAX_N_SEQUENCES
         max_model_len = self.model_config.max_model_len
-        # See ModelConfig.max_logprobs for semantics and default value.
-        max_logprobs = self.model_config.max_logprobs
 
         if len(generate_responses) > max_n:
             return self.create_error_response(
@@ -105,32 +107,8 @@ class ServingDerender(BaseServing):
                 )
 
             for choice in gen.choices:
-                if choice.token_ids and len(choice.token_ids) > max_model_len:
-                    return self.create_error_response(
-                        f"token_ids length ({len(choice.token_ids)}) in "
-                        f"choice {choice.index} exceeds "
-                        f"max_model_len ({max_model_len})."
-                    )
-                if choice.logprobs and choice.logprobs.content:
-                    if len(choice.logprobs.content) > max_model_len:
-                        return self.create_error_response(
-                            f"logprobs.content length "
-                            f"({len(choice.logprobs.content)}) in "
-                            f"choice {choice.index} exceeds "
-                            f"max_model_len ({max_model_len})."
-                        )
-                    for entry in choice.logprobs.content:
-                        if (
-                            max_logprobs >= 0
-                            and entry.top_logprobs
-                            and len(entry.top_logprobs) > max_logprobs
-                        ):
-                            return self.create_error_response(
-                                f"top_logprobs count "
-                                f"({len(entry.top_logprobs)}) in "
-                                f"choice {choice.index} exceeds "
-                                f"max_logprobs ({max_logprobs})."
-                            )
+                if error := self._validate_choice_bounds(choice):
+                    return error
 
             if gen.prompt_logprobs and len(gen.prompt_logprobs) > max_model_len:
                 return self.create_error_response(
@@ -139,6 +117,62 @@ class ServingDerender(BaseServing):
                     f"max_model_len ({max_model_len})."
                 )
 
+        return None
+
+    def _validate_choice_bounds(
+        self,
+        choice: GenerateTokensChoice | GenerateTokensStreamChoice,
+        *,
+        streaming: bool = False,
+    ) -> ErrorResponse | None:
+        max_model_len = self.model_config.max_model_len
+        num_tokens = len(choice.token_ids) if choice.token_ids is not None else 0
+        if num_tokens > max_model_len:
+            return self.create_error_response(
+                f"token_ids length ({num_tokens}) in choice {choice.index} "
+                f"exceeds max_model_len ({max_model_len})."
+            )
+
+        content = choice.logprobs.content if choice.logprobs is not None else None
+        if not content:
+            return None
+        if len(content) > max_model_len:
+            return self.create_error_response(
+                f"logprobs.content length ({len(content)}) in choice "
+                f"{choice.index} exceeds max_model_len ({max_model_len})."
+            )
+        if streaming and len(content) > num_tokens:
+            return self.create_error_response(
+                f"logprobs.content length ({len(content)}) in choice "
+                f"{choice.index} exceeds token_ids length ({num_tokens})."
+            )
+
+        max_logprobs = self.model_config.max_logprobs
+        max_candidates = self.model_config.get_vocab_size()
+        if max_logprobs >= 0:
+            # Generate can also return exact token-ID candidates and the sampled token.
+            max_candidates = min(
+                max_candidates, max(max_logprobs, MAX_LOGPROB_TOKEN_IDS) + 1
+            )
+        if any(len(entry.top_logprobs) > max_candidates for entry in content):
+            return self.create_error_response(
+                f"top_logprobs count in choice {choice.index} exceeds "
+                f"the per-token limit ({max_candidates})."
+            )
+
+        return None
+
+    def _validate_stream_chunk_bounds(
+        self,
+        chunk: GenerateTokensStreamResponse,
+    ) -> ErrorResponse | None:
+        if len(chunk.choices) > 1:
+            return self.create_error_response(
+                "streaming derender expects at most one choice per chunk "
+                f"(got {len(chunk.choices)})."
+            )
+        if chunk.choices:
+            return self._validate_choice_bounds(chunk.choices[0], streaming=True)
         return None
 
     def _validate_prompt_token_ids(
@@ -343,24 +377,13 @@ class ServingDerender(BaseServing):
                 "reasoning content as plain content."
             )
 
-        # Each streamed chunk contains at most one choice per SSE event.
-        # A single DerenderStreamState is threaded
-        # through every choice in the chunk, so >1 would corrupt detok/parser
-        # state across choices. See the matching check in
-        # OnlineDerenderer.derender_chat_stream which this fails ahead of to
-        # avoid touching the tokenizer at all on a malformed chunk.
-        num_choices = len(request.generate_chunk.choices)
-        if num_choices > 1:
-            return self.create_error_response(
-                f"derender_chat_stream expects at most one choice per chunk "
-                f"(got {num_choices})."
-            )
+        if error := self._validate_prompt_token_ids(
+            [request.prompt_token_ids, request.generate_chunk.prompt_token_ids]
+        ):
+            return error
+        if error := self._validate_stream_chunk_bounds(request.generate_chunk):
+            return error
 
-        # prompt_token_ids is folded in here too. It is caller supplied and
-        # otherwise unbounded. A parser configured deployment rescans it
-        # in full on every chunk (is_reasoning_end /
-        # adjust_initial_state_from_prompt, see abstract_parser.parse_delta)
-        # since parser state cannot be carried across calls.
         prompt_len = (
             len(request.prompt_token_ids) if request.prompt_token_ids is not None else 0
         )
@@ -433,9 +456,12 @@ class ServingDerender(BaseServing):
         if request.completion_request is not None and request.completion_request.stop:
             return self.create_error_response(_STREAM_STOP_STRINGS_ERROR)
 
-        prompt_ids_error = self._validate_prompt_token_ids([request.prompt_token_ids])
-        if prompt_ids_error is not None:
-            return prompt_ids_error
+        if error := self._validate_prompt_token_ids(
+            [request.prompt_token_ids, request.generate_chunk.prompt_token_ids]
+        ):
+            return error
+        if error := self._validate_stream_chunk_bounds(request.generate_chunk):
+            return error
 
         model_name = request.model or self.models.model_name()
         try:
