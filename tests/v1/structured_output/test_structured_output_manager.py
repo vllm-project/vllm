@@ -230,6 +230,12 @@ def boundary_parser_model(request, tmp_path_factory):
         ("cohere_command4", "<|START_THINKING|>", "<|END_THINKING|>", {}),
         ("minimax_m2_append_think", "<think>", "</think>", {}),
         ("minimax_m3", "<mm:think>", "</mm:think>", {}),
+        (
+            "minimax_m3",
+            "<mm:think>",
+            "</mm:think>",
+            {"thinking_mode": "enabled"},
+        ),
         ("k2_horizon", "<ifm|think>", "</ifm|think>", {}),
         ("kimi_k3", "<|open|>think<|sep|>", "<|close|>think<|sep|>", {}),
         (

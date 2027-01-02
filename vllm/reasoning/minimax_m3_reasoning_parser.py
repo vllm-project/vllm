@@ -11,6 +11,7 @@ from vllm.v1.token_buffer import rfind_token_sequences, rfind_tokens
 if TYPE_CHECKING:
     from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
     from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+    from vllm.parser.engine.parser_engine import ReasoningEnd
 
 
 class MiniMaxM3ReasoningParser(BaseThinkingReasoningParser):
@@ -194,11 +195,31 @@ class MiniMaxM3ReasoningParser(BaseThinkingReasoningParser):
 
         return reasoning, (content_before + content_after) or None
 
+    def find_reasoning_end(self, token_ids: Sequence[int]) -> "ReasoningEnd | None":
+        from vllm.parser.engine.parser_engine import ReasoningEnd
+
+        # Only prefilled reasoning has an unambiguous, explicit end. A split
+        # marker needs the preceding tokens from the streaming check.
+        if not self._initial_in_reasoning or len(self._end_token_ids) != 1:
+            return None
+        for i, token_id in enumerate(token_ids):
+            if token_id == self._end_token_ids[0]:
+                return ReasoningEnd(i, False)
+        return ReasoningEnd(len(token_ids), False)
+
     def is_reasoning_end_streaming(
         self, input_ids: Sequence[int], delta_ids: Iterable[int]
     ) -> bool:
         if self._reasoning_ended_streaming:
             return True
+
+        # The engine does not run text extraction. Check only the new tokens
+        # and enough preceding context to complete a split marker.
+        if self._initial_in_reasoning:
+            window = len(tuple(delta_ids)) + len(self._end_token_ids) - 1
+            start = max(0, len(input_ids) - window)
+            index, _ = rfind_token_sequences(input_ids, (self._end_token_ids,), start)
+            return index >= 0
 
         if self._reasoning_active_streaming or self._pending_marker_streaming:
             return False
@@ -209,8 +230,6 @@ class MiniMaxM3ReasoningParser(BaseThinkingReasoningParser):
             return True
         if self._contains_token_sequence(input_ids, self._end_token_ids):
             return True
-        if self._initial_in_reasoning:
-            return False
         if self._ends_with_token_sequence_prefix(input_ids, self._start_token_ids):
             return False
         if self._ends_with_token_sequence_prefix(input_ids, self._end_token_ids):
