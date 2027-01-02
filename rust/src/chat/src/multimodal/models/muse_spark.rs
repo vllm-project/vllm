@@ -44,7 +44,7 @@ use crate::multimodal::registry::ModelMetadataExt;
 mod audio;
 mod processor;
 mod resample;
-mod transform;
+pub(super) mod transform;
 
 const PATCH_TOKEN: &str = "<|patch|>";
 const VIDEO_TOKEN: &str = "<|video|>";

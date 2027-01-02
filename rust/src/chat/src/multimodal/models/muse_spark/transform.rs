@@ -276,7 +276,7 @@ fn pil_resample_vertical_rgb(src: &[u8], in_h: usize, width: usize, out_h: usize
 ///
 /// Matches `PIL.Image.resize(.., LANCZOS)` byte-for-byte; used by both the
 /// image path and the raw-RGB video frame path (`preprocess_video_rgb`).
-pub(super) fn resize_lanczos_pil_rgb(
+pub(in crate::multimodal::models) fn resize_lanczos_pil_rgb(
     data: &[u8],
     width: u32,
     height: u32,

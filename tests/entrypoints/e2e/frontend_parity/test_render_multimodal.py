@@ -261,6 +261,11 @@ CHECKPOINTS = [
         pixel_step=1 / 64,
     ),
     Checkpoint(
+        "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+        ("image", "video"),
+        known={"video video_group_timestamps: only in Python": PROMPT_ONLY},
+    ),
+    Checkpoint(
         "amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4",
         ("image", "video", "audio"),
         # The model's own video loader, which Python does not pick by default yet.

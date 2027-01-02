@@ -17,6 +17,7 @@ use super::{MmModality, MultimodalOverrides, MultimodalRegistry};
 
 mod hy_v4_vl;
 mod inkling2;
+mod muse_glimmer;
 mod muse_spark;
 mod step3_vl;
 
@@ -27,6 +28,7 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
     // submodule.
     registry
         .register(&step3_vl::Step3VLVisionSpec)
+        .register(&muse_glimmer::MuseGlimmerSpec)
         .register(&muse_spark::MuseSparkSpec)
         .register(&hy_v4_vl::Hy4VLSpec)
         .register(&inkling2::Inkling2Spec);
