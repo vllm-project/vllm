@@ -6,7 +6,6 @@
 #include "scaled_mm_c2x.cuh"
 #include "scaled_mm_c2x_sm75_dispatch.cuh"
 #include "scaled_mm_c2x_sm80_dispatch.cuh"
-#include "scaled_mm_c2x_sm89_fp8_dispatch.cuh"
 #include "scaled_mm_c2x_sm89_int8_dispatch.cuh"
 
 #include "core/utils.hpp"
@@ -141,40 +140,31 @@ void cutlass_scaled_mm_azp_sm80(
   }
 }
 
+#if defined ENABLE_SCALED_MM_SM89 && ENABLE_SCALED_MM_SM89
+void cutlass_scaled_mm_sm89_fp8(
+    torch::stable::Tensor& out, torch::stable::Tensor const& a,
+    torch::stable::Tensor const& b, torch::stable::Tensor const& a_scales,
+    torch::stable::Tensor const& b_scales,
+    std::optional<torch::stable::Tensor> const& bias, bool batch_invariant);
+#endif
+
 template <template <typename, typename> typename Epilogue,
           typename... EpilogueArgs>
 void cutlass_scaled_mm_sm89_epilogue(torch::stable::Tensor& out,
                                      torch::stable::Tensor const& a,
                                      torch::stable::Tensor const& b,
                                      EpilogueArgs&&... epilogue_args) {
-  if (a.scalar_type() == torch::headeronly::ScalarType::Char) {
-    STD_TORCH_CHECK(b.scalar_type() == torch::headeronly::ScalarType::Char);
+  STD_TORCH_CHECK(a.scalar_type() == torch::headeronly::ScalarType::Char);
+  STD_TORCH_CHECK(b.scalar_type() == torch::headeronly::ScalarType::Char);
 
-    if (out.scalar_type() == torch::headeronly::ScalarType::BFloat16) {
-      return cutlass_gemm_sm89_int8_dispatch<int8_t, cutlass::bfloat16_t,
-                                             Epilogue>(
-          out, a, b, std::forward<EpilogueArgs>(epilogue_args)...);
-    } else {
-      assert(out.scalar_type() == torch::headeronly::ScalarType::Half);
-      return cutlass_gemm_sm89_int8_dispatch<int8_t, cutlass::half_t, Epilogue>(
-          out, a, b, std::forward<EpilogueArgs>(epilogue_args)...);
-    }
+  if (out.scalar_type() == torch::headeronly::ScalarType::BFloat16) {
+    return cutlass_gemm_sm89_int8_dispatch<int8_t, cutlass::bfloat16_t,
+                                           Epilogue>(
+        out, a, b, std::forward<EpilogueArgs>(epilogue_args)...);
   } else {
-    STD_TORCH_CHECK(a.scalar_type() ==
-                    torch::headeronly::ScalarType::Float8_e4m3fn);
-    STD_TORCH_CHECK(b.scalar_type() ==
-                    torch::headeronly::ScalarType::Float8_e4m3fn);
-
-    if (out.scalar_type() == torch::headeronly::ScalarType::BFloat16) {
-      return cutlass_gemm_sm89_fp8_dispatch<cutlass::float_e4m3_t,
-                                            cutlass::bfloat16_t, Epilogue>(
-          out, a, b, std::forward<EpilogueArgs>(epilogue_args)...);
-    } else {
-      STD_TORCH_CHECK(out.scalar_type() == torch::headeronly::ScalarType::Half);
-      return cutlass_gemm_sm89_fp8_dispatch<cutlass::float_e4m3_t,
-                                            cutlass::half_t, Epilogue>(
-          out, a, b, std::forward<EpilogueArgs>(epilogue_args)...);
-    }
+    assert(out.scalar_type() == torch::headeronly::ScalarType::Half);
+    return cutlass_gemm_sm89_int8_dispatch<int8_t, cutlass::half_t, Epilogue>(
+        out, a, b, std::forward<EpilogueArgs>(epilogue_args)...);
   }
 }
 
@@ -188,26 +178,26 @@ void cutlass_scaled_mm_sm89(torch::stable::Tensor& out,
                   torch::headeronly::ScalarType::Float);
   STD_TORCH_CHECK(b_scales.scalar_type() ==
                   torch::headeronly::ScalarType::Float);
-  // Only fp8 needs the fixed-config kernel, as on SM90+. int8 accumulates
-  // exactly in int32, so its regular dispatch is already batch invariant.
-  const bool fp8_batch_invariant =
-      vllm_is_batch_invariant() &&
-      a.scalar_type() == torch::headeronly::ScalarType::Float8_e4m3fn;
   if (bias) {
     STD_TORCH_CHECK(bias->scalar_type() == out.scalar_type(),
                     "currently bias dtype must match output dtype ",
                     out.scalar_type());
-    if (fp8_batch_invariant) {
-      return cutlass_scaled_mm_sm89_fp8_batch_invariant_epilogue<
-          c2x::ScaledEpilogueBias>(out, a, b, a_scales, b_scales, *bias);
-    }
+  }
+  // Only fp8 needs the fixed-config kernel, as on SM90+. int8 accumulates
+  // exactly in int32, so its regular dispatch is already batch invariant.
+  if (a.scalar_type() == torch::headeronly::ScalarType::Float8_e4m3fn) {
+#if defined ENABLE_SCALED_MM_SM89 && ENABLE_SCALED_MM_SM89
+    return cutlass_scaled_mm_sm89_fp8(out, a, b, a_scales, b_scales, bias,
+                                      vllm_is_batch_invariant());
+#else
+    STD_TORCH_CHECK_NOT_IMPLEMENTED(
+        false, "cutlass_scaled_mm_sm89_fp8 is not compiled for this build.");
+#endif
+  }
+  if (bias) {
     return cutlass_scaled_mm_sm89_epilogue<c2x::ScaledEpilogueBias>(
         out, a, b, a_scales, b_scales, *bias);
   } else {
-    if (fp8_batch_invariant) {
-      return cutlass_scaled_mm_sm89_fp8_batch_invariant_epilogue<
-          c2x::ScaledEpilogue>(out, a, b, a_scales, b_scales);
-    }
     return cutlass_scaled_mm_sm89_epilogue<c2x::ScaledEpilogue>(
         out, a, b, a_scales, b_scales);
   }
