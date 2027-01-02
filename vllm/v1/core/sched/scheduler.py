@@ -744,8 +744,11 @@ class Scheduler(SchedulerInterface):
             next_block_boundary
             if start % block_size != 0 and not use_internal_checkpoint
             else 0,
-            # Never run past the last cacheable block boundary mid-chunk.
-            last_cache_position,
+            # Only stop at the last cacheable block boundary while more prompt
+            # tokens remain after this chunk. The prompt's last chunk is exempt
+            # from block alignment (decode advances the slot to the boundary),
+            # so clipping it only pays an extra tail chunk for a partial block.
+            last_cache_position if end < prefill_end else 0,
             # Stop at the prompt checkpoint unless the backend saves it internally.
             tail_boundary
             if last_cache_position < tail_boundary < request.num_prompt_tokens
