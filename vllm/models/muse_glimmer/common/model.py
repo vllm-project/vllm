@@ -1551,11 +1551,62 @@ _QKVG_MAPPER = WeightsMapper(
 )
 
 
-def _can_pack_output_gate(vllm_config: VllmConfig, prefix: str) -> bool:
-    if current_platform.is_rocm():
-        from vllm.platforms.rocm import on_gfx950
+def _can_pack_online_fp8_output_gate(
+    quant: QuantizationConfig,
+    prefix: str,
+) -> bool:
+    """Allow packing only for standalone online `fp8_per_channel` W8A8
+    (no `targets` or `ignore` overrides) where every attention projection
+    resolves to static per-channel weights + dynamic per-token activations.
+    """
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
+    from vllm.model_executor.layers.quantization.online.fp8 import (
+        Fp8PtpcOnlineLinearMethod,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kFp8DynamicTokenSym,
+        kFp8StaticChannelSym,
+    )
 
-        if not on_gfx950():
+    if not isinstance(quant, OnlineQuantizationConfig):
+        return False
+    # Keep the initial scope strictly to uniform standalone online configs so
+    # per-layer targets/ignores cannot silently change gate precision or mutate
+    # matched_target_patterns during eligibility probing.
+    if quant.args.targets is not None or quant.ignored_layers:
+        return False
+    attn = f"{prefix}.layers.0.self_attn"
+    resolved = (
+        quant.resolve_quant_method_cls(QKVParallelLinear, f"{attn}.qkv_proj"),
+        quant.resolve_quant_method_cls(
+            ColumnParallelLinear, f"{attn}.output_gate_proj"
+        ),
+        quant.resolve_quant_method_cls(MergedColumnParallelLinear, f"{attn}.qkv_proj"),
+    )
+    if any(res is None for res in resolved):
+        return False
+    qkv_res, gate_res, merged_res = (res for res in resolved if res is not None)
+    return (
+        qkv_res[4] is Fp8PtpcOnlineLinearMethod
+        and gate_res[4] is Fp8PtpcOnlineLinearMethod
+        and merged_res[4] is Fp8PtpcOnlineLinearMethod
+        and qkv_res[3] == gate_res[3]
+        and qkv_res[3] == merged_res[3]
+        and qkv_res[3].weight == kFp8StaticChannelSym
+        and qkv_res[3].activation == kFp8DynamicTokenSym
+        and qkv_res[3].hadamard_size is None
+    )
+
+
+def _can_pack_output_gate(vllm_config: VllmConfig, prefix: str) -> bool:
+    is_gfx942 = False
+    if current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx942, on_gfx950
+
+        is_gfx942 = on_gfx942()
+        if not (on_gfx950() or is_gfx942):
             return False
     elif not current_platform.is_cuda():
         return False
@@ -1570,6 +1621,11 @@ def _can_pack_output_gate(vllm_config: VllmConfig, prefix: str) -> bool:
         return False
 
     quant = vllm_config.quant_config
+    if is_gfx942:
+        # On CDNA3 (gfx942), only opt in the validated standalone online
+        # fp8_per_channel W8A8 configuration; keep BF16 and ModelOpt unchanged.
+        return quant is not None and _can_pack_online_fp8_output_gate(quant, prefix)
+
     if quant is None:
         return True
     if quant.get_name() != "modelopt_mixed":
@@ -1633,7 +1689,8 @@ class MuseGlimmerAttention(nn.Module):
                 quant_config=quant_config,
                 prefix=f"{prefix}.qkv_proj",
             )
-            self.qkv_proj.requires_shared_weight_global_scale = True
+            if quant_config is not None and quant_config.get_name() == "modelopt_mixed":
+                self.qkv_proj.requires_shared_weight_global_scale = True
             self.output_gate_proj = None
         else:
             self.qkv_proj = QKVParallelLinear(
