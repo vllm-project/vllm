@@ -491,6 +491,8 @@ pub struct EngineCoreConfig {
     /// When `true`, register the LoRA load and unload routes
     /// (`VLLM_ALLOW_RUNTIME_LORA_UPDATING`).
     pub allow_runtime_lora_updating: bool,
+    /// Operator-configured root for resolving local adapters on demand.
+    pub lora_resolver_cache_dir: Option<std::path::PathBuf>,
     /// Minimum number of newly generated tokens batched into each streamed
     /// output after the first one. Requests can raise it with their own
     /// `stream_interval`.
@@ -574,6 +576,14 @@ impl EngineCoreConfig {
         if config.api_server_options.enable_per_request_metrics && self.disable_log_stats {
             bail!(
                 "--enable-per-request-metrics requires engine statistics logging; remove --disable-log-stats"
+            );
+        }
+        if let Some(dir) = &self.lora_resolver_cache_dir
+            && !dir.is_dir()
+        {
+            bail!(
+                "VLLM_LORA_RESOLVER_CACHE_DIR must be a directory: {}",
+                dir.display()
             );
         }
         self.transport_mode.validate()?;
