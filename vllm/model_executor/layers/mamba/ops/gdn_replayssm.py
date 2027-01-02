@@ -41,7 +41,7 @@ from vllm.model_executor.layers.mamba.ops.replayssm_config import (
 from vllm.model_executor.layers.mamba.ops.selective_state_update_replayssm_spec import (
     _tl_dtype,
 )
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tl, tldevice, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 # fp32 operands of the 16-bit dots are split into `hi + lo / LO_SCALE`. Scaling
@@ -163,7 +163,7 @@ def _gdn_replayssm_verify_kernel(
     ).to(tl.float32)
     x = tl.load(a + rows * stride_a_row + i_hv, mask=mask_t, other=0.0).to(tl.float32)
     x += tl.load(dt_bias + i_hv).to(tl.float32)
-    softplus = tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
+    softplus = tl.where(x <= 20.0, tldevice.log1p(tl.exp(x)), x)
     neg_A = -tl.exp(tl.load(A_log + i_hv).to(tl.float32))
     b_g = tl.where(mask_t, neg_A * softplus, 0.0)
     b_beta = tl.load(b + rows * stride_b_row + i_hv, mask=mask_t, other=0.0)
@@ -422,7 +422,7 @@ def _gdn_replayssm_verify_fp32_kernel(
     rows = bos + o_t
     x = tl.load(a + rows * stride_a_row + i_hv, mask=mask_t, other=0.0).to(tl.float32)
     x += tl.load(dt_bias + i_hv).to(tl.float32)
-    softplus = tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
+    softplus = tl.where(x <= 20.0, tldevice.log1p(tl.exp(x)), x)
     neg_A = -tl.exp(tl.load(A_log + i_hv).to(tl.float32))
     b_g = tl.where(mask_t, neg_A * softplus, 0.0)
     b_beta = tl.load(b + rows * stride_b_row + i_hv, mask=mask_t, other=0.0)

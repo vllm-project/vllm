@@ -119,7 +119,7 @@ def _run_spec_decode(state_dtype, T, v_scale, *, extra_capacity=0):
     true_state = {s: state[s].double() for s in slots[:batch].tolist()}
     out_err = state_err = 0.0
 
-    for _ in range(num_steps):
+    for step in range(num_steps):
         seqlens = torch.randint(1, T + 1, (batch + 1,)).tolist()
         cu_seqlens = torch.tensor(
             [0, *torch.tensor(seqlens).cumsum(0).tolist()],
@@ -131,6 +131,9 @@ def _run_spec_decode(state_dtype, T, v_scale, *, extra_capacity=0):
         mixed_qkv[:, 2 * H * K :] *= v_scale
         mixed_qkv = mixed_qkv.bfloat16()
         a = torch.randn(total, HV, device=device).bfloat16()
+        if step == 0:
+            # Tiny log-decays can round to zero unnoticed by the output checks.
+            a.fill_(-18.0)
         b = torch.randn(total, HV, device=device).bfloat16()
         out = torch.full((total, HV, V), float("nan"), device=device)
         prev_start, prev_committed = ring_start.clone(), num_committed.clone()
@@ -158,6 +161,16 @@ def _run_spec_decode(state_dtype, T, v_scale, *, extra_capacity=0):
         q, k, v, g, beta = _ref_inputs(mixed_qkv, a, b, A_log, dt_bias, scale)
         for row, slot in enumerate(slots[:batch].tolist()):
             bos, seqlen = int(cu_seqlens[row]), seqlens[row]
+            if step == 0:
+                rows = (
+                    prev_start[slot] + torch.arange(seqlen, device=device)
+                ) % ring_len
+                torch.testing.assert_close(
+                    g_cache[slot][:, rows].T.double(),
+                    g[bos : bos + seqlen].cumsum(0),
+                    rtol=1e-5,
+                    atol=0,
+                )
             accepted = int(torch.randint(1, seqlen + 1, ()))
             S = true_state[slot]
             for t in range(bos, bos + seqlen):
