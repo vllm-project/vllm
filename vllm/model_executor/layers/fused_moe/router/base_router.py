@@ -107,7 +107,17 @@ if current_platform.is_cuda_alike() or current_platform.is_xpu():
         record_enabled: torch.Tensor,
         num_unpadded_tokens: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        # Fused triton implementation: mapping + optional recording in one kernel.
+        from .eplb_cute import try_cute_map_and_record
+
+        mapped = try_cute_map_and_record(
+            topk_ids,
+            logical_to_physical_map,
+            expert_load_view,
+            record_enabled,
+            num_unpadded_tokens,
+        )
+        if mapped is not None:
+            return mapped
         return _eplb_map_and_record_triton(
             topk_ids=topk_ids,
             logical_to_physical_map=logical_to_physical_map,
