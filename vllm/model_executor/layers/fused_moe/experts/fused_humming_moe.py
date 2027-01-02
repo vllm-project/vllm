@@ -222,6 +222,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             getattr(layer, "w2_bias", None),
         )
 
+    kept_constants = ("locks",)
     quant_config: "HummingMoEQuantConfig"
 
     @staticmethod

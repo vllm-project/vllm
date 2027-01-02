@@ -39,6 +39,7 @@ VIEW_OPS = frozenset(
         torch.Tensor.chunk,
         torch.Tensor.split,
         torch.Tensor.unbind,
+        torch.Tensor.detach,
     }
 )
 

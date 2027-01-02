@@ -569,3 +569,17 @@ def test_mxfp4_lora_experts_keep_mxfp4_constants() -> None:
         experts.keep_constants(layer)
         kept.append([getattr(experts, name) for name in names])
     assert all(first is second for first, second in zip(*kept))
+
+
+def test_humming_locks_survive_expert_rebuild() -> None:
+    from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+        HummingIndexedExperts,
+    )
+
+    layer = torch.nn.Module()
+    first = object.__new__(HummingIndexedExperts)
+    rebuilt = object.__new__(HummingIndexedExperts)
+    for experts in (first, rebuilt):
+        experts.locks = torch.zeros(4, dtype=torch.int32)
+        experts.keep_constants(layer)
+    assert first.locks.data_ptr() == rebuilt.locks.data_ptr()

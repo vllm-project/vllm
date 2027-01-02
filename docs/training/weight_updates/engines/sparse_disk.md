@@ -80,6 +80,36 @@ patch_dir, version)` and drive the client with `{"version": version}`.
   them. A patch of a tensor the model does not load, such as a tied alias, is
   checked and ignored.
 
+## Draft Models
+
+A draft model that loads from the target model's checkpoint, such as an MTP
+head, updates from the same patch files: a patch names one of its checkpoint
+tensors as it names the target's. In each pause, update the target model first
+and then the draft model, to the same version:
+
+1. `/start_weight_update`, `/update_weights` with `{"version": v}` and
+   `/finish_weight_update`, as `send_weights()` does.
+2. `/start_draft_weight_update`, then the same `/update_weights` and
+   `/finish_weight_update`.
+
+- The draft update must name the version the target's last update finished at.
+  Any other version is refused, and so is a draft update before the target's
+  first update or after a re-init.
+- Tensors the draft model shares with the target, such as the embedding and the
+  LM head, are written by the target's update only. The draft model's first
+  update builds a host copy of its own tensors.
+- Only a draft model that loads the target's checkpoint files, at the same
+  model and revision and the target's tensor-parallel size, can be updated. For
+  any other, `/start_draft_weight_update` is refused and the server keeps
+  serving.
+- A draft model that loads a checkpoint tensor through `load_weights`, or into
+  a target tensor that the target does not load from that tensor, cannot be
+  updated either. This shows only in its load plan, so its first
+  `/update_weights` is refused and it stays mid-update until the server
+  restarts.
+- The first draft chunk checks its version before changing weights. If the version is refused, keep generation paused and retry the full draft update at the target's last finished version.
+- Setting `draft_lm_head_quantization` selects layerwise reload. In that configuration, `sparse_disk` refuses initialization.
+
 ## Versions and Recovery
 
 - A server that starts later, or restarts, serves its startup checkpoint until
@@ -110,6 +140,5 @@ patch_dir, version)` and drive the client with `{"version": version}`.
   plan: direct reload, without EPLB or online quantization. Other
   configurations are refused at `init_weight_transfer_engine`; a model whose
   loads cannot be planned fails at the first update.
-- Draft model weights are not updated.
 - The host copy takes host memory for every server, pinned where available, and
   is rebuilt after a restart.
