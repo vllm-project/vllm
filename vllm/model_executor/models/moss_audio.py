@@ -1844,6 +1844,9 @@ class MossAudioModel(nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA):
             data[f"deepstack_input_embeds_{layer_idx}"] = scattered
         self.deepstack_input_embeds = IntermediateTensors(data)
 
+    def _clear_deepstack_input_embeds(self) -> None:
+        self.deepstack_input_embeds = None
+
     def embed_input_ids(
         self,
         input_ids: torch.Tensor,
@@ -1900,7 +1903,7 @@ class MossAudioModel(nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA):
             inputs_embeds=inputs_embeds,
             deepstack_input_embeds=deepstack_input_embeds,
         )
-        self.deepstack_input_embeds = None
+        self._clear_deepstack_input_embeds()
         return hidden_states
 
     def compute_logits(
