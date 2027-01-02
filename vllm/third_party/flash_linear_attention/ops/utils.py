@@ -168,7 +168,7 @@ if is_amd:
 # The CDNA3 launchers pick configs by batch size.
 use_cdna3_launchers = is_cdna3 and not envs.VLLM_BATCH_INVARIANT
 use_cuda_graph = is_nvidia and os.environ.get("FLA_USE_CUDA_GRAPH", "0") == "1"
-is_gather_supported = hasattr(triton.language, "gather")
+is_gather_supported = hasattr(triton.language, "gather") and not is_intel
 is_tma_supported = (
     is_nvidia_hopper
     and os.getenv("FLA_USE_TMA", "0") == "1"
