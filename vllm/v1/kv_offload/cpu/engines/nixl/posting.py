@@ -320,14 +320,17 @@ class Poster:
             self._unresolved.append(job)
 
     def _abandon(self, job: Job, reason: str) -> None:
-        """Finalize a job whose handles may still be live; keep them.
+        """Finalize a job whose handles may still be live and stop posting.
 
         The result is fatal rather than an ordinary failure: the mechanism gave
         up while a copy may still land, so the caller must keep the memory of
-        everything the job touched until its handles are terminal.
+        everything the job touched until its handles are terminal, and queued
+        jobs must not run concurrently with unresolved handles.
         """
+        fatal = CopyShutdownError(reason)
         self._track_unresolved(job)
-        job.fail(CopyShutdownError(reason))
+        self.stop(fatal)
+        job.fail(fatal)
 
     def _finish(self, job: Job, error: RuntimeError | None) -> None:
         self._release(job)

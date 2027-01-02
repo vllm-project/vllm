@@ -923,6 +923,8 @@ def test_close_keeps_descriptors_until_unresolved_handles_settle() -> None:
 
     with pytest.raises(CopyShutdownError, match="abandoned"):
         stream.synchronize()
+    with pytest.raises(CopyShutdownError, match="stopped on an error"):
+        engine.close()
     with pytest.raises(CopyShutdownError, match="unresolved"):
         engine.close()
     assert not agent.released_dlists
@@ -930,6 +932,62 @@ def test_close_keeps_descriptors_until_unresolved_handles_settle() -> None:
     agent.ignore_faults = False
     engine.close()
     assert len(agent.released_dlists) == 2
+    assert agent.released == agent.xfers
+
+
+def test_abandoned_transfer_stops_poster_before_next_queued_job() -> None:
+    agent = FakeAgent()
+    agent.blocked_peers = {"a"}
+    agent.ignore_faults = True
+    device = np.arange(16, dtype=np.uint8)
+    host_a = np.zeros(8, dtype=np.uint8)
+    host_b = np.zeros(8, dtype=np.uint8)
+    for array in (device, host_a, host_b):
+        agent.register(array)
+    engine = _engine(
+        agent,
+        [
+            _local(device, count=2),
+            _remote(host_a, "a", PEER_A_BASE),
+            _remote(host_b, "b", PEER_B_BASE),
+        ],
+        device_to_cpu=True,
+        timeout_s=0.05,
+    )
+
+    first = engine.new_stream()
+    first.wait_for_compute()
+    first.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
+    _wait_until(lambda: len(agent.xfers) == 1)
+
+    second = engine.new_stream()
+    second.wait_for_compute()
+    second.wait_for(first)
+    second.submit(_batch(device.ctypes.data + 8, PEER_B_BASE, 8), 1)
+
+    with pytest.raises(CopyShutdownError, match="abandoned"):
+        first.synchronize()
+    with pytest.raises(CopyShutdownError, match="abandoned"):
+        second.synchronize()
+    # The queued second job must never be posted while the first transfer's
+    # handles remain unresolved, and the posting thread must exit on its own.
+    assert [x["agent"] for x in agent.xfers] == ["a"]
+    thread = engine._poster._thread
+    assert thread is not None
+    thread.join(timeout=1.0)
+    assert not thread.is_alive()
+
+    # Subsequent submits are rejected fatally as well.
+    third = engine.new_stream()
+    third.wait_for_compute()
+    with pytest.raises(CopyShutdownError, match="abandoned"):
+        third.submit(_batch(device.ctypes.data + 8, PEER_B_BASE, 8), 1)
+
+    agent.ignore_faults = False
+    with pytest.raises(CopyShutdownError, match="stopped on an error"):
+        engine.close()
+    engine.close()
+    assert len(agent.released_dlists) == 3
     assert agent.released == agent.xfers
 
 
