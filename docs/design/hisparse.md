@@ -69,8 +69,9 @@ vllm serve DSA_MODEL \
 
 A `--kv-transfer-config` that already contains `HiSparseConnector` or a KV
 offloading connector is used as written, without
-`hisparse_config.auto_total_host_mem_gib`: set `host_pool_gib` on
-`HiSparseConnector`, and add an `OffloadingConnector` with its own
+`hisparse_config.auto_total_host_mem_gib`. Set either `host_pool_gib` or
+[`host_pool_provider`](#optional-external-host-capacity) on `HiSparseConnector`,
+and add an `OffloadingConnector` with its own
 `cpu_bytes_to_use` to keep prefix caching effective.
 
 `host_pool_gib` is the usable host-cache capacity per data-parallel replica,
@@ -92,6 +93,163 @@ steady-state maximum concurrency` line charges running requests that read from
 host only their active tail pages, plus one request being admitted at its full
 footprint. Host-pool metrics are listed in
 [Metrics](../usage/metrics.md#hisparse-kv-connector-metrics).
+
+### Optional external host capacity
+
+Platforms can supply a named host pool provider. Configure it on
+`HiSparseConnector`, including when the connector is a child of
+`MultiConnector`. The example assumes a platform that implements `my_pool`.
+
+```json
+{
+  "kv_connector": "HiSparseConnector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {
+    "host_pool_provider": {"provider": "my_pool", "logical_capacity_gib": 64}
+  }
+}
+```
+
+`host_pool_provider` is mutually exclusive with `host_pool_gib` and
+`hisparse_config.auto_total_host_mem_gib`. Without a provider, native host
+allocation is unchanged. An unsupported provider name fails initialization.
+
+`logical_capacity_gib` sizes each replica's block table and logical host layout.
+The provider controls physical capacity. Independent single-worker engines
+can draw physical pages from one budget.
+Each engine retains its own block IDs and prefix cache. This feature supports
+one host group with HiSparse device and hot groups and full-attention groups.
+It excludes multi-worker execution and groups that recycle slots during
+admission. The indexer tier keeps its own storage.
+
+The platform creates two endpoints through `HiSparseBackend.create_host_pool_provider`.
+With `is_worker=False`, return a `SchedulerHostPoolProvider` that reserves,
+aborts and releases mappings. With `is_worker=True`, return a
+`WorkerHostPoolProvider` that binds the configured host layout.
+Both endpoints implement `close()` and may use the same implementation
+class. Bind them to the same unique engine incarnation.
+Each mapping belongs to that session, a local block ID
+and a generation. Reusing an engine name or local ID must never revive an
+old grant. Independent DP replicas and P/D instances may share a budget.
+They do not share prefix hashes or read each other's KV through this API.
+
+#### Mapping and admission
+
+The worker calls `bind(size)` once per logical layout. The provider receives
+the KV cache configuration at creation. Keep the null block mapped in every
+layer until close. The provider can return either representation.
+
+- A stable, registered, one-dimensional CPU int8 tensor uses native layer
+  views, row addressing and DMA.
+- A platform `HostKVBinding.resolve_rows` resolves runs of logical token rows
+  by layer name. Each run must be contiguous within one logical block.
+  Return one local 64-bit address per run, preserving order and rejecting
+  stale mappings. Zero and all-ones are invalid. No host payload tensor is
+  allocated or registered by core. `HiSparseBackend.transfer_host_rows` receives
+  the same descriptors and an explicit copy direction. Submit on the current
+  stream or join it before returning so existing events cover completion.
+  A synchronous transport must first wait for the input dependencies.
+
+Address mode requires `HiSparseBackend.bind_host_addresses` to install any
+platform attention views and return cache ops for prefill and decode. The
+backend must check transport compatibility and support CoW. A transfer
+address need not be a pointer a device kernel can dereference. The default
+backend rejects address mode. No external address backend is bundled.
+
+The logical layout is layer-major. Compute byte ranges from each layer's actual
+offset and stride. One logical block can span several physical pages and a
+page can cover several blocks. The backend tracks those references, checks
+bounds and keeps shared pages mapped until every binding is safe to retire.
+Never initialize or dereference holes in the virtual window. A CPU tensor
+does not establish CPU access to imported memory. Provider CoW goes through
+`HiSparseBackend.copy_host_blocks`, which must order against previous writes
+and complete before returning. The default rejects provider copies.
+
+`KVCacheManager.allocate_slots()` returns blocks or `None`. If local slots or
+shared capacity run out, the scheduler applies its usual preemption policy
+to running requests and stops admitting waiting requests for this step.
+
+The coordinator checks device demand before mapping. It commits prefix hits,
+device reclamation and logical allocation only when all required blocks
+have mappings. The worker must acknowledge every layer of each new mapping.
+Full-prompt admission can hold mappings for later chunks. Imports include
+the configured first-step headroom. Failed receives drop unused reservations,
+and ordinary request teardown retires the received slots. Decoding within
+an existing block requires no provider RPC.
+
+| Provider response | Scheduling decision |
+| --- | --- |
+| `MAPPED` | All requested bindings are accessible. Commit allocation. |
+| `PartialReservation(mapped_block_ids)` | Keep confirmed mappings and fill the gap from idle local prefixes. |
+| `NO_CAPACITY` | Cancel the attempt and try local reuse before normal allocation failure handling. |
+| `BusyBlocks(block_ids)` | Cancel the attempt and move only the busy IDs behind other candidates for the next step. |
+| `RETRY` | Defer preemption and further pool admissions until the next step. |
+
+A waiting request may retry on every decode step. The host pool checks
+the free slot count before scanning candidates. If the provider can rule
+out a grant locally, it should return `NO_CAPACITY` without an RPC.
+The scheduler still calls `abort_reservation`. The provider can handle
+that call locally if it allocated nothing and no late grant is possible.
+
+A provider may identify busy slots with a nonempty, duplicate-free subset
+of the requested IDs, including the full batch. No grants survive cancellation.
+Providers that only signal a general retry retain the current candidate order.
+
+Partial reservations are optional. Only report a nonempty, duplicate-free
+strict subset of the requested IDs for a known capacity shortage. Omitted
+IDs must stay unmapped for this generation, including after late replies.
+If local reuse cannot cover the gap, the scheduler aborts that generation
+without evicting any prefixes. Providers that only return `NO_CAPACITY` on
+shortage may receive one smaller request in a new generation if idle pages
+cover part of the demand.
+
+A timeout or late grant follows the `RETRY` path after cancellation.
+Preemption can free local slots without returning physical pages if a
+cached prefix still owns them. Progress across engines is not guaranteed.
+
+#### Retention and completion
+
+A zero-reference prefix remains mapped while its hash is visible. The
+local block pool reuses idle cached blocks in eviction order during the
+same allocation, excluding hits for the current request.
+Explicit eviction or a prefix cache reset removes the hashes. Once a block
+has neither a reference nor a cached hash, the native free queue can reuse
+its logical ID. The scheduler hands the retired mapping to the provider.
+
+An idle engine can retain cached pages indefinitely. Another engine cannot
+reclaim them. The provider must keep visible mappings valid until release.
+The optional `reclaim_budget` is reserved and has no scheduling effect.
+
+HiSparse defers freeing blocks until the scheduler processes the last
+step using them, even for a single in-flight batch. After drafting,
+`wait_for_save()` submits pending row mirrors and orders the compute stream
+after the host write event. The step output waits for this stream. Backends
+must join any side-stream readers (including graph replay) to the step
+before output completion. Whole-page transfers and host CoW retain their
+own references until the worker reports completion.
+
+Reserve and abort calls get an absolute local monotonic deadline.
+The scheduler endpoint can supply a positive finite `call_timeout_s` to
+override the 10 ms default. Size it for mapping, IPC and worker acknowledgement.
+Pass remaining durations across clocks. The scheduler cannot interrupt a
+blocking provider. A step may involve multiple calls.
+
+Abort every rejected, invalid, exceptional or late grant. Abort must also
+suppress late replies. An uncertain abort or failed logical commit stops
+admission for the session.
+
+`release_blocks(bindings)` is a bounded local handoff. The provider must
+accept the entire batch before returning or raise to stop session admission.
+It owns physical reclamation, retries and recovery even when the engine is
+idle or shutting down. Never wait for a remote release acknowledgement on
+the scheduler thread.
+
+Make cleanup idempotent for each (session, logical ID, generation). A slot
+can be reserved again before cleanup finishes. Prefer `BusyBlocks` for
+IDs that cannot be rebound safely yet. Report a terminal failure if recovery
+is impossible.
+A delayed release must never invalidate a newer binding. Neither a timeout
+nor closing an endpoint proves that outstanding device accesses have drained.
 
 ## Nomenclature
 
@@ -275,8 +433,8 @@ the GPU pool, long before the host pool fills. With
 caching and splits the budget between the HiSparse host pool and the indexer
 tier so that both hold the same tokens.
 
-An explicit `--kv-transfer-config` is used as written, and `host_pool_gib` on
-`HiSparseConnector` then sizes only the HiSparse host pool. vLLM warns when it
+With an explicit `--kv-transfer-config`, the capacity on `HiSparseConnector`
+sizes only the HiSparse host pool. vLLM warns when it
 runs with prefix caching but without an `OffloadingConnector` or
 `MooncakeStoreConnector`.
 

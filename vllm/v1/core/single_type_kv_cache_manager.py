@@ -3,7 +3,7 @@
 import itertools
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
@@ -37,6 +37,7 @@ from vllm.v1.request import Request, RequestStatus
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.core.kv_cache_manager import BlockAllocation
     from vllm.v1.hisparse.coordinator import HiSparseCoordinator
 
 # Sentinel value in `MambaManager._tips` marking a cached tip that has already
@@ -3170,10 +3171,16 @@ class HiSparseHostManager(FullAttentionManager):
         self.new_block_ids = []
         return []
 
-    def bind_host_pool(self, num_blocks: int) -> None:
+    def bind_host_pool(
+        self,
+        num_blocks: int,
+        block_pool_factory: Callable[
+            ..., SharedEventQueueBlockPool
+        ] = SharedEventQueueBlockPool,
+    ) -> None:
         """Replace the device pool this group was built with by a host one."""
         device_pool = self.block_pool
-        self.block_pool = SharedEventQueueBlockPool(
+        self.block_pool = block_pool_factory(
             num_gpu_blocks=num_blocks,
             enable_caching=self.enable_caching
             and self.prefix_cacheable(self.manager_config),
@@ -3212,6 +3219,8 @@ class HiSparseHostManager(FullAttentionManager):
         prefill_end: int = 0,
     ) -> int:
         assert self.coordinator is not None
+        if self.coordinator.provider_block_pool is not None:
+            return 0
         available = self.block_pool.get_num_free_blocks()
         if apply_admission_cap and total_computed_tokens > num_local_computed_tokens:
             available -= self.coordinator.reserved_import_pages
@@ -3230,6 +3239,25 @@ class HiSparseHostManager(FullAttentionManager):
             assert self.coordinator.gpu_pool is not None
             return self.coordinator.gpu_pool.num_gpu_blocks + 1
         return 0
+
+    def get_provider_demand(
+        self, allocation: "BlockAllocation"
+    ) -> tuple[Sequence[KVCacheBlock], int, int]:
+        hits = allocation.new_computed_blocks[self.kv_cache_group_id]
+        required = super().get_num_blocks_to_allocate(
+            allocation.request_id,
+            allocation.num_tokens,
+            hits,
+            allocation.total_computed_tokens,
+            allocation.num_local_computed_tokens,
+            allocation.num_tokens_main_model,
+        )
+        # Idle hits leave the free queue but already own their mappings.
+        if hits:
+            required -= self._get_num_evictable_blocks(hits)
+        existing = len(self.req_to_blocks.get(allocation.request_id, ())) + len(hits)
+        covered = max(existing, cdiv(allocation.num_tokens, self.block_size))
+        return hits, required, covered
 
     def allocate_external_computed_blocks(
         self,

@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import enum
+import math
 import uuid
-from dataclasses import field
+from dataclasses import dataclass, field
 from typing import Any, Literal, get_args
 
 from vllm.config.utils import CompileFactors, config
@@ -13,9 +14,17 @@ KVConsumer = Literal["kv_consumer", "kv_both"]
 KVRole = Literal[KVProducer, KVConsumer]
 
 
-def hisparse_host_pool_gib(
+@dataclass(frozen=True)
+class HiSparseHostPoolConfig:
+    """Logical capacity per replica and optional platform provider name."""
+
+    logical_capacity_gib: float
+    provider: str | None = None
+
+
+def get_hisparse_host_pool_config(
     kv_transfer_config: "KVTransferConfig | None",
-) -> float | None:
+) -> HiSparseHostPoolConfig | None:
     if kv_transfer_config is None:
         return None
     if kv_transfer_config.kv_connector == "MultiConnector":
@@ -38,13 +47,50 @@ def hisparse_host_pool_gib(
         raise ValueError("Only one HiSparseConnector may be configured")
     if not entries:
         return None
-    host_pool_gib = entries[0].get("host_pool_gib")
-    if host_pool_gib is None:
-        raise ValueError("HiSparseConnector requires host_pool_gib")
-    host_pool_gib = float(host_pool_gib)
-    if host_pool_gib <= 0:
-        raise ValueError("HiSparseConnector host_pool_gib must be positive")
-    return host_pool_gib
+    options = entries[0]
+    if not isinstance(options, dict):
+        raise ValueError(
+            "HiSparseConnector kv_connector_extra_config must be an object"
+        )
+    provider = None
+    if "host_pool_provider" in options:
+        if "host_pool_gib" in options:
+            raise ValueError(
+                "host_pool_gib and host_pool_provider are mutually exclusive"
+            )
+        options = options["host_pool_provider"]
+        if not isinstance(options, dict):
+            raise ValueError("HiSparseConnector host_pool_provider must be an object")
+        provider = options.get("provider")
+        if not isinstance(provider, str) or not provider.strip():
+            raise ValueError("host_pool_provider.provider must be a non-empty name")
+        provider = provider.strip()
+        key = "logical_capacity_gib"
+    elif "host_pool_gib" in options:
+        key = "host_pool_gib"
+    else:
+        raise ValueError(
+            "HiSparseConnector requires host_pool_gib or host_pool_provider"
+        )
+    capacity = options.get(key)
+    if capacity is None:
+        raise ValueError(f"HiSparseConnector requires {key}")
+    error = f"HiSparseConnector {key} must be positive and finite (at least one byte)"
+    try:
+        value = float(capacity)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(error) from exc
+    # The layout converts GiB to whole bytes.
+    if isinstance(capacity, bool) or not 1 <= value * 2**30 < math.inf:
+        raise ValueError(error)
+    return HiSparseHostPoolConfig(value, provider)
+
+
+def hisparse_host_pool_gib(
+    kv_transfer_config: "KVTransferConfig | None",
+) -> float | None:
+    pool = get_hisparse_host_pool_config(kv_transfer_config)
+    return pool.logical_capacity_gib if pool is not None else None
 
 
 class KVCacheAccess(enum.IntFlag):

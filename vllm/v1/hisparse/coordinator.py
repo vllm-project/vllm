@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING
 
 from vllm.utils.math_utils import cdiv
@@ -14,10 +15,16 @@ from vllm.v1.core.kv_cache_utils import (
     KVCacheBlockCopy,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
     HiSparseDeviceManager,
     HiSparseHostManager,
     HiSparseHotManager,
     SingleTypeKVCacheManager,
+)
+from vllm.v1.hisparse.host_pool_provider import (
+    HostPoolFailure,
+    ProviderHostBlockPool,
+    SchedulerHostPoolProvider,
 )
 from vllm.v1.hisparse.types import (
     ACTIVE_TAIL_PAGES,
@@ -32,7 +39,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import Request
 
 if TYPE_CHECKING:
-    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.kv_cache_manager import BlockAllocation, KVCacheManager
 
 
 @dataclass(slots=True)
@@ -105,9 +112,22 @@ class HiSparseCoordinator:
         max_model_len: int,
         *,
         num_reprefillable_tokens: int,
+        provider: SchedulerHostPoolProvider | None = None,
     ) -> None:
         self.num_reprefillable_tokens = num_reprefillable_tokens
         groups = kv_cache_config.kv_cache_groups
+        if provider is not None:
+            # Reject groups that recycle slots before the admission gate.
+            supported = (
+                HiSparseHostManager,
+                HiSparseDeviceManager,
+                HiSparseHotManager,
+                FullAttentionManager,
+            )
+            if any(type(m) not in supported for m in managers):
+                raise ValueError(
+                    "Unsupported cache group for a HiSparse host pool provider"
+                )
 
         device_managers: list[HiSparseDeviceManager] = []
         hot_managers: list[HiSparseHotManager] = []
@@ -126,6 +146,8 @@ class HiSparseCoordinator:
         self.hot_managers = tuple(hot_managers)
         self.host_manager: HiSparseHostManager | None = None
         self.host_group_id: int | None = None
+        self.provider_block_pool: ProviderHostBlockPool | None = None
+        self.retry_next_step = False
         self.max_transfers_per_step = 0
         for group_id, manager in enumerate(managers):
             if isinstance(manager, HiSparseHostManager):
@@ -137,7 +159,15 @@ class HiSparseCoordinator:
                 self.host_group_id = group_id
                 self.host_manager = manager
                 manager.coordinator = self
-                manager.bind_host_pool(num_host_blocks)
+                if provider is None:
+                    manager.bind_host_pool(num_host_blocks)
+                else:
+                    manager.bind_host_pool(
+                        num_host_blocks,
+                        partial(ProviderHostBlockPool, provider=provider),
+                    )
+                    assert isinstance(manager.block_pool, ProviderHostBlockPool)
+                    self.provider_block_pool = manager.block_pool
         self.read_from_host_watermark = 0
         if self.device_managers:
             assert self.host_manager is not None
@@ -173,6 +203,8 @@ class HiSparseCoordinator:
         self._import_pages: dict[str, int] = {}
         self._import_reservations: dict[str, int] = {}
         self._num_reserved_import_pages = 0
+        # Provider-backed pages held for later chunks, outside the live block table.
+        self._reserved_host_blocks: dict[str, list[KVCacheBlock]] = {}
         # The import the admission gate last sized, kept for its allocation.
         self._sized_import: tuple[str, int] | None = None
         # Requests whose device pages were all non-null when last scanned.
@@ -511,11 +543,74 @@ class HiSparseCoordinator:
             for block in blocks
         )
 
+    def reserve_block_capacity(
+        self,
+        allocation: "BlockAllocation",
+        needs_reclaim: bool,
+        full_tokens: int,
+    ) -> Callable[[bool], None] | None:
+        request_id = allocation.request_id
+        host = self.host_manager
+        pool = self.provider_block_pool
+        assert host is not None and pool is not None
+        if self.retry_next_step:
+            return None
+        hits, current, covered = host.get_provider_demand(allocation)
+        reserve = current + max(0, cdiv(full_tokens, host.block_size) - covered)
+        reserved_blocks = self._reserved_host_blocks.get(request_id, [])
+        mapped = pool.reserve_blocks(
+            reserved_blocks=reserved_blocks,
+            new_computed_blocks=hits,
+            num_blocks_to_reserve=reserve,
+            num_blocks_to_allocate=current,
+        )
+        if isinstance(mapped, HostPoolFailure):
+            self.retry_next_step = mapped is HostPoolFailure.RETRY
+            return None
+
+        def finish(allocated: bool) -> None:
+            if not allocated:
+                pool.abort_allocation(mapped)
+                return
+            try:
+                extra = reserve - current - len(reserved_blocks)
+                if extra > 0:
+                    reserved_blocks.extend(pool.get_new_blocks(extra))
+                if reserved_blocks:
+                    self._reserved_host_blocks[request_id] = reserved_blocks
+                else:
+                    self._reserved_host_blocks.pop(request_id, None)
+            except BaseException:
+                pool.abort_allocation(mapped)
+                raise
+
+        try:
+            if needs_reclaim:
+                self._preallocate_hot(request_id)
+            return finish
+        except BaseException:
+            pool.abort_allocation(mapped)
+            raise
+
+    def _cancel_host_reservation(self, request_id: str) -> None:
+        if blocks := self._reserved_host_blocks.pop(request_id, None):
+            assert self.provider_block_pool is not None
+            self.provider_block_pool.free_blocks(blocks)
+
     def try_preallocate_hot(
         self, request_id: str, shortfall: int, available: int
     ) -> bool:
-        """Fund this allocation only if the hot buffer fits and releasing covers
-        the shortfall."""
+        if not self._can_reclaim(request_id, shortfall, available):
+            return False
+        self._preallocate_hot(request_id)
+        return True
+
+    def _preallocate_hot(self, request_id: str) -> None:
+        for manager in self.hot_managers:
+            manager.preallocate(request_id)
+        self.update_residency(request_id)
+
+    def _can_reclaim(self, request_id: str, shortfall: int, available: int) -> bool:
         if not self.device_managers:
             return False
         upfront = 0
@@ -526,14 +621,10 @@ class HiSparseCoordinator:
             # after it has been requested. Charge any additional hot groups here.
             if request_id not in manager.hot_buffer_requests:
                 shortfall += missing
-        if not upfront or upfront > available:
-            return False
-        if self.get_num_releasable_blocks(request_id) < shortfall:
-            return False
-        for manager in self.hot_managers:
-            manager.preallocate(request_id)
-        self.update_residency(request_id)
-        return True
+        return (
+            0 < upfront <= available
+            and self.get_num_releasable_blocks(request_id) >= shortfall
+        )
 
     def update_residency(self, request_id: str) -> None:
         """Per-step residency policy for a scheduled request.
@@ -570,6 +661,8 @@ class HiSparseCoordinator:
         once the step completes. Multi-module MTP may still rewrite the last
         `num_reprefillable_tokens`, so they are not written back yet.
         """
+        # Admission is over even when this step scheduled no requests.
+        self.retry_next_step = False
         if not self.device_managers:
             return
         for request_id, num_tokens in requests:
@@ -704,6 +797,8 @@ class HiSparseCoordinator:
         published, but nothing is restored to the GPU.
         """
         num_computed_tokens = self._pending_import_tokens.pop(request_id, None)
+        if failed and num_computed_tokens is not None:
+            self._cancel_host_reservation(request_id)
         if num_computed_tokens is None or failed or not self.device_managers:
             return
         block_size = self.device_managers[0].block_size
@@ -1036,6 +1131,9 @@ class HiSparseCoordinator:
             self.pending_transfers.pop(pending.transfer_id, None)
             request_id, page_idx = pending.page
             pending.request_state.in_flight_transfers.pop(page_idx, None)
+            # Let publication drop the last references in reverse page order.
+            assert self.host_manager is not None
+            self.host_manager.block_pool.free_blocks([pending.host_block])
             if self.request_states.get(request_id) is pending.request_state:
                 if not pending.is_restore:
                     pending.request_state.host_synced_pages.add(page_idx)
@@ -1052,8 +1150,6 @@ class HiSparseCoordinator:
                 if not pending.is_restore:
                     pending.request_state.host_synced_pages.add(page_idx)
                 self._publish_finished_prefix(pending.request_state)
-            assert self.host_manager is not None
-            self.host_manager.block_pool.free_blocks([pending.host_block])
         for request_id, pages in host_synced_runs:
             if self._can_read_from_host(request_id):
                 self._release_pages(request_id, self.request_states[request_id], pages)
@@ -1091,6 +1187,7 @@ class HiSparseCoordinator:
     def free(self, request_id: str) -> None:
         """Detach the request; its host-synced pages stay readable GPU copies."""
         self._on_device_requests.discard(request_id)
+        self._cancel_host_reservation(request_id)
         self._pending_import_tokens.pop(request_id, None)
         self._import_pages.pop(request_id, None)
         self._set_import_reservation(request_id, 0)
@@ -1158,6 +1255,7 @@ def get_hisparse_coordinator(
     kv_cache_manager: "KVCacheManager",
     *,
     num_reprefillable_tokens: int | None = None,
+    provider: SchedulerHostPoolProvider | None = None,
 ) -> HiSparseCoordinator:
     """Return the coordinator shared by a KV cache manager's HiSparse groups.
 
@@ -1169,6 +1267,10 @@ def get_hisparse_coordinator(
         coordinator = getattr(manager, "coordinator", None)
         if coordinator is not None:
             assert isinstance(coordinator, HiSparseCoordinator)
+            if provider is not None:
+                raise ValueError(
+                    "Host pool provider must be configured before admission"
+                )
             assert num_reprefillable_tokens in (
                 None,
                 coordinator.num_reprefillable_tokens,
@@ -1179,8 +1281,14 @@ def get_hisparse_coordinator(
         managers,
         kv_cache_manager.max_model_len,
         num_reprefillable_tokens=num_reprefillable_tokens or 0,
+        provider=provider,
     )
     if coordinator.host_manager is None:
         raise ValueError("No HiSparse cache group is configured.")
-    kv_cache_manager.reclaim_blocks = coordinator.try_preallocate_hot
+    if coordinator.provider_block_pool is None:
+        kv_cache_manager.reclaim_blocks = coordinator.try_preallocate_hot
+    else:
+        # Check device capacity now, but reclaim only after the provider grants.
+        kv_cache_manager.reclaim_blocks = coordinator._can_reclaim
+        kv_cache_manager.reserve_block_capacity = coordinator.reserve_block_capacity
     return coordinator
