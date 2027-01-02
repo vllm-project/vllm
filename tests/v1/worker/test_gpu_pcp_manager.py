@@ -384,9 +384,7 @@ def test_prepare_inputs_for_capture_or_profile_partition_gate(
             == getattr(manager.input_buffers, name).data_ptr()
         )
     if partitioned:
-        expected = manager.get_num_tokens_for_dispatch(
-            dummy.num_scheduled_tokens, np.ones(dummy.num_reqs, dtype=np.bool_)
-        )
+        expected = manager.get_profile_num_tokens(dummy.num_tokens, dummy.num_reqs)
         assert batch.num_tokens_after_padding == expected
         assert batch.is_padding.shape[0] == expected
         # The global extent is kept for the post-forward restore.
@@ -459,9 +457,9 @@ def test_profile_partition_shards_prefill_chunks_per_rank(monkeypatch, pcp_rank)
     # owns chunks 0 and 3, rank 1 owns chunks 1 and 2.
     expected = ([0, 3, 4, 7], [1, 2, 5, 6])[pcp_rank]
     assert batch.num_tokens == 4
-    assert batch.input_ids.tolist() == expected
+    assert batch.input_ids[: batch.num_tokens].tolist() == expected
     expected_pos = ([0, 3, 0, 3], [1, 2, 1, 2])[pcp_rank]
-    assert batch.positions.tolist() == expected_pos
+    assert batch.positions[: batch.num_tokens].tolist() == expected_pos
     assert (
         batch.seq_lens[: batch.num_reqs].tolist()
         == ([1, 4, 1, 4], [2, 3, 2, 3])[pcp_rank]
@@ -530,9 +528,10 @@ def test_profile_partition_keeps_global_extent_for_sampling(monkeypatch):
     manager.prepare_draft_prefill(manager.global_batch, manager.global_batch.input_ids)
     assert manager.draft_prefill_batch is local_batch
 
-    gathered = torch.arange(dummy.num_tokens * 4, dtype=torch.float32).view(
-        dummy.num_tokens, 4
-    )
+    gathered = torch.arange(
+        manager.pcp_world_size * local_batch.num_tokens_after_padding * 4,
+        dtype=torch.float32,
+    ).view(-1, 4)
     group = SimpleNamespace(all_gather=lambda tensor, dim: gathered)
     monkeypatch.setattr(pcp_manager_module, "get_pcp_group", lambda: group)
     restored, aux_hidden_states, batch = manager.restore_for_sampling(
@@ -541,6 +540,91 @@ def test_profile_partition_keeps_global_extent_for_sampling(monkeypatch):
     assert aux_hidden_states is None
     assert batch is manager.global_batch
     assert restored.shape[0] == dummy.num_tokens
+
+
+@pytest.mark.parametrize(
+    "pcp_size,dcp_size,spec_tokens,max_tokens,max_reqs,query_lens,num_decodes",
+    [
+        # DCP=1 DualChunkSwap ceil-rounding (1084 > 8192 // 8 = 1024).
+        (8, 1, 0, 8192, 32, [241] * 31 + [721], 0),
+        # DCP>1 short-prefill replication ([225] * 32 = 7200 > 1024).
+        (8, 8, 0, 8192, 32, [225] * 32, 0),
+        # DCP>1 replicated multi-token speculative decodes (8 * 4 = 32 > 64 // 4).
+        (4, 4, 3, 64, 8, [4] * 8, 8),
+        # DCP=1 sharded speculative decode remainder on rank 0 + prefill (9 > 21 // 4).
+        (4, 1, 4, 21, 2, [5, 16], 1),
+        # DCP=1 high-concurrency sharded speculative decode stays tight (1516 vs 1514).
+        (8, 1, 15, 8192, 256, [1, 16] + [17] * 253 + [3874], 2),
+        # max_tokens // max_reqs < pcp_size leaves high PCP ranks with 0 dummy chunks.
+        (8, 1, 0, 32, 8, [17, 15], 0),
+    ],
+)
+def test_profile_partition_covers_worst_case_local_batches(
+    monkeypatch,
+    pcp_size,
+    dcp_size,
+    spec_tokens,
+    max_tokens,
+    max_reqs,
+    query_lens,
+    num_decodes,
+):
+    monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
+    cfg = _make_config(CUDAGraphMode.FULL_AND_PIECEWISE)
+    cfg.model_config.hf_text_config.index_topk = 64
+    cfg.scheduler_config = SimpleNamespace(
+        max_num_seqs=max_reqs, max_num_batched_tokens=max_tokens
+    )
+    vars(cfg.parallel_config).update(
+        prefill_context_parallel_size=pcp_size,
+        max_dcp_size=dcp_size,
+        pcp_shard_decode_requests=dcp_size == 1,
+        cp_kv_cache_interleave_size=1,
+        enable_expert_parallel=True,
+    )
+    if spec_tokens:
+        cfg.speculative_config = fake_speculative_config(
+            method="mtp",
+            num_speculative_tokens=spec_tokens,
+            max_num_new_slots_for_drafting=0,
+        )
+
+    dummy = InputBatch.make_dummy(
+        num_reqs=max_reqs,
+        num_tokens=max_tokens,
+        input_buffers=InputBuffers(max_reqs, max_tokens, torch.device("cpu")),
+        is_padding=False,
+        is_prefill=True,
+    )
+    dummy.input_ids.copy_(torch.arange(1, max_tokens + 1, dtype=torch.int32))
+    lens = np.array(query_lens, dtype=np.int32)
+    is_prefilling = np.arange(len(lens)) >= num_decodes
+
+    for pcp_rank in (0, pcp_size - 1):
+        group = SimpleNamespace(rank_in_group=pcp_rank, world_size=pcp_size)
+        monkeypatch.setattr(pcp_manager_module, "get_pcp_group", lambda g=group: g)
+        monkeypatch.setattr(pcp_manager_module, "get_dcp_group", lambda g=group: g)
+        manager = pcp_manager_module.maybe_build_pcp_manager(
+            cfg, torch.device("cpu"), supports_mm_inputs=False
+        )
+        assert manager is not None
+        profile_batch, _ = manager.prepare_inputs_for_capture_or_profile(
+            dummy, _profile_desc(dummy)
+        )
+
+        assert profile_batch.num_tokens_after_padding >= (
+            manager.get_num_tokens_for_dispatch(lens, is_prefilling)
+        )
+        if dcp_size == 1:
+            assert profile_batch.num_tokens_after_padding <= (
+                max_tokens // pcp_size + 2 * max_reqs + spec_tokens + 1
+            )
+        assert not profile_batch.is_padding.any()
+        assert (profile_batch.input_ids != 0).all()
+        assert len(set(profile_batch.input_ids.tolist())) > 1
+        orig_ids = profile_batch.input_ids.clone()
+        manager.prepare_draft_prefill(dummy, dummy.input_ids)
+        assert torch.equal(profile_batch.input_ids, orig_ids)
 
 
 def test_block_table_rebind_updates_interleave():

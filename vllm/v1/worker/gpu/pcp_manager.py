@@ -11,6 +11,7 @@ from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
 from vllm.v1.attention.ops.pcp import (
     QuerySegment,
@@ -75,6 +76,7 @@ class PCPManager:
         dcp_rank: int = 0,
         cp_interleave: int = 1,
         moe_gathers_tokens: bool = False,
+        max_decode_query_len: int = 1,
     ) -> None:
         self.pcp_world_size = pcp_world_size
         self.pcp_rank = pcp_rank
@@ -84,6 +86,7 @@ class PCPManager:
         self.cp_interleave = cp_interleave
         self.shard_decode_requests = shard_decode_requests
         self.moe_gathers_tokens = moe_gathers_tokens
+        self.max_decode_query_len = max_decode_query_len
 
         self._global_batch: InputBatch | None = None
         self._local_batch: InputBatch | None = None
@@ -274,6 +277,7 @@ class PCPManager:
         is_prefilling: np.ndarray,
         query_start_loc_np: np.ndarray,
         padded_num_tokens: int | None = None,
+        route_padding: bool = False,
     ) -> tuple[list[list[QuerySegment]], list[int]]:
         segments_by_rank = self._partition_queries(num_scheduled_tokens, is_prefilling)
         per_rank_num_tokens = [
@@ -288,7 +292,8 @@ class PCPManager:
         #   padded_gather_idx:  [0, 1, 6, 0, 2, 3, 4, 5]
         # Therefore global = gathered[hidden_restore_idx] and
         # padded_gathered = global[padded_gather_idx].
-        hidden_restore_idx = np.empty(int(query_start_loc_np[-1]), dtype=np.int64)
+        num_global_tokens = int(query_start_loc_np[-1])
+        hidden_restore_idx = np.empty(num_global_tokens, dtype=np.int64)
         if padded_num_tokens is None:
             padded_num_tokens = max(per_rank_num_tokens)
         elif padded_num_tokens < max(per_rank_num_tokens):
@@ -301,10 +306,18 @@ class PCPManager:
         gathered_kv_write_mask = np.zeros(num_expanded_tokens, dtype=np.bool_)
         for rank, segments in enumerate(segments_by_rank):
             start = rank * padded_num_tokens
-            end = start + per_rank_num_tokens[rank]
-            padded_gather_idx[start:end] = segment_token_ids(
-                segments, query_start_loc_np
-            )
+            token_ids = segment_token_ids(segments, query_start_loc_np)
+            if route_padding:
+                source_ids = (
+                    token_ids
+                    if len(token_ids) > 0
+                    else np.arange(num_global_tokens, dtype=np.int64)
+                )
+                padded_gather_idx[start : start + padded_num_tokens] = np.resize(
+                    source_ids, padded_num_tokens
+                )
+            else:
+                padded_gather_idx[start : start + len(token_ids)] = token_ids
         # Replicated rows contain identical KV, so rank 0 is the canonical
         # writer: assigning in reverse keeps each token's first occurrence.
         hidden_restore_idx[padded_gather_idx[::-1]] = np.arange(
@@ -332,6 +345,35 @@ class PCPManager:
         segments_by_rank = self._partition_queries(num_scheduled_tokens, is_prefilling)
         return max(
             sum(segment.length for segment in segments) for segments in segments_by_rank
+        )
+
+    def get_profile_num_tokens(self, num_tokens: int, num_reqs: int) -> int:
+        """Return the worst-case rank-local token count for `(num_tokens, num_reqs)`."""
+        # Upper-bound `P * local_tokens - sum(q_i)` over `min(num_tokens, num_reqs)`
+        # non-empty queries (`sum(q_i) <= num_tokens`), then divide by `P`:
+        pcp_size = self.pcp_world_size
+        num_reqs = min(num_tokens, num_reqs)
+        # Replicated decode (`1 <= q_i <= D`) puts `q_i` on every rank: `(P - 1) * D`.
+        # Round-robin `decodes[rank::P]` puts at most `D` on one rank per `P`-decode
+        # cycle (`P * D - (D + P - 1) < P * (D - 1)`, or `D - 1` per request), plus at
+        # most one trailing remainder decode on rank 0 (`extra` below).
+        decode_overhead = (pcp_size - 1) * self.max_decode_query_len
+        per_req_decode = (
+            self.max_decode_query_len - 1
+            if self.shard_decode_requests
+            else decode_overhead
+        )
+        # DualChunkSwap gives each rank `<= 2 * ceil(q_i / 2P)`, excess `<= 2P - 1`.
+        overhead = max(2 * pcp_size - 1, per_req_decode)
+        if self.dcp_world_size > 1:
+            # `replicated_requests` replicates prefills up to `q_i = (2P - 1)^2`
+            # across all `P` ranks, giving excess `(P - 1) * (2P - 1)^2`.
+            overhead = max(overhead, (pcp_size - 1) * (2 * pcp_size - 1) ** 2)
+        extra = max(0, decode_overhead - overhead)
+        # Cap at `num_tokens` because no rank can exceed the global batch size.
+        return min(
+            num_tokens,
+            (num_tokens + num_reqs * overhead + extra) // pcp_size,
         )
 
     @staticmethod
@@ -363,6 +405,26 @@ class PCPManager:
     def partition_batch(
         self, input_batch: InputBatch, batch_desc: "BatchExecutionDescriptor"
     ) -> InputBatch:
+        padded_num_tokens = None
+        padded_num_reqs = None
+        if batch_desc.cg_mode != CUDAGraphMode.NONE:
+            padded_num_tokens = batch_desc.num_tokens
+            if batch_desc.cg_mode == CUDAGraphMode.FULL:
+                padded_num_reqs = batch_desc.num_reqs
+        return self._partition_batch(
+            input_batch,
+            padded_num_tokens=padded_num_tokens,
+            padded_num_reqs=padded_num_reqs,
+        )
+
+    def _partition_batch(
+        self,
+        input_batch: InputBatch,
+        *,
+        padded_num_tokens: int | None = None,
+        padded_num_reqs: int | None = None,
+        route_padding: bool = False,
+    ) -> InputBatch:
         assert self._input_buffers is not None
         input_buffers = self._input_buffers
 
@@ -373,19 +435,13 @@ class PCPManager:
         num_computed_tokens = global_batch.num_computed_tokens_np
         is_prefilling = global_batch.is_prefilling_np
 
-        padded_num_tokens = None
-        padded_num_reqs = None
-        if batch_desc.cg_mode != CUDAGraphMode.NONE:
-            padded_num_tokens = batch_desc.num_tokens
-            if batch_desc.cg_mode == CUDAGraphMode.FULL:
-                padded_num_reqs = batch_desc.num_reqs
-
         segments_by_rank, per_rank_num_tokens = self._build_batch_layout(
             num_scheduled_tokens,
             num_computed_tokens,
             is_prefilling,
             global_batch.query_start_loc_np,
             padded_num_tokens=padded_num_tokens,
+            route_padding=route_padding,
         )
 
         local_segments = segments_by_rank[self.pcp_rank] or [QuerySegment(0, 0, 0)]
@@ -492,8 +548,8 @@ class PCPManager:
         seq_lens[num_local_reqs:].zero_()
         is_padding = input_buffers.is_padding[:num_local_tokens_padded]
         is_padding[:num_local_tokens].fill_(False)
-        is_padding[num_local_tokens:].fill_(True)
-        if num_local_tokens_padded > num_local_tokens:
+        is_padding[num_local_tokens:].fill_(not route_padding)
+        if not route_padding and num_local_tokens_padded > num_local_tokens:
             input_buffers.input_ids[:num_local_tokens_padded].masked_fill_(
                 is_padding, 0
             )
@@ -601,8 +657,13 @@ class PCPManager:
         come from `get_dummy_slot_mappings`, which covers every PCP rank's rows.
         """
         if input_batch.has_prefill:
-            assert batch_desc is not None
-            input_batch = self.partition_batch(input_batch, batch_desc)
+            input_batch = self._partition_batch(
+                input_batch,
+                padded_num_tokens=self.get_profile_num_tokens(
+                    input_batch.num_tokens, input_batch.num_reqs
+                ),
+                route_padding=True,
+            )
             if dp_sync_state is not None:
                 # Each DP rank runs the same padded PCP shard size. The forward
                 # context and drafter must see that size and prefill semantics.
@@ -831,4 +892,5 @@ def maybe_build_pcp_manager(
         cp_interleave=parallel_config.cp_kv_cache_interleave_size,
         # Without EP all2all kernels, MoERunner all-gathers PCP tokens to route.
         moe_gathers_tokens=not parallel_config.enable_expert_parallel,
+        max_decode_query_len=max_decode_query_len(vllm_config),
     )
