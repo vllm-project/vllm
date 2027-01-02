@@ -295,6 +295,27 @@ def unify_kv_cache_spec_page_size(
     return new_layer_configs
 
 
+# Maximum fraction of total layers that may be padded to reduce KV cache group count.
+_PADDING_BUDGET = 0.1
+
+
+def _group_size_within_padding_budget(counts: Sequence[int]) -> int:
+    """Choose layer group size yielding fewest groups within `_PADDING_BUDGET`."""
+    if not counts:
+        raise ValueError("a model with no layer buckets has no group size")
+    budget = max(sum(counts) * _PADDING_BUDGET, 0.0)
+    best: tuple[tuple[int, int, int], int] | None = None
+    for size in range(1, max(counts) + 1):
+        padding = sum((size - count % size) % size for count in counts)
+        if padding > budget:
+            continue
+        groups = sum(cdiv(count, size) for count in counts)
+        rank = (groups, padding, -size)
+        if best is None or rank < best[0]:
+            best = (rank, size)
+    return best[1] if best is not None else 1
+
+
 def _get_kv_cache_groups_uniform_page_size(
     layer_configs: dict[str, KVCacheLayerConfig],
 ) -> list[KVCacheGroup]:
@@ -389,18 +410,23 @@ def _get_kv_cache_groups_uniform_page_size(
     sizing_buckets = [
         layers for layers in layer_buckets if not _is_windowed_draft_bucket(layers)
     ] or layer_buckets
-    min_num_layers = min(len(layers) for layers in sizing_buckets)
-    group_size = min_num_layers
-    max_num_layers = max(len(layers) for layers in sizing_buckets)
-    if max_num_layers < min_num_layers * 1.5:
-        # If the number of layers is not much larger than the minimum number of
-        # layers, use the maximum number of layers as the group size to avoid
-        # too many padding layers. A typical example is gpt-oss-20b + eagle,
-        # with 12 sw + 13 full. We pad it to (13 sw, 13 full) instead of
-        # (12 sw, 24 full). 1.5 is a heuristic to avoid too many padding
-        # layers while accommodating speculative decoding drafters that add
-        # extra layers to one attention type.
-        group_size = max_num_layers
+    if len(sizing_buckets) > 2:
+        group_size = _group_size_within_padding_budget(
+            [len(layers) for layers in sizing_buckets]
+        )
+    else:
+        min_num_layers = min(len(layers) for layers in sizing_buckets)
+        group_size = min_num_layers
+        max_num_layers = max(len(layers) for layers in sizing_buckets)
+        if max_num_layers < min_num_layers * 1.5:
+            # If the number of layers is not much larger than the minimum number of
+            # layers, use the maximum number of layers as the group size to avoid
+            # too many padding layers. A typical example is gpt-oss-20b + eagle,
+            # with 12 sw + 13 full. We pad it to (13 sw, 13 full) instead of
+            # (12 sw, 24 full). 1.5 is a heuristic to avoid too many padding
+            # layers while accommodating speculative decoding drafters that add
+            # extra layers to one attention type.
+            group_size = max_num_layers
     grouped_layers = []
     for layers in layer_buckets:
         num_padding_layers = group_size - len(layers) % group_size
