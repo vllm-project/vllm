@@ -24,6 +24,7 @@ if rocm_aiter_ops.is_enabled() or rocm_aiter_ops.is_rdna_aiter_enabled():
     )
     from .fusion.rocm_aiter_fusion import (
         MLADualRMSNormFusionPass,
+        RocmAiterActMulMxfp4GemmFusionPass,
         RocmAiterRMSNormQuantFusionPass,
         RocmAiterSiluMulFp8GroupQuantFusionPass,
         RocmAiterTritonAddRMSNormPadFusionPass,
@@ -210,6 +211,14 @@ class PostGradPassManager(CustomGraphPass):  # type: ignore[misc]
                     or rocm_aiter_ops.is_rdna_aiter_enabled()
                 ):
                     self.passes += [RocmAiterSiluMulFp8GroupQuantFusionPass(config)]
+                # The asm MXFP4 GEMM needs CDNA 4 (gfx950).
+                # The compile range split in VllmConfig._set_compile_ranges adds an
+                # MXFP4-model check.
+                if rocm_aiter_ops.is_enabled():
+                    from vllm.platforms.rocm import get_cdna_version
+
+                    if get_cdna_version() == 4:
+                        self.passes += [RocmAiterActMulMxfp4GemmFusionPass(config)]
 
             muse_sandwich_norm = (
                 current_platform.is_rocm()
