@@ -378,6 +378,12 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
         self._futures: dict[int, Future[TransferJobState]] = {}
         self._store_deadlines: dict[int, float] = {}
         self._load_deadlines: dict[int, float] = {}
+        # Submitted jobs no transfer thread has picked up, by operation. A
+        # submit only adds to these if the pool has not already claimed the
+        # job, since the transfer thread can reach _load_sync/_store_sync
+        # before submit() returns.
+        self._queued_loads: set[int] = set()
+        self._queued_stores: set[int] = set()
         self._timeout_s = timeout_s
         self._layout = layout
         self._load_layouts: dict[int, _BlockLoadLayout] = {}
@@ -576,6 +582,8 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
         future = self._executor.submit(self._load_sync, job, plans, range_args)
         with self._job_lock:
             self._futures[id(job)] = future
+            if id(job) not in self._load_deadlines:
+                self._queued_loads.add(id(job))
         return job
 
     def _load_sync(
@@ -586,6 +594,7 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
     ) -> TransferJobState:
         with self._job_lock:
             self._load_deadlines[id(job)] = time.monotonic() + self._timeout_s
+            self._queued_loads.discard(id(job))
         if not plans:
             job.complete()
             return job
@@ -657,6 +666,8 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
         )
         with self._job_lock:
             self._futures[id(job)] = future
+            if id(job) not in self._store_deadlines:
+                self._queued_stores.add(id(job))
         return job
 
     def _store_sync(
@@ -669,6 +680,7 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
         # Timed from here: a store queued behind others has not stalled.
         with self._job_lock:
             self._store_deadlines[id(job)] = time.monotonic() + self._timeout_s
+            self._queued_stores.discard(id(job))
         for event in ready_events:
             event.synchronize()
         if not plans:
@@ -786,9 +798,17 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
                 self._futures.pop(id(job), None)
                 self._store_deadlines.pop(id(job), None)
                 self._load_deadlines.pop(id(job), None)
+                self._queued_stores.discard(id(job))
+                self._queued_loads.discard(id(job))
             job.cancel("preempted")
             return job
         return self.wait(job)
+
+    def queued_transfers(self) -> tuple[int, int]:
+        # Read without the job lock: len() of a dict is atomic, and taking the
+        # lock here would contend with the transfer threads once per engine
+        # step for a value that is a snapshot anyway.
+        return len(self._queued_loads), len(self._queued_stores)
 
     def take_evicted_keys(self) -> Sequence[str]:
         return ()
