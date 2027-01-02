@@ -295,9 +295,22 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `draft_num_redundant_experts` | Redundant expert count for a speculative MoE draft; inherits a valid target count for matching routed expert counts, otherwise computed when unset. Invalid explicit values fail validation with a suggested minimum when possible. Ignored without a speculative MoE draft. | `auto` |
 | `use_async` | Use non-blocking EPLB with policy computation in a persistent CPU subprocess per worker | `true` |
 | `policy` | The policy type for expert parallel load balancing: `"default"` or `"lpt_2d"` (see [Decode and prefill aware incremental policy](#decode-and-prefill-aware-incremental-policy)) | `"default"` |
-| `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
+| `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"torch_xccl"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
 | `initial_placement` | Expert placement plan (`.npz`) the MoE layers load their experts in and start from; a bare file name that is not an existing file finds the plans vLLM ships. The plan is checked at startup and sets `num_redundant_experts` when it is unset. Only models that load their weights in a given placement accept it (today: DeepSeek-V4.1 with `--moe-backend aiter_mega_moe` on ROCm). See [Static expert placement](#static-expert-placement) | `null` |
 | `rebalance` | Rearrange experts from the recorded load every `step_interval` steps. `false` keeps the initial placement for the whole run: no load recording, no migration, no transfer buffer or EPLB process group | `true` |
+
+#### EPLB Communicator Backends
+
+| Communicator | Works with `use_async` | Requirements | Chosen automatically when |
+| --- | --- | --- | --- |
+| `nixl` | yes | `nixl` package installed (CUDA or ROCm) | First choice on non-XPU platforms when `nixl` is installed |
+| `torch_gloo` | yes | None (CPU-staged; static EP only) | Static EP on non-XPU platforms (CUDA or ROCm) without NIXL |
+| `pynccl` | no | CUDA or ROCm (`use_async=false`) | Elastic EP without NIXL (requires `use_async=false`) |
+| `torch_nccl` | no | CUDA or ROCm (`use_async=false`) | Never |
+| `symm_mem` | yes | CUDA; all EP ranks in one NVLink domain (MNNVL across nodes; static EP only) | Never (opt-in) |
+| `torch_xccl` | yes | Intel XPU (static EP only) | First choice on XPU |
+
+Official vLLM release Docker images are built with `INSTALL_KV_CONNECTORS=true` (which includes `nixl`), while `pip` and bare-metal installs typically do not — without `nixl`, leaving `communicator` unset falls back to CPU-staged `torch_gloo` and logs a startup warning. Check the startup log line `Initialized EPLB communicator: ...` to see which backend was selected.
 
 Async EPLB (`"use_async": true`, the default) runs policy computation in one persistent CPU subprocess per worker to isolate it from the inference worker's Python GIL. The policy and its CPU inputs must be serializable. Load collection, device-to-host copies, and expert migration retain their existing execution paths. The child limits native CPU thread pools to one thread; CPU core contention still depends on the deployment's CPU allocation. A failed or timed-out child reports an async worker error. Policy state is copied at startup and subsequently owned by the child; synchronous EPLB (`"use_async": false`) and profiling calls continue using the original policy instance in the inference worker. The 60-second IPC timeout covers the handshake or a planning request from sending through the complete response. Engine shutdown explicitly stops and reaps the planner. Custom policies holding locks or other process-local resources need [serialization support](../design/plugin_system.md); existing plugins may require adaptation to this default. There is no separate planner-process switch or automatic thread fallback.
 
