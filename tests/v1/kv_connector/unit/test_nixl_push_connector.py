@@ -1325,7 +1325,8 @@ class TestPushWriterNotifs:
         stage.local_descs = MagicMock(handle=1)
         stage.xfer_side_handles = {0: 2}
         w.nixl_wrapper.make_prepped_xfer.return_value = 101
-        w.nixl_wrapper.transfer.side_effect = RuntimeError("submit")
+        monkeypatch.setattr(push_worker, "nixlBackendError", OSError, raising=False)
+        w.nixl_wrapper.transfer.side_effect = OSError("submit")
         if release_fails:
             w.nixl_wrapper.release_xfer_handle.side_effect = [
                 RuntimeError("release"),
@@ -1342,6 +1343,7 @@ class TestPushWriterNotifs:
             remote_request_id="decode-request",
             stage=stage,
         )
+        w.nixl_wrapper.transfer.assert_called_once_with(101)
         assert handle == (101 if release_fails else None)
         assert len(w.xfer_stats.data["prepare_duration"]) == 1
         w._sending_transfers[request_id] = [102]
@@ -1721,6 +1723,102 @@ class TestPushWriterNegative:
             assert w._reqs_to_send[rid] >= now
         # Unknown request must not be inserted by the heartbeat path.
         assert "req-unknown" not in w._reqs_to_send
+
+
+@pytest.fixture
+def push_producer(monkeypatch):
+    monkeypatch.setattr(push_worker, "nixlBackendError", OSError, raising=False)
+    w, _ = TestPushPrefixCaching._worker_driving_xfer(monkeypatch)
+    meta = NixlConnectorMetadata()
+    meta.reqs_in_batch.add("p")
+    meta.reqs_to_send["p"] = time.perf_counter() + 30
+    w.start_load_kv(meta)
+    return w
+
+
+@pytest.mark.parametrize(
+    "preparation, posts, failures",
+    [
+        pytest.param([OSError(), 7], [7], 0, id="recovers"),
+        pytest.param([OSError(), OSError()], [], 1, id="exhausted"),
+        pytest.param([ValueError()], [], 1, id="invalid"),
+    ],
+)
+def test_push_write_preparation(push_producer, preparation, posts, failures):
+    """A recoverable preparation error costs at most one retry and one WRITE."""
+    w = push_producer
+    w.nixl_wrapper.make_prepped_xfer.side_effect = preparation
+
+    NixlPushConnectorWorker._do_start_push_kv(
+        w, "p", ([10],), _registration_data("d", local_block_ids=([500],))
+    )
+
+    assert w.nixl_wrapper.make_prepped_xfer.call_count == len(preparation)
+    assert [c.args[0] for c in w.nixl_wrapper.transfer.call_args_list] == posts
+    assert w._sending_transfers.get("p", []) == posts
+    assert len(w.xfer_stats.data["num_failed_transfers"]) == failures
+
+
+@pytest.mark.parametrize("cancel_on, shutdown", [(1, False), (2, False), (2, True)])
+def test_push_write_retry_respects_lease_or_shutdown(
+    push_producer, monkeypatch, cancel_on, shutdown
+):
+    """Cancellation after preparation releases the unposted handle exactly once."""
+    w = push_producer
+    prepare = w.nixl_wrapper.make_prepped_xfer
+
+    def cancel_write(*args, **kwargs):
+        if prepare.call_count == cancel_on:
+            if shutdown:
+                w._push_writer_stop.set()
+            else:
+                deadline = w._reqs_to_send["p"]
+                monkeypatch.setattr(time, "perf_counter", lambda: deadline)
+        if prepare.call_count == 1:
+            raise OSError()
+        return 7
+
+    prepare.side_effect = cancel_write
+    NixlPushConnectorWorker._do_start_push_kv(
+        w, "p", ([10],), _registration_data("d", local_block_ids=([500],))
+    )
+
+    assert prepare.call_count == cancel_on
+    w.nixl_wrapper.transfer.assert_not_called()
+    if cancel_on == 2:
+        w.nixl_wrapper.release_xfer_handle.assert_called_once_with(7)
+    assert len(w.xfer_stats.data["num_failed_transfers"]) == 1
+    assert "p" not in w._sending_transfers
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_push_write_retry_before_lease_commit(monkeypatch, cancel):
+    monkeypatch.setattr(push_worker, "nixlBackendError", OSError, raising=False)
+    monkeypatch.setattr(push_worker.torch.cuda, "Event", lambda **kwargs: MagicMock())
+    w, _ = TestPushPrefixCaching._worker_driving_xfer(monkeypatch)
+    w._writer_device_bound = True
+    meta = NixlConnectorMetadata()
+    meta.reqs_in_batch = {"p"}
+    meta.push_armed_blocks = {"p": (([10],), "xfer-0")}
+    w.start_load_kv(meta)
+    w.wait_for_save(meta)
+
+    def cancel_or_retry(*args, **kwargs):
+        if w.nixl_wrapper.make_prepped_xfer.call_count == 1:
+            if cancel:
+                dropped = NixlConnectorMetadata()
+                dropped.reqs_not_processed = {"p"}
+                w.start_load_kv(dropped)
+            raise OSError()
+        return 7
+
+    w.nixl_wrapper.make_prepped_xfer.side_effect = cancel_or_retry
+    NixlPushConnectorWorker._do_start_push_kv(
+        w, "p", ([10],), _registration_data("d", local_block_ids=([500],))
+    )
+
+    assert w._sending_transfers.get("p", []) == ([] if cancel else [7])
+    assert w.nixl_wrapper.transfer.call_count == (0 if cancel else 1)
 
 
 # ----------------------------------------------------------------- #

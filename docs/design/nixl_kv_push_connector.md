@@ -356,15 +356,14 @@ Two per-request timers are armed on the scheduler:
   invalidate on the producer side, same reasoning as the WRITE-submission
   failure below). P's blocks are reclaimed by the ``_kv_lease_duration``
   lease and D's stale registration by its watchdog.
-* **P-side WRITE submission failure** — the WRITE handle (if any) is
-  released and ``xfer_stats.record_failed_transfer()`` bumps the
-  failure counter. We deliberately do not call
-  ``_handle_failed_transfer`` here: ``req_id`` on the P side has no
-  entry in ``_recving_metadata`` (P is not the receiver), so the
-  helper would put a P-local request id into ``_failed_recv_reqs``
-  and trip the assertion in the base worker's ``get_finished``. The
-  outbound WRITE is dropped on the floor; D's lease watchdog handles
-  the missing completion.
+* **P-side WRITE preparation failure** — P retries `make_prepped_xfer` once
+  if it raises `nixlBackendError` and the request still owns its blocks.
+  An armed send is eligible before lease commit. After commit, the lease
+  must still be live. P checks again before posting and releases the
+  prepared handle if the lease expired or shutdown started during the retry.
+* **P-side WRITE submission failure** — `transfer` can raise after posting
+  data, so P records the failure without retrying the submission. P retains
+  the blocks while any WRITE handles are outstanding.
 
 ## Summary
 
