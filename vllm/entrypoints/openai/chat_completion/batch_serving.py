@@ -10,6 +10,7 @@ from http import HTTPStatus
 from fastapi import Request
 
 from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
+from vllm.entrypoints.generate.base.serving import clamp_prompt_logprobs
 from vllm.entrypoints.openai.chat_completion.message_assembly import (
     get_echo_content,
 )
@@ -330,6 +331,14 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                     token_ids=(
                         as_list(output.token_ids) if request.return_token_ids else None
                     ),
+                    prompt_token_ids=(
+                        final_res.prompt_token_ids if request.return_token_ids else None
+                    ),
+                    prompt_logprobs=(
+                        clamp_prompt_logprobs(final_res.prompt_logprobs)
+                        if request.prompt_logprobs is not None
+                        else None
+                    ),
                 )
                 choices.append(choice_data)
 
@@ -366,12 +375,15 @@ class OpenAIServingChatBatch(OpenAIServingChat):
         request_metadata.final_usage_info = usage
 
         choices.sort(key=lambda c: c.index)
+        single = choices[0] if len(choices) == 1 else None
 
         return ChatCompletionResponse(
             id=request_id,
             created=created_time,
             model=model_name,
             choices=choices,
+            prompt_token_ids=single.prompt_token_ids if single else None,
+            prompt_logprobs=single.prompt_logprobs if single else None,
             usage=usage,
             system_fingerprint=self.system_fingerprint,
         )

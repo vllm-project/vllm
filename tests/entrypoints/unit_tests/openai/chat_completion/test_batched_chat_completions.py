@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
 from collections.abc import AsyncGenerator
 from unittest.mock import MagicMock
 
@@ -31,6 +32,7 @@ from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.exceptions import VLLMValidationError
+from vllm.logprobs import Logprob
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.reasoning import ReasoningParserManager
 from vllm.renderers.hf import HfRenderer
@@ -255,6 +257,114 @@ async def test_batched_chat_logs_outputs_when_enabled() -> None:
         }
         for request_id, text in zip(input_ids, texts)
     ]
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("value", ["1", True, False, 1.5])
+def test_batch_rejects_invalid_prompt_logprobs(value):
+    with pytest.raises(
+        VLLMValidationError, match="`prompt_logprobs` must be an integer"
+    ):
+        BatchChatCompletionRequest(
+            messages=[[{"role": "user", "content": "Hello"}]],
+            prompt_logprobs=value,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    "return_ids, k, echo",
+    [
+        (False, None, False),
+        (True, None, False),
+        (False, 0, False),
+        (False, 1, False),
+        (True, 1, False),
+        (False, None, True),
+        (False, 0, True),
+    ],
+)
+async def test_singleton_batch_prompt_metadata(serving, return_ids, k, echo) -> None:
+    """Mirror explicitly requested fields, even when echo also computes scores."""
+    messages = [{"role": "user", "content": "Hello"}]
+    batch = BatchChatCompletionRequest(
+        messages=[messages], return_token_ids=return_ids, prompt_logprobs=k, echo=echo
+    )
+    request = batch.to_chat_completion_request(messages)
+    if k is not None:
+        assert request.to_sampling_params(1, {}).prompt_logprobs == k
+
+    async def generate():
+        result = _make_request_output(0, "Hi", [1, 2, 3])
+        if k is not None or echo:
+            result.prompt_logprobs = [
+                None,
+                {2: Logprob(logprob=-0.25)},
+                {3: Logprob(logprob=float("-inf"))},
+            ]
+        yield result
+
+    response = await serving.chat_completion_full_generator_batch(
+        single_requests=[request],
+        all_conversations=[messages],
+        generators=[generate()],
+        request_id="req-prompt",
+        model_name="test-model",
+        tokenizer=None,
+        request_metadata=RequestResponseMetadata(request_id="req-prompt"),
+    )
+
+    assert not isinstance(response, ErrorResponse)
+    data = response.model_dump()
+    choice = data["choices"][0]
+    assert choice["token_ids"] == ([4, 5] if return_ids else None)
+    assert ("prompt_token_ids" in choice) == return_ids
+    assert choice.get("prompt_token_ids") == data["prompt_token_ids"]
+    assert data["prompt_token_ids"] == ([1, 2, 3] if return_ids else None)
+    assert ("prompt_logprobs" in choice) == (k is not None)
+    assert choice.get("prompt_logprobs") == data["prompt_logprobs"]
+    if k is not None:
+        assert choice["prompt_logprobs"][0] is None
+        assert choice["prompt_logprobs"][1][2]["logprob"] == -0.25
+        assert choice["prompt_logprobs"][2][3]["logprob"] == -9999.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.skip_global_cleanup
+async def test_batch_prompt_scores_follow_input_index(serving) -> None:
+    """Equal lengths and the same scored token cannot identify the prompt."""
+    conversations = [[{"role": "user", "content": x}] for x in ("A", "B")]
+    batch = BatchChatCompletionRequest(
+        messages=conversations, return_token_ids=True, prompt_logprobs=0
+    )
+    second_consumed = asyncio.Event()
+
+    async def generate(i):
+        if i == 0:
+            await asyncio.wait_for(second_consumed.wait(), timeout=5)
+        result = _make_request_output(i, "Hi", [10 + i, 3])
+        result.outputs[0].token_ids = [4 + i]
+        result.prompt_logprobs = [None, {3: Logprob(logprob=(-0.25, -0.5)[i])}]
+        yield result
+        if i == 1:
+            second_consumed.set()
+
+    response = await serving.chat_completion_full_generator_batch(
+        single_requests=[batch.to_chat_completion_request(m) for m in conversations],
+        all_conversations=conversations,
+        generators=[generate(0), generate(1)],
+        request_id="req-order",
+        model_name="test-model",
+        tokenizer=None,
+        request_metadata=RequestResponseMetadata(request_id="req-order"),
+    )
+    assert not isinstance(response, ErrorResponse)
+    choices = response.model_dump()["choices"]
+    assert [c["index"] for c in choices] == [0, 1]
+    assert [c["prompt_token_ids"] for c in choices] == [[10, 3], [11, 3]]
+    assert [c["prompt_logprobs"][1][3]["logprob"] for c in choices] == [-0.25, -0.5]
+    assert [c["token_ids"] for c in choices] == [[4], [5]]
 
 
 @pytest.mark.skip_global_cleanup

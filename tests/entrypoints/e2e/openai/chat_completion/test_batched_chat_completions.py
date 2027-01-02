@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import math
 
 import httpx
 import pytest
@@ -121,6 +122,8 @@ async def test_batched_chat_completions(
     # Each conversation should produce a non-empty text response.
     for choice in choices:
         assert choice["message"]["content"]
+        assert "prompt_token_ids" not in choice
+        assert "prompt_logprobs" not in choice
 
 
 @pytest.mark.skip_rust_frontend("does not serve /v1/chat/completions/batch")
@@ -227,7 +230,11 @@ async def test_batched_chat_completions_logprobs_not_token_id_placeholders(
     assert response.status_code == 200, response.text
     data = response.json()
 
-    content = data["choices"][0]["logprobs"]["content"]
+    choice = data["choices"][0]
+    assert choice["prompt_token_ids"] == data["prompt_token_ids"]
+    assert choice["prompt_token_ids"]
+    assert "prompt_logprobs" not in choice
+    content = choice["logprobs"]["content"]
     assert content
     for entry in content:
         assert not entry["token"].startswith("token_id:")
@@ -305,6 +312,90 @@ async def test_batched_chat_completions_logprob_token_ids(
         "token_id:5000",
         sampled_token,
     }
+
+
+@pytest.mark.skip_rust_frontend("does not serve /v1/chat/completions/batch")
+@pytest.mark.asyncio
+async def test_batched_chat_completions_prompt_metadata(
+    server: RemoteOpenAIServer,
+) -> None:
+    """Match each choice to its own rendered prompt, including logprob positions."""
+    conversations = [
+        [{"role": "user", "content": "Hello"}],
+        [{"role": "user", "content": "How many days are in a week?"}],
+    ]
+    body = {
+        "model": MODEL_NAME,
+        "max_completion_tokens": 1,
+        "temperature": 0,
+        "return_token_ids": True,
+        "prompt_logprobs": 1,
+    }
+    async with httpx.AsyncClient(timeout=60) as client:
+        prompts = []
+        for messages in conversations:
+            response = await client.post(
+                server.url_for("v1/chat/completions"),
+                json={**body, "messages": messages},
+            )
+            assert response.status_code == 200, response.text
+            single = response.json()
+            assert "prompt_token_ids" not in single["choices"][0]
+            assert "prompt_logprobs" not in single["choices"][0]
+            assert len(single["prompt_token_ids"]) > 1
+            prompts.append(single["prompt_token_ids"])
+
+        response = await client.post(
+            server.url_for("v1/chat/completions/batch"),
+            json={**body, "messages": conversations},
+        )
+
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["prompt_token_ids"] is None
+    assert data["prompt_logprobs"] is None
+    assert [c["index"] for c in data["choices"]] == [0, 1]
+    assert data["usage"]["prompt_tokens"] == sum(map(len, prompts))
+    assert data["usage"]["completion_tokens"] == len(prompts)
+    for choice, ids in zip(data["choices"], prompts, strict=True):
+        assert choice["prompt_token_ids"] == ids
+        assert len(choice["token_ids"]) == 1
+        logprobs = choice["prompt_logprobs"]
+        assert logprobs[0] is None
+        for token_id, candidates in zip(ids[1:], logprobs[1:], strict=True):
+            score = candidates[str(token_id)]["logprob"]
+            assert type(score) in (int, float)
+            assert math.isfinite(score) and score <= 0
+            assert any(item["rank"] == 1 for item in candidates.values())
+
+
+@pytest.mark.skip_rust_frontend("does not serve /v1/chat/completions/batch")
+@pytest.mark.asyncio
+async def test_singleton_batch_prompt_logprobs_without_ids(
+    server: RemoteOpenAIServer,
+) -> None:
+    """With k=0, return only the actual token's score even when IDs are off."""
+    async with httpx.AsyncClient(timeout=60) as client:
+        response = await client.post(
+            server.url_for("v1/chat/completions/batch"),
+            json={
+                "model": MODEL_NAME,
+                "messages": [[{"role": "user", "content": "Hello"}]],
+                "temperature": 0,
+                "max_completion_tokens": 1,
+                "prompt_logprobs": 0,
+            },
+        )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    (choice,) = data["choices"]
+    assert "prompt_token_ids" not in choice
+    assert data["prompt_token_ids"] is None
+    scores = choice["prompt_logprobs"]
+    assert scores == data["prompt_logprobs"]
+    assert len(scores) == data["usage"]["prompt_tokens"] > 1
+    assert scores[0] is None
+    assert all(len(row) == 1 for row in scores[1:])
 
 
 @pytest.mark.skip_rust_frontend("does not serve /v1/chat/completions/batch")
