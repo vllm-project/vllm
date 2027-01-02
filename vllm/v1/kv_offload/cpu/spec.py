@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import mmap
+import sys
 from collections.abc import Mapping
 from typing import Any
 
@@ -85,11 +87,31 @@ class CPUOffloadingSpec(OffloadingSpec):
         "async_init_pin_pace",
         "cache_policy_module_path",
         "cpu_bytes_to_use",
+        "cpu_memory_backend",
         "default_retention_ttl_s",
         "eviction_policy",
         "max_tracker_size",
         "store_threshold",
     }
+
+    @staticmethod
+    def _parse_use_thp(extra_config: Mapping[str, Any]) -> bool:
+        value = extra_config.get("cpu_memory_backend", "default")
+        backend = str(value).strip().lower()
+        if backend == "default":
+            return False
+        if backend != "thp":
+            raise ValueError(
+                f"Invalid cpu_memory_backend {value!r}; supported values are "
+                "'default', 'thp'."
+            )
+        if not sys.platform.startswith("linux"):
+            raise ValueError("cpu_memory_backend='thp' is only supported on Linux")
+        if getattr(mmap, "MADV_HUGEPAGE", None) is None:
+            raise ValueError(
+                "cpu_memory_backend='thp' requires mmap.MADV_HUGEPAGE support"
+            )
+        return True
 
     @staticmethod
     def _store_threshold(extra_config: Mapping[str, Any]) -> int:
@@ -213,6 +235,7 @@ class CPUOffloadingSpec(OffloadingSpec):
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
         self._runtime = get_device_runtime()
+        self.use_thp = self._parse_use_thp(self.extra_config)
 
         # Pre-fault and pin the region in the background; the engine serves
         # without offloading until every worker is ready.
@@ -479,6 +502,7 @@ class CPUOffloadingSpec(OffloadingSpec):
                 unlink_owner=prefault_shard is None or prefault_shard[0] == 0,
                 populate_shard=None if self.async_init else prefault_shard,
                 populate=not self.async_init,
+                use_thp=self.use_thp,
                 registrar=runtime,
                 # Mixed groups use explicit offsets within shared chunk rows.
                 layer_major=not self._group_slot_layouts,

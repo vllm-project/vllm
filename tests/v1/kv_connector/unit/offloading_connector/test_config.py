@@ -3,6 +3,8 @@
 """Tests for translating vLLM cache metadata to native offloading config."""
 
 import ctypes
+import mmap
+import sys
 import threading
 from dataclasses import replace
 from functools import partial
@@ -2108,6 +2110,50 @@ def test_builtin_spec_reports_all_unknown_keys(spec_name):
 def test_default_cpu_rejects_tiering_keys():
     with pytest.raises(ValueError, match="CPUOffloadingSpec: secondary_tiers"):
         _create_connector_spec(cpu_bytes_to_use=1 << 20, secondary_tiers=[])
+
+
+@pytest.mark.parametrize("spec_name", ["CPUOffloadingSpec", "TieringOffloadingSpec"])
+@pytest.mark.parametrize(
+    ("backend", "expected"),
+    [
+        ("default", False),
+        pytest.param(
+            "thp",
+            True,
+            marks=pytest.mark.skipif(
+                not sys.platform.startswith("linux")
+                or getattr(mmap, "MADV_HUGEPAGE", None) is None,
+                reason="THP requires Linux mmap.MADV_HUGEPAGE",
+            ),
+        ),
+    ],
+)
+def test_builtin_spec_accepts_cpu_memory_backend(spec_name, backend, expected):
+    spec = _create_connector_spec(
+        spec_name=spec_name,
+        cpu_bytes_to_use=1 << 20,
+        cpu_memory_backend=backend,
+    )
+    assert spec.use_thp is expected
+
+
+@pytest.mark.parametrize("backend", ["hugetlbfs", "shm"])
+def test_cpu_spec_rejects_unknown_backend(backend):
+    with pytest.raises(ValueError, match="Invalid cpu_memory_backend"):
+        _create_connector_spec(cpu_bytes_to_use=1 << 20, cpu_memory_backend=backend)
+
+
+def test_cpu_spec_rejects_thp_on_non_linux(monkeypatch):
+    monkeypatch.setattr("sys.platform", "darwin")
+    with pytest.raises(ValueError, match="only supported on Linux"):
+        CPUOffloadingSpec._parse_use_thp({"cpu_memory_backend": "thp"})
+
+
+def test_cpu_spec_requires_madv_hugepage(monkeypatch):
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.delattr("mmap.MADV_HUGEPAGE", raising=False)
+    with pytest.raises(ValueError, match="requires mmap.MADV_HUGEPAGE"):
+        CPUOffloadingSpec._parse_use_thp({"cpu_memory_backend": "thp"})
 
 
 @pytest.mark.parametrize("spec_name", ["CPUOffloadingSpec", "TieringOffloadingSpec"])

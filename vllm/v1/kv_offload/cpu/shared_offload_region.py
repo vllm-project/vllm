@@ -8,9 +8,10 @@ import math
 import mmap
 import os
 import shutil
+import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
-from ctypes import c_int, c_long, c_size_t, c_void_p
+from ctypes import c_int, c_long, c_size_t, c_ulong, c_void_p
 from typing import Protocol
 
 import numpy as np
@@ -49,6 +50,10 @@ _NOOP_REGISTRAR: HostRegistrar = _NoopRegistrar()
 
 # MADV_POPULATE_WRITE was added in Linux 5.14 (value 23).
 _MADV_POPULATE_WRITE = getattr(mmap, "MADV_POPULATE_WRITE", 23)
+_MADV_HUGEPAGE = getattr(mmap, "MADV_HUGEPAGE", None)
+_HUGEPAGE_SIZE = 2 << 20
+_THP_PMD_SIZE_PATH = "/sys/kernel/mm/transparent_hugepage/hpage_pmd_size"
+_SMAPS_PATH = "/proc/self/smaps"
 _MAP_FIXED = 0x10
 # Page-cache inserts are serialized per shm file, capping pre-faulting of one
 # file near 10 GiB/s; smaller segments are not worth a file.
@@ -56,6 +61,155 @@ _MIN_SEGMENT_BYTES = 1 << 30
 # Split the shared region into this many shm files so workers pre-fault them
 # in parallel (page-cache inserts are serialized per file).
 REGION_SEGMENTS = 32
+_PR_SET_THP_DISABLE = 41
+_PR_GET_THP_DISABLE = 42
+
+
+@functools.cache
+def _libc_prctl() -> Callable[..., int]:
+    prctl_fn = ctypes.CDLL(None, use_errno=True).prctl
+    prctl_fn.argtypes = [c_int, c_ulong, c_ulong, c_ulong, c_ulong]
+    prctl_fn.restype = c_int
+    return prctl_fn
+
+
+def _is_process_thp_disabled() -> bool:
+    return _libc_prctl()(_PR_GET_THP_DISABLE, 0, 0, 0, 0) == 1
+
+
+def _clear_process_thp_disable() -> bool:
+    """Re-enable THP when the process inherited PR_SET_THP_DISABLE.
+
+    Return whether this call changed the flag.
+    """
+    if not _is_process_thp_disabled():
+        return False
+    prctl_fn = _libc_prctl()
+    if prctl_fn(_PR_SET_THP_DISABLE, 0, 0, 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, "Failed to enable THP for the CPU offload region")
+    return True
+
+
+def _restore_process_thp_disable() -> None:
+    """Restore PR_SET_THP_DISABLE after the last concurrent THP operation."""
+    prctl_fn = _libc_prctl()
+    if prctl_fn(_PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0:
+        logger.warning("Failed to restore PR_SET_THP_DISABLE after THP pre-faulting")
+
+
+@functools.cache
+def _thp_pmd_size() -> int:
+    """Return the kernel THP PMD size, falling back to 2 MiB."""
+    try:
+        with open(_THP_PMD_SIZE_PATH, encoding="ascii") as f:
+            size = int(f.read().strip())
+    except (OSError, ValueError):
+        return _HUGEPAGE_SIZE
+    if size < mmap.PAGESIZE or size & (size - 1):
+        return _HUGEPAGE_SIZE
+    return size
+
+
+def _smaps_thp_eligible(address: int, length: int) -> bool | None:
+    """Whether any VMA overlapping the range reports THPeligible.
+
+    Returns None when smaps is unavailable or has no overlapping THPeligible
+    field, so callers can skip the warning on kernels that do not expose it.
+    """
+    if length <= 0:
+        return None
+    end = address + length
+    in_range = False
+    overlapped = False
+    saw_thpeligible = False
+    eligible = False
+    try:
+        with open(_SMAPS_PATH, encoding="ascii", errors="replace") as f:
+            for line in f:
+                if line and line[0] in "0123456789abcdefABCDEF":
+                    start_text, sep, rest = line.partition("-")
+                    if not sep:
+                        continue
+                    end_text, _, _ = rest.partition(" ")
+                    try:
+                        start = int(start_text, 16)
+                        vma_end = int(end_text, 16)
+                    except ValueError:
+                        continue
+                    in_range = start < end and vma_end > address
+                    overlapped = overlapped or in_range
+                elif in_range and line.startswith("THPeligible:"):
+                    saw_thpeligible = True
+                    value = line.partition(":")[2].strip()
+                    if value.isdigit() and int(value) != 0:
+                        eligible = True
+    except OSError:
+        return None
+    if not overlapped or not saw_thpeligible:
+        return None
+    return eligible
+
+
+_thp_lock = threading.Lock()
+_thp_users = 0
+_thp_restore = False
+
+
+@contextlib.contextmanager
+def _thp_scope() -> Iterator[None]:
+    """Share the process flag across overlapping pre-faults without serializing I/O."""
+    global _thp_users, _thp_restore
+    with _thp_lock:
+        if not _thp_users:
+            _thp_restore = _clear_process_thp_disable()
+        _thp_users += 1
+    try:
+        yield
+    finally:
+        with _thp_lock:
+            _thp_users -= 1
+            if not _thp_users and _thp_restore:
+                _restore_process_thp_disable()
+
+
+def _enable_thp(mmap_obj: mmap.mmap, total_size: int, offset: int = 0) -> None:
+    """Request THP for the PMD-aligned interior of a shared mmap."""
+    madvise_hugepage = _MADV_HUGEPAGE
+    assert madvise_hugepage is not None
+    alignment = _thp_pmd_size()
+    length = (total_size // alignment) * alignment
+    if length <= 0:
+        logger.warning(
+            "CPU KV offload region is smaller than the %d-byte THP PMD size; "
+            "THP is not applicable",
+            alignment,
+        )
+        return
+    address = ctypes.addressof(ctypes.c_char.from_buffer(mmap_obj)) + offset
+    with _thp_scope():
+        try:
+            mmap_obj.madvise(madvise_hugepage, offset, length)
+        except OSError as e:
+            raise RuntimeError(
+                "Could not request transparent huge pages for the CPU KV offload "
+                "region. Ensure the host kernel supports THP and that THP is "
+                "enabled for this process."
+            ) from e
+        if _smaps_thp_eligible(address, length) is False:
+            logger.warning(
+                "MADV_HUGEPAGE succeeded for the CPU KV offload region, but the "
+                "mapping is not THP-eligible (THPeligible: 0) and will stay on "
+                "base pages. Ensure THP is enabled and that the tmpfs mount "
+                "backing the region (usually /dev/shm) allows huge pages."
+            )
+    logger.info(
+        "Requested THP for CPU KV offload region: base=%#x range=[%d, %d) (%.2f GiB)",
+        address,
+        0,
+        length,
+        length / (1 << 30),
+    )
 
 
 def _wait_for_file_size(fd: int, expected_size: int, timeout: float = 30.0) -> None:
@@ -304,6 +458,7 @@ class SharedOffloadRegion:
         private: bool = False,
         populate: bool = True,
         mmap_path: str | None = None,
+        use_thp: bool = False,
         registrar: HostRegistrar | None = None,
         layer_major: bool = False,
         tensor_page_sizes: Sequence[int] | None = None,
@@ -322,12 +477,20 @@ class SharedOffloadRegion:
         self._row_stride = kv_bytes_per_chunk
         self.total_size_bytes = self.num_chunks * self._row_stride
         self.cpu_page_size = cpu_page_size
+        self.use_thp = use_thp
+        self._mmap_offset = 0
 
         self.mmap_path = mmap_path or os.path.join(
             SHM_PATH, f"vllm_offload_{engine_id}.mmap"
         )
         num_segments = min(num_segments, self.total_size_bytes // _MIN_SEGMENT_BYTES)
-        alignment = 2 << 20 if num_chunks == 1 else self._row_stride
+        if use_thp:
+            # Each segment file is mapped from its own offset 0. Align every
+            # segment boundary so that each file starts on a PMD boundary
+            # within the aligned reservation.
+            alignment = _thp_pmd_size()
+        else:
+            alignment = 2 << 20 if num_chunks == 1 else self._row_stride
         segment_bytes = round_up(
             cdiv(self.total_size_bytes, max(1, num_segments)), alignment
         )
@@ -454,7 +617,7 @@ class SharedOffloadRegion:
                 )
 
             single = len(self._segments) == 1
-            if single:
+            if single and not use_thp:
                 self.mmap_obj = mmap.mmap(
                     self.fd,
                     self.total_size_bytes,
@@ -462,32 +625,45 @@ class SharedOffloadRegion:
                     prot=mmap.PROT_READ | mmap.PROT_WRITE,
                 )
             else:
+                # Reserve one anonymous mapping and map the segment files into
+                # it. THP needs an oversized reservation so the mapping base
+                # and every segment start can be PMD-aligned within it.
+                thp_alignment = _thp_pmd_size() if use_thp else 0
+                reservation_size = self.total_size_bytes + thp_alignment
                 reservation = os.memfd_create("vllm_offload_reservation")
                 try:
-                    os.ftruncate(reservation, self.total_size_bytes)
+                    os.ftruncate(reservation, reservation_size)
                     self.mmap_obj = mmap.mmap(
                         reservation,
-                        self.total_size_bytes,
+                        reservation_size,
                         flags=mmap.MAP_SHARED,
                         prot=mmap.PROT_READ | mmap.PROT_WRITE,
                     )
                 finally:
                     os.close(reservation)
+                if use_thp:
+                    base = ctypes.addressof(ctypes.c_char.from_buffer(self.mmap_obj))
+                    self._mmap_offset = (-base) % thp_alignment
                 self._map_segments()
             exclude_from_core_dump(self.mmap_obj)
+            if use_thp:
+                _enable_thp(self.mmap_obj, self.total_size_bytes, self._mmap_offset)
             if barrier is not None:
                 barriers_remaining -= 1
                 barrier()
             if populate_shard is not None:
                 if unlink_owner:
                     self._unlink()
-                populate_write_fn = _get_populate_write_fn(self.mmap_obj)
-                index, count = populate_shard
-                share = round_up(cdiv(self.total_size_bytes, count), self.page_size)
-                start = min(index * share, self.total_size_bytes)
-                if start < self.total_size_bytes:
-                    length = min(share, self.total_size_bytes - start)
-                    populate_write_fn(self.mmap_obj, start, length)
+                with _thp_scope() if use_thp else contextlib.nullcontext():
+                    populate_write_fn = _get_populate_write_fn(self.mmap_obj)
+                    index, count = populate_shard
+                    share = round_up(cdiv(self.total_size_bytes, count), self.page_size)
+                    start = min(index * share, self.total_size_bytes)
+                    if start < self.total_size_bytes:
+                        length = min(share, self.total_size_bytes - start)
+                        populate_write_fn(
+                            self.mmap_obj, self._mmap_offset + start, length
+                        )
                 if barrier is not None:
                     barriers_remaining -= 1
                     barrier()
@@ -516,7 +692,9 @@ class SharedOffloadRegion:
 
         self._created_for_peers = created_path and not mmap_path and not unlink_owner
         try:
-            self._mmap_view = memoryview(self.mmap_obj)
+            self._mmap_view = memoryview(self.mmap_obj)[
+                self._mmap_offset : self._mmap_offset + self.total_size_bytes
+            ]
             self._base = torch.frombuffer(self._mmap_view, dtype=torch.int8)
             self._views = []
             self.is_pinned = False
@@ -524,7 +702,8 @@ class SharedOffloadRegion:
 
             if populate_shard is not None or not populate:
                 return
-            self._initialize_buffer(rank, cpu_page_size)
+            with _thp_scope() if use_thp else contextlib.nullcontext():
+                self._initialize_buffer(rank, cpu_page_size)
         except Exception:
             self._views.clear()
             self._base = None
@@ -538,10 +717,11 @@ class SharedOffloadRegion:
         assert self.mmap_obj is not None
         populate_write_fn = _get_populate_write_fn(self.mmap_obj)
 
+        map_offset = self._mmap_offset
         if rank is not None:
             _t0 = time.perf_counter()
             for offset, length in self.iter_worker_slot_ranges():
-                populate_write_fn(self.mmap_obj, offset, length)
+                populate_write_fn(self.mmap_obj, map_offset + offset, length)
             logger.debug(
                 "MADV_POPULATE_WRITE loop: %d chunks in %.3f s",
                 self.num_chunks,
@@ -549,7 +729,7 @@ class SharedOffloadRegion:
             )
         else:
             _t0 = time.perf_counter()
-            populate_write_fn(self.mmap_obj, 0, self.total_size_bytes)
+            populate_write_fn(self.mmap_obj, map_offset, self.total_size_bytes)
             logger.debug(
                 "MADV_POPULATE_WRITE entire region: %.3f s",
                 time.perf_counter() - _t0,
@@ -558,7 +738,10 @@ class SharedOffloadRegion:
     def _map_segments(self) -> None:
         """Replace the anonymous mapping with the segment files, back to back."""
         assert self.mmap_obj is not None and self.fd is not None
-        base = ctypes.addressof(ctypes.c_char.from_buffer(self.mmap_obj))
+        base = (
+            ctypes.addressof(ctypes.c_char.from_buffer(self.mmap_obj))
+            + self._mmap_offset
+        )
         for path, offset, length in self._segments:
             fd = self.fd if offset == 0 else os.open(path, os.O_RDWR)
             try:
@@ -612,14 +795,15 @@ class SharedOffloadRegion:
 
     def prefault(self, offset: int, length: int) -> None:
         """Pre-fault a range without holding the GIL."""
-        addr = self.base_tensor.data_ptr() + offset
-        if _libc_madvise()(addr, length, _MADV_POPULATE_WRITE) == 0:
-            return
-        err = ctypes.get_errno()
-        if err != errno.EINVAL:
-            raise OSError(err, os.strerror(err))
-        assert self.mmap_obj is not None
-        _fallback_populate_write(self.mmap_obj, offset, length)
+        with _thp_scope() if self.use_thp else contextlib.nullcontext():
+            addr = self.base_tensor.data_ptr() + offset
+            if _libc_madvise()(addr, length, _MADV_POPULATE_WRITE) == 0:
+                return
+            err = ctypes.get_errno()
+            if err != errno.EINVAL:
+                raise OSError(err, os.strerror(err))
+            assert self.mmap_obj is not None
+            _fallback_populate_write(self.mmap_obj, self._mmap_offset + offset, length)
 
     def iter_worker_slot_ranges(self) -> Iterator[tuple[int, int]]:
         """Yield this worker's slots as page-aligned (offset, length) ranges."""

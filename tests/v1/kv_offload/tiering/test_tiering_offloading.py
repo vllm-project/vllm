@@ -12,6 +12,7 @@ These tests verify:
 
 import mmap
 import os
+import sys
 import threading
 import time
 import uuid
@@ -5411,6 +5412,41 @@ def test_spec_rejects_invalid_access_mode():
             make_offloading_config(
                 spec_name="TieringOffloadingSpec",
                 extra_config={"access_mode": "both"},
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    ("backend", "expected"),
+    [
+        ("default", False),
+        pytest.param(
+            "thp",
+            True,
+            marks=pytest.mark.skipif(
+                not sys.platform.startswith("linux")
+                or getattr(mmap, "MADV_HUGEPAGE", None) is None,
+                reason="THP requires Linux mmap.MADV_HUGEPAGE",
+            ),
+        ),
+    ],
+)
+def test_spec_parses_cpu_memory_backend(backend, expected):
+    spec = TieringOffloadingSpec(
+        make_offloading_config(
+            spec_name="TieringOffloadingSpec",
+            extra_config={"cpu_memory_backend": backend},
+        )
+    )
+    assert spec.use_thp is expected
+
+
+def test_spec_rejects_invalid_cpu_memory_backend():
+    with pytest.raises(ValueError, match="Invalid cpu_memory_backend"):
+        TieringOffloadingSpec(
+            make_offloading_config(
+                spec_name="TieringOffloadingSpec",
+                extra_config={"cpu_memory_backend": "hugepages"},
             )
         )
 
