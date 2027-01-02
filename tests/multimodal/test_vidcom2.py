@@ -71,7 +71,7 @@ def test_mask_reads_frame_budgets_once(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(torch.Tensor, "tolist", record_tolist)
     embeds = _fake_video_embeds(num_frames=4, rows=6, cols=8)
 
-    mask = compute_retention_mask(embeds, (4, 12, 16), spatial_merge_size=2, q=0.5)
+    mask = compute_retention_mask(embeds, (4, 12, 16), spatial_merge_size=2, q=0.95)
 
     assert transfers == [(4,)]
     assert mask.shape == (4 * 6 * 8,)
@@ -97,20 +97,54 @@ def test_total_retained_matches_target(q: float, num_frames: int) -> None:
     assert int(mask.sum().item()) == expected
 
 
-def test_per_frame_min_one_when_budget_allows() -> None:
-    """No frame is fully dropped when the budget allows."""
-    merge = 2
-    rows, cols = 6, 8
-    num_frames = 8
-    embeds = _fake_video_embeds(num_frames, rows, cols)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_per_frame_min_one_when_budget_allows(dtype: torch.dtype) -> None:
+    """The distinctive last frame gets two slots before the budget is trimmed."""
+    frames = torch.ones(4, 4, 64, dtype=dtype)
+    frames[-1].neg_()
     mask = compute_retention_mask(
-        embeds,
-        (num_frames, rows * merge, cols * merge),
-        spatial_merge_size=merge,
-        q=0.25,
+        frames.flatten(0, 1), (4, 2, 2), spatial_merge_size=1, q=0.75
     )
-    per_frame = mask.view(num_frames, rows * cols).sum(dim=1)
-    assert (per_frame >= 1).all(), f"zero-token frame detected: {per_frame.tolist()}"
+    assert mask.sum().item() == 4
+    assert mask.view(4, 4).sum(dim=1).tolist() == [1, 1, 1, 1]
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "grid,q,counts,indices",
+    [
+        pytest.param((4, 2, 2), 0.75, [1, 1, 1, 1], [3, 7, 9, 13], id="trim"),
+        pytest.param(
+            (4, 2, 2), 0.63, [1, 1, 1, 2], [3, 7, 9, 13, 15], id="trim-with-spare"
+        ),
+        pytest.param((1, 1, 3), 0.5, [1], [0], id="single-frame"),
+        pytest.param(
+            (4, 2, 2), 0.625, [1, 1, 1, 3], [3, 7, 9, 13, 14, 15], id="exact-budget"
+        ),
+    ],
+)
+def test_mask_preserves_selection_order(
+    dtype: torch.dtype,
+    grid: tuple[int, int, int],
+    q: float,
+    counts: list[int],
+    indices: list[int],
+) -> None:
+    # These directions give distinct similarities even in BF16.
+    angles = torch.tensor(
+        [38, 21, 3, 73, -25, -49, 40, -70, 50, -43, 46, 54, 179, 242, 132, 108],
+        dtype=torch.float32,
+    ).deg2rad()
+    directions = torch.stack((angles.cos(), angles.sin()), dim=1)
+    # The two high-variance channels are excluded by the scorer.
+    embeds = torch.cat((directions, 32 * directions), dim=1).to(dtype)
+    frames, rows, cols = grid
+    embeds = embeds[-frames * rows * cols :]
+
+    mask = compute_retention_mask(embeds, grid, spatial_merge_size=1, q=q)
+
+    assert mask.view(frames, rows * cols).sum(dim=1).tolist() == counts
+    assert mask.nonzero().flatten().tolist() == indices
 
 
 def test_dynamic_per_frame_budget() -> None:

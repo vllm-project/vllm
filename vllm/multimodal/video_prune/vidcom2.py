@@ -46,8 +46,9 @@ def compute_retention_mask(
 
     Returns:
         Flat bool tensor of shape `(T*H*W/merge^2,)`, True for retained
-        tokens. The True count equals `compute_retained_tokens_count` so
-        placeholders sized at prompt-processing time match exactly.
+        tokens. Each nonempty frame retains at least one token. The True count
+        equals `compute_retained_tokens_count` for nonempty videos, matching the
+        placeholder size computed during prompt processing.
 
     """
     T, H, W = map(int, video_size_thw)
@@ -97,19 +98,24 @@ def compute_retention_mask(
 
     # 5. Reconcile rounding/clamp drift to the exact target count by score.
     flat_mask = mask_2d.view(-1)
-    flat_sim = similarity.view(-1)
     current = sum(budgets)
     if current > target_retained:
         drop_n = current - target_retained
-        retained_idx = flat_mask.nonzero(as_tuple=False).squeeze(-1)
-        retained_sim = flat_sim[retained_idx]
-        _, worst = torch.topk(retained_sim, k=drop_n, largest=True, sorted=False)
-        flat_mask[retained_idx[worst]] = False
+        # Exclude the best retained token in each frame from deletion.
+        unselected = ~mask_2d
+        drop_scores = similarity.masked_fill(unselected, torch.inf)
+        best_per_frame = drop_scores.argmin(dim=1, keepdim=True)
+        drop_scores.masked_fill_(unselected, -torch.inf)
+        drop_scores.scatter_(1, best_per_frame, -torch.inf)
+        _, worst = torch.topk(
+            drop_scores.view(-1), k=drop_n, largest=True, sorted=False
+        )
+        flat_mask[worst] = False
     elif current < target_retained:
         add_n = target_retained - current
         available_idx = (~flat_mask).nonzero(as_tuple=False).squeeze(-1)
         if available_idx.numel() > 0:
-            available_sim = flat_sim[available_idx]
+            available_sim = similarity.view(-1)[available_idx]
             add_n = min(add_n, available_idx.numel())
             _, best = torch.topk(available_sim, k=add_n, largest=False, sorted=False)
             flat_mask[available_idx[best]] = True
