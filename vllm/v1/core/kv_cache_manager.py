@@ -238,6 +238,11 @@ class KVCacheManager:
             for manager in self.coordinator.single_type_managers:
                 if isinstance(manager, MambaManager):
                     manager.shared_prefix_checkpoint = True
+        # Subclasses may recycle blocks or use a different admission estimate.
+        self._full_attention_only = all(
+            type(manager) is FullAttentionManager
+            for manager in self.coordinator.single_type_managers
+        )
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
         # Called when an allocation is short; returns True only if it can now proceed.
@@ -757,9 +762,15 @@ class KVCacheManager:
             request.shared_prefix_boundary,
         )
 
+        num_tokens_main_model = total_computed_tokens + num_new_tokens
         full_sequence_shortfall = 0
-        if full_sequence_must_fit:
-            # First check whether the full request sequence fits.
+        # For plain full attention, the allocation check covers the same
+        # blocks if this step includes the entire sequence and decode reserve.
+        if full_sequence_must_fit and not (
+            self._full_attention_only
+            and num_tokens_main_model == request.num_tokens
+            and num_lookahead_tokens == num_decode_step_tokens
+        ):
             full_num_tokens = min(request.num_tokens, self.max_model_len)
 
             num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
@@ -783,7 +794,6 @@ class KVCacheManager:
             if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
                 return None
 
-        num_tokens_main_model = total_computed_tokens + num_new_tokens
         num_tokens_need_slot = min(
             num_tokens_main_model + num_lookahead_tokens, self.max_model_len
         )

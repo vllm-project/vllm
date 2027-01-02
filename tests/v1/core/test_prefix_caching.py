@@ -6558,6 +6558,30 @@ def test_full_sequence_admission_preserves_reserved_device_blocks(
     assert (blocks is not None) is fits
 
 
+@pytest.mark.parametrize(("decode_tokens", "fits"), [(0, True), (2, False)])
+def test_full_sequence_admission_reserves_decode_after_full_prefill(
+    decode_tokens, fits
+):
+    block_size = 16
+    prompt_len = 8 * block_size
+    manager = make_kv_cache_manager(
+        make_kv_cache_config(block_size, num_blocks=9),  # Eight usable blocks.
+        max_model_len=256,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    request = make_request("full", list(range(prompt_len)), block_size, sha256)
+
+    blocks = manager.allocate_slots(
+        request,
+        prompt_len,
+        full_sequence_must_fit=True,
+        num_decode_step_tokens=decode_tokens,
+    )
+
+    assert (blocks is not None) is fits
+
+
 def test_can_fit_full_sequence_full_attention_still_gates_oversized():
     """The cap only loosens the SWA group; a prompt that exceeds the
     full-attention pool capacity must still be rejected."""
