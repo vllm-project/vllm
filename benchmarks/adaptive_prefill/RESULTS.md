@@ -361,3 +361,29 @@ that the December 2026 calibration-cap revert above already demonstrated.
 Flagging it as a known characteristic for reviewers to weigh, pending a
 carefully-isolated, separately-validated fix attempt.
 
+
+## Model-quality validation, January 2027
+
+Greedy decoding (temperature=0, fixed seed) was compared between an
+adaptive-prefill server and the fixed-chunk baseline, same hardware/model
+(Qwen3-0.6B) as the benchmarks above, to check generation correctness
+rather than timing. Sequential single-request completions for 10 varied
+prompts (factual, creative, code, arithmetic) were byte-for-byte identical
+between adaptive and baseline in all 10/10 cases - adaptive-prefill only
+changes prefill chunk admission order, not model computation, so this is
+expected.
+
+Under concurrent load (10 simultaneous requests, one long), output
+diverged in 1-5/10 prompts depending on the run, which looked at first
+like an adaptive-prefill-specific correctness issue. It is not: running
+the same baseline server against itself across two separate concurrent
+rounds (identical prompts, identical seed, no adaptive-prefill involved
+at all) also diverges on 1-2/10 prompts, and a repeat cross-server run
+landed at 1/10, in line with that noise floor. This is the well-known
+floating-point non-associativity of batched GPU inference - differing
+batch composition across runs changes summation order in attention/MLP
+kernels, so "greedy and seeded" is deterministic per fixed batch
+composition, not across runs with different concurrent arrivals. Cross-
+server divergence under concurrency is consistent with this baseline
+noise, not with an adaptive-prefill-introduced quality regression.
+
