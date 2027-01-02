@@ -6,6 +6,7 @@ import asyncio
 import copy
 import multiprocessing
 import queue
+import threading
 import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -214,6 +215,30 @@ def test_aborted_request_without_release_stalls_the_ring():
 
 def test_aborted_request_release_keeps_the_ring_usable():
     assert all(_run_abort_scenario(release=True))
+
+
+def test_release_unsent_items_waits_for_the_sender_cache_lock():
+    """Renderer threads share the sender cache, so a release must not run while
+    another thread is in the middle of updating it."""
+    sender, receivers = _make_caches()
+    try:
+        handle, _ = sender.get_and_update_item((_payload_item(), []), "hash")
+        assert "address" in handle
+
+        released = threading.Event()
+
+        def release() -> None:
+            sender.release_unsent_items(["hash"])
+            released.set()
+
+        thread = threading.Thread(target=release)
+        with sender._lock:
+            thread.start()
+            assert not released.wait(timeout=0.5)
+        thread.join(timeout=5)
+        assert released.is_set()
+    finally:
+        _close_caches(sender, receivers)
 
 
 def test_request_aborted_after_dispatch_is_still_read_under_ring_pressure():
