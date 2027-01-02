@@ -211,6 +211,47 @@ class TestMediaConnectorErrorHandling:
         assert mock_get.call_count == 3
         assert exc_info.value.__cause__ is dns_error
 
+    @pytest.mark.asyncio
+    async def test_retry_log_hides_url_query(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog_vllm: pytest.LogCaptureFixture,
+        status_server: tuple[str, list[str]],
+    ):
+        monkeypatch.setenv("VLLM_MEDIA_FETCH_MAX_RETRIES", "2")
+        monkeypatch.setattr("vllm.connections.asyncio.sleep", AsyncMock())
+        connection = HTTPConnection()
+        url = f"{status_server[0]}/image.png"
+
+        try:
+            with pytest.raises(aiohttp.ClientResponseError):
+                # The server takes the status from the text after the last slash.
+                await connection.async_get_bytes(
+                    f"{url}?sig=private-key/503", timeout=2
+                )
+        finally:
+            await connection._async_client.close()
+
+        assert f"HTTP fetch failed for {url} (attempt 1/2" in caplog_vllm.text
+        assert "Service Unavailable" in caplog_vllm.text
+        assert "private-key" not in caplog_vllm.text
+
+    def test_retry_log_hides_query_in_exception(
+        self, monkeypatch: pytest.MonkeyPatch, caplog_vllm: pytest.LogCaptureFixture
+    ):
+        monkeypatch.setenv("VLLM_MEDIA_FETCH_MAX_RETRIES", "2")
+        monkeypatch.setattr("vllm.connections.time.sleep", lambda _: None)
+
+        with pytest.raises(requests.exceptions.ConnectionError):
+            HTTPConnection().get_bytes(
+                url="http://127.0.0.1:1/image.png?sig=private-key"
+            )
+
+        assert (
+            "Max retries exceeded with url: /image.png? (Caused by" in caplog_vllm.text
+        )
+        assert "private-key" not in caplog_vllm.text
+
     def test_fetch_image_download_size_limit_error(self):
         connector = MediaConnector()
 

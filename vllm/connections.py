@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, ParamSpec, TypeVar
 
 import aiohttp
+import regex as re
 import requests
 from urllib3.util import parse_url
 from urllib3.util.ssltransport import SSLTransport
@@ -347,7 +348,9 @@ def _log_retry(
     base_timeout: float | None,
 ) -> None:
     # args[0] is `self` (bound method), args[1] is the URL
-    url = args[1] if len(args) > 1 else kwargs.get("url")
+    url = args[1] if len(args) > 1 else kwargs["url"]
+    # The query of a presigned URL is a credential, and the exception can quote it.
+    url, reason = url.split("?", 1)[0], re.sub(r"\?\S*", "?", str(exc))
     timeout_info = (
         f"timeout={attempt_timeout:.3f}s" if base_timeout is not None else "no timeout"
     )
@@ -362,7 +365,7 @@ def _log_retry(
         attempt + 1,
         max_retries,
         timeout_info,
-        exc,
+        reason,
         backoff,
         next_timeout,
     )
