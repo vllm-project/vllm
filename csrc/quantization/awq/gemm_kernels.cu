@@ -486,7 +486,13 @@ torch::stable::Tensor awq_gemm(torch::stable::Tensor _in_feats,
   auto scaling_factors = reinterpret_cast<half*>(
       _scaling_factors.mutable_data_ptr<torch::headeronly::Half>());
   auto zeros = reinterpret_cast<int*>(_zeros.mutable_data_ptr<int>());
-  int group_size = num_in_channels / _scaling_factors.size(0);
+  // AWQ groups partition the input channels, independently of the output tile.
+  const auto num_groups = _scaling_factors.size(0);
+  if (num_groups == 0 || num_in_channels == 0 ||
+      num_in_channels % num_groups != 0)
+    throw std::invalid_argument(
+        "AWQ groups must evenly divide the input channels");
+  const int group_size = num_in_channels / num_groups;
 
   if (num_out_channels % 64 != 0)
     throw std::invalid_argument("OC is not multiple of cta_N = 64");
@@ -494,8 +500,6 @@ torch::stable::Tensor awq_gemm(torch::stable::Tensor _in_feats,
     throw std::invalid_argument("OC is not multiple of pack_num = 8");
   if (group_size % 32 != 0)
     throw std::invalid_argument("Group size should be a multiple of 32");
-  if (num_out_channels % group_size != 0)
-    throw std::invalid_argument("OC is not multiple of Group size");
 
   const cudaStream_t stream = get_current_cuda_stream();
   if (num_out_channels % 128 == 0) {

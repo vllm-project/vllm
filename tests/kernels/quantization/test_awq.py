@@ -67,3 +67,24 @@ def test_awq_dequantize(qweight_rows, qweight_cols, group_size):
     torch.testing.assert_close(
         out, awq_dequantize_torch(qweight, scales, zeros, group_size), atol=0, rtol=0
     )
+
+
+@pytest.mark.skipif(
+    not hasattr(torch.ops._C, "awq_gemm"),
+    reason="AWQ is not supported on this GPU type.",
+)
+@pytest.mark.parametrize("group_size,n", [(128, 64), (256, 128)])
+def test_awq_gemm_groups_input_channels(group_size, n):
+    """A column shard need not contain a multiple of the input group size."""
+    k = group_size * 2
+    qweight = torch.full((k, n // 8), 0x76543210, dtype=torch.int32, device="cuda")
+    zeros = torch.zeros((2, n // 8), dtype=torch.int32, device="cuda")
+    zeros[1].fill_(0x33333333)
+    scales = torch.arange(1, 2 * n + 1, device="cuda", dtype=torch.float16).view(2, n)
+
+    # Select both ends of each group so the dot products are exact.
+    rows = [0, group_size - 1, group_size, k - 1]
+    x = torch.eye(k, dtype=torch.float16, device="cuda")[rows]
+    out = torch.ops._C.awq_gemm(x, qweight, scales, zeros, 8)
+    expected = awq_dequantize_torch(qweight, scales, zeros, group_size)[rows]
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
