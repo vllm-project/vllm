@@ -69,7 +69,12 @@ def resolve_hisparse_specs(
     backends = [attn_layers[name].get_attn_backend() for name in sparse_layers]
     specs = [lc.spec for lc in sparse_layers.values()]
     try:
-        block_size = select_common_block_size(block_sizes.pop(), backends, specs)
+        # Mamba-aligned hybrid block sizes can be odd multiples of a smaller
+        # supported size (e.g. 8576=128*67 on TP=1, 2176=128*17 on TP=4);
+        # resolve_hisparse_specs replaces the block size and refits Mamba.
+        block_size = select_common_block_size(
+            block_sizes.pop(), backends, specs, require_divisible=False
+        )
     except ValueError as error:
         raise ValueError(
             "HiSparse requires a GPU block size supported by every sparse "
@@ -95,9 +100,10 @@ def resolve_hisparse_specs(
         )
         for name, lc in sparse_layers.items()
     }
-    page_layer_configs = get_hisparse_page_layer_configs(vllm_config, sparse_layers)
+    if vllm_config.attention_config.hisparse_config is not None:
+        sparse_layers |= get_hisparse_page_layer_configs(vllm_config, sparse_layers)
     return fit_mamba_blocks_to_attention(
-        vllm_config, layer_configs | sparse_layers | page_layer_configs, attn_layers
+        vllm_config, layer_configs | sparse_layers, attn_layers
     )
 
 
