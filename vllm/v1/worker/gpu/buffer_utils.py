@@ -70,7 +70,7 @@ def _single_registry() -> _UvaPoolRegistry | None:
     completion to the wrong stream.
     """
     with _REGISTRIES_LOCK:
-        registries = list(_REGISTRIES)
+        registries = [registry for registry in _REGISTRIES if registry.pools]
     return registries[0] if len(registries) == 1 else None
 
 
