@@ -15,6 +15,9 @@ from vllm.model_executor.model_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.weight_utils import (
     filter_duplicate_safetensors_files,
     filter_safetensors_files_by_weight_name,
+    get_safetensors_index_weights_by_file,
+    multi_thread_safetensors_weights_iterator,
+    safetensors_weights_iterator,
 )
 from vllm.preload.fingerprint import hash_checkpoint
 
@@ -100,6 +103,232 @@ def test_filter_duplicate_safetensors_files_all_exist():
             hf_folder=tmpdir,
             index_file="model.safetensors.index.json",
         )
+
+
+def _write_index(tmp_path, weight_map: dict[str, str]) -> None:
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": weight_map})
+    )
+
+
+def _write_reused_shard_checkpoint(tmp_path) -> None:
+    """A checkpoint whose second shard is reused from another model.
+
+    The index assigns `main.weight` to the first shard and `ple.weight` to
+    the second, but the second shard also stores a stale `main.weight` and an
+    entirely unindexed tensor.
+    """
+    main_shard = tmp_path / "model-00001-of-00002.safetensors"
+    reused_shard = tmp_path / "model-00002-of-00002.safetensors"
+    save_file({"main.weight": torch.tensor([1.0])}, main_shard)
+    save_file(
+        {
+            "ple.weight": torch.tensor([2.0]),
+            "main.weight": torch.tensor([99.0]),
+            "unindexed.weight": torch.tensor([3.0]),
+        },
+        reused_shard,
+    )
+    _write_index(
+        tmp_path,
+        {"main.weight": main_shard.name, "ple.weight": reused_shard.name},
+    )
+
+
+def _write_ordinary_checkpoint(tmp_path) -> None:
+    """A normal sharded checkpoint: each shard stores exactly its index entry."""
+    first_shard = tmp_path / "model-00001-of-00002.safetensors"
+    second_shard = tmp_path / "model-00002-of-00002.safetensors"
+    save_file({"main.weight": torch.tensor([1.0])}, first_shard)
+    save_file({"ple.weight": torch.tensor([2.0])}, second_shard)
+    _write_index(
+        tmp_path,
+        {"main.weight": first_shard.name, "ple.weight": second_shard.name},
+    )
+
+
+def _indexed_weights_by_file(tmp_path, **load_config_kwargs):
+    loader = DefaultModelLoader(LoadConfig(**load_config_kwargs))
+    hf_folder, files, use_safetensors, index_file = loader._prepare_weights(
+        str(tmp_path),
+        None,
+        None,
+        fall_back_to_pt=False,
+        allow_patterns_overrides=None,
+    )
+    assert use_safetensors
+    return get_safetensors_index_weights_by_file(hf_folder, index_file, files)
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("load_format", ["auto", "safetensors"])
+@pytest.mark.parametrize("load_strategy", [None, "lazy", "eager"])
+def test_default_loader_only_yields_tensors_assigned_by_index(
+    tmp_path, load_format: str, load_strategy: str | None
+) -> None:
+    _write_reused_shard_checkpoint(tmp_path)
+
+    loader = DefaultModelLoader(
+        LoadConfig(
+            load_format=load_format,
+            safetensors_load_strategy=load_strategy,
+            use_tqdm_on_load=False,
+        )
+    )
+    source = DefaultModelLoader.Source(
+        model_or_path=str(tmp_path),
+        revision=None,
+        fall_back_to_pt=False,
+    )
+
+    weights = list(loader._get_weights_iterator(source))
+
+    assert [name for name, _ in weights] == ["main.weight", "ple.weight"]
+    torch.testing.assert_close(weights[0][1], torch.tensor([1.0]))
+    torch.testing.assert_close(weights[1][1], torch.tensor([2.0]))
+
+
+@pytest.mark.skip_global_cleanup
+def test_multithread_loader_only_yields_tensors_assigned_by_index(tmp_path) -> None:
+    _write_reused_shard_checkpoint(tmp_path)
+
+    loader = DefaultModelLoader(
+        LoadConfig(
+            load_format="safetensors",
+            use_tqdm_on_load=False,
+            model_loader_extra_config={"enable_multithread_load": True},
+        )
+    )
+    source = DefaultModelLoader.Source(
+        model_or_path=str(tmp_path),
+        revision=None,
+        fall_back_to_pt=False,
+    )
+
+    weights = sorted(loader._get_weights_iterator(source), key=lambda kv: kv[0])
+
+    assert [name for name, _ in weights] == ["main.weight", "ple.weight"]
+    torch.testing.assert_close(weights[0][1], torch.tensor([1.0]))
+    torch.testing.assert_close(weights[1][1], torch.tensor([2.0]))
+
+
+@pytest.mark.skip_global_cleanup
+def test_prepare_weights_skips_filtering_for_ordinary_checkpoint(tmp_path) -> None:
+    # Every shard stores exactly what the index assigns to it, so no allowlist
+    # is produced and the accelerated backends stay available.
+    _write_ordinary_checkpoint(tmp_path)
+
+    indexed_weights_by_file = _indexed_weights_by_file(
+        tmp_path, load_format="safetensors"
+    )
+
+    assert indexed_weights_by_file is None
+
+
+@pytest.mark.skip_global_cleanup
+def test_prepare_weights_engages_filtering_for_reused_shard(tmp_path) -> None:
+    # The reused shard stores tensors the index did not assign to it, so the
+    # per-file allowlist is produced.
+    _write_reused_shard_checkpoint(tmp_path)
+
+    indexed_weights_by_file = _indexed_weights_by_file(
+        tmp_path, load_format="safetensors"
+    )
+
+    assert indexed_weights_by_file == {
+        os.path.normpath(str(tmp_path / "model-00001-of-00002.safetensors")): {
+            "main.weight"
+        },
+        os.path.normpath(str(tmp_path / "model-00002-of-00002.safetensors")): {
+            "ple.weight"
+        },
+    }
+
+
+@pytest.mark.skip_global_cleanup
+def test_prepare_weights_skips_filtering_without_index(tmp_path) -> None:
+    save_file({"main.weight": torch.tensor([1.0])}, tmp_path / "model.safetensors")
+
+    indexed_weights_by_file = _indexed_weights_by_file(
+        tmp_path, load_format="safetensors"
+    )
+
+    assert indexed_weights_by_file is None
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("extra_name", ["aaa.safetensors", "zzz.safetensors"])
+@pytest.mark.parametrize("extra_position", ["first", "last"])
+def test_unindexed_file_does_not_change_index_filtering(
+    tmp_path, extra_name: str, extra_position: str
+) -> None:
+    # A file the index does not list (picked up by explicit patterns) is
+    # loaded as is, and the indexed shards are filtered wherever it sorts.
+    _write_reused_shard_checkpoint(tmp_path)
+    extra_file = tmp_path / extra_name
+    save_file({"extra.weight": torch.tensor([4.0])}, extra_file)
+
+    shards = [
+        str(tmp_path / "model-00001-of-00002.safetensors"),
+        str(tmp_path / "model-00002-of-00002.safetensors"),
+    ]
+    files = (
+        [str(extra_file), *shards]
+        if extra_position == "first"
+        else [*shards, str(extra_file)]
+    )
+    indexed_weights_by_file = get_safetensors_index_weights_by_file(
+        str(tmp_path), "model.safetensors.index.json", files
+    )
+    assert indexed_weights_by_file is not None
+
+    expected = {"extra.weight": 4.0, "main.weight": 1.0, "ple.weight": 2.0}
+    for weights in (
+        list(
+            safetensors_weights_iterator(
+                files, False, indexed_weights_by_file=indexed_weights_by_file
+            )
+        ),
+        list(
+            multi_thread_safetensors_weights_iterator(
+                files, False, indexed_weights_by_file=indexed_weights_by_file
+            )
+        ),
+    ):
+        assert sorted(name for name, _ in weights) == sorted(expected)
+        assert {name: tensor.item() for name, tensor in weights} == expected
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("extra_name", ["aaa.safetensors", "zzz.safetensors"])
+def test_default_loader_honors_index_with_explicit_patterns(
+    tmp_path, extra_name: str
+) -> None:
+    _write_reused_shard_checkpoint(tmp_path)
+    save_file({"extra.weight": torch.tensor([4.0])}, tmp_path / extra_name)
+
+    loader = DefaultModelLoader(
+        LoadConfig(load_format="safetensors", use_tqdm_on_load=False)
+    )
+    source = DefaultModelLoader.Source(
+        model_or_path=str(tmp_path),
+        revision=None,
+        fall_back_to_pt=False,
+        allow_patterns_overrides=["*.safetensors"],
+    )
+
+    weights = list(loader._get_weights_iterator(source))
+
+    assert sorted(name for name, _ in weights) == [
+        "extra.weight",
+        "main.weight",
+        "ple.weight",
+    ]
+    assert {name: tensor.item() for name, tensor in weights} == {
+        "extra.weight": 4.0,
+        "main.weight": 1.0,
+        "ple.weight": 2.0,
+    }
 
 
 if __name__ == "__main__":
