@@ -344,7 +344,7 @@ vllm serve Cloudflare/clef-2 --trust-remote-code --max-model-len 16384 \
 ```
 
 `disk_offload` keeps the n-gram table in the checkpoint files instead of
-memory; see [Engram](../features/engram.md#disk-offload-qwen4exp).
+memory; see [Engram](../features/engram.md#qwen4exp).
 
 ### Clef-Omni
 
