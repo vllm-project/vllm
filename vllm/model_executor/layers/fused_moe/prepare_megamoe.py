@@ -409,7 +409,8 @@ def _prepare_megamoe_nvfp4_inputs_kernel(
         )
 
     # Every program reads the whole row for the token scale.
-    row = hidden_states + token.to(tl.int64) * hidden_stride_m
+    token_i64 = token.to(tl.int64)
+    row = hidden_states + token_i64 * hidden_stride_m
     cols = tl.arange(0, BLOCK_H)
     hidden_row = tl.load(
         row + cols * hidden_stride_k, mask=cols < hidden_size, other=0.0
@@ -448,7 +449,7 @@ def _prepare_megamoe_nvfp4_inputs_kernel(
         low, high = tl.split(tl.reshape(code, [BLOCK_K // 2, 2]))
         packed_ids = k0 // 2 + tl.arange(0, BLOCK_K // 2)
         tl.store(
-            x_out + token * x_stride_m + packed_ids,
+            x_out + token_i64 * x_stride_m + packed_ids,
             (low | (high << 4)).to(tl.uint8),
             mask=packed_ids < hidden_size // 2,
         )
@@ -458,13 +459,13 @@ def _prepare_megamoe_nvfp4_inputs_kernel(
             block_scale.to(tl.uint8, bitcast=True), [BLOCK_K // 64, 4]
         )
         tl.store(
-            x_sf + token * x_sf_stride_m + sf_ids,
+            x_sf + token_i64 * x_sf_stride_m + sf_ids,
             _pack_bytes(sf_bytes, 4),
             mask=sf_ids < hidden_size // 64,
         )
 
         if shared_x is not None:
-            shared_ptrs = shared_x + token * shared_x_stride_m + k_ids
+            shared_ptrs = shared_x + token_i64 * shared_x_stride_m + k_ids
             if SHARED_MXFP8:
                 fp8, _, scale_exp = _quantize_fp8_groups(
                     tl.reshape(hidden.to(tl.float32), (1, BLOCK_K)),
@@ -477,8 +478,8 @@ def _prepare_megamoe_nvfp4_inputs_kernel(
                 word_ids = k0 // 128 + tl.arange(0, BLOCK_K // 128)
                 tl.store(
                     shared_x_sf
-                    + shared_sf_row * shared_x_sf_stride_m
-                    + word_ids * shared_x_sf_stride_k,
+                    + shared_sf_row.to(tl.int64) * shared_x_sf_stride_m
+                    + word_ids.to(tl.int64) * shared_x_sf_stride_k,
                     _pack_bytes(tl.reshape(scale_exp, [BLOCK_K // 128, 4]), 4),
                     mask=word_ids < hidden_size // 128,
                 )
