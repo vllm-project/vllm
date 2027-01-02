@@ -23,7 +23,11 @@ from vllm.logger import init_logger
 from vllm.renderers.chat_utils import make_tool_call_id
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.abstract_tool_parser import Tool, ToolParser
-from vllm.tool_parsers.utils import is_complete_json, partial_tag_overlap
+from vllm.tool_parsers.utils import (
+    consume_space,
+    is_complete_json,
+    partial_tag_overlap,
+)
 
 logger = init_logger(__name__)
 
@@ -49,10 +53,10 @@ class DotsToolParser(ToolParser):
     tool_call_start_token = "<dots_function_call>"
     tool_call_end_token = "</dots_function_call>"
 
-    _block_regex = re.compile(
-        rf"{re.escape(tool_call_start_token)}\s*(.*?)\s*"
-        rf"{re.escape(tool_call_end_token)}",
-        re.DOTALL,
+    _xml_boundary_regex = re.compile(
+        r"<parameter\s+name\s*=\s*[^<>]+>|</parameter>|</invoke>|"
+        rf"{re.escape(tool_call_end_token)}|"
+        rf"{re.escape(tool_call_start_token)}\s*<invoke\s+name\s*="
     )
     _invoke_regex = re.compile(
         r"<invoke\s+name\s*=\s*(?P<name>[^>]+)>(?P<body>.*?)</invoke>",
@@ -215,6 +219,73 @@ class DotsToolParser(ToolParser):
             return None
         return name, arguments
 
+    def _find_json_block_end(self, text: str, pos: int) -> int:
+        # Track JSON string/escape state; unescaped control chars or invalid
+        # post-string tokens signal an unclosed string and recover from it.
+        string_start = -1
+        last_string_start = -1
+        after_string = False
+        escape = False
+        for i in range(pos, len(text)):
+            ch = text[i]
+            if string_start != -1:
+                if ch < " ":
+                    return text.find(self.tool_call_end_token, string_start)
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    last_string_start = string_start
+                    string_start = -1
+                    after_string = True
+            elif ch == "<":
+                if text.startswith(self.tool_call_end_token, i):
+                    return i
+                if self.tool_call_end_token.startswith(text[i:]):
+                    return -1
+                if after_string:
+                    return text.find(self.tool_call_end_token, last_string_start)
+            elif after_string and not ch.isspace():
+                if ch not in ":,}]":
+                    return text.find(self.tool_call_end_token, last_string_start)
+                after_string = False
+            elif ch == '"':
+                string_start = i
+        return -1
+
+    def _find_xml_block_end(self, text: str, pos: int) -> int:
+        in_parameter = False
+        pending_end = -1
+        for match in self._xml_boundary_regex.finditer(text, pos):
+            tag = match[0]
+            if tag == self.tool_call_end_token:
+                if not in_parameter:
+                    return match.start()
+                if pending_end == -1:
+                    pending_end = match.start()
+            elif tag in ("</parameter>", "</invoke>"):
+                in_parameter = False
+                pending_end = -1
+            elif tag.startswith(self.tool_call_start_token):
+                if in_parameter and pending_end != -1:
+                    return pending_end
+            elif not tag.endswith("/>"):
+                in_parameter = True
+        return -1
+
+    def _find_block_end(self, text: str, body_start: int) -> int:
+        first_end = text.find(self.tool_call_end_token, body_start)
+        if first_end == -1:
+            return -1
+
+        pos = consume_space(body_start, text)
+        if text.startswith("{", pos):
+            return self._find_json_block_end(text, pos)
+        if text.startswith("<invoke", pos):
+            return self._find_xml_block_end(text, pos)
+        return first_end
+
     def extract_tool_calls(
         self,
         model_output: str,
@@ -229,9 +300,20 @@ class DotsToolParser(ToolParser):
             )
 
         tool_calls: list[ToolCall] = []
-        for block in self._block_regex.finditer(model_output):
+        pos = marker_index
+        while True:
+            start = model_output.find(self.tool_call_start_token, pos)
+            if start == -1:
+                break
+            body_start = start + len(self.tool_call_start_token)
+            end = self._find_block_end(model_output, body_start)
+            if end == -1:
+                break
+            pos = end + len(self.tool_call_end_token)
             try:
-                for parsed in self._parse_block(block.group(1), request.tools):
+                for parsed in self._parse_block(
+                    model_output[body_start:end], request.tools
+                ):
                     validated = self._validated_call(parsed, request.tools)
                     if validated is None:
                         continue
@@ -351,26 +433,27 @@ class DotsToolParser(ToolParser):
         while self._buffer:
             marker_index = self._buffer.find(self.tool_call_start_token)
             if marker_index == -1:
-                partial_len = partial_tag_overlap(
-                    self._buffer, self.tool_call_start_token
+                partial_len = max(
+                    partial_tag_overlap(self._buffer, self.tool_call_start_token),
+                    partial_tag_overlap(self._buffer, self.tool_call_end_token),
                 )
                 if partial_len:
-                    normal_parts.append(self._buffer[:-partial_len])
+                    normal_text = self._buffer[:-partial_len]
                     self._buffer = self._buffer[-partial_len:]
                 else:
-                    normal_parts.append(self._buffer)
+                    normal_text = self._buffer
                     self._buffer = ""
-                normal_parts = [
-                    part.replace(self.tool_call_end_token, "") for part in normal_parts
-                ]
+                normal_parts.append(normal_text.replace(self.tool_call_end_token, ""))
                 break
 
             if marker_index > 0:
-                normal_parts.append(self._buffer[:marker_index])
+                normal_parts.append(
+                    self._buffer[:marker_index].replace(self.tool_call_end_token, "")
+                )
                 self._buffer = self._buffer[marker_index:]
 
-            end_index = self._buffer.find(
-                self.tool_call_end_token, len(self.tool_call_start_token)
+            end_index = self._find_block_end(
+                self._buffer, len(self.tool_call_start_token)
             )
             if end_index == -1:
                 self._stream_complete_json_body(request.tools, tool_calls)
@@ -426,9 +509,15 @@ class DotsToolParser(ToolParser):
         return DeltaMessage(content=content_delta or None, tool_calls=tool_calls)
 
     def flush_pending_normal_text(self) -> str:
-        """Return a partial opening marker as text when generation ends."""
-        if not self._buffer or self.tool_call_start_token in self._buffer:
+        """Return pending non-tool text when generation ends."""
+        if not self._buffer:
             return ""
-        normal_text = self._buffer.replace(self.tool_call_end_token, "")
-        self._buffer = ""
-        return normal_text
+        if self.tool_call_start_token not in self._buffer:
+            normal_text = self._buffer.replace(self.tool_call_end_token, "")
+            self._buffer = ""
+            return normal_text
+        if not self.current_tool_name_sent and self.tool_call_end_token in self._buffer:
+            pending = self._buffer
+            self._buffer = ""
+            return pending
+        return ""

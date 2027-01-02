@@ -275,3 +275,285 @@ def test_streaming_emits_complete_json_before_end_marker_without_duplication(
         '{"query": "chairs"}'
     )
     assert messages[-1].tool_calls == calls
+
+
+def _collect_stream(
+    chunks: Iterable[str],
+    request: ChatCompletionRequest,
+) -> tuple[str, list[tuple[str, dict]], str]:
+    stream_parser = DotsToolParser(MagicMock())
+    messages = _stream(stream_parser, chunks, request)
+    content = "".join(m.content or "" for m in messages)
+    assembled: dict[int, tuple[str, list[str]]] = {}
+    for message in messages:
+        for call in message.tool_calls:
+            fn = get_function_delta(call)
+            if call.index not in assembled:
+                assembled[call.index] = (fn.name or "", [])
+            else:
+                assert not fn.name
+            if fn.arguments:
+                assembled[call.index][1].append(fn.arguments)
+    calls = [
+        (name, json.loads("".join(parts)))
+        for _, (name, parts) in sorted(assembled.items())
+    ]
+    return content, calls, stream_parser._buffer
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "prefix </dots_function_call> suffix",
+        "}} </dots_function_call> suffix",
+        'quote " and slash \\ </dots_function_call> end\\',
+        'a </dots_function_call><dots_function_call>{"name":"x"} b',
+    ],
+)
+def test_nested_end_token_in_json_argument(parser: DotsToolParser, query: str) -> None:
+    request = _request([_tool("search", {"query": {"type": "string"}})])
+    payload = json.dumps({"name": "search", "arguments": {"query": query}})
+    text = f"<dots_function_call>\n{payload}\n</dots_function_call>\nDone."
+
+    result = parser.extract_tool_calls(text, request)
+    assert result.tools_called
+    assert result.content is None
+    assert [
+        (c.function.name, json.loads(c.function.arguments)) for c in result.tool_calls
+    ] == [("search", {"query": query})]
+
+    split_at = text.index("</dots_function_call>") + len("</dots_function_call>")
+    stream_parser = DotsToolParser(MagicMock())
+    assert _stream(stream_parser, [text[:split_at]], request) == []
+
+    for chunks in ([text], [text[:split_at], text[split_at:]], list(text)):
+        content, calls, buf = _collect_stream(chunks, request)
+        assert calls == [("search", {"query": query})]
+        assert content == "\nDone."
+        assert buf == ""
+
+
+def test_streaming_complete_json_with_nested_end_token_before_close(
+    parser: DotsToolParser,
+) -> None:
+    request = _request([_tool("search", {"query": {"type": "string"}})])
+    query = "prefix </dots_function_call> suffix"
+    payload = json.dumps({"name": "search", "arguments": {"query": query}})
+
+    early_msgs = _stream(parser, ["<dots_function_call>", payload], request)
+    early_calls = [call for message in early_msgs for call in message.tool_calls]
+    assert [get_function_delta(call).name for call in early_calls] == ["search", None]
+    assert "".join(
+        get_function_delta(call).arguments or "" for call in early_calls
+    ) == json.dumps({"query": query})
+    assert "".join(message.content or "" for message in early_msgs) == ""
+
+    prev = f"<dots_function_call>{payload}"
+    close_delta = parser.extract_tool_calls_streaming(
+        prev,
+        f"{prev}</dots_function_call>",
+        "</dots_function_call>",
+        [],
+        [],
+        [],
+        request,
+    )
+    assert close_delta is None
+    assert parser._buffer == ""
+
+    # Already-emitted JSON without a closing tag must not duplicate text at EOF.
+    eof_parser = DotsToolParser(MagicMock())
+    _stream(eof_parser, ["<dots_function_call>", payload], request)
+    assert eof_parser.flush_pending_normal_text() == ""
+
+
+@pytest.mark.parametrize(
+    "nested_value",
+    [
+        "prefix </dots_function_call> suffix",
+        "a </dots_function_call><dots_function_call> b",
+        'a </dots_function_call> then <invoke name="demo"/> b',
+        'a </dots_function_call> then <parameter name="demo"> b',
+        (
+            "a </dots_function_call><dots_function_call>"
+            '{"name":"search","arguments":{"query":"example"}}'
+            "</dots_function_call> b"
+        ),
+    ],
+)
+def test_nested_end_token_in_xml_multi_invoke(
+    parser: DotsToolParser, nested_value: str
+) -> None:
+    tools = [
+        _tool("search", {"query": {"type": "string"}}),
+        _tool("open", {"text": {"type": "string"}}),
+    ]
+    request = _request(tools)
+    text = (
+        "<dots_function_call>"
+        '<invoke name="search"><parameter name="query">chairs</parameter></invoke>'
+        '<invoke name="open">'
+        f'<parameter name="text">{nested_value}</parameter>'
+        "</invoke>"
+        "</dots_function_call>Done."
+    )
+    expected = [("search", {"query": "chairs"}), ("open", {"text": nested_value})]
+
+    result = parser.extract_tool_calls(text, request)
+    assert [
+        (c.function.name, json.loads(c.function.arguments)) for c in result.tool_calls
+    ] == expected
+
+    split_at = text.index("</dots_function_call>") + len("</dots_function_call>")
+    stream_parser = DotsToolParser(MagicMock())
+    assert _stream(stream_parser, [text[:split_at]], request) == []
+
+    for chunks in ([text], [text[:split_at], text[split_at:]], list(text)):
+        content, calls, buf = _collect_stream(chunks, request)
+        assert calls == expected
+        assert content == "Done."
+        assert buf == ""
+
+
+@pytest.mark.parametrize(
+    ("first_body", "second_body", "expected_calls", "expected_content"),
+    [
+        (
+            '{"name":"search","arguments":{"query":"x"}',
+            '{"name":"search","arguments":{"query":"ok"}}',
+            [("search", {"query": "ok"})],
+            '{"name":"search","arguments":{"query":"x"}tail',
+        ),
+        (
+            '{"name":"bad","arguments":{"query":"unclosed\n}',
+            '{"name":"search","arguments":{"query":"ok"}}',
+            [("search", {"query": "ok"})],
+            '{"name":"bad","arguments":{"query":"unclosed\n}tail',
+        ),
+        (
+            '{"name":"search","arguments":{"query":"oops',
+            '{"name":"search","arguments":{"query":"ok"}}',
+            [("search", {"query": "ok"})],
+            '{"name":"search","arguments":{"query":"oopstail',
+        ),
+        (
+            '{"name":"search","arguments":{"query":"oops',
+            '<invoke name="open"><parameter name="text">ok</parameter></invoke>',
+            [("open", {"text": "ok"})],
+            '{"name":"search","arguments":{"query":"oopstail',
+        ),
+        (
+            '<invoke name="search"><parameter name="query">oops',
+            '<invoke name="open"><parameter name="text">ok</parameter></invoke>',
+            [("open", {"text": "ok"})],
+            '<invoke name="search"><parameter name="query">oopstail',
+        ),
+        (
+            '<invoke name="search"><parameter name="query">oops',
+            '<invoke name="ping"></invoke>',
+            [("ping", {})],
+            '<invoke name="search"><parameter name="query">oopstail',
+        ),
+        # Existing _invoke_regex still parses closed invokes without closed parameters.
+        (
+            '<invoke name="search"><parameter name="query">oops</invoke>',
+            '{"name":"search","arguments":{"query":"ok"}}',
+            [("search", {}), ("search", {"query": "ok"})],
+            "tail",
+        ),
+        (
+            '<invoke name="search"><parameter name="query"/></invoke>',
+            '{"name":"search","arguments":{"query":"ok"}}',
+            [("search", {}), ("search", {"query": "ok"})],
+            "tail",
+        ),
+    ],
+)
+def test_malformed_block_recovers_later_valid_call(
+    parser: DotsToolParser,
+    first_body: str,
+    second_body: str,
+    expected_calls: list[tuple[str, dict]],
+    expected_content: str,
+) -> None:
+    request = _request(
+        [
+            _tool("search", {"query": {"type": "string"}}),
+            _tool("open", {"text": {"type": "string"}}),
+            _tool("ping", {}),
+        ]
+    )
+    first_block = f"<dots_function_call>{first_body}</dots_function_call>"
+    valid = f"<dots_function_call>{second_body}</dots_function_call>tail"
+
+    result = parser.extract_tool_calls(first_block + valid, request)
+    assert [
+        (c.function.name, json.loads(c.function.arguments)) for c in result.tool_calls
+    ] == expected_calls
+
+    for chunks in (
+        [first_block + valid],
+        [first_block, valid],
+        list(first_block + valid),
+    ):
+        content, calls, buf = _collect_stream(chunks, request)
+        assert calls == expected_calls
+        assert content == expected_content
+        assert buf == ""
+
+
+@pytest.mark.parametrize(
+    "fallback_body",
+    [
+        '{"name":"ghost","arguments":{"query":"a </dots_function_call> b"}}',
+        '{"name":"search","arguments":{"query":"a </dots_function_call> b",}}',
+        '{"name":"search","arguments":{"query":"a </dots_function_call> b"',
+    ],
+)
+def test_streaming_fallback_preserves_nested_end_token(
+    fallback_body: str,
+) -> None:
+    request = _request([_tool("search", {"query": {"type": "string"}})])
+    text = f"<dots_function_call>{fallback_body}</dots_function_call>Done."
+
+    for chunks in ([text], list(text)):
+        content, calls, buf = _collect_stream(chunks, request)
+        assert calls == []
+        assert content == f"{fallback_body}Done."
+        assert buf == ""
+
+
+def test_streaming_strips_split_stray_end_marker_and_flushes_eof() -> None:
+    request = _request([_tool("search", {"query": {"type": "string"}})])
+
+    content, calls, buf = _collect_stream(
+        ["some text </", "dots_function_call>"], request
+    )
+    assert calls == []
+    assert content == "some text "
+    assert buf == ""
+
+    before_call = (
+        "before </dots_function_call>"
+        '<dots_function_call>{"name":"search","arguments":{"query":"ok"}}'
+        "</dots_function_call>"
+    )
+    content, calls, buf = _collect_stream([before_call], request)
+    assert calls == [("search", {"query": "ok"})]
+    assert content == "before "
+    assert buf == ""
+
+    eof_parser = DotsToolParser(MagicMock())
+    msgs = _stream(eof_parser, ["answer </dots_func"], request)
+    assert "".join(m.content or "" for m in msgs) == "answer "
+    assert eof_parser.flush_pending_normal_text() == "</dots_func"
+    assert eof_parser.flush_pending_normal_text() == ""
+
+    pending_malformed = (
+        '<dots_function_call>{"name":"search","arguments":{"query":"oops'
+        "</dots_function_call>"
+    )
+    malformed_parser = DotsToolParser(MagicMock())
+    assert _stream(malformed_parser, [pending_malformed], request) == []
+    assert malformed_parser.flush_pending_normal_text() == pending_malformed
+    assert malformed_parser.flush_pending_normal_text() == ""
