@@ -61,6 +61,7 @@ def causal_conv1d_fn_cpu(
     has_initial_state: torch.Tensor | None = None,
     activation: str | None = "silu",
     pad_slot_id: int = PAD_SLOT_ID,
+    null_block_id: int | None = NULL_BLOCK_ID,
     **kwargs,
 ) -> torch.Tensor:
     """CPU implementation for causal_conv1d_fwd."""
@@ -72,7 +73,7 @@ def causal_conv1d_fn_cpu(
     original_x_dtype = x.dtype
     x = x.to(conv_states.dtype)
 
-    out = torch.empty_like(x)
+    out = torch.zeros_like(x)
     state_len = weight.shape[1] - 1
     assert activation in {None, "silu", "swish"}
 
@@ -90,7 +91,11 @@ def causal_conv1d_fn_cpu(
             int(cache_indices[seq_idx].item()) if cache_indices is not None else seq_idx
         )
 
-        if slot == pad_slot_id:
+        if (
+            slot == pad_slot_id
+            or (null_block_id is not None and slot == null_block_id)
+            or slot < 0
+        ):
             continue
 
         seq_x = x[:, bos:eos].unsqueeze(0)
@@ -167,18 +172,29 @@ def causal_conv1d_fn_cpu_dispatch(
     has_initial_state: torch.Tensor | None = None,
     activation: str | None = "silu",
     pad_slot_id: int = PAD_SLOT_ID,
+    null_block_id: int | None = NULL_BLOCK_ID,
     **kwargs,
 ) -> torch.Tensor:
     """causal_conv1d_fn_cpu, using the conv.cpp kernel when it applies."""
     if isinstance(activation, bool):
         activation = "silu" if activation else None
     num_seqs = query_start_loc.numel() - 1
+    can_use_single_pad_slot = null_block_id is None or pad_slot_id in (
+        PAD_SLOT_ID,
+        null_block_id,
+    )
     if (
-        x.dim() == 2
+        can_use_single_pad_slot
+        and x.dim() == 2
         and (cache_indices is None or cache_indices.numel() == num_seqs)
         and (has_initial_state is None or has_initial_state.numel() == num_seqs)
         and _use_cpp_conv(x, weight, bias, conv_states, activation)
     ):
+        cpp_pad_slot = (
+            null_block_id
+            if pad_slot_id == PAD_SLOT_ID and null_block_id is not None
+            else pad_slot_id
+        )
         # The kernel reads x as a transposed token-major (T, dim) tensor with
         # row stride dim; .contiguous() alone keeps the stride when T == 1.
         x_tokens = x.transpose(0, 1)
@@ -200,7 +216,7 @@ def causal_conv1d_fn_cpu_dispatch(
             ),
             silu_activation=activation is not None,
             is_weight_packed=True,
-            pad_slot_id=pad_slot_id,
+            pad_slot_id=cpp_pad_slot,
         )
     return causal_conv1d_fn_cpu(
         x,
@@ -212,6 +228,7 @@ def causal_conv1d_fn_cpu_dispatch(
         has_initial_state,
         activation,
         pad_slot_id,
+        null_block_id=null_block_id,
         **kwargs,
     )
 
@@ -233,6 +250,8 @@ def causal_conv1d_update_cpu_dispatch(
     null_slot = pad_slot_id
     if null_slot is None:
         null_slot = kwargs.get("null_block_id", NULL_BLOCK_ID)
+        if null_slot is None:
+            null_slot = NULL_BLOCK_ID
     indices = conv_state_indices
     if indices is not None and indices.dim() == 2 and indices.size(1) == 1:
         indices = indices[:, 0]
