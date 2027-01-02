@@ -12,7 +12,9 @@ from tests.tool_parsers.common_tests import (
 from tests.tool_parsers.utils import (
     run_tool_extraction,
     run_tool_extraction_nonstreaming,
+    run_tool_extraction_streaming,
 )
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.tokenizers import TokenizerLike, get_tokenizer
 
 
@@ -116,6 +118,108 @@ class TestDeepSeekV3ToolParser(ToolParserTests):
             weather,
             hotels,
         ]
+
+    @pytest.mark.parametrize(
+        "value", ["plain text", "<｜tool▁call▁begin｜>"], ids=["plain", "literal"]
+    )
+    def test_literal_call_begin_in_arguments(
+        self, tool_parser, streaming: bool, value: str
+    ) -> None:
+        # Each delta is tokenized separately. Split the value so a literal
+        # marker is emitted as ordinary tokens, unlike a real call boundary.
+        deltas = [
+            "<｜tool▁calls▁begin｜>",
+            "<｜tool▁call▁begin｜>function<｜tool▁sep｜>write_file\n```json\n",
+            '{"path": "notes.txt", "text": "before ' + value[:-1],
+            value[-1:] + ' after"}\n```',
+            "<｜tool▁call▁end｜>",
+            "<｜tool▁call▁begin｜>function<｜tool▁sep｜>read_file\n```json\n",
+            '{"path": "notes.txt"}\n```',
+            "<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
+        ]
+        if streaming:
+            result = run_tool_extraction_streaming(tool_parser, deltas)
+        else:
+            result = run_tool_extraction_nonstreaming(tool_parser, "".join(deltas))
+
+        first, second = result.tool_calls
+        assert first.function.name == "write_file"
+        assert json.loads(first.function.arguments) == {
+            "path": "notes.txt",
+            "text": f"before {value} after",
+        }
+        assert second.function.name == "read_file"
+        assert json.loads(second.function.arguments) == {"path": "notes.txt"}
+
+    def test_open_call_after_complete_call_in_same_delta(self, tool_parser) -> None:
+        deltas = [
+            "<｜tool▁calls▁begin｜>",
+            (
+                "<｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n"
+                '```json\n{"city": "Paris"}\n```<｜tool▁call▁end｜>'
+                "<｜tool▁call▁begin｜>function<｜tool▁sep｜>get_time\n"
+                '```json\n{"zone": "'
+            ),
+            'UTC"}\n```',
+            "<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
+        ]
+
+        result = run_tool_extraction_streaming(tool_parser, deltas)
+        last = result.tool_calls[-1].function
+        assert last.name == "get_time"
+        assert json.loads(last.arguments) == {"zone": "UTC"}
+
+    @pytest.mark.parametrize(
+        "preamble, buffered",
+        [
+            ([], 1),
+            (
+                [
+                    "Example <｜",
+                    "tool▁calls▁begin｜><｜",
+                    "tool▁call▁begin｜>function<｜tool▁sep｜>demo\n",
+                ],
+                20,
+            ),
+        ],
+        ids=["partial-call-marker", "partial-list-marker"],
+    )
+    def test_buffered_call_begin(
+        self, tool_parser, tokenizer: TokenizerLike, preamble: list[str], buffered: int
+    ) -> None:
+        # Stop strings hold back up to len(stop) - 1 characters, even across
+        # special tokens whose IDs have already been delivered.
+        request = ChatCompletionRequest(
+            messages=[], model="test-model", stop=["X" * (buffered + 1)]
+        )
+        parts = [*preamble, "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>"]
+        start = "".join(parts)
+        header = 'function<｜tool▁sep｜>get_weather\n```json\n{"city": "Paris"}'
+        ids = [
+            token
+            for part in parts
+            for token in tokenizer.encode(part, add_special_tokens=False)
+        ]
+        more_ids = tokenizer.encode(header, add_special_tokens=False)
+        first = start[:-buffered]
+        second = (start + header)[:-buffered]
+        delta = tool_parser.extract_tool_calls_streaming(
+            "", first, first, [], ids, ids, request
+        )
+        assert delta is None
+        delta = tool_parser.extract_tool_calls_streaming(
+            first,
+            second,
+            second[len(first) :],
+            ids,
+            ids + more_ids,
+            more_ids,
+            request,
+        )
+        assert delta is not None
+        (call,) = delta.tool_calls
+        assert call.index == 0
+        assert call.function.name == "get_weather"
 
     @pytest.mark.parametrize("streaming", [False, True])
     def test_preserves_text_after_tool_call(

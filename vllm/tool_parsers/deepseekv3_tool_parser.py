@@ -36,6 +36,7 @@ class DeepSeekV3ToolParser(ToolParser):
         self.current_tool_name_sent: bool = False
         self.prev_tool_call_arr: list[dict] = []
         self.current_tool_id: int = -1
+        self._tool_call_start = 0
         self.streamed_args_for_tool: list[
             str
         ] = []  # map what has been streamed for each tool so far to a list
@@ -179,43 +180,36 @@ class DeepSeekV3ToolParser(ToolParser):
 
             if self.tool_call_end_token in delta_text:
                 logger.debug("tool_call_end_token in delta_text")
-                full_text = current_text + delta_text
                 tool_call_portion = (
-                    full_text.split(self.tool_call_start_token)[-1]
-                    .split(self.tool_call_end_token)[0]
+                    current_text[self._tool_call_start :]
+                    .partition(self.tool_call_end_token)[0]
                     .rstrip()
                 )
                 delta_text = delta_text.split(self.tool_call_end_token)[0].rstrip()
                 text_portion = delta_text.split(self.tool_call_end_token)[-1].lstrip()
 
-            # case -- we're starting a new tool call
-            if (
-                cur_tool_start_count > cur_tool_end_count
-                and cur_tool_start_count > prev_tool_start_count
-            ):
-                if len(delta_token_ids) > 1:
-                    tool_call_portion = current_text.split(self.tool_call_start_token)[
-                        -1
-                    ]
-                else:
-                    tool_call_portion = None
-                    delta = None
+            if cur_tool_start_count > cur_tool_end_count:
+                if cur_tool_start_count > prev_tool_start_count:
+                    # The open call starts at the last special start ID in the
+                    # delta. Ordinary tokens can spell the same marker in JSON.
+                    start = len(previous_text)
+                    offset = (
+                        len(delta_token_ids)
+                        - 1
+                        - delta_token_ids[::-1].index(self.tool_call_start_token_id)
+                    )
+                    if offset or request.stop:
+                        # A grouped delta or stop buffer can put the marker
+                        # beyond the text delivered so far.
+                        prefix = current_token_ids[: len(previous_token_ids) + offset]
+                        start = len(self.model_tokenizer.decode(prefix))
+                    self._tool_call_start = start + len(self.tool_call_start_token)
+                    self.current_tool_id += 1
+                    self.current_tool_name_sent = False
+                    self.streamed_args_for_tool.append("")
+                    logger.debug("Starting on a new tool %s", self.current_tool_id)
 
-                text_portion = None
-
-                # set cursors and state appropriately
-                self.current_tool_id += 1
-                self.current_tool_name_sent = False
-                self.streamed_args_for_tool.append("")
-                logger.debug("Starting on a new tool %s", self.current_tool_id)
-
-            # case -- we're updating an existing tool call
-            elif (
-                cur_tool_start_count > cur_tool_end_count
-                and cur_tool_start_count == prev_tool_start_count
-            ):
-                # get the portion of the text that's the tool call
-                tool_call_portion = current_text.split(self.tool_call_start_token)[-1]
+                tool_call_portion = current_text[self._tool_call_start :]
                 text_portion = None
 
             # case -- the current tool call is being closed.
