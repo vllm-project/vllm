@@ -1,9 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
+
 import numpy as np
 import pytest
 import torch
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import TokenizersBackend
 
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.models.hy_v4.common.mm_preprocess import (
@@ -13,11 +18,44 @@ from vllm.models.hy_v4.common.mm_preprocess import (
 )
 from vllm.models.hy_v4_flash.common.vl_model import HYV4FlashVLProcessingInfo
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
-from vllm.transformers_utils.configs.hy_v4 import HYV4VLVisionConfig
+from vllm.transformers_utils.configs.hy_v4 import HYV4VLConfig, HYV4VLVisionConfig
+from vllm.transformers_utils.processors.hy_v4 import HYV4VLProcessor
 
 from ...utils import build_model_context
 
 pytestmark = pytest.mark.skip_global_cleanup
+
+
+@pytest.mark.parametrize(("image_cap", "video_cap"), [(2, 4), (4, None)])
+def test_hy_v4_loads_video_limits_separately(tmp_path, image_cap, video_cap):
+    """A four-frame clip uses the video limit, falling back to a shared limit."""
+    config = {"image_processor": {"max_frames": image_cap}}
+    if video_cap is not None:
+        config["video_processor"] = {"max_frames": video_cap}
+    (tmp_path / "processor_config.json").write_text(json.dumps(config))
+    tokens = (
+        "image_start",
+        "image_end",
+        "image",
+        "image_newline",
+        "video_start",
+        "video_end",
+        "video",
+    )
+    vocab = {f"<{name}>": i for i, name in enumerate(tokens)}
+    tokenizer = TokenizersBackend(tokenizer_object=Tokenizer(WordLevel(vocab)))
+    hf_config = HYV4VLConfig(**{f"{name}_token_id": i for i, name in enumerate(tokens)})
+    processor = HYV4VLProcessor.from_pretrained(
+        tmp_path, config=hf_config, tokenizer=tokenizer, local_files_only=True
+    )
+
+    frames = np.zeros((4, 64, 64, 3), dtype=np.uint8)
+    video = (frames, {"fps": 2.0, "total_num_frames": 4})
+    output = processor(videos=[video], return_tensors="pt")
+    assert output["video_grid_thw"].tolist() == [[4, 4, 4]]
+    assert output["video_timestamps"].tolist() == [0.0, 0.5, 1.0, 1.5]
+    with pytest.raises(ValueError, match="max_frames"):
+        processor(videos=[video], videos_kwargs={"max_frames": 2})
 
 
 @pytest.mark.parametrize(
@@ -83,6 +121,18 @@ def test_hy_v4_rejects_invalid_video_timestamps(timestamps):
                 }
             }
         )
+
+
+def test_hy_v4_flash_encoder_budget_respects_context_length():
+    ctx = build_model_context("tencent/Hy4-flash")
+    info = HYV4FlashVLProcessingInfo(ctx)
+    counts = {"image": 1, "video": 1}
+    limits = info.get_mm_max_tokens_per_item(ctx.model_config.max_model_len, counts)
+
+    # A short context limits both modalities. A longer one limits only video.
+    for seq_len in (1024, 8192):
+        budget = info.get_mm_max_tokens_per_item(seq_len, counts)
+        assert budget == {k: min(n, seq_len) for k, n in limits.items()}
 
 
 @pytest.mark.parametrize("configured", [False, True])
