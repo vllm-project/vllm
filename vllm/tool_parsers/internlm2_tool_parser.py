@@ -217,26 +217,28 @@ class Internlm2ToolParser(ToolParser):
         text = model_output
         tools = self.tools
         if "<|action_start|><|plugin|>" in text:
-            text, action = text.split("<|action_start|><|plugin|>")
-            action = action.split("<|action_end|>".strip())[0]
-            action = action[action.find("{") :]
-            action_dict = json.loads(action)
-            name, parameters = (
-                action_dict["name"],
-                json.dumps(
-                    action_dict.get("parameters", action_dict.get("arguments", {})),
-                    ensure_ascii=False,
-                ),
-            )
-
-            if not tools or name not in [t.function.name for t in tools]:
-                ExtractedToolCallInformation(
-                    tools_called=False, tool_calls=[], content=text
+            text, *actions = text.split("<|action_start|><|plugin|>")
+            tool_calls = []
+            for action in actions:
+                action = action.split("<|action_end|>".strip())[0]
+                action = action[action.find("{") :]
+                action_dict = json.loads(action)
+                name, parameters = (
+                    action_dict["name"],
+                    json.dumps(
+                        action_dict.get("parameters", action_dict.get("arguments", {})),
+                        ensure_ascii=False,
+                    ),
                 )
 
-            tool_calls = [
-                ToolCall(function=FunctionCall(name=name, arguments=parameters))
-            ]
+                if not tools or name not in [t.function.name for t in tools]:
+                    ExtractedToolCallInformation(
+                        tools_called=False, tool_calls=[], content=text
+                    )
+
+                tool_calls.append(
+                    ToolCall(function=FunctionCall(name=name, arguments=parameters))
+                )
             return ExtractedToolCallInformation(
                 tools_called=True,
                 tool_calls=tool_calls,
