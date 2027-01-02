@@ -4480,6 +4480,142 @@ def test_pause_new_ignores_streaming_session_waiting_for_input():
     assert scheduler.get_num_unfinished_requests() == 0
 
 
+def test_pause_new_drains_continuation_requests():
+    """Continuation steps of an in-flight multi-step request (e.g. beam search)
+    must drain under PAUSED_NEW (even if preempted), stay frozen under
+    PAUSED_ALL, and leave newly queued requests in `waiting` until resume."""
+    scheduler = create_scheduler(enable_prefix_caching=True, block_size=16)
+    cont, queued = create_requests(
+        num_requests=2,
+        num_tokens=16,
+        max_tokens=2,
+        block_size=16,
+        req_ids=["cont", "queued"],
+    )
+    cont.continuation_group_id = "beam-group"
+    cont.is_continuation = True
+
+    scheduler.set_pause_state(PauseState.PAUSED_NEW)
+    scheduler.add_request(queued)
+    scheduler.add_request(cont)
+
+    assert scheduler.get_num_unfinished_requests() == 1
+    assert cont in scheduler.continuation_waiting
+    assert cont not in scheduler.kv_holding_waiting
+    assert queued in scheduler.waiting
+
+    # PAUSED_ALL (mode="keep") must still freeze continuation requests.
+    scheduler.set_pause_state(PauseState.PAUSED_ALL)
+    assert scheduler.get_num_unfinished_requests() == 0
+    assert scheduler.schedule().total_num_scheduled_tokens == 0
+
+    # Back to PAUSED_NEW: continuation schedules while queued stays waiting.
+    scheduler.set_pause_state(PauseState.PAUSED_NEW)
+    output = scheduler.schedule()
+    assert set(output.num_scheduled_tokens) == {"cont"}
+    assert list(scheduler.waiting) == [queued]
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(req_ids=["cont"], sampled_token_ids=[[1]]),
+    )
+
+    # Preempting a continuation under PAUSED_NEW must keep it drainable.
+    scheduler.running.remove(cont)
+    scheduler._preempt_request(cont, timestamp=0.0)
+    assert cont in scheduler.continuation_waiting
+    assert cont not in scheduler.kv_holding_waiting
+    assert scheduler.get_num_unfinished_requests() == 1
+
+    # Drain continuation to completion.
+    steps = 0
+    while scheduler.has_requests():
+        steps += 1
+        assert steps <= 5, "continuation did not drain under PAUSED_NEW"
+        out = scheduler.schedule()
+        assert set(out.num_scheduled_tokens) <= {"cont"}
+        req_ids = list(out.num_scheduled_tokens)
+        scheduler.update_from_output(
+            out,
+            ModelRunnerOutput(
+                req_ids=req_ids,
+                sampled_token_ids=[[1] for _ in req_ids],
+            ),
+        )
+
+    assert cont.status == RequestStatus.FINISHED_LENGTH_CAPPED
+    assert list(scheduler.waiting) == [queued]
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+
+    # After resume, the queued request schedules normally.
+    scheduler.set_pause_state(PauseState.UNPAUSED)
+    assert set(scheduler.schedule().num_scheduled_tokens) == {"queued"}
+
+
+@pytest.mark.parametrize(
+    "pause_state",
+    [PauseState.UNPAUSED, PauseState.PAUSED_NEW],
+)
+def test_priority_kv_holder_scheduled_ahead_of_blockless_continuation(
+    pause_state: PauseState,
+):
+    """Under priority scheduling, an actual KV-holding request must stay ahead
+    of a higher-priority blockless continuation both when unpaused and under
+    PAUSED_NEW so an unallocatable continuation cannot deadlock KV drain."""
+    scheduler = create_scheduler(
+        scheduling_policy="priority",
+        block_size=16,
+        num_blocks=3,  # block 0 is null block -> 2 usable blocks
+        max_num_seqs=4,
+    )
+    kv_holder, cont = create_requests(
+        num_requests=2,
+        num_tokens=17,
+        max_tokens=1,
+        block_size=16,
+        req_ids=["kv-holder", "cont"],
+    )
+    # Give the KV holder lower priority than the blockless continuation.
+    kv_holder.priority = 10
+    cont.priority = 0
+    cont.continuation_group_id = "beam-group"
+    cont.is_continuation = True
+
+    # Simulate kv_holder holding 1 KV block (16/17 prompt tokens) from a
+    # completed async KV load; only 1 free block remains (num_blocks=3 with
+    # null block 0 -> 2 usable blocks). kv_holder needs 1 more block (17 prompt +
+    # 1 output = 18 tokens -> 2 total), whereas blockless cont needs 2 blocks.
+    blocks = scheduler.kv_cache_manager.allocate_slots(kv_holder, 16)
+    assert blocks is not None
+    kv_holder.num_computed_tokens = 16
+    kv_holder.status = RequestStatus.WAITING
+
+    scheduler.set_pause_state(pause_state)
+    scheduler.add_request(cont)
+    scheduler.add_request(kv_holder)
+
+    assert kv_holder in scheduler.kv_holding_waiting
+    assert cont in scheduler.continuation_waiting
+    assert cont not in scheduler.kv_holding_waiting
+
+    # Step 1: kv_holder must schedule ahead of cont; cont cannot fit yet.
+    out1 = scheduler.schedule()
+    assert set(out1.num_scheduled_tokens) == {"kv-holder"}
+    scheduler.update_from_output(
+        out1,
+        ModelRunnerOutput(req_ids=["kv-holder"], sampled_token_ids=[[1]]),
+    )
+    assert kv_holder.is_finished()
+
+    # Step 2: once kv_holder frees its block, cont drains cleanly.
+    out2 = scheduler.schedule()
+    assert set(out2.num_scheduled_tokens) == {"cont"}
+    scheduler.update_from_output(
+        out2,
+        ModelRunnerOutput(req_ids=["cont"], sampled_token_ids=[[1]]),
+    )
+    assert cont.is_finished()
+
+
 @pytest.mark.parametrize(
     ("load_modes", "expected_has_sync_loads"),
     [

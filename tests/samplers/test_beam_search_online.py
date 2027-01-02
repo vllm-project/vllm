@@ -821,3 +821,52 @@ def test_beam_allowlist_rejects_unsupported_requests(case):
     with pytest.raises((ValueError, VLLMValidationError)):
         params.configure_logprobs(sampling, config)
         sampling._validate_logprobs(config.model_config)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_tokens", [1, 3])
+async def test_beam_search_marks_continuations_and_releases_before_yield(
+    monkeypatch, max_tokens: int
+) -> None:
+    """Multi-step beam search tags step 0 as initial and steps >= 1 as
+    continuations, and releases the group before yielding the final output."""
+    calls: list[tuple[str | None, bool]] = []
+    ended: list[str] = []
+    original_generate = _EngineClient().generate
+
+    class _TrackingClient(_EngineClient):
+        async def generate(self, prompt, *args, **kwargs):
+            calls.append(
+                (
+                    kwargs.get("continuation_group_id"),
+                    kwargs.get("is_continuation", False),
+                )
+            )
+            async for out in original_generate(prompt, *args, **kwargs):
+                yield out
+
+        async def end_continuation_group(self, group_id: str) -> None:
+            ended.append(group_id)
+
+    serving = _AsyncServing()
+    serving.engine_client = _TrackingClient()
+    prompt: TokensInput = {"type": "token", "prompt_token_ids": [1]}
+    params = BeamSearchParams(
+        beam_width=2, max_tokens=max_tokens, ignore_eos=True, watermarking=False
+    )
+
+    # Use anext() (without exhausting the generator) to ensure cleanup happens
+    # before yielding the final RequestOutput.
+    output = await anext(serving.beam_search(prompt, "req-beam", params))
+    assert output.finished
+
+    if max_tokens == 1:
+        assert calls == [(None, False)]
+        assert ended == []
+    else:
+        group_id = calls[0][0]
+        assert isinstance(group_id, str) and group_id.startswith("req-beam-")
+        assert calls[0] == (group_id, False)
+        assert len(calls) == 1 + 2 * (max_tokens - 1)
+        assert all(c == (group_id, True) for c in calls[1:])
+        assert ended == [group_id]

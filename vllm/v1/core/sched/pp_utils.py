@@ -40,6 +40,7 @@ class PPMicrobatchCap:
         scheduler = self.scheduler
         waiting_queues = (
             scheduler.kv_holding_waiting,
+            scheduler.continuation_waiting,
             scheduler.waiting,
             scheduler.async_kv_waiting,
         )
