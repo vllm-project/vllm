@@ -193,7 +193,12 @@ class KVTransferConfig:
     def _connector_children(self) -> list[dict[str, Any]]:
         if self.kv_connector == "MultiConnector":
             return self.kv_connector_extra_config.get("connectors", [])
-        return [{"kv_connector": self.kv_connector}]
+        return [
+            {
+                "kv_connector": self.kv_connector,
+                "kv_connector_extra_config": self.kv_connector_extra_config,
+            }
+        ]
 
     def connector_names(self) -> list[str]:
         """The `kv_connector` of each configured connector, with a
@@ -222,15 +227,27 @@ class KVTransferConfig:
         segment must then be backed by one physical allocation."""
         return self.kv_cache_access().needs_single_chunk()
 
+    @staticmethod
+    def _resolve_connector_name(
+        connector_name: str,
+        extra_config: dict[str, Any] | None = None,
+    ) -> str:
+        if connector_name == "NixlConnector":
+            mode = (extra_config or {}).get("transfer_mode", "pull")
+            if mode == "push":
+                return "NixlPushConnector"
+            if mode == "pull":
+                return "NixlPullConnector"
+        return connector_name
+
     def has_connector(self, connector_name: str) -> bool:
         """Whether `connector_name` is configured, directly or in MultiConnector."""
-        nixl_pull_names = ("NixlConnector", "NixlPullConnector")
-        connector_names = (
-            nixl_pull_names if connector_name in nixl_pull_names else (connector_name,)
-        )
-        if self.kv_connector in connector_names:
-            return True
-        return self.kv_connector == "MultiConnector" and any(
-            child.get("kv_connector") in connector_names
-            for child in self.kv_connector_extra_config.get("connectors", [])
+        target = self._resolve_connector_name(connector_name)
+        return any(
+            (name := child.get("kv_connector")) is not None
+            and self._resolve_connector_name(
+                name, child.get("kv_connector_extra_config")
+            )
+            == target
+            for child in self._connector_children()
         )
