@@ -1777,6 +1777,44 @@ def test_attention_post_load_reads_normalized_transform(dist_init):
     assert transform.weight.partitions[0].data[0, 0].item() == 0.5
 
 
+@pytest.mark.parametrize("coef", ["cos_coef", "sin_coef"])
+def test_fope_weight_reload(default_vllm_config, coef):
+    from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+    from vllm.model_executor.layers.rotary_embedding.fope import FourierRotaryEmbedding
+
+    rope = FourierRotaryEmbedding(
+        head_size=2,
+        rotary_dim=2,
+        max_position_embeddings=4,
+        base=10000,
+        is_neox_style=True,
+        dtype=torch.float32,
+        init_cache=False,
+        num_key_value_heads=1,
+        num_inv_freq=1,
+        fope_sep_head=True,
+        fope_init_factor=1.0,
+    )
+    pos = torch.tensor([1])
+    x = torch.tensor([[1.0, 0.0]])
+    with override_parallel_groups(SingleRankGroup()):
+        for param in (rope.cos_coef, rope.sin_coef):
+            param.weight_loader(param, torch.zeros_like(param))
+        rope.forward_native(pos, x, x)  # Populate the cache before reloading.
+
+        param = getattr(rope, coef)
+        param.weight_loader(param, torch.ones_like(param))
+
+    q, k = rope.forward_native(pos, x, x)
+    expected = torch.zeros(1, 1, 2)
+    if coef == "cos_coef":
+        expected[..., 0] = pos.float().cos()
+    else:
+        expected[..., 1] = pos.float().sin()
+    torch.testing.assert_close(q, expected)
+    torch.testing.assert_close(k, expected)
+
+
 @pytest.mark.parametrize("platform", ["nvidia", "amd"])
 def test_ergo_residual_coefficients_keep_addresses_after_reload(platform: str):
     """ErgoResidual coefficients are updated in place (#72247).
