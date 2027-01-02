@@ -8,12 +8,13 @@ import pytest
 
 from tests.parser.engine.conftest import make_mock_tokenizer
 from vllm.entrypoints.generate.base.protocol import ExtractedToolCallInformation
-from vllm.parser.engine.parser_engine import ParserEngine, ToolCallSlot
+from vllm.parser.engine.parser_engine import ToolCallSlot
 from vllm.parser.llama_json import (
     TOOL_START,
     LlamaJsonParser,
     _llama_arg_converter,
 )
+from vllm.parser.utils import JsonStringMemberScan
 from vllm.tool_parsers import ToolParserManager
 
 # =============================================================================
@@ -408,42 +409,49 @@ def test_streaming_name_after_parameters(parser, mock_request, chunk_size):
     assert json.loads(_collect_args(results)[0]) == json.loads(text)["parameters"]
 
 
-class _CountingPattern:
-    """Wraps the name pattern and counts the characters it is asked to scan."""
+class _CountingScan(JsonStringMemberScan):
+    """The name scan, counting the characters it is asked to read."""
 
     def __init__(self):
+        super().__init__("name")
         self.scanned = 0
 
-    def search(self, text, *args, **kwargs):
+    def feed(self, text: str) -> None:
         self.scanned += len(text)
-        return ParserEngine._NAME_RE.search(text, *args, **kwargs)
+        super().feed(text)
+
+
+def _full_scan_name(raw: str) -> str | None:
+    scan = JsonStringMemberScan("name")
+    scan.feed(raw)
+    return scan.value
 
 
 @pytest.mark.parametrize(
-    "parts",
+    ("parts", "expected"),
     [
-        ['{"na', 'me"', " :", ' "wr', 'ite"', "}"],
-        ['{"a": "x", "', 'name": "', '"', ', "name": "late"}'],
-        ['{"x": "\\"name\\" ', 'is here", "name"', ': "f"}'],
-        ['{"name"', ' 1, "name": "g"}'],
+        (['{"na', 'me"', " :", ' "wr', 'ite"', "}"], "write"),
+        (['{"a": "x", "', 'name": "', '"', ', "name": "late"}'], ""),
+        (['{"x": "\\"name\\" ', 'is here", "name"', ': "f"}'], "f"),
+        (['{"name"', ' 1, "name": "g"}'], "g"),
     ],
     ids=["split_everywhere", "empty_first_name", "name_in_value", "broken_first"],
 )
-def test_search_name_matches_full_search(parts):
+def test_search_name_matches_full_scan(parts, expected):
     slot = ToolCallSlot()
     for part in parts:
         slot.append_args(part)
-        m = ParserEngine._NAME_RE.search(slot.args)
-        expected = m.group(1) if m else None
-        assert slot.search_name(ParserEngine._NAME_RE) == expected
+        assert slot.search_name() == _full_scan_name(slot.args)
+    assert slot.search_name() == expected
 
 
 def test_search_name_scans_each_char_once():
     slot = ToolCallSlot()
-    pattern = _CountingPattern()
+    scan = _CountingScan()
+    slot._name_scan = scan
     chunk = '{"summary": "' + "lorem ipsum " * 10
     for _ in range(200):
         slot.append_args(chunk)
-        assert slot.search_name(pattern) is None
-    # A full search per chunk would scan about 200 * 200 / 2 chunks.
-    assert pattern.scanned <= 3 * len(slot.args)
+        assert slot.search_name() is None
+    # A full scan per chunk would read about 200 * 200 / 2 chunks.
+    assert scan.scanned == len(slot.args)

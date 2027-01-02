@@ -11,8 +11,6 @@ from collections.abc import Sequence
 from functools import cached_property
 from typing import TYPE_CHECKING, NamedTuple
 
-import regex as re
-
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
     DeltaMessage,
@@ -30,7 +28,7 @@ from vllm.parser.engine.parser_engine_config import (
     ParserState,
 )
 from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
-from vllm.parser.utils import JsonMemberScan
+from vllm.parser.utils import JsonMemberScan, JsonStringMemberScan
 from vllm.renderers.chat_utils import get_tool_call_id_type, make_tool_call_id
 from vllm.tool_parsers.utils import (
     coerce_to_schema_type,
@@ -71,7 +69,7 @@ class ToolCallSlot:
         "_streamed_joined",
         "extend_open_value",
         "open_value_streams",
-        "_name_window",
+        "_name_scan",
         "_name_parts_seen",
         "_json_name",
         "arg_scan",
@@ -89,7 +87,7 @@ class ToolCallSlot:
         self._streamed_joined: str | None = ""
         self.extend_open_value: ArgValueExtender | None = None
         self.open_value_streams: bool = False
-        self._name_window = ""
+        self._name_scan: JsonStringMemberScan | None = None
         self._name_parts_seen = 0
         self._json_name: str | None = None
         self.arg_scan: JsonMemberScan | None = None
@@ -110,25 +108,21 @@ class ToolCallSlot:
         part count to pass next time."""
         return "".join(self._args_parts[parts_seen:]), len(self._args_parts)
 
-    def search_name(self, pattern: re.Pattern[str]) -> str | None:
-        """Group 1 of the leftmost `pattern` match in the args, or `None`.
+    def search_name(self) -> str | None:
+        """The string value of the wrapper's top-level `name` member, or
+        `None` until its closing quote is read.
 
-        Each call scans only the args appended since the last call, plus the
-        tail where a partial match may still complete. The first match is
-        kept as the slot's name for its lifetime, so every call must pass the
-        same name pattern.
+        Each call feeds only the args appended since the last call to a
+        depth-aware scan, so a `name` nested in the arguments (or inside a
+        string value) is never taken for the function name.
         """
         if self._json_name is None:
-            text = self._name_window + "".join(
-                self._args_parts[self._name_parts_seen :]
-            )
-            self._name_parts_seen = len(self._args_parts)
-            m = pattern.search(text)
-            if m is None:
-                partial = pattern.search(text, partial=True)
-                self._name_window = text[partial.start() :] if partial else ""
-                return None
-            self._json_name = m.group(1)
+            scan = self._name_scan
+            if scan is None:
+                scan = self._name_scan = JsonStringMemberScan("name")
+            text, self._name_parts_seen = self.args_since(self._name_parts_seen)
+            scan.feed(text)
+            self._json_name = scan.value
         return self._json_name
 
     @property
@@ -1287,10 +1281,8 @@ class ParserEngine(Parser):
             return diff
         return None
 
-    _NAME_RE = re.compile(r'"name"\s*:\s*"([^"]*)"')
-
     def _try_extract_name(self, idx: int) -> str | None:
-        return self._tool_slots[idx].search_name(self._NAME_RE) or None
+        return self._tool_slots[idx].search_name() or None
 
     # ── Build ExtractedToolCallInformation ─────────────────────────────
 

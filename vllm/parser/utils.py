@@ -154,6 +154,87 @@ def extract_json_member_object(raw: str, key: str) -> str | None:
     return None
 
 
+class JsonStringMemberScan:
+    """Find the leftmost top-level string-valued member `key` as text grows.
+
+    A tool-call wrapper is `{"name": ..., "<key>": {...}}` in either key
+    order, so a regex for the `name` member also matches a `name` nested in
+    the arguments (or inside a string value). This scan tracks depth and
+    string state, so only a member of the wrapper object itself counts.
+    Each character is read once, so a growing call body is not rescanned
+    per delta.
+
+    `value` is the member's text once its closing quote has been read, and
+    `None` before that (or when the wrapper has no such string member).
+    """
+
+    def __init__(self, key: str) -> None:
+        self.key = key
+        self.depth = 0
+        self.in_string = self.escape = False
+        # What the open string is: a wrapper key, the target value, or a
+        # string that cannot matter (nested key or any nested value).
+        self.role: str | None = None
+        self.parts: list[str] | None = None
+        self.last_key: str | None = None
+        self.expect_key = False
+        self.pending_value = False
+        self.value: str | None = None
+
+    def feed(self, text: str) -> None:
+        for ch in text:
+            if self.value is not None:
+                return
+            if self.in_string:
+                if self.escape:
+                    self.escape = False
+                elif ch == "\\":
+                    self.escape = True
+                elif ch == '"':
+                    self.in_string = False
+                    role, closed = self.role, "".join(self.parts or ())
+                    self.role = self.parts = None
+                    if role == "value":
+                        self.value = closed
+                    elif role == "key":
+                        self.last_key = closed
+                    continue
+                if self.parts is not None:
+                    self.parts.append(ch)
+                continue
+            if ch == '"':
+                self.in_string = True
+                if self.depth == 1 and self.pending_value:
+                    self.role, self.parts = "value", []
+                    self.pending_value = False
+                elif self.depth == 1 and self.expect_key:
+                    self.role, self.parts = "key", []
+                    self.expect_key = False
+                else:
+                    self.role, self.parts = None, None
+            elif ch in "{[":
+                self.depth += 1
+                if self.depth == 1:
+                    self.expect_key = True
+                self.last_key = None
+                self.pending_value = False
+            elif ch in "}]":
+                self.depth -= 1
+                self.expect_key = False
+                self.last_key = None
+                self.pending_value = False
+            elif self.depth == 1:
+                if ch == ":":
+                    self.pending_value = self.last_key == self.key
+                elif ch == ",":
+                    self.expect_key = True
+                    self.last_key = None
+                    self.pending_value = False
+                elif ch not in _JSON_WS:
+                    # A non-string value, so the member is not a match.
+                    self.pending_value = False
+
+
 def json_member_value_extender(raw_args: str, key: str) -> "ArgValueExtender | None":
     """Extend the open trailing value of the `key` object until it closes.
 

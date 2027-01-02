@@ -16,6 +16,11 @@ import pytest
 import regex as re
 
 from tests.parser.engine.conftest import make_mock_tokenizer
+from tests.parser.engine.streaming_helpers import (
+    collect_function_name,
+    collect_tool_arguments,
+    simulate_tool_streaming,
+)
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
     DeltaToolCall,
@@ -41,6 +46,20 @@ from vllm.parser.engine.parser_engine_config import (
 from vllm.parser.glm47_moe import glm47_moe_config
 from vllm.parser.parser_manager import ParserManager
 from vllm.parser.qwen3 import Qwen3Parser
+from vllm.renderers.inkling_encoding import (
+    CONTENT_INVOKE_TOOL_JSON,
+    END_MESSAGE,
+    MESSAGE_MODEL,
+)
+from vllm.tokenizers.ergo import (
+    FUNCTION_END,
+    FUNCTION_START,
+    INTERACTION_END,
+    INTERACTION_START,
+    REASONING_END,
+    REASONING_START,
+)
+from vllm.tool_parsers import ToolParserManager
 
 # ── Shared test configs ──────────────────────────────────────────────
 
@@ -870,6 +889,91 @@ class TestBuildExtractedResult:
         result = engine._build_extracted_result(delta)
         assert result.tools_called is False
         assert result.content == "Hello world"
+
+
+# ── TestToolNameFromArgs ────────────────────────────────────────────
+
+# Every marker the name-from-args parsers match, so one mock tokenizer fits all.
+_NAME_ARG_VOCAB: dict[str, int] = {
+    "<|python_tag|>": 300,
+    "<|eom_id|>": 301,
+    "<|eot_id|>": 302,
+    "<|end_of_text|>": 303,
+    "<|tool_call|>": 304,
+    "<tool_call>": 305,
+    "</tool_call>": 306,
+    "<think>": 307,
+    "</think>": 308,
+    FUNCTION_START: 309,
+    FUNCTION_END: 310,
+    REASONING_START: 311,
+    REASONING_END: 312,
+    INTERACTION_START: 313,
+    INTERACTION_END: 314,
+    MESSAGE_MODEL: 315,
+    CONTENT_INVOKE_TOOL_JSON: 316,
+    END_MESSAGE: 317,
+}
+
+# Parser -> (framing around the call body, key holding the arguments).
+_CALL_TEMPLATES: dict[str, tuple[str, str]] = {
+    "llama3_json": ("{}", "parameters"),
+    "llama4_json": ("{}", "arguments"),
+    "granite": ("<tool_call>[{}]", "arguments"),
+    "ripple": ("<tool_call>\n{}\n</tool_call>", "arguments"),
+    "ergo": (f"{FUNCTION_START}{{}}{FUNCTION_END}", "arguments"),
+    "inkling": (
+        f"{MESSAGE_MODEL}{CONTENT_INVOKE_TOOL_JSON}{{}}{END_MESSAGE}",
+        "args",
+    ),
+}
+
+
+def _nested_name_call(parser_name: str, *, arguments_first: bool) -> str:
+    """A `get_weather` call whose arguments also carry a `name`."""
+    template, key = _CALL_TEMPLATES[parser_name]
+    arguments = f'"{key}": {{"name": "Alice"}}'
+    name = '"name": "get_weather"'
+    body = f"{{{arguments}, {name}}}" if arguments_first else f"{{{name}, {arguments}}}"
+    return template.replace("{}", body, 1)
+
+
+def _name_parser(parser_name: str):
+    return ToolParserManager.get_tool_parser(parser_name)(
+        make_mock_tokenizer(_NAME_ARG_VOCAB)
+    )
+
+
+class TestToolNameFromArgs:
+    """The name-from-args path reads only the wrapper's own `name` member.
+
+    A `name` nested in the arguments must not become the function name,
+    whichever of the two members comes first (#78387).
+    """
+
+    @pytest.mark.parametrize("parser_name", list(_CALL_TEMPLATES))
+    @pytest.mark.parametrize(
+        "arguments_first", [True, False], ids=["arguments_first", "name_first"]
+    )
+    def test_non_streaming(self, parser_name, arguments_first, mock_request):
+        text = _nested_name_call(parser_name, arguments_first=arguments_first)
+        result = _name_parser(parser_name).extract_tool_calls(text, mock_request)
+
+        assert [call.function.name for call in result.tool_calls] == ["get_weather"]
+        assert json.loads(result.tool_calls[0].function.arguments) == {"name": "Alice"}
+
+    @pytest.mark.parametrize("parser_name", list(_CALL_TEMPLATES))
+    @pytest.mark.parametrize("chunk_size", [1, 4])
+    def test_streaming(self, parser_name, chunk_size, mock_request):
+        text = _nested_name_call(parser_name, arguments_first=True)
+        chunks = [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)]
+
+        results = simulate_tool_streaming(
+            _name_parser(parser_name), mock_request, chunks
+        )
+
+        assert collect_function_name(results) == "get_weather"
+        assert json.loads(collect_tool_arguments(results)) == {"name": "Alice"}
 
 
 # ── TestEngineBasedPath ──────────────────────────────────────────────
