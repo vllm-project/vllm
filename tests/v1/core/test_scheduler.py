@@ -224,6 +224,58 @@ def test_mamba_decode_checkpoint_publication(
     assert cached_tokens == (block_size if outcome in ("accepted", "finished") else 0)
 
 
+@pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("num_blocks", [11, 12, 13])
+def test_mamba_reclaims_decode_state_before_preemption(async_scheduling, num_blocks):
+    # The three requests need 12 blocks after crossing token 16, plus the null block.
+    # With only 10 usable, delay the second crossing so only one hold is optional.
+    scheduler = create_scheduler(
+        model="Qwen/Qwen3-0.6B",
+        enable_prefix_caching=True,
+        prefix_cache_retention_interval=0,
+        async_scheduling=async_scheduling,
+        block_size=16,
+        num_blocks=num_blocks,
+        mamba_layer_config=MambaManager.layer_config(
+            MambaSpec(block_size=16, shapes=((1, 1),), dtypes=(torch.float32,)),
+            enable_prefix_caching=True,
+        ),
+    )
+    far_length = 11 if num_blocks == 11 else 15
+    for name, length, limit in (
+        ("near", 15, 8),
+        ("far", far_length, 20),
+        ("last", 11, 10),
+    ):
+        (request,) = create_requests(
+            1, req_ids=[name], num_tokens=length, max_tokens=limit
+        )
+        scheduler.add_request(request)
+
+    for _ in range(7):
+        step = scheduler.schedule()
+        ids = list(step.num_scheduled_tokens)
+        scheduler.update_from_output(
+            step,
+            ModelRunnerOutput(
+                req_ids=ids, sampled_token_ids=[[i] for i in range(len(ids))]
+            ),
+        )
+
+    assert scheduler.requests["last"].num_preemptions == int(num_blocks == 11)
+    for req_id, expected in (("near", 16), ("far", 0 if num_blocks == 12 else 16)):
+        request = scheduler.requests[req_id]
+        scheduler.finish_requests(req_id, RequestStatus.FINISHED_STOPPED)
+        probe = Request(
+            request_id="probe",
+            prompt_token_ids=list(request.all_token_ids),
+            sampling_params=SamplingParams(max_tokens=1),
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(16, sha256),
+        )
+        assert scheduler.kv_cache_manager.get_computed_blocks(probe)[1] == expected
+
+
 def test_scheduled_encoder_input_stats_output_embeddings():
     scheduler = create_scheduler()
     scheduler.observability_config.enable_logging_iteration_details = True

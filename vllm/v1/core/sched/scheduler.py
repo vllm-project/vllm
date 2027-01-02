@@ -5,6 +5,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
+from functools import partial
 from math import lcm
 from typing import Any
 
@@ -469,6 +470,18 @@ class Scheduler(SchedulerInterface):
         self.need_mamba_block_aligned_split = (
             self.has_mamba_layers and self.cache_config.enable_prefix_caching
         )
+        if self.has_mamba_layers and self.connector is None:
+            managers = [
+                m
+                for m in self.kv_cache_manager.coordinator.single_type_managers
+                if isinstance(m, MambaManager)
+                and m.prefix_caching
+                and m.keep_decode_resume_state
+            ]
+            if managers:
+                self.kv_cache_manager.reclaim_blocks = partial(
+                    MambaManager.reclaim_decode_states, managers, self.requests
+                )
         mamba_params = [
             group.manager_config.params
             for group in kv_cache_config.kv_cache_groups

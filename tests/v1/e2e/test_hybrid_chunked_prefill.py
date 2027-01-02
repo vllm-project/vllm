@@ -4,9 +4,10 @@
 import pytest
 
 from tests.v1.core.utils import uniform_spec
-from vllm import SamplingParams
+from vllm import SamplingParams, TokensPrompt
 from vllm.platforms import current_platform
 from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.metrics.reader import Counter
 
 from ...utils import large_gpu_mark
 
@@ -144,6 +145,40 @@ def _build_access_code_manual(tokenizer, target_tokens: int) -> tuple[str, list[
     while len(tokenizer.encode(manual)) < target_tokens:
         manual = header + filler + manual.removeprefix(header)
     return manual, codes
+
+
+def test_mamba_decode_state_under_cache_pressure(vllm_runner, monkeypatch):
+    """A retired Mamba checkpoint can make room for a running decode."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    with vllm_runner(
+        "Qwen/Qwen3.5-0.8B",
+        enable_prefix_caching=True,
+        enable_chunked_prefill=True,
+        block_size=None,
+        enforce_eager=True,
+        disable_log_stats=False,
+        max_model_len=2048,
+        max_num_seqs=3,
+        max_num_batched_tokens=4096,
+        enable_extensible_kv_cache=False,
+        num_gpu_blocks_override=22,
+    ) as runner:
+        llm = runner.get_llm()
+        block_size = _get_mamba_block_size(llm)
+        # One attention and three recurrent groups per request. After all
+        # three crossings, retaining every state would need 24 usable blocks.
+        prompts = [
+            TokensPrompt(prompt_token_ids=[100 + i] * (block_size - gap))
+            for i, gap in enumerate((4, 8, 12))
+        ]
+        params = SamplingParams(temperature=0, max_tokens=18, ignore_eos=True)
+        outputs = llm.generate(prompts, params, use_tqdm=False)
+        assert all(len(output.outputs[0].token_ids) == 18 for output in outputs)
+        [preemptions] = [
+            m for m in llm.get_metrics() if m.name == "vllm:num_preemptions"
+        ]
+        assert isinstance(preemptions, Counter)
+        assert preemptions.value == 0
 
 
 @large_gpu_mark(min_gb=30)
