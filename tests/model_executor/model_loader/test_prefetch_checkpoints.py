@@ -12,23 +12,12 @@ from vllm.model_executor.model_loader import weight_utils
 FILES = [f"model-{i:05d}-of-00011.safetensors" for i in range(11)]
 
 
-class _InlineThread:
-    def __init__(self, target, daemon):
-        self.target = target
-
-    def start(self):
-        self.target()
-
-
 def _prefetched_files(monkeypatch, files):
     prefetched = []
     monkeypatch.setattr(
-        weight_utils, "threading", SimpleNamespace(Thread=_InlineThread)
+        weight_utils, "_prefetch_checkpoint", lambda p, *_: prefetched.append(p)
     )
-    monkeypatch.setattr(
-        weight_utils, "_prefetch_checkpoint", lambda p, _: prefetched.append(p)
-    )
-    weight_utils._prefetch_all_checkpoints(files, num_prefetch_threads=1)
+    weight_utils._prefetch_all_checkpoints(files, num_prefetch_threads=1).join()
     return prefetched
 
 
