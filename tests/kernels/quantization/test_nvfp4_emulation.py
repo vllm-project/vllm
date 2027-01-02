@@ -48,6 +48,7 @@ from vllm.model_executor.layers.quantization.utils import (
 from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
     dequantize_to_dtype,
     nvfp4_per_token_quant_dequant,
+    ref_nvfp4_quant,
     ref_nvfp4_quant_dequant,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -882,6 +883,45 @@ def test_nvfp4_per_token_quant_dequant(m: int) -> None:
         rtol=0,
         atol=0,
     )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Requires Triton")
+@pytest.mark.parametrize(
+    "row, dtype",
+    [
+        # global_scale clamps to FLT_MAX, block scale 0.6875 -> gs / scale = inf
+        ([torch.finfo(torch.float32).tiny] + [0.0] * 15, torch.bfloat16),
+        # unclamped global_scale ~6.98e36, 2nd block scale 7/512 -> gs / scale = inf
+        (
+            [2.0**-111] + [0.0] * 15 + [torch.finfo(torch.float32).tiny] + [0.0] * 15,
+            torch.bfloat16,
+        ),
+        # fp32 tiny lane 1e-40 must round to 0, not saturate to 6 * dequant_scale
+        ([torch.finfo(torch.float32).tiny, 1e-40] + [0.0] * 14, torch.float32),
+    ],
+)
+def test_nvfp4_per_token_quant_dequant_overflowing_block_scale(
+    row: list[float], dtype: torch.dtype
+) -> None:
+    """Zero and tiny lanes stay 0 when global_scale / block_scale overflows fp32."""
+    f32_min = torch.finfo(torch.float32).tiny
+    x = torch.tensor([row], dtype=dtype)
+    out = nvfp4_per_token_quant_dequant(x.cuda()).cpu()
+    keep = x.abs() >= f32_min
+    assert torch.isfinite(out).all(), f"non-finite GPU output: {out}"
+    assert (out[~keep] == 0).all(), f"GPU corrupted zero/tiny lanes: {out[~keep]}"
+    assert (out[keep] > 0).all(), f"GPU lost active lane: {out[keep]}"
+
+    gs = ((448.0 * FLOAT4_E2M1_MAX) / x.abs().amax(-1).float()).clamp_max(
+        torch.finfo(torch.float32).max
+    )[:, None, None]
+    fp4, bs = ref_nvfp4_quant(x, gs, 16)
+    ref = (fp4.reshape(1, -1, 16) * (bs.unsqueeze(-1) / gs)).reshape_as(x).to(dtype)
+    assert torch.isfinite(ref).all(), f"non-finite CPU ref output: {ref}"
+    assert (ref[~keep] == 0).all(), f"CPU ref corrupted zero/tiny lanes: {ref[~keep]}"
+    assert (ref[keep] > 0).all(), f"CPU ref lost active lane: {ref[keep]}"
+    # Allow 1-2 ulp difference between Triton div.full.f32 and CPU FP32 division.
+    torch.testing.assert_close(out, ref, rtol=1e-2, atol=0)
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm NVFP4 emulation")
