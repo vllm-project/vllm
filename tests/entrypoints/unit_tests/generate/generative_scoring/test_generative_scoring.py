@@ -294,6 +294,31 @@ class TestPromptBuilding:
             assert engine_inputs[i]["prompt_token_ids"] == exp  # type: ignore[typeddict-item]
 
 
+    @pytest.mark.asyncio
+    async def test_rejects_query_that_discards_items_at_context_boundary(self):
+        """Query filling max_model_len - 1 must fail instead of silently dropping items."""
+        mock_engine = _create_mock_engine()
+        serving = _create_serving(mock_engine)
+
+        request = GenerativeScoringRequest(
+            query=[1] * 15,
+            items=[[200], [300]],
+            label_token_ids=[500, 501],
+            item_first=False,
+        )
+        with pytest.raises(ValueError, match="leaves no room for scored items"):
+            await serving._build_prompts(request, MagicMock(), max_model_len=16)
+
+        item_first_req = GenerativeScoringRequest(
+            query=[100],
+            items=[[2] * 15],
+            label_token_ids=[500, 501],
+            item_first=True,
+        )
+        with pytest.raises(ValueError, match="leaves no room for the query"):
+            await serving._build_prompts(item_first_req, MagicMock(), max_model_len=16)
+
+
 class TestGeneration:
     """Tests for the full generation flow with mocked engine."""
 
