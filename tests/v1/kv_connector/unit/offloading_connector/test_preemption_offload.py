@@ -59,8 +59,8 @@ pytestmark = pytest.mark.cpu_test
 class _RecordingCPUManager(CPUOffloadingManager):
     """Real CPUOffloadingManager returning MockLoadStoreSpec for RequestRunner."""
 
-    def __init__(self, num_chunks: int):
-        super().__init__(num_chunks=num_chunks)
+    def __init__(self, num_chunks: int, store_threshold: int):
+        super().__init__(num_chunks=num_chunks, store_threshold=store_threshold)
         self.seen_store_triggers: list[StoreTrigger] = []
         self.store_positions: list[int] = []
 
@@ -85,9 +85,9 @@ class _RecordingCPUManager(CPUOffloadingManager):
 
 
 def _attach_cpu_manager(
-    runner: RequestRunner, *, num_chunks: int = 32
+    runner: RequestRunner, *, num_chunks: int = 32, store_threshold: int = 1
 ) -> _RecordingCPUManager:
-    manager = _RecordingCPUManager(num_chunks=num_chunks)
+    manager = _RecordingCPUManager(num_chunks, store_threshold)
     runner.connector_scheduler.manager = manager
     return manager
 
@@ -548,7 +548,10 @@ def test_on_preemption_rejects_unsupported_mamba_config(
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
 @pytest.mark.parametrize("limit", [None, 20])
-def test_on_preemption_mamba_decode_resume(request_runner, async_scheduling, limit):
+@pytest.mark.parametrize("store_threshold", [1, 2])
+def test_on_preemption_mamba_decode_resume(
+    request_runner, async_scheduling, limit, store_threshold
+):
     runner = request_runner(
         block_size=4,
         num_gpu_blocks=32,
@@ -557,7 +560,7 @@ def test_on_preemption_mamba_decode_resume(request_runner, async_scheduling, lim
         retention_interval=0,
         extra_config_overrides={"store_trigger": "on_preemption"},
     )
-    manager = _attach_cpu_manager(runner)
+    manager = _attach_cpu_manager(runner, store_threshold=store_threshold)
     kv_cache_manager = runner.scheduler.kv_cache_manager
     params = {"max_offload_tokens": limit} if limit is not None else None
     runner.new_request(token_ids=[7] * 16, kv_transfer_params=params)

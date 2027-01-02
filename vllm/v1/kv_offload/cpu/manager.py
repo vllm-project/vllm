@@ -602,6 +602,10 @@ class CPUOffloadingManager(OffloadingManager):
         trigger: StoreTrigger,
         drain: bool = False,
     ) -> PrepareStoreOutput | None:
+        """A preemption spill and a hand-off pass the store threshold: the
+        request loads its own KV on resume, and the source of a hand-off is
+        short-lived.
+        """
         return self._prepare_store(
             keys,
             key_positions(keys, positions),
@@ -609,6 +613,8 @@ class CPUOffloadingManager(OffloadingManager):
             allow_partial=True,
             record_stored=True,
             drain=drain,
+            apply_threshold=trigger
+            not in (StoreTrigger.ON_PREEMPTION, StoreTrigger.ON_HANDOFF),
         )
 
     def _prepare_store(
@@ -617,6 +623,7 @@ class CPUOffloadingManager(OffloadingManager):
         positions: Mapping[OffloadKey, int],
         req_context: ReqContext,
         *,
+        apply_threshold: bool,
         allow_partial: bool = False,
         drain: bool = False,
         record_stored: bool = False,
@@ -651,13 +658,14 @@ class CPUOffloadingManager(OffloadingManager):
                 pending_existing_keys.append(key)
 
         if self.counts is not None:
-            admitted_keys: list[OffloadKey] = []
-            for key in keys_to_store:
-                if self.counts.get(key, 0) >= self.store_threshold:
-                    admitted_keys.append(key)
-                elif key not in state.counted_keys:
-                    self.stores_skipped_in_current_batch += 1
-            keys_to_store = admitted_keys
+            if apply_threshold:
+                admitted_keys: list[OffloadKey] = []
+                for key in keys_to_store:
+                    if self.counts.get(key, 0) >= self.store_threshold:
+                        admitted_keys.append(key)
+                    elif key not in state.counted_keys:
+                        self.stores_skipped_in_current_batch += 1
+                keys_to_store = admitted_keys
             state.counted_keys.update(keys)
 
         policy = self._policy

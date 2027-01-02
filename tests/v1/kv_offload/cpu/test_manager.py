@@ -2717,6 +2717,35 @@ def test_store_threshold_does_not_count_retries_of_a_failed_offer(
     assert flatten_stats(stats)[CPUOffloadingMetrics.STORES_SKIPPED] == 1
 
 
+@pytest.mark.parametrize(
+    "exempt", [StoreTrigger.ON_PREEMPTION, StoreTrigger.ON_HANDOFF]
+)
+def test_store_threshold_admits_and_counts_an_exempt_offer(exempt):
+    """An exempt trigger stores on its first offer, and that offer counts for
+    the next request."""
+    manager = make_cpu_manager(num_chunks=2, store_threshold=2)
+    keys = to_keys([1, 2])
+    for req_id, trigger in (("first", exempt), ("second", StoreTrigger.ON_COMPUTE)):
+        ctx = make_req_context(req_id)
+        output = manager.prepare_store(keys, [16, 32], ctx, trigger=trigger)
+        assert output is not None
+        assert output.keys_to_store == keys
+        manager.complete_store(keys, [16, 32], ctx, trigger=trigger, success=False)
+
+
+def test_store_threshold_retries_a_declined_key_after_the_cut():
+    """The connector offers every key from the cut again, a declined one
+    included."""
+    manager = make_cpu_manager(num_chunks=1, store_threshold=2)
+    store = partial(manager.prepare_store, trigger=StoreTrigger.ON_COMPUTE)
+    store(to_keys([1, 2]), [16, 32], make_req_context("first"))
+
+    output = store(to_keys([1, 2, 3]), [16, 32, 48], make_req_context("second"))
+    assert output is not None
+    assert output.keys_to_store == to_keys([1])
+    assert output.keys_to_retry == to_keys([2, 3])
+
+
 @pytest.mark.parametrize("store_threshold", [2, 3])
 def test_store_threshold_counts_a_key_once_per_request(store_threshold: int):
     """A preempted request restarts its stores from chunk 0 and offers its keys
