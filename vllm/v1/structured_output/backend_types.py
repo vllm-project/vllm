@@ -90,6 +90,11 @@ class StructuredOutputGrammar(ABC):
 
         """
 
+    def fork(self) -> "StructuredOutputGrammar | None":
+        """Return an independent grammar state for speculative lookahead, if
+        the backend supports it."""
+        return None
+
     @abstractmethod
     def reset(self):
         """Resets the state of the structured output grammar."""

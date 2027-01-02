@@ -4,7 +4,7 @@
 import copy
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -319,6 +319,9 @@ class GuidanceGrammar(StructuredOutputGrammar):
 
     def is_terminated(self) -> bool:
         return self.terminated
+
+    def fork(self) -> "GuidanceGrammar":
+        return replace(self, ll_matcher=self.ll_matcher.deep_copy())
 
     def reset(self):
         # This method may be not needed anymore? TODO

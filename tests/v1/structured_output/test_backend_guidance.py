@@ -5,9 +5,10 @@ import time
 from concurrent.futures import Future
 
 import pytest
+from llguidance import LLMatcher, LLTokenizer
 from transformers import AutoTokenizer
 
-from vllm.config import StructuredOutputsConfig, VllmConfig
+from vllm.config import DeviceConfig, StructuredOutputsConfig, VllmConfig
 from vllm.config.model import ModelConfig
 from vllm.config.parallel import ParallelConfig
 from vllm.config.speculative import SpeculativeConfig
@@ -17,9 +18,11 @@ from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.structured_output.backend_guidance import (
     GuidanceBackend,
+    GuidanceGrammar,
     process_for_additional_properties,
 )
 from vllm.v1.structured_output.backend_types import StructuredOutputOptions
+from vllm.v1.structured_output.utils import allocate_token_bitmask
 
 TOKENIZER = "openai-community/gpt2"
 
@@ -177,6 +180,61 @@ def test_grammar_bitmask_with_specdec():
         )  # EOS not the final token
         grammar_bitmask(request, prompt[i:])  # EOS not present
         grammar_bitmask(request, prompt[i:] + [tokenizer.eos_token_id])
+
+
+def test_grammar_bitmask_guidance_rollback_keeps_new_branch_mask():
+    grammar_spec = 'start: "a" middle "b" | "x" middle "c"\nmiddle: /[0-9]+/'
+    ll_tokenizer = LLTokenizer("byte")
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(tokenizer=TOKENIZER, skip_tokenizer_init=True),
+        device_config=DeviceConfig(device="cpu"),
+    )
+    vllm_config.speculative_config = SpeculativeConfig(
+        model="[ngram]", num_speculative_tokens=2
+    )
+    manager = StructuredOutputManager(vllm_config)
+    manager._grammar_bitmask = allocate_token_bitmask(
+        vllm_config.scheduler_config.max_num_seqs * 3, ll_tokenizer.vocab_size
+    )
+    request = Request(
+        request_id="guidance-rollback",
+        prompt_token_ids=[],
+        sampling_params=SamplingParams(
+            structured_outputs=StructuredOutputsParams(grammar=grammar_spec)
+        ),
+        pooling_params=None,
+    )
+    assert request.structured_output_request is not None
+    request.structured_output_request.grammar = GuidanceGrammar(
+        ll_matcher=LLMatcher(ll_tokenizer, grammar_spec, log_level=0),
+        ll_tokenizer=ll_tokenizer,
+        vocab_size=ll_tokenizer.vocab_size,
+    )
+
+    def allows(row, token):
+        return bool(int(row[token // 32]) & (1 << (token % 32)))
+
+    try:
+        mask = manager.grammar_bitmask(
+            {request.request_id: request},
+            [request.request_id],
+            {request.request_id: list(b"a1")},
+        )
+        assert mask is not None
+        assert allows(mask[2], ord("b"))
+        assert not allows(mask[2], ord("c"))
+
+        # The discarded draft branch must not leave a stale cached mask on
+        # the live matcher: accepting "x1" now permits "c", not "b".
+        assert manager.accept_tokens(request, list(b"x1"))
+        mask = manager.grammar_bitmask(
+            {request.request_id: request}, [request.request_id], {}
+        )
+        assert mask is not None
+        assert allows(mask[0], ord("c"))
+        assert not allows(mask[0], ord("b"))
+    finally:
+        manager.clear_backend()
 
 
 @pytest.mark.parametrize("async_grammar", [True, False])
