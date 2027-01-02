@@ -302,6 +302,8 @@ class ServerRole:
         self._slow_aborts: set[tuple[str, int]] = set()
         # PollResult.peer_fault, once reported; no new WRITE after that.
         self.peer_fault: str | None = None
+        # Either side disconnected, so the peer may reuse its load destinations.
+        self.disconnected = False
         # True once peer_fault came from _check_stalled_transfers.
         self.transfer_stalled = False
         self._stall_timeout_s = envs.VLLM_P2P_TRANSFER_STALL_TIMEOUT_S
@@ -1319,6 +1321,8 @@ class ServerRole:
         rnd: _OutboundRequestState,
         round_key: int,
     ) -> None:
+        if self.disconnected and self.peer_fault is None:
+            return  # close() fails any remaining store jobs.
         logger.debug(
             "P2PSession %s: NIXL write_blocks CALL kv_request_id=%s "
             "local_idxs=%d remote_idxs=%d",

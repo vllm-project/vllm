@@ -77,6 +77,8 @@ from vllm.v1.kv_offload.tiering.p2p.session.protocol import (
     TYPE_KEY,
     ConnectMsg,
     DisconnectMsg,
+    FetchMsg,
+    LookupMsg,
     TransferDoneMsg,
 )
 from vllm.v1.kv_offload.tiering.p2p.session.server import StoreDrainResult
@@ -3035,6 +3037,43 @@ class TestConnectionDeathMidTransfer:
 
         results = list(mgr_a.get_finished_jobs())
         assert results.count(JobResult(job_id=77, success=False)) == 1
+
+    @pytest.mark.parametrize(
+        "last_msg",
+        [{TYPE_KEY: DisconnectMsg.TYPE}, {TYPE_KEY: LookupMsg.TYPE}],
+        ids=["peer_disconnects", "malformed_so_we_disconnect"],
+    )
+    def test_fetch_read_with_disconnect_starts_no_write(self, last_msg):
+        """The parked store fails at once instead of being written to the peer."""
+        consumer, producer = _build_paired_managers()
+        params = _remote_prefiller_kv_params("B", 2)
+        consumer.on_new_request(_req_context(params, req_id="req-1"))
+        for mgr in (producer, consumer, producer):
+            list(mgr.get_finished_jobs())
+        producer.submit_store(
+            _job_metadata(
+                job_id=77,
+                keys=[OffloadKey(b"k1")],
+                chunk_ids=[0],
+                kv_params=_remote_decoder_kv_params("req-1"),
+            )
+        )
+        writes = []
+        producer._data.write_blocks = lambda *args: writes.append(args)
+        conn = consumer._sessions["B:2"]._conn
+        assert conn is not None
+        conn.send(
+            {
+                TYPE_KEY: FetchMsg.TYPE,
+                FetchMsg.ROUND_SEQ: 0,
+                FetchMsg.KV_REQUEST_ID: "req-1",
+                FetchMsg.KEYS: [b"k1"],
+                FetchMsg.BLOCK_INDEXES: [0],
+            }
+        )
+        conn.send(last_msg)
+        assert list(producer.get_finished_jobs()) == [JobResult(77, success=False)]
+        assert not writes
 
 
 # ---------------------------------------------------------------------------

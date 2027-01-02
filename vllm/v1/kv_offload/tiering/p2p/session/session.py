@@ -361,6 +361,12 @@ class P2PSession:
         messages = self._conn.recv()
         if messages:
             self._last_activity_at = time.monotonic()
+        # Fetches buffered ahead of a DisconnectMsg must not start a WRITE.
+        if any(
+            isinstance(msg, dict) and msg.get(TYPE_KEY) == DisconnectMsg.TYPE
+            for msg in messages
+        ):
+            self._server.disconnected = True
         for msg in messages:
             self._on_message(msg)
 
@@ -580,6 +586,7 @@ class P2PSession:
         if self._death_reason is None:
             self._death_reason = reason
         self._conn.mark_dead()
+        self._server.disconnected = True
 
     def _dispatch_message(self, msg: dict) -> None:
         msg_type = msg.get(TYPE_KEY) if isinstance(msg, dict) else None

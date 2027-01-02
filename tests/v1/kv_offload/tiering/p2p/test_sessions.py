@@ -4071,6 +4071,17 @@ class TestDisconnect:
         assert not result.new_fetch_ids
         assert session.close().failed_jobs == [8]
 
+    def test_fetch_ahead_of_disconnect_starts_no_write(self):
+        """The fetch matches stored blocks before the DisconnectMsg is handled."""
+        session, conn, transport = _make_session()
+        _activate(session, conn)
+        session.add_stored_blocks("req-1", [OffloadKey(b"key")], [3], 1)
+        _fetch(conn, "req-1", [b"key"], [7])
+        conn.enqueue({TYPE_KEY: DisconnectMsg.TYPE})
+        assert not session.poll().stores
+        assert not transport._transfers
+        assert session.close().stores == [StoreResult(1, success=False)]
+
     @pytest.mark.parametrize("peer_first", [False, True])
     def test_local_protocol_fault_rejects_buffered_success(self, peer_first):
         session, conn, _ = _make_session()
