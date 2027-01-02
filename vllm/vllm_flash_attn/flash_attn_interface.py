@@ -371,8 +371,20 @@ def flash_attn_varlen_func(
             )
         if s_aux is not None:
             raise NotImplementedError("FA2 does not support s_aux")
-        if num_splits > 1:
-            raise NotImplementedError("FA2 does not support num_splits > 1")
+        if num_splits > 1 and not (
+            # Matches seqlenq_ngroups_swapped in csrc/flash_attn/flash_api.cpp.
+            max_seqlen_q == 1
+            and q.shape[-2] > k.shape[-2]
+            and real_window_size[0] < 0
+            and real_window_size[1] < 0
+            and dropout_p == 0.0
+            and q.shape[-1] % 8 == 0
+            and alibi_slopes is None
+        ):
+            raise NotImplementedError(
+                "FA2 supports num_splits > 1 only for 1-token GQA decode "
+                "without sliding window, dropout, or ALiBi"
+            )
         if mask_mod is not None:
             raise NotImplementedError("FA2 does not support mask_mod")
         if aux_tensors is not None:

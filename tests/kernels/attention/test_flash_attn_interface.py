@@ -85,3 +85,30 @@ def test_fa4_descale_layout(
             torch.testing.assert_close(actual, original, rtol=0, atol=0)
             if original.stride(1) == 1:
                 assert actual is original
+
+
+def test_fa2_num_splits_gt1(flash_attn_interface, monkeypatch):
+    fwd = Mock(side_effect=lambda q, *a: (torch.empty_like(q), None))
+    fake_c = ModuleType("_vllm_fa2_C")
+    fake_c.varlen_fwd = fwd  # type: ignore[attr-defined]
+    monkeypatch.setattr(torch.ops, "_vllm_fa2_C", fake_c, raising=False)
+    i32, bf16 = torch.int32, torch.bfloat16
+    cu, sk = torch.tensor([0, 1, 2], dtype=i32), torch.tensor([4, 4], dtype=i32)
+    bt = torch.tensor([[0, 1], [2, 3]], dtype=i32)
+    base = dict(max_seqlen_q=1, cu_seqlens_q=cu, max_seqlen_k=16384, seqused_k=sk)
+    base |= dict(causal=True, num_splits=8, fa_version=2)
+
+    def _call(nq=16, hd=128, paged=True, **ex):
+        q = torch.empty(2, nq, hd, dtype=bf16)
+        kv = torch.empty((4, 16, 2, hd) if paged else (8, 2, hd), dtype=bf16)
+        kw = {**base, "block_table": bt if paged else None, **ex}
+        flash_attn_interface.flash_attn_varlen_func(q, kv, kv, **kw)
+
+    for paged in (True, False):
+        _call(paged=paged)
+        assert fwd.call_args.args[-2] == 8
+    bad = ({"max_seqlen_q": 2}, {"nq": 2}, {"window_size": [128, 0]})
+    bad += ({"dropout_p": 0.1}, {"hd": 60}, {"alibi_slopes": torch.zeros(16)})
+    for kw in bad:
+        with pytest.raises(NotImplementedError, match="num_splits > 1"):
+            _call(**kw)
