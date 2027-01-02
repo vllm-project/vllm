@@ -21,14 +21,57 @@ def merge_attn_states(
     prefill_tokens_with_context: int | None = None,
     output_scale: torch.Tensor | None = None,
 ) -> None:
+    if output.ndim != 3 or prefix_output.ndim != 3 or suffix_output.ndim != 3:
+        raise ValueError(
+            "output, prefix_output, and suffix_output must be 3D tensors, "
+            f"got shapes {tuple(output.shape)}, {tuple(prefix_output.shape)}, "
+            f"and {tuple(suffix_output.shape)}"
+        )
+    if prefix_output.shape != output.shape or suffix_output.shape != output.shape:
+        raise ValueError(
+            "output, prefix_output, and suffix_output must have matching shapes, "
+            f"got {tuple(output.shape)}, {tuple(prefix_output.shape)}, "
+            f"and {tuple(suffix_output.shape)}"
+        )
+    if suffix_output.dtype != prefix_output.dtype:
+        raise ValueError(
+            f"suffix_output dtype ({suffix_output.dtype}) must match "
+            f"prefix_output dtype ({prefix_output.dtype})"
+        )
+    if output_scale is None:
+        if output.dtype != prefix_output.dtype:
+            raise ValueError(
+                f"output dtype ({output.dtype}) must match prefix_output dtype "
+                f"({prefix_output.dtype}) when output_scale is not set"
+            )
+    elif output.dtype not in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
+        raise ValueError(
+            f"output must be FP8 when output_scale is provided, got {output.dtype}"
+        )
+    if (
+        output.stride(2) != 1
+        or prefix_output.stride(2) != 1
+        or suffix_output.stride(2) != 1
+    ):
+        raise ValueError(
+            "merge_attn_states requires contiguous last dimension (stride(2) == 1), "
+            f"got output={output.stride(2)}, prefix={prefix_output.stride(2)}, "
+            f"suffix={suffix_output.stride(2)}"
+        )
+
     num_tokens = output.shape[0]
     num_query_heads = output.shape[1]
     head_size = output.shape[2]
     padded_head_size = triton.next_power_of_2(head_size)
-    # We assume the output stride on num_head is not always as same as the
-    # `suffix_output` and `prefix_output`, as them might be padded by the
-    # attention backend.
+    # Use actual token and head strides for output, prefix_output, and
+    # suffix_output so non-contiguous views (e.g. head-sliced, token-sliced,
+    # padded, or transposed buffers) are indexed safely without overwriting
+    # adjacent slices.
+    prefix_token_stride = prefix_output.stride(0)
     prefix_head_stride = prefix_output.stride(1)
+    suffix_token_stride = suffix_output.stride(0)
+    suffix_head_stride = suffix_output.stride(1)
+    output_token_stride = output.stride(0)
     output_head_stride = output.stride(1)
     # lse tensors are [NUM_HEADS, NUM_TOKENS] but may be non-contiguous views
     # (e.g. a transpose of a backend's [NUM_TOKENS, NUM_HEADS] output), so index
@@ -52,7 +95,11 @@ def merge_attn_states(
         prefix_lse,
         suffix_output,
         suffix_lse,
+        prefix_token_stride,
         prefix_head_stride,
+        suffix_token_stride,
+        suffix_head_stride,
+        output_token_stride,
         output_head_stride,
         prefix_lse_head_stride,
         prefix_lse_token_stride,
@@ -77,7 +124,11 @@ def merge_attn_states_kernel(
     prefix_lse,  # [NUM_HEADS, NUM_TOKENS]
     suffix_output,  # [NUM_TOKENS, NUM_HEADS, HEAD_SIZE]
     suffix_lse,  # [NUM_HEADS, NUM_TOKENS]
+    prefix_token_stride,
     prefix_head_stride,
+    suffix_token_stride,
+    suffix_head_stride,
+    output_token_stride,
     output_head_stride,
     prefix_lse_head_stride,
     prefix_lse_token_stride,
@@ -94,9 +145,8 @@ def merge_attn_states_kernel(
     FP8_MIN: tl.constexpr = float8_info.min,
     FP8_MAX: tl.constexpr = float8_info.max,
 ):
-    token_idx = tl.program_id(0)
-    head_idx = tl.program_id(1)
-    num_heads = tl.num_programs(1)
+    token_idx = tl.program_id(0).to(tl.int64)
+    head_idx = tl.program_id(1).to(tl.int64)
 
     prefix_mask = token_idx < prefill_tokens_with_context
 
@@ -121,8 +171,8 @@ def merge_attn_states_kernel(
 
         s_out = tl.load(
             suffix_output
-            + token_idx * num_heads * prefix_head_stride
-            + head_idx * prefix_head_stride
+            + token_idx * suffix_token_stride
+            + head_idx * suffix_head_stride
             + head_arange,
             mask=head_mask,
         )
@@ -134,7 +184,7 @@ def merge_attn_states_kernel(
 
         tl.store(
             output
-            + token_idx * num_heads * output_head_stride
+            + token_idx * output_token_stride
             + head_idx * output_head_stride
             + head_arange,
             s_out,
@@ -185,15 +235,15 @@ def merge_attn_states_kernel(
 
     p_out = tl.load(
         prefix_output
-        + token_idx * num_heads * prefix_head_stride
+        + token_idx * prefix_token_stride
         + head_idx * prefix_head_stride
         + head_arange,
         mask=head_mask,
     )
     s_out = tl.load(
         suffix_output
-        + token_idx * num_heads * prefix_head_stride
-        + head_idx * prefix_head_stride
+        + token_idx * suffix_token_stride
+        + head_idx * suffix_head_stride
         + head_arange,
         mask=head_mask,
     )
@@ -215,7 +265,7 @@ def merge_attn_states_kernel(
 
     tl.store(
         output
-        + token_idx * num_heads * output_head_stride
+        + token_idx * output_token_stride
         + head_idx * output_head_stride
         + head_arange,
         out,
