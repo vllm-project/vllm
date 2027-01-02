@@ -1081,6 +1081,37 @@ def test_kimi_image_pcp_matches_unpartitioned(vllm_runner, image_assets, archite
             )
             pcp_results.append(cold_result)
 
+            # The cold run just cached the first image. Keep the text and image
+            # dimensions fixed so the placeholder IDs alone cannot distinguish them.
+            other_prompt = TextPrompt(
+                prompt=prompt["prompt"],
+                multi_modal_data={
+                    "image": image_assets[1].pil_image.resize(image.size)
+                },
+            )
+            other = runner.llm.generate(other_prompt, sampling)[0]
+            assert other.prompt_token_ids == output.prompt_token_ids
+            assert other.num_cached_tokens is not None
+            image_start = output.prompt_token_ids.index(media_token_id)
+            assert 0 <= other.num_cached_tokens <= image_start
+
+            assert runner.llm.reset_prefix_cache()
+            other_cold = runner.llm.generate(other_prompt, sampling)[0]
+            assert other_cold.num_cached_tokens == 0
+            assert other_cold.prompt_token_ids == other.prompt_token_ids
+            other_results: list[TokensTextLogprobs] = []
+            for response in (other_cold, other):
+                seq = response.outputs[0]
+                assert len(seq.token_ids) == sampling.max_tokens
+                other_results.append((list(seq.token_ids), seq.text, seq.logprobs))
+            check_logprobs_close(
+                outputs_0_lst=[other_results[0]],
+                outputs_1_lst=[other_results[1]],
+                name_0=f"PCP{pcp_size} second image cold",
+                name_1=f"PCP{pcp_size} second image after first",
+            )
+            pcp_results.extend(other_results)
+
     check_logprobs_close(
         outputs_0_lst=results[0],
         outputs_1_lst=results[1],
