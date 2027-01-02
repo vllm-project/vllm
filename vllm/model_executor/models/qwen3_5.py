@@ -486,7 +486,9 @@ class Qwen3_5ForConditionalGeneration(
     supports_multimodal_pruning = True
 
     hf_to_vllm_mapper = (
-        Qwen3VLForConditionalGeneration.hf_to_vllm_mapper
+        # Match the nested vision tower before the generic language model prefix.
+        WeightsMapper(orig_to_new_prefix={"model.language_model.visual.": "visual."})
+        | Qwen3VLForConditionalGeneration.hf_to_vllm_mapper
         | WeightsMapper(orig_to_new_prefix={"mtp.": None})
     )
 
