@@ -7,6 +7,7 @@ import glob
 import os
 import time
 from collections.abc import Callable, Generator, Iterable
+from contextlib import ExitStack
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -16,6 +17,7 @@ from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 from vllm.config import ModelConfig, get_current_vllm_config_or_none
 from vllm.config.load import LoadConfig
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.linear import StackedColumnParallelLinear
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.quantization.torchao import torchao_version_at_least
@@ -575,27 +577,28 @@ class DefaultModelLoader(BaseModelLoader):
         self._init_ep_weight_filter(model, model_config)
         self._init_mm_encoder_only_weight_filter(model, model_config)
 
-        loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
+        quantized = model_config.quantization is not None
+        track_weights = self.enable_weights_track
+        if track_weights is None:
+            track_weights = not quantized
 
-        self.counter_after_loading_weights = time.perf_counter()
-        logger.info_once(
-            "Loading weights took %.2f seconds",
-            self.counter_after_loading_weights - self.counter_before_loading_weights,
-        )
-        # We only enable strict check for non-quantized models
-        # that have loaded weights tracking by default.
-        default_enable_weights_track = (
-            model_config.quantization is None and loaded_weights is not None
-        )
-        enable_weights_track = (
-            self.enable_weights_track
-            if self.enable_weights_track is not None
-            else default_enable_weights_track
-        )
-        if enable_weights_track:
-            self.track_weights_loading(
-                model, loaded_weights, quantized=model_config.quantization is not None
+        with ExitStack() as stack:
+            if track_weights and not quantized and model_config.is_moe:
+                for module in model.modules():
+                    if isinstance(module, RoutedExperts):
+                        stack.enter_context(module.track_expert_shards())
+
+            weights = self.get_all_weights(model_config, model)
+            loaded_weights = model.load_weights(weights)
+
+            self.counter_after_loading_weights = time.perf_counter()
+            logger.info_once(
+                "Loading weights took %.2f seconds",
+                self.counter_after_loading_weights
+                - self.counter_before_loading_weights,
             )
+            if track_weights and loaded_weights is not None:
+                self.track_weights_loading(model, loaded_weights, quantized=quantized)
 
     def track_weights_loading(
         self,
@@ -609,6 +612,10 @@ class DefaultModelLoader(BaseModelLoader):
                 if isinstance(module, StackedColumnParallelLinear):
                     weights_to_load.update(
                         f"{name}.{shard_id}" for shard_id in module.pop_missing_shards()
+                    )
+                elif isinstance(module, RoutedExperts):
+                    weights_to_load.update(
+                        module.missing_expert_shards(name, loaded_weights)
                     )
                 # ignore online quantization scales
                 quant_method = getattr(module, "quant_method", None)

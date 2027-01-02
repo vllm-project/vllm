@@ -18,6 +18,13 @@ It'd be better to store the model in a local disk. Additionally, have a look at 
 !!! note
     To isolate the model downloading and loading issue, you can use the `--load-format dummy` argument to skip loading the model weights. This way, you can check if the model downloading and loading is the bottleneck.
 
+## Missing MoE expert weights
+
+When loading an unquantized MoE checkpoint, the default loader can report missing weights such as `model.layers.7.mlp.experts.routed_experts.w13_weight.local_expert_1.w3`.
+For gated experts, `w1`, `w3`, and `w2` identify the gate, up, and down projections, respectively.
+With expert parallelism, `local_expert_1` means slot 1 on the reporting rank. Check the expert placement before looking up the corresponding expert in the checkpoint.
+Verify that the checkpoint shards and index come from the same model revision and include all expected projections.
+
 ## Out of memory
 
 If the model is too large to fit in a single GPU, you will get an out-of-memory (OOM) error. Consider adopting [these options](../configuration/conserving_memory.md) to reduce the memory consumption.

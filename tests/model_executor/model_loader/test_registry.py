@@ -172,6 +172,50 @@ def test_moe_runner_reports_registered_expert_names():
     assert loaded == {"experts.routed_experts.w13_weight"}
 
 
+@pytest.mark.cpu_test
+def test_loader_reports_missing_local_expert_shards(tmp_path, monkeypatch, vllm_runner):
+    from safetensors.torch import load_file, save_file
+    from transformers import OlmoeConfig, OlmoeForCausalLM
+
+    config = OlmoeConfig(
+        vocab_size=128,
+        hidden_size=128,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_experts=4,
+        num_experts_per_tok=2,
+        eos_token_id=2,
+    )
+    OlmoeForCausalLM(config).half().save_pretrained(tmp_path)
+    checkpoint = tmp_path / "model.safetensors"
+    weights = load_file(checkpoint)
+    for proj in ("gate", "up", "down"):
+        del weights[f"model.layers.0.mlp.experts.1.{proj}_proj.weight"]
+    del weights["model.layers.0.mlp.experts.2.up_proj.weight"]
+    for expert in range(config.num_experts):
+        del weights[f"model.layers.1.mlp.experts.{expert}.down_proj.weight"]
+    save_file(weights, checkpoint, metadata={"format": "pt"})
+
+    # Raise the loader error in this process.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    with pytest.raises(ValueError, match="not initialized from checkpoint") as exc:
+        vllm_runner(
+            str(tmp_path),
+            skip_tokenizer_init=True,
+            enforce_eager=True,
+            max_model_len=64,
+        )
+    error = str(exc.value)
+    layer = "model.layers.0.mlp.experts.routed_experts"
+    assert f"{layer}.w13_weight.local_expert_1.w1" in error
+    assert f"{layer}.w13_weight.local_expert_1.w3" in error
+    assert f"{layer}.w2_weight.local_expert_1.w2" in error
+    assert f"{layer}.w13_weight.local_expert_2.w3" in error
+    assert "model.layers.1.mlp.experts.routed_experts.w2_weight" in error
+    assert "local_expert_2.w1" not in error
+
+
 def test_custom_loader_reload_reaches_the_loader_that_loaded_the_model(monkeypatch):
     """`BaseModelLoader.load_model` records the loader, so a loader overriding
     `reload_model` gets the reload of the model it loaded, keeping any state
