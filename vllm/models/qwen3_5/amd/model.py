@@ -401,6 +401,8 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             self.embed_tokens = VocabParallelEmbedding(
                 self.vocab_size,
                 config.hidden_size,
+                quant_config=self.quant_config,
+                prefix=maybe_prefix(prefix, "embed_tokens"),
             )
         else:
             self.embed_tokens = PPMissingLayer()
