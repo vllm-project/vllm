@@ -304,6 +304,106 @@ _PARSER_TOOLS = [
 ]
 
 
+def _glimmer_call(name: str, arguments: str = "", end: str = "</atem:invoke>") -> str:
+    return f' to={name}<|message|><atem:invoke name="{name}">{arguments}{end}'
+
+
+_CITY = '<atem:parameter name="city">{}</atem:parameter>'
+_NEXT_MESSAGE = "<|eom|><|start|>assistant"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "server",
+    [
+        [
+            "--enable-auto-tool-choice",
+            "--tool-call-parser",
+            "muse_glimmer",
+            "--reasoning-parser",
+            "muse_glimmer",
+        ]
+    ],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    ("messages", "whole", "tool_choice", "cities", "content"),
+    [
+        # Both calls arrive in one delta.
+        (
+            [
+                _glimmer_call("get_weather", _CITY.format("Paris")),
+                _glimmer_call("get_weather", _CITY.format("Rome")),
+            ],
+            True,
+            "auto",
+            ["Paris", "Rome"],
+            "",
+        ),
+        # Text and calls arrive in one delta. The text must appear once.
+        (
+            [
+                _glimmer_call("get_weather", _CITY.format("Paris")),
+                " to=commentary<|message|>Checking Rome too.",
+                _glimmer_call("get_weather", _CITY.format("Rome")),
+            ],
+            True,
+            "auto",
+            ["Paris", "Rome"],
+            "Checking Rome too.",
+        ),
+        # The first call never closes, so the next one must not complete it.
+        (
+            [
+                _glimmer_call("get_time", end=""),
+                _glimmer_call("get_weather", _CITY.format("Paris")),
+            ],
+            False,
+            "auto",
+            ["Paris"],
+            "",
+        ),
+        # The model also calls a tool that the client did not choose.
+        (
+            [
+                _glimmer_call("get_time"),
+                _glimmer_call("get_weather", _CITY.format("Paris")),
+            ],
+            False,
+            {"type": "function", "function": {"name": "get_weather"}},
+            ["Paris"],
+            "",
+        ),
+    ],
+    ids=["parallel", "text_between", "unclosed", "named"],
+)
+async def test_glimmer_tool_calls(
+    client, tokenizer, messages, whole, tool_choice, cities, content
+):
+    ids = tokenizer.encode(_NEXT_MESSAGE.join(messages), add_special_tokens=False)
+    prompt_ids = (await _render_chat(client))["token_ids"]
+    streamed = await stream_chat_derender(
+        client,
+        ids,
+        [len(ids)] if whole else [1] * len(ids),
+        {
+            "model": MODEL_NAME,
+            "messages": [{"role": "user", "content": "Hello"}],
+            "tools": [
+                *_PARSER_TOOLS,
+                {"type": "function", "function": {"name": "get_time"}},
+            ],
+            "tool_choice": tool_choice,
+        },
+        len(prompt_ids),
+        prompt_ids,
+    )
+    assert (streamed["content"] or "") == content
+    assert [
+        (call["name"], json.loads(call["arguments"])) for call in streamed["tool_calls"]
+    ] == [("get_weather", {"city": city}) for city in cities]
+
+
 @pytest.fixture(scope="module")
 def parser_server():
     args = [
