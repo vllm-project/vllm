@@ -806,6 +806,14 @@ class FlashInferBackend(AttentionBackend):
         return True
 
     @classmethod
+    def supports_logits_soft_cap(cls, attn_type: str = "decoder") -> bool:
+        vllm_config = get_current_vllm_config_or_none()
+        return (
+            vllm_config is None
+            or vllm_config.attention_config.flashinfer_paged_backend != "cake"
+        )
+
+    @classmethod
     def supports_mm_prefix(cls) -> bool:
         return _native_mm_prefix(get_current_vllm_config_or_none())
 
@@ -928,6 +936,10 @@ class CakeBackend(FlashInferBackend):
     @staticmethod
     def get_name() -> str:
         return "CAKE"
+
+    @classmethod
+    def supports_logits_soft_cap(cls, attn_type: str = "decoder") -> bool:
+        return False
 
 
 @dataclass(slots=True)
@@ -2572,6 +2584,10 @@ class FlashInferImpl(AttentionImpl):
             raise ValueError(
                 "--attention-backend CAKE needs an SM100-family GPU; FlashInfer's "
                 "Cake FMHA kernels replace only its trtllm-gen calls."
+            )
+        if self._paged_backend == "cake" and logits_soft_cap:
+            raise NotImplementedError(
+                "--attention-backend CAKE does not support logits_soft_cap."
             )
 
         # Allocated eagerly to stay out of CUDA-graph capture; DCP all-gathers

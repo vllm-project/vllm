@@ -16,7 +16,7 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
     subclass_attention_backend,
 )
-from vllm.v1.attention.selector import get_attn_backend
+from vllm.v1.attention.selector import get_attn_backend, has_valid_logits_soft_cap
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
 logger = init_logger(__name__)
@@ -108,6 +108,9 @@ class EncoderOnlyAttention(Attention):
                 dtype,
                 kv_cache_dtype,
                 attn_type=AttentionType.ENCODER_ONLY,
+                has_logits_soft_cap=has_valid_logits_soft_cap(
+                    kwargs.get("logits_soft_cap")
+                ),
             )
         else:
             _warn_given_attn_backend(attn_backend)

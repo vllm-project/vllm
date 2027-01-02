@@ -290,6 +290,10 @@ class RocmRdnaAttentionBackend(TritonAttentionBackend):
         return False
 
     @classmethod
+    def supports_logits_soft_cap(cls, attn_type: str = "decoder") -> bool:
+        return False
+
+    @classmethod
     def supports_non_causal(cls) -> bool:
         return False
 

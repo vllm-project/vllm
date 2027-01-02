@@ -1238,6 +1238,8 @@ class AiterFlashAttentionImpl(AttentionImpl):
         else:
             self.sliding_window = (sliding_window - 1, 0)
         self.kv_cache_dtype = kv_cache_dtype
+        if logits_soft_cap:
+            raise NotImplementedError("ROCM_AITER_FA does not support logits_soft_cap.")
         if logits_soft_cap is None:
             # In flash-attn, setting logits_soft_cap as 0 means no soft cap.
             logits_soft_cap = 0.0

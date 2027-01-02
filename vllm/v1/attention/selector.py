@@ -42,6 +42,7 @@ class AttentionSelectorConfig(NamedTuple):
     use_dcp: bool = False
     use_rswa: bool = False
     use_hisparse: bool = False
+    has_logits_soft_cap: bool = False
 
     def __repr__(self):
         return (
@@ -63,7 +64,8 @@ class AttentionSelectorConfig(NamedTuple):
             f"use_pcp={self.use_pcp}, "
             f"use_dcp={self.use_dcp}, "
             f"use_rswa={self.use_rswa}, "
-            f"use_hisparse={self.use_hisparse})"
+            f"use_hisparse={self.use_hisparse}, "
+            f"has_logits_soft_cap={self.has_logits_soft_cap})"
         )
 
 
@@ -108,6 +110,12 @@ def get_attn_spec_kind(
     return KVCacheSpecKind.FULL_ATTENTION
 
 
+def has_valid_logits_soft_cap(logits_soft_cap: float | None) -> bool:
+    if logits_soft_cap is not None and not (logits_soft_cap >= 0):
+        raise ValueError(f"logits_soft_cap must be non-negative, got {logits_soft_cap}")
+    return bool(logits_soft_cap)
+
+
 def get_attn_backend(
     head_size: int,
     dtype: torch.dtype,
@@ -120,6 +128,8 @@ def get_attn_backend(
     attn_type: str | None = None,
     num_heads: int | None = None,
     has_sliding_window: bool = False,
+    use_non_causal: bool = False,
+    has_logits_soft_cap: bool = False,
 ) -> type[AttentionBackend]:
     """Selects which attention backend to use and lazily imports it."""
     if kv_cache_dtype is not None:
@@ -175,7 +185,7 @@ def get_attn_backend(
         use_per_head_quant_scales=use_per_head_quant_scales,
         attn_type=attn_type,
         has_sliding_window=has_sliding_window,
-        use_non_causal=vllm_config.attention_config.use_non_causal,
+        use_non_causal=(use_non_causal or vllm_config.attention_config.use_non_causal),
         use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
         use_kv_connector=use_kv_connector,
         use_pcp=use_pcp,
@@ -188,6 +198,7 @@ def get_attn_backend(
         use_hisparse=(
             use_sparse and vllm_config.attention_config.hisparse_config is not None
         ),
+        has_logits_soft_cap=has_logits_soft_cap,
     )
 
     # A per-KV-group override (keyed by KVCacheSpecKind) takes precedence over

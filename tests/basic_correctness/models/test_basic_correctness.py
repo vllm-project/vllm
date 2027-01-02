@@ -21,7 +21,7 @@ from ...conftest import HfRunner, VllmRunner
 from ...models.utils import check_outputs_equal
 from ...utils import multi_gpu_test
 
-ATTN_BACKEND = ["ROCM_ATTN"] if current_platform.is_rocm() else ["FLASH_ATTN"]
+ATTN_BACKEND = ["auto"] if current_platform.is_rocm() else ["FLASH_ATTN"]
 
 MODELS = [
     "vllm/tiny-random-Gemma2ForCausalLM",

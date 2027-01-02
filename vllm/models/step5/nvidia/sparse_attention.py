@@ -966,6 +966,10 @@ class Step5SplitKVFlashAttentionBackend(FlashAttentionBackend):
     def get_impl_cls() -> type[FlashAttentionImpl]:
         return Step5SplitKVFlashAttentionImpl
 
+    @classmethod
+    def supports_logits_soft_cap(cls, attn_type: str = "decoder") -> bool:
+        return False
+
     @staticmethod
     def get_builder_cls():
         config = get_current_vllm_config_or_none()

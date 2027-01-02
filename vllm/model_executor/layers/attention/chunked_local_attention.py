@@ -18,7 +18,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.utils import (
     make_local_attention_virtual_batches,
 )
-from vllm.v1.attention.selector import get_attn_backend
+from vllm.v1.attention.selector import get_attn_backend, has_valid_logits_soft_cap
 from vllm.v1.core.single_type_kv_cache_manager import ChunkedLocalAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -92,6 +92,7 @@ class ChunkedLocalAttention(Attention):
         quant_config: QuantizationConfig | None = None,
         kv_sharing_target_layer_name: str | None = None,
         prefix: str = "",
+        **kwargs,
     ):
         self.attention_chunk_size = attention_chunk_size
         dtype = torch.get_default_dtype()
@@ -100,7 +101,14 @@ class ChunkedLocalAttention(Attention):
         else:
             kv_cache_dtype = "auto"
 
-        underlying_attn_backend = get_attn_backend(head_size, dtype, kv_cache_dtype)
+        underlying_attn_backend = get_attn_backend(
+            head_size,
+            dtype,
+            kv_cache_dtype,
+            has_logits_soft_cap=has_valid_logits_soft_cap(
+                kwargs.get("logits_soft_cap")
+            ),
+        )
         attn_backend = create_chunked_local_attention_backend(
             underlying_attn_backend, attention_chunk_size
         )
@@ -116,6 +124,7 @@ class ChunkedLocalAttention(Attention):
             prefix=prefix,
             kv_sharing_target_layer_name=kv_sharing_target_layer_name,
             attn_backend=attn_backend,
+            **kwargs,
         )
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:

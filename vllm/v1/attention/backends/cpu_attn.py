@@ -16,7 +16,6 @@ from vllm.config import (
     get_current_vllm_config,
     get_layers_from_vllm_config,
 )
-from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.v1.attention.backend import (
@@ -41,8 +40,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayout,
     is_quantized_kv_cache,
 )
-
-logger = init_logger(__name__)
 
 # (head_size, head_size_v) pairs compiled for x86; keep in sync with
 # HEAD_DIM_PAIRS in csrc/cpu/generate_cpu_attn_dispatch.py.
@@ -103,6 +100,10 @@ class CPUAttentionBackend(AttentionBackend):
 
     @classmethod
     def supports_sliding_window(cls) -> bool:
+        return True
+
+    @classmethod
+    def supports_logits_soft_cap(cls, attn_type: str = AttentionType.DECODER) -> bool:
         return True
 
     @classmethod
@@ -324,14 +325,6 @@ class CPUAttentionBackendImpl(AttentionImpl):
         self.num_heads = num_heads
         self.head_size = head_size
         self.scale = float(scale)
-        if logits_soft_cap is not None and attn_type in (
-            AttentionType.ENCODER,
-            AttentionType.ENCODER_ONLY,
-        ):
-            logger.warning_once(
-                "CPU_ATTN does not support logits softcap for"
-                " ENCODER and ENCODER_ONLY, outputs may be slightly off"
-            )
         if logits_soft_cap is None:
             logits_soft_cap = 0
         self.logits_soft_cap = logits_soft_cap
@@ -356,7 +349,7 @@ class CPUAttentionBackendImpl(AttentionImpl):
             )
 
         vllm_config = get_current_vllm_config()
-        self.use_zentorch_sdpa = should_use_zentorch_sdpa(
+        self.use_zentorch_sdpa = not self.logits_soft_cap and should_use_zentorch_sdpa(
             attn_type,
             vllm_config.model_config.dtype,
         )

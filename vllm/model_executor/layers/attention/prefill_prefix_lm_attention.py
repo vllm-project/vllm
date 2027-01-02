@@ -8,7 +8,7 @@ from vllm.model_executor.layers.attention.encoder_only_attention import (
     create_encoder_only_attention_backend,
 )
 from vllm.v1.attention.backend import AttentionType
-from vllm.v1.attention.selector import get_attn_backend
+from vllm.v1.attention.selector import get_attn_backend, has_valid_logits_soft_cap
 
 
 class PrefillPrefixLMAttention(Attention):
@@ -48,6 +48,10 @@ class PrefillPrefixLMAttention(Attention):
             dtype,
             kv_cache_dtype,
             attn_type=AttentionType.DECODER,
+            use_non_causal=True,
+            has_logits_soft_cap=has_valid_logits_soft_cap(
+                kwargs.get("logits_soft_cap")
+            ),
         )
 
         attn_backend = create_encoder_only_attention_backend(underlying_attn_backend)

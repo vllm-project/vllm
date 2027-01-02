@@ -216,6 +216,10 @@ class AttentionBackend(ABC):
         return False
 
     @classmethod
+    def supports_logits_soft_cap(cls, attn_type: str = AttentionType.DECODER) -> bool:
+        return False
+
+    @classmethod
     def supports_rswa(cls) -> bool:
         return False
 
@@ -327,6 +331,7 @@ class AttentionBackend(ABC):
         use_dcp: bool = False,
         use_rswa: bool = False,
         use_hisparse: bool = False,
+        has_logits_soft_cap: bool = False,
     ) -> list[str]:
         invalid_reasons = []
         if not cls.supports_head_size(head_size):
@@ -361,6 +366,13 @@ class AttentionBackend(ABC):
             invalid_reasons.append(f"attention type {attn_type} not supported")
         if has_sliding_window and not cls.supports_sliding_window():
             invalid_reasons.append("sliding window not supported")
+        if has_logits_soft_cap and not cls.supports_logits_soft_cap(attn_type):
+            if attn_type == AttentionType.DECODER:
+                invalid_reasons.append("logits_soft_cap not supported")
+            else:
+                invalid_reasons.append(
+                    f"logits_soft_cap not supported for attention type {attn_type}"
+                )
         if use_rswa and not cls.supports_rswa():
             invalid_reasons.append("R-SWA not supported")
         if use_non_causal and not cls.supports_non_causal():
