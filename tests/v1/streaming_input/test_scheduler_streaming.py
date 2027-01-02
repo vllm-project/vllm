@@ -13,7 +13,7 @@ import torch
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
 from tests.v1.core.utils import create_scheduler as create_async_scheduler
 from tests.v1.core.utils import create_scheduler as create_spec_scheduler
-from tests.v1.core.utils import new_kv_cache_group
+from tests.v1.core.utils import mamba_layer, new_kv_cache_group
 from vllm.config import DeviceConfig, VllmConfig
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
@@ -32,6 +32,7 @@ from vllm.v1.engine import EngineCoreOutput, FinishReason
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    MambaSpec,
 )
 from vllm.v1.outputs import DraftTokenIds, LogprobsLists, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
@@ -756,6 +757,87 @@ def test_next_chunk_fully_computed_after_stop_on_accepted_draft(async_scheduling
 
     assert list(session.prompt_token_ids) == [1, 2, 3, 10, 7, 8]
     assert output.num_scheduled_tokens["session"] == 2
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("enable_prefix_caching", [False, True])
+@pytest.mark.parametrize(
+    ("draft_token_ids", "sampled_token_ids", "resets"),
+    [
+        # Both drafts are accepted and the bonus token stops the turn.
+        ([11, 12], [11, 12, STOP_TOKEN], True),
+        # The second accepted draft stops the turn; the bonus token is trimmed.
+        ([11, STOP_TOKEN], [11, STOP_TOKEN, 13], True),
+        # Every draft is rejected. The state after the frontier is still in a
+        # speculative state slot (in the next block's when the drafts cross a
+        # block boundary).
+        ([11, 12], [STOP_TOKEN], True),
+        # No drafts: the turn stops on a plain decode step.
+        ([], [STOP_TOKEN], False),
+    ],
+    ids=["bonus_stop", "draft_stop", "all_rejected", "no_drafts"],
+)
+def test_mamba_session_recomputes_tail_after_stop_on_verify_step(
+    async_scheduling, enable_prefix_caching, draft_token_ids, sampled_token_ids, resets
+):
+    """A verify step leaves the Mamba state after each verified position in a
+    speculative state slot, and a stop can trim some of those positions. So a
+    session turn that stops on a verify step must not resume from the resident
+    state: the session drops its blocks and recomputes from its prefix cache
+    hit."""
+    block_size = 16
+    scheduler = create_spec_scheduler(
+        num_speculative_tokens=2,
+        async_scheduling=async_scheduling,
+        speculative_method="ngram_gpu" if async_scheduling else None,
+        enable_prefix_caching=enable_prefix_caching,
+        block_size=block_size,
+        mamba_layer_config=mamba_layer(
+            MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,)),
+            enable_prefix_caching=enable_prefix_caching,
+        ),
+    )
+    init_none_hash(sha256)
+    session = Request(
+        request_id="session",
+        prompt_token_ids=list(range(1, 21)),
+        sampling_params=SamplingParams(stop_token_ids=[STOP_TOKEN], max_tokens=16),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(block_size, sha256),
+        resumable=True,
+    )
+    scheduler.add_request(session)
+    while session.num_output_tokens == 0:
+        output = scheduler.schedule()
+        sampled = [10] if session.num_computed_tokens >= session.num_tokens else []
+        scheduler.update_from_output(output, _model_output("session", sampled))
+    scheduler.update_draft_token_ids(DraftTokenIds(["session"], [draft_token_ids]))
+    scheduler.update_from_output(
+        scheduler.schedule(), _model_output("session", sampled_token_ids)
+    )
+    assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+    frontier = session.num_tokens - 1
+    block_ids = scheduler.kv_cache_manager.get_block_ids("session")
+
+    if resets:
+        assert session.num_computed_tokens == 0
+        assert "session" in scheduler.reset_preempted_req_ids
+        assert not any(block_ids)
+    else:
+        assert session.num_computed_tokens == frontier
+        assert "session" not in scheduler.reset_preempted_req_ids
+        assert all(block_ids)
+
+    scheduler.add_request(DummyRequest("session", prompt_token_ids=[7, 8]))
+    output = scheduler.schedule()
+    [new_req] = output.scheduled_new_reqs
+    if not resets:
+        assert new_req.num_computed_tokens == frontier
+    elif enable_prefix_caching:
+        # The first block's state was cached when the prefill crossed it.
+        assert new_req.num_computed_tokens == block_size
+    else:
+        assert new_req.num_computed_tokens == 0
 
 
 @pytest.mark.parametrize("chunk_queued_before_stop", [False, True])
