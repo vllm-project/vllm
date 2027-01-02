@@ -156,6 +156,40 @@ class InputProcessor:
         )
         params.watermarking = watermarking
 
+    def _validate_copula_params(
+        self, params: SamplingParams, watermarking: bool
+    ) -> None:
+        unsupported = (
+            (self.speculative_config is not None, "speculative decoding"),
+            (
+                self.vllm_config.parallel_config.pipeline_parallel_size > 1,
+                "pipeline parallelism",
+            ),
+            (params.structured_outputs is not None, "structured outputs"),
+            (params.trace_decode_token_ids is not None, "trace replay"),
+            (self.model_config.return_sampling_mask, "return_sampling_mask"),
+            (self.model_config.is_diffusion, "diffusion models"),
+            (watermarking, "watermarking"),
+            (self.vllm_config.kv_transfer_config is not None, "KV transfer connectors"),
+            (
+                self.vllm_config.aux_output_config.enable_return_routed_experts,
+                "enable_return_routed_experts",
+            ),
+            (
+                params.logprobs is not None
+                or params.prompt_logprobs is not None
+                or params.logprob_token_ids is not None,
+                "logprobs",
+            ),
+        )
+        for cond, feature in unsupported:
+            if cond:
+                raise VLLMValidationError(
+                    f"copula_mode='independent' is not supported with {feature}.",
+                    parameter="copula_mode",
+                    value=params.copula_mode,
+                )
+
     def _validate_params(
         self,
         params: SamplingParams | PoolingParams,
@@ -238,6 +272,8 @@ class InputProcessor:
             # Resolved last so that feature gates above report the missing
             # feature rather than its incompatibility with watermarking.
             watermarking = self.resolve_watermarking(params)
+            if params.copula_mode != "off" and params.n > 1:
+                self._validate_copula_params(params, watermarking)
         elif isinstance(params, PoolingParams):
             supported_pooling_tasks = [
                 task for task in supported_tasks if task in POOLING_TASKS

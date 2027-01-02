@@ -334,6 +334,7 @@ class LLMEngine:
 
         # Fan out child requests (for n>1).
         parent_req = ParentRequest(request)
+        child_requests: list[EngineCoreRequest] = []
         for idx in range(n):
             request_id, child_params = parent_req.get_child_info(idx)
             child_request = request if idx == n - 1 else copy(request)
@@ -344,6 +345,11 @@ class LLMEngine:
             self.output_processor.add_request(
                 child_request, prompt_text, parent_req, idx
             )
+            child_requests.append(child_request)
+
+        if isinstance(params, SamplingParams) and params.copula_mode == "independent":
+            child_requests = [parent_req.make_copula_leader_request(child_requests)]
+        for child_request in child_requests:
             # Add the request to EngineCore.
             self.engine_core.add_request(child_request)
 

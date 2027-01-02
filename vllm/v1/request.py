@@ -85,6 +85,7 @@ class Request:
         abort_immediately: bool = False,
         kv_hints: KvHintsEnvelope | None = None,
         block_hashes: list["BlockHash"] | None = None,
+        copula_lanes: list[tuple[str, int]] | None = None,
     ) -> None:
         self.request_id = request_id
         self.client_index = client_index
@@ -265,6 +266,9 @@ class Request:
         # the scheduler so the connector's request_finished hook runs.
         self.abort_immediately = abort_immediately
 
+        # Strict-independence Copula follower (req_id, seed) lanes on leader.
+        self.copula_lanes = copula_lanes
+
     @classmethod
     def from_engine_core_request(
         cls,
@@ -294,6 +298,7 @@ class Request:
             reasoning_parser_kwargs=request.reasoning_parser_kwargs,
             abort_immediately=request.abort_immediately,
             block_hashes=block_hashes,
+            copula_lanes=request.copula_lanes,
         )
 
     def append_output_token_ids(

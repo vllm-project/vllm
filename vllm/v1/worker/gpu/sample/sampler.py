@@ -13,6 +13,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejected
 from vllm.v1.worker.gpu.metrics.logits import get_num_nans
 from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
+from vllm.v1.worker.gpu.sample.copula import CopulaSamplerState
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
 from vllm.v1.worker.gpu.sample.logits_processor.interface import (
@@ -97,6 +98,7 @@ class Sampler:
         self.use_xpu_sampler = (
             not return_sampling_mask and not use_fp64_gumbel and xpu_sampler_supported()
         )
+        self.copula_state = CopulaSamplerState()
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
         needs_processing = self.sampling_states.add_request(req_idx, sampling_params)
@@ -153,6 +155,7 @@ class Sampler:
         )
 
         logprobs_dims = self.get_logprobs_dims(idx_mapping_np)
+        copula_plan = self.copula_state.prepare_batch(idx_mapping_np)
 
         sampled, processed_logits = self.sample(
             logits,
@@ -164,12 +167,25 @@ class Sampler:
             expanded_local_pos,
             seq_lens_upper_bound_np,
             return_logprobs=logprobs_dims is not None,
+            disable_fused_sampler=copula_plan is not None,
         )
 
         if self.trace_replay_state is not None:
             # Overwrite sampled tokens with the replay trace up-front so that
             # computed logprobs reflect the real distribution of the forced token.
             self.trace_replay_state.apply_trace(sampled, idx_mapping)
+
+        copula_output = (
+            self.copula_state.sample(
+                processed_logits,
+                copula_plan,
+                self.sampling_states.temperature.gpu,
+                pos,
+                use_fp64=self.use_fp64_gumbel,
+            )
+            if copula_plan is not None
+            else None
+        )
 
         if logprobs_dims is not None:
             num_logprobs, max_per_req_token_ids = logprobs_dims
@@ -224,6 +240,7 @@ class Sampler:
             num_sampled=num_sampled,
             num_rejected=num_rejected,
             sampling_mask_tensors=sampling_mask_tensors,
+            copula_output=copula_output,
         )
         return sampler_output
 
@@ -293,6 +310,7 @@ class Sampler:
         expanded_local_pos: torch.Tensor,
         seq_lens_upper_bound_np: np.ndarray,
         return_logprobs: bool = False,
+        disable_fused_sampler: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         processed_logits = self.apply_sampling_params(
             logits,
@@ -309,10 +327,11 @@ class Sampler:
             expanded_idx_mapping, idx_mapping_np
         )
         # Don't use a fused sampler if no requests use top_k/top_p, if there are
-        # any greedy requests or per-request seeds, or if post-processed
-        # logprobs need to be returned for any requests.
+        # any greedy requests or per-request seeds, if post-processed logprobs
+        # need to be returned, or if Copula needs post-processed logits.
         fused_sampler_eligible = not (
-            (top_k is None and top_p is None)
+            disable_fused_sampler
+            or (top_k is None and top_p is None)
             or (return_logprobs and self.logprobs_mode in PROCESSED_LOGPROBS_MODES)
             or self.sampling_states.any_greedy(idx_mapping_np)
             or self.sampling_states.any_explicit_seed(idx_mapping_np)
