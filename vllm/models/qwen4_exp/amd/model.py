@@ -288,7 +288,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         input_ids: torch.Tensor | None,
         query_start_loc: torch.Tensor | None,
         ngram_context: torch.Tensor | None,
-        return_aux_hidden_state: bool = False,
+        aux_hidden_state_source: str | None = None,
     ) -> (
         tuple[torch.Tensor, torch.Tensor, torch.Tensor]
         | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
@@ -320,7 +320,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
         else:
             hidden_states, block_input, injection = attn_hc.mix(hidden_states)
 
-        captured_aux = block_input if return_aux_hidden_state else None
+        if aux_hidden_state_source == "hc_mix":
+            captured_aux = block_input
+        elif aux_hidden_state_source == "hc_raw":
+            captured_aux = hidden_states
+        else:
+            captured_aux = None
         if self.use_hc_sequence_parallel:
             # Positions retain the full token axis for both text and MRoPE inputs.
             block_input = sp_all_gather(block_input)[: positions.shape[-1]]
@@ -580,9 +585,12 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
             hidden_states = intermediate_tensors["hidden_states"]
 
         full_num_tokens = positions.shape[-1]
-        use_hc_mix = self._aux_hidden_state_source == "hc_mix"
+        aux_source = self._aux_hidden_state_source
+        use_hc_mean = aux_source == "hc_mean"
+        use_hc_mix = aux_source == "hc_mix"
+        use_hc_raw = aux_source == "hc_raw"
         aux_hidden_states: list[torch.Tensor] = []
-        if not use_hc_mix and 0 in self.aux_hidden_state_layers:
+        if use_hc_mean and 0 in self.aux_hidden_state_layers:
             aux_hidden_states.append(self._reduce_hc_aux_hidden(hidden_states))
         block_output = None
         injection = None
@@ -591,7 +599,11 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
             enumerate(self.layers), self.start_layer, self.end_layer
         ):
             last_layer = layer
-            capture_here = use_hc_mix and layer_idx in self.aux_hidden_state_layers
+            capture_source = (
+                aux_source
+                if not use_hc_mean and layer_idx in self.aux_hidden_state_layers
+                else None
+            )
             layer_out = layer(
                 hidden_states=hidden_states,
                 prev_block_output=block_output,
@@ -600,9 +612,9 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
                 input_ids=input_ids,
                 query_start_loc=query_start_loc,
                 ngram_context=ngram_context,
-                return_aux_hidden_state=capture_here,
+                aux_hidden_state_source=capture_source,
             )
-            if capture_here:
+            if capture_source is not None:
                 hidden_states, block_output, injection, aux_state = layer_out
                 aux_hidden_states.append(aux_state)
             else:
@@ -632,7 +644,7 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
                 block_output = None
                 injection = None
                 hidden_states = hidden_states + deepstack_embed
-            if not use_hc_mix and (layer_idx + 1) in self.aux_hidden_state_layers:
+            if use_hc_mean and (layer_idx + 1) in self.aux_hidden_state_layers:
                 if block_output is not None and injection is not None:
                     hidden_states = layer.mlp_hyper_connection.combine(
                         hidden_states, block_output, injection
@@ -660,8 +672,11 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
             )
         else:
             multi_hidden, sample_hidden_states, _ = final_mixer.mix(hidden_states)
-        if use_hc_mix and self.config.num_hidden_layers in self.aux_hidden_state_layers:
-            aux_hidden_states.append(sample_hidden_states)
+        if self.config.num_hidden_layers in self.aux_hidden_state_layers:
+            if use_hc_mix:
+                aux_hidden_states.append(sample_hidden_states)
+            elif use_hc_raw:
+                aux_hidden_states.append(multi_hidden)
         if self.use_hc_sequence_parallel:
             mtp = [multi_hidden] if self._mtp_hidden_buffer is not None else []
             gathered = sp_all_gather_packed(
