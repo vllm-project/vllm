@@ -265,3 +265,71 @@ After the server receives SIGINT or SIGTERM, it accepts each new connection and 
 
 - [openai_realtime_client.py](https://github.com/vllm-project/vllm/tree/main/examples/speech_to_text/realtime/openai_realtime_client.py) - Upload and transcribe an audio file
 - [openai_realtime_microphone_client.py](https://github.com/vllm-project/vllm/tree/main/examples/speech_to_text/realtime/openai_realtime_microphone_client.py) - Gradio demo for live microphone transcription
+
+### Serving Voxtral realtime
+
+`Voxtral-Mini-4B-Realtime-2602` uses a sliding window in every attention layer, so
+the KV cache of a session stops growing once the windows are full. Set them with
+`--hf-overrides`:
+
+| Window | Key | Unit | Default |
+| ------ | --- | ---- | ------- |
+| Text (decoder) | `text_config.sliding_window` | token (80 ms of audio) | 8192 (~11 min) |
+| Audio (encoder) | `audio_config.sliding_window` | frame (20 ms of audio) | 750 (15 s) |
+
+Smaller windows let more sessions fit in the KV cache. With 1024 and 256, a session
+holds 320 MiB, or 224 MiB with `--block-size 16`.
+
+!!! warning
+    Keep the text window at 1024 or more. With 256, a long session can output nothing
+    over real speech for minutes ([#47614](https://github.com/vllm-project/vllm/issues/47614)).
+
+`--max-model-len` caps a session at one text token per 80 ms of audio: about 2 h 55 at
+131072 (the default), 11 min at 8192. The server then sends `transcription.done`, and
+the next `input_audio_buffer.commit` starts without context.
+
+#### Unbounded sessions
+
+`--enable-unbounded-streaming-input` (experimental, off by default) removes this cap:
+
+```bash
+vllm serve mistralai/Voxtral-Mini-4B-Realtime-2602 --tokenizer-mode mistral \
+  --hf-overrides '{"text_config":{"sliding_window":1024},"audio_config":{"sliding_window":256}}' \
+  --max-model-len 2048 --max-num-seqs 8 --disable-prefix-caching \
+  --enable-unbounded-streaming-input
+```
+
+Before a session reaches `--max-model-len`, its positions are shifted down and its
+cached keys re-rotated to match. The context in the window is kept, without a
+re-prefill.
+
+- `--max-model-len` must hold the text window plus 2 KV cache blocks. A block is 512
+  tokens on Voxtral (128 with `--block-size 16`), so the default window of 8192 needs
+  9216. Stay close to this minimum: a larger value needs more KV cache at startup.
+- `--max-num-seqs` is the number of sessions served at once. Keep it under the KV cache
+  size (`Extended KV cache to ... GiB` in the startup log) divided by the KV cache of a
+  session: if more sessions run than fit, all of them stall
+  ([#60137](https://github.com/vllm-project/vllm/issues/60137)).
+- `--unbounded-streaming-input-margin-tokens` sets how many tokens before
+  `--max-model-len` the shift happens (default: half of `max_model_len - text window`).
+  If one input chunk generates more tokens than that, the turn can end early with
+  `finish_reason` `length`.
+- An input chunk over `max_model_len - text window - 1 block` tokens is dropped.
+
+Voxtral sends and generates one token per chunk, so the last two points only concern
+other models.
+
+The flag works for any streaming-input session on a model where every attention layer
+uses a sliding window and plain, Llama 3 or YaRN RoPE. It needs CUDA, prefix caching
+off and a non-quantized KV cache. It does not support KV or encoder cache connectors,
+KV offloading, speculative decoding, pipeline or prefill context parallelism, or the
+Transformers modeling backend. All of this is checked at startup.
+
+The flag does not change the KV cache a session holds, but it lowers what the server
+needs to start. That check covers one worst-case request, which grows with
+`--max-num-batched-tokens` up to `--max-model-len`. With windows of 1024 and 256:
+
+| KV cache needed at startup | `--max-num-batched-tokens 2048` | `4096` |
+| -------------------------- | ------------------------------- | ------ |
+| Without the flag, `--max-model-len 45056` (1 h) | 4.8 GiB | 9.3 GiB |
+| With the flag, `--max-model-len 2048` | 2.4 GiB | 2.4 GiB |
