@@ -62,7 +62,7 @@ Without `snapshot_endpoint`, nothing changes. With it:
   any request other than `snapshot`.
 - Chunks use the live encoding and data-parallel rank. Their stores carry each
   block's tokens, extra keys, lookahead tokens, LoRA, group, locality and
-  ownership, and no `session_id`.
+  ownership, and no `session_id` or `origin`.
 
 ## Load a snapshot and follow live events
 

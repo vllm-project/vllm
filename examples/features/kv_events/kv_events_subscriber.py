@@ -17,6 +17,13 @@ class EventBatch(msgspec.Struct, array_like=True, omit_defaults=True, gc=False):
     events: list[Any]
 
 
+class KVEventOrigin(msgspec.Struct, frozen=True, omit_defaults=True, gc=False):
+    location: str
+    incarnation: int
+    seq: int | None = None
+    withdrawn: bool = False
+
+
 class KVCacheEvent(msgspec.Struct, omit_defaults=True, gc=False, tag=True):
     """Base class for all KV cache-related events."""
 
@@ -47,6 +54,7 @@ class BlockStored(KVCacheEvent):
     locality: str | None = None
     session_id: str | None = None
     lookahead_token_ids: list[list[int]] | None = None
+    origin: KVEventOrigin | None = None
 
 
 class BlockRemoved(KVCacheEvent):
@@ -54,6 +62,7 @@ class BlockRemoved(KVCacheEvent):
     medium: str | None
     group_idx: int | None = None
     locality: str | None = None
+    origin: KVEventOrigin | None = None
 
 
 class AllBlocksCleared(KVCacheEvent):

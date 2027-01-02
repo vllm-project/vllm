@@ -6,7 +6,7 @@ from typing import Any
 import msgspec
 import pytest
 
-from vllm.distributed.kv_events import BlockRemoved, BlockStored
+from vllm.distributed.kv_events import BlockRemoved, BlockStored, KVEventOrigin
 
 # Minimal ExternalBlockHash for testing (bytes are a valid ExternalBlockHash).
 _FAKE_HASH: bytes = b"\xab" * 32
@@ -247,3 +247,40 @@ def test_block_stored_session_id_is_wire_compatible():
     assert (
         msgspec.msgpack.decode(new_payload, type=_PreSessionBlockStored).medium == "GPU"
     )
+
+
+@pytest.mark.parametrize("make_event", [_make_block_stored, _make_block_removed])
+def test_origin_is_optional_on_the_wire(make_event):
+    """Without an origin nothing changes; with one, older consumers skip it."""
+    event = make_event()
+    legacy = _LegacyBlockStored if type(event) is BlockStored else _LegacyBlockRemoved
+    assert "origin" not in msgspec.msgpack.decode(msgspec.msgpack.encode(event))
+
+    origin = KVEventOrigin(location="node-a", incarnation=7, seq=12)
+    payload = msgspec.msgpack.encode(msgspec.structs.replace(event, origin=origin))
+    assert msgspec.msgpack.decode(payload)["origin"] == {
+        "location": "node-a",
+        "incarnation": 7,
+        "seq": 12,
+    }
+    assert msgspec.msgpack.decode(payload, type=type(event)).origin == origin
+    assert msgspec.msgpack.decode(payload, type=legacy).block_hashes == [_FAKE_HASH]
+
+
+@pytest.mark.parametrize("make_event", [_make_block_stored, _make_block_removed])
+def test_event_hash_differs_by_origin(make_event):
+    """Changes with different positions in the cache's log must not be merged."""
+    origin = KVEventOrigin(location="node-a", incarnation=7, seq=12)
+    events = [
+        msgspec.structs.replace(make_event(), origin=value)
+        for value in (
+            None,
+            origin,
+            msgspec.structs.replace(origin, location="node-b"),
+            msgspec.structs.replace(origin, incarnation=8),
+            msgspec.structs.replace(origin, seq=13),
+            msgspec.structs.replace(origin, seq=None, withdrawn=True),
+        )
+    ]
+    assert len({hash(event) for event in events}) == len(events)
+    assert hash(msgspec.structs.replace(make_event(), origin=origin)) == hash(events[1])
