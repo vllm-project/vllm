@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import outlines_core as oc
 import pytest
@@ -94,3 +96,27 @@ class TestOutlinesDiskCache:
 
         assert cache.get("__version__") == "0.2.14"
         assert "key" not in cache
+
+    def test_concurrent_reads_and_writes(self, cache, vocab):
+        """OutlinesBackend compiles grammars on a ThreadPoolExecutor, so
+        concurrent reads/writes on a shared OutlinesDiskCache must not crash
+        SQLite with transaction or API-misuse errors."""
+        num_threads = 8
+        barrier = threading.Barrier(num_threads)
+        indices = [oc.Index("a" if i % 2 == 0 else "b", vocab) for i in range(4)]
+
+        def worker(tid: int) -> None:
+            barrier.wait()
+            for step in range(40):
+                key = f"k_{tid}_{step % 8}"
+                idx = indices[(tid + step) % len(indices)]
+                cache[key] = idx
+                assert key in cache
+                restored = cache.get(key)
+                assert restored is not None
+                assert restored.get_transitions() == idx.get_transitions()
+
+        with ThreadPoolExecutor(max_workers=num_threads) as pool:
+            futures = [pool.submit(worker, tid) for tid in range(num_threads)]
+            for fut in futures:
+                fut.result()

@@ -1,10 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+import outlines_core as oc
 import pytest
+from cachetools import LRUCache
 
 from vllm.exceptions import VLLMValidationError
-from vllm.v1.structured_output.backend_outlines import validate_regex_is_buildable
+from vllm.v1.structured_output.backend_outlines import (
+    OutlinesBackend,
+    validate_regex_is_buildable,
+)
+from vllm.v1.structured_output.utils import OutlinesDiskCache, OutlinesVocabulary
 
 pytestmark = pytest.mark.cpu_test
 
@@ -127,3 +136,35 @@ class TestValidateRegexIsBuildable:
             except VLLMValidationError:
                 ours_ok = False
             assert ours_ok == core_ok
+
+
+@pytest.mark.parametrize("cache_kind", ["lru", "disk"])
+def test_outlines_backend_compile_index_thread_safe(tmp_path, monkeypatch, cache_kind):
+    """Concurrent `_compile_index` calls from StructuredOutputManager's
+    ThreadPoolExecutor must not hit LRUCache TOCTOU KeyError or SQLite races."""
+    from vllm.v1.structured_output import backend_outlines
+
+    vocab = OutlinesVocabulary(oc.Vocabulary(3, {b"a": [0], b"b": [1], b"ab": [2]}))
+    cache = (
+        LRUCache(maxsize=4) if cache_kind == "lru" else OutlinesDiskCache(str(tmp_path))
+    )
+    monkeypatch.setattr(backend_outlines, "get_outlines_vocabulary", lambda _: vocab)
+    monkeypatch.setattr(backend_outlines, "get_outlines_cache", lambda: cache)
+
+    backend = OutlinesBackend(vllm_config=None, tokenizer=None, vocab_size=3)  # type: ignore[arg-type]
+
+    patterns = [f"a{{{i}}}" for i in range(1, 13)]
+    num_threads = 8
+    barrier = threading.Barrier(num_threads)
+
+    def worker(tid: int) -> None:
+        barrier.wait()
+        for step in range(40):
+            pat = patterns[(tid + step) % len(patterns)]
+            idx = backend._compile_index(pat, vocab)
+            assert idx is not None
+
+    with ThreadPoolExecutor(max_workers=num_threads) as pool:
+        futures = [pool.submit(worker, tid) for tid in range(num_threads)]
+        for fut in futures:
+            fut.result()

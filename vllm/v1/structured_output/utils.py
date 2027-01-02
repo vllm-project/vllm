@@ -7,6 +7,7 @@ import importlib.metadata
 import os
 import sqlite3
 import tempfile
+import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from typing import TYPE_CHECKING, TypeVar
@@ -163,22 +164,25 @@ class OutlinesDiskCache:
     def __init__(self, path: str):
         os.makedirs(path, exist_ok=True)
         db_path = os.path.join(path, "outlines_cache.db")
+        self._lock = threading.Lock()
         self._db = sqlite3.connect(db_path, check_same_thread=False)
-        self._db.execute("PRAGMA journal_mode=WAL")
-        self._db.execute(
-            "CREATE TABLE IF NOT EXISTS cache "
-            "(key TEXT PRIMARY KEY, type_tag TEXT NOT NULL, value BLOB NOT NULL)"
-        )
-        self._db.commit()
+        with self._lock, self._db:
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute(
+                "CREATE TABLE IF NOT EXISTS cache "
+                "(key TEXT PRIMARY KEY, type_tag TEXT NOT NULL, value BLOB NOT NULL)"
+            )
 
     def __contains__(self, key: str) -> bool:
-        row = self._db.execute("SELECT 1 FROM cache WHERE key=?", (key,)).fetchone()
+        with self._lock:
+            row = self._db.execute("SELECT 1 FROM cache WHERE key=?", (key,)).fetchone()
         return row is not None
 
     def __getitem__(self, key: str):
-        row = self._db.execute(
-            "SELECT type_tag, value FROM cache WHERE key=?", (key,)
-        ).fetchone()
+        with self._lock:
+            row = self._db.execute(
+                "SELECT type_tag, value FROM cache WHERE key=?", (key,)
+            ).fetchone()
         if row is None:
             raise KeyError(key)
         type_tag, data = row
@@ -193,11 +197,11 @@ class OutlinesDiskCache:
         else:
             type_tag = self._TYPE_INDEX
             data = value.__reduce__()[1][0]
-        self._db.execute(
-            "INSERT OR REPLACE INTO cache (key, type_tag, value) VALUES (?, ?, ?)",
-            (key, type_tag, data),
-        )
-        self._db.commit()
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT OR REPLACE INTO cache (key, type_tag, value) VALUES (?, ?, ?)",
+                (key, type_tag, data),
+            )
 
     def get(self, key: str, default=None):
         try:
@@ -209,8 +213,8 @@ class OutlinesDiskCache:
         self[key] = value
 
     def clear(self):
-        self._db.execute("DELETE FROM cache")
-        self._db.commit()
+        with self._lock, self._db:
+            self._db.execute("DELETE FROM cache")
 
 
 def get_outlines_cache():
