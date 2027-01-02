@@ -588,3 +588,35 @@ def test_topk_without_bias_matches_zero_bias(
             atol=0,
             rtol=0,
         )
+
+
+@pytest.mark.parametrize("scoring_func", ["softmax", "sigmoid"])
+def test_fused_topk_widens_ids_after_aiter_kernel(monkeypatch, scoring_func):
+    """AITER writes int32 ids, so it must not be handed an int64 buffer."""
+    from vllm.model_executor.layers.fused_moe.router import fused_topk_router
+
+    seen = []
+
+    def fake_kernel(weights, ids, token_expert_indices, gating_output, renormalize):
+        seen.append(ids.dtype)
+        ids.copy_(torch.tensor([[0, 1], [2, 3], [3, 0]]))
+        return weights, ids
+
+    monkeypatch.setattr(
+        fused_topk_router.rocm_aiter_ops, "is_fused_moe_enabled", lambda: True
+    )
+    for name in ("dispatch_topk_softmax_func", "dispatch_topk_sigmoid_func"):
+        monkeypatch.setattr(fused_topk_router, name, lambda **_: fake_kernel)
+
+    _, topk_ids, _ = fused_topk_router.fused_topk(
+        hidden_states=torch.zeros(3, 8),
+        gating_output=torch.zeros(3, 4),
+        topk=2,
+        renormalize=False,
+        indices_type=torch.int64,
+        scoring_func=scoring_func,
+    )
+
+    assert seen == [torch.int32]
+    assert topk_ids.dtype == torch.int64
+    assert topk_ids.tolist() == [[0, 1], [2, 3], [3, 0]]
