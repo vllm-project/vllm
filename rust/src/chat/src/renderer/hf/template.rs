@@ -188,8 +188,7 @@ pub fn load_chat_template(template_path: &Path) -> Result<Option<String>> {
         }));
     }
 
-    let template = content.trim().replace("\\n", "\n");
-    Ok(Some(template))
+    Ok(Some(content))
 }
 
 /// Resolve a configured chat template value into a template string.
@@ -623,11 +622,12 @@ mod tests {
     fn test_load_chat_template_from_file_jinja() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("chat_template.jinja");
-        fs::write(&path, "{{ messages }}").unwrap();
+        let content = "\n{{ text | replace('\\n', '\\\\n') }}\n\n";
+        fs::write(&path, content).unwrap();
 
         let template = load_chat_template(&path).unwrap();
 
-        assert_eq!(template.as_deref(), Some("{{ messages }}"));
+        assert_eq!(template.as_deref(), Some(content));
     }
 
     #[test]
