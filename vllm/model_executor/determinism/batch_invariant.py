@@ -745,44 +745,44 @@ def mean_kernel(
     input_stride2,
     output_stride0,
     output_stride1,
-    M,  # size before reduction dim
     N,  # size of reduction dim
     K,  # size after reduction dim
     BLOCK_SIZE: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
 ):
     """Kernel for computing mean along a single dimension.
-    Input is viewed as (M, N, K) where N is the dimension being reduced.
+    Input is viewed as (M, N, K) where N is the dimension being reduced; each
+    program reduces one row's BLOCK_SIZE_K adjacent outputs. M is the grid's
+    first axis. Offsets are int64 so pointers do not wrap past 2**31 elements.
     """
-    # Program ID gives us which output element we're computing
-    pid = tl.program_id(0)
-
-    # Compute output indices
-    m_idx = pid // K
-    k_idx = pid % K
-
-    # Bounds check
-    if m_idx >= M or k_idx >= K:
+    m_idx = tl.program_id(0).to(tl.int64)
+    # k-tiles are split over (grid[1], grid[2]) because gridDim.y caps at 65535.
+    k_tile = tl.program_id(1).to(tl.int64) + tl.program_id(2).to(
+        tl.int64
+    ) * tl.num_programs(1)
+    if k_tile * BLOCK_SIZE_K >= K:
+        # Tail programs when grid_z > 1 have no column to reduce.
         return
+    k_idx = k_tile * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K).to(tl.int64)
+    k_mask = k_idx < K
 
-    # Accumulate sum across reduction dimension
-    acc = 0.0
+    acc = tl.zeros([BLOCK_SIZE_K], dtype=tl.float32)
     for n_start in range(0, N, BLOCK_SIZE):
-        n_offsets = n_start + tl.arange(0, BLOCK_SIZE)
-        mask = n_offsets < N
+        n_offsets = tl.cast(n_start, tl.int64) + tl.arange(0, BLOCK_SIZE).to(tl.int64)
+        mask = (n_offsets < N)[:, None] & k_mask[None, :]
 
-        # Calculate input indices
         input_idx = (
-            m_idx * input_stride0 + n_offsets * input_stride1 + k_idx * input_stride2
+            m_idx * input_stride0
+            + n_offsets[:, None] * input_stride1
+            + k_idx[None, :] * input_stride2
         )
 
-        # Load and accumulate
         vals = tl.load(input_ptr + input_idx, mask=mask, other=0.0)
-        acc += tl.sum(vals)
+        acc += tl.sum(vals, axis=0)
 
-    # Compute mean and store
     mean_val = acc / N
     output_idx = m_idx * output_stride0 + k_idx * output_stride1
-    tl.store(output_ptr + output_idx, mean_val)
+    tl.store(output_ptr + output_idx, mean_val, mask=k_mask)
 
 
 def mean_dim(
@@ -854,9 +854,27 @@ def mean_dim(
     # Reshape output for kernel
     output_2d = output.reshape(M, 1, K).squeeze(1) if keepdim else output.reshape(M, K)
 
-    # Launch kernel
-    grid = (M * K,)
-    BLOCK_SIZE = 1024
+    # Tile the output: one workgroup per output element overruns the grid limit
+    # from 2**24 on HIP. k-tiles are split over (grid[1], grid[2]) because
+    # gridDim.y caps at 65535, so K is not bounded by 64 * 65535. BLOCK_SIZE is
+    # capped so the [BLOCK_SIZE, BLOCK_SIZE_K] fp32 tile stays in registers on
+    # CUDA (255 per thread). Neither BLOCK_SIZE_K nor BLOCK_SIZE may depend on K:
+    # a reduction before the batch axis has K growing with the batch size, so a
+    # K-dependent chunk width would change the FP32 summation order with batch.
+    if dim == input.ndim - 1:
+        # Last-dim reduction: K is structurally 1, so a 1-wide tile keeps the
+        # common case from paying for 64 masked lanes.
+        BLOCK_SIZE_K = 1
+        BLOCK_SIZE = min(1024, max(1, triton.next_power_of_2(N)))
+    else:
+        # K is a product of trailing dims and can be 1, or grow with the batch.
+        BLOCK_SIZE_K = 64
+        BLOCK_SIZE = min(64, max(1, triton.next_power_of_2(N)))
+    k_tiles = triton.cdiv(K, BLOCK_SIZE_K)
+    grid_y = min(k_tiles, 65535)
+    # K == 0 gives no tiles and no launch; keep grid_z defined to avoid cdiv(0, 0).
+    grid_z = triton.cdiv(k_tiles, grid_y) if k_tiles else 1
+    grid = (M, grid_y, grid_z)
 
     mean_kernel[grid](
         input_3d,
@@ -866,10 +884,10 @@ def mean_dim(
         input_3d.stride(2),
         output_2d.stride(0),
         output_2d.stride(1) if output_2d.ndim > 1 else 0,
-        M,
         N,
         K,
         BLOCK_SIZE,
+        BLOCK_SIZE_K,
     )
 
     return output
