@@ -88,6 +88,11 @@ class GroupOffloadConfig(NamedTuple):
             self.manager_cls, RSWAManager
         )
 
+    @property
+    def is_dflash(self) -> bool:
+        """Whether the group uses DFlash sliding-window anchoring."""
+        return issubclass(self.manager_cls, DFlashSlidingWindowManager)
+
     def cache_hit_first_chunk(self, num_tokens: int) -> int | None:
         """First chunk a DFlash hit for `num_tokens` reads; None for other groups."""
         if not self.reaches_from_request_end:

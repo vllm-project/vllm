@@ -13,10 +13,13 @@ SUPPORTED_ACTION_MAJOR_VERSION = "1"
 RETAIN_ACTION_TYPE = "cpu.retain"
 RELEASE_ACTION_TYPE = "cpu.release"
 INVALIDATE_ACTION_TYPE = "cpu.invalidate"
+PREFETCH_ACTION_TYPE = "cpu.prefetch"
 
 DEFAULT_RETENTION_TTL_S = 300.0
 MAX_RETENTION_TTL_S = 3600.0
 MAX_LEASE_ID_LEN = 256
+MAX_PREFETCH_ACTIONS = 4
+MAX_PREFETCH_HASHES = 1024
 
 # Outcomes of `vllm:kv_offload_hint_actions`.
 OUTCOME_APPLIED = "applied"
@@ -28,7 +31,12 @@ OUTCOME_REJECTED = "rejected"
 UNKNOWN_ACTION_TYPE = "cpu.unknown"
 
 _KNOWN_ACTION_TYPES = frozenset(
-    {RETAIN_ACTION_TYPE, RELEASE_ACTION_TYPE, INVALIDATE_ACTION_TYPE}
+    {
+        RETAIN_ACTION_TYPE,
+        RELEASE_ACTION_TYPE,
+        INVALIDATE_ACTION_TYPE,
+        PREFETCH_ACTION_TYPE,
+    }
 )
 
 
@@ -46,12 +54,22 @@ class CPUActions:
     retains: dict[str, float] = field(default_factory=dict)
     # Whether the keys the request stored are dropped when it finishes.
     invalidate_request: bool = False
+    # Block hashes named by `cpu.prefetch` actions, in action order.
+    prefetches: list[tuple[bytes, ...]] = field(default_factory=list)
     # (action_type, outcome) -> count.
     outcomes: dict[tuple[str, str], int] = field(default_factory=dict)
 
     def record(self, action_type: str, outcome: str) -> None:
         key = (_outcome_action_type(action_type), outcome)
         self.outcomes[key] = self.outcomes.get(key, 0) + 1
+
+
+def _parse_prefetch_hashes(block_hashes: list[str]) -> tuple[bytes, ...] | None:
+    """Return the decoded block hashes, or None if any is not hex."""
+    try:
+        return tuple(bytes.fromhex(entry) for entry in block_hashes)
+    except ValueError:
+        return None
 
 
 def parse_cpu_actions(
@@ -64,8 +82,13 @@ def parse_cpu_actions(
     A `cpu.retain` or `cpu.release` without a `lease_id` in its payload falls
     back to `session_id`, and is skipped when neither names a lease. A
     `cpu.retain` without `ttl_s` gets `default_ttl_s`. An invalidate still
-    needs an explicit `lease_id` or `scope`. A release or invalidate drops
-    earlier retains of its lease.
+    needs an explicit `lease_id` or `scope`. A `cpu.prefetch` needs a
+    non-empty `block_hashes` list of hex strings; a valid one is decoded but
+    not counted as applied, since only a tiering manager promotes. At most
+    `MAX_PREFETCH_ACTIONS` prefetches are decoded, each using only its first
+    `MAX_PREFETCH_HASHES` hashes; later actions are ignored and later hashes
+    are cut without decoding them. A release or invalidate drops earlier
+    retains of its lease.
     """
     actions = CPUActions()
     if envelope.protocol_version != KV_HINTS_PROTOCOL_VERSION:
@@ -75,6 +98,7 @@ def parse_cpu_actions(
                 actions.record(action.action_type, OUTCOME_IGNORED)
         return actions
     action_ids: set[str] = set()
+    num_prefetch_actions = 0
     for action in envelope.actions:
         action_type = action.action_type
         if not action_type.startswith("cpu."):
@@ -92,6 +116,41 @@ def parse_cpu_actions(
             actions.record(action_type, OUTCOME_IGNORED)
             continue
         action_ids.add(action.action_id)
+        if action_type == PREFETCH_ACTION_TYPE:
+            num_prefetch_actions += 1
+            if num_prefetch_actions > MAX_PREFETCH_ACTIONS:
+                logger.debug(
+                    "Ignoring %s beyond the %d-action cap",
+                    action_type,
+                    MAX_PREFETCH_ACTIONS,
+                )
+                actions.record(action_type, OUTCOME_IGNORED)
+                continue
+            block_hashes = action.payload.get("block_hashes")
+            if not isinstance(block_hashes, list) or not block_hashes:
+                logger.debug("Rejecting %s without valid block_hashes", action_type)
+                actions.record(action_type, OUTCOME_REJECTED)
+                continue
+            if len(block_hashes) > MAX_PREFETCH_HASHES:
+                logger.debug(
+                    "Cutting %s to its first %d block_hashes",
+                    action_type,
+                    MAX_PREFETCH_HASHES,
+                )
+                block_hashes = block_hashes[:MAX_PREFETCH_HASHES]
+            if not all(isinstance(entry, str) for entry in block_hashes):
+                logger.debug("Rejecting %s without valid block_hashes", action_type)
+                actions.record(action_type, OUTCOME_REJECTED)
+                continue
+            decoded = _parse_prefetch_hashes(block_hashes)
+            if decoded is None:
+                logger.debug("Rejecting %s without valid block_hashes", action_type)
+                actions.record(action_type, OUTCOME_REJECTED)
+                continue
+            # Applied is counted where a manager acts on the hint; the CPU
+            # tier never promotes, so it records only rejections here.
+            actions.prefetches.append(decoded)
+            continue
         if action_type == INVALIDATE_ACTION_TYPE and "scope" in action.payload:
             if action.payload["scope"] != "request" or "lease_id" in action.payload:
                 logger.debug("Rejecting %s with an invalid scope", action_type)

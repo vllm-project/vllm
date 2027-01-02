@@ -3,7 +3,7 @@
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -85,6 +85,9 @@ from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.worker.utils import allocate_kv_cache
+
+if TYPE_CHECKING:
+    from vllm.v1.kv_hints import KvHintsEnvelope
 
 
 def make_kv_cache_group_from_specs(
@@ -532,6 +535,7 @@ class RequestRunner:
         skip_reading_prefix_cache: bool = False,
         req_id: str | None = None,
         resumable: bool = False,
+        kv_hints: "KvHintsEnvelope | None" = None,
     ):
         if req_id is None:
             self.req_id += 1
@@ -550,6 +554,7 @@ class RequestRunner:
             pooling_params=None,
             block_hasher=self._block_hasher,
             resumable=resumable,
+            kv_hints=kv_hints,
         )
         if kv_transfer_params is not None:
             req.kv_transfer_params = kv_transfer_params

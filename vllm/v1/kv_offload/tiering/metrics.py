@@ -9,6 +9,12 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
 from vllm.v1.kv_offload.base import LookupResult, OffloadKey, ReqContext
+from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
+from vllm.v1.kv_offload.cpu.hints import (
+    OUTCOME_APPLIED,
+    OUTCOME_IGNORED,
+    PREFETCH_ACTION_TYPE,
+)
 from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
@@ -42,6 +48,8 @@ class _RequestMetricsState:
     )
     # The reasons that PROMOTION_FAILED_REQUESTS has counted the request for.
     promotion_failures: set[str] = field(default_factory=set)
+    # A prefetch hint's job, which is not a request.
+    is_prefetch_hint: bool = False
 
 
 @dataclass(slots=True)
@@ -77,6 +85,19 @@ class TieringMetricsTracker:
 
     def on_new_request(self, req_context: ReqContext) -> None:
         self._request_states[req_context.req_id] = _RequestMetricsState()
+
+    def on_prefetch_hint_accepted(self, req_context: ReqContext) -> None:
+        self._request_states[req_context.req_id].is_prefetch_hint = True
+        self._stats.increase_counter(
+            CPUOffloadingMetrics.HINT_ACTIONS,
+            labelvalues=(PREFETCH_ACTION_TYPE, OUTCOME_APPLIED),
+        )
+
+    def on_prefetch_hint_ignored(self) -> None:
+        self._stats.increase_counter(
+            CPUOffloadingMetrics.HINT_ACTIONS,
+            labelvalues=(PREFETCH_ACTION_TYPE, OUTCOME_IGNORED),
+        )
 
     def on_request_allocated(self, req_context: ReqContext) -> None:
         state = self._request_states.get(req_context.req_id)
@@ -232,9 +253,14 @@ class TieringMetricsTracker:
 
     def _count_promotion_failure(self, req_context: ReqContext, reason: str) -> None:
         """Count the request once per reason. A caller may ask again for fewer
-        keys, or on a later step. A request that is over no longer counts."""
+        keys, or on a later step. A request that is over no longer counts. A
+        hint never does: the request it precedes counts itself."""
         state = self._request_states.get(req_context.req_id)
-        if state is None or reason in state.promotion_failures:
+        if (
+            state is None
+            or state.is_prefetch_hint
+            or reason in state.promotion_failures
+        ):
             return
         state.promotion_failures.add(reason)
         self._stats.increase_counter(
