@@ -73,6 +73,36 @@ def test_fused_pre_fc_norms_correctness(
 
 @requires_cuda
 @torch.inference_mode()
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_fused_pre_fc_norms_strided_inputs(dtype: torch.dtype):
+    """Inputs whose last dimension is strided, and strided weights, give the
+    same result as their contiguous copies."""
+    set_random_seed(0)
+    num_tokens, hidden_size = 8, 256
+    embeds = torch.randn(num_tokens, hidden_size, dtype=dtype, device="cuda")
+    hidden = torch.randn(num_tokens, hidden_size, dtype=dtype, device="cuda")
+    emb_w = torch.randn(hidden_size, dtype=dtype, device="cuda") * 0.2
+    hid_w = torch.randn(hidden_size, dtype=dtype, device="cuda") * 0.2
+    strided_embeds = torch.empty(
+        num_tokens, 4 * hidden_size, dtype=dtype, device="cuda"
+    )[:, ::4]
+    strided_embeds.copy_(embeds)
+    strided_hidden = hidden.t().contiguous().t()
+    strided_emb_w = torch.empty(2 * hidden_size, dtype=dtype, device="cuda")[::2]
+    strided_emb_w.copy_(emb_w)
+    strided_hid_w = torch.empty(3 * hidden_size, dtype=dtype, device="cuda")[::3]
+    strided_hid_w.copy_(hid_w)
+
+    fused = fused_pre_fc_norms(
+        strided_embeds, strided_hidden, strided_emb_w, strided_hid_w, EPS
+    )
+    ref = fused_pre_fc_norms(embeds, hidden, emb_w, hid_w, EPS)
+
+    torch.testing.assert_close(fused, ref, rtol=0, atol=0)
+
+
+@requires_cuda
+@torch.inference_mode()
 @pytest.mark.parametrize("strided_hidden", [False, True])
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
 @pytest.mark.parametrize("dtype", DTYPES)
