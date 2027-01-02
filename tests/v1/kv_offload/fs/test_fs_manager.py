@@ -340,27 +340,38 @@ def test_single_rank_lookup_ignores_other_ranks(tmp_path):
 
 
 def test_all_ranks_lookup_answers_each_key_alone(tmp_path):
-    """In one batch, each key hits only on its own complete set of files, here
-    at TP=2 with one key missing _r0 and another missing _r1."""
+    """Format each key once per batch and stop building paths at its first miss."""
     root = str(tmp_path)
+    formatted = []
     mapped = []
 
     class RecordingFileMapper(FileMapper):
-        def get_file_names(self, keys, rank):
-            keys = list(keys)
-            mapped.extend((key, rank) for key in keys)
-            return super().get_file_names(keys, rank)
+        def get_file_suffix(self, key):
+            formatted.append(key)
+            return super().get_file_suffix(key)
 
-    r0 = _file_mapper(root, tp_size=2, mapper_cls=RecordingFileMapper)
+        def get_file_names_from_suffixes(self, suffixes, rank, indices):
+            paths = super().get_file_names_from_suffixes(suffixes, rank, indices)
+            mapped.append(paths)
+            return paths
+
+    r0 = _file_mapper(root, tp_size=2)
     r1 = _file_mapper(root, tp_size=2, rank=1)
     only_r1, only_r0, both = _key(1), _key(2), _key(3)
     for mapper, key in [(r1, only_r1), (r0, only_r0), (r0, both), (r1, both)]:
         _write_file(mapper, key)
-    lookup = FsAsyncLookupManager(r0, tier_type="fs", all_ranks=True)
+    recorder = _file_mapper(root, tp_size=2, mapper_cls=RecordingFileMapper)
+    lookup = FsAsyncLookupManager(recorder, tier_type="fs", all_ranks=True)
     try:
         keys = [only_r1, only_r0, both]
         assert list(lookup.batch_lookup(keys)) == [False, False, True]
-        assert (only_r1, 1) not in mapped
+        assert list(lookup.batch_lookup([only_r1])) == [False]
+        assert formatted == keys + [only_r1]
+        assert mapped == [
+            [r0.get_file_name(key) for key in keys],
+            [r1.get_file_name(only_r0), r1.get_file_name(both)],
+            [r0.get_file_name(only_r1)],
+        ]
     finally:
         lookup.shutdown()
 
