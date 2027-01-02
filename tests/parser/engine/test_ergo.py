@@ -134,6 +134,25 @@ def test_schema_coercion_keeps_streamed_arguments_complete(tokenizer, args, expe
     assert calls == [{"name": "f", "arguments": expected}]
 
 
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ('{"path":"a.py","x":5', {"path": "a.py"}),
+        ('{"path":"a.py","x":', {"path": "a.py"}),
+        ('{"path":"a.py","x', {"path": "a.py"}),
+        ('{"x":5,"path":"a.', {"x": 5, "path": "a."}),
+        ('{"path":"a\\u00', {"path": "a"}),
+    ],
+    ids=["number", "separator", "key", "open_string", "partial_escape"],
+)
+def test_truncated_arguments_stream_valid_json(tokenizer, args, expected):
+    ids = _output_ids(tokenizer, 2, 3, f'{{"name":"f","arguments":{args}')
+    request = _request(tools=TOOLS)
+    parser = ErgoParser(tokenizer, request.tools)
+    _, _, calls = _stream(parser, tokenizer, ids, request)
+    assert [json.loads(c["arguments"]) for c in calls] == [expected]
+
+
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize(
     ("prompt_tail", "expected"), [((1,), ("brown", "")), ((1, 2), ("", "brown"))]

@@ -20,9 +20,11 @@ from tests.parser.engine.streaming_helpers import (
     simulate_tool_streaming,
 )
 from vllm.parser.engine.parser_engine import ParserEngine
+from vllm.parser.mimo import MiMoParser
 from vllm.parser.qwen3 import (
     TOOL_CALL_END,
     TOOL_CALL_START,
+    Qwen3Parser,
     qwen3_config,
 )
 
@@ -43,6 +45,147 @@ def parser(mock_tokenizer):
         mock_tokenizer,
         parser_engine_config=qwen3_config(thinking=False),
     )
+
+
+class TestUnclosedParameterFlush:
+    def test_unclosed_parameter_still_streams_valid_json(self, parser, mock_request):
+        """A tool call reopened mid-parameter must still stream parsable JSON.
+
+        The flush re-derives without the open parameter, so it cannot extend
+        the streamed prefix; the prefix has to be closed instead. Fed one
+        character at a time, the worst case for the prefix invariant.
+        """
+        raw = (
+            "<tool_call>\n<function=write_file>\n"
+            "<parameter=path>\nREADME.md\n</parameter>\n"
+            "<parameter=content>\n# Title\n\n"
+            "body text that continues for a while\n\n"
+            # The model reopens a tool call without closing <parameter=content>.
+            "<tool_call>\n<function=write_file>"
+        )
+        results = simulate_tool_streaming(parser, mock_request, list(raw))
+        finish = parser.finish_streaming()
+        if finish is not None:
+            results.append((finish, ""))
+
+        # The reopened call streams as its own tool call, so check each one.
+        per_call: dict[int, str] = {}
+        for delta, _ in results:
+            for tc in (delta.tool_calls if delta else None) or []:
+                if tc.function and tc.function.arguments:
+                    per_call[tc.index] = (
+                        per_call.get(tc.index, "") + tc.function.arguments
+                    )
+        assert per_call, "no arguments were streamed"
+        assert per_call[0].startswith('{"path": "README.md"'), per_call[0][:60]
+        for args in per_call.values():
+            json.loads(args)
+
+    def test_truncated_parameter_still_streams_valid_json(self, parser, mock_request):
+        """The common trigger: generation simply stops inside a parameter."""
+        raw = (
+            "<tool_call>\n<function=write_file>\n"
+            "<parameter=path>\nREADME.md\n</parameter>\n"
+            "<parameter=content>\n# Title\n\n"
+            "body text that stops mid-sen"
+        )
+        results = simulate_tool_streaming(parser, mock_request, list(raw))
+        finish = parser.finish_streaming()
+        if finish is not None:
+            results.append((finish, ""))
+
+        args = collect_tool_arguments(results)
+        assert args, "no arguments were streamed"
+        assert args.startswith('{"path": "README.md"'), args[:60]
+        json.loads(args)
+
+    @pytest.mark.parametrize("parser_cls", [Qwen3Parser, MiMoParser])
+    @pytest.mark.parametrize("cut", range(len("</parameter>")))
+    def test_cut_inside_closing_tag_leaves_no_markup(
+        self, mock_tokenizer, mock_request, parser_cls, cut
+    ):
+        """Generation that stops inside `</parameter>` must not leak the tag."""
+        parser = parser_cls(
+            mock_tokenizer, chat_template_kwargs={"enable_thinking": False}
+        )
+        raw = (
+            "<tool_call><function=run><parameter=command>make -j8"
+            + "</parameter>"[:cut]
+        )
+        results = simulate_tool_streaming(parser, mock_request, list(raw))
+        if (finish := parser.finish_streaming()) is not None:
+            results.append((finish, ""))
+        args = collect_tool_arguments(results)
+        assert json.loads(args) == {"command": "make -j8"}
+
+    @pytest.mark.parametrize("parser_cls", [Qwen3Parser, MiMoParser])
+    @pytest.mark.parametrize("size", [1, 2, 3, 5, 1000])
+    def test_text_like_a_closing_tag_is_kept(
+        self, mock_tokenizer, mock_request, parser_cls, size
+    ):
+        """Only a real value end is markup; `<` and `</par` are also plain text."""
+        value = "a < b </par </ parameters> <\nx"
+        raw = (
+            f"<tool_call><function=run><parameter=command>{value}</parameter>"
+            "</function></tool_call>"
+        )
+        parser = parser_cls(
+            mock_tokenizer, chat_template_kwargs={"enable_thinking": False}
+        )
+        chunks = [raw[i : i + size] for i in range(0, len(raw), size)]
+        results = simulate_tool_streaming(parser, mock_request, chunks)
+        assert json.loads(collect_tool_arguments(results)) == {"command": value}
+
+    @pytest.fixture
+    def tools(self):
+        """A write_file schema whose `count` is an integer."""
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "count": {"type": "integer"},
+                        },
+                    },
+                },
+            }
+        ]
+
+    @pytest.fixture
+    def parser_with_tools(self, mock_tokenizer, tools):
+        """A Qwen3 parser that knows the `tools` schema."""
+        return ParserEngine(
+            mock_tokenizer,
+            tools=tools,
+            parser_engine_config=qwen3_config(thinking=False),
+        )
+
+    def test_truncated_typed_parameter_still_streams_valid_json(
+        self, parser_with_tools, mock_request
+    ):
+        """Truncation inside a schema-typed (non-string) parameter.
+
+        The number cannot stream, so before the fix the prefix ended on the
+        separator, `{"path": "README.md", "count": `, and the flush had no
+        completion for it.
+        """
+        raw = (
+            "<tool_call>\n<function=write_file>\n"
+            "<parameter=path>\nREADME.md\n</parameter>\n"
+            "<parameter=count>\n12"
+        )
+        results = simulate_tool_streaming(parser_with_tools, mock_request, list(raw))
+        finish = parser_with_tools.finish_streaming()
+        if finish is not None:
+            results.append((finish, ""))
+
+        args = collect_tool_arguments(results)
+        assert args, "no arguments were streamed"
+        assert json.loads(args)["path"] == "README.md"
 
 
 class TestNonStreaming:
@@ -1008,7 +1151,7 @@ class TestArgValueExtender:
         extend = _qwen3_arg_value_extender("<parameter=k>")
         assert extend is not None
         deltas = ["\n", 'a"\n', "b", "\n", "</param", "eter>"]
-        expected = ["", 'a\\"', "\\nb", "", "\\n</param", None]
+        expected = ["", 'a\\"', "\\nb", "", "", None]
         assert [extend(d) for d in deltas] == expected
 
     def test_extender_stops_at_split_next_parameter(self):
@@ -1016,7 +1159,7 @@ class TestArgValueExtender:
 
         extend = _qwen3_arg_value_extender("<parameter=k>x")
         assert extend is not None
-        assert [extend(d) for d in ["< para", "meter ="]] == ["< para", None]
+        assert [extend(d) for d in ["< para", "meter ="]] == ["", None]
 
     @pytest.mark.parametrize(
         "raw_args",

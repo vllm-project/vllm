@@ -43,7 +43,11 @@ from vllm.parser.inkling import (
     inkling_config,
 )
 from vllm.parser.parser_manager import ParserManager
-from vllm.parser.utils import JsonMemberScan, extract_json_member_object
+from vllm.parser.utils import (
+    JsonMemberScan,
+    extract_json_member_object,
+    partial_escape_start,
+)
 from vllm.sampling_params import SamplingParams
 from vllm.v1.structured_output.backend_xgrammar import validate_xgrammar_grammar
 
@@ -171,12 +175,14 @@ def _collect_reasoning(results) -> str:
     return "".join(d.reasoning for d, _ in results if d and d.reasoning)
 
 
-def _function_tool(name: str = "get_weather") -> ChatCompletionToolsParam:
+def _function_tool(
+    name: str = "get_weather", properties: dict | None = None
+) -> ChatCompletionToolsParam:
     """A real function-tool definition, as a request would carry it."""
     return ChatCompletionToolsParam(
         function=FunctionDefinition(
             name=name,
-            parameters={"type": "object", "properties": {}},
+            parameters={"type": "object", "properties": properties or {}},
         ),
     )
 
@@ -398,8 +404,41 @@ class TestIncrementalArgScan:
             assert span == expected
             if span:
                 assert ParserEngine._safe_arg_prefix_tail(
-                    span, scan.last_colon, scan.last_key, None
+                    span, scan.last_colon, scan.last_comma, scan.last_key, None
                 ) == ParserEngine._safe_arg_prefix(span)
+
+    @pytest.mark.parametrize(
+        "text, held",
+        [
+            ("ab", ""),
+            ("ab\\", "\\"),
+            ("ab\\\\", ""),
+            ("ab\\\\\\", "\\"),
+            ("ab\\n", ""),
+            ("ab\\u", "\\u"),
+            ("ab\\u12a", "\\u12a"),
+            ("ab\\u12ab", ""),
+            ("ab\\\\u12", ""),
+            ("ab\\uzz", ""),
+        ],
+    )
+    def test_partial_escape_start(self, text, held):
+        assert text[partial_escape_start(text) :] == held
+
+    def test_open_string_never_streams_part_of_an_escape(
+        self, mock_tokenizer, mock_request
+    ):
+        """Text appended to an open string is held back while an escape is open."""
+        args = '{"s":"a\\"b\\\\c\\u00e9 d\\n"}'
+        text = f'{TOOL_JSON}{{"name":"f","args":{args}}}{END_MESSAGE}'
+        results = _stream(InklingParser(mock_tokenizer), mock_request, text, 1)
+        streamed = ""
+        for delta, _ in results:
+            for call in (delta.tool_calls if delta else None) or []:
+                if call.function and call.function.arguments:
+                    streamed += call.function.arguments
+                    assert streamed == args or json.loads(streamed + '"}')
+        assert streamed == args
 
     def test_string_value_extends_from_its_opening_quote(self):
         scan = JsonMemberScan("args")
@@ -697,6 +736,72 @@ class TestStreaming:
         assert indexed[1]["name"] == "b"
         assert json.loads(indexed[0]["args"]) == {"i": 1}
         assert json.loads(indexed[1]["args"]) == {"i": 2}
+
+
+class TestTruncatedArgsFlush:
+    """Generation that stops inside the args object must still stream valid JSON.
+
+    A dangling key, separator, partial literal, partial escape or number that ends
+    at the cut is dropped, and the span is closed after its last complete value.
+    """
+
+    @pytest.mark.parametrize(
+        "args, expected",
+        [
+            ('{"s": "hello", "n": 4', {"s": "hello"}),
+            ('{"s": "hello", "n": 4 ', {"s": "hello", "n": 4}),
+            ('{"s": "hello", "n": ', {"s": "hello"}),
+            ('{"s": "hello", "xs": [1, 2', {"s": "hello", "xs": [1]}),
+            ('{"s": "hello", "n', {"s": "hello"}),
+            ('{"s": "hello", "n"', {"s": "hello"}),
+            ('{"s": "hello", ', {"s": "hello"}),
+            ('{"s": "hello", "ok": tr', {"s": "hello"}),
+            ('{"s": "hello", "n": -', {"s": "hello"}),
+            ('{"s": "hello \\u00e', {"s": "hello "}),
+            ('{"s": "hello \\', {"s": "hello "}),
+            ('{"n": 42, ', {"n": 42}),
+            ('{"n": 42, "ok": tr', {"n": 42}),
+            ('{"n": 42, "s": "hello", "ok": tr', {"n": 42, "s": "hello"}),
+            ('{"n": tr', {}),
+            ('{"s":"a","n":"42","ok":tr', {"s": "a", "n": "42"}),
+        ],
+        ids=[
+            "number",
+            "finished_number",
+            "separator",
+            "array",
+            "key",
+            "after_key",
+            "comma",
+            "literal",
+            "sign",
+            "unicode_escape",
+            "lone_backslash",
+            "comma_after_number",
+            "literal_after_number",
+            "literal_after_string_after_number",
+            "first_value",
+            "streamed_value_stays_uncoerced",
+        ],
+    )
+    @pytest.mark.parametrize("end", ["", END_MESSAGE], ids=["eos", "end_message"])
+    def test_truncated_args_still_stream_valid_json(
+        self, mock_tokenizer, mock_request, args, expected, end
+    ):
+        """EOS, or a block end, inside the part of the args that could not stream."""
+        tool = _function_tool(
+            "f",
+            {
+                "s": {"type": "string"},
+                "n": {"type": "integer"},
+                "xs": {"type": "array", "items": {"type": "integer"}},
+                "ok": {"type": "boolean"},
+            },
+        )
+        parser = InklingParser(mock_tokenizer, [tool])
+        text = f'{TOOL_JSON}{{"name":"f","args":{args}{end}'
+        results = _stream(parser, mock_request, text, 1)
+        assert json.loads(collect_tool_arguments(results)) == expected
 
 
 class TestPromptSeededState:

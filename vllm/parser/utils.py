@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING
 
@@ -70,6 +71,7 @@ def count_history_tool_calls(
 
 
 _JSON_WS = " \t\r\n"
+_HEX_DIGITS = "0123456789abcdefABCDEF"
 
 
 def scan_json_object_end(raw: str, start: int) -> int | None:
@@ -100,6 +102,89 @@ def scan_json_object_end(raw: str, start: int) -> int | None:
             if depth == 0:
                 return i + 1
     return None
+
+
+def partial_escape_start(text: str) -> int:
+    """Return the index where an unfinished JSON escape (`\\` or `\\u12`) at the
+    end of string content *text* starts, or `len(text)` when there is none."""
+    start = text.rfind("\\", max(0, len(text) - 5))
+    if start < 0:
+        return len(text)
+    rest = text[start + 1 :]
+    if rest and (rest[0] != "u" or rest[1:].strip(_HEX_DIGITS)):
+        return len(text)
+    # A backslash that is itself escaped starts nothing.
+    run = start
+    while run > 0 and text[run - 1] == "\\":
+        run -= 1
+    return len(text) if (start - run) % 2 else start
+
+
+def close_truncated_json(text: str) -> str | None:
+    """Close a JSON object or array that was cut off.
+
+    Completed values are kept, and so is the text of an open string value. A
+    trailing key without a value, a separator, and a partial literal or escape
+    are dropped, and so is a number that ends at the cut: `12` may be the start
+    of `1200`. Returns `None` when *text* is not cut off, or when it does not
+    parse even after closing.
+    """
+    try:
+        json.loads(text)
+        return None
+    except (ValueError, RecursionError):
+        pass
+    closers: list[str] = []
+    cut = 0  # End of the text to keep; `closers` always matches it.
+    scalar = -1  # Start of an open number or literal.
+    is_value = in_string = escape = False
+    for i, ch in enumerate(text):
+        if escape:
+            escape = False
+        elif in_string:
+            if ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+                if is_value:
+                    cut = i + 1
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            closers.append("}" if ch == "{" else "]")
+            is_value = ch == "["
+            cut = i + 1
+        elif ch in "}]":
+            if not closers:
+                return None
+            closers.pop()
+            scalar, cut = -1, i + 1
+        elif ch == ":":
+            is_value = True
+        elif ch == ",":
+            is_value = closers[-1:] == ["]"]
+            scalar, cut = -1, i
+        elif scalar < 0 and is_value and ch not in _JSON_WS:
+            scalar = i
+    if not closers:
+        return None
+    if in_string and is_value:
+        cut = partial_escape_start(text)
+    elif scalar >= 0 and (
+        text[-1] in _JSON_WS or text[scalar:] in ("true", "false", "null")
+    ):
+        try:
+            json.loads(text[scalar:])
+            cut = len(text)
+        except ValueError:
+            pass
+    closed = text[:cut] + ('"' if in_string and is_value else "")
+    closed += "".join(reversed(closers))
+    try:
+        json.loads(closed)
+    except (ValueError, RecursionError):
+        return None
+    return closed
 
 
 def extract_json_member_object(raw: str, key: str) -> str | None:
@@ -212,7 +297,7 @@ class JsonMemberScan:
     def __init__(self, key: str) -> None:
         self.key = key
         self.parts_seen = self.pos = self.depth = self.obj_depth = 0
-        self.value_start = self.end = self.last_colon = -1
+        self.value_start = self.end = self.last_colon = self.last_comma = -1
         self.in_string = self.escape = self.after_colon = False
         self.error = self.in_value = False
         self.str_parts: list[str] | None = None
@@ -274,6 +359,8 @@ class JsonMemberScan:
                     if self.in_value:
                         self.last_colon = i - self.value_start
                         self.last_key, self.pending_key = self.pending_key, None
+                    else:
+                        self.last_comma = i - self.value_start
             if self.str_parts is not None:
                 self.str_parts.append(ch)
 

@@ -41,6 +41,7 @@ from vllm.parser.engine.parser_engine_config import (
 from vllm.parser.glm47_moe import glm47_moe_config
 from vllm.parser.parser_manager import ParserManager
 from vllm.parser.qwen3 import Qwen3Parser
+from vllm.parser.utils import close_truncated_json
 
 # ── Shared test configs ──────────────────────────────────────────────
 
@@ -1862,29 +1863,96 @@ class TestArgValueExtender:
 
 
 class TestSafeArgPrefix:
-    """Unit tests for ParserEngine._safe_arg_prefix."""
+    """Unit tests for ParserEngine._safe_arg_prefix.
+
+    A trailing value that cannot stream (non-string, or a string for a key the
+    schema may coerce) is withheld together with its `"key": ` separator:
+    the flush can drop an unfinished parameter, and a prefix ending on the
+    separator then has no valid completion.
+    """
 
     @pytest.mark.parametrize(
         "json_str, expected",
         [
-            ('{"a": 1}', '{"a": '),
-            ('{"a": 1, "b": 2}', '{"a": 1, "b": '),
+            ('{"a": 1}', ""),
+            ('{"a": 1, "b": 2}', '{"a": 1'),
             ('{"a": "hello", "b": "world"}', '{"a": "hello", "b": "world'),
-            ('{"obj": {"x": 1}, "b": 2}', '{"obj": {"x": 1}, "b": '),
-            ('{"url": "http://x:80", "b": 1}', '{"url": "http://x:80", "b": '),
-            ('{"a": 1', '{"a": '),
+            ('{"obj": {"x": 1}, "b": 2}', '{"obj": {"x": 1}'),
+            ('{"url": "http://x:80", "b": 1}', '{"url": "http://x:80"'),
+            ('{"a": 1', ""),
             ("{}", ""),
             ("{", ""),
             ("", ""),
-            ('{"k":1}', '{"k":'),
-            ('{"k": 1, "v":2}', '{"k": 1, "v":'),
+            ('{"k":1}', ""),
+            ('{"k": 1, "v":2}', '{"k": 1'),
             ('{"k":"value"}', '{"k":"value'),
             ('{"k":"unterminated', '{"k":"unterminated'),
             (r'{"k":"escaped \" quote"}', r'{"k":"escaped \" quote'),
+            # A complete trailing value followed by a separator is kept whole.
+            ('{"a": "x", "b": 2, ', '{"a": "x", "b": 2'),
+            # Unfinished containers are withheld with their key.
+            ('{"a": "x", "obj": {"b": ', '{"a": "x"'),
+            ('{"a": "x", "items": [1, ', '{"a": "x"'),
+            # A streamed string never ends inside an escape sequence.
+            ('{"t": "ab\\', '{"t": "ab'),
+            ('{"t": "ab\\u12', '{"t": "ab'),
+            ('{"t": "ab\\u12ab', '{"t": "ab\\u12ab'),
+            ('{"t": "ab\\n', '{"t": "ab\\n'),
         ],
     )
     def test_safe_arg_prefix(self, json_str, expected):
+        """Each partial argument string maps to its streamable prefix."""
         assert ParserEngine._safe_arg_prefix(json_str)[0] == expected
+
+    def test_schema_typed_trailing_string_is_withheld_with_its_key(self):
+        """A string value for a key the schema may coerce is withheld with its key."""
+        json_str = '{"path": "README.md", "count": "1'
+        assert (
+            ParserEngine._safe_arg_prefix(json_str, {"path"})[0]
+            == '{"path": "README.md"'
+        )
+
+
+class TestCloseTruncatedJson:
+    """Unit tests for `close_truncated_json`."""
+
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ('{"a": "x', '{"a": "x"}'),
+            ('{"a": [', '{"a": []}'),
+            ('{"a": {"b": "x', '{"a": {"b": "x"}}'),
+            ('{"a": [{"b": 1}, {"b": true', '{"a": [{"b": 1}, {"b": true}]}'),
+            # A number that ends at the cut may be missing digits.
+            ('{"a": "x", "n": 4', '{"a": "x"}'),
+            ('{"a": [{"b": 1}, {"b": 2', '{"a": [{"b": 1}, {}]}'),
+            ('{"a": [1, 2', '{"a": [1]}'),
+            ('{"a": "x", "n": 4\n', '{"a": "x", "n": 4\n}'),
+            # A key without a value is dropped with its separator, at any depth.
+            ('{"count": ', "{}"),
+            ('{"a": "x", "b": ', '{"a": "x"}'),
+            ('{"a": "x", "b', '{"a": "x"}'),
+            ('{"a": {"b": 1, "c": ', '{"a": {"b": 1}}'),
+            ('{"a": "x", "items": [1, ', '{"a": "x", "items": [1]}'),
+            ('{"a": 1, ', '{"a": 1}'),
+            # Partial literals and escapes are dropped, not guessed.
+            ('{"a": 1, "flag": tr', '{"a": 1}'),
+            ('{"a": [1, -', '{"a": [1]}'),
+            ('{"t": "ab\\', '{"t": "ab"}'),
+            ('{"t": "ab\\u12', '{"t": "ab"}'),
+            ('{"t": "ab\\\\', '{"t": "ab\\\\"}'),
+            ('{"t": ["}", "b\\"', '{"t": ["}", "b\\""]}'),
+            # Not cut off, or not JSON at all.
+            ("", None),
+            ('{"a": 1}', None),
+            ('{"a": bad}', None),
+            ('{"a": bad, "b": "x', None),
+        ],
+    )
+    def test_close_truncated_json(self, text, expected):
+        assert close_truncated_json(text) == expected
+        if expected is not None:
+            json.loads(expected)
 
 
 # ── Coercion instability regression tests ────────────────────────

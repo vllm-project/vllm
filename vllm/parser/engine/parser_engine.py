@@ -30,7 +30,11 @@ from vllm.parser.engine.parser_engine_config import (
     ParserState,
 )
 from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
-from vllm.parser.utils import JsonMemberScan
+from vllm.parser.utils import (
+    JsonMemberScan,
+    close_truncated_json,
+    partial_escape_start,
+)
 from vllm.renderers.chat_utils import get_tool_call_id_type, make_tool_call_id
 from vllm.tool_parsers.utils import (
     coerce_to_schema_type,
@@ -71,6 +75,7 @@ class ToolCallSlot:
         "_streamed_joined",
         "extend_open_value",
         "open_value_streams",
+        "held_escape",
         "_name_window",
         "_name_parts_seen",
         "_json_name",
@@ -89,6 +94,8 @@ class ToolCallSlot:
         self._streamed_joined: str | None = ""
         self.extend_open_value: ArgValueExtender | None = None
         self.open_value_streams: bool = False
+        # An unfinished escape of the open string, not streamed yet.
+        self.held_escape: str = ""
         self._name_window = ""
         self._name_parts_seen = 0
         self._json_name: str | None = None
@@ -420,6 +427,7 @@ class ParserEngine(Parser):
         as a closed JSON string.
         """
         last_colon = -1
+        last_comma = -1
         last_key: str | None = None
         pending_key: str | None = None
         in_string = False
@@ -449,28 +457,35 @@ class ParserEngine(Parser):
                 last_colon = i
                 last_key = pending_key
                 pending_key = None
+            elif c == "," and depth == 1:
+                last_comma = i
         return ParserEngine._safe_arg_prefix_tail(
-            json_str, last_colon, last_key, string_keys
+            json_str, last_colon, last_comma, last_key, string_keys
         )
 
     @staticmethod
     def _safe_arg_prefix_tail(
         json_str: str,
         last_colon: int,
+        last_comma: int,
         last_key: str | None,
         string_keys: set[str] | None,
     ) -> tuple[str, bool]:
-        """`_safe_arg_prefix` given the index and key of the last top-level
-        colon of *json_str*."""
+        """`_safe_arg_prefix` given the indexes of the last top-level colon
+        and comma of *json_str* and the key of that colon."""
         if last_colon < 0:
             return "", False
         end = last_colon + 1
         while end < len(json_str) and json_str[end] in (" ", "\t", "\n", "\r"):
             end += 1
-        if end >= len(json_str) or json_str[end] != '"':
-            return json_str[:end], False
-        if string_keys is not None and last_key not in string_keys:
-            return json_str[:end], False
+        if (
+            end >= len(json_str)
+            or json_str[end] != '"'
+            or (string_keys is not None and last_key not in string_keys)
+        ):
+            # The trailing value cannot stream: stop after the last complete
+            # value so the prefix never ends on a dangling `"key": `.
+            return (json_str[:last_comma] if last_comma >= 0 else ""), False
 
         escape = False
         for i in range(end + 1, len(json_str)):
@@ -483,7 +498,8 @@ class ParserEngine(Parser):
                 continue
             if c == '"':
                 return json_str[:i], True
-        return json_str, True
+        # Never end on a partial escape: `\u12` has no valid completion.
+        return json_str[: partial_escape_start(json_str)], True
 
     @staticmethod
     def _streamable_string_keys(properties: dict) -> set[str] | None:
@@ -1188,7 +1204,11 @@ class ParserEngine(Parser):
         scan = slot.arg_scan
         if scan is not None and current_json is scan.last_span:
             return self._safe_arg_prefix_tail(
-                current_json, scan.last_colon, scan.last_key, slot.string_keys
+                current_json,
+                scan.last_colon,
+                scan.last_comma,
+                scan.last_key,
+                slot.string_keys,
             )
         return self._safe_arg_prefix(current_json, slot.string_keys)
 
@@ -1220,6 +1240,11 @@ class ParserEngine(Parser):
             diff = slot.extend_open_value(raw_delta)
             if diff is not None:
                 if not diff or not slot.open_value_streams:
+                    return None
+                diff = slot.held_escape + diff
+                cut = partial_escape_start(diff)
+                diff, slot.held_escape = diff[:cut], diff[cut:]
+                if not diff:
                     return None
                 slot.append_streamed(diff)
                 return diff
@@ -1261,9 +1286,12 @@ class ParserEngine(Parser):
             # Deltas that only extend the open value skip the conversion above.
             slot.extend_open_value = self._new_value_extender(slot)
             slot.open_value_streams = value_streams
+            rest = current_json[len(safe_json) :]
+            slot.held_escape = rest if rest.startswith("\\") else ""
         return safe_json[len(prev) :] or None
 
     def _flush_arg_converter(self, idx: int) -> str | None:
+        """Return the argument text still owed to the client when tool `idx` ends."""
         converter = self._arg_converter
         if converter is None:
             return None
@@ -1273,19 +1301,20 @@ class ParserEngine(Parser):
             final_json = converter(slot.args, False)
         except (json.JSONDecodeError, ValueError, TypeError):
             logger.debug("arg converter failed (flush): %s", slot.args[:80])
-            return None
-
-        if final_json:
-            final_json = self._fix_arg_types(final_json, slot.name, slot.streamed_json)
+            final_json = ""
 
         prev = slot.streamed_json
-        if final_json and len(final_json) > len(prev):
-            if prev and not final_json.startswith(prev):
-                return None
-            diff = final_json[len(prev) :]
-            slot.streamed_json = final_json
-            return diff
-        return None
+        if final_json:
+            # A verbatim converter (inkling) returns a cut-off span as is.
+            final_json = close_truncated_json(final_json) or final_json
+            final_json = self._fix_arg_types(final_json, slot.name, prev)
+        if not final_json.startswith(prev):
+            # E.g. the converter dropped a parameter the model left open.
+            final_json = close_truncated_json(prev) or prev
+        if len(final_json) <= len(prev):
+            return None
+        slot.streamed_json = final_json
+        return final_json[len(prev) :]
 
     _NAME_RE = re.compile(r'"name"\s*:\s*"([^"]*)"')
 
