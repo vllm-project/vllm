@@ -358,3 +358,51 @@ def test_real_hf_renderer_ids_equal_without_cache(monkeypatch):
     finally:
         for r in renderers:
             r.shutdown()
+
+
+def test_real_hf_online_chat_uses_the_cache(monkeypatch):
+    """The online chat path renders the template to text (`tokenize=False`)
+    and tokenizes it afterwards. For a generic `hf`-mode model (Qwen3) that
+    tokenization reaches the prefix token cache once per turn, and every turn
+    gets the same ids as with the cache off. Reported by RyanJHamby in #71502.
+    """
+    monkeypatch.setattr(ptc, "MIN_CHARS", 1)
+    monkeypatch.setattr(ptc, "VERIFY_FIRST", 0)  # compare the cache path itself
+    tok = get_tokenizer(QWEN)
+    renderers = [
+        HfRenderer(
+            VllmConfig(
+                model_config=ModelConfig(QWEN, renderer_prefix_token_cache_tokens=cap),
+                device_config=DeviceConfig(device="cpu"),
+            ),
+            tok,
+        )
+        for cap in (CAP, 0)
+    ]
+    cache = renderers[0]._prefix_token_cache
+    assert cache is not None and not renderers[0].tokenize_in_chat_template
+    lookups: list[int] = []
+    real = cache.encode
+
+    def counting(text: str) -> list[int]:
+        lookups.append(len(text))
+        return real(text)
+
+    cache.encode = counting
+    params = ChatParams(chat_template_kwargs={"add_generation_prompt": True})
+    try:
+        messages: list[ConversationMessage] = []
+        for i in range(4):
+            messages.append({"role": "user", "content": _qwen_user(i)})
+            cached, plain = (
+                asyncio.run(r.render_chat_async([list(messages)], params))[1][0][
+                    "prompt_token_ids"
+                ]
+                for r in renderers
+            )
+            assert cached == plain, f"turn {i}"
+            messages.append({"role": "assistant", "content": f"ok {i}"})
+        assert len(lookups) == 4 and cache.enabled
+    finally:
+        for r in renderers:
+            r.shutdown()
