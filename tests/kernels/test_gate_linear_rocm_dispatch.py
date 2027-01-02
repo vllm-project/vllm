@@ -204,9 +204,9 @@ def test_rocm_gfx1250_bf16_weight_routes_to_router_gemm(monkeypatch) -> None:
     assert gate.allow_cublas_router_gemm
 
 
-def test_rocm_gfx1250_does_not_take_fp32_weight_tier(monkeypatch) -> None:
-    # The gfx1250 router GEMM needs BF16 weights, so FP32-weight routers skip
-    # the FP32 tier there and keep the F.linear path.
+def test_rocm_gfx1250_takes_fp32_weight_tier(monkeypatch) -> None:
+    # FP32-weight routers take the FP32 tier on gfx1250 (the native Triton
+    # kernel) instead of the F.linear path.
     gate = _make_gate(
         monkeypatch,
         is_rocm=True,
@@ -215,7 +215,7 @@ def test_rocm_gfx1250_does_not_take_fp32_weight_tier(monkeypatch) -> None:
         output_size=128,
         on_gfx1250=True,
     )
-    assert not gate.allow_fp32_router_gemm
+    assert gate.allow_fp32_router_gemm
 
 
 def test_rocm_gfx1250_router_gemm_without_aiter_falls_back(monkeypatch) -> None:
