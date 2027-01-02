@@ -295,14 +295,14 @@ struct FullWarpTopk
   to the shuffle butterfly in topkGating: scores are >= +0 after the NaN/Inf clamp, so their bits order like the
   values, and ties go to the lowest expert. Each round is two redux.sync ops (max key, then min expert among the
   lanes that hold it), and only the lane that owned the winner rescans its slots. The selections stay in
-  registers, so the caller writes the row once. Needs k <= WARP_SIZE_PARAM and all lanes of the warp active.
+  registers, so the caller writes the row once. Needs k <= WARP_SIZE_PARAM and all lanes in the voting group active.
 */
 template <int VPT, int ELTS_PER_LDG, int WARP_SIZE_PARAM>
 __device__ __forceinline__ FullWarpTopk selectTopkFullWarp(
     const float (&scores)[VPT], const int lane, const int first_col, const int k)
 {
-    static_assert(WARP_SIZE_PARAM == 32, "redux.sync reduces a 32-lane warp");
-    constexpr uint32_t kFullWarpMask = 0xffffffffu;
+    static_assert(WARP_SIZE_PARAM == 32 || WARP_SIZE_PARAM == 16);
+    constexpr uint32_t kFullWarpMask = WARP_SIZE_PARAM == 32 ? 0xffffffffu : 0xffffu;
     constexpr uint32_t kSelectedKey = 0u;
     constexpr uint32_t kNoCandidate = 0xffffffffu;
     constexpr int COLS_PER_GROUP_LDG = ELTS_PER_LDG * WARP_SIZE_PARAM;
@@ -394,7 +394,8 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
 
     // We have NUM_EXPERTS elements per row. We specialize for small #experts
     static constexpr int ELTS_PER_WARP = WARP_SIZE_PARAM * VPT;
-    static constexpr int ROWS_PER_WARP = ELTS_PER_WARP / ELTS_PER_ROW;
+    // One voting group per warp. Keep the 16-lane score and softmax layout.
+    static constexpr int ROWS_PER_WARP = FULL_WARP_SELECT ? 1 : ELTS_PER_WARP / ELTS_PER_ROW;
     static constexpr int ROWS_PER_CTA = WARPS_PER_CTA * ROWS_PER_WARP;
 
     // Restrictions for previous section.
@@ -421,7 +422,7 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
 #endif
 
     // Threads with indices out of bounds should early exit here.
-    if (thread_row >= num_rows)
+    if (thread_row >= num_rows || (FULL_WARP_SELECT && threadIdx.x >= THREADS_PER_ROW))
     {
         return;
     }
@@ -581,10 +582,10 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
     static constexpr int COLS_PER_GROUP_LDG = ELTS_PER_LDG * THREADS_PER_ROW;
 
 #if VLLM_TOPK_HAS_WARP_REDUX
-    // The launcher sets FULL_WARP_SELECT only for full-warp rows without a bias and with k <= WARP_SIZE_PARAM.
+    // A single active vote group owns a row. Only its low lanes participate.
     if constexpr (FULL_WARP_SELECT) {
-      static_assert(THREADS_PER_ROW == WARP_SIZE_PARAM, "FULL_WARP_SELECT needs one row per warp");
-      const FullWarpTopk selection = selectTopkFullWarp<VPT, ELTS_PER_LDG, WARP_SIZE_PARAM>(
+      static_assert(THREADS_PER_ROW == 16 || THREADS_PER_ROW == WARP_SIZE_PARAM);
+      const FullWarpTopk selection = selectTopkFullWarp<VPT, ELTS_PER_LDG, THREADS_PER_ROW>(
           row_chunk, thread_group_idx, first_elt_read_by_thread, k);
       if (thread_group_idx < k) {
         // Same weight arithmetic as the loop below: score * (routed_scaling_factor / renormalization sum).
@@ -777,6 +778,15 @@ void topkGatingLauncherHelper(const InputType* input, const bool* finished, floa
         topkGating<VPT, EXPERTS, WARPS_PER_TB, BYTES_PER_LDG, WARP_SIZE_PARAM, IndType, InputType, SF, false, PADDED>;
     if constexpr (!PADDED && Constants::THREADS_PER_ROW == WARP_SIZE_PARAM) {
         if (bias == nullptr && k <= WARP_SIZE_PARAM) {
+            kernel = topkGating<VPT, EXPERTS, WARPS_PER_TB, BYTES_PER_LDG, WARP_SIZE_PARAM, IndType, InputType, SF, true>;
+        }
+    }
+    // For 128 packed half-precision scores, preserve the existing eight
+    // scores per thread and activate just the low 16 lanes of each warp.
+    if constexpr (!PADDED && EXPERTS == 128 && Constants::THREADS_PER_ROW == 16
+                  && SF == SCORING_SOFTMAX && sizeof(InputType) == 2 && std::is_same_v<IndType, int32_t>) {
+        if (use_pdl && bias == nullptr && (k == 4 || k == 8) && num_rows <= 1024) {
+            config.gridDim = dim3((num_rows + WARPS_PER_TB - 1) / WARPS_PER_TB);
             kernel = topkGating<VPT, EXPERTS, WARPS_PER_TB, BYTES_PER_LDG, WARP_SIZE_PARAM, IndType, InputType, SF, true>;
         }
     }
