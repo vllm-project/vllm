@@ -164,11 +164,7 @@ class FlashInferB12xExperts(mk.FusedMoEExpertsModular):
     @staticmethod
     def _supports_current_device() -> bool:
         p = current_platform
-        return (
-            p.is_cuda()
-            and p.is_device_capability_family(120)
-            and has_flashinfer_b12x_moe()
-        )
+        return p.is_cuda_capability_family(120) and has_flashinfer_b12x_moe()
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:

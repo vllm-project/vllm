@@ -12,9 +12,7 @@ import torch.multiprocessing as mp
 from vllm.models.inkling2.amd import is_supported_rocm_arch
 from vllm.platforms import current_platform
 
-_cuda_sm12x = (
-    current_platform.is_cuda() and current_platform.is_device_capability_family(120)
-)
+_cuda_sm12x = current_platform.is_cuda_capability_family(120)
 
 _is_rocm = current_platform.is_rocm()
 if not (

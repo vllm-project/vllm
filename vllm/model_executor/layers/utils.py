@@ -177,9 +177,7 @@ def _can_use_flashinfer_cudnn_bf16(
     bias: torch.Tensor | None,
 ) -> bool:
     # sm_10x showed no benefit in the same regime (measured 0.90-1.13x).
-    if not (
-        current_platform.is_cuda() and current_platform.is_device_capability_family(120)
-    ):
+    if not current_platform.is_cuda_capability_family(120):
         return False
     if weight.shape[0] > _FLASHINFER_BF16_MAX_N:
         return False

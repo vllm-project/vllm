@@ -2439,9 +2439,7 @@ def test_sparse_backend_prefill_correctness(
     monkeypatch,
 ):
     """Test the normal dense forward_mha path for sparse MLA short prefill."""
-    is_sm120 = current_platform.is_cuda() and (
-        current_platform.is_device_capability_family(120)
-    )
+    is_sm120 = current_platform.is_cuda_capability_family(120)
     if current_platform.is_rocm():
         backend_cls = ROCMAiterMLASparseBackend
     elif is_sm120:

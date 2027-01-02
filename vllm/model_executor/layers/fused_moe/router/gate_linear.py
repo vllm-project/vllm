@@ -86,9 +86,7 @@ class GateLinear(ReplicatedLinear):
     ):
         is_hopper = current_platform.is_device_capability((9, 0))
         is_blackwell = current_platform.is_device_capability_family(100)
-        is_sm120 = current_platform.is_cuda() and (
-            current_platform.is_device_capability_family(120)
-        )
+        is_sm120 = current_platform.is_cuda_capability_family(120)
         cdna_version = 0
         if current_platform.is_rocm():
             from vllm.platforms.rocm import get_cdna_version

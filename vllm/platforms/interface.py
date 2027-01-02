@@ -216,6 +216,14 @@ class Platform:
     def is_cuda(self) -> bool:
         return self._enum == PlatformEnum.CUDA
 
+    def is_cuda_capability_family(self, capability: int) -> bool:
+        """Whether this is an NVIDIA GPU of the given capability family.
+
+        `is_device_capability_family(120)` is also true on gfx12 AMD GPUs, whose
+        capability comes from the GCN arch.
+        """
+        return self.is_cuda() and self.is_device_capability_family(capability)
+
     @classmethod
     def get_hisparse_backend_cls(cls) -> str | None:
         """Return the device implementation for the common HiSparse runtime."""
