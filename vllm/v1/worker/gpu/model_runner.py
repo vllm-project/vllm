@@ -119,6 +119,7 @@ from vllm.v1.worker.gpu.async_utils import (
 from vllm.v1.worker.gpu.attn_utils import (
     FastPrefillHelper,
     build_slot_mappings_by_layer,
+    can_capture_dynamic_sd_varlen,
     get_kv_cache_layer_configs,
     init_attn_backend,
     init_kv_cache,
@@ -884,6 +885,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             lora_capture_cases=self.lora_capture_cases,
             varlen_decode=self.adaptive_verification is not None,
+            varlen_fallback=can_capture_dynamic_sd_varlen(
+                self.vllm_config,
+                self.attn_groups,
+                self.decode_query_len,
+                target_attn_layer_names,
+                additional_attn_cg_support,
+            ),
             ubatch_runner=self.ubatch_runner,
         )
         if self.cache_config.kv_sharing_fast_prefill and self.pcp_manager is None:

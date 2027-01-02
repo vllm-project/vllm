@@ -595,6 +595,12 @@ class SpeculativeConfig:
     inclusive batch-size range.
     """
 
+    enable_dynamic_sd_varlen: bool = False
+    """Allow extra target decode CUDA graphs for mixed query lengths with
+    dynamic MTP, DSpark, DFlash, DFly, EAGLE, EAGLE3, n-gram or suffix decoding.
+    All target layers must support variable-length decode.
+    Uniform graphs retain priority. Does not enable adaptive verification."""
+
     # params generated in the post-init stage
     draft_model_config: SkipValidation[ModelConfig] = None
     """The configuration of the draft model initialized internal."""
@@ -2270,6 +2276,16 @@ class SpeculativeConfig:
 
     def uses_dynamic_speculative_decoding(self) -> bool:
         return self.num_speculative_tokens_per_batch_size is not None
+
+    def uses_dynamic_sd_varlen(self) -> bool:
+        return (
+            self.enable_dynamic_sd_varlen
+            and self.custom_method is None
+            and self.method
+            in ("mtp", "dspark", "dflash", "dfly", "eagle", "eagle3", "ngram", "suffix")
+            and self.uses_dynamic_speculative_decoding()
+            and not self.enable_adaptive_verification
+        )
 
     def num_mtp_modules(self) -> int:
         """Number of MTP modules the drafter selects among by draft step."""

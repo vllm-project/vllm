@@ -252,6 +252,24 @@ class CudaGraphPlan:
         )
 
 
+def _dynamic_sd_fallback_sizes(
+    shapes: list[tuple[int, int]], max_reqs: Mapping[int, int], capacity: int
+) -> list[int]:
+    """Reuse at most one existing token size per query width ending early.
+
+    At a tier boundary, n requests still verify q tokens each. Allow one
+    additional request of up to q tokens without raising buffer limits.
+    """
+    sizes = {n * q for n, q in shapes}
+    fallback = set()
+    for q, n in max_reqs.items():
+        if n < capacity:
+            size = max((s for s in sizes if n * q < s <= (n + 1) * q), default=0)
+            if size:
+                fallback.add(size)
+    return sorted(fallback)
+
+
 class CudaGraphManager:
     """Captures and dispatches the CUDA graphs of one runner.
 
@@ -274,6 +292,7 @@ class CudaGraphManager:
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
         decode_request_sizes: Sequence[int] | None = None,
+        varlen_fallback: bool = False,
     ):
         self.vllm_config = vllm_config
         self.decode_request_sizes = decode_request_sizes
@@ -290,6 +309,7 @@ class CudaGraphManager:
         # Widest decode query; varlen decode graphs take 1..this many per request.
         self.decode_query_len = max(self.decode_max_reqs)
         self.varlen_decode = varlen_decode
+        self.varlen_fallback = varlen_fallback
         # DBO supports FULL CUDA graphs only.
         self.ubatch_runner = ubatch_runner
 
@@ -380,22 +400,13 @@ class CudaGraphManager:
         compilation_config = self.compilation_config
         decode_mode = self.cudagraph_mode.decode_mode()
         separate_decode = self.cudagraph_mode.separate_routine()
+        varlen_sizes: list[int] = []
         if separate_decode and self.varlen_decode:
             # Varlen decode graphs take any mix of 1..decode_query_len tokens per
             # request, worst case 1 token per request (or max_num_reqs).
             varlen_sizes = self.vllm_config.get_varlen_decode_cudagraph_token_sizes(
                 self.decode_query_len
             )
-            for num_tokens, num_active_loras in product(
-                varlen_sizes, self.lora_capture_cases
-            ):
-                yield BatchExecutionDescriptor(
-                    cg_mode=decode_mode,
-                    num_tokens=num_tokens,
-                    num_reqs=min(num_tokens, self.max_num_reqs),
-                    max_query_len=self.decode_query_len,
-                    num_active_loras=num_active_loras,
-                )
         elif separate_decode:
             decode_sizes = self.decode_request_sizes
             if decode_sizes is None:
@@ -410,6 +421,10 @@ class CudaGraphManager:
                 self.decode_max_reqs,
                 decode_cudagraph_capture_max_tokens(compilation_config),
             )
+            if self.varlen_fallback:
+                varlen_sizes = _dynamic_sd_fallback_sizes(
+                    decode_shapes, self.decode_max_reqs, self.max_num_reqs
+                )
             for (n, q), num_active_loras in product(
                 decode_shapes, self.lora_capture_cases
             ):
@@ -420,6 +435,17 @@ class CudaGraphManager:
                     uniform_token_count=q,
                     num_active_loras=num_active_loras,
                 )
+
+        for num_tokens, num_active_loras in product(
+            varlen_sizes, self.lora_capture_cases
+        ):
+            yield BatchExecutionDescriptor(
+                cg_mode=decode_mode,
+                num_tokens=num_tokens,
+                num_reqs=min(num_tokens, self.max_num_reqs),
+                max_query_len=self.decode_query_len,
+                num_active_loras=num_active_loras,
+            )
 
         mixed_mode = self.cudagraph_mode.mixed_mode()
         if not mixed_mode:
@@ -686,6 +712,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         lora_capture_cases: list[int] | None = None,
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
+        varlen_fallback: bool = False,
     ):
         super().__init__(
             vllm_config,
@@ -694,6 +721,7 @@ class ModelCudaGraphManager(CudaGraphManager):
             decode_query_lens,
             lora_capture_cases=lora_capture_cases,
             varlen_decode=varlen_decode,
+            varlen_fallback=varlen_fallback,
             ubatch_runner=ubatch_runner,
         )
         self.hidden_states: torch.Tensor | None = None

@@ -414,6 +414,26 @@ def get_query_lens_mismatch_unsupported_backend(
     return None
 
 
+def can_capture_dynamic_sd_varlen(
+    config: VllmConfig,
+    groups: list[list[AttentionGroup]],
+    query_len: int,
+    target_layers: set[str] | None,
+    additional_support: tuple[AttentionCGSupport, str | None],
+) -> bool:
+    spec = config.speculative_config
+    if spec is None or not spec.uses_dynamic_sd_varlen():
+        return False
+    # Additional groups expose no variable-length bound.
+    return (
+        additional_support[0] == AttentionCGSupport.ALWAYS
+        and get_varlen_cudagraph_unsupported_backend(
+            groups, config, query_len, checked_layer_names=target_layers
+        )
+        is None
+    )
+
+
 def get_varlen_cudagraph_unsupported_backend(
     attn_groups: list[list[AttentionGroup]],
     vllm_config: VllmConfig,
