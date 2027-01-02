@@ -1343,18 +1343,6 @@
   "expect": {
    "success": false,
    "error_contains": "cancelled"
-  },
-  "known_gap": {
-   "python": {
-    "pr": "#77130",
-    "got": {
-     "success": true,
-     "itl": 0,
-     "text": "a",
-     "output_tokens": 1,
-     "prompt_len": 7
-    }
-   }
   }
  },
  {
