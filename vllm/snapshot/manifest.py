@@ -20,6 +20,11 @@ from pydantic import (
     model_validator,
 )
 
+from vllm.snapshot.device_map import (
+    DeviceMap,
+    normalize_gpu_uuid,
+)
+
 
 class SnapshotCompatibilityError(RuntimeError):
     """The snapshot identity does not match the requested runtime."""
@@ -94,6 +99,7 @@ class SnapshotManifest(SnapshotRuntimeIdentity):
     model_revision: str
     tokenizer_revision: str
     engine_argv: tuple[str, ...]
+    gpu_inventory: tuple[str, ...] = ()
     process_tree: Annotated[tuple[_PositivePid, ...], Field(min_length=1)]
     cuda_holders: Annotated[tuple[_PositivePid, ...], Field(min_length=1)]
     external_cache_files: tuple[tuple[str, str], ...] = ()
@@ -126,6 +132,8 @@ class SnapshotManifest(SnapshotRuntimeIdentity):
             raise ValueError("cuda_holders contains duplicate PIDs")
         if not set(self.cuda_holders).issubset(self.process_tree):
             raise ValueError("cuda_holders must be a subset of process_tree")
+        if self.portable and 1 in self.process_tree:
+            raise ValueError("portable snapshot process_tree cannot contain PID 1")
         return self
 
     @model_validator(mode="after")
@@ -136,6 +144,17 @@ class SnapshotManifest(SnapshotRuntimeIdentity):
             raise ValueError("work_dir must be an absolute path")
         return self
 
+    @model_validator(mode="after")
+    def _validate_gpu_inventory(self) -> Self:
+        normalized = [normalize_gpu_uuid(gpu) for gpu in self.gpu_inventory]
+        if any(not gpu for gpu in normalized):
+            raise ValueError("gpu_inventory contains an empty GPU UUID")
+        if len(set(normalized)) != len(normalized):
+            raise ValueError("gpu_inventory contains duplicate GPU UUIDs")
+        if normalized and normalize_gpu_uuid(self.gpu_uuid) not in normalized:
+            raise ValueError("gpu_inventory must include gpu_uuid")
+        return self
+
 
 class ReleaseMarker(BaseModel):
     """Release marker the controller writes; unknown keys are ignored."""
@@ -143,6 +162,7 @@ class ReleaseMarker(BaseModel):
     release: Literal[True]
     host: StrictStr | None = None
     port: Annotated[StrictInt, Field(ge=1, le=65535)]
+    target_gpu_index: Annotated[StrictInt, Field(ge=0)] | None = None
 
     @field_validator("release", mode="before")
     @classmethod
@@ -161,19 +181,53 @@ class ReadyMarker(BaseModel):
     sampled_token_logprob: StrictFloat | StrictInt
 
 
+def _environment_without_cuda_visible_devices(
+    environment: tuple[tuple[str, str], ...],
+) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        (key, value) for key, value in environment if key != "CUDA_VISIBLE_DEVICES"
+    )
+
+
 def validate_identity(
-    expected: SnapshotRuntimeIdentity, actual: SnapshotRuntimeIdentity
+    expected: SnapshotRuntimeIdentity,
+    actual: SnapshotRuntimeIdentity,
+    *,
+    device_map: DeviceMap | None = None,
+    ignore_cuda_visible_devices: bool = False,
 ) -> None:
-    """Require an exact match for every field that can affect compatibility."""
-    # ``expected`` may be a manifest, so compare the identity fields only.
+    """Require an exact match for every field that can affect compatibility.
+
+    With a device map, `expected.gpu_uuid` must match the mapped source GPU,
+    `actual.gpu_uuid` must match the mapped target GPU, and
+    `CUDA_VISIBLE_DEVICES` is excluded from the environment comparison; every
+    other field still requires an exact match.
+    """
+    # `expected` may be a manifest, so compare the identity fields only.
     fields = set(SnapshotRuntimeIdentity.model_fields)
     expected_values = expected.model_dump(include=fields)
     actual_values = actual.model_dump(include=fields)
-    differing = [
-        name
-        for name in SnapshotRuntimeIdentity.model_fields
-        if expected_values[name] != actual_values[name]
-    ]
+    skip_cvd = ignore_cuda_visible_devices or device_map is not None
+    differing: list[str] = []
+    for name in SnapshotRuntimeIdentity.model_fields:
+        if name == "gpu_uuid":
+            expected_uuid = (
+                device_map.target_for(expected_values[name])
+                if device_map is not None
+                else normalize_gpu_uuid(expected_values[name])
+            )
+            if (
+                expected_uuid is None
+                or normalize_gpu_uuid(actual_values[name]) != expected_uuid
+            ):
+                differing.append(name)
+        elif name == "environment" and skip_cvd:
+            if _environment_without_cuda_visible_devices(
+                expected_values[name]
+            ) != _environment_without_cuda_visible_devices(actual_values[name]):
+                differing.append(name)
+        elif expected_values[name] != actual_values[name]:
+            differing.append(name)
     if differing:
         raise SnapshotCompatibilityError(f"snapshot mismatch: {', '.join(differing)}")
 
@@ -254,7 +308,7 @@ def _fsync_directory(path: Path) -> None:
         os.close(directory_fd)
 
 
-def _write_json_atomic(path: Path, payload: object, *, overwrite: bool = False) -> None:
+def _write_bytes_atomic(path: Path, payload: bytes, *, overwrite: bool = False) -> None:
     temporary = path.with_name(f"{path.name}.tmp")
     if overwrite:
         temporary.unlink(missing_ok=True)
@@ -264,9 +318,7 @@ def _write_json_atomic(path: Path, payload: object, *, overwrite: bool = False) 
     descriptor = os.open(temporary, flags, 0o600)
     try:
         with os.fdopen(descriptor, "wb") as output:
-            output.write(
-                json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-            )
+            output.write(payload)
             output.flush()
             os.fsync(output.fileno())
         os.replace(temporary, path)
@@ -274,6 +326,14 @@ def _write_json_atomic(path: Path, payload: object, *, overwrite: bool = False) 
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
+
+
+def _write_json_atomic(path: Path, payload: object, *, overwrite: bool = False) -> None:
+    _write_bytes_atomic(
+        path,
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(),
+        overwrite=overwrite,
+    )
 
 
 def write_manifest_atomic(path: Path, manifest: SnapshotManifest) -> None:

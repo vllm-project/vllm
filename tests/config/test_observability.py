@@ -79,3 +79,85 @@ def test_otlp_traces_endpoint_requires_opentelemetry():
     )
     assert result.returncode != 0, result.stdout + result.stderr
     assert "OpenTelemetry is not available" in result.stderr, result.stderr
+
+
+def test_log_model_inspection_default_and_deprecated_env(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog_vllm,
+    disable_log_dedup,
+):
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    monkeypatch.delenv("VLLM_LOG_MODEL_INSPECTION", raising=False)
+    with caplog_vllm.at_level(logging.WARNING, logger="vllm"):
+        assert ObservabilityConfig().log_model_inspection is False
+    assert "VLLM_LOG_MODEL_INSPECTION" not in caplog_vllm.text
+
+    caplog_vllm.clear()
+    monkeypatch.setenv("VLLM_LOG_MODEL_INSPECTION", "1")
+    with caplog_vllm.at_level(logging.WARNING, logger="vllm"):
+        cfg = ObservabilityConfig()
+    assert cfg.log_model_inspection is True
+    assert "VLLM_LOG_MODEL_INSPECTION" in caplog_vllm.text
+    assert "v0.38.0" in caplog_vllm.text
+    assert "--log-model-inspection" in caplog_vllm.text
+
+    # Explicit True takes precedence over env=0 without emitting a warning.
+    caplog_vllm.clear()
+    monkeypatch.setenv("VLLM_LOG_MODEL_INSPECTION", "0")
+    with caplog_vllm.at_level(logging.WARNING, logger="vllm"):
+        cfg_explicit = ObservabilityConfig(log_model_inspection=True)
+    assert cfg_explicit.log_model_inspection is True
+    assert "VLLM_LOG_MODEL_INSPECTION" not in caplog_vllm.text
+
+    # Explicit env=0 with default False emits deprecation warning and stays False.
+    caplog_vllm.clear()
+    with caplog_vllm.at_level(logging.WARNING, logger="vllm"):
+        cfg_zero = ObservabilityConfig()
+    assert cfg_zero.log_model_inspection is False
+    assert "VLLM_LOG_MODEL_INSPECTION" in caplog_vllm.text
+
+    # CLI wiring via EngineArgs.
+    monkeypatch.delenv("VLLM_LOG_MODEL_INSPECTION", raising=False)
+    parser = FlexibleArgumentParser()
+    EngineArgs.add_cli_args(parser)
+    args = parser.parse_args(["--log-model-inspection"])
+    engine_args = EngineArgs.from_cli_args(args)
+    assert engine_args.create_observability_config().log_model_inspection is True
+
+
+def test_log_model_inspection_base_loader_uses_config_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog_vllm,
+    disable_log_dedup,
+):
+    import torch.nn as nn
+
+    from vllm.config import VllmConfig
+    from vllm.model_executor.model_loader.base_loader import log_model_inspection
+
+    model = nn.Linear(2, 2)
+    monkeypatch.delenv("VLLM_LOG_MODEL_INSPECTION", raising=False)
+
+    cfg_off = VllmConfig(observability_config=ObservabilityConfig())
+    with caplog_vllm.at_level(logging.INFO, logger="vllm"):
+        log_model_inspection(model, cfg_off)
+    assert "vLLM model structure:" not in caplog_vllm.text
+
+    caplog_vllm.clear()
+    cfg_on = VllmConfig(
+        observability_config=ObservabilityConfig(log_model_inspection=True)
+    )
+    with caplog_vllm.at_level(logging.INFO, logger="vllm"):
+        log_model_inspection(model, cfg_on)
+    assert "vLLM model structure:" in caplog_vllm.text
+    assert "VLLM_LOG_MODEL_INSPECTION" not in caplog_vllm.text
+
+    # 1-arg call remains backward-compatible for out-of-tree loaders.
+    caplog_vllm.clear()
+    monkeypatch.setenv("VLLM_LOG_MODEL_INSPECTION", "1")
+    with caplog_vllm.at_level(logging.INFO, logger="vllm"):
+        log_model_inspection(model)
+    assert "vLLM model structure:" in caplog_vllm.text
+    assert "VLLM_LOG_MODEL_INSPECTION" in caplog_vllm.text

@@ -100,6 +100,8 @@ class PendingPromotion:
     req_context: ReqContext
     keys: list[OffloadKey] = field(default_factory=list)
     positions: dict[OffloadKey, int] = field(default_factory=dict)
+    # The submitted jobs of this attempt, shared by the request's tiers.
+    attempt: list["TieringTransferJob"] = field(default_factory=list)
 
 
 class _PendingCommit(NamedTuple):
@@ -128,6 +130,16 @@ class RequestState:
 
     # Promotion jobs submitted on account of this request.
     promotion_job_ids: set[JobId] = field(default_factory=set)
+    # Attempts to promote that are not settled yet, each with its submitted jobs.
+    promotion_attempts: list[list["TieringTransferJob"]] = field(default_factory=list)
+    # Settled attempts in a row that got no primary slots. A preemption and a
+    # cache reset start the count again.
+    num_lost_attempts: int = 0
+
+    def restart_promotion_attempts(self) -> None:
+        """Start the count of lost attempts again, without those still open."""
+        self.promotion_attempts.clear()
+        self.num_lost_attempts = 0
 
 
 PrimaryAllocFn = Callable[
@@ -300,12 +312,17 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         keys: Collection[OffloadKey],
         positions: Mapping[OffloadKey, int],
         req_context: ReqContext,
+        *,
+        extra_protected: Iterable[OffloadKey] = (),
     ) -> PrepareStoreOutput | None:
         """Prepare a secondary-to-primary write. It has no store trigger.
 
-        Positions may be empty, e.g. for a peer's claim.
+        Positions may be empty, e.g. for a peer's claim. Eviction spares the
+        keys in `extra_protected`, unless the write would fail without them.
         """
-        return self._prepare_store(keys, positions, req_context)
+        return self._prepare_store(
+            keys, positions, req_context, extra_protected=extra_protected
+        )
 
     def complete_write(
         self,
@@ -331,7 +348,10 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         Cascade reads and commit pins are implementation details of tiering,
         not request accesses, so they must not alter request-scoped recency.
         """
-        return self._prepare_load(keys, {}, req_context, record_access=False)
+        chunks = self._get_ready_chunks(keys)
+        for key, chunk in zip(keys, chunks):
+            self._pin(key, chunk)
+        return self._get_load_store_spec(keys, chunks)
 
     def defer_write_release(self, keys: Collection[OffloadKey]) -> list[int]:
         """Fail pending writes like `complete_write(False)`, deferring the release.
@@ -439,9 +459,6 @@ class _SecondaryTierFacingParent(ParentManager):
             keys, {}, req_context, self._origin_idx, kind=JobKind.SERVE, promote=promote
         )
 
-    def is_landing(self, key: OffloadKey, req_context: ReqContext) -> bool:
-        return self._m._is_landing(key, req_context)
-
     def on_request_finished(self, req_context: ReqContext) -> None:
         return self._m.on_request_finished(
             req_context, exclude_tier_idx=self._origin_idx
@@ -531,7 +548,7 @@ class TieringOffloadingManager(OffloadingManager):
             primary_chunk_size = primary_view.strides[0]
         self._metrics = TieringMetricsTracker(
             tier_types=[tier.tier_type for tier in self.secondary_tiers],
-            num_primary_chunks=self.primary_tier._num_chunks,
+            num_primary_chunks=self.primary_tier.num_chunks,
             primary_chunk_size=primary_chunk_size,
         )
 
@@ -580,8 +597,9 @@ class TieringOffloadingManager(OffloadingManager):
         self._inflight_promotion_keys: set[OffloadKey] = set()
         # Keys of in-flight promotions that have not claimed a primary slot.
         self._unallocated_promotion_keys: set[OffloadKey] = set()
-        # Requests whose promotion failed to allocate primary slots
-        # atleast once. Request discarded in _maybe_finalize_request.
+        # Requests that promote no more: a tier never materialized their
+        # promotion, or they lost their room twice in a row. Discarded in
+        # _maybe_finalize_request.
         self._promotion_failed_requests: set[str] = set()
 
     @override
@@ -657,6 +675,8 @@ class TieringOffloadingManager(OffloadingManager):
                 continue
             stalled_since = None
             try:
+                if self._tier_poll_stop.is_set():
+                    return
                 self.poll_tiers()
                 failing_since = None
                 failures = 0
@@ -809,11 +829,18 @@ class TieringOffloadingManager(OffloadingManager):
             return
 
         self._forget_promotions(transfer_job.requested_keys)
+        req_id = transfer_job.req_context.req_id
+        state = self._req_state.get(req_id)
+        if state is not None:
+            self._settle_promotion_attempts(req_id, state)
 
         if not transfer_job.is_materialized():
-            ## Promotion failed. lets not doom the request into a retry loop.
-            req_id = transfer_job.req_context.req_id
-            if req_id in self._req_state:
+            # The room its commit counted on can go to someone else, so one lost
+            # attempt is retried. A second one would doom the request to a retry
+            # loop. A job that is still pending never asked for slots.
+            if state is not None and (
+                transfer_job.is_pending_alloc or state.num_lost_attempts > 1
+            ):
                 self._promotion_failed_requests.add(req_id)
             self._maybe_update_plan_sources(
                 job_metadata, set(transfer_job.requested_keys)
@@ -861,6 +888,23 @@ class TieringOffloadingManager(OffloadingManager):
                 transfer_job.req_context,
                 False,
             )
+
+    def _settle_promotion_attempts(self, req_id: str, state: RequestState) -> None:
+        """Count each attempt once it is known whether a job of it got slots."""
+        queued = {
+            id(tier_pending[req_id].attempt)
+            for tier_pending in self._pending_load_submissions.values()
+            if req_id in tier_pending
+        }
+        unsettled = []
+        for jobs in state.promotion_attempts:
+            if any(job.is_materialized() for job in jobs):
+                state.num_lost_attempts = 0
+            elif id(jobs) in queued or any(job.is_pending_alloc for job in jobs):
+                unsettled.append(jobs)
+            elif jobs:
+                state.num_lost_attempts += 1
+        state.promotion_attempts = unsettled
 
     def _process_finished_jobs(
         self,
@@ -1195,7 +1239,13 @@ class TieringOffloadingManager(OffloadingManager):
         # Deduplicate once, retaining each key's position for promotion.
         position_of = key_positions(keys, positions)
         wanted = position_of.keys()
-        if not wanted or len(wanted) > self.primary_tier._num_chunks:
+        if not wanted or len(wanted) > self.primary_tier.num_chunks:
+            if not self._metrics.has_promotion_without_space(req_context) and any(
+                source_tier is not None
+                for _, _, source_tier in self._locate(list(wanted), req_context)
+            ):
+                # The set needs a promotion of its own, besides any it waits on.
+                self._metrics.on_promotion_without_space(req_context)
             self._release_plan(req_id)
             return None
         for key in [k for k in state.plan_sources if k not in wanted]:
@@ -1344,14 +1394,19 @@ class TieringOffloadingManager(OffloadingManager):
         if state is not None:
             self._pin_readable(state, list(state.plan_sources))
         primary_write_result = self.primary_tier.prepare_write(
-            offload_keys, positions, req_context
+            offload_keys,
+            positions,
+            req_context,
+            extra_protected=chain.from_iterable(
+                plan.plan_sources for plan in self._pending_promotion_plans()
+            ),
         )
 
         if primary_write_result is None:
             # Primary tier is full
             if state is not None:
                 self._unpin(state, list(state.commit_pins))
-            self._metrics.on_promotion_allocation_failure()
+            self._metrics.on_promotion_allocation_failure(req_context)
             return None
 
         store_spec = primary_write_result.store_spec
@@ -1399,30 +1454,17 @@ class TieringOffloadingManager(OffloadingManager):
         self._queue_promotion(tier_idx, key, position, req_context)
         return True
 
-    def _is_landing(self, key: OffloadKey, req_context: ReqContext) -> bool:
-        """Whether `key` is queued or being promoted, or written into the
-        primary, so it lands without another claim."""
-        return (
-            key in self._inflight_promotion_keys
-            or self.primary_tier.lookup([key], req_context)[0]
-            is LookupResult.HIT_PENDING
-        )
-
     def _promotion_cannot_hit(self, key: OffloadKey) -> bool:
         """An invalidated chunk stays in primary until its transfers finish
         and drops what is written into it, so promoting the key cannot hit.
         """
         return self.primary_tier.is_invalidated(key)
 
-    def _count_pending_evictable_residents(
-        self,
-        residents: Collection[OffloadKey] = (),
-    ) -> int:
-        """Count evictable primary chunks that `residents` and plans with
-        unmaterialized promotions will pin before allocating. Cancelled and
+    def _pending_promotion_plans(self) -> Iterable[RequestState]:
+        """Yield the state of each request whose current plan has an
+        unmaterialized promotion, once per such promotion. Cancelled and
         allocation-failed promotion jobs are excluded via `is_pending_alloc`,
         since they will never claim primary slots."""
-        pending_residents = set(residents)
         pending_promotions = chain(
             (
                 (req_id, entry.keys)
@@ -1437,7 +1479,17 @@ class TieringOffloadingManager(OffloadingManager):
         )
         for req_id, offload_keys in pending_promotions:
             if (state := self._promotion_req_state(req_id, offload_keys)) is not None:
-                pending_residents.update(state.plan_sources)
+                yield state
+
+    def _count_pending_evictable_residents(
+        self,
+        residents: Collection[OffloadKey] = (),
+    ) -> int:
+        """Count evictable primary chunks that `residents` and plans with
+        unmaterialized promotions will pin before allocating."""
+        pending_residents = set(residents)
+        for state in self._pending_promotion_plans():
+            pending_residents.update(state.plan_sources)
         return sum(
             bool(self.primary_tier.is_evictable(key)) for key in pending_residents
         )
@@ -1461,7 +1513,10 @@ class TieringOffloadingManager(OffloadingManager):
         num_needed = (
             len(keys) + num_pending_residents + len(self._unallocated_promotion_keys)
         )
-        return num_needed <= self.primary_tier.get_num_available_chunks()
+        has_space = num_needed <= self.primary_tier.get_num_available_chunks()
+        if keys and not has_space:
+            self._metrics.on_promotion_without_space(state.req_context)
+        return has_space
 
     def _queue_promotion(
         self,
@@ -1483,9 +1538,14 @@ class TieringOffloadingManager(OffloadingManager):
         tier_pending = self._pending_load_submissions.setdefault(tier_idx, {})
         ctx_id = req_context.req_id
         if ctx_id not in tier_pending:
+            attempts = self._req_state[ctx_id].promotion_attempts
+            if not attempts or attempts[-1]:
+                # The last attempt was submitted, so this starts a new one.
+                attempts.append([])
             tier_pending[ctx_id] = PendingPromotion(
                 keys=[],
                 req_context=req_context,
+                attempt=attempts[-1],
             )
         pending = tier_pending[ctx_id]
         pending.keys.append(key)
@@ -1658,25 +1718,20 @@ class TieringOffloadingManager(OffloadingManager):
         if tiers is not None:
             allowed = {self._tier_index[tier] for tier in tiers}
 
-        entries: list[tuple[int, PendingPromotion]] = []
-        if req_ids is None:
-            for tier_idx, pending_by_ctx in self._pending_load_submissions.items():
-                entries.extend((tier_idx, entry) for entry in pending_by_ctx.values())
-            self._pending_load_submissions.clear()
-        else:
-            wanted = set(req_ids)
-            for tier_idx in list(self._pending_load_submissions):
-                if allowed is not None and tier_idx not in allowed:
-                    continue
-                pending_by_ctx = self._pending_load_submissions[tier_idx]
-                for req_id in list(pending_by_ctx):
-                    if req_id in wanted:
-                        entries.append((tier_idx, pending_by_ctx.pop(req_id)))
-                if not pending_by_ctx:
-                    del self._pending_load_submissions[tier_idx]
-
+        wanted = set(req_ids) if req_ids is not None else None
+        entries = [
+            (tier_idx, req_id)
+            for tier_idx, pending_by_ctx in self._pending_load_submissions.items()
+            if allowed is None or tier_idx in allowed
+            for req_id in pending_by_ctx
+            if wanted is None or req_id in wanted
+        ]
         submitted: set[str] = set()
-        for idx, (tier_idx, entry) in enumerate(entries):
+        for tier_idx, req_id in entries:
+            pending_by_ctx = self._pending_load_submissions[tier_idx]
+            entry = pending_by_ctx.pop(req_id)
+            if not pending_by_ctx:
+                del self._pending_load_submissions[tier_idx]
             tier = self.secondary_tiers[tier_idx]
             alloc_fn = functools.partial(self._promotion_allocation, tier_idx)
             job_id = self._next_job_id()
@@ -1689,6 +1744,7 @@ class TieringOffloadingManager(OffloadingManager):
                 alloc_fn=alloc_fn,
             )
             self._register_job(job_metadata, tier_idx)
+            entry.attempt.append(job_metadata)
             try:
                 tier.submit_load(job_metadata)
             except Exception:
@@ -1704,16 +1760,13 @@ class TieringOffloadingManager(OffloadingManager):
                     )
                 if popped is not None:
                     self._metrics.on_job_unregistered(popped)
+                    self._metrics.on_promotion_transfer_failure(job_metadata)
                     self._maybe_update_plan_sources(popped, job_metadata.requested_keys)
                 # Drop this batch: its keys are no longer in flight, so the
                 # request reports them missing and recomputes instead of
                 # retrying a failing submit forever.
                 self._forget_promotions(entry.keys)
                 self._promotion_failed_requests.add(entry.req_context.req_id)
-                for retry_tier_idx, retry_entry in entries[idx + 1 :]:
-                    self._pending_load_submissions.setdefault(retry_tier_idx, {})[
-                        retry_entry.req_context.req_id
-                    ] = retry_entry
                 raise
             submitted.add(entry.req_context.req_id)
         return submitted
@@ -2313,6 +2366,9 @@ class TieringOffloadingManager(OffloadingManager):
             # skip a second tier poll.
             self._processed_jobs_this_step = False
         self._promotion_failed_requests.difference_update(context.preempted_req_ids)
+        for req_id in context.preempted_req_ids:
+            if (state := self._req_state.get(req_id)) is not None:
+                state.restart_promotion_attempts()
 
         # Keys parked by this step's prepare_store cannot have completed yet, so
         # they are simply re-parked here and retried on the next step. That is
@@ -2417,6 +2473,7 @@ class TieringOffloadingManager(OffloadingManager):
             state.plan_sources.clear()
             state.pending_commit = None
             state.commit_pins.clear()
+            state.restart_promotion_attempts()
         self._promotion_failed_requests.clear()
         self._metrics.assert_idle()
 

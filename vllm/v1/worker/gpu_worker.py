@@ -436,6 +436,12 @@ class Worker(WorkerBase):
         if has_kv_transfer_group():
             get_kv_transfer_group().checkpoint_restore()
 
+    def apply_snapshot_device_map(self, target_gpu: int | str) -> None:
+        current_platform.remap_device(
+            target_gpu,
+            self.device.index if self.device and self.device.index is not None else 0,
+        )
+
     def weight_checker_conflict(
         self, model: WeightCheckerModel, reset: bool
     ) -> str | None:
