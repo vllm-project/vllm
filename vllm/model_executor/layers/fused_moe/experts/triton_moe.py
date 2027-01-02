@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Triton-based MoE expert implementations."""
 
+from typing import TYPE_CHECKING
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -69,6 +71,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+
+if TYPE_CHECKING:
+    from vllm.model_executor.warmup.triton_moe_warmup import AssignmentTuner
 
 
 @triton.jit
@@ -162,6 +167,9 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         self._enable_sorted_a_tma = True
         self.activation_key = activation_key
         self.defer_finalize = defer_finalize
+        self.assignment_tuner: AssignmentTuner | None = None
+        self.force_grouped_for_tuning = False
+        self.grouped_decode_sizes: frozenset[int] = frozenset()
         super().__init__(moe_config, quant_config)
 
     @staticmethod
@@ -445,6 +453,20 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
 
         # Include fused shared-expert rows while preserving EP remapping.
         num_align_experts = w1.shape[0] if expert_map is None else global_num_experts
+        if self.assignment_tuner is not None:
+            self.assignment_tuner.record(
+                self,
+                hidden_states,
+                w1,
+                w2,
+                topk_weights,
+                topk_ids,
+                activation,
+                apply_router_weight_on_input,
+            )
+        force_grouped = self.force_grouped_for_tuning
+        if self.grouped_decode_sizes and num_tokens in self.grouped_decode_sizes:
+            force_grouped = force_grouped or torch.cuda.is_current_stream_capturing()
         sorted_token_ids, expert_ids, num_tokens_post_padded = (
             _prepare_expert_assignment(
                 topk_ids,
@@ -458,6 +480,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 block_shape=self.block_shape,
                 ignore_invalid_experts=skip_invalid,
                 weights_host_resident=_weights_host_resident(w1, w2),
+                force_grouped=force_grouped,
             )
         )
 

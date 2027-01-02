@@ -449,6 +449,10 @@ class KernelConfig:
     v0.34.0. Kernels will be selected by the platform, as for other custom ops.
     """
 
+    enable_triton_moe_assignment_tuning: bool = False
+    """Time direct and grouped Triton MoE assignments on warmup routes before
+    capturing single-GPU BF16 decode graphs. Disabled by default."""
+
     enable_flashinfer_autotune: bool = RuntimeDefault()
     """Benchmark FlashInfer kernel implementations during warmup and use the
     fastest. Enabled by default except at `-O0`; disable for faster startup."""
@@ -759,6 +763,7 @@ class KernelConfig:
             "enable_jit_warmup",
             "enable_flashinfer_autotune",
             "enable_triton_autotune",
+            "enable_triton_moe_assignment_tuning",
             "enable_flashinfer_mm_encoder_autotune",
             "enable_rocm_segmented_attn_autotune",
             "enable_rocm_aiter_gemm_warmup",

@@ -24,6 +24,25 @@ Beyond the optimization levels, three mechanisms reduce time-to-first-token on r
 - **Skip memory profiling with `--kv-cache-memory`.** On startup, vLLM logs the exact `--kv-cache-memory` value that reproduces the current allocation. Passing it back on the next boot skips the memory-profiling measurement and the CUDA-graph memory estimation pass. Note that this has performance implications: the KV cache is sized to exactly the given value instead of being measured, so a conservative value caps batch concurrency (and therefore throughput), while an optimistic one fails at allocation time. The value is only valid on the same GPU with the same initial free memory; if a boot OOMs after hardware or co-tenant changes, remove the flag to re-profile. On CUDA and ROCm, the flag also turns off the extensible KV cache (see [GPU Memory Utilization](#gpu-memory-utilization)), whose measured sizing already skips the CUDA-graph memory estimation pass.
 - **Serve without CUDA graphs using `--enforce-eager`.** Skips both compilation and CUDA-graph capture for the fastest possible startup, at the cost of steady-state decode performance. Useful for development loops and for measuring how much of a boot is compile/capture.
 
+### Tuning Triton MoE decode assignment
+
+On a single discrete NVIDIA GPU, small batches can either run each
+token-expert pair directly or group tokens by expert first. Grouping can save
+weight reads when several tokens select the same expert, but adds sorting work.
+
+For a BF16 model using unquantized Triton experts and `FULL_DECODE_ONLY`, try
+`--kernel-config '{"enable_triton_moe_assignment_tuning": true}'`.
+This option is off by default. It requires JIT warmup and adds startup work.
+It does not apply to expert parallelism, LoRA, speculative decoding, or
+host-resident weights.
+
+During warmup, vLLM varies the synthetic prompt IDs and samples routes from
+up to eight layers. For eligible decode graphs of 2–16 requests it switches
+from direct assignment to grouping only if the sampled outputs agree and
+grouping is over 2% faster. The choice lasts for the current engine and
+does not change prefill. Warmup routes can differ from live traffic.
+Compare throughput on representative requests before enabling this in production.
+
 ## GPU Memory Utilization
 
 On CUDA and ROCm, vLLM sizes the KV cache from the memory actually free after

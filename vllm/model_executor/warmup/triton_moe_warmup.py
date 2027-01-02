@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Warm up the Triton fused MoE expert GEMMs before serving.
+"""Warm up Triton MoE GEMMs and optionally tune decode route grouping.
 
 `fused_moe_kernel` is the expert GEMM whenever DeepGEMM declines the shape.
 The most common case is `N <= 512`, which every shard of a model with a
@@ -19,16 +19,24 @@ paired with a neighbour that flips the 16-divisibility of
 the expert GEMMs once for every value.
 """
 
+import statistics
+import time
+from collections.abc import Callable, Generator, Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 import torch
 
+import vllm.envs as envs
+from vllm.config import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm.v1.worker.gpu_worker import Worker
 
 logger = init_logger(__name__)
@@ -72,6 +80,14 @@ def _triton_experts(module: torch.nn.Module) -> "TritonExperts | None":
     if isinstance(experts, FallbackExperts):
         experts = experts.fallback_experts
     return experts if isinstance(experts, TritonExperts) else None
+
+
+def _triton_layers(
+    model: torch.nn.Module,
+) -> Iterator[tuple["TritonExperts", "RoutedExperts"]]:
+    for module in model.modules():
+        if (experts := _triton_experts(module)) is not None:
+            yield experts, module.routed_experts
 
 
 def _naive_block_assignment_max_m(
@@ -310,11 +326,7 @@ def triton_moe_warmup(worker: "Worker") -> None:
     # All MoE layers of a model share weight shapes, so one representative
     # per (w13, w2) shape pair covers every layer.
     layers: dict[tuple[torch.Size, torch.Size], tuple] = {}
-    for module in worker.get_model().modules():
-        experts = _triton_experts(module)
-        if experts is None:
-            continue
-        layer = module.routed_experts
+    for experts, layer in _triton_layers(worker.get_model()):
         layers.setdefault(
             (layer.w13_weight.shape, layer.w2_weight.shape), (experts, layer)
         )
@@ -336,3 +348,208 @@ def triton_moe_warmup(worker: "Worker") -> None:
                 )
                 break
         torch.accelerator.synchronize()
+
+
+# Bound the size of temporary graphs and retained routing samples.
+_MAX_ROWS = 16
+_MAX_LAYERS = 8
+_ExpertSample = Callable[[int, bool], torch.Tensor]
+
+
+def _prefer_grouped(samples: list[_ExpertSample], m: int) -> bool:
+    graphs = []
+    outputs = []
+    for grouped in (False, True):
+        for run in samples:
+            run(m, grouped)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+            output = [run(m, grouped) for run in samples]
+        graph.replay()
+        outputs.append(output)
+        graphs.append(graph)
+
+    direct, grouped_output = (torch.stack(out) for out in outputs)
+    if not torch.isfinite(direct).all() or not torch.equal(direct, grouped_output):
+        return False
+
+    # Alternate order to reduce bias from a warm cache. Keep the default on ties.
+    order = (0, 1, 1, 0) * 3
+    events = [torch.cuda.Event(enable_timing=True) for _ in range(len(order) + 1)]
+    for event in events:
+        event.record()
+    for event, i in zip(events[:-1], order):
+        event.record()
+        graphs[i].replay()
+    events[-1].record()
+    events[-1].synchronize()
+    times = [a.elapsed_time(b) for a, b in zip(events, events[1:])]
+    direct_ms, grouped_ms = (
+        statistics.median(t for j, t in zip(order, times) if j == i) for i in (0, 1)
+    )
+    return grouped_ms > 0 and direct_ms > 1.02 * grouped_ms
+
+
+class AssignmentTuner:
+    """Use the first warmup decode step to choose which graph sizes group routes."""
+
+    def __init__(self, experts: list["TritonExperts"], sizes: list[int], vocab: int):
+        self.experts = experts
+        self.sizes = sizes
+        self.vocab = vocab
+        self.samples: list[_ExpertSample] = []
+
+    @classmethod
+    def for_runner(
+        cls, runner: "GPUModelRunner", num_reqs: int
+    ) -> "AssignmentTuner | None":
+        cfg = runner.vllm_config
+        if (
+            not cfg.kernel_config.enable_triton_moe_assignment_tuning
+            or not cfg.kernel_config.enable_jit_warmup
+            or cfg.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
+            or cfg.model_config.enforce_eager
+            or not current_platform.is_cuda()
+            or current_platform.is_integrated_gpu(
+                torch.accelerator.current_device_index()
+            )
+            or envs.VLLM_BATCH_INVARIANT
+            or cfg.parallel_config.world_size_across_dp != 1
+            or cfg.parallel_config.enable_expert_parallel
+            or cfg.lora_config is not None
+            or cfg.speculative_config is not None
+            or runner.is_pooling_model
+            or runner.is_encoder_decoder
+            or runner.model_config.is_multimodal_model
+            or cfg.model_config.dtype != torch.bfloat16
+        ):
+            return None
+
+        from vllm.model_executor.layers.fused_moe.experts.triton_moe import (
+            TritonExperts,
+        )
+        from vllm.model_executor.layers.fused_moe.fused_moe import (
+            _weights_host_resident,
+        )
+
+        experts = []
+        shape = None
+        for impl, layer in _triton_layers(runner.get_model()):
+            w1, w2 = layer.w13_weight, layer.w2_weight
+            key = (w1.shape, w2.shape, layer.top_k, layer.activation)
+            if (
+                type(impl) is not TritonExperts
+                or impl.quant_dtype is not None
+                or impl.defer_finalize
+                or impl.post_gemm2_hook is not None
+                or layer.expert_map is not None
+                or not all(w.is_cuda and w.dtype == torch.bfloat16 for w in (w1, w2))
+                or _weights_host_resident(w1, w2)
+                or (shape is not None and key != shape)
+            ):
+                return None
+            shape = key
+            experts.append(impl)
+
+        if shape is None:
+            return None
+        w1_shape, _, top_k, _ = shape
+        limit = min(
+            num_reqs, _MAX_ROWS, _naive_block_assignment_max_m(w1_shape[0], top_k, None)
+        )
+        captured = cfg.compilation_config.decode_cudagraph_capture_request_sizes
+        sizes = [m for m in captured or () if 1 < m <= limit]
+        if not sizes:
+            return None
+        return cls(experts, sizes, runner.model_config.get_vocab_size())
+
+    def prompt(self, index: int, length: int) -> list[int]:
+        # Identical prompts artificially favor expert reuse.
+        return [(index * length + j) % self.vocab for j in range(length)]
+
+    @contextmanager
+    def collect(self) -> Generator[None]:
+        selected = self.experts[:_MAX_LAYERS]
+        for expert in selected:
+            expert.assignment_tuner = self
+        try:
+            yield
+        finally:
+            for expert in selected:
+                expert.assignment_tuner = None
+
+    def record(
+        self,
+        expert: "TritonExperts",
+        x: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        scores: torch.Tensor,
+        ids: torch.Tensor,
+        activation: "MoEActivation",
+        weight_input: bool,
+    ) -> None:
+        # Only the first call per layer counts towards the sample budget.
+        expert.assignment_tuner = None
+        count = max(self.sizes)
+        if x.size(0) < count:
+            return
+        try:
+            # Vary the sampled requests across layers, retaining each row's scores.
+            start = min(len(self.samples) * count % x.size(0), x.size(0) - count)
+            x, scores, ids = (
+                t.narrow(0, start, count).clone() for t in (x, scores, ids)
+            )
+        except torch.cuda.OutOfMemoryError:
+            return
+
+        def run(m: int, grouped: bool) -> torch.Tensor:
+            e, n, h = w1.shape
+            ws1, ws2, out = expert.workspace_shapes(
+                m, n, h, ids.size(1), e, e, None, activation
+            )
+            output = x.new_empty(out)
+            expert.force_grouped_for_tuning = grouped
+            try:
+                expert.apply(
+                    output=output,
+                    hidden_states=x[:m],
+                    w1=w1,
+                    w2=w2,
+                    topk_weights=scores[:m],
+                    topk_ids=ids[:m],
+                    activation=activation,
+                    global_num_experts=e,
+                    expert_map=None,
+                    a1q_scale=None,
+                    a2_scale=None,
+                    workspace13=x.new_empty(ws1),
+                    workspace2=x.new_empty(ws2),
+                    expert_tokens_meta=None,
+                    apply_router_weight_on_input=weight_input,
+                )
+            finally:
+                expert.force_grouped_for_tuning = False
+            return output
+
+        self.samples.append(run)
+
+    def tune(self) -> None:
+        if len(self.samples) != min(len(self.experts), _MAX_LAYERS):
+            return
+        start = time.perf_counter()
+        try:
+            with torch.cuda.stream(torch.cuda.Stream()):
+                selected = frozenset(
+                    m for m in self.sizes if _prefer_grouped(self.samples, m)
+                )
+        except torch.cuda.OutOfMemoryError:
+            logger.warning("Skipping Triton MoE assignment tuning due to OOM.")
+            return
+        for expert in self.experts:
+            expert.grouped_decode_sizes = selected
+        logger.info(
+            "Triton MoE assignment tuning took %.3f s, grouped decode sizes: %s",
+            time.perf_counter() - start,
+            sorted(selected),
+        )

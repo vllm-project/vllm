@@ -16,6 +16,7 @@ import torch
 
 from tests.v1.core.test_prefix_caching import make_kv_cache_manager
 from tests.v1.core.utils import create_requests, new_kv_cache_group
+from vllm.config import KernelConfig
 from vllm.config.speculative import SpeculativeConfig
 from vllm.config.vllm import VllmConfig
 from vllm.platforms import current_platform
@@ -117,6 +118,7 @@ def _make_runner(
             num_blocks=1024, kv_cache_tensors=[], kv_cache_groups=kv_cache_groups
         ),
         vllm_config=SimpleNamespace(
+            kernel_config=KernelConfig(),
             num_lookahead_tokens=num_lookahead_tokens,
             num_scheduled_spec_tokens=num_spec_steps,
             is_mm_encoder_only=False,

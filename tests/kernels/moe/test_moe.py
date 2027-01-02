@@ -2785,6 +2785,63 @@ def _run_triton_experts(
     return output
 
 
+@pytest.mark.parametrize("shared", [False, True])
+@torch.inference_mode()
+def test_triton_moe_assignment_tuning_preserves_output(shared):
+    """Both choices must agree at the upper bound of the direct path."""
+    from vllm.model_executor.warmup.triton_moe_warmup import AssignmentTuner
+
+    set_random_seed(7)
+    m, n, k, e, topk = 4, 128, 256, 32, 2
+    dtype = torch.bfloat16
+    w1, w2, quant = make_test_quant_config(e, n, k, in_dtype=dtype)
+    config = make_dummy_moe_config(
+        num_experts=e,
+        experts_per_token=topk,
+        hidden_dim=k,
+        intermediate_size=n,
+        in_dtype=dtype,
+    )
+    experts = TritonExperts(config, quant)
+    x = torch.randn(m, k, device="cuda", dtype=dtype)
+    ids = torch.arange(m * topk, device="cuda", dtype=torch.int32).view(m, topk)
+    if shared:
+        ids.remainder_(topk)
+    scores = torch.rand(m, topk, device="cuda").softmax(dim=-1)
+    args = (experts, x, None, w1, w2, scores, ids, dtype)
+
+    tuner = AssignmentTuner([experts], [2, m], vocab=128)
+    with tuner.collect():
+        reference = _run_triton_experts(*args)
+        # A repeated call to one expert layer must not fill another layer's slot.
+        _run_triton_experts(*args)
+    assert experts.assignment_tuner is None
+    assert len(tuner.samples) == 1
+    grouped = tuner.samples[0](m, True)
+    assert not experts.force_grouped_for_tuning
+    assert torch.equal(grouped, reference)
+
+    tuner.tune()
+    assert experts.grouped_decode_sizes <= {2, m}
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = _run_triton_experts(*args)
+    graph.replay()
+    assert torch.equal(result, reference)
+
+
+@pytest.mark.parametrize("direct, grouped", [(0.0, 1.0), (float("inf"), float("inf"))])
+def test_triton_moe_assignment_tuning_rejects_invalid_outputs(direct, grouped):
+    from vllm.model_executor.warmup.triton_moe_warmup import _prefer_grouped
+
+    def forward(m, use_grouped):
+        value = grouped if use_grouped else direct
+        return torch.full((m, 128), value, device="cuda")
+
+    with torch.cuda.stream(torch.cuda.Stream()):
+        assert not _prefer_grouped([forward], 2)
+
+
 @pytest.mark.parametrize(
     ("block_shape", "per_act_token_quant"),
     [(None, False), (None, True), ([128, 128], False)],
