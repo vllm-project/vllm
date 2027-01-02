@@ -2150,21 +2150,26 @@ def test_adaptive_verification_requires_full_cudagraphs(graph_mode, should_raise
         VllmConfig._validate_adaptive_verification(config)
 
 
-def test_batch_sharded_sampling_rejects_return_sampling_mask():
-    """The batch-sharded gather drops sampling masks, so the combination must
-    fail loudly instead of returning `sampling_mask=None`."""
+@pytest.mark.parametrize("speculative", [False, True])
+def test_batch_sharded_sampling_with_return_sampling_mask(speculative):
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(
             enable_batch_sharded_sampling=True, tensor_parallel_size=2
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=8),
         model_config=SimpleNamespace(max_logprobs=20, return_sampling_mask=True),
-        speculative_config=None,
+        speculative_config=SimpleNamespace() if speculative else None,
         lora_config=None,
     )
 
-    with pytest.raises(ValueError, match="sampling masks"):
-        VllmConfig._validate_batch_sharded_sampling(config)
+    if speculative:
+        with pytest.raises(
+            ValueError, match="return_sampling_mask.*speculative decoding"
+        ):
+            VllmConfig._validate_batch_sharded_sampling(config)
+        return
+    VllmConfig._validate_batch_sharded_sampling(config)
+    assert config.parallel_config.enable_batch_sharded_sampling
 
 
 @pytest.mark.parametrize("target_modules", [None, ["o_proj"]])
