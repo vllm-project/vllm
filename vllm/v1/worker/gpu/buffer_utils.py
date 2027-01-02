@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import array
 import contextvars
+import threading
 import weakref
 from collections.abc import Collection, Sequence
 from contextlib import contextmanager
@@ -50,6 +51,27 @@ class _UvaPoolRegistry:
 _ACTIVE_POOL_REGISTRY: contextvars.ContextVar[_UvaPoolRegistry | None] = (
     contextvars.ContextVar("vllm_active_uva_pool_registry", default=None)
 )
+_REGISTRIES: weakref.WeakSet[_UvaPoolRegistry] = weakref.WeakSet()
+_REGISTRIES_LOCK = threading.Lock()
+
+
+def _register_registry(registry: _UvaPoolRegistry) -> None:
+    with _REGISTRIES_LOCK:
+        _REGISTRIES.add(registry)
+
+
+def _single_registry() -> _UvaPoolRegistry | None:
+    """Return the only registry when a callback lost its ContextVar context.
+
+    Worker methods install their registry with `with_uva_pool_registry`. A
+    host callback can run in a worker thread or task that does not inherit that
+    ContextVar, though. Falling back is safe for the usual one-runner-per-
+    process worker and keeps the explicit multi-runner case from attaching a
+    completion to the wrong stream.
+    """
+    with _REGISTRIES_LOCK:
+        registries = list(_REGISTRIES)
+    return registries[0] if len(registries) == 1 else None
 
 
 def _is_capturing() -> bool:
@@ -94,6 +116,7 @@ def _pool_registry() -> _UvaPoolRegistry:
     registry = _ACTIVE_POOL_REGISTRY.get()
     if registry is None:
         registry = _UvaPoolRegistry()
+        _register_registry(registry)
         _ACTIVE_POOL_REGISTRY.set(registry)
     return registry
 
@@ -113,6 +136,7 @@ def initialize_uva_pool_registry(fn):
     @wraps(fn)
     def wrapper(self, *args, **kwargs):
         registry = _UvaPoolRegistry()
+        _register_registry(registry)
         self._uva_pool_registry = registry
         with _use_pool_registry(registry):
             return fn(self, *args, **kwargs)
@@ -280,24 +304,28 @@ class UvaBufferPool:
         buf = self._uva_bufs[idx]
         registry = self._registry
         completion = registry.latest_completion
-        tracking_steps = completion is not None
-        new_step = tracking_steps and completion is not self._step_marker
-        if new_step:
-            self._reap_same_step_retired(completion)
-            self._step_marker = completion
-            self._step_used_slots.clear()
-        slot_used_in_step = tracking_steps and idx in self._step_used_slots
         capturing = _is_capturing()
         if capturing:
             # CUDA graph capture cannot contain host/UVA allocation. The
             # capture path prepares its pool capacities before entering this
             # guard, so reuse the existing slot without querying or waiting.
+            # Also protect direct torch.cuda.graph users that do not enter the
+            # vLLM-specific guard. The buffers already present in the pool are
+            # the only generations whose addresses can be captured here.
+            self._graph_buffers.update(self._uva_bufs)
             if n > buf.cpu.shape[0]:
                 raise RuntimeError(
                     "UVA pool growth is not supported during CUDA graph capture"
                 )
             self._mark_pending(idx)
             return buf
+        tracking_steps = _COMPLETION_EVENTS_SUPPORTED
+        new_step = tracking_steps and completion is not self._step_marker
+        if new_step:
+            self._reap_same_step_retired(completion)
+            self._step_marker = completion
+            self._step_used_slots.clear()
+        slot_used_in_step = tracking_steps and idx in self._step_used_slots
         # The completion event is published once per step. Bind it lazily to
         # the slot when that slot is about to be reused. This avoids walking
         # every pool on the step tail while still protecting read-only pools
@@ -376,6 +404,8 @@ def record_uva_pool_step_completion(stream: torch.Stream | None = None) -> None:
     if not _COMPLETION_EVENTS_SUPPORTED or _is_capturing():
         return
     registry = _ACTIVE_POOL_REGISTRY.get()
+    if registry is None:
+        registry = _single_registry()
     if registry is None or not registry.pools:
         return
     completion = _SlotCompletion(stream)
@@ -388,6 +418,8 @@ def synchronize_uva_pool_completions() -> None:
     if not _COMPLETION_EVENTS_SUPPORTED or _is_capturing():
         return
     registry = _ACTIVE_POOL_REGISTRY.get()
+    if registry is None:
+        registry = _single_registry()
     if registry is None:
         return
     completion = registry.latest_completion
@@ -409,6 +441,8 @@ def clear_uva_pool_retired_buffers() -> None:
     graphs that could reference the old storage have been released.
     """
     registry = _ACTIVE_POOL_REGISTRY.get()
+    if registry is None:
+        registry = _single_registry()
     if registry is None:
         return
     for pool in list(registry.pools):

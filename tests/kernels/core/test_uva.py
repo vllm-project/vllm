@@ -281,6 +281,7 @@ def test_uva_pool_registry_survives_host_write_thread(device):
         first = np.full(8, 1, dtype=np.int32)
         second = np.full(8, 2, dtype=np.int32)
         third = np.full(8, 3, dtype=np.int32)
+        stream = torch.accelerator.current_stream(device)
 
         uva = pool.copy_to_uva(first)
         torch.cuda._sleep(200_000_000)
@@ -290,9 +291,42 @@ def test_uva_pool_registry_survives_host_write_thread(device):
         def write_two_generations() -> None:
             pool.copy_to_uva(second)
             pool.copy_to_uva(third)
+            # This intentionally runs without the runner decorator. The
+            # single-worker fallback must recover the pool registry after the
+            # ContextVar was not inherited by the host thread.
+            buffer_utils.record_uva_pool_step_completion(stream)
 
         with ThreadPoolExecutor(max_workers=1) as executor:
             executor.submit(write_two_generations).result()
+        torch.accelerator.synchronize()
+
+        torch.testing.assert_close(
+            snapshot.cpu(), torch.full((8,), 1, dtype=torch.int32)
+        )
+
+
+@pytest.mark.skipif(not is_uva_available(), reason="UVA is not available.")
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="stalling the stream requires a CUDA-like platform",
+)
+@pytest.mark.parametrize("device", DEVICES)
+def test_uva_pool_protects_same_step_wrap_before_first_completion(device):
+    """A pool protects a ring wrap even before the first step event exists."""
+    device = torch.device(device)
+    with torch.accelerator.device_index(device.index):
+        pool = buffer_utils.UvaBufferPool(8, torch.int32, max_concurrency=2)
+        first = np.full(8, 1, dtype=np.int32)
+        second = np.full(8, 2, dtype=np.int32)
+        third = np.full(8, 3, dtype=np.int32)
+
+        uva = pool.copy_to_uva(first)
+        torch.cuda._sleep(200_000_000)
+        snapshot = uva.clone()
+        # No completion has been published yet. The third write wraps to the
+        # first slot and must use a new generation instead of overwriting it.
+        pool.copy_to_uva(second)
+        pool.copy_to_uva(third)
         buffer_utils.record_uva_pool_step_completion()
         torch.accelerator.synchronize()
 
