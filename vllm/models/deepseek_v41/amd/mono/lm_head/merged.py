@@ -17,8 +17,9 @@ the all-gather, `verify`, the runner's draft counts and `post_update`. Here:
 The word (greedy rows and plain temperature rows; top-p rows take the stock
 path)::
 
-    bits 49..63  tag of the launch (1..0x7fff, host counter; a word of an
-                 earlier launch never carries the current tag, nothing is cleared)
+    bits 49..63  tag of the launch (1..0x7fff, host counter; consumed words
+                 are cleared, so a row left inactive for a full tag period
+                 cannot match a later launch's tag)
     bits 17..48  order key of the candidate's fp32 value (larger value = larger
                  key; -0 counted as +0): the logit for a greedy row, the Gumbel
                  score `logit / T + noise` (vLLM's noise) for a temperature row
@@ -288,6 +289,9 @@ def _final_kernel(
         polls += 1
     if pending > 0:
         tl.store(err_ptr, 1)
+    # Clear the consumed words so a row that is inactive for a full tag period
+    # cannot leave an old word with the next period's tag in the mailbox.
+    tl.store(at, 0, mask=mk)
     win = tl.max(got & ((1 << 49) - 1), axis=1)
     pick = 0x1FFFF - (win & 0x1FFFF)
 
