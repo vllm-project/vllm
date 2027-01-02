@@ -943,7 +943,10 @@ class Scheduler(SchedulerInterface):
             evictions: list[tuple[str, int]] = []
             encoder_compute_cost = 0
             new_cache_hits: list[int] | None = None
-            if request.has_encoder_inputs:
+            if request.has_encoder_inputs and (
+                self.is_encoder_decoder
+                or request.num_computed_tokens < request.num_prompt_tokens
+            ):
                 new_cache_hits = []
                 (
                     encoder_inputs_to_schedule,
@@ -3426,20 +3429,27 @@ class Scheduler(SchedulerInterface):
             if not new_request.mm_features:
                 continue
             original = self.requests[new_request.req_id].mm_features
-            self._pending_encoder_input_ids[new_request.req_id] = {
+            pending = {
                 i: feature.data is new_request.mm_features[i].data
                 for i, feature in enumerate(original)
                 if feature.data is not None
                 and "address" not in feature.data
                 and feature.shm_encoder_input_source is None
             }
+            if pending:
+                self._pending_encoder_input_ids[new_request.req_id] = pending
+            else:
+                self._pending_encoder_input_ids.pop(new_request.req_id, None)
+
+        if not self._pending_encoder_input_ids:
+            return {}
 
         updates: dict[str, dict[int, MultiModalKwargsItem | None]] = {}
         for req_id in scheduled:
-            request = self.requests[req_id]
             pending = self._pending_encoder_input_ids.get(req_id)
             if not pending:
                 continue
+            request = self.requests[req_id]
             encoding = scheduled_encoder_inputs.get(req_id, ())
 
             # schedule() advances progress before execution. Exclude in-flight
@@ -3463,6 +3473,8 @@ class Scheduler(SchedulerInterface):
                     full_payload = pending.pop(input_id)
                     if full_payload or self.model_uses_mrope:
                         updates.setdefault(req_id, {})[input_id] = None
+            if not pending:
+                del self._pending_encoder_input_ids[req_id]
         return updates
 
     def _free_encoder_inputs(self, request: Request) -> None:
