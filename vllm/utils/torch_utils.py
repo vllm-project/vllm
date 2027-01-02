@@ -842,14 +842,6 @@ def current_stream() -> torch.Stream:
     return torch.accelerator.current_stream()
 
 
-def current_capture_stream() -> torch.Stream | None:
-    """Use the active stream unless CUDA requires a separate capture stream."""
-    stream = current_stream()
-    if stream.device.type == "cuda" and stream.native_handle == 0:
-        return None
-    return stream
-
-
 _CUDA_STREAM_NON_BLOCKING = 0x01
 
 

@@ -6,6 +6,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from tests.config_utils import create_test_vllm_config
 from tests.utils import create_new_process_for_each_test
 from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.config import (
@@ -71,6 +72,30 @@ def _create_vllm_config(
         compilation_config.post_init_cudagraph_sizes()
 
     return mock_config
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Requires CUDA or ROCm"
+)
+def test_capture_from_default_stream_on_each_device():
+    """A second device must not reuse the first device's capture stream."""
+    config = create_test_vllm_config()
+    for device in range(min(2, torch.accelerator.device_count())):
+        with (
+            torch.cuda.stream(torch.cuda.default_stream(device)),
+            set_forward_context(
+                attn_metadata=None,
+                vllm_config=config,
+                cudagraph_runtime_mode=CUDAGraphMode.FULL,
+                batch_descriptor=BatchDescriptor(num_tokens=1),
+            ),
+        ):
+            wrapper = CUDAGraphWrapper(lambda x: x.add_(1), config, CUDAGraphMode.FULL)
+            x = torch.ones(1, device="cuda")
+            wrapper(x)
+            x.fill_(8)
+            wrapper(x)
+            assert x.item() == 9
 
 
 @pytest.mark.skipif(not HAS_DEVICE_GRAPH, reason="Requires CUDA, ROCm or XPU graph")
