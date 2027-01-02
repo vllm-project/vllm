@@ -436,6 +436,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             tasks.extend(PoolingRunner.get_supported_tasks(self.model))
         return tuple(tasks)
 
+    @with_uva_pool_registry
     def load_model(
         self,
         load_dummy_weights: bool = False,
@@ -745,6 +746,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
         return configs
 
+    @with_uva_pool_registry
     def initialize_kv_cache(
         self,
         kv_cache_config: KVCacheConfig,
@@ -977,6 +979,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     @step_eplb_after(is_dummy=True)
+    @with_uva_pool_registry
     def _dummy_run(
         self,
         num_tokens: int,
@@ -1157,6 +1160,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         return hidden_states, sample_hidden_states
 
     @torch.inference_mode()
+    @with_uva_pool_registry
     def _dummy_sampler_run(self, hidden_states: torch.Tensor) -> None:
         assert self.sampler is not None
         if self.model_state.dummy_sampler_run(self.sampler, hidden_states):
@@ -1189,6 +1193,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         record_uva_pool_step_completion()
 
     @torch.inference_mode()
+    @with_uva_pool_registry
     def _dummy_pooler_run(self, hidden_states: torch.Tensor) -> None:
         assert self.pooling_runner is not None
         self.pooling_runner.dummy_pooler_run(hidden_states)
