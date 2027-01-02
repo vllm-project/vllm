@@ -666,6 +666,71 @@ def test_layerwise_early_completion_releases_blocks_before_worker_retirement(can
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("warm_blocks", [0, 1])
+async def test_layerwise_same_step_prefix_hit_is_sent_after_forward(warm_blocks):
+    with _layerwise_copy_worker() as worker:
+        config = worker.vllm_config
+        config.scheduler_config.async_scheduling = False
+        scheduler = create_scheduler(
+            config, num_blocks=64, kv_cache_config=worker.kv_cache_config
+        )
+        size = worker.logical_block_size
+        if warm_blocks:
+            warm = create_request(
+                num_tokens=warm_blocks * size,
+                common_prefix_len=warm_blocks * size,
+                max_tokens=1,
+                block_size=size,
+            )
+            scheduler.add_request(warm)
+            scheduled = scheduler.schedule()
+            scheduler.update_from_output(scheduled, create_model_runner_output([warm]))
+        requests = [
+            create_request(
+                num_tokens=num_blocks * size,
+                common_prefix_len=2 * size,
+                max_tokens=1,
+                block_size=size,
+                do_remote_decode=True,
+            )
+            for num_blocks in (2, 3)
+        ]
+        for request in requests:
+            assert request.kv_transfer_params is not None
+            request.kv_transfer_params["transfer_id"] = request.request_id
+            scheduler.add_request(request)
+        hit = requests[1]
+        scheduled = scheduler.schedule()
+        assert scheduled.num_scheduled_tokens[hit.request_id] == size
+        metadata = scheduled.kv_connector_metadata
+        assert isinstance(metadata, MooncakeConnectorMetadata)
+        writer_blocks, hit_blocks = (snap.block_ids[0] for snap in metadata.requests)
+        assert hit_blocks[:2] == writer_blocks[:2]
+
+        name = worker.registered_regions[0].layer_name
+        source = worker.device_kv_caches[name]
+        destination = torch.zeros_like(source)
+        stale, fresh = 5, 7
+        source[list(hit_blocks)] = stale
+        source[list(hit_blocks[:warm_blocks])] = fresh
+        remote = _copy_destination_metadata(
+            worker, [destination], {hit.request_id: (3, 4, 5)}
+        )
+        socket = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
+        await worker.send_kv_to_decode(b"decode", socket, remote)
+        worker.start_load_kv(metadata)
+        worker._finish_pending_send(wait=True)
+        assert torch.all(destination[3 : 3 + warm_blocks] == fresh)
+        assert not torch.any(destination[3 + warm_blocks : 6])
+
+        source[list(hit_blocks)] = fresh  # forward()
+        worker.save_kv_layer(name)
+        worker.wait_for_save()
+        worker._process_pending_transfers(wait=True)
+        assert torch.all(destination[3:6] == fresh)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("warm_prefix", "write_status"), [(False, 0), (True, 0), (False, -1)]
 )
