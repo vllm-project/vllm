@@ -7,6 +7,7 @@ from collections.abc import Callable, Generator, ItemsView, Iterable, Mapping, S
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from functools import cache, lru_cache
+from heapq import heappop, heappush
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -529,19 +530,31 @@ def iter_token_matches(
     if match_len == 0:
         return
 
-    first_id = match_ids[0]
     last_start_idx = prompt_len - match_len
+    if start_idx > last_start_idx:
+        return
 
-    while start_idx <= last_start_idx:
+    first_id = match_ids[0]
+    end_bound = last_start_idx + 1
+    second_id = match_ids[1] if match_len > 1 else 0
+    last_id = match_ids[-1]
+
+    while start_idx < end_bound:
         # Fast-forward to the next candidate position using a C-level scan
         try:
-            start_idx = token_ids.index(first_id, start_idx, last_start_idx + 1)
+            start_idx = token_ids.index(first_id, start_idx, end_bound)
         except ValueError:
             return
 
         end_idx = start_idx + match_len
 
-        if token_ids[start_idx:end_idx] == match_ids:
+        # Avoid slice allocations for single/pair matches and false prefixes
+        # while keeping C-level list equality for longer matches.
+        if match_len == 1 or (
+            token_ids[start_idx + 1] == second_id
+            and token_ids[end_idx - 1] == last_id
+            and (match_len == 2 or token_ids[start_idx:end_idx] == match_ids)
+        ):
             yield _TokenMatch(start_idx=start_idx, end_idx=end_idx)
 
             # Exclude overlapping matches
@@ -646,15 +659,83 @@ def _compile_prompt_update_queues(
 
     for modality_updates in mm_prompt_updates.values():
         for updates in modality_updates:
-            signature = tuple(
-                (update.mode, _target_key(update.target)) for update in updates
-            )
+            if len(updates) == 1:
+                update = updates[0]
+                signature = ((update.mode, _target_key(update.target)),)
+            else:
+                signature = tuple(
+                    (update.mode, _target_key(update.target)) for update in updates
+                )
             queues_by_signature.setdefault(signature, deque()).append(
                 (priority, updates)
             )
             priority += 1
 
     return queues_by_signature
+
+
+# Empirical crossover where a single-pass token position index outperforms
+# independent C-level `list.index` scans across distinct target first tokens.
+_TOKEN_INDEX_MIN_DISTINCT_TARGETS = 32
+
+
+class _TokenMatchIndex:
+    """Single-pass first-token index over `prompt` for multi-target planning."""
+
+    __slots__ = ("_prompt", "_prompt_len", "_positions")
+
+    def __init__(
+        self,
+        prompt: list[int],
+        first_tokens: set[int],
+    ) -> None:
+        self._prompt = prompt
+        self._prompt_len = len(prompt)
+        positions: dict[int, list[int]] = {tok: [] for tok in first_tokens}
+        for idx, tok in enumerate(prompt):
+            if tok in positions:
+                positions[tok].append(idx)
+        self._positions = positions
+
+    def iter_matches(
+        self,
+        target: list[int],
+        start_idx: int = 0,
+    ) -> Generator[PromptTargetMatch, None, None]:
+        match_len = len(target)
+        if match_len == 0:
+            return
+
+        last_start_idx = self._prompt_len - match_len
+        if start_idx > last_start_idx:
+            return
+
+        positions = self._positions.get(target[0])
+        if not positions:
+            return
+
+        first_idx = bisect_left(positions, start_idx)
+        if match_len == 1:
+            for pos in positions[first_idx:]:
+                yield PromptTargetMatch(pos, pos + 1)
+            return
+
+        prompt = self._prompt
+        second_id = target[1]
+        pos_idx = first_idx
+        n_pos = len(positions)
+        while pos_idx < n_pos:
+            pos = positions[pos_idx]
+            if pos > last_start_idx:
+                return
+            end_idx = pos + match_len
+            if prompt[pos + 1] == second_id and (
+                match_len == 2 or prompt[pos:end_idx] == target
+            ):
+                yield PromptTargetMatch(pos, end_idx)
+                pos_idx = bisect_left(positions, end_idx, lo=pos_idx + 1)
+            else:
+                pos_idx += 1
 
 
 _IterMatches: TypeAlias = Callable[
@@ -690,26 +771,47 @@ def _next_priority(queue: _UpdateQueue) -> int:
     return priority
 
 
-def _plan_prompt_updates_with(
-    mm_prompt_updates: "MultiModalPromptUpdates",
+def _plan_prompt_updates_scan(
+    queues: list[_UpdateQueue],
+    result: "MultiModalPromptUpdatesApplyResult",
     iter_matches: _IterMatches,
+    planned_updates: list[_MatchedUpdate] | None = None,
+    prev_end_idx: int = 0,
 ) -> tuple[list[_MatchedUpdate], "MultiModalPromptUpdatesApplyResult"]:
-    """Plan non-overlapping prompt updates before rendering the output."""
-    queues = list(_compile_prompt_update_queues(mm_prompt_updates).values())
-    result: MultiModalPromptUpdatesApplyResult = {
-        modality: [None] * len(items) for modality, items in mm_prompt_updates.items()
-    }
-    planned_updates = list[_MatchedUpdate]()
-    prev_end_idx = 0
+    """Plan prompt updates by scanning queues with cached monotonic matches."""
+    if planned_updates is None:
+        planned_updates = list[_MatchedUpdate]()
+    cached_matches: list[tuple[PromptTargetMatch, int] | None] | None = None
 
     while queues:
         first_matches = list[_QueueMatch]()
-        for queue in queues:
-            queue_match = _find_queue_match(
-                queue,
-                iter_matches,
-                start_idx=prev_end_idx,
-            )
+        next_queues = list[_UpdateQueue]()
+        next_cache = list[tuple[PromptTargetMatch, int] | None]()
+
+        for idx, queue in enumerate(queues):
+            if cached_matches is not None:
+                cached = cached_matches[idx]
+                if cached is None:
+                    queue_match: tuple[PromptTargetMatch, int] | None = None
+                elif cached[0].start_idx >= prev_end_idx and not isinstance(
+                    queue[0][1][cached[1]].target, PromptIndex
+                ):
+                    queue_match = cached
+                else:
+                    queue_match = _find_queue_match(
+                        queue,
+                        iter_matches,
+                        start_idx=prev_end_idx,
+                    )
+            else:
+                queue_match = _find_queue_match(
+                    queue,
+                    iter_matches,
+                    start_idx=prev_end_idx,
+                )
+
+            next_queues.append(queue)
+            next_cache.append(queue_match)
             if queue_match is not None:
                 prompt_match, update_idx = queue_match
                 first_matches.append((queue, prompt_match, update_idx))
@@ -742,6 +844,7 @@ def _plan_prompt_updates_with(
 
         updates_to_apply = list[_MatchedUpdate]()
         non_empty_replacements = list[_QueueMatch]()
+        popped_any = False
         for queue, match, update_idx in mode_matches:
             if mode == UpdateMode.REPLACE and match.start_idx != match.end_idx:
                 non_empty_replacements.append((queue, match, update_idx))
@@ -756,6 +859,7 @@ def _plan_prompt_updates_with(
                             match=match,
                         )
                     )
+                popped_any = True
 
         if non_empty_replacements:
             queue, match, update_idx = min(
@@ -771,14 +875,260 @@ def _plan_prompt_updates_with(
                     match=match,
                 )
             )
+            popped_any = True
 
         updates_to_apply.sort(key=lambda item: (item.match, item.priority))
+        old_prev_end_idx = prev_end_idx
         for matched_update in updates_to_apply:
             update = matched_update.update
             result[update.modality][update.item_idx] = matched_update.update_idx
             prev_end_idx = matched_update.match.end_idx
         planned_updates.extend(updates_to_apply)
-        queues = [queue for queue in queues if queue]
+
+        # PromptIndex targets such as PromptIndexTargets.start() can rewind
+        # prev_end_idx to 0; invalidate cached matches when that happens.
+        if prev_end_idx < old_prev_end_idx:
+            queues = list[_UpdateQueue]()
+            cached_matches = list[tuple[PromptTargetMatch, int] | None]()
+            for queue, cached in zip(next_queues, next_cache):
+                if queue:
+                    queues.append(queue)
+                    cached_matches.append(cached)
+            cached_matches = None
+        elif popped_any:
+            queues = list[_UpdateQueue]()
+            cached_matches = list[tuple[PromptTargetMatch, int] | None]()
+            for queue, cached in zip(next_queues, next_cache):
+                if queue:
+                    queues.append(queue)
+                    cached_matches.append(cached)
+        else:
+            queues = next_queues
+            cached_matches = next_cache
+
+    return planned_updates, result
+
+
+def _plan_prompt_updates_with(
+    mm_prompt_updates: "MultiModalPromptUpdates",
+    iter_matches: _IterMatches,
+    *,
+    queues: list[_UpdateQueue] | None = None,
+) -> tuple[list[_MatchedUpdate], "MultiModalPromptUpdatesApplyResult"]:
+    """Plan non-overlapping prompt updates before rendering the output."""
+    if queues is None:
+        queues = list(_compile_prompt_update_queues(mm_prompt_updates).values())
+
+    result: MultiModalPromptUpdatesApplyResult = {
+        modality: [None] * len(items) for modality, items in mm_prompt_updates.items()
+    }
+    if not queues:
+        return [], result
+
+    has_prompt_index = any(
+        isinstance(upd.target, PromptIndex) for queue in queues for upd in queue[0][1]
+    )
+    has_mixed_modes = any(
+        len({upd.mode for upd in queue[0][1]}) > 1 for queue in queues
+    )
+    if has_mixed_modes or has_prompt_index:
+        return _plan_prompt_updates_scan(queues, result, iter_matches)
+
+    planned_updates = list[_MatchedUpdate]()
+    prev_end_idx = 0
+
+    q_mode = [queue[0][1][0].mode for queue in queues]
+    cur_prio = [queue[0][0] for queue in queues]
+    valid_match: list[tuple[PromptTargetMatch, int] | None] = [None] * len(queues)
+    prio_heap = list[tuple[int, int]]()
+    replace_heap = list[tuple[int, int, int, int, int]]()
+
+    for q_id, queue in enumerate(queues):
+        prio = cur_prio[q_id]
+        q_match = _find_queue_match(queue, iter_matches, start_idx=0)
+        if q_match is None:
+            cur_prio[q_id] = -1
+            continue
+
+        match, update_idx = q_match
+        valid_match[q_id] = q_match
+        heappush(prio_heap, (prio, q_id))
+        if q_mode[q_id] == UpdateMode.REPLACE:
+            heappush(
+                replace_heap,
+                (match.start_idx, match.end_idx, prio, q_id, update_idx),
+            )
+
+    while prio_heap:
+        mode: UpdateMode | None = None
+        while prio_heap:
+            prio, q_id = prio_heap[0]
+            if cur_prio[q_id] != prio:
+                heappop(prio_heap)
+                continue
+
+            cached = valid_match[q_id]
+            if cached is not None and cached[0].start_idx >= prev_end_idx:
+                mode = q_mode[q_id]
+                break
+
+            q_match = _find_queue_match(
+                queues[q_id],
+                iter_matches,
+                start_idx=prev_end_idx,
+            )
+            if q_match is None:
+                cur_prio[q_id] = -1
+                valid_match[q_id] = None
+                heappop(prio_heap)
+                continue
+
+            match, update_idx = q_match
+            valid_match[q_id] = q_match
+            if q_mode[q_id] == UpdateMode.REPLACE:
+                heappush(
+                    replace_heap,
+                    (match.start_idx, match.end_idx, prio, q_id, update_idx),
+                )
+            mode = q_mode[q_id]
+            break
+
+        if mode is None:
+            break
+
+        if mode == UpdateMode.INSERT:
+            updates_to_apply = list[_MatchedUpdate]()
+            skipped = list[tuple[int, int]]()
+            while prio_heap:
+                prio, q_id = heappop(prio_heap)
+                if cur_prio[q_id] != prio:
+                    continue
+                if q_mode[q_id] != UpdateMode.INSERT:
+                    skipped.append((prio, q_id))
+                    continue
+
+                cached = valid_match[q_id]
+                if cached is not None and cached[0].start_idx >= prev_end_idx:
+                    q_match = cached
+                else:
+                    q_match = _find_queue_match(
+                        queues[q_id],
+                        iter_matches,
+                        start_idx=prev_end_idx,
+                    )
+
+                if q_match is None:
+                    cur_prio[q_id] = -1
+                    valid_match[q_id] = None
+                    continue
+
+                match, update_idx = q_match
+                queue = queues[q_id]
+                while queue:
+                    item_prio, updates = queue.popleft()
+                    updates_to_apply.append(
+                        _MatchedUpdate(
+                            priority=item_prio,
+                            update=updates[update_idx],
+                            update_idx=update_idx,
+                            match=match,
+                        )
+                    )
+                cur_prio[q_id] = -1
+                valid_match[q_id] = None
+
+            for item in skipped:
+                heappush(prio_heap, item)
+        else:
+            updates_to_apply = list[_MatchedUpdate]()
+            while replace_heap:
+                start_idx, end_idx, prio, q_id, update_idx = heappop(replace_heap)
+                if cur_prio[q_id] != prio:
+                    continue
+
+                cached = valid_match[q_id]
+                if (
+                    cached is not None
+                    and cached[0].start_idx == start_idx
+                    and cached[0].end_idx == end_idx
+                    and cached[1] == update_idx
+                    and start_idx >= prev_end_idx
+                ):
+                    queue = queues[q_id]
+                    item_prio, updates = queue.popleft()
+                    update = updates[update_idx]
+                    result[update.modality][update.item_idx] = update_idx
+                    planned_updates.append(
+                        _MatchedUpdate(
+                            priority=item_prio,
+                            update=update,
+                            update_idx=update_idx,
+                            match=cached[0],
+                        )
+                    )
+                    prev_end_idx = end_idx
+                    if queue:
+                        new_prio = queue[0][0]
+                        next_q_match = _find_queue_match(
+                            queue,
+                            iter_matches,
+                            start_idx=prev_end_idx,
+                        )
+                        if next_q_match is None:
+                            cur_prio[q_id] = -1
+                            valid_match[q_id] = None
+                        else:
+                            cur_prio[q_id] = new_prio
+                            valid_match[q_id] = next_q_match
+                            heappush(prio_heap, (new_prio, q_id))
+                            if q_mode[q_id] == UpdateMode.REPLACE:
+                                next_match, next_u_idx = next_q_match
+                                heappush(
+                                    replace_heap,
+                                    (
+                                        next_match.start_idx,
+                                        next_match.end_idx,
+                                        new_prio,
+                                        q_id,
+                                        next_u_idx,
+                                    ),
+                                )
+                    else:
+                        cur_prio[q_id] = -1
+                        valid_match[q_id] = None
+                    break
+
+                if cached is not None and (
+                    cached[0].start_idx != start_idx or cached[1] != update_idx
+                ):
+                    continue
+
+                q_match = _find_queue_match(
+                    queues[q_id],
+                    iter_matches,
+                    start_idx=prev_end_idx,
+                )
+                if q_match is None:
+                    cur_prio[q_id] = -1
+                    valid_match[q_id] = None
+                    continue
+
+                new_match, new_u_idx = q_match
+                valid_match[q_id] = q_match
+                heappush(
+                    replace_heap,
+                    (new_match.start_idx, new_match.end_idx, prio, q_id, new_u_idx),
+                )
+            continue
+
+        if len(updates_to_apply) > 1:
+            updates_to_apply.sort(key=lambda item: (item.match, item.priority))
+
+        for matched_update in updates_to_apply:
+            update = matched_update.update
+            result[update.modality][update.item_idx] = matched_update.update_idx
+            prev_end_idx = matched_update.match.end_idx
+        planned_updates.extend(updates_to_apply)
 
     return planned_updates, result
 
@@ -788,11 +1138,93 @@ def _plan_prompt_updates(
     mm_prompt_updates: "MultiModalPromptUpdates",
 ) -> tuple[list[_MatchedUpdate], "MultiModalPromptUpdatesApplyResult"]:
     """Plan non-overlapping prompt updates before rendering the output."""
+    queues = list(_compile_prompt_update_queues(mm_prompt_updates).values())
+    if not queues:
+        return [], {
+            modality: [None] * len(items)
+            for modality, items in mm_prompt_updates.items()
+        }
+
+    # Fast path for a single queue of non-empty token replacements (e.g.,
+    # repeated `<|image_pad|>` or video frame placeholders): scan directly
+    # without per-item generator or multi-queue scheduling overhead.
+    if len(queues) == 1:
+        queue = queues[0]
+        first_updates = queue[0][1]
+        if len(first_updates) == 1 and first_updates[0].mode == UpdateMode.REPLACE:
+            target = first_updates[0].target
+            if not isinstance(target, PromptIndex) and target:
+                result: MultiModalPromptUpdatesApplyResult = {
+                    modality: [None] * len(items)
+                    for modality, items in mm_prompt_updates.items()
+                }
+                planned_updates = list[_MatchedUpdate]()
+                prompt_len = len(prompt)
+                match_len = len(target)
+                last_start_idx = prompt_len - match_len
+                first_id = target[0]
+                end_bound = last_start_idx + 1
+                prev_end_idx = 0
+
+                while queue and prev_end_idx < end_bound:
+                    try:
+                        start_idx = prompt.index(first_id, prev_end_idx, end_bound)
+                    except ValueError:
+                        break
+
+                    end_idx = start_idx + match_len
+                    if match_len == 1 or (
+                        prompt[start_idx + 1] == target[1]
+                        and (match_len == 2 or prompt[start_idx:end_idx] == target)
+                    ):
+                        priority, updates = queue.popleft()
+                        update = updates[0]
+                        result[update.modality][update.item_idx] = 0
+                        planned_updates.append(
+                            _MatchedUpdate(
+                                priority=priority,
+                                update=update,
+                                update_idx=0,
+                                match=PromptTargetMatch(start_idx, end_idx),
+                            )
+                        )
+                        prev_end_idx = end_idx
+                    else:
+                        prev_end_idx = start_idx + 1
+
+                return planned_updates, result
+
+    first_tokens = {
+        alt.target[0]
+        for queue in queues
+        for alt in queue[0][1]
+        if not isinstance(alt.target, PromptIndex) and alt.target
+    }
+    if len(first_tokens) >= _TOKEN_INDEX_MIN_DISTINCT_TARGETS and prompt:
+        token_index = _TokenMatchIndex(prompt, first_tokens)
+
+        def iter_indexed_matches(
+            update: ResolvedPromptUpdate,
+            start_idx: int = 0,
+        ) -> Generator[PromptTargetMatch, None, None]:
+            target = update.target
+            if isinstance(target, PromptIndex):
+                yield from update.iter_token_matches(prompt, start_idx=start_idx)
+                return
+            yield from token_index.iter_matches(target, start_idx=start_idx)
+
+        return _plan_prompt_updates_with(
+            mm_prompt_updates,
+            iter_indexed_matches,
+            queues=queues,
+        )
+
     return _plan_prompt_updates_with(
         mm_prompt_updates,
         lambda update, start_idx: update.iter_token_matches(
             prompt, start_idx=start_idx
         ),
+        queues=queues,
     )
 
 
@@ -921,77 +1353,327 @@ def _iter_placeholders(
     """
     mm_item_counts = {m: len(items) for m, items in mm_prompt_updates.items()}
     item_idx_by_modality = {modality: 0 for modality in mm_prompt_updates}
+    remaining_items = sum(mm_item_counts.values())
 
-    if _all_items_found(mm_item_counts, item_idx_by_modality):
+    if remaining_items == 0:
         return
 
     prompt_len = len(prompt)
-    start_idx = 0
+    if prompt_len == 0:
+        return
 
-    # The current (unfound) item's updates for each modality; rebuilt
-    # whenever an item is found. Items are only resolved once the scan
-    # reaches them.
-    candidates: list[tuple[str, ResolvedPromptUpdate, list[int]]] | None = None
+    # Group active candidates by their first token while preserving the
+    # original modality/update priority order within each bucket. Each
+    # active first token maintains a monotonic scan position, using C-level
+    # `list.index` to skip non-matching spans while advancing inline across
+    # consecutive occurrences (e.g., repeated false prefixes or back-to-back
+    # frames) without per-token `list.index` overhead.
+    modality_order = list(mm_prompt_updates.keys())
+    cands_by_modality_ft = dict[
+        tuple[str, int], list[tuple[ResolvedPromptUpdate, list[int], int]]
+    ]()
+    by_first_token = defaultdict[
+        int, list[tuple[str, ResolvedPromptUpdate, list[int], int]]
+    ](list)
+    ft_min_len = dict[int, int]()
+    active_fts_by_modality = defaultdict[str, set[int]](set)
 
-    while start_idx < prompt_len:
-        if candidates is None:
-            candidates = [
-                (modality, update, update.content.full)
-                for modality, modality_updates in mm_prompt_updates.items()
-                if item_idx_by_modality[modality] < mm_item_counts.get(modality, 0)
-                for update in modality_updates[item_idx_by_modality[modality]]
-            ]
-            if not candidates:
-                return
-
-        found = False
-        first_token = prompt[start_idx]
-
-        for modality, update, content_tokens_full in candidates:
-            content_len_full = len(content_tokens_full)
-            end_idx_full = start_idx + content_len_full
-
-            if content_len_full == 0 or end_idx_full > prompt_len:
+    for modality in modality_order:
+        if mm_item_counts[modality] == 0:
+            continue
+        modality_fts = active_fts_by_modality[modality]
+        for update in mm_prompt_updates[modality][0]:
+            content_full = update.content.full
+            content_len = len(content_full)
+            if content_len == 0 or content_len > prompt_len:
                 continue
 
-            # Check the first token before comparing the full slice
-            if (
-                first_token == content_tokens_full[0]
-                and prompt[start_idx:end_idx_full] == content_tokens_full
-            ):
-                content = update.content
-                content_is_embed = content.is_embed
-                if content_is_embed is not None:
-                    content_is_embed = content_is_embed(content.full)
+            ft = content_full[0]
+            by_first_token[ft].append((modality, update, content_full, content_len))
+            cands_by_modality_ft.setdefault((modality, ft), []).append(
+                (update, content_full, content_len)
+            )
+            prev_min = ft_min_len.get(ft)
+            if prev_min is None or content_len < prev_min:
+                ft_min_len[ft] = content_len
+            modality_fts.add(ft)
 
-                yield PlaceholderFeaturesInfo(
-                    modality=modality,
-                    item_idx=item_idx_by_modality[modality],
-                    start_idx=start_idx,
-                    tokens=content_tokens_full,
-                    is_embed=content_is_embed,
-                )
+    if not by_first_token:
+        return
 
-                # Exclude overlapping matches
-                start_idx = end_idx_full
-                item_idx_by_modality[modality] += 1
-                if _all_items_found(mm_item_counts, item_idx_by_modality):
-                    return
+    def _find_ft_from(ft: int, start: int, max_start: int) -> int | None:
+        if start > max_start:
+            return None
+        if prompt[start] == ft:
+            return start
+        try:
+            return prompt.index(ft, start + 1, max_start + 1)
+        except ValueError:
+            return None
 
-                candidates = None
-                found = True
+    next_pos = dict[int, int]()
+    for ft, min_len in ft_min_len.items():
+        pos = _find_ft_from(ft, 0, prompt_len - min_len)
+        if pos is not None:
+            next_pos[ft] = pos
+
+    min_pos = 0
+
+    while next_pos:
+        if len(next_pos) == 1:
+            ft, start_idx = next(iter(next_pos.items()))
+        else:
+            ft = min(next_pos, key=next_pos.__getitem__)
+            start_idx = next_pos[ft]
+
+        max_start = prompt_len - ft_min_len[ft]
+        if start_idx < min_pos:
+            pos = _find_ft_from(ft, min_pos, max_start)
+            if pos is None:
+                del next_pos[ft]
+                continue
+            start_idx = pos
+            next_pos[ft] = pos
+            if len(next_pos) > 1:
+                # Re-check against other tokens whose next_pos may precede
+                # the advanced `start_idx`.
+                continue
+
+        matched_modality = ""
+        matched_end_idx = 0
+
+        while True:
+            cands = by_first_token[ft]
+            max_start = prompt_len - ft_min_len[ft]
+            # Upper bound on the current scan: never accept a match for `ft`
+            # past the next candidate position of another active first token.
+            scan_limit = (
+                prompt_len
+                if len(next_pos) == 1
+                else min(pos for other_ft, pos in next_pos.items() if other_ft != ft)
+            )
+            ft_exhausted = False
+            yielded_to_earlier = False
+
+            if len(cands) == 1:
+                # Single-candidate fast loop: keep locals unpacked and, when
+                # consecutive items of the same modality share the exact same
+                # placeholder sequence (the common multi-image/video case),
+                # advance directly without rebuilding per-token tables.
+                modality, update, content_full, content_len = cands[0]
+                second_tok = content_full[1] if content_len > 1 else -1
+                last_tok = content_full[-1]
+                while True:
+                    end_idx_full = start_idx + content_len
+                    if end_idx_full <= prompt_len and (
+                        content_len == 1
+                        or (
+                            prompt[start_idx + 1] == second_tok
+                            and prompt[end_idx_full - 1] == last_tok
+                            and (
+                                content_len == 2
+                                or prompt[start_idx:end_idx_full] == content_full
+                            )
+                        )
+                    ):
+                        if start_idx > scan_limit:
+                            next_pos[ft] = start_idx
+                            yielded_to_earlier = True
+                            break
+
+                        content_is_embed = update.content.is_embed
+                        if content_is_embed is not None:
+                            content_is_embed = content_is_embed(content_full)
+
+                        item_idx = item_idx_by_modality[modality]
+                        yield PlaceholderFeaturesInfo(
+                            modality=modality,
+                            item_idx=item_idx,
+                            start_idx=start_idx,
+                            tokens=content_full,
+                            is_embed=content_is_embed,
+                        )
+
+                        start_idx = end_idx_full
+                        min_pos = end_idx_full
+                        next_item_idx = item_idx + 1
+                        modality_items = mm_prompt_updates[modality]
+                        next_updates = (
+                            modality_items[next_item_idx]
+                            if next_item_idx < mm_item_counts[modality]
+                            else ()
+                        )
+
+                        if (
+                            len(next_pos) == 1
+                            and len(next_updates) == 1
+                            and next_updates[0].content.full == content_full
+                        ):
+                            item_idx_by_modality[modality] = next_item_idx
+                            remaining_items -= 1
+                            if remaining_items == 0:
+                                return
+                            update = next_updates[0]
+                            if start_idx > max_start:
+                                return
+                            if prompt[start_idx] != ft:
+                                try:
+                                    start_idx = prompt.index(
+                                        ft, start_idx, max_start + 1
+                                    )
+                                except ValueError:
+                                    return
+                            continue
+
+                        matched_modality = modality
+                        matched_end_idx = end_idx_full
+                        break
+
+                    if start_idx >= scan_limit:
+                        next_pos[ft] = start_idx
+                        yielded_to_earlier = True
+                        break
+                    start_idx += 1
+                    if start_idx > max_start:
+                        ft_exhausted = True
+                        break
+                    if prompt[start_idx] != ft:
+                        try:
+                            start_idx = prompt.index(ft, start_idx, max_start + 1)
+                        except ValueError:
+                            ft_exhausted = True
+                            break
+            else:
+                while True:
+                    for modality, update, content_full, content_len in cands:
+                        end_idx_full = start_idx + content_len
+                        if end_idx_full > prompt_len:
+                            continue
+                        if content_len == 1 or (
+                            prompt[start_idx + 1] == content_full[1]
+                            and prompt[end_idx_full - 1] == content_full[-1]
+                            and (
+                                content_len == 2
+                                or prompt[start_idx:end_idx_full] == content_full
+                            )
+                        ):
+                            if start_idx > scan_limit:
+                                next_pos[ft] = start_idx
+                                yielded_to_earlier = True
+                                break
+
+                            content_is_embed = update.content.is_embed
+                            if content_is_embed is not None:
+                                content_is_embed = content_is_embed(content_full)
+
+                            yield PlaceholderFeaturesInfo(
+                                modality=modality,
+                                item_idx=item_idx_by_modality[modality],
+                                start_idx=start_idx,
+                                tokens=content_full,
+                                is_embed=content_is_embed,
+                            )
+
+                            matched_modality = modality
+                            matched_end_idx = end_idx_full
+                            break
+                    else:
+                        if start_idx >= scan_limit:
+                            next_pos[ft] = start_idx
+                            yielded_to_earlier = True
+                            break
+                        start_idx += 1
+                        if start_idx > max_start:
+                            ft_exhausted = True
+                            break
+                        if prompt[start_idx] != ft:
+                            try:
+                                start_idx = prompt.index(ft, start_idx, max_start + 1)
+                            except ValueError:
+                                ft_exhausted = True
+                                break
+                        continue
+                    break
+
+            if yielded_to_earlier:
                 break
 
-        if not found:
-            start_idx += 1
+            if matched_modality:
+                # Exclude overlapping matches and advance the matched modality.
+                # Because matches are yielded in strictly non-decreasing
+                # `start_idx` order, no modality can match before
+                # `matched_end_idx`.
+                next_item_idx = item_idx_by_modality[matched_modality] + 1
+                item_idx_by_modality[matched_modality] = next_item_idx
+                remaining_items -= 1
+                if remaining_items == 0:
+                    return
+
+                old_fts = active_fts_by_modality[matched_modality]
+                for old_ft in old_fts:
+                    cands_by_modality_ft.pop((matched_modality, old_ft), None)
+
+                new_fts = set[int]()
+                if next_item_idx < mm_item_counts[matched_modality]:
+                    for next_update in mm_prompt_updates[matched_modality][
+                        next_item_idx
+                    ]:
+                        next_full = next_update.content.full
+                        next_len = len(next_full)
+                        if next_len == 0 or next_len > prompt_len:
+                            continue
+                        nft = next_full[0]
+                        cands_by_modality_ft.setdefault(
+                            (matched_modality, nft), []
+                        ).append((next_update, next_full, next_len))
+                        new_fts.add(nft)
+
+                affected_fts = old_fts | new_fts
+                active_fts_by_modality[matched_modality] = new_fts
+                min_pos = matched_end_idx
+
+                for aft in affected_fts:
+                    rebuilt = list[tuple[str, ResolvedPromptUpdate, list[int], int]]()
+                    min_len: int | None = None
+                    for m in modality_order:
+                        m_cands = cands_by_modality_ft.get((m, aft))
+                        if m_cands is not None:
+                            for upd, full, length in m_cands:
+                                rebuilt.append((m, upd, full, length))
+                                if min_len is None or length < min_len:
+                                    min_len = length
+
+                    if not rebuilt or min_len is None:
+                        by_first_token.pop(aft, None)
+                        ft_min_len.pop(aft, None)
+                        next_pos.pop(aft, None)
+                        continue
+
+                    by_first_token[aft] = rebuilt
+                    ft_min_len[aft] = min_len
+                    if aft not in next_pos:
+                        pos = _find_ft_from(aft, matched_end_idx, prompt_len - min_len)
+                        if pos is not None:
+                            next_pos[aft] = pos
+                break
+
+            if ft_exhausted:
+                del next_pos[ft]
+            break
 
 
 def find_mm_placeholders(
     prompt: list[int],
     mm_prompt_updates: "MultiModalPromptUpdates",
 ) -> Mapping[str, list[PlaceholderFeaturesInfo]]:
-    it = _iter_placeholders(prompt, mm_prompt_updates)
-    return dict(full_groupby_modality(it))
+    placeholders = dict[str, list[PlaceholderFeaturesInfo]]()
+    for info in _iter_placeholders(prompt, mm_prompt_updates):
+        modality_placeholders = placeholders.get(info.modality)
+        if modality_placeholders is None:
+            placeholders[info.modality] = [info]
+        else:
+            modality_placeholders.append(info)
+    return placeholders
 
 
 MultiModalIsCached = dict[str, list[bool]]
