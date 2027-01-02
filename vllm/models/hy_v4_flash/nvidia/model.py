@@ -206,7 +206,11 @@ class HYV4FlashModel(HYV4FlashModelMixin, HYV4Model):
         use_ihc_sequence_parallel = is_sequence_parallel_active(
             self.ihc_sequence_parallel, full_num_tokens, self.ihc_sp_min_tokens
         )
-        if use_ihc_sequence_parallel:
+        if not get_pp_group().is_first_rank:
+            if self.ihc_sequence_parallel and not use_ihc_sequence_parallel:
+                # PP always transfers shards, even when this step runs replicated.
+                hidden = sp_all_gather(hidden)[:full_num_tokens]
+        elif use_ihc_sequence_parallel:
             hidden = sp_shard(hidden)
         fused = self.uses_fused_ihc()
         carry: IHCCarry | None = None
@@ -233,6 +237,8 @@ class HYV4FlashModel(HYV4FlashModelMixin, HYV4Model):
                 return output
             hidden = layer.hc_mlp_layer.post(*carry)
         if not is_last_rank:
+            if self.ihc_sequence_parallel and not use_ihc_sequence_parallel:
+                hidden = sp_shard(hidden)
             buffers = {k: v[: positions.shape[-1]] for k, v in self.pp_buffers.items()}
             return IntermediateTensors({"hidden_states": hidden.flatten(1), **buffers})
         output = self.norm(self.hc_head(hidden))
