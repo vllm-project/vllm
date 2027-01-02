@@ -174,7 +174,12 @@ __launch_bounds__(128) __global__
     }
   } else if (lane < 6 && !is_pad_row) {
     // only load and calculate for 6 experts
-    expert = static_cast<int>(tid2eid[token_id * 6 + lane]);
+    const int64_t expert_id = load_index_as_int64(tid2eid, token_id * 6 + lane);
+    if (expert_id < 0 || expert_id >= num_experts) {
+      __trap();
+      return;
+    }
+    expert = static_cast<int>(expert_id);
     const float x = input[warp * num_experts + expert];
     weight = sqrtf(fmaxf(x, 0.f) + __logf(1.f + __expf(-fabsf(x))));
     if (isnan(weight)) {
