@@ -339,6 +339,17 @@ Two per-request timers are armed on the scheduler:
   base worker, which then enqueues the eviction onto
   ``_evict_finished_inbox`` so the writer also stops self-polling.
 
+## Shutdown
+
+Keep D running while P shuts down so it can receive completion notifications.
+P stops the writer, polls outstanding WRITEs and releases their handles
+before unregistering KV memory.
+
+`--shutdown-timeout` controls request draining. The writer, handshakes and
+WRITE cleanup share the worker's `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS`
+budget. On timeout, the worker raises `TimeoutError` and keeps KV memory
+registered for the next shutdown attempt.
+
 ## Failure handling
 
 * **D-side handshake failure (P→D handshake before sending PUSH_REG)** —
