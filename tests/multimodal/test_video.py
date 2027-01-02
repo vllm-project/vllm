@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
+import math
 import os
 import subprocess
 import sys
 import threading
 from contextlib import ExitStack, contextmanager
+from enum import Enum, IntEnum
 from pathlib import Path
 from typing import Any
 
@@ -2477,6 +2479,81 @@ def _write_gray_video(tmp_path, total_frames, fps, size=(32, 32)):
         writer.write(np.full((*size, 1), i, dtype=np.uint8))
     writer.release()
     return path
+
+
+@pytest.mark.parametrize(
+    "total_frames,source_fps,target_fps,expected_frames",
+    [
+        (29, 25, 25, 29),
+        (29, 25, np.float32(25), 29),
+        (123, 30, 30, 123),
+        (58, 50, 25, 29),
+        (246, 60, 30, 123),
+        (59, 50, 25, 29),
+    ],
+)
+def test_opencv_uniform_sampling_fps(
+    tmp_path: Path,
+    total_frames: int,
+    source_fps: int,
+    target_fps: int,
+    expected_frames: int,
+) -> None:
+    """Uniform sampling preserves whole frame counts and floors fractional ones."""
+    data = _write_gray_video(tmp_path, total_frames, source_fps).read_bytes()
+    full, source = VideoBackend.load_bytes(data)
+    frames, metadata = VideoBackend.load_bytes(data, fps=target_fps)
+
+    assert source["fps"] == source_fps
+    assert source["frames_indices"] == list(range(total_frames))
+    assert len(frames) == expected_frames
+    assert metadata["do_sample_frames"] is (expected_frames == total_frames)
+    if target_fps == source_fps:
+        assert metadata == source
+        np.testing.assert_array_equal(frames, full)
+
+
+class _FrameRate(IntEnum):
+    FPS25 = 25
+    __str__ = Enum.__str__
+
+
+_LONGDOUBLE_CASES = [(VideoSourceMetadata(29, 25, 1.16), np.longdouble(25), 29)]
+_below_25 = np.nextafter(np.longdouble(25), np.longdouble(0))
+if _below_25 < 25 and float(_below_25) == 25.0:
+    _LONGDOUBLE_CASES.extend(
+        [
+            (VideoSourceMetadata(29, 25, 1.16), _below_25, 28),
+            (VideoSourceMetadata(29, 0, 1.16), _below_25, 28),
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    "source,fps,expected_frames",
+    [
+        *_LONGDOUBLE_CASES,
+        (VideoSourceMetadata(27, 0, 1.08), math.nextafter(25.0, 0.0), 26),
+        (VideoSourceMetadata(27, 25, 1.08), math.nextafter(25.0, 0.0), 26),
+        (VideoSourceMetadata(29, 0, 1.16), 25, 29),
+        (VideoSourceMetadata(30, 25, 1.2), _FrameRate.FPS25, 30),
+        (VideoSourceMetadata(30, 0, 1.16), _FrameRate.FPS25, 29),
+        (VideoSourceMetadata(58, 50, 1.16), np.float32(25), 29),
+        (VideoSourceMetadata(58, 50, 1.16), np.int64(25), 29),
+        (VideoSourceMetadata(54, 48000 / 1001, 54 / (48000 / 1001)), 24000 / 1001, 27),
+        (VideoSourceMetadata(1250, 30, 1250 / 30), 23.976, 999),
+    ],
+)
+def test_uniform_sampling_fps_boundaries(
+    source: VideoSourceMetadata, fps: float, expected_frames: int
+) -> None:
+    """Distinguish exact frame counts from requests just below a boundary."""
+    target = VideoTargetMetadata(num_frames=-1, fps=fps, max_duration=300)
+    indices = VideoBackend.compute_frames_index_to_sample(source, target)
+    metadata = VideoBackend.create_hf_metadata(source, indices, video_backend="opencv")
+
+    assert len(indices) == expected_frames
+    assert metadata["do_sample_frames"] is (expected_frames == source.total_frames_num)
 
 
 class _CountingCap:
