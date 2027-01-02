@@ -513,9 +513,6 @@ def test_online_quantization(
 
         for attention in ("Glm5NextLinearAttention", "Glm5NextMLAAttention"):
             monkeypatch.setattr(glm5_next_model, attention, _StubAttention)
-        monkeypatch.setattr(
-            glm5_next_model, "_fused_shared_experts_tuned", lambda _: True
-        )
     elif architecture == "Glm4MoeLiteForCausalLM":
         from vllm.model_executor.models import glm4_moe_lite
 
