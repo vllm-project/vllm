@@ -2966,6 +2966,132 @@ def test_select_mxfp4_moe_backend_raises_with_unsupported_reasons(
         mxfp4_oracle.select_mxfp4_moe_backend(moe_config)
 
 
+def test_get_priority_backends_for_gpt_oss_does_not_leak_rocm_backends_on_cuda(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On CUDA, _get_priority_backends_for_gpt_oss() must not include ROCm/AITER,
+    XPU, or CPU backends, preventing cross-vendor diagnostic leaks (#61854).
+    """
+    import vllm.model_executor.layers.fused_moe.oracle.mxfp4 as mxfp4_oracle
+
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        current_platform, "is_device_capability_family", lambda _: False
+    )
+
+    backends = mxfp4_oracle._get_priority_backends_for_gpt_oss()
+    backend_names = [b.value for b in backends]
+
+    assert not any("AITER" in name for name in backend_names), (
+        f"Found ROCm AITER backend on CUDA: {backend_names}"
+    )
+    assert mxfp4_oracle.Mxfp4MoeBackend.XPU.value not in backend_names
+    assert mxfp4_oracle.Mxfp4MoeBackend.ZEN_CPU.value not in backend_names
+    assert mxfp4_oracle.Mxfp4MoeBackend.CPU.value not in backend_names
+    assert mxfp4_oracle.Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16 in backends
+    assert mxfp4_oracle.Mxfp4MoeBackend.MARLIN in backends
+    assert mxfp4_oracle.Mxfp4MoeBackend.EMULATION in backends
+
+
+def test_get_priority_backends_for_gpt_oss_returns_rocm_backends_on_rocm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On ROCm, _get_priority_backends_for_gpt_oss() returns ROCm backends (#61854)."""
+    import vllm.model_executor.layers.fused_moe.oracle.mxfp4 as mxfp4_oracle
+
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+
+    backends = mxfp4_oracle._get_priority_backends_for_gpt_oss()
+    backend_names = [b.value for b in backends]
+
+    assert mxfp4_oracle.Mxfp4MoeBackend.AITER_MXFP4_MXFP8 in backends
+    assert mxfp4_oracle.Mxfp4MoeBackend.AITER_MXFP4_BF16 in backends
+    assert mxfp4_oracle.Mxfp4MoeBackend.AITER_MXFP4_MXFP4 in backends
+    assert mxfp4_oracle.Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4 in backends
+    assert mxfp4_oracle.Mxfp4MoeBackend.EMULATION in backends
+    assert not any("FLASHINFER" in name for name in backend_names)
+    assert mxfp4_oracle.Mxfp4MoeBackend.TRITON not in backends
+    assert mxfp4_oracle.Mxfp4MoeBackend.MARLIN not in backends
+    assert mxfp4_oracle.Mxfp4MoeBackend.ZEN_CPU not in backends
+    assert mxfp4_oracle.Mxfp4MoeBackend.CPU not in backends
+    assert mxfp4_oracle.Mxfp4MoeBackend.XPU not in backends
+
+
+def test_get_priority_backends_for_gpt_oss_returns_cpu_backend_on_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On CPU, _get_priority_backends_for_gpt_oss() returns CPU backends (#61854)."""
+    import vllm.model_executor.layers.fused_moe.oracle.mxfp4 as mxfp4_oracle
+
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: True)
+
+    backends = mxfp4_oracle._get_priority_backends_for_gpt_oss()
+    assert backends == [
+        mxfp4_oracle.Mxfp4MoeBackend.ZEN_CPU,
+        mxfp4_oracle.Mxfp4MoeBackend.CPU,
+    ]
+
+
+def test_select_mxfp4_moe_backend_error_includes_platform_without_aiter_on_cuda(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """select_mxfp4_moe_backend() reports active platform without AITER (#61854)."""
+    import vllm.model_executor.layers.fused_moe.oracle.mxfp4 as mxfp4_oracle
+    from vllm.model_executor.layers.fused_moe import FusedMoEConfig
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+    )
+
+    class UnsupportedExperts:
+        @staticmethod
+        def is_supported_config(
+            cls, moe_config, weight_key, activation_key, activation_format
+        ):
+            return False, f"unsupported reason for {cls.__name__}"
+
+    monkeypatch.setattr(
+        mxfp4_oracle, "backend_to_kernel_cls", lambda backend: [UnsupportedExperts]
+    )
+    monkeypatch.setattr(mxfp4_oracle, "_user_moe_activation_override", lambda: None)
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_platform, "device_name", "cuda")
+    monkeypatch.setattr(
+        current_platform, "is_device_capability_family", lambda _: False
+    )
+
+    moe_config = FusedMoEConfig(
+        num_experts=8,
+        experts_per_token=2,
+        hidden_dim=256,
+        intermediate_size=256,
+        num_local_experts=8,
+        num_logical_experts=8,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        activation=MoEActivation.SILU,
+        in_dtype=torch.bfloat16,
+        device="cpu",
+        routing_method=RoutingMethodType.Renormalize,
+    )
+
+    with pytest.raises(NotImplementedError) as exc_info:
+        mxfp4_oracle.select_mxfp4_moe_backend(moe_config)
+
+    msg = str(exc_info.value)
+    assert "cuda" in msg
+    assert "Unsupported reasons" in msg
+    assert "AITER" not in msg
+
+
 @pytest.mark.parametrize("override", [None, "mxfp8"])
 def test_moe_activation_override_wins_over_checkpoint(monkeypatch, override):
     """An explicit `moe.activation`, `null` (BF16) included, overrides the
