@@ -307,6 +307,10 @@ if __name__ == '__main__':
     llm = vllm.LLM(...)
 ```
 
+Code fed through stdin (`python - <<EOF`) has no file that `spawn` can re-import,
+so vLLM stops with a `RuntimeError` saying that `<stdin>` is not a file. Save the
+code to a `.py` file with the same guard.
+
 ## `torch.compile` Error
 
 vLLM heavily depends on `torch.compile` to optimize the model for better performance, which introduces the dependency on the `torch.compile` functionality and the `triton` library. By default, we use `torch.compile` to [optimize some functions](https://github.com/vllm-project/vllm/pull/10406) in the model. Before running vLLM, you can check if `torch.compile` is working as expected by running the following script:

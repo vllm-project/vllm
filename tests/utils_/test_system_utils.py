@@ -152,3 +152,36 @@ run()
 """
     env = os.environ | {"VLLM_WORKER_MULTIPROC_METHOD": "fork"}
     subprocess.run([sys.executable, "-c", script], env=env, timeout=120, check=True)
+
+
+@pytest.mark.parametrize("main_file", ["<stdin>", "<string>", "/nonexistent/x.py"])
+def test_spawn_with_unimportable_main_fails_clearly(monkeypatch, main_file):
+    import types
+
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    fake_main = types.ModuleType("__main__")
+    fake_main.__file__ = main_file
+    monkeypatch.setitem(sys.modules, "__main__", fake_main)
+    with pytest.raises(RuntimeError, match="not a file"):
+        system_utils.get_mp_context()
+
+
+def test_spawn_with_real_or_interactive_main_is_allowed(monkeypatch, tmp_path):
+    import importlib.machinery
+    import types
+
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    script = tmp_path / "run.py"
+    script.write_text("pass\n")
+    zip_spec = importlib.machinery.ModuleSpec("__main__", None)
+    for path, spec in (
+        (str(script), None),
+        (None, None),
+        ("app.pyz/__main__.py", zip_spec),
+    ):
+        fake_main = types.ModuleType("__main__")
+        fake_main.__spec__ = spec
+        if path is not None:
+            fake_main.__file__ = path
+        monkeypatch.setitem(sys.modules, "__main__", fake_main)
+        assert system_utils.get_mp_context().get_start_method() == "spawn"
