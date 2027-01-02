@@ -741,6 +741,42 @@ def test_attention_backend_rejects_torch_sdpa(from_cli):
         engine_args.create_engine_config()
 
 
+def test_spec_aliases_leave_parsed_args_reusable():
+    """Each API server process builds its config from the same parsed args."""
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(
+        [
+            "--model",
+            "facebook/opt-125m",
+            "--speculative-config",
+            '{"method": "ngram"}',
+            "--spec-tokens",
+            "4",
+        ]
+    )
+    for _ in range(2):
+        vllm_config = EngineArgs.from_cli_args(args).create_engine_config()
+        assert vllm_config.speculative_config.num_speculative_tokens == 4
+
+
+def test_spec_alias_conflicts_with_dashed_config_key():
+    engine_args = EngineArgs(
+        model="facebook/opt-125m",
+        speculative_config={"method": "ngram", "num-speculative-tokens": 4},
+        spec_tokens=2,
+    )
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        engine_args.create_engine_config()
+
+
+def test_spec_tokens_overrides_speculators_checkpoint(vllm_runner):
+    model = "nm-testing/Llama3_2_1B_speculator.eagle3"
+    with vllm_runner(model, max_model_len=1024, spec_tokens=2) as vllm_model:
+        spec_config = vllm_model.llm.llm_engine.vllm_config.speculative_config
+        assert spec_config.model == model
+        assert spec_config.num_speculative_tokens == 2
+
+
 def test_multi_node_world_size_includes_pcp():
     """PCP expands the process world size, so the --nnodes divisibility check
     must include it. Without this, TP=1/PCP=2 over 2 nodes computes a world
