@@ -3,6 +3,7 @@
 """Unit tests for vLLM-native Mistral 5 config, pattern, and weight mapping."""
 
 import copy
+import sys
 from types import SimpleNamespace
 from typing import Any
 
@@ -672,10 +673,14 @@ def test_mistral5_cake_gdp_gating_on_decay_lower_bound(
     layers (lower bound -20) must leave those windows to FLA, nano's may use it."""
     from vllm.models.mistral.mistral5.nvidia import gdp
 
-    monkeypatch.setattr(gdp, "_HAS_CAKE_GDP", True)
-    monkeypatch.setattr(gdp, "_CAKE_HAS_DECAY_LOWER_BOUND", cake_has_lower_bound)
+    cake_gdp = SimpleNamespace(
+        cake_gated_delta_product_mtp=(
+            (lambda decay_lower_bound: None) if cake_has_lower_bound else (lambda: None)
+        ),
+        is_cake_gdp_supported=lambda *args: True,
+    )
+    monkeypatch.setitem(sys.modules, "flashinfer.cake_gdp", cake_gdp)
     monkeypatch.setattr(gdp, "current_platform", SimpleNamespace(is_cuda=lambda: True))
-    monkeypatch.setattr(gdp, "is_cake_gdp_supported", lambda *args: True, raising=False)
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     layer = SimpleNamespace(
         get_state_dtype=lambda: (torch.bfloat16, torch.float32),
@@ -697,12 +702,10 @@ def test_mistral5_cake_gdp_call_passes_decay_lower_bound_only_when_set(
     from vllm.models.mistral.mistral5.nvidia import gdp
 
     calls: list[dict[str, Any]] = []
-    monkeypatch.setattr(
-        gdp,
-        "cake_gated_delta_product_mtp",
-        lambda *args, **kwargs: calls.append(kwargs),
-        raising=False,
+    cake_gdp = SimpleNamespace(
+        cake_gated_delta_product_mtp=lambda *args, **kwargs: calls.append(kwargs)
     )
+    monkeypatch.setitem(sys.modules, "flashinfer.cake_gdp", cake_gdp)
     tokens, heads, householder = 2, 4, 3
     gdp.gated_delta_net_decode_fp32_state(
         q=torch.zeros(tokens, heads, 128),

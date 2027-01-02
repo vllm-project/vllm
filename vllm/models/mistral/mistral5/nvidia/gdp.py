@@ -91,8 +91,7 @@ logger = init_logger(__name__)
 # than cuBLAS (split-K wins up to 32 rows for Mistral 5's K >= 2048 shapes).
 LL_BF16_DISPATCH_MAX_TOKENS = 32
 
-# Optional GPU-only kernels: CPU-only environments may lack cuDNN's frontend or
-# FlashInfer.
+# Optional GPU-only kernels: CPU-only environments may lack cuDNN's frontend.
 try:
     from cudnn.linear_attention.ops import gdp as cudnn_gdp
     from cudnn.linear_attention.ops.common import (
@@ -103,22 +102,6 @@ except ImportError:
     _HAS_CUDNN_GDP = False
 else:
     _HAS_CUDNN_GDP = True
-try:
-    from flashinfer.cake_gdp import (
-        cake_gated_delta_product_mtp,
-        is_cake_gdp_supported,
-    )
-except ImportError:
-    _HAS_CAKE_GDP = False
-    _CAKE_HAS_DECAY_LOWER_BOUND = False
-else:
-    _HAS_CAKE_GDP = True
-    # Released FlashInfer cannot clamp the log decay in-kernel; layers with a
-    # decay lower bound then run FLA's recurrent kernel instead.
-    _CAKE_HAS_DECAY_LOWER_BOUND = (
-        "decay_lower_bound"
-        in inspect.signature(cake_gated_delta_product_mtp).parameters
-    )
 
 
 def _expand_householder_updates(
@@ -598,6 +581,8 @@ def gated_delta_net_decode_fp32_state(
             `group_window_slots`, skipping the per-call `cake_window_slots`.
 
     """
+    from flashinfer.cake_gdp import cake_gated_delta_product_mtp
+
     num_tokens, num_heads, key_dim = q.shape
     num_householder, value_dim = v.shape[2], v.shape[3]
     batch, width = state_indices.shape
@@ -919,19 +904,33 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         `num_tokens` tokens: Cake keeps float32 states only and supports 128-dim
         keys, 64-dim values and as many value heads as query/key heads."""
         _, ssm_dtype = self.get_state_dtype()
-        return (
-            _HAS_CAKE_GDP
-            and (self.decay_lower_bound is None or _CAKE_HAS_DECAY_LOWER_BOUND)
-            and current_platform.is_cuda()
+        if not (
+            current_platform.is_cuda()
             and ssm_dtype == torch.float32
             and self.head_k_dim == 128
             and self.head_v_dim == 64
             and self.local_k_heads == self.local_v_heads
-            and is_cake_gdp_supported(
-                torch.device("cuda", torch.accelerator.current_device_index()),
-                self.num_householder,
-                num_tokens,
+        ):
+            return False
+        try:
+            from flashinfer.cake_gdp import (
+                cake_gated_delta_product_mtp,
+                is_cake_gdp_supported,
             )
+        except ImportError:
+            return False
+        # Released FlashInfer cannot clamp the log decay in-kernel; layers with a
+        # decay lower bound then run FLA's recurrent kernel instead.
+        if (
+            self.decay_lower_bound is not None
+            and "decay_lower_bound"
+            not in inspect.signature(cake_gated_delta_product_mtp).parameters
+        ):
+            return False
+        return is_cake_gdp_supported(
+            torch.device("cuda", torch.accelerator.current_device_index()),
+            self.num_householder,
+            num_tokens,
         )
 
     def _gates(
