@@ -32,7 +32,7 @@ from vllm.multimodal.inputs import NestedTensors
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 
 from .laguna import LagunaDecoderLayer
-from .qwen3_dflash import DFlashQwen3Model
+from .qwen3_dflash import DFlashQwen3Model, can_project_aux_locally
 from .utils import (
     AutoWeightsLoader,
     get_draft_quant_config,
@@ -299,6 +299,10 @@ class DFlashLagunaForCausalLM(nn.Module, SupportsEagle3):
         self.model.precompute_and_store_context_kv(
             context_states, context_positions, context_slot_mapping
         )
+
+    @property
+    def supports_local_aux_projection(self) -> bool:
+        return can_project_aux_locally(self.model.fc)
 
     def combine_hidden_states(
         self,
