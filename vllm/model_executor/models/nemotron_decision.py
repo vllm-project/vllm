@@ -6,6 +6,7 @@ and the model state that feeds it."""
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any
 
 import numpy as np
@@ -19,6 +20,10 @@ from vllm.model_executor.models.llama import (
     LlamaModel,
 )
 from vllm.model_executor.models.mistral import MistralAttention
+from vllm.model_executor.models.nemotron_block_causal import (
+    BlockCausalSpec,
+    request_layout,
+)
 from vllm.model_executor.models.nemotron_packed_layout import (
     MAX_KEY_ROWS,
     cannot_pack,
@@ -29,15 +34,27 @@ from vllm.model_executor.models.nemotron_packed_layout import (
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.utils.torch_utils import async_tensor_h2d
-from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
+from vllm.v1.attention.backend import (
+    AttentionCGSupport,
+    AttentionType,
+    CommonAttentionMetadata,
+    subclass_attention_backend,
+)
 from vllm.v1.attention.backends import flash_attn
 from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionBackend,
     FlashAttentionImpl,
     FlashAttentionMetadata,
 )
+from vllm.v1.attention.backends.triton_attn import (
+    TritonAttentionBackend,
+    TritonAttentionMetadata,
+    TritonAttentionMetadataBuilder,
+)
+from vllm.v1.attention.backends.utils import build_doc_range_segments
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.encoder_only import EncoderOnlyModelState
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.states import RequestState
@@ -222,6 +239,48 @@ class NemotronPackedReadModelState(EncoderOnlyModelState):
         return attn_metadata
 
 
+class NemotronTritonBuilder(TritonAttentionMetadataBuilder):
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+    ) -> TritonAttentionMetadata:
+        # Splitting dense blocks avoids scanning every range for every tile.
+        segments = build_doc_range_segments(common_attn_metadata)
+        return super().build(
+            common_prefix_len, segments or common_attn_metadata, fast_build
+        )
+
+
+NemotronTritonBackend = subclass_attention_backend(
+    "Nemotron", TritonAttentionBackend, NemotronTritonBuilder
+)
+
+
+class NemotronBlockCausalModelState(DefaultModelState):
+    """Use inclusive PrefixLM ranges for the state blocks and final question."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        spec = BlockCausalSpec.from_config(self.model_config.hf_config)
+        assert spec is not None
+        self.block_causal = spec
+        self.mm_prefix_ranges = {}
+
+    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        super().add_request(req_index, new_req_data)
+        ids = new_req_data.prompt_token_ids
+        assert ids is not None and self.mm_prefix_ranges is not None
+        layout = request_layout(self.block_causal, ids)
+        self.mm_prefix_ranges[new_req_data.req_id] = [
+            (start, end - 1) for start, end in pairwise([0, *layout.ends, len(ids)])
+        ]
+
+    def get_additional_cg_support(self) -> tuple[AttentionCGSupport, str | None]:
+        return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE, type(self).__name__
+
+
 class NemotronDecisionAttention(MistralAttention):
     def _get_llama_4_attn_scale(self, positions: torch.Tensor) -> torch.Tensor:
         # Ministral3 rounds the scale to the query dtype before multiplying.
@@ -261,13 +320,26 @@ class NemotronForDecision(LlamaForCausalLM):
             prefix=prefix,
             layer_type=NemotronDecisionDecoderLayer,
         )
-        if cannot_pack(vllm_config) is None:
+        if BlockCausalSpec.from_config(vllm_config.model_config.hf_config):
+            self.get_model_state_cls = self._block_causal_model_state_cls
+            for module in self.modules():
+                if not isinstance(module, NemotronDecisionAttention):
+                    continue
+                if module.attn.attn_backend is TritonAttentionBackend:
+                    module.attn.attn_backend = NemotronTritonBackend
+                else:
+                    module.attn.doc_range_segments = True
+        elif cannot_pack(vllm_config) is None:
             # Otherwise the model runner resolves the stock encoder-only state.
             self.get_model_state_cls = self._packed_read_model_state_cls
 
     @staticmethod
     def _packed_read_model_state_cls() -> type[ModelState]:
         return NemotronPackedReadModelState
+
+    @staticmethod
+    def _block_causal_model_state_cls() -> type[ModelState]:
+        return NemotronBlockCausalModelState
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return AutoWeightsLoader(self).load_weights(

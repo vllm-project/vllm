@@ -57,11 +57,10 @@ def _request_prefix_lm_len(request: Request) -> int | None:
 
 
 class PrefixLMScheduler(Scheduler):
-    def __new__(cls, *args, **kwargs):
-        # Model hooks pick this class before async scheduling is decided, so
-        # build the async twin here when the engine runs async.
-        vllm_config = kwargs["vllm_config"] if "vllm_config" in kwargs else args[0]
-        if cls is PrefixLMScheduler and vllm_config.scheduler_config.async_scheduling:
+    def __new__(cls, vllm_config, *args, **kwargs):
+        # The model hook runs before the platform decides async scheduling.
+        async_scheduling = vllm_config.scheduler_config.async_scheduling
+        if cls is PrefixLMScheduler and async_scheduling:
             cls = PrefixLMAsyncScheduler
         return super().__new__(cls)
 
