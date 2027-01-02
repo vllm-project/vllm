@@ -120,7 +120,7 @@ Each family key overrides a group of related histograms:
 | Family key | Histograms |
 | --- | --- |
 | `request_latency` | `vllm:e2e_request_latency_seconds`, `vllm:request_queue_time_seconds`, `vllm:request_inference_time_seconds`, `vllm:request_prefill_time_seconds`, `vllm:request_decode_time_seconds` |
-| `time_to_first_token` | `vllm:time_to_first_token_seconds` |
+| `time_to_first_token` | `vllm:time_to_first_token_seconds`, `vllm:time_to_first_token_by_uncached_prompt_length_seconds` |
 | `inter_token_latency` | `vllm:inter_token_latency_seconds`, `vllm:request_time_per_output_token_seconds` |
 | `iteration_tokens` | `vllm:iteration_tokens_total`, `vllm:cudagraph_step_tokens` |
 | `request_params_n` | `vllm:request_params_n` |
@@ -141,6 +141,42 @@ enabled.
     deployments). Long bucket lists inflate Prometheus storage, scrape sizes,
     and query costs. Keep custom lists short, and only override the families
     you actively monitor.
+
+## TTFT by Uncached Prompt Length
+
+Set `--ttft-uncached-prompt-token-bounds` to expose
+`vllm:time_to_first_token_by_uncached_prompt_length_seconds`:
+
+```bash
+vllm serve Qwen/Qwen3-0.6B --ttft-uncached-prompt-token-bounds 8192 32768
+```
+
+This optional histogram uses the same engine-side TTFT measurement and latency
+buckets as `vllm:time_to_first_token_seconds`, including overrides in the
+`time_to_first_token` family. It requires the Python frontend, log stats, and a
+deployment without a KV connector. In automatic frontend mode, enabling the
+histogram selects the Python frontend.
+
+`uncached_prompt_tokens_range` groups first-token samples by the number of prompt
+tokens the scheduler marked for local computation on first scheduling. This
+includes any tokens needed to obtain the first logits, even on a cache hit.
+Later recomputations do not change the group. Outputs without a generated
+token or without prefill stats are skipped.
+
+Token bounds must be positive and strictly increasing. The example creates
+inclusive ranges `0-8192`, `8193-32768`, and `32769+`. Each range adds a
+latency histogram per model and engine, increasing the number of time series.
+
+To query P90 for each range and engine:
+
+```promql
+histogram_quantile(
+  0.9,
+  sum by (model_name, engine, uncached_prompt_tokens_range, le) (
+    rate(vllm:time_to_first_token_by_uncached_prompt_length_seconds_bucket[5m])
+  )
+)
+```
 
 ## Deprecation Policy
 

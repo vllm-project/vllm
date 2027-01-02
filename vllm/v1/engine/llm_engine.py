@@ -42,7 +42,11 @@ from vllm.v1.engine.output_processor import OutputProcessor
 from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.executor import Executor
 from vllm.v1.kv_hints import KvHintsEnvelope
-from vllm.v1.metrics.loggers import StatLoggerFactory, StatLoggerManager
+from vllm.v1.metrics.loggers import (
+    StatLoggerFactory,
+    StatLoggerManager,
+    validate_stat_logger_config,
+)
 from vllm.v1.metrics.reader import Metric, get_metrics_snapshot
 from vllm.v1.metrics.stats import IterationStats
 from vllm.v1.utils import record_function_or_nullcontext
@@ -90,8 +94,13 @@ class LLMEngine:
             init_tracer("vllm.llm_engine", tracing_endpoint)
 
         self.log_stats = log_stats
+        if self.log_stats:
+            validate_stat_logger_config(vllm_config)
         # Tracing reads the collected stats without enabling stat logging.
         self.collect_stats = log_stats or tracing_endpoint is not None
+        self.track_uncached_prompt_ttft = bool(
+            log_stats and self.observability_config.ttft_uncached_prompt_token_bounds
+        )
 
         parallel_config = vllm_config.parallel_config
         executor_backend = parallel_config.distributed_executor_backend
@@ -368,7 +377,11 @@ class LLMEngine:
         # 2) Process EngineCoreOutputs.
         with record_function_or_nullcontext("llm_engine step: process_outputs"):
             iteration_stats = (
-                IterationStats() if self.collect_stats and outputs.outputs else None
+                IterationStats(
+                    track_uncached_prompt_ttft=self.track_uncached_prompt_ttft
+                )
+                if self.collect_stats and outputs.outputs
+                else None
             )
             processed_outputs = self.output_processor.process_outputs(
                 outputs.outputs,

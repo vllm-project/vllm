@@ -57,6 +57,12 @@ def test_custom_histogram_buckets_rejects_invalid(buckets, match):
         ObservabilityConfig(custom_histogram_buckets=buckets)
 
 
+@pytest.mark.parametrize("bounds", [[0], [8, 8], [32, 8], [True]])
+def test_ttft_uncached_prompt_token_bounds_reject_invalid_values(bounds):
+    with pytest.raises(ValidationError, match="ttft_uncached_prompt_token_bounds"):
+        ObservabilityConfig(ttft_uncached_prompt_token_bounds=bounds)
+
+
 def test_enable_layerwise_nvtx_tracing_is_deprecated(caplog_vllm):
     msg = "enable_layerwise_nvtx_tracing is deprecated"
     with caplog_vllm.at_level(logging.WARNING, logger="vllm"):

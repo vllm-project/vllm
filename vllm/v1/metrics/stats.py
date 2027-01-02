@@ -504,7 +504,7 @@ class PromptTokenStats:
 class IterationStats:
     """Stats associated with a single set of EngineCoreOutputs."""
 
-    def __init__(self):
+    def __init__(self, *, track_uncached_prompt_ttft: bool = False):
         self.iteration_timestamp = time.time()
         # Read once per iteration: update_from_output runs per request per
         # step, and each envs attribute access re-reads the environment
@@ -516,6 +516,9 @@ class IterationStats:
         self.max_num_generation_tokens_iter: list[int] = []
         self.n_params_iter: list[int] = []
         self.time_to_first_tokens_iter: list[float] = []
+        self.uncached_prompt_ttft_samples: list[tuple[int, float]] | None = (
+            [] if track_uncached_prompt_ttft else None
+        )
         self.inter_token_latencies_iter: list[float] = []
         self.num_corrupted_reqs: int = 0
         self.num_watermarked_reqs: int = 0
@@ -548,12 +551,21 @@ class IterationStats:
 
         self.num_generation_tokens += num_new_generation_tokens
         if is_prefilling:
-            if output.prefill_stats is not None:
-                self.prompt_token_stats.update_from_output(output.prefill_stats)
+            prefill_stats = output.prefill_stats
+            if prefill_stats is not None:
+                self.prompt_token_stats.update_from_output(prefill_stats)
 
             first_token_latency = self._time_since(req_stats.arrival_time)
             self.time_to_first_tokens_iter.append(first_token_latency)
             req_stats.first_token_latency = first_token_latency
+            if (
+                self.uncached_prompt_ttft_samples is not None
+                and prefill_stats is not None
+                and num_new_generation_tokens
+            ):
+                self.uncached_prompt_ttft_samples.append(
+                    (prefill_stats.num_computed_tokens, first_token_latency)
+                )
 
         req_stats.num_generation_tokens += num_new_generation_tokens
 

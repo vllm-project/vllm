@@ -9,9 +9,10 @@ any change to a default bucket boundary must show up as a failing test here.
 import prometheus_client
 import pytest
 
-from vllm.config import ModelConfig, VllmConfig
+from vllm.config import KVTransferConfig, ModelConfig, VllmConfig
 from vllm.config.observability import ObservabilityConfig
 from vllm.config.watermarking import WatermarkConfig
+from vllm.v1.engine import EngineCoreOutput
 from vllm.v1.metrics.buckets import (
     BUCKET_FAMILY_KEYS,
     build_1_2_5_buckets,
@@ -19,6 +20,12 @@ from vllm.v1.metrics.buckets import (
 )
 from vllm.v1.metrics.loggers import PrometheusStatLogger
 from vllm.v1.metrics.prometheus import unregister_vllm_metrics
+from vllm.v1.metrics.stats import (
+    IterationStats,
+    LoRARequestStates,
+    PrefillStats,
+    RequestStateStats,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -332,3 +339,69 @@ def test_watermark_requests_counter_registration(with_config: bool):
         assert ("vllm:watermark_requests" in names) == with_config
     finally:
         unregister_vllm_metrics()
+
+
+def test_ttft_by_uncached_prompt_length():
+    config = build_logger_config(
+        ObservabilityConfig(
+            custom_histogram_buckets={"time_to_first_token": [0.5, 1.0]},
+            ttft_uncached_prompt_token_bounds=[8, 32],
+        )
+    )
+    stats = IterationStats(track_uncached_prompt_ttft=True)
+    lora_states = LoRARequestStates()
+    for request_id, computed, ttft, token_ids in (
+        ("warm", 8, 0.25, [1]),
+        ("above-bound", 9, 0.75, [1]),
+        ("at-upper-bound", 32, 0.5, [1]),
+        ("cold", 64, 1.25, [1]),
+        ("missing", None, 0.25, [1]),
+        ("no-token", 16, 0.25, []),
+    ):
+        prefill = None
+        if computed is not None:
+            prefill = PrefillStats()
+            prefill.set(64, 64 - computed, 0)
+        stats.update_from_output(
+            EngineCoreOutput(request_id, token_ids, prefill_stats=prefill),
+            engine_core_timestamp=1.0,
+            is_prefilling=True,
+            req_stats=RequestStateStats(arrival_time=stats.iteration_timestamp - ttft),
+            lora_states=lora_states,
+            lora_name=None,
+        )
+
+    metric_name = "vllm:time_to_first_token_by_uncached_prompt_length_seconds"
+    registry = prometheus_client.REGISTRY
+    labels = {"model_name": str(config.model_config.served_model_name), "engine": "1"}
+    try:
+        logger = PrometheusStatLogger(config, engine_indexes=[0, 1])
+        logger.record(None, stats, engine_idx=1)
+        assert collect_histogram_buckets()[metric_name] == [0.5, 1.0]
+        for group, count, ttft in (
+            ("0-8", 1, 0.25),
+            ("9-32", 2, 1.25),
+            ("33+", 1, 1.25),
+        ):
+            group_labels = {**labels, "uncached_prompt_tokens_range": group}
+            assert (
+                registry.get_sample_value(f"{metric_name}_count", group_labels) == count
+            )
+            assert registry.get_sample_value(f"{metric_name}_sum", group_labels) == ttft
+        assert (
+            registry.get_sample_value("vllm:time_to_first_token_seconds_count", labels)
+            == 6
+        )
+    finally:
+        unregister_vllm_metrics()
+
+
+def test_ttft_by_uncached_prompt_length_requires_no_kv_connector():
+    config = build_logger_config(
+        ObservabilityConfig(ttft_uncached_prompt_token_bounds=[8])
+    )
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlConnector", kv_role="kv_consumer"
+    )
+    with pytest.raises(ValueError, match="without a KV connector"):
+        PrometheusStatLogger(config)
