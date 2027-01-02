@@ -7,9 +7,10 @@ they must match bit for bit:
   `ixp` (K1 computes the compressor's kv_score and the indexer's weights_proj)
   has the same outputs as without it, bit for bit, and K1's projections match
   `torch.mm` of the layer's normed input.
-- Tag-free peer words at TP8 (`MonoBuild.dense_seam` / `tp4_tuned`): the
-  tuned layers at TP8 match the generic builds (tagged words) bit for bit, and
-  no tag-free wait gives up (the sticky error word stays 0).
+- Tag-free peer words at TP2 and TP8 (`MonoBuild.dense_seam` / `tp4_tuned`):
+  the tuned layers match the generic builds (tagged words) bit for bit, and
+  no tag-free wait gives up (the sticky error word stays 0). At TP2 the DSpark
+  draft's tuned layers (128 experts, top 3, a 192-row window) do too.
 - The sticky error word: each runner (the target's, the DSpark draft's)
   asserts its own once a step, at the first layer it launches, and K1's index
   projections flag the same word.
@@ -51,6 +52,8 @@ def _on_cdna4() -> bool:
 
 def _merge_widths(tp: int) -> tuple[int, ...]:
     # mono_decode.MERGE_WIDTHS of the target
+    if tp == 2:
+        return (6, 12, 18, 24)
     return tuple(sorted({*(6 * n for n in range(1, 9)), 7, 14})) if tp in (4, 8) else ()
 
 
@@ -83,7 +86,9 @@ def _normed_kv(n: int, kv_norm: torch.Tensor, g, device) -> torch.Tensor:
     return x.to(torch.bfloat16)
 
 
-def _decode_step(ratio: int, R: int, T: int, kv_norm, cos_sin, seed: int) -> dict:
+def _decode_step(
+    ratio: int, R: int, T: int, kv_norm, cos_sin, seed: int, window: int = WINDOW
+) -> dict:
     """A decode step of `R` requests x `T` rows over plain fp8 KV rows: its
     SWA window and, for a compressed layer, the compressed cache and top-k."""
     g = torch.Generator().manual_seed(seed)
@@ -91,7 +96,7 @@ def _decode_step(ratio: int, R: int, T: int, kv_norm, cos_sin, seed: int) -> dic
     ctx = [int(c) for c in torch.randint(2000, 40000, (R,), generator=g)]
     M = R * T
     spans = [
-        (max(0, c - WINDOW - T) // SWA_BLOCK, (c + T - 1) // SWA_BLOCK) for c in ctx
+        (max(0, c - window - T) // SWA_BLOCK, (c + T - 1) // SWA_BLOCK) for c in ctx
     ]
     n_swa = 1 + sum(hi - lo + 1 for lo, hi in spans)
     perm = (torch.randperm(n_swa - 1, generator=g) + 1).tolist()
@@ -106,14 +111,14 @@ def _decode_step(ratio: int, R: int, T: int, kv_norm, cos_sin, seed: int) -> dic
 
     pos = [ctx[r] + t for r in range(R) for t in range(T)]
     t2r = [r for r in range(R) for _ in range(T)]
-    swa_idx = torch.full((M, WINDOW), -1, dtype=torch.int32)
+    swa_idx = torch.full((M, window), -1, dtype=torch.int32)
     swa_len = torch.zeros(M, dtype=torch.int32)
     for i in range(M):
-        ps = range(max(pos[i] - WINDOW + 1, 0), pos[i] + 1)
+        ps = range(max(pos[i] - window + 1, 0), pos[i] + 1)
         swa_idx[i, : len(ps)] = torch.tensor([slot(t2r[i], p) for p in ps])
         swa_len[i] = len(ps)
     hist = [
-        (r, p) for r in range(R) for p in range(max(0, ctx[r] - WINDOW - T), ctx[r])
+        (r, p) for r in range(R) for p in range(max(0, ctx[r] - window - T), ctx[r])
     ]
     hp = torch.tensor([p for _, p in hist], device=dev)
     kv = _rope(_normed_kv(len(hist), kv_norm, g, dev), hp, cos_sin)
@@ -151,13 +156,16 @@ def _decode_step(ratio: int, R: int, T: int, kv_norm, cos_sin, seed: int) -> dic
     return step
 
 
-def _layer_weights(tp: int, rank: int, device, seed: int, ratio: int, layer_id: int):
+def _layer_weights(
+    tp: int, rank: int, device, seed: int, ratio: int, layer_id: int, experts: int = 0
+):
     """One target layer's random weights on this rank (replicated tensors alike
     on every rank, TP shards of their own), and its kv_norm and RoPE table."""
     from vllm.models.deepseek_v41.amd.mono.runner import AttnWeights, MonoLayerWeights
     from vllm.models.deepseek_v41.amd.mono.stages.dims import Dims as MoeDims
     from vllm.models.deepseek_v41.amd.mono.stages.moe_shape import EXPERTS
 
+    EXPERTS = experts or EXPERTS  # noqa: N806 (the DSpark draft's 128)
     g = torch.Generator().manual_seed(seed)
     gs = torch.Generator().manual_seed(seed + 1 + rank)
     gd = torch.Generator(device=device).manual_seed(seed + 7 + rank)
@@ -374,7 +382,7 @@ def test_k1_index_projections_match(monkeypatch: pytest.MonkeyPatch, tp: int):
     multi_process_parallel(monkeypatch, tp, 1, _ixp_worker)
 
 
-# ---------------------------------------------------------------- tag-free words at TP8
+# ---------------------------------------------------------------- tag-free words
 
 
 def _both(generic, runner, mws, s, inputs):
@@ -429,6 +437,48 @@ def _check_tag_free(rank: int, tp: int, device) -> None:
                     assert torch.equal(x.view(torch.uint8), y.view(torch.uint8)), (
                         f"rank {rank} ratio {ratio} M {M} {name}: output {i} differs"
                     )
+    if tp == 2:
+        _check_tp2_draft(rank, device, err)
+
+
+def _check_tp2_draft(rank: int, device, err) -> None:
+    """The DSpark draft's layers at TP2 (as `mono_decode._mono_runner` builds
+    them): tuned, tag-free and merged where the target's would be, bit for bit
+    against the generic builds."""
+    from vllm.distributed import get_tp_group
+    from vllm.models.deepseek_v41.amd import mono_decode as md
+    from vllm.models.deepseek_v41.amd.mono.layer import DRAFT_ROUTING
+    from vllm.models.deepseek_v41.amd.mono.runner import DSV41MonoLayer
+
+    group = get_tp_group().cpu_group
+    experts, topk = DRAFT_ROUTING
+    kw = dict(
+        experts=experts, topk=topk, ug_groups=md.DRAFT_UG_GROUPS, swa_width=192,
+        plain_fp8_kv=True, merge_widths=md.MERGE_WIDTHS[(2, True)],
+    )  # fmt: skip
+    runner = DSV41MonoLayer(2, rank, group, device, **kw)
+    generic = DSV41MonoLayer(2, rank, group, device, generic=True, **kw)
+    layers = [
+        _layer_weights(2, rank, device, 7000 + 10 * i, 0, 2 + i, experts=experts)
+        for i in range(NL)
+    ]
+    mws = [w[0] for w in layers]
+    kv_norm, cos_sin = layers[0][1], layers[0][2]
+    for R in (1, 2, 4):
+        M = 5 * R
+        b = runner.build(M, 0)
+        assert b.tuned and b.dense_seam and runner.merges(M), M
+        assert not generic.build(M, 0).tuned
+        s = _decode_step(1, R, 5, kv_norm, cos_sin, 31 + 10 * M, window=192)
+        s.update(topk=None, comp_cache=None, comp_block_table=None)
+        inputs = _inputs(M, device, 37 + M)
+        ref, ref_g, got, got_g = _both(generic, runner, mws, s, inputs)
+        assert int(err.item()) == 0, f"rank {rank} draft M {M}: wait gave up"
+        for name, a, c in (("eager", got, ref), ("graph", got_g, ref_g)):
+            for i, (x, y) in enumerate(zip(a, c)):
+                assert torch.equal(x.view(torch.uint8), y.view(torch.uint8)), (
+                    f"rank {rank} draft M {M} {name}: output {i} differs"
+                )
 
 
 @ray.remote(num_gpus=1, max_calls=1)
@@ -444,11 +494,12 @@ def _tag_free_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port)
 
 @pytest.mark.skipif(not _on_cdna4(), reason="the mono kernels target CDNA4")
 @pytest.mark.timeout(1800, method="thread")
-def test_tag_free_peer_words_tp8_match_generic(monkeypatch: pytest.MonkeyPatch):
-    if torch.accelerator.device_count() < 8:
-        pytest.skip("needs 8 GPUs")
+@pytest.mark.parametrize("tp", [2, 8])
+def test_tag_free_peer_words_match_generic(monkeypatch: pytest.MonkeyPatch, tp: int):
+    if torch.accelerator.device_count() < tp:
+        pytest.skip(f"needs {tp} GPUs")
     pytest.importorskip("flydsl")
-    multi_process_parallel(monkeypatch, 8, 1, _tag_free_worker)
+    multi_process_parallel(monkeypatch, tp, 1, _tag_free_worker)
 
 
 # ---------------------------------------------------------------- the sticky error word
@@ -533,7 +584,7 @@ def _err_word_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port)
 
 
 @pytest.mark.skipif(not _on_cdna4(), reason="the mono kernels target CDNA4")
-@pytest.mark.parametrize("tp", [4, 8])
+@pytest.mark.parametrize("tp", [2, 4, 8])
 @pytest.mark.timeout(600, method="thread")
 def test_each_runner_asserts_its_sticky_word(monkeypatch: pytest.MonkeyPatch, tp: int):
     if torch.accelerator.device_count() < tp:

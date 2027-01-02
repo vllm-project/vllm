@@ -763,8 +763,9 @@ def test_decode_step_runs_ffn_launch(run, mode):
     assert calls[0][1] == {"topk": TARGET_ROUTING[1]}
 
 
-@pytest.mark.parametrize("tp", [4, 8])
-@pytest.mark.parametrize("draft", [False, True])
+@pytest.mark.parametrize(
+    "tp,draft", [(4, False), (4, True), (8, False), (8, True), (2, True)]
+)
 def test_merge_widths_cover_every_step_width(tp, draft):
     """The merged K2 + K1 launch covers every step width of 1..8 requests (6
     rows a request, 5 for the draft's layers) and the one and two request
