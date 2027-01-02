@@ -62,6 +62,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
     validate_remote_agent_handshake,
     validate_remote_parallel_config,
 )
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
@@ -72,6 +74,7 @@ from .utils import (
     create_scheduler,
     create_vllm_config,
     expand_strided_descs,
+    make_kv_cache_config,
     make_nixl_pcp_producer,
     make_nixl_push_scheduler,
     pair_groups,
@@ -210,6 +213,7 @@ class TestPushScheduler:
         request = _make_request(request_id="req-d-1", transfer_id=None)
         request.prompt_token_ids = list(range(64))
         sched.on_new_request(request)
+        assert request.kv_transfer_params["do_remote_prefill"] is False
 
         # When
         matched = sched.get_num_new_matched_tokens(request, 0)
@@ -1461,6 +1465,14 @@ class TestPushWriterNotifs:
 class TestPushSchedulerNegative:
     """Failure / no-op paths on the scheduler side."""
 
+    @pytest.fixture
+    def sched(self):
+        return push_scheduler.NixlPushConnectorScheduler(
+            create_vllm_config(kv_connector="NixlPushConnector"),
+            "decode-engine",
+            make_kv_cache_config(block_size=16),
+        )
+
     def test_update_state_after_alloc_no_kv_transfer_params_is_noop(self):
         """Requests without kv_transfer_params must not register anything."""
         sched = make_nixl_push_scheduler()
@@ -1490,6 +1502,71 @@ class TestPushSchedulerNegative:
 
         assert sched._push_pending_registrations == {}
         assert sched._push_registration_deadlines == {}
+
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"do_remote_prefill": True, "transfer_id": "xfer-1"},
+            {
+                "do_remote_prefill": True,
+                "transfer_id": "xfer-2",
+                "remote_engine_id": "prefill-engine",
+                "remote_host": "10.0.0.1",
+            },
+            {
+                "do_remote_prefill": True,
+                "transfer_id": "xfer-3",
+                "remote_engine_id": "prefill-engine",
+                "remote_host": "10.0.0.1",
+                "remote_port": 5601,
+                "tp_size": 1,
+            },
+            "not-a-dict",
+        ],
+        ids=["missing-peer", "partial-peer", "missing-request-id", "non-dict"],
+    )
+    def test_incomplete_remote_prefill_does_not_register(self, sched, params: Any):
+        request = create_request()
+        request.kv_transfer_params = params
+
+        assert sched.get_num_new_matched_tokens(request, 0) == (0, False)
+        if isinstance(params, dict):
+            assert params["do_remote_prefill"] is False
+            # Exercise registration independently of token matching.
+            params["do_remote_prefill"] = True
+        sched.update_state_after_alloc(
+            request, KVCacheBlocks(blocks=([],)), num_external_tokens=10
+        )
+        if isinstance(params, dict):
+            params["do_remote_prefill"] = True
+        sched.request_finished(request, ())
+        assert not sched.has_pending_push_work()
+        metadata = sched.build_connector_meta(SchedulerOutput.make_empty())
+        assert isinstance(metadata, NixlConnectorMetadata)
+        assert not metadata.push_registrations
+        assert not metadata.reqs_to_recv
+
+    @pytest.mark.parametrize("full_hit", [False, True], ids=["early-abort", "full-hit"])
+    def test_remote_prefill_cleanup_without_registration(self, sched, full_hit: bool):
+        request = create_request(do_remote_prefill=True)
+        params = request.kv_transfer_params
+        assert params is not None
+        params["transfer_id"] = "xfer-1"
+        del params["remote_block_ids"]
+        sched.on_new_request(request)
+        if full_hit:
+            sched.update_state_after_alloc(
+                request, KVCacheBlocks(blocks=([],)), num_external_tokens=0
+            )
+        sched.request_finished(request, ())
+
+        metadata = sched.build_connector_meta(SchedulerOutput.make_empty())
+        assert isinstance(metadata, NixlConnectorMetadata)
+        assert not metadata.push_registrations
+        assert not metadata.heartbeat_by_engine
+        recv = metadata.reqs_to_recv[request.request_id]
+        assert not recv.local_block_ids
+        assert not recv.awaiting_kvs
 
     def test_request_finished_unfinished_status_does_not_stage(self):
         """If a request is still RUNNING, request_finished must not stash

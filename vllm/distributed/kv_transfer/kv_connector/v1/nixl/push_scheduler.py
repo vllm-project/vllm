@@ -116,6 +116,47 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             and current_platform.is_cuda_alike(),
         )
 
+    def _can_register_remote_prefill(
+        self, request: Request, params: dict[str, Any]
+    ) -> bool:
+        if get_transfer_id(params) is None:
+            # P can't pair with this request, so prefill it locally.
+            logger.warning_once(
+                "Push mode: router did not set transfer_id in "
+                "kv_transfer_params; prefilling locally on D. Upgrade the "
+                "router to one that sets transfer_id on both requests."
+            )
+            logger.debug(
+                "Missing transfer_id, prefilling %s locally", request.request_id
+            )
+        elif all(
+            params.get(key)
+            for key in (
+                "remote_engine_id",
+                "remote_request_id",
+                "remote_host",
+                "remote_port",
+                "tp_size",
+            )
+        ):
+            return True
+        else:
+            logger.warning_once("Ignoring incomplete NIXL Push remote parameters.")
+
+        params["do_remote_prefill"] = False
+        self._stop_heartbeat(request.request_id)
+        return False
+
+    def on_new_request(self, request: Request) -> None:
+        params = request.kv_transfer_params
+        if not isinstance(params, dict):
+            return
+        if params.get("do_remote_prefill") and not self._can_register_remote_prefill(
+            request, params
+        ):
+            return
+        super().on_new_request(request)
+
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
     ) -> tuple[int, bool]:
@@ -132,20 +173,9 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             params,
         )
 
-        if params is None or not params.get("do_remote_prefill"):
+        if not isinstance(params, dict) or not params.get("do_remote_prefill"):
             return 0, False
-        if get_transfer_id(params) is None:
-            # P can't pair with this request, so prefill it locally.
-            logger.warning_once(
-                "Push mode: router did not set transfer_id in "
-                "kv_transfer_params; prefilling locally on D. Upgrade the "
-                "router to one that sets transfer_id on both requests."
-            )
-            logger.debug(
-                "Missing transfer_id, prefilling %s locally", request.request_id
-            )
-            params["do_remote_prefill"] = False
-            self._stop_heartbeat(request.request_id)
+        if not self._can_register_remote_prefill(request, params):
             return 0, False
 
         actual = self._prefill_stop(request)
@@ -168,7 +198,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             params,
         )
 
-        if not params:
+        if not isinstance(params, dict) or not params:
             return
 
         # P side: track the request as in-batch so the lease accounting
@@ -186,6 +216,8 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         # D side: only act on the first call (``do_remote_prefill`` is
         # unset on re-entry by the marker below).
         if not params.get("do_remote_prefill"):
+            return
+        if not self._can_register_remote_prefill(request, params):
             return
 
         if num_external_tokens <= 0:
@@ -252,7 +284,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             request.status,
             params,
         )
-        if not params:
+        if not isinstance(params, dict) or not params:
             return False, None
 
         is_p_node = bool(params.get("do_remote_decode"))
@@ -263,14 +295,10 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         self._push_registration_deadlines.pop(request.request_id, None)
 
         if params.get("do_remote_prefill"):
-            # ``do_remote_prefill`` is still set, which means
-            # ``update_state_after_alloc`` never ran (it would have
-            # flipped this flag to False). The request was aborted
-            # before it could be scheduled — e.g. rejected at the D
-            # serving layer via abort_immediately. To keep P from
-            # stranding the prefill blocks, we still register an empty
-            # recv so the worker emits a notif that lets P free them.
-            # Seed remote_block_ids so add_new_req_to_recv won't KeyError.
+            if not self._can_register_remote_prefill(request, params):
+                return False, None
+            # An early abort or full local hit needs only an empty receive
+            # so the producer can release its blocks.
             params["remote_block_ids"] = ()
             self._reqs_need_recv[request.request_id] = (request, [], (), False)
             params["do_remote_prefill"] = False
