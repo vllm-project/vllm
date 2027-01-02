@@ -294,3 +294,82 @@ def test_fa4_hd256_varlen_with_paged_kv(
         soft_cap=soft_cap,
     )
     torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("num_heads", [(8, 1), (8, 2), (28, 4), (8, 8)])
+@pytest.mark.parametrize(
+    "kv_lens",
+    [
+        [1],
+        [1, 1, 1, 1, 1, 1],
+        [1, 17, 64, 3, 129, 8],
+        [256, 512, 1024, 2048],
+    ],
+)
+@pytest.mark.parametrize("head_size", [64, 128])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("softcap", [0.0, 50.0])
+@torch.inference_mode()
+def test_fa2_nonpaged_varlen_gqa_lse(
+    num_heads: tuple[int, int],
+    kv_lens: list[int],
+    head_size: int,
+    dtype: torch.dtype,
+    softcap: float,
+) -> None:
+    """Regression test for FA2 non-paged varlen GQA/MQA LSE layout (#77618)."""
+    if not is_fa_version_supported(2):
+        pytest.skip(f'FA2 unsupported: "{fa_version_unsupported_reason(2)}"')
+    torch.set_default_device("cuda")
+    set_random_seed(0)
+
+    num_query_heads, num_kv_heads = num_heads
+    num_seqs = len(kv_lens)
+    total_k = sum(kv_lens)
+    scale = head_size**-0.5
+
+    q = torch.randn(num_seqs, num_query_heads, head_size, dtype=dtype)
+    k = torch.randn(total_k, num_kv_heads, head_size, dtype=dtype)
+    v = torch.randn(total_k, num_kv_heads, head_size, dtype=dtype)
+    cu_seqlens_q = torch.arange(num_seqs + 1, dtype=torch.int32)
+    cu_seqlens_k = torch.tensor([0] + kv_lens, dtype=torch.int32).cumsum(
+        dim=0, dtype=torch.int32
+    )
+    out_buf = torch.empty_like(q)
+
+    out, lse = flash_attn_varlen_func(
+        q=q,
+        k=k,
+        v=v,
+        out=out_buf,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=1,
+        cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_k=max(kv_lens),
+        softmax_scale=scale,
+        causal=True,
+        softcap=softcap,
+        return_softmax_lse=True,
+        fa_version=2,
+    )
+    assert out.data_ptr() == out_buf.data_ptr()
+
+    # Independent FP32 reference for both output and LSE [num_query_heads, num_seqs].
+    rep = num_query_heads // num_kv_heads
+    ref_out = torch.empty_like(q, dtype=torch.float32)
+    ref_lse = torch.empty((num_query_heads, num_seqs), dtype=torch.float32)
+    k_offset = 0
+    for i, kl in enumerate(kv_lens):
+        qi = q[i].float()  # [H, D]
+        ki = k[k_offset : k_offset + kl].float().repeat_interleave(rep, dim=1)
+        vi = v[k_offset : k_offset + kl].float().repeat_interleave(rep, dim=1)
+        scores = torch.einsum("hd,khd->hk", qi, ki) * scale
+        if softcap > 0.0:
+            scores = softcap * torch.tanh(scores / softcap)
+        ref_lse[:, i] = torch.logsumexp(scores, dim=-1)
+        probs = torch.softmax(scores, dim=-1)
+        ref_out[i] = torch.einsum("hk,khd->hd", probs, vi)
+        k_offset += kl
+
+    torch.testing.assert_close(lse, ref_lse, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(out.float(), ref_out, atol=2e-2, rtol=1e-2)

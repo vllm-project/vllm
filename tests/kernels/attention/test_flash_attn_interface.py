@@ -85,3 +85,95 @@ def test_fa4_descale_layout(
             torch.testing.assert_close(actual, original, rtol=0, atol=0)
             if original.stride(1) == 1:
                 assert actual is original
+
+
+@pytest.mark.parametrize(
+    (
+        "batch_size",
+        "num_heads",
+        "num_kv_heads",
+        "max_seqlen_q",
+        "max_seqlen_k",
+        "return_softmax_lse",
+        "paged",
+        "window_size",
+        "use_alibi",
+        "expected_window",
+    ),
+    [
+        # Affected cases: non-paged FA2, B > 1, max_seqlen_q == 1, GQA/MQA,
+        # return_softmax_lse=True, no window/alibi.
+        (6, 8, 1, 1, 1, True, False, None, False, (-1, 1)),
+        (6, 8, 2, 1, 129, True, False, (-1, -1), False, (-1, 129)),
+        (2, 8, 1, 1, 0, True, False, None, False, (-1, 0)),
+        # Unaffected cases must preserve window_size unchanged.
+        (1, 8, 1, 1, 1, True, False, None, False, (-1, -1)),
+        (6, 8, 8, 1, 1, True, False, None, False, (-1, -1)),
+        (6, 8, 1, 2, 2, True, False, None, False, (-1, -1)),
+        (6, 8, 1, 1, 1, False, False, None, False, (-1, -1)),
+        (6, 8, 1, 1, 16, True, True, None, False, (-1, -1)),
+        (6, 8, 1, 1, 16, True, False, (128, 0), False, (128, 0)),
+        (6, 8, 1, 1, 16, True, False, None, True, (-1, -1)),
+    ],
+)
+def test_fa2_nonpaged_gqa_lse_window_workaround(
+    flash_attn_interface,
+    monkeypatch,
+    batch_size: int,
+    num_heads: int,
+    num_kv_heads: int,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    return_softmax_lse: bool,
+    paged: bool,
+    window_size: tuple[int, int] | None,
+    use_alibi: bool,
+    expected_window: tuple[int, int],
+):
+    """Non-paged FA2 GQA/MQA with B > 1, max_seqlen_q == 1, return_softmax_lse
+    passes window_size_right = max_seqlen_k to skip seqlenq_ngroups_swapped."""
+    total_q = batch_size * max_seqlen_q
+    q = torch.empty(total_q, num_heads, 64, dtype=torch.bfloat16, device="cpu")
+    if paged:
+        k = torch.empty(batch_size, 16, num_kv_heads, 64, dtype=torch.bfloat16)
+        v = torch.empty_like(k)
+        block_table = torch.zeros(batch_size, 1, dtype=torch.int32)
+        cu_seqlens_k = None
+        seqused_k = torch.full((batch_size,), max_seqlen_k, dtype=torch.int32)
+    else:
+        total_k = max(batch_size * max_seqlen_k, 1)
+        k = torch.empty(total_k, num_kv_heads, 64, dtype=torch.bfloat16)
+        v = torch.empty_like(k)
+        block_table = None
+        cu_seqlens_k = torch.arange(batch_size + 1, dtype=torch.int32) * max_seqlen_k
+        seqused_k = None
+    cu_seqlens_q = torch.arange(batch_size + 1, dtype=torch.int32) * max_seqlen_q
+    alibi_slopes = torch.ones(num_heads, dtype=torch.float32) if use_alibi else None
+
+    lse = torch.empty(num_heads, total_q, dtype=torch.float32)
+    varlen_fwd = Mock(return_value=(torch.empty_like(q), lse))
+    fake_fa2_ops = ModuleType("_vllm_fa2_C")
+    monkeypatch.setattr(fake_fa2_ops, "varlen_fwd", varlen_fwd, raising=False)
+    monkeypatch.setattr(torch.ops, "_vllm_fa2_C", fake_fa2_ops, raising=False)
+
+    flash_attn_interface.flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        max_seqlen_q=max_seqlen_q,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_k=max_seqlen_k,
+        cu_seqlens_k=cu_seqlens_k,
+        seqused_k=seqused_k,
+        block_table=block_table,
+        causal=True,
+        window_size=list(window_size) if window_size is not None else None,
+        alibi_slopes=alibi_slopes,
+        return_softmax_lse=return_softmax_lse,
+        fa_version=2,
+    )
+
+    varlen_fwd.assert_called_once()
+    args = varlen_fwd.call_args.args
+    # Positional args 16 and 17 are window_size_left and window_size_right.
+    assert (args[16], args[17]) == expected_window
