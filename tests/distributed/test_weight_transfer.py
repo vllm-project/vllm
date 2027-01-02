@@ -60,6 +60,7 @@ from vllm.distributed.weight_transfer.ipc_engine import (
 from vllm.distributed.weight_transfer.nccl_common import (
     build_manifest,
     check_manifest,
+    parse_metadata,
     run_trainer_rendezvous,
     uid_init_process_group,
 )
@@ -508,6 +509,26 @@ def test_nccl_update_must_match_the_load_plan_manifest():
         problem = "not declared" if sent[0] == "x" else "declared at init as"
         with pytest.raises(ValueError, match=f"{sent[0]!r}.*{problem}.*re-init"):
             check_manifest(manifest, [sent])
+
+
+def test_nccl_parse_metadata_rejects_invalid_dtype_and_shape():
+    """Init metadata must fail at init, not at the first update: a dtype
+    name resolving to a non-dtype (`torch.add`) and negative or
+    non-integer dimensions are rejected; scalar and zero-sized shapes
+    stay valid."""
+    assert parse_metadata([("w", "float32", [0]), ("s", "bfloat16", [])]) == [
+        ParamMeta("w", torch.float32, (0,)),
+        ParamMeta("s", torch.bfloat16, ()),
+    ]
+    for payload, problem in (
+        ([("w", "add", [2])], "invalid dtype 'add'"),
+        ([("w", "NO_DTYPE", [2])], "invalid dtype 'NO_DTYPE'"),
+        ([("w", "float32", [-1])], "invalid shape"),
+        ([("w", "float32", [2.5])], "invalid shape"),
+        ([("w", "float32", [True])], "invalid shape"),
+    ):
+        with pytest.raises(ValueError, match=f"'w'.*{problem}"):
+            parse_metadata(payload)
 
 
 @pytest.mark.parametrize("rank", [0, 1])
