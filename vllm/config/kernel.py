@@ -355,6 +355,14 @@ class AmdKernelsConfig:
     compress ratio; a layer whose bound exceeds the kernel's limit stays on the
     stock indexer."""
 
+    fused_ep8_under_mxfp4: bool = False
+    """DeepSeek-V4.1 `fused_ep8` route: keep it on for a target model whose
+    MegaMoE runs MXFP4 activations (`--quantization-config.moe.activation
+    mxfp4`). Steps of up to 1024 rows per rank (decode) then run MXFP8
+    activations in `fused_ep8`, and only larger steps (prefill) run MXFP4 in
+    MegaMoE. Off: MXFP4 activations apply to steps of every size and
+    `fused_ep8` is off."""
+
     ergo_replicated_vocab_table: bool = False
     """Ergo `ergo_vocab_embed` route: keep the whole fp32 vocabulary table on
     every rank (+7.5 GiB per GPU at TP8) so that the embedding lookup and the

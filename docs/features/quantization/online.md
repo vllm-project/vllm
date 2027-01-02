@@ -175,6 +175,11 @@ vllm serve <deepseek-v4.1-model> --moe-backend aiter_mega_moe \
     --quantization-config.moe.activation mxfp4
 ```
 
+This also turns off the faster decode kernel, amd-kernels' MXFP8 `fused_ep8`. To
+keep it for decode-sized steps and use MXFP4 for prefill only, add
+`--kernel-config '{"amd_kernels": {"fused_ep8_under_mxfp4": true}}'` (see
+[amd_kernels routes](../amd_kernels.md)).
+
 Combine with `--moe-backend` to pin a specific kernel family.
 
 For MXFP4 linear layers on RDNA3/RDNA3.5 (gfx11), `int8_per_group_32` selects
