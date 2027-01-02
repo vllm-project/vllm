@@ -104,24 +104,15 @@ Beyond _validation_, many (but not all) changes to vLLM should be _tested_: this
 
 #### 2.1: Test Coverage and Effectiveness
 
-When adding or modifying tests, consider both the coverage and the effectiveness of the test suite. Coverage refers to the extent to which the codebase is exercised by tests, while effectiveness refers to the ability of the tests to catch regressions and ensure correctness.
-
-Assess whether the included test cases are meaningful, concise, and maintainable. Testing should not be exhaustive: local validation is typically sufficient to ensure a baseline correctness of the change. Contributed tests should focus exclusively on areas that are deemed prone to errors, regressions, or complex interactions within the codebase. Recommend deletion of redundant, trivial, or otherwise unnecessary tests: this is one of the most common complaints raised during code reviews.
+Use the [test-quality-review skill](../test-quality-review/SKILL.md) when the PR adds, changes, or removes tests, changes shared fixtures or test helpers, or affects CI test selection or resource allocation. Include its findings and any unverified claims in this section of the checklist report.
 
 Check added and changed tests against [`tests/AGENTS.md`](../../../tests/AGENTS.md). For reproducible bugs, the PR must show the new test failing without the fix and passing with it.
 
-Verify that testing actually exercises the new path, rather than passing through an unchanged path or fallback. Ensure added speculative decoding correctness tests assert nonzero acceptance rate, selection tests identify the desired backend, etc.
+Verify that validation exercises the changed path. Speculative decoding correctness tests must show nonzero acceptance and backend selection tests must identify the selected backend. Recommend removing redundant cases when the remaining tests protect the same behavior.
 
-Aim to write tests that are meaningful, targeted, and maintainable. Avoid redundant or trivial tests that do not contribute to the overall reliability of the test suite. Avoid using mock objects, especially when highly coupled with internal logic.
+#### 2.2: Test Reliability and CI Cost
 
-#### 2.2: Test Reliability and Robustness
-
-Some tests are considered "flaky": they may pass or fail intermittently without any changes to the codebase. Flaky tests can undermine confidence in the test suite and block successful CI runs. Analyze the added tests for potential flakiness and ensure they are reliable and robust.
-
-Frequent sources of flaky tests include:
-
-- Assertions requiring bit-exact output correctness when minor floating-point variation is expected. For example, a change in default kernel selection priority may cause exact-floating-point-correctness assertions to fail.
-- Tests that depend on the order of execution or the state of shared resources, which can lead to intermittent failures when tests are run in parallel or in different environments.
+Check for flakiness from numerical variation, test ordering, or shared state. For GPU tests, flag avoidable memory peaks or runtime costs that affect the Buildkite job, including cases where one test raises the quota for all shards.
 
 #### 2.3: Test Automation and Integration
 
