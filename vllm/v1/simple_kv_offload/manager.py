@@ -1119,7 +1119,9 @@ class SimpleCPUOffloadScheduler:
         for i, (gpu_block_id, cpu_block) in enumerate(zip(gpu_block_ids, cpu_blocks)):
             gpu_info = self._kv_cache_manager.get_block_hash_info(gpu_block_id)
             primary_hash = gpu_info.block_hash
-            assert primary_hash is not None
+            if primary_hash is None:
+                # The GPU prefix cache was reset while the store was in flight.
+                continue
             self.cpu_block_pool._insert_block_hash(
                 primary_hash,
                 cpu_block,

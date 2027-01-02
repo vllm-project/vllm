@@ -965,17 +965,28 @@ class KVCacheManager:
         """Evict cached blocks for `request_id` past `num_computed_tokens`."""
         self.coordinator.evict_uncomputed_blocks(request_id, num_computed_tokens)
 
-    def reset_prefix_cache(self, deferred_blocks: Sequence[KVCacheBlock] = ()) -> bool:
+    def reset_prefix_cache(
+        self,
+        deferred_blocks: Sequence[KVCacheBlock] = (),
+        allow_used_blocks: bool = False,
+    ) -> bool:
         """Reset prefix cache. This function may be used in RLHF
         flows to invalidate prefix caching after the weights are updated,
         or used for resetting prefix caching status for benchmarking.
+
+        Args:
+            deferred_blocks: Blocks whose frees are deferred; their references
+                do not count as in use.
+            allow_used_blocks: If True, also reset when blocks are still in
+                use. Those blocks stay allocated but lose their hashes, so
+                this is not enough to invalidate KV after a weight update.
 
         Returns:
             bool: True if the prefix cache is successfully reset,
             False otherwise.
 
         """
-        if not self.coordinator.reset_prefix_cache(deferred_blocks):
+        if not self.coordinator.reset_prefix_cache(deferred_blocks, allow_used_blocks):
             return False
         if self.collect_stats:
             assert self.prefix_cache_stats is not None

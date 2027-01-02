@@ -385,12 +385,19 @@ class KVCacheCoordinator(ABC):
                     group_idx,
                 )
 
-    def reset_prefix_cache(self, deferred_blocks: Sequence[KVCacheBlock] = ()) -> bool:
+    def reset_prefix_cache(
+        self,
+        deferred_blocks: Sequence[KVCacheBlock] = (),
+        allow_used_blocks: bool = False,
+    ) -> bool:
         """Reset each manager's pool once, only after all pools can reset."""
         pools = dict.fromkeys(
             manager.block_pool for manager in self.single_type_managers
         )
-        if not all(pool.can_reset_prefix_cache(deferred_blocks) for pool in pools):
+        if not all(
+            pool.can_reset_prefix_cache(deferred_blocks, allow_used_blocks)
+            for pool in pools
+        ):
             return False
         for pool in pools:
             pool._clear_prefix_cache()

@@ -792,9 +792,21 @@ class BlockPool:
             self._maybe_evict_cached_block(block)
 
     def can_reset_prefix_cache(
-        self, deferred_blocks: Sequence[KVCacheBlock] = ()
+        self,
+        deferred_blocks: Sequence[KVCacheBlock] = (),
+        allow_used_blocks: bool = False,
     ) -> bool:
-        """Check that only deferred frees hold references to non-null blocks."""
+        """Check that only deferred frees hold references to non-null blocks.
+
+        Args:
+            deferred_blocks: Blocks whose frees are deferred; their references
+                do not count as in use.
+            allow_used_blocks: If True, also allow the reset when blocks are
+                still in use. Those blocks stay allocated but lose their hashes.
+
+        """
+        if allow_used_blocks:
+            return True
         num_used_blocks = self.num_gpu_blocks - self.get_num_free_blocks()
         if deferred_blocks:
             # A shared block can still have a live owner in addition to deferred frees.
@@ -842,9 +854,10 @@ class BlockPool:
         if self.enable_kv_cache_events:
             self.kv_event_queue.append(AllBlocksCleared())
 
-    def reset_prefix_cache(self) -> bool:
-        """Reset this pool's prefix cache if all non-null blocks are free."""
-        if not self.can_reset_prefix_cache():
+    def reset_prefix_cache(self, allow_used_blocks: bool = False) -> bool:
+        """Reset this pool's prefix cache if all non-null blocks are free, or
+        regardless when allow_used_blocks is set."""
+        if not self.can_reset_prefix_cache(allow_used_blocks=allow_used_blocks):
             return False
         self._clear_prefix_cache()
         return True

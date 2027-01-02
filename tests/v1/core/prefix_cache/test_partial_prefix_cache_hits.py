@@ -3051,6 +3051,26 @@ def test_full_attention_decode_does_not_re_mark_committed_partial_block():
     )
 
 
+@pytest.mark.parametrize("tail_computed", [True, False])
+def test_reset_with_used_blocks_drops_partial_tail(tail_computed: bool):
+    """A running request must not re-register a partial tail dropped by a
+    prefix-cache reset, but can still cache one it computes afterwards."""
+    manager = make_full_mamba_manager(
+        dcp_world_size=1, full_block_size=16, mamba_block_size=16
+    )
+    req = make_request("0", [0, 0, 1, 1, 2, 2, 3], 2, sha256)
+    pool, tail_hash = manager.block_pool, req.block_hashes[2]
+    num_tokens = 6 if tail_computed else 2
+    assert manager.allocate_slots(req, num_tokens) is not None
+    req.num_computed_tokens = num_tokens
+    assert (pool.get_cached_block(tail_hash, [0]) is not None) == tail_computed
+
+    assert manager.reset_prefix_cache(allow_used_blocks=True)
+    assert pool.get_cached_block(tail_hash, [0]) is None
+    assert manager.allocate_slots(req, 7 - num_tokens) is not None
+    assert (pool.get_cached_block(tail_hash, [0]) is None) == tail_computed
+
+
 def test_same_step_duplicate_block_does_not_defer_materialized_hit():
     """Caching a duplicate block under the same hash in Step 2 must not mark
     the already-materialized Step 1 block unmaterialized."""

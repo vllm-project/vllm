@@ -3893,15 +3893,25 @@ class Scheduler(SchedulerInterface):
         )
 
     def reset_prefix_cache(
-        self, reset_running_requests: bool = False, reset_connector: bool = False
+        self,
+        reset_running_requests: bool = False,
+        reset_connector: bool = False,
+        keep_running_requests: bool = False,
     ) -> bool:
         """Reset the KV prefix cache.
 
         If reset_running_requests is True, all the running requests will be
         preempted and moved to the waiting queue.
+        If keep_running_requests is True, the running requests keep their
+        blocks; those blocks are only removed from the prefix cache.
         Otherwise, this method will only reset the KV prefix cache when there
         is no running requests taking KV cache.
         """
+        if reset_running_requests and keep_running_requests:
+            raise ValueError(
+                "reset_running_requests and keep_running_requests cannot both be True."
+            )
+
         if reset_running_requests:
             if not all(self._connector_allows_preemption(r) for r in self.running):
                 raise RuntimeError(
@@ -3926,7 +3936,8 @@ class Scheduler(SchedulerInterface):
             block for _, blocks in self.deferred_frees for block in blocks
         ]
         reset_successful = self.kv_cache_manager.reset_prefix_cache(
-            deferred_blocks=deferred_blocks
+            deferred_blocks=deferred_blocks,
+            allow_used_blocks=keep_running_requests,
         )
         if reset_running_requests and not reset_successful:
             raise RuntimeError(
@@ -3939,7 +3950,13 @@ class Scheduler(SchedulerInterface):
         if reset_connector:
             reset_successful = self.reset_connector_cache() and reset_successful
 
-        if reset_successful and self.aux_output_connector is not None:
+        # A new aux output generation requires no output in flight, which
+        # running requests may still have.
+        if (
+            reset_successful
+            and not keep_running_requests
+            and self.aux_output_connector is not None
+        ):
             self.aux_output_connector.reset(clear_dropped=self.connector is None)
 
         return reset_successful
