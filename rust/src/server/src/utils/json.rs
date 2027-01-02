@@ -114,7 +114,15 @@ fn json_content_type(headers: &HeaderMap) -> bool {
     headers
         .get(header::CONTENT_TYPE)
         .and_then(|content_type| content_type.to_str().ok())
-        .and_then(|content_type| content_type.parse::<mime::Mime>().ok())
+        .and_then(|value| {
+            value.parse::<mime::Mime>().ok().or_else(|| {
+                // mime rejects some optional whitespace around the first semicolon.
+                let (media, params) = value.split_once(';')?;
+                let media = media.trim_end_matches([' ', '\t']);
+                let params = params.trim_start_matches([' ', '\t']);
+                format!("{media};{params}").parse().ok()
+            })
+        })
         .is_some_and(|mime| {
             mime.type_() == "application"
                 && (mime.subtype() == "json" || mime.suffix().is_some_and(|name| name == "json"))
@@ -170,6 +178,21 @@ mod tests {
     use expect_test::expect;
 
     use super::*;
+
+    #[test]
+    fn json_content_type_preserves_mime_validation_with_whitespace() {
+        for (value, expected) in [
+            ("application/json;\tcharset=utf-8", true),
+            ("application/problem+json\t; charset=utf-8", true),
+            ("application/json ; charset", false),
+            ("application/jsonx ; charset=utf-8", false),
+            ("text/plain ; charset=utf-8", false),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, value.parse().unwrap());
+            assert_eq!(json_content_type(&headers), expected, "{value:?}");
+        }
+    }
 
     // Only deserialized: the tests check which reads fail and where.
     #[derive(Deserialize)]

@@ -142,6 +142,27 @@ async def test_request_cancellation(server: RemoteOpenAIServer):
     assert len(response.choices) == 1
 
 
+@pytest.mark.parametrize(
+    "content_type",
+    ["application/json ; charset=utf-8", "Application/JSON\t;\tcharset=utf-8"],
+)
+def test_json_content_type_with_optional_whitespace(
+    server: RemoteOpenAIServer, content_type: str
+):
+    response = requests.post(
+        server.url_for("v1/chat/completions"),
+        headers={"Content-Type": content_type},
+        json={
+            "model": MODEL_NAME,
+            "messages": [{"role": "user", "content": "Hi"}],
+            "max_tokens": 1,
+        },
+        timeout=60,
+    )
+    assert response.status_code == HTTPStatus.OK, response.text
+    assert len(response.json()["choices"]) == 1
+
+
 @pytest.mark.asyncio
 async def test_request_wrong_content_type(server: RemoteOpenAIServer):
     chat_input = [{"role": "user", "content": "Write a long story"}]
