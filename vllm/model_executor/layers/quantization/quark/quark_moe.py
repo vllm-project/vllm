@@ -63,6 +63,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp8 import (
 )
 from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
     convert_to_nvfp4_moe_kernel_format,
+    is_global_sf_supported_for_nvfp4_backend,
     make_nvfp4_moe_kernel,
     make_nvfp4_moe_quant_config,
     select_nvfp4_moe_backend,
@@ -128,6 +129,7 @@ from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
     per_tensor_dequantize,
 )
 from vllm.model_executor.utils import (
+    move_parameter,
     replace_parameter,
     retire_parameter,
     set_weight_attrs,
@@ -2216,6 +2218,9 @@ class QuarkNvfp4MoEMethod(QuarkMoEMethod):
             weight_key=self.weight_quant_key,
             activation_key=self.activation_quant_key,
         )
+        self.use_global_sf = is_global_sf_supported_for_nvfp4_backend(
+            self.nvfp4_backend
+        )
 
     def create_weights(
         self,
@@ -2307,16 +2312,26 @@ class QuarkNvfp4MoEMethod(QuarkMoEMethod):
         layer.register_parameter("w2_weight_scale_2", w2_weight_scale_2)
         set_weight_attrs(w2_weight_scale_2, extra_weight_attrs)
 
-        # Input global scales (per-tensor FP32 scales)
+        # Input global scales (per-tensor FP32 scales). Backends that share one
+        # activation scale across EP ranks allocate global_num_experts slots so
+        # every rank reduces the same global amax (matching ModelOptNvFp4FusedMoE).
+        global_num_experts = extra_weight_attrs.get("global_num_experts")
+        if global_num_experts is None:
+            global_num_experts = num_experts
+        global_sf_num_experts = (
+            global_num_experts if self.use_global_sf else num_experts
+        )
         w13_input_scale_2 = torch.nn.Parameter(
-            torch.empty(num_experts, self.moe.w13_num_shards, dtype=torch.float32),
+            torch.empty(
+                global_sf_num_experts, self.moe.w13_num_shards, dtype=torch.float32
+            ),
             requires_grad=False,
         )
         layer.register_parameter("w13_input_scale_2", w13_input_scale_2)
         set_weight_attrs(w13_input_scale_2, extra_weight_attrs)
 
         w2_input_scale_2 = torch.nn.Parameter(
-            torch.empty(num_experts, dtype=torch.float32),
+            torch.empty(global_sf_num_experts, dtype=torch.float32),
             requires_grad=False,
         )
         layer.register_parameter("w2_input_scale_2", w2_input_scale_2)
@@ -2387,8 +2402,13 @@ class QuarkNvfp4MoEMethod(QuarkMoEMethod):
         # loaded ones keep their data, retired, and the kernel config gets None.
         self.uses_input_scales = a13_scale is not None
         if self.uses_input_scales:
-            replace_parameter(layer, "w13_input_scale_2", a13_scale)
-            replace_parameter(layer, "w2_input_scale_2", a2_scale)
+            # Alias checkpoint names (*_input_scale_2) to the runtime names
+            # (*_input_scale) expected by NVFP4 FusedMoEExperts hooks so both
+            # share one Parameter object and storage across reloads.
+            move_parameter(layer, "w13_input_scale_2", "w13_input_scale")
+            move_parameter(layer, "w2_input_scale_2", "w2_input_scale")
+            replace_parameter(layer, "w13_input_scale", a13_scale)
+            replace_parameter(layer, "w2_input_scale", a2_scale)
         else:
             retire_parameter(layer, "w13_input_scale_2")
             retire_parameter(layer, "w2_input_scale_2")
@@ -2405,6 +2425,7 @@ class QuarkNvfp4MoEMethod(QuarkMoEMethod):
                 routing_tables=layer._expert_routing_tables(),
             )
             self.moe_kernel.fused_experts.keep_constants(layer)
+            self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
     def get_fused_moe_quant_config(
         self, layer: torch.nn.Module
@@ -2415,8 +2436,8 @@ class QuarkNvfp4MoEMethod(QuarkMoEMethod):
             w2_scale=layer.w2_weight_scale,
             w13_scale_2=layer.w13_weight_scale_2,
             w2_scale_2=layer.w2_weight_scale_2,
-            a13_scale=layer.w13_input_scale_2 if self.uses_input_scales else None,
-            a2_scale=layer.w2_input_scale_2 if self.uses_input_scales else None,
+            a13_scale=layer.w13_input_scale if self.uses_input_scales else None,
+            a2_scale=layer.w2_input_scale if self.uses_input_scales else None,
             swiglu_limit=getattr(layer, "swiglu_limit", None),
             swiglu_alpha=getattr(layer, "swiglu_alpha", None),
             swiglu_beta=getattr(layer, "swiglu_beta", None),
@@ -2432,6 +2453,7 @@ class QuarkNvfp4MoEMethod(QuarkMoEMethod):
         shared_experts: SharedExperts | None,
         shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
+        assert not self.is_monolithic
         assert self.moe_kernel is not None
         return self.moe_kernel.apply(
             x,
@@ -2445,4 +2467,29 @@ class QuarkNvfp4MoEMethod(QuarkMoEMethod):
             apply_router_weight_on_input=layer.apply_router_weight_on_input,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+        )
+
+    def apply_monolithic(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        router_logits: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor | UnfinalizedMoEOutput:
+        assert self.is_monolithic
+        assert self.moe_kernel is not None
+        return self.moe_kernel.apply_monolithic(
+            x,
+            layer.w13_weight,
+            layer.w2_weight,
+            router_logits,
+            activation=layer.activation,
+            global_num_experts=layer.global_num_experts,
+            expert_map=layer.expert_map,
+            apply_router_weight_on_input=layer.apply_router_weight_on_input,
+            num_expert_group=layer.num_expert_group,
+            topk_group=layer.topk_group,
+            e_score_correction_bias=layer.e_score_correction_bias,
+            routed_scaling_factor=layer.routed_scaling_factor,
+            routing_sink=layer.routing_sink,
         )
