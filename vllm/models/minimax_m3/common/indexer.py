@@ -377,6 +377,7 @@ class MiniMaxM3IndexerImpl(nn.Module):
 
     # Set by each impl so the side cache reports the matching backend + builder.
     indexer_backend_cls: ClassVar[type[AttentionBackend]] = MiniMaxM3IndexerBackend
+    index_cache_cls: ClassVar[type[MiniMaxM3IndexerCache]] = MiniMaxM3IndexerCache
 
     def __init__(
         self,
@@ -422,7 +423,7 @@ class MiniMaxM3IndexerImpl(nn.Module):
             persistent=False,
         )
         # Owns the side cache (registers itself in the static forward context).
-        self.index_cache = MiniMaxM3IndexerCache(
+        self.index_cache = type(self).index_cache_cls(
             head_dim=index_head_dim,
             prefix=f"{prefix}.index_cache",
             cache_config=cache_config,

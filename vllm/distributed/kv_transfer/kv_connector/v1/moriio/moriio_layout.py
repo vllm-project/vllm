@@ -13,6 +13,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    BlockOwnedMLASpec,
     KVCacheSpec,
     KVHeadSlotLayout,
     MambaSpec,
@@ -451,6 +452,26 @@ def merge_contiguous_offsets(
     )
 
 
+class OwnedBlockLayout(NamedTuple):
+    """A peer layer whose rank `rank` keeps only blocks b with b % world ==
+    rank, each as a whole page at slot b // world."""
+
+    world: int
+    rank: int
+
+    def slot(self, block_id: int) -> int | None:
+        slot, owner = divmod(block_id, self.world)
+        return slot if owner == self.rank else None
+
+
+def get_owned_block_layout(
+    spec: KVCacheSpec | None, tp_rank: int
+) -> OwnedBlockLayout | None:
+    if not isinstance(spec, BlockOwnedMLASpec):
+        return None
+    return OwnedBlockLayout(spec.owned_block_world, tp_rank % spec.owned_block_world)
+
+
 def validate_transfer_block_ids(
     local_block_ids: list[int],
     remote_block_ids: list[int],
@@ -486,6 +507,7 @@ def compute_block_transfer_offsets(
     merge_fn: Callable[
         [list[int], list[int], list[int]], tuple[list[int], list[int], list[int]]
     ] = merge_contiguous_offsets,
+    remote_owned: OwnedBlockLayout | None = None,
     remote_block_stride_bytes: int | None = None,
 ) -> tuple[list[int], list[int], list[int]]:
     """`remote_block_stride_bytes` is the peer's block stride, when it differs
@@ -501,6 +523,22 @@ def compute_block_transfer_offsets(
     remote_stride = remote_block_stride_bytes or local_stride
     transfer_size_byte = geometry.block_len
     per_block = geometry.transfers_per_block
+    if remote_owned is not None:
+        if per_block != 1:
+            raise ValueError(
+                f"Layer {layer_name} splits a block into {per_block} regions, so "
+                "the peer cannot keep it as one owned page"
+            )
+        pairs = [
+            (lb, slot)
+            for lb, rb in zip(local_block_ids, remote_block_ids)
+            if (slot := remote_owned.slot(rb)) is not None
+        ]
+        local_block_ids = [lb for lb, _ in pairs]
+        remote_block_ids = [slot for _, slot in pairs]
+        # The peer's block stride is its share of a page, but it keeps whole
+        # pages back to back.
+        remote_stride = transfer_size_byte
     if per_block == 2 and remote_stride != local_stride:
         raise ValueError(
             f"MoRIIO cannot copy layer {layer_name}: its K and V regions are "

@@ -31,3 +31,8 @@ def routes() -> frozenset[str]:
 def on(route: str) -> bool:
     """Whether `route` (one of `ROUTES`) runs amd_kernels."""
     return _ROUTES.on(route)
+
+
+def fail(route: str, reason: str) -> None:
+    """Take `route` out for the rest of the process, at model build."""
+    _ROUTES.fail(route, reason)

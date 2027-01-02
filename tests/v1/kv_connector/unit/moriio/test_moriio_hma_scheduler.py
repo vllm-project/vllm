@@ -561,7 +561,7 @@ def test_handshake_window_reach_mismatch(
     )
 
     @contextlib.contextmanager
-    def handshake_socket(_socket_type, _path):
+    def handshake_socket(_socket_type, _path, identity=None):
         frame = [b"", msgspec.msgpack.encode(peer)]
         yield SimpleNamespace(send=lambda _m: None, recv_multipart=lambda: frame)
 
@@ -622,7 +622,7 @@ def test_handshake_refuses_a_peer_without_strides(
     )
 
     @contextlib.contextmanager
-    def handshake_socket(_socket_type, _path):
+    def handshake_socket(_socket_type, _path, identity=None):
         frame = [b"", msgspec.msgpack.encode(peer)]
         yield SimpleNamespace(send=lambda _m: None, recv_multipart=lambda: frame)
 

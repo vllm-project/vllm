@@ -685,6 +685,17 @@ class HiddenStateCacheSpec(MLAAttentionSpec):
     pass
 
 
+@dataclass(frozen=True, kw_only=True)
+class BlockOwnedMLASpec(MLAAttentionSpec):
+    """A cache whose blocks the TP ranks split between them: only rank
+    `b % owned_block_world` keeps block `b`, as a whole page at slot
+    `b // owned_block_world`, so the page size only has to cover that rank's
+    share of a block. Its pages are never zeroed, so its kernels must not read
+    a token that was not written."""
+
+    owned_block_world: int
+
+
 @dataclass(frozen=True)
 class MambaSpec(MultiComponentSpec):
     shapes: tuple[tuple[int, ...], ...]

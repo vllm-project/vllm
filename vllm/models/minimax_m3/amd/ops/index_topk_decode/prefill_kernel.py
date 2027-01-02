@@ -75,8 +75,11 @@ def _comp(k, i):
     return (k.to(fx.Int64) << 32) | (i.to(fx.Int64) & 0xFFFFFFFF)
 
 
-def compile_topk_prefill(strips: int, *, decode: bool = False):
+def compile_topk_prefill(strips: int, *, decode: bool = False, mapped: bool = False):
+    """`mapped` (decode): column c of request q's rows scores block
+    map[q, c] for c < ncols[q], none where that is past the row's blocks."""
     assert strips == 16 if decode else strips in PREFILL_STRIPS
+    assert decode or not mapped
     STRIPS = strips
     WAVES = 4 if decode else 1
     NTHR = 64 * WAVES
@@ -86,6 +89,7 @@ def compile_topk_prefill(strips: int, *, decode: bool = False):
     TRASH = CAP + RANK_BLOCK
     CAND = TRASH + 64
     name = f"m3_index_topk_{'decode' if decode else 'prefill'}_indices_w{STRIPS}"
+    name += "_mapped" if mapped else ""
 
     @fx.struct
     class Shared:
@@ -103,6 +107,9 @@ def compile_topk_prefill(strips: int, *, decode: bool = False):
         arg_topk: fx.Int64,
         i64_t_head: fx.Int64,
         i64_t_row: fx.Int64,
+        arg_map: fx.Int64,
+        i32_map_stride: fx.Int32,
+        arg_ncols: fx.Int64,
     ):
         smem = fx.SharedAllocator().allocate(Shared).peek()
         n, h = fx.block_idx.x, fx.block_idx.y
@@ -172,6 +179,16 @@ def compile_topk_prefill(strips: int, *, decode: bool = False):
         nlive = (nblk < i32_width).select(nblk, i32_width)
         # Later windows read only the row's live blocks.
         srs_live = rsrc(score_row, nlive.to(fx.Int64) * 4)
+        bound = nlive  # columns walked
+        mrs = srs_live
+        ids = bits
+        if const_expr(mapped):
+            nc = scalar_at(arg_ncols, req, fx.Int64(4))
+            bound = (nc < i32_width).select(nc, i32_width)
+            srs_live = rsrc(score_row, bound.to(fx.Int64) * 4)
+            map_row = arg_map + req * i32_map_stride.to(fx.Int64) * 4
+            mrs = rsrc(map_row, bound.to(fx.Int64) * 4)
+            ids = load_window(mrs, w_off)
 
         def view(ptr, n_dw, width):
             return fx.logical_divide(
@@ -206,12 +223,9 @@ def compile_topk_prefill(strips: int, *, decode: bool = False):
                 t = t + (_popc(_ballot((c & (1 << b)) != 0)) << b)
             return t
 
-        def compact(keys, wbase, base, pred):
+        def compact(keys, idx, base, pred):
             """Append the keys `pred` keeps at `base` if they fit below CAP."""
-            oks = [
-                _one(pred(keys[j], wbase + (j * 64) + lane))
-                for j in range_constexpr(STRIPS)
-            ]
+            oks = [_one(pred(keys[j], idx[j])) for j in range_constexpr(STRIPS)]
             cnt = oks[0]
             for j in range_constexpr(1, STRIPS):
                 cnt = cnt + oks[j]
@@ -226,13 +240,13 @@ def compile_topk_prefill(strips: int, *, decode: bool = False):
                 for j in range_constexpr(STRIPS):
                     put_pair(
                         (oks[j] != 0).select(pos, TRASH + lane),
-                        wbase + (j * 64) + lane,
+                        idx[j],
                         keys[j],
                     )
                     pos = pos + oks[j]
             return end
 
-        def exact_cut(keys, wbase):
+        def exact_cut(keys, idx):
             """The window's 16th key v and the index cut ie among the keys tied
             with it: (k > v) | (k == v & i >= ie) keeps exactly its top 16."""
             pe = fx.Int32(0)
@@ -255,7 +269,7 @@ def compile_topk_prefill(strips: int, *, decode: bool = False):
                 t = ie | (fx.Int32(1) << b)
                 c = fx.Int32(0)
                 for j in range_constexpr(STRIPS):
-                    c = c + _one((keys[j] == v) & ((wbase + (j * 64) + lane) >= t))
+                    c = c + _one((keys[j] == v) & (idx[j] >= t))
                 ie = (wave_sum(c) >= need).select(t, ie)
                 b = b - 1
             return v, ie
@@ -270,11 +284,38 @@ def compile_topk_prefill(strips: int, *, decode: bool = False):
                 p = (count >= TOPK).select(t, p)
             return p ^ INT_MIN
 
-        def window(bits, wbase, nrun, tprev):
+        def rebound(fixed, idx, nrun, tprev):
+            """The window's live keys, NaNs at -inf, re-bounded; exact search if
+            still too many."""
+            mf = fixed[0]
+            for j in range_constexpr(1, STRIPS):
+                mf = _imax(mf, fixed[j])
+            tf = _imax(lane_max_bound(mf), tprev)
+            total = compact(fixed, idx, nrun, lambda k, i: k >= tf)
+            if total > CAP:
+                v, ie = exact_cut(fixed, idx)
+                total = compact(
+                    fixed,
+                    idx,
+                    nrun,
+                    lambda k, i: (k > v) | ((k == v) & (i >= ie)),
+                )
+            return total
+
+        def window(bits, wbase, nrun, tprev, mids=None):
             """One window of keys merged into the running top 16 (sel)."""
             keys = []
+            lives = []
+            idx = []
             for j in range_constexpr(STRIPS):
-                live = (wbase + (j * 64) + lane) < nlive
+                p = wbase + (j * 64) + lane
+                if const_expr(mapped):
+                    live = (p < bound) & (mids[j] < nlive)  # ty: ignore[not-subscriptable]
+                    idx.append(mids[j])  # ty: ignore[not-subscriptable]
+                else:
+                    live = p < nlive
+                    idx.append(p)
+                lives.append(live)
                 keys.append(live.select(_key(bits[j]), fx.Int32(INT_MIN)))
             m = keys[0]
             for j in range_constexpr(1, STRIPS):
@@ -287,14 +328,29 @@ def compile_topk_prefill(strips: int, *, decode: bool = False):
                 if nrun < TOPK:
                     tw = lane_max_bound(m)
             ta = _imax(tw, tprev)
-            total = compact(keys, wbase, nrun, lambda k, i: k >= ta)
+            total = compact(keys, idx, nrun, lambda k, i: k >= ta)
             if const_expr(decode):  # noqa: SIM102
                 if total > CAP:  # too loose: the bound to all 32 bits
                     ta = _imax(lane_max_bound(m, 32, 16, tw), tprev)
-                    total = compact(keys, wbase, nrun, lambda k, i: k >= ta)
+                    total = compact(keys, idx, nrun, lambda k, i: k >= ta)
             # Exact only if 16 keys above -inf bound it and no NaN is above +inf.
             nan_hi = _ballot(m > KEY_POS_INF) != fx.Int64(0)
-            if (total > CAP) | (ta <= KEY_NEG_INF) | nan_hi:
+            if const_expr(mapped):
+                if (total > CAP) | (ta <= KEY_NEG_INF) | nan_hi:
+                    # Live blocks are not a prefix of the window here.
+                    fixed = [
+                        lives[j].select(_fold_nan(keys[j]), fx.Int32(INT_MIN))
+                        for j in range_constexpr(STRIPS)
+                    ]
+                    nl = fx.Int32(0)
+                    for j in range_constexpr(STRIPS):
+                        nl = nl + _one(lives[j])
+                    nl = wave_sum(nl)
+                    if nl <= CAP - nrun:
+                        total = compact(fixed, idx, nrun, lambda k, i: k != INT_MIN)
+                    else:
+                        total = rebound(fixed, idx, nrun, tprev)
+            elif (total > CAP) | (ta <= KEY_NEG_INF) | nan_hi:
                 wl = nlive - wbase
                 if const_expr(decode):
                     # A wave's windows past the row's end are empty.
@@ -308,24 +364,11 @@ def compile_topk_prefill(strips: int, *, decode: bool = False):
                     )
                     total = nrun + wl
                 else:
-                    # NaNs to -inf and re-bound; exact search if still too many.
                     fixed = []
                     for j in range_constexpr(STRIPS):
                         live = (wbase + (j * 64) + lane) < nlive
                         fixed.append(live.select(_fold_nan(keys[j]), fx.Int32(INT_MIN)))
-                    mf = fixed[0]
-                    for j in range_constexpr(1, STRIPS):
-                        mf = _imax(mf, fixed[j])
-                    tf = _imax(lane_max_bound(mf), tprev)
-                    total = compact(fixed, wbase, nrun, lambda k, i: k >= tf)
-                    if total > CAP:
-                        v, ie = exact_cut(fixed, wbase)
-                        total = compact(
-                            fixed,
-                            wbase,
-                            nrun,
-                            lambda k, i: (k > v) | ((k == v) & (i >= ie)),
-                        )
+                    total = rebound(fixed, idx, nrun, tprev)
             if lane < RANK_BLOCK:
                 put_pair(total + lane, fx.Int32(0), fx.Int32(INT_MIN))
             fx.gpu.barrier()
@@ -359,12 +402,14 @@ def compile_topk_prefill(strips: int, *, decode: bool = False):
         gbase = fx.Int32(0)
         nrun = fx.Int32(0)
         tprev = fx.Int32(INT_MIN + 1)  # dead keys are INT_MIN
-        while (gbase == 0) | (gbase < nlive):
+        while (gbase == 0) | (gbase < bound):
             wbase = gbase + w_off
             if const_expr(decode):
                 # The next trip's window is in flight while this one ranks;
                 # past the row's end it reads nothing.
                 nxt = load_window(srs_live, wbase + WAVES * WIN)
+                if const_expr(mapped):
+                    nxt_ids = load_window(mrs, wbase + WAVES * WIN)
             if gbase > 0:
                 if const_expr(not decode):
                     bits = load_window(srs_live, wbase)
@@ -378,14 +423,20 @@ def compile_topk_prefill(strips: int, *, decode: bool = False):
                 k15 = fx.Int32(fx.rocdl.readlane(T.i32, r[1], fx.Int32(TOPK - 1)))
                 tprev = (nrun >= TOPK).select(k15, fx.Int32(INT_MIN + 1))
                 fx.gpu.barrier()
+            mids = None
+            if const_expr(mapped):
+                mids = [fx.Int32(ids[j]) for j in range_constexpr(STRIPS)]
             nrun = window(
                 [fx.Int32(bits[j]) for j in range_constexpr(STRIPS)],
                 wbase,
                 nrun,
                 tprev,
+                mids,
             )
             if const_expr(decode):
                 bits = nxt
+                if const_expr(mapped):
+                    ids = nxt_ids
             gbase = gbase + WAVES * WIN
 
         out_rs = rsrc(arg_topk + (h64 * i64_t_head + n64 * i64_t_row) * 4, TOPK * 4)
@@ -405,7 +456,7 @@ def compile_topk_prefill(strips: int, *, decode: bool = False):
                     [0, INT_MIN, 0, 0],
                 )
             fx.gpu.barrier()
-            if nlive <= WIN:
+            if bound <= WIN:
                 # Only wave 0 saw live blocks: its list is the answer.
                 if tid < TOPK:
                     w0 = lds_get(atom128, fx.slice(sels, (None, tid)), 4)
@@ -452,6 +503,9 @@ def compile_topk_prefill(strips: int, *, decode: bool = False):
         arg_topk: fx.Int64,
         i64_t_head: fx.Int64,
         i64_t_row: fx.Int64,
+        arg_map: fx.Int64,
+        i32_map_stride: fx.Int32,
+        arg_ncols: fx.Int64,
         i32_rows: fx.Int32,
         i32_heads: fx.Int32,
         stream: fx.Stream,
@@ -466,6 +520,9 @@ def compile_topk_prefill(strips: int, *, decode: bool = False):
             arg_topk,
             i64_t_head,
             i64_t_row,
+            arg_map,
+            i32_map_stride,
+            arg_ncols,
         ).launch(
             grid=(fx.Int64(i32_rows), fx.Int64(i32_heads), 1),
             block=(NTHR, 1, 1),

@@ -9,6 +9,7 @@ import pytest
 import vllm.utils.deep_gemm as deep_gemm
 from vllm.config import AttentionConfig
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+from vllm.platforms import current_platform
 
 
 @pytest.mark.parametrize(
@@ -50,3 +51,14 @@ def test_indexer_logits_dtype_follows_model_default_unless_set(
     default = sm100_default if sm100 else "float32"
     expected = default if requested == "auto" else requested
     assert attention_config.resolve_indexer_logits_dtype("float32") == expected
+
+
+def test_minimax_m3_block_owned_index_cache_needs_rocm(monkeypatch) -> None:
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    vllm_config = SimpleNamespace(
+        attention_config=AttentionConfig(indexer_cache_sharding="block")
+    )
+    with pytest.raises(ValueError, match="only for the MiniMax M3 NVFP4 indexer"):
+        MODELS_CONFIG_MAP["MiniMaxM3SparseForCausalLM"].verify_and_update_config(
+            vllm_config
+        )

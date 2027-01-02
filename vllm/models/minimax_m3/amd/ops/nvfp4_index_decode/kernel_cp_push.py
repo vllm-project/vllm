@@ -13,6 +13,13 @@ once (as two 4-row requests they were read twice).
 
 A run is `ch` consecutive blocks of one rank (the rank interleave); a
 workgroup's four waves take ch / 4 pages of each of its runs.
+
+With a block-owned cache (`owned`), rank `me` keeps only the pages p with
+p % 4 == me, page p at slot p // 4, and scores the blocks whose pages it keeps.
+Score rows are then rank-major: rank r's blocks of a request fill a span of
+whole runs from that rank's first column, `cols` names each column's block
+(`minimax_m3_nvfp4_owned_blocks`), and a run is `ch` consecutive columns of a
+span, stored in 16 B pieces as without ownership.
 """
 
 import flydsl.compiler as flyc
@@ -43,6 +50,9 @@ WORLD = 4  # TP ranks = index heads, one per rank
 BLK = 128  # tokens per block
 D = 128
 CP_CH = 16  # blocks per run of one rank (the 4-row requests' build)
+# Columns a block-owned score row can need past its blocks: each rank's span
+# is whole runs.
+OWNED_PAD = WORLD * CP_CH
 PAGE_CODES = BLK * D // 2  # e2m1 codes, then [128 x 8 B] e4m3 group scales
 PAGE_BYTES = PAGE_CODES + BLK * 8
 MT = BLK // 16  # token tiles per page
@@ -110,15 +120,16 @@ def _wave_scan(x, lane):
     return x
 
 
-def compile_score_push(ql: int = QL, ch: int = CP_CH):
+def compile_score_push(ql: int = QL, ch: int = CP_CH, owned: bool = False):
     """`ql` rows a request (4 or 8), `ch` blocks a run (4, 8 or 16; a wave
-    takes ch / 4 pages of each run)."""
+    takes ch / 4 pages of each run); `owned` for a block-owned cache."""
     assert ql in QLS, ql
     assert ch in CHS, ch
     NG = ql // 4  # 16-column groups per request
     qd = ch // NW  # blocks of a run per wave
     name = "m3_nvfp4_index_score_push_cp" + ("" if ql == QL else f"_q{ql}")
     name += "" if ch == CP_CH else f"_c{ch}"
+    name += "_owned" if owned else ""
 
     @fx.struct
     class Shared:
@@ -160,6 +171,9 @@ def compile_score_push(ql: int = QL, ch: int = CP_CH):
         i32_local: fx.Int32,  # trailing blocks forced in (sentinel 1e29)
         i32_me: fx.Int32,
         i32_nwg: fx.Int32,  # the grid
+        arg_cols: fx.Int64,  # owned: block of each score column [num_reqs, *] i32
+        arg_span: fx.Int64,  # owned: this rank's count | first column << 16
+        i32_cols_stride: fx.Int32,
     ):
         smem = fx.SharedAllocator().allocate(Shared).peek()
         tx, pid = fx.thread_idx.x, fx.block_idx.x
@@ -231,10 +245,17 @@ def compile_score_push(ql: int = QL, ch: int = CP_CH):
                     cache_modifier=SYS,
                 )
             rs = rs + i32_nwg
-        nb_t = (seq_t + (BLK - 1)) // BLK
-        runs_t = (nb_t // (WORLD * ch)) + (nb_t % (WORLD * ch) > i32_me * ch).select(
-            fx.Int32(1), fx.Int32(0)
-        )
+        if const_expr(owned):
+            cols_g = global_i32_ptr(arg_cols)
+            span_g = global_i32_ptr(arg_span)
+            span_t = fx.Int32(span_g[r_ok.select(tx, fx.Int32(0))])
+            cnt_t = r_ok.select(span_t & 0xFFFF, fx.Int32(0))
+            runs_t = (cnt_t + (ch - 1)) // ch
+        else:
+            nb_t = (seq_t + (BLK - 1)) // BLK
+            runs_t = (nb_t // (WORLD * ch)) + (
+                nb_t % (WORLD * ch) > i32_me * ch
+            ).select(fx.Int32(1), fx.Int32(0))
         x = _wave_scan(runs_t, lane)
         if lane == 63:
             smem.wsum.ptr[wave] = x
@@ -280,6 +301,8 @@ def compile_score_push(ql: int = QL, ch: int = CP_CH):
         scale_sel = (kl % 2) * 2 + 0x0C0C0C00
 
         def page_rsrc(page):
+            if const_expr(owned):
+                page = page // WORLD
             return buffer_ops.create_buffer_resource_from_addr(
                 arg_kv + fx.Int64(page) * i64_page_stride, num_records_bytes=PAGE_BYTES
             )
@@ -416,7 +439,14 @@ def compile_score_push(ql: int = QL, ch: int = CP_CH):
             excl = (rj > 0).select(fx.Int32(incl_l[_max(rj - 1, 0)]), fx.Int32(0))
             seqj = fx.Int32(seq_l[rj])
             nblkj = (seqj + (BLK - 1)) // BLK
-            bj = ((k - excl) * WORLD + i32_me) * ch + wave * qd + s % qd
+            if const_expr(owned):
+                e = (k - excl) * ch + wave * qd + s % qd
+                span = fx.Int32(span_g[rj])
+                have = valid & (e < (span & 0xFFFF))
+                at = have.select(rj * i32_cols_stride + (span >> 16) + e, fx.Int32(0))
+                bj = have.select(fx.Int32(cols_g[at]), nblkj)
+            else:
+                bj = ((k - excl) * WORLD + i32_me) * ch + wave * qd + s % qd
             frow = seqj - (ql - 1)
             rbf = ((frow < 0).select(fx.Int32(0), frow) + (BLK - 1)) // BLK
             ll = nblkj - i32_local
@@ -553,6 +583,12 @@ def compile_score_push(ql: int = QL, ch: int = CP_CH):
                                     ] = bits(vq[g * qd + i])
                     fx.gpu.barrier()
                     if (wave == m % NW) & (kl * 4 < ch):
+                        if const_expr(owned):
+                            run = pid + m * i32_nwg
+                            run = run - (r > 0).select(
+                                fx.Int32(incl_l[_max(r - 1, 0)]), fx.Int32(0)
+                            )
+                            dst = (fx.Int32(span_g[r]) >> 16) + run * ch + kl * 4
                         for g in range_constexpr(NG):
                             got = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
                             fx.copy(
@@ -566,11 +602,11 @@ def compile_score_push(ql: int = QL, ch: int = CP_CH):
                                 ),
                                 got,
                             )
-                            off = (
-                                (r * ql + g * 4 + st_qoff) * i32_s
-                                + (b - b % ch)
-                                + kl * 4
-                            )
+                            row = (r * ql + g * 4 + st_qoff) * i32_s
+                            if const_expr(owned):
+                                off = row + dst
+                            else:
+                                off = row + (b - b % ch) + kl * 4
                             for h in range_constexpr(HEADS):
                                 buffer_ops.buffer_store(
                                     got.load(),
@@ -657,6 +693,9 @@ def compile_score_push(ql: int = QL, ch: int = CP_CH):
         i32_local: fx.Int32,
         i32_me: fx.Int32,
         i32_nwg: fx.Int32,
+        arg_cols: fx.Int64,
+        arg_span: fx.Int64,
+        i32_cols_stride: fx.Int32,
         stream: fx.Stream,
     ):
         kernel(
@@ -689,6 +728,9 @@ def compile_score_push(ql: int = QL, ch: int = CP_CH):
             i32_local,
             i32_me,
             i32_nwg,
+            arg_cols,
+            arg_span,
+            i32_cols_stride,
         ).launch(grid=(fx.Int64(i32_nwg), 1, 1), block=(64 * NW, 1, 1), stream=stream)
 
     launch.kernel_name = name

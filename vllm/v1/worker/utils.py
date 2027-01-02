@@ -30,6 +30,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    BlockOwnedMLASpec,
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
@@ -157,6 +158,8 @@ class KVBlockZeroer:
             spec = group.kv_cache_spec
             if not isinstance(spec, AttentionSpec):
                 continue
+            if isinstance(spec, BlockOwnedMLASpec):
+                continue  # Not at its block ID's offset, and never read unwritten.
             if group.kv_cache_group_id >= len(kernel_block_sizes):
                 continue
             kernel_bs = kernel_block_sizes[group.kv_cache_group_id]

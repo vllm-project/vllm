@@ -383,7 +383,7 @@ def test_dp2_tp2_read_uses_remote_dp1_and_releases_its_holders(
     }
 
     @contextmanager
-    def handshake_socket(socket_type, path):
+    def handshake_socket(socket_type, path, identity=None):
         dialed.append(path)
         frames = iter(
             [

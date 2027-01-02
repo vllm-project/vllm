@@ -26,9 +26,9 @@ def _get_prefill_kernel(strips: int):
     return _kernel.compile_topk_prefill(strips)
 
 
-@functools.lru_cache(maxsize=1)
-def _get_decode_kernel():
-    return _kernel.compile_topk_prefill(16, decode=True)
+@functools.lru_cache(maxsize=2)
+def _get_decode_kernel(mapped: bool):
+    return _kernel.compile_topk_prefill(16, decode=True, mapped=mapped)
 
 
 def supports_index_topk(topk_blocks: int, block_size: int) -> bool:
@@ -37,15 +37,17 @@ def supports_index_topk(topk_blocks: int, block_size: int) -> bool:
     return on_gfx950() and topk_blocks == _kernel.TOPK and block_size == _kernel.BLK
 
 
-def _check(score: torch.Tensor, topk_idx: torch.Tensor, max_seq_len: int) -> int:
+def _check(
+    score: torch.Tensor, topk_idx: torch.Tensor, max_seq_len: int, mapped: bool = False
+) -> int:
     """Validate the layouts; returns the score columns the kernel walks."""
     heads, rows, width = score.shape
     assert score.dtype == torch.float32 and score.stride(2) == 1
     assert topk_idx.dtype == torch.int32 and topk_idx.stride(2) == 1
     assert topk_idx.shape == (heads, rows, _kernel.TOPK)
     slots = _pow2_ceil((max_seq_len + _kernel.BLK * 64 - 1) // (_kernel.BLK * 64))
-    assert slots <= MAX_SLOTS and width >= slots * 64
-    return slots * 64
+    assert slots <= MAX_SLOTS and (mapped or width >= slots * 64)
+    return width if mapped else slots * 64
 
 
 def minimax_m3_index_topk_prefill_indices(
@@ -75,6 +77,9 @@ def minimax_m3_index_topk_prefill_indices(
         topk_idx.data_ptr(),
         topk_idx.stride(0),
         topk_idx.stride(1),
+        0,
+        0,
+        0,
         rows,
         heads,
         torch.cuda.current_stream(),
@@ -88,22 +93,32 @@ def minimax_m3_index_topk_decode_indices(
     *,
     max_seq_len: int,
     query_len: int,
+    mapped: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
-    """Top-16 blocks of decode rows, `query_len` rows per request."""
+    """Top-16 blocks of decode rows, `query_len` rows per request. `mapped`
+    ([num_reqs, >= ncols] int32 map, [num_reqs] int32 ncols): column c of
+    request q's rows scores block map[q, c] for c < ncols[q] (blocks past the
+    row's length are skipped); the rows may be of any width."""
     heads, rows, _ = score.shape
-    cols = _check(score, topk_idx, max_seq_len)
+    cols = _check(score, topk_idx, max_seq_len, mapped is not None)
     assert query_len > 0 and rows % query_len == 0
     assert seq_lens.dtype == torch.int32 and seq_lens.is_contiguous()
     assert seq_lens.numel() >= rows // query_len
+    map_args = (0, 0, 0)
+    if mapped is not None:
+        cmap, ncols = mapped
+        assert cmap.dtype == ncols.dtype == torch.int32 and cmap.stride(1) == 1
+        assert min(cmap.shape[0], ncols.numel()) >= rows // query_len
+        map_args = (cmap.data_ptr(), int(cmap.stride(0)), ncols.data_ptr())
     if rows == 0:
         return
-    if envs.VLLM_ROCM_PARALLEL_INDEX_TOPK:
+    if mapped is None and envs.VLLM_ROCM_PARALLEL_INDEX_TOPK:
         from .parallel_kernel import parallel_decode_topk
 
         parallel_decode_topk(score, topk_idx, seq_lens, query_len, cols)
         return
     run_compiled(
-        _get_decode_kernel(),
+        _get_decode_kernel(mapped is not None),
         score.data_ptr(),
         score.stride(0),
         score.stride(1),
@@ -113,6 +128,7 @@ def minimax_m3_index_topk_decode_indices(
         topk_idx.data_ptr(),
         topk_idx.stride(0),
         topk_idx.stride(1),
+        *map_args,
         rows,
         heads,
         torch.cuda.current_stream(),

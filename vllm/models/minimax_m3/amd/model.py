@@ -127,6 +127,7 @@ from vllm.models.minimax_m3.amd.indexer_msa import (
 from vllm.models.minimax_m3.amd.indexer_nvfp4 import (
     MiniMaxM3IndexerRocmNvfp4Impl,
     init_rocm_nvfp4_indexer_decode_cp,
+    rocm_nvfp4_indexer_owns_blocks,
 )
 from vllm.models.minimax_m3.amd.ops import (
     gemma_fused_add_rmsnorm,
@@ -1147,7 +1148,10 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 hidden_states,
                 positions,
                 fwd_slot_mapping[self.layer_name],
-                fwd_slot_mapping[self.indexer.index_cache.prefix],
+                MiniMaxM3IndexerRocmNvfp4Impl.insert_slot_mapping(
+                    self.indexer.index_cache.prefix,
+                    fwd_slot_mapping[self.indexer.index_cache.prefix],
+                ),
             )
             attn_output = self._attend_nvfp4(q, index_q)
         else:
@@ -1218,7 +1222,10 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 qkv,
                 positions,
                 main_slot_mapping,
-                fwd_slot_mapping[self.indexer.index_cache.prefix],
+                MiniMaxM3IndexerRocmNvfp4Impl.insert_slot_mapping(
+                    self.indexer.index_cache.prefix,
+                    fwd_slot_mapping[self.indexer.index_cache.prefix],
+                ),
             )
             return self._attend_nvfp4(q, index_q)
         q = qkv.new_empty((num_tokens, self.q_size))
@@ -1854,6 +1861,12 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                 msa_indexer_selected=self.msa_indexer_impl_cls is not None,
             )
             if use_nvfp4_kv:
+                if rocm_nvfp4_indexer_owns_blocks(vllm_config) and akr_config.on(
+                    "indexer"
+                ):
+                    # amd_kernels scores pages every rank holds, or pages split by
+                    # their position in a request, not by block ID.
+                    akr_config.fail("indexer", "indexer_cache_sharding='block'")
                 # A TP collective (IPC buffers), outside graph capture.
                 if not akr_config.on("indexer"):
                     init_rocm_nvfp4_indexer_decode_cp(
@@ -1866,6 +1879,9 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                     num_kv_heads,
                     num_index_heads,
                 )
+            else:
+                # Refuses indexer_cache_sharding="block", which needs NVFP4.
+                rocm_nvfp4_indexer_owns_blocks(vllm_config)
         else:
             self.topk_indices_buffer = None
         sparse_layers = _sparse_attention_layer_ids(config)
