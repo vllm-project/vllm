@@ -33,6 +33,7 @@ use axum::routing::{MethodRouter, get, post};
 use tower::ServiceExt as _;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
+use vllm_llm::{EngineTask, GenerationTask, PoolingTask};
 
 use crate::middleware;
 use crate::routes::openai::utils::types::{ErrorDetail, ErrorResponse};
@@ -125,7 +126,6 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
     gates.dev_mode &= has_engine_core;
     gates.runtime_lora_updating &= has_engine_core;
 
-    let orca_layer = from_fn_with_state(state.clone(), middleware::report_orca_load);
     let mut router = Router::new()
         // Health & monitoring
         .route("/health", get(health::health))
@@ -135,35 +135,6 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         .route("/version", get(version::version))
         // OpenAI-compatible endpoints
         .route("/v1/models", get(openai::list_models))
-        .route(
-            "/v1/completions",
-            post(openai::completions).layer(orca_layer.clone()),
-        )
-        .route(
-            "/v1/chat/completions",
-            post(openai::chat_completions).layer(orca_layer),
-        )
-        // TODO: implement batched chat completions.
-        .route("/v1/chat/completions/batch", post(not_supported))
-        // TODO: implement elastic EP scaling.
-        .route("/scale_elastic_ep", post(not_supported))
-        .route("/is_scaling_elastic_ep", post(not_supported))
-        .route("/v1/responses", post(openai::create_responses))
-        .route(
-            "/v1/responses/{response_id}",
-            get(openai::retrieve_response),
-        )
-        .route(
-            "/v1/responses/{response_id}/cancel",
-            post(openai::cancel_response),
-        )
-        .route(
-            "/generative_scoring",
-            post(generative_scoring::generative_scoring),
-        )
-        // Anthropic-compatible endpoints
-        .route("/v1/messages", post(anthropic::messages))
-        .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
         // vLLM specific endpoints
         .route("/tokenize", post(tokenize::tokenize))
         .route("/detokenize", post(tokenize::detokenize));
@@ -192,45 +163,26 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         );
     }
 
-    let scale_out_routes: [(&str, MethodRouter<Arc<AppState>>); 6] = [
-        ("/inference/v1/generate", post(inference::generate)),
-        (
-            "/inference/v1/abort_requests",
-            post(inference::abort_requests),
-        ),
-        (
-            "/v1/chat/completions/render",
-            post(render::render_chat::<AppState>),
-        ),
-        (
-            "/v1/completions/render",
-            post(render::render_completion::<AppState>),
-        ),
-        (
-            "/v1/messages/render",
-            post(render::render_messages::<AppState>),
-        ),
-        (
-            "/v1/responses/render",
-            post(render::render_responses::<AppState>),
-        ),
-    ];
-    if gates.scale_out {
-        for (path, handler) in scale_out_routes {
-            router = router.route(path, handler);
-        }
-        // TODO: implement the remaining scale-out routes.
-        for path in UNIMPLEMENTED_SCALE_OUT_ROUTES {
-            router = router.route(path, post(not_supported));
-        }
-    } else {
-        info!("{SCALE_OUT_DISABLED_MESSAGE}");
-        for (path, _) in scale_out_routes {
-            router = router.route(path, post(disabled_scale_out));
-        }
-        for path in UNIMPLEMENTED_SCALE_OUT_ROUTES {
-            router = router.route(path, post(disabled_scale_out));
-        }
+    let info = state.llm().info();
+    if (info.supported_tasks).contains(&EngineTask::Generation(GenerationTask::Generate)) {
+        router = router.merge(generation_routes(&state, gates.scale_out));
+    }
+
+    // Like Python, `/v1/embeddings` serves the model's default pooling task,
+    // `embed` or `token_embed`. A model that supports `embed` but defaults to
+    // another task gets a 501.
+    if info.pooling_task == Some(PoolingTask::TokenEmbed) {
+        // TODO: implement token embeddings.
+        router = router.route("/v1/embeddings", post(not_supported));
+    } else if (info.supported_tasks).contains(&EngineTask::Pooling(PoolingTask::Embed)) {
+        let handler = match info.pooling_task {
+            // Engines that predate the field report no default.
+            Some(PoolingTask::Embed) | None => post(openai::embeddings),
+            Some(_) => post(|| async {
+                not_implemented("The model does not support Embeddings API".to_owned())
+            }),
+        };
+        router = router.route("/v1/embeddings", handler);
     }
 
     // Process checkpoint lifecycle, which requires sleep mode.
@@ -360,6 +312,86 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
 
     if enable_request_id_headers {
         router = router.layer(from_fn(middleware::set_request_id_header));
+    }
+
+    router
+}
+
+/// Routes that only a model with the `generate` task serves, the scale-out
+/// family included, as in Python.
+fn generation_routes(state: &Arc<AppState>, scale_out: bool) -> Router<Arc<AppState>> {
+    let orca_layer = from_fn_with_state(state.clone(), middleware::report_orca_load);
+    let mut router = Router::new()
+        // OpenAI-compatible endpoints
+        .route(
+            "/v1/completions",
+            post(openai::completions).layer(orca_layer.clone()),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(openai::chat_completions).layer(orca_layer),
+        )
+        // TODO: implement batched chat completions.
+        .route("/v1/chat/completions/batch", post(not_supported))
+        // TODO: implement elastic EP scaling.
+        .route("/scale_elastic_ep", post(not_supported))
+        .route("/is_scaling_elastic_ep", post(not_supported))
+        .route("/v1/responses", post(openai::create_responses))
+        .route(
+            "/v1/responses/{response_id}",
+            get(openai::retrieve_response),
+        )
+        .route(
+            "/v1/responses/{response_id}/cancel",
+            post(openai::cancel_response),
+        )
+        .route(
+            "/generative_scoring",
+            post(generative_scoring::generative_scoring),
+        )
+        // Anthropic-compatible endpoints
+        .route("/v1/messages", post(anthropic::messages))
+        .route("/v1/messages/count_tokens", post(anthropic::count_tokens));
+
+    let scale_out_routes: [(&str, MethodRouter<Arc<AppState>>); 6] = [
+        ("/inference/v1/generate", post(inference::generate)),
+        (
+            "/inference/v1/abort_requests",
+            post(inference::abort_requests),
+        ),
+        (
+            "/v1/chat/completions/render",
+            post(render::render_chat::<AppState>),
+        ),
+        (
+            "/v1/completions/render",
+            post(render::render_completion::<AppState>),
+        ),
+        (
+            "/v1/messages/render",
+            post(render::render_messages::<AppState>),
+        ),
+        (
+            "/v1/responses/render",
+            post(render::render_responses::<AppState>),
+        ),
+    ];
+    if scale_out {
+        for (path, handler) in scale_out_routes {
+            router = router.route(path, handler);
+        }
+        // TODO: implement the remaining scale-out routes.
+        for path in UNIMPLEMENTED_SCALE_OUT_ROUTES {
+            router = router.route(path, post(not_supported));
+        }
+    } else {
+        info!("{SCALE_OUT_DISABLED_MESSAGE}");
+        for (path, _) in scale_out_routes {
+            router = router.route(path, post(disabled_scale_out));
+        }
+        for path in UNIMPLEMENTED_SCALE_OUT_ROUTES {
+            router = router.route(path, post(disabled_scale_out));
+        }
     }
 
     router

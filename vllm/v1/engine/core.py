@@ -51,7 +51,7 @@ from vllm.multimodal.cache import (
     engine_receiver_cache_from_config,
 )
 from vllm.outputs import RequestError
-from vllm.tasks import POOLING_TASKS, SupportedTask
+from vllm.tasks import GENERATION_TASKS, POOLING_TASKS, SupportedTask
 from vllm.tracing import instrument, maybe_init_worker_tracer
 from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
 from vllm.utils import numa_utils
@@ -1332,6 +1332,8 @@ class EngineCore:
             # Frontends without input processing (the Rust frontend) send the
             # request's own values; resolving them again is a no-op.
             pooling_params.verify(self.vllm_config.model_config)
+        elif not any(task in GENERATION_TASKS for task in self.get_supported_tasks()):
+            raise VLLMValidationError("This model does not support generation")
 
         lora_config = self.vllm_config.lora_config
         params = request.sampling_params
@@ -2249,6 +2251,7 @@ class EngineCoreProc(EngineCore):
         parallel_config = self.vllm_config.parallel_config
         scheduler_config = self.vllm_config.scheduler_config
         mm_config = self.vllm_config.model_config.multimodal_config
+        pooler_config = self.vllm_config.model_config.pooler_config
         supported_tasks = self.get_supported_tasks()
         return EngineCoreReadyResponse(
             max_model_len=self.vllm_config.model_config.max_model_len,
@@ -2278,6 +2281,12 @@ class EngineCoreProc(EngineCore):
             supported_tasks=supported_tasks,
             pooling_task=self.vllm_config.model_config.get_pooling_task(
                 supported_tasks
+            ),
+            max_embed_len=(
+                pooler_config.max_embed_len if pooler_config is not None else None
+            ),
+            enable_chunked_processing=(
+                pooler_config is not None and pooler_config.enable_chunked_processing
             ),
             max_loras=(
                 self.vllm_config.lora_config.max_loras

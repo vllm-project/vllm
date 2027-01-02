@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import pytest
 import requests
 
 from tests.utils import RemoteOpenAIServer
@@ -9,6 +10,7 @@ from vllm.platforms import current_platform
 MODEL_NAME = "vllm/multilingual-e5-small"
 
 
+@pytest.mark.skip_rust_frontend("has no pooling preprocessing timeout")
 def test_pooling_preprocessing_times_out_for_text_input() -> None:
     args = [
         "--runner",

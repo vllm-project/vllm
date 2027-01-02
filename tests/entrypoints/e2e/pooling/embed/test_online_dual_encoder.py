@@ -10,6 +10,10 @@ from tests.utils import RemoteOpenAIServer
 from vllm.entrypoints.pooling.embed.protocol import EmbeddingResponse
 from vllm.multimodal.utils import encode_image_url, fetch_image
 
+pytestmark = pytest.mark.skip_rust_frontend(
+    "does not accept chat messages on /v1/embeddings"
+)
+
 image_url = "https://vllm-public-assets.s3.us-west-2.amazonaws.com/multimodal_asset/cat_snow.jpg"
 image_base64 = {"url": encode_image_url(fetch_image(image_url))}
 

@@ -97,6 +97,7 @@ def stub(monkeypatch):
         # repeats.
         ("1", [], TEXT, "unreached", FrontendDecision("rust", "forced")),
         ("1", [], MULTIMODAL, "unreached", FrontendDecision("rust", "forced")),
+        ("1", [], POOLING, "unreached", FrontendDecision("rust", "forced")),
         # Forced Rust states no reason, even for an input that requires it.
         (
             "1",
@@ -126,18 +127,18 @@ def stub(monkeypatch):
         (
             "auto",
             [],
-            POOLING,
-            "unreached",
-            FrontendDecision("python", "auto", "runner-pooling"),
-        ),
-        (
-            "auto",
-            [],
             TRANSCRIPTION,
             "unreached",
             FrontendDecision("python", "auto", "transcription-model"),
         ),
         # Rule 3: the rollout scope.
+        (
+            "auto",
+            [],
+            POOLING,
+            "unreached",
+            FrontendDecision("python", "auto", "runner-pooling"),
+        ),
         (
             "auto",
             [],
@@ -193,10 +194,9 @@ def test_resolve_frontend(stub, env, argv, facts, dry_run, expected):
 @pytest.mark.parametrize(
     ("env", "argv", "facts"),
     [
-        ("1", [], POOLING),
         ("1", [], TRANSCRIPTION),
         ("1", ["--grpc"], TEXT),
-        ("auto", ["--grpc-port", "50051"], POOLING),
+        ("auto", ["--grpc-port", "50051"], TRANSCRIPTION),
         ("auto", ["--grpc"], RUST_ONLY),
         ("auto", [], dataclasses.replace(RUST_ONLY, supports_transcription=True)),
     ],

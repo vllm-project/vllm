@@ -215,6 +215,37 @@ steps:
       source_file_dependencies:
       - vllm/platforms/rocm.py
 
+- label: ":nvidia: (H200 MIG 35GB) Rust Frontend Integration (Pooling)"
+  device: h200_35gb
+  key: rust-frontend-pooling
+  automatic_shard: true
+  timeout_in_minutes: 30
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_USE_RUST_FRONTEND: "1"
+    VLLM_WORKER_MULTIPROC_METHOD: spawn
+  source_file_dependencies:
+  - rust/
+  - vllm/entrypoints/pooling/
+  - vllm/v1/engine/
+  - tests/utils.py
+  - tests/entrypoints/e2e/conftest.py
+  - tests/entrypoints/e2e/pooling
+  commands:
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+  - pytest -v -s tests/entrypoints/e2e/pooling
+  mirror:
+    amd:
+      label: ":amd: (MI355 DPX) Rust Frontend Integration (Pooling)"
+      dind: false
+      automatic_shard: true
+      device: mi355_dpx
+      timeout_in_minutes: 45
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/platforms/rocm.py
+
 # Renders the same requests with both frontends, so it runs once and without a GPU.
 - label: ":computer: (CPU) Rust Frontend Multimodal Parity"
   key: rust-frontend-multimodal-parity

@@ -26,7 +26,8 @@ use vllm_text::{
 };
 
 use self::convert::{PreparedPrompt, ResponseOptions, prepare_completion_request};
-pub(crate) use self::types::CompletionRequest;
+pub(crate) use self::types::{CompletionPrompt, CompletionRequest};
+pub(crate) use self::validate::validate_prompt_count;
 use super::utils::logprobs::{
     collected_logprobs_to_openai, decoded_logprobs_to_openai, decoded_prompt_logprobs_to_openai,
     prompt_logprobs_to_maps, text_end_offset, text_len,
@@ -92,7 +93,8 @@ pub async fn completions(
 
     // Each prompt of a batch becomes its own engine request, so the bound sits
     // here, where they fan out; render leaves it to this route, like `n`.
-    validate::validate_prompt_count(
+    validate_prompt_count(
+        "prompt",
         body.prompt.as_ref(),
         state.api_server_options.max_completion_prompts,
     )?;

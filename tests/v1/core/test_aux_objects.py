@@ -894,6 +894,7 @@ def test_engine_core_checks_and_salts_object_requests(
     core.mm_receiver_cache = None
     core.request_block_hasher = get_request_block_hasher(_BLOCK, sha256)
     core.prefix_hash_config = PrefixHashConfig("sha256", _BLOCK, b"")
+    core.get_supported_tasks = lambda: ("generate",)
     params = SamplingParams(
         max_tokens=1, aux_output_start=window[0], aux_output_end=window[1]
     )

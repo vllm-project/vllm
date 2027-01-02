@@ -120,11 +120,12 @@ async fn connect_llm(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn info_reports_engine_supported_tasks() {
+async fn info_reports_engine_pooling_support() {
     let ipc = IpcNamespace::new().unwrap();
     let handshake_address = ipc.handshake_endpoint();
     let ready_response = EngineCoreReadyResponse {
         supported_tasks: vec![PoolingTask::Embed.into(), PoolingTask::TokenEmbed.into()],
+        enable_chunked_processing: true,
         ..default_ready_response()
     };
     let (shutdown_tx, engine_task) = spawn_mock_engine_task_with_ready(
@@ -142,10 +143,41 @@ async fn info_reports_engine_supported_tasks() {
             EngineTask::Pooling(PoolingTask::TokenEmbed),
         ]
     );
+    // Chunked processing without `max_embed_len` leaves inputs unlimited.
+    assert_eq!(llm.info().max_embed_len, Some(u32::MAX));
 
     let _ = shutdown_tx.send(());
     engine_task.await.unwrap();
     llm.shutdown().await.unwrap();
+}
+
+/// Python's limit is `max_embed_len or max_model_len`, except with chunked
+/// processing, where a configured 0 stays 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn info_treats_zero_max_embed_len_like_python() {
+    for (enable_chunked_processing, expected) in [(false, None), (true, Some(0))] {
+        let ipc = IpcNamespace::new().unwrap();
+        let handshake_address = ipc.handshake_endpoint();
+        let ready_response = EngineCoreReadyResponse {
+            supported_tasks: vec![PoolingTask::Embed.into()],
+            max_embed_len: Some(0),
+            enable_chunked_processing,
+            ..default_ready_response()
+        };
+        let (shutdown_tx, engine_task) = spawn_mock_engine_task_with_ready(
+            handshake_address.clone(),
+            EngineId::from_engine_index(0),
+            ready_response,
+            |_dealer, _push| Box::pin(async {}),
+        );
+
+        let llm = connect_llm(handshake_address, "test-model", &ipc).await;
+        assert_eq!(llm.info().max_embed_len, expected);
+
+        let _ = shutdown_tx.send(());
+        engine_task.await.unwrap();
+        llm.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

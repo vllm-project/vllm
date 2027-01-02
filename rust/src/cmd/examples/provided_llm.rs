@@ -114,6 +114,7 @@ impl ExampleLlm {
                 fingerprint: None,
                 supported_tasks: vec![GenerationTask::Generate.into()],
                 pooling_task: None,
+                max_embed_len: None,
             },
             up: watch::channel(true).0,
             reply,

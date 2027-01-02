@@ -20,6 +20,10 @@ from vllm.entrypoints.pooling.embed.protocol import EmbeddingResponse
 from vllm.multimodal.media import MediaWithBytes
 from vllm.multimodal.utils import encode_image_url, fetch_image
 
+pytestmark = pytest.mark.skip_rust_frontend(
+    "does not accept chat messages on /v1/embeddings"
+)
+
 MODEL_NAME = "TIGER-Lab/VLM2Vec-Full"
 MAXIMUM_IMAGES = 2
 
