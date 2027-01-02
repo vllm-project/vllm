@@ -53,6 +53,8 @@ BlockIds = tuple[list[int], ...] | list[list[int]]
 # --language-model-only) cannot derive this, and would otherwise place every
 # token it computes as if the prompt were plain text.
 MROPE_POSITION_DELTA_KEY = "mrope_position_delta"
+# Upper bound for peer TP/PP/DCP sizes accepted from external request/proxy params.
+MAX_REMOTE_PARALLEL_SIZE = 1024
 
 
 def get_transferred_mrope_position_delta(
@@ -1109,6 +1111,20 @@ class TransferTopology:
             every `shared`-th of ours  | 0                 | 1                 |
             remote DCP groups          | group 0 | group 1 | group 2 | group 3 |
         """
+        for name, val in (
+            ("remote_tp_size", remote_tp_size),
+            ("remote_dcp_size", remote_dcp_size),
+        ):
+            if (
+                not isinstance(val, int)
+                or isinstance(val, bool)
+                or val < 1
+                or val > MAX_REMOTE_PARALLEL_SIZE
+            ):
+                raise ValueError(
+                    f"Invalid {name}={val!r}: expected an integer in "
+                    f"[1, {MAX_REMOTE_PARALLEL_SIZE}]."
+                )
         if remote_tp_size % remote_dcp_size:
             raise NotImplementedError(
                 f"A remote of tensor parallel size {remote_tp_size} cannot have "

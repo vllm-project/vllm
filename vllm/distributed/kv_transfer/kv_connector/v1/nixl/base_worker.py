@@ -52,6 +52,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     GET_META_MSG,
+    HANDSHAKE_ERR_PREFIX,
     HB_NOTIF_PREFIX,
     NixlAgentMetadata,
     NixlConnectorMetadata,
@@ -79,6 +80,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
     validate_push_block_sizes,
     validate_remote_agent_handshake,
     validate_remote_parallel_config,
+    validate_remote_parallel_sizes,
 )
 from vllm.distributed.nixl_utils import (
     NixlWrapper,
@@ -1112,6 +1114,7 @@ class NixlBaseConnectorWorker:
         notif_agents_only: bool = False,
     ) -> tuple[dict[tuple[int, int], str], float]:
         """Do a NIXL handshake with a remote instance."""
+        validate_remote_parallel_sizes(remote_tp_size, remote_pp_size, remote_dcp_size)
         if self._is_csa_linear:
             assert self.transfer_topo is not None
             validate_csa_linear_tp_layout(
@@ -1139,7 +1142,7 @@ class NixlBaseConnectorWorker:
         p_remote_ranks = self.transfer_topo.handshake_target_ranks(
             remote_tp_size, remote_dcp_size
         )
-        remote_rank_to_agent_name: dict[tuple[int, int], str] = {}
+        fetched_metadata: list[tuple[int, int, NixlAgentMetadata]] = []
         path = make_zmq_path("tcp", host, port)
         # Clock offset to the peer, estimated from the handshake round-trip.
         # Keep the lowest-RTT sample: hop cost is ~uniform across ranks, so a
@@ -1170,6 +1173,13 @@ class NixlBaseConnectorWorker:
                 recv_time = time.perf_counter()
                 assert len(reply_parts) == 2
                 handshake_bytes = reply_parts[0]
+                if handshake_bytes.startswith(HANDSHAKE_ERR_PREFIX):
+                    err_detail = handshake_bytes[len(HANDSHAKE_ERR_PREFIX) :].decode(
+                        "utf-8", errors="replace"
+                    )
+                    raise RuntimeError(
+                        f"Remote NIXL handshake rejected by {host}:{port}: {err_detail}"
+                    )
 
                 remote_perf = msgspec.msgpack.decode(reply_parts[1])
                 rtt = recv_time - start_time
@@ -1244,7 +1254,12 @@ class NixlBaseConnectorWorker:
                         f"received {metadata.engine_id}."
                     )
 
-                # Register Remote agent.
+                fetched_metadata.append((remote_pp_rank, remote_rank, metadata))
+
+        remote_rank_to_agent_name: dict[tuple[int, int], str] = {}
+        try:
+            for remote_pp_rank, remote_rank, metadata in fetched_metadata:
+                reg_start_time = time.perf_counter()
                 if notif_agents_only:
                     remote_agent_name = self._add_notif_only_remote_agent(
                         metadata, remote_pp_rank, remote_tp_size, metadata.dcp_size
@@ -1261,11 +1276,17 @@ class NixlBaseConnectorWorker:
                 setup_agent_time = time.perf_counter()
                 logger.debug(
                     "NIXL handshake: add agent took: %s (notif_agents_only=%s)",
-                    setup_agent_time - got_metadata_time,
+                    setup_agent_time - reg_start_time,
                     notif_agents_only,
                 )
-                remote_ranks = (remote_pp_rank, remote_rank)
-                remote_rank_to_agent_name[remote_ranks] = remote_agent_name
+                remote_rank_to_agent_name[(remote_pp_rank, remote_rank)] = (
+                    remote_agent_name
+                )
+        except Exception:
+            self._rollback_partial_handshake(
+                expected_engine_id, remote_rank_to_agent_name
+            )
+            raise
 
         assert best_offset is not None
         return remote_rank_to_agent_name, best_offset
@@ -2169,44 +2190,52 @@ class NixlBaseConnectorWorker:
             nixl_agent_meta.agent_metadata
         )
 
-        self.dst_num_blocks.setdefault(engine_id, nixl_agent_meta.num_blocks)
+        try:
+            self.dst_num_blocks.setdefault(engine_id, nixl_agent_meta.num_blocks)
 
-        # Keep track of remote agent kv caches base addresses.
-        self.kv_caches_base_addr[engine_id][remote_tp_rank] = (
-            nixl_agent_meta.kv_caches_base_addr
-        )
-        validate_remote_agent_handshake(
-            self, nixl_agent_meta, remote_tp_size, remote_dcp_size
-        )
-
-        # The byte ranges of each block moved with each remote rank, per the
-        # specs. block_size_ratio > 1 moves each local token block as that
-        # many remote ones; recurrent state blocks move whole:
-        # remote:               | 0| 1| 2| 3| 4| 5| 6| 7| 8| 9|10|11|12|
-        # local origin:|          0|          1|          8|         12|
-        # local mapped:| 0| 1| 2| 3| 4| 5| 6| 7| 8| 9|10|11|12|13|14|15|
-        block_size_ratio = transfer_topo.block_size_ratio(nixl_agent_meta.block_size)
-        if not stage.byte_ranges:
-            stage.byte_ranges = self._tp_byte_ranges(
-                nixl_agent_meta,
-                [(local, group) for _, local, group in pairs],
-                remote_tp_size,
-                remote_dcp_size,
-                receiving=self._TRANSFER_MODE == "pull",
+            # Keep track of remote agent kv caches base addresses.
+            self.kv_caches_base_addr[engine_id][remote_tp_rank] = (
+                nixl_agent_meta.kv_caches_base_addr
             )
-            # Every stage adds the ranks its cache groups move with.
-            source_ranks = [set(r) for r in self.source_ranks.get(engine_id, [])]
-            source_ranks += [set() for _ in self._group_spec_types[len(source_ranks) :]]
-            for (_, _, group), ranges_by_rank in zip(pairs, stage.byte_ranges):
-                source_ranks[group].update(ranges_by_rank)
-            self.source_ranks[engine_id] = [tuple(sorted(r)) for r in source_ranks]
-        self._prep_descs(
-            nixl_agent_meta,
-            remote_tp_rank,
-            remote_agent_name,
-            block_size_ratio,
-            stage,
-        )
+            validate_remote_agent_handshake(
+                self, nixl_agent_meta, remote_tp_size, remote_dcp_size
+            )
+
+            # The byte ranges of each block moved with each remote rank, per the
+            # specs. block_size_ratio > 1 moves each local token block as that
+            # many remote ones; recurrent state blocks move whole:
+            # remote:               | 0| 1| 2| 3| 4| 5| 6| 7| 8| 9|10|11|12|
+            # local origin:|          0|          1|          8|         12|
+            # local mapped:| 0| 1| 2| 3| 4| 5| 6| 7| 8| 9|10|11|12|13|14|15|
+            block_size_ratio = transfer_topo.block_size_ratio(
+                nixl_agent_meta.block_size
+            )
+            if not stage.byte_ranges:
+                stage.byte_ranges = self._tp_byte_ranges(
+                    nixl_agent_meta,
+                    [(local, group) for _, local, group in pairs],
+                    remote_tp_size,
+                    remote_dcp_size,
+                    receiving=self._TRANSFER_MODE == "pull",
+                )
+                # Every stage adds the ranks its cache groups move with.
+                source_ranks = [set(r) for r in self.source_ranks.get(engine_id, [])]
+                source_ranks += [
+                    set() for _ in self._group_spec_types[len(source_ranks) :]
+                ]
+                for (_, _, group), ranges_by_rank in zip(pairs, stage.byte_ranges):
+                    source_ranks[group].update(ranges_by_rank)
+                self.source_ranks[engine_id] = [tuple(sorted(r)) for r in source_ranks]
+            self._prep_descs(
+                nixl_agent_meta,
+                remote_tp_rank,
+                remote_agent_name,
+                block_size_ratio,
+                stage,
+            )
+        except Exception:
+            self.nixl_wrapper.remove_remote_agent(remote_agent_name)
+            raise
         return remote_agent_name
 
     def _add_remote_stage(
@@ -3297,6 +3326,29 @@ class NixlBaseConnectorWorker:
             f" and a {backoff:.0f}s backoff" if backoff else "",
         )
 
+    def _clear_remote_engine_metadata(self, engine_id: EngineId) -> None:
+        self.kv_caches_base_addr.pop(engine_id, None)
+        self.dst_num_blocks.pop(engine_id, None)
+        self.source_ranks.pop(engine_id, None)
+        self.remote_group_ids.pop(engine_id, None)
+        self._remote_physical_blocks_per_group.pop(engine_id, None)
+        self._remote_block_splits.pop(engine_id, None)
+        self._push_senders.pop(engine_id, None)
+        if self.transfer_topo is not None:
+            self.transfer_topo.unregister_remote_engine(engine_id)
+
+    def _rollback_partial_handshake(
+        self,
+        engine_id: EngineId,
+        added_agents: dict[tuple[int, int], str],
+    ) -> None:
+        for stage in self._remote_stages.pop(engine_id, {}).values():
+            for handle in stage.xfer_side_handles.values():
+                self.nixl_wrapper.release_dlist_handle(handle)
+        for agent_name in added_agents.values():
+            self.nixl_wrapper.remove_remote_agent(agent_name)
+        self._clear_remote_engine_metadata(engine_id)
+
     def _cleanup_remote_engine(
         self, engine_id: EngineId, *, log_eviction: bool = True
     ) -> None:
@@ -3325,15 +3377,7 @@ class NixlBaseConnectorWorker:
         self._disconnected_remote_engines.discard(engine_id)
         self._invalid_remote_engines.discard(engine_id)
 
-        self.kv_caches_base_addr.pop(engine_id, None)
-        self.dst_num_blocks.pop(engine_id, None)
-        self.source_ranks.pop(engine_id, None)
-        self.remote_group_ids.pop(engine_id, None)
-        self._remote_physical_blocks_per_group.pop(engine_id, None)
-        self._remote_block_splits.pop(engine_id, None)
-        self._push_senders.pop(engine_id, None)
-        if self.transfer_topo is not None:
-            self.transfer_topo.unregister_remote_engine(engine_id)
+        self._clear_remote_engine_metadata(engine_id)
 
         # Drop the cached clock offset; it is re-measured on the next handshake.
         self._engine_clock_offset.pop(engine_id, None)

@@ -203,6 +203,22 @@ class TestPushScheduler:
         # Tracked as awaiting a recv.
         assert request.request_id in sched._reqs_need_recv
 
+    def test_d_side_update_state_after_alloc_defaults_missing_tp_size(self):
+        """Missing tp_size in kv_transfer_params defaults cleanly without KeyError."""
+        sched = make_nixl_push_scheduler()
+        _stub_sw_clipping(sched)
+
+        request = _make_request(request_id="req-d-missing-tp")
+        assert request.kv_transfer_params is not None
+        del request.kv_transfer_params["tp_size"]
+        blocks = _BlocksMock(block_ids=([10, 11],))
+
+        sched.update_state_after_alloc(request, blocks, num_external_tokens=32)
+
+        reg = sched._push_pending_registrations[request.request_id]
+        assert reg["remote_tp_size"] == 1
+        assert reg["remote_pp_size"] == 1
+
     def test_d_side_without_transfer_id_prefills_locally(self):
         # Given
         sched = make_nixl_push_scheduler()

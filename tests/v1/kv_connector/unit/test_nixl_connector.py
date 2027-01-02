@@ -5805,3 +5805,247 @@ def test_restored_agent_creates_the_startup_backends(dist_init):
     }
     assert worker.nixl_wrapper.created_backends == [("UCX", ucx_params)]
     assert worker._create_nixl_wrapper().created_backends == [("UCX", ucx_params)]
+
+
+@pytest.mark.cpu_test
+def test_nixl_handshake_listener_handles_unknown_rank_and_malformed_request():
+    """Listener must survive unknown-rank and malformed requests and keep serving."""
+    import zmq
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import (
+        NixlBaseConnectorScheduler,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        GET_META_MSG,
+        HANDSHAKE_ERR_PREFIX,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import zmq_ctx
+    from vllm.utils.network_utils import get_open_port, make_zmq_path
+
+    encoded_data = {(0, 0): b"valid-payload"}
+    ready_event = threading.Event()
+    stop_event = threading.Event()
+    host = "127.0.0.1"
+    port = get_open_port()
+    listener = threading.Thread(
+        target=NixlBaseConnectorScheduler._nixl_handshake_listener,
+        args=(encoded_data, ready_event, stop_event, host, port),
+        daemon=True,
+    )
+    listener.start()
+    try:
+        assert ready_event.wait(timeout=5)
+        path = make_zmq_path("tcp", host, port)
+
+        def _query(raw_msg: bytes) -> list[bytes]:
+            with zmq_ctx(zmq.REQ, path) as sock:
+                sock.setsockopt(zmq.RCVTIMEO, 5000)
+                sock.send(raw_msg)
+                return sock.recv_multipart()
+
+        # Overstated rank (0, 1) returns an error frame and leaves listener alive.
+        parts = _query(msgspec.msgpack.encode((GET_META_MSG, 0, 1)))
+        assert len(parts) == 2
+        assert parts[0].startswith(HANDSHAKE_ERR_PREFIX)
+        assert b"unknown remote rank" in parts[0]
+        assert listener.is_alive()
+
+        # Malformed msgpack bytes and invalid rank types also return error frames.
+        for bad_msg in (
+            b"\xc1",
+            msgspec.msgpack.encode((GET_META_MSG, "bad", 0)),
+            msgspec.msgpack.encode((GET_META_MSG, 0, True)),
+        ):
+            parts = _query(bad_msg)
+            assert len(parts) == 2
+            assert parts[0].startswith(HANDSHAKE_ERR_PREFIX)
+            assert listener.is_alive()
+
+        # Subsequent valid request still succeeds on the same listener.
+        parts = _query(msgspec.msgpack.encode((GET_META_MSG, 0, 0)))
+        assert len(parts) == 2
+        assert parts[0] == b"valid-payload"
+    finally:
+        stop_event.set()
+        listener.join(timeout=5)
+
+
+@pytest.mark.cpu_test
+def test_nixl_handshake_rejects_invalid_and_unbounded_parallel_sizes(dist_init):
+    """Unbounded or invalid remote TP/PP/DCP sizes fail before allocation or ZMQ."""
+    from vllm.distributed.kv_transfer.kv_connector.utils import MAX_REMOTE_PARALLEL_SIZE
+
+    topo = TransferTopology(
+        tp_rank=0,
+        tp_size=1,
+        block_size=16,
+        engine_id="decode",
+        is_mla=False,
+        is_mamba=False,
+        total_num_kv_heads=8,
+        attn_backends=[],
+    )
+    for bad_tp in (0, -1, True, MAX_REMOTE_PARALLEL_SIZE + 1, 262144):
+        with pytest.raises(ValueError, match="Invalid remote_tp_size"):
+            topo.handshake_target_ranks(bad_tp)
+
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(block_size=block_size)
+    kv_cache_config, kv_caches = allocate_kv_caches(
+        vllm_config,
+        make_kv_cache_config(block_size=block_size).kv_cache_groups,
+        num_blocks=2,
+        device="cpu",
+    )
+    with (
+        patch(
+            "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+            FakeNixlWrapper,
+        ),
+        set_current_vllm_config(vllm_config),
+    ):
+        connector = NixlConnector(
+            vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config)
+        )
+        worker = connector.connector_worker
+        assert worker is not None
+        connector.register_kv_caches(kv_caches)
+        try:
+            with patch.object(
+                nixl.base_worker,
+                "zmq_ctx",
+                side_effect=AssertionError("must validate before opening ZMQ"),
+            ):
+                with pytest.raises(ValueError, match="Invalid remote_tp_size"):
+                    worker._nixl_handshake("127.0.0.1", 1234, 262144, "remote-eng")
+                with pytest.raises(ValueError, match="Invalid remote_pp_size"):
+                    worker._nixl_handshake(
+                        "127.0.0.1",
+                        1234,
+                        1,
+                        "remote-eng",
+                        remote_pp_size=MAX_REMOTE_PARALLEL_SIZE + 1,
+                    )
+                with pytest.raises(ValueError, match="Invalid remote_dcp_size"):
+                    worker._nixl_handshake(
+                        "127.0.0.1", 1234, 2, "remote-eng", remote_dcp_size=4
+                    )
+        finally:
+            connector.shutdown()
+
+
+@pytest.mark.cpu_test
+def test_nixl_handshake_handles_error_reply_and_rolls_back(dist_init):
+    """Handshake rejects listener error replies without leaking state, rolls back
+    partial multi-rank registration on failure, and allows a clean retry."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import (
+        NixlBaseConnectorScheduler,
+    )
+    from vllm.utils.network_utils import get_open_port
+
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(block_size=block_size)
+    kv_cache_config, kv_caches = allocate_kv_caches(
+        vllm_config,
+        make_kv_cache_config(block_size=block_size).kv_cache_groups,
+        num_blocks=2,
+        device="cpu",
+    )
+    with (
+        patch(
+            "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+            FakeNixlWrapper,
+        ),
+        set_current_vllm_config(vllm_config),
+    ):
+        connector = NixlConnector(
+            vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config)
+        )
+        worker = connector.connector_worker
+        assert worker is not None
+        connector.register_kv_caches(kv_caches)
+
+        local_payload = connector.get_handshake_metadata()
+        assert isinstance(local_payload, NixlHandshakePayload)
+        local_meta = msgspec.msgpack.Decoder(NixlAgentMetadata).decode(
+            local_payload.agent_metadata_bytes
+        )
+        remote_engine_id = "remote-prefill"
+
+        def _make_payload(agent_tag: bytes = b"agent-0") -> bytes:
+            meta = replace(
+                local_meta,
+                engine_id=remote_engine_id,
+                agent_metadata=agent_tag,
+            )
+            payload = NixlHandshakePayload(
+                compatibility_hash=local_payload.compatibility_hash,
+                agent_metadata_bytes=msgspec.msgpack.encode(meta),
+            )
+            return msgspec.msgpack.encode(payload)
+
+        encoded_data = {(0, 0): _make_payload(b"agent-0")}
+        ready_event = threading.Event()
+        stop_event = threading.Event()
+        host = "127.0.0.1"
+        port = get_open_port()
+        listener = threading.Thread(
+            target=NixlBaseConnectorScheduler._nixl_handshake_listener,
+            args=(encoded_data, ready_event, stop_event, host, port),
+            daemon=True,
+        )
+        listener.start()
+        try:
+            assert ready_event.wait(timeout=5)
+            # Case 1: TP=1 peer queried with overstated remote_tp_size=2.
+            with pytest.raises(RuntimeError, match="unknown remote rank"):
+                worker._nixl_handshake(
+                    host, port, remote_tp_size=2, expected_engine_id=remote_engine_id
+                )
+            assert listener.is_alive()
+            assert worker.transfer_topo is not None
+            assert (remote_engine_id, 0) not in worker.transfer_topo._engines
+            assert remote_engine_id not in worker._remote_stages
+            assert remote_engine_id not in worker.dst_num_blocks
+
+            # Case 2: Mid-registration failure on rank 1 rolls back rank 0 cleanly.
+            encoded_data[(0, 1)] = _make_payload(b"agent-1")
+            orig_add = worker.add_remote_agent
+            call_count = 0
+
+            def _fail_second_rank(*args, **kwargs):
+                nonlocal call_count
+                call_count += 1
+                if call_count == 2:
+                    raise RuntimeError("simulated rank-1 failure")
+                return orig_add(*args, **kwargs)
+
+            with (
+                patch.object(worker, "add_remote_agent", side_effect=_fail_second_rank),
+                patch.object(
+                    worker.nixl_wrapper,
+                    "remove_remote_agent",
+                    wraps=worker.nixl_wrapper.remove_remote_agent,
+                ) as mock_remove,
+                pytest.raises(RuntimeError, match="simulated rank-1 failure"),
+            ):
+                worker._nixl_handshake(
+                    host, port, remote_tp_size=2, expected_engine_id=remote_engine_id
+                )
+            mock_remove.assert_called_once()
+            assert (remote_engine_id, 0) not in worker.transfer_topo._engines
+            assert remote_engine_id not in worker._remote_stages
+            assert remote_engine_id not in worker.dst_num_blocks
+
+            # Case 3: Subsequent valid TP=1 handshake succeeds cleanly.
+            del encoded_data[(0, 1)]
+            agents, _ = worker._nixl_handshake(
+                host, port, remote_tp_size=1, expected_engine_id=remote_engine_id
+            )
+            assert (0, 0) in agents
+            info = worker.transfer_topo.get_engine_info(remote_engine_id)
+            assert info.remote_tp_size == 1
+        finally:
+            stop_event.set()
+            listener.join(timeout=5)
+            connector.shutdown()

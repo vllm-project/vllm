@@ -29,6 +29,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     GET_META_MSG,
+    HANDSHAKE_ERR_PREFIX,
     HeartbeatInfo,
     NixlConnectorMetadata,
     NixlHandshakePayload,
@@ -449,22 +450,67 @@ class NixlBaseConnectorScheduler:
                         break
                     continue
                 # Decode (GET_META_MSG, pp_rank, tp_rank).
-                msg, target_pp_rank, target_tp_rank = msgspec.msgpack.decode(msg)
+                try:
+                    decoded = msgspec.msgpack.decode(msg)
+                    if not isinstance(decoded, (list, tuple)) or len(decoded) != 3:
+                        raise ValueError(
+                            f"expected 3-tuple, got {type(decoded).__name__}"
+                        )
+                    req_msg, target_pp_rank, target_tp_rank = decoded
+                    if (
+                        not isinstance(target_pp_rank, int)
+                        or isinstance(target_pp_rank, bool)
+                        or not isinstance(target_tp_rank, int)
+                        or isinstance(target_tp_rank, bool)
+                    ):
+                        raise ValueError(
+                            f"invalid rank types ({type(target_pp_rank).__name__}, "
+                            f"{type(target_tp_rank).__name__})"
+                        )
+                except Exception as e:
+                    logger.warning(
+                        "NIXL handshake listener received malformed request: %s", e
+                    )
+                    ts = msgspec.msgpack.encode(time.perf_counter())
+                    sock.send_multipart(
+                        (
+                            identity,
+                            b"",
+                            HANDSHAKE_ERR_PREFIX + b"malformed handshake request",
+                            ts,
+                        )
+                    )
+                    continue
                 logger.debug(
                     "Received message for pp rank %s, tp rank %s",
                     target_pp_rank,
                     target_tp_rank,
                 )
-                if msg != GET_META_MSG:
-                    logger.warning("Connection listener got unexpected message %s", msg)
+                if req_msg != GET_META_MSG:
+                    logger.warning(
+                        "Connection listener got unexpected message %s", req_msg
+                    )
                 # Echo our perf_counter so P can estimate the clock offset.
                 # perf_counter is only comparable within a process, so this
                 # listener must run in the same process that stamps the block
                 # expiry deadline (`_reqs_need_send`).
                 ts = msgspec.msgpack.encode(time.perf_counter())
-                sock.send_multipart(
-                    (identity, b"", encoded_data[(target_pp_rank, target_tp_rank)], ts)
-                )
+                payload = encoded_data.get((target_pp_rank, target_tp_rank))
+                if payload is None:
+                    logger.warning(
+                        "NIXL handshake listener requested unknown rank "
+                        "(pp=%s, tp=%s); available ranks: %s",
+                        target_pp_rank,
+                        target_tp_rank,
+                        sorted(encoded_data.keys()),
+                    )
+                    err = (
+                        f"unknown remote rank (pp={target_pp_rank}, "
+                        f"tp={target_tp_rank})"
+                    ).encode()
+                    sock.send_multipart((identity, b"", HANDSHAKE_ERR_PREFIX + err, ts))
+                    continue
+                sock.send_multipart((identity, b"", payload, ts))
 
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
         self._kv_cache_manager = kv_cache_manager
