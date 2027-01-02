@@ -300,20 +300,16 @@ def test_transient_peak_excludes_compilation():
     assert kv_cache.reserved_headroom_bytes == 512 * mib
 
 
-def test_measured_sizing_caps_torch_memory(monkeypatch):
-    """Torch's caching allocator may grow into what stays free once the cache
-    is extended, less multimodal IPC memory and the non-torch reserve,
-    rather than caching fragmented segments until other allocations fail."""
+def test_measured_sizing_budgets_torch_and_kv_memory(monkeypatch):
+    """Torch's caching allocator and the KV cache share what is free or theirs
+    after warmup, less multimodal IPC memory and the non-torch reserve."""
     gib = 1 << 30
-    limits: list[int | None] = []
     kv_cache = SimpleNamespace(
         reserved_headroom_bytes=gib,
         torch_reserve_growth_bytes=0,
         physical_bytes=gib,
         bytes_per_block=gib,
         blocks_within=lambda num_bytes: num_bytes // gib,
-        physical_bytes_for=lambda num_blocks: num_blocks * gib,
-        set_torch_memory_limit=limits.append,
     )
     accelerator = extensible_kv_cache.torch.accelerator
     monkeypatch.setattr(accelerator, "synchronize", lambda *args: None)
@@ -350,9 +346,44 @@ def test_measured_sizing_caps_torch_memory(monkeypatch):
     )
 
     assert num_blocks == 4
-    # 6 GiB free, of which extending to 4 blocks takes 3 and IPC keeps 1.
-    left_free = 2 * gib - extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES
-    assert limits == [2 * gib + left_free]
+    # 6 GiB free, 1 committed and 2 reserved by torch, of which IPC keeps 1.
+    assert kv_cache.torch_and_kv_budget == (
+        8 * gib - extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES
+    )
+
+
+@requires_vmm_device
+def test_torch_may_use_the_memory_of_blocks_another_rank_cannot_hold(
+    vmm, vllm_runner, monkeypatch
+):
+    """Every rank commits the smallest block count of any rank. What a rank
+    could have committed beyond it must be left to torch, not to nobody."""
+    from vllm.v1.worker import gpu_worker
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    extend_kv_cache = gpu_worker.extend_kv_cache
+    unusable = []
+
+    def recording_extend_kv_cache(model_runner, *args):
+        extend_kv_cache(model_runner, *args)
+        kv_cache = model_runner.extensible_kv_cache
+        torch_may_grow = (
+            kv_cache.torch_memory_limit - torch.accelerator.memory_reserved()
+        )
+        unusable.append(current_platform.free_device_memory(DEVICE) - torch_may_grow)
+
+    monkeypatch.setattr(gpu_worker, "extend_kv_cache", recording_extend_kv_cache)
+    # Another rank holds half as much.
+    monkeypatch.setattr(gpu_worker, "_min_across_ranks", lambda value: value // 2)
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        max_model_len=256,
+        enable_extensible_kv_cache=True,
+        enforce_eager=True,
+    ):
+        pass
+    assert len(unusable) == 1
+    assert unusable[0] < 2 * extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES
 
 
 @pytest.mark.parametrize(
@@ -378,8 +409,6 @@ def test_measured_sizing_warns_when_utilization_withholds_memory(
         physical_bytes=gib,
         bytes_per_block=gib,
         blocks_within=lambda num_bytes: num_bytes // gib,
-        physical_bytes_for=lambda num_blocks: num_blocks * gib,
-        set_torch_memory_limit=lambda limit: None,
     )
     accelerator = extensible_kv_cache.torch.accelerator
     monkeypatch.setattr(accelerator, "synchronize", lambda *args: None)
@@ -425,8 +454,6 @@ def test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu(monkeypatch
         physical_bytes=gib,
         bytes_per_block=gib,
         blocks_within=lambda num_bytes: num_bytes // gib,
-        physical_bytes_for=lambda num_blocks: num_blocks * gib,
-        set_torch_memory_limit=lambda limit: None,
     )
     accelerator = extensible_kv_cache.torch.accelerator
     monkeypatch.setattr(accelerator, "synchronize", lambda *args: None)
