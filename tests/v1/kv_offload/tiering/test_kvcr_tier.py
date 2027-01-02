@@ -26,6 +26,7 @@ from kvcr.types import (
     OpEntryStatus,
     OpHandle,
     QueryStatus,
+    TransferError,
 )
 
 from tests.v1.kv_offload.conftest import flatten_stats
@@ -35,6 +36,7 @@ from vllm.v1.kv_offload.base import (
     Medium,
     OffloadKey,
     ReqContext,
+    RequestOffloadingContext,
     ScheduleEndContext,
     make_offload_key,
 )
@@ -853,6 +855,304 @@ def test_kvcr_tier_reports_failed_load_when_deliver_raises(monkeypatch):
     tier.submit_load(_job(12, ReqContext(req_id="req"), OffloadKey(b"k0"), 2))
 
     assert list(tier.get_finished_jobs()) == [JobResult(12, False)]
+
+
+def test_kvcr_resilience_event_quarantines_failed_load(monkeypatch):
+    """An uncertain destination write defers a failed promotion's release."""
+    kvcr = RecordingKVCR()
+    tier = _make_tier(monkeypatch, kvcr)
+    tier.submit_load(_job(12, ReqContext(req_id="load"), OffloadKey(b"k0"), 2))
+    (op_handle, blocks, _) = kvcr.deliver_calls[0]
+    # Local deliveries report an internal fill handle, not the deliver handle.
+    fill_handle = OpHandle(op_handle - 1000)
+    regions = blocks[BlockKey(b"k0")]
+    bindings = kvcr.constructor_bindings
+    assert bindings is not None and bindings.on_resilience_event is not None
+
+    bindings.on_resilience_event(
+        TransferError(
+            "KVCR destination write memory",
+            fill_handle,
+            state="uncertain",
+            destination_regions=regions,
+            destination_owner="framework",
+        )
+    )
+    (result,) = tier.get_finished_jobs()
+
+    assert result.job_id == 12
+    assert not result.success
+    assert result.deferred_release is not None
+    assert not result.deferred_release.is_set()
+
+    bindings.on_resilience_event(
+        TransferError(
+            "KVCR destination write memory",
+            fill_handle,
+            state="quiesced",
+            destination_regions=regions,
+            destination_owner="framework",
+        )
+    )
+    assert result.deferred_release.is_set()
+    assert not tier._resilience_hazards
+    assert not tier._resilience_region_hazards
+    assert not tier._resilience_waiters
+
+
+def test_kvcr_resilience_event_tracks_each_destination_hazard(monkeypatch):
+    """Distinct destination sub-transfers for one op quiesce independently."""
+    kvcr = RecordingKVCR()
+    tier = _make_tier(monkeypatch, kvcr)
+    keys = [OffloadKey(b"k0"), OffloadKey(b"k1")]
+    chunk_ids = np.array([2, 4], dtype=np.int64)
+    tier.submit_load(
+        TieringTransferJob(
+            job_id=15,
+            req_context=ReqContext(req_id="load"),
+            keys=keys,
+            kind=JobKind.PROMOTION,
+            alloc_fn=lambda requested, _positions, _ctx: (list(requested), chunk_ids),
+        )
+    )
+    (op_handle, blocks, _) = kvcr.deliver_calls[0]
+    bindings = kvcr.constructor_bindings
+    assert bindings is not None and bindings.on_resilience_event is not None
+    # One key is delivered locally under a fill handle, the other remotely
+    # under the deliver handle.
+    handles = [OpHandle(op_handle - 1000), op_handle]
+    regions = [blocks[BlockKey(b"k0")], blocks[BlockKey(b"k1")]]
+
+    for handle, region in zip(handles, regions):
+        bindings.on_resilience_event(
+            TransferError(
+                "KVCR destination write memory",
+                handle,
+                state="uncertain",
+                destination_regions=region,
+                destination_owner="framework",
+            )
+        )
+    (result,) = tier.get_finished_jobs()
+
+    assert result.job_id == 15
+    assert not result.success
+    assert result.deferred_release is not None
+    assert not result.deferred_release.is_set()
+
+    bindings.on_resilience_event(
+        TransferError(
+            "KVCR destination write memory",
+            handles[0],
+            state="quiesced",
+            destination_regions=regions[0],
+            destination_owner="framework",
+        )
+    )
+    assert not result.deferred_release.is_set()
+
+    bindings.on_resilience_event(
+        TransferError(
+            "KVCR destination write memory",
+            handles[1],
+            state="quiesced",
+            destination_regions=regions[1],
+            destination_owner="framework",
+        )
+    )
+    assert result.deferred_release.is_set()
+    assert not tier._resilience_hazards
+    assert not tier._resilience_region_hazards
+    assert not tier._resilience_waiters
+
+
+def test_kvcr_resilience_event_quarantines_failed_store(monkeypatch):
+    """An uncertain source read keeps a failed store's source memory pinned."""
+    kvcr = RecordingKVCR()
+    tier = _make_tier(monkeypatch, kvcr)
+    tier.submit_store(_store_job(13, ReqContext(req_id="store"), OffloadKey(b"k0"), 2))
+    (op_handle, _) = kvcr.deposit_calls[0]
+    # Local copies run under an internal fill handle, not the deposit handle.
+    fill_handle = OpHandle(op_handle - 1000)
+    bindings = kvcr.constructor_bindings
+    assert bindings is not None and bindings.on_resilience_event is not None
+    key = BlockKey(b"k0")
+    source = {key: [MemoryRef(end_point_name="peer", element_index=2)]}
+    owners = {key: "framework"}
+
+    bindings.on_resilience_event(
+        TransferError(
+            "KVCR source write memory",
+            fill_handle,
+            state="uncertain",
+            source_blocks=source,
+            source_owners=owners,
+        )
+    )
+    (result,) = tier.get_finished_jobs()
+
+    assert result.job_id == 13
+    assert not result.success
+    assert result.deferred_release is not None
+    assert not result.deferred_release.is_set()
+
+    bindings.on_resilience_event(
+        TransferError(
+            "KVCR source write memory",
+            fill_handle,
+            state="quiesced",
+            source_blocks=source,
+            source_owners=owners,
+        )
+    )
+    assert result.deferred_release.is_set()
+    assert not tier._resilience_hazards
+    assert not tier._resilience_waiters
+
+
+def test_kvcr_resilience_event_precedes_completion_in_same_poll(monkeypatch):
+    """KVCR reports uncertain before returning the failed completion."""
+    kvcr = RecordingKVCR()
+    tier = _make_tier(monkeypatch, kvcr)
+    tier.submit_store(_store_job(16, ReqContext(req_id="store"), OffloadKey(b"k0"), 2))
+    (op_handle, _) = kvcr.deposit_calls[0]
+    bindings = kvcr.constructor_bindings
+    assert bindings is not None
+    callback = bindings.on_resilience_event
+    assert callback is not None
+    key = BlockKey(b"k0")
+    source = {key: [MemoryRef(end_point_name="peer", element_index=2)]}
+    owners = {key: "framework"}
+    fill_handle = OpHandle(op_handle - 1000)
+
+    def poll_completed():
+        callback(
+            TransferError(
+                "KVCR source copy memory",
+                fill_handle,
+                state="uncertain",
+                source_blocks=source,
+                source_owners=owners,
+            )
+        )
+        completed = kvcr.completed
+        kvcr.completed = []
+        return completed
+
+    monkeypatch.setattr(kvcr, "poll_completed", poll_completed)
+    (result,) = tier.get_finished_jobs()
+
+    assert result.job_id == 16
+    assert not result.success
+    assert result.deferred_release is not None
+    assert not result.deferred_release.is_set()
+
+    callback(
+        TransferError(
+            "KVCR source copy memory",
+            fill_handle,
+            state="quiesced",
+            source_blocks=source,
+            source_owners=owners,
+        )
+    )
+    assert result.deferred_release.is_set()
+
+
+def test_kvcr_resilience_event_quiesced_before_completion(monkeypatch):
+    """A hazard that quiesces before the result arrives does not fail the job."""
+    kvcr = RecordingKVCR()
+    tier = _make_tier(monkeypatch, kvcr)
+    tier.submit_load(_job(14, ReqContext(req_id="load"), OffloadKey(b"k0"), 2))
+    (op_handle, blocks, _) = kvcr.deliver_calls[0]
+    fill_handle = OpHandle(op_handle - 1000)
+    regions = blocks[BlockKey(b"k0")]
+    bindings = kvcr.constructor_bindings
+    assert bindings is not None and bindings.on_resilience_event is not None
+
+    for state in ("uncertain", "quiesced"):
+        bindings.on_resilience_event(
+            TransferError(
+                "KVCR destination write memory",
+                fill_handle,
+                state=state,
+                destination_regions=regions,
+                destination_owner="framework",
+            )
+        )
+
+    assert list(tier.get_finished_jobs()) == [JobResult(14, True)]
+
+
+def test_kvcr_resilience_event_quarantines_framework_pin(monkeypatch):
+    """A framework source pin waits for quiescence before releasing its job."""
+    kvcr = RecordingKVCR()
+    tier = _make_tier(monkeypatch, kvcr)
+    bindings = kvcr.constructor_bindings
+    assert bindings is not None and bindings.on_resilience_event is not None
+    key = OffloadKey(b"k0")
+    block_key = BlockKey(b"k0")
+
+    class Parent:
+        def on_new_request(self, req_context):
+            return RequestOffloadingContext()
+
+        def claim_hits(self, requested_keys, req_context, *, promote=True):
+            assert promote is False
+            return ClaimResult(
+                TieringTransferJob(
+                    job_id=21,
+                    keys=[key],
+                    chunk_ids=np.array([3], dtype=np.int32),
+                    kind=JobKind.SERVE,
+                    req_context=req_context,
+                ),
+                pending_keys=[],
+                missing_keys=[],
+                rejected_keys=[],
+            )
+
+        def on_request_finished(self, req_context):
+            pass
+
+        def on_demand(self, demanded_keys, at):
+            pass
+
+    bindings.request_pin((block_key,))
+    tier.serve_external_requests(Parent())
+    [(_, pin_result)] = bindings.poll_pin_results()
+    assert pin_result is not None
+    pin_handle, _ = pin_result
+    source = {block_key: [MemoryRef(end_point_name="peer", element_index=3)]}
+    owners = {block_key: "framework"}
+
+    bindings.on_resilience_event(
+        TransferError(
+            "KVCR framework source memory",
+            99,
+            state="uncertain",
+            source_blocks=source,
+            source_owners=owners,
+        )
+    )
+    assert bindings.release_pin(pin_handle)
+    (result,) = tier.get_finished_jobs()
+
+    assert result.job_id == 21
+    assert not result.success
+    assert result.deferred_release is not None
+    assert not result.deferred_release.is_set()
+
+    bindings.on_resilience_event(
+        TransferError(
+            "KVCR framework source memory",
+            99,
+            state="quiesced",
+            source_blocks=source,
+            source_owners=owners,
+        )
+    )
+    assert result.deferred_release.is_set()
 
 
 def test_kvcr_tier_skips_lookups_after_failed_delivery(monkeypatch):

@@ -1446,6 +1446,58 @@ class TestTieringOffloadingManager:
         assert all(self.primary_tier.is_evictable(key) for key in chunks)
         self.manager.reset_cache()
 
+    def test_deferred_store_release_holds_primary_pins_until_released(
+        self, manager_setup, monkeypatch
+    ):
+        """A store whose source read is uncertain keeps its primary chunks
+        pinned until the tier signals that native I/O has quiesced."""
+        chunks = to_keys(range(3))
+        self._start_request()
+        assert (
+            self.manager.prepare_store(
+                chunks, [16, 32, 48], _CTX, trigger=StoreTrigger.ON_COMPUTE
+            )
+            is not None
+        )
+        self.manager.on_request_finished(_CTX)
+        release = threading.Event()
+
+        def submit_store_deferring(job_metadata):
+            self.secondary_tier1.completed_jobs.append(
+                JobResult(
+                    job_id=job_metadata.job_id,
+                    success=False,
+                    deferred_release=release,
+                )
+            )
+
+        monkeypatch.setattr(
+            self.secondary_tier1, "submit_store", submit_store_deferring
+        )
+        self.manager.complete_store(
+            chunks,
+            [16, 32, 48],
+            _CTX,
+            trigger=StoreTrigger.ON_COMPUTE,
+            success=True,
+        )
+
+        self._simulate_on_schedule_end()
+        self._simulate_on_schedule_end()
+
+        assert self.manager._jobs == {}
+        assert len(self.manager._deferred_releases) == 1
+        assert not any(self.primary_tier.is_evictable(key) for key in chunks)
+        with pytest.raises(AssertionError, match="deferred releases"):
+            self.manager.reset_cache()
+
+        release.set()
+        self.manager._process_finished_jobs()
+
+        assert not self.manager._deferred_releases
+        assert all(self.primary_tier.is_evictable(key) for key in chunks)
+        self.manager.reset_cache()
+
     def test_read_only_tier_is_never_stored_to(self, manager_setup, monkeypatch):
         """A tier that cannot write gets no store job, so no primary chunk is
         pinned for a transfer that would never complete."""

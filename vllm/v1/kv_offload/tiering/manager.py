@@ -273,6 +273,9 @@ class _DeferredRelease(NamedTuple):
     tier_idx: int
     chunk_ids: list[int]
     deferred_at: float
+    # Non-promotion jobs defer complete_read() instead of a primary write.
+    read_keys: Collection[OffloadKey] | None = None
+    req_context: ReqContext | None = None
 
 
 class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
@@ -944,9 +947,6 @@ class TieringOffloadingManager(OffloadingManager):
                     f" but belongs to tier #{job_metadata.tier_idx}"
                 )
                 transfer_job = job_metadata.transfer_job
-                assert (
-                    transfer_job.is_promotion or completed_job.deferred_release is None
-                )
                 self._metrics.on_job_finished(job_metadata, completed_job)
 
                 if transfer_job.is_promotion:
@@ -955,10 +955,25 @@ class TieringOffloadingManager(OffloadingManager):
                     self._complete_promotion(job_metadata, completed_job)
                 else:
                     # primary→secondary transfer completed.
-                    # Decrement ref_cnt on primary chunks.
-                    self.primary_tier.complete_read(
-                        transfer_job.keys, transfer_job.req_context
-                    )
+                    # Decrement ref_cnt on primary chunks, or hold them until
+                    # the tier's I/O can no longer touch them.
+                    if completed_job.deferred_release is not None:
+                        chunk_ids = transfer_job.chunk_ids.tolist()
+                        self._deferred_releases[completed_job.job_id] = (
+                            _DeferredRelease(
+                                event=completed_job.deferred_release,
+                                tier_idx=i,
+                                chunk_ids=chunk_ids,
+                                deferred_at=time.monotonic(),
+                                read_keys=transfer_job.keys,
+                                req_context=transfer_job.req_context,
+                            )
+                        )
+                        self._metrics.on_release_deferred(i, len(chunk_ids))
+                    else:
+                        self.primary_tier.complete_read(
+                            transfer_job.keys, transfer_job.req_context
+                        )
                     if transfer_job.kind is JobKind.STORE:
                         self._update_backpressure(tier, job_metadata, completed_job)
             if self._deferred_releases:
@@ -973,7 +988,13 @@ class TieringOffloadingManager(OffloadingManager):
         now = time.monotonic()
         for job_id in released:
             deferred = self._deferred_releases.pop(job_id)
-            self.primary_tier.release_deferred_write(deferred.chunk_ids)
+            if deferred.req_context is not None:
+                assert deferred.read_keys is not None
+                self.primary_tier.complete_read(
+                    deferred.read_keys, deferred.req_context
+                )
+            else:
+                self.primary_tier.release_deferred_write(deferred.chunk_ids)
             self._metrics.on_deferred_release_done(
                 tier_idx, len(deferred.chunk_ids), now - deferred.deferred_at
             )

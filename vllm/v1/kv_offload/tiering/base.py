@@ -174,12 +174,12 @@ class JobResult:
     transfer_bytes: int | None = None
     # `time.monotonic()` when the job finished; None means when it was polled.
     finished_at: float | None = None
-    # Only applicable to failed promotion jobs. Set when the tier's I/O may
-    # still write into the primary chunks of the failed keys: the manager fails
-    # those keys now but defers releasing their chunks to the free pool until
-    # the tier sets the event. The tier may set it from any thread, once its
-    # I/O can no longer touch those chunks; the manager applies the release on
-    # its own polling path.
+    # Only applicable to failed jobs. Set when the tier's I/O may still touch
+    # the job's primary chunks: the manager fails the job now but defers
+    # releasing its primary references or destination chunks until the tier
+    # sets the event. The tier may set it from any thread, once its I/O can no
+    # longer touch those chunks; the manager applies the release on its own
+    # polling path.
     deferred_release: threading.Event | None = None
 
 
