@@ -51,9 +51,11 @@ constexpr auto FLOAT4_E2M1X2 = torch::headeronly::ScalarType::Byte;
 constexpr auto SF_DTYPE = torch::headeronly::ScalarType::Float8_e4m3fn;
 
 struct sm120_fp4_config_M256 {
+  // Also used for batch-invariant mode (m <= 128): shares TileShape_K=128,
+  // 1x1x1 cluster, and PersistentScheduler with sm120_fp4_config_default.
   using KernelSchedule = cutlass::gemm::collective::KernelScheduleAuto;
   using EpilogueSchedule = cutlass::epilogue::collective::EpilogueScheduleAuto;
-  using TileScheduler = void;
+  using TileScheduler = cutlass::gemm::PersistentScheduler;
   using ClusterShape = Shape<_1, _1, _1>;
   using MmaTileShape = Shape<_128, _128, _128>;
   using PerSmTileShape_MNK = Shape<_128, _128, _128>;
@@ -223,17 +225,37 @@ void cutlass_fp4_gemm_dispatch(torch::stable::Tensor& D,
                                torch::stable::Tensor const* bias, int m, int n,
                                int k, cudaStream_t stream) {
   if (vllm::vllm_is_batch_invariant()) {
-    using BiGemm = Fp4GemmSm120<sm120_fp4_config_default, OutType, HasBias>;
+    using BiGemmM256 = Fp4GemmSm120<sm120_fp4_config_M256, OutType, HasBias>;
+    using BiGemmDefault =
+        Fp4GemmSm120<sm120_fp4_config_default, OutType, HasBias>;
     static_assert(
-        cute::is_same_v<typename BiGemm::TileScheduler,
-                        cutlass::gemm::PersistentScheduler>,
+        cute::is_same_v<typename BiGemmM256::TileScheduler,
+                        cutlass::gemm::PersistentScheduler> &&
+            cute::is_same_v<typename BiGemmDefault::TileScheduler,
+                            cutlass::gemm::PersistentScheduler>,
         "batch_invariant requires a persistent tile scheduler; stream-K or "
         "split-K would break numerical invariance");
-    runGemm<typename BiGemm::Gemm, HasBias>(D, A, B, A_sf, B_sf, alpha, bias, m,
-                                            n, k, stream);
+    static_assert(
+        cute::size<2>(typename BiGemmM256::MmaTileShape{}) ==
+                cute::size<2>(typename BiGemmDefault::MmaTileShape{}) &&
+            cute::is_same_v<typename BiGemmM256::ClusterShape,
+                            Shape<_1, _1, _1>> &&
+            cute::is_same_v<typename BiGemmDefault::ClusterShape,
+                            Shape<_1, _1, _1>> &&
+            cute::is_same_v<
+                typename BiGemmM256::CollectiveMainloop::TiledMma::Atom,
+                typename BiGemmDefault::CollectiveMainloop::TiledMma::Atom>,
+        "SM120 batch_invariant NVFP4 configs must share TileShape_K, a "
+        "1x1x1 cluster shape, and the same MMA atom");
+    if (m <= 128) {
+      runGemm<typename BiGemmM256::Gemm, HasBias>(D, A, B, A_sf, B_sf, alpha,
+                                                  bias, m, n, k, stream);
+    } else {
+      runGemm<typename BiGemmDefault::Gemm, HasBias>(D, A, B, A_sf, B_sf, alpha,
+                                                     bias, m, n, k, stream);
+    }
     return;
   }
-
   uint32_t const mp2 = std::max(static_cast<uint32_t>(16), next_pow_2(m));
   if (mp2 <= 256) {
     using Gemm =
