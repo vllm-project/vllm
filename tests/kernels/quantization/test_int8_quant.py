@@ -193,3 +193,35 @@ def test_static_scaled_int8_azp_quant_saturating_cast(is_max: bool) -> None:
 
     out, _, _ = scaled_int8_quant(x, scale, azp, symmetric=False)
     torch.testing.assert_close(expected, out, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@torch.inference_mode()
+def test_scaled_int8_quant_empty_batch(dtype: torch.dtype) -> None:
+    """Empty (0-token) batches must not launch zero-sized grids or poison CUDA."""
+    x = torch.empty((0, 128), dtype=dtype, device="cuda")
+
+    # Dynamic symmetric and asymmetric
+    out, scales, azp = scaled_int8_quant(x)
+    assert out.shape == (0, 128)
+    assert out.dtype == torch.int8
+    assert scales.shape == (0, 1)
+    assert azp is None
+
+    out_a, scales_a, azp_a = scaled_int8_quant(x, symmetric=False)
+    assert out_a.shape == (0, 128)
+    assert scales_a.shape == (0, 1)
+    assert azp_a is not None
+    assert azp_a.shape == (0, 1)
+
+    # Static symmetric and asymmetric
+    scale_arg = torch.tensor([1.0], dtype=torch.float32, device="cuda")
+    azp_arg = torch.tensor([0], dtype=torch.int32, device="cuda")
+    out_s, _, _ = scaled_int8_quant(x, scale_arg)
+    assert out_s.shape == (0, 128)
+    out_sa, _, _ = scaled_int8_quant(x, scale_arg, azp_arg, symmetric=False)
+    assert out_sa.shape == (0, 128)
+
+    # Verify the CUDA stream is not poisoned by a zero-grid launch.
+    torch.randn((4, 4), device="cuda")
+    torch.accelerator.synchronize()
