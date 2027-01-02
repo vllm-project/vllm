@@ -745,6 +745,36 @@ def test_legacy_error_event_stream_is_not_reported_as_success(
     assert _STREAM_ERROR_MESSAGE in output.error
 
 
+@pytest.mark.parametrize("client", ["packaged", "legacy"])
+@pytest.mark.parametrize(
+    ("reason", "success"), [("abort", False), ("error", False), ("length", True)]
+)
+def test_audio_stream_finish_reason(monkeypatch, client, reason, success):
+    """A later audio segment can finish normally after an earlier one failed."""
+    url = "http://test/v1/audio/transcriptions"
+    first = {"delta": {"content": "one"}, "finish_reason": reason}
+    last = {"delta": {"content": " two"}, "finish_reason": "stop"}
+    chunks = [
+        (0.0, _sse({"choices": [first]})),
+        (0.0, _sse({"choices": [last]})),
+        (0.0, _usage_chunk(2)),
+        (0.0, b"data: [DONE]\n\n"),
+    ]
+    if client == "packaged":
+        output = _run(
+            async_request_openai_audio, url, "audio", chunks, 2, expect_success=success
+        )
+    else:
+        output = _run_legacy(
+            monkeypatch, "async_request_openai_audio", url, "audio", chunks, 2
+        )
+
+    assert output.success is success
+    assert output.generated_text == "one two"
+    if not success:
+        assert reason in output.error
+
+
 def _run_chat(
     monkeypatch: pytest.MonkeyPatch,
     client: str,

@@ -391,6 +391,8 @@ If the audio dataset you want to benchmark is not supported yet in vLLM, then yo
 
 Whisper is a dedicated ASR encoder-decoder model, so it uses `--backend openai-audio` and `--endpoint /v1/audio/transcriptions`.
 
+For streaming transcriptions and translations, `openai-audio` counts the request as failed if any audio segment ends with `finish_reason` set to `abort` or `error`.
+
 ```bash
 # start server
 vllm serve openai/whisper-tiny
