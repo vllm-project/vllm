@@ -272,8 +272,10 @@ class SnapshotCache:
 
     def preview_evictions(self, limit: int) -> Iterator[KVCacheBlock]:
         """Preview lazy offload candidates without changing snapshot ownership."""
-        # Snapshots extended with the blocks they would inherit.
+        # Snapshots extended with the window and state blocks they would inherit.
         extended: dict[SnapshotNode, SnapshotNode] = {}
+        # Full-context blocks they would inherit, in chunks to avoid long copies.
+        prefixes: dict[SnapshotNode, list[list[KVCacheBlock]]] = {}
         shared = []
         successor: dict[SnapshotNode, SnapshotNode | None] = {}
         for key in islice(chain(self._evict_first, self.lru), limit):
@@ -288,22 +290,29 @@ class SnapshotCache:
             while child in successor:
                 child = successor[child]
             successor[node] = child
+            prefix = prefixes.pop(node, [])
             node = extended.get(node, node)
             if child is None:
-                yield from chain.from_iterable(node.blocks)
+                yield from chain.from_iterable(chain(prefix, node.blocks))
                 continue
 
             blocks = extended.get(child, child).blocks.copy()
             for gid in self.block_sizes:
                 inherited = self._inherited_slice(node, child, gid)
-                blocks[gid] = node.blocks[gid][inherited] + blocks[gid]
+                if gid in self.full_context_ids:
+                    prefix.append(node.blocks[gid][inherited])
+                else:
+                    blocks[gid] = node.blocks[gid][inherited] + blocks[gid]
                 yield from node.blocks[gid][: inherited.start]
                 yield from node.blocks[gid][inherited.stop :]
             extended[child] = replace(child, blocks=blocks)
+            prefix += prefixes.get(child, [])
+            prefixes[child] = prefix
 
         # A full drain eventually releases the shared prefixes as well.
         for node in islice(shared, max(0, limit - len(self.nodes))):
-            yield from chain.from_iterable(extended.get(node, node).blocks)
+            blocks = extended.get(node, node).blocks
+            yield from chain.from_iterable(chain(prefixes.get(node, []), blocks))
 
     def clear(self) -> None:
         for node in self.nodes.values():
