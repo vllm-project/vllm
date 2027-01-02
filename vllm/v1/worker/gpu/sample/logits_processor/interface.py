@@ -87,6 +87,12 @@ class LogitsContext:
     # being sampled this step, on the host. Exact when spec decoding isn't in use.
     # Exact per-row lengths on device are `pos + 1`.
     seq_lens_upper_bound_np: np.ndarray
+    # [num_logits_rows, num_speculative_tokens + 1] int32, set when rows
+    # verify a tree: row r's draft history (see `draft_history.py`), its
+    # ancestors below the root and itself. Column 0 is their number (r's
+    # depth), columns 1.. their offsets among the request's rows, from the
+    # root down. None: a chain.
+    draft_history: torch.Tensor | None = None
 
 
 class LogitsProcessor(ABC):

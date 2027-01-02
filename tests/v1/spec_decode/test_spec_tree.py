@@ -11,9 +11,10 @@ import torch
 from tests.config_utils import create_test_vllm_config
 from vllm.config import SpeculativeConfig
 from vllm.platforms import current_platform
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.sample.sampler import Sampler
+from vllm.v1.worker.gpu.sample.thinking_budget import ThinkingBudgetState
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import ChainRejectionSampler
 from vllm.v1.worker.gpu.spec_decode.spec_tree import SpecTreeInputs
 from vllm.v1.worker.gpu.spec_decode.tree_rejection_sampler import (
@@ -23,6 +24,8 @@ from vllm.v1.worker.gpu.states import RequestState
 
 DEVICE = current_platform.device_type
 PREFILL_LEN = 8
+JSON = StructuredOutputsParams(json='{"type": "object"}')
+THINK_START, THINK_END = 40, 41
 
 
 def _make_sampler(
@@ -137,7 +140,7 @@ def test_spec_tree_inputs_move_positions_to_depth():
         [-1, 0, 1, 1],
         [-1, 0, 1, 2],
     ]
-    tree.add_request(2, SamplingParams(presence_penalty=1.0))
+    tree.add_request(2, SamplingParams(structured_outputs=JSON))
     positions.copy_(torch.tensor(chain_positions))
     tree.gather_parents(parents_by_req, batch, dummy=False)
     assert positions.tolist()[:4] == chain_positions[:4]
@@ -175,7 +178,7 @@ def test_tree_verify_samples_like_nonspec_decoding():
     tree = SpecTreeInputs(*parents_by_req.shape, device)
     batch = _verify_batch([req], [drafts], [10], device)
     tree.gather_parents(parents_by_req, batch, dummy=False)
-    output = TreeRejectionSampler(sampler, 2, 4, device)(logits, batch)
+    output = TreeRejectionSampler(sampler, tree)(logits, batch)
 
     assert output.num_sampled.tolist() == [3]
     assert output.sampled_token_ids[0, :3].tolist() == expected
@@ -239,7 +242,7 @@ def test_tree_verify_follows_the_first_matching_child(seed: int):
     batch = _verify_batch(req_state_idxs, input_ids, [10, 20, 30, 40, 50], device)
     tree = SpecTreeInputs(5, tree_size, device)
     tree.gather_parents(parents_by_req.to(device), batch, dummy=False)
-    output = TreeRejectionSampler(sampler, 5, tree_size, device)(logits, batch)
+    output = TreeRejectionSampler(sampler, tree)(logits, batch)
 
     assert output.num_sampled.tolist() == [len(path) for path in paths]
     for i, (path, start) in enumerate(zip(paths, starts)):
@@ -253,16 +256,19 @@ def test_tree_verify_follows_the_first_matching_child(seed: int):
 
 
 def test_chain_only_requests_verify_like_the_chain_sampler():
-    """In a batch with a tree, a request whose penalties and bad words read
-    each row's preceding rows verifies its drafts as a chain, whatever parents
-    its speculator set, with the chain rejection sampler's outputs."""
+    """In a batch with a tree, a request with structured outputs verifies its
+    drafts as a chain, whatever parents its speculator set, with the chain
+    rejection sampler's outputs."""
     device = torch.device(DEVICE)
     vocab_size, tree_size = 64, 4
     tree_req, chain_req = 1, 0
     greedy = SamplingParams(temperature=0.0)
     # After 9, 3 is banned.
     chain_params = SamplingParams(
-        temperature=0.0, repetition_penalty=100.0, _bad_words_token_ids=[[9, 3]]
+        temperature=0.0,
+        repetition_penalty=100.0,
+        _bad_words_token_ids=[[9, 3]],
+        structured_outputs=JSON,
     )
     sampler = _make_sampler(2, vocab_size, tree_size, device)
     sampler.add_request(tree_req, greedy)
@@ -311,7 +317,7 @@ def test_chain_only_requests_verify_like_the_chain_sampler():
     assert int(expected.sampled_token_ids[1, 1]) not in (9, 3)
 
     tree.gather_parents(parents_by_req, batch, dummy=False)
-    output = TreeRejectionSampler(sampler, 2, tree_size, device)(logits, batch)
+    output = TreeRejectionSampler(sampler, tree)(logits, batch)
 
     assert output.num_sampled.tolist() == [3, tree_size]
     assert batch.spec_tree_path[0, :3].tolist() == [0, 2, 3]
@@ -319,3 +325,91 @@ def test_chain_only_requests_verify_like_the_chain_sampler():
     assert (
         output.sampled_token_ids[1].tolist() == expected.sampled_token_ids[1].tolist()
     )
+
+
+HOT = [9, 3, 5, 7]
+# Bans a or b right after a, b: rows that read a decoy as their previous
+# draft ban their own sample.
+BAD_WORDS = [[a, b, c] for a in HOT for b in HOT if a != b for c in (a, b)]
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        dict(repetition_penalty=5.0, frequency_penalty=1.5),
+        dict(_bad_words_token_ids=BAD_WORDS),
+        dict(thinking_token_budget=2),
+        dict(
+            repetition_penalty=5.0,
+            _bad_words_token_ids=BAD_WORDS,
+            thinking_token_budget=3,
+        ),
+    ],
+    ids=["penalties", "bad_words", "thinking_budget", "all"],
+)
+@pytest.mark.parametrize("seed", range(3))
+def test_tree_rows_follow_their_ancestors_drafts(params: dict, seed: int):
+    """Penalties, bad words and thinking budgets see a tree row's ancestors as
+    the drafts before it, not the rows before it. Each accepted row's first
+    child is a decoy drafting what its sibling samples, yet along the path the
+    tree verify samples what the chain rejection sampler samples for it."""
+    device = torch.device(DEVICE)
+    rng = np.random.default_rng(seed)
+    vocab_size, tree_size, req = 64, 8, 1
+    sampler = _make_sampler(2, vocab_size, tree_size, device)
+    sampler.thinking_budget_state = ThinkingBudgetState(
+        sampler.req_states,
+        SimpleNamespace(
+            reasoning_start_token_ids=[THINK_START],
+            reasoning_end_token_ids=[THINK_END],
+            natural_reasoning_end_token_ids=[THINK_END],
+        ),
+    )
+    sampling_params = SamplingParams(temperature=0.0, **params)
+    sampler.add_request(req, sampling_params)
+    sampler.apply_staged_writes()
+    tree = SpecTreeInputs(2, tree_size, device)
+    tree.add_request(req, sampling_params)
+    chain_sampler = ChainRejectionSampler(
+        sampler,
+        SpeculativeConfig(method="suffix", num_speculative_tokens=tree_size - 1),
+        device,
+    )
+    # Hot tokens win unless a feature penalizes, bans or forces another, and
+    # the root starts thinking.
+    logits = torch.randn(
+        tree_size,
+        vocab_size,
+        device=device,
+        generator=torch.Generator(device).manual_seed(seed),
+    )
+    logits[:, rng.permutation(HOT)] += torch.linspace(20, 10, len(HOT), device=device)
+    logits[0, THINK_START] += 30
+
+    # Rows 1, 3 and 5 are decoys, the first children of rows 0, 2 and 4.
+    parents = [-1, 0, 0, 2, 2, 4, 4, 6]
+    path = [0, 2, 4, 6, 7]
+    drafts = [0] * tree_size
+    samples = []
+    # Each path row drafts the chain sampler's sample at the row before it.
+    for i in range(1, len(path) + 1):
+        rows = path[:i]
+        batch = _verify_batch([req], [[drafts[r] for r in rows]], [10], device)
+        out = chain_sampler(logits[rows], batch)
+        assert int(out.num_sampled[0]) == i
+        samples.append(int(out.sampled_token_ids[0, i - 1]))
+        if i < len(path):
+            drafts[path[i]] = samples[-1]
+    for decoy, row in zip((1, 3, 5), (2, 4, 6)):
+        sibling_sample = samples[path.index(row)]
+        drafts[decoy] = next(t for t in (sibling_sample, *HOT) if t != drafts[row])
+
+    parents_by_req = torch.arange(-1, tree_size - 1, dtype=torch.int32).repeat(2, 1)
+    parents_by_req[req] = torch.tensor(parents)
+    batch = _verify_batch([req], [drafts], [10], device)
+    tree.gather_parents(parents_by_req.to(device), batch, dummy=False)
+    output = TreeRejectionSampler(sampler, tree)(logits, batch)
+
+    assert output.num_sampled.tolist() == [len(path)]
+    assert batch.spec_tree_path[0, : len(path)].tolist() == path
+    assert output.sampled_token_ids[0, : len(path)].tolist() == samples

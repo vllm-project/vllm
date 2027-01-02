@@ -534,9 +534,7 @@ class DraftModelSpeculator(BaseSpeculator):
                 "Tree speculative decoding does not support a model-specific "
                 "sampler or custom logits processors."
             )
-        return TreeRejectionSampler(
-            sampler, self.max_num_reqs, self.spec_tree.parents.shape[1], self.device
-        )
+        return TreeRejectionSampler(sampler, self.spec_tree)
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         """Overrides must call super().add_request()."""

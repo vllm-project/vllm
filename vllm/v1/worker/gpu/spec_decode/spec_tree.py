@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import numpy as np
 import torch
 
 from vllm.sampling_params import SamplingParams
@@ -10,11 +11,16 @@ from vllm.v1.worker.gpu.sample.penalties import use_penalty
 
 
 def verifies_as_chain(params: SamplingParams | None) -> bool:
-    """Whether a request's drafts are verified as a chain: these features
-    read each verify row's preceding rows as its history."""
+    """Whether a request's drafts are verified as a chain: structured outputs
+    advance their grammar along a chain of drafts."""
+    return params is not None and params.structured_outputs is not None
+
+
+def reads_draft_history(params: SamplingParams | None) -> bool:
+    """Whether sampling a request's verify rows reads the drafts each follows
+    (`LogitsContext.draft_history`)."""
     return params is not None and (
-        params.structured_outputs is not None
-        or use_penalty(params)
+        use_penalty(params)
         or bool(params.bad_words_token_ids)
         or params.thinking_token_budget is not None
     )
@@ -84,6 +90,45 @@ def _gather_parents_kernel(
         tl.store(pos_ptr + token_idx, pos + depth - row_block, mask=mask)
 
 
+@triton.jit
+def _draft_history_kernel(
+    out_ptr,
+    out_stride,
+    parents_ptr,
+    parents_stride,
+    cu_num_logits_ptr,
+    TREE_SIZE: tl.constexpr,
+    PADDED_TREE_SIZE: tl.constexpr,
+):
+    """One program per request: each of its logits rows' draft history (see
+    `LogitsContext.draft_history`), from its parents in batch order. Parents
+    precede their children, so a row's history is its parent's and itself."""
+    batch_idx = tl.program_id(0)
+    start = tl.load(cu_num_logits_ptr + batch_idx)
+    num_rows = tl.load(cu_num_logits_ptr + batch_idx + 1) - start
+    rows = tl.arange(0, PADDED_TREE_SIZE)
+    parents = tl.load(
+        parents_ptr + batch_idx * parents_stride + rows,
+        mask=rows < TREE_SIZE,
+        other=-1,
+    )
+    # history[r, 0] is row r's depth, history[r, d] its ancestor at depth d.
+    history = tl.zeros([PADDED_TREE_SIZE, PADDED_TREE_SIZE], dtype=tl.int32)
+    for i in range(1, TREE_SIZE):
+        parent = tl.sum(tl.where(rows == i, parents, 0))
+        parent_history = tl.sum(tl.where(rows[:, None] == parent, history, 0), axis=0)
+        depth = tl.sum(tl.where(rows == 0, parent_history, 0)) + 1
+        row_history = tl.where(
+            rows == 0, depth, tl.where(rows == depth, i, parent_history)
+        )
+        history = tl.where(rows[:, None] == i, row_history[None, :], history)
+    tl.store(
+        out_ptr + (start + rows[:, None]) * out_stride + rows[None, :],
+        history,
+        mask=(rows[:, None] < num_rows) & (rows[None, :] < TREE_SIZE),
+    )
+
+
 class SpecTreeInputs:
     """Tree verify inputs of a speculator that drafts trees: each step, its
     per-request parent table (`BaseSpeculator.spec_tree_parents`) gathered
@@ -98,9 +143,15 @@ class SpecTreeInputs:
         # Per request-state slot: the request verifies as a chain (see
         # `verifies_as_chain`), so `propose` should draft a chain for it.
         self.chain_only = UvaBackedTensor(max_num_reqs, dtype=torch.bool)
+        # Per request-state slot: see `reads_draft_history`.
+        self.reads_draft_history = np.zeros(max_num_reqs, dtype=bool)
+        self.draft_history = torch.empty(
+            max_num_reqs * tree_size, tree_size, dtype=torch.int32, device=device
+        )
 
     def add_request(self, req_index: int, params: SamplingParams | None) -> None:
         self.chain_only.np[req_index] = verifies_as_chain(params)
+        self.reads_draft_history[req_index] = reads_draft_history(params)
 
     def gather_parents(
         self, parents_by_req: torch.Tensor, input_batch: InputBatch, dummy: bool
@@ -133,3 +184,24 @@ class SpecTreeInputs:
             num_warps=1,
         )
         input_batch.spec_tree_parents = self.parents[:num_reqs_padded]
+
+    def get_draft_history(self, input_batch: InputBatch) -> torch.Tensor | None:
+        """Each logits row's draft history (`LogitsContext.draft_history`),
+        or None when no request reads it."""
+        if not np.any(self.reads_draft_history[input_batch.idx_mapping_np]):
+            return None
+        parents = input_batch.spec_tree_parents
+        assert parents is not None
+        num_logits = int(input_batch.cu_num_logits_np[input_batch.num_reqs])
+        tree_size = self.parents.shape[1]
+        _draft_history_kernel[(input_batch.num_reqs,)](
+            self.draft_history,
+            self.draft_history.stride(0),
+            parents,
+            parents.stride(0),
+            input_batch.cu_num_logits,
+            TREE_SIZE=tree_size,
+            PADDED_TREE_SIZE=triton.next_power_of_2(tree_size),
+            num_warps=1,
+        )
+        return self.draft_history[:num_logits]
