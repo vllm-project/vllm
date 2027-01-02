@@ -11,6 +11,7 @@ from typing import Any, cast
 
 from fastapi import Request
 from openai.types.responses import (
+    ResponseFormatTextConfig,
     ResponseOutputItem,
     ResponseOutputItemDoneEvent,
     ResponseOutputMessage,
@@ -18,6 +19,7 @@ from openai.types.responses import (
     ResponseStatus,
 )
 from openai.types.responses.response_output_text import Logprob, LogprobTopLogprob
+from openai.types.shared import ReasoningEffort
 from pydantic import TypeAdapter
 
 from vllm import envs
@@ -164,6 +166,9 @@ class OpenAIServingResponses(GenerateBaseServing):
         # FIXME: If enable_store=True, this may cause a memory leak since we
         # never remove messages from the store.
         self.msg_store: dict[str, ResponsesPreviousMessages] = {}
+        self.config_update_store: dict[
+            str, tuple[ReasoningEffort, ResponseFormatTextConfig | None]
+        ] = {}
 
         # HACK(wuhang): This is a hack. We should use a better store.
         # FIXME: If enable_store=True, this may cause a memory leak since we
@@ -307,6 +312,13 @@ class OpenAIServingResponses(GenerateBaseServing):
                 return self._make_not_found_error(prev_response_id)
         else:
             prev_response = None
+
+        if (
+            prev_response is not None
+            and (prev_config_update := self.config_update_store.get(prev_response.id))
+            is not None
+        ):
+            request.inherit_configuration_update(*prev_config_update)
 
         lora_request = self._maybe_get_adapters(request)
         model_name = self.models.model_name(lora_request)
@@ -471,9 +483,11 @@ class OpenAIServingResponses(GenerateBaseServing):
         assert len(generators) == 1
         (result_generator,) = generators
 
-        # Store the input messages.
+        # Store the input messages and any active configuration updates.
         if request.store:
             self.msg_store[request.request_id] = messages
+            if (config_update := request.active_configuration_update()) is not None:
+                self.config_update_store[request.request_id] = config_update
 
         if request.background:
             created_time = int(time.time())

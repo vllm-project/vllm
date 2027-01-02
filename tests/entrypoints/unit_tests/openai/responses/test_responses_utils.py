@@ -1341,3 +1341,20 @@ class TestToolSearch:
         assert isinstance(content, str)
         names = [json.loads(line)["name"] for line in content.splitlines()]
         assert names == ["jira_search", "github__open_pr"]
+
+
+def test_configuration_update_item_is_skipped():
+    item = {"type": "configuration_update", "reasoning": {"effort": "high"}}
+    assert _construct_message_from_response_item(item) is None
+
+    messages = construct_input_messages(
+        request_input=[
+            {"role": "user", "content": "first"},
+            item,
+            {"role": "user", "content": "second"},
+        ]
+    )
+    assert messages == [
+        {"role": "user", "content": "first"},
+        {"role": "user", "content": "second"},
+    ]

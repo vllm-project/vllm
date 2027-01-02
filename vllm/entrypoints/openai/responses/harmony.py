@@ -155,16 +155,19 @@ def response_input_to_harmony(
 ) -> Message | None:
     """Convert a single ResponseInputOutputItem into a Harmony Message.
 
-    Returns None for system/developer messages with empty content so
-    the caller can skip them. Reasoning items with empty or absent
-    content (e.g. placeholders from history replay) are converted to
-    empty assistant messages to preserve the conversation structure.
+    Returns `None` for non-message control items (such as
+    `configuration_update`) or system/developer messages with empty content so
+    the caller can skip them. Reasoning items with empty or absent content
+    (e.g. placeholders from history replay) are converted to empty assistant
+    messages to preserve the conversation structure.
     """
     if not isinstance(response_msg, dict):
         response_msg = response_msg.model_dump()
 
     item_type = response_msg.get("type")
 
+    if item_type == "configuration_update":
+        return None
     if item_type == "message" or (item_type is None and "role" in response_msg):
         role = response_msg["role"]
         content = response_msg["content"]
