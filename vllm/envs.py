@@ -310,6 +310,9 @@ if TYPE_CHECKING:
     VLLM_ALLREDUCE_USE_SYMM_MEM: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool = True
+    VLLM_ALLREDUCE_USE_ROCE_ONESHOT: bool = False
+    VLLM_ROCE_ALLREDUCE_MAX_BYTES: int | None = None
+    VLLM_ROCE_ALLGATHER_MAX_BYTES: int | None = None
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
     VLLM_STARTUP_TIMING_DIR: str | None = None
@@ -2233,6 +2236,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # backend. Set to 0 to disable.
     "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": lambda: bool(
         int(os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", "1"))
+    ),
+    # Opt-in one-shot RoCE collectives for cross-node integrated SM12x
+    # (DGX Spark / GB10) tensor parallelism. Off by default; falls back
+    # cleanly to NCCL when RDMA or FlashInfer b12x.comm.roce is absent.
+    "VLLM_ALLREDUCE_USE_ROCE_ONESHOT": lambda: bool(
+        int(os.getenv("VLLM_ALLREDUCE_USE_ROCE_ONESHOT", "0"))
+    ),
+    # Optional byte cutoff override for one-shot RoCE all-reduce (None
+    # uses world-size-aware defaults: 1 MiB TP=2, 512 KiB TP=3/TP=4).
+    "VLLM_ROCE_ALLREDUCE_MAX_BYTES": lambda: (
+        int(v) if (v := os.getenv("VLLM_ROCE_ALLREDUCE_MAX_BYTES")) else None
+    ),
+    # Optional byte cutoff override for one-shot RoCE all-gather per-rank
+    # shard size (None defaults to the all-reduce cutoff).
+    "VLLM_ROCE_ALLGATHER_MAX_BYTES": lambda: (
+        int(v) if (v := os.getenv("VLLM_ROCE_ALLGATHER_MAX_BYTES")) else None
     ),
     # Experimental: use this to enable MCP tool calling for non harmony models
     "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT": lambda: bool(

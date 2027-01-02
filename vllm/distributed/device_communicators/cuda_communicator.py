@@ -62,6 +62,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_torch_symm_mem = False
             use_flashinfer_allreduce = False
             use_flashinfer_pcie_ipc_allreduce = False
+            use_roce_oneshot_allreduce = False
             use_aiter_allreduce = False
         else:
             from vllm.distributed.parallel_state import _ENABLE_CUSTOM_ALL_REDUCE
@@ -76,6 +77,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC
                 and not envs.VLLM_BATCH_INVARIANT
             )
+            # One-shot RoCE reduces in fixed rank order with FP32
+            # accumulation (0-ULP bit-identical), so it stays eligible
+            # under VLLM_BATCH_INVARIANT=1.
+            use_roce_oneshot_allreduce = envs.VLLM_ALLREDUCE_USE_ROCE_ONESHOT
             # Neither AITER nor QuickReduce all-reduce has a fixed reduction order.
             use_aiter_allreduce = (
                 use_custom_allreduce
@@ -87,6 +92,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.use_torch_symm_mem = use_torch_symm_mem
         self.use_flashinfer_allreduce = use_flashinfer_allreduce
         self.use_flashinfer_pcie_ipc_allreduce = use_flashinfer_pcie_ipc_allreduce
+        self.use_roce_oneshot_allreduce = use_roce_oneshot_allreduce
         self.use_aiter_allreduce = use_aiter_allreduce
 
         # lazy import to avoid documentation build error
@@ -126,6 +132,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.symm_mem_comm: SymmMemCommunicator | None = None
         self.fi_ar_comm: FlashInferAllReduce | None = None
         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
+        self.roce_oneshot_comm = None
         self.aiter_ar_comm: AiterCustomAllreduce | None = None
         self.use_aiter_ag_rs: bool = False
         self.use_aiter_tp_all_gather: bool = False
@@ -162,6 +169,16 @@ class CudaCommunicator(DeviceCommunicatorBase):
             self.fi_pcie_ipc_ar_comm = FlashInferPcieIpcAllReduce(
                 group=self.device_group,
                 tune_group=self.cpu_group,
+                device=self.device,
+            )
+
+        if self.use_roce_oneshot_allreduce and self.world_size > 1:
+            from vllm.distributed.device_communicators.roce_oneshot_all_reduce import (
+                RoceOneshotCommunicator,
+            )
+
+            self.roce_oneshot_comm = RoceOneshotCommunicator(
+                group=self.cpu_group,
                 device=self.device,
             )
 
@@ -359,6 +376,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             "QUICK_REDUCE",
             "AITER_CUSTOM",
             "CUSTOM",
+            "ROCE_ONESHOT",
             "SYMM_MEM",
             "PYNCCL",
         ]
@@ -404,6 +422,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             enabled_ar_backends.append("AITER_CUSTOM")
         if self.ca_comm is not None and not self.ca_comm.disabled:
             enabled_ar_backends.append("CUSTOM")
+        if self.roce_oneshot_comm is not None and not self.roce_oneshot_comm.disabled:
+            enabled_ar_backends.append("ROCE_ONESHOT")
         if self.symm_mem_comm is not None and not self.symm_mem_comm.disabled:
             enabled_ar_backends.append("SYMM_MEM")
         if self.pynccl_comm is not None and not self.pynccl_comm.disabled:
@@ -476,6 +496,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out = ca_comm.custom_all_reduce(input_)
             assert out is not None
             return out
+        roce_oneshot_comm = self.roce_oneshot_comm
+        if (
+            roce_oneshot_comm is not None
+            and not roce_oneshot_comm.disabled
+            and roce_oneshot_comm.should_all_reduce(input_)
+        ):
+            return roce_oneshot_comm.all_reduce(input_)
         if (
             envs.VLLM_BATCH_INVARIANT
             and current_platform.is_cuda_alike()
@@ -560,6 +587,14 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if dim == 0 and should_nccl_symm_mem_ag_rs():
             return self._all_gather_symm_mem(input_.contiguous())
 
+        roce_oneshot_comm = self.roce_oneshot_comm
+        if (
+            roce_oneshot_comm is not None
+            and not roce_oneshot_comm.disabled
+            and roce_oneshot_comm.should_all_gather(input_, dim=dim)
+        ):
+            return roce_oneshot_comm.all_gather(input_, dim=dim)
+
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
             return super().all_gather(input_, dim)
@@ -632,6 +667,14 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if dim < 0:
             # Convert negative dim to positive.
             dim += input_.dim()
+
+        roce_oneshot_comm = self.roce_oneshot_comm
+        if (
+            roce_oneshot_comm is not None
+            and not roce_oneshot_comm.disabled
+            and roce_oneshot_comm.should_reduce_scatter(input_, dim=dim)
+        ):
+            return roce_oneshot_comm.reduce_scatter(input_, dim=dim)
 
         # Note: This will produce an incorrect answer if we don't make
         # the input_tensor contiguous. Possible bug in reduce_scatter_tensor?
@@ -958,6 +1001,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.fi_pcie_ipc_ar_comm is not None:
             self.fi_pcie_ipc_ar_comm.destroy()
             self.fi_pcie_ipc_ar_comm = None
+        if self.roce_oneshot_comm is not None:
+            self.roce_oneshot_comm.destroy()
+            self.roce_oneshot_comm = None
         if self.all2all_manager is not None:
             self.all2all_manager.destroy()
             self.all2all_manager = None  # type: ignore[assignment]
