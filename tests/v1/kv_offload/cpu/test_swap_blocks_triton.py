@@ -58,6 +58,10 @@ def test_triton_swap_packed_partial_batch_across_streams():
             swap_blocks_batch(
                 packed[0, :n], packed[1, :n], packed[2, :n], bytes_per_chunk=8192
             )
+        # Drop and immediately allocate a same-sized pinned tensor before sync
+        # to verify the pinned allocator holds the previous block until copied.
+        del packed
+        torch.zeros((3, cap), dtype=torch.int64, pin_memory=True)
         pairs.append((src, dst))
 
     torch.accelerator.synchronize()

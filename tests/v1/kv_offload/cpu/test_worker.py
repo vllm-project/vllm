@@ -1654,34 +1654,25 @@ def test_cuda_swap_blocks_batch_routes_large_coalesced_runs_to_dma(
 def test_cuda_swap_blocks_batch_packs_descriptors_and_reuses_stream_buffer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Packed (3, cap) descriptors from TorchCopyEngine use a single
-    cudaMemcpy2DAsync into a per-stream staging buffer, while separate tensors
-    fall back to a single stacked copy and distinct streams stay isolated."""
+    """Packed (3, cap) descriptors from TorchCopyEngine stage via a single
+    contiguous copy_ over the shared backing storage into a per-stream buffer,
+    while separate tensors or oversized slack batches fall back to a stacked
+    copy and distinct streams stay isolated."""
     monkeypatch.setattr("vllm.v1.kv_offload.cpu.engines.torch.PIN_MEMORY", False)
     monkeypatch.setattr(cuda_module, "_descriptor_buffers", cuda_module.OrderedDict())
 
-    memcpy_calls: list[tuple[int, int, int, int, int, int, int, int]] = []
     launches: list[tuple[tuple[int, ...], torch.Tensor, int, int, dict]] = []
+    stack_calls = 0
+    real_stack = torch.stack
 
-    def fake_memcpy_2d(dst, dpitch, src, spitch, width, height, kind, stream_ptr):
-        memcpy_calls.append(
-            (
-                dst.value,
-                dpitch,
-                src.value,
-                spitch,
-                width,
-                height,
-                kind,
-                stream_ptr.value,
-            )
-        )
-        return 0
+    def counting_stack(tensors, *args, **kwargs):
+        nonlocal stack_calls
+        stack_calls += 1
+        return real_stack(tensors, *args, **kwargs)
 
     class FakeStream:
         def __init__(self, handle: int) -> None:
             self.device = torch.device("cpu")
-            self.device_index = 0
             self.cuda_stream = handle
 
     class FakeKernel:
@@ -1693,9 +1684,7 @@ def test_cuda_swap_blocks_batch_packs_descriptors_and_reuses_stream_buffer(
 
     active_stream = FakeStream(101)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: active_stream)
-    monkeypatch.setattr(
-        cuda_module, "_get_cuda_memcpy_2d_async", lambda: fake_memcpy_2d
-    )
+    monkeypatch.setattr(torch, "stack", counting_stack)
     monkeypatch.setattr(cuda_module, "_swap_blocks_kernel", FakeKernel())
 
     engine = TorchCopyEngine(
@@ -1710,47 +1699,52 @@ def test_cuda_swap_blocks_batch_packs_descriptors_and_reuses_stream_buffer(
     dst[:n].copy_(torch.arange(200, 200 + n, dtype=torch.int64))
     sizes[:n].fill_(4096)
 
-    # 1. Partial packed batch uses single cudaMemcpy2DAsync with cap*8 source pitch.
+    # 1. Partial packed batch copies directly from shared storage without stack.
     cuda_module.swap_blocks_batch(src[:n], dst[:n], sizes[:n], bytes_per_chunk=4096)
-    assert len(memcpy_calls) == 1
-    dst_ptr, dpitch, src_ptr, spitch, width, height, kind, stream_ptr = memcpy_calls[0]
-    assert (dpitch, src_ptr, spitch, width, height, kind, stream_ptr) == (
-        n * 8,
-        src.data_ptr(),
-        cap * 8,
-        n * 8,
-        3,
-        cuda_module._CUDA_MEMCPY_HOST_TO_DEVICE,
-        101,
-    )
-    assert launches[-1][0] == (cuda_module.NUM_SMS,)
-    assert launches[-1][1].data_ptr() == dst_ptr
-    assert launches[-1][2:4] == (n, n)
-    assert launches[-1][4] == {
-        "BYTES_PER_CHUNK": 4096,
-        "num_warps": cuda_module.NUM_WARPS,
-    }
+    assert stack_calls == 0
+    grid, staged, stride_meta, n_jobs, kwargs = launches[-1]
+    dst_ptr = staged.data_ptr()
+    assert grid == (cuda_module.NUM_SMS,)
+    assert (stride_meta, n_jobs) == (cap, n)
+    assert kwargs == {"BYTES_PER_CHUNK": 4096}
+    assert torch.equal(staged[0, :n], src[:n])
+    assert torch.equal(staged[1, :n], dst[:n])
+    assert torch.equal(staged[2, :n], sizes[:n])
 
-    # 2. Second call on same stream with n <= cap reuses the exact same device buffer.
+    # 2. Second call on same stream reuses the exact same staging buffer.
     cuda_module.swap_blocks_batch(src[:n], dst[:n], sizes[:n], bytes_per_chunk=4096)
-    assert memcpy_calls[1][0] == dst_ptr
+    assert stack_calls == 0
+    assert launches[-1][1].data_ptr() == dst_ptr
 
     # 3. Different stream gets its own isolated staging buffer.
     active_stream = FakeStream(202)
     cuda_module.swap_blocks_batch(src[:n], dst[:n], sizes[:n], bytes_per_chunk=4096)
-    assert memcpy_calls[2][0] != dst_ptr
-    assert memcpy_calls[2][7] == 202
+    assert launches[-1][1].data_ptr() != dst_ptr
 
     # 4. Separate (unpacked) tensors fall back to a stacked copy.
     sep_src = src[:n].clone()
     sep_dst = dst[:n].clone()
     sep_sizes = sizes[:n].clone()
     cuda_module.swap_blocks_batch(sep_src, sep_dst, sep_sizes, bytes_per_chunk=4096)
-    assert len(memcpy_calls) == 3
+    assert stack_calls == 1
     staged = launches[-1][1]
+    assert launches[-1][2:4] == (n, n)
     assert torch.equal(staged[0], sep_src)
     assert torch.equal(staged[1], sep_dst)
     assert torch.equal(staged[2], sep_sizes)
+
+    # 5. Oversized pooled batch slack falls back to stack to avoid copying
+    # a mostly empty tail.
+    huge_batch = engine.new_batch(cuda_module._MAX_PACKED_STRIDE_SLACK + 64)
+    h_src, h_dst, h_sizes = huge_batch.payload
+    h_src[:n].copy_(sep_src)
+    h_dst[:n].copy_(sep_dst)
+    h_sizes[:n].copy_(sep_sizes)
+    cuda_module.swap_blocks_batch(
+        h_src[:n], h_dst[:n], h_sizes[:n], bytes_per_chunk=4096
+    )
+    assert stack_calls == 2
+    assert launches[-1][2:4] == (n, n)
 
 
 def test_async_init_load_splits_across_deferred_registrations(

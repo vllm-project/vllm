@@ -31,22 +31,19 @@ logger = init_logger(__name__)
 # Triton fast path constants, tuned empirically on H100 (PCIe Gen5):
 #   NUM_SMS         - smallest SM slice within 5% of peak bandwidth at the
 #                     8-32 KB block sizes that matter in practice
-#   NUM_WARPS       - 8 warps keeps non-power-of-two pages (e.g. 9 KiB MLA FP8)
-#                     saturated across tail iterations without hurting aligned
-#                     page sizes
 #   THRESHOLD_BYTES - max payload per descriptor where Triton beats DMA; above
 #                     this the C++ cuMemcpyBatchAsync path takes the lead
 #   MIN_N           - minimum batch size where Triton's per-launch cost is
 #                     amortized; below this DMA wins
 NUM_SMS = 12
-NUM_WARPS = 8
 THRESHOLD_BYTES = 28 * 1024
 MIN_N = 16
 
-_CUDA_MEMCPY_HOST_TO_DEVICE = 1
 _MAX_CACHED_STREAMS = 64
-# Per-(device, stream) device staging buffer holding packed (3, n) descriptors
-# so each Triton launch reuses one device allocation and one H2D copy.
+_MAX_PACKED_STRIDE_SLACK = 512
+# Per-(device, stream) device staging buffer holding packed (3, stride)
+# descriptors so each Triton launch reuses one device allocation and one H2D
+# copy.
 _descriptor_buffers: OrderedDict[tuple[torch.device, int], torch.Tensor] = OrderedDict()
 
 
@@ -80,62 +77,55 @@ def _total_bytes(sizes: torch.Tensor) -> int:
     return int(sizes.sum().item())
 
 
-def _packed_row_stride_bytes(
+def _packed_cpu_view(
     src_addrs: torch.Tensor,
     dst_addrs: torch.Tensor,
     sizes: torch.Tensor,
     n: int,
-) -> int | None:
-    """Return row pitch in bytes if the three 1D CPU int64 tensors are rows of
-    a single `(3, capacity)` backing buffer (as created by `TorchCopyEngine`)."""
+) -> torch.Tensor | None:
+    """Return a contiguous `(3, row_stride)` view over the shared CPU backing
+    storage created by `TorchCopyEngine.new_batch`, or None when the three
+    inputs cannot be copied directly as one contiguous block."""
     if not (
         src_addrs.device.type == "cpu"
         and dst_addrs.device.type == "cpu"
         and sizes.device.type == "cpu"
-        and src_addrs.dtype == torch.int64
-        and dst_addrs.dtype == torch.int64
-        and sizes.dtype == torch.int64
+        and src_addrs.dtype == dst_addrs.dtype == sizes.dtype == torch.int64
         and src_addrs.is_contiguous()
         and dst_addrs.is_contiguous()
         and sizes.is_contiguous()
-        and src_addrs.untyped_storage().data_ptr()
-        == dst_addrs.untyped_storage().data_ptr()
-        == sizes.untyped_storage().data_ptr()
+    ):
+        return None
+    storage = src_addrs.untyped_storage()
+    storage_ptr = storage.data_ptr()
+    if (
+        dst_addrs.untyped_storage().data_ptr() != storage_ptr
+        or sizes.untyped_storage().data_ptr() != storage_ptr
     ):
         return None
     src_ptr = src_addrs.data_ptr()
     dst_ptr = dst_addrs.data_ptr()
-    stride = dst_ptr - src_ptr
-    if stride >= n * 8 and sizes.data_ptr() - dst_ptr == stride:
-        return stride
-    return None
-
-
-@functools.cache
-def _get_cuda_memcpy_2d_async() -> Callable[..., int] | None:
-    cudart = _load_cudart()
-    if cudart is None:
+    stride_bytes = dst_ptr - src_ptr
+    if (
+        stride_bytes < n * 8
+        or stride_bytes % 8 != 0
+        or sizes.data_ptr() - dst_ptr != stride_bytes
+    ):
         return None
-    fn = getattr(cudart.lib, "cudaMemcpy2DAsync", None)
-    if fn is None:
+    row_stride = stride_bytes // 8
+    # Avoid copying a mostly empty tail when a pooled batch grew much larger
+    # than the current transfer.
+    if row_stride > max(2 * n, _MAX_PACKED_STRIDE_SLACK):
         return None
-    fn.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_size_t,
-        ctypes.c_void_p,
-        ctypes.c_size_t,
-        ctypes.c_size_t,
-        ctypes.c_size_t,
-        ctypes.c_int,
-        ctypes.c_void_p,
-    ]
-    fn.restype = ctypes.c_int
-    return fn
+    offset = src_addrs.storage_offset()
+    if (offset + 3 * row_stride) * 8 > storage.nbytes():
+        return None
+    return src_addrs.as_strided((3, row_stride), (row_stride, 1), offset)
 
 
-def _get_descriptor_buffer(n: int, stream: torch.cuda.Stream) -> torch.Tensor:
+def _get_descriptor_buffer(cols: int, stream: torch.cuda.Stream) -> torch.Tensor:
     key = (stream.device, stream.cuda_stream)
-    needed = 3 * n
+    needed = 3 * cols
     buf = _descriptor_buffers.get(key)
     if buf is None or buf.numel() < needed:
         cap = max(needed, 0 if buf is None else buf.numel() * 2)
@@ -147,7 +137,7 @@ def _get_descriptor_buffer(n: int, stream: torch.cuda.Stream) -> torch.Tensor:
             _descriptor_buffers.popitem(last=False)
     elif len(_descriptor_buffers) > 1:
         _descriptor_buffers.move_to_end(key)
-    return buf[:needed].view(3, n)
+    return buf[:needed].view(3, cols)
 
 
 def _stage_descriptors(
@@ -156,28 +146,19 @@ def _stage_descriptors(
     sizes: torch.Tensor,
     n: int,
     stream: torch.cuda.Stream,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, int]:
+    packed_cpu = _packed_cpu_view(src_addrs, dst_addrs, sizes, n)
+    if packed_cpu is not None:
+        row_stride = packed_cpu.shape[1]
+        packed_gpu = _get_descriptor_buffer(row_stride, stream)
+        # Going through copy_(non_blocking=True) lets PyTorch's
+        # CachingHostAllocator hold the pinned storage until the stream copy
+        # completes, even if the caller drops the input tensors right away.
+        packed_gpu.copy_(packed_cpu, non_blocking=True)
+        return packed_gpu, row_stride
     packed_gpu = _get_descriptor_buffer(n, stream)
-    row_stride = _packed_row_stride_bytes(src_addrs, dst_addrs, sizes, n)
-    if row_stride is not None:
-        memcpy_2d = _get_cuda_memcpy_2d_async()
-        if memcpy_2d is not None:
-            width = n * 8
-            rc = memcpy_2d(
-                ctypes.c_void_p(packed_gpu.data_ptr()),
-                width,
-                ctypes.c_void_p(src_addrs.data_ptr()),
-                row_stride,
-                width,
-                3,
-                _CUDA_MEMCPY_HOST_TO_DEVICE,
-                ctypes.c_void_p(stream.cuda_stream),
-            )
-            if rc != 0:
-                _get_cudart().CUDART_CHECK(rc)
-            return packed_gpu
     packed_gpu.copy_(torch.stack((src_addrs, dst_addrs, sizes)), non_blocking=True)
-    return packed_gpu
+    return packed_gpu, n
 
 
 def swap_blocks_batch(
@@ -204,13 +185,12 @@ def swap_blocks_batch(
         )
         return
     stream = torch.cuda.current_stream()
-    packed_gpu = _stage_descriptors(src_addrs, dst_addrs, sizes, n, stream)
+    packed_gpu, row_stride = _stage_descriptors(src_addrs, dst_addrs, sizes, n, stream)
     _swap_blocks_kernel[(min(NUM_SMS, n),)](
         packed_gpu,
-        n,
+        row_stride,
         n,
         BYTES_PER_CHUNK=bytes_per_chunk,
-        num_warps=NUM_WARPS,
     )
 
 
