@@ -204,6 +204,7 @@ class InklingAttention(nn.Module, AttentionLayerBase):
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_dim,
             dtype=self.kv_cache_torch_dtype,
+            cache_dtype_str=self.kv_cache_dtype,
         )
         if self.is_local:
             assert self.local_extent is not None

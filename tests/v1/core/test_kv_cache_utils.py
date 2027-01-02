@@ -2698,3 +2698,54 @@ def test_null_head_len():
         assert null_head_len(table) == expected
     blocks = KVCacheBlocks(([null] * 4 + real, [null] + real[:1] + [null]))
     assert blocks.get_unhashed_block_ids_all_groups() == [[1, 2, 3], [1]]
+
+
+def test_attention_spec_cache_dtype_str():
+    """AttentionSpec carries cache_dtype_str (default None) and keeps
+    storage-identical quantized formats distinguishable across copies and groups."""
+    default_spec = AttentionSpec(
+        block_size=16, num_kv_heads=8, head_size=64, dtype=torch.bfloat16
+    )
+    assert default_spec.cache_dtype_str is None
+
+    e4m3 = AttentionSpec(
+        block_size=16,
+        num_kv_heads=8,
+        head_size=64,
+        dtype=torch.uint8,
+        cache_dtype_str="fp8_e4m3",
+    )
+    e5m2 = AttentionSpec(
+        block_size=16,
+        num_kv_heads=8,
+        head_size=64,
+        dtype=torch.uint8,
+        cache_dtype_str="fp8_e5m2",
+    )
+    assert e4m3.cache_dtype_str == "fp8_e4m3"
+    assert e5m2.cache_dtype_str == "fp8_e5m2"
+    assert e4m3 != e5m2
+    assert e4m3.copy_with_new_block_size(32).cache_dtype_str == "fp8_e4m3"
+
+    mla = MLAAttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.uint8,
+        cache_dtype_str="fp8_ds_mla",
+    )
+    assert mla.cache_dtype_str == "fp8_ds_mla"
+    assert (
+        MLAAttentionSpec(
+            block_size=16, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
+        ).cache_dtype_str
+        is None
+    )
+
+    group = KVCacheGroup.from_layers({"l0": full_layer(e4m3), "l1": full_layer(e5m2)})
+    l0_spec = group.kv_cache_specs["l0"]
+    l1_spec = group.kv_cache_specs["l1"]
+    assert isinstance(l0_spec, AttentionSpec)
+    assert isinstance(l1_spec, AttentionSpec)
+    assert l0_spec.cache_dtype_str == "fp8_e4m3"
+    assert l1_spec.cache_dtype_str == "fp8_e5m2"

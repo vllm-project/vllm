@@ -105,6 +105,7 @@ def _kv_cache_layer_config(
         dtype=kv_cache_dtype_str_to_dtype(
             vllm_config.cache_config.cache_dtype, vllm_config.model_config
         ),
+        cache_dtype_str=vllm_config.cache_config.cache_dtype,
     )
     if sliding_window is not None:
         return SlidingWindowManager.layer_config(spec, sliding_window=sliding_window)

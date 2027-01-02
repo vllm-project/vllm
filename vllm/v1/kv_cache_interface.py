@@ -609,6 +609,7 @@ class AttentionSpec(KVCacheSpec):
     dtype: torch.dtype
     head_size_v: int = None  # type: ignore[assignment]
     kv_quant_mode: KVQuantMode = KVQuantMode.NONE
+    cache_dtype_str: str | None = None
     num_head_slots: int | None = None
     """H of the logical `[B, H, N, C]` page when packing diverges from one
     slot per KV head. None means one slot per KV head. Published by the backend.
@@ -662,8 +663,6 @@ class AttentionSpec(KVCacheSpec):
 
 @dataclass(frozen=True, kw_only=True)
 class MLAAttentionSpec(AttentionSpec):
-    # TODO(Lucas/Chen): less hacky way to do this
-    cache_dtype_str: str | None = None
     # DeepseekV4 only fields. Non-DeepseekV4 MLA models leave these at defaults.
     alignment: int | None = None  # Default to None for no padding.
     model_version: str | None = None

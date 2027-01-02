@@ -111,7 +111,10 @@ class OffloadingGroupConfig:
 class OffloadingModelConfig:
     # Model identifier (e.g. HuggingFace model path).
     name: str
-    # KV cache data type (e.g. "float16").
+    # Opaque KV cache dtype identity derived from the offloaded layer specs
+    # (e.g. "float16" for uniform caches, or a canonical per-layer encoding
+    # for mixed layouts). Used for storage namespace isolation and P2P
+    # compatibility, not parsed as a torch.dtype.
     dtype: str
     # Longest request the engine accepts, in tokens. 0 when not known.
     max_model_len: int = 0

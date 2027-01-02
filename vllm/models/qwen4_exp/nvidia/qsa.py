@@ -794,6 +794,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             head_size_v=self.head_dim,
             dtype=self.kv_cache_torch_dtype,
             kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
+            cache_dtype_str=self.kv_cache_dtype,
             cache_role=SparseCacheRole.SPARSE,
             topk_buffer_width=(self.block_topk + 1) * compress_ratio,
             is_index_group_leader=True,

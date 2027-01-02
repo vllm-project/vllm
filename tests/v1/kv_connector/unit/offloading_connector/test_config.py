@@ -26,6 +26,7 @@ from tests.v1.kv_connector.unit.utils import (
 )
 from vllm.config import (
     AuxOutputConfig,
+    CacheConfig,
     KVTransferConfig,
     ParallelConfig,
     ParallelGroup,
@@ -69,6 +70,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayout,
     KVCacheSpec,
     KVCacheTensor,
+    KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
@@ -1247,21 +1249,388 @@ def test_model_dtype_identity_uses_normalized_spec_dtype():
 def test_model_dtype_identity_resolves_auto_spec_dtype(model_dtype, expected):
     """A spec carrying the literal "auto" must not become the identity: FP16
     and BF16 deployments would otherwise share one namespace."""
-    kv_cache_config = _make_mla_kv_cache_config(cache_dtype_str="auto")
+    kv_cache_config = _make_mla_kv_cache_config(
+        dtype=model_dtype, cache_dtype_str="auto"
+    )
     config = _make_vllm_config()
     config.cache_config.cache_dtype = "auto"
     config.model_config.dtype = model_dtype
     assert build_offloading_config(config, kv_cache_config).model.dtype == expected
 
 
-def test_model_dtype_identity_keeps_knob_without_spec_dtype_str():
-    """Plain specs carry no dtype string: the cache_dtype knob stands."""
+def test_model_dtype_identity_resolves_per_layer_auto_draft_dtype():
+    """A layer with cache_dtype_str='auto' resolves from its own spec.dtype,
+    not target model_config.dtype (e.g. BF16 DFlash draft beside FP16 target)."""
+    target_fp16 = replace(
+        _full_attention_spec(), dtype=torch.float16, cache_dtype_str="auto"
+    )
+    draft_bf16 = replace(
+        _full_attention_spec(), dtype=torch.bfloat16, cache_dtype_str="auto"
+    )
+    mixed = make_kv_cache_group_from_specs({"target": target_fp16, "draft": draft_bf16})
+    same = make_kv_cache_group_from_specs({"target": target_fp16, "draft": target_fp16})
+    d_mixed, p_mixed = _dtype_and_path([mixed], "auto", model_dtype=torch.float16)
+    d_same, p_same = _dtype_and_path([same], "auto", model_dtype=torch.float16)
+    assert d_mixed == '{"draft":"bfloat16","target":"float16"}'
+    assert d_same == "float16"
+    assert p_mixed != p_same
+
+
+def test_model_dtype_identity_ignores_knob_without_spec_dtype_str():
+    """Specs without cache_dtype_str derive identity from spec dtype/quant mode,
+    never from the mutable cache_config.cache_dtype knob."""
     config = _make_vllm_config()
     config.cache_config.cache_dtype = "fp8"
     assert (
         build_offloading_config(config, _make_mla_kv_cache_config()).model.dtype
-        == "fp8"
+        == "float32"
     )
+    quant_spec = replace(
+        _full_attention_spec(),
+        dtype=torch.uint8,
+        kv_quant_mode=KVQuantMode.FP8_PER_TENSOR,
+    )
+    assert _dtype_and_path([_uniform_group(quant_spec)], "fp8_e5m2")[0] == (
+        "uint8:fp8_per_tensor"
+    )
+    assert _dtype_and_path(
+        [_uniform_group(replace(quant_spec, cache_dtype_str="auto"))], "auto"
+    )[0] == ("uint8:fp8_per_tensor")
+
+
+_BF16_ATTN = replace(
+    _full_attention_spec(), dtype=torch.bfloat16, cache_dtype_str="auto"
+)
+_FP8_ATTN = replace(
+    _full_attention_spec(),
+    dtype=torch.uint8,
+    kv_quant_mode=KVQuantMode.FP8_PER_TENSOR,
+    cache_dtype_str="fp8",
+)
+_FP8_E4M3_ATTN = replace(_FP8_ATTN, cache_dtype_str="fp8_e4m3")
+_FP8_E5M2_ATTN = replace(_FP8_ATTN, cache_dtype_str="fp8_e5m2")
+_NVFP4_ATTN = replace(
+    _full_attention_spec(),
+    dtype=torch.uint8,
+    kv_quant_mode=KVQuantMode.NVFP4,
+    cache_dtype_str="nvfp4",
+)
+_NVFP4_4O6_ATTN = replace(_NVFP4_ATTN, cache_dtype_str="nvfp4_4over6")
+_MLA_U8 = _mla_spec(dtype=torch.uint8)
+_AUTO_MLA = replace(_mla_spec(dtype=torch.bfloat16), cache_dtype_str="auto")
+_FP8_MLA = replace(
+    _MLA_U8,
+    state_content_bytes=656,
+    cache_dtype_str="fp8_ds_mla",
+    cache_role=SparseCacheRole.SPARSE,
+)
+_NVFP4_MLA = replace(_MLA_U8, state_content_bytes=352, cache_dtype_str="nvfp4_ds_mla")
+_INDEXER_BF16 = replace(
+    _mla_spec(head_size=128, dtype=torch.bfloat16), cache_role=SparseCacheRole.INDEXER
+)
+_INDEXER_U8 = replace(_INDEXER_BF16, dtype=torch.uint8)
+
+
+def _dtype_and_path(
+    kv: KVCacheConfig | list[KVCacheGroup],
+    cache_dtype: str = "auto",
+    *,
+    use_mla: bool = False,
+    pp: int = 1,
+    worker_dtype: str | None = None,
+    model_dtype: torch.dtype = torch.bfloat16,
+) -> tuple[str, str]:
+    cfg = _make_vllm_config(use_mla=use_mla, pipeline_parallel_size=pp)
+    cfg.cache_config = CacheConfig(block_size=16, cache_dtype=cache_dtype)
+    if worker_dtype is not None:
+        cfg.cache_config.cache_dtype = worker_dtype
+    cfg.cache_config.kv_cache_layout = "LBNHC"
+    cfg.model_config.dtype = model_dtype
+    cfg.attention_config.hisparse_config = None
+    if isinstance(kv, list):
+        kv = as_single_stage(
+            KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=kv)
+        )
+    off = build_offloading_config(cfg, kv)
+    mapper = FileMapper.from_offloading_spec("/cache", MockOffloadingSpec(off))
+    return off.model.dtype, mapper.base_path
+
+
+def test_model_dtype_identity_mixed_mla_mp_and_pp_parity():
+    """Mixed MLA per-layer dtypes agree across mp, layer order, and PP stages
+    while isolating layouts with identical block byte sizes."""
+    mixed = _uniform_group(_NVFP4_MLA, _FP8_MLA)
+    reordered = make_kv_cache_group_from_specs({"l1": _FP8_MLA, "l0": _NVFP4_MLA})
+    swapped = _uniform_group(_FP8_MLA, _NVFP4_MLA)
+    unif = _uniform_group(_FP8_MLA, _FP8_MLA)
+    assert mixed.page_size_bytes == swapped.page_size_bytes
+
+    expected = '{"l0":"nvfp4_ds_mla","l1":"fp8_ds_mla"}'
+    s_d, s_p = _dtype_and_path([mixed], "fp8", use_mla=True)
+    w_d, w_p = _dtype_and_path([mixed], "fp8_ds_mla", use_mla=True)
+    r_d, _ = _dtype_and_path([reordered], "fp8_ds_mla", use_mla=True)
+    sw_d, sw_p = _dtype_and_path([swapped], "fp8_ds_mla", use_mla=True)
+    u_d, u_p = _dtype_and_path([unif], "fp8_ds_mla", use_mla=True)
+    assert s_d == w_d == r_d == expected and s_p == w_p
+    assert u_d == "fp8_ds_mla" and len({u_p, s_p, sw_p}) == 3 and sw_d != s_d
+
+    pp_sched = as_pipeline_stage(
+        KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[mixed]),
+        [mixed],
+        [["l0"], ["l1"]],
+    )
+    stages = make_stage_configs(pp_sched)
+    pp_res = [
+        _dtype_and_path(pp_sched, "fp8", use_mla=True, pp=2),
+        *(_dtype_and_path(s, "fp8_ds_mla", use_mla=True, pp=2) for s in stages),
+    ]
+    assert [d for d, _ in pp_res] == [expected] * 3
+    assert len({p for _, p in pp_res}) == 1
+
+
+@pytest.mark.parametrize(
+    ("specs", "same_group", "mla", "expected"),
+    [
+        ((_AUTO_MLA, _FP8_MLA), True, True, '{"l0":"bfloat16","l1":"fp8_ds_mla"}'),
+        ((_AUTO_MLA, _AUTO_MLA), True, True, "bfloat16"),
+        ((_FP8_MLA, _INDEXER_BF16), True, True, '{"l0":"fp8_ds_mla","l1":"bfloat16"}'),
+        ((_FP8_MLA, _MLA_U8), True, True, '{"l0":"fp8_ds_mla","l1":"uint8:512"}'),
+        ((_FP8_MLA, _BF16_ATTN), False, True, '{"l0":"fp8_ds_mla","l1":"bfloat16"}'),
+        ((_FP8_MLA, _FP8_ATTN), False, True, '{"l0":"fp8_ds_mla","l1":"fp8"}'),
+        ((_FP8_ATTN, _FP8_ATTN), True, False, "fp8"),
+        ((_BF16_ATTN, _FP8_ATTN), True, False, '{"l0":"bfloat16","l1":"fp8"}'),
+    ],
+    ids=[
+        "mla-skip",
+        "mla-all-skip",
+        "mla-idx",
+        "mla-dsv4-aux",
+        "gqa-bf16",
+        "gqa-fp8",
+        "ct",
+        "ct-skip",
+    ],
+)
+def test_model_dtype_identity_mp_parity(
+    specs: tuple[KVCacheSpec, ...], same_group: bool, mla: bool, expected: str
+):
+    """MLA and compressed-tensors worker rewrites keep mp scheduler/worker aligned."""
+    groups = [_uniform_group(*specs)] if same_group else _groups(*specs)
+    sched, worker = ("fp8", "fp8_ds_mla") if mla else ("auto", "fp8")
+    s_d, s_p = _dtype_and_path(groups, sched, use_mla=mla)
+    w_d, w_p = _dtype_and_path(groups, sched, use_mla=mla, worker_dtype=worker)
+    assert s_d == w_d == expected and s_p == w_p
+
+
+def test_model_dtype_identity_isolates_e4m3_e5m2_and_swa_recipes():
+    """Per-spec cache_dtype_str isolates e4m3/e5m2, skip layers, and SWA recipes
+    without reading CacheConfig knobs."""
+    cases = [
+        _dtype_and_path([_uniform_group(_FP8_ATTN, _FP8_ATTN)], "auto"),
+        _dtype_and_path([_uniform_group(_FP8_E4M3_ATTN, _FP8_E4M3_ATTN)], "auto"),
+        _dtype_and_path([_uniform_group(_FP8_E5M2_ATTN, _FP8_E5M2_ATTN)], "auto"),
+        _dtype_and_path([_uniform_group(_BF16_ATTN, _FP8_E4M3_ATTN)], "auto"),
+        _dtype_and_path([_uniform_group(_BF16_ATTN, _FP8_E5M2_ATTN)], "auto"),
+        _dtype_and_path([_uniform_group(_FP8_E4M3_ATTN, _BF16_ATTN)], "auto"),
+        _dtype_and_path([_uniform_group(_BF16_ATTN, _BF16_ATTN)], "fp8"),
+    ]
+    assert [d for d, _ in cases] == [
+        "fp8",
+        "fp8_e4m3",
+        "fp8_e5m2",
+        '{"l0":"bfloat16","l1":"fp8_e4m3"}',
+        '{"l0":"bfloat16","l1":"fp8_e5m2"}',
+        '{"l0":"fp8_e4m3","l1":"bfloat16"}',
+        "bfloat16",
+    ]
+    assert len({p for _, p in cases}) == len(cases)
+
+    full_nv = make_kv_cache_group(["f0"], _NVFP4_ATTN)
+    full_4o6 = make_kv_cache_group(["f0"], _NVFP4_4O6_ATTN)
+    swa_cases = [
+        _dtype_and_path([full_nv, _swa_group(["s0"], _NVFP4_ATTN)], "auto"),
+        _dtype_and_path([full_nv, _swa_group(["s0"], _FP8_ATTN)], "auto"),
+        _dtype_and_path([full_4o6, _swa_group(["s0"], _FP8_ATTN)], "auto"),
+        _dtype_and_path([_swa_group(["s0", "s1"], _FP8_ATTN)], "auto"),
+    ]
+    assert [d for d, _ in swa_cases] == [
+        "nvfp4",
+        '{"f0":"nvfp4","s0":"fp8"}',
+        '{"f0":"nvfp4_4over6","s0":"fp8"}',
+        "fp8",
+    ]
+    assert len({p for _, p in swa_cases}) == len(swa_cases)
+
+    # Order-invariance when mixing plain MLAAttentionSpec and AttentionSpec.
+    mla_bf16 = _mla_spec(dtype=torch.bfloat16)
+    assert (
+        _dtype_and_path(_groups(mla_bf16, _BF16_ATTN), "fp8")[0]
+        == _dtype_and_path(_groups(_BF16_ATTN, mla_bf16), "fp8")[0]
+        == "bfloat16"
+    )
+
+
+def test_model_dtype_identity_isolates_indexer_and_mamba_states():
+    """Indexer and offloaded Mamba state dtypes participate in the identity so
+    distinct indexer or SSM layouts never collide."""
+    d_idx_u8, p_idx_u8 = _dtype_and_path(
+        [_uniform_group(_FP8_MLA, _INDEXER_U8)], "fp8", use_mla=True
+    )
+    d_idx_bf16, p_idx_bf16 = _dtype_and_path(
+        [_uniform_group(_FP8_MLA, _INDEXER_BF16)], "fp8", use_mla=True
+    )
+    assert d_idx_u8 == '{"l0":"fp8_ds_mla","l1":"uint8:128"}'
+    assert d_idx_bf16 == '{"l0":"fp8_ds_mla","l1":"bfloat16"}'
+    assert p_idx_u8 != p_idx_bf16
+
+    # Packed uint8 indexers without cache_dtype_str (e.g. DeepSeek-V4 FP8
+    # head_size=132 vs MXFP4 head_size=68) stay isolated via byte width.
+    idx_fp8 = replace(
+        _mla_spec(head_size=132, dtype=torch.uint8), cache_role=SparseCacheRole.INDEXER
+    )
+    idx_mxfp4 = replace(
+        _mla_spec(head_size=68, dtype=torch.uint8), cache_role=SparseCacheRole.INDEXER
+    )
+    d_fp8, p_fp8 = _dtype_and_path(
+        [_uniform_group(_FP8_MLA, idx_fp8)], "fp8", use_mla=True
+    )
+    d_mxfp4, p_mxfp4 = _dtype_and_path(
+        [_uniform_group(_FP8_MLA, idx_mxfp4)], "fp8", use_mla=True
+    )
+    assert d_fp8 == '{"l0":"fp8_ds_mla","l1":"uint8:132"}'
+    assert d_mxfp4 == '{"l0":"fp8_ds_mla","l1":"uint8:68"}'
+    assert p_fp8 != p_mxfp4
+    d_u_fp8, p_u_fp8 = _dtype_and_path([make_kv_cache_group(["idx"], idx_fp8)])
+    d_u_mxfp4, p_u_mxfp4 = _dtype_and_path([make_kv_cache_group(["idx"], idx_mxfp4)])
+    assert (d_u_fp8, d_u_mxfp4) == ("uint8:132", "uint8:68")
+    assert p_u_fp8 != p_u_mxfp4
+
+    mamba_fp32 = MambaSpec(
+        block_size=16, shapes=((4, 4), (4, 8)), dtypes=(torch.bfloat16, torch.float32)
+    )
+    mamba_fp16 = replace(mamba_fp32, dtypes=(torch.bfloat16, torch.float16))
+    mamba_fp8 = MambaSpec(
+        block_size=16,
+        shapes=((4, 4), (4, 8), (4, 1)),
+        dtypes=(torch.bfloat16, torch.float8_e4m3fn, torch.float32),
+    )
+    attn_grp = make_kv_cache_group(["a0"], _FP8_ATTN)
+    mamba_cases = [
+        _dtype_and_path(
+            [attn_grp, make_kv_cache_group(["m0"], spec, MambaManager, _MAMBA_ALIGN)],
+            "fp8",
+        )
+        for spec in (mamba_fp32, mamba_fp16, mamba_fp8)
+    ]
+    assert [d for d, _ in mamba_cases] == [
+        '{"a0":"fp8","m0":"bfloat16,float32"}',
+        '{"a0":"fp8","m0":"bfloat16,float16"}',
+        '{"a0":"fp8","m0":"bfloat16,float8_e4m3fn,float32"}',
+    ]
+    assert len({p for _, p in mamba_cases}) == 3
+
+    pure_m1, p_m1 = _dtype_and_path(
+        [make_kv_cache_group(["m0", "m1"], mamba_fp32, MambaManager, _MAMBA_ALIGN)]
+    )
+    pure_m2, p_m2 = _dtype_and_path(
+        [make_kv_cache_group(["m0", "m1"], mamba_fp16, MambaManager, _MAMBA_ALIGN)]
+    )
+    assert (pure_m1, pure_m2) == ("bfloat16,float32", "bfloat16,float16")
+    assert p_m1 != p_m2
+
+
+@pytest.mark.parametrize("extra", ["circular-buffer", "non-transfer-mamba", "hidden"])
+def test_model_dtype_identity_ignores_non_offloaded_groups(extra: str):
+    """Groups excluded from offloading must not affect the offloaded identity."""
+    base = _groups(_FP8_ATTN)[0]
+    ring = replace(_full_attention_spec(), num_kv_heads=1, head_size_v=0)
+    ring_grp = make_kv_cache_group(["s"], ring, CircularBufferManager)
+    mamba_no_xfer = replace(_mamba_group(["m0"]), enable_kv_transfer=False)
+    hid_no_xfer = replace(
+        make_kv_cache_group(["h"], HiddenStateCacheSpec(**_HIDDEN_STATE_KWARGS)),
+        enable_kv_transfer=False,
+    )
+    groups = {
+        "circular-buffer": [base, ring_grp],
+        "non-transfer-mamba": [base, mamba_no_xfer],
+        "hidden": [base, hid_no_xfer],
+    }[extra]
+    assert _dtype_and_path(groups, "fp8")[0] == "fp8"
+
+
+def test_attention_get_kv_cache_config_populates_cache_dtype_str():
+    """Attention.get_kv_cache_config propagates cache_dtype_str for full and
+    sliding-window layers so identical uint8 storage dtypes stay isolated."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.attention.attention import Attention
+    from vllm.v1.attention.backend import AttentionType
+
+    backend = SimpleNamespace(
+        is_mla=lambda: False,
+        customize_spec=lambda spec: spec,
+        get_supported_kernel_block_sizes=lambda kv_cache_spec=None: [16],
+        get_supported_kernel_block_sizes_for_layers=lambda *_: [16],
+    )
+    vllm_cfg = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            block_size=16, skip_page_size_padded=None, mamba_page_size_padded=None
+        ),
+        speculative_config=None,
+    )
+
+    def _spec(cache_dtype: str, sliding_window: int | None) -> AttentionSpec:
+        layer = SimpleNamespace(
+            attn_type=AttentionType.DECODER,
+            kv_cache_dtype=cache_dtype,
+            kv_cache_torch_dtype=torch.uint8,
+            sliding_window=sliding_window,
+            attn_backend=backend,
+            num_kv_heads=4,
+            head_size=128,
+            head_size_v=128,
+            layer_name="layer.0",
+            is_draft_layer=False,
+        )
+        layer_cfg = Attention.get_kv_cache_config(cast(Any, layer), cast(Any, vllm_cfg))
+        assert layer_cfg is not None and isinstance(layer_cfg.spec, AttentionSpec)
+        return layer_cfg.spec
+
+    e4m3 = _spec("fp8_e4m3", None)
+    e5m2 = _spec("fp8_e5m2", None)
+    sw_fp8 = _spec("fp8", 128)
+    assert e4m3.dtype == e5m2.dtype == torch.uint8
+    assert e4m3.kv_quant_mode == e5m2.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
+    assert (e4m3.cache_dtype_str, e5m2.cache_dtype_str, sw_fp8.cache_dtype_str) == (
+        "fp8_e4m3",
+        "fp8_e5m2",
+        "fp8",
+    )
+
+    d_e4, p_e4 = _dtype_and_path([make_kv_cache_group(["l0"], e4m3)], "auto")
+    d_e5, p_e5 = _dtype_and_path([make_kv_cache_group(["l0"], e5m2)], "auto")
+    assert (d_e4, d_e5) == ("fp8_e4m3", "fp8_e5m2") and p_e4 != p_e5
+
+
+def test_model_dtype_identity_hisparse_uses_indexer():
+    """HiSparse offloads only the indexer group and derives dtype from it."""
+    dev_spec = HiSparsePageSpec(block_size=16, page_size=4096)
+    kv = as_single_stage(
+        KVCacheConfig(
+            num_blocks=4,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                make_kv_cache_group(["src"], _FP8_ATTN, host_resident=True),
+                make_kv_cache_group(
+                    ["idx"], _INDEXER_BF16, role=KVCacheGroupRole.HISPARSE_INDEXER
+                ),
+                make_kv_cache_group(["dev"], dev_spec, HiSparseDeviceManager),
+            ],
+            hisparse_host_num_blocks=4,
+        )
+    )
+    assert _dtype_and_path(kv, "fp8")[0] == "bfloat16"
+    assert _dtype_and_path(kv, "fp8_ds_mla", use_mla=True)[0] == "bfloat16"
 
 
 @pytest.mark.parametrize(

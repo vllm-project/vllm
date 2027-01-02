@@ -1054,6 +1054,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             head_size_v=self.head_dim,
             dtype=self.kv_cache_torch_dtype,
             kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
+            cache_dtype_str=self.kv_cache_dtype,
         )
         return FullAttentionManager.layer_config(spec)
 

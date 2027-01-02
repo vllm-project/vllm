@@ -2,8 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Translate vLLM KV cache metadata for native offloading backends."""
 
+import json
 from dataclasses import replace
 from typing import TYPE_CHECKING
+
+import torch
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     canonical_format_id,
@@ -21,7 +24,13 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroupRole, MambaSpec
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheGroupRole,
+    KVCacheSpec,
+    KVQuantMode,
+    MambaSpec,
+)
 from vllm.v1.kv_offload.config import (
     OffloadingCacheConfig,
     OffloadingConfig,
@@ -33,6 +42,8 @@ from vllm.v1.kv_offload.config import (
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from vllm.config import VllmConfig
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
@@ -140,6 +151,45 @@ def use_per_group_offload_layout(
             ].kv_cache_specs.values()
         )
     )
+
+
+def _resolve_offload_cache_dtype(
+    groups: "Sequence[KVCacheGroup]",
+) -> str:
+    """Derive an opaque KV cache dtype identity from the offloaded global groups.
+
+    Reads only the materialized layer specs, so mp scheduler, workers, and PP
+    stages agree while distinct attention, indexer, and Mamba layouts stay
+    isolated.
+    """
+
+    def _norm(dtype: object) -> str:
+        return str(dtype).removeprefix("torch.")
+
+    def _label(spec: KVCacheSpec) -> str:
+        if isinstance(spec, AttentionSpec):
+            if spec.cache_dtype_str and spec.cache_dtype_str != "auto":
+                return _norm(spec.cache_dtype_str)
+            dtype, mode = _norm(spec.dtype), spec.kv_quant_mode
+            if mode != KVQuantMode.NONE:
+                return f"{dtype}:{mode.name.lower()}"
+            if spec.dtype == torch.uint8:
+                return f"{dtype}:{spec.state_content_size_bytes}"
+            return dtype
+        if isinstance(spec, MambaSpec):
+            return ",".join(_norm(d) for d in spec.dtypes)
+        spec_dtype = getattr(spec, "dtype", None)
+        return _norm(spec_dtype) if spec_dtype is not None else type(spec).__name__
+
+    layer_dtypes = {
+        name: _label(spec)
+        for group in groups
+        for name, spec in group.kv_cache_specs.items()
+    }
+    unique_labels = set(layer_dtypes.values())
+    if len(unique_labels) == 1:
+        return unique_labels.pop()
+    return json.dumps(layer_dtypes, sort_keys=True, separators=(",", ":"))
 
 
 def build_offloading_config(
@@ -355,29 +405,8 @@ def build_offloading_config(
             canonical_kv_replicas = num_writers
 
     kv_events_config = vllm_config.kv_events_config
-    # MLA workers normalize cache_config.cache_dtype in place (e.g. fp8 ->
-    # fp8_ds_mla for sparse MLA) in the worker process, so with the mp executor
-    # the scheduler never sees the rewrite and the namespace identity splits on
-    # the executor choice. The KV cache specs travel from the workers and carry
-    # the normalized string in both modes; derive the identity from them when
-    # they agree, and keep the config knob otherwise.
-    resolved_cache_dtype = (
-        vllm_config.model_config.dtype
-        if vllm_config.cache_config.cache_dtype == "auto"
-        else vllm_config.cache_config.cache_dtype
-    )
-    # Normalize to the string shape the namespace identity uses, so a spec
-    # carrying the literal "auto" and a spec carrying the resolved spelling
-    # collapse into one identity instead of splitting on the keyword.
-    resolved_dtype_str = str(resolved_cache_dtype).removeprefix("torch.")
-    spec_cache_dtypes = {
-        resolved_dtype_str if cache_dtype_str == "auto" else cache_dtype_str
-        for group in kv_cache_config.kv_cache_groups
-        for spec in group.kv_cache_specs.values()
-        if (cache_dtype_str := getattr(spec, "cache_dtype_str", None))
-    }
-    cache_dtype = (
-        spec_cache_dtypes.pop() if len(spec_cache_dtypes) == 1 else resolved_dtype_str
+    cache_dtype = _resolve_offload_cache_dtype(
+        [global_groups[group_id] for group_id, _ in selected_groups]
     )
 
     default_num_blocks = None
@@ -406,7 +435,7 @@ def build_offloading_config(
         engine_id=engine_id,
         model=OffloadingModelConfig(
             name=vllm_config.model_config.model,
-            dtype=str(cache_dtype).removeprefix("torch."),
+            dtype=cache_dtype,
             max_model_len=vllm_config.model_config.max_model_len,
         ),
         cache=OffloadingCacheConfig(
