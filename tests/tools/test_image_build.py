@@ -107,6 +107,14 @@ def run_image_build(tmp_path: Path, tag: str, **env: str) -> tuple[int, list[str
             "test-ci-arm64",
             "",
         ),
+        # Likewise an older release candidate.
+        (
+            "R/repo:c1-torch-test-arm64",
+            {"TORCH_NIGHTLY": "1", "TORCH_CHANNEL": "test"},
+            "arm64.hcl",
+            "test-ci-arm64",
+            "",
+        ),
     ],
 )
 def test_cache_refs_per_image(tmp_path, tag, env, bake_file, target, cache_refs):
@@ -157,3 +165,65 @@ def test_kernel_map_skipped_for_arm64_image(tmp_path, cached):
     assert all("test-ci-arm64" in bake.split() for bake in bakes)
     assert not any("kernel-symbol-map" in call for call in calls)
     assert not any(call.startswith("upload") for call in calls)
+
+
+def run_cpu_image_build(
+    tmp_path: Path, arch: str = "x86", **env: str
+) -> tuple[int, list[str]]:
+    for path in ("docker", ".buildkite"):
+        (tmp_path / path).symlink_to(ROOT / path)
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    for name, script in [
+        ("docker", FAKE_DOCKER),
+        ("aws", "#!/bin/bash\n"),
+        ("buildkite-agent", "#!/bin/bash\n"),
+    ]:
+        (fake / name).write_text(script)
+        (fake / name).chmod(0o755)
+    calls = tmp_path / "calls"
+    calls.touch()
+    result = subprocess.run(
+        [
+            "bash",
+            str(ROOT / ".buildkite/image_build/image_build_cpu.sh"),
+            *("R", "repo", "c1", arch),
+        ],
+        cwd=tmp_path,
+        env={
+            "PATH": f"{fake}:{os.environ['PATH']}",
+            "CALLS": str(calls),
+            "BUILDKITE_PULL_REQUEST": "false",
+            "BUILDKITE_BRANCH": "main",
+            **env,
+        },
+        capture_output=True,
+        text=True,
+    )
+    return result.returncode, calls.read_text().splitlines()
+
+
+@pytest.mark.parametrize(
+    "arch, env, expected_tag, uses_cache",
+    [
+        ("x86", {}, "R/repo:c1-cpu", True),
+        ("x86", {"TORCH_NIGHTLY": "1"}, "R/repo:c1-torch-nightly-cpu", False),
+        (
+            "x86",
+            {"TORCH_NIGHTLY": "1", "TORCH_CHANNEL": "test"},
+            "R/repo:c1-torch-test-cpu",
+            False,
+        ),
+        ("arm64", {"TORCH_NIGHTLY": "1"}, "R/repo:c1-arm64-cpu", True),
+    ],
+)
+def test_cpu_image_build_skips_registry_cache_on_torch_lane(
+    tmp_path, arch, env, expected_tag, uses_cache
+):
+    status, calls = run_cpu_image_build(tmp_path, arch=arch, **env)
+    assert status == 0
+    [call] = calls
+    tokens = call.split()
+    assert expected_tag in tokens
+    assert ("--cache-from" in tokens) is uses_cache
+    assert ("--cache-to" in tokens) is uses_cache

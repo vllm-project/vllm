@@ -155,7 +155,7 @@ prepare_cache_tags() {
     TEST_CACHE_ECR="936637512419.dkr.ecr.us-east-1.amazonaws.com/vllm-ci-test-cache"
     MAIN_CACHE_ECR="936637512419.dkr.ecr.us-east-1.amazonaws.com/vllm-ci-postmerge-cache"
 
-    if [[ "${TAG_SUFFIX}" == "-torch-nightly-arm64" ]]; then
+    if [[ "${TAG_SUFFIX}" == -torch-nightly-arm64 || "${TAG_SUFFIX}" == -torch-test-arm64 ]]; then
         # A cache hit would keep an older torch nightly: build cold, as before.
         CACHE_TO="" CACHE_FROM="" CACHE_FROM_BASE_BRANCH="" CACHE_FROM_MAIN=""
         export CACHE_TO CACHE_FROM CACHE_FROM_BASE_BRANCH CACHE_FROM_MAIN
@@ -335,9 +335,9 @@ IMAGE_TAG_LATEST=${6:-} # only used for main branch, optional
 # (GH200/DGX Spark, arm64.hcl) images must not share one.
 TAG_SUFFIX="${IMAGE_TAG##*:"${BUILDKITE_COMMIT}"}"
 case "${TAG_SUFFIX}" in
-    "" | -torch-nightly | -arm64 | -torch-nightly-arm64) ;;
+    "" | -torch-nightly | -arm64 | -torch-nightly-arm64 | -torch-test | -torch-test-arm64) ;;
     *)
-        echo "Unexpected image tag ${IMAGE_TAG}: expected <repo>:${BUILDKITE_COMMIT}[-torch-nightly][-arm64]" >&2
+        echo "Unexpected image tag ${IMAGE_TAG}: expected <repo>:${BUILDKITE_COMMIT}[-torch-nightly|-torch-test][-arm64]" >&2
         exit 1
         ;;
 esac

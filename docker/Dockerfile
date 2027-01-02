@@ -286,6 +286,8 @@ ARG PYTORCH_CUDA_INDEX_BASE_URL
 
 # We can specify the standard or nightly build of PyTorch
 ARG PYTORCH_NIGHTLY
+# The index the PYTORCH_NIGHTLY lane installs torch from: nightly, or test (RCs)
+ARG PYTORCH_CHANNEL=nightly
 
 COPY tools/use_existing_torch.py tools/use_existing_torch.py
 COPY --from=requirement-pins /pins/rubin-prerelease.txt /tmp/vllm-requirements/rubin-prerelease.txt
@@ -300,7 +302,7 @@ RUN --mount=type=cache,target=/opt/uv/cache \
     elif [ "${PYTORCH_NIGHTLY}" = "1" ]; then \
         echo "Installing torch nightly..." \
         && uv pip install --python /opt/venv/bin/python3 torch torchaudio torchvision --pre \
-        --index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/nightly/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.'); \
+        --index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/${PYTORCH_CHANNEL}/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.'); \
     else \
         # uv searches --extra-index-url before --index-url, so the CUDA-specific
         # PyTorch index goes in --extra-index-url to be searched first. With
@@ -428,7 +430,7 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         && grep -i "^torch=" torch_lib_versions.txt > /tmp/torch-only.txt \
         && test -s /tmp/torch-only.txt \
         && uv pip install --python /opt/venv/bin/python3 -r /tmp/torch-only.txt --pre \
-        --index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/nightly/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.') \
+        --index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/${PYTORCH_CHANNEL}/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.') \
         && rm -f /tmp/torch-only.txt; \
     else \
         echo "Installing build requirements..." \
@@ -662,10 +664,10 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         && test -s torch_lib_versions.txt \
         && cat torch_lib_versions.txt >> requirements/test/cuda.in \
         && uv pip compile --generate-hashes requirements/test/cuda.in -o requirements/test/cuda.txt --index-strategy unsafe-best-match \
-        --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/nightly/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.') \
+        --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/${PYTORCH_CHANNEL}/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.') \
         && uv pip install --python /opt/venv/bin/python3 -r torch_lib_versions.txt --pre \
         -r requirements/dev.txt \
-        --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/nightly/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.'); \
+        --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/${PYTORCH_CHANNEL}/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.'); \
     else \
         echo "Installing dev requirements..." \
         && uv pip install --python /opt/venv/bin/python3 -r requirements/dev.txt \
@@ -998,6 +1000,8 @@ RUN apt-get update -y \
 
 # We can specify the standard or nightly build of PyTorch
 ARG PYTORCH_NIGHTLY
+# The index the PYTORCH_NIGHTLY lane installs torch from: nightly, or test (RCs)
+ARG PYTORCH_CHANNEL=nightly
 
 # Install hybrid test wheels offline. The test lock supplies their dependencies.
 RUN --mount=type=bind,from=hybrid-test-wheels,source=/wheels,target=/tmp/hybrid-test-wheels \
@@ -1026,10 +1030,10 @@ RUN --mount=type=cache,target=/opt/uv/cache \
             && test -s torch_lib_versions.txt \
             && cat torch_lib_versions.txt >> requirements/test/cuda.in \
             && uv pip compile --generate-hashes requirements/test/cuda.in -o requirements/test/cuda.txt --index-strategy unsafe-best-match \
-            --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/nightly/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.') \
+            --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/${PYTORCH_CHANNEL}/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.') \
             && uv pip install --system -r torch_lib_versions.txt --pre \
             -r requirements/dev.txt \
-            --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/nightly/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.'); \
+            --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/${PYTORCH_CHANNEL}/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.'); \
         else \
             echo "Installing dev requirements..." \
             && if [ "$TARGETPLATFORM" = "linux/arm64" ]; then \
@@ -1186,6 +1190,8 @@ ARG PIP_KEYRING_PROVIDER UV_KEYRING_PROVIDER
 
 # We can specify the standard or nightly build of PyTorch
 ARG PYTORCH_NIGHTLY
+# The index the PYTORCH_NIGHTLY lane installs torch from: nightly, or test (RCs)
+ARG PYTORCH_CHANNEL=nightly
 
 # Install DeepEP first so a new vLLM wheel can reuse this layer.
 COPY --from=extensions-build /tmp/ep_kernels_workspace/dist/wheels.sha256 /tmp/ep-kernels-wheels.sha256

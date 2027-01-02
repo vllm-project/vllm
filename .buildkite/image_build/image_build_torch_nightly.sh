@@ -14,6 +14,12 @@ REPO=$2
 BUILDKITE_COMMIT=$3
 BRANCH=$4
 IMAGE_TAG=$5
+# nightly, or test to build against the release candidate on the test index.
+TORCH_CHANNEL="${TORCH_CHANNEL:-nightly}"
+case "${TORCH_CHANNEL}" in
+  nightly | test) ;;
+  *) echo "Unknown TORCH_CHANNEL '${TORCH_CHANNEL}' (expected nightly or test)" >&2; exit 1 ;;
+esac
 
 # --- Arguments ---
 echo "--- :mag: Arguments"
@@ -22,6 +28,7 @@ echo "REPO: ${REPO}"
 echo "BUILDKITE_COMMIT: ${BUILDKITE_COMMIT}"
 echo "BRANCH: ${BRANCH}"
 echo "IMAGE_TAG: ${IMAGE_TAG}"
+echo "TORCH_CHANNEL: ${TORCH_CHANNEL}"
 
 # --- ECR login ---
 echo "--- :key: ECR login"
@@ -68,6 +75,7 @@ docker buildx build --file docker/Dockerfile \
   --build-arg buildkite_commit="$BUILDKITE_COMMIT" \
   --build-arg USE_SCCACHE=1 \
   --build-arg PYTORCH_NIGHTLY=1 \
+  --build-arg PYTORCH_CHANNEL="${TORCH_CHANNEL}" \
   --build-arg CUDA_VERSION="${NIGHTLY_CUDA_VERSION}" \
   --build-arg BUILD_BASE_IMAGE="${NIGHTLY_BUILD_BASE_IMAGE}" \
   --build-arg FINAL_BASE_IMAGE="${NIGHTLY_FINAL_BASE_IMAGE}" \

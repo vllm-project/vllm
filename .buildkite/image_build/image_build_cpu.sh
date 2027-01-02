@@ -17,11 +17,17 @@ case "${4:-x86}" in
     BUILD_ARGS=(--build-arg VLLM_CPU_X86=true --build-arg USE_SCCACHE=1)
     # When TORCH_NIGHTLY=1, build the CPU image against torch nightly and tag it
     # with the -torch-nightly-cpu suffix the test steps pull on the nightly lane.
-    # Its cache gets its own ref too: it resolves a different torch, so sharing
-    # one with the regular lane would have the two evict each other on every run.
+    # TORCH_CHANNEL=test builds against the release candidate instead, tagged
+    # -torch-test-cpu so it never reuses a nightly image of the same commit.
+    # Both build cold (no registry cache) so a cache hit never keeps an older
+    # nightly or release candidate.
     if [[ "${TORCH_NIGHTLY:-0}" == "1" ]]; then
-      SUFFIX="torch-nightly-cpu"
-      BUILD_ARGS+=(--build-arg PYTORCH_NIGHTLY=1)
+      case "${TORCH_CHANNEL:-nightly}" in
+        nightly) SUFFIX="torch-nightly-cpu" ;;
+        test) SUFFIX="torch-test-cpu" ;;
+        *) echo "Unknown TORCH_CHANNEL '${TORCH_CHANNEL}' (expected nightly or test)" >&2; exit 1 ;;
+      esac
+      BUILD_ARGS+=(--build-arg PYTORCH_NIGHTLY=1 --build-arg PYTORCH_CHANNEL="${TORCH_CHANNEL:-nightly}")
     fi
     ;;
   arm64)  # a native build, without the torch nightly lane
@@ -82,22 +88,30 @@ if docker manifest inspect "$IMAGE" >/dev/null 2>&1; then
 else
   echo "Image not found, proceeding with build..."
 
-  prepare_cache_tags
-  echo "--- :mag: Cache tags"
-  echo "CACHE_TO: ${CACHE_TO}"
-  echo "CACHE_FROM: ${CACHE_FROM}"
-  echo "CACHE_FROM_BASE_BRANCH: ${CACHE_FROM_BASE_BRANCH}"
-  echo "CACHE_FROM_MAIN: ${CACHE_FROM_MAIN}"
+  CACHE_ARGS=()
+  if [[ "${SUFFIX}" == "torch-nightly-cpu" || "${SUFFIX}" == "torch-test-cpu" ]]; then
+    # A cache hit would keep an older torch nightly or release candidate (and
+    # crcr-report reads torch.version.git_version from this image): build cold,
+    # matching the CUDA torch-nightly/test builds.
+    echo "--- :mag: Skipping registry cache for ${SUFFIX} (cold build)"
+  else
+    prepare_cache_tags
+    echo "--- :mag: Cache tags"
+    echo "CACHE_TO: ${CACHE_TO}"
+    echo "CACHE_FROM: ${CACHE_FROM}"
+    echo "CACHE_FROM_BASE_BRANCH: ${CACHE_FROM_BASE_BRANCH}"
+    echo "CACHE_FROM_MAIN: ${CACHE_FROM_MAIN}"
 
-  # dedupe cache-from refs so identical branch/main fallbacks aren't repeated
-  CACHE_FROM_ARGS=()
-  SEEN_REFS=""
-  for ref in "$CACHE_FROM" "$CACHE_FROM_BASE_BRANCH" "$CACHE_FROM_MAIN"; do
-    if [[ "$SEEN_REFS" != *"|${ref}|"* ]]; then
-      CACHE_FROM_ARGS+=(--cache-from "type=registry,ref=${ref}")
-      SEEN_REFS="${SEEN_REFS}|${ref}|"
-    fi
-  done
+    # dedupe cache-from refs so identical branch/main fallbacks aren't repeated
+    SEEN_REFS=""
+    for ref in "$CACHE_FROM" "$CACHE_FROM_BASE_BRANCH" "$CACHE_FROM_MAIN"; do
+      if [[ "$SEEN_REFS" != *"|${ref}|"* ]]; then
+        CACHE_ARGS+=(--cache-from "type=registry,ref=${ref}")
+        SEEN_REFS="${SEEN_REFS}|${ref}|"
+      fi
+    done
+    CACHE_ARGS+=(--cache-to "type=registry,ref=${CACHE_TO},mode=max,ignore-error=true")
+  fi
 
   echo "--- :docker: Setting up buildx"
   # network=host so the isolated docker-container builder can still reach the
@@ -116,8 +130,7 @@ else
     "${BUILD_ARGS[@]}" \
     --tag "$IMAGE" \
     --target vllm-test \
-    "${CACHE_FROM_ARGS[@]}" \
-    --cache-to "type=registry,ref=${CACHE_TO},mode=max,ignore-error=true" \
+    "${CACHE_ARGS[@]}" \
     --push \
     --progress plain .
 fi

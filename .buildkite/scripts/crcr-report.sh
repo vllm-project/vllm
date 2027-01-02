@@ -1,7 +1,9 @@
 #!/bin/bash
 # Report this build's per-job results to the PyTorch Cross-Repo CI Relay (CRCR).
 #
-# Only runs in the torch-nightly lane on main. CRCR's nightly path is a
+# Only runs in the torch-nightly lane on main. With TORCH_CHANNEL=test that lane
+# ran against a PyTorch release candidate, and the jobs are reported as a release
+# run of the candidate's tag instead of a nightly. CRCR's nightly path is a
 # self-report: unlike PR-triggered callbacks there is no upstream dispatch to
 # correlate with, so the relay accepts a single "completed" callback per job and
 # forwards it to HUD (hud.pytorch.org/crcr).
@@ -33,6 +35,30 @@ CALLBACK_URL="${CRCR_CALLBACK_URL:-}"
 if [[ -z "${CALLBACK_URL}" ]]; then
     echo "CRCR_CALLBACK_URL unset -- skipping report"
     exit 0
+fi
+
+# Resolved from this script's location so it works from any working directory.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# A release run names the torch commit that was tested, read from the installed
+# wheel (the test index may already hold a newer candidate than the one the
+# image was built with), and the release tag at that commit. Resolved before the
+# wait so a missing tag costs seconds, not the whole build.
+RELEASE_ARGS=()
+if [[ "${TORCH_CHANNEL:-nightly}" == "test" ]]; then
+    TORCH_SHA="$(python3 -c 'import torch; print(torch.version.git_version)' 2>/dev/null)"
+    if [[ ! "${TORCH_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+        echo "could not read the torch commit from the installed wheel -- skipping report"
+        exit 0
+    fi
+    RELEASE_TAG="$(python3 "${SCRIPT_DIR}/crcr_report.py" --resolve-release-tag "${TORCH_SHA}")" \
+        || RELEASE_TAG=""
+    if [[ -z "${RELEASE_TAG}" ]]; then
+        echo "no pytorch release tag points at ${TORCH_SHA} -- skipping report"
+        exit 0
+    fi
+    echo "release run: torch ${TORCH_SHA} (${RELEASE_TAG})"
+    RELEASE_ARGS=(--release-tag "${RELEASE_TAG}" --torch-sha "${TORCH_SHA}")
 fi
 
 # read_builds only. Needed because a job cannot see its siblings' outcomes:
@@ -218,9 +244,8 @@ done
 
 # One callback per job, matching HUD's per-job crcr_workflow_job schema.
 # delivery_id is synthetic: the nightly path has no upstream dispatch to borrow
-# one from, so build+job is used as the idempotency key.
-# Resolved from this script's location so it works from any working directory.
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# one from, so build+job is used as the idempotency key. A release run uses the
+# torch commit instead, as the relay requires.
 
 # Minted here, not before the poll loop: a Buildkite OIDC token defaults to a
 # five-minute lifetime and the loop above can run to the build-age deadline.
@@ -241,6 +266,7 @@ python3 "${SCRIPT_DIR}/crcr_report.py" \
     --build-json "${BUILD_JSON}" \
     --callback-url "${CALLBACK_URL}" \
     --oidc-token "${OIDC_TOKEN}" \
+    ${RELEASE_ARGS[@]+"${RELEASE_ARGS[@]}"} \
   || echo "crcr report failed -- continuing (reporting is best-effort)"
 
 exit 0
