@@ -154,8 +154,10 @@ pub enum DecodedTextEvent {
     /// The request has reached the point where prompt-scoped decoding metadata
     /// is ready.
     Start {
-        /// The actual prompt token IDs for this request.
+        /// The original prompt IDs, or empty for embedding prompts.
         prompt_token_ids: Arc<[u32]>,
+        /// The number of prompt positions, including embedding rows.
+        prompt_token_count: usize,
         /// Cache accounting from the first engine output.
         prompt_cache_usage: PromptCacheUsage,
         /// Once-only prompt logprobs metadata, when requested.
@@ -259,17 +261,16 @@ pub async fn decoded_text_event_stream(
 
         // If it's the first output, init states and yield `Start` event.
         if decoder.is_none() {
-            let prompt_token_id_logprobs = output
+            let info = output
                 .prompt_info
                 .as_mut()
-                .and_then(|info| info.prompt_token_id_logprobs.take());
-            let prompt_token_ids =
-                output.prompt_token_ids().expect("first llm output must carry prompt token ids");
-            prompt_token_count = prompt_token_ids.len();
+                .expect("first llm output must carry prompt metadata");
+            let prompt_token_ids = info.context.token_ids();
+            prompt_token_count = info.context.num_tokens();
 
             let dec = match text_tokenizer {
                 Some(tokenizer) => tokenizer.create_decode_stream(
-                    prompt_token_ids,
+                    info.context.decode_ids(),
                     decode_options.skip_special_tokens.unwrap_or(true),
                     decode_options.min_bytes_to_buffer(),
                 ),
@@ -278,15 +279,17 @@ pub async fn decoded_text_event_stream(
             decoder = Some(dec);
 
             y.yield_ok(DecodedTextEvent::Start {
-                prompt_token_ids: prompt_token_ids.clone(),
+                prompt_token_ids: prompt_token_ids.cloned().unwrap_or_default(),
+                prompt_token_count,
                 prompt_cache_usage,
-                prompt_logprobs: output
-                    .prompt_logprobs()
-                    .map(|logprobs| {
+                prompt_logprobs: prompt_token_ids
+                    .zip(info.prompt_logprobs.as_ref())
+                    .map(|(prompt_token_ids, logprobs)| {
                         decode_prompt_logprobs(text_tokenizer, prompt_token_ids, logprobs)
                     })
                     .transpose()?,
-                prompt_token_id_logprobs,
+                prompt_token_id_logprobs: prompt_token_ids
+                    .and_then(|_| info.prompt_token_id_logprobs.take()),
             })
             .await;
         };
@@ -540,7 +543,7 @@ mod tests {
     use vllm_engine_core_client::AbortCause;
     use vllm_engine_core_client::protocol::logprobs::{Logprobs, PositionLogprobs, TokenLogprob};
     use vllm_engine_core_client::protocol::output::{SpecDecodeOutputStats, SpecDecodeStep};
-    use vllm_llm::{GenerateOutput, SpecDecodeChunks};
+    use vllm_llm::{GenerateOutput, GeneratePromptInfo, PromptContext, SpecDecodeChunks};
     use vllm_tokenizer::test_utils::{PanickingTokenizer, TestTokenizer};
     use vllm_tokenizer::{TokenAnchor, TokenAttribution};
 
@@ -798,6 +801,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prompt_embeds_decode_with_suffix_but_do_not_return_it_as_prompt_ids() {
+        for (decode_suffix, expected) in [(Arc::from([]), "��"), (Arc::from([0xe4]), "你")] {
+            let output = GenerateOutput {
+                prompt_info: Some(Box::new(GeneratePromptInfo {
+                    context: PromptContext::Embeddings {
+                        num_tokens: 3,
+                        decode_suffix,
+                    },
+                    prompt_logprobs: None,
+                    prompt_token_id_logprobs: None,
+                })),
+                ..GenerateOutput::for_test(None, vec![0xbd, 0xa0], Some(FinishReason::Length))
+            };
+            let events = run_intermediate(vec![output], TextDecodeOptions::default()).await;
+            assert_matches!(
+                &events[0],
+                DecodedTextEvent::Start { prompt_token_count: 3, prompt_token_ids, .. }
+                    if prompt_token_ids.is_empty()
+            );
+            let collected =
+                stream::iter(events.into_iter().map(Ok)).collect_output().await.unwrap();
+            assert_eq!(collected.text, expected);
+            assert_eq!(collected.usage.prompt_token_count, 3);
+        }
+    }
+
+    #[tokio::test]
     async fn decoded_and_sampled_clocks_are_independent() {
         struct Case {
             name: &'static str,
@@ -828,6 +858,7 @@ mod tests {
                 ],
                 expected: vec![
                     DecodedTextEvent::Start {
+                        prompt_token_count: prompt.len(),
                         prompt_token_ids: Arc::clone(&prompt),
                         prompt_cache_usage: Default::default(),
                         prompt_logprobs: None,
@@ -879,6 +910,7 @@ mod tests {
                 )],
                 expected: vec![
                     DecodedTextEvent::Start {
+                        prompt_token_count: prompt.len(),
                         prompt_token_ids: Arc::clone(&prompt),
                         prompt_cache_usage: Default::default(),
                         prompt_logprobs: None,

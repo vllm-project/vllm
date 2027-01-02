@@ -82,12 +82,45 @@ impl InferenceServiceImpl {
 
         let mm_cache = self.state.chat.mm_cache_pins();
         let result = async {
+            let ready = if matches!(
+                proto_request.prompt,
+                Some(pb::generate_request::Prompt::PromptEmbeds(_))
+            ) {
+                if self.state.engine_core_llm().is_none() {
+                    return Err(Status::invalid_argument(
+                        "prompt_embeds requires a local engine core",
+                    ));
+                }
+                if !proto_request.media.is_empty() {
+                    return Err(Status::invalid_argument(
+                        "prompt_embeds: media is not supported",
+                    ));
+                }
+                self.state.engine_core_client().ready_responses()
+            } else {
+                Vec::new()
+            };
             let media = std::mem::take(&mut proto_request.media);
             let media_io_kwargs = proto_request.media_io_kwargs.take();
-            let mut text_request =
-                convert::to_text_request(proto_request, stream, &self.state.base_model_names())?;
+            let mut text_request = convert::to_text_request(
+                proto_request,
+                stream,
+                &self.state.base_model_names(),
+                &ready,
+            )?;
             text_request.arrival_time = Some(arrival_time);
             text_request.data_parallel_rank = data_parallel_rank;
+            if matches!(text_request.prompt, Prompt::Embeddings(_))
+                && (text_request.kv_hints.is_some()
+                    || text_request.sampling_params.vllm_xargs.as_ref().is_some_and(|args| {
+                        args.contains_key("kv_transfer_params")
+                            || args.contains_key("ec_transfer_params")
+                    }))
+            {
+                return Err(Status::invalid_argument(
+                    "prompt_embeds: KV or EC transfer parameters and KV hints are not supported",
+                ));
+            }
 
             if !lora_name.is_empty() {
                 if !self.state.llm().info().supports_lora {
@@ -213,6 +246,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             .map_err(|error| log_text_error(&request_span, started_at, "collection", error))?;
         // Build the single aggregated response.
         let prompt_info = convert::to_prompt_info(
+            collected.usage.prompt_token_count,
             &collected.prompt_token_ids,
             collected.prompt_logprobs.as_ref(),
             collected.usage.prompt_cache_usage,
@@ -320,12 +354,14 @@ async fn generate_stream_responses(
         let response = match event {
             Err(error) => Err(log_text_error(&request_span, started_at, "stream", error)),
             Ok(DecodedTextEvent::Start {
+                prompt_token_count,
                 prompt_token_ids,
                 prompt_cache_usage,
                 prompt_logprobs,
                 ..
             }) => {
                 let prompt_info = convert::to_prompt_info(
+                    prompt_token_count,
                     &prompt_token_ids,
                     prompt_logprobs.as_ref(),
                     prompt_cache_usage,

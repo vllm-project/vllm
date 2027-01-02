@@ -3,6 +3,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
+use std::mem::take;
 
 pub(crate) mod logprobs;
 pub(crate) mod sampling;
@@ -19,12 +20,13 @@ use vllm_engine_core_client::protocol::sampling::{
 use vllm_engine_core_client::protocol::structured_outputs::{
     EngineCoreStructuredOutputsParams, StructuredOutputBackend,
 };
-use vllm_llm::{GenerateRequest, StopStrings};
+use vllm_llm::{GeneratePrompt, GenerateRequest, StopStrings};
 use vllm_tokenizer::Tokenizer;
 
 use crate::backend::{DefaultMaxTokens, SamplingHints, SamplingLimits};
 use crate::error::{Error, Result};
-use crate::request::{SamplingParams, TextRequest};
+use crate::request::{Prompt, SamplingParams, TextRequest, invalid_prompt_embeds};
+use crate::truncation::PromptTruncation;
 
 /// One text request after it has been lowered into the raw generate boundary.
 #[derive(Debug)]
@@ -61,28 +63,65 @@ impl PreparedTextRequest {
     }
 }
 
+pub(crate) fn prepare_prompt_tokens(
+    prompt: Prompt,
+    add_special_tokens: bool,
+    prompt_truncation: Option<PromptTruncation>,
+    max_model_len: u32,
+    tokenizer: &dyn Tokenizer,
+) -> Result<Vec<u32>> {
+    let (mut prompt_token_ids, special_tokens_mask) = match prompt {
+        // Truncation keeps the special tokens the tokenizer adds.
+        Prompt::Text(text) if add_special_tokens && prompt_truncation.is_some() => {
+            let encoding = tokenizer.encode_with_special_tokens_mask(&text)?;
+            (encoding.token_ids, Some(encoding.special_tokens_mask))
+        }
+        Prompt::Text(text) => (tokenizer.encode(&text, add_special_tokens)?, None),
+        // Pre-tokenized prompts are the main completions-side escape hatch that lets benchmark
+        // and infra workloads bypass chat rendering and tokenizer overhead entirely.
+        Prompt::TokenIds(token_ids) => (token_ids, None),
+        Prompt::Embeddings(_) => return Err(invalid_prompt_embeds("cannot tokenize embeddings")),
+    };
+    if let Some(prompt_truncation) = prompt_truncation {
+        prompt_truncation.apply(
+            &mut prompt_token_ids,
+            special_tokens_mask.as_deref(),
+            max_model_len,
+        )?;
+    }
+    Ok(prompt_token_ids)
+}
+
 /// Convert a high-level [`TextRequest`] into one lower-level
 /// [`GenerateRequest`] ready for the `llm` crate.
 pub fn lower_text_request(
     mut request: TextRequest,
-    prompt_token_ids: Vec<u32>,
     sampling_hints: SamplingHints,
     sampling_limits: SamplingLimits,
     structured_outputs_backend: StructuredOutputBackend,
     tokenizer: &dyn Tokenizer,
 ) -> Result<PreparedTextRequest> {
-    let prompt_len = prompt_token_ids.len() as u32;
-    validate_prompt_token_ids(
-        &prompt_token_ids,
-        request.mm_inputs.is_some(),
-        &sampling_limits,
-    )?;
+    request.validate()?;
+    let prompt = match take(&mut request.prompt) {
+        Prompt::Embeddings(embeds) => GeneratePrompt::Embeddings(embeds),
+        prompt => GeneratePrompt::TokenIds(prepare_prompt_tokens(
+            prompt,
+            request.add_special_tokens,
+            request.prompt_truncation.take(),
+            sampling_limits.max_model_len,
+            tokenizer,
+        )?),
+    };
+    let prompt_len = prompt.num_tokens() as u32;
+    if let Some(ids) = prompt.token_ids() {
+        validate_prompt_token_ids(ids, request.mm_inputs.is_some(), &sampling_limits)?;
+    }
     let skip_special_tokens = &mut request.decode_options.skip_special_tokens;
     *skip_special_tokens = skip_special_tokens.or(sampling_hints.default_skip_special_tokens);
 
     let generate_request = GenerateRequest {
         request_id: request.request_id.clone(),
-        prompt_token_ids,
+        prompt,
         // Align with Python's response path: decoded output state does not retain
         // `mm_inputs`; move them to the engine request to avoid cloning large
         // multimodal tensor payloads.
@@ -473,8 +512,8 @@ mod tests {
         MmFeatureSpec, MmModality, PlaceholderRange,
     };
     use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
-    use vllm_engine_core_client::protocol::tensor::WireNdArray;
-    use vllm_llm::MmInputs;
+    use vllm_engine_core_client::protocol::tensor::{WireNdArray, WireTensor};
+    use vllm_llm::{MmInputs, PromptEmbeds};
     use vllm_tokenizer::test_utils::TestTokenizer;
 
     use super::*;
@@ -518,6 +557,62 @@ mod tests {
             model_vocab_size: 1000,
             tokenizer_vocab_size: 2000,
         }
+    }
+
+    fn embedding_tensor() -> WireTensor {
+        WireTensor::from_f32(vec![3, 2], vec![0.; 6]).unwrap()
+    }
+
+    fn lower_embeds(request: TextRequest) -> Result<PreparedTextRequest> {
+        lower_text_request(
+            request,
+            sample_sampling_hints(),
+            SamplingLimits {
+                max_model_len: 4,
+                ..sample_sampling_limits()
+            },
+            StructuredOutputBackend::Xgrammar,
+            &stub_tokenizer(),
+        )
+    }
+
+    #[test]
+    fn prompt_embeds_rows_reduce_generation_budget_without_retaining_the_payload() {
+        let embeds = PromptEmbeds::pure(embedding_tensor()).unwrap();
+        let prepared = lower_embeds(TextRequest {
+            prompt: Prompt::Embeddings(embeds),
+            ..sample_request()
+        })
+        .unwrap();
+        assert_eq!(prepared.generate_request.prompt.num_tokens(), 3);
+        assert!(prepared.generate_request.prompt.token_ids().is_none());
+        assert_eq!(prepared.generate_request.sampling_params.max_tokens, 1);
+        assert!(!matches!(
+            prepared.text_request.prompt,
+            Prompt::Embeddings(_)
+        ));
+    }
+
+    #[test]
+    fn prompt_embeds_only_validate_real_lookup_ids_against_model_vocab() {
+        let lower = |lookup_id| {
+            let embeds = PromptEmbeds::mixed(
+                embedding_tensor(),
+                vec![u32::MAX, lookup_id, u32::MAX],
+                vec![false, true, false],
+            )
+            .unwrap();
+            lower_embeds(TextRequest {
+                prompt: Prompt::Embeddings(embeds),
+                ..sample_request()
+            })
+        };
+        let prepared = lower(999).unwrap();
+        assert_eq!(
+            prepared.generate_request.prompt.token_ids(),
+            Some(&[0, 999, 0][..])
+        );
+        assert_matches!(lower(1000), Err(Error::TokenIds(_)));
     }
 
     fn lower_sampling_params_with_limits(
@@ -842,7 +937,6 @@ mod tests {
     fn lower_text_request_applies_python_style_eos_hints() {
         let prepared = lower_text_request(
             sample_request(),
-            vec![1, 2, 3],
             sample_sampling_hints(),
             sample_sampling_limits(),
             StructuredOutputBackend::Xgrammar,
@@ -901,7 +995,6 @@ mod tests {
 
         let prepared = lower_text_request(
             request,
-            vec![1, 2, 3],
             sample_sampling_hints(),
             sample_sampling_limits(),
             StructuredOutputBackend::Xgrammar,
@@ -968,7 +1061,6 @@ mod tests {
 
         let prepared = lower_text_request(
             request,
-            vec![1, 2, 3],
             sample_sampling_hints(),
             sample_sampling_limits(),
             StructuredOutputBackend::Xgrammar,
@@ -992,6 +1084,7 @@ mod tests {
             has_multimodal_inputs: bool,
         ) -> Result<PreparedTextRequest> {
             let mut request = sample_request();
+            request.prompt = Prompt::TokenIds(prompt_token_ids);
             if has_multimodal_inputs {
                 request.mm_inputs = Some(MmInputs::Features(vec![MmFeatureSpec {
                     data: None,
@@ -1008,7 +1101,6 @@ mod tests {
             }
             lower_text_request(
                 request,
-                prompt_token_ids,
                 sample_sampling_hints(),
                 SamplingLimits {
                     model_vocab_size,
@@ -1091,7 +1183,6 @@ mod tests {
 
         let prepared = lower_text_request(
             sample_request(),
-            vec![1, 2, 3],
             hints,
             SamplingLimits {
                 max_model_len: 40960,
@@ -1944,7 +2035,6 @@ mod tests {
 
         let prepared = lower_text_request(
             request,
-            vec![1, 2, 3],
             sample_sampling_hints(),
             sample_sampling_limits(),
             StructuredOutputBackend::Xgrammar,
@@ -1963,7 +2053,6 @@ mod tests {
 
         let prepared = lower_text_request(
             request,
-            vec![1, 2, 3],
             sample_sampling_hints(),
             sample_sampling_limits(),
             StructuredOutputBackend::Xgrammar,
@@ -1996,7 +2085,6 @@ mod tests {
 
         let prepared = lower_text_request(
             request,
-            vec![1, 2, 3],
             sample_sampling_hints(),
             sample_sampling_limits(),
             StructuredOutputBackend::Xgrammar,
@@ -2016,7 +2104,6 @@ mod tests {
 
         let prepared = lower_text_request(
             request,
-            vec![1, 2, 3],
             sample_sampling_hints(),
             sample_sampling_limits(),
             StructuredOutputBackend::Xgrammar,
@@ -2036,7 +2123,6 @@ mod tests {
 
         let prepared = lower_text_request(
             request,
-            vec![1, 2, 3],
             sample_sampling_hints(),
             sample_sampling_limits(),
             StructuredOutputBackend::Xgrammar,

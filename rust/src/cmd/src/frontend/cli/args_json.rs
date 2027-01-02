@@ -46,6 +46,15 @@ pub(crate) fn parse_runtime_args_json(value: &str) -> Result<SharedRuntimeArgs, 
             "expected a JSON object, got `{value}`"
         )));
     };
+    // Only gRPC accepts prompt embeddings. Keep HTTP-only launches on the
+    // Python frontend when `vllm serve` probes Rust support.
+    if object.get("enable_prompt_embeds") == Some(&Value::Bool(true))
+        && object.get("grpc_port").is_none_or(Value::is_null)
+    {
+        return Err(ArgsJsonError::Rejected(
+            "--enable-prompt-embeds requires --grpc-port in the Rust frontend".to_string(),
+        ));
+    }
     // Each group reads its own arguments from the one object. Flattening them
     // into a single struct would lose the paths of their errors.
     let args = SharedRuntimeArgs {

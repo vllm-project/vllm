@@ -110,34 +110,6 @@ impl TextRequestProcessor {
         self.max_model_len
     }
 
-    fn prepare_prompt_tokens(
-        &self,
-        prompt: Prompt,
-        add_special_tokens: bool,
-        prompt_truncation: Option<PromptTruncation>,
-    ) -> Result<Vec<u32>> {
-        let tokenizer = self.backend.tokenizer();
-        let (mut prompt_token_ids, special_tokens_mask) = match prompt {
-            // Truncation keeps the special tokens the tokenizer adds.
-            Prompt::Text(text) if add_special_tokens && prompt_truncation.is_some() => {
-                let encoding = tokenizer.encode_with_special_tokens_mask(&text)?;
-                (encoding.token_ids, Some(encoding.special_tokens_mask))
-            }
-            Prompt::Text(text) => (tokenizer.encode(&text, add_special_tokens)?, None),
-            // Pre-tokenized prompts are the main completions-side escape hatch that lets benchmark
-            // and infra workloads bypass chat rendering and tokenizer overhead entirely.
-            Prompt::TokenIds(token_ids) => (token_ids, None),
-        };
-        if let Some(prompt_truncation) = prompt_truncation {
-            prompt_truncation.apply(
-                &mut prompt_token_ids,
-                special_tokens_mask.as_deref(),
-                self.max_model_len,
-            )?;
-        }
-        Ok(prompt_token_ids)
-    }
-
     /// Tokenize and truncate the prompt in place, so that later preparation
     /// reuses the final token IDs instead of tokenizing again.
     ///
@@ -146,25 +118,29 @@ impl TextRequestProcessor {
     /// and then hand the same request to [`TextLlm::generate`].
     pub fn tokenize_in_place<'r>(&self, request: &'r mut TextRequest) -> Result<&'r [u32]> {
         request.validate()?;
-        let prompt_token_ids = self.prepare_prompt_tokens(
+        if matches!(request.prompt, Prompt::Embeddings(_)) {
+            return Err(request::invalid_prompt_embeds("cannot tokenize embeddings"));
+        }
+        let prompt_token_ids = lower::prepare_prompt_tokens(
             take(&mut request.prompt),
             request.add_special_tokens,
             request.prompt_truncation.take(),
+            self.max_model_len,
+            self.backend.tokenizer().as_ref(),
         )?;
         request.prompt = Prompt::TokenIds(prompt_token_ids);
-        match &request.prompt {
-            Prompt::TokenIds(prompt_token_ids) => Ok(prompt_token_ids),
-            Prompt::Text(_) => unreachable!("prompt was just replaced with token IDs"),
-        }
+        Ok(request.prompt.as_token_ids().expect("prompt was just replaced with token IDs"))
     }
 
     /// Prepare one request's prompt tokens without generation-specific lowering.
     pub fn tokenize(&self, request: TextRequest) -> Result<Vec<u32>> {
         request.validate()?;
-        self.prepare_prompt_tokens(
+        lower::prepare_prompt_tokens(
             request.prompt,
             request.add_special_tokens,
             request.prompt_truncation,
+            self.max_model_len,
+            self.backend.tokenizer().as_ref(),
         )
     }
 
@@ -175,17 +151,10 @@ impl TextRequestProcessor {
         if !self.has_tokenizer() {
             request.decode_options.detokenize = false;
         }
-        request.validate()?;
-
         if request.arrival_time.is_none() {
             request.arrival_time = Some(vllm_llm::current_unix_timestamp_secs());
         }
 
-        let prompt_token_ids = self.prepare_prompt_tokens(
-            take(&mut request.prompt),
-            request.add_special_tokens,
-            request.prompt_truncation,
-        )?;
         let tokenizer = self.backend.tokenizer();
         let sampling_hints = self.backend.sampling_hints()?;
         let sampling_limits = SamplingLimits {
@@ -197,7 +166,6 @@ impl TextRequestProcessor {
 
         lower_text_request(
             request,
-            prompt_token_ids,
             sampling_hints,
             sampling_limits,
             self.structured_outputs_backend,
@@ -208,8 +176,8 @@ impl TextRequestProcessor {
 
 /// Raw text facade above an [`Llm`].
 ///
-/// This layer stays below chat semantics: prompt text or prompt token IDs flow
-/// in, decoded text deltas and terminal metadata flow out.
+/// This layer stays below chat semantics: prompts flow in, decoded text deltas
+/// and terminal metadata flow out.
 pub struct TextLlm {
     /// Generate-only client owned by this text facade.
     llm: Box<dyn Llm>,
@@ -400,6 +368,8 @@ mod tests {
 
     use thiserror_ext::AsReport as _;
     use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
+    use vllm_engine_core_client::protocol::tensor::WireTensor;
+    use vllm_llm::PromptEmbeds;
     use vllm_tokenizer::UnavailableTokenizer;
     use vllm_tokenizer::test_utils::TestTokenizer;
 
@@ -416,6 +386,29 @@ mod tests {
         fn model_id(&self) -> &str {
             "test-model"
         }
+    }
+
+    #[test]
+    fn prompt_embeds_cannot_be_tokenized() {
+        let processor = TextRequestProcessor::new(Arc::new(TestTextBackend), 64);
+        let mut request = TextRequest {
+            prompt: Prompt::Embeddings(
+                PromptEmbeds::pure(WireTensor::from_f32(vec![1, 1], vec![0.]).unwrap()).unwrap(),
+            ),
+            ..TextRequest::for_test()
+        };
+        for result in [
+            processor.tokenize(request.clone()).map(|_| ()),
+            processor.tokenize_in_place(&mut request).map(|_| ()),
+        ] {
+            assert!(matches!(
+                result,
+                Err(Error::EngineCore(
+                    vllm_engine_core_client::Error::InvalidPromptEmbeds { .. }
+                ))
+            ));
+        }
+        assert!(matches!(request.prompt, Prompt::Embeddings(_)));
     }
 
     /// A `--skip-tokenizer-init` backend: token IDs only, bounded by the model
@@ -449,7 +442,10 @@ mod tests {
         };
 
         let prepared = processor.prepare(token_ids()).unwrap();
-        assert_eq!(prepared.generate_request.prompt_token_ids, vec![1, 2, 99]);
+        assert_eq!(
+            prepared.generate_request.prompt.token_ids(),
+            Some(&[1, 2, 99][..])
+        );
         // The output is never detokenized.
         assert!(!prepared.text_request.decode_options.detokenize);
 
@@ -530,8 +526,8 @@ mod tests {
 
         assert_eq!(processor.tokenize(request.clone()).unwrap(), vec![3, 4, 5]);
         assert_eq!(
-            processor.prepare(request).unwrap().generate_request.prompt_token_ids,
-            vec![3, 4, 5]
+            processor.prepare(request).unwrap().generate_request.prompt.token_ids(),
+            Some(&[3, 4, 5][..])
         );
     }
 
@@ -601,8 +597,8 @@ mod tests {
 
             let generate_request = processor.prepare(request).unwrap().generate_request;
             assert_eq!(
-                generate_request.prompt_token_ids,
-                (6..15).collect::<Vec<_>>()
+                generate_request.prompt.token_ids(),
+                Some((6..15).collect::<Vec<_>>().as_slice())
             );
             assert_eq!(generate_request.sampling_params.max_tokens, 1);
         }

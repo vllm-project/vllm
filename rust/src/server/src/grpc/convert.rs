@@ -10,13 +10,16 @@ use serde::de::DeserializeOwned;
 use thiserror_ext::AsReport;
 use tonic::Status;
 use uuid::Uuid;
+use vllm_engine_core_client::protocol::dtype::TensorDtype;
+use vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse;
 use vllm_engine_core_client::protocol::kv_hints::{KvHintAction, KvHintsEnvelope};
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
-use vllm_llm::PromptCacheUsage;
+use vllm_engine_core_client::protocol::tensor::WireTensor;
+use vllm_llm::{PromptCacheUsage, PromptEmbeds};
 use vllm_remote_llm::engine_error_to_status;
 use vllm_text::{
     DecodedLogprobs, DecodedPromptLogprobs, FinishReason, Finished, Prompt, PromptTruncation,
@@ -60,6 +63,7 @@ pub fn to_text_request(
     req: pb::GenerateRequest,
     stream: bool,
     served_model_names: &ServedModelNames,
+    ready: &[&EngineCoreReadyResponse],
 ) -> Result<TextRequest, Status> {
     if !served_model_names.accepts(Some(&req.model)) {
         return Err(Status::not_found(format!(
@@ -78,6 +82,9 @@ pub fn to_text_request(
     let prompt = match req.prompt {
         Some(pb::generate_request::Prompt::Text(text)) => Prompt::Text(text),
         Some(pb::generate_request::Prompt::TokenIds(ids)) => Prompt::TokenIds(ids.ids),
+        Some(pb::generate_request::Prompt::PromptEmbeds(embeds)) => Prompt::Embeddings(
+            prompt_embeds_from_proto(embeds, ready, req.response.as_ref())?,
+        ),
         None => return Err(Status::invalid_argument("prompt is required")),
     };
 
@@ -164,6 +171,67 @@ pub fn to_text_request(
         lora_request: None,
         arrival_time: None,
     })
+}
+
+const MAX_PROMPT_EMBEDS_BYTES: usize = 16 * 1024 * 1024;
+
+fn prompt_embeds_from_proto(
+    embeds: pb::PromptEmbeds,
+    ready: &[&EngineCoreReadyResponse],
+    response: Option<&pb::ResponseOptions>,
+) -> Result<PromptEmbeds, Status> {
+    let invalid = |message: &str| Status::invalid_argument(format!("prompt_embeds: {message}"));
+    if response
+        .is_some_and(|r| r.prompt_token_ids || r.prompt_logprobs || r.prompt_candidates.is_some())
+    {
+        return Err(invalid(
+            "prompt logprobs and prompt token IDs are not supported",
+        ));
+    }
+    let pb::PromptEmbeds {
+        embeddings,
+        token_ids,
+        is_token_ids,
+    } = embeds;
+    let tensor = embeddings.ok_or_else(|| invalid("embeddings is required"))?;
+    let dtype = match tensor.dtype() {
+        pb::TensorDtype::Float32 => TensorDtype::F32,
+        pb::TensorDtype::Float16 => TensorDtype::F16,
+        pb::TensorDtype::Bfloat16 => TensorDtype::Bf16,
+        pb::TensorDtype::Unspecified => return Err(invalid("unknown or unspecified tensor dtype")),
+    };
+    let [rows, hidden] = tensor.shape[..] else {
+        return Err(invalid("expected a rank-2 tensor"));
+    };
+    let rows = usize::try_from(rows).map_err(|_| invalid("num_tokens out of range"))?;
+    let hidden = usize::try_from(hidden).map_err(|_| invalid("hidden_size out of range"))?;
+    if rows == 0 || hidden == 0 {
+        return Err(invalid("num_tokens and hidden_size must be nonzero"));
+    }
+    if ready.is_empty() {
+        return Err(invalid("no engine is ready"));
+    }
+    for engine in ready {
+        engine
+            .validate_prompt_embeds(rows, hidden)
+            .map_err(|message| invalid(&message))?;
+    }
+    if tensor.data.len() > MAX_PROMPT_EMBEDS_BYTES {
+        return Err(invalid("tensor data exceeds 16 MiB"));
+    }
+    let mut data = tensor.data;
+    if cfg!(target_endian = "big") {
+        for element in data.chunks_exact_mut(dtype.element_size()) {
+            element.reverse();
+        }
+    }
+    let tensor = WireTensor::from_raw(dtype, vec![rows, hidden], data);
+    if token_ids.is_empty() && is_token_ids.is_empty() {
+        PromptEmbeds::pure(tensor)
+    } else {
+        PromptEmbeds::mixed(tensor, token_ids, is_token_ids)
+    }
+    .map_err(|err| Status::invalid_argument(err.to_string()))
 }
 
 fn build_sampling_params(
@@ -342,6 +410,7 @@ fn legacy_structured_output(
 /// response. `media` holds the prompt's media with only the CPU kwargs, built
 /// when `opts.prompt_media` is set.
 pub fn to_prompt_info(
+    prompt_token_count: usize,
     prompt_token_ids: &[u32],
     prompt_logprobs: Option<&DecodedPromptLogprobs>,
     cache_usage: PromptCacheUsage,
@@ -360,7 +429,7 @@ pub fn to_prompt_info(
     };
 
     pb::PromptInfo {
-        num_prompt_tokens: prompt_token_ids.len() as u32,
+        num_prompt_tokens: prompt_token_count as u32,
         token_ids,
         logprobs,
         ranks,
@@ -655,22 +724,42 @@ mod tests {
     use std::assert_matches;
 
     use prost::Message as _;
+    use vllm_engine_core_client::protocol::dtype::{ModelDtype, TensorDtype};
+    use vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse;
     use vllm_engine_core_client::protocol::output::{RequestError, StopReason};
     use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
     use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
+    use vllm_engine_core_client::protocol::tensor::WireTensor;
+    use vllm_llm::PromptEmbeds;
     use vllm_text::{
-        FinishReason, Finished, Prompt, SamplingHints, SamplingLimits, lower_sampling_params,
+        FinishReason, Finished, Prompt, SamplingHints, SamplingLimits, TextRequest,
+        lower_sampling_params,
     };
     use vllm_tokenizer::test_utils::TestTokenizer;
 
     use super::pb::finish_info::{FinishReason as PbFinishReason, StopReason as PbStopReason};
     use super::{
-        ResponseOpts, json_to_proto_struct, pb, to_finish_info, to_sequence_output, to_text_request,
+        MAX_PROMPT_EMBEDS_BYTES, ResponseOpts, json_to_proto_struct, pb, prompt_embeds_from_proto,
+        to_finish_info, to_sequence_output, to_text_request,
     };
     use crate::model_names::ServedModelNames;
 
     fn served() -> ServedModelNames {
         ServedModelNames::new(vec!["test-model".to_string()])
+    }
+
+    #[test]
+    fn prompt_embeds_info_counts_positions_without_token_ids() {
+        let info = super::to_prompt_info(
+            3,
+            &[],
+            None,
+            Default::default(),
+            vec![],
+            &Default::default(),
+        );
+        assert_eq!(info.num_prompt_tokens, 3);
+        assert!(info.token_ids.is_empty());
     }
 
     fn base_request() -> pb::GenerateRequest {
@@ -717,7 +806,7 @@ mod tests {
                 kv,
                 ..base_request()
             };
-            let text = to_text_request(request, false, &served()).unwrap();
+            let text = to_text_request(request, false, &served(), &[]).unwrap();
             assert_eq!(
                 serde_json::to_value(text.sampling_params.vllm_xargs).unwrap(),
                 expected
@@ -732,7 +821,7 @@ mod tests {
                 stream_interval: Some(0),
                 ..base_request()
             };
-            let status = to_text_request(request, stream, &served()).unwrap_err();
+            let status = to_text_request(request, stream, &served(), &[]).unwrap_err();
             assert_eq!(status.code(), tonic::Code::InvalidArgument);
             assert!(status.message().contains("stream_interval"));
         }
@@ -753,10 +842,12 @@ mod tests {
         let encoded = request.encode_to_vec();
         for stream in [false, true] {
             let decoded = pb::GenerateRequest::decode(encoded.as_slice()).unwrap();
-            let text = to_text_request(decoded, stream, &served()).unwrap();
+            let text = to_text_request(decoded, stream, &served(), &[]).unwrap();
             let engine = vllm_text::lower_text_request(
-                text,
-                vec![1],
+                TextRequest {
+                    prompt: Prompt::TokenIds(vec![1]),
+                    ..text
+                },
                 SamplingHints::default(),
                 SamplingLimits {
                     max_model_len: 256,
@@ -787,10 +878,12 @@ mod tests {
                 }),
                 ..base_request()
             };
-            let text = to_text_request(request, false, &served()).unwrap();
+            let text = to_text_request(request, false, &served(), &[]).unwrap();
             let prepared = vllm_text::lower_text_request(
-                text,
-                vec![1],
+                TextRequest {
+                    prompt: Prompt::TokenIds(vec![1]),
+                    ..text
+                },
                 SamplingHints {
                     default_skip_special_tokens: Some(false),
                     ..Default::default()
@@ -822,10 +915,12 @@ mod tests {
             ..base_request()
         };
         let decoded = pb::GenerateRequest::decode(request.encode_to_vec().as_slice()).unwrap();
-        let text = to_text_request(decoded, false, &served()).unwrap();
+        let text = to_text_request(decoded, false, &served(), &[]).unwrap();
         let params = vllm_text::lower_text_request(
-            text,
-            vec![1],
+            TextRequest {
+                prompt: Prompt::TokenIds(vec![1]),
+                ..text
+            },
             SamplingHints {
                 default_presence_penalty: Some(1.5),
                 default_frequency_penalty: Some(0.5),
@@ -863,10 +958,12 @@ mod tests {
             ..base_request()
         };
         let decoded = pb::GenerateRequest::decode(request.encode_to_vec().as_slice()).unwrap();
-        let text = to_text_request(decoded, false, &served()).unwrap();
+        let text = to_text_request(decoded, false, &served(), &[]).unwrap();
         let result = vllm_text::lower_text_request(
-            text,
-            vec![1],
+            TextRequest {
+                prompt: Prompt::TokenIds(vec![1]),
+                ..text
+            },
             SamplingHints {
                 default_repetition_penalty: Some(1.5),
                 ..Default::default()
@@ -902,7 +999,7 @@ mod tests {
         let constraint = |decoding| {
             let encoded = request(decoding).encode_to_vec();
             let decoded = pb::GenerateRequest::decode(encoded.as_slice()).unwrap();
-            to_text_request(decoded, false, &served())
+            to_text_request(decoded, false, &served(), &[])
                 .map(|text| text.sampling_params.structured_outputs)
         };
         for (legacy, kind) in [
@@ -1006,11 +1103,13 @@ mod tests {
             let encoded = request.encode_to_vec();
             for stream in [false, true] {
                 let request = pb::GenerateRequest::decode(encoded.as_slice()).unwrap();
-                let text = to_text_request(request, stream, &served())
+                let text = to_text_request(request, stream, &served(), &[])
                     .expect("reasoning controls accepted");
                 let engine = vllm_text::lower_text_request(
-                    text,
-                    vec![1],
+                    TextRequest {
+                        prompt: Prompt::TokenIds(vec![1]),
+                        ..text
+                    },
                     SamplingHints::default(),
                     SamplingLimits {
                         max_model_len: 256,
@@ -1045,7 +1144,8 @@ mod tests {
             let encoded = request.encode_to_vec();
             for stream in [false, true] {
                 let decoded = pb::GenerateRequest::decode(encoded.as_slice()).unwrap();
-                let text = to_text_request(decoded, stream, &served()).expect("convert request");
+                let text =
+                    to_text_request(decoded, stream, &served(), &[]).expect("convert request");
                 assert_eq!(text.sampling_params.watermarking, watermarking);
             }
         }
@@ -1057,7 +1157,7 @@ mod tests {
             temperature: Some(0.7),
             ..base_request()
         };
-        let text = to_text_request(req, false, &served()).expect("convert ok");
+        let text = to_text_request(req, false, &served(), &[]).expect("convert ok");
         assert_eq!(text.sampling_params.temperature, Some(0.7));
     }
 
@@ -1078,7 +1178,7 @@ mod tests {
             ..base_request()
         };
 
-        let text = to_text_request(req, false, &served()).expect("convert ok");
+        let text = to_text_request(req, false, &served(), &[]).expect("convert ok");
         let hints = text.kv_hints.expect("kv hints");
         assert_eq!(hints.protocol_version, "0.1");
         assert_eq!(hints.message_id, "msg-1");
@@ -1134,7 +1234,7 @@ mod tests {
             ..kv_hint_request(PayloadEncoding::PayloadJson(object.to_string()))
         };
 
-        let text = to_text_request(req, false, &served()).expect("convert ok");
+        let text = to_text_request(req, false, &served(), &[]).expect("convert ok");
         let payload = &text.kv_hints.expect("kv hints").actions[0].payload;
         assert_eq!(serde_json::json!(payload), object);
         let xargs = text.sampling_params.vllm_xargs.expect("vllm_xargs");
@@ -1154,7 +1254,7 @@ mod tests {
                     ..base_request()
                 },
             ] {
-                let err = to_text_request(req, false, &served()).expect_err(json);
+                let err = to_text_request(req, false, &served(), &[]).expect_err(json);
                 assert_eq!(err.code(), tonic::Code::InvalidArgument, "{json:?}");
             }
         }
@@ -1169,7 +1269,7 @@ mod tests {
             }),
             ..base_request()
         };
-        let text = to_text_request(req, false, &served()).expect("convert ok");
+        let text = to_text_request(req, false, &served(), &[]).expect("convert ok");
         assert_eq!(text.sampling_params.seed, None);
     }
 
@@ -1182,7 +1282,7 @@ mod tests {
             }),
             ..base_request()
         };
-        let text = to_text_request(req, false, &served()).expect("convert ok");
+        let text = to_text_request(req, false, &served(), &[]).expect("convert ok");
         assert_eq!(text.sampling_params.seed, Some(0));
     }
 
@@ -1226,7 +1326,7 @@ mod tests {
                 }),
                 ..base_request()
             };
-            let text = to_text_request(req, false, &served()).expect("convert ok");
+            let text = to_text_request(req, false, &served(), &[]).expect("convert ok");
             let params = lower_sampling_params(
                 text.sampling_params,
                 SamplingHints::default(),
@@ -1269,10 +1369,12 @@ mod tests {
             let encoded = request.encode_to_vec();
             for stream in [false, true] {
                 let decoded = pb::GenerateRequest::decode(encoded.as_slice()).unwrap();
-                let text = to_text_request(decoded, stream, &served()).unwrap();
+                let text = to_text_request(decoded, stream, &served(), &[]).unwrap();
                 let engine = vllm_text::lower_text_request(
-                    text,
-                    vec![1],
+                    TextRequest {
+                        prompt: Prompt::TokenIds(vec![1]),
+                        ..text
+                    },
                     SamplingHints {
                         default_top_k: Some(8),
                         default_top_p: Some(0.9),
@@ -1305,7 +1407,7 @@ mod tests {
             }),
             ..base_request()
         };
-        let text = to_text_request(req, false, &served()).expect("convert ok");
+        let text = to_text_request(req, false, &served(), &[]).expect("convert ok");
         assert_eq!(text.sampling_params.skip_reading_prefix_cache, Some(true));
     }
 
@@ -1318,7 +1420,7 @@ mod tests {
             }),
             ..base_request()
         };
-        let text = to_text_request(req, false, &served()).expect("convert ok");
+        let text = to_text_request(req, false, &served(), &[]).expect("convert ok");
         assert_eq!(text.sampling_params.skip_reading_prefix_cache, None);
         // Prompt conversion still succeeds and reaches the expected variant.
         assert_matches!(text.prompt, Prompt::Text(s) if s == "hi");
@@ -1514,5 +1616,218 @@ mod tests {
             response.encode_to_vec(),
             vec![0x52, 0x04, 0x0a, 0x02, 0x07, 0x08]
         );
+    }
+
+    fn prompt_embeds_ready(width: Option<usize>) -> EngineCoreReadyResponse {
+        EngineCoreReadyResponse {
+            dtype: ModelDtype::BFloat16,
+            prompt_embeds_size: width,
+            max_model_len: 16,
+            ..vllm_engine_core_client::mock_engine::default_ready_response()
+        }
+    }
+
+    fn embeds_proto(rows: u64, hidden: u64, data: Vec<u8>) -> pb::PromptEmbeds {
+        pb::PromptEmbeds {
+            embeddings: Some(pb::Tensor {
+                dtype: pb::TensorDtype::Bfloat16 as i32,
+                shape: vec![rows, hidden],
+                data,
+            }),
+            token_ids: Vec::new(),
+            is_token_ids: Vec::new(),
+        }
+    }
+
+    fn embeds_error(
+        ready: &EngineCoreReadyResponse,
+        proto: pb::PromptEmbeds,
+        response: Option<&pb::ResponseOptions>,
+    ) -> String {
+        let error = prompt_embeds_from_proto(proto, &[ready], response).unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        error.message().to_string()
+    }
+
+    #[test]
+    fn prompt_embeds_pure_keeps_input_dtype_and_row_major_values() {
+        for (proto_dtype, dtype, model_dtype) in [
+            (
+                pb::TensorDtype::Float32,
+                TensorDtype::F32,
+                ModelDtype::BFloat16,
+            ),
+            (
+                pb::TensorDtype::Float16,
+                TensorDtype::F16,
+                ModelDtype::BFloat16,
+            ),
+            (
+                pb::TensorDtype::Bfloat16,
+                TensorDtype::Bf16,
+                ModelDtype::Float32,
+            ),
+        ] {
+            let ready = EngineCoreReadyResponse {
+                dtype: model_dtype,
+                ..prompt_embeds_ready(Some(4))
+            };
+            let size = dtype.element_size();
+            let payload: Vec<u8> = (0..8 * size as u8).collect();
+            let mut proto = embeds_proto(2, 4, payload.clone());
+            proto.embeddings.as_mut().unwrap().dtype = proto_dtype as i32;
+
+            let request = pb::GenerateRequest {
+                prompt: Some(pb::generate_request::Prompt::PromptEmbeds(proto)),
+                ..base_request()
+            };
+            let text = to_text_request(request, false, &served(), &[&ready]).unwrap();
+            let Prompt::Embeddings(embeds) = text.prompt else {
+                panic!("expected embedding prompt");
+            };
+            assert_eq!(embeds.num_tokens(), 2);
+            assert_eq!(embeds.token_ids(), None);
+            let mut expected = payload;
+            if cfg!(target_endian = "big") {
+                expected.chunks_exact_mut(size).for_each(|element| element.reverse());
+            }
+            assert_eq!(
+                embeds,
+                PromptEmbeds::pure(WireTensor::from_raw(dtype, vec![2, 4], expected)).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_embeds_mixed_zeroes_ids_at_embedding_rows() {
+        let mut proto = embeds_proto(2, 4, vec![0; 16]);
+        proto.token_ids = vec![11, u32::MAX];
+        proto.is_token_ids = vec![true, false];
+
+        let embeds =
+            prompt_embeds_from_proto(proto, &[&prompt_embeds_ready(Some(4))], None).unwrap();
+
+        assert_eq!(embeds.num_tokens(), 2);
+        assert_eq!(embeds.token_ids(), Some(&[11, 0][..]));
+    }
+
+    #[test]
+    fn prompt_embeds_rejects_invalid_requests() {
+        let ready = prompt_embeds_ready(Some(4));
+        let prompt_logprobs = pb::ResponseOptions {
+            prompt_logprobs: true,
+            ..Default::default()
+        };
+        let mut mask_len = embeds_proto(2, 4, vec![0; 16]);
+        mask_len.token_ids = vec![1, 2];
+        mask_len.is_token_ids = vec![false];
+        let mut missing_mask = mask_len.clone();
+        missing_mask.is_token_ids.clear();
+        let mut missing_ids = mask_len.clone();
+        missing_ids.token_ids.clear();
+        missing_ids.is_token_ids = vec![true, false];
+        let mut all_tokens = embeds_proto(2, 4, vec![0; 16]);
+        all_tokens.token_ids = vec![1, 2];
+        all_tokens.is_token_ids = vec![true, true];
+
+        let cases = [
+            (
+                embeds_error(
+                    &prompt_embeds_ready(None),
+                    embeds_proto(2, 4, vec![0; 16]),
+                    None,
+                ),
+                "--enable-prompt-embeds",
+            ),
+            (
+                embeds_error(&ready, embeds_proto(2, 8, vec![0; 32]), None),
+                "does not match",
+            ),
+            (
+                embeds_error(&ready, embeds_proto(0, 4, Vec::new()), None),
+                "nonzero",
+            ),
+            (
+                embeds_error(
+                    &prompt_embeds_ready(Some(4)),
+                    embeds_proto(32, 4, vec![0; 256]),
+                    None,
+                ),
+                "exceed the model context",
+            ),
+            (embeds_error(&ready, mask_len, None), "one entry per row"),
+            (
+                embeds_error(&ready, missing_mask, None),
+                "one entry per row",
+            ),
+            (embeds_error(&ready, missing_ids, None), "one entry per row"),
+            (
+                embeds_error(&ready, all_tokens, None),
+                "at least one embedding row",
+            ),
+            (
+                embeds_error(
+                    &ready,
+                    embeds_proto(2, 4, vec![0; 16]),
+                    Some(&prompt_logprobs),
+                ),
+                "prompt logprobs",
+            ),
+        ];
+        for (message, expected) in cases {
+            assert!(message.contains(expected), "{message:?} lacks {expected:?}");
+        }
+    }
+
+    #[test]
+    fn prompt_embeds_rejects_missing_tensor_invalid_dtype_and_rank() {
+        let ready = prompt_embeds_ready(Some(4));
+        let missing = embeds_error(&ready, pb::PromptEmbeds::default(), None);
+        assert!(missing.contains("embeddings is required"), "{missing}");
+
+        for dtype in [pb::TensorDtype::Unspecified as i32, i32::MAX] {
+            let mut proto = embeds_proto(2, 4, vec![0; 16]);
+            proto.embeddings.as_mut().unwrap().dtype = dtype;
+            let message = embeds_error(&ready, proto, None);
+            assert!(
+                message.contains("unknown or unspecified tensor dtype"),
+                "{message}"
+            );
+        }
+
+        let mut proto = embeds_proto(2, 4, vec![0; 16]);
+        proto.embeddings.as_mut().unwrap().shape.push(1);
+        let message = embeds_error(&ready, proto, None);
+        assert!(message.contains("rank-2"), "{message}");
+    }
+
+    #[test]
+    fn prompt_embeds_rejects_short_data_for_each_dtype() {
+        let ready = prompt_embeds_ready(Some(4));
+        for (dtype, bytes) in [
+            (pb::TensorDtype::Float32, 32),
+            (pb::TensorDtype::Float16, 16),
+            (pb::TensorDtype::Bfloat16, 16),
+        ] {
+            let mut proto = embeds_proto(2, 4, vec![0; bytes - 1]);
+            proto.embeddings.as_mut().unwrap().dtype = dtype as i32;
+            let message = embeds_error(&ready, proto, None);
+            assert!(message.contains("byte length"), "{message}");
+            assert!(message.contains(&format!("expected {bytes}")), "{message}");
+        }
+    }
+
+    #[test]
+    fn prompt_embeds_rejects_overflow_and_enforces_data_cap() {
+        let ready = prompt_embeds_ready(Some(usize::MAX));
+        let overflow = embeds_proto(2, usize::MAX as u64, Vec::new());
+        let message = embeds_error(&ready, overflow, None);
+        assert!(message.contains("overflows"), "{message}");
+
+        let width = MAX_PROMPT_EMBEDS_BYTES / 2 + 1;
+        let ready = prompt_embeds_ready(Some(width));
+        let oversized = embeds_proto(1, width as u64, vec![0; width * 2]);
+        let message = embeds_error(&ready, oversized, None);
+        assert!(message.contains("tensor data exceeds 16 MiB"), "{message}");
     }
 }

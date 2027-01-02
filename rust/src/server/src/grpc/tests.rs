@@ -38,7 +38,7 @@ use vllm_engine_core_client::mock_engine::{
     MockEngineConfig, connect_to_bootstrapped_frontend, default_ready_response,
 };
 use vllm_engine_core_client::protocol::decode_value;
-use vllm_engine_core_client::protocol::dtype::TensorDtype;
+use vllm_engine_core_client::protocol::dtype::{ModelDtype, TensorDtype};
 use vllm_engine_core_client::protocol::handshake::{
     EngineCoreReadyResponse, KvEventsConfig, PrefixHashConfig,
 };
@@ -53,7 +53,7 @@ use vllm_engine_core_client::protocol::output::{
     UtilityCallOutput,
 };
 use vllm_engine_core_client::protocol::request::{BlockHash, EngineCoreRequest};
-use vllm_engine_core_client::protocol::tensor::WireTensor;
+use vllm_engine_core_client::protocol::tensor::{WireArrayData, WireTensor};
 use vllm_engine_core_client::protocol::utility::{UtilityOutput, UtilityResultEnvelope};
 use vllm_engine_core_client::test_utils::{
     IpcNamespace, MockKvEventPublisher, decode_add_request, decode_prompt_token_ids,
@@ -4608,4 +4608,202 @@ async fn kv_events_require_an_engine_that_publishes_them() {
     let (service, _engine_task) = kv_events_service(None).await;
     let status = subscribe_kv_events(&service).await.err().unwrap();
     assert_eq!(status.code(), Code::FailedPrecondition);
+}
+
+const PROMPT_EMBEDS_WIDTH: usize = 256;
+
+fn prompt_embeds_ready() -> EngineCoreReadyResponse {
+    let mut ready = default_ready_response();
+    ready.dtype = ModelDtype::BFloat16;
+    ready.prompt_embeds_size = Some(PROMPT_EMBEDS_WIDTH);
+    ready
+}
+
+fn prompt_embeds_payload(rows: usize) -> Vec<u8> {
+    (0..rows * PROMPT_EMBEDS_WIDTH * 2).map(|i| i as u8).collect()
+}
+
+fn assert_prompt_embeds_tensor(request: &EngineCoreRequest, rows: usize, bytes: &[u8]) {
+    let embeds = request.prompt_embeds.as_ref().expect("prompt embeddings");
+    assert_eq!(embeds.shape, [rows, PROMPT_EMBEDS_WIDTH]);
+    assert!(matches!(embeds.dtype, TensorDtype::Bf16));
+    let WireArrayData::RawView(data) = &embeds.data else {
+        panic!("expected inline embedding bytes");
+    };
+    assert_eq!(data.as_ref(), bytes);
+}
+
+#[tokio::test]
+async fn prompt_embeds_reach_engine_in_model_dtype_without_token_ids() {
+    let payload = 1.0_f32.to_le_bytes().repeat(2 * PROMPT_EMBEDS_WIDTH);
+    let expected = 0x3f80_u16.to_ne_bytes().repeat(2 * PROMPT_EMBEDS_WIDTH);
+    for stream in [false, true] {
+        let expected = expected.clone();
+        let (inference_service, control_service, engine_health, engine_task) =
+            setup_grpc_service_with_ready(
+                b"engine-grpc-prompt-embeds-pure",
+                prompt_embeds_ready(),
+                default_stream_output_specs(),
+                Arc::new(FakeTextBackend::default()),
+                move |request| {
+                    assert_eq!(decode_prompt_token_ids(request), None);
+                    assert_eq!(request.prompt_is_token_ids, None);
+                    assert_prompt_embeds_tensor(request, 2, &expected);
+                },
+            )
+            .await;
+        let (channel, server_task) = start_grpc_test_server(
+            inference_service,
+            control_service,
+            engine_health,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        let mut client = InferenceClient::new(channel);
+        let request = pb::GenerateRequest {
+            prompt: Some(pb::generate_request::Prompt::PromptEmbeds(
+                pb::PromptEmbeds {
+                    embeddings: Some(pb::Tensor {
+                        dtype: pb::TensorDtype::Float32 as i32,
+                        shape: vec![2, PROMPT_EMBEDS_WIDTH as u64],
+                        data: payload.clone(),
+                    }),
+                    token_ids: Vec::new(),
+                    is_token_ids: Vec::new(),
+                },
+            )),
+            ..Default::default()
+        };
+        let prompt_info = generate_prompt_info(&mut client, request, stream)
+            .await
+            .expect("pure prompt embeddings");
+        assert_eq!(prompt_info.num_prompt_tokens, 2);
+        assert!(prompt_info.token_ids.is_empty());
+        engine_task.await.expect("mock engine task");
+        server_task.abort();
+    }
+}
+
+#[tokio::test]
+async fn prompt_embeds_mixed_prompt_sends_zeroed_ids_and_mask() {
+    let payload = prompt_embeds_payload(2);
+    let mut expected = payload.clone();
+    if cfg!(target_endian = "big") {
+        for element in expected.as_chunks_mut::<2>().0 {
+            element.reverse();
+        }
+    }
+    for stream in [false, true] {
+        let expected = expected.clone();
+        let (inference_service, control_service, engine_health, engine_task) =
+            setup_grpc_service_with_ready(
+                b"engine-grpc-prompt-embeds-mixed",
+                prompt_embeds_ready(),
+                default_stream_output_specs(),
+                Arc::new(FakeTextBackend::default()),
+                move |request| {
+                    assert_eq!(decode_prompt_token_ids(request), Some(vec![11, 0]));
+                    assert_eq!(request.prompt_is_token_ids, Some(vec![true, false]));
+                    assert_prompt_embeds_tensor(request, 2, &expected);
+                    assert_eq!(request.cache_salt.as_deref(), Some("mixed-prompt-salt"));
+                },
+            )
+            .await;
+        let (channel, server_task) = start_grpc_test_server(
+            inference_service,
+            control_service,
+            engine_health,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        let mut client = InferenceClient::new(channel);
+        let request = pb::GenerateRequest {
+            prompt: Some(pb::generate_request::Prompt::PromptEmbeds(
+                pb::PromptEmbeds {
+                    embeddings: Some(pb::Tensor {
+                        dtype: pb::TensorDtype::Bfloat16 as i32,
+                        shape: vec![2, PROMPT_EMBEDS_WIDTH as u64],
+                        data: payload.clone(),
+                    }),
+                    token_ids: vec![11, u32::MAX],
+                    is_token_ids: vec![true, false],
+                },
+            )),
+            kv: Some(pb::KvCacheParameters {
+                cache_salt: "mixed-prompt-salt".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let prompt_info = generate_prompt_info(&mut client, request, stream)
+            .await
+            .expect("mixed prompt embeddings");
+        assert_eq!(prompt_info.num_prompt_tokens, 2);
+        assert!(prompt_info.token_ids.is_empty());
+        engine_task.await.expect("mock engine task");
+        server_task.abort();
+    }
+}
+
+#[tokio::test]
+async fn prompt_embeds_reject_media_truncation_and_kv_transfer_before_engine() {
+    let (inference_service, control_service, engine_health, engine_task) =
+        setup_grpc_service_with_ready(
+            b"engine-grpc-prompt-embeds-kv",
+            prompt_embeds_ready(),
+            default_stream_output_specs(),
+            Arc::new(FakeTextBackend::default()),
+            |_| panic!("a rejected request must not reach the engine"),
+        )
+        .await;
+    let (channel, server_task) = start_grpc_test_server(
+        inference_service,
+        control_service,
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut client = InferenceClient::new(channel);
+    let request = pb::GenerateRequest {
+        prompt: Some(pb::generate_request::Prompt::PromptEmbeds(
+            pb::PromptEmbeds {
+                embeddings: Some(pb::Tensor {
+                    dtype: pb::TensorDtype::Bfloat16 as i32,
+                    shape: vec![2, PROMPT_EMBEDS_WIDTH as u64],
+                    data: prompt_embeds_payload(2),
+                }),
+                token_ids: Vec::new(),
+                is_token_ids: Vec::new(),
+            },
+        )),
+        ..Default::default()
+    };
+    let truncated = pb::GenerateRequest {
+        truncate_prompt_tokens: 1,
+        ..request.clone()
+    };
+    let status = client.generate(truncated).await.expect_err("truncation must be rejected");
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert!(
+        status.message().contains("truncate_prompt_tokens"),
+        "{status}"
+    );
+    let with_media = pb::GenerateRequest {
+        media: vec![tiny_png_media("unexpected-media")],
+        ..request.clone()
+    };
+    let status = client.generate(with_media).await.expect_err("media must be rejected");
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert_eq!(status.message(), "prompt_embeds: media is not supported");
+    let transfer = pb::GenerateRequest {
+        extra_args_json: Some(r#"{"kv_transfer_params": {"do_remote_decode": true}}"#.into()),
+        ..request
+    };
+    let status = client
+        .generate(transfer)
+        .await
+        .expect_err("KV transfer parameters must be rejected");
+    assert_eq!(status.code(), Code::InvalidArgument);
+    drop(engine_task);
+    server_task.abort();
 }

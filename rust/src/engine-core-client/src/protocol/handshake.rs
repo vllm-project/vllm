@@ -195,6 +195,10 @@ pub struct EngineCoreReadyResponse {
     /// handler; `None` for generation models and engines that predate it.
     #[serde(default)]
     pub pooling_task: Option<PoolingTask>,
+    /// Hidden width of prompt embeddings the engine accepts, or `None` when
+    /// prompt embeddings are disabled or the engine predates the field.
+    #[serde(default)]
+    pub prompt_embeds_size: Option<usize>,
 }
 
 impl EngineCoreReadyResponse {
@@ -207,6 +211,29 @@ impl EngineCoreReadyResponse {
             None | Some("cuda") => "GPU".to_string(),
             Some(device_type) => device_type.to_uppercase(),
         }
+    }
+
+    /// Check a prompt tensor against this engine's effective input contract.
+    pub fn validate_prompt_embeds(
+        &self,
+        rows: usize,
+        hidden: usize,
+    ) -> std::result::Result<(), String> {
+        let width = self
+            .prompt_embeds_size
+            .ok_or_else(|| "the engine was not started with --enable-prompt-embeds".to_string())?;
+        if hidden != width {
+            return Err(format!(
+                "hidden_size {hidden} does not match the model's {width}"
+            ));
+        }
+        if rows as u64 > self.max_model_len {
+            return Err(format!(
+                "{rows} tokens exceed the model context of {}",
+                self.max_model_len
+            ));
+        }
+        Ok(())
     }
 }
 

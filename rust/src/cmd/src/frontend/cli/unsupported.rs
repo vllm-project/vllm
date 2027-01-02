@@ -242,18 +242,6 @@ pub struct TopLevelUnsupportedArgs {
 /// pure engine passthrough.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Args, Deserialize)]
 pub struct EngineUnsupportedArgs {
-    /// If `True`, enables passing text embeddings as inputs via the
-    /// `prompt_embeds` key.
-    ///
-    /// WARNING: The vLLM engine may crash if incorrect shape of embeddings is
-    /// passed. Only enable this flag for trusted users!
-    #[arg(
-        long,
-        default_missing_value = "true",
-        num_args = 0..=1
-    )]
-    pub enable_prompt_embeds: Option<Unsupported>,
-
     /// IOProcessor plugin name to load at model startup
     #[arg(long)]
     pub io_processor_plugin: Option<Unsupported>,

@@ -68,6 +68,47 @@ for repository `vllm-project/vllm`, workflow `proto-crate.yml`, and environment
 Only tag pushes in the upstream repository can publish; forks do not obtain
 publishing credentials.
 
+## Prompt embeddings
+
+`GenerateRequest.prompt_embeds` (oneof member 22) carries a `PromptEmbeds`
+message. Its `embeddings` field is a `Tensor` with shape
+`[num_tokens, hidden_size]` and dtype `TENSOR_DTYPE_FLOAT32`,
+`TENSOR_DTYPE_FLOAT16`, or `TENSOR_DTYPE_BFLOAT16`. Its `data` field holds all
+rows, including unused rows, in dense, little-endian, row-major order without
+padding.
+
+Pure embeddings leave `token_ids` and `is_token_ids` empty. Mixed prompts set
+both to `num_tokens` entries, with at least one `false` in `is_token_ids`.
+At position `i`, `true` selects a token lookup of `token_ids[i]`; `false`
+selects tensor row `i` and ignores `token_ids[i]`.
+
+Enable prompt embeddings on an engine with a gRPC listener, for example
+`vllm-rs serve <model> --grpc-port 50051 -- --enable-prompt-embeds`. The frontend
+reads the embedding width and model dtype from the engine's ready response.
+It converts input embeddings to the common model dtype before submission and
+prefix hashing. The frontend returns `INVALID_ARGUMENT` when the feature is
+off, the model widths or dtypes disagree, or the request is malformed. Older
+servers do not know oneof member 22 and reject the request rather than ignoring
+the embeddings.
+
+Limits:
+
+- `data` must be exactly `num_tokens * hidden_size * element_size` bytes,
+  where `element_size` is 4 for float32 and 2 for float16 and bfloat16. It must
+  be at most 16 MiB and fit within gRPC message limits.
+- Both dimensions must be positive. `hidden_size` must match the model's
+  embedding width, and `num_tokens` must not exceed the smallest context length
+  of the engine ranks.
+- Aggregated generation only. Requests with KV or EC transfer parameters or KV
+  hints are rejected.
+- Prompt token echo, prompt logprobs, `truncate_prompt_tokens`, and media are
+  rejected with embeddings.
+- The frontend preserves the caller's `cache_salt`. For mixed prompts on engines
+  affected by [#56655](https://github.com/vllm-project/vllm/issues/56655), use
+  `--no-enable-prefix-caching` and avoid KV connectors that reuse prefixes.
+  Different lookup masks can incorrectly share a cached prefix. See the proposed
+  fix in [#56656](https://github.com/vllm-project/vllm/pull/56656).
+
 ## KV cache events
 
 `KvEvents.SubscribeKvEvents` streams the KV cache events of an engine started

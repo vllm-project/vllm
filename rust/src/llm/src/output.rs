@@ -65,6 +65,7 @@ impl PromptCacheUsage {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CollectedGenerateOutput {
     pub request_id: String,
+    /// The original prompt IDs, or empty for embedding prompts.
     pub prompt_token_ids: Vec<u32>,
     pub prompt_logprobs: Option<Logprobs>,
     pub prompt_token_id_logprobs: Option<WireNdArray>,
@@ -93,13 +94,47 @@ pub struct CollectedGenerateOutput {
 /// one request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeneratePromptInfo {
-    /// Original prompt token IDs for this request.
-    pub prompt_token_ids: Arc<[u32]>,
+    pub context: PromptContext,
     /// Prompt logprobs returned by engine-core for scored prompt positions,
     /// when requested.
     pub prompt_logprobs: Option<Logprobs>,
     /// Log probabilities of `prompt_logprob_token_ids`, when requested.
     pub prompt_token_id_logprobs: Option<WireNdArray>,
+}
+
+/// Prompt positions and the token context available for output decoding.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PromptContext {
+    TokenIds(Arc<[u32]>),
+    Embeddings {
+        num_tokens: usize,
+        decode_suffix: Arc<[u32]>,
+    },
+}
+
+impl PromptContext {
+    pub fn num_tokens(&self) -> usize {
+        match self {
+            Self::TokenIds(ids) => ids.len(),
+            Self::Embeddings { num_tokens, .. } => *num_tokens,
+        }
+    }
+
+    /// The full prompt IDs, only available for ordinary token prompts.
+    pub fn token_ids(&self) -> Option<&Arc<[u32]>> {
+        match self {
+            Self::TokenIds(ids) => Some(ids),
+            Self::Embeddings { .. } => None,
+        }
+    }
+
+    /// The contiguous run of token lookups at the end of the prompt.
+    pub fn decode_ids(&self) -> &[u32] {
+        match self {
+            Self::TokenIds(ids) => ids,
+            Self::Embeddings { decode_suffix, .. } => decode_suffix,
+        }
+    }
 }
 
 /// The reason a request finished.
@@ -309,13 +344,10 @@ pub struct GenerateOutput {
 }
 
 impl GenerateOutput {
-    /// Returns the prompt token IDs when this output carries
-    /// [`GeneratePromptInfo`].
-    ///
-    /// Only the first output for a request can return `Some`; all later outputs
-    /// return `None`.
+    /// Returns the full prompt IDs on the first output for a token prompt.
+    /// Embedding prompts carry [`GeneratePromptInfo`] but never return IDs.
     pub fn prompt_token_ids(&self) -> Option<&Arc<[u32]>> {
-        self.prompt_info.as_ref().map(|info| &info.prompt_token_ids)
+        self.prompt_info.as_ref()?.context.token_ids()
     }
 
     /// Returns the prompt logprobs when this output carries
@@ -395,7 +427,7 @@ impl GenerateOutput {
             request_id: String::new(),
             prompt_info: prompt_token_ids.map(|ids| {
                 Box::new(GeneratePromptInfo {
-                    prompt_token_ids: ids,
+                    context: PromptContext::TokenIds(ids),
                     prompt_logprobs: None,
                     prompt_token_id_logprobs: None,
                 })
@@ -437,7 +469,7 @@ impl GenerateOutputStream {
     /// Create a new generate output stream by adapting one raw engine-core
     /// output stream.
     pub(crate) fn new(
-        prompt_token_ids: Arc<[u32]>,
+        prompt_context: PromptContext,
         remote_prefill_cached_tokens: Option<usize>,
         raw_stream: EngineCoreOutputStream,
         request_metrics: RequestMetricsTracker,
@@ -446,7 +478,7 @@ impl GenerateOutputStream {
         Self {
             remote_prefill_cached_tokens,
             pending_prompt_info: Some(Box::new(GeneratePromptInfo {
-                prompt_token_ids,
+                context: prompt_context,
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             })),
@@ -614,6 +646,7 @@ impl<T: Stream<Item = Result<GenerateOutput>> + Send> T {
             let stream = self;
             pin_mut!(stream);
             let mut prompt_token_ids = None;
+            let mut prompt_token_count = 0;
             let mut prompt_logprobs = None;
             let mut prompt_token_id_logprobs = None;
             let mut prompt_cache_usage = PromptCacheUsage::default();
@@ -631,8 +664,9 @@ impl<T: Stream<Item = Result<GenerateOutput>> + Send> T {
                 routed_experts.append(output.routed_experts);
                 let sampling_mask = output.sampling_mask;
                 if let Some(info) = output.prompt_info {
+                    prompt_token_count = info.context.num_tokens();
                     if prompt_token_ids.is_none() {
-                        prompt_token_ids = Some(info.prompt_token_ids.to_vec());
+                        prompt_token_ids = info.context.token_ids().map(|ids| ids.to_vec());
                     }
                     if prompt_logprobs.is_none() {
                         prompt_logprobs = info.prompt_logprobs;
@@ -664,7 +698,7 @@ impl<T: Stream<Item = Result<GenerateOutput>> + Send> T {
                         logprobs: output.logprobs,
                         finish_reason: FinishReason::Error(None),
                         usage: TokenUsage {
-                            prompt_token_count: prompt_token_ids.as_ref().map_or(0, Vec::len),
+                            prompt_token_count,
                             output_token_count: 0,
                             prompt_cache_usage,
                         },
@@ -682,7 +716,7 @@ impl<T: Stream<Item = Result<GenerateOutput>> + Send> T {
                     let mut collected = collected.expect("terminal output must exist");
                     collected.finish_reason = finish_reason;
                     collected.usage = TokenUsage {
-                        prompt_token_count: collected.prompt_token_ids.len(),
+                        prompt_token_count,
                         output_token_count: collected.token_ids.len(),
                         prompt_cache_usage,
                     };

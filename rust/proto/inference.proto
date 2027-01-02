@@ -28,6 +28,8 @@ message GenerateRequest {
   oneof prompt {
     string text = 3;
     TokenIds token_ids = 4;
+    // Floating-point embeddings for some or all prompt positions.
+    PromptEmbeds prompt_embeds = 22;
   }
 
   // Temperature; omitted uses the model's default or 1.0, as in the HTTP API
@@ -377,6 +379,31 @@ message CandidateTokenInfo {
 // Token ids used for prompt
 message TokenIds {
   repeated uint32 ids = 1;
+}
+
+enum TensorDtype {
+  TENSOR_DTYPE_UNSPECIFIED = 0;
+  TENSOR_DTYPE_FLOAT32 = 1;
+  TENSOR_DTYPE_FLOAT16 = 2;
+  TENSOR_DTYPE_BFLOAT16 = 3;
+}
+
+// Dense tensor with little-endian elements in row-major order, without padding.
+message Tensor {
+  TensorDtype dtype = 1;
+  repeated uint64 shape = 2;
+  bytes data = 3;
+}
+
+message PromptEmbeds {
+  // Rank-2 [num_tokens, hidden_size] tensor, including unused rows.
+  Tensor embeddings = 1;
+  // Both arrays are empty for pure embeddings or have num_tokens entries
+  // for mixed prompts. token_ids[i] is ignored when is_token_ids[i] is false.
+  repeated uint32 token_ids = 2;
+  // True selects a token lookup and false selects the corresponding tensor row.
+  // A mixed prompt must include at least one false entry.
+  repeated bool is_token_ids = 3;
 }
 
 // ======================================================================================

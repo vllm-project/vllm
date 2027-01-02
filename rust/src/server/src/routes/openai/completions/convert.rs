@@ -301,6 +301,12 @@ fn completion_echo_text(
     if !echo {
         return Ok(None);
     }
+    if matches!(request.prompt, Prompt::Embeddings(_)) {
+        return Err(ApiError::invalid_request(
+            "Embedding prompts cannot be echoed",
+            Some("prompt_embeds"),
+        ));
+    }
 
     // With `return_token_ids` the prompt goes back as `prompt_token_ids` and is
     // left out of `text`, whether the caller sent text or token IDs.
@@ -310,7 +316,7 @@ fn completion_echo_text(
 
     match &request.prompt {
         Prompt::Text(prompt) => return Ok(Some(prompt.clone())),
-        Prompt::TokenIds(_) => {}
+        Prompt::TokenIds(_) | Prompt::Embeddings(_) => {}
     }
     // Truncation decides which prompt tokens the engine receives, so apply it
     // now and echo the text of the tokens that remain, like Python's renderer.

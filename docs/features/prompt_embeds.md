@@ -26,6 +26,16 @@ You can pass prompt embeddings from Hugging Face Transformers models to the  `'p
 
 [examples/features/prompt_embed/prompt_embed_offline.py](../../examples/features/prompt_embed/prompt_embed_offline.py)
 
+## Rust gRPC generation
+
+For trusted clients, start `vllm-rs serve <model> --grpc-port 50051 -- --enable-prompt-embeds`. Prompt embeddings are disabled by default. This enables `Generate` and `GenerateStream` with a local EngineCore, not the Rust frontend's OpenAI HTTP routes.
+
+Set `GenerateRequest.prompt_embeds` instead of `text` or `token_ids`. Supply an `embeddings` tensor with shape `[num_tokens, hidden_size]` and dtype `TENSOR_DTYPE_FLOAT32`, `TENSOR_DTYPE_FLOAT16`, or `TENSOR_DTYPE_BFLOAT16`. Both dimensions must be positive: `hidden_size` must match the model's embedding width, and `num_tokens` must fit the engine's context length. Provide `data` for every row in dense, little-endian, row-major order without padding (4 bytes per float32 element or 2 bytes per float16 or bfloat16 element, at most 16 MiB total). The frontend converts the tensor to the model dtype before submission.
+
+Leave `token_ids` and `is_token_ids` empty for pure embeddings. For a mixed prompt, both arrays must contain one entry per position. A `true` mask entry selects the token lookup; `false` selects the corresponding tensor row and ignores the token ID. A mixed prompt must contain at least one `false` entry. Media, prompt truncation, prompt token echo, prompt logprobs, KV hints, and KV or EC transfer are not supported with this input.
+
+For mixed prompts, start engines affected by [#56655](https://github.com/vllm-project/vllm/issues/56655) with `--no-enable-prefix-caching` and no KV connector that reuses cached prefixes. They omit the lookup mask from cache keys and can reuse the wrong prefix when masks differ. [#56656](https://github.com/vllm-project/vllm/pull/56656) proposes a fix.
+
 ## Online Serving
 
 Our OpenAI-compatible server accepts prompt embeddings inputs via both the [Completions API](https://platform.openai.com/docs/api-reference/completions) and the [Chat Completions API](https://platform.openai.com/docs/api-reference/chat). Both are enabled by the `--enable-prompt-embeds` flag in `vllm serve`.

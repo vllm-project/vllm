@@ -1098,6 +1098,14 @@ pub(crate) async fn finalize_rendered_prompt(
             info.encode_prompt(prompt, &media_parts, request.add_special_tokens)?
         }
         Prompt::TokenIds(token_ids) => token_ids,
+        Prompt::Embeddings(_) => {
+            return Err(Error::Text(
+                vllm_llm::Error::Unsupported {
+                    field: "prompt_embeds",
+                }
+                .into(),
+            ));
+        }
     };
     let span = mm_request_span(&request.request_id);
     let mm_inputs = match mm_input_format {
