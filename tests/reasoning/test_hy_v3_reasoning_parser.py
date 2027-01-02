@@ -272,3 +272,10 @@ def test_constructor_falls_back_to_outer_reasoning_effort(hy_v3_tokenizer):
 
     assert isinstance(parser, HYV3ReasoningParser)
     assert parser._identity_parser is None
+
+
+def test_effort_none_is_treated_as_no_think(hy_v3_tokenizer):
+    parser = HYV3ReasoningParser(
+        hy_v3_tokenizer, chat_template_kwargs={"reasoning_effort": "none"}
+    )
+    assert parser._identity_parser is not None

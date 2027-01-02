@@ -977,14 +977,33 @@ def safe_apply_chat_template(
     ):
         cache = None
 
-    try:
-        plain = tokenizer.apply_chat_template(
+    def apply(template_kwargs: dict[str, Any]) -> Any:
+        return tokenizer.apply_chat_template(
             conversation=conversation,  # type: ignore[arg-type]
             tools=tools,  # type: ignore[arg-type]
             chat_template=chat_template,
             tokenize=tokenize and cache is None,
-            **resolved_kwargs,
+            **template_kwargs,
         )
+
+    try:
+        try:
+            plain = apply(resolved_kwargs)
+        except Exception as e:
+            if resolved_kwargs.get("reasoning_effort") != "none":
+                raise
+            # Some templates (e.g. Tencent HY) spell "no reasoning" `no_think`
+            # and reject `none`. A template that also accepts a made-up effort
+            # does not validate efforts, so it may not know `no_think` either.
+            try:
+                apply(resolved_kwargs | {"reasoning_effort": "unknown_effort"})
+            except Exception:
+                try:
+                    plain = apply(resolved_kwargs | {"reasoning_effort": "no_think"})
+                except Exception:
+                    raise e from None
+            else:
+                raise
         if cache is not None:
             text = cast(str, plain)
             plain = (

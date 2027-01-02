@@ -266,7 +266,8 @@ class HYV4ReasoningParser(ReasoningParser):
                 kwargs.get("reasoning_effort") or DEFAULT_REASONING_EFFORT
             )
         logger.debug("reasoning_effort for choosing parser: %s", reasoning_effort)
-        thinking = reasoning_effort != "no_think"
+        # `none` is rendered as `no_think` for these templates.
+        thinking = reasoning_effort not in ("no_think", "none")
 
         self._extractor = build_reasoning_extractor(tokenizer, thinking=thinking)
         self._streaming_content_ids: list[int] | None = None
