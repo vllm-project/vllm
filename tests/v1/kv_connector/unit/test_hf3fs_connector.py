@@ -7,6 +7,8 @@
 """
 
 import os
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -14,6 +16,8 @@ import pytest
 import torch
 
 from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.hf3fs_connector import (
+    DEFAULT_MAX_IO_ENTRIES,
+    AsyncOperationManager,
     HF3FSKVConnectorStats,
     _ptrs_to_int64,
 )
@@ -257,6 +261,116 @@ def test_ptrs_to_int64(ptr, expected):
     # Must fit in an int64 tensor and round-trip to the original bit pattern.
     t = torch.tensor([converted], dtype=torch.int64)
     assert t.item() & (2**64 - 1) == ptr
+
+
+@pytest.mark.parametrize("failure_mode", ["short_read", "read_error", "submit_error"])
+def test_handle_load_task_waits_for_all_batches_before_freeing_buffers(failure_mode):
+    """Load failure must wait for in-flight read batches before freeing buffers."""
+    bytes_per_page = 128
+    num_blocks = DEFAULT_MAX_IO_ENTRIES + 1
+    in_flight_started = threading.Event()
+    release_in_flight = threading.Event()
+    in_flight_done = threading.Event()
+    freed = threading.Event()
+    freed_while_in_flight = False
+    scatter_called = False
+    batch_idx = 0
+    lock = threading.Lock()
+
+    class FakeClient:
+        def batch_read(self, offsets, buffers):
+            nonlocal batch_idx
+            with lock:
+                batch_idx += 1
+                idx = batch_idx
+            if failure_mode == "submit_error":
+                in_flight_started.set()
+                release_in_flight.wait(timeout=5)
+                in_flight_done.set()
+                return [bytes_per_page] * len(offsets)
+            if idx == 1:
+                in_flight_started.wait(timeout=5)
+                if failure_mode == "short_read":
+                    return [bytes_per_page] * (len(offsets) - 1) + [bytes_per_page // 2]
+                raise RuntimeError("injected read error")
+            in_flight_started.set()
+            release_in_flight.wait(timeout=5)
+            in_flight_done.set()
+            return [bytes_per_page] * len(offsets)
+
+    class TrackingAllocator:
+        def __init__(self):
+            self.freed_batches: list[list[torch.Tensor]] = []
+
+        def alloc_buffer(self, count):
+            return [torch.zeros(16, dtype=torch.uint8) for _ in range(count)]
+
+        def free_buffer(self, buffers):
+            nonlocal freed_while_in_flight
+            if not in_flight_done.is_set():
+                freed_while_in_flight = True
+            self.freed_batches.append(buffers)
+            freed.set()
+
+    class FailingSubmitExecutor(ThreadPoolExecutor):
+        def __init__(self):
+            super().__init__(max_workers=2)
+            self._calls = 0
+
+        def submit(self, fn, /, *args, **kwargs):
+            self._calls += 1
+            if failure_mode == "submit_error" and self._calls == 2:
+                in_flight_started.wait(timeout=5)
+                raise RuntimeError("injected submit error")
+            return super().submit(fn, *args, **kwargs)
+
+    allocator = TrackingAllocator()
+    executor = FailingSubmitExecutor()
+    mgr = AsyncOperationManager.__new__(AsyncOperationManager)
+    mgr._rank = 0
+    mgr._bytes_per_page = bytes_per_page
+    mgr.hf3fs_stats = HF3FSKVConnectorStats()
+    mgr._io_executor = executor
+    mgr._load_buffer_allocator = allocator
+    mgr._load_stream = MagicMock()
+    mgr._connector = MagicMock()
+    mgr._connector._clients = [FakeClient()]
+    mgr._connector._ac.next.return_value = 0
+    mgr._connector._metadata_client.get_key_locations.return_value = list(
+        range(num_blocks)
+    )
+
+    def _forbid_scatter(*_args, **_kwargs):
+        nonlocal scatter_called
+        scatter_called = True
+
+    mgr._connector._gather_or_scatter_kv_caches.side_effect = _forbid_scatter
+
+    future: Future[bool] = Future()
+    task = (
+        "req-load-fail",
+        list(range(num_blocks)),
+        [f"hash-{i}" for i in range(num_blocks)],
+        future,
+    )
+    worker = threading.Thread(target=mgr._handle_load_task, args=(task,))
+    worker.start()
+    try:
+        assert in_flight_started.wait(timeout=5)
+        # While the other batch is still running, buffers must remain held.
+        assert not freed.wait(timeout=0.1)
+        assert not future.done()
+    finally:
+        release_in_flight.set()
+        worker.join(timeout=5)
+        executor.shutdown(wait=True)
+
+    assert not worker.is_alive()
+    assert future.result(timeout=1) is False
+    assert not freed_while_in_flight
+    assert len(allocator.freed_batches) == 1
+    assert len(allocator.freed_batches[0]) == num_blocks
+    assert not scatter_called
 
 
 @pytest.mark.parametrize(
