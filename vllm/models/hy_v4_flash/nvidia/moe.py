@@ -14,7 +14,7 @@ from vllm.models.hy_v4.nvidia.moe import HYV4FeedForward, HYV4MoEFused
 from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
 
 
-def _defers_allreduce(config: HYV4FlashConfig) -> bool:
+def _fuses_allreduce_norm(config: HYV4FlashConfig) -> bool:
     """Whether the MLP leaves its output TP-partial for the sandwich norm to
     reduce in a fused all-reduce + RMSNorm."""
     parallel_config = get_current_vllm_config().parallel_config
@@ -61,14 +61,17 @@ class HYV4FlashFeedForward(HYV4FeedForward):
         config: HYV4FlashConfig,
         quant_config: QuantizationConfig | None,
         prefix: str,
+        *,
+        defer_reduction: bool = False,
     ) -> None:
-        self.defer_allreduce = _defers_allreduce(config)
+        self.defer_reduction = defer_reduction
+        self.fuse_allreduce_norm = _fuses_allreduce_norm(config) and not defer_reduction
         super().__init__(
             config.hidden_size,
             config.intermediate_size,
             config.hidden_act,
             quant_config=quant_config,
-            reduce_results=not self.defer_allreduce,
+            reduce_results=not (self.fuse_allreduce_norm or defer_reduction),
             prefix=prefix,
         )
         self.post_fc2_norm = (
@@ -78,7 +81,10 @@ class HYV4FlashFeedForward(HYV4FeedForward):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return _post_norm(self.post_fc2_norm, super().forward(x), self.defer_allreduce)
+        out = super().forward(x)
+        if self.defer_reduction:
+            return out
+        return _post_norm(self.post_fc2_norm, out, self.fuse_allreduce_norm)
 
 
 class HYV4FlashMoE(HYV4MoEFused):
@@ -87,6 +93,8 @@ class HYV4FlashMoE(HYV4MoEFused):
         config: HYV4FlashConfig,
         quant_config: QuantizationConfig | None,
         prefix: str,
+        *,
+        defer_reduction: bool = False,
     ) -> None:
         latent = config.routed_expert_hidden_size
         down: nn.Module | None = None
@@ -106,17 +114,22 @@ class HYV4FlashMoE(HYV4MoEFused):
                 quant_config=quant_config,
                 prefix=f"{prefix}.routed_expert_up_proj",
             )
-        defer_allreduce = _defers_allreduce(config)
+        can_defer = defer_reduction and (
+            up is None or getattr(up, "reduce_commutative", False)
+        )
+        fuse_allreduce_norm = _fuses_allreduce_norm(config) and not can_defer
         super().__init__(
             config,
             quant_config=quant_config,
             prefix=prefix,
+            enable_eplb=get_current_vllm_config().parallel_config.enable_eplb,
             routed_hidden_size=latent,
             routed_input_transform=down,
             routed_output_transform=up,
-            reduce_results=not defer_allreduce,
+            reduce_results=not (fuse_allreduce_norm or can_defer),
         )
-        self.defer_allreduce = defer_allreduce
+        self.defer_reduction = can_defer
+        self.fuse_allreduce_norm = fuse_allreduce_norm
         self.combine_output_norm = (
             RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             if config.sandwich_norm
@@ -124,8 +137,7 @@ class HYV4FlashMoE(HYV4MoEFused):
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return _post_norm(
-            self.combine_output_norm,
-            super().forward(hidden_states),
-            self.defer_allreduce,
-        )
+        out = super().forward(hidden_states)
+        if self.defer_reduction:
+            return out
+        return _post_norm(self.combine_output_norm, out, self.fuse_allreduce_norm)

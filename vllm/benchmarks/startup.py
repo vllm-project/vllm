@@ -6,6 +6,8 @@ This script measures total startup time (including model loading, compilation,
 and cache operations) for both cold and warm scenarios:
 - Cold startup: Fresh start with no caches (temporary cache directories)
 - Warm startup: Using cached compilation and model info
+
+Each start also reports a per-phase breakdown from `vllm.tracing.startup_timing`.
 """
 
 import argparse
@@ -16,6 +18,7 @@ import shlex
 import shutil
 import tempfile
 import time
+import traceback
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from subprocess import TimeoutExpired
@@ -31,6 +34,7 @@ from vllm.benchmarks.lib.utils import (
 )
 from vllm.benchmarks.sweep.server import ServerProcess
 from vllm.engine.arg_utils import EngineArgs
+from vllm.tracing import startup_timing
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 PERCENTAGES = [10, 25, 50, 75, 90, 99]
@@ -139,10 +143,44 @@ def cold_startup():
             os.environ.pop("VLLM_CACHE_ROOT", None)
 
 
-def run_startup_in_subprocess(engine_args, result_queue):
-    """Run LLM startup in a subprocess and return timing metrics via a queue.
-    This ensures complete isolation between iterations.
-    """
+@contextmanager
+def _record_startup_timing(row: dict[str, Any], path: str | None):
+    """Collect the started workers' timing summary into `row`, using `path` or
+    a temporary directory as `VLLM_STARTUP_TIMING_DIR`."""
+    original = os.environ.get("VLLM_STARTUP_TIMING_DIR")
+    timing_dir = path or tempfile.mkdtemp(prefix="vllm_startup_timing_")
+    os.environ["VLLM_STARTUP_TIMING_DIR"] = timing_dir
+    try:
+        yield
+    finally:
+        row["startup_timing"] = startup_timing.summarize(timing_dir)
+        if path is None:
+            shutil.rmtree(timing_dir, ignore_errors=True)
+        if original is not None:
+            os.environ["VLLM_STARTUP_TIMING_DIR"] = original
+        else:
+            os.environ.pop("VLLM_STARTUP_TIMING_DIR", None)
+
+
+def _print_startup_timing(
+    phase: str, rows: list[dict[str, Any]]
+) -> dict[str, dict[str, float]]:
+    """Print and return avg/max per startup timing metric over `rows`."""
+    names = list(dict.fromkeys(k for row in rows for k in row["startup_timing"]))
+    if not names:
+        return {}
+    stats = {}
+    width = max(map(len, names))
+    print(f"\n{phase.upper()} STARTUP BREAKDOWN (slowest rank; avg / max s):")
+    for name in names:
+        values = [row["startup_timing"].get(name, 0.0) for row in rows]
+        stats[name] = {"avg": float(np.mean(values)), "max": max(values)}
+        print(f"  {name:<{width}}  {stats[name]['avg']:9.2f} {stats[name]['max']:9.2f}")
+    return stats
+
+
+def run_startup_in_subprocess(engine_args: EngineArgs, result_path: Path) -> None:
+    """Measure LLM construction in an isolated subprocess."""
     try:
         # Import inside the subprocess to avoid issues with forking
         from vllm import LLM
@@ -168,17 +206,43 @@ def run_startup_in_subprocess(engine_args, result_queue):
                     vllm_config.compilation_config.encoder_compilation_time
                 )
 
-        result_queue.put(
-            {
-                "total_startup_time": total_startup_time,
-                "compilation_time": compilation_time,
-                "encoder_compilation_time": encoder_compilation_time,
-            }
-        )
+        result: dict[str, float] | str = {
+            "total_startup_time": total_startup_time,
+            "compilation_time": compilation_time,
+            "encoder_compilation_time": encoder_compilation_time,
+        }
+    except Exception:
+        result = traceback.format_exc()
 
-    except Exception as e:
-        result_queue.put(None)
-        result_queue.put(str(e))
+    result_path.write_text(json.dumps(result), encoding="utf-8")
+
+
+def _run_engine_startup_iteration(engine_args: EngineArgs) -> dict[str, Any]:
+    ctx = multiprocessing.get_context("spawn")
+    row: dict[str, Any] = {}
+    with (
+        tempfile.TemporaryDirectory(prefix="vllm_startup_result_") as result_dir,
+        _record_startup_timing(row, None),
+    ):
+        # A file cannot fill an IPC pipe or wait for forked workers to close it.
+        result_path = Path(result_dir) / "result.json"
+        process = ctx.Process(
+            target=run_startup_in_subprocess, args=(engine_args, result_path)
+        )
+        process.start()
+        process.join()
+        try:
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"Subprocess did not return a result (exit code {process.exitcode})"
+            ) from exc
+
+    if isinstance(result, str):
+        raise RuntimeError(f"Subprocess failed: {result}")
+    if process.exitcode:
+        raise RuntimeError(f"Subprocess exited with code {process.exitcode}")
+    return {**result, **row}
 
 
 def save_to_pytorch_benchmark_format(
@@ -320,8 +384,10 @@ def _bench_server(args: argparse.Namespace) -> None:
                         )
                     )
                 log_path = log_dir / f"{phase}-{len(rows)}.log" if log_dir else None
+                timing_path = str(log_path.with_suffix(".timing")) if log_path else None
                 with (
                     cold_startup() if phase == "cold" else nullcontext(),
+                    _record_startup_timing(row, timing_path),
                     log_path.open("wb") if log_path else nullcontext() as log,
                     requests.Session() as session,
                 ):
@@ -370,6 +436,7 @@ def _bench_server(args: argparse.Namespace) -> None:
             ]
             metrics.extend(phase_metrics)
             _print_phase(f"{phase.upper()} STARTUP", phase_metrics)
+            results[f"{phase}_startup_timing"] = _print_startup_timing(phase, verified)
         print(f"{phase.capitalize()} verified starts: {len(verified)}/{len(rows)}")
 
     if args.output_json:
@@ -433,39 +500,7 @@ def main(args: argparse.Namespace):
     if args.serve_cmd:
         return _bench_server(args)
 
-    # Set multiprocessing start method to 'spawn' for clean process isolation
-    # This ensures each subprocess starts fresh without inheriting state
-    multiprocessing.set_start_method("spawn", force=True)
-
     engine_args = EngineArgs.from_cli_args(args)
-
-    def create_llm_and_measure_startup():
-        """Create LLM instance in a subprocess and measure startup time.
-        Returns timing metrics, using subprocess for complete isolation.
-        """
-        # Create a queue for inter-process communication
-        result_queue: multiprocessing.Queue[Any] = multiprocessing.Queue()
-        process = multiprocessing.Process(
-            target=run_startup_in_subprocess,
-            args=(
-                engine_args,
-                result_queue,
-            ),
-        )
-        process.start()
-        process.join()
-
-        if not result_queue.empty():
-            result = result_queue.get()
-            if result is None:
-                if not result_queue.empty():
-                    error_msg = result_queue.get()
-                    raise RuntimeError(f"Subprocess failed: {error_msg}")
-                else:
-                    raise RuntimeError("Subprocess failed with unknown error")
-            return result
-        else:
-            raise RuntimeError("Subprocess did not return a result")
 
     os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
     print("Setting VLLM_ENABLE_V1_MULTIPROCESSING=0 to collect startup metrics.\n")
@@ -475,18 +510,18 @@ def main(args: argparse.Namespace):
     cold_iterations = []
     for _ in tqdm(range(args.num_iters_cold), desc="Cold startup iterations"):
         with cold_startup():
-            cold_iterations.append(create_llm_and_measure_startup())
+            cold_iterations.append(_run_engine_startup_iteration(engine_args))
 
     # Warmup for warm startup
     print("\nWarming up for warm startup measurement...\n")
     for _ in tqdm(range(args.num_iters_warmup), desc="Warmup iterations"):
-        create_llm_and_measure_startup()
+        _run_engine_startup_iteration(engine_args)
 
     # Collect warm startup iterations
     print("\nMeasuring warm startup time...\n")
     warm_iterations = []
     for _ in tqdm(range(args.num_iters_warm), desc="Warm startup iterations"):
-        warm_iterations.append(create_llm_and_measure_startup())
+        warm_iterations.append(_run_engine_startup_iteration(engine_args))
 
     # Determine if encoder compilation occurred in any iteration
     has_encoder = any(
@@ -503,11 +538,15 @@ def main(args: argparse.Namespace):
     print("=" * 60)
     _print_phase("COLD STARTUP", cold_metrics)
     _print_phase("WARM STARTUP", warm_metrics)
+    timing = {
+        "cold_startup_timing": _print_startup_timing("cold", cold_iterations),
+        "warm_startup_timing": _print_startup_timing("warm", warm_iterations),
+    }
     print("=" * 60)
 
     # Output JSON results if specified
     if args.output_json:
-        results: dict[str, Any] = {}
+        results: dict[str, Any] = timing
         for m in all_metrics:
             results.update(_metric_to_json(m))
         with open(args.output_json, "w") as f:

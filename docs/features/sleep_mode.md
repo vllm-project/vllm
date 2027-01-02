@@ -165,7 +165,9 @@ llm.sleep(level=1, reset_connector=False)
 llm.wake_up()
 ```
 
-Block hashes do not cover the weights. If the weights may change before the wake-up, keep the default, or give requests a `cache_salt` per weight version so that blocks computed with older weights are never matched.
+Block hashes do not cover the weights. If the weights may change before wake-up, keep the default reset. For [direct storage](kv_offloading_usage.md#direct-storage-setup), that reset still leaves files on disk. Use a separate `root_dir` or request `cache_salt` per weight version. Requests retained with `mode="keep"` keep their original salt. Finish or abort them before changing weights if you rely on per-version salts.
+
+With `VLLM_ENABLE_V1_MULTIPROCESSING=0`, a `mode="keep"` sleep at level 1 or 2 waits for KV loads in flight only with `reset_connector=False`. With the default reset, it raises an error while a load is in flight.
 
 #### Free a KV connector's host memory
 

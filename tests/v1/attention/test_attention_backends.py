@@ -13,6 +13,7 @@ from transformers import LlamaConfig
 
 from tests.v1.attention.utils import (
     BatchSpec,
+    assert_draft_decode_metadata_matches_rebuild,
     create_common_attn_metadata,
     create_standard_kv_cache_spec,
     create_vllm_config,
@@ -76,6 +77,7 @@ DEVICE_TYPE = current_platform.device_type
 FP8_KV_CACHE_DTYPES = {
     "fp8": current_platform.fp8_dtype(),
     "fp8_e4m3": current_platform.fp8_dtype(),
+    "fp8_e5m2": torch.float8_e5m2,
 }
 
 # Remove flashinfer from the list if it's not available
@@ -160,6 +162,8 @@ def create_and_prepopulate_kv_cache(
     layout: KVCacheLayout,
     randomize_blocks: bool = True,
     kv_cache_dtype: str = "auto",
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
 ) -> torch.Tensor:
     """Create and prepopulate a KV cache with context data.
 
@@ -178,6 +182,8 @@ def create_and_prepopulate_kv_cache(
         randomize_blocks: Whether to randomly permute blocks
                           or use sequential order
         kv_cache_dtype: Cache dtype string; fp8 caches use fp8 storage
+        k_scale: Scale an fp8 cache's keys are stored with
+        v_scale: Scale an fp8 cache's values are stored with
 
     Returns:
         A 4D tensor in logical `(num_blocks, num_kv_heads, block_size,
@@ -219,6 +225,8 @@ def create_and_prepopulate_kv_cache(
     start_block_idx = 1
     for i in range(batch_size):
         k_context, v_context = k_contexts[i], v_contexts[i]
+        if fp8_kv_cache:
+            k_context, v_context = k_context / k_scale, v_context / v_scale
         t = torch.arange(k_context.shape[0], device=device)
         blk = start_block_idx + t // block_size
         off = t % block_size
@@ -289,6 +297,7 @@ class MockAttentionLayer:
         self._k_scale_float = k_scale
         self._v_scale_float = v_scale
         self.use_mm_prefix = True
+        self.mm_prefix_clamp_sliding_window = False
 
 
 def _clone_kv_cache_in_layout(
@@ -346,7 +355,7 @@ def run_attention_backend(
             head_size = vllm_config.model_config.get_head_size()
             return {
                 layer_name: PerLayerParameters(
-                    window_left=-1,  # No sliding window
+                    window_left=sliding_window - 1 if sliding_window else -1,
                     logits_soft_cap=0.0,  # No soft cap
                     sm_scale=1.0 / (head_size**0.5),  # Standard scale
                     has_sinks=sinks is not None,
@@ -577,6 +586,9 @@ def _test_backend_correctness(
     if fp8_kv_cache:
         query_fp8_dtype = current_platform.fp8_dtype()
         kv_fp8_dtype = FP8_KV_CACHE_DTYPES[kv_cache_dtype]
+        model_dtype_query = (
+            vllm_config.attention_config.disable_flashinfer_q_quantization
+        )
         atol = max(atol, 6e-2)
         rtol = max(rtol, 1e-1)
 
@@ -596,9 +608,9 @@ def _test_backend_correctness(
         v_full = torch.randn(s_len, num_kv_heads, head_size, dtype=dtype, device=device)
 
         if fp8_kv_cache:
-            q_ref = q.to(query_fp8_dtype).to(dtype)
-            k_ref = k_full.to(kv_fp8_dtype).to(dtype)
-            v_ref = v_full.to(kv_fp8_dtype).to(dtype)
+            q_ref = q if model_dtype_query else q.to(query_fp8_dtype).to(dtype)
+            k_ref = (k_full / layer_k_scale).to(kv_fp8_dtype).to(dtype) * layer_k_scale
+            v_ref = (v_full / layer_v_scale).to(kv_fp8_dtype).to(dtype) * layer_v_scale
         else:
             q_ref, k_ref, v_ref = q, k_full, v_full
 
@@ -705,6 +717,8 @@ def _test_backend_correctness(
         layout=layout,
         randomize_blocks=True,
         kv_cache_dtype=kv_cache_dtype,
+        k_scale=layer_k_scale,
+        v_scale=layer_v_scale,
     )
 
     # 4. Run vLLM backends and compare
@@ -1028,11 +1042,13 @@ def test_flashinfer_bmm1_scale_matches_decode_q_dtype():
     [("fp8", False), ("fp8", True), ("auto", False)],
 )
 @pytest.mark.parametrize("batch_spec_name", ["small_decode", "small_prefill"])
-def test_flashinfer_bf16_query_ignores_q_scale(
+def test_flashinfer_bf16_query_applies_scales_once(
     default_vllm_config, batch_spec_name, kv_cache_dtype, use_trtllm_attention
 ):
     """A BF16 query was never quantized with the layer's q_scale, so FlashInfer
-    prefill and decode must not descale it."""
+    prefill and decode must not descale it, and an FP8 KV cache's k/v scales
+    must be applied exactly once (TRTLLM prefill dequantizes them already)."""
+    fp8_kv = kv_cache_dtype == "fp8"
 
     def causal_mask_mod(b, h, q_idx, kv_idx, *, context_len):
         return (q_idx + context_len) >= kv_idx
@@ -1049,8 +1065,47 @@ def test_flashinfer_bf16_query_ignores_q_scale(
         [AttentionBackendEnum.FLASHINFER],
         causal_mask_mod,
         kv_cache_dtype=kv_cache_dtype,
+        layer_k_scale=0.5 if fp8_kv else 1.0,
+        layer_v_scale=2.0 if fp8_kv else 1.0,
         layer_q_scale=0.25,
         attention_config=attention_config,
+    )
+
+
+@pytest.mark.skipif(
+    AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST
+    or not (
+        current_platform.is_device_capability(90)
+        or current_platform.is_device_capability_family(120)
+    ),
+    reason="FlashInfer selects XQA decode only on SM90 and SM12x.",
+)
+def test_flashinfer_fp8_e5m2_decodes_natively(default_vllm_config):
+    """XQA cannot read an e5m2 KV cache, so FlashInfer must decode it natively."""
+    from vllm.v1.attention.backends.flashinfer import FlashInferMetadataBuilder
+
+    def causal_mask_mod(b, h, q_idx, kv_idx, *, context_len):
+        return (q_idx + context_len) >= kv_idx
+
+    config = create_vllm_config()
+    config.cache_config.cache_dtype = "fp8_e5m2"
+    spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=8,
+        head_size=128,
+        dtype=torch.uint8,
+        kv_quant_mode=KVQuantMode.FP8_PER_TENSOR,
+    )
+    _test_backend_correctness(
+        BATCH_SPECS["mixed_small"],
+        "Qwen/Qwen3-0.6B",
+        [AttentionBackendEnum.FLASHINFER],
+        causal_mask_mod,
+        kv_cache_dtype="fp8_e5m2",
+    )
+    assert (
+        FlashInferMetadataBuilder.get_cudagraph_support(config, spec)
+        == AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
     )
 
 
@@ -1355,6 +1410,69 @@ def test_flashinfer_resolves_layerwise_cache_dtype(
     assert layer.kv_cache_dtype == expected
     assert builder.cache_dtype == expected
     assert config.cache_config.cache_dtype == global_dtype
+
+
+@pytest.mark.skipif(
+    not (
+        current_platform.is_cuda()
+        and AttentionBackendEnum.FLASHINFER in BACKENDS_TO_TEST
+        and (
+            current_platform.is_device_capability(90)
+            or current_platform.is_device_capability_family(120)
+        )
+    ),
+    reason="Requires CUDA SM90 or SM12x with FlashInfer.",
+)
+@pytest.mark.parametrize("head_size,expected", [(256, True), (512, False)])
+@torch.inference_mode()
+def test_flashinfer_xqa_draft_decode_metadata_update(
+    monkeypatch: pytest.MonkeyPatch, head_size: int, expected: bool
+):
+    """XQA decode metadata tracks in-place seq_lens updates; native decode does not."""
+    from vllm.v1.attention.backends import flashinfer as flashinfer_backend
+    from vllm.v1.attention.backends.utils import PerLayerParameters
+
+    monkeypatch.setattr(
+        flashinfer_backend,
+        "get_per_layer_parameters",
+        lambda *args: {
+            "layer.0": PerLayerParameters(
+                window_left=-1, logits_soft_cap=0.0, sm_scale=head_size**-0.5
+            )
+        },
+    )
+    block_size = 16
+    device = torch.device(DEVICE_TYPE)
+    config = create_vllm_config(
+        model_name="Qwen/Qwen3.5-0.8B-Base",
+        dtype="bfloat16",
+        max_model_len=512,
+        block_size=block_size,
+        num_gpu_blocks=64,
+    )
+    spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=2,
+        head_size=head_size,
+        dtype=torch.bfloat16,
+    )
+    with set_current_vllm_config(config):
+        builder = flashinfer_backend.FlashInferMetadataBuilder(
+            spec, ["layer.0"], config, device
+        )
+
+    assert builder.use_xqa is expected
+    assert builder.supports_draft_decode_metadata_update is expected
+    if not expected:
+        return
+
+    assert_draft_decode_metadata_matches_rebuild(
+        builder,
+        BatchSpec(seq_lens=[block_size, 40], query_lens=[1, 1]),
+        block_size,
+        device,
+        expected_decode_type=flashinfer_backend.FlashInferTrtllmAPIDecode,
+    )
 
 
 @pytest.mark.skipif(
@@ -2793,3 +2911,87 @@ def test_non_causal_backend_correctness(
             causal=False,
             block_size=128,
         )
+
+
+@pytest.mark.skipif(
+    AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST
+    or not current_platform.is_device_capability_family(100),
+    reason="NVFP4 TRTLLM-gen context attention requires Blackwell.",
+)
+@pytest.mark.parametrize("block_size", [64, 1024])
+@pytest.mark.parametrize("use_cuda_graph", [False, True])
+@pytest.mark.parametrize("sliding_window", [None, 5])
+def test_flashinfer_nvfp4_noncausal_context(
+    default_vllm_config, block_size, use_cuda_graph, sliding_window
+):
+    """Non-causal NVFP4 context attention sees the keys inside its window."""
+    from vllm.v1.attention.backends.flashinfer import FlashInferMetadataBuilder
+
+    device = torch.device("cuda")
+    config = create_vllm_config(block_size=block_size)
+    config.model_config.model_arch_config = replace(
+        config.model_config.model_arch_config,
+        total_num_attention_heads=8,
+        total_num_kv_heads=2,
+        head_size=256,
+    )
+    config.cache_config.kv_cache_layout = "BLHNC"
+    config.cache_config.cache_dtype = "nvfp4"
+    config.attention_config.use_non_causal = True
+    spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=2,
+        head_size=256,
+        dtype=torch.uint8,
+        kv_quant_mode=KVQuantMode.NVFP4,
+    )
+    builder = FlashInferMetadataBuilder
+    assert (
+        builder.get_cudagraph_support(config, spec) == AttentionCGSupport.UNIFORM_BATCH
+    )
+    assert builder.get_varlen_cudagraph_max_query_len(config, spec) is None
+    lengths = [8, 8] if use_cuda_graph else [8, 16]
+    num_tokens = sum(lengths)
+    metadata = create_common_attn_metadata(
+        BatchSpec(seq_lens=lengths, query_lens=lengths),
+        block_size,
+        device,
+        arange_block_indices=True,
+    )
+    metadata.causal = False
+    metadata.slot_mapping = torch.cat(
+        [torch.arange(n, device=device) + i * block_size for i, n in enumerate(lengths)]
+    )
+    cache = torch.zeros(
+        2, 4, block_size, nvfp4_kv_cache_full_dim(256), dtype=torch.uint8, device=device
+    )
+    q = torch.zeros(num_tokens, 8, 256, dtype=torch.bfloat16, device=device)
+    k = torch.ones(num_tokens, 2, 256, dtype=q.dtype, device=device)
+    v = torch.zeros_like(k)
+    v[7] = v[-1] = 6.0
+    with set_current_vllm_config(config):
+        output = run_attention_backend(
+            AttentionBackendEnum.FLASHINFER,
+            spec,
+            ["placeholder"],
+            config,
+            device,
+            metadata,
+            q,
+            k,
+            v,
+            cache,
+            kv_cache_dtype="nvfp4",
+            sliding_window=sliding_window,
+            use_cuda_graph=use_cuda_graph,
+        )
+    # Zero queries give uniform attention over the visible keys.
+    expected = torch.empty_like(q)
+    for values, out in zip(v.split(lengths), expected.split(lengths)):
+        radius = (sliding_window or len(values)) - 1
+        for i in range(len(values)):
+            visible = values[max(0, i - radius) : i + radius + 1]
+            out[i].fill_(visible[:, 0, 0].mean())
+    # The NVFP4 context kernel rounds its output to FP8.
+    expected = expected.to(current_platform.fp8_dtype()).to(q.dtype)
+    torch.testing.assert_close(output, expected, atol=0.02, rtol=0.02)

@@ -86,7 +86,10 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
     compilation = vllm_config.compilation_config
     cudagraph_mode = compilation.cudagraph_mode
     requirements = {
-        "a GB300 (SM103) GPU": current_platform.is_device_capability(103),
+        "a B200 or GB300 (SM100 or SM103) GPU": (
+            current_platform.is_device_capability(100)
+            or current_platform.is_device_capability(103)
+        ),
         "tensor parallel size 4 without pipeline, data, expert or context "
         "parallelism or micro-batching": (
             parallel.tensor_parallel_size == 4
@@ -97,10 +100,16 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
             and parallel.prefill_context_parallel_size == 1
             and not parallel.use_ubatching
         ),
-        "DSpark speculative decoding without adaptive verification": (
+        "DSpark speculative decoding, with a confidence head under adaptive "
+        "verification": (
             spec is not None
             and spec.method == "dspark"
-            and not spec.enable_adaptive_verification
+            and (
+                not spec.enable_adaptive_verification
+                or getattr(
+                    spec.draft_model_config.hf_config, "enable_confidence_head", True
+                )
+            )
         ),
         "the FLASHINFER_MLA_SPARSE_DSV41 attention backend, an fp8 KV cache "
         "and the MXFP4 indexer with sparse logits": (
@@ -153,7 +162,7 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
     if decode_backend(vllm_config) == "auto":
         return None
     missing = unsupported(vllm_config)
-    supported = torch.tensor([0 if missing else 1], dtype=torch.int32)
+    supported = torch.tensor([0 if missing else 1], dtype=torch.int32, device="cpu")
     # The NVLink multicast check is rank-local (the custom all-reduce catches a
     # failed setup on each rank), and ranks that disagree would hang.
     dist.all_reduce(supported, op=dist.ReduceOp.MIN, group=get_tp_group().cpu_group)
@@ -169,24 +178,6 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
     return DecodeConfig(
         autotune=kernel.enable_flashinfer_autotune,
         jit_warmup=bool(kernel.enable_jit_warmup),
-    )
-
-
-def records_decode_metadata(vllm_config: VllmConfig) -> bool:
-    """Whether SM80 or SM90 records the attention metadata builds of FULL
-    decode steps (`runtime/metadata_graphs.py`): with FULL decode CUDA
-    graphs, without micro-batching or context parallelism."""
-    from .ampere import is_ampere
-    from .hopper import is_hopper
-
-    parallel = vllm_config.parallel_config
-    cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
-    return (
-        (is_ampere() or is_hopper())
-        and cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
-        and not parallel.use_ubatching
-        and parallel.decode_context_parallel_size == 1
-        and parallel.prefill_context_parallel_size == 1
     )
 
 

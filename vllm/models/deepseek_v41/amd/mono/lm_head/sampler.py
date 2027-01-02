@@ -11,7 +11,7 @@ from vllm.models.deepseek_v41.amd.mono.lm_head.head import (
 )
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.sampler import Sampler
-from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
+from vllm.v1.worker.gpu.spec_decode.rejection_sampler import ChainRejectionSampler
 
 
 def _output(served) -> SamplerOutput:
@@ -43,14 +43,14 @@ class MonoSampler(Sampler):
         return _output(served)
 
 
-class MonoRejectionSampler(RejectionSampler):
-    def __init__(self, base: RejectionSampler) -> None:
+class MonoRejectionSampler(ChainRejectionSampler):
+    def __init__(self, base: ChainRejectionSampler) -> None:
         self.__dict__ = base.__dict__
         self.mono_head: MonoLmHead | None = None
 
-    def __call__(self, logits, input_batch, draft_logits=None):
+    def __call__(self, logits, input_batch, draft_logits=None, num_drafts=None):
         head = self.mono_head
         served = head.take(input_batch) if head is not None else None
         if served is None:
-            return super().__call__(logits, input_batch, draft_logits)
+            return super().__call__(logits, input_batch, draft_logits, num_drafts)
         return _output(served)

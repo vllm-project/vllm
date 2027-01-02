@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
 from collections.abc import Sequence
-from functools import cached_property
+from functools import cached_property, partial
 from typing import Any, TypeAlias, cast
 
 import torch.nn.functional as F
@@ -11,7 +11,7 @@ from vllm import PoolingParams, PoolingRequestOutput, TokensPrompt
 from vllm.exceptions import ChatTemplateResolutionError, VLLMValidationError
 from vllm.logger import init_logger
 from vllm.multimodal.media.connector import merge_media_io_kwargs
-from vllm.renderers import ChatParams, TokenizeParams, merge_kwargs
+from vllm.renderers import RawChatParams, TokenizeParams, merge_kwargs
 from vllm.renderers.chat_utils import (
     ChatTemplateContentFormat,
     ChatTemplateContentFormatOption,
@@ -31,7 +31,7 @@ from vllm.transformers_utils.config import (
     get_sentence_transformers_chat_template_kwargs,
 )
 
-from ..base.io_processor import PoolingIOProcessor
+from ..base.io_processor import PoolingIOProcessor, PreparedRequests
 from ..pooling.protocol import PoolingCompletionRequest
 from ..types import (
     AnyOfflineInputsContext,
@@ -57,6 +57,7 @@ from .utils import (
     get_num_special_tokens_for_pair,
     parse_score_messages,
     score_data_to_prompts,
+    score_data_to_prompts_async,
     truncate_score_content,
     truncate_text_to_tokens,
     validate_score_input,
@@ -266,9 +267,7 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
     #######################################
     # online APIs
 
-    def get_request_factory_online(
-        self, ctx: PoolingServeContext
-    ) -> Sequence[AnyRenderParam]:
+    def prepare_requests(self, ctx: PoolingServeContext) -> PreparedRequests:
         request = ctx.request
         scoring_data = self.valid_inputs_online(request)
 
@@ -280,18 +279,20 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
                 scoring_data, max_tokens_per_query, max_tokens_per_doc
             )
 
+        return partial(self._resolve_requests, ctx, scoring_data)
+
+    async def _resolve_requests(
+        self, ctx: PoolingServeContext, scoring_data: ScoringData
+    ) -> Sequence[AnyRenderParam]:
+        request = ctx.request
         media_io_kwargs = merge_media_io_kwargs(
             getattr(self.model_config.multimodal_config, "media_io_kwargs", None),
             (ctx.prompt_extras or {}).get("media_io_kwargs"),
         )
-        data_1 = score_data_to_prompts(
-            scoring_data.data_1, "query", self.model_config, media_io_kwargs
+        prompts = await score_data_to_prompts_async(
+            scoring_data, self.model_config, media_io_kwargs, self.renderer.mm_processor
         )
-        data_2 = score_data_to_prompts(
-            scoring_data.data_2, "document", self.model_config, media_io_kwargs
-        )
-        prompts = data_1 + data_2
-        ctx.n_queries = len(data_1)
+        ctx.n_queries = len(scoring_data.data_1)
 
         prompts_seq = prompt_to_seq(prompts)
         parsed_prompts = [
@@ -354,10 +355,18 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
             prompt_extras.get("media_io_kwargs"),
         )
         data_1 = score_data_to_prompts(
-            scoring_data.data_1, "query", self.model_config, media_io_kwargs
+            scoring_data.data_1,
+            "query",
+            self.model_config,
+            media_io_kwargs,
+            self.renderer.mm_processor,
         )
         data_2 = score_data_to_prompts(
-            scoring_data.data_2, "document", self.model_config, media_io_kwargs
+            scoring_data.data_2,
+            "document",
+            self.model_config,
+            media_io_kwargs,
+            self.renderer.mm_processor,
         )
         prompts = data_1 + data_2
 
@@ -618,6 +627,11 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         base_prompt_extras = dict(ctx.prompt_extras) if ctx.prompt_extras else {}
         if request.chat_template_kwargs is not None:
             base_prompt_extras["chat_template_kwargs"] = request.chat_template_kwargs
+        kwargs = base_prompt_extras.get("chat_template_kwargs")
+        self.renderer.validate_chat_template(
+            None, kwargs, template_config=self.chat_template_config
+        )
+        self.renderer.validate_request_chat_template_kwargs(kwargs)
         prompt_extras = base_prompt_extras or None
 
         requests = [
@@ -627,7 +641,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 tok_params=chat_tok_params
                 if isinstance(data_1[i], list)
                 else cmpl_tok_params,
-                chat_template=self.chat_template_config.chat_template,
+                chat_template=None,
                 chat_template_content_format=(
                     self.chat_template_config.chat_template_content_format
                 ),
@@ -687,11 +701,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 yield ScoringRenderParams(
                     data_1=data_1[i],
                     data_2=data_2[i],
-                    chat_template=(
-                        self.chat_template_config.chat_template
-                        if ctx.chat_template is None
-                        else ctx.chat_template
-                    ),
+                    chat_template=ctx.chat_template,
                     chat_template_content_format=ctx.chat_template_content_format,
                     max_tokens_per_query=max_tokens_per_query,
                     max_tokens_per_doc=max_tokens_per_doc,
@@ -814,21 +824,23 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         model_config = self.model_config
         tokenizer = self.tokenizer
 
-        chat_template_kwargs = self.renderer.resolve_chat_params(
-            ChatParams(),
+        chat_params = self.renderer.resolve_chat_params(
+            RawChatParams(
+                chat_template=chat_template,
+                chat_template_content_format=chat_template_content_format or "auto",
+                chat_template_kwargs=chat_template_kwargs,
+            ),
             template_config=self.chat_template_config,
-            template_kwargs=chat_template_kwargs,
-        ).chat_template_kwargs
+        )
+        chat_template = chat_params.chat_template
+        chat_template_kwargs = chat_params.chat_template_kwargs
         if chat_template is None and self.saved_chat_template is not None:
             chat_template = self.saved_chat_template
             chat_template_kwargs = merge_kwargs(
                 self.saved_chat_template_kwargs, chat_template_kwargs
             )
 
-        given_format = (
-            chat_template_content_format
-            or self.chat_template_config.chat_template_content_format
-        )
+        given_format = chat_params.chat_template_content_format
         content_format: ChatTemplateContentFormat = "string"
         if chat_template is not None:
             content_format = (
@@ -844,7 +856,12 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
             )
 
         conversation, mm_data, mm_uuids = parse_score_messages(
-            data_1, data_2, model_config, content_format, media_io_kwargs
+            data_1,
+            data_2,
+            model_config,
+            content_format,
+            media_io_kwargs,
+            self.renderer.mm_processor,
         )
 
         # Limit text before composing the pair, preserving image blocks.
@@ -921,13 +938,10 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
             # If that fails because there is no such template,
             # fall back to the default implementation.
             try:
-                _safe_kwargs = chat_template_kwargs or {}
-                _reserved = {"chat_template", "tools", "tokenize"}
-                _unexpected = _reserved & _safe_kwargs.keys()
-                if _unexpected:
+                if reserved := {"tools", "tokenize"} & chat_template_kwargs.keys():
                     raise ValueError(
                         "chat_template_kwargs contains reserved keys that "
-                        f"conflict with fixed scorer arguments: {_unexpected}"
+                        f"conflict with fixed scorer arguments: {reserved}"
                     )
                 full_prompt = safe_apply_chat_template(
                     model_config,
@@ -936,13 +950,17 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                     chat_template=chat_template,
                     tools=None,
                     tokenize=False,
-                    **_safe_kwargs,
+                    **chat_template_kwargs,
                 )
                 self._validate_text_length(len(full_prompt), "prompt")
                 prompt_inputs = tokenizer(full_prompt, **encode_kwargs)
             except ChatTemplateResolutionError:
                 conversation, mm_data, mm_uuids = parse_score_messages(
-                    data_1, data_2, model_config, media_io_kwargs=media_io_kwargs
+                    data_1,
+                    data_2,
+                    model_config,
+                    media_io_kwargs=media_io_kwargs,
+                    mm_processor=self.renderer.mm_processor,
                 )
                 prompt_1, prompt_2 = (message["content"] for message in conversation)
                 assert isinstance(prompt_1, str) and isinstance(prompt_2, str)
@@ -1065,9 +1083,7 @@ class JinaRankingIOProcessor(LateInteractionIOProcessor, JinaRankingIOProcessorM
     name = "jina-reranking-scoring"
     pooling_task: PoolingTask = "token_embed"
 
-    def get_request_factory_online(
-        self, ctx: PoolingServeContext
-    ) -> Sequence[AnyRenderParam]:
+    def prepare_requests(self, ctx: PoolingServeContext) -> Sequence[AnyRenderParam]:
         request = ctx.request
         ctx.n_queries = 1
 
@@ -1085,10 +1101,15 @@ class JinaRankingIOProcessor(LateInteractionIOProcessor, JinaRankingIOProcessorM
         queries = self.ensure_str(scoring_data.data_1)
         docs = self.ensure_str(scoring_data.data_2)
 
-        chat_template_kwargs = request.chat_template_kwargs
-        instruction = (
-            chat_template_kwargs.get("instruction") if chat_template_kwargs else None
-        )
+        # `instruction` is free text, so a literal "auto" from the request must
+        # not fall back to the server default as `merge_kwargs` would do.
+        request_kwargs = request.chat_template_kwargs or {}
+        if "instruction" in request_kwargs:
+            instruction = request_kwargs["instruction"]
+        else:
+            instruction = self.renderer.resolve_chat_params(
+                RawChatParams(), template_config=self.chat_template_config
+            ).chat_template_kwargs.get("instruction")
 
         if len(queries) == 1:
             prompts = [

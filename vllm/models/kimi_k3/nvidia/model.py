@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Kimi-K3 multimodal model implementation for vLLM."""
 
-import math
 from collections.abc import Hashable, Iterable
 from typing import TYPE_CHECKING, Any, cast
 
@@ -19,6 +18,7 @@ from vllm.distributed import (
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul, SituAndMul
+from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     fused_moe_make_expert_params_mapping,
@@ -62,6 +62,7 @@ from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
+from vllm.model_executor.models.encoder_cudagraph_utils import get_capture_grid_thw
 from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
     HasInnerState,
@@ -89,7 +90,6 @@ from vllm.model_executor.models.utils import (
     is_pp_missing_parameter,
     make_layers,
     maybe_prefix,
-    spec_decode_needs_target_embed,
 )
 from vllm.model_executor.models.vision import is_vit_use_data_parallel
 from vllm.models.common.ops.sequence_parallel import (
@@ -1115,7 +1115,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
             vllm_config, self.use_sequence_parallel
         )
 
-        if get_pp_group().is_first_rank or spec_decode_needs_target_embed(vllm_config):
+        if get_pp_group().is_first_rank:
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
@@ -1973,6 +1973,7 @@ class KimiK3ForConditionalGeneration(
     def get_encoder_cudagraph_config(self):
         from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
 
+        attn_backend = self.vision_tower.encoder.blocks[0].attn.attn_backend
         return EncoderCudaGraphConfig(
             modalities=["image"],
             buffer_keys=[
@@ -1985,6 +1986,9 @@ class KimiK3ForConditionalGeneration(
                 "merge_gather_idx",
             ],
             out_hidden_size=self.hidden_size,
+            padding_logics=MMEncoderAttention.get_cu_seqlens_padding_logics(
+                attn_backend, "cu_seqlens"
+            ),
         )
 
     @staticmethod
@@ -2063,23 +2067,12 @@ class KimiK3ForConditionalGeneration(
         )
 
         kh, kw = self.config.vision_config.merge_kernel_size
-        per_item_output = (token_budget + max_batch_size - 1) // max_batch_size
-        rope = self.vision_tower.encoder.rope_2d
-        max_output_width = rope.max_width // kw
-        max_output_height = rope.max_height // kh
-        output_width = min(math.ceil(math.sqrt(per_item_output)), max_output_width)
-        output_height = (per_item_output + output_width - 1) // output_width
-        if output_height > max_output_height:
-            output_height = max_output_height
-            output_width = (per_item_output + output_height - 1) // output_height
-        if output_width > max_output_width:
-            raise ValueError(
-                f"Encoder CUDA graph budget {token_budget} exceeds K3 RoPE "
-                f"capacity for max_batch_size={max_batch_size}"
-            )
-        grid_thws = [
-            [1, output_height * kh, output_width * kw] for _ in range(max_batch_size)
-        ]
+        grid_thws = get_capture_grid_thw(
+            token_budget,
+            max_batch_size,
+            kh,
+            self.vision_tower.encoder.rope_2d.max_width,
+        )
 
         patch_size: int | tuple[int, int] = self.config.vision_config.patch_size
         if isinstance(patch_size, int):
@@ -2096,10 +2089,7 @@ class KimiK3ForConditionalGeneration(
         metadata = self.vision_tower.prepare_encoder_cudagraph_metadata(
             grid_thws,
             max_batch_size=max_batch_size,
-            max_seqlen_override=max(
-                token_budget * kh * kw,
-                max(t * h * w for t, h, w in grid_thws),
-            ),
+            max_seqlen_override=token_budget * kh * kw,
             device=device,
         )
         return EncoderCudaGraphCaptureInputs(

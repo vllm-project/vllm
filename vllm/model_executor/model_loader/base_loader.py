@@ -9,8 +9,7 @@ from weakref import WeakKeyDictionary
 import torch
 import torch.nn as nn
 
-import vllm.envs as envs
-from vllm.config import ModelConfig, VllmConfig
+from vllm.config import ModelConfig, ObservabilityConfig, VllmConfig
 from vllm.config.load import LoadConfig
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.reload import finalize_layerwise_processing
@@ -99,6 +98,7 @@ class BaseModelLoader(ABC):
             model,
             self.get_all_weights(model_config, model),
             is_checkpoint_format,
+            model_config=model_config,
         )
 
     def create_model(
@@ -111,7 +111,7 @@ class BaseModelLoader(ABC):
             prefix=prefix,
         )
         log_online_quantization(vllm_config)
-        log_model_inspection(model)
+        log_model_inspection(model, vllm_config)
         return model
 
     def get_all_weights(
@@ -212,9 +212,17 @@ def unbind_model_loader(model: nn.Module | None) -> None:
         _MODEL_LOADERS.pop(model, None)
 
 
-def log_model_inspection(model: nn.Module) -> None:
-    """Log model structure if VLLM_LOG_MODEL_INSPECTION=1."""
-    if not envs.VLLM_LOG_MODEL_INSPECTION:
+def log_model_inspection(
+    model: nn.Module,
+    vllm_config: VllmConfig | None = None,
+) -> None:
+    """Log model structure if enabled via observability config."""
+    obs_config = (
+        vllm_config.observability_config
+        if vllm_config is not None
+        else ObservabilityConfig()
+    )
+    if not obs_config.log_model_inspection:
         return
 
     from vllm.model_inspection import format_model_inspection
@@ -251,18 +259,19 @@ def log_online_quantization(vllm_config: VllmConfig) -> None:
         "; ".join(quant_config.quantized_layer_summaries),
     )
     # With pipeline parallelism each rank builds only its own layers, and a
-    # drafter may resolve targets through a separate config, so a pattern can
+    # drafter may resolve targets through a separate config, so a selection can
     # match nowhere here yet be in use.
-    unmatched = quant_config.unmatched_target_patterns
+    unmatched = quant_config.unmatched_selections
     if (
         unmatched
         and vllm_config.parallel_config.pipeline_parallel_size == 1
         and vllm_config.speculative_config is None
     ):
         logger.warning(
-            "quantization_config.targets patterns matched no layers and have "
-            "no effect: %s. Check them against the model's layer names; layers "
-            "a model builds without a quantization config cannot be targeted.",
+            "quantization_config.lm_head or targets patterns matched no layers "
+            "and have no effect: %s. Check them against the model's layer names; "
+            "layers a model builds without a quantization config cannot be "
+            "selected.",
             ", ".join(unmatched),
         )
 

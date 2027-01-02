@@ -87,7 +87,9 @@ class MultiModalBudget:
                 and mm_config.is_mm_embeds_enabled(modality)
             }
 
-            active_modalities = tower_modalities | embed_only_modalities
+            active_modalities = sorted(tower_modalities | embed_only_modalities)
+            sorted_tower_modalities = sorted(tower_modalities)
+            sorted_embed_only_modalities = sorted(embed_only_modalities)
 
             all_mm_max_toks_per_item = get_mm_max_toks_per_item(
                 processor,
@@ -95,10 +97,10 @@ class MultiModalBudget:
                 mm_counts=dict.fromkeys(active_modalities, 1),
             )
 
-        if embed_only_modalities:
+        if sorted_embed_only_modalities:
             logger.info_once(
                 "enable_mm_embeds is True; modalities handled as embedding-only: %s",
-                tuple(embed_only_modalities),
+                tuple(sorted_embed_only_modalities),
             )
 
         # Some models (e.g., Qwen3Omni with use_audio_in_video=True) share
@@ -112,7 +114,7 @@ class MultiModalBudget:
         }
         tower_mm_max_toks_per_item = {
             modality: active_mm_max_toks_per_item[modality]
-            for modality in tower_modalities
+            for modality in sorted_tower_modalities
             if modality in active_mm_max_toks_per_item
         }
 
@@ -204,15 +206,15 @@ class MultiModalBudget:
             modality = self.get_modality_with_max_tokens()
 
         num_profile_items = max(self.mm_max_items_per_batch[modality], 1)
+        seq_len = self.processor.info.get_dummy_seq_len(
+            self.max_model_len, self.get_encoder_budget() // num_profile_items
+        )
         # Don't use `max_items_per_batch` here to avoid redundant computation
         dummy_mm_inputs = self.processor.get_dummy_mm_inputs(
-            mm_counts={modality: 1},
-            cache=self.cache,
-            seq_len=self.processor.info.get_dummy_seq_len(
-                self.max_model_len, self.get_encoder_budget() // num_profile_items
-            ),
+            mm_counts={modality: 1}, cache=self.cache, seq_len=seq_len
         )
         dummy_mm_item = dummy_mm_inputs["mm_kwargs"][modality][0]
+        remainder_inputs: list[tuple[str, MultiModalKwargsItem]] = []
         if max_items_per_batch is None:
             num_embeds = sum(
                 p.get_num_embeds()
@@ -223,12 +225,55 @@ class MultiModalBudget:
                 if num_embeds
                 else self.mm_max_items_per_batch[modality]
             )
+            remainder_inputs = self._get_dummy_encoder_profile_remainder(
+                modality, seq_len, num_embeds, max_items_per_batch
+            )
 
         # We use the cache so that the item is saved to the cache,
         # but not read from the cache
         assert dummy_mm_item is not None, "Item should not already be cached"
 
-        return [(modality, dummy_mm_item)] * max_items_per_batch
+        return [(modality, dummy_mm_item)] * max_items_per_batch + remainder_inputs
+
+    def _get_dummy_encoder_profile_remainder(
+        self,
+        modality: str,
+        seq_len: int,
+        num_embeds: int,
+        num_items: int,
+    ) -> list[tuple[str, MultiModalKwargsItem]]:
+        if num_items >= self.max_num_reqs * self.mm_limits[modality]:
+            return []
+
+        scheduler_config = self.scheduler_config
+        max_item_embeds = max(num_embeds, self.mm_max_toks_per_item[modality])
+        max_embeds = self.max_num_reqs * min(
+            self.max_model_len, self.mm_limits[modality] * max_item_embeds
+        )
+        if not scheduler_config.enable_chunked_prefill:
+            max_embeds = min(max_embeds, scheduler_config.max_num_batched_tokens)
+        remainder = min(self.get_encoder_budget(), max_embeds) - num_items * num_embeds
+        if remainder <= 0:
+            return []
+
+        info = self.processor.info
+        remainder_seq_len = info.get_dummy_seq_len(self.max_model_len, remainder)
+        if remainder_seq_len == seq_len:
+            return []
+
+        dummy_mm_inputs = self.processor.get_dummy_mm_inputs(
+            mm_counts={modality: 1}, seq_len=remainder_seq_len
+        )
+        remainder_embeds = sum(
+            p.get_num_embeds()
+            for p in dummy_mm_inputs["mm_placeholders"].get(modality, ())
+        )
+        if not 0 < remainder_embeds <= remainder:
+            return []
+
+        remainder_item = dummy_mm_inputs["mm_kwargs"][modality][0]
+        assert remainder_item is not None
+        return [(modality, remainder_item)]
 
     def get_dummy_encoder_profile_single_input(
         self,

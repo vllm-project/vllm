@@ -21,6 +21,7 @@ from tests.v1.attention.utils import (
 from vllm.config import SpeculativeConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.mamba import MambaBackendEnum
+from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 from vllm.v1.attention.backends.mamba2_attn import (
@@ -41,6 +42,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
 )
 from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
 from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
+from vllm.v1.worker.replayssm_utils import ReplaySSMModelContext
 from vllm.v1.worker.utils import AttentionGroup
 
 
@@ -290,6 +292,8 @@ def test_prepare_attn_forwards_positions(monkeypatch: pytest.MonkeyPatch) -> Non
         dcp_local_seq_lens=None,
         positions=positions,
         prompt_lens=torch.tensor([1024], dtype=torch.int32),
+        spec_tree_parents=None,
+        pcp=None,
         mamba_prefill_checkpoints=None,
     )
     expected_metadata = {"layer": object()}
@@ -368,6 +372,8 @@ def test_padded_prompt_tail_builds_as_spec_decode(
         dcp_local_seq_lens=None,
         positions=torch.zeros(12, dtype=torch.int64),
         prompt_lens=None,
+        spec_tree_parents=None,
+        pcp=None,
         mamba_prefill_checkpoints=None,
     )
     build_attn_metadata = Mock(return_value={})
@@ -448,8 +454,37 @@ def _input_batch(
         dcp_local_seq_lens=None,
         positions=torch.zeros(num_tokens, dtype=torch.int64),
         prompt_lens=None,
+        spec_tree_parents=None,
+        pcp=None,
         mamba_prefill_checkpoints=None,
     )
+
+
+@pytest.mark.parametrize(
+    "use_replayssm,use_recoverssm,prefix_caching,num_speculative_tokens,expected",
+    [
+        pytest.param(False, False, True, 0, False, id="prefix-caching"),
+        pytest.param(True, False, True, 0, True, id="replayssm-trackers"),
+        pytest.param(False, True, False, 0, True, id="recoverssm"),
+        pytest.param(False, False, True, 2, True, id="prefix-caching-spec"),
+        pytest.param(False, False, False, 2, False, id="spec-without-prefix-caching"),
+    ],
+)
+def test_postprocess_writes_kv(
+    use_replayssm, use_recoverssm, prefix_caching, num_speculative_tokens, expected
+):
+    config = create_vllm_config(max_num_seqs=4, max_num_batched_tokens=16)
+    config.cache_config.enable_prefix_caching = prefix_caching
+    config.cache_config.use_replayssm = use_replayssm
+    config.cache_config.use_kda_recoverssm = use_recoverssm
+    config.mamba_config.backend = MambaBackendEnum.FLASHINFER
+    if num_speculative_tokens:
+        config.speculative_config = SpeculativeConfig(
+            method="ngram", num_speculative_tokens=num_speculative_tokens
+        )
+    assert config.use_replayssm_trackers == use_replayssm
+    state = MambaHybridModelState(config, torch.nn.Module(), None, DEVICE)
+    assert state.postprocess_writes_kv == expected
 
 
 @pytest.mark.parametrize(
@@ -491,6 +526,14 @@ def test_replayssm_uses_built_mamba_decode_split(
     state_config.cache_config.enable_prefix_caching = False
     state_config.mamba_config.backend = MambaBackendEnum.FLASHINFER
     state = MambaHybridModelState(state_config, torch.nn.Module(), None, DEVICE)
+    # FlashInfer ReplaySSM trackers cover the Mamba2 layer, whose metadata
+    # decides which rows prefilled.
+    mixer = MambaMixer2.__new__(MambaMixer2)
+    torch.nn.Module.__init__(mixer)
+    mixer.prefix = "mamba"
+    replayssm = object.__new__(ReplaySSMModelContext)
+    replayssm.mixers = [mixer]
+    state._mamba_ctx = Mock(replayssm=replayssm)
     # The groups use these backend types without instantiating them.
     groups = [
         AttentionGroup(

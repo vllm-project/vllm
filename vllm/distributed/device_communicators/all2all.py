@@ -26,6 +26,7 @@ from vllm.utils.import_utils import (
     deep_ep_v2_unavailable_reason,
     has_deep_ep,
     has_deep_ep_v2,
+    has_mooncake_ep_v2,
     has_mori,
 )
 from vllm.utils.math_utils import round_up
@@ -38,20 +39,6 @@ if TYPE_CHECKING:
 
 
 logger = init_logger(__name__)
-
-
-class PassThroughAll2AllManager(All2AllManagerBase):
-    """Placeholder for `all2all_backend="passthrough"`.
-
-    The MoE backend dispatches and combines itself, so there is no all2all to
-    manage.
-    """
-
-    def get_handle(self, kwargs):
-        raise RuntimeError(
-            "passthrough has no all2all handle: dispatch and combine run "
-            "inside the MoE backend."
-        )
 
 
 class AgRsAll2AllManager(All2AllManagerBase):
@@ -200,6 +187,21 @@ class AgRsAll2AllManager(All2AllManagerBase):
 
     def destroy(self):
         pass
+
+
+class PassThroughAll2AllManager(AgRsAll2AllManager):
+    """Manager for `all2all_backend="passthrough"`.
+
+    The MoE backend dispatches and combines itself, so it takes no handle.
+    MoE layers on a regular backend in the same deployment, such as a
+    speculative draft, communicate by all-gather and reduce-scatter.
+    """
+
+    def get_handle(self, kwargs):
+        raise RuntimeError(
+            "passthrough has no all2all handle: dispatch and combine run "
+            "inside the MoE backend."
+        )
 
 
 class DeepEPAll2AllManagerBase(All2AllManagerBase):
@@ -521,6 +523,17 @@ class NixlEPAll2AllManager(All2AllManagerBase):
         state.connected_ep_size = ep_size
         if make_active:
             state.active_ep_size = ep_size
+
+    def disconnect_failed_ranks(self, ranks: list[int]) -> None:
+        """Disconnect already-masked failed peers, preserving original EP slots.
+
+        EP sizes describe the original slot range, not the live rank count.
+        The caller must mask failed ranks before disconnecting them.
+        """
+        with NixlEPAll2AllManager._lock:
+            state = NixlEPAll2AllManager._buffer
+            assert state is not None
+            state.buffer.disconnect_ranks(ranks)
 
     def _disconnect_to_ep_size(self, ep_size: int) -> None:
         assert NixlEPAll2AllManager._buffer is not None
@@ -1301,6 +1314,55 @@ class DeepEPV2All2AllManager(All2AllManagerBase):
         logger.debug("DeepEP v2 all2all args %s", buffer_kwargs)
         handle: deep_ep.ElasticBuffer = self.handle_cache.get_or_create(
             buffer_kwargs, deep_ep.ElasticBuffer
+        )
+        if self._num_sms is None:
+            self._num_sms = handle.get_theoretical_num_sms(
+                num_experts=num_experts,
+                num_topk=kwargs["num_topk"],
+            )
+        return handle
+
+    def max_sms_used(self) -> int | None:
+        return self._num_sms
+
+    def destroy(self):
+        with self.handle_cache._lock:
+            for _, handle in self.handle_cache._cache.items():
+                handle.destroy()
+            self.handle_cache._cache.clear()
+
+
+class MooncakeEPV2All2AllManager(All2AllManagerBase):
+    """All2All communication based on Mooncake EP's ElasticBuffer, which
+    follows the DeepEP v2 API on CUDA and needs no NCCL GIN.
+    """
+
+    def __init__(self, cpu_group, tcp_store_group=None, device_group=None):
+        assert has_mooncake_ep_v2(), (
+            "Mooncake EP is not installed; install mooncake-transfer-engine "
+            "with EP support."
+        )
+        super().__init__(cpu_group, tcp_store_group)
+        self._device_group = device_group
+        self.handle_cache = Cache()
+        self._num_sms: int | None = None
+
+    def get_handle(self, kwargs):
+        from mooncake.mooncake_elastic_buffer import ElasticBuffer
+
+        num_experts = kwargs.pop("num_experts", 256)
+        buffer_kwargs = dict(
+            group=self._device_group
+            if self._device_group is not None
+            else self.cpu_group,
+            # Mooncake implements only the multiple-reduction combine.
+            allow_multiple_reduction=True,
+            explicitly_destroy=True,
+            **kwargs,
+        )
+        logger.debug("Mooncake EP all2all args %s", buffer_kwargs)
+        handle: ElasticBuffer = self.handle_cache.get_or_create(
+            buffer_kwargs, ElasticBuffer
         )
         if self._num_sms is None:
             self._num_sms = handle.get_theoretical_num_sms(

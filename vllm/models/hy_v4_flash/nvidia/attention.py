@@ -41,8 +41,18 @@ class HYV4FlashAttention(HYV4MLAAttention):
     fused_qkv_a_proj: MergedColumnParallelLinear
     linear_gate: ColumnParallelLinear
 
-    def __init__(self, vllm_config, config, layer_idx, topk_indices_buffer, prefix):
+    def __init__(
+        self,
+        vllm_config,
+        config,
+        layer_idx,
+        topk_indices_buffer,
+        prefix,
+        *,
+        defer_reduction: bool = False,
+    ):
         nn.Module.__init__(self)
+        self.defer_reduction = defer_reduction
         self.is_window_layer = config.layer_types[layer_idx] == SLIDING_ATTENTION
         self.config = deepcopy(config)
         self.config.rope_parameters = config.rope_for_layer(layer_idx)
@@ -148,13 +158,13 @@ class HYV4FlashAttention(HYV4MLAAttention):
         has_post_proj_norm = config.sandwich_norm and (
             self.is_window_layer or not config.dsa_skip_attn_post_norm
         )
-        # With a post-projection norm, the all-reduce is fused into it.
+        # Skip o_proj's all-reduce when post-proj norm or SP reduction follows.
         self.o_proj = RowParallelLinear(
             self.num_heads * self.v_head_dim,
             config.hidden_size,
             bias=False,
             quant_config=quant,
-            reduce_results=not has_post_proj_norm,
+            reduce_results=not (has_post_proj_norm or defer_reduction),
             prefix=f"{prefix}.o_proj",
         )
         self.rotary_emb = get_rope(
@@ -240,6 +250,6 @@ class HYV4FlashAttention(HYV4MLAAttention):
         else:
             out, _ = fused_sigmoid_gate_mul(out, self.linear_gate(hidden_states)[0])
         out = self.o_proj(out)[0]
-        if self.post_proj_norm is None:
+        if self.defer_reduction or self.post_proj_norm is None:
             return out
         return fused_allreduce_rms_norm(out, None, self.post_proj_norm)[0]

@@ -12,6 +12,7 @@ from vllm.config import VllmConfig
 from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
 )
 from vllm.model_executor.layers.fused_moe import (
@@ -40,6 +41,7 @@ from vllm.model_executor.models.utils import (
     make_empty_intermediate_tensors_factory,
     make_layers,
     pp_topk_buffers,
+    sequence_parallel_chunk,
 )
 from vllm.models.common.ops.fused_allreduce_rms_norm import fused_allreduce_rms_norm
 from vllm.sequence import IntermediateTensors
@@ -82,6 +84,7 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
         )
 
         self.zero_mlp_output = False
+        self.mlp_on_own_rows = False
         if (
             config.n_routed_experts is not None
             and layer_idx >= config.first_k_dense_replace
@@ -95,10 +98,16 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
             )
             moe_cfg = self.mlp.experts.moe_config
             pc = moe_cfg.moe_parallel_config
-            # Validated on MoRI only. DeepEP, pplx and the other combines
-            # keep the previous always-skip behavior.
-            if pc.use_mori_epv1_kernels or pc.use_mori_epv2_kernels:
-                # Combine is already all-reduced; the next fused norm sums TP.
+            # Validated on MoRI and allgather_reducescatter. Without sequence
+            # parallelism, DeepEP, pplx and the other combines keep the previous
+            # always-skip behavior.
+            if pc.is_sequence_parallel:
+                # Each TP rank keeps the output of its own rows and zeros the
+                # others; the next fused norm sums TP, so no all-gather is needed.
+                self.mlp_on_own_rows = True
+            elif pc.use_mori_epv1_kernels or pc.use_mori_epv2_kernels:
+                # Every TP rank already holds the full output from an all-reduced
+                # combine; the next fused norm sums TP.
                 self.zero_mlp_output = get_tensor_model_parallel_rank() > 0
             else:
                 moe_cfg.skip_final_all_reduce = True
@@ -134,6 +143,19 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
         hidden_states, residual = fused_allreduce_rms_norm(
             hidden_states, residual, self.post_attention_layernorm
         )
+        if self.mlp_on_own_rows:
+            num_tokens = hidden_states.shape[0]
+            rows = self.mlp(
+                sequence_parallel_chunk(hidden_states), already_sequence_parallel=True
+            )
+            # The last ranks' rows may be padding only; the cut drops them.
+            chunk = rows.shape[0]
+            start = get_tensor_model_parallel_rank() * chunk
+            hidden_states = rows.new_zeros(
+                chunk * get_tensor_model_parallel_world_size(), rows.shape[1]
+            )
+            hidden_states[start : start + chunk] = rows
+            return hidden_states[:num_tokens], residual
         hidden_states = self.mlp(hidden_states)
         if self.zero_mlp_output:
             hidden_states = torch.zeros_like(hidden_states)
@@ -237,8 +259,11 @@ class DeepseekV32Model(torch.nn.Module):
             start=self.start_layer,
         ):
             if idx in self.aux_hidden_state_layers:
+                # Layer outputs are partial sums over TP; drafts read the full state.
                 aux_hidden_states.append(
-                    hidden_states if residual is None else hidden_states + residual
+                    hidden_states
+                    if residual is None
+                    else residual + tensor_model_parallel_all_reduce(hidden_states)
                 )
             hidden_states, residual = layer(positions, hidden_states, residual)
 
@@ -277,10 +302,19 @@ class DeepseekV32Model(torch.nn.Module):
 
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
+        # With index_topk_freq>1 only some layers build an indexer, yet the
+        # checkpoint ships indexer weights for all of them; track the built ones.
+        indexer_present_prefixes = {
+            n.rsplit(".indexer.", 1)[0] for n in params_dict if ".indexer." in n
+        }
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
                 continue
             if get_spec_layer_idx_from_weight_name(self.config, name) is not None:
+                continue
+            if ".indexer." in name and (
+                name.rsplit(".indexer.", 1)[0] not in indexer_present_prefixes
+            ):
                 continue
             # Only parse the layer index when FSE is enabled.
             is_fusion_moe_shared_experts_layer = (

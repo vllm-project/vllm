@@ -114,6 +114,8 @@ def test_mm_prefix_lm_e2e(
     attention_backend: str | None,
 ):
     """Regression: Gemma3 native prefill must apply image prefix-LM mask."""
+    if attention_backend == "FLASHINFER" and current_platform.is_xpu():
+        pytest.skip("FLASHINFER is not supported on XPU")
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     image = image_assets[0].pil_image
 

@@ -115,6 +115,9 @@ def fused_moe_kernel_gptq_awq(
     use_int8_w8a16: tl.constexpr,
     # int4_w4a16 only.
     USE_TD: tl.constexpr = False,
+    use_shuffle_w4a16: tl.constexpr = False,
+    USE_RDNA_AWQ_FAST_PATH: tl.constexpr = False,
+    USE_A32: tl.constexpr = False,
 ):
     """Implements the fused computation for a Mixture of Experts (MOE) using
     token and expert matrices.
@@ -135,6 +138,9 @@ def fused_moe_kernel_gptq_awq(
     - expert_ids: A tensor containing the indices of the expert for each
         block. It determines which expert matrix from B should be used for
         each block in A.
+    - use_shuffle_w4a16: Changes how B is packed: int32 (E, N, K // 8) in
+        ExLlama shuffle order instead of uint8 (E, N, K // 2). has_zp must
+        be false.
     This kernel performs the multiplication of a token by its corresponding
     expert matrix as determined by `expert_ids`. The sorting of
     `sorted_token_ids` by expert index and padding ensures divisibility by
@@ -187,10 +193,124 @@ def fused_moe_kernel_gptq_awq(
         )
         return
 
+    if (
+        USE_RDNA_AWQ_FAST_PATH
+        and use_int4_w4a16
+        and has_zp
+        and not use_shuffle_w4a16
+        and not USE_TD
+        and block_k_diviable
+        and group_size == BLOCK_SIZE_K
+        and stride_ak == 1
+        and (compute_type == tl.float16 or compute_type == tl.bfloat16)
+    ):
+        # Fast path: one quantization group per K iteration. Scale / zero-point
+        # are [BN] vector loads and weights are loaded as contiguous nibble
+        # pairs along K (low nibble = even k, high nibble = odd k).
+        offs_n32 = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)) % N
+        offs_kh = tl.arange(0, BLOCK_SIZE_K // 2).to(tl.int64)
+        # A is contiguous along K (stride_ak == 1): when USE_A32 is True
+        # (BLOCK_SIZE_M >= 32 and even stride_am, resolved at launch time),
+        # read it as int32 words holding (even, odd) 16-bit pairs.
+        a_row = a_ptr + (offs_token[:, None] // top_k * stride_am)
+        a_e_ptrs = a_row + (offs_kh[None, :] * 2) * stride_ak
+        a_o_ptrs = a_e_ptrs + stride_ak
+        a32_ptrs = (
+            a_ptr.to(tl.pointer_type(tl.int32))
+            + (offs_token[:, None] // top_k * (stride_am // 2))
+            + offs_kh[None, :]
+        )
+        b_base = b_ptr + off_experts * stride_be
+        b_ptrs = b_base + offs_kh[:, None] * stride_bk + offs_n32[None, :] * stride_bn
+        s_ptrs = b_scale_ptr + off_experts * stride_bse + offs_n32 * stride_bsn
+        z_ptrs = b_zp_ptr + off_experts * stride_bze + (offs_n32 // 2) * stride_bzn
+        z_shift = (offs_n32 % 2) * 4
+        acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+        for k in range(0, K // BLOCK_SIZE_K):
+            if USE_A32:
+                a_w = tl.load(a32_ptrs, mask=token_mask[:, None], other=0)
+                a_e_i = (a_w & 0xFFFF).to(tl.int16)
+                a_o_i = (a_w >> 16).to(tl.int16)
+                if compute_type == tl.float16:
+                    a_e = a_e_i.to(tl.float16, bitcast=True)
+                    a_o = a_o_i.to(tl.float16, bitcast=True)
+                else:
+                    a_e = a_e_i.to(tl.bfloat16, bitcast=True)
+                    a_o = a_o_i.to(tl.bfloat16, bitcast=True)
+            else:
+                a_e = tl.load(a_e_ptrs, mask=token_mask[:, None], other=0.0)
+                a_o = tl.load(a_o_ptrs, mask=token_mask[:, None], other=0.0)
+            bq = tl.load(b_ptrs)
+            sc = tl.load(s_ptrs + k * stride_bsk).to(tl.float32)
+            zp = tl.load(z_ptrs + k * stride_bzk)
+            zp = ((zp >> z_shift) & 0xF).to(tl.float32)
+            # Scale / zero-point are constant over the group (= this K block),
+            # so factor them out of the weight tile:
+            #   sum_k a_k (q_k - zp) sc = sc * (sum_k a_k q_k - zp * sum_k a_k)
+            if compute_type == tl.float16:
+                MAGIC: tl.constexpr = 0x6400
+                MVAL: tl.constexpr = 1024.0
+                bq16 = bq.to(tl.int16)
+                lo = ((bq16 & 0xF) | MAGIC).to(tl.float16, bitcast=True)
+                hi = ((bq16 >> 4) | MAGIC).to(tl.float16, bitcast=True)
+            else:
+                MAGIC: tl.constexpr = 0x4300
+                MVAL: tl.constexpr = 128.0
+                bq16 = bq.to(tl.int16)
+                lo = ((bq16 & 0xF) | MAGIC).to(tl.bfloat16, bitcast=True)
+                hi = ((bq16 >> 4) | MAGIC).to(tl.bfloat16, bitcast=True)
+            zp = zp + MVAL
+            t = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+            t = tl.dot(a_e, lo, acc=t)
+            t = tl.dot(a_o, hi, acc=t)
+            asum = tl.sum(a_e.to(tl.float32) + a_o.to(tl.float32), 1)
+            acc += (t - asum[:, None] * zp[None, :]) * sc[None, :]
+            if USE_A32:
+                a32_ptrs += BLOCK_SIZE_K // 2
+            else:
+                a_e_ptrs += BLOCK_SIZE_K * stride_ak
+                a_o_ptrs += BLOCK_SIZE_K * stride_ak
+            b_ptrs += (BLOCK_SIZE_K // 2) * stride_bk
+        if MUL_ROUTED_WEIGHT:
+            moe_weight = tl.load(
+                topk_weights_ptr + offs_token, mask=token_mask, other=0
+            )
+            acc = acc * moe_weight[:, None]
+        acc = acc.to(compute_type)
+        offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)
+        c_ptrs = c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_cn[None, :]
+        c_mask = token_mask[:, None] & (offs_cn[None, :] < N)
+        tl.store(c_ptrs, acc, mask=c_mask)
+        return
+
     offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)) % N
     offs_k = tl.arange(0, BLOCK_SIZE_K)
 
-    if USE_TD:
+    tl.static_assert(not (USE_TD and use_shuffle_w4a16))
+    if use_shuffle_w4a16:
+        a_ptrs = a_ptr + (
+            offs_token[:, None] // top_k * stride_am + offs_k[None, :] * stride_ak
+        )
+        # Shuffle-packed INT4: B is [E, N, K//8] int32
+        # Load as [BLOCK_N, BLOCK_K//8], unpack to [BLOCK_N, BLOCK_K],
+        # transpose to [BLOCK_K, BLOCK_N].
+        offs_k8 = tl.arange(0, BLOCK_SIZE_K // 8)
+        b_packed_ptrs = (
+            b_ptr
+            + off_experts * stride_be
+            + offs_bn[:, None] * stride_bn
+            + offs_k8[None, :] * stride_bk
+        )
+        # ExLlama unshuffle shifts: shift[j] = (j//2)*4 + (j%2)*16
+        _exl_shifts_row = (tl.arange(0, 8) // 2) * 4 + (tl.arange(0, 8) % 2) * 16
+        _exl_shifts_1d = tl.reshape(
+            tl.broadcast_to(_exl_shifts_row[None, :], (BLOCK_SIZE_K // 8, 8)),
+            (BLOCK_SIZE_K,),
+        )
+        exl_shifts = tl.broadcast_to(
+            _exl_shifts_1d[None, :], (BLOCK_SIZE_N, BLOCK_SIZE_K)
+        )
+    elif USE_TD:
         m_td = num_valid_tokens // top_k
         a_desc = tl.make_tensor_descriptor(
             base=a_ptr,
@@ -229,11 +349,11 @@ def fused_moe_kernel_gptq_awq(
                 + offs_bn[None, :] * stride_bn
             )
 
-    if not has_zp and use_int4_w4a16:
+    if use_shuffle_w4a16 or not has_zp and use_int4_w4a16:
         b_zp_num = 8
     if not has_zp and use_int8_w8a16:
         b_zp_num = 128
-    elif has_zp and use_int4_w4a16:
+    elif has_zp and use_int4_w4a16 and not use_shuffle_w4a16:
         b_zp_shifter = (offs_bn[None, :] % 2) * 4
 
     # -----------------------------------------------------------
@@ -253,65 +373,91 @@ def fused_moe_kernel_gptq_awq(
             k_mask = None
             k_other = None
 
-        if USE_TD:
-            a = a_desc.gather(gather_idx, k * BLOCK_SIZE_K)
-            # Interleave along the K // 2 axis before transposing.
-            b_packed = b_desc.load([pid_n * BLOCK_SIZE_N, (k * BLOCK_SIZE_K) // 2])
-            b_lo = b_packed & 0xF  # even k
-            b_hi = (b_packed >> 4) & 0xF  # odd k
-            b = tl.interleave(b_lo, b_hi).T
-        else:
+        if use_shuffle_w4a16:
             a = tl.load(
                 a_ptrs,
                 mask=token_mask[:, None] & (offs_k[None, :] < K - k * BLOCK_SIZE_K),
                 other=0.0,
             )
-            b = tl.load(b_ptrs)
-            if use_int4_w4a16:
-                b = (b >> b_shifter) & 0xF
+            b_packed = tl.load(b_packed_ptrs)
+            b_exp = tl.interleave(b_packed, b_packed)
+            b_exp = tl.interleave(b_exp, b_exp)
+            b_exp = tl.interleave(b_exp, b_exp)
+            b_nk = (b_exp >> exl_shifts) & 0xF  # [BLOCK_N, BLOCK_K]
+            b = tl.trans(b_nk)  # [BLOCK_K, BLOCK_N]
 
-        b_scale_ptrs = (
-            b_scale_ptr
-            + off_experts * stride_bse
-            + offs_bn[None, :] * stride_bsn
-            + ((offs_k[:, None] + BLOCK_SIZE_K * k) // group_size) * stride_bsk
-        )
-        b_scale = tl.load(b_scale_ptrs, mask=k_mask, other=k_other)
-        b_scale = b_scale.to(tl.float32)
-
-        if has_zp and use_int4_w4a16:
-            offs_k_true = (offs_k[:, None] + BLOCK_SIZE_K * k) // group_size
-            b_zp_ptrs = (
-                b_zp_ptr
-                + off_experts * stride_bze
-                + (offs_bn[None, :] // 2) * stride_bzn
-                + offs_k_true * stride_bzk
+            # Scales: [E, N, K//G] — load per-group scale for this K tile
+            g_idx = (k * BLOCK_SIZE_K) // group_size
+            b_scale_ptrs = (
+                b_scale_ptr
+                + off_experts * stride_bse
+                + offs_bn * stride_bsn
+                + g_idx * stride_bsk
             )
-            b_zp = tl.load(b_zp_ptrs, mask=k_mask, other=k_other)
-            b_zp = (b_zp >> b_zp_shifter) & 0xF
-            b_zp = b_zp.to(tl.float32)
-        elif has_zp and use_int8_w8a16:
-            offs_k_true = (offs_k[:, None] + BLOCK_SIZE_K * k) // group_size
-            b_zp_ptrs = (
-                b_zp_ptr
-                + off_experts * stride_bze
-                + offs_bn[None, :] * stride_bzn
-                + offs_k_true * stride_bzk
-            )
-            b_zp = tl.load(b_zp_ptrs, mask=k_mask, other=k_other)
-            b_zp = b_zp.to(tl.float32)
-
-        # We accumulate along the K dimension.
-        if has_zp:
-            b = ((b.to(tl.float32) - b_zp) * b_scale).to(compute_type)
+            b_scale = tl.load(b_scale_ptrs).to(tl.float32)
+            b = ((b.to(tl.float32) - b_zp_num) * b_scale[None, :]).to(compute_type)
         else:
-            b = ((b.to(tl.float32) - b_zp_num) * b_scale).to(compute_type)
+            if USE_TD:
+                a = a_desc.gather(gather_idx, k * BLOCK_SIZE_K)
+                # Interleave along the K // 2 axis before transposing.
+                b_packed = b_desc.load([pid_n * BLOCK_SIZE_N, (k * BLOCK_SIZE_K) // 2])
+                b_lo = b_packed & 0xF  # even k
+                b_hi = (b_packed >> 4) & 0xF  # odd k
+                b = tl.interleave(b_lo, b_hi).T
+            else:
+                a = tl.load(
+                    a_ptrs,
+                    mask=token_mask[:, None] & (offs_k[None, :] < K - k * BLOCK_SIZE_K),
+                    other=0.0,
+                )
+                b = tl.load(b_ptrs)
+                if use_int4_w4a16:
+                    b = (b >> b_shifter) & 0xF
+
+            b_scale_ptrs = (
+                b_scale_ptr
+                + off_experts * stride_bse
+                + offs_bn[None, :] * stride_bsn
+                + ((offs_k[:, None] + BLOCK_SIZE_K * k) // group_size) * stride_bsk
+            )
+            b_scale = tl.load(b_scale_ptrs, mask=k_mask, other=k_other)
+            b_scale = b_scale.to(tl.float32)
+
+            if has_zp and use_int4_w4a16:
+                offs_k_true = (offs_k[:, None] + BLOCK_SIZE_K * k) // group_size
+                b_zp_ptrs = (
+                    b_zp_ptr
+                    + off_experts * stride_bze
+                    + (offs_bn[None, :] // 2) * stride_bzn
+                    + offs_k_true * stride_bzk
+                )
+                b_zp = tl.load(b_zp_ptrs, mask=k_mask, other=k_other)
+                b_zp = (b_zp >> b_zp_shifter) & 0xF
+                b_zp = b_zp.to(tl.float32)
+            elif has_zp and use_int8_w8a16:
+                offs_k_true = (offs_k[:, None] + BLOCK_SIZE_K * k) // group_size
+                b_zp_ptrs = (
+                    b_zp_ptr
+                    + off_experts * stride_bze
+                    + offs_bn[None, :] * stride_bzn
+                    + offs_k_true * stride_bzk
+                )
+                b_zp = tl.load(b_zp_ptrs, mask=k_mask, other=k_other)
+                b_zp = b_zp.to(tl.float32)
+
+            # We accumulate along the K dimension.
+            if has_zp:
+                b = ((b.to(tl.float32) - b_zp) * b_scale).to(compute_type)
+            else:
+                b = ((b.to(tl.float32) - b_zp_num) * b_scale).to(compute_type)
         accumulator = tl.dot(a, b, acc=accumulator)
 
         if not USE_TD:
             # Advance the ptrs to the next K block.
             a_ptrs += BLOCK_SIZE_K * stride_ak
-            if use_int4_w4a16:
+            if use_shuffle_w4a16:
+                b_packed_ptrs += (BLOCK_SIZE_K // 8) * stride_bk
+            elif use_int4_w4a16:
                 b_ptrs += (BLOCK_SIZE_K // 2) * stride_bk
             else:
                 b_ptrs += BLOCK_SIZE_K * stride_bk
@@ -441,10 +587,10 @@ def fused_moe_kernel(
     # `a_ptrs` is a block of [BLOCK_SIZE_M, BLOCK_SIZE_K] pointers
     # `b_ptrs` is a block of [BLOCK_SIZE_K, BLOCK_SIZE_N] pointers
     offs = tl.arange(0, BLOCK_SIZE_M).to(tl.int64)
-    num_tokens_post_padded = tl.load(num_tokens_post_padded_ptr)
-    if pid_m * BLOCK_SIZE_M >= num_tokens_post_padded:
-        return
     if not naive_block_assignment:
+        num_tokens_post_padded = tl.load(num_tokens_post_padded_ptr)
+        if pid_m * BLOCK_SIZE_M >= num_tokens_post_padded:
+            return
         offs_token_id = pid_m * BLOCK_SIZE_M + offs
         offs_token = tl.load(sorted_token_ids_ptr + offs_token_id)
     else:
@@ -834,6 +980,25 @@ def invoke_fused_moe_wna16_triton_kernel(
     if use_td:
         set_triton_allocator(A.device)
 
+    use_rdna_awq_fast_path = False
+    if (
+        use_int4_w4a16
+        and B_zp is not None
+        and not use_td
+        and block_shape[1] >= 64  # slower than the generic path with 32
+        and current_platform.is_rocm()
+    ):
+        from vllm.platforms.rocm import on_gfx12x, on_gfx1100
+
+        # On gfx1100 the fast path is several times slower than the generic one
+        # with tiles of more than 16 rows.
+        use_rdna_awq_fast_path = on_gfx12x() or (
+            on_gfx1100() and config["BLOCK_SIZE_M"] <= 16
+        )
+    use_a32 = (
+        use_rdna_awq_fast_path and config["BLOCK_SIZE_M"] >= 32 and A.stride(0) % 2 == 0
+    )
+
     fused_moe_kernel_gptq_awq[grid](
         A,
         B,
@@ -870,6 +1035,96 @@ def invoke_fused_moe_wna16_triton_kernel(
         use_int4_w4a16=use_int4_w4a16,
         use_int8_w8a16=use_int8_w8a16,
         USE_TD=use_td,
+        USE_RDNA_AWQ_FAST_PATH=use_rdna_awq_fast_path,
+        USE_A32=use_a32,
+        **config,
+    )
+
+
+def invoke_fused_moe_kernel_hybrid_triton(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    B_scale: torch.Tensor,
+    topk_weights: torch.Tensor | None,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    top_k: int,
+    config: dict[str, Any],
+    compute_type: tl.dtype,
+    group_size: int,
+):
+    """Invoke fused MoE kernel for shuffle-packed INT4 weights [E, N, K//8].
+
+    Uses fused_moe_kernel_gptq_awq with use_shuffle_w4a16=True to read
+    ExLlama-shuffle packed INT4 weights.  Symmetric quantization only
+    (zero-point bias = 8).
+
+    B: [E, N, K//8] int32 — shuffle-packed weights (row stride may be padded)
+    B_scale: [E, N, K//G] fp16/bf16 — per-group scales
+    """
+    assert B.dtype == torch.int32
+    assert B_scale is not None and B_scale.ndim == 3
+
+    M = A.size(0)
+    K = A.size(1)
+    N = B.size(1)
+    num_tokens = M * top_k
+
+    EM = sorted_token_ids.size(0)
+    if config["BLOCK_SIZE_M"] > M:
+        EM = min(EM, M * top_k * config["BLOCK_SIZE_M"])
+    grid = lambda META: (
+        triton.cdiv(EM, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),
+    )
+
+    config = config.copy()
+    config["SPLIT_K"] = 1
+    BLOCK_SIZE_K = config.pop("BLOCK_SIZE_K")
+    # BLOCK_K must not exceed group_size (one scale per K-tile)
+    BLOCK_SIZE_K = min(BLOCK_SIZE_K, group_size)
+    assert BLOCK_SIZE_K % 8 == 0, (
+        f"group_size {group_size} must be a multiple of 8 for shuffle kernel"
+    )
+
+    fused_moe_kernel_gptq_awq[grid](
+        A,
+        B,
+        C,
+        B_scale,
+        None,  # b_zp_ptr — symmetric only
+        topk_weights,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        N,
+        K,
+        EM,
+        num_tokens,
+        A.stride(0),
+        A.stride(1),
+        B.stride(0),  # stride_be (expert stride in int32 elements)
+        B.stride(2),  # stride_bk (K//8 stride, contiguous = 1)
+        B.stride(1),  # stride_bn (N stride)
+        C.stride(0),  # stride_cm (row/slot stride)
+        C.stride(1),  # stride_cn (column stride)
+        B_scale.stride(0),  # stride_bse
+        B_scale.stride(2),  # stride_bsk
+        B_scale.stride(1),  # stride_bsn
+        0,  # stride_bze (no zero-points)
+        0,  # stride_bzk
+        0,  # stride_bzn
+        block_k_diviable=K % BLOCK_SIZE_K == 0,
+        group_size=group_size,
+        MUL_ROUTED_WEIGHT=topk_weights is not None,
+        top_k=top_k,
+        compute_type=compute_type,
+        has_zp=False,
+        use_int4_w4a16=True,
+        use_int8_w8a16=False,
+        use_shuffle_w4a16=True,
+        BLOCK_SIZE_K=BLOCK_SIZE_K,
         **config,
     )
 
@@ -883,7 +1138,7 @@ def invoke_fused_moe_triton_kernel(
     topk_weights: torch.Tensor | None,
     sorted_token_ids: torch.Tensor | None,
     expert_ids: torch.Tensor,
-    num_tokens_post_padded: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor | None,
     mul_routed_weight: bool,
     top_k: int,
     config: dict[str, Any],
@@ -1091,7 +1346,7 @@ def dispatch_fused_moe_kernel(
     topk_weights: torch.Tensor | None,
     sorted_token_ids: torch.Tensor | None,
     expert_ids: torch.Tensor,
-    num_tokens_post_padded: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor | None,
     mul_routed_weight: bool,
     top_k: int,
     config: dict[str, Any],
@@ -1490,6 +1745,7 @@ def get_default_config(
     topk: int,
     dtype: str | None,
     block_shape: list[int] | None = None,
+    has_zp: bool = False,
 ) -> dict[str, int]:
     if envs.VLLM_BATCH_INVARIANT:
         return get_batch_invariant_moe_config(E, N, K, dtype, block_shape)
@@ -1549,6 +1805,40 @@ def get_default_config(
             config = {"BLOCK_SIZE_M": 32, "GROUP_SIZE_M": 1, "SPLIT_K": 1}
         else:
             config = {"BLOCK_SIZE_M": 64, "GROUP_SIZE_M": 1, "SPLIT_K": 1}
+        if (
+            not use_moe_wna16_cuda
+            and dtype == "int4_w4a16"
+            and has_zp
+            and block_shape[1] in (64, 128)
+            and K % block_shape[1] == 0
+            and current_platform.is_rocm()
+        ):
+            from vllm.platforms.rocm import on_gfx12x, on_gfx1100
+
+            if on_gfx12x():
+                # One quantization group per K iteration (fast path in the
+                # kernel); tiles tuned per batch regime on gfx12.
+                config["BLOCK_SIZE_K"] = block_shape[1]
+                config["num_warps"] = 4
+                config["num_stages"] = 1
+                if M <= 40:
+                    config["BLOCK_SIZE_N"] = 128
+                elif M < 2048:
+                    config["BLOCK_SIZE_M"] = 16
+                    config["BLOCK_SIZE_N"] = 256
+                else:
+                    config["BLOCK_SIZE_M"] = 32
+                    config["BLOCK_SIZE_N"] = 128
+                    config["num_stages"] = 2
+            elif on_gfx1100() and M < 2048:
+                # One quantization group per K iteration (fast path in the
+                # kernel). It only pays off with 16-row tiles on gfx1100, and no
+                # longer beats the generic tiles for larger batches.
+                config["BLOCK_SIZE_M"] = min(16, config["BLOCK_SIZE_M"])
+                config["BLOCK_SIZE_N"] = 64 if M <= 40 else 128
+                config["BLOCK_SIZE_K"] = block_shape[1]
+                config["num_warps"] = 4
+                config["num_stages"] = 1
     else:
         # General defaults for bf16/fp16 and fp8 per-tensor.
         # Tile sizes scale with batch: small batches are memory-bound
@@ -1651,11 +1941,15 @@ def try_get_optimal_moe_config(
     dtype: str | None,
     M: int,
     block_shape: list[int] | None = None,
+    has_zp: bool = False,
 ) -> dict[str, int]:
     config = _get_configured_moe_config(w2_shape, dtype, M, block_shape)
     if config is None:
         E, N = _moe_config_shape(w2_shape, dtype)
-        config = get_default_config(M, E, N, w1_shape[2], top_k, dtype, block_shape)
+        K = w1_shape[2] * 2 if dtype == "int4_w4a16" else w1_shape[2]
+        config = get_default_config(
+            M, E, N, K, top_k, dtype, block_shape, has_zp=has_zp
+        )
     return config
 
 
@@ -1771,7 +2065,7 @@ def _prepare_expert_assignment(
     block_shape: list[int] | None = None,
     ignore_invalid_experts: bool = False,
     weights_host_resident: bool = False,
-) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor | None]:
     """Prepare expert assignments for the aligned and low-latency Triton paths."""
     # SPARSITY_FACTOR is a heuristic margin ensuring tokens_in_chunk * top_k
     # activates only a small fraction of total experts
@@ -1797,16 +2091,7 @@ def _prepare_expert_assignment(
     )
 
     if naive_block_assignment:
-        return (
-            None,
-            topk_ids.view(-1),
-            torch.full(
-                (1,),
-                topk_ids.numel() * config["BLOCK_SIZE_M"],
-                dtype=torch.int32,
-                device=topk_ids.device,
-            ),
-        )
+        return None, topk_ids.view(-1), None
 
     return moe_align_block_size(
         topk_ids,
@@ -1965,6 +2250,7 @@ def fused_experts_impl(
         top_k_num,
         config_dtype,
         block_shape=block_shape,
+        has_zp=w1_zp is not None,
     )
 
     config = get_config_func(M)

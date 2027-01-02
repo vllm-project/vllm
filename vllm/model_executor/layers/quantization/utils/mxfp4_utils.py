@@ -258,14 +258,29 @@ def dequantize_mxfp4_e8m0(
 ) -> torch.Tensor:
     """Dequantize MXFP4 weights `[..., K // 2]` (two E2M1 values per byte, the
     even element in the low nibble) with E8M0 scales `[..., K // 32]` to
-    `[..., K]`. Values are scaled in fp32, then cast to `out_dtype`."""
+    `[..., K]`. Values are scaled in fp32, then cast to `out_dtype`.
+
+    Raises `ValueError` on a NaN (0xFF) scale or a value that overflows
+    `out_dtype`. In fp16 the smallest values underflow to zero without an error."""
+    exponent = scale.view(torch.uint8)
+    max_exponent = int(exponent.max())
+    if max_exponent == 0xFF:
+        raise ValueError("MXFP4 weights have NaN (0xFF) E8M0 scales.")
     raw = weight.view(torch.uint8)
     lut = torch.tensor(_E2M1_VALUES, dtype=torch.float32, device=raw.device)
     values = torch.stack((lut[(raw & 0xF).int()], lut[(raw >> 4).int()]), dim=-1).view(
         *scale.shape, _MXFP4_BLOCK_SIZE
     )
     values *= scale.view(torch.float8_e8m0fnu).float().unsqueeze(-1)
-    return values.view(*raw.shape[:-1], -1).to(out_dtype)
+    out = values.view(*raw.shape[:-1], -1).to(out_dtype)
+    # Only the largest scales can take a value (at most 6) past `out_dtype`.
+    may_overflow = 6 * 2.0 ** (max_exponent - 127) > torch.finfo(out_dtype).max
+    if may_overflow and not out.isfinite().all():
+        raise ValueError(
+            f"MXFP4 weights overflow {out_dtype}: E8M0 scales reach "
+            f"2**{max_exponent - 127}."
+        )
+    return out
 
 
 def dequantize_mxfp4_moe_weights(

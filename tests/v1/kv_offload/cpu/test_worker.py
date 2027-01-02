@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import gc
 import logging
 import random
 import time
 import uuid
+import weakref
 from collections import deque
 from dataclasses import replace
 from unittest.mock import MagicMock
@@ -12,6 +14,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm import _custom_ops as ops
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
@@ -24,14 +27,27 @@ from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     TransferResult,
 )
+from vllm.v1.kv_offload.cpu import spec as cpu_spec_module
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
-from vllm.v1.kv_offload.cpu.engines.base import CopyBatch, CopyEngine, CopyStream
-from vllm.v1.kv_offload.cpu.engines.torch import TorchCopyEngine
+from vllm.v1.kv_offload.cpu.endpoints import local as local_endpoint_module
+from vllm.v1.kv_offload.cpu.endpoints.local import (
+    LocalCPUEndpoint,
+    pin_mmap_region,
+)
+from vllm.v1.kv_offload.cpu.engines.base import (
+    CopyBatch,
+    CopyEngine,
+    CopyShutdownError,
+    CopyStream,
+)
+from vllm.v1.kv_offload.cpu.engines.torch import TorchCopyEngine, TorchEngineConfig
 from vllm.v1.kv_offload.cpu.platforms import cuda as cuda_module
+from vllm.v1.kv_offload.cpu.platforms.base import RuntimeCapabilities
 from vllm.v1.kv_offload.cpu.platforms.cuda import CudaRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.platforms.rocm import RocmRuntime
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.cpu.worker import (
     CPUOffloadingWorker,
     SingleDirectionOffloadingHandler,
@@ -57,14 +73,21 @@ class FakeCopyStream(CopyStream):
         self.synchronized = 0
         self.elapsed_called = False
         self.waited_compute = 0
+        self.compute_waited = 0
         self.waited_for: list[FakeCopyStream] = []
         self.aborted = 0
         self.abort_error: Exception | None = None
         self.synchronize_error: Exception | None = None
+        self.make_compute_wait_error: Exception | None = None
         self.submitted: list[tuple[CopyBatch, int]] = []
 
     def wait_for_compute(self) -> None:
         self.waited_compute += 1
+
+    def make_compute_wait(self) -> None:
+        self.compute_waited += 1
+        if self.make_compute_wait_error is not None:
+            raise self.make_compute_wait_error
 
     def wait_for(self, previous: CopyStream) -> None:
         assert isinstance(previous, FakeCopyStream)
@@ -144,8 +167,58 @@ def test_unpinned_cpu_to_device_uses_dma() -> None:
     assert engine.config.copy_fn is ops.swap_blocks_batch
 
 
-def test_worker_shutdown_releases_region_and_runs_both_handlers() -> None:
-    """Both directions drain before the worker releases its shared region."""
+@pytest.mark.parametrize("confidential", [False, True])
+def test_cuda_runtime_disables_transfer_timing_under_cc(
+    monkeypatch: pytest.MonkeyPatch, confidential: bool
+) -> None:
+    """Event timing fails under NVIDIA Confidential Computing, so transfers are
+    not timed there."""
+    platform = MagicMock()
+    platform.is_confidential_compute.return_value = confidential
+    monkeypatch.setattr(cuda_module, "current_platform", platform)
+
+    engine = CudaRuntime().create_copy_engine(
+        device_to_cpu=True,
+        host_memory_is_pinned=True,
+        page_sizes=(512,),
+    )
+
+    assert isinstance(engine, TorchCopyEngine)
+    assert engine.config.enable_timing is not confidential
+
+
+@pytest.mark.parametrize("enable_timing", [False, True])
+def test_torch_stream_times_transfers_only_when_enabled(
+    monkeypatch: pytest.MonkeyPatch, enable_timing: bool
+) -> None:
+    """With timing disabled, the stream's events are created without timing and
+    elapsed_seconds() returns None without touching them."""
+    created: list[dict] = []
+
+    class FakeEvent:
+        def __init__(self, **kwargs) -> None:
+            created.append(kwargs)
+
+        def elapsed_time(self, other) -> float:
+            if not enable_timing:
+                raise AssertionError("elapsed_time called with timing disabled")
+            return 4.0
+
+    monkeypatch.setattr(torch, "Event", FakeEvent)
+    config = TorchEngineConfig(
+        device_module=MagicMock(),
+        copy_fn=MagicMock(),
+        enable_timing=enable_timing,
+    )
+    stream = TorchCopyEngine(config, device_to_cpu=True).new_stream()
+
+    assert created == [{"enable_timing": enable_timing}] * 2
+    expected = pytest.approx(0.004) if enable_timing else None
+    assert stream.elapsed_seconds() == expected
+
+
+def test_worker_shutdown_stops_setup_and_runs_both_handlers() -> None:
+    """Host setup stops, both directions drain, then the endpoint is released."""
     worker = CPUOffloadingWorker.__new__(CPUOffloadingWorker)
     calls: list[str] = []
 
@@ -168,24 +241,26 @@ def test_worker_shutdown_releases_region_and_runs_both_handlers() -> None:
     load_handler.shutdown.side_effect = record_load_shutdown
     expedited_load_handler.shutdown.side_effect = record_expedited_load_shutdown
 
-    def record_region_cleanup(**_: bool) -> bool:
-        calls.append("region")
-        return True
+    def record_endpoint_stop() -> None:
+        calls.append("stop")
 
-    mmap_region = MagicMock()
-    mmap_region.cleanup.side_effect = record_region_cleanup
+    def record_endpoint_cleanup() -> None:
+        calls.append("region")
+
+    endpoint = MagicMock()
+    endpoint.stop.side_effect = record_endpoint_stop
+    endpoint.cleanup.side_effect = record_endpoint_cleanup
     worker._store_handler = store_handler
     worker._load_handler = load_handler
     worker._expedited_load_handler = expedited_load_handler
-    worker._mmap_region = mmap_region
+    worker._endpoint = endpoint
 
     worker.shutdown()
 
-    assert calls == ["store", "load", "expedited_load", "region"]
+    assert calls == ["stop", "store", "load", "expedited_load", "region"]
     store_handler.shutdown.assert_called_once_with()
     load_handler.shutdown.assert_called_once_with()
-    mmap_region.cleanup.assert_called_once_with()
-    assert worker._mmap_region is None
+    endpoint.cleanup.assert_called_once_with()
 
 
 @pytest.mark.parametrize("failing_handler", ["store", "load"])
@@ -228,27 +303,26 @@ def test_worker_logs_handler_error_and_cleans_region(
     def record_region_cleanup() -> None:
         calls.append("region")
 
-    mmap_region = MagicMock()
-    mmap_region.cleanup.side_effect = record_region_cleanup
+    endpoint = MagicMock()
+    endpoint.cleanup.side_effect = record_region_cleanup
     worker._store_handler = store_handler
     worker._load_handler = load_handler
     worker._expedited_load_handler = MagicMock()
-    worker._mmap_region = mmap_region
+    worker._endpoint = endpoint
 
     with caplog_vllm.at_level(logging.ERROR, logger="vllm.v1.kv_offload.cpu.worker"):
         worker.shutdown()
 
     other = "load" if failing_handler == "store" else "store"
     getattr(worker, f"_{other}_handler").shutdown.assert_called_once_with()
-    mmap_region.cleanup.assert_called_once_with()
-    assert worker._mmap_region is None
+    endpoint.cleanup.assert_called_once_with()
     assert (
         f"Failed to shut down {failing_handler} offloading handler" in caplog_vllm.text
     )
     assert calls[-2:] == ["sync", "region"]
 
 
-def test_handler_shutdown_skips_transfers_after_event_sync_failure() -> None:
+def test_handler_shutdown_keeps_transfers_when_it_cannot_quiesce() -> None:
     handler = SingleDirectionOffloadingHandler.__new__(SingleDirectionOffloadingHandler)
     failed_stream = MagicMock()
     failed_stream.synchronize.side_effect = RuntimeError("device lost")
@@ -262,17 +336,88 @@ def test_handler_shutdown_skips_transfers_after_event_sync_failure() -> None:
     handler._job_transfers = {1: MagicMock(), 2: MagicMock()}
     handler._stream_pool = [MagicMock()]
     handler._buffer_pool = [MagicMock()]
-    handler.cpu_tensors = [MagicMock()]
+    handler._fatal = None
 
-    with pytest.raises(RuntimeError, match="device lost"):
+    with pytest.raises(CopyShutdownError, match="could not be quiesced"):
         handler.shutdown()
     failed_stream.synchronize.assert_called_once_with()
     skipped_stream.synchronize.assert_not_called()
-    assert not handler._transfers
-    assert not handler._job_transfers
-    assert not handler._stream_pool
-    assert not handler._buffer_pool
-    assert not handler.cpu_tensors
+    # The second transfer may still touch the rows; keep everything alive.
+    assert len(handler._transfers) == 2
+    assert handler._job_transfers
+    assert handler._stream_pool
+    assert handler._buffer_pool
+
+
+def _wait_for_job(worker: CPUOffloadingWorker, job_id: int) -> None:
+    worker.wait({job_id})
+    finished = worker.get_finished()
+    assert len(finished) == 1
+    assert finished[0].job_id == job_id
+    assert finished[0].success
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="CPU offloading worker requires a CUDA-like or XPU runtime",
+)
+@torch.inference_mode()
+def test_store_handler_shutdown_keeps_cpu_rows_for_load(default_vllm_config) -> None:
+    """Store-handler shutdown must leave endpoint CPU rows usable by load."""
+    device = DEVICES[0]
+    page_size_bytes = 512
+    num_gpu_blocks = 8
+    num_cpu_chunks = 4
+    gpu_tensor = torch.zeros(
+        (num_gpu_blocks, page_size_bytes), dtype=torch.int8, device=device
+    )
+    kv_caches = CanonicalKVCaches(
+        tensors=[
+            CanonicalKVCacheTensor(tensor=gpu_tensor, page_size_bytes=page_size_bytes)
+        ],
+        group_data_refs=[
+            [CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page_size_bytes)]
+        ],
+    )
+    endpoint = LocalCPUEndpoint(
+        kv_caches=kv_caches,
+        blocks_per_chunk=1,
+        num_cpu_chunks=num_cpu_chunks,
+    )
+    worker = CPUOffloadingWorker(endpoint=endpoint)
+    cpu_rows = endpoint.cpu_rows
+    assert len(cpu_rows) == 1
+    cpu_base = cpu_rows[0].base
+    cpu_tensor_ref = weakref.ref(endpoint._cpu_tensors[0])
+    gpu_blocks = [1, 3, 5]
+    cpu_chunks = [0, 2, 3]
+    gpu_spec = GPULoadStoreSpec(
+        gpu_blocks, group_sizes=(len(gpu_blocks),), block_indices=(0,)
+    )
+    cpu_spec = CPULoadStoreSpec(cpu_chunks)
+    device_ptrs = resolve_device_pointers(gpu_spec, kv_caches)
+
+    gpu_tensor.random_()
+    expected = gpu_tensor[gpu_blocks].cpu().clone()
+    assert worker.submit_store(1, device_ptrs, cpu_spec)
+    _wait_for_job(worker, 1)
+
+    worker._store_handler.shutdown()
+
+    live_rows = endpoint.cpu_rows
+    assert len(live_rows) == 1
+    assert live_rows[0].base == cpu_base
+    assert cpu_tensor_ref() is not None
+
+    gpu_tensor.zero_()
+    assert worker.submit_load(2, cpu_spec, device_ptrs)
+    _wait_for_job(worker, 2)
+    torch.testing.assert_close(gpu_tensor[gpu_blocks].cpu(), expected)
+
+    worker.shutdown()
+    assert endpoint.cpu_rows == []
+    gc.collect()
+    assert cpu_tensor_ref() is None
 
 
 def _bare_handler(device_to_cpu: bool = True):
@@ -284,16 +429,16 @@ def _bare_handler(device_to_cpu: bool = True):
     handler._stream_pool = []
     handler._buffer_pool = []
     handler._engine = FakeCopyEngine()
+    handler._fatal = None
+    handler._quarantined = []
     return handler
 
 
 def _submittable_handler(copy_fn=None, device_to_cpu: bool = True):
     """Bare handler wired up far enough to run transfer_async off-device."""
     handler = _bare_handler(device_to_cpu)
-    handler.layer_refs_per_group = [MagicMock()]
-    handler.blocks_per_chunk = 1
     handler._estimate_max_copy_ops = lambda group_sizes: 4
-    handler._fill_group_ops = lambda g_idx, **kwargs: (1, 128)
+    handler._fill_ops = lambda *args: (1, 128)
     handler._engine = FakeCopyEngine(copy_fn)
     return handler
 
@@ -308,6 +453,158 @@ def _submit(handler, job_id: int) -> bool:
     )
     cpu_spec = CPULoadStoreSpec(block_ids=[0])
     return handler.transfer_async(job_id, device_ptrs, cpu_spec)
+
+
+def test_fatal_submit_error_disables_the_direction() -> None:
+    """A stalled peer is fatal, but it must not escape the worker step."""
+
+    def fail_submit(batch, num_ops):
+        raise TimeoutError("peer stalled")
+
+    handler = _submittable_handler(fail_submit)
+    stream = FakeCopyStream(fail_submit)
+    handler._stream_pool = [stream]
+
+    assert _submit(handler, 7) is True
+    assert handler.get_finished() == [
+        TransferResult(job_id=7, success=False, fatal=True)
+    ]
+    assert not handler._transfers
+    assert len(handler._quarantined) == 1
+
+    # The direction refuses new work; the memory stays alive until shutdown.
+    assert _submit(handler, 8) is False
+    with pytest.raises(TimeoutError, match="peer stalled"):
+        handler.shutdown()
+    assert len(handler._quarantined) == 1
+
+
+def test_fatal_poll_error_reports_fatal_and_quarantines() -> None:
+    handler = _bare_handler(device_to_cpu=False)
+    failing = MagicMock()
+    failing.job_id = 7
+    failing.failed = False
+    failing.stream.done.side_effect = TimeoutError("peer stalled")
+    queued = MagicMock()
+    queued.job_id = 8
+    queued.failed = False
+    handler._transfers = deque([failing, queued])
+    handler._job_transfers = {7: failing, 8: queued}
+
+    with pytest.raises(TimeoutError, match="peer stalled"):
+        handler.get_finished()
+    assert len(handler._transfers) == 2
+    assert _submit(handler, 9) is False
+    with pytest.raises(TimeoutError, match="peer stalled"):
+        handler.shutdown()
+    assert len(handler._transfers) == 2
+
+
+def test_fatal_wait_error_disables_the_direction() -> None:
+    handler = _bare_handler(device_to_cpu=False)
+    transfer = MagicMock()
+    transfer.failed = False
+    transfer.num_bytes = 8
+    transfer.stream.synchronize.side_effect = TimeoutError("peer stalled")
+    handler._job_transfers = {7: transfer}
+
+    with pytest.raises(TimeoutError, match="peer stalled"):
+        handler.wait({7})
+
+    assert transfer.failed
+    assert transfer.num_bytes == 0
+    assert _submit(handler, 8) is False
+    with pytest.raises(TimeoutError, match="peer stalled"):
+        handler.shutdown()
+    assert handler._job_transfers == {7: transfer}
+
+
+def test_fatal_store_direction_reports_its_jobs_failed() -> None:
+    """A store's late bytes only reach CPU memory, so its jobs can be drained."""
+    handler = _bare_handler()
+    handler._fatal = TimeoutError("peer stalled")
+    stuck = MagicMock()
+    stuck.job_id = 7
+    stuck.failed = True
+    handler._transfers = deque([stuck])
+    handler._job_transfers = {7: stuck}
+
+    assert handler.get_finished() == [
+        TransferResult(job_id=7, success=False, fatal=True)
+    ]
+    assert not handler._transfers
+    assert not handler._job_transfers
+    assert len(handler._quarantined) == 1
+
+
+def test_wait_does_not_raise_a_fatal_store() -> None:
+    handler = _bare_handler()
+    handler._fatal = TimeoutError("peer stalled")
+    transfer = MagicMock()
+    transfer.failed = False
+    transfer.num_bytes = 8
+    handler._job_transfers = {7: transfer}
+
+    handler.wait({7})
+
+    assert transfer.failed
+    assert transfer.num_bytes == 0
+
+
+@pytest.mark.parametrize("device_to_cpu", [True, False])
+def test_make_compute_wait_contains_a_failed_transfer(device_to_cpu: bool) -> None:
+    handler = _submittable_handler(device_to_cpu=device_to_cpu)
+    assert _submit(handler, 1) and _submit(handler, 2)
+    older, newest = (transfer.stream for transfer in handler._transfers)
+    newest.make_compute_wait_error = RuntimeError("failed")
+    newest.synchronize_error = RuntimeError("failed")
+
+    handler.make_compute_wait({1, 2})
+
+    assert older.synchronized == newest.synchronized == 1
+    assert handler.get_finished() == []
+    older.ready = newest.ready = True
+    results = {r.job_id: (r.success, r.fatal) for r in handler.get_finished()}
+    assert results == {1: (True, False), 2: (False, False)}
+
+
+def test_make_compute_wait_contains_a_fatal_store() -> None:
+    handler = _submittable_handler()
+    assert _submit(handler, 1) and _submit(handler, 2)
+    newest = handler._transfers[-1].stream
+    newest.make_compute_wait_error = TimeoutError("stalled")
+    newest.synchronize_error = TimeoutError("stalled")
+
+    handler.make_compute_wait({1, 2})
+
+    assert newest.synchronized == 1
+    results = {r.job_id: (r.success, r.fatal) for r in handler.get_finished()}
+    assert results == {1: (False, True), 2: (False, True)}
+
+
+def test_make_compute_wait_raises_a_fatal_load() -> None:
+    handler = _submittable_handler(device_to_cpu=False)
+    assert _submit(handler, 1)
+    stream = handler._transfers[0].stream
+    stream.make_compute_wait_error = TimeoutError("stalled")
+    stream.synchronize_error = TimeoutError("stalled")
+
+    with pytest.raises(TimeoutError, match="stalled"):
+        handler.make_compute_wait({1})
+    assert not _submit(handler, 2)
+    with pytest.raises(TimeoutError, match="stalled"):
+        handler.shutdown()
+
+
+def test_wait_ignores_a_fatal_for_other_handlers_jobs() -> None:
+    """The worker broadcasts wait() ids to every handler; only the one that
+    owns a matching job may raise its fatal."""
+    handler = _bare_handler()
+    handler._fatal = TimeoutError("peer stalled")
+
+    handler.wait({99})
+
+    assert handler._job_transfers == {}
 
 
 def test_submit_failure_is_not_reported_until_stream_drains() -> None:
@@ -417,33 +714,74 @@ def test_get_finished_reports_failure_when_poll_raises() -> None:
     assert handler._buffer_pool == [ready.batch]
 
 
-def test_get_finished_propagates_non_runtime_errors() -> None:
-    """Only RuntimeError, which device faults raise, becomes a failed transfer.
+def test_get_finished_succeeds_when_transfer_timing_is_unavailable() -> None:
+    """A completed transfer stays successful when only its timing fails.
 
-    Anything else, such as a missing op, must stay loud rather than silently
-    degrade the cache.
+    The elapsed time only feeds metrics. Under NVIDIA Confidential Computing,
+    vLLM replaces torch.Event (conf_compute_utils.install) and elapsed_time
+    raises, which used to mark every completed transfer as failed and drop the
+    offloaded blocks.
     """
     handler = _bare_handler()
+    ready = MagicMock()
+    ready.job_id = 4
+    ready.failed = False
+    ready.stream.done.return_value = True
+    ready.stream.elapsed_seconds.side_effect = RuntimeError(
+        "expected other to be a torch.Event object"
+    )
+    ready.num_bytes = 512
+    handler._transfers.append(ready)
+    handler._job_transfers = {4: ready}
+
+    results = handler.get_finished()
+
+    assert [(r.job_id, r.success, r.transfer_time) for r in results] == [
+        (4, True, None)
+    ]
+    assert not handler._transfers
+    assert not handler._job_transfers
+    assert handler._stream_pool == [ready.stream]
+    assert handler._buffer_pool == [ready.batch]
+
+
+def test_get_finished_contains_non_runtime_errors() -> None:
+    """A fatal mechanism error disables the direction instead of escaping the step.
+
+    It is re-raised on shutdown with the memory kept alive.
+    """
+    handler = _bare_handler(device_to_cpu=False)
     broken = MagicMock()
     broken.job_id = 5
+    broken.failed = False
     broken.stream.done.side_effect = AttributeError("no such op")
     handler._transfers.append(broken)
 
     with pytest.raises(AttributeError, match="no such op"):
         handler.get_finished()
+    assert handler._transfers
+    assert _submit(handler, 6) is False
+    with pytest.raises(AttributeError, match="no such op"):
+        handler.shutdown()
+    assert handler._transfers
 
 
-def test_submit_propagates_non_runtime_errors() -> None:
+def test_submit_contains_non_runtime_errors() -> None:
     def bad_submit(batch, num_ops):
         raise AttributeError("no such op")
 
-    handler = _submittable_handler(bad_submit)
+    handler = _submittable_handler(bad_submit, device_to_cpu=False)
     stream = FakeCopyStream(bad_submit)
     handler._stream_pool = [stream]
 
-    with pytest.raises(AttributeError, match="no such op"):
-        _submit(handler, 7)
+    assert _submit(handler, 7) is True
     assert stream.aborted == 0
+    with pytest.raises(AttributeError, match="no such op"):
+        handler.get_finished()
+    assert _submit(handler, 8) is False
+    with pytest.raises(AttributeError, match="no such op"):
+        handler.shutdown()
+    assert handler._transfers
 
 
 def test_wait_failure_is_reported_by_the_next_poll() -> None:
@@ -493,23 +831,23 @@ def test_worker_syncs_before_cleanup_after_handler_failure(
         calls.append("region")
 
     monkeypatch.setattr(torch.accelerator, "synchronize", record_device_sync)
-    mmap_region = MagicMock()
-    mmap_region.cleanup.side_effect = record_region_cleanup
+    endpoint = MagicMock()
+    endpoint.cleanup.side_effect = record_region_cleanup
     worker._store_handler = store_handler
     worker._load_handler = load_handler
     worker._expedited_load_handler = MagicMock()
-    worker._mmap_region = mmap_region
+    worker._endpoint = endpoint
 
     with caplog_vllm.at_level(logging.WARNING, logger="vllm.v1.kv_offload.cpu.worker"):
         worker.shutdown()
 
     assert calls == ["sync", "region"]
-    mmap_region.cleanup.assert_called_once_with()
+    endpoint.cleanup.assert_called_once_with()
     if device_sync_fails:
-        assert "Device sync before mmap cleanup failed" in caplog_vllm.text
+        assert "Device sync before CPU offload cleanup failed" in caplog_vllm.text
 
 
-def test_worker_keeps_region_mapped_when_shutdown_is_fatal(
+def test_worker_keeps_endpoint_alive_when_shutdown_is_fatal(
     caplog_vllm, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A mechanism that gave up on a transfer may still touch host memory."""
@@ -519,8 +857,8 @@ def test_worker_keeps_region_mapped_when_shutdown_is_fatal(
     worker._store_handler = store_handler
     worker._load_handler = MagicMock()
     worker._expedited_load_handler = MagicMock()
-    mmap_region = MagicMock()
-    worker._mmap_region = mmap_region
+    endpoint = MagicMock()
+    worker._endpoint = endpoint
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
 
     with (
@@ -529,8 +867,7 @@ def test_worker_keeps_region_mapped_when_shutdown_is_fatal(
     ):
         worker.shutdown()
 
-    mmap_region.cleanup.assert_not_called()
-    assert worker._mmap_region is mmap_region
+    endpoint.cleanup.assert_not_called()
     assert "could not quiesce a transfer" in caplog_vllm.text
 
 
@@ -609,17 +946,19 @@ def test_transfer(
             engine_id=str(uuid.uuid4()),
             num_chunks=num_cpu_chunks,
             rank=0,
+            unlink_owner=True,
             kv_bytes_per_chunk=kv_bytes_per_chunk,
             cpu_page_size=cpu_page_size,
             registrar=get_device_runtime(),
         )
 
-    worker = CPUOffloadingWorker(
+    endpoint = LocalCPUEndpoint(
         kv_caches=kv_caches,
         blocks_per_chunk=blocks_per_chunk,
         num_cpu_chunks=num_cpu_chunks,
         mmap_region=mmap_region,
     )
+    worker = CPUOffloadingWorker(endpoint=endpoint)
     if mmap_region is not None:
         assert mmap_region.is_pinned
 
@@ -657,7 +996,7 @@ def test_transfer(
 
     # collect gpu and cpu tensor lists for verification
     gpu_tensors = [t.tensor for t in kv_caches.tensors]
-    cpu_tensors = handler.cpu_tensors
+    cpu_tensors = endpoint._cpu_tensors
 
     # randomize all tensors before transfer
     for tensor in gpu_tensors:
@@ -688,11 +1027,15 @@ def test_transfer(
                 len(gpu_blocks)
                 * sum([x.page_size_bytes for x in handler.layer_refs_per_group[0]])
             )
-            # a successful CPU transfer always reports its duration
             transfer_time = finished[0].transfer_time
-            assert transfer_time is not None
-            assert transfer_time > 0
-            assert transfer_time < (time.time() - start_time)
+            if current_platform.is_confidential_compute():
+                # transfers are not timed under Confidential Computing
+                assert transfer_time is None
+            else:
+                # a successful CPU transfer always reports its duration
+                assert transfer_time is not None
+                assert transfer_time > 0
+                assert transfer_time < (time.time() - start_time)
             break
         time.sleep(0.1)
 
@@ -793,11 +1136,12 @@ def test_transfer_multi_group(
         tensors=kv_cache_tensors, group_data_refs=kv_cache_groups_data_refs
     )
 
-    worker = CPUOffloadingWorker(
+    endpoint = LocalCPUEndpoint(
         kv_caches=canonical_kv_caches,
         blocks_per_chunk=blocks_per_chunk,
         num_cpu_chunks=num_cpu_chunks,
     )
+    worker = CPUOffloadingWorker(endpoint=endpoint)
 
     # group 0: aligned, group 1: empty, group 2: unaligned on CPU->GPU
     group_sizes_in_cpu_chunks = [num_mappings_per_group, 0, num_mappings_per_group]
@@ -883,7 +1227,7 @@ def test_transfer_multi_group(
 
     # collect gpu and cpu tensor lists for verification
     gpu_tensors = [t.tensor for t in canonical_kv_caches.tensors]
-    cpu_tensors = handler.cpu_tensors
+    cpu_tensors = endpoint._cpu_tensors
 
     # randomize all tensors before transfer
     for tensor in gpu_tensors:
@@ -976,12 +1320,13 @@ def test_load_waits_for_pending_compute_stream_writes(default_vllm_config) -> No
             [CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page_size_bytes)]
         ],
     )
-    worker = CPUOffloadingWorker(
+    endpoint = LocalCPUEndpoint(
         kv_caches=kv_caches,
         blocks_per_chunk=1,
         num_cpu_chunks=num_blocks,
     )
-    worker._load_handler.cpu_tensors[0].fill_(sentinel)
+    worker = CPUOffloadingWorker(endpoint=endpoint)
+    endpoint._cpu_tensors[0].fill_(sentinel)
     expected = torch.full((page_size_bytes,), sentinel, dtype=torch.int8)
 
     try:
@@ -1050,11 +1395,12 @@ def test_device_fault_does_not_fail_the_next_kernel_launch(
             [CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page_size_bytes)]
         ],
     )
-    worker = CPUOffloadingWorker(
+    endpoint = LocalCPUEndpoint(
         kv_caches=kv_caches,
         blocks_per_chunk=1,
         num_cpu_chunks=num_blocks,
     )
+    worker = CPUOffloadingWorker(endpoint=endpoint)
     handler = worker._store_handler if device_to_cpu else worker._load_handler
     engine = handler._engine
     assert isinstance(engine, TorchCopyEngine)
@@ -1074,7 +1420,9 @@ def test_device_fault_does_not_fail_the_next_kernel_launch(
         list(range(num_blocks)), group_sizes=(num_blocks,), block_indices=(0,)
     )
     device_ptrs = resolve_device_pointers(gpu_spec, kv_caches)
-    cpu_spec = CPULoadStoreSpec(list(range(num_blocks)))
+    # Reverse CPU block order so coalescing keeps all num_blocks descriptors
+    # separate and still exercises multi-batch submission for num_blocks > 8192.
+    cpu_spec = CPULoadStoreSpec(list(range(num_blocks - 1, -1, -1)))
     try:
         if device_to_cpu:
             assert worker.submit_store(1, device_ptrs, cpu_spec)
@@ -1094,4 +1442,285 @@ def test_device_fault_does_not_fail_the_next_kernel_launch(
     finally:
         if engine.config.clear_error is not None:
             engine.config.clear_error()
+        worker.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("tensor_page_sizes", "num_chunks", "max_chunk_bytes"),
+    [
+        ((4096, 4096), 64, 32 * 4096),
+        ((3 * 4096, 3 * 4096), 32, 10 * 4096),
+        ((512, 512, 512, 512), 19, 4 * 4096),
+        ((300, 300), 40, 2 * 4096),
+    ],
+)
+def test_layer_major_pin_mmap_region_never_splits_blocks(
+    tensor_page_sizes: tuple[int, ...],
+    num_chunks: int,
+    max_chunk_bytes: int,
+) -> None:
+    """Multi-chunk pinning of a layer-major region must stay page-aligned and
+    never cut across any individual tensor block."""
+    page = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    cpu_page_size = sum(tensor_page_sizes)
+    row_stride = round_up(cpu_page_size, page)
+    registered: list[tuple[int, int]] = []
+
+    class RecordingRegistrar:
+        def register_host(self, ptr: int, num_bytes: int) -> bool:
+            registered.append((ptr, num_bytes))
+            return True
+
+        def unregister_host(self, ptr: int) -> None:
+            pass
+
+    region = SharedOffloadRegion(
+        engine_id=f"test_lm_pin_{uuid.uuid4().hex[:8]}",
+        num_chunks=num_chunks,
+        rank=0,
+        kv_bytes_per_chunk=row_stride,
+        cpu_page_size=cpu_page_size,
+        private=True,
+        unlink_owner=True,
+        registrar=RecordingRegistrar(),
+        layer_major=True,
+    )
+    try:
+        views = [region.create_next_worker_view(sz) for sz in tensor_page_sizes]
+        pin_mmap_region(region, worker_slot_only=True, max_chunk_bytes=max_chunk_bytes)
+        assert region.is_pinned
+        base = region._base.data_ptr()
+        # Every registration must be page-aligned and cover [0, total_size).
+        cursor = base
+        boundaries: list[int] = []
+        for ptr, length in registered:
+            assert ptr == cursor
+            assert (ptr - base) % page == 0
+            assert length > 0 and length % page == 0
+            if ptr > base:
+                boundaries.append(ptr - base)
+            cursor += length
+        assert cursor == base + region.total_size_bytes
+
+        # No single tensor block may straddle any interior registration cut.
+        for view in views:
+            v_start = view.storage_offset()
+            block_bytes = view.shape[1]
+            v_end = v_start + view.shape[0] * block_bytes
+            for cut in boundaries:
+                if v_start < cut < v_end:
+                    assert (cut - v_start) % block_bytes == 0
+    finally:
+        region.cleanup()
+
+
+def test_layer_major_aligns_slab_starts_for_bounded_pin_chunks() -> None:
+    """Aligning each slab start to gcd(page_size, tensor_page_size) keeps a
+    page-multiple slab (e.g. 16 KiB after an odd number of 2 KiB blocks)
+    splittable within max_chunk_bytes instead of registering the whole slab."""
+    page = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    tensor_page_sizes = (page // 2, 4 * page, page // 4)
+    num_chunks = 65
+    max_chunk_bytes = 8 * page
+    cpu_page_size = sum(tensor_page_sizes)
+    row_stride = round_up(cpu_page_size, page)
+    registered: list[tuple[int, int]] = []
+
+    class RecordingRegistrar:
+        def register_host(self, ptr: int, num_bytes: int) -> bool:
+            registered.append((ptr, num_bytes))
+            return True
+
+        def unregister_host(self, ptr: int) -> None:
+            pass
+
+    region = SharedOffloadRegion(
+        engine_id=f"test_lm_align_{uuid.uuid4().hex[:8]}",
+        num_chunks=num_chunks,
+        rank=0,
+        kv_bytes_per_chunk=row_stride,
+        cpu_page_size=cpu_page_size,
+        private=True,
+        unlink_owner=True,
+        registrar=RecordingRegistrar(),
+        layer_major=True,
+    )
+    try:
+        views = [region.create_next_worker_view(sz) for sz in tensor_page_sizes]
+        # Slab 0 ends halfway into a page; slab 1 (4 * page) must be page-aligned.
+        assert (num_chunks * tensor_page_sizes[0]) % page != 0
+        assert views[1].storage_offset() % page == 0
+
+        pin_mmap_region(region, worker_slot_only=True, max_chunk_bytes=max_chunk_bytes)
+        assert region.is_pinned
+        assert all(length <= max_chunk_bytes for _, length in registered)
+
+        base = region._base.data_ptr()
+        pinned_end = registered[-1][0] + registered[-1][1] - base
+        boundaries = [ptr - base for ptr, _ in registered[1:]]
+        for view in views:
+            v_start = view.storage_offset()
+            block_bytes = view.shape[1]
+            v_end = v_start + view.shape[0] * block_bytes
+            assert v_end <= pinned_end
+            for cut in boundaries:
+                if v_start < cut < v_end:
+                    assert (cut - v_start) % block_bytes == 0
+    finally:
+        region.cleanup()
+
+
+def test_cuda_swap_blocks_batch_routes_large_coalesced_runs_to_dma(
+    monkeypatch,
+) -> None:
+    """When coalescing raises the mean descriptor size to >= THRESHOLD_BYTES,
+    cuda.swap_blocks_batch switches from Triton to ops.swap_blocks_batch."""
+    dma_calls: list[int] = []
+    triton_calls: list[int] = []
+
+    def fake_dma(src, dst, sizes, is_src_access_order_any=False):
+        dma_calls.append(sizes.numel())
+
+    class FakeKernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                triton_calls.append(args[3])
+
+            return launch
+
+    monkeypatch.setattr(cuda_module.ops, "swap_blocks_batch", fake_dma)
+    monkeypatch.setattr(cuda_module, "_swap_blocks_kernel", FakeKernel())
+
+    n = cuda_module.MIN_N + 4
+    addrs = torch.zeros(n, dtype=torch.int64)
+    # Coalesced batch at THRESHOLD_BYTES -> DMA path (no CUDA copy needed).
+    large_sizes = torch.full((n,), cuda_module.THRESHOLD_BYTES, dtype=torch.int64)
+    cuda_module.swap_blocks_batch(addrs, addrs, large_sizes, bytes_per_chunk=4096)
+    assert dma_calls == [n]
+    assert triton_calls == []
+
+
+def test_async_init_load_splits_across_deferred_registrations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With async_init=True, the endpoint exposes immutable registration
+    boundaries up front that match the deferred pinning chunks, and a load
+    spanning those registrations is split accordingly."""
+    page = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    num_chunks = 8
+    chunk_pin_bytes = 4 * page
+    registered: list[tuple[int, int]] = []
+    submitted_loads: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+
+    def record_load(batch: CopyBatch, num_ops: int) -> None:
+        submitted_loads.append(
+            (
+                batch.src_ptrs[:num_ops].copy(),
+                batch.dst_ptrs[:num_ops].copy(),
+                batch.sizes[:num_ops].copy(),
+            )
+        )
+
+    class FakeAsyncInitRuntime:
+        capabilities = RuntimeCapabilities(
+            cpu_offload=True, shared_region=True, async_init=True
+        )
+
+        def register_host(self, ptr: int, num_bytes: int) -> bool:
+            registered.append((ptr, num_bytes))
+            return True
+
+        def unregister_host(self, ptr: int) -> None:
+            pass
+
+        def relax_stream_capture(self) -> None:
+            pass
+
+        def create_copy_engine(
+            self,
+            *,
+            device_to_cpu: bool,
+            host_memory_is_pinned: bool,
+            page_sizes: list[int],
+        ) -> FakeCopyEngine:
+            return FakeCopyEngine(
+                submit_fn=None if device_to_cpu else record_load,
+            )
+
+    runtime = FakeAsyncInitRuntime()
+    monkeypatch.setattr(cpu_spec_module, "get_device_runtime", lambda: runtime)
+    monkeypatch.setattr(
+        cpu_spec_module, "check_shm_free_space", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        CPUOffloadingSpec, "_shared_region_barrier", staticmethod(lambda: None)
+    )
+    monkeypatch.setattr(
+        local_endpoint_module, "_DEFERRED_PIN_CHUNK_BYTES", chunk_pin_bytes
+    )
+    monkeypatch.setattr(local_endpoint_module, "PIN_MEMORY", True)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(torch.accelerator, "set_device_index", lambda _: None)
+
+    config = make_offloading_config(
+        engine_id=f"test_async_init_pin_{uuid.uuid4().hex[:8]}",
+        worker_kv_bytes_per_block=page,
+        cpu_bytes_to_use=num_chunks * page,
+        extra_config={"async_init": True, "async_init_pin_pace": 0.0},
+    )
+    spec = CPUOffloadingSpec(config)
+    assert spec.async_init
+
+    kv_caches = CanonicalKVCaches(
+        tensors=[
+            CanonicalKVCacheTensor(
+                tensor=torch.empty((num_chunks, page), dtype=torch.int8),
+                page_size_bytes=page,
+            )
+        ],
+        group_data_refs=[[CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page)]],
+    )
+    worker = spec.create_worker(kv_caches)
+    try:
+        endpoint = worker._endpoint
+        assert isinstance(endpoint, LocalCPUEndpoint)
+        cpu_base = endpoint.cpu_rows[0].base
+        # Immutable boundaries are known at construction before pinning runs.
+        assert not worker.is_ready()
+        assert registered == []
+        assert endpoint.registration_boundaries == (cpu_base + chunk_pin_bytes,)
+
+        worker.start_deferred_setup()
+        assert endpoint._setup_thread is not None
+        endpoint._setup_thread.join(timeout=10)
+        assert not endpoint._setup_thread.is_alive()
+        assert worker.is_ready()
+        assert registered == [
+            (cpu_base, chunk_pin_bytes),
+            (cpu_base + chunk_pin_bytes, chunk_pin_bytes),
+        ]
+        assert tuple(ptr for ptr, _ in registered[1:]) == (
+            endpoint.registration_boundaries
+        )
+
+        # Contiguous load spanning all 8 chunks across both registrations.
+        dev_base = 0x40000
+        dev_ptrs = DevicePointers(
+            ptrs=np.array(
+                [dev_base + i * page for i in range(num_chunks)], dtype=np.uint64
+            ),
+            sizes=np.full(num_chunks, page, dtype=np.uint64),
+            group_block_counts=(num_chunks,),
+            group_data_ref_counts=(1,),
+            block_indices=(0,),
+        )
+        assert worker.submit_load(
+            1, CPULoadStoreSpec(list(range(num_chunks))), dev_ptrs
+        )
+        assert len(submitted_loads) == 1
+        src, dst, sizes = submitted_loads[0]
+        np.testing.assert_array_equal(src, [cpu_base, cpu_base + chunk_pin_bytes])
+        np.testing.assert_array_equal(dst, [dev_base, dev_base + chunk_pin_bytes])
+        np.testing.assert_array_equal(sizes, [chunk_pin_bytes, chunk_pin_bytes])
+    finally:
         worker.shutdown()

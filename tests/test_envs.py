@@ -58,6 +58,24 @@ def test_chat_template_fuel_is_not_compile_factor(monkeypatch: pytest.MonkeyPatc
     assert "VLLM_CHAT_TEMPLATE_FUEL" not in envs.compile_factors()
 
 
+def test_allow_long_max_model_len_is_not_compile_factor(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # Only validates max_model_len at startup; max_model_len itself is hashed.
+    monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
+
+    assert "VLLM_ALLOW_LONG_MAX_MODEL_LEN" not in envs.compile_factors()
+
+
+def test_log_model_inspection_is_not_compile_factor(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # Model inspection only logs the module tree after creation.
+    monkeypatch.setenv("VLLM_LOG_MODEL_INSPECTION", "1")
+
+    assert "VLLM_LOG_MODEL_INSPECTION" not in envs.compile_factors()
+
+
 def test_frontend_and_install_envs_are_not_compile_factors(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -206,7 +224,7 @@ def test_precompiled_install_flags_are_orthogonal() -> None:
 
 @pytest.mark.parametrize(
     ("value", "expected"),
-    [(None, False), ("0", False), ("1", True), ("auto", None), (" AUTO ", None)],
+    [(None, None), ("0", False), ("1", True), ("auto", None), (" AUTO ", None)],
 )
 def test_use_rust_frontend(value: str | None, expected: bool | None) -> None:
     env = {} if value is None else {"VLLM_USE_RUST_FRONTEND": value}

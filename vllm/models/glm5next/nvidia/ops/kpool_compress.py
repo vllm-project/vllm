@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import torch
 
+from vllm.models.glm5next.common.kpool_compress import kpool_softmax
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
 from vllm.v1.attention.ops.common import pack_ue8m0_x4
@@ -137,7 +138,10 @@ def fwht128_quant_fp8(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 # Fused pool compression and cache write.
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["num_tail_blocks"],
+    do_not_specialize_on_alignment=["loc_ptr", "tslot_ptr"],
+)
 def _kpool_softmax_rotate_write_cache_kernel(
     buf_fp8_ptr,
     buf_fp32_ptr,
@@ -145,14 +149,16 @@ def _kpool_softmax_rotate_write_cache_kernel(
     slot_score_ptr,
     ape_ptr,
     loc_ptr,
-    write_mask_ptr,
+    tail_ptr,
+    tslot_ptr,
     compressed_k_ptr,
     compressed_scale_ptr,
-    slot_k_stride_0,
-    slot_k_stride_1,
-    slot_score_stride_0,
-    slot_score_stride_1,
-    ape_stride_0,
+    key_stride,
+    score_stride,
+    num_tail_blocks,
+    TAIL_BLOCK_ELEMS: tl.constexpr,
+    KPOOL_HEAD: tl.constexpr,
+    RING: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     BUF_NUMEL_PER_PAGE: tl.constexpr,
     POOL_SIZE: tl.constexpr,
@@ -160,64 +166,37 @@ def _kpool_softmax_rotate_write_cache_kernel(
     S_OFFSET_NBYTES_IN_PAGE: tl.constexpr,
     ROUND_SCALE: tl.constexpr,
     MX_SCALE: tl.constexpr,
-    HAS_WRITE_MASK: tl.constexpr,
     RETURN_COMPRESSED: tl.constexpr,
     WRITE_CACHE: tl.constexpr,
-    BLOCK_D: tl.constexpr,
 ):
-    """One program per pool. softmax(slot_score+ape)-weighted sum of slot_k ->
-    Hadamard-128 -> per-vector fp8 absmax quant -> write to cache at `loc`."""
-    row = tl.program_id(0)
-    do_write = True
-    if HAS_WRITE_MASK:
-        do_write = tl.load(write_mask_ptr + row)
+    """Only the last token of a completed pool has a valid cache slot."""
+    row = tl.program_id(0).to(tl.int64)
+    loc = tl.load(loc_ptr + row)
+    if loc < 0:
+        return
+    tslot = 0
+    if tail_ptr is not None:
+        tslot = tl.load(tslot_ptr + row).to(tl.int64)
+        if (tslot < 0) | (tslot // RING >= num_tail_blocks):
+            return
 
-    offs = tl.arange(0, BLOCK_D)
-    mask = (offs < HEAD_DIM) & do_write
-
-    # --- Pass 1: per-dim max over the pool (softmax numerical stability) ---
-    max_score = tl.full((BLOCK_D,), -float("inf"), tl.float32)
-    for slot in tl.static_range(0, POOL_SIZE):
-        score = tl.load(
-            slot_score_ptr
-            + row * slot_score_stride_0
-            + slot * slot_score_stride_1
-            + offs,
-            mask=mask,
-            other=0.0,
-        ).to(tl.float32)
-        score += tl.load(ape_ptr + slot * ape_stride_0 + offs, mask=mask, other=0.0).to(
-            tl.float32
-        )
-        max_score = tl.maximum(max_score, score)
-
-    # --- Pass 2: softmax-weighted sum of K ---
-    acc = tl.full((BLOCK_D,), 0.0, tl.float32)
-    denom = tl.full((BLOCK_D,), 0.0, tl.float32)
-    for slot in tl.static_range(0, POOL_SIZE):
-        score = tl.load(
-            slot_score_ptr
-            + row * slot_score_stride_0
-            + slot * slot_score_stride_1
-            + offs,
-            mask=mask,
-            other=0.0,
-        ).to(tl.float32)
-        score += tl.load(ape_ptr + slot * ape_stride_0 + offs, mask=mask, other=0.0).to(
-            tl.float32
-        )
-        prob = tl.exp(score - max_score)
-        denom += prob
-        k = tl.load(
-            slot_k_ptr + row * slot_k_stride_0 + slot * slot_k_stride_1 + offs,
-            mask=mask,
-            other=0.0,
-        ).to(tl.float32)
-        acc += k * prob
-
-    x = acc / denom
-    x = tl.where(do_write, x, 0.0).to(tl.bfloat16).to(tl.float32)
-
+    offs = tl.arange(0, HEAD_DIM)
+    x = kpool_softmax(
+        slot_k_ptr,
+        slot_score_ptr,
+        ape_ptr,
+        tail_ptr,
+        tslot_ptr,
+        row,
+        tslot,
+        key_stride,
+        score_stride,
+        TAIL_BLOCK_ELEMS,
+        KPOOL_HEAD,
+        RING,
+        POOL_SIZE,
+        HEAD_DIM,
+    )
     # Match the unfused pooled-K path's bf16 precision before quantization.
     x = _hadamard128(x).to(tl.bfloat16).to(tl.float32)
 
@@ -234,7 +213,6 @@ def _kpool_softmax_rotate_write_cache_kernel(
     quantized = tl.minimum(tl.maximum(quantized, -fp8_max), fp8_max)
 
     if WRITE_CACHE:
-        loc = tl.load(loc_ptr + row, mask=do_write, other=0)
         loc_page_index = loc // PAGE_SIZE
         loc_token_offset_in_page = loc % PAGE_SIZE
         out_k_offsets = (
@@ -247,21 +225,19 @@ def _kpool_softmax_rotate_write_cache_kernel(
             + S_OFFSET_NBYTES_IN_PAGE // 4
             + loc_token_offset_in_page
         )
-        tl.store(buf_fp8_ptr + out_k_offsets, quantized, mask=mask)
+        tl.store(buf_fp8_ptr + out_k_offsets, quantized)
         if MX_SCALE:
             tl.store(
                 buf_fp32_ptr.to(tl.pointer_type(tl.int32)) + out_s_offset,
                 pack_ue8m0_x4(scale),
-                mask=do_write,
             )
         else:
-            tl.store(buf_fp32_ptr + out_s_offset, scale, mask=do_write)
+            tl.store(buf_fp32_ptr + out_s_offset, scale)
 
     if RETURN_COMPRESSED:
         tl.store(
             compressed_k_ptr + row * HEAD_DIM + offs,
             quantized,
-            mask=offs < HEAD_DIM,
         )
         tl.store(compressed_scale_ptr + row, scale)
 
@@ -274,53 +250,42 @@ def kpool_compress_and_write_cache(
     loc: torch.Tensor,
     pool_size: int,
     head_dim: int = INDEX_HEAD_DIM,
-    write_mask: torch.Tensor | None = None,
+    *,
+    tail_kv_cache: torch.Tensor | None = None,
+    tail_slot_mapping: torch.Tensor | None = None,
     round_scale: bool = True,
     return_compressed: bool = False,
     write_cache: bool = True,
 ):
-    """Compress `pool_size` tokens into one fp8 K and write at `loc`.
-
-    Args:
-        kv_cache: indexer K cache `[num_blocks, block_size, head_dim+4]` uint8.
-        slot_k: `[n_pools, pool_size, head_dim]` bf16 — raw per-token K.
-        slot_score: `[n_pools, pool_size, head_dim]` — per-token gate score.
-        ape: `[pool_size, head_dim]` fp32 — per-slot position bias.
-        loc: `[n_pools]` int64 — flat physical slot per pool.
-        pool_size: Number of tokens compressed into one cache entry.
-        head_dim: Indexer head dimension.
-        write_mask: `[n_pools]` bool — pools to write, or None for all.
-        round_scale: Round each fp8 scale down to a power of two.
-        return_compressed: Also return the compressed K and scales.
-        write_cache: Write the compressed result into `kv_cache`.
-
-    """
-    assert slot_k.ndim == 3
+    """Compress flat prefill tokens with a tail, or pre-grouped complete pools."""
     assert slot_score.shape == slot_k.shape
-    assert ape.shape == slot_k.shape[1:]
-    assert slot_k.shape[2] == head_dim
+    assert ape.shape == (pool_size, head_dim)
+    assert head_dim == INDEX_HEAD_DIM
     assert slot_k.dtype == torch.bfloat16
     assert ape.dtype == torch.float32
     assert kv_cache.dtype == torch.uint8
     assert loc.dtype == torch.int64
     assert write_cache or return_compressed
+    if tail_kv_cache is None:
+        assert slot_k.shape == (loc.numel(), pool_size, head_dim)
+        slot_k = slot_k.flatten(0, 1)
+        slot_score = slot_score.flatten(0, 1)
+    else:
+        assert slot_k.shape == (loc.numel(), head_dim)
+        assert tail_slot_mapping is not None and tail_slot_mapping.shape == loc.shape
+        assert tail_kv_cache.shape[2] % pool_size == 0
+        assert not return_compressed
 
     page_size = kv_cache.shape[1]
     buf = kv_cache
-    slot_k = slot_k.contiguous()
-    slot_score = slot_score.contiguous()
+    if slot_k.stride(-1) != 1:
+        slot_k = slot_k.contiguous()
+    if slot_score.stride(-1) != 1:
+        slot_score = slot_score.contiguous()
     ape = ape.contiguous()
     loc = loc.contiguous()
-    if write_mask is None:
-        write_mask = torch.empty((1,), dtype=torch.bool, device=slot_k.device)
-        has_write_mask = False
-    else:
-        assert write_mask.shape == (slot_k.shape[0],)
-        write_mask = write_mask.contiguous()
-        has_write_mask = True
-        assert not return_compressed
 
-    if slot_k.shape[0] == 0:
+    if loc.numel() == 0:
         if return_compressed:
             return (
                 torch.empty(
@@ -341,44 +306,44 @@ def kpool_compress_and_write_cache(
 
     if return_compressed:
         compressed_k = torch.empty(
-            (slot_k.shape[0], head_dim),
+            (loc.numel(), head_dim),
             dtype=torch.float8_e4m3fn,
             device=slot_k.device,
         )
         compressed_scale = torch.empty(
-            (slot_k.shape[0],), dtype=torch.float32, device=slot_k.device
+            (loc.numel(),), dtype=torch.float32, device=slot_k.device
         )
     else:
         compressed_k = buf_fp8
         compressed_scale = buf_fp32
 
-    _kpool_softmax_rotate_write_cache_kernel[(slot_k.shape[0],)](
+    _kpool_softmax_rotate_write_cache_kernel[(loc.numel(),)](
         buf_fp8,
         buf_fp32,
         slot_k,
         slot_score,
         ape,
         loc,
-        write_mask,
+        tail_kv_cache,
+        tail_slot_mapping,
         compressed_k,
         compressed_scale,
         slot_k.stride(0),
-        slot_k.stride(1),
         slot_score.stride(0),
-        slot_score.stride(1),
-        ape.stride(0),
+        tail_kv_cache.shape[0] if tail_kv_cache is not None else 0,
+        TAIL_BLOCK_ELEMS=tail_kv_cache.stride(0) if tail_kv_cache is not None else 0,
+        KPOOL_HEAD=tail_kv_cache.stride(1) if tail_kv_cache is not None else 0,
+        RING=tail_kv_cache.shape[2] if tail_kv_cache is not None else 0,
         PAGE_SIZE=page_size,
         BUF_NUMEL_PER_PAGE=buf_numel_per_page,
-        POOL_SIZE=slot_k.shape[1],
+        POOL_SIZE=pool_size,
         HEAD_DIM=head_dim,
         S_OFFSET_NBYTES_IN_PAGE=s_offset_nbytes_in_page,
         # MX scales need power-of-two scales.
         ROUND_SCALE=round_scale or mx_scale,
         MX_SCALE=mx_scale,
-        HAS_WRITE_MASK=has_write_mask,
         RETURN_COMPRESSED=return_compressed,
         WRITE_CACHE=write_cache,
-        BLOCK_D=triton.next_power_of_2(head_dim),
     )
 
     if return_compressed:
