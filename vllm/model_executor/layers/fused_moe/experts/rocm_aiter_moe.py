@@ -308,6 +308,7 @@ def aiter_moe_pads(
 _AITER_ACTIVATION_NAMES = {
     MoEActivation.SILU: "silu",
     MoEActivation.GELU: "gelu",
+    MoEActivation.GELU_TANH: "gelu_tanh",
     MoEActivation.SWIGLUOAI: "swiglu",
     MoEActivation.SWIGLUOAI_UNINTERLEAVE: "swiglu",
     MoEActivation.SITU: "situ",
@@ -600,6 +601,16 @@ class AiterExperts(mk.FusedMoEExpertsModular):
         is_supported, reason = super().is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
+        # AITER implements gelu_tanh only for per-tensor and per-channel FP8.
+        if (
+            is_supported
+            and moe_config.activation == MoEActivation.GELU_TANH
+            and weight_key not in (kFp8StaticTensorSym, kFp8StaticChannelSym)
+        ):
+            return False, (
+                "AiterExperts supports gelu_tanh only with per-tensor or "
+                f"per-channel FP8 weights, not {weight_key}"
+            )
         if not is_supported and not rocm_aiter_ops.is_fused_moe_enabled():
             reason = (
                 f"{reason}. AITER MoE is not enabled — "
@@ -621,6 +632,7 @@ class AiterExperts(mk.FusedMoEExpertsModular):
         return activation in [
             MoEActivation.SILU,
             MoEActivation.GELU,
+            MoEActivation.GELU_TANH,
             MoEActivation.SITU,
             MoEActivation.SWIGLUOAI,
             MoEActivation.SWIGLUOAI_UNINTERLEAVE,
