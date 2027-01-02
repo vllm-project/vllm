@@ -152,6 +152,31 @@ def test_dynamic_per_tensor_fp8_quant_all_zero(dtype: torch.dtype) -> None:
     assert torch.count_nonzero(out.float() * scale) == 0
 
 
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("strided", [False, True])
+@torch.inference_mode()
+def test_dynamic_per_tensor_fp8_quant_subnormal_scale(
+    dtype: torch.dtype, strided: bool
+) -> None:
+    """Tiny non-zero inputs must clamp scale to min_scaling_factor so 1/scale
+    does not overflow to +inf and corrupt zeros into NaN or +/-fp8_max."""
+    hidden_size = 32
+    pad = 8 if strided else 0
+    full = torch.zeros(4, hidden_size + pad, dtype=dtype, device="cuda")
+    x = full[:, :hidden_size] if strided else full
+    x[0, 1] = 1e-36
+
+    out, scale = ops.scaled_fp8_quant(x)
+    expected_min_scale = 1.0 / (get_fp8_min_max()[1] * 512.0)
+    assert scale.item() == pytest.approx(expected_min_scale)
+    assert torch.isfinite(out.float()).all()
+    assert torch.count_nonzero(out.view(torch.uint8)) == 0
+
+    ref_out, ref_scale = ref_dynamic_per_tensor_fp8_quant(x)
+    assert torch.equal(ref_scale, scale)
+    assert torch.equal(ref_out.view(torch.uint8), out.view(torch.uint8))
+
+
 @pytest.mark.parametrize("backend", ["native", "cuda"])
 @torch.inference_mode()
 def test_quantfp8_per_tensor_ignores_padding_rows(default_vllm_config, backend) -> None:

@@ -168,8 +168,9 @@ __global__ void __launch_bounds__(kFp8QuantBlockSize)
 
   __shared__ float warp_max[kFp8QuantBlockSize / 32];
   const float block_max = block_reduce_max(thread_max, warp_max);
-  if (threadIdx.x == 0) {
-    atomicMaxFloat(scale, block_max / quant_type_max_v<fp8_type>);
+  if (threadIdx.x == 0 && block_max > 0.0f) {
+    atomicMaxFloat(scale, fmaxf(block_max / quant_type_max_v<fp8_type>,
+                                min_scaling_factor<fp8_type>::val()));
   }
 }
 
@@ -195,8 +196,9 @@ __global__ void __launch_bounds__(kFp8QuantBlockSize)
 
   __shared__ float warp_max[kFp8QuantBlockSize / 32];
   const float block_max = block_reduce_max(thread_max, warp_max);
-  if (threadIdx.x == 0) {
-    atomicMaxFloat(scale, block_max / quant_type_max_v<fp8_type>);
+  if (threadIdx.x == 0 && block_max > 0.0f) {
+    atomicMaxFloat(scale, fmaxf(block_max / quant_type_max_v<fp8_type>,
+                                min_scaling_factor<fp8_type>::val()));
   }
 }
 
