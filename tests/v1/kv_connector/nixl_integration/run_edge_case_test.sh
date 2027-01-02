@@ -85,6 +85,7 @@ run_tests_for_model() {
   --enforce-eager \
   --gpu-memory-utilization 0.2 \
   --max-model-len 8192 \
+  --block-size 32 \
   --kv-transfer-config '$KV_CONFIG'"
 
   FULL_CMD="$BASE_CMD"
@@ -100,11 +101,13 @@ run_tests_for_model() {
   --enforce-eager \
   --gpu-memory-utilization 0.2 \
   --max-model-len 8192 \
+  --block-size 32 \
   --kv-transfer-config '$KV_CONFIG'"
 
   FULL_CMD="$BASE_CMD"
 
   eval "$FULL_CMD &"
+  local decode_pid=$!
 
   # Wait for all instances to start
   echo "Waiting for prefill instance on port $PREFILL_PORT to start..."
@@ -127,6 +130,21 @@ run_tests_for_model() {
   # Run lm eval for this model
   echo "Running tests for $model_name"
   PREFILL_PORT=$PREFILL_PORT DECODE_PORT=$DECODE_PORT PROXY_PORT=$PROXY_PORT python3 -m pytest -s -v "${GIT_ROOT}"/tests/v1/kv_connector/nixl_integration/test_edge_cases.py
+
+  # The spec-decode regression uses four usable blocks plus the null block.
+  kill "$decode_pid"
+  wait "$decode_pid" || true
+  env "$GPU_DEVICE_VAR=$DECODE_GPU_ID" VLLM_NIXL_SIDE_CHANNEL_PORT=6000 vllm serve "$model_name" \
+    --port "$DECODE_PORT" \
+    --enforce-eager \
+    --gpu-memory-utilization 0.2 \
+    --max-model-len 128 \
+    --block-size 32 \
+    --num-gpu-blocks-override 5 \
+    --speculative-config '{"method":"ngram","num_speculative_tokens":1,"prompt_lookup_max":4,"prompt_lookup_min":2}' \
+    --kv-transfer-config "$KV_CONFIG" &
+  wait_for_server "$DECODE_PORT"
+  PREFILL_PORT=$PREFILL_PORT DECODE_PORT=$DECODE_PORT python3 -m pytest -s -v "${GIT_ROOT}"/tests/v1/kv_connector/nixl_integration/test_spec_decode_admission.py
 
   # Clean up before running next model
   cleanup_instances
