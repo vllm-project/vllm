@@ -10,11 +10,10 @@
   echoed user content) stays content.
 """
 
-import dataclasses
 import functools
 from typing import TYPE_CHECKING
 
-from vllm.parser.engine.parser_engine_config import ParserEngineConfig, ParserState
+from vllm.parser.engine.parser_engine_config import ParserEngineConfig
 from vllm.parser.qwen3 import Qwen3Parser, qwen3_config
 
 if TYPE_CHECKING:
@@ -28,19 +27,17 @@ if TYPE_CHECKING:
 
 @functools.cache
 def qwen4_config(thinking: bool) -> ParserEngineConfig:
-    config = qwen3_config(
+    return qwen3_config(
         thinking,
         name=Qwen4Parser.CONFIG_NAME,
         turn_boundary_tokens=Qwen4Parser.TURN_BOUNDARIES,
+        allow_bare_func_prefix=Qwen4Parser.ALLOW_BARE_FUNC_PREFIX,
     )
-    # Drop Qwen3's bare `<function=` fallback outside a `<tool_call>` block.
-    transitions = dict(config.transitions)
-    del transitions[(ParserState.CONTENT, "FUNC_PREFIX")]
-    return dataclasses.replace(config, transitions=transitions)
 
 
 class Qwen4Parser(Qwen3Parser):
     CONFIG_NAME = "qwen4"
+    ALLOW_BARE_FUNC_PREFIX = False
 
     def __init__(
         self,

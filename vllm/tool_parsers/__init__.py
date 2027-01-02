@@ -222,6 +222,10 @@ _TOOL_PARSERS_TO_REGISTER = {
         "qwen3_engine_tool_parser",
         "Qwen3EngineToolParser",
     ),
+    "qwen3_xml_strict": (
+        "qwen3_engine_tool_parser",
+        "Qwen3StrictEngineToolParser",
+    ),
     "qwen4": (
         "qwen4_engine_tool_parser",
         "Qwen4EngineToolParser",
