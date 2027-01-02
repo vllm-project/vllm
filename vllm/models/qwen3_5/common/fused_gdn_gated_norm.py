@@ -28,8 +28,8 @@ def _fused_gdn_gated_rms_norm_kernel(
     QUANT_FP8: tl.constexpr,
 ):
     """FLA-equivalent per-head gated RMS norm with token-strided z."""
-    row_start = tl.program_id(0) * ROWS_PER_BLOCK
-    head = tl.program_id(1)
+    row_start = tl.program_id(0).to(tl.int64) * ROWS_PER_BLOCK
+    head = tl.program_id(1).to(tl.int64)
 
     rows = row_start + tl.arange(0, ROWS_PER_BLOCK)
     cols = tl.arange(0, BLOCK_N)

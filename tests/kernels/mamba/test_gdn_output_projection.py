@@ -181,3 +181,59 @@ def test_fused_gated_rms_norm_fp8_matches_chain(
     dist = (codes(q) - codes(ref_q)).abs()
     assert dist.max().item() <= 1
     assert (dist > 0).float().mean().item() <= 1e-4
+
+
+@pytest.mark.parametrize("norm_before_gate", [True, False])
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="the fused gated RMS norm Triton kernel requires CUDA or ROCm",
+)
+@torch.inference_mode()
+def test_fused_gated_rms_norm_int64_pointer_offsets(norm_before_gate: bool) -> None:
+    """Offsets exceeding INT32_MAX (e.g. long-context strided z view) must not
+    overflow signed int32 pointer arithmetic."""
+    free_bytes, _ = torch.accelerator.get_memory_info()
+    if free_bytes < 6 * 1024**3:
+        pytest.skip("requires at least 6 GiB free GPU memory")
+
+    from vllm.models.qwen3_5.common.fused_gdn_gated_norm import (
+        fused_gdn_gated_rms_norm,
+    )
+
+    num_tokens = 65537  # (num_tokens - 1) * 32768 == 2^31
+    num_heads, head_dim = 1, 128
+    packed_cols = 32768
+    dtype = torch.bfloat16
+    eps = 1e-6
+
+    packed = torch.ones((num_tokens, packed_cols), dtype=dtype, device="cuda")
+    packed[-1, :head_dim] = 2.0
+    z_view = packed[:, : num_heads * head_dim]
+    x = torch.ones((num_tokens, num_heads * head_dim), dtype=dtype, device="cuda")
+    x[-1] = 3.0
+    weight = torch.ones(head_dim, dtype=dtype, device="cuda")
+    out = torch.empty_like(x)
+
+    fused_gdn_gated_rms_norm(
+        x=x,
+        z=z_view,
+        weight=weight,
+        out=out,
+        eps=eps,
+        num_v_heads=num_heads,
+        head_v_dim=head_dim,
+        norm_before_gate=norm_before_gate,
+        activation="silu",
+    )
+    torch.accelerator.synchronize()
+
+    for idx in (0, num_tokens - 2, num_tokens - 1):
+        xf = x[idx].float()
+        zf = z_view[idx].float()
+        gate = zf * torch.sigmoid(zf)
+        if norm_before_gate:
+            ref_row = xf * torch.rsqrt((xf * xf).mean() + eps) * gate
+        else:
+            gx = xf * gate
+            ref_row = gx * torch.rsqrt((gx * gx).mean() + eps)
+        torch.testing.assert_close(out[idx], ref_row.to(dtype), rtol=1e-2, atol=1e-2)
