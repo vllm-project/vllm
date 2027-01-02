@@ -281,7 +281,7 @@ vllm serve fxmarty/qwen_1.5-moe-a2.7b-mxfp4 --tensor-parallel-size 1
 vllm serve fxmarty/qwen1.5_moe_a2.7b_chat_w_fp4_a_fp6_e2m3 --tensor-parallel-size 1
 ```
 
-On AMD Instinct MI350 and MI355 (gfx950), linear layers with MXFP6 (E2M3 or E3M2) weights and unquantized 16-bit activations run natively: the weights stay in 6 bits in memory and are converted to bf16 with their block scale inside the GEMM kernel.
+On AMD Instinct MI350 and MI355 (gfx950), linear layers and MoE experts with MXFP6 (E2M3 or E3M2) weights and unquantized 16-bit activations run natively: the weights stay in 6 bits in memory and are converted to bf16 with their block scale inside the GEMM kernel. For MoE, large prefill batches dequantize the experts and use the bf16 kernels instead; pass `--moe-backend emulation` to force the emulation path.
 
 A simulation of the matrix multiplication execution in MXFP4/MXFP6 can be run on devices that do not support OCP MX operations natively (e.g. AMD Instinct MI325, MI300 and MI250), dequantizing weights from FP4/FP6 to half precision on the fly, using a fused kernel. This is useful e.g. to evaluate FP4/FP6 models using vLLM, or alternatively to benefit from the ~2.5-4x memory savings (compared to float16 and bfloat16).
 
