@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+﻿# SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inference-only Qwen4Exp model."""
 
@@ -1108,6 +1108,7 @@ class Qwen4ExpForConditionalGeneration(
     SupportsReplaySSM,
 ):
     """Qwen3-VL vision tower backed by the Qwen4Exp language model."""
+    supports_mm_device_do_normalize = True
 
     requires_raw_input_tokens = True
 
