@@ -272,3 +272,50 @@ def test_constructor_falls_back_to_outer_reasoning_effort(hy_v3_tokenizer):
 
     assert isinstance(parser, HYV3ReasoningParser)
     assert parser._identity_parser is None
+
+
+class _StubHYV3Tokenizer:
+    def __init__(self, token_suffix: str = "") -> None:
+        self.init_kwargs = {"token_suffix": token_suffix} if token_suffix else {}
+        self._vocab = {
+            f"<think{token_suffix}>": 1,
+            f"</think{token_suffix}>": 2,
+        }
+
+    def get_vocab(self) -> dict[str, int]:
+        return self._vocab
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("token_ids", "expected"),
+    [
+        ([], 0),
+        ([2, 20, 21], 0),
+        ([10, 11, 2, 20, 21], 2),
+        ([10, 11, 12], 3),
+        ([1, 10, 11, 2, 20], 2),
+        ([1, 2, 20], 0),
+        ([1, 10, 11], 2),
+    ],
+)
+def test_count_reasoning_tokens_thinking_mode(token_ids: list[int], expected: int):
+    parser = HYV3ReasoningParser(
+        _StubHYV3Tokenizer(token_suffix=":ext"),
+        chat_template_kwargs={"reasoning_effort": "high"},
+    )
+    assert parser.count_reasoning_tokens(token_ids) == expected
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    "parser_kwargs",
+    [
+        {},
+        {"chat_template_kwargs": {"reasoning_effort": "no_think"}},
+    ],
+)
+def test_count_reasoning_tokens_no_think_returns_zero(parser_kwargs: dict):
+    parser = HYV3ReasoningParser(_StubHYV3Tokenizer(), **parser_kwargs)
+    assert parser.count_reasoning_tokens([1, 10, 11, 2, 20]) == 0
+    assert parser.count_reasoning_tokens([10, 11, 2, 20]) == 0
