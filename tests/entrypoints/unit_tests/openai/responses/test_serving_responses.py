@@ -2726,3 +2726,171 @@ async def test_streaming_parallel_tool_calls(
         if event.type == "response.output_item.done"
     ] == args[:num_calls]
     assert [item.arguments for item in events[-1].response.output] == args[:num_calls]
+
+
+def test_text_delta_frame_template_matches_pydantic_byte_for_byte():
+    """Pre-split SSE frame template must stay byte-identical to
+    `ResponseTextDeltaEvent.model_dump_json(indent=None, by_alias=True)`."""
+    from openai.types.responses import ResponseTextDeltaEvent
+
+    from vllm.entrypoints.openai.responses.serving import (
+        _PROBE_DELTA,
+        _PROBE_SEQ,
+        _encode_delta_text,
+        _text_delta_frame_template,
+    )
+
+    tpl = _text_delta_frame_template(
+        item_id="msg_abc123", output_index=2, content_index=1
+    )
+    assert tpl is not None
+    p1, p2, p3, seq_first = tpl
+
+    tricky_deltas = [
+        " hello",
+        "",
+        '"quoted" \\ slash',
+        "\n\r\t\b\f",
+        "".join(chr(c) for c in range(32)),
+        "中文测试🚀🔥",
+        "\u2028\u2029",
+        "</script>&<>",
+        "line1\nline2\u200b\ufffd",
+    ]
+    for seq, delta in enumerate(tricky_deltas, start=4):
+        ev = ResponseTextDeltaEvent(
+            type="response.output_text.delta",
+            sequence_number=seq,
+            content_index=1,
+            output_index=2,
+            item_id="msg_abc123",
+            delta=delta,
+            logprobs=[],
+        )
+        expected = (
+            "event: response.output_text.delta\ndata: "
+            f"{ev.model_dump_json(indent=None, by_alias=True)}\n\n"
+        )
+        encoded = _encode_delta_text(delta)
+        actual = (
+            f"{p1}{seq}{p2}{encoded}{p3}"
+            if seq_first
+            else f"{p1}{encoded}{p2}{seq}{p3}"
+        )
+        assert actual == expected
+
+    # Ambiguous sentinels in item_id must cleanly decline templating.
+    assert _text_delta_frame_template(_PROBE_DELTA, 0, 0) is None
+    assert _text_delta_frame_template(f"msg_{_PROBE_SEQ}", 0, 0) is None
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.asyncio
+async def test_responses_stream_preformatted_sse_matches_pydantic_stream(monkeypatch):
+    """`preformatted_sse=True` must emit pre-formatted str frames for plain
+    text deltas while producing byte-identical SSE output to the model path."""
+    from vllm.entrypoints.openai.responses import (
+        api_router,
+        streaming_events,
+    )
+    from vllm.entrypoints.openai.responses import (
+        serving as responses_serving,
+    )
+
+    monkeypatch.setattr(envs, "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT", False)
+    monkeypatch.setattr(responses_serving, "random_uuid", lambda: "fixed-uuid")
+    monkeypatch.setattr(streaming_events, "random_uuid", lambda: "fixed-uuid")
+
+    chunks = [
+        ("Hello ", [1], None),
+        ('"world"\n', [2], None),
+        ("中文🚀", [3], None),
+        ("", [4], "stop"),
+    ]
+
+    async def collect(preformatted_sse: bool):
+        serving = _make_serving_instance()
+        context = SimpleContext()
+
+        async def result_generator():
+            for text, token_ids, finish_reason in chunks:
+                out = _make_request_output(text, token_ids)
+                out.outputs[0].finish_reason = finish_reason
+                context.append_output(out)
+                yield context
+
+        raw_items = []
+        gen = serving.responses_stream_generator(
+            request=ResponsesRequest(
+                input="hi",
+                stream=True,
+                store=False,
+                request_id="resp_fixed",
+            ),
+            sampling_params=SamplingParams(max_tokens=16),
+            result_generator=result_generator(),
+            context=context,
+            model_name="test-model",
+            tokenizer=MagicMock(),
+            request_metadata=RequestResponseMetadata(request_id="resp_fixed"),
+            created_time=1_700_000_000,
+            preformatted_sse=preformatted_sse,
+        )
+
+        async def tap():
+            async for item in gen:
+                raw_items.append(item)
+                yield item
+
+        sse = [frame async for frame in api_router._convert_stream_to_sse_events(tap())]
+        return raw_items, sse
+
+    ref_items, ref_sse = await collect(preformatted_sse=False)
+    fast_items, fast_sse = await collect(preformatted_sse=True)
+
+    assert not any(isinstance(item, str) for item in ref_items)
+    assert sum(isinstance(item, str) for item in fast_items) == 3
+    assert fast_sse == ref_sse
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.asyncio
+async def test_responses_stream_preformatted_sse_falls_back_with_logprobs(monkeypatch):
+    """When output logprobs are requested, `preformatted_sse=True` must stay
+    on the Pydantic event path and preserve per-token logprobs."""
+    monkeypatch.setattr(envs, "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT", False)
+    serving = _make_serving_instance()
+    context = SimpleContext()
+
+    async def result_generator():
+        out = _make_request_output("Hi", [10])
+        out.outputs[0].logprobs = [
+            {10: SampleLogprob(logprob=-0.25, decoded_token="Hi")}
+        ]
+        out.outputs[0].finish_reason = "stop"
+        context.append_output(out)
+        yield context
+
+    items = [
+        item
+        async for item in serving.responses_stream_generator(
+            request=ResponsesRequest(
+                input="hi",
+                include=["message.output_text.logprobs"],
+                stream=True,
+                store=False,
+            ),
+            sampling_params=SamplingParams(max_tokens=16),
+            result_generator=result_generator(),
+            context=context,
+            model_name="test-model",
+            tokenizer=MagicMock(),
+            request_metadata=RequestResponseMetadata(request_id="req"),
+            preformatted_sse=True,
+        )
+    ]
+
+    assert not any(isinstance(item, str) for item in items)
+    delta_events = [e for e in items if e.type == "response.output_text.delta"]
+    assert len(delta_events) == 1
+    assert [lp.token for lp in delta_events[0].logprobs] == ["Hi"]
