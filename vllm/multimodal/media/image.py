@@ -34,6 +34,13 @@ MAGIC_NUMPY_PREFIX = b"\x93NUMPY"  # https://numpy.org/devdocs/reference/generat
 # `--media-io-kwargs '{"image": {"image_backend": ...}}'`.
 IMAGE_BACKENDS = ("pil", "torchcodec")
 
+# Single-frame files of these formats behave like a detached `Image.Image` once
+# loaded, so when no EXIF orientation transform is needed `normalize_image` can
+# skip `exif_transpose`'s full-image copy and detach via `_new(im)`. Other
+# formats keep frame or tag state (e.g. TIFF IFD tags, PSD layers) that the
+# copy drops.
+_IN_PLACE_EXIF_FORMATS = frozenset({"JPEG", "PNG", "WEBP", "BMP"})
+
 
 def _webp_canvas_size(data: bytes) -> tuple[int, int] | None:
     header = data[:30]
@@ -210,8 +217,11 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
             ):
                 io_config = self._io_config(image.mode != self.image_mode)
                 return MediaWithBytes(tensor, data, io_config)
-            image = normalize_image(image)
-            image.load()
+            in_place = (
+                image.format in _IN_PLACE_EXIF_FORMATS
+                and getattr(image, "n_frames", 1) == 1
+            )
+            image = normalize_image(image, in_place=in_place)
             converted = self._convert_image_mode(image)
         # Pillow can raise SyntaxError for corrupt chunks and RuntimeError
         # for decoder failures.

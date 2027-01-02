@@ -791,3 +791,82 @@ def test_torchcodec_backend_jpeg_frame_list_video():
     actual = load(ImageMediaIO(image_backend="torchcodec"))
     assert actual.shape == (2, 32, 48, 3)
     np.testing.assert_array_equal(actual, expected)
+
+
+def _exif(orientation: int) -> bytes:
+    exif = Image.Exif()
+    exif[0x0112], exif[270] = orientation, "desc"
+    return exif.tobytes()
+
+
+def _palette_png() -> bytes:
+    p = Image.fromarray(np.arange(24, dtype=np.uint8).reshape(4, 6), mode="P")
+    p.putpalette([(i * 7) % 256 for i in range(768)])
+    return _encode(p, "PNG", exif=_exif(1))
+
+
+_PARITY_IMG = _noisy_rgb_image(12, 8)
+_PARITY_SAMPLES = {
+    "png": _encode(_PARITY_IMG, "PNG"),
+    "png_o1": _encode(_PARITY_IMG, "PNG", exif=_exif(1)),
+    "png_o6": _encode(_PARITY_IMG, "PNG", exif=_exif(6)),
+    "png_palette": _palette_png(),
+    "png_rgba": _encode(Image.new("RGBA", (8, 6), (255, 0, 0, 128)), "PNG"),
+    "png_trns": _encode(_PARITY_IMG, "PNG", transparency=(0, 0, 0)),
+    "jpeg": _encode(_PARITY_IMG, "JPEG"),
+    "jpeg_o6": _encode(_PARITY_IMG, "JPEG", exif=_exif(6)),
+    "bmp": _encode(_PARITY_IMG, "BMP"),
+    "apng": _encode(
+        _PARITY_IMG,
+        "PNG",
+        save_all=True,
+        append_images=[_PARITY_IMG.transpose(Image.FLIP_LEFT_RIGHT)],
+    ),
+    "tiff": _encode(_PARITY_IMG, "TIFF"),
+    "tiff_o6": _encode(_PARITY_IMG, "TIFF", exif=_exif(6)),
+}
+
+
+@pytest.mark.parametrize("image_mode", ["RGB", None])
+@pytest.mark.parametrize("case", list(_PARITY_SAMPLES))
+def test_image_media_io_load_bytes_exif_normalization_parity(
+    image_mode: str | None, case: str
+):
+    """load_bytes matches independently normalized Pillow images across formats."""
+    data = _PARITY_SAMPLES[case]
+    result = ImageMediaIO(image_mode=image_mode).load_bytes(data)
+    actual = result.media
+    norm = image_utils.normalize_image(open_image(BytesIO(data)))
+    expected = (
+        image_utils.convert_image_mode(norm, image_mode)
+        if image_mode is not None
+        else norm
+    )
+
+    assert type(actual) is Image.Image
+    assert (result.io_config is not None) == (expected is not norm)
+    assert (actual.format, actual.mode, actual.size) == (
+        expected.format,
+        expected.mode,
+        expected.size,
+    )
+    np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+    if expected.mode == "P":
+        assert actual.getpalette() == expected.getpalette()
+    assert dict(actual.getexif()) == dict(expected.getexif())
+    assert actual.info == expected.info
+    assert actual.tell() == 0
+    with pytest.raises(EOFError):
+        actual.seek(1)
+
+
+def test_image_corrupt_idat_png_rejected():
+    """Corrupt IDAT zlib data raises ValueError instead of returning garbage pixels."""
+    good = _encode(Image.new("RGB", (8, 8), (10, 20, 30)), "PNG")
+    bad = b"\x78\x9c\xff\xff\xff\xff"
+    crc = zlib.crc32(b"IDAT" + bad)
+    idat = struct.pack(">I", len(bad)) + b"IDAT" + bad + struct.pack(">I", crc)
+    iend = struct.pack(">I", 0) + b"IEND" + struct.pack(">I", zlib.crc32(b"IEND"))
+    with pytest.raises(ValueError, match="Failed to load image") as exc_info:
+        ImageMediaIO().load_bytes(good[: 8 + 25] + idat + iend)
+    assert isinstance(exc_info.value.__cause__, OSError)
