@@ -592,7 +592,7 @@ class AsyncMultiModalContentParser(BaseMultiModalContentParser):
 
 
 async def _load_embeds_dict(
-    data: dict[str, str | list[int | float]],
+    data: dict[str, str | list[int | float] | list[list[int | float]]],
     fetch: Callable[[str], Awaitable["torch.Tensor"]],
 ) -> dict[str, Any]:
     encoded = {key: value for key, value in data.items() if isinstance(value, str)}

@@ -215,3 +215,54 @@ def test_minicpmo5_5_4x_resize_uses_four_patch_alignment():
     for mode in ("4x", "16x"):
         out = processor([image], downsample_mode=mode, return_tensors="pt")
         assert out["target_sizes"].tolist() == [[16, 64]]
+
+
+@pytest.mark.parametrize("num_frames", [4, 1])
+def test_minicpmo5_5_video_metadata_only_matches_raw_prompt(num_frames):
+    """EC consumers must accept metadata-only video parts with frame dims intact."""
+    from vllm.config import ModelConfig
+    from vllm.multimodal import MULTIMODAL_REGISTRY
+    from vllm.renderers.chat_utils import parse_chat_messages
+
+    model_id = _resolve_model("openbmb/MiniCPM-o-5_5")
+    e_config = ModelConfig(
+        model=model_id,
+        trust_remote_code=True,
+        limit_mm_per_prompt={"video": 1},
+    )
+    e_processor = MULTIMODAL_REGISTRY.create_processor(e_config)
+    frames = np.zeros((num_frames, 480, 640, 3), dtype=np.uint8)
+    prompt = e_processor.dummy_inputs.get_dummy_text({"video": 1})
+    raw = e_processor(
+        prompt, mm_items=e_processor.info.parse_mm_data({"video": [frames]})
+    )
+    video_sizes = raw["mm_kwargs"]["video"][0]["video_image_sizes"].data.tolist()
+
+    c_config = ModelConfig(
+        model=model_id,
+        trust_remote_code=True,
+        limit_mm_per_prompt={"video": 1},
+        enable_mm_embeds=True,
+    )
+    c_config.multimodal_config.allow_missing_mm_embeddings = True
+    c_processor = MULTIMODAL_REGISTRY.create_processor(c_config)
+    assert c_processor.info.get_data_parser().allow_missing_mm_embeddings is True
+
+    _, mm_data, _ = parse_chat_messages(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "video_embeds",
+                        "video_embeds": {"video_image_sizes": video_sizes},
+                    }
+                ],
+            }
+        ],
+        c_config,
+        "string",
+        mm_processor=c_processor,
+    )
+    rebuilt = c_processor(prompt, mm_items=c_processor.info.parse_mm_data(mm_data))
+    assert rebuilt["prompt_token_ids"] == raw["prompt_token_ids"]
