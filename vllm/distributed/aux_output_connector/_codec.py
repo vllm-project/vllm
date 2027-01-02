@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Zero-copy Safetensors framing, parsing, and checksums for AuxOutput objects."""
+"""Safetensors framing, optional indexer compression and checksums for AuxOutput."""
 
 from __future__ import annotations
 
@@ -74,7 +74,8 @@ def _checksum(
     for name in sorted(fields):
         array = np.ascontiguousarray(fields[name])
         chunks.append(f"{name}:{array.dtype.str}:{array.shape}".encode())
-        chunks.append(memoryview(array).cast("B").toreadonly())
+        if array.size:
+            chunks.append(memoryview(array).cast("B").toreadonly())
     if algo == "xxh3_64":
         assert _xxhash is not None
         h = _xxhash.xxh3_64()
@@ -96,6 +97,174 @@ def _metadata_checksum_algo(metadata: dict[str, str]) -> str | None:
     return None
 
 
+_INDEXER_ENCODING = "indexer_topk_delta_bitpack"
+
+
+def _pack_indices(values: np.ndarray, width: int) -> np.ndarray:
+    """Store complete byte planes first, then pack the remaining high bits."""
+    octets = np.ascontiguousarray(values, dtype="<u4").view(np.uint8).reshape(-1, 4)
+    whole, tail = divmod(width, 8)
+    low = octets.T[:whole].ravel()
+    if not tail:
+        return low
+    masks = (1 << np.arange(tail, dtype=np.uint8))[:, None]
+    high = np.packbits(octets[:, whole] & masks, bitorder="little")
+    return np.concatenate((low, high))
+
+
+def _unpack_indices(data: np.ndarray, count: int, width: int) -> np.ndarray:
+    whole, tail = divmod(width, 8)
+    octets = np.zeros((count, 4), dtype=np.uint8)
+    for plane in range(whole):
+        octets[:, plane] = data[plane * count : (plane + 1) * count]
+    if tail:
+        high = np.unpackbits(
+            data[count * whole :], count=count * tail, bitorder="little"
+        )
+        bits = high.reshape(tail, count)
+        bits <<= np.arange(tail, dtype=np.uint8)[:, None]
+        octets[:, whole] = np.bitwise_or.reduce(bits, axis=0)
+    return octets.view("<u4").ravel()
+
+
+def _encode_indexer_topk(indices: np.ndarray, axis: int) -> tuple[np.ndarray, str]:
+    """Choose standalone packing or a previous-layer mask per layer.
+
+    Strictly increasing rows (with trailing -1s) can reuse a set even when
+    ranks shift. Other rows can only reuse matching positions without losing
+    rank order or multiplicity. The mask always addresses the previous layer.
+    """
+    layers = indices.swapaxes(0, axis)
+    modes: list[str] = []
+    widths: list[int] = []
+    chunks: list[np.ndarray] = []
+    previous_keys = None
+    offsets = np.arange(layers.shape[1], dtype=np.uint64)[:, None] << 32
+    for i, layer in enumerate(layers):
+        unsigned = layer.view("<u4")
+        # Unsigned order places -1 after every valid index.
+        ordered = np.all((unsigned[:, 1:] > unsigned[:, :-1]) | (layer[:, 1:] == -1))
+        biased = unsigned + np.uint32(1)
+        keys = None
+        if ordered:
+            values = np.diff(unsigned, axis=1, prepend=np.uint32(0xFFFFFFFF))
+            values[layer == -1] = 0
+            mode = "gap"
+            # Include the token number so one search covers all rows.
+            keys = (offsets | unsigned).ravel()
+        else:
+            values = biased
+            mode = "plain"
+        # Retain a one-bit validity map even for an all-padding layer.
+        width = max(1, int(values.max()).bit_length())
+        if i:
+            if (
+                keys is not None
+                and previous_keys is not None
+                and not np.array_equal(keys, previous_keys)
+            ):
+                pos = previous_keys.searchsorted(keys).clip(max=keys.size - 1)
+                reused = (previous_keys[pos] == keys) & (layer.ravel() != -1)
+                mask = np.zeros(layer.size, dtype=bool)
+                mask[pos[reused]] = True
+                residual = biased.ravel()[~reused]
+                delta_mode = "set"
+            else:
+                mask = layer == layers[i - 1]
+                residual = biased[~mask]
+                delta_mode = "copy"
+            delta_width = int(residual.max(initial=0)).bit_length()
+            mask_bytes = (layer.size + 7) // 8
+            delta_bytes = mask_bytes + (residual.size * delta_width + 7) // 8
+            if delta_bytes < (layer.size * width + 7) // 8:
+                chunks.append(np.packbits(mask, bitorder="little"))
+                mode, values, width = delta_mode, residual, delta_width
+        previous_keys = keys
+        modes.append(mode)
+        widths.append(width)
+        chunks.append(_pack_indices(values, width))
+    layout = {
+        "encoding": _INDEXER_ENCODING,
+        "codec_version": 1,
+        "dtype": "int32",
+        "shape": indices.shape,
+        "layer_axis": axis,
+        "bit_widths": widths,
+        "modes": modes,
+    }
+    return np.concatenate(chunks), json.dumps(layout, separators=(",", ":"))
+
+
+def _decode_indexer_topk(data: np.ndarray, description: str) -> np.ndarray:
+    layout = json.loads(description)
+    shape, axis = layout["shape"], layout["layer_axis"]
+    widths, modes = layout["bit_widths"], layout["modes"]
+    if (
+        layout["encoding"] != _INDEXER_ENCODING
+        or type(layout["codec_version"]) is not int
+        or layout["codec_version"] != 1
+        or layout["dtype"] != "int32"
+        or data.ndim != 1
+        or data.dtype != np.uint8
+        or type(axis) is not int
+        or axis not in (0, 1)
+        or not isinstance(shape, list)
+        or len(shape) != 3
+        or any(type(d) is not int or d <= 0 for d in shape)
+        or not isinstance(widths, list)
+        or not isinstance(modes, list)
+        or len(widths) != len(modes)
+        or len(modes) != shape[axis]
+        # Every layer stores at least one bit per index, including masks.
+        or math.prod(shape) > data.size * 8
+    ):
+        raise ValueError("invalid indexer_topk layout")
+
+    offset = 0
+
+    def take(nbits: int) -> np.ndarray:
+        nonlocal offset
+        start = offset
+        offset += (nbits + 7) // 8
+        if offset > data.size:
+            raise ValueError("truncated indexer_topk layer")
+        return data[start:offset]
+
+    output = np.empty(shape, dtype="<i4")
+    layers = output.swapaxes(0, axis)
+    for i, (mode, width) in enumerate(zip(modes, widths, strict=True)):
+        layer = layers[i]
+        if type(width) is not int or not 0 <= width <= 32:
+            raise ValueError("invalid indexer_topk bit width")
+        mask = None
+        count = layer.size
+        if i and mode in ("copy", "set"):
+            mask = np.unpackbits(take(count), count=count, bitorder="little")
+            mask = mask.view(bool).reshape(layer.shape)
+            count -= np.count_nonzero(mask)
+        elif mode not in ("plain", "gap") or not width:
+            raise ValueError("invalid indexer_topk mode")
+        values = _unpack_indices(take(count * width), count, width)
+        if mode == "gap":
+            gaps = values.reshape(layer.shape)
+            values = gaps.cumsum(axis=1, dtype=np.uint64)
+            values[gaps == 0] = 0
+        if (width == 32 or mode == "gap") and values.max(initial=0) > 2**31:
+            raise ValueError("out-of-range indexer_topk index")
+        decoded = (values - 1).astype("<i4", copy=False)
+        if mask is None:
+            layer[:] = decoded.reshape(layer.shape)
+        else:
+            layer[:] = layers[i - 1]
+            layer[~mask] = decoded
+            if mode == "set":
+                layer.view("<u4").sort(axis=1)
+    if offset != data.size:
+        raise ValueError("trailing indexer_topk data")
+    output.flags.writeable = False
+    return output
+
+
 def _prepare_safetensors(
     fields: dict[str, np.ndarray],
     metadata: dict[str, str],
@@ -107,6 +276,10 @@ def _prepare_safetensors(
     Returns `(header_bytes, total_size, ordered_arrays)` for zero-copy writing
     into any target buffer, or falls back to `safetensors.numpy.save` bytes for
     unsupported dtypes.
+
+    Set `indexer_topk_compression="delta_bitpack"` in the object metadata for
+    int32 `[layers, tokens, topk]` indices. Token-major writers also set
+    `indexer_topk_layer_axis="1"`. Keep raw data when framing costs more.
     """
     ready: dict[str, np.ndarray] = {}
     for name, a in fields.items():
@@ -116,6 +289,28 @@ def _prepare_safetensors(
             if a.flags["C_CONTIGUOUS"] and a.dtype == le_dtype
             else np.ascontiguousarray(a, le_dtype)
         )
+    if (
+        "indexer_topk" in ready
+        and metadata.get("indexer_topk_compression") == "delta_bitpack"
+    ):
+        metadata = metadata.copy()
+        del metadata["indexer_topk_compression"]
+        axis = int(metadata.pop("indexer_topk_layer_axis", "0"))
+        indices = ready["indexer_topk"]
+        if axis not in (0, 1):
+            raise ValueError("indexer_topk_layer_axis must be 0 or 1")
+        if (
+            indices.ndim == 3
+            and indices.dtype == np.dtype("<i4")
+            and indices.size
+            and indices.min() >= -1
+        ):
+            packed, layout = _encode_indexer_topk(indices, axis)
+            extra = {"indexer_topk_codec": layout}
+            # Include the escaped metadata and worst-case header alignment.
+            if packed.nbytes + len(json.dumps(extra)) + 8 < indices.nbytes:
+                ready["indexer_topk"] = packed
+                metadata.update(extra)
     algo = _resolve_checksum_algo(checksum_algo)
     full_meta = (
         {**metadata, "checksum": "none"}
@@ -226,6 +421,15 @@ def _load(key: str, data: bytes) -> tuple[dict[str, np.ndarray], dict[str, str]]
             raise AuxObjectCorrupted(
                 f"auxiliary-output object {key!r} does not match its checksum"
             )
+    if "indexer_topk_codec" in metadata:
+        try:
+            fields["indexer_topk"] = _decode_indexer_topk(
+                fields["indexer_topk"], metadata["indexer_topk_codec"]
+            )
+        except (KeyError, TypeError, ValueError, OverflowError) as e:
+            raise AuxObjectCorrupted(
+                f"auxiliary-output object {key!r} has invalid indexer_topk data"
+            ) from e
     return fields, metadata
 
 

@@ -27,6 +27,7 @@ steps:
   - pytest -v -s tests/distributed/aux_output_connector/test_object_store.py
   - pytest -v -s tests/distributed/aux_output_connector/test_store.py
   - pytest -v -s tests/distributed/aux_output_connector/test_fields.py
+  - pytest -v -s tests/distributed/aux_output_connector/test_indexer_topk_codec.py
   mirror:
     amd:
       automatic_shard: true
