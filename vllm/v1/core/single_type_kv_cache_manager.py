@@ -952,7 +952,9 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         )
         # Phase 1: longest run of cached full blocks from the start. A missing
         # block implies every later block misses too (chained hashes).
-        for block_hash in itertools.islice(full_block_hashes, max_length // block_size):
+        for block_hash in itertools.islice(
+            full_block_hashes, max(0, max_length) // block_size
+        ):
             cached_block = block_pool.get_cached_block(block_hash, kv_cache_group_ids)
             if not cached_block:
                 break
@@ -1293,7 +1295,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         # O(max_num_blocks / sliding_window_contiguous_blocks +
         # sliding_window_contiguous_blocks),
         # which is good for low cache hit rate scenarios.
-        max_num_blocks = max_length // block_size
+        max_num_blocks = min(max(0, max_length) // block_size, len(block_hashes))
         computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
             [block_pool.null_block] * max_num_blocks
             for _ in range(len(kv_cache_group_ids))
@@ -1722,7 +1724,7 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
         )
         if num_request_tokens is None:
             num_request_tokens = max_length
-        max_num_blocks = max_length // block_size
+        max_num_blocks = min(max(0, max_length) // block_size, len(block_hashes))
         num_retained_tokens = cls.sliding_window_reach(manager_config)
         first_block = max(num_request_tokens - num_retained_tokens, 0) // block_size
         computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
@@ -2000,13 +2002,11 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
             supports_fine_grained_hash_lookup=cls.supports_fine_grained_hash_lookup,
             alignment_tokens=alignment_tokens,
         )
-        max_num_blocks = max_length // block_size
-        if max_length > 0:
-            local_attention_start_idx = (
-                max_length // params.attention_chunk_size * params.attention_chunk_size
-            )
-        else:
-            local_attention_start_idx = 0
+        max_num_blocks = min(max(0, max_length) // block_size, len(block_hashes))
+        max_hit_length = max_num_blocks * block_size
+        local_attention_start_idx = (
+            max_hit_length // params.attention_chunk_size * params.attention_chunk_size
+        )
         # we marked blocks out of window as computed
         # with null blocks, and blocks inside window based on cache lookup
         # result [null] [null] ... [null] [hit block 1 (1st block contain
@@ -2267,7 +2267,7 @@ class MambaManager(SingleTypeKVCacheManager):
             hash_block_size = alignment_tokens
             scale_factor = block_size // hash_block_size
             max_num_partial_units = min(
-                max_length // hash_block_size, len(block_hashes)
+                max(0, max_length) // hash_block_size, len(block_hashes)
             )
             for fine_idx in range(max_num_partial_units - 1, -1, -1):
                 num_tokens = (fine_idx + 1) * hash_block_size
@@ -2283,7 +2283,7 @@ class MambaManager(SingleTypeKVCacheManager):
                     break
             return computed_blocks, hit_length
 
-        max_num_blocks = max_length // block_size
+        max_num_blocks = min(max(0, max_length) // block_size, len(block_hashes))
         # Search from right to left and early stop when a match is found.
         for i in range(max_num_blocks - 1, -1, -1):
             if cached_block := block_pool.get_cached_block(

@@ -1360,3 +1360,128 @@ def test_null_block_is_never_pooled():
     block_pool.free_blocks([null])
     assert null.ref_cnt == null_ref_cnt
     assert block_pool.get_num_free_blocks() == num_free_blocks
+
+
+_LOOKAHEAD_BOUND_MANAGERS = [
+    (FullAttentionManager, FullAttentionManager.config()),
+    (SlidingWindowManager, SlidingWindowManager.config(sliding_window=64)),
+    (
+        DFlashSlidingWindowManager,
+        DFlashSlidingWindowManager.config(sliding_window=64, num_speculative_tokens=2),
+    ),
+    (
+        ChunkedLocalAttentionManager,
+        ChunkedLocalAttentionManager.config(attention_chunk_size=64),
+    ),
+    (MambaManager, MambaManager.config(enable_prefix_caching=True)),
+]
+
+
+@pytest.mark.parametrize(("manager_cls", "manager_config"), _LOOKAHEAD_BOUND_MANAGERS)
+def test_find_longest_cache_hit_bounds_by_available_block_hashes(
+    manager_cls, manager_config
+):
+    """Lookups must stay within `len(block_hashes)` on empty, populated, scaled,
+    and non-positive `max_length` inputs without raising IndexError or returning
+    hits past available hashes.
+    """
+    block_size = 16
+    block_pool = BlockPool(
+        num_gpu_blocks=32,
+        enable_caching=True,
+        hash_block_size=block_size,
+        num_hash_lookahead_tokens=2,
+    )
+
+    # Empty hashes with max_length >= block_size (e.g. L=2, n=17).
+    (blocks,), hit_length = manager_cls.find_longest_cache_hit(
+        block_hashes=[],
+        max_length=block_size,
+        kv_cache_group_ids=[0],
+        block_pool=block_pool,
+        block_size=block_size,
+        manager_config=manager_config,
+        alignment_tokens=block_size,
+        num_request_tokens=block_size + 1,
+    )
+    assert blocks == [] and hit_length == 0
+
+    # Populated cache where every available hash hits while max_length allows
+    # one extra block (L=2, n=65 -> 3 hashes, max_length=64, chunk=64).
+    hashes = [BlockHash(f"h{i}".encode()) for i in range(3)]
+    for i, bh in enumerate(hashes):
+        block_pool.cached_block_hash_to_block.insert(
+            make_block_hash_with_group_id(bh, 0), block_pool.blocks[i + 5]
+        )
+
+    # Non-positive max_length with populated hashes must return empty hit.
+    for non_pos in (0, -1):
+        (blocks,), hit_length = manager_cls.find_longest_cache_hit(
+            block_hashes=hashes,
+            max_length=non_pos,
+            kv_cache_group_ids=[0],
+            block_pool=block_pool,
+            block_size=block_size,
+            manager_config=manager_config,
+            alignment_tokens=block_size,
+            num_request_tokens=0,
+        )
+        assert blocks == [] and hit_length == 0
+
+    (blocks,), hit_length = manager_cls.find_longest_cache_hit(
+        block_hashes=hashes,
+        max_length=4 * block_size,
+        kv_cache_group_ids=[0],
+        block_pool=block_pool,
+        block_size=block_size,
+        manager_config=manager_config,
+        alignment_tokens=block_size,
+        num_request_tokens=4 * block_size + 1,
+    )
+    assert hit_length == 3 * block_size
+    assert [b.block_id for b in blocks] == (
+        [0, 0, 7] if manager_cls is MambaManager else [5, 6, 7]
+    )
+
+    # Scaled BlockHashListWithBlockSize (hash_block_size=16, block_size=32):
+    # 3 fine hashes -> 1 scaled hash (hashes[1]) while max_length=64 asks for 2.
+    scaled_bs = 32
+    (blocks,), hit_length = manager_cls.find_longest_cache_hit(
+        block_hashes=hashes,
+        max_length=2 * scaled_bs,
+        kv_cache_group_ids=[0],
+        block_pool=block_pool,
+        block_size=scaled_bs,
+        manager_config=manager_config,
+        alignment_tokens=scaled_bs,
+        num_request_tokens=2 * scaled_bs + 1,
+    )
+    assert hit_length == scaled_bs
+    assert [b.block_id for b in blocks] == [6]
+
+
+def test_dflash_cache_hit_caps_first_block_by_available_hashes():
+    """When the draft window starts past `len(block_hashes)`, DFlash caps its
+    null prefix at `len(block_hashes)` instead of indexing past the list."""
+    block_size = 16
+    block_pool = BlockPool(
+        num_gpu_blocks=16,
+        enable_caching=True,
+        hash_block_size=block_size,
+        num_hash_lookahead_tokens=2,
+    )
+    hashes = [BlockHash(f"df{i}".encode()) for i in range(3)]
+    (blocks,), hit_length = DFlashSlidingWindowManager.find_longest_cache_hit(
+        block_hashes=hashes,
+        max_length=4 * block_size,
+        kv_cache_group_ids=[0],
+        block_pool=block_pool,
+        block_size=block_size,
+        manager_config=DFlashSlidingWindowManager.config(
+            sliding_window=block_size, num_speculative_tokens=2
+        ),
+        alignment_tokens=block_size,
+        num_request_tokens=7 * block_size + 1,
+    )
+    assert hit_length == 3 * block_size
+    assert [b.block_id for b in blocks] == [0, 0, 0]
