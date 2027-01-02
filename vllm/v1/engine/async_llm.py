@@ -1106,6 +1106,7 @@ class AsyncLLM(EngineClient):
         priority: int = 0,
         tokenization_kwargs: dict[str, Any] | None = None,
         reasoning_ended: bool | None = None,
+        data_parallel_rank: int | None = None,
     ) -> AsyncGenerator[PoolingRequestOutput, None]:
         """Main function called by the API server to kick off a request
             * 1) Making an AsyncStream corresponding to the Request.
@@ -1129,6 +1130,7 @@ class AsyncLLM(EngineClient):
                 tokenization_kwargs=tokenization_kwargs,
                 trace_headers=trace_headers,
                 priority=priority,
+                data_parallel_rank=data_parallel_rank,
                 reasoning_ended=reasoning_ended,
             )
 
