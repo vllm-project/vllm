@@ -236,6 +236,11 @@ llm = LLM("Qwen/Qwen3-8B", enable_sleep_mode=True, enable_nccl_comm_suspend=True
 
 or `vllm serve <model> --enable-sleep-mode --enable-nccl-comm-suspend`.
 
+On CUDA this also suspends active PyTorch NCCL communicators in prefill and
+decode context-parallel groups. Each group must agree on initialization and
+the PyTorch backend must support both suspend and resume for an active group.
+Otherwise sleep fails. An unused group stays uninitialized.
+
 #### Choosing a sleep-mode backend
 
 `sleep_mode_backend` selects how GPU memory is freed and restored. The default

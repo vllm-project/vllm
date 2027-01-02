@@ -1045,6 +1045,7 @@ steps:
     - pytest -v -s tests/v1/attention/test_dcp_shardq.py::test_dsa_layer_runs_dcp_prefill_as_shardq -k prims_ts
     - pytest -v -s tests/distributed/test_kimi_linear_context_parallel.py
     - pytest -v -s tests/distributed/test_nccl_symm_mem.py
+    - pytest -v -s tests/distributed/test_context_checkpoint.py
     - pytest -v -s tests/v1/distributed/test_dbo.py
     - pytest -v -s tests/distributed/test_mnnvl_alltoall.py
     - pytest -v -s tests/distributed/test_pp_cudagraph.py::test_pp_cudagraph_mode_differs_across_stages
