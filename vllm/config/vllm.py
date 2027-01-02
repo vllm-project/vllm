@@ -3,6 +3,7 @@
 
 import copy
 import getpass
+import json
 import os
 import sys
 import tempfile
@@ -663,6 +664,24 @@ class VllmConfig:
             factors["additional"] = self.additional_config.compile_factors()
         elif self.additional_config:
             factors["additional"] = self.additional_config
+        # `quant_config` is resolved from sidecar files such as
+        # quantize_config.json, which are not in `hf_config`. Without this,
+        # two local GPTQ checkpoints that share config.json but differ in
+        # bit-width collide after `model` is dropped from the cache key.
+        if self.quant_config is not None:
+            quant_factors: dict[str, object] = {"name": self.quant_config.get_name()}
+            for key, value in vars(self.quant_config).items():
+                if key.startswith("_") or key in {
+                    "packed_modules_mapping",
+                    "online_quantization_config",
+                }:
+                    continue
+                try:
+                    json.dumps(value)
+                except (TypeError, ValueError):
+                    continue
+                quant_factors[key] = value
+            factors["quant_config"] = quant_factors
         return factors
 
     @property

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import copy
+import shutil
 import socket
 from dataclasses import dataclass, field
 from enum import Enum
@@ -215,6 +216,18 @@ def test_unknown_ignored_factor_raises():
     exclude."""
     with pytest.raises(ValueError, match="unknown fields"):
         get_compile_factors(SimpleConfig(1), {"not_a_field"})
+
+
+def test_model_path_not_in_compile_factors(tmp_path):
+    """The same architecture at two filesystem locations must share a compile cache."""
+    src = Path(create_test_model_config().model)
+    dst = tmp_path / "other-host-copy"
+    shutil.copytree(src, dst)
+    factors_a = ModelConfig(str(src), skip_tokenizer_init=True).compile_factors()
+    factors_b = ModelConfig(str(dst), skip_tokenizer_init=True).compile_factors()
+    assert "model" not in factors_a
+    assert "model_weights" not in factors_a
+    assert factors_a == factors_b
 
 
 def test_classes_are_types():

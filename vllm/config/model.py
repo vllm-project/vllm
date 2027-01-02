@@ -569,6 +569,8 @@ class ModelConfig:
         """
         ignored_factors = {
             "convert",
+            "model",
+            "model_weights",
             "tokenizer",
             "tokenizer_mode",
             "renderer_num_workers",
