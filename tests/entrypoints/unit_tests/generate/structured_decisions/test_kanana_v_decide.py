@@ -27,7 +27,9 @@ from vllm.entrypoints.openai.decisions.strategies import (
     ReadContext,
 )
 from vllm.exceptions import VLLMValidationError
+from vllm.lora.request import LoRARequest
 from vllm.outputs import PoolingOutput, PoolingRequestOutput
+from vllm.utils.cache import LRUCache
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
 
@@ -423,7 +425,7 @@ async def read(strategy, questions, **kwargs):
         "A duplicate payment.",
         request_id="r",
         chat_template_kwargs=None,
-        lora_request=None,
+        lora_request=kwargs.pop("lora_request", None),
         priority=0,
         **kwargs,
     )
@@ -671,3 +673,147 @@ async def test_images_fit_with_the_processor_token_count(tokenizer, embedding):
     )
     # The query is the longest input: the state fills what the image leaves.
     assert 250 < max(lengths) <= strategy.max_length
+
+
+@pytest.mark.parametrize("value", [-1, 1.5, True])
+def test_option_cache_size_is_checked(tokenizer, value):
+    with pytest.raises(ValueError, match="decision_option_cache_mib"):
+        make_strategy(tokenizer, decision_option_cache_mib=value)
+
+
+def test_option_cache_is_off_by_default(tokenizer):
+    assert make_strategy(tokenizer).option_cache is None
+    off = make_strategy(tokenizer, decision_option_cache_mib=0)
+    assert off.option_cache is None
+    cache = make_strategy(tokenizer, decision_option_cache_mib=1).option_cache
+    assert cache is not None and cache.maxsize == 2**20
+
+
+@pytest.mark.parametrize(
+    "env", ["VLLM_ALLOW_RUNTIME_LORA_UPDATING", "VLLM_SERVER_DEV_MODE"]
+)
+def test_option_cache_is_off_while_weights_can_change(tokenizer, monkeypatch, env):
+    monkeypatch.setenv(env, "1")
+    strategy = make_strategy(tokenizer, decision_option_cache_mib=1)
+    assert strategy.option_cache is None
+
+
+@pytest.mark.asyncio
+async def test_options_are_read_once_across_requests(tokenizer, embedding):
+    uncached = make_strategy(tokenizer, embedding)
+    strategy = make_strategy(tokenizer, embedding, decision_option_cache_mib=1)
+    encode = cast(MagicMock, strategy.context.engine_client.encode)
+    q = question("choice", "", {"billing": None, "shipping": None})
+    (expected,) = await read(uncached, [q])
+    # The same adapter name with a new id is a different adapter.
+    loras = [{"lora_request": LoRARequest("adapter", i, "/adapter")} for i in (1, 2)]
+    for kwargs in ({}, {"cache_salt": "tenant"}, *loras):
+        # The query and both options, then only the query.
+        for reads in (3, 1):
+            before = encode.call_count
+            (answer,) = await read(strategy, [q], **kwargs)
+            assert encode.call_count - before == reads
+            assert answer.probs == expected.probs
+            assert answer.input_tokens == expected.input_tokens
+
+
+@pytest.mark.asyncio
+async def test_cached_and_new_options_mix(tokenizer, embedding):
+    uncached = make_strategy(tokenizer, embedding)
+    strategy = make_strategy(tokenizer, embedding, decision_option_cache_mib=1)
+    encode = cast(MagicMock, strategy.context.engine_client.encode)
+    await read(strategy, [question("choice", "", {"billing": None, "other": None})])
+    encode.reset_mock()
+    # "billing" is cached; "shipping" and the noul's two options are new.
+    questions = [
+        question("choice", "", {"shipping": None, "billing": None}),
+        question("noul", "Urgent?", None),
+    ]
+    expected = await read(uncached, questions)
+    for reads in (5, 2):
+        answers = await read(strategy, questions)
+        assert encode.call_count == reads
+        assert [a.probs for a in answers] == [e.probs for e in expected]
+        encode.reset_mock()
+
+
+@pytest.mark.asyncio
+async def test_option_cache_stays_within_its_size(tokenizer, embedding):
+    strategy = make_strategy(tokenizer, embedding, decision_option_cache_mib=1)
+    encode = cast(MagicMock, strategy.context.engine_client.encode)
+    first, second = (question("choice", "", {k: None, "x": None}) for k in "ab")
+    await read(strategy, [first])
+    cache = strategy.option_cache
+    assert cache is not None
+    ((vector, size), _) = cache.values()
+    ids = strategy.candidate_ids("a")
+    assert not vector.flags.writeable
+    assert size == vector.nbytes + 4 * len(ids)
+    # Room for two options: "b" evicts "a", the least recently used.
+    strategy.option_cache = LRUCache(cache.currsize, getsizeof=lambda e: e[1])
+    for q, reads in ((first, 3), (second, 2), (second, 1), (first, 2)):
+        encode.reset_mock()
+        await read(strategy, [q])
+        assert encode.call_count == reads
+        assert len(strategy.option_cache) == 2
+
+
+@pytest.mark.asyncio
+async def test_bad_option_reads_are_not_cached(tokenizer, embedding):
+    bad = True
+
+    async def encode(prompt, params, request_id, **kwargs):
+        async for output in embedding(prompt, params, request_id, **kwargs):
+            if bad:
+                output.outputs.data = output.outputs.data * float("nan")
+            yield output
+
+    strategy = make_strategy(tokenizer, encode, decision_option_cache_mib=1)
+    q = question("choice", "", {"billing": None, "shipping": None})
+    await read(strategy, [q])
+    assert not strategy.option_cache
+    bad = False
+    (answer,) = await read(strategy, [q])
+    (expected,) = await read(make_strategy(tokenizer, embedding), [q])
+    assert answer.probs == expected.probs
+
+
+@pytest.mark.asyncio
+async def test_option_larger_than_the_cache_is_read_uncached(tokenizer, embedding):
+    strategy = make_strategy(tokenizer, embedding, decision_option_cache_mib=1)
+    strategy.option_cache = LRUCache(1, getsizeof=lambda e: e[1])
+    q = question("choice", "", {"billing": None, "shipping": None})
+    (answer,) = await read(strategy, [q])
+    (expected,) = await read(make_strategy(tokenizer, embedding), [q])
+    assert answer.probs == expected.probs
+    assert not strategy.option_cache
+
+
+@pytest.mark.asyncio
+async def test_option_cache_with_overlapping_and_failed_reads(tokenizer, embedding):
+    fail = True
+
+    async def encode(prompt, params, request_id, **kwargs):
+        # Every request looks up its options before any read ends.
+        await asyncio.sleep(0.01)
+        if fail:
+            raise RuntimeError("engine")
+        async for output in embedding(prompt, params, request_id, **kwargs):
+            yield output
+
+    strategy = make_strategy(tokenizer, encode, decision_option_cache_mib=1)
+    q = question("choice", "", {"billing": None, "shipping": None})
+    with pytest.raises(RuntimeError, match="engine"):
+        await read(strategy, [q])
+    cache = strategy.option_cache
+    assert cache is not None and not cache
+    fail = False
+    cancelled = asyncio.create_task(read(strategy, [q]))
+    await asyncio.sleep(0)
+    cancelled.cancel()
+    answers = await asyncio.gather(*(read(strategy, [q]) for _ in range(3)))
+    (expected,) = await read(make_strategy(tokenizer, embedding), [q])
+    assert all(a.probs == expected.probs for (a,) in answers)
+    assert cancelled.cancelled()
+    assert len(cache) == 2
+    assert cache.currsize == sum(size for _, size in cache.values())

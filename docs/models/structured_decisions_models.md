@@ -450,6 +450,14 @@ vllm serve kakaocorp/kanana-2-v-decide-3b-2611 --trust-remote-code
   `--hf-overrides.decision_max_options` sets (at least 1024); one with more
   than 255 is scored
   without listing them in the prompt.
+- `--hf-overrides.decision_option_cache_mib` keeps the options' embeddings
+  across requests until they are evicted, up to that many MiB per API server.
+  It is off by default and needs fixed weights, so it is ignored with
+  `VLLM_ALLOW_RUNTIME_LORA_UPDATING` or `VLLM_SERVER_DEV_MODE`. Requests share
+  embeddings only with the same LoRA adapter and `cache_salt`. Since reads
+  depend on batching, probabilities can differ slightly from uncached reads,
+  so identical probabilities or decisions are not guaranteed. `/metrics` does
+  not count cache hits, but `usage` counts their tokens.
 - `instructions` returns 400, since the prompt is fixed.
   `chat_template_kwargs` has no effect.
 - `/v1/embeddings` returns the model's embeddings, without the image resizing

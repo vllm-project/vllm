@@ -64,6 +64,7 @@ from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
 from vllm.tasks import SupportedTask
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.async_utils import make_async
+from vllm.utils.cache import LRUCache
 from vllm.utils.math_utils import round_up
 from vllm.v1.core.sched.prefix_lm_scheduler import PREFIX_LM_LEN, prefix_lm_salt
 
@@ -2570,6 +2571,24 @@ class KananaVDecideStrategy(ReadStrategy):
         self.tokenizer = context.online_renderer.renderer.get_tokenizer()
         if model_config.supports_multimodal_inputs:
             self.modalities = frozenset({"image"})
+        # --hf-overrides.decision_option_cache_mib keeps the options'
+        # embeddings across requests.
+        mib = getattr(hf_config, "decision_option_cache_mib", None)
+        if mib is not None and (type(mib) is not int or mib < 0):
+            raise ValueError(
+                "decision_option_cache_mib must be an integer of at least 0, "
+                f"not {mib!r}"
+            )
+        self.option_cache: LRUCache[tuple, tuple[np.ndarray, int]] | None = None
+        if mib and (envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING or envs.VLLM_SERVER_DEV_MODE):
+            logger.warning(
+                "decision_option_cache_mib is ignored with "
+                "VLLM_ALLOW_RUNTIME_LORA_UPDATING or VLLM_SERVER_DEV_MODE, since "
+                "weights can change"
+            )
+        elif mib:
+            logger.info("Caching option embeddings, up to %d MiB", mib)
+            self.option_cache = LRUCache(mib * 2**20, getsizeof=lambda e: e[1])
 
     def _media_io_kwargs(self) -> dict[str, dict[str, Any]]:
         # kanana_fit_image resizes Pillow images.
@@ -3135,6 +3154,24 @@ class KananaVDecideStrategy(ReadStrategy):
             vector = result.outputs.data.float().numpy()
             return vector / np.linalg.norm(vector)
 
+        cache = self.option_cache
+        num_queries = len(questions)
+
+        async def read_one(n: int, engine_input: EngineInput) -> np.ndarray:
+            if cache is None or n < num_queries:
+                return await embed(n, engine_input)
+            ids = np.asarray(doc_ids[n - num_queries], np.int32).tobytes()
+            key = (ids, lora_request, cache_salt)
+            if (entry := cache.get(key)) is None:
+                vector = await embed(n, engine_input)
+                # Requests share cached vectors.
+                vector.setflags(write=False)
+                entry = (vector, vector.nbytes + len(ids))
+                # A bad read must not outlive its request.
+                if np.isfinite(vector).all():
+                    cache.put_if_fits(key, entry)
+            return entry[0]
+
         # At most MAX_INFLIGHT_READS reads are in flight, so a request with many
         # options does not queue all its reads ahead of other requests, and a
         # failure stops the rest.
@@ -3143,7 +3180,7 @@ class KananaVDecideStrategy(ReadStrategy):
 
         async def worker() -> None:
             for n, inputs in pending:
-                vectors[n] = await embed(n, inputs)
+                vectors[n] = await read_one(n, inputs)
 
         workers = [
             asyncio.create_task(worker())
