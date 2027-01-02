@@ -57,6 +57,7 @@ from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
     fused_allreduce_gemma_rms_norm,
 )
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
@@ -67,6 +68,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
 )
+from vllm.model_executor.layers.utils import rocm_unquantized_gemm_dispatch
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -137,6 +139,25 @@ def _fused_gdn_gated_rms_norm(
     return out
 
 
+# o_proj / out_proj leave split-K partials for the next norm up to this many tokens.
+SPLIT_K_NORM_MAX_TOKENS = 256
+
+
+class SplitKPartialsLinearMethod(UnquantizedLinearMethod):
+    """Unquantized GEMM that returns a split-K AITER Triton GEMM's fp32 partials
+    ([num_ksplit, M, N]) unreduced, for the following norm to reduce."""
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if not x.is_cuda or x.dim() != 2 or x.shape[0] > SPLIT_K_NORM_MAX_TOKENS:
+            return super().apply(layer, x, bias)
+        return rocm_unquantized_gemm_dispatch(x, layer.weight, bias, skip_reduce=True)
+
+
 class Qwen3_5RMSNorm(nn.Module):
     """Gemma-style RMS normalization backed by Triton kernels.
 
@@ -147,16 +168,24 @@ class Qwen3_5RMSNorm(nn.Module):
     residual is the un-reduced TP partial of a row-parallel linear, and the
     norm absorbs its all-reduce. An `x` without a residual (first decoder
     layer, MTP layer) is always complete.
+
+    `reduce_split_k`: in `forward_reduced`, a 3D `x` is the preceding GEMM's
+    split-K partials (`SplitKPartialsLinearMethod`), reduced in AITER's norm kernel.
     """
 
     def __init__(
-        self, hidden_size: int, eps: float = 1e-6, reduce_inputs: bool = False
+        self,
+        hidden_size: int,
+        eps: float = 1e-6,
+        reduce_inputs: bool = False,
+        reduce_split_k: bool = False,
     ) -> None:
         super().__init__()
         self.weight = nn.Parameter(torch.zeros(hidden_size))
         set_weight_attrs(self.weight, {"dummy_weight_value": 0.0})
         self.variance_epsilon = eps
         self.reduce_inputs = reduce_inputs
+        self.reduce_split_k = reduce_split_k
 
     def forward(
         self,
@@ -175,6 +204,10 @@ class Qwen3_5RMSNorm(nn.Module):
         when `residual` is None)."""
         if residual is None:
             return self(x), x
+        if self.reduce_split_k and x.dim() == 3:
+            return rocm_aiter_ops.fused_reduce_add_rmsnorm(
+                x, residual, self.weight, self.variance_epsilon, gemma_norm=True
+            )
         if self.reduce_inputs:
             return fused_allreduce_gemma_rms_norm(x, residual, self)
         return self(x, residual)
@@ -246,6 +279,27 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         else:
             raise ValueError(f"Invalid layer_type {self.layer_type}")
 
+        out_proj = (
+            self.linear_attn.out_proj
+            if self.layer_type == "linear_attention"
+            else self.self_attn.o_proj
+        )
+        # vllm.platforms.rocm probes the GPU arch at import, so import it here.
+        from vllm.platforms.rocm import on_gfx950
+
+        # At TP1 the split-K reduce of o_proj / out_proj moves into the next norm.
+        self.reduce_split_k = (
+            on_gfx950()
+            and rocm_aiter_ops.is_fused_reduce_add_rmsnorm_supported()
+            and get_tensor_model_parallel_world_size() == 1
+            and not self.use_attn_reduce_scatter_for_moe
+            and vllm_config.lora_config is None
+            and not getattr(config, "layer_scale", False)
+            and type(out_proj.quant_method) is UnquantizedLinearMethod
+        )
+        if self.reduce_split_k:
+            out_proj.quant_method = SplitKPartialsLinearMethod()
+
         if config.model_type == "qwen3_5_moe_text":
             self.mlp = Qwen3NextSparseMoeBlock(
                 vllm_config=vllm_config,
@@ -294,6 +348,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
             config.hidden_size,
             eps=config.rms_norm_eps,
             reduce_inputs=self.use_fused_allreduce_norm,
+            reduce_split_k=self.reduce_split_k,
         )
 
         self.layer_scale = getattr(config, "layer_scale", False)
