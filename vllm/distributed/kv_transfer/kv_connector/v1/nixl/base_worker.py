@@ -930,7 +930,7 @@ class NixlBaseConnectorWorker:
         # moving the same ranges share one.
         self._local_desc_lists: dict[tuple, _LocalDescs] = {}
         # Push decode side: per engine and PP stage, the ranks pushing here.
-        self._push_senders = defaultdict[EngineId, dict[int, int]](dict)
+        self._push_senders: dict[EngineId, dict[int, int]] = {}
 
         # Map of engine_id -> num_blocks. All ranks in the same deployment will
         # have the same number of blocks.
@@ -1140,6 +1140,7 @@ class NixlBaseConnectorWorker:
             remote_tp_size, remote_dcp_size
         )
         remote_rank_to_agent_name: dict[tuple[int, int], str] = {}
+        staged_push_senders: dict[int, int] = {}
         path = make_zmq_path("tcp", host, port)
         # Clock offset to the peer, estimated from the handshake round-trip.
         # Keep the lowest-RTT sample: hop cost is ~uniform across ranks, so a
@@ -1246,9 +1247,10 @@ class NixlBaseConnectorWorker:
 
                 # Register Remote agent.
                 if notif_agents_only:
-                    remote_agent_name = self._add_notif_only_remote_agent(
-                        metadata, remote_pp_rank, remote_tp_size, metadata.dcp_size
+                    remote_agent_name, num_senders = self._add_notif_only_remote_agent(
+                        metadata, remote_tp_size, metadata.dcp_size
                     )
+                    staged_push_senders[remote_pp_rank] = num_senders
                 else:
                     remote_agent_name = self.add_remote_agent(
                         metadata,
@@ -1268,19 +1270,20 @@ class NixlBaseConnectorWorker:
                 remote_rank_to_agent_name[remote_ranks] = remote_agent_name
 
         assert best_offset is not None
+        if notif_agents_only:
+            self._push_senders[expected_engine_id] = staged_push_senders
         return remote_rank_to_agent_name, best_offset
 
     def _add_notif_only_remote_agent(
         self,
         metadata: NixlAgentMetadata,
-        remote_pp_rank: int,
         remote_tp_size: int,
         remote_dcp_size: int = 1,
-    ) -> str:
+    ) -> tuple[str, int]:
         """Load a remote agent for notifs only on the push-mode decode side.
 
-        Skips descriptor setup but records engine info for block accounting,
-        and how many of the stage's ranks push to this one.
+        Skips descriptor setup, records engine info for block accounting, and
+        returns the agent name and how many of the stage's ranks push here.
         """
         assert self.transfer_topo is not None
         group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
@@ -1292,10 +1295,13 @@ class NixlBaseConnectorWorker:
         }
         senders = set[int]().union(
             *self._tp_byte_ranges(
-                metadata, list(regions), remote_tp_size, 1, receiving=True
+                metadata,
+                list(regions),
+                remote_tp_size,
+                remote_dcp_size,
+                receiving=True,
             )
         )
-        self._push_senders[metadata.engine_id][remote_pp_rank] = len(senders)
         self.transfer_topo.register_remote_engine(
             metadata.engine_id,
             EngineTransferInfo(
@@ -1308,7 +1314,7 @@ class NixlBaseConnectorWorker:
                 remote_dcp_size=remote_dcp_size,
             ),
         )
-        return self.nixl_wrapper.add_remote_agent(metadata.agent_metadata)
+        return self.nixl_wrapper.add_remote_agent(metadata.agent_metadata), len(senders)
 
     def initialize_host_xfer_buffer(self, kv_caches: dict[str, torch.Tensor]) -> None:
         """Initialize transfer buffer in CPU mem for accelerators

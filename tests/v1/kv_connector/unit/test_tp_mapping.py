@@ -8,7 +8,7 @@ descriptor lists from the KV cache specs. No GPU or NIXL required.
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -470,9 +470,10 @@ def test_push_decode_waits_for_the_ranks_writing_it(layers, p_tp, d_tp):
     for d_rank in range(d_tp):
         worker = _worker(d_rank, d_tp, layers)
         worker.nixl_wrapper = MagicMock()
-        worker._push_senders = defaultdict(dict)
-        worker._add_notif_only_remote_agent(_remote_meta(worker, p_tp), 0, p_tp)
-        assert worker._push_senders[_ENGINE] == {0: writes[d_rank]}
+        _, num_senders = worker._add_notif_only_remote_agent(
+            _remote_meta(worker, p_tp), p_tp
+        )
+        assert num_senders == writes[d_rank]
 
 
 def test_shards_one_remote_rank_holds_together_move_as_one_range():

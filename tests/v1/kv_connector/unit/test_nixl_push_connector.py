@@ -35,6 +35,7 @@ import numpy as np
 import pytest
 
 from vllm.distributed.kv_transfer.kv_connector.utils import (
+    EngineTransferInfo,
     KVOutputAggregator,
     TransferTopology,
 )
@@ -43,13 +44,16 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlPushConnector,
+    base_worker,
     push_scheduler,
     push_worker,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+    KV_CHECKSUM_NOTIF_PREFIX,
     PUSH_REG_NOTIF_PREFIX,
     NixlAgentMetadata,
     NixlConnectorMetadata,
+    NixlHandshakePayload,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import (
     NixlPushConnectorWorker,
@@ -469,7 +473,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._physical_blocks_per_group = [1]
         w._remote_physical_blocks_per_group = {}
         w._remote_block_splits = {}
-        w._push_senders = defaultdict(dict)
+        w._push_senders = {}
         w._expired_send_reqs = set()
         w.consumer_notification_counts_by_req = defaultdict(int)
         w.tp_rank = 0
@@ -1134,6 +1138,59 @@ def test_start_load_kv_skips_liveness_for_unconnected_engine(
     w._evict_stale_engines()  # nothing to reap, must not raise
 
 
+def test_pending_push_receive_pins_engine_from_eviction(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """An engine with a pending push receive in `_recving_metadata` (while
+    `_recving_transfers` is still empty) must stay pinned during TTL eviction
+    so `_push_senders` and `transfer_topo` are not wiped mid-transfer; once
+    the receive finishes, normal eviction resumes."""
+    w = _eviction_worker(engine_ttl=30.0, monkeypatch=monkeypatch)
+    w.transfer_topo = TransferTopology(
+        tp_rank=0,
+        tp_size=1,
+        block_size=16,
+        engine_id=w.engine_id,
+        is_mla=False,
+        is_mamba=False,
+        total_num_kv_heads=8,
+        attn_backends=[],
+    )
+    stale = time.perf_counter() - 10_000.0
+    for eid in ("P-active", "P-idle"):
+        w._remote_agents[eid] = {(0, 0): f"agent-{eid}"}
+        w._engine_last_active[eid] = stale
+        w._push_senders[eid] = {0: 1, 1: 1}
+        w.transfer_topo.register_remote_engine(
+            eid,
+            EngineTransferInfo(
+                remote_tp_size=1,
+                remote_block_size=16,
+                remote_block_len=128,
+                remote_physical_blocks_per_logical=1,
+            ),
+        )
+    w._recving_metadata["req-1"] = _recv_metadata("P-active", "req-1").reqs_to_recv[
+        "req-1"
+    ]
+    assert not w._recving_transfers
+
+    w._evict_stale_engines()
+
+    assert "P-active" in w._remote_agents
+    assert w._push_senders.get("P-active") == {0: 1, 1: 1}
+    assert w.transfer_topo.get_engine_info("P-active").remote_tp_size == 1
+    assert "P-idle" not in w._remote_agents
+    assert "P-idle" not in w._push_senders
+
+    # Once the receive completes and leaves `_recving_metadata`, P-active can be reaped.
+    w._recving_metadata.pop("req-1")
+    w._evict_stale_engines()
+
+    assert "P-active" not in w._remote_agents
+    assert "P-active" not in w._push_senders
+
+
 class TestPushWriterNotifs:
     @staticmethod
     def _step(w):
@@ -1148,7 +1205,7 @@ class TestPushWriterNotifs:
         # Pretend the writer thread already forwarded a completion notif
         # for a request whose KV is being received.
         request_id = "req-recv-1"
-        w._recving_metadata[request_id] = MagicMock()
+        w._recving_metadata[request_id] = MagicMock(pp_size=1)
         w._push_senders[_recv_engine_id(w, request_id)] = {0: 1}
         # Compose the standard completion notif: req_id:tp_size.
         notif_msg = f"{request_id}:1".encode()
@@ -1176,7 +1233,7 @@ class TestPushWriterNotifs:
         notif = producer.nixl_wrapper.make_prepped_xfer.call_args.kwargs["notif_msg"]
 
         consumer = _StubWriterWorker.fresh()
-        consumer._recving_metadata["d:req"] = MagicMock()
+        consumer._recving_metadata["d:req"] = MagicMock(pp_size=1)
         consumer._push_senders[_recv_engine_id(consumer, "d:req")] = {0: 1}
         consumer._pending_completion_notifs.put(notif)
         consumer._get_new_notifs()
@@ -1737,7 +1794,7 @@ class TestPushPipelineParallel:
         collect one notif per stage before reporting the recv done."""
         w = _StubWriterWorker.fresh()
         request_id = "req-pp-2"
-        w._recving_metadata[request_id] = MagicMock()
+        w._recving_metadata[request_id] = MagicMock(pp_size=2)
         w._push_senders[_recv_engine_id(w, request_id)] = {
             0: 1,
             1: 1,
@@ -1819,6 +1876,195 @@ class TestPushPipelineParallel:
 
         pairs = remote_stage(w, "p-engine").pairs
         assert (pair_remotes(pairs), pair_locals(pairs)) == ([2, 3], [0, 1])
+
+    @pytest.mark.parametrize("with_checksums", [False, True])
+    def test_completion_notif_deferred_until_all_pp_stages_registered(
+        self, with_checksums: bool
+    ):
+        """Completion notifs arriving before `_push_senders` has all `pp_size`
+        stages must be deferred instead of completing early or leaking checksums."""
+        w = _StubWriterWorker.fresh()
+        request_id = "req-pp-defer"
+        meta = NixlConnectorMetadata()
+        meta.add_new_req_to_recv(
+            request_id,
+            ([0],),
+            {
+                "remote_block_ids": ([0],),
+                "remote_engine_id": "p-engine",
+                "remote_request_id": "p-req",
+                "remote_host": "localhost",
+                "remote_port": 1234,
+                "tp_size": 1,
+                "pp_size": 2,
+            },
+        )
+        w._recving_metadata[request_id] = meta.reqs_to_recv[request_id]
+        first_notif = (
+            KV_CHECKSUM_NOTIF_PREFIX
+            + msgspec.msgpack.encode((request_id, 1, b"chk-stage0"))
+            if with_checksums
+            else f"{request_id}:1".encode()
+        )
+        second_notif = f"{request_id}:1".encode()
+
+        # Before handshake publishes `_push_senders["p-engine"]`: must defer.
+        w._pending_completion_notifs.put(first_notif)
+        w._get_new_notifs()
+        assert request_id not in w._recving_transfers
+        assert request_id not in w.consumer_notification_counts_by_req
+        assert request_id not in w._received_kv_checksums
+        assert w._pending_completion_notifs.qsize() == 1
+
+        # Partial stage map (< meta.pp_size): still deferred.
+        w._push_senders["p-engine"] = {0: 1}
+        w._get_new_notifs()
+        assert request_id not in w._recving_transfers
+        assert request_id not in w.consumer_notification_counts_by_req
+        assert request_id not in w._received_kv_checksums
+        assert w._pending_completion_notifs.qsize() == 1
+
+        # Once all PP stages are published, the deferred notif is counted.
+        w._push_senders["p-engine"] = {0: 1, 1: 1}
+        w._get_new_notifs()
+        assert request_id not in w._recving_transfers
+        assert w.consumer_notification_counts_by_req[request_id] == 1
+        assert w._pending_completion_notifs.empty()
+        expected_chk = b"chk-stage0" if with_checksums else None
+        assert w._received_kv_checksums.get(request_id) == expected_chk
+
+        # Second stage notif completes the receive.
+        w._pending_completion_notifs.put(second_notif)
+        w._get_new_notifs()
+        assert request_id in w._recving_transfers
+        assert request_id not in w.consumer_notification_counts_by_req
+
+    def test_handshake_publishes_push_senders_atomically(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """`_nixl_handshake(..., notif_agents_only=True)` must stage per-PP
+        sender counts locally, pass `remote_dcp_size` to `_tp_byte_ranges`,
+        leave `_push_senders` untouched on mid-handshake failure, and publish
+        all stages atomically once every PP stage succeeds."""
+
+        def _make_worker() -> _StubWriterWorker:
+            w = _layer_routing_worker([["L0"], ["L1"]], {"L0": 0, "L1": 0}, pp_size=1)
+            w.use_host_buffer = True
+            w.pcp_size = 1
+            w.dcp_size = 2
+            w.compat_hash = "compat-hash"
+            w.enforce_compat_hash = True
+            w.nixl_wrapper = MagicMock()
+            w.nixl_wrapper.add_remote_agent.side_effect = lambda raw: (
+                f"agent-{raw.decode()}"
+            )
+            w.transfer_topo = TransferTopology(
+                tp_rank=0,
+                tp_size=2,
+                dcp_size=2,
+                block_size=16,
+                engine_id=w.engine_id,
+                is_mla=False,
+                is_mamba=False,
+                total_num_kv_heads=8,
+                attn_backends=[],
+            )
+            return w
+
+        def _stage_reply(pp_rank: int) -> list[bytes]:
+            meta = NixlAgentMetadata(
+                engine_id="p-engine",
+                agent_metadata=f"pp{pp_rank}".encode(),
+                kv_caches_base_addr=[100 + pp_rank],
+                device_id=0,
+                num_blocks=4,
+                block_lens=[128],
+                block_strides=[128],
+                kv_cache_layout="HND",
+                block_size=16,
+                attn_backend_name="FLASH_ATTN",
+                physical_blocks_per_group=[1],
+                dcp_size=2,
+                region_members=[[f"L{pp_rank}"]],
+            )
+            payload = NixlHandshakePayload(
+                compatibility_hash="compat-hash",
+                agent_metadata_bytes=msgspec.msgpack.encode(meta),
+            )
+            return [
+                msgspec.msgpack.encode(payload),
+                msgspec.msgpack.encode(time.perf_counter()),
+            ]
+
+        # Happy path: 2 PP stages, inspect `_push_senders` right before stage 1 replies.
+        w = _make_worker()
+        observed_dcp_sizes: list[int] = []
+        stage_ranges = [
+            [{0: [(0, 0, 128)]}],
+            [{0: [(0, 0, 128)], 1: [(0, 0, 128)]}],
+        ]
+
+        def fake_tp_byte_ranges(
+            nixl_agent_meta, regions, remote_tp_size, remote_dcp_size, receiving
+        ):
+            observed_dcp_sizes.append(remote_dcp_size)
+            return stage_ranges[0 if nixl_agent_meta.region_members == [["L0"]] else 1]
+
+        monkeypatch.setattr(w, "_tp_byte_ranges", fake_tp_byte_ranges)
+
+        mid_handshake_senders: list[dict[int, int] | None] = []
+        call_idx = 0
+
+        def fake_recv():
+            nonlocal call_idx
+            idx = call_idx
+            call_idx += 1
+            if idx == 1:
+                mid_handshake_senders.append(
+                    dict(s) if (s := w._push_senders.get("p-engine")) else None
+                )
+            return _stage_reply(idx)
+
+        mock_sock = MagicMock()
+        mock_sock.recv_multipart.side_effect = fake_recv
+        with patch.object(base_worker, "zmq_ctx") as mock_zmq:
+            mock_zmq.return_value.__enter__.return_value = mock_sock
+            agents, _ = w._nixl_handshake(
+                host="localhost",
+                port=5601,
+                remote_tp_size=2,
+                expected_engine_id="p-engine",
+                remote_dcp_size=2,
+                remote_pp_size=2,
+                notif_agents_only=True,
+            )
+
+        assert mid_handshake_senders == [None]
+        assert w._push_senders["p-engine"] == {0: 1, 1: 2}
+        assert observed_dcp_sizes == [2, 2]
+        assert agents == {(0, 0): "agent-pp0", (1, 0): "agent-pp1"}
+
+        # Failure on stage 1 must not leak partial stage-0 sender counts.
+        w_fail = _make_worker()
+        monkeypatch.setattr(w_fail, "_tp_byte_ranges", fake_tp_byte_ranges)
+        fail_sock = MagicMock()
+        fail_sock.recv_multipart.side_effect = [
+            _stage_reply(0),
+            RuntimeError("stage 1 ZMQ timeout"),
+        ]
+        with patch.object(base_worker, "zmq_ctx") as mock_zmq:
+            mock_zmq.return_value.__enter__.return_value = fail_sock
+            with pytest.raises(RuntimeError, match="stage 1 ZMQ timeout"):
+                w_fail._nixl_handshake(
+                    host="localhost",
+                    port=5601,
+                    remote_tp_size=2,
+                    expected_engine_id="p-engine",
+                    remote_dcp_size=2,
+                    remote_pp_size=2,
+                    notif_agents_only=True,
+                )
+        assert not w_fail._push_senders.get("p-engine")
 
 
 class TestPushWriterMlaReplication:
