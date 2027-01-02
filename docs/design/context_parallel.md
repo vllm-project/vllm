@@ -142,6 +142,8 @@ vLLM's general DCP merge path provides two collective families—configured acro
 - **`ag_rs` (general-path fallback default)**: Gathers LSE scalars with `all_gather(LSE)`, rescales each $O_r$ locally by $w_r / \sum_k w_k$, and runs `reduce_scatter(O)` along the head dimension. It serves as the general fallback default and extends directly to `PCP + DCP` via `all_reduce`, using two collectives in the merge stage.
 - **`a2a` family (low-latency path)**: Packs $(O_r, \text{LSE}_r)$ by destination TP head slice, exchanges them in a single `all_to_all`, and reduces locally. On a standard MLA decode path with a query `all_gather`, this trims attention from 3 collectives per layer to 2—query replication saves another, while sparse indexers may add separate collectives—and fused symmetric-memory variants such as `flashinfer_a2a_fused` further cut launch and NVLink overhead.
 
+DCP ShardQ's token exchanges are orthogonal to this choice: they run on the PCP attention group (NCCL all-to-all or symmetric-memory workspaces), not through the DCP merge path, so ShardQ eligibility gates do not depend on `dcp_comm_backend`. The sparse MLA ShardQ path is validated end-to-end with both `ag_rs` and `a2a` combine backends.
+
 ![DCP decode execution and LSE merge backends](../assets/design/context_parallel/05-dcp-decode-flow.svg)
 
 *Note: the diagram illustrates the typical full-context sharded MLA decode path; sparse attention backends can restrict each query to selected KV positions, while two-stage backends such as FlashAttention GQA run DCP merge only over non-causal history and then combine it with local current-token attention.*

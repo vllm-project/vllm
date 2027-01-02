@@ -84,11 +84,11 @@ from vllm.v1.attention.backends.utils import (
     split_decodes_and_prefills,
     split_prefill_chunks,
 )
-from vllm.v1.attention.ops.cp_common import symm_mem_available
 from vllm.v1.attention.ops.dcp import MLADCPManager
 from vllm.v1.attention.ops.dcp_shardq.context import (
     DcpShardQContext,
     DcpShardQPlanner,
+    dcp_shardq_eligible,
     make_dcp_shardq_planner,
     reserve_dcp_shardq,
 )
@@ -115,28 +115,29 @@ def _use_dcp_shardq(
     dcp_world_size: int,
     kv_sharing_target_layer_name: str | None,
 ) -> bool:
+    """Whether this SparseMQA layer runs DCP ShardQ's gathered-context path.
+
+    Model-specific extras on top of `dcp_shardq_eligible`: attention PCP must
+    be enabled, DCP must span all TP ranks, the head budget must fit, and no
+    global PCP, HiSparse, or KV sharing. `dcp_comm_backend` is intentionally
+    not required to be "a2a": ShardQ's exchanges run on the PCP attention
+    group, and the MLA path runs end-to-end with "ag_rs"
+    (tests/v1/attention/test_dcp_shardq.py).
+    """
     if vllm_config is None or dcp_world_size <= 1:
         return False
     parallel_config = vllm_config.parallel_config
     tp_size = parallel_config.tensor_parallel_size
     cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
-    kv_transfer_config = vllm_config.kv_transfer_config
-    decode_instance = (
-        kv_transfer_config is not None and kv_transfer_config.kv_role == "kv_consumer"
-    )
     return (
         parallel_config.use_attention_pcp
         and vllm_config.attention_config.hisparse_config is None
         and kv_sharing_target_layer_name is None
-        and not decode_instance
         and dcp_world_size == tp_size
         and num_heads * tp_size <= _MAX_NUM_HEADS
-        and current_platform.is_device_capability_family(100)
-        and symm_mem_available
-        and parallel_config.cp_kv_cache_interleave_size == 1
-        and parallel_config.dcp_comm_backend == "a2a"
         and parallel_config.prefill_context_parallel_size == 1
         and cudagraph_mode.mixed_mode() != CUDAGraphMode.FULL
+        and dcp_shardq_eligible(vllm_config)
     )
 
 

@@ -13,7 +13,6 @@ import torch
 from vllm import _custom_ops as ops
 from vllm.config import CUDAGraphMode, ParallelGroup, get_current_vllm_config
 from vllm.distributed import (
-    get_dcp_group,
     get_dcp_world_size_and_rank,
     get_tensor_model_parallel_world_size,
 )
@@ -36,7 +35,6 @@ from vllm.model_executor.layers.attention.mla_attention import (
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import has_flashinfer
-from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.torch_utils import (
     PIN_MEMORY,
     np_to_pinned_tensor,
@@ -55,7 +53,6 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_filter_and_convert_dcp_index,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
-from vllm.v1.attention.ops.cp_common import direct_cp_enabled
 from vllm.v1.attention.ops.dcp import MLADCPManager
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.attention.ops.shardq import build_shardq_split, get_shardq_settings
@@ -1033,31 +1030,15 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
                 "ShardQ with DCP currently requires pcp.attention, dcp and "
                 "dcp.indexer to all equal tp."
             )
-        kv_transfer_config = vllm_config.kv_transfer_config
-        # A disaggregated decode instance receives its prefills' KV, so it
-        # would hold the gathered-context workspace for nothing.
-        decode_instance = (
-            kv_transfer_config is not None
-            and kv_transfer_config.kv_role == "kv_consumer"
-        )
         # The attention layer decides whether to use ShardQ.
+        from vllm.v1.attention.ops.dcp_shardq.context import dcp_shardq_eligible
+
         self.use_shardq = (
             self.supports_shardq
             and parallel_config.use_attention_pcp
             and (
                 dcp_size == 1
-                or (
-                    self.supports_dcp_shardq
-                    and not decode_instance
-                    # The gathered context is laid out for interleave 1, in
-                    # one workspace that micro-batches would share, and its
-                    # exchanges need symmetric memory.
-                    and parallel_config.cp_kv_cache_interleave_size == 1
-                    and not parallel_config.use_ubatching
-                    and current_platform.is_device_capability_family(100)
-                    and has_cutedsl()
-                    and direct_cp_enabled(get_dcp_group(), torch.uint8, None)
-                )
+                or (self.supports_dcp_shardq and dcp_shardq_eligible(vllm_config))
             )
             and cudagraph_mode.mixed_mode() != CUDAGraphMode.FULL
         )
