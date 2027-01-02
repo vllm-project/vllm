@@ -556,16 +556,20 @@ mod tests {
         output
     }
 
-    fn tool_call(name: &str, arguments: &str) -> UnifiedParserOutput {
+    fn tool_call_at(tool_index: usize, name: &str, arguments: &str) -> UnifiedParserOutput {
         UnifiedParserOutput {
             events: vec![vllm_parser::unified::UnifiedParserEvent::ToolCall(
                 ToolCallDelta {
-                    tool_index: 0,
+                    tool_index,
                     name: Some(name.to_string()),
                     arguments: arguments.to_string(),
                 },
             )],
         }
+    }
+
+    fn tool_call(name: &str, arguments: &str) -> UnifiedParserOutput {
+        tool_call_at(0, name, arguments)
     }
 
     fn tool_call_arguments(arguments: &str) -> UnifiedParserOutput {
@@ -795,6 +799,157 @@ mod tests {
             text_leaks, 0,
             "formatted tool call leaked into text: {events:#?}"
         );
+    }
+
+    #[tokio::test]
+    async fn process_tool_item_emits_two_starts_when_tool_index_changes() {
+        // Consecutive ToolCall deltas in one parser output: process_tool_item
+        // starts a new call when tool_index changes.
+        let events = collect(
+            ScriptedParser::new([ScriptedStep::Output(combined(
+                tool_call_at(0, "get_weather", r#"{"location":"Shanghai"}"#),
+                tool_call_at(1, "add", r#"{"x":1,"y":2}"#),
+            ))]),
+            vec![decoded_delta("raw")],
+        )
+        .await;
+
+        assert_eq!(
+            events,
+            vec![
+                AssistantEvent::ToolCallStart {
+                    id: "call_test".to_string(),
+                    name: "get_weather".to_string(),
+                },
+                AssistantEvent::ToolCallArgumentsDelta {
+                    delta: r#"{"location":"Shanghai"}"#.to_string(),
+                },
+                AssistantEvent::ToolCallStart {
+                    id: "call_test".to_string(),
+                    name: "add".to_string(),
+                },
+                AssistantEvent::ToolCallArgumentsDelta {
+                    delta: r#"{"x":1,"y":2}"#.to_string(),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn unified_stream_emits_two_kimi_k2_calls_when_model_repeats_indices() {
+        use crate::event::{AssistantMessageExt as _, ChatEvent};
+        use crate::output::structured::structured_chat_event_stream;
+        use vllm_parser::tool::test_utils::split_by_chars;
+        use vllm_parser::tool::{KimiK2ToolParser, ToolParserContext};
+
+        // Duplicate model suffixes (`:0`, `:0`) are not the chat tool index.
+        // process_tool_item must emit two ToolCallStart events, including when
+        // the payload arrives in serving-sized chunks.
+        let parser = KimiK2ToolParser::create(ToolParserContext {
+            tools: &[],
+            tokenizer: Arc::new(TestTokenizer::new()),
+        })
+        .unwrap();
+        let parser = vllm_parser::unified::CombinedParser::new(None, Some(Box::new(parser)));
+        let input = concat!(
+            "<|tool_calls_section_begin|>",
+            "<|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>",
+            r#"{"location":"Shanghai"}"#,
+            "<|tool_call_end|>",
+            "<|tool_call_begin|>functions.add:0<|tool_call_argument_begin|>",
+            r#"{"x":1,"y":2}"#,
+            "<|tool_call_end|>",
+            "<|tool_calls_section_end|>",
+        );
+        let chunks = split_by_chars(input, 7);
+        let (last, rest) = chunks.split_last().unwrap();
+        let decoded: Vec<_> = rest
+            .iter()
+            .copied()
+            .map(decoded_delta)
+            .chain(std::iter::once(finished_delta(last)))
+            .map(Ok)
+            .collect();
+        let assistant_events =
+            unified_event_stream(stream::iter(decoded), Box::new(parser), false, false)
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .collect::<crate::Result<Vec<_>>>()
+                .unwrap();
+
+        let starts: Vec<_> = assistant_events
+            .iter()
+            .filter_map(|event| match event {
+                AssistantEvent::ToolCallStart { id, name } => Some((id.as_str(), name.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            starts,
+            [
+                ("functions.get_weather:0", "get_weather"),
+                ("functions.add:0", "add"),
+            ]
+        );
+
+        let mut arguments = Vec::<String>::new();
+        for event in &assistant_events {
+            match event {
+                AssistantEvent::ToolCallStart { .. } => arguments.push(String::new()),
+                AssistantEvent::ToolCallArgumentsDelta { delta } => {
+                    arguments
+                        .last_mut()
+                        .expect("arguments delta before ToolCallStart")
+                        .push_str(delta);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            arguments,
+            [
+                r#"{"location":"Shanghai"}"#.to_string(),
+                r#"{"x":1,"y":2}"#.to_string()
+            ]
+        );
+
+        let events =
+            structured_chat_event_stream(stream::iter(assistant_events.into_iter().map(Ok)), None)
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .collect::<crate::Result<Vec<_>>>()
+                .unwrap();
+
+        let starts: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                ChatEvent::ToolCallStart { index, id, name } => {
+                    Some((*index, id.as_str(), name.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            starts,
+            [
+                (0, "functions.get_weather:0", "get_weather"),
+                (1, "functions.add:0", "add"),
+            ]
+        );
+
+        let Some(ChatEvent::Done { message, .. }) = events.last() else {
+            panic!("missing final message: {events:?}");
+        };
+        let calls: Vec<_> = message.tool_calls().collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "functions.get_weather:0");
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(calls[0].arguments, r#"{"location":"Shanghai"}"#);
+        assert_eq!(calls[1].id, "functions.add:0");
+        assert_eq!(calls[1].name, "add");
+        assert_eq!(calls[1].arguments, r#"{"x":1,"y":2}"#);
     }
 
     #[tokio::test]

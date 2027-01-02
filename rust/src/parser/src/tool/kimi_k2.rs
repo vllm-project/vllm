@@ -43,7 +43,6 @@ enum KimiK2Event {
     ToolCallHeader {
         tool_call_id: String,
         function_name: String,
-        function_index: usize,
     },
     Arguments {
         len: usize,
@@ -68,6 +67,7 @@ enum KimiK2Event {
 pub struct KimiK2ToolParser {
     buffer: DecodedText,
     mode: KimiK2Mode,
+    emitted_tool_count: usize,
     active_tool_index: Option<usize>,
     call_ids: BTreeMap<usize, String>,
 }
@@ -78,6 +78,7 @@ impl KimiK2ToolParser {
         Self {
             buffer: DecodedText::default(),
             mode: KimiK2Mode::Text,
+            emitted_tool_count: 0,
             active_tool_index: None,
             call_ids: BTreeMap::new(),
         }
@@ -94,9 +95,9 @@ impl KimiK2ToolParser {
             KimiK2Event::ToolCallHeader {
                 tool_call_id,
                 function_name,
-                function_index,
             } => {
-                let tool_index = function_index;
+                let tool_index = self.emitted_tool_count;
+                self.emitted_tool_count += 1;
                 self.active_tool_index = Some(tool_index);
                 self.mode = KimiK2Mode::Arguments {
                     json_scan: JsonObjectScanState::default(),
@@ -135,6 +136,7 @@ impl KimiK2ToolParser {
 
     fn reset(&mut self) -> DecodedText {
         self.mode = KimiK2Mode::Text;
+        self.emitted_tool_count = 0;
         self.active_tool_index = None;
         self.call_ids.clear();
         std::mem::take(&mut self.buffer)
@@ -264,7 +266,6 @@ fn tool_call_header_event(input: &mut KimiK2Input<'_>) -> ModalResult<KimiK2Even
     Ok(KimiK2Event::ToolCallHeader {
         tool_call_id,
         function_name: header.function_name,
-        function_index: header.function_index,
     })
 }
 
@@ -289,6 +290,7 @@ fn ignored_rest_event(input: &mut KimiK2Input<'_>) -> ModalResult<KimiK2Event> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct KimiK2ToolHeader {
     function_name: String,
+    #[allow(dead_code)]
     function_index: usize,
 }
 
@@ -564,8 +566,8 @@ mod tests {
 
         let output = parser.parse_chunk(&input).unwrap().coalesce();
 
-        assert_eq!(output.calls()[0].tool_index, 42);
-        assert_eq!(parser.tool_call_id(42), Some("api.tools.search:42"));
+        assert_eq!(output.calls()[0].tool_index, 0);
+        assert_eq!(parser.tool_call_id(0), Some("api.tools.search:42"));
         assert_eq!(output.calls()[0].name.as_deref(), Some("api.tools.search"));
         assert_eq!(output.calls()[0].arguments, "{}");
     }
@@ -610,5 +612,44 @@ mod tests {
             r#"tool parser parsing failed: near "get_weather<|tool_call_argument_begin|>{}": "#
         ]]
         .assert_eq(&error.to_report_string());
+    }
+
+    #[test]
+    fn kimi_k2_assigns_monotonic_indices_for_duplicate_model_indices() {
+        let mut parser = KimiK2ToolParser::new(&test_tools());
+        let input = build_tool_section(&[
+            build_tool_call("get_weather", 0, r#"{"location":"Shanghai"}"#),
+            build_tool_call("add", 0, r#"{"x":1,"y":2}"#),
+        ]);
+
+        let mut output = ToolParserOutput::default();
+        for chunk in split_by_chars(&input, 7) {
+            output.append(parser.parse_chunk(chunk).unwrap());
+        }
+        assert_eq!(parser.tool_call_id(0), Some("functions.get_weather:0"));
+        assert_eq!(parser.tool_call_id(1), Some("functions.add:0"));
+        output.append(parser.finish().unwrap());
+
+        let output = output.coalesce();
+        assert_eq!(output.calls().len(), 2);
+        assert_eq!(output.calls()[0].tool_index, 0);
+        assert_eq!(output.calls()[0].name.as_deref(), Some("get_weather"));
+        assert_eq!(output.calls()[0].arguments, r#"{"location":"Shanghai"}"#);
+        assert_eq!(output.calls()[1].tool_index, 1);
+        assert_eq!(output.calls()[1].name.as_deref(), Some("add"));
+        assert_eq!(output.calls()[1].arguments, r#"{"x":1,"y":2}"#);
+    }
+
+    #[test]
+    fn kimi_k2_reset_restarts_monotonic_tool_index() {
+        let mut parser = KimiK2ToolParser::new(&test_tools());
+        let first =
+            build_tool_section(&[build_tool_call("get_weather", 5, r#"{"location":"NYC"}"#)]);
+        let out1 = parser.parse_complete(&first).unwrap();
+        assert_eq!(out1.calls()[0].tool_index, 0);
+
+        let second = build_tool_section(&[build_tool_call("add", 9, r#"{"x":1,"y":2}"#)]);
+        let out2 = parser.parse_complete(&second).unwrap();
+        assert_eq!(out2.calls()[0].tool_index, 0);
     }
 }
