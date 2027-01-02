@@ -601,10 +601,7 @@ class P2PSession:
         elif msg_type == FetchMsg.TYPE:
             FetchMsg.validate(msg)
             kv_request_id = msg[FetchMsg.KV_REQUEST_ID]
-            keys = [
-                OffloadKey(bh if isinstance(bh, bytes) else bytes(bh))
-                for bh in msg[FetchMsg.KEYS]
-            ]
+            keys = [OffloadKey(bh) for bh in msg[FetchMsg.KEYS]]
             block_indexes = msg[FetchMsg.BLOCK_INDEXES]
             round_seq = msg[FetchMsg.ROUND_SEQ]
             # Run the server-role state machine inline as today —
@@ -642,18 +639,12 @@ class P2PSession:
         elif msg_type == LookupMsg.TYPE:
             LookupMsg.validate(msg)
             kv_request_id = msg[LookupMsg.KV_REQUEST_ID]
-            keys = [
-                OffloadKey(bh if isinstance(bh, bytes) else bytes(bh))
-                for bh in msg[LookupMsg.KEYS]
-            ]
+            keys = [OffloadKey(bh) for bh in msg[LookupMsg.KEYS]]
             self._server.on_lookup(kv_request_id, keys, msg[LookupMsg.ROUND_SEQ])
         elif msg_type == LookupRespMsg.TYPE:
             LookupRespMsg.validate(msg)
             kv_request_id = msg[LookupRespMsg.KV_REQUEST_ID]
-            keys = [
-                OffloadKey(bh if isinstance(bh, bytes) else bytes(bh))
-                for bh in msg[LookupRespMsg.KEYS]
-            ]
+            keys = [OffloadKey(bh) for bh in msg[LookupRespMsg.KEYS]]
             hits = msg[LookupRespMsg.HITS]
             self._client.on_lookup_resp(kv_request_id, keys, hits)
         elif msg_type == DisconnectMsg.TYPE:

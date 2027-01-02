@@ -4432,6 +4432,15 @@ class TestAdversarial:
         assert loads == []
         assert stores == []
 
+    def test_integer_lookup_key_disconnects_peer(self):
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        conn.enqueue(_key_message(LookupMsg, [10**8]))
+        session.poll()
+        assert not session.alive
+        assert "protocol error: malformed 'lookup'" in session.death_reason
+        assert conn._sent[-1][TYPE_KEY] == DisconnectMsg.TYPE
+
     def test_fetch_mismatched_lengths(self):
         session, conn, transport = _make_session()
         _activate(session, conn)
@@ -4813,6 +4822,39 @@ class TestConnectMsgValidation:
         msg[ConnectMsg.REFERENCE_HASH] = "not bytes"
         with pytest.raises(ValueError, match="reference_hash"):
             ConnectMsg.validate(msg)
+
+
+def _key_message(msg_cls, keys: list) -> dict:
+    msg = {TYPE_KEY: msg_cls.TYPE, msg_cls.KV_REQUEST_ID: "req-1", msg_cls.KEYS: keys}
+    if msg_cls is LookupRespMsg:
+        msg[LookupRespMsg.HITS] = [True] * len(keys)
+    else:
+        msg[msg_cls.ROUND_SEQ] = 0
+        if msg_cls is FetchMsg:
+            msg[FetchMsg.BLOCK_INDEXES] = list(range(len(keys)))
+    return msg
+
+
+@pytest.mark.parametrize("msg_cls", [FetchMsg, LookupMsg, LookupRespMsg])
+class TestKeyValidation:
+    @pytest.mark.parametrize(
+        "keys",
+        [
+            [10**8],
+            [True],
+            ["abc"],
+            [None],
+            [b"ok", 42],
+            [bytearray()],
+            [memoryview(b"")],
+        ],
+    )
+    def test_rejects_non_bytes(self, msg_cls, keys):
+        with pytest.raises(ValueError, match="keys"):
+            msg_cls.validate(_key_message(msg_cls, keys))
+
+    def test_accepts_bytes(self, msg_cls):
+        msg_cls.validate(_key_message(msg_cls, [b"ok", OffloadKey(b"key")]))
 
 
 class TestFetchMsgValidation:
