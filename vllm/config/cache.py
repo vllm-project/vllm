@@ -597,6 +597,20 @@ class CacheConfig:
             )
         return cache_dtype
 
+    @field_validator("kv_cache_dtype_skip_layers", mode="after")
+    @classmethod
+    def _validate_kv_cache_dtype_skip_layers(cls, skip_layers: list[str]) -> list[str]:
+        for entry in skip_layers:
+            # Layers are matched by string, so "00" would match nothing.
+            is_index = entry.isdecimal() and entry == str(int(entry))
+            if entry != "sliding_window" and not is_index:
+                raise ValueError(
+                    f"Invalid entry in kv_cache_dtype_skip_layers: {entry!r}. Each "
+                    "entry must be a layer index (e.g. '0') or 'sliding_window'; "
+                    "separate entries with spaces on the command line."
+                )
+        return skip_layers
+
     def __post_init__(self) -> None:
         for dtype, indices in self.kv_cache_dtype_per_layer.items():
             if dtype not in DS_MLA_STATE_CONTENT_BYTES:

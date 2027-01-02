@@ -84,9 +84,11 @@ Programmatic usage:
 llm = LLM(
     model="meta-llama/Llama-3.1-8B-Instruct",
     kv_cache_dtype="fp8",
-    kv_cache_dtype_skip_layers=["sliding_window"],
+    kv_cache_dtype_skip_layers=["0"],
 )
 ```
+
+vLLM refuses to start if an entry is neither a layer index nor `sliding_window`, or if an index is past the model's last layer. The upper bound is not checked for multimodal models or with speculative decoding, because an audio encoder or a draft model can have higher layer indices.
 
 ### Hybrid NVFP4/FP8 KV Cache for Sliding-Window Models (`nvfp4_swa_fp8`)
 
