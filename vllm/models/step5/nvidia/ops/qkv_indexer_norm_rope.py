@@ -7,6 +7,7 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from ...common.ops.indexer_norm_rope import _indexer_norm_rope
+from ...common.ops.sm80_e4m3 import indexer_kernel_view
 from ...common.ops.summary_update import summary_layout
 
 
@@ -362,7 +363,7 @@ def qkv_indexer_norm_rope(
             k_bias,
             cos_sin_cache,
             positions,
-            q,
+            indexer_kernel_view(q),
             k,
             w,
             decode_z,

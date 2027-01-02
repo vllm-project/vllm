@@ -6,6 +6,7 @@ import torch
 
 from vllm.triton_utils import tl, triton
 
+from .sm80_e4m3 import indexer_kernel_view, pack_e4m3
 from .summary_update import _update_decode_values, summary_layout
 
 
@@ -181,7 +182,10 @@ def _indexer_norm_rope(
         # RoPE also materializes BF16/FP16 before the FP8 conversion.
         rounded = x.to(Q.dtype.element_ty)
         offset = (group * TOKENS + token) * PAD_HEADS + head
-        tl.store(QOut + offset * 256 + dim, rounded)
+        if QOut.dtype.element_ty == tl.uint8:
+            tl.store(QOut + offset * 256 + dim, pack_e4m3(rounded))
+        else:
+            tl.store(QOut + offset * 256 + dim, rounded)
         w = tl.load(W + token * W_STRIDE + group * HEADS + head, head < HEADS, other=0)
         tl.store(WOut + offset, w.to(tl.float32) * HEADS**-0.5)
 
@@ -239,7 +243,7 @@ def indexer_norm_rope(
             k_bias,
             cos_sin_cache,
             positions,
-            q,
+            indexer_kernel_view(q),
             k,
             w,
             decode_z,
