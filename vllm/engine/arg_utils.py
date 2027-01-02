@@ -685,6 +685,7 @@ class EngineArgs:
     mm_hasher_algorithm: MMHasherAlgorithm = get_field(
         MultiModalConfig, "mm_hasher_algorithm"
     )
+    mm_uuid_content_binding: bool = MultiModalConfig.mm_uuid_content_binding
     mm_shm_cache_max_object_size_mb: int = (
         MultiModalConfig.mm_shm_cache_max_object_size_mb
     )
@@ -1621,6 +1622,10 @@ class EngineArgs:
             "--mm-hasher-algorithm", **multimodal_kwargs["mm_hasher_algorithm"]
         )
         multimodal_group.add_argument(
+            "--mm-uuid-content-binding",
+            **multimodal_kwargs["mm_uuid_content_binding"],
+        )
+        multimodal_group.add_argument(
             "--mm-shm-cache-max-object-size-mb",
             **multimodal_kwargs["mm_shm_cache_max_object_size_mb"],
         )
@@ -2215,6 +2220,7 @@ class EngineArgs:
             mm_shm_cache_max_object_size_mb=self.mm_shm_cache_max_object_size_mb,
             mm_shm_cache_buffer_name=self.mm_shm_cache_buffer_name,
             mm_hasher_algorithm=self.mm_hasher_algorithm,
+            mm_uuid_content_binding=self.mm_uuid_content_binding,
             mm_encoder_only=self.mm_encoder_only,
             mm_encoder_tp_mode=self.mm_encoder_tp_mode,
             mm_encoder_attn_backend=self.mm_encoder_attn_backend,

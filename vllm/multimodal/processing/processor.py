@@ -1594,9 +1594,11 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         return self._get_base_mm_hashes(inputs)
 
     def _get_base_mm_hashes(self, inputs: ProcessorInputs) -> MultiModalHashes:
+        mm_config = self.info.ctx.get_mm_config()
         return inputs.get_mm_hashes(
             self.info.model_id,
-            self.info.ctx.get_mm_config().mm_hasher_algorithm,
+            mm_config.mm_hasher_algorithm,
+            bind_uuids_to_content=mm_config.mm_uuid_content_binding,
         )
 
     def _get_per_video_hashes(

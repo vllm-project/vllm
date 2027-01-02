@@ -781,8 +781,11 @@ def prepare_audio_budget_inputs(
     hashes = inputs.mm_hashes_override
     if not hashes and any(u is not None for u in uuids):
         with timing_ctx.record("get_mm_hashes"):
+            mm_config = info.ctx.get_mm_config()
             hashes = inputs.get_mm_hashes(
-                info.model_id, info.ctx.get_mm_config().mm_hasher_algorithm
+                info.model_id,
+                mm_config.mm_hasher_algorithm,
+                bind_uuids_to_content=mm_config.mm_uuid_content_binding,
             )
         inputs = replace(inputs, mm_hashes_override=hashes)
     return inputs, audio_lengths(

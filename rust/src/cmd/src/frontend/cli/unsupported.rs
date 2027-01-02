@@ -299,6 +299,12 @@ pub struct EngineUnsupportedArgs {
     #[arg(long)]
     pub mm_hasher_algorithm: Option<Unsupported>,
 
+    /// Bind a multimodal item's cache key to the content sent with a
+    /// client-provided `uuid`. The Rust frontend does not implement this
+    /// option.
+    #[arg(long, default_missing_value = "true", num_args = 0..=1)]
+    pub mm_uuid_content_binding: Option<Unsupported>,
+
     /// IPC (inter-process communication) method for multimodal tensors.
     /// - "direct_rpc": Use msgspec serialization via RPC
     /// - "torch_shm": Use torch.multiprocessing shared memory for zero-copy IPC

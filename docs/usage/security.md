@@ -756,9 +756,19 @@ For additional cross-tenant isolation, set `cache_salt` on each request (see [Pr
 
 `cache_salt` is opt-in and not passed by default.
 
+### Content Binding for UUIDs (Opt-In)
+
+By default, a supplied `uuid` is used verbatim as the cache identity. Starting a server with `--mm-uuid-content-binding` changes this for requests that supply a `uuid`:
+
+- The cache key is derived from the `uuid`, the media content, and the request's hash factors (`media_io_kwargs` and `mm_processor_kwargs`). Sending the same `uuid` with different media produces different cache keys instead of sharing cached outputs, and omitting media data when passing a `uuid` is rejected with HTTP 400.
+
+This prevents media substitution when two callers reuse a UUID with different content, at the cost of hashing the media on requests that send both a `uuid` and media (cached processor and encoder results are still reused when they match). Two requests with the same `uuid` and the same content still share cache entries, and the caller is still not part of the key.
+
+`--mm-uuid-content-binding` is not a multi-tenant isolation boundary and does not isolate tenants from each other. It does not replace gateway-side per-tenant `uuid` scoping or `cache_salt` for cross-tenant prefix-cache protection.
+
 ### Recommendations
 
-- **Multi-tenant deployments**: Always generate cryptographically random UUIDs per media item. Additionally, set `cache_salt` to a per-tenant secret for defense in depth.
+- **Multi-tenant deployments**: Always generate cryptographically random UUIDs per media item. Additionally, set `cache_salt` to a per-tenant secret for defense in depth. If clients may reuse UUIDs for different content and you can accept media re-upload on every request, enable `--mm-uuid-content-binding` as defense in depth.
 - **Single-tenant deployments**: Ensure UUIDs are unique per distinct media content. `cache_salt` is unnecessary when there is no cross-tenant threat.
 - **Default behavior**: Omitting `uuid` uses a hash of the media bytes as the cache identity, which requires hashing the media on every request. This avoids accidental collisions between callers, but it does not isolate tenants from each other. See [Multi-Tenant Deployments](#multi-tenant-deployments).
 

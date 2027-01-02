@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from vllm.config.multimodal import MMHasherAlgorithm
+from vllm.exceptions import VLLMValidationError
 from vllm.inputs import MultiModalHashes
 
 from ..cache import BaseMultiModalProcessorCache
@@ -56,6 +57,8 @@ class ProcessorInputs:
         self,
         model_id: str,
         hash_algorithm: MMHasherAlgorithm,
+        *,
+        bind_uuids_to_content: bool = False,
     ) -> MultiModalHashes:
         mm_data_items = self.mm_data_items
         mm_uuid_items = self.mm_uuid_items or {}
@@ -105,10 +108,28 @@ class ProcessorInputs:
             for i, item in enumerate(data_items.get_all_items_for_hash()):
                 uuid_item = uuid_items[i]
 
+                if bind_uuids_to_content and uuid_item is not None:
+                    if item is None:
+                        raise VLLMValidationError(
+                            f"multi_modal_uuids[{modality!r}][{i}] cannot be "
+                            "used without media data when "
+                            "mm_uuid_content_binding is enabled",
+                            parameter="multi_modal_uuids",
+                        )
+                    hashes.append(
+                        _MM_HASH_TAG_UUID
+                        + hasher.hash_kwargs(
+                            hash_algorithm,
+                            model_id=model_id,
+                            uuid=uuid_item,
+                            **{modality: item},
+                            **hash_factors,
+                        )
+                    )
                 # NOTE: Even if a uuid_item is provided, model output depends
                 # on the current modality's hash factors, so they are taken
                 # into account.
-                if uuid_item is None or has_hash_factors:
+                elif uuid_item is None or has_hash_factors:
                     # NOTE: use provided hash string to hash with kwargs
                     # if available for better performance.
                     item = uuid_item if uuid_item is not None else item
