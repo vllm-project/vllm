@@ -333,9 +333,10 @@ impl EngineCoreLlm {
     ///
     /// Like Python's `ParentRequest`, each sample is its own engine request:
     /// child `i` gets the internal ID `{i}_{request_id}` and, when the request
-    /// is seeded, the seed `seed + i`, while all of them keep the caller's
-    /// external ID, so an abort by that ID reaches every sample. With `n = 1`
-    /// the request is submitted unchanged.
+    /// is seeded, the seed `seed + i` (stepping over `-1`, which engine-core
+    /// treats as unseeded), while all of them keep the caller's external ID,
+    /// so an abort by that ID reaches every sample. With `n = 1` the request
+    /// is submitted unchanged.
     ///
     /// Original Python definition:
     /// <https://github.com/vllm-project/vllm/blob/913fccd11847f5b4d4769e3a69c8925f955bc29e/vllm/v1/engine/parallel_sampling.py#L56-L96>
@@ -387,7 +388,7 @@ impl EngineCoreLlm {
             if let Some(sampling_params) = child.sampling_params.as_mut()
                 && let Some(seed) = sampling_params.seed.filter(|&seed| seed != -1)
             {
-                sampling_params.seed = Some(seed.wrapping_add(index.into()));
+                sampling_params.seed = Some(child_seed(seed, index));
             }
             // A failed submission drops the earlier streams, which aborts them.
             streams.push(
@@ -566,5 +567,27 @@ impl Llm for EngineCoreLlm {
 
     async fn shutdown(self: Box<Self>) -> Result<()> {
         EngineCoreLlm::shutdown(*self).await
+    }
+}
+
+fn child_seed(seed: i64, index: u32) -> i64 {
+    let candidate = seed.wrapping_add(index.into());
+    if seed < -1 && candidate >= -1 {
+        candidate + 1
+    } else {
+        candidate
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::child_seed;
+
+    #[test]
+    fn child_seed_steps_over_unseeded_sentinel() {
+        assert_eq!([0, 1, 2].map(|i| child_seed(7, i)), [7, 8, 9]);
+        assert_eq!([0, 1, 2].map(|i| child_seed(-5, i)), [-5, -4, -3]);
+        assert_eq!([0, 1, 2].map(|i| child_seed(-2, i)), [-2, 0, 1]);
+        assert_eq!([0, 1, 2, 3].map(|i| child_seed(-3, i)), [-3, -2, 0, 1]);
     }
 }
