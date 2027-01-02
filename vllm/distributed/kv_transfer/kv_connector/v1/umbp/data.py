@@ -320,6 +320,8 @@ class UMBPHandshakeMetadata(KVConnectorHandshakeMetadata):
 
     namespace: str
     replicated_groups: tuple[int, ...] = ()
+    # Prefix-cacheable groups this worker's pipeline stage holds no layers of.
+    missing_groups: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,7 +329,9 @@ class BlockIdentityCodec:
     """Build stable rank-local keys from vLLM block hashes.
 
     Groups in `replicated_groups` get one TP-agnostic key (`tp*`) that
-    every TP rank loads and only TP rank 0 stores.
+    every TP rank loads and only TP rank 0 stores. `missing_groups` holds the
+    (PP rank, group) pairs of pipeline stages without layers of a group, e.g.
+    a drafter on the last stage; those stages have no key for it.
     """
 
     namespace: UMBPNamespace
@@ -336,9 +340,20 @@ class BlockIdentityCodec:
     pcp_rank: int = 0
     dcp_rank: int = 0
     replicated_groups: frozenset[int] = frozenset()
+    missing_groups: frozenset[tuple[int, int]] = frozenset()
+
+    def holds_group(self, group_id: int) -> bool:
+        return (self.pp_rank, group_id) not in self.missing_groups
 
     def stores_group(self, group_id: int) -> bool:
-        return self.tp_rank == 0 or group_id not in self.replicated_groups
+        return self.holds_group(group_id) and (
+            self.tp_rank == 0 or group_id not in self.replicated_groups
+        )
+
+    def _has_key(self, namespace: tuple[int, int, int, int], group_id: int) -> bool:
+        return (namespace[3], group_id) not in self.missing_groups and (
+            group_id not in self.replicated_groups or namespace[0] == 0
+        )
 
     def key(self, block_hash: bytes, group_id: int = 0) -> str:
         return self.key_for_namespace(
@@ -376,11 +391,16 @@ class BlockIdentityCodec:
             self.key_for_namespace(block_hash, group_id, namespace)
             for namespace in topology.all_namespaces()
             for group_id in group_ids
-            if group_id not in self.replicated_groups or namespace[0] == 0
+            if self._has_key(namespace, group_id)
         )
 
     def keys_per_object(self, topology: RankTopology, group_id: int) -> int:
         """Number of rank keys that together hold one logical block."""
+        if self.missing_groups:
+            return sum(
+                self._has_key(namespace, group_id)
+                for namespace in topology.all_namespaces()
+            )
         if group_id in self.replicated_groups:
             return topology.rank_count // topology.tp_size
         return topology.rank_count
