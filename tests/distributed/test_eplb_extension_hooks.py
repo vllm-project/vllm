@@ -517,6 +517,143 @@ def test_async_policy_cancellation_is_coordinated_across_ranks(
                 worker.join(timeout=5)
 
 
+def _run_periodic_skewed_stop(rank, store, stop_window, entered_collective, reports):
+    torch.set_num_threads(1)
+    parallel = ParallelConfig(cpu_distributed_timeout_seconds=3)
+    config = VllmConfig(parallel_config=parallel)
+    parallel.enable_eplb = True
+    parallel.tensor_parallel_size = 2
+    with set_current_vllm_config(config):
+        init_distributed_environment(
+            world_size=2,
+            rank=rank,
+            local_rank=rank,
+            distributed_init_method=f"file://{store}",
+            backend="gloo",
+            timeout=timedelta(seconds=3),
+        )
+        initialize_model_parallel(tensor_model_parallel_size=2, backend="gloo")
+        state = _State()
+        state.is_async = True
+        model = _make_model_state(
+            get_eplb_group().cpu_group, torch.arange(4).reshape(1, 4)
+        )
+        state.model_states["test"] = model
+        original_mapping = model.physical_to_logical_map.clone()
+        weights = model.model.weight.detach().clone()
+        completed = threading.Event()
+        errors: list[Exception] = []
+
+        class StoppingDeviceEvent(torch.Event):
+            def wait(self, stream=None):
+                super().wait(stream)
+                assert entered_collective.wait(20)
+                state.async_worker_stop.set()
+                state.policy_process.close()
+
+        def run_periodic():
+            try:
+                transfer_run_periodically(state, None)
+            except Exception as error:
+                errors.append(error)
+            finally:
+                completed.set()
+
+        orig_event_cls = torch.Event
+        try:
+            with closing(EplbPolicyProcess(state.policy)) as state.policy_process:
+                torch.distributed.barrier(group=get_eplb_group().cpu_group)
+                if rank == 1 and stop_window == "during_wait_on_device":
+                    torch.Event = StoppingDeviceEvent
+                try:
+                    state.rearrange(use_last_expert_load=True)
+                finally:
+                    torch.Event = orig_event_cls
+
+                worker = threading.Thread(target=run_periodic, daemon=True)
+                state.async_worker = worker
+                if rank == 0:
+                    worker.start()
+                    deadline = time.monotonic() + 20
+                    while not entered_collective.is_set():
+                        frame = sys._current_frames().get(worker.ident)
+                        while frame is not None:
+                            if frame.f_code.co_name == "all_reduce":
+                                entered_collective.set()
+                                break
+                            frame = frame.f_back
+                        if entered_collective.is_set():
+                            break
+                        assert not completed.wait(0.001)
+                        assert time.monotonic() < deadline
+                    deadline = time.monotonic() + 10
+                    while model.rebalanced and not completed.is_set():
+                        assert time.monotonic() < deadline
+                        time.sleep(0.005)
+                    assert not errors, errors
+                    assert not model.rebalanced
+                    state.stop_async_loop(timeout=5)
+                else:
+                    if stop_window == "before_loop":
+                        assert entered_collective.wait(20)
+                        state.async_worker_stop.set()
+                        state.policy_process.close()
+                    worker.start()
+                    assert completed.wait(10)
+                    assert not errors, errors
+                    assert not model.rebalanced
+                    state.stop_async_loop(timeout=5)
+
+                assert completed.wait(5)
+                assert not worker.is_alive()
+                torch.testing.assert_close(
+                    model.physical_to_logical_map, original_mapping
+                )
+                torch.testing.assert_close(model.model.weight, weights)
+                assert model.pending_result is None
+                assert model.num_committed_layers == 0
+                reports.put(rank)
+        finally:
+            state.async_worker_stop.set()
+            cleanup_dist_env_and_memory()
+
+
+@pytest.mark.parametrize("stop_window", ["before_loop", "during_wait_on_device"])
+def test_periodic_worker_drains_recorded_rearrange_on_skewed_stop(
+    tmp_path, monkeypatch, stop_window
+):
+    """transfer_run_periodically still joins layer-0 stop vote after rearrange()."""
+    monkeypatch.setenv("VLLM_TARGET_DEVICE", "cpu")
+    context = multiprocessing.get_context("spawn")
+    entered_collective = context.Event()
+    reports = context.Queue()
+    workers = [
+        context.Process(
+            target=_run_periodic_skewed_stop,
+            args=(
+                rank,
+                str(tmp_path / "store"),
+                stop_window,
+                entered_collective,
+                reports,
+            ),
+        )
+        for rank in range(2)
+    ]
+    for worker in workers:
+        worker.start()
+    try:
+        for worker in workers:
+            worker.join(timeout=30)
+            assert worker.exitcode == 0
+        assert sorted(reports.get(timeout=5) for _ in workers) == [0, 1]
+    finally:
+        for worker in workers:
+            if worker.is_alive():
+                worker.kill()
+                worker.join(timeout=5)
+
+
 @pytest.mark.parametrize("in_flight", [False, True])
 def test_shutdown_cancels_inflight_and_idle_rebalance(cpu_group, in_flight):
     """Stopping an in-process worker cancels further transfers and reaps the child."""
