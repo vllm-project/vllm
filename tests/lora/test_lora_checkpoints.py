@@ -16,6 +16,7 @@ from vllm.lora.utils import parse_fine_tuned_lora_name
 from vllm.model_executor.model_loader.ep_weight_filter import get_linear_expert_range
 from vllm.model_executor.models.gemma4 import Gemma4ForCausalLM
 from vllm.model_executor.models.utils import WeightsMapper
+from vllm.sampling_params import SamplingParams
 
 lora_lst = ["baichuan7B", "baichuan7B-zero", "baichuan7B-zero-regex", "chatglm3-6b"]
 BAICHUAN_LORA_MODULES = [
@@ -326,3 +327,77 @@ def test_expert_lora_slot_rank_admission(tmp_path, vllm_runner, is_3d):
         assert oversized.lora_int_id not in engine.list_loras()
         assert engine.add_lora(valid)
         assert set(engine.list_loras()) == {valid.lora_int_id}
+
+
+def test_packed_lora_target_modules_output(tmp_path, vllm_runner):
+    """Changing an excluded slice must not change model output."""
+    model = "Qwen/Qwen3.5-0.8B"
+    rank = 8
+    generator = torch.Generator().manual_seed(76798)
+    weights = {}
+    for layer in (0, 3):
+        for name in ("gate_proj", "up_proj"):
+            prefix = f"base_model.model.model.language_model.layers.{layer}.mlp.{name}"
+            weights[f"{prefix}.lora_A.weight"] = (
+                torch.randn(rank, 1024, generator=generator) * 0.1
+            )
+            weights[f"{prefix}.lora_B.weight"] = (
+                torch.randn(3584, rank, generator=generator) * 0.2
+            )
+
+    requests = {}
+    for variant in ("masked", "both"):
+        path = tmp_path / variant
+        path.mkdir()
+        (path / "adapter_config.json").write_text(
+            json.dumps(
+                {
+                    "r": rank,
+                    "lora_alpha": rank,
+                    "target_modules": ["gate_proj", "up_proj"],
+                }
+            )
+        )
+        save_file(
+            {
+                k: torch.zeros_like(v)
+                if variant == "masked" and ".up_proj.lora_B." in k
+                else v
+                for k, v in weights.items()
+            },
+            path / "adapter_model.safetensors",
+        )
+        requests[variant] = LoRARequest(variant, len(requests) + 1, str(path))
+
+    with vllm_runner(
+        model,
+        max_model_len=128,
+        max_num_seqs=1,
+        gpu_memory_utilization=0.4,
+        enforce_eager=True,
+        dtype="float16",
+        enable_lora=True,
+        max_lora_rank=rank,
+        max_loras=1,
+        lora_target_modules=["gate_proj"],
+        enable_prefix_caching=False,
+        limit_mm_per_prompt={"image": 0, "video": 0},
+    ) as runner:
+
+        def generate(request):
+            output = runner.llm.generate(
+                ["The capital of France is"],
+                SamplingParams(temperature=0, max_tokens=1, logprobs=20),
+                lora_request=request,
+                use_tqdm=False,
+            )[0].outputs[0]
+            return output.token_ids, {
+                k: v.logprob for k, v in output.logprobs[0].items()
+            }
+
+        base = generate(None)
+        masked = generate(requests["masked"])
+        both = generate(requests["both"])
+
+    assert base != masked  # The selected gate_proj must remain active.
+    assert masked == both
