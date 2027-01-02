@@ -6,6 +6,7 @@ import threading
 import pytest
 import torch
 from torch import nn
+from torch.cuda import current_stream
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import (
@@ -24,7 +25,6 @@ from vllm.model_executor.models.qwen3_vl import (
 )
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
-from vllm.utils.torch_utils import current_stream
 from vllm.v1.worker.ubatching import make_ubatch_contexts
 
 

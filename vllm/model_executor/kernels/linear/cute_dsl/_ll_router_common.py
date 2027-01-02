@@ -47,7 +47,7 @@ def current_cuda_stream():
     _, CUstream = cute_context()
     from vllm.utils.torch_utils import current_stream
 
-    return CUstream(current_stream().cuda_stream)
+    return CUstream(current_stream().native_handle)
 
 
 def use_pdl() -> bool:

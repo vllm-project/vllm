@@ -7,8 +7,6 @@ from typing import Any
 
 import torch
 
-from vllm.utils.torch_utils import stream_context
-
 
 class EventType(Enum):
     Main = 0
@@ -77,7 +75,7 @@ def run_on_aux_stream(
     keeps running and must call `done_event.wait()` before using the result.
     """
     start_event.record()
-    with stream_context(aux_stream):
+    with aux_stream:
         start_event.wait()
         result = fn()
         done_event.record()

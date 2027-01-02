@@ -3,10 +3,10 @@
 import threading
 
 import torch
+from torch.cuda import current_stream
 
 from vllm import forward_context
 from vllm.forward_context import ForwardContext
-from vllm.utils.torch_utils import current_stream
 
 _THREAD_ID_TO_CONTEXT: dict = {}
 # Here we hardcode the number of microbatches to 2 for default.

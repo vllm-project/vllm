@@ -391,7 +391,7 @@ def gated_delta_net_prefill_cudnn_in_pool(
         assert state_checkpoints is not None
         variant_pack[tensors["state_checkpoints"]] = state_checkpoints
     workspace = torch.empty(workspace_size, dtype=torch.uint8, device=q.device)
-    handle = get_handle(q.device, current_stream())
+    handle = get_handle(q.device, current_stream().native_handle)
     execute_graph(graph, variant_pack, workspace, handle)
     return output
 

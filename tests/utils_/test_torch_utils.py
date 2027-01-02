@@ -135,7 +135,18 @@ def test_common_broadcastable_dtype(dtypes, expected_result):
     assert common_broadcastable_dtype(dtypes) == expected_result
 
 
-def _test_stream_thread(main_expected_stream: torch.cuda.Stream):
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_current_stream_follows_native_stream_changes():
+    main = current_stream()
+    side = torch.cuda.Stream()
+    with side:
+        assert current_stream().native_handle == side.native_handle
+        torch.accelerator.set_stream(main)
+        assert current_stream().native_handle == main.native_handle
+    assert current_stream().native_handle == main.native_handle
+
+
+def _test_stream_thread(main_expected_stream: torch.Stream):
     import threading
 
     child_stream = torch.cuda.Stream()
@@ -157,7 +168,7 @@ def _test_stream_thread(main_expected_stream: torch.cuda.Stream):
 
         main_current_stream = current_stream()
 
-        assert main_current_stream != child_stream, (
+        assert main_current_stream.native_handle != child_stream.native_handle, (
             "Main thread's current_stream was contaminated by child thread"
         )
         assert main_current_stream == main_expected_stream, (
@@ -177,18 +188,9 @@ def test_current_stream_multithread():
     if not torch.cuda.is_available():
         pytest.skip("CUDA not available")
 
-    main_dedicated_stream = current_stream()
-
-    assert main_dedicated_stream.cuda_stream != 0, (
-        "ROCm/CUDA should create a dedicated stream, not use default stream (0x0)"
-    )
-
-    main_stream_again = current_stream()
-    assert main_stream_again == main_dedicated_stream, (
-        "Multiple calls to current_stream should return the same dedicated stream"
-    )
-
-    _test_stream_thread(main_dedicated_stream)
+    with torch.cuda.Stream() as main:
+        assert current_stream().native_handle == main.native_handle
+        _test_stream_thread(current_stream())
 
 
 @pytest.fixture

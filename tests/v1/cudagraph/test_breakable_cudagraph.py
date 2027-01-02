@@ -112,19 +112,10 @@ def cuda_capture_stream():
     """
     if not HAS_DEVICE_GRAPH:
         pytest.skip("CUDA or XPU graph required")
-    from vllm.utils.torch_utils import _current_stream_tls
-
-    prev_stream = getattr(_current_stream_tls, "value", None)
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         yield stream
     torch.cuda.current_stream().wait_stream(stream)
-    # Exiting torch.cuda.stream() records the default stream in vllm's
-    # patched set_stream cache. A later CUDAGraphWrapper capture in the same
-    # process would then run on the default stream, which cannot capture
-    # (this broke test_cudagraph_dispatch.py when run in-process after this
-    # file). Restore the pre-fixture value so this module leaves no trace.
-    _current_stream_tls.value = prev_stream
 
 
 # ---------------------------------------------------------------------------

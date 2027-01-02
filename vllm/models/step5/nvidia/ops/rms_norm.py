@@ -225,6 +225,6 @@ def rms_norm(
         Int32(rows),
         Float32(eps),
         Float32(weight_bias),
-        CUstream(current_stream().cuda_stream),
+        CUstream(current_stream().native_handle),
     )
     return out

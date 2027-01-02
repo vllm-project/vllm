@@ -713,7 +713,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.reset_mm_cache()
 
     @functools.cached_property
-    def main_stream(self) -> torch.cuda.Stream:
+    def main_stream(self) -> torch.Stream:
         return current_stream()
 
     def get_encoder_timing_stats(self) -> dict[str, dict[str, float | int]]:
