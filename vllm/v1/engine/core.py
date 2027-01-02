@@ -2284,6 +2284,11 @@ class EngineCoreProc(EngineCore):
                 if self.vllm_config.lora_config is not None
                 else 0
             ),
+            prompt_embeds_size=(
+                self.vllm_config.model_config.get_inputs_embeds_size()
+                if self.vllm_config.model_config.enable_prompt_embeds
+                else None
+            ),
             kv_events_config=self.scheduler.get_kv_event_publisher_config(),
             weight_transfer_backend=(
                 self.vllm_config.weight_transfer_config.backend
