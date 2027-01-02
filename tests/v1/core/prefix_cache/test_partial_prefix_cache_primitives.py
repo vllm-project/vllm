@@ -194,6 +194,61 @@ def test_cache_partial_block_kv_cache_events():
     assert removed_event.group_idx == kv_cache_group_id
 
 
+@pytest.mark.parametrize(
+    ("publish_alias", "promote"), [(False, False), (False, True), (True, False)]
+)
+def test_local_partial_hash_publication_survives_cow(publish_alias, promote):
+    pool = BlockPool(
+        num_gpu_blocks=3,
+        enable_caching=True,
+        hash_block_size=2,
+        enable_kv_cache_events=True,
+    )
+    source, dest = pool.get_new_blocks(2)
+    req = make_request("0", list(range(6)), 2, sha256)
+    full_args = dict(request=req, kv_cache_group_id=0, block_size=6)
+    pool.cache_partial_block(**full_args, block=source, num_tokens=4)
+    pool.cache_partial_block(
+        **full_args, block=source, num_tokens=2, publish_event=False
+    )
+    (stored,) = pool.take_events()
+    assert isinstance(stored, BlockStored)
+    alias = boundary_hash(req, 2, 2)
+    alias_event_hash = kv_cache_utils.maybe_convert_block_hash(alias)
+
+    pool.move_block_hashes(source, dest)
+    assert pool.get_cached_block(alias, [0]) == [dest]
+    assert pool.take_events() == []
+    expected_removed = set(stored.block_hashes)
+    if publish_alias:
+        pool.cache_partial_block(**full_args, block=dest, num_tokens=2)
+        (published,) = pool.take_events()
+        assert isinstance(published, BlockStored)
+        assert published.block_hashes == [alias_event_hash]
+        pool.cache_partial_block(
+            **full_args, block=dest, num_tokens=2, publish_event=False
+        )
+        pool.cache_partial_block(**full_args, block=dest, num_tokens=2)
+        assert pool.take_events() == []
+        expected_removed.add(alias_event_hash)
+
+    if promote:
+        pool.cache_full_blocks(
+            **full_args, blocks=[dest], num_cached_blocks=0, num_full_blocks=1
+        )
+    else:
+        pool.evict_blocks({dest.block_id})
+    removed = [
+        block_hash
+        for event in pool.take_events()
+        if isinstance(event, BlockRemoved)
+        for block_hash in event.block_hashes
+    ]
+    assert len(removed) == len(expected_removed)
+    assert set(removed) == expected_removed
+    assert pool.get_cached_block(alias, [0]) is None
+
+
 def test_cache_partial_block_event_keeps_every_mm_feature():
     """The event window can reach into more than one multimodal feature.
 

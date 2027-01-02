@@ -169,10 +169,11 @@ def test_sibling_resumes_from_the_observed_junction():
     )
 
 
-def test_sibling_resumes_below_the_block_grid_when_the_prefix_ends_early():
-    """An early prefix end reuses the latest materialized shared block."""
+@pytest.mark.parametrize(("enabled", "resume"), [(False, 16), (True, 20)])
+def test_sibling_resumes_when_the_prefix_ends_early(enabled, resume):
+    """One token of lookahead rules out the hash at the 24-token fork."""
     block_size, hash_block_size = 16, 4
-    manager = _manager(block_size, hash_block_size)
+    manager = _manager(block_size, hash_block_size, shared_prefix_checkpoint=enabled)
     stub = _stub(manager, block_size, hash_block_size)
 
     shared = 24
@@ -192,11 +193,39 @@ def test_sibling_resumes_below_the_block_grid_when_the_prefix_ends_early():
         sha256,
         num_hash_lookahead_tokens=manager.block_pool.num_hash_lookahead_tokens,
     )
-    _prefill(manager, stub, follower)
+    ends = _prefill(manager, stub, follower)
+    assert ends[0] == resume
 
-    resume = shared // block_size * block_size
     hit = _sibling_hit(manager, shared, [-3] * 16, hash_block_size)
     assert hit == resume, f"expected the resume point at {resume}, got {hit}"
+
+
+@pytest.mark.parametrize("num_output_tokens", [8, 700])
+def test_sibling_hit_survives_prompt_block_promotion(num_output_tokens):
+    """Only the longer decode fills the block containing the prompt tail."""
+    block_size, hash_block_size, shared = 2048, 64, 1000
+    manager = _manager(block_size, hash_block_size)
+    stub = _stub(manager, block_size, hash_block_size)
+    for i in range(2):
+        request = make_request(
+            f"r{i}",
+            PREFIX[:shared] + [50_000 + i] * 500,
+            hash_block_size,
+            sha256,
+            num_hash_lookahead_tokens=manager.block_pool.num_hash_lookahead_tokens,
+        )
+        assert manager.get_computed_blocks(request)[1] == 0
+        _prefill(manager, stub, request)
+        for token in range(num_output_tokens):
+            request.append_output_token_ids(60_000 + token)
+            assert manager.allocate_slots(request, 1) is not None
+            request.num_computed_tokens += 1
+            _, retained = manager.take_kv_cache_block_copies()
+            manager.block_pool.free_blocks(retained)
+            manager.new_step_starts()
+        manager.free(request)
+
+    assert _sibling_hit(manager, shared, [50_002] * 500, hash_block_size) == 960
 
 
 def test_mamba_prefix_cache_respects_lookahead():
