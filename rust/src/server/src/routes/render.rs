@@ -20,7 +20,6 @@ use vllm_llm::MmInputs;
 use vllm_metrics::RenderRequestType;
 use vllm_text::{PreparedTextRequest, TextRequest};
 
-use crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES;
 use crate::error::{ApiError, bail_invalid_request, chat_request_error, text_request_error};
 use crate::middleware::request_body_layer;
 use crate::render::{RenderContext, RenderState};
@@ -41,7 +40,10 @@ use crate::routes::openai::{
 };
 use crate::utils::{Json, resolve_request_context, unix_timestamp};
 
-pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
+pub(crate) fn build_router(
+    state: Arc<RenderState>,
+    request_body_limit_bytes: Option<usize>,
+) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/health_generate", get(health_generate))
@@ -62,7 +64,7 @@ pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
             post(render_responses::<RenderState>),
         )
         .with_state(state)
-        .layer(request_body_layer(Some(DEFAULT_REQUEST_BODY_LIMIT_BYTES)))
+        .layer(request_body_layer(request_body_limit_bytes))
         .layer(from_fn(crate::middleware::track_http_metrics))
 }
 

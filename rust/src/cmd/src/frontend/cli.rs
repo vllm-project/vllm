@@ -14,6 +14,7 @@ mod logging;
 mod media;
 mod mm_cache;
 mod model;
+mod request_body;
 mod ssl;
 mod unsupported;
 
@@ -48,10 +49,9 @@ use vllm_mm_cache::MmCacheConfig;
 use vllm_server::{
     AccessLogConfig, ApiServerOptions, ChatTemplateContentFormatOption, CoordinatorMode,
     CorsConfig, DEFAULT_KEEP_ALIVE_TIMEOUT, DEFAULT_MAX_COMPLETION_PROMPTS,
-    DEFAULT_MAX_N_SEQUENCES, DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy,
-    EngineCoreConfig, FingerprintMode, HttpListenerMode, LlmSource, LoraModulePath,
-    OutputLogConfig, OutputLogging, ParserSelection, ReasoningEffort, RenderConfig,
-    RendererSelection, Server, ServerConfig,
+    DEFAULT_MAX_N_SEQUENCES, DecisionsReadStrategy, EngineCoreConfig, FingerprintMode,
+    HttpListenerMode, LlmSource, LoraModulePath, OutputLogConfig, OutputLogging, ParserSelection,
+    ReasoningEffort, RenderConfig, RendererSelection, Server, ServerConfig,
 };
 use vllm_text::backend::hf::{HfOverrides, ModelFileSources};
 use vllm_tracing::{LogFormatter, LogLevel, LogStream};
@@ -64,6 +64,7 @@ use crate::frontend::cli::logging::LoggingArgs;
 use crate::frontend::cli::media::MediaArgs;
 use crate::frontend::cli::mm_cache::MmProcessorCacheArgs;
 use crate::frontend::cli::model::ModelArgs;
+use crate::frontend::cli::request_body::RequestBodyArgs;
 use crate::frontend::cli::ssl::SslArgs;
 use crate::frontend::cli::unsupported::{AtMost, Fixed, UnsupportedArgs};
 
@@ -264,6 +265,9 @@ pub struct RenderArgs {
     /// server fetches media too.
     #[command(flatten)]
     pub media: MediaArgs,
+    /// The request size limit.
+    #[command(flatten)]
+    request_body: RequestBodyArgs,
     /// TLS options for HTTPS/mTLS.
     #[command(flatten)]
     ssl: SslArgs,
@@ -314,6 +318,7 @@ impl RenderArgs {
             mm_processor_kwargs: self.mm_processor_kwargs,
             media_access: self.media.media_access(),
             media_concurrency: self.media.media_concurrency(),
+            request_body_limit_bytes: self.request_body.limit_bytes(),
             tls,
         }
     }
@@ -697,18 +702,10 @@ pub struct ServerArgs {
     #[serde(default)]
     pub keep_alive_on_engine_death: bool,
 
-    /// Maximum size in bytes of an HTTP request body and of a gRPC request
-    /// message (default 32 MiB); `0` removes the limit, like the Python
-    /// frontend, which has none. It is set only through
-    /// `VLLM_HTTP_MAX_REQUEST_BODY_SIZE`.
-    #[arg(
-        long,
-        hide = true,
-        env = "VLLM_HTTP_MAX_REQUEST_BODY_SIZE",
-        value_parser = parse_byte_count
-    )]
-    #[serde(default)]
-    pub http_max_request_body_size: Option<usize>,
+    /// The request size limit.
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub request_body: RequestBodyArgs,
 
     /// Accept any requested model name, served by the base model unless it
     /// names a loaded LoRA adapter. Replaces the deprecated
@@ -1044,11 +1041,7 @@ impl ServerArgs {
             server_dev_mode: self.server_dev_mode,
             sse_keep_alive_interval: (self.sse_keep_alive_interval > 0)
                 .then(|| Duration::from_secs(self.sse_keep_alive_interval)),
-            request_body_limit_bytes: match self.http_max_request_body_size {
-                None => Some(DEFAULT_REQUEST_BODY_LIMIT_BYTES),
-                Some(0) => None,
-                Some(limit) => Some(limit),
-            },
+            request_body_limit_bytes: self.request_body.limit_bytes(),
             max_n_sequences: self.max_n_sequences.unwrap_or(DEFAULT_MAX_N_SEQUENCES),
             max_completion_prompts: self
                 .max_completion_prompts
@@ -1206,11 +1199,6 @@ fn parse_int_flag(value: &str) -> Result<bool, String> {
 /// `value.strip().lower() in ("1", "true")`; any other value is `false`.
 fn parse_truthy_flag(value: &str) -> Result<bool, String> {
     Ok(matches!(value.trim().to_lowercase().as_str(), "1" | "true"))
-}
-
-/// Parse a byte count environment variable as a non-negative decimal integer.
-fn parse_byte_count(value: &str) -> Result<usize, String> {
-    value.trim().parse().map_err(|_| format!("`{value}` is not a number of bytes"))
 }
 
 /// Deserialize JSON, naming the path of a failing field, such as `formatter`
