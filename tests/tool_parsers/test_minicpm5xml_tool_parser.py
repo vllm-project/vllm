@@ -173,7 +173,7 @@ def test_single_call_with_surrounding_text(parser: ToolParser) -> None:
             )
         ],
     )
-    assert out.content is None
+    assert out.content == "Intro before.\n\nOutro after."
 
 
 def test_cdata_multiline(parser: ToolParser) -> None:
@@ -459,7 +459,44 @@ def test_multiple_calls_interleaved_text(parser: ToolParser) -> None:
     args1 = json.loads(out.tool_calls[1].function.arguments)
     assert args1["nums"] == [7, 8, 9]
     assert args1["exact"] is False
-    assert out.content is None
+    assert out.content == "Head\n\nTXT\n\nTail"
+
+
+def test_surrounding_text_matches_streaming(parser: ToolParser) -> None:
+    """Streaming cannot retract the text around a tool call, so both paths
+    must report it."""
+    request = make_request(make_tools_weather())
+    text = (
+        "Intro before.\n"
+        '<function name="get_weather">'
+        '<param name="city">上海</param>'
+        '<param name="date">2024-06-27</param>'
+        "</function>\n"
+        "Outro after.\n"
+    )
+    non_streamed = parser.extract_tool_calls(text, request)
+    streamed = run_tool_extraction_streaming(parser, list(text), request)
+
+    assert non_streamed.content == (streamed.other_content or "").strip()
+    assert_tool_calls(non_streamed.tool_calls, streamed.tool_calls)
+
+
+def test_rejected_block_survives_a_valid_call(parser: ToolParser) -> None:
+    """A block that fails validation stays visible next to an accepted call."""
+    request = make_request(make_tools_weather())
+    text = (
+        '<function name="get_weather">'
+        '<param name="city">Paris</param>'
+        "</function>\n"
+        '<function name="get_weather">'
+        '<param name="date">2024-06-27</param>'
+        "</function>\n"
+    )
+    out = parser.extract_tool_calls(text, request)
+
+    assert len(out.tool_calls) == 1
+    assert json.loads(out.tool_calls[0].function.arguments) == {"city": "Paris"}
+    assert "2024-06-27" in (out.content or "")
 
 
 def test_incomplete_missing_function_end(parser: ToolParser) -> None:
