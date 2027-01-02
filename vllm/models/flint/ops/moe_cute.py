@@ -122,6 +122,7 @@ def grouped_moe(
         permuted_idx_to_expanded_idx=None,
         token_final_scales=None,
         enable_pdl=True,
+        swap_ab=False,
     )
     lmod._run_grouped_gemm(
         weight=w1,
