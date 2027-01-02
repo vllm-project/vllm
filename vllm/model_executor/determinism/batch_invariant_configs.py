@@ -1501,6 +1501,7 @@ _BATCH_INVARIANT_MOE_CONFIGS: dict[
     ),
     # Qwen3-30B-A3B (bf16), TP=1
     ("blackwell", None, None, 128, 768, 2048): _MoEConfig(64, 128, 64, 4, 3),
+    ("ampere", None, None, 128, 768, 2048): _MoEConfig(64, 128, 64, 4, 4),
     # Qwen3-30B-A3B-FP8, TP=1
     ("blackwell", "fp8_w8a8", (128, 128), 128, 768, 2048): _MoEConfig(
         64, 128, 128, 4, 4
@@ -1529,6 +1530,8 @@ def _get_tuned_matmul_arch_family(capability: DeviceCapability | None) -> str | 
         return "hopper"
     if capability.major == 8 and capability.minor == 9:
         return "ada"
+    if capability.major == 8 and capability.minor == 0:
+        return "ampere"
     return None
 
 
