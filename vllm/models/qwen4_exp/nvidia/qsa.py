@@ -663,6 +663,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.kv_sharing_target_layer_name = None
         self.kv_cache = torch.tensor([])
         set_default_quant_scales(self, register_buffer=True)
+        self._loaded_kv_scales: set[str] = set()
 
         index_group = build_qsa_hisparse_index_group(
             vllm_config,
@@ -760,6 +761,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         static_context[self.layer_name] = self
 
     def process_weights_after_loading(self) -> None:
+        # The FP8 mapper loads a legacy kv_scale as K only. Remember the
+        # checkpoint's scale names across reloads: a reused plan writes
+        # directly to the buffers without calling load_weights again.
+        if self._loaded_kv_scales == {"_k_scale"}:
+            self._v_scale.copy_(self._k_scale)
         self._k_scale_float = self._k_scale.item()
         self._v_scale_float = self._v_scale.item()
 
@@ -771,7 +777,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     "indexer.index_qk_proj.": ("qkv_proj.", 3),
                 }
             )
-        return AutoWeightsLoader(self).load_weights(weights, mapper=mapper)
+        loaded = AutoWeightsLoader(self).load_weights(weights, mapper=mapper)
+        if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
+            self._loaded_kv_scales.update(loaded & {"_k_scale", "_v_scale"})
+        return loaded
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return self.attn_backend

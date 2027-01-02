@@ -148,6 +148,103 @@ def test_qsa_hisparse_starts_with_automatic_cache_layout(
         assert len(result.outputs[0].token_ids) == 2
 
 
+@pytest.fixture
+def qsa_fp8_config():
+    from transformers import Qwen4ExpTextConfig
+
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config import CacheConfig, LoadConfig
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+
+    return create_test_vllm_config(
+        Qwen4ExpTextConfig(
+            **_TINY_QSA_TEXT_CONFIG,
+            architectures=["Qwen4ExpForCausalLM"],
+            vocab_size=128,
+            num_hidden_layers=1,
+            layer_types=["indexed_attention"],
+            moe_intermediate_size=64,
+            shared_expert_intermediate_size=64,
+            hc_lowrank=28,
+            ple_layer_ids=[],
+        ),
+        cache_config=CacheConfig(cache_dtype="fp8_e4m3"),
+        load_config=LoadConfig(load_format="dummy"),
+        quant_config=Fp8Config(),
+    )
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize(
+    ("scales", "expected"),
+    [
+        ({}, (1.0, 1.0)),
+        ({"kv_scale": 0.25}, (0.25, 0.25)),
+        ({"v_scale": 1.0, "k_scale": 0.5}, (0.5, 1.0)),
+        ({"v_scale": 1.0, "kv_scale": 0.5}, (0.5, 1.0)),
+    ],
+)
+def test_qsa_fp8_checkpoint_scales(dist_init, qsa_fp8_config, scales, expected):
+    """Legacy FP8 scales are shared, but an explicit V scale of 1 is valid."""
+    from vllm.config import set_current_vllm_config
+
+    with set_current_vllm_config(qsa_fp8_config), torch.device("cuda"):
+        model = _qwen4_exp_model.Qwen4ExpForCausalLM(vllm_config=qsa_fp8_config)
+
+    # The loader can visit a layer multiple times for noncontiguous weights.
+    for name, value in scales.items():
+        key = f"model.language_model.layers.0.self_attn.{name}"
+        model.load_weights([(key, torch.tensor(value))])
+    attn = model.model.layers[0].self_attn
+    attn.process_weights_after_loading()
+    assert (attn._k_scale.item(), attn._v_scale.item()) == expected
+    assert (attn._k_scale_float, attn._v_scale_float) == expected
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize("shared", [True, False])
+@torch.no_grad()
+def test_qsa_fp8_checkpoint_scales_replay(
+    dist_init, qsa_fp8_config, monkeypatch, shared
+):
+    """Replaying a load plan must preserve the checkpoint's scale layout."""
+    from vllm.config import set_current_vllm_config
+    from vllm.distributed.weight_transfer.base import ParamMeta
+    from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
+    from vllm.model_executor.model_loader.reload import (
+        finish_reload,
+        load_planned,
+        plan_loads,
+        start_reload,
+    )
+
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
+    cfg = qsa_fp8_config
+    prefix = "model.language_model.layers.0.self_attn."
+    k_name = prefix + ("kv_scale" if shared else "k_scale")
+    v_name = prefix + "v_scale"
+    metadata = [ParamMeta(k_name, torch.float32, ())]
+    if not shared:
+        metadata.append(ParamMeta(v_name, torch.float32, ()))
+    with set_current_vllm_config(cfg):
+        model = DummyModelLoader(cfg.load_config).load_model(cfg, cfg.model_config)
+        attn = model.model.layers[0].self_attn
+        plan = None
+        for k, v in [(0.25, 0.75), (0.5, 1.0)]:
+            start_reload(model)
+            if plan is None:
+                plan = plan_loads(model, metadata)
+                assert all(plan.get_dest(m.name) for m in metadata)
+            weights = [(k_name, torch.tensor(k))]
+            if not shared:
+                weights.append((v_name, torch.tensor(v)))
+            load_planned(model, plan, weights)
+            finish_reload(model, cfg.model_config, torch.device("cuda"))
+            expected = (k, k if shared else v)
+            assert (attn._k_scale.item(), attn._v_scale.item()) == expected
+            assert (attn._k_scale_float, attn._v_scale_float) == expected
+
+
 @requires_qsa_kernels
 def test_qsa_speculative_ring_divides_hybrid_block(tmp_path, vllm_runner):
     """Hybrid block sizing must preserve the 32-row ring for 16 draft tokens."""
