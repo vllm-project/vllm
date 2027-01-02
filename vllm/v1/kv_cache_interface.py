@@ -8,7 +8,7 @@ from collections.abc import Container, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import IntEnum, StrEnum, unique
 from fractions import Fraction
-from functools import cached_property
+from functools import cached_property, lru_cache
 from itertools import product
 from math import prod
 from typing import TYPE_CHECKING, NamedTuple, Self
@@ -378,30 +378,16 @@ class MultiComponentSpec(KVCacheSpec):
         assert cache.element_size() == 1, "split takes a byte page view"
         num_blocks, _, page_states, _ = cache.shape
         block_stride, head_stride, state_stride, _ = cache.stride()
-        tokens = (
-            page_states * self.tokens_per_state
-            if self.tokens_per_state > 0
-            else self.block_size
-        )
-        # Each component is a dense `[H, N, C]` at its offset in every block,
-        # with its heads and states in the order the page stores its own.
         layout = (
             KVCacheLayout.LBHNC if head_stride >= state_stride else KVCacheLayout.LBNHC
         )
-        views = {}
-        offset = cache.storage_offset()
-        for name, spec in self.components.items():
-            _, heads, states, content = compute_layer_kv_cache_shape_bytes(
-                spec, 1, tokens
+        base = cache.storage_offset()
+        return {
+            name: cache.as_strided((num_blocks, *shape), strides, base + offset)
+            for name, shape, strides, offset in _component_layout(
+                self, page_states, layout, block_stride
             )
-            _, *strides = compute_layout_strides(
-                spec, 1, 1, layout, tokens, (None, block_stride, None, None, None)
-            )
-            views[name] = view = cache.as_strided(
-                (num_blocks, heads, states, content), strides, offset
-            )
-            offset += round_up(view[0].numel(), self.component_alignment)
-        return views
+        }
 
     def slice_for_tp_transfer(self, cache: torch.Tensor) -> dict[str, torch.Tensor]:
         """Each component's views, sliced by its own spec."""
@@ -439,6 +425,32 @@ def group_kernel_blocks(cache: torch.Tensor, num_blocks: int) -> torch.Tensor:
         return cache
     assert cache.shape[0] % num_blocks == 0
     return cache.unflatten(0, (num_blocks, -1))
+
+
+@lru_cache
+def _component_layout(
+    page: MultiComponentSpec, page_states: int, layout: KVCacheLayout, block_stride: int
+) -> tuple[tuple[str, tuple[int, ...], tuple[int, ...], int], ...]:
+    """Reuse per-page geometry across layers without retaining cache tensors."""
+    tokens = (
+        page_states * page.tokens_per_state
+        if page.tokens_per_state > 0
+        else page.block_size
+    )
+    if isinstance(tokens, Fraction):
+        assert tokens.denominator == 1, "A page must span a whole number of tokens."
+        tokens = tokens.numerator
+    # Each component is a dense [H, N, C] in the physical order of its page.
+    parts = []
+    offset = 0
+    for name, spec in page.components.items():
+        shape = compute_layer_kv_cache_shape_bytes(spec, 1, tokens)[1:]
+        strides = compute_layout_strides(
+            spec, 1, 1, layout, tokens, (None, block_stride, None, None, None)
+        )[1:]
+        parts.append((name, shape, strides, offset))
+        offset += round_up(prod(shape), page.component_alignment)
+    return tuple(parts)
 
 
 def compute_layer_kv_cache_shape_bytes(
