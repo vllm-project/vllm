@@ -218,6 +218,226 @@ def test_sampling_mask_preserves_top_k_boundary_ties():
     assert result.to_nested_list() == [expected_token_ids]
 
 
+@pytest.mark.parametrize(
+    ("num_reqs", "vocab_size", "max_num_kept", "rows_per_request"),
+    [
+        # Exercises split-vocab 2D path including _MAX_SPLITS=32 uneven split.
+        (1, 65_537, 64, 1),
+        (1, 131_073, 64, 1),
+        (8, 20_003, 512, 1),
+        (4, 32_771, 16, 4),
+        # Exercises max_num_kept == 0 (bitmask fallback for all non-empty rows).
+        (4, 16_387, 0, 1),
+        # Exercises split/1D threshold boundaries (63, 64, 65, 127, 128, 129).
+        (63, 12_289, 32, 1),
+        (64, 12_289, 32, 1),
+        (65, 12_289, 32, 1),
+        (127, 8_195, 32, 1),
+        (128, 8_195, 32, 1),
+        (129, 8_195, 32, 1),
+        # Exercises 1D fallback path (num_output_rows >= 128) with max_num_kept=0.
+        (130, 8_195, 0, 1),
+        (130, 8_195, 32, 1),
+        # Exercises tiny and zero vocabs around byte and block boundaries.
+        (2, 0, 16, 1),
+        (2, 1, 16, 1),
+        (2, 7, 16, 1),
+        (2, 9, 16, 1),
+        (2, 4_095, 16, 1),
+        (2, 4_096, 16, 1),
+        (2, 4_097, 16, 1),
+        (2, 8_191, 16, 1),
+        (2, 8_193, 16, 1),
+        # Exercises empty batch.
+        (0, 16_384, 32, 1),
+    ],
+)
+def test_sampling_mask_split_and_single_paths_match_reference(
+    num_reqs, vocab_size, max_num_kept, rows_per_request
+):
+    """Both split-vocab and single-block paths must produce identical counts,
+    byte-exact bitmasks, and compact token_ids across edge shapes."""
+    gen = torch.Generator().manual_seed(num_reqs * 31 + vocab_size)
+    num_output_rows = num_reqs * rows_per_request
+    logits = torch.full((num_output_rows, vocab_size), float("-inf"))
+    counts_np = np.zeros(num_reqs, dtype=np.int32)
+    expected_nested = []
+    expected_counts = np.zeros(num_output_rows, dtype=np.int32)
+    expected_prefix = []
+    active_rows: list[int] = []
+
+    for req in range(num_reqs):
+        if rows_per_request > 1:
+            ns = req % (rows_per_request + 1)
+        elif num_reqs == 1:
+            # Always keep single-request tests active so packing/gather run.
+            ns = 1
+        else:
+            ns = int(req % 5 != 0)
+        counts_np[req] = int(ns)
+        for slot in range(int(ns)):
+            row = req * rows_per_request + slot
+            active_rows.append(row)
+            # Mix empty, sparse, dense, NaN, and +inf entries across splits.
+            k = [17, 0, 1, 128, max_num_kept + 7][row % 5]
+            k = min(k, vocab_size)
+            kept = torch.randperm(vocab_size, generator=gen)[:k].sort().values
+            logits[row, kept] = torch.randn(k, generator=gen)
+            if vocab_size >= 4:
+                # Place NaN and +inf at indices not in `kept` to ensure exclusion.
+                non_kept = torch.ones(vocab_size, dtype=torch.bool)
+                non_kept[kept] = False
+                extra = non_kept.nonzero(as_tuple=False).flatten()
+                if len(extra) >= 2:
+                    logits[row, extra[0]] = float("nan")
+                    logits[row, extra[-1]] = float("inf")
+            expected_nested.append(kept.tolist())
+            expected_counts[row] = k
+            expected_prefix.append((row, kept[:max_num_kept].tolist()))
+
+    # For rows_per_request == 1, tolists() emits an entry per output row.
+    if rows_per_request == 1:
+        expected_nested = []
+        for req in range(num_reqs):
+            if counts_np[req] == 0:
+                expected_nested.append([])
+            else:
+                kept = torch.isfinite(logits[req]).nonzero(as_tuple=False).flatten()
+                expected_nested.append(kept.tolist())
+
+    cu_num_logits = torch.arange(
+        0, num_output_rows + 1, rows_per_request, dtype=torch.int32, device=DEVICE_TYPE
+    )
+    tensors = SamplingMaskTensors.from_logits(
+        logits.to(DEVICE_TYPE),
+        cu_num_logits,
+        torch.from_numpy(counts_np).to(DEVICE_TYPE),
+        max_num_kept=max_num_kept,
+        rows_per_request=rows_per_request,
+    )
+    cpu_tensors = tensors.to_cpu_nonblocking()
+    torch.accelerator.synchronize()
+
+    assert cpu_tensors.counts.numpy().tolist() == expected_counts.tolist()
+    for row, prefix in expected_prefix:
+        assert cpu_tensors.token_ids[row, : len(prefix)].tolist() == prefix
+    # Verify exact packed_mask bytes (including zeroed trailing padding bits)
+    # for every active row on both split-vocab and 1D paths.
+    if vocab_size > 0:
+        packed_np = cpu_tensors.packed_mask.numpy()
+        for row in active_rows:
+            ref_bits = torch.isfinite(logits[row]).numpy().astype(np.uint8)
+            ref_packed = np.packbits(ref_bits, bitorder="little")
+            assert np.array_equal(packed_np[row], ref_packed)
+
+    result = (
+        cpu_tensors.tolists()
+        if rows_per_request == 1
+        else cpu_tensors.tolists(counts_np)
+    )
+    assert result.to_nested_list() == expected_nested
+
+
+@pytest.mark.parametrize("num_reqs", [2, 130])
+def test_sampling_mask_noncontiguous_strided_logits(num_reqs):
+    """Verify both split-vocab and 1D paths honor non-unit column stride and bf16."""
+    vocab_size = 16_389
+    base = torch.full(
+        (num_reqs, vocab_size * 2),
+        float("-inf"),
+        dtype=torch.bfloat16,
+        device=DEVICE_TYPE,
+    )
+    strided = base[:, ::2]
+    assert strided.stride(1) == 2
+    expected = []
+    for row in range(num_reqs):
+        ids = [0, 4095, 4096, 8192, vocab_size - 1] if row % 2 == 0 else [7, 12_345]
+        strided[row, ids] = 1.5
+        expected.append(ids)
+
+    tensors = SamplingMaskTensors.from_logits(
+        strided,
+        torch.arange(num_reqs + 1, dtype=torch.int32, device=DEVICE_TYPE),
+        torch.ones(num_reqs, dtype=torch.int32, device=DEVICE_TYPE),
+        max_num_kept=16,
+    )
+    assert tensors.tolists().to_nested_list() == expected
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    ("num_reqs", "vocab_size"),
+    [
+        (4, 32_768),  # split-vocab 2D path (num_splits > 1)
+        (130, 8_195),  # single-block 1D path (num_splits == 1)
+    ],
+)
+def test_sampling_mask_zero_cuda_syncs_and_cudagraph(num_reqs, vocab_size):
+    """Both split-vocab and 1D paths must be sync-free and CUDA-graph safe."""
+    logits = torch.full((num_reqs, vocab_size), float("-inf"), device="cuda")
+    expected_ids = [1, 4095, 4096, vocab_size - 1]
+    logits[:, expected_ids] = 2.0
+    cu = torch.arange(num_reqs + 1, dtype=torch.int32, device="cuda")
+    ns = torch.ones(num_reqs, dtype=torch.int32, device="cuda")
+
+    # Warm up Triton compilation before enabling sync error mode.
+    _ = SamplingMaskTensors.from_logits(logits, cu, ns, max_num_kept=64)
+    torch.accelerator.synchronize()
+
+    prev_mode = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        out = SamplingMaskTensors.from_logits(logits, cu, ns, max_num_kept=64)
+    finally:
+        torch.cuda.set_sync_debug_mode(prev_mode)
+
+    assert out.counts.cpu().tolist() == [len(expected_ids)] * num_reqs
+    assert out.tolists().to_nested_list() == [expected_ids] * num_reqs
+
+    # Capture and replay under CUDA Graphs.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        cg_out = SamplingMaskTensors.from_logits(logits, cu, ns, max_num_kept=64)
+    logits.fill_(float("-inf"))
+    new_ids = [0, 7, 4097]
+    logits[:, new_ids] = 3.0
+    graph.replay()
+    torch.accelerator.synchronize()
+    assert cg_out.tolists().to_nested_list() == [new_ids] * num_reqs
+
+
+def test_sampling_mask_active_all_nonfinite_zeroes_packed_mask():
+    """Active rows with only -inf/+inf/NaN must produce count=0 and zero bitmask."""
+    vocab_size = 16_389
+    logits = torch.full((2, vocab_size), float("-inf"), device=DEVICE_TYPE)
+    logits[0, 3] = float("nan")
+    logits[0, vocab_size - 1] = float("inf")
+    logits[1, 4096] = float("nan")
+    tensors = SamplingMaskTensors.from_logits(
+        logits,
+        torch.tensor([0, 1, 2], dtype=torch.int32, device=DEVICE_TYPE),
+        torch.tensor([1, 1], dtype=torch.int32, device=DEVICE_TYPE),
+        max_num_kept=16,
+    )
+    cpu = tensors.to_cpu_nonblocking()
+    torch.accelerator.synchronize()
+    assert cpu.counts.tolist() == [0, 0]
+    assert np.all(cpu.packed_mask.numpy() == 0)
+    assert cpu.tolists().to_nested_list() == [[], []]
+
+
+def test_sampling_mask_rejects_noncontiguous_metadata():
+    """Non-contiguous cu_num_logits / num_sampled_tokens must fail fast."""
+    logits = torch.zeros((2, 16), device=DEVICE_TYPE)
+    cu = torch.tensor([0, 99, 1, 99, 2, 99], dtype=torch.int32, device=DEVICE_TYPE)
+    ns = torch.tensor([1, 0, 1, 0], dtype=torch.int32, device=DEVICE_TYPE)
+    with pytest.raises(AssertionError, match="cu_num_logits"):
+        SamplingMaskTensors.from_logits(logits, cu[::2], ns[:2], max_num_kept=4)
+    with pytest.raises(AssertionError, match="num_sampled_tokens"):
+        SamplingMaskTensors.from_logits(logits, cu[:3], ns[::2], max_num_kept=4)
+
+
 class TestLogprobsLists(TestCase):
     def setUp(self):
         self.logprobsLists = LogprobsLists(
