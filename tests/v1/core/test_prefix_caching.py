@@ -5220,7 +5220,7 @@ def test_emit_cached_block_events_partial_hit_and_null_blocks():
     hash_block_size = 16
     block_size = 32
     pool = BlockPool(
-        num_gpu_blocks=8,
+        num_gpu_blocks=12,
         enable_caching=True,
         hash_block_size=hash_block_size,
         enable_kv_cache_events=True,
@@ -5298,8 +5298,8 @@ def test_emit_cached_block_events_partial_hit_and_null_blocks():
     assert events[0].token_ids == list(range(32, 48))
     assert events[0].block_size == 16
 
-    # Case 3: full block carrying a secondary partial hash (block_size=64,
-    # hash_block_size=16, block_hash_num_tokens=128, hit at 96 tokens).
+    # Case 3: full block carrying a registered secondary partial alias
+    # (block_size=64, hash_block_size=16, block_hash_num_tokens=128, hit at 96).
     coarse_block_size = 64
     req_full = make_request(
         "req_full_128",
@@ -5315,6 +5315,13 @@ def test_emit_cached_block_events_partial_hit_and_null_blocks():
         num_full_blocks=2,
         block_size=coarse_block_size,
         kv_cache_group_id=1,
+    )
+    pool.cache_partial_block(
+        request=req_full,
+        block=blk1,
+        num_tokens=96,
+        kv_cache_group_id=1,
+        block_size=coarse_block_size,
     )
     pool.take_events()
 
@@ -5351,6 +5358,51 @@ def test_emit_cached_block_events_partial_hit_and_null_blocks():
         )
         assert events[1].token_ids == list(range(80, 96))
         assert events[1].block_size == hash_block_size
+
+    # Case 4: common hit capped by another group (e.g. Mamba at 96 tokens)
+    # where this group only registered full blocks H64 and H128, not H96.
+    # Full reuse reporting must not advertise the unregistered H96 key.
+    req_capped = make_request(
+        "req_capped_128",
+        prompt_token_ids=list(range(1000, 1128)),
+        block_size=hash_block_size,
+        hash_fn=sha256,
+    )
+    blk0_c, blk1_c = pool.get_new_blocks(2)
+    pool.cache_full_blocks(
+        request=req_capped,
+        blocks=[blk0_c, blk1_c],
+        num_cached_blocks=0,
+        num_full_blocks=2,
+        block_size=coarse_block_size,
+        kv_cache_group_id=0,
+    )
+    pool.take_events()
+
+    req_capped_hit = make_request(
+        "req_capped_hit_129",
+        prompt_token_ids=list(range(1000, 1129)),
+        block_size=hash_block_size,
+        hash_fn=sha256,
+    )
+    assert pool.get_cached_block(req_capped_hit.block_hashes[5], [0]) is None
+    pool.emit_cached_block_events(
+        request=req_capped_hit,
+        num_cached_blocks=2,
+        block_size=coarse_block_size,
+        kv_cache_group_id=0,
+        cached_blocks=[blk0_c, blk1_c],
+        num_cached_tokens=96,
+    )
+    events = pool.take_events()
+    assert len(events) == 1
+    assert isinstance(events[0], BlockStored)
+    assert events[0].block_hashes == [
+        kv_cache_utils.maybe_convert_block_hash(req_capped_hit.block_hashes[3])
+    ]
+    assert events[0].parent_block_hash is None
+    assert events[0].token_ids == list(range(1000, 1064))
+    assert events[0].block_size == coarse_block_size
 
 
 def test_emit_cached_block_events_disabled():

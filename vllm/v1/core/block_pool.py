@@ -423,7 +423,9 @@ class BlockPool:
                 ``num_cached_blocks * block_size`` (including hits via a
                 secondary partial hash on a full block), full blocks are
                 bounded by ``num_cached_tokens // block_size`` and any
-                trailing partial hit is emitted at ``num_cached_tokens``.
+                trailing partial hit is emitted at ``num_cached_tokens``
+                only if that partial hash is registered for
+                ``kv_cache_group_id``.
 
         """
         if not self.enable_kv_cache_events or num_cached_blocks == 0:
@@ -486,20 +488,28 @@ class BlockPool:
                 )
                 run_start = run_end
 
-        if partial_num_tokens is not None:
-            num_hash_blocks = partial_num_tokens // self.hash_block_size
-            self.kv_event_queue.append(
-                build_block_stored_event(
-                    request,
-                    self.hash_block_size,
-                    kv_cache_group_id,
-                    num_hash_blocks - 1,
-                    num_hash_blocks,
-                    hash_block_size=self.hash_block_size,
-                    num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
-                    medium=self.medium,
-                )
+        if (
+            partial_num_tokens is not None
+            and partial_num_tokens % self.hash_block_size == 0
+        ):
+            partial_hash = self._get_partial_block_hash(request, partial_num_tokens)
+            partial_key = make_block_hash_with_group_id(
+                partial_hash, kv_cache_group_id
             )
+            if self.cached_block_hash_to_block.get_one_block(partial_key) is not None:
+                num_hash_blocks = partial_num_tokens // self.hash_block_size
+                self.kv_event_queue.append(
+                    build_block_stored_event(
+                        request,
+                        self.hash_block_size,
+                        kv_cache_group_id,
+                        num_hash_blocks - 1,
+                        num_hash_blocks,
+                        hash_block_size=self.hash_block_size,
+                        num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
+                        medium=self.medium,
+                    )
+                )
 
     def cache_partial_block(
         self,
