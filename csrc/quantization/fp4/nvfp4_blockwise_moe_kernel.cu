@@ -80,7 +80,8 @@ __global__ void __get_group_gemm_starts(
          "unexpected problem sizes");
 
   int64_t half_k = static_cast<int64_t>(k / 2);
-  int64_t group_k = static_cast<int64_t>(k / group_size);
+  int64_t group_k = ((k + 4 * group_size - 1) / (4 * group_size)) * 4;
+  int64_t padded_n = ((n + 127) / 128) * 128;
   // Shape of A as uint8/byte = [M, K // 2]
   // Shape of B as uint8/byte = [E, N, K // 2]
   a_offsets[expert_id] = a_base_as_int + expert_offset * half_k;
@@ -88,15 +89,16 @@ __global__ void __get_group_gemm_starts(
   b_offsets[expert_id] = b_base_as_int + expert_id * n * half_k;
   // Shape of C = [M, N]
   out_offsets[expert_id] = out_base_as_int + expert_offset * n;
-  // Shape of a_scale = [sum(sf_sizes), K // group_size]
+  // Shape of a_scale = [sum(sf_sizes), round_up(K // group_size, 4)]
   a_scales_offsets[expert_id] = a_scales_base_as_int + sf_offset * group_k;
 
   assert((reinterpret_cast<uintptr_t>(a_scales_offsets[expert_id]) % 128) ==
              0 &&
          "TMA requires 128-byte alignment");
 
-  // Shape of B scale = [E, N, K // group_size]
-  b_scales_offsets[expert_id] = b_scales_base_as_int + expert_id * n * group_k;
+  // Shape of B scale = [E, round_up(N, 128), round_up(K // group_size, 4)]
+  b_scales_offsets[expert_id] =
+      b_scales_base_as_int + expert_id * padded_n * group_k;
   assert((reinterpret_cast<uintptr_t>(b_scales_offsets[expert_id]) % 128) ==
              0 &&
          "TMA requires 128-byte alignment");
@@ -406,7 +408,7 @@ void run_fp4_blockwise_scaled_group_mm_sm100(
       "Failed to implement GEMM: status=", (int)can_implement_status);
 
   // Run the GEMM
-  auto status = gemm_op.initialize(args, workspace.data_ptr());
+  auto status = gemm_op.initialize(args, workspace.data_ptr(), stream);
   STD_TORCH_CHECK(status == cutlass::Status::kSuccess,
                   "Failed to initialize GEMM: status=", (int)status,
                   " workspace_size=", workspace_size,
@@ -613,7 +615,7 @@ void run_fp4_blockwise_scaled_group_mm_sm120(
       "Failed to implement GEMM: status=", (int)can_implement_status);
 
   // Run the GEMM
-  auto status = gemm_op.initialize(args, workspace.data_ptr());
+  auto status = gemm_op.initialize(args, workspace.data_ptr(), stream);
   STD_TORCH_CHECK(status == cutlass::Status::kSuccess,
                   "Failed to initialize GEMM: status=", (int)status,
                   " workspace_size=", workspace_size,
