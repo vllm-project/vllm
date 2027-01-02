@@ -34,6 +34,7 @@ from tests.kernels.moe.utils import _interleave_gate_up_rows
 from tests.kernels.utils import _assert_deterministic
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm._aiter_ops import is_aiter_found_and_supported
+from vllm.model_executor.layers.fused_moe import modular_kernel as mk
 from vllm.platforms import current_platform
 from vllm.platforms.rocm import get_cdna_version, on_gfx942, on_gfx950, on_gfx1250
 from vllm.utils.torch_utils import set_random_seed
@@ -966,9 +967,8 @@ def test_aiter_mxfp4_w4a16_intermediate_pad_reaching_aiter(
     reason="AITER tkw1 asm MoE is MI300/MI350 only",
 )
 def test_aiter_fp8_channel_tkw1_metadata_token_counts():
-    """Metadata without expert token counts (e.g. DeepEP v2 under CUDA graphs)
-    must reach the tkw1 kernel exactly like no metadata; metadata that carries
-    counts must still be rejected."""
+    """Expert token metadata, with or without counts, must reach the tkw1 kernel
+    exactly like no metadata: AITER never receives the per-expert counts."""
     import vllm.model_executor.layers.fused_moe.modular_kernel as mk
     from tests.kernels.moe.utils import make_dummy_moe_config, make_test_weights
     from vllm._aiter_ops import rocm_aiter_ops
@@ -1054,8 +1054,9 @@ def test_aiter_fp8_channel_tkw1_metadata_token_counts():
         expert_num_tokens=torch.zeros(num_experts, dtype=torch.int32, device="cuda"),
         expert_num_tokens_cpu=None,
     )
-    with pytest.raises(AssertionError, match="num_local_tokens"):
-        run(with_counts)
+    out_with_counts, calls_with_counts = run(with_counts)
+    assert calls_with_counts == 1, "metadata with counts did not reach tkw1"
+    torch.testing.assert_close(out_with_counts, out_no_meta, rtol=1e-2, atol=1e-2)
 
 
 # Enum tests --------------------------------------------------------------
@@ -2351,3 +2352,52 @@ def test_aiter_moe_alignment_rule_holds_across_block_m(intermediate, num_tokens)
         intermediate % alignment == 0
     )
     assert _aiter_accepts_intermediate(padded, num_tokens)
+
+
+@pytest.mark.parametrize("counts", [None, [3, 0, 5, 2]])
+def test_aiter_experts_withholds_per_expert_counts(monkeypatch, counts):
+    """AITER's `num_local_tokens` is a row count, not a per-expert vector."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.fused_moe.experts import rocm_aiter_moe
+
+    seen = {}
+
+    def fake_fused_experts(**kwargs):
+        seen.update(kwargs)
+        return torch.zeros_like(kwargs["hidden_states"])
+
+    monkeypatch.setattr(rocm_aiter_moe, "rocm_aiter_fused_experts", fake_fused_experts)
+    experts = SimpleNamespace(
+        _SUPPORTS_ROUTER_WEIGHT_ON_INPUT=False,
+        _AITER_QUANT_TYPE=None,
+        _extra_fused_moe_kwargs=dict,
+        quant_config=None,
+        moe_config=None,
+    )
+    meta = mk.ExpertTokensMetadata(
+        expert_num_tokens=None if counts is None else torch.tensor(counts),
+        expert_num_tokens_cpu=None,
+    )
+    hidden_states = torch.ones(6, 8)
+
+    rocm_aiter_moe.AiterExperts.apply(
+        experts,
+        output=torch.empty_like(hidden_states),
+        hidden_states=hidden_states,
+        w1=None,
+        w2=None,
+        topk_weights=None,
+        topk_ids=None,
+        activation=None,
+        global_num_experts=4,
+        expert_map=None,
+        a1q_scale=None,
+        a2_scale=None,
+        workspace13=None,
+        workspace2=None,
+        expert_tokens_meta=meta,
+        apply_router_weight_on_input=False,
+    )
+
+    assert seen["num_local_tokens"] is None
