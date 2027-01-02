@@ -37,6 +37,19 @@ struct ExpAccumulator : Fp64Acc16 {
     }
   }
 };
+
+inline vec_op::FP32Vec16 zero_pad_lanes(const vec_op::FP32Vec16& v,
+                                        const vec_op::FP32Vec16& e,
+                                        float pad_sentinel) {
+  const float32x4_t pad = vdupq_n_f32(pad_sentinel);
+  const float32x4_t zero = vdupq_n_f32(0.0f);
+  vec_op::FP32Vec16 out(vec_op::uninit);
+  for (int i = 0; i < 4; ++i) {
+    out.reg.val[i] = vec_op::FP32Vec16::VectorizedT(
+        vbslq_f32(vcgtq_f32(v.reg.val[i], pad), e.reg.val[i], zero));
+  }
+  return out;
+}
 #endif
 
 inline double sum_gt_to_double(const float* buf, int n, float threshold,
@@ -84,18 +97,19 @@ inline void mask_write_below(float* row, int V, float threshold, float fill,
 inline void vec_max_min_with_pad_blend(const float* row, int V,
                                        float pad_sentinel, float& max_l,
                                        float& min_l, int& n_finite, int& i) {
+  const float32x4_t neg_inf =
+      vdupq_n_f32(-std::numeric_limits<float>::infinity());
   const float32x4_t pos_inf =
       vdupq_n_f32(std::numeric_limits<float>::infinity());
   const float32x4_t pad = vdupq_n_f32(pad_sentinel);
-  const float32x4_t first = vdupq_n_f32(row[0]);
-  float32x4_t maxv[4] = {first, first, first, first};
+  float32x4_t maxv[4] = {neg_inf, neg_inf, neg_inf, neg_inf};
   float32x4_t minv[4] = {pos_inf, pos_inf, pos_inf, pos_inf};
   for (; i + 16 <= V; i += 16) {
     for (int r = 0; r < 4; ++r) {
       const float32x4_t x = vld1q_f32(row + i + 4 * r);
       const uint32x4_t fin = vcgtq_f32(x, pad);
       n_finite += (int)vaddvq_u32(vshrq_n_u32(fin, 31));
-      maxv[r] = vmaxq_f32(maxv[r], x);
+      maxv[r] = vmaxq_f32(maxv[r], vbslq_f32(fin, x, neg_inf));
       minv[r] = vminq_f32(minv[r], vbslq_f32(fin, x, pos_inf));
     }
   }

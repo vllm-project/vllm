@@ -1987,3 +1987,119 @@ class TestCpuTopkTopp:
             f"batch_size={batch_size}, vocab_size={vocab_size}.\n"
             f"Max abs diff: {(fused - seq).abs().max().item():.2e}"
         )
+
+    def test_topk_wide_range_inf_and_nan(self):
+        """Top-k/top-p converge accurately across wide dynamic ranges, +inf
+        logits, min-value plateaus, 1-ULP gaps, and NaNs in the SIMD prefix."""
+        from vllm._cpu_ops import (
+            cpu_topk_sampling as _cpu_topk_sampling_op,
+        )
+        from vllm._cpu_ops import (
+            cpu_topk_topp_sampling as _cpu_topk_topp_sampling_op,
+        )
+        from vllm._cpu_ops import (
+            cpu_topp_sampling as _cpu_topp_sampling_op,
+        )
+
+        ninf = float("-inf")
+        pinf = float("inf")
+        qnan = float("nan")
+
+        # 1. Single finite masked logit (-1e9) with normal distribution.
+        row1 = torch.randn(1, 1000, generator=self.generator, dtype=torch.float32) * 3.0
+        row1[0, 0] = -1e9
+        out1 = row1.clone()
+        _cpu_topk_sampling_op(out1, torch.tensor([50], dtype=torch.int32))
+        assert (out1 > ninf).sum().item() == 50
+
+        # 2. Wide bounded range with narrow 1e-6 gap around the k-th rank.
+        row2 = torch.zeros(1, 1000, dtype=torch.float32)
+        row2[0, 949] = 1.0
+        row2[0, 950] = 1.0 + 1e-6
+        row2[0, 951:] = 1000.0
+        out2 = row2.clone()
+        _cpu_topk_sampling_op(out2, torch.tensor([50], dtype=torch.int32))
+        assert (out2 > ninf).sum().item() == 50
+        assert out2[0, 950].item() == row2[0, 950].item()
+        assert out2[0, 949].item() == ninf
+
+        # 3. +inf logits: both n_posinf < k and n_posinf >= k.
+        row3 = torch.arange(100, dtype=torch.float32).unsqueeze(0)
+        row3[0, 0] = pinf
+        out3 = row3.clone()
+        _cpu_topk_sampling_op(out3, torch.tensor([5], dtype=torch.int32))
+        assert (out3 > ninf).sum().item() == 5
+        assert out3[0, 0].item() == pinf
+        assert (out3[0, 96:] > ninf).all()
+
+        row3b = torch.arange(100, dtype=torch.float32).unsqueeze(0)
+        row3b[0, :6] = pinf
+        out3b = row3b.clone()
+        _cpu_topk_sampling_op(out3b, torch.tensor([4], dtype=torch.int32))
+        assert (out3b > ninf).sum().item() == 4
+        assert (out3b[0, :4] == pinf).all()
+
+        # 4. NaN in SIMD prefix must match NaN in scalar tail (never wipe row).
+        row4 = torch.arange(1, 21, dtype=torch.float32).unsqueeze(0)
+        row4[0, 0] = qnan
+        out4 = row4.clone()
+        _cpu_topk_sampling_op(out4, torch.tensor([5], dtype=torch.int32))
+        assert not out4.isnan().any()
+        assert (out4 > ninf).sum().item() == 5
+        assert (out4[0, 15:] > ninf).all()
+
+        # 5. Plateau at minimum finite logit.
+        row5 = torch.ones(1, 20, dtype=torch.float32)
+        row5[0, 19] = 2.0
+        out5 = row5.clone()
+        _cpu_topk_sampling_op(out5, torch.tensor([5], dtype=torch.int32))
+        assert (out5 > ninf).sum().item() == 5
+        assert out5[0, 19].item() == 2.0
+
+        # 6. Distinct logits separated by 1 ULP (< 1e-9) at the k-th boundary.
+        row6 = torch.zeros(1, 100, dtype=torch.float32)
+        row6[0, 10] = 1e-3
+        row6[0, 11] = torch.nextafter(
+            torch.tensor(1e-3, dtype=torch.float32),
+            torch.tensor(1.0, dtype=torch.float32),
+        )
+        row6[0, 12] = 10.0
+        row6[0, 13] = 20.0
+        out6 = row6.clone()
+        _cpu_topk_sampling_op(out6, torch.tensor([3], dtype=torch.int32))
+        assert (out6 > ninf).sum().item() == 3
+        assert out6[0, 11].item() == row6[0, 11].item()
+        assert out6[0, 10].item() == ninf
+
+        # 7. Top-p ignores NaN in SIMD prefix rather than poisoning softmax sum.
+        # softmax(arange(2, 21))[-1] ~= 0.632 > 0.5, so only index 19 is kept.
+        row7 = torch.arange(1, 21, dtype=torch.float32).unsqueeze(0)
+        row7[0, 0] = qnan
+        out7 = row7.clone()
+        _cpu_topp_sampling_op(out7, torch.tensor([0.5], dtype=torch.float32))
+        assert not out7.isnan().any()
+        assert (out7 > ninf).sum().item() == 1
+        assert out7[0, 19].item() == 20.0
+        assert out7[0, 0].item() == ninf
+
+        # 8. +inf logits in top-p and fused top-k+top-p (0 < p < 1 and p == 0).
+        row8 = torch.arange(20, dtype=torch.float32).unsqueeze(0)
+        row8[0, :4] = pinf
+        out8_p = row8.clone()
+        _cpu_topp_sampling_op(out8_p, torch.tensor([0.5], dtype=torch.float32))
+        assert (out8_p > ninf).sum().item() == 2
+        assert (out8_p[0, :2] == pinf).all()
+
+        out8_p0 = row8.clone()
+        _cpu_topp_sampling_op(out8_p0, torch.tensor([0.0], dtype=torch.float32))
+        assert (out8_p0 > ninf).sum().item() == 4
+        assert (out8_p0[0, :4] == pinf).all()
+
+        out8_fused = row8.clone()
+        _cpu_topk_topp_sampling_op(
+            out8_fused,
+            torch.tensor([2], dtype=torch.int32),
+            torch.tensor([0.5], dtype=torch.float32),
+        )
+        assert (out8_fused > ninf).sum().item() == 1
+        assert out8_fused[0, 0].item() == pinf
