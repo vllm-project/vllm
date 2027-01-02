@@ -3,7 +3,7 @@
 
 import itertools
 from array import array
-from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, NamedTuple, overload
 
@@ -942,6 +942,23 @@ class KVCacheManager:
         """Release refcounts on GPU blocks by block ID."""
         pool = self.block_pool
         pool.free_blocks(pool.blocks[bid] for bid in block_ids)
+
+    def would_free_any_block(self, release_counts: Mapping[int, int]) -> bool:
+        """Predict whether releasing references would free any GPU block.
+
+        `release_counts` maps physical GPU block IDs to the number of references
+        to drop. A non-null block qualifies only if the count is positive and
+        matches all remaining references. This read-only query ignores
+        out-of-range IDs.
+        """
+        blocks = self.block_pool.blocks
+        for block_id, count in release_counts.items():
+            if count <= 0 or not 0 <= block_id < len(blocks):
+                continue
+            block = blocks[block_id]
+            if not block.is_null and block.ref_cnt == count:
+                return True
+        return False
 
     def deprioritize_block_ids(self, block_ids: Iterable[int]) -> None:
         """Move free cached GPU blocks ahead of normal LRU blocks for eviction."""
