@@ -27,6 +27,7 @@ from vllm.platforms import current_platform
 
 from .cutedsl.host import (
     _checked,
+    layout,
     resolve_kernel,
     stream,
     to_cute,
@@ -402,6 +403,10 @@ def _largest_carveout(compiled, device: int) -> None:
     _checked((cuda.cuFuncSetAttribute(function, carveout, 100)[0],))
 
 
+# Compiled kernels by weight layout, shared by every layer.
+_compiled: dict = {}
+
+
 class SharedExpert:
     """FP8 block-scaled gate_up GEMV, then clamped SwiGLU and the down GEMV."""
 
@@ -419,7 +424,10 @@ class SharedExpert:
             else block_scales(w2_scale, self.n2, self.inter)
         )  # fmt: skip
         self.limit, self.ue8m0 = limit, ue8m0
-        self.compiled: dict = {}
+        weights = (self.w13, self.s13, self.w2, self.s2)
+        self.compiled = _compiled.setdefault(
+            (*(layout(t) for t in weights), limit, ue8m0), {}
+        )
 
     def prepare(self, tokens: list[int]) -> None:
         """Compiles for these token counts before graph capture."""

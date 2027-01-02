@@ -3,6 +3,8 @@
 """The specialized decode's shared expert GEMVs against PyTorch, on FP8 weights
 with UE8M0 block scales in DeepGEMM's packed layout."""
 
+import importlib
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -76,3 +78,38 @@ def test_shared_expert_matches_reference(tokens, ue8m0, tp):
     act = (F.silu(gate.clamp(max=LIMIT)) * up.clamp(-LIMIT, LIMIT)).bfloat16()
     ref = _quant(act, ue8m0) @ dequant(w2, e2).T
     torch.testing.assert_close(out.float(), ref, atol=5e-3 * ref.abs().max(), rtol=0)
+
+
+@pytest.mark.parametrize(
+    "module,cls,inter",
+    [("shared_expert", "SharedExpert", 512), ("dense_mlp", "DenseMlp", 3072)],
+)
+def test_layers_share_compiled_kernels(module, cls, inter, monkeypatch):
+    """Layers of one shape compile once, and each still runs on its own weights."""
+    provider = importlib.import_module(
+        f"vllm.models.glm5next.nvidia.specialized_decode.{module}"
+    )
+    build = getattr(provider, cls)
+    monkeypatch.setattr(provider, "_compiled", {})
+    g = torch.Generator(device="cuda").manual_seed(0)
+    layers = []
+    for _ in range(2):
+        w13, e13 = _weight(g, 2 * inter, HIDDEN)
+        w2, e2 = _weight(g, HIDDEN, inter)
+        scales = _packed(e13, 2 * inter), _packed(e2, HIDDEN)
+        layers.append((w13, scales[0], w2, scales[1], LIMIT, True))
+    x = torch.randn(1, HIDDEN, generator=g, device="cuda").bfloat16()
+    alone = []
+    for layer in layers:
+        provider._compiled.clear()
+        alone.append(build(*layer)(x))
+
+    provider._compiled.clear()
+    first, second = (build(*layer) for layer in layers)
+    assert torch.equal(first(x), alone[0])
+
+    def no_compile(*args, **kwargs):
+        raise AssertionError("the second layer compiled its own kernels")
+
+    monkeypatch.setattr(provider.cute, "compile", no_compile)
+    assert torch.equal(second(x), alone[1])
