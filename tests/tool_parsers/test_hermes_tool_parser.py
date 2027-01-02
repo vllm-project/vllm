@@ -400,6 +400,30 @@ def test_hermes_streaming_invalid_arguments_value_keeps_outer_brace_out(
     assert args == '{"attendees": \u0e51\u0e52}'
 
 
+@pytest.mark.parametrize("stream_interval", [1, 2, 5, 512])
+def test_hermes_streaming_missing_final_tag_with_trailing_text(
+    qwen_tokenizer: TokenizerLike,
+    any_chat_request: ChatCompletionRequest,
+    stream_interval: int,
+) -> None:
+    """Trailing prose after a complete call must stay out of its arguments.
+    Case reported on #65247."""
+    text = (
+        '<tool_call>{"name":"noop","arguments":{}}</tool_call>\n'
+        '<tool_call>{"name":"toggle","arguments":{}}\nnote'
+    )
+    parser = Hermes2ProToolParser(qwen_tokenizer)
+    deltas = _simulate_streaming(
+        qwen_tokenizer, parser, any_chat_request, text, stream_interval
+    )
+    calls = [tc for d in deltas if d.tool_calls for tc in d.tool_calls]
+    assert {tc.index for tc in calls} == {0, 1}
+    for index, name in enumerate(("noop", "toggle")):
+        parts = [get_function_delta(tc) for tc in calls if tc.index == index]
+        assert "".join(part.name or "" for part in parts) == name
+        assert "".join(part.arguments or "" for part in parts) == "{}"
+
+
 @pytest.mark.parametrize("stream_interval", [2, 3, 5])
 def test_hermes_streaming_just_forward_text_with_stream_interval(
     qwen_tokenizer: TokenizerLike,
