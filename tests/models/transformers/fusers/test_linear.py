@@ -24,6 +24,7 @@ from vllm.model_executor.models.transformers.fusers import (
 )
 from vllm.model_executor.models.transformers.fusers.glu import ActAndMulQuant
 from vllm.model_executor.models.transformers.fx_utils import (
+    aliasing_names,
     bypass_existence_guard,
     trace,
 )
@@ -1190,6 +1191,24 @@ def test_qkv_refuses_unsound_rewrites(attn_cls):
     with torch.device("meta"):
         meta = attn_cls()
     assert get_fuser(meta, QKVFuser) is None
+
+
+@pytest.mark.parametrize(
+    "value, aliases",
+    [
+        # Qwen3.5's gated query and OPT's scaled query
+        ("torch.chunk(self.q_proj(x), 2, dim=-1)", False),
+        ("self.q_proj(x) * self.scaling", False),
+        # A view next to a projection, and a module that may return its keyword argument
+        ("(self.q_proj(x), x.view(-1))", True),
+        ("self.mix(self.q_proj(x), residual=x)", True),
+    ],
+)
+def test_only_projection_outputs_are_exempt_from_aliasing(value, aliases):
+    module = nn.Module()
+    module.q_proj, module.mix = nn.Linear(8, 8), nn.Identity()
+    funcdef = ast.parse(f"def forward(self, x):\n    out = {value}").body[0]
+    assert ("out" in aliasing_names(funcdef, {"x"}, module)) == aliases
 
 
 def _guard_funcdef(expr: str) -> tuple[ast.FunctionDef, ast.Attribute]:
