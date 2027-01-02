@@ -88,7 +88,7 @@ class KdaCommit:
     contiguous."""
 
     def __init__(self, heads: int, window: int, align: bool = False):
-        assert 1 <= window <= 8
+        assert 1 <= window <= 16
         self.heads, self.window, self.align = heads, window, align
         self.heads_per_cta = math.gcd(heads, MAX_HEADS_PER_CTA)
 
@@ -115,13 +115,20 @@ class KdaCommit:
         tiles = alloc(smem, cutlass.BFloat16, (2, PAGE), align=128)
         bars = alloc(smem, Uint64, (2,), align=8)
         scaled = alloc(smem, Float32, (Q + 1, K))  # k_t e^{L_n - L_t}; row Q: e^{L_n}
-        scaled_b = alloc(smem, Float32, (Q + 1, K))  # the same for S_m (align)
+        scaled_b = alloc(
+            smem, Float32, (Q + 1, K) if ALIGN else (1, 1)
+        )  # the same for S_m (align)
         norms = alloc(smem, Float32, (4, Q))
         corrections = alloc(smem, Float32, (Q, K))  # u_t of the current head
         kv = cute.make_rmem_tensor((Q,), Float32)
         logs = cute.make_rmem_tensor((Q,), Float32)
+        # Keep coef/coef_b in registers for small windows; at Q > 8 with align,
+        # read scaled_b from shared memory during the fold loop to avoid spills.
+        CACHE_COEF_B: cutlass.Constexpr = ALIGN and Q <= 8
         coef = cute.make_rmem_tensor((Q + 1, KEYS_PER_LANE), Float32)
-        coef_b = cute.make_rmem_tensor((Q + 1, KEYS_PER_LANE), Float32)
+        coef_b = cute.make_rmem_tensor(
+            (Q + 1, KEYS_PER_LANE) if CACHE_COEF_B else (1, 1), Float32
+        )
         kn = cute.make_rmem_tensor((Q,), Float32)
         u = cute.make_rmem_tensor((Q,), Float32)
 
@@ -247,7 +254,7 @@ class KdaCommit:
                 for t in cutlass.range_constexpr(Q + 1):
                     for j in cutlass.range_constexpr(KEYS_PER_LANE):
                         coef[t, j] = scaled[t, col + j]
-                        if cutlass.const_expr(ALIGN):
+                        if cutlass.const_expr(CACHE_COEF_B):
                             coef_b[t, j] = scaled_b[t, col + j]
 
                 # ---- Rows: 16 lanes per row, 8 keys per lane, folded in place. ----
@@ -271,9 +278,14 @@ class KdaCommit:
                                 value = value + u[t] * coef[t, j]
                             pair.append(value)
                             if cutlass.const_expr(ALIGN):
-                                value_b = initial * coef_b[Q, j]
-                                for t in cutlass.range_constexpr(Q):
-                                    value_b = value_b + u[t] * coef_b[t, j]
+                                if cutlass.const_expr(CACHE_COEF_B):
+                                    value_b = initial * coef_b[Q, j]
+                                    for t in cutlass.range_constexpr(Q):
+                                        value_b = value_b + u[t] * coef_b[t, j]
+                                else:
+                                    value_b = initial * scaled_b[Q, col + j]
+                                    for t in cutlass.range_constexpr(Q):
+                                        value_b = value_b + u[t] * scaled_b[t, col + j]
                                 pair_b.append(value_b)
                         out.append(bf16x2(pair[0], pair[1]))
                         if cutlass.const_expr(ALIGN):

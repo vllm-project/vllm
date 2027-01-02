@@ -311,11 +311,11 @@ def test_cute_verify_matches_triton(
     )
 
 
-@pytest.mark.parametrize("window", [2, 8])
+@pytest.mark.parametrize("window", [2, 8, 9, 16])
 @pytest.mark.parametrize("dim_first", [True, False])
 @torch.inference_mode()
 def test_cute_verify_window_sizes(window, dim_first):
-    """1 and 7 speculative tokens (the 1-8 token windows the kernels support)."""
+    """Verify windows across both N=16 (T<=8) and N=32 (T=9 DSpark, T=16 DFlash)."""
     assert _check_verify(window=window, dim_first=dim_first, batch=13, varlen=True)
 
 
@@ -389,7 +389,7 @@ def _layer(pages, records: KDARecoverSSMRecords, heads: int) -> SimpleNamespace:
 
 @pytest.mark.parametrize("heads", [96, 12, 3])
 @pytest.mark.parametrize("batch", [1, 8, 13])
-@pytest.mark.parametrize("window", [2, 5, 8])
+@pytest.mark.parametrize("window", [2, 5, 8, 9, 16])
 @torch.inference_mode()
 def test_cute_state_commit_matches_triton(heads, batch, window, monkeypatch):
     """The CuTe fold of every layer's accepted tokens equals the Triton fold,
@@ -555,7 +555,7 @@ def test_recoverssm_steps_match_stock_spec_decode(heads, monkeypatch):
         context.commit(accepted, rss_slots, query_start)
 
 
-@pytest.mark.parametrize("window", [2, 8])
+@pytest.mark.parametrize("window", [2, 8, 9, 16])
 @torch.inference_mode()
 def test_cute_verify_cuda_graph_replay(window):
     """A captured verify replays with new inputs (every launch, including the
@@ -653,7 +653,7 @@ def test_cute_verify_cuda_graph_replay(window):
         assert int(verify.counter) == 0, replay
 
 
-@pytest.mark.parametrize("window", [2, 5, 8])
+@pytest.mark.parametrize("window", [2, 5, 8, 9, 16])
 @pytest.mark.parametrize("batch", [1, 13])
 @torch.inference_mode()
 def test_cute_state_commit_align_matches_triton(window, batch, monkeypatch):
@@ -665,7 +665,7 @@ def test_cute_state_commit_align_matches_triton(window, batch, monkeypatch):
         lambda: "DS",
     )
     torch.manual_seed(window * 31 + batch)
-    heads, block_size, width = 12, 8, 4
+    heads, block_size, width = 12, max(8, window), 4
     slots = 1 + batch * width
     layers = [
         _layer(

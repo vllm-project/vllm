@@ -49,13 +49,26 @@ from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.primitives imp
 
 K = 128
 THREADS = 128  # one per key channel / value row
-CTAS_PER_SM = 5  # resident CTAs per SM (shared memory bound)
-PROBES = 16  # MMA N: 2 Q <= 16 probe columns, zero padded
-TMEM_COLS = 32  # the smallest allocation; the accumulator uses PROBES columns
+CTAS_PER_SM = 5  # resident CTAs per SM for Q <= 8 (shared memory bound)
+CTAS_PER_SM_WIDE = 4  # resident CTAs per SM for 9 <= Q <= 16 (~56 KB/CTA)
+PROBES = 16  # MMA N for Q <= 8: 2 Q <= 16 probe columns, zero padded
+TMEM_COLS = 32  # the smallest allocation; holds up to 32 probe columns
 A_KGROUP_BYTES = K * 16  # one 8-wide K group of all 128 rows
-# B K groups 272 bytes apart (not 256): the 4 channel groups of a warp's stores land
-# in different banks.
+# B K groups padded by 16 bytes so the 4 channel groups of a warp's stores land
+# in different shared-memory banks.
 B_KGROUP_BYTES = PROBES * 16 + 16
+
+
+def probes_for_window(window: int) -> int:
+    return 16 if window <= 8 else 32
+
+
+def b_kgroup_bytes_for_probes(probes: int) -> int:
+    return probes * 16 + 16
+
+
+def ctas_per_sm(window: int) -> int:
+    return CTAS_PER_SM if window <= 8 else CTAS_PER_SM_WIDE
 
 
 def state_smem_layout():
@@ -64,9 +77,10 @@ def state_smem_layout():
     return cute.make_layout((K, (8, K // 8)), stride=(8, (1, K * 8)))
 
 
-# Instruction descriptor, kind::f16: FP32 accumulator, BF16 A and B, both K-major,
-# N = 16, M = 128.
-IDESC = (1 << 4) | (1 << 7) | (1 << 10) | ((PROBES >> 3) << 17) | ((K >> 4) << 24)
+# Instruction descriptors, kind::f16: FP32 accumulator, BF16 A and B, both K-major,
+# M = 128, N = 16 (Q <= 8) or N = 32 (9 <= Q <= 16).
+IDESC = (1 << 4) | (1 << 7) | (1 << 10) | ((16 >> 3) << 17) | ((K >> 4) << 24)
+IDESC_N32 = (1 << 4) | (1 << 7) | (1 << 10) | ((32 >> 3) << 17) | ((K >> 4) << 24)
 
 
 @asm()
@@ -122,6 +136,13 @@ def umma(d_address, a_desc, b_desc, accumulate):
 
 
 @asm()
+def umma_n32(d_address, a_desc, b_desc, accumulate):
+    code = "{ .reg .pred p; setp.ne.b32 p, $3, 0; "
+    code += f"tcgen05.mma.cta_group::1.kind::f16 [$0], $1, $2, {IDESC_N32}, p; }}"
+    return code, "r,l,l,r", (Uint32(d_address), a_desc, b_desc, Int32(accumulate))
+
+
+@asm()
 def umma_commit(barrier):
     code = "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [$0];"
     return code, "r,~{memory}", (barrier,)
@@ -172,7 +193,7 @@ class KdaTcVerify:
         conv_dim_first: bool = False,
         conv_weight_f32: bool = False,
     ):
-        assert 1 <= window <= 8
+        assert 1 <= window <= 16
         self.heads, self.window, self.conv, self.ctas = heads, window, conv, ctas
         self.conv_dim_first = conv_dim_first
         self.conv_weight_f32 = conv_weight_f32
@@ -228,6 +249,8 @@ class KdaTcVerify:
         counter, lower_bound, null_slot = args[-3], args[-2], args[-1]
         Q: cutlass.Constexpr = self.window
         H: cutlass.Constexpr = self.heads
+        N_PROBES: cutlass.Constexpr = probes_for_window(self.window)
+        B_KGROUP: cutlass.Constexpr = b_kgroup_bytes_for_probes(N_PROBES)
         tid, _, _ = cute.arch.thread_idx()
         cta, _, _ = cute.arch.block_idx()
         ctas, _, _ = cute.arch.grid_dim()
@@ -236,8 +259,8 @@ class KdaTcVerify:
         items = slots.shape[0] * H
         smem = cutlass.utils.SmemAllocator()
         a_tile = alloc(smem, cutlass.BFloat16, (K * K,), align=1024)
-        b_hi = alloc(smem, cutlass.BFloat16, (K // 8 * B_KGROUP_BYTES // 2,), align=128)
-        b_lo = alloc(smem, cutlass.BFloat16, (K // 8 * B_KGROUP_BYTES // 2,), align=128)
+        b_hi = alloc(smem, cutlass.BFloat16, (K // 8 * B_KGROUP // 2,), align=128)
+        b_lo = alloc(smem, cutlass.BFloat16, (K // 8 * B_KGROUP // 2,), align=128)
         coef = alloc(smem, Float32, (2 * Q * Q,))  # c[t * Q + i] then d[...]
         # Coupling pairs: c_it (i < t), then d_it (i <= t), in rounds of 32.
         pairs = [(0, t, i) for t in range(Q) for i in range(t)]
@@ -245,7 +268,7 @@ class KdaTcVerify:
         slot_of = [k * Q * Q + t * Q + i for k, t, i in pairs]
         ROUNDS: cutlass.Constexpr = (len(pairs) + 31) // 32
         partial = alloc(smem, Float32, (ROUNDS, 4, 32))
-        betas = alloc(smem, Float32, (8,))
+        betas = alloc(smem, Float32, (Q,))
         norms = alloc(smem, Float32, (4, 2 * Q))
         mma_done = alloc(smem, cutlass.Int64, (1,), align=8)
         state_full = alloc(smem, cutlass.Int64, (1,), align=8)
@@ -390,7 +413,7 @@ class KdaTcVerify:
             nxt = next_item[0]  # rewritten only after this item's end barrier
             if live:
                 # ---- Probes: B operands (K-major, no swizzle) and the coupling inputs.
-                b_offset = (c // 8) * (B_KGROUP_BYTES // 2) + c % 8
+                b_offset = (c // 8) * (B_KGROUP // 2) + c % 8
                 for t in cutlass.range_constexpr(Q):
                     sq = (norms[0, 2 * t] + norms[1, 2 * t]) + (
                         norms[2, 2 * t] + norms[3, 2 * t]
@@ -409,7 +432,7 @@ class KdaTcVerify:
                     # From here on qv holds r_t, kv holds p_t and logs holds w_t.
                     qv[t], kv[t] = r_t, p_t
                     logs[t] = cute.math.exp(-logs[t]) * k_n
-                for n in cutlass.range_constexpr(2 * Q, PROBES):
+                for n in cutlass.range_constexpr(2 * Q, N_PROBES):
                     b_hi[b_offset + n * 8] = cutlass.BFloat16(0)
                     b_lo[b_offset + n * 8] = cutlass.BFloat16(0)
             # The probes visible to the MMA issuer.
@@ -429,9 +452,16 @@ class KdaTcVerify:
                         )
                         for h, base in enumerate((hi_base, lo_base)):
                             b_desc = smem_desc(
-                                base + kt * 2 * B_KGROUP_BYTES, B_KGROUP_BYTES, 128
+                                base + kt * 2 * B_KGROUP, B_KGROUP, 128
                             )
-                            umma(tmem, a_desc, b_desc, 0 if kt == 0 and h == 0 else 1)
+                            if cutlass.const_expr(N_PROBES == 16):
+                                umma(
+                                    tmem, a_desc, b_desc, 0 if kt == 0 and h == 0 else 1
+                                )
+                            else:
+                                umma_n32(
+                                    tmem, a_desc, b_desc, 0 if kt == 0 and h == 0 else 1
+                                )
                     umma_commit(mma_done.iterator)
                 # The coupling scalars while the tensor cores run: this channel's
                 # products, reduce-scattered over the warp (lane l ends with pair
@@ -470,12 +500,18 @@ class KdaTcVerify:
                                 target = Int32(slot_of[32 * rnd + j])
                         coef[target] = total
             cute.arch.barrier()  # the coupling scalars
-            proj = [Float32(0)] * PROBES
+            proj = [Float32(0)] * N_PROBES
             if live:
                 cute.arch.mbarrier_wait(mma_done.iterator, mma_phase)
                 tc_fence_after()
                 cute.arch.sync_warp()  # tcgen05.ld is warp aligned
-                proj = list(tmem_load_row(tmem + ((warp * 32) << 16)))
+                tmem_addr = tmem + ((warp * 32) << 16)
+                if cutlass.const_expr(N_PROBES == 16):
+                    proj = list(tmem_load_row(tmem_addr))
+                else:
+                    proj = list(tmem_load_row(tmem_addr)) + list(
+                        tmem_load_row(tmem_addr + 16)
+                    )
                 mma_phase = mma_phase ^ 1
             elif valid:
                 if tid == 0:
