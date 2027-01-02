@@ -1028,7 +1028,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         if (
             current_platform.is_device_capability(90)
             and not self.use_sequence_parallel
-            and not vllm_config.model_config.enable_sleep_mode
             and extra_cfg.get("sm90_lamport_all_gather", True)
         ):
             self._init_lamport_all_gather(vllm_config)
