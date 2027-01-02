@@ -31,6 +31,10 @@ from vllm.distributed.weight_transfer.packed_tensor import (
     DEFAULT_PACKED_NUM_BUFFERS,
     dtype_name,
 )
+from vllm.distributed.weight_transfer.stall import (
+    DEFAULT_STALL_TIMEOUT_S,
+    validate_stall_timeout,
+)
 from vllm.platforms import current_platform
 from vllm.utils.nccl import unpinned_nccl_env
 
@@ -117,8 +121,12 @@ class NCCLWeightTransferInitInfo(WeightTransferInitInfo):
     metadata: list[tuple[str, str, list[int]]] | None = None
     """(name, dtype name, shape) of every tensor the trainer sends; required
     with `use_load_plan`."""
+    stall_timeout_s: float = DEFAULT_STALL_TIMEOUT_S
+    """Dense backend only: seconds without transfer progress (a packed buffer
+    slot landing) before `update_weights` raises `WeightTransferStallError`."""
 
     def __post_init__(self) -> None:
+        validate_stall_timeout(self.stall_timeout_s)
         _ = self.nccl_unique_id_bytes
 
     @property
@@ -189,6 +197,7 @@ def build_worker_init_payload(
     packed_num_buffers: int = DEFAULT_PACKED_NUM_BUFFERS,
     use_load_plan: bool = False,
     metadata: list[tuple[str, str, list[int]]] | None = None,
+    stall_timeout_s: float = DEFAULT_STALL_TIMEOUT_S,
 ) -> dict:
     # Workers sit at rank_offset 1, after the single trainer sender rank 0.
     worker_init_info = NCCLWeightTransferInitInfo(
@@ -201,8 +210,13 @@ def build_worker_init_payload(
         packed_num_buffers=packed_num_buffers,
         use_load_plan=use_load_plan,
         metadata=metadata,
+        stall_timeout_s=stall_timeout_s,
     )
-    return worker_init_payload(worker_init_info)
+    payload = worker_init_payload(worker_init_info)
+    if stall_timeout_s == DEFAULT_STALL_TIMEOUT_S:
+        # Keep default payloads readable by servers that predate the field.
+        del payload["stall_timeout_s"]
+    return payload
 
 
 def run_trainer_rendezvous(

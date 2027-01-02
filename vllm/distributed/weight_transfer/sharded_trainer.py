@@ -38,7 +38,6 @@ from vllm.distributed.weight_transfer.packed_tensor import dtype_name
 from vllm.distributed.weight_transfer.sharded_common import (
     DEFAULT_BUFFER_BYTES,
     DEFAULT_NUM_BUFFERS,
-    DEFAULT_STALL_TIMEOUT_S,
     PIECE_ALIGNMENT,
     FlatPiece,
     ServerAPI,
@@ -55,6 +54,7 @@ from vllm.distributed.weight_transfer.sharded_common import (
 from vllm.distributed.weight_transfer.sharded_engine import (
     ShardedWeightTransferUpdateInfo,
 )
+from vllm.distributed.weight_transfer.stall import DEFAULT_STALL_TIMEOUT_S
 from vllm.logger import init_logger
 from vllm.utils.math_utils import round_up
 

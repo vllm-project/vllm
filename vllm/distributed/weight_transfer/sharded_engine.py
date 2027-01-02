@@ -33,7 +33,6 @@ from vllm.distributed.weight_transfer.base import (
 from vllm.distributed.weight_transfer.sharded_common import (
     DEFAULT_BUFFER_BYTES,
     DEFAULT_NUM_BUFFERS,
-    DEFAULT_STALL_TIMEOUT_S,
     PIECE_ALIGNMENT,
     Box,
     FlatPiece,
@@ -47,6 +46,7 @@ from vllm.distributed.weight_transfer.sharded_common import (
     piece_nbytes,
     validate_int,
 )
+from vllm.distributed.weight_transfer.stall import DEFAULT_STALL_TIMEOUT_S
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
