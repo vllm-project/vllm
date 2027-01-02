@@ -3305,7 +3305,7 @@ class LookupKeyClient:
         try:
             self.socket.close(linger=0)
         finally:
-            self.ctx.term()
+            self.ctx.destroy(linger=0)
 
 
 def get_zmq_rpc_path_lookup(vllm_config: VllmConfig) -> str:
