@@ -138,12 +138,17 @@ def test_weights_track_reports_missing_quantized_weights():
     assert not any(n in error for n in ("gptq", "fbgemm", "attn", "online"))
 
 
-def test_weights_track_keeps_unquantized_models_unchanged():
-    # The check is on by default here, so unquantized layers stay exempt.
+def test_weights_track_reports_missing_unquantized_weights():
+    # Unquantized models follow the same per-parameter rules: linear weights
+    # must be loaded, while KV-cache scales remain exempt.
     model = nn.Module()
-    model.score = _layer(_QuantMethod(), weight=(2, 4))
+    model.score = _layer(UnquantizedLinearMethod(), weight=(2, 4))
+    model.attn = _layer(BaseKVCacheMethod(None), k_scale=(), k_zero_point=())
     model.norm = _layer(weight=(4,))
-    assert _track(model, {"norm.weight"}, quantized=False) == ""
+    assert _track(model, {"score.weight", "norm.weight"}, quantized=False) == ""
+    error = _track(model, {"norm.weight"}, quantized=False)
+    assert "score.weight" in error
+    assert "attn" not in error
     assert "norm.weight" in _track(model, set(), quantized=False)
 
 
