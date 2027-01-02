@@ -1200,8 +1200,8 @@ def test_get_num_new_matched_tokens_async_defers_then_reports():
 
 def test_protocol_tags_are_distinct_and_non_empty():
     """Protocol tags must be unique and non-empty to avoid collision."""
-    tags = {protocol.LOOKUP_MSG, protocol.RESET_MSG}
-    assert len(tags) == 2
+    tags = {protocol.LOOKUP_MSG, protocol.LOOKUP_SUFFIX_MSG, protocol.RESET_MSG}
+    assert len(tags) == 3
     for tag in tags:
         assert isinstance(tag, bytes)
         assert len(tag) > 0

@@ -239,15 +239,32 @@ class MooncakeStoreScheduler:
         ):
             return 0, False
 
-        if request.num_tokens < self._lookup_align():
+        align = self._lookup_align()
+        if request.num_tokens < align:
             return 0, False
 
-        lookup_result = self.client.lookup(
-            request.request_id,
-            request.num_tokens,
-            request.block_hashes,
-            non_block=self.lookup_async,
-        )
+        skip_tokens = num_computed_tokens // self._block_size * self._block_size
+        max_usable = ((request.num_tokens - 1) // align) * align
+        if skip_tokens >= max_usable:
+            self.client.discard(request.request_id)
+            return 0, False
+
+        if skip_tokens > 0:
+            lookup_result = self.client.lookup(
+                request.request_id,
+                request.num_tokens,
+                request.block_hashes,
+                non_block=self.lookup_async,
+                skip_tokens=skip_tokens,
+                skip_hashes=skip_tokens // self._hash_block_size,
+            )
+        else:
+            lookup_result = self.client.lookup(
+                request.request_id,
+                request.num_tokens,
+                request.block_hashes,
+                non_block=self.lookup_async,
+            )
         if lookup_result is None:
             # Lookup not ready yet; scheduler will retry on a later step.
             return None, False
