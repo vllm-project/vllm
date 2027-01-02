@@ -1545,6 +1545,7 @@ def finalize_model_weights(
         QuantizeMethodBase,
     )
     from vllm.model_executor.model_loader.utils import device_loading_context
+    from vllm.model_executor.models.utils import StageMissingLayer
 
     seen: set[torch.nn.Module] = set()
 
@@ -1561,6 +1562,10 @@ def finalize_model_weights(
 
     for module in children_first(model):
         if isinstance(module, QuantizeMethodBase):
+            continue
+        # a component this process does not load; attribute lookups on it reach
+        # the module it replaced, whose weights have no data
+        if isinstance(module, StageMissingLayer):
             continue
         hook = getattr(module, "process_weights_after_loading", None)
         if callable(hook):

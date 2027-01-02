@@ -8,17 +8,27 @@ import numpy as np
 import pytest
 import torch
 from PIL import Image as PILImage
+from transformers import Gemma3nConfig
+from transformers.models.gemma3n import modeling_gemma3n as hf_gemma3n
 from transformers.models.gemma4 import Gemma4AudioFeatureExtractor
 
-from vllm.config import ModelConfig
+from vllm.config import ModelConfig, get_current_vllm_config
+from vllm.config.multimodal import MultiModalConfig
+from vllm.config.offload import OffloadConfig, UVAOffloadConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.layers.fusion.mm_input_norm import (
     FusedMMInputNorm,
     build_mm_input_norm,
 )
 from vllm.model_executor.model_loader import get_model_cls
+from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
+from vllm.model_executor.model_loader.reload.inplace import (
+    reload_weights_from_iterator,
+)
+from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.models.gemma3n_mm import (
     Gemma3nForConditionalGeneration,
+    Gemma3nMultimodalEmbedder,
     batch_audio_features,
 )
 from vllm.model_executor.models.gemma4_mm import (
@@ -29,6 +39,7 @@ from vllm.model_executor.models.gemma4_mm import (
     Gemma4ProcessingInfo,
 )
 from vllm.model_executor.models.interfaces import supports_multimodal
+from vllm.model_executor.offloader import create_offloader
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.multimodal.inputs import MultiModalFieldConfig
@@ -779,6 +790,125 @@ def test_encoder_cudagraph_config_respects_max_soft_tokens(mm_processor_kwargs):
 
     config = model.get_encoder_cudagraph_config()
     assert config.capture_axes == ((70, 140, 280, 560),)
+
+
+_no_direct_reload_on_cpu = pytest.mark.skipif(
+    current_platform.is_cpu(),
+    reason="oneDNN linear layers replace their weight parameter after "
+    "loading, which direct reload refuses",
+)
+
+
+@pytest.mark.parametrize(
+    ("reload_mode", "image_limit", "offload"),
+    [
+        pytest.param("direct", 1, False, marks=_no_direct_reload_on_cpu),
+        pytest.param("direct", 0, False, marks=_no_direct_reload_on_cpu),
+        ("layerwise", 1, False),
+        ("layerwise", 0, False),
+        # Direct reload does not support offloaded weights.
+        pytest.param(
+            "layerwise",
+            1,
+            True,
+            marks=pytest.mark.skipif(
+                current_platform.is_cpu(), reason="CPU weights are not offloaded"
+            ),
+        ),
+    ],
+)
+def test_gemma3n_embeds_hard_tokens_with_their_embedder(
+    dist_init, monkeypatch, reload_mode, image_limit, offload
+):
+    """Tokens in the vision and audio vocabularies, such as <end_of_image>, are
+    embedded by embed_vision / embed_audio as in Transformers; other tokens
+    keep their text embedding. The embeddings follow a weight update, in place
+    because captured CUDA graphs keep their address. With an image limit of 0,
+    embed_vision is not loaded and builds no embeddings. Without UVA, offloaded
+    weights stay on the CPU while the embedders run on the device."""
+    monkeypatch.setenv("VLLM_RELOAD_MODE", reload_mode)
+    if offload:
+        monkeypatch.setenv("VLLM_WEIGHT_OFFLOADING_DISABLE_UVA", "1")
+        offload_config = OffloadConfig(uva=UVAOffloadConfig(cpu_offload_gb=1))
+        monkeypatch.setattr(
+            "vllm.model_executor.offloader.base._instance",
+            create_offloader(offload_config),
+        )
+    device = torch.device(current_platform.device_type)
+    config = Gemma3nConfig()
+    hidden_size = config.text_config.hidden_size
+    mm_configs = {
+        "embed_vision": config.vision_config,
+        "embed_audio": config.audio_config,
+    }
+    # The last text token, then the first and last token of each modality.
+    input_ids = [config.vision_config.vocab_offset - 1]
+    for mm_config in mm_configs.values():
+        first = mm_config.vocab_offset
+        input_ids += [first, first + mm_config.vocab_size - 1]
+
+    def random_checkpoint() -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+        """Random embedder weights and the embeddings Transformers gives them."""
+        weights = {}
+        expected = [torch.zeros(1, hidden_size)]
+        for i, (name, mm_config) in enumerate(mm_configs.items()):
+            embedder = hf_gemma3n.Gemma3nMultimodalEmbedder(
+                mm_config, config.text_config
+            )
+            for param in embedder.parameters():
+                torch.nn.init.normal_(param)
+            for key, value in embedder.state_dict().items():
+                weights[f"model.{name}.{key}"] = value
+            hard_ids = torch.tensor(input_ids[1 + 2 * i : 3 + 2 * i])
+            with torch.no_grad():
+                expected.append(embedder(input_ids=hard_ids))
+        return weights, torch.cat(expected)
+
+    def check_embeddings(expected: torch.Tensor) -> None:
+        assert hasattr(model.embed_vision, "hard_embeds") == (image_limit > 0)
+        if image_limit == 0:
+            expected[1:3] = 0  # the vision tokens keep their text embedding
+        output = model._embed_text_input_ids(
+            torch.tensor(input_ids, device=device),
+            lambda ids: torch.zeros(len(ids), hidden_size, device=device),
+            is_multimodal=None,
+        )
+        torch.testing.assert_close(output.cpu(), expected, rtol=1e-4, atol=1e-4)
+
+    limits = MultiModalConfig(limit_per_prompt={"image": image_limit})
+    model_config = SimpleNamespace(
+        quantization=None,
+        word_embeddings_untied_by_checkpoint=False,
+        get_multimodal_config=lambda: limits,
+    )
+    vllm_config = SimpleNamespace(model_config=model_config)
+    model = object.__new__(Gemma3nForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    with device:
+        for modality, (name, mm_config) in zip(("image", "audio"), mm_configs.items()):
+            with model._mark_tower_model(vllm_config, modality):
+                embedder = Gemma3nMultimodalEmbedder(mm_config, config.text_config)
+                setattr(model, name, embedder)
+        record_metadata_for_reloading(model)  # as the loader does at cold start
+
+    weights, expected = random_checkpoint()
+    model.load_weights(weights.items())
+    process_weights_after_loading(model, model_config, device)
+    check_embeddings(expected)
+    if offload:
+        assert model.embed_audio.embedding.weight.device.type == "cpu"
+
+    held = model.embed_audio.hard_embeds
+    weights, expected = random_checkpoint()
+    reload_weights_from_iterator(
+        get_current_vllm_config(),
+        model,
+        weights.items(),
+        is_checkpoint_format=True,
+        model_config=model_config,
+    )
+    check_embeddings(expected)
+    assert model.embed_audio.hard_embeds is held
 
 
 @pytest.mark.parametrize(
