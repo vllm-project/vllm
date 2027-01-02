@@ -6,7 +6,7 @@ from contextlib import contextmanager
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from vllm.distributed import get_ep_group
+from vllm.distributed import get_ep_group, get_tp_group
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceContiguous,
@@ -416,3 +416,87 @@ def make_moe_prepare_and_finalize_naive_dp_ep(
             num_dispatchers=num_dispatchers,
         )
     )
+
+
+class MoEPrepareAndFinalizeNaiveTPEPMonolithic(
+    mk.FusedMoEPrepareAndFinalizeMonolithic,
+):
+    """Expert parallelism inside the TP group (dp_size=1).
+
+    The MoE layer input is already replicated on every TP rank, so no
+    dispatch is needed: each rank runs its own local experts on the full
+    token batch, and the cross-rank sum of the per-rank expert contributions
+    is an all-reduce over the TP group.
+    """
+
+    def __init__(
+        self,
+        is_sequence_parallel: bool = False,
+        num_dispatchers: int = 1,
+    ) -> None:
+        super().__init__()
+        self.is_sequence_parallel = is_sequence_parallel
+        self._num_dispatchers = num_dispatchers
+
+    @property
+    def activation_format(self) -> mk.FusedMoEActivationFormat:
+        return mk.FusedMoEActivationFormat.Standard
+
+    def max_num_tokens_per_rank(self) -> int | None:
+        return None
+
+    def topk_indices_dtype(self) -> torch.dtype | None:
+        return None
+
+    def num_dispatchers(self) -> int:
+        return self._num_dispatchers
+
+    def output_is_reduced(self) -> bool:
+        # finalize() performs the all-reduce itself.
+        return True
+
+    def prepare(
+        self,
+        a1: torch.Tensor,
+        router_logits: torch.Tensor,
+        quant_config: FusedMoEQuantConfig,
+        defer_input_quant: bool = False,
+        a1_scale: torch.Tensor | None = None,
+    ) -> mk.PrepareMonolithicResultType:
+        """No dispatch: the inputs are replicated on every TP rank."""
+        assert a1_scale is None, "naive TP/EP dispatch quantizes its own input"
+        a1q, scales, a1q_scale_orig = _quantize_and_setup_dispatch(
+            a1, quant_config, defer_input_quant
+        )
+        # Static or deferred quantization leaves a single replicated scale.
+        assert scales is None or len(scales) == 1
+        return a1q, a1q_scale_orig, router_logits
+
+    def supports_precomputed_routing(self) -> bool:
+        return True
+
+    def prepare_routed(
+        self,
+        a1: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        quant_config: FusedMoEQuantConfig,
+        defer_input_quant: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
+        """No dispatch: the inputs are replicated on every TP rank."""
+        a1q, scales, a1q_scale_orig = _quantize_and_setup_dispatch(
+            a1, quant_config, defer_input_quant
+        )
+        return (
+            a1q,
+            a1q_scale_orig,
+            topk_weights,
+            _localize_shared_expert_ids(topk_ids),
+        )
+
+    def finalize(
+        self,
+        fused_expert_output: torch.Tensor,
+    ) -> torch.Tensor:
+        """Sum the per-rank local-expert contributions over the TP group."""
+        return get_tp_group().all_reduce(fused_expert_output)
