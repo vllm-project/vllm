@@ -32,8 +32,10 @@ from tests.v1.kv_connector.unit.utils import (
     remote_stage,
 )
 from vllm.config import ParallelConfig, set_current_vllm_config
+from vllm.distributed.kv_transfer.kv_connector import utils as kv_utils
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     KVOutputAggregator,
+    copy_kv_blocks,
     serialize_layer_meta_tensors,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
@@ -51,6 +53,10 @@ from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.models.kimi_k3.common.dsa_cache import KimiK3IndexerBackend
 from vllm.v1.attention.backend import MultipleOf
+from vllm.v1.attention.backends.flashinfer import (
+    FlashInferBackend,
+    _nvfp4_kv_views,
+)
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerBackend,
@@ -71,9 +77,11 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     KVCacheLayout,
     KVCacheTensor,
+    KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
+    compute_layout_strides,
 )
 from vllm.v1.request import RequestStatus
 from vllm.v1.worker.utils import allocate_kv_cache
@@ -3507,3 +3515,317 @@ def test_pull_from_pp_stages_rejects_a_layer_no_stage_holds():
         decode.add_remote_agent(
             _pp_stage_metadata(stages[1], 1), remote_pp_rank=1, remote_pp_size=2
         )
+
+
+def _make_host_buffer_worker(
+    layer_specs: dict[str, AttentionSpec | MambaSpec],
+    *,
+    layout: KVCacheLayout,
+    enable_permute_local_kv: bool,
+    worker_cls: type[NixlPullConnectorWorker] | type[NixlPushConnectorWorker] = (
+        NixlPullConnectorWorker
+    ),
+    num_blocks: int = 4,
+):
+    """Build a NIXL worker with host-buffer staging enabled and return
+    `(worker, kv_caches)` ready for `register_kv_caches`."""
+    groups = []
+    tensors = []
+    total_size = sum(num_blocks * spec.page_size_bytes for spec in layer_specs.values())
+    offset = 0
+    for name, spec in layer_specs.items():
+        if isinstance(spec, MambaSpec):
+            layer_cfg = MambaManager.layer_config(spec)
+        else:
+            layer_cfg = FullAttentionManager.layer_config(spec)
+        groups.append(make_kv_cache_group([name], layer_cfg))
+        layer_stride, block_stride, *_ = compute_layout_strides(
+            spec, num_blocks, 1, layout
+        )
+        tensors.append(
+            KVCacheTensor(
+                size=total_size,
+                layers=[name],
+                layer_stride=layer_stride,
+                block_stride=block_stride,
+                offset=offset,
+            )
+        )
+        offset += num_blocks * spec.page_size_bytes
+    block_size = next(iter(layer_specs.values())).block_size
+    kv_cache_config = KVCacheConfig(num_blocks, tensors, groups)
+    kv_caches = allocate_kv_cache(kv_cache_config, torch.device("cpu"), layout)
+
+    vllm_config = create_vllm_config(
+        block_size=block_size,
+        enable_permute_local_kv=enable_permute_local_kv,
+        kv_role=(
+            "kv_producer" if worker_cls is NixlPushConnectorWorker else "kv_consumer"
+        ),
+    )
+    if any(isinstance(s, MambaSpec) for s in layer_specs.values()):
+        vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    vllm_config.cache_config.kv_cache_layout = layout.name
+    assert vllm_config.kv_transfer_config is not None
+    vllm_config.kv_transfer_config.kv_buffer_device = "cpu"
+    backend = MagicMock()
+    backend.get_name.return_value = "FLASHINFER"
+    with (
+        patch.object(bw, "NixlWrapper", _RecordingNixl),
+        patch.object(bw, "get_tensor_model_parallel_rank", return_value=0),
+        patch.object(bw, "get_tensor_model_parallel_world_size", return_value=1),
+        patch.object(bw, "get_current_attn_backends", return_value=[backend]),
+        patch.object(bw, "select_common_block_size", return_value=block_size),
+        patch("threading.Thread"),
+        set_current_vllm_config(vllm_config),
+    ):
+        worker = worker_cls(
+            vllm_config, "local-engine", as_single_stage(kv_cache_config)
+        )
+    # Mirror an accelerator worker using CPU host staging buffers.
+    worker.use_host_buffer = True
+    return worker, kv_caches
+
+
+class _ElementCopyPlatform:
+    """CPU-safe stand-in mirroring CudaPlatformBase's 4D element-wise copy ops."""
+
+    @staticmethod
+    def swap_out_blocks_to_host(src, dst, src_idx, dst_idx):
+        dst[dst_idx] = src[src_idx].cpu()
+
+    @staticmethod
+    def insert_blocks_to_device(src, dst, src_idx, dst_idx):
+        dst[dst_idx] = src[src_idx].to(dst.device)
+
+
+def _nvfp4_spec(block_size: int = 16, num_kv_heads: int = 4, head_size: int = 128):
+    base = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        dtype=torch.uint8,
+        kv_quant_mode=KVQuantMode.NVFP4,
+    )
+    return FlashInferBackend.customize_spec(base)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "worker_cls",
+    [NixlPullConnectorWorker, NixlPushConnectorWorker],
+    ids=["pull", "push"],
+)
+@pytest.mark.parametrize(
+    "mixed_layers",
+    [False, True],
+    ids=["nvfp4-only", "mixed-bf16-and-nvfp4"],
+)
+def test_host_buffer_rejects_lbnhc_permute_for_nvfp4(worker_cls, mixed_layers):
+    """Host-buffer LBNHC->LBHNC permutation must fail closed on NVFP4 pages.
+
+    NVFP4 pages store four sequential component slabs (k_data, k_scale,
+    v_data, v_scale) inside each block. A 4D element-wise NHD<->HND copy into
+    an LBHNC host buffer transposes slices across component boundaries and
+    silently corrupts all four regions.
+    """
+    layer_specs: dict[str, AttentionSpec | MambaSpec] = (
+        {
+            "layer.0": AttentionSpec(
+                block_size=16, num_kv_heads=4, head_size=128, dtype=torch.bfloat16
+            ),
+            "layer.1": _nvfp4_spec(),
+        }
+        if mixed_layers
+        else {"layer.0": _nvfp4_spec()}
+    )
+    worker, kv_caches = _make_host_buffer_worker(
+        layer_specs,
+        layout=KVCacheLayout.LBNHC,
+        enable_permute_local_kv=True,
+        worker_cls=worker_cls,
+    )
+    with pytest.raises(NotImplementedError, match="multi-component"):
+        worker.register_kv_caches(kv_caches)
+    assert worker.host_buffer_kv_cache_layout == "LBNHC"
+    assert worker.host_xfer_buffers == {}
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "layout,enable_permute",
+    [
+        (KVCacheLayout.LBNHC, False),
+        (KVCacheLayout.BLNHC, False),
+        (KVCacheLayout.BLNHC, True),
+        (KVCacheLayout.LBHNC, False),
+        (KVCacheLayout.LBHNC, True),
+    ],
+    ids=[
+        "lbnhc-no-permute",
+        "blnhc-no-permute",
+        "blnhc-with-permute-flag",
+        "lbhnc-no-permute",
+        "lbhnc-with-permute-flag",
+    ],
+)
+def test_host_buffer_preserves_nvfp4_without_lbnhc_permute(layout, enable_permute):
+    """NVFP4 host-buffer staging preserves all 4 component slabs bit-for-bit in
+    both d2h and h2d directions whenever no LBNHC->LBHNC permutation occurs.
+
+    Directly inspects the physical NVFP4 component views inside
+    `host_xfer_buffers` (not only same-worker D->H->D round-trips, which could
+    cancel a wrong transpose with its inverse).
+    """
+    num_kv_heads, head_size = 4, 128
+    worker, kv_caches = _make_host_buffer_worker(
+        {"layer.0": _nvfp4_spec(num_kv_heads=num_kv_heads, head_size=head_size)},
+        layout=layout,
+        enable_permute_local_kv=enable_permute,
+    )
+    worker.register_kv_caches(kv_caches)
+    assert worker.transfer_kv_cache_layout == layout.name
+
+    dev = worker.device_kv_caches["layer.0"]
+    host = worker.host_xfer_buffers["layer.0"]
+    dev.zero_()
+    host.fill_(0xAA)
+
+    (kd, vd), (ks, vs), dev_fi_lay = _nvfp4_kv_views(dev, num_kv_heads, head_size)
+    expected = {}
+    for comp_id, (name, view) in enumerate(
+        (("k_data", kd), ("k_scale", ks), ("v_data", vd), ("v_scale", vs))
+    ):
+        raw = view.view(torch.uint8)
+        pattern = (
+            torch.arange(raw[1].numel(), dtype=torch.int64)
+            .add(comp_id * 37 + 1)
+            .remainder(251)
+            .add(1)
+            .to(torch.uint8)
+            .reshape_as(raw[1])
+        )
+        raw[1].copy_(pattern)
+        expected[name] = pattern.clone()
+
+    # Check d2h directly against the physical NVFP4 slabs in host_xfer_buffers.
+    with patch.object(kv_utils, "current_platform", _ElementCopyPlatform):
+        copy_kv_blocks(
+            worker.device_kv_caches, worker.host_xfer_buffers, [1], [1], "d2h"
+        )
+    (hkd, hvd), (hks, hvs), host_fi_lay = _nvfp4_kv_views(host, num_kv_heads, head_size)
+    assert host_fi_lay == dev_fi_lay
+    for name, view in (
+        ("k_data", hkd),
+        ("k_scale", hks),
+        ("v_data", hvd),
+        ("v_scale", hvs),
+    ):
+        assert torch.equal(view.view(torch.uint8)[1], expected[name]), f"d2h:{name}"
+
+    # Also check h2d from an independently populated host block into device.
+    dev[2].fill_(0x55)
+    expected_h2d = {}
+    for comp_id, (name, view) in enumerate(
+        (("k_data", hkd), ("k_scale", hks), ("v_data", hvd), ("v_scale", hvs))
+    ):
+        raw = view.view(torch.uint8)
+        pattern = (
+            torch.arange(raw[2].numel(), dtype=torch.int64)
+            .add(comp_id * 41 + 7)
+            .remainder(251)
+            .add(1)
+            .to(torch.uint8)
+            .reshape_as(raw[2])
+        )
+        raw[2].copy_(pattern)
+        expected_h2d[name] = pattern.clone()
+
+    with patch.object(kv_utils, "current_platform", _ElementCopyPlatform):
+        copy_kv_blocks(
+            worker.host_xfer_buffers, worker.device_kv_caches, [2], [2], "h2d"
+        )
+    (dkd2, dvd2), (dks2, dvs2), _ = _nvfp4_kv_views(dev, num_kv_heads, head_size)
+    for name, view in (
+        ("k_data", dkd2),
+        ("k_scale", dks2),
+        ("v_data", dvd2),
+        ("v_scale", dvs2),
+    ):
+        assert torch.equal(view.view(torch.uint8)[2], expected_h2d[name]), f"h2d:{name}"
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.uint8], ids=["bf16", "fp8"])
+def test_host_buffer_allows_lbnhc_permute_for_plain_attention(dtype):
+    """Regular uniform BF16/FP8 AttentionSpec caches continue to support
+    LBNHC -> LBHNC host-buffer permutation cleanly."""
+    spec = AttentionSpec(block_size=16, num_kv_heads=4, head_size=64, dtype=dtype)
+    worker, kv_caches = _make_host_buffer_worker(
+        {"layer.0": spec},
+        layout=KVCacheLayout.LBNHC,
+        enable_permute_local_kv=True,
+    )
+    worker.register_kv_caches(kv_caches)
+    assert worker.host_buffer_kv_cache_layout == "LBHNC"
+    assert worker.transfer_kv_cache_layout == "LBHNC"
+    host = worker.host_xfer_buffers["layer.0"]
+    assert host.is_contiguous()
+
+    dev = worker.device_kv_caches["layer.0"]
+    values = (
+        torch.arange(dev[1].numel(), dtype=torch.int64)
+        .remainder(127)
+        .add(1)
+        .to(dtype)
+        .reshape_as(dev[1])
+    )
+    dev[1].copy_(values)
+    with patch.object(kv_utils, "current_platform", _ElementCopyPlatform):
+        copy_kv_blocks(
+            worker.device_kv_caches, worker.host_xfer_buffers, [1], [1], "d2h"
+        )
+    assert torch.equal(host[1], values)
+
+
+@pytest.mark.cpu_test
+def test_host_buffer_preserves_blnhc_nhd_strides_for_plain_attention():
+    """BLNHC host staging must keep intra-page NHD physical strides rather than
+    silently allocating an HND buffer while advertising BLNHC."""
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=4, head_size=64, dtype=torch.bfloat16
+    )
+    worker, kv_caches = _make_host_buffer_worker(
+        {"layer.0": spec},
+        layout=KVCacheLayout.BLNHC,
+        enable_permute_local_kv=False,
+    )
+    worker.register_kv_caches(kv_caches)
+    assert worker.host_buffer_kv_cache_layout == "BLNHC"
+    assert worker.transfer_kv_cache_layout == "BLNHC"
+    host = worker.host_xfer_buffers["layer.0"]
+    # Physical NHD order inside each block: head stride < token stride.
+    assert host.stride(1) < host.stride(2)
+    assert host.transpose(1, 2).is_contiguous()
+
+
+@pytest.mark.cpu_test
+def test_host_buffer_allows_lbnhc_permute_for_hybrid_attention_and_mamba():
+    """A MambaSpec (MultiComponentSpec with H=1, N=1) must not block
+    LBNHC -> LBHNC host-buffer permutation for uniform attention layers."""
+    attn = AttentionSpec(
+        block_size=16, num_kv_heads=4, head_size=64, dtype=torch.bfloat16
+    )
+    mamba = MambaSpec(
+        block_size=16,
+        shapes=((4, 8), (4, 8, 8)),
+        dtypes=(torch.bfloat16, torch.float32),
+    )
+    worker, kv_caches = _make_host_buffer_worker(
+        {"layer.0": attn, "layer.1": mamba},
+        layout=KVCacheLayout.LBNHC,
+        enable_permute_local_kv=True,
+    )
+    worker.register_kv_caches(kv_caches)
+    assert worker.host_buffer_kv_cache_layout == "LBHNC"
+    assert worker.host_xfer_buffers["layer.0"].is_contiguous()
