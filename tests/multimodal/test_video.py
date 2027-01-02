@@ -37,7 +37,12 @@ from vllm.multimodal.video import (
     VideoTargetMetadata,
     get_video_loader_backend_for_processor,
 )
-from vllm.multimodal.video_decoders import decode_video, resolve_video_backend_kwargs
+from vllm.multimodal.video_decoders import (
+    SampledFramesCharge,
+    charging_sampled_frames,
+    decode_video,
+    resolve_video_backend_kwargs,
+)
 from vllm.multimodal.video_decoders import opencv as opencv_decoders
 from vllm.multimodal.video_decoders.opencv import OpenCVVideoBackendMixin
 from vllm.multimodal.video_decoders.pynvvideocodec import (
@@ -1547,6 +1552,7 @@ def test_video_processor_from_model_repo(
 
 def _opencv_decode_worker_abort() -> None:
     """Module-level abort used to simulate a native decoder fault in a child."""
+    opencv_decoders.charge_sampled_frames(1, 4096, 4096)
     os._exit(1)
 
 
@@ -1574,6 +1580,56 @@ def test_opencv_decode_worker_abort_is_contained(tmp_path: Path):
     )
     assert frames.shape[0] == 4
     assert metadata["total_num_frames"] == 8
+
+
+@pytest.mark.skipif(not hasattr(os, "MFD_ALLOW_SEALING"), reason="requires Linux memfd")
+def test_opencv_shared_rgb_lifetime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Decoded RGB stays writable after both IPC endpoints have closed."""
+    import mmap
+
+    data = _tiny_opencv_video_bytes(tmp_path)
+    args = (Qwen3VLVideoBackend, data, VideoTargetMetadata(-1, 4, 300), {})
+    ref, *expected = opencv_decoders.decode_opencv(*args)
+    charges: list[int] = []
+    monkeypatch.setattr(opencv_decoders, "_MIN_SHARED_FRAME_BYTES", 1)
+    with charging_sampled_frames(SampledFramesCharge(charges.append)):
+        frames, *actual = opencv_decoders.decode_opencv(*args)
+    assert isinstance(frames.base, mmap.mmap)
+    np.testing.assert_array_equal(frames, ref)
+    assert actual == expected
+    assert charges == [ref.nbytes]
+    frames[0] ^= 255
+    np.testing.assert_array_equal(frames[0], 255 - ref[0])
+
+
+@pytest.mark.skipif(not hasattr(os, "MFD_ALLOW_SEALING"), reason="requires Linux memfd")
+def test_opencv_shared_rgb_rejects_truncated_file():
+    """Never expose a mapping past EOF to consumers."""
+    fd = os.memfd_create("test-frame", os.MFD_ALLOW_SEALING)
+    try:
+        layout = opencv_decoders._FrameLayout((1, 4, 4, 3))
+        with pytest.raises(ValueError, match="layout"):
+            opencv_decoders._map_frames(fd, layout, 47)
+        with pytest.raises(ValueError, match="Incomplete"):
+            opencv_decoders._map_frames(fd, layout, 48)
+    finally:
+        os.close(fd)
+
+
+def test_opencv_abort_after_frame_charge(tmp_path: Path):
+    """A worker can die after the frame budget handshake. The pool must recover."""
+    charges: list[int] = []
+    with charging_sampled_frames(SampledFramesCharge(charges.append)):
+        with pytest.raises(ValueError, match="terminated unexpectedly"):
+            opencv_decoders._run_in_opencv_decode_process(_opencv_decode_worker_abort)
+        frames, *_ = opencv_decoders.decode_opencv(
+            Qwen3VLVideoBackend,
+            _tiny_opencv_video_bytes(tmp_path),
+            VideoTargetMetadata(-1, 4, 300),
+            {},
+        )
+    assert charges == [4096 * 4096 * 3, frames.nbytes]
+    assert frames.shape == (4, 8, 8, 3)
 
 
 def test_opencv_decode_runs_out_of_process(tmp_path: Path):
