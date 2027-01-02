@@ -95,6 +95,8 @@ class KVChecksumBlocks:
     # Per KV cache group id, the position of the first block and the ids of the
     # blocks at consecutive positions from there.
     groups: dict[int, tuple[int, list[int]]]
+    # Per ring group id, the count to use instead of `num_tokens`.
+    ring_num_tokens: dict[int, int] = field(default_factory=dict)
 
 
 @dataclass

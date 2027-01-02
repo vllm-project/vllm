@@ -2,13 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Validation of a remote NIXL peer against the local worker's layout."""
 
+from itertools import chain
 from typing import TYPE_CHECKING
 
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlAgentMetadata,
 )
 from vllm.logger import init_logger
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
+from vllm.v1.kv_cache_layout import _LAYER_DIM_N
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
@@ -40,22 +43,23 @@ def validate_remote_parallel_config(
         )
 
 
-def validate_csa_linear_tp_layout(
-    local_tp_size: int, remote_tp_size: int, total_kv_heads: int
-) -> None:
-    """Reject P/D pairs whose main-KV pages have different head layouts.
+def validate_csa_linear_push_tp(prefill_tp_size: int, decode_tp_size: int) -> None:
+    """Reject pushes in which several D ranks share a P rank.
 
-    A rank at TP < total KV heads holds several heads per page, while a
-    rank at TP >= total KV heads holds exactly one (replicated beyond
-    that). CSA-linear pages are shared tensors that transfer as whole
-    block units, so endpoints on opposite sides of that boundary lay
-    them out differently and cannot exchange them.
+    They all register with that rank under one transfer id, but it serves one
+    registration per id: its writes can reach a D rank that does not expect
+    them yet, and the other registrations are never released (#78559).
+
+    The peer's size comes unchecked from the request's `kv_transfer_params`.
     """
-    if (local_tp_size < total_kv_heads) != (remote_tp_size < total_kv_heads):
-        raise ValueError(
-            "CSA-linear NIXL requires both endpoints on the same side of "
-            f"the KV-head sharding boundary ({total_kv_heads} KV heads): "
-            f"got local TP {local_tp_size}, remote TP {remote_tp_size}."
+    for label, size in (("prefill", prefill_tp_size), ("decode", decode_tp_size)):
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            raise ValueError(f"Invalid {label} TP size: {size!r}.")
+    if prefill_tp_size < decode_tp_size:
+        raise NotImplementedError(
+            "NixlPushConnector does not support CSA-linear models with decode "
+            f"TP {decode_tp_size} greater than prefill TP {prefill_tp_size}. "
+            "Use NixlConnector (pull) or a decode TP no greater than prefill TP."
         )
 
 
@@ -73,6 +77,53 @@ def validate_push_block_sizes(
             "block size and kernel blocks per logical block: local "
             f"{local}, remote engine {agent_metadata.engine_id} {remote}."
         )
+
+
+def validate_circular_buffer_sizes(
+    worker: "NixlBaseConnectorWorker", agent_metadata: NixlAgentMetadata
+) -> None:
+    if not worker._is_csa_linear:
+        return
+    # The attention block ratio would also split the ring's single page.
+    if worker.block_size != agent_metadata.block_size:
+        raise NotImplementedError(
+            "NIXL with circular buffers requires identical P/D block sizes. "
+            f"Local: {worker.block_size}, remote: {agent_metadata.block_size}."
+        )
+
+    # `block_size` spans all groups, so also compare the tokens per block of each
+    # layer. Draft depth or TP can change the ring capacity, hence each token's
+    # slot. A spec whose rows are not the ring's (Step5) shows it in the row size.
+    groups = worker.kv_cache_config.transfer_groups
+    group_by_layer = worker.kv_cache_config.transfer_group_index_by_layer
+    for name in chain.from_iterable(agent_metadata.region_members):
+        if name not in worker._layer_views:  # Not on this PP stage.
+            continue
+        group = groups[group_by_layer[name]]
+        is_ring = issubclass(group.manager_cls, CircularBufferManager)
+        if not is_ring and not isinstance(worker._layer_specs[name], AttentionSpec):
+            continue
+        views, _ = worker._layer_views[name]
+        remote = agent_metadata.layer_meta_tensors.get(name, {})
+        for component, view in views.items():
+            if component not in remote:
+                raise ValueError(f"The remote advertised no view of {name!r}.")
+            _, shape, _ = remote[component]
+            if not is_ring:
+                if view.shape[_LAYER_DIM_N] != shape[_LAYER_DIM_N]:
+                    raise NotImplementedError(
+                        "NIXL with circular buffers requires identical P/D block "
+                        f"sizes for {name!r}. Local rows: {view.shape[_LAYER_DIM_N]}, "
+                        f"remote: {shape[_LAYER_DIM_N]}."
+                    )
+                continue
+            local_ring = tuple(view.shape[_LAYER_DIM_N:])
+            remote_ring = tuple(shape[_LAYER_DIM_N:])
+            if local_ring != remote_ring:
+                raise NotImplementedError(
+                    f"NIXL requires identical P/D ring capacities for {name!r}. "
+                    f"Local (rows, row bytes): {local_ring}, remote: {remote_ring}."
+                )
 
 
 def check_remote_pp_supported(

@@ -71,6 +71,19 @@ what may differ.
 
 <sup>6</sup> HMA (required by hybrid models) does not support different remote block sizes.
 
+For CSA-linear models such as Qwen3.8-Flash-Next, `NixlConnector` (pull)
+accepts different P and D TP sizes even when one rank holds several KV heads
+on one side and only one on the other. `NixlPushConnector` requires a decode TP
+no greater than the prefill TP for these models, unless they use MLA: TP1 P →
+TP2 D is rejected, while TP2 P → TP1 D is accepted.
+
+Models with circular buffers require matching P/D block sizes
+and ring capacities. If the defaults differ, set the same `--block-size` on
+both instances. For Qwen3.8-Flash-Next, Ling (Bailing V3), GLM5Next, HY V4 Flash
+and DeepSeek V4.1, the ring capacity also depends on `num_speculative_tokens`.
+For Step5, it also depends on `--tensor-parallel-size`, so P and D may need the
+same TP size.
+
 ## Configuration Notes
 
 ### What must match between P and D
@@ -98,7 +111,10 @@ By default, a **compatibility hash** is checked during handshake. P and D instan
 - `tensor-parallel-size` (heterogeneous TP, subject to model restrictions above)
 - `block-size` (heterogeneous block size, subject to restrictions above)
 - Number of KV cache blocks (determined by available memory on each instance)
-- `num_speculative_tokens` (prefill and decode may use different draft depths)
+- `num_speculative_tokens` (draft depths may differ only if the resulting
+  cache layouts, including ring capacities, are compatible, and both sides
+  recompute the same number of prompt tokens; for multi-module MTP models that
+  number depends on the depth, so use the same depth on P and D)
 - Draft-model `attention_backend` (each instance auto-selects independently; the
   resulting KV block layout is validated at handshake time rather than via the
   compatibility hash)
@@ -111,7 +127,7 @@ By default, a **compatibility hash** is checked during handshake. P and D instan
 ### KV cache layout
 
 - NixlConnector defaults to **`LBHNC`** (head-major, formerly `HND`) layout for optimal transfer performance (non-MLA models).
-- `LBNHC` (token-major, formerly `NHD`) layout is supported but does **not** allow heterogeneous TP head splitting.
+- Splitting heads across TP ranks with a token-major layout (e.g. `LBNHC`, formerly `NHD`) can require a separate transfer descriptor per token and head shard. Prefer a head-major layout (`LBHNC` or `BLHNC`) where every attention backend supports it. Qwen3.8-Flash-Next sparse attention (QSA) supports `BLNHC` and `BLHNC`, but P/D transfers with `BLHNC` have not been benchmarked. If you override `VLLM_KV_CACHE_LAYOUT`, use the same value on both P and D. vLLM warns at startup if the connector's preferred layout is not supported.
 - Experimental `LBHNC` ↔ `LBNHC` permute: enable via `--kv-transfer-config '{"enable_permute_local_kv": true}'`. Not supported with HMA.
 
 ### Pipeline parallelism

@@ -1790,6 +1790,18 @@ class CircularBufferManager(SingleTypeKVCacheManager):
     reads the open group's committed keys from the ring.
     """
 
+    @dataclass(frozen=True, slots=True)
+    class Params(SingleTypeKVCacheManager.Params):
+        compress_ratio: int | None = None
+        """Tokens per compression group, if state row `position % block_size`
+        of the ring holds one token. None if the spec's rows are not the ring's."""
+
+        def __post_init__(self) -> None:
+            if self.compress_ratio is not None and self.compress_ratio <= 0:
+                raise ValueError(
+                    f"compress_ratio must be positive, got {self.compress_ratio}"
+                )
+
     zeroes_new_blocks: ClassVar[bool] = False
 
     uses_slot_mapping: ClassVar[bool] = False

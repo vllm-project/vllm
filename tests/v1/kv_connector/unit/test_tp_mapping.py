@@ -31,9 +31,6 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlAgentMetadata,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
-    validate_csa_linear_tp_layout,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
     NixlConnectorWorker,
 )
@@ -94,6 +91,7 @@ def _worker(
     worker = object.__new__(NixlConnectorWorker)
     worker.transfer_tp_rank = tp_rank
     worker.transfer_tp_size = tp_size
+    worker._is_csa_linear = False
     worker.transfer_topo = TransferTopology(
         tp_rank=tp_rank,
         tp_size=tp_size,
@@ -519,26 +517,3 @@ def test_padded_state_page_moves_without_its_padding():
     worker = _worker(0, 1, {"mamba": mamba})
     assert _map(worker, 1) == (0,)
     assert remote_stage(worker, _ENGINE).byte_ranges == [{0: [(0, 0, 400)]}]
-
-
-@pytest.mark.parametrize(
-    ("total_kv_heads", "local_tp", "remote_tp", "compatible"),
-    [
-        # 2 heads: TP1 packs both heads into a page, TP >= 2 packs one.
-        (2, 1, 2, False),
-        (2, 2, 1, False),
-        (2, 1, 1, True),
-        (2, 2, 4, True),
-        (2, 4, 2, True),
-        # 4 heads: the boundary moves with the head count.
-        (4, 2, 4, False),
-        (4, 2, 2, True),
-        (4, 4, 8, True),
-    ],
-)
-def test_csa_linear_tp_layout_boundary(total_kv_heads, local_tp, remote_tp, compatible):
-    if compatible:
-        validate_csa_linear_tp_layout(local_tp, remote_tp, total_kv_heads)
-    else:
-        with pytest.raises(ValueError, match="KV-head sharding boundary"):
-            validate_csa_linear_tp_layout(local_tp, remote_tp, total_kv_heads)

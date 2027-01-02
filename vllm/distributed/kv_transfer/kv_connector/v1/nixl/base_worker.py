@@ -75,7 +75,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
     check_remote_pp_supported,
-    validate_csa_linear_tp_layout,
+    validate_circular_buffer_sizes,
+    validate_csa_linear_push_tp,
     validate_push_block_sizes,
     validate_remote_agent_handshake,
     validate_remote_parallel_config,
@@ -1101,6 +1102,17 @@ class NixlBaseConnectorWorker:
             self.block_size = kernel_block_size
             self.num_blocks *= self._physical_blocks_per_logical_kv_block
 
+    def _validate_push_tp(self, remote_tp_size: int, notif_agents_only: bool) -> None:
+        if self._TRANSFER_MODE != "push" or not self._is_csa_linear or self.use_mla:
+            return
+        assert self.transfer_topo is not None
+        # D handshakes for notifications only, to register with P; P does it in
+        # full, to write to D.
+        tp_sizes = (self.transfer_topo.tp_size, remote_tp_size)
+        validate_csa_linear_push_tp(
+            *(reversed(tp_sizes) if notif_agents_only else tp_sizes)
+        )
+
     def _nixl_handshake(
         self,
         host: str,
@@ -1112,11 +1124,8 @@ class NixlBaseConnectorWorker:
         notif_agents_only: bool = False,
     ) -> tuple[dict[tuple[int, int], str], float]:
         """Do a NIXL handshake with a remote instance."""
-        if self._is_csa_linear:
-            assert self.transfer_topo is not None
-            validate_csa_linear_tp_layout(
-                self.world_size, remote_tp_size, self.transfer_topo.total_num_kv_heads
-            )
+        assert self.transfer_topo is not None
+        self._validate_push_tp(remote_tp_size, notif_agents_only)
 
         # the first time we connect to a remote agent.
         # be careful, the handshake happens in a background thread.
@@ -1135,7 +1144,6 @@ class NixlBaseConnectorWorker:
         # Regardless, only handshake with the remote TP rank(s) that current
         # local rank will read from. Note that With homogeneous TP,
         # this happens to be the same single rank_i.
-        assert self.transfer_topo is not None
         p_remote_ranks = self.transfer_topo.handshake_target_ranks(
             remote_tp_size, remote_dcp_size
         )
@@ -1283,7 +1291,33 @@ class NixlBaseConnectorWorker:
         and how many of the stage's ranks push to this one.
         """
         assert self.transfer_topo is not None
+        validate_circular_buffer_sizes(self, metadata)
+        if metadata.kv_cache_layout != self.transfer_kv_cache_layout:
+            # P would only find out once this rank has registered and waits.
+            raise NotImplementedError(
+                "NixlPushConnector requires the same KV cache layout on P and D. "
+                f"Local: {self.transfer_kv_cache_layout}, "
+                f"remote: {metadata.kv_cache_layout}."
+            )
         group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
+        remote_groups = metadata.region_group_ids
+        for remote, layer_names in enumerate(metadata.region_members):
+            for name in layer_names:
+                local_group = group_by_layer.get(name)
+                if local_group is None:
+                    continue
+                remote_group = metadata.layer_group_ids.get(name)
+                if remote_group is None:
+                    remote_group = (
+                        remote_groups[remote] if remote_groups else local_group
+                    )
+                if remote_group != local_group:
+                    # P rejects this too, but only logs it.
+                    raise NotImplementedError(
+                        "NixlPushConnector does not support different producer and "
+                        f"consumer cache-group layouts (layer {name!r}: local group "
+                        f"{local_group}, remote group {remote_group})."
+                    )
         regions = {
             (self._region_by_layer[name], group_by_layer[name])
             for layer_names in metadata.region_members
@@ -1415,6 +1449,15 @@ class NixlBaseConnectorWorker:
             stacklevel=2,
         )
 
+    def _record_failed_handshake(self, engine_id: EngineId, error: Exception) -> None:
+        self._log_failure(
+            failure_type="handshake_setup_failed",
+            req_id=None,
+            error=error,
+            remote_engine_id=engine_id,
+        )
+        self.xfer_stats.record_failed_handshake()
+
     def _ensure_handshake(
         self,
         engine_id: EngineId,
@@ -1430,11 +1473,21 @@ class NixlBaseConnectorWorker:
         Returns the `Future` if a handshake is pending (or was just
         started), or `None` if the handshake already completed
         successfully.  Callers can attach per-request callbacks to the
-        returned future.
+        returned future, which has already failed if the TP sizes are invalid
+        or do not support this push direction.
         Failures to handshake are logged and the request is marked as failed.
         """
         self._evict_stale_engines()
+        fut: Future[tuple[dict[tuple[int, int], str], float]] | None
         with self._handshake_lock:
+            try:
+                # A handshake for the other direction does not cover this one.
+                self._validate_push_tp(tp_size, notif_agents_only)
+            except (NotImplementedError, ValueError) as e:
+                self._record_failed_handshake(engine_id, e)
+                fut = Future()
+                fut.set_exception(e)
+                return fut
             if engine_id in self._remote_agents:
                 return None
             fut = self._handshake_futures.get(engine_id)
@@ -1469,14 +1522,8 @@ class NixlBaseConnectorWorker:
                         self._engine_last_active[eid] = time.perf_counter()
                         self._track_remote_engine_replacement(eid, host, port)
                     except Exception as e:
-                        self._log_failure(
-                            failure_type="handshake_setup_failed",
-                            req_id=None,
-                            error=e,
-                            remote_engine_id=eid,
-                        )
                         # Count once per handshake, regardless of waiting requests.
-                        self.xfer_stats.record_failed_handshake()
+                        self._record_failed_handshake(eid, e)
 
             fut.add_done_callback(done_callback)
             return fut
@@ -2098,6 +2145,7 @@ class NixlBaseConnectorWorker:
 
         assert self.transfer_topo is not None
         transfer_topo = self.transfer_topo
+        validate_circular_buffer_sizes(self, nixl_agent_meta)
         if (
             self._supports_pp_hma
             and self.pp_size > 1

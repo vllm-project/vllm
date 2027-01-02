@@ -39,7 +39,10 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -595,6 +598,108 @@ def test_compare_group_handles_huge_producer_block_size(sent_value, expected_bad
     assert sched._compare_group(pending, expected, 0, skipped=False) == expected_bad
 
 
+def _compare_load(
+    config: KVCacheConfig,
+    sent: int,
+    loaded: int,
+    sent_group: tuple[int, int, list[int]],
+    values: list[int],
+) -> tuple[dict[int, list[int]], list[str]]:
+    """Compare a load of `loaded` tokens whose blocks sum to `values` with the
+    block size, start and sums P sent after `sent` tokens. Returns the
+    mismatching block positions and why the group could not be compared."""
+    scheduler = _cpu_scheduler(config)
+    blocks = scheduler._blocks(
+        KVCacheBlocks(([KVCacheBlock(block_id=i + 1) for i in range(len(values))],)),
+        0,
+        loaded,
+        sent,
+    )
+    checksums = {
+        0: KVChecksumGroup(
+            start=blocks.groups[0][0],
+            replica_keys=[(1, 0)],
+            values=np.array(values, dtype=np.uint64)[:, None],
+        )
+    }
+    record = KVChecksumRecord(
+        rank=(0, 0, 0),
+        fingerprints={0: 999},
+        skipped_groups=frozenset(),
+        checksums={"req": checksums},
+    )
+    block_size, start, sent_values = sent_group
+    sums = np.array(sent_values, dtype=np.uint64)
+    pending = _Pending(
+        blocks=blocks,
+        expected=KVChecksumPayload(1, sent, {0: (999, block_size, start, sums)}),
+        reports={record.rank: (checksums, record)},
+    )
+    mismatches, unverified = scheduler._compare(pending)
+    return mismatches, [e.reason for e in unverified]
+
+
+def _ring_config(block_size: int) -> KVCacheConfig:
+    spec = AttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+    )
+    config = _kv_cache_config(HEADS, LAYERS)
+    config.kv_cache_groups = [
+        make_kv_cache_group(
+            LAYERS, spec, manager_config=CircularBufferManager.config(compress_ratio=4)
+        )
+    ]
+    return config
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("p_ring", "d_ring", "sent_start"), [(8, 16, 207), (16, 8, 103)]
+)
+def test_ring_capacity_mismatch_is_reported_unit(p_ring, d_ring, sent_start):
+    """Also when D's last turn starts in the middle of P's larger one."""
+    assert _compare_load(
+        _ring_config(d_ring), 1661, 1661, (p_ring, sent_start, [123]), [123]
+    ) == ({}, ["ring capacities differ"])
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("sent", "loaded", "sent_start", "sent_values", "reason"),
+    [
+        # The extra block would hide that D's open group is in turn 207.
+        (1665, 1663, 207, [555, 123], "invalid ring checksum span"),
+        (0, 5, 0, [123], "producer checksums do not cover all loaded blocks"),
+    ],
+)
+def test_ring_payload_fails_closed_unit(sent, loaded, sent_start, sent_values, reason):
+    assert _compare_load(
+        _ring_config(8), sent, loaded, (8, sent_start, sent_values), [123]
+    ) == ({}, [reason])
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("last_sum", [6, 99])
+@pytest.mark.parametrize(("sent", "loaded"), [(321, 322), (322, 321)])
+def test_partial_last_block_fails_closed_unit(sent, loaded, last_sum):
+    """With other MTP depths on P and D, the last block can hold other tokens.
+    The five full blocks before it match, but do not verify the load."""
+    assert _compare_load(
+        _kv_cache_config(HEADS, LAYERS, block_size=64),
+        sent,
+        loaded,
+        (64, 0, [1, 2, 3, 4, 5, last_sum]),
+        [1, 2, 3, 4, 5, 6],
+    ) == ({}, ["producer checksums do not cover all loaded blocks"])
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("compress_ratio", [0, -1])
+def test_ring_rejects_non_positive_compress_ratio(compress_ratio):
+    with pytest.raises(ValueError, match="compress_ratio must be positive"):
+        CircularBufferManager.config(compress_ratio=compress_ratio)
+
+
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
     ("values", "start", "block_size", "chunk_size", "num_tokens", "expected"),
@@ -628,6 +733,46 @@ def test_chunk_sums_edge_cases(
     assert first == expected[0]
     assert sums.dtype == np.uint64
     np.testing.assert_array_equal(sums, np.array(expected[1], dtype=np.uint64))
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("prefix", [0, 16])
+@pytest.mark.parametrize(
+    ("compress_ratio", "end", "position", "num_tokens"),
+    [
+        # Turns end on a compression group boundary: only the last one counts.
+        (4, 5, 0, 5),
+        (4, 21, 2, 21),
+        (4, 24, 2, 24),
+        (4, 25, 3, 25),
+        # The open group can span two turns: every written row.
+        (3, 5, 0, 5),
+        (3, 17, 0, 17),
+        # Rows are not tokens: the whole page.
+        (None, 5, 0, 8),
+        (None, 21, 0, 8),
+    ],
+)
+def test_ring_checksums_cover_the_rows_still_read(
+    prefix, compress_ratio, end, position, num_tokens
+):
+    """A ring's one page is checksummed even after a local prefix hit."""
+    config = _kv_cache_config(HEADS, LAYERS)
+    ring = AttentionSpec(
+        block_size=8, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+    )
+    config.kv_cache_groups.append(
+        make_kv_cache_group(
+            [EXTRA_LAYER],
+            ring,
+            manager_config=CircularBufferManager.config(compress_ratio=compress_ratio),
+        )
+    )
+    paged = [KVCacheBlock(block_id=1), KVCacheBlock(block_id=2)]
+    blocks = KVCacheBlocks((paged, [KVCacheBlock(block_id=3)]))
+    selected = _cpu_scheduler(config)._blocks(blocks, min(prefix, end), end)
+    assert selected.groups[1] == (position, [3])
+    assert selected.ring_num_tokens == {1: num_tokens}
 
 
 @pytest.mark.cpu_test

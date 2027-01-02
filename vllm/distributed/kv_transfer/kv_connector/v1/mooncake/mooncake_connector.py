@@ -139,6 +139,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
     MambaManager,
+    SingleTypeKVCacheManager,
     SlidingWindowManager,
 )
 from vllm.v1.hisparse.runtime import get_hisparse_host_leader_rank
@@ -3707,6 +3708,9 @@ class MooncakeConnectorWorker:
         if isinstance(params, MambaManager.Params):
             # Scratch slots are local to each peer and never transferred.
             params = replace(params, num_speculative_blocks=0)
+        elif isinstance(params, CircularBufferManager.Params):
+            # Checksum metadata only; peers without the field accept this.
+            params = SingleTypeKVCacheManager.Params()
         policy = (group.manager_cls.__name__, params)
         if issubclass(group.manager_cls, CircularBufferManager):
             assert isinstance(spec, AttentionSpec)
