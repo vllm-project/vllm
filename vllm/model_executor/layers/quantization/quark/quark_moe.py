@@ -8,7 +8,7 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import _custom_ops as ops
-from vllm._aiter_ops import rocm_aiter_ops
+from vllm._aiter_ops import is_triton_w4a16_tuned, rocm_aiter_ops
 from vllm.config import get_current_vllm_config
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
@@ -1642,8 +1642,26 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
         )
 
         if self.ocp_mx_scheme in ("w_mxfp4", "w_mxfp4_a_mxfp4", "w_mxfp4_a_fp8"):
+            prefer_native_bf16 = False
+            if rocm_aiter_ops.is_enabled():
+                from vllm.platforms.rocm import on_gfx942
+
+                hidden = moe.hidden_dim
+                intermediate = moe.intermediate_size_per_partition
+                # Timed against emulation with 512 experts only.
+                # AITER's own routing would drop fused shared experts.
+                prefer_native_bf16 = (
+                    on_gfx942()
+                    and moe.num_logical_experts == 512
+                    and not moe.is_fused_shared_expert_requested
+                    and is_triton_w4a16_tuned(
+                        (2 * intermediate, hidden), (hidden, intermediate)
+                    )
+                )
             self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(
-                moe, activation_key=activation_quant_key
+                moe,
+                activation_key=activation_quant_key,
+                prefer_native_bf16=prefer_native_bf16,
             )
 
         # If no native backend available, use emulation.
@@ -1676,7 +1694,14 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
         if self.mxfp4_backend is not None:
             hidden_size, intermediate_size_per_partition = (
                 mxfp4_round_up_hidden_size_and_intermediate_size(
-                    self.mxfp4_backend, hidden_size, intermediate_size_per_partition
+                    self.mxfp4_backend,
+                    hidden_size,
+                    intermediate_size_per_partition,
+                    activation=(
+                        self.moe.activation
+                        if self.mxfp4_backend == Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16
+                        else None
+                    ),
                 )
             )
         return hidden_size, intermediate_size_per_partition

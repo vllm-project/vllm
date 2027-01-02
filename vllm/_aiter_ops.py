@@ -299,6 +299,18 @@ def _triton_gemm_config_is_tuned(
     return get_gemm_config(config_name, m, N, K, **batch)[1]
 
 
+def is_triton_w4a16_tuned(*weight_shapes: tuple[int, int]) -> bool:
+    """Whether AITER ships W4A16 configs for all `(out, in)` weights on this GPU.
+
+    Without them the kernel can be slower than emulation from 8192 tokens on.
+    """
+    from aiter.ops.triton.utils._triton.arch_info import get_arch
+    from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
+
+    configs = get_moe_dispatch("A16W4", get_arch(), "triton")
+    return all(f"bm128_n{n}_k{k}" in configs for n, k in weight_shapes)
+
+
 def _ck_gemm_shape_is_tuned(
     N: int, K: int, q_dtype_w: torch.dtype, csv_attr: str
 ) -> bool:
