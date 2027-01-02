@@ -2238,10 +2238,11 @@ def test_ipc_receive_weights_missing_gpu_uuid_raises():
 def _packed_ipc_engine(monkeypatch, bufs: list[torch.Tensor]):
     """A packed IPC worker engine whose handle `(i, ...)` rebuilds to
     `bufs[i]`."""
-    import vllm.distributed.weight_transfer.packed_tensor as packed_mod
     import vllm.model_executor.model_loader.reload as reload_mod
 
-    monkeypatch.setattr(packed_mod, "rebuild_cuda_tensor", lambda *a: bufs[a[0]])
+    monkeypatch.setattr(
+        torch.multiprocessing.reductions, "rebuild_cuda_tensor", lambda *a: bufs[a[0]]
+    )
     monkeypatch.setattr(reload_mod, "start_reload", lambda model: None)
     monkeypatch.setattr(reload_mod, "finish_reload", lambda *args, **kwargs: None)
     model = MagicMock(spec=torch.nn.Module)
@@ -2343,6 +2344,99 @@ class PausingRecordingClient(RecordingClient):
     def resume_generation(self) -> None:
         self.order.append("resume")
         super().resume_generation()
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_ipc_device_plugin_reuses_the_full_transfer_lifecycle(monkeypatch, packed):
+    """A device plugin inherits both transfer modes and reloads new values."""
+    from vllm.config import DeviceConfig, VllmConfig
+    from vllm.distributed.weight_transfer import ipc_engine
+    from vllm.platforms.cpu import CpuPlatform
+
+    monkeypatch.setattr(ipc_engine, "current_platform", CpuPlatform())
+    reductions = torch.multiprocessing.reductions
+    native_reduce = reductions.reduce_tensor
+    exports: list[tuple] = []
+
+    def rebuild(*args):
+        assert args[6] == 1
+        fn, native_args = exports[args[0]]
+        return fn(*native_args)
+
+    def registered_reduce(tensor):
+        # Keep storage out of the payload and put storage_device at offset 6.
+        exports.append(native_reduce(tensor))
+        return rebuild, (len(exports) - 1, None, None, None, None, None, 0)
+
+    monkeypatch.setattr(reductions, "reduce_tensor", registered_reduce)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(torch.accelerator, "device_index", lambda _: nullcontext())
+    monkeypatch.setattr(torch.accelerator, "synchronize", torch.cpu.synchronize)
+    monkeypatch.setattr(
+        torch.accelerator,
+        "current_stream",
+        lambda device=None: torch.Stream(device="cpu"),
+    )
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda *_: None)
+
+    class Worker(IPCWeightTransferEngine):
+        _rebuild_ipc_tensor = staticmethod(rebuild)
+
+        def _get_device_key(self):
+            return "cpu-plugin"
+
+    class Trainer(IPCTrainerWeightTransferEngine):
+        _ipc_cleanup = staticmethod(torch.cpu.synchronize)
+
+        def _get_device_key(self):
+            return "cpu-plugin"
+
+    class Recorder(torch.nn.Module):
+        def load_weights(self, weights):
+            received.update(weights)
+
+    class Client(RecordingClient):
+        def init_weight_transfer_engine(self, init_info):
+            super().init_weight_transfer_engine(init_info)
+            worker.init_transfer_engine(worker.parse_init_info(init_info))
+
+        def start_weight_update(self):
+            super().start_weight_update()
+            received.clear()
+            worker.start_weight_update()
+
+        def update_weights(self, update_info):
+            super().update_weights(update_info)
+            worker.update_weights(update_info)
+
+        def finish_weight_update(self, weight_version=None):
+            super().finish_weight_update(weight_version)
+            worker.finish_weight_update()
+
+    source_module = _module_with(("w", torch.arange(4, dtype=torch.float32)))
+    received = {}
+    worker = Worker(
+        WeightTransferConfig(backend="ipc"),
+        VllmConfig(device_config=DeviceConfig(device="cpu")),
+        torch.device("cpu:1"),
+        Recorder(),
+    )
+    client = Client()
+    trainer = Trainer.trainer_init(
+        IPCTrainerInitInfo(rank=0, packed=packed, packed_buffer_size_bytes=32),
+        client=client,
+        source=ModuleSource(source_module),
+    )
+    expected = source_module.w.detach().clone()
+    for delta in (0, 7):
+        with torch.no_grad():
+            source_module.w.copy_(expected + delta)
+        trainer.send_weights()
+        assert received.keys() == {"w"}
+        assert torch.equal(received["w"], expected + delta)
+    assert client.order == ["init"] + ["start", "update", "finish"] * 2
+    assert client.last_init_info == {"packed": packed}
+    worker.shutdown()
 
 
 def _module_with(*pairs):
