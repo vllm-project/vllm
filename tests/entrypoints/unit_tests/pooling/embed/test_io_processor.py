@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for EmbedIOProcessor."""
 
+import json
 from typing import cast, get_args
 
 import pytest
@@ -11,6 +12,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from vllm import PoolingParams
 from vllm.entrypoints.pooling.embed.io_processor import EmbedIOProcessor
+from vllm.entrypoints.pooling.embed.serving import ServingEmbedding
 from vllm.entrypoints.pooling.embed.protocol import (
     CohereEmbedRequest,
     EmbeddingBatchChatInputRequest,
@@ -690,4 +692,79 @@ class TestChatMediaIOOptions:
 
         assert request.build_prompt_extras()["media_io_kwargs"] == {
             "image": {"image_mode": None}
+        }
+
+
+class TestCohereBilledUnits:
+    """Billed units classify each Cohere input item independently."""
+
+    @staticmethod
+    def _billed_units(inputs, prompt_token_ids):
+        request = CohereEmbedRequest.model_validate(
+            {
+                "model": "test",
+                "inputs": inputs,
+                "embedding_types": ["float"],
+            }
+        )
+        outputs = [
+            PoolingRequestOutput(
+                request_id=f"item-{i}",
+                outputs=PoolingOutput(data=torch.tensor([0.25, -0.25])),
+                prompt_token_ids=[100] * num_tokens,
+                num_cached_tokens=0,
+                finished=True,
+            )
+            for i, num_tokens in enumerate(prompt_token_ids)
+        ]
+        ctx = PoolingServeContext(
+            request=request,
+            model_name="test",
+            request_id="mixed",
+            pooling_params=PoolingParams(),
+            lora_request=None,
+            priorities=None,
+            prompt_extras=None,
+            final_res_batch=outputs,
+        )
+        serving = ServingEmbedding.__new__(ServingEmbedding)
+        response = serving._build_cohere_response_from_ctx(ctx)
+        return json.loads(response.body)["meta"]["billed_units"]
+
+    def test_mixed_text_and_image_items(self):
+        text = {"content": [{"type": "text", "text": "A blue square."}]}
+        image = {
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,AA=="},
+                }
+            ]
+        }
+
+        assert self._billed_units([text, image], [3, 5]) == {
+            "input_tokens": 3,
+            "image_tokens": 5,
+        }
+
+    def test_text_only_items(self):
+        inputs = [
+            {"content": [{"type": "text", "text": "hello"}]},
+            {"content": [{"type": "text", "text": "world"}]},
+        ]
+
+        assert self._billed_units(inputs, [2, 4]) == {
+            "input_tokens": 6,
+            "image_tokens": 0,
+        }
+
+    def test_image_only_items(self):
+        inputs = [
+            {"content": [{"type": "image_url", "image_url": {"url": "a"}}]},
+            {"content": [{"type": "image_url", "image_url": {"url": "b"}}]},
+        ]
+
+        assert self._billed_units(inputs, [5, 7]) == {
+            "input_tokens": 0,
+            "image_tokens": 12,
         }
