@@ -256,7 +256,8 @@ class SchedulerTransferTable:
         reservation. Leaving them in place would let a later request
         treat a dead `transfer_id` as a remote cache hit. Unconsumed
         AVAILABLE reservations stay Load-able. In-flight WAITING_EVENT
-        and LOADING records are left to the existing async flow; this
+        and LOADING records are left to the existing async flow (relying on
+        the scheduler to preserve partial shard readiness across reset); this
         does not claim in-flight reset concurrency safety.
         """
         to_expire: list[SchedulerTransfer] = []

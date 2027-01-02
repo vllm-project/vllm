@@ -895,8 +895,9 @@ class ECMooncakeScheduler:
         cache; leaving it in place lets `ensure_cache_available` skip
         Load and hit an encoder cache miss. Consumed READY/RESIDENT
         records are expired so a later request cannot treat a consumed
-        `transfer_id` as a cache hit. Unconsumed AVAILABLE
-        reservations remain Load-able. This does not make in-flight
+        `transfer_id` as a cache hit. Keep unconsumed AVAILABLE
+        reservations and partial shard readiness because workers do not
+        replay completions on reset. This does not make in-flight
         reset concurrency-safe. Store loading requires the caller to pause
         dispatch and drain worker I/O before resetting scheduling state.
         """
@@ -910,7 +911,6 @@ class ECMooncakeScheduler:
         self._prepared_push_transfer_ids.clear()
         self._store_candidates.clear()
         self._failed_saves.clear()
-        self._event_ready_shards.clear()
 
     def close(self) -> None:
         if self._store_lookup_client is not None:
