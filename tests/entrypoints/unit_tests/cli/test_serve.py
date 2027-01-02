@@ -5,6 +5,7 @@
 import argparse
 import subprocess
 import sys
+from importlib.metadata import EntryPoint
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -13,6 +14,7 @@ import pytest
 from vllm.config import ParallelConfig, VllmConfig
 from vllm.entrypoints.cli.serve import _supports_direct_launch, run_headless
 from vllm.entrypoints.common.cli_args import make_arg_parser
+from vllm.plugins import STAT_LOGGER_PLUGINS_GROUP
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.v1.executor import UniProcExecutor
 
@@ -220,3 +222,33 @@ else:
         timeout=90,
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("allowed_plugins", "use_rust_frontend", "expected"),
+    [("my_logger", "0", True), ("other", "0", False), ("my_logger", "1", False)],
+    ids=["plugin", "plugin-not-allowed", "rust-frontend"],
+)
+def test_headless_collects_stats_for_stat_logger_plugin(
+    serve_parser, local_model, monkeypatch, allowed_plugins, use_rust_frontend, expected
+):
+    """With `--disable-log-stats`, the engine still collects stats for a stat logger
+    plugin that the Python frontend will load."""
+    plugin = EntryPoint("my_logger", "my_plugin:MyLogger", STAT_LOGGER_PLUGINS_GROUP)
+    monkeypatch.setattr(
+        "importlib.metadata.entry_points",
+        lambda group: [plugin] if group == plugin.group else [],
+    )
+    monkeypatch.setenv("VLLM_PLUGINS", allowed_plugins)
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", use_rust_frontend)
+    # A shutdown timeout rules out running the engine in this process.
+    argv = ["--disable-log-stats", "--shutdown-timeout", "1", "--skip-tokenizer-init"]
+    args = serve_parser.parse_args([*argv, "--model", str(local_model)])
+    args.api_server_count = 0
+
+    with (
+        patch("vllm.entrypoints.cli.serve.CoreEngineProcManager") as engine_manager,
+        patch("signal.signal"),
+    ):
+        run_headless(args)
+    assert engine_manager.call_args.kwargs["collect_stats"] is expected

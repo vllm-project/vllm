@@ -65,7 +65,9 @@ steps:
   - vllm/platforms/__init__.py
   - vllm/utils/torch_utils.py
   - vllm/utils/torch_version.py
+  - vllm/entrypoints/cli/serve.py
   - tests/plugins_tests/test_platform_plugins.py
+  - tests/plugins_tests/test_stats_logger_plugins.py
   commands:
   - pip install -e tests/plugins/vllm_add_dummy_platform
   - pytest -v -s tests/plugins_tests/test_platform_plugins.py
