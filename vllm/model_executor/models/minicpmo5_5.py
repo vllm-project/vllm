@@ -56,15 +56,6 @@ class MiniCPMO5_5ProcessingInfo(MiniCPMOProcessingInfo, MiniCPMV4_7ProcessingInf
             "audio_kwargs": {"chunk_input"},
         }
 
-    def get_mm_max_tokens_per_item(
-        self, seq_len: int, mm_counts: Mapping[str, int]
-    ) -> Mapping[str, int]:
-        return {
-            **super().get_mm_max_tokens_per_item(seq_len, mm_counts),
-            "audio": self.get_max_audio_tokens_per_chunk()
-            * self.get_max_audio_chunks_with_most_features(),
-        }
-
     @cached_property
     def _image_processor(self) -> MiniCPMV4_6ImageProcessor:
         # The vision path expects fused NaViT patches and target_sizes, while

@@ -46,6 +46,22 @@ def test_profile_items_follow_processed_dummy(
     assert len(budget.get_dummy_encoder_profile_inputs()) == num_profile_items
 
 
+def test_minicpmo_audio_only_budget():
+    """Audio needs its own budget when images and videos are disabled."""
+    ctx = build_model_context(
+        "openbmb/MiniCPM-o-2_6",
+        limit_mm_per_prompt={"image": 0, "video": 0, "audio": 1},
+    )
+    vllm_config = VllmConfig(
+        model_config=ctx.model_config, device_config=DeviceConfig(device="cpu")
+    )
+    budget = MultiModalBudget(vllm_config, MULTIMODAL_REGISTRY, enable_cache=False)
+
+    dummy = budget.processor.get_dummy_mm_inputs({"audio": 1}, cache=None)
+    [placeholder] = dummy["mm_placeholders"]["audio"]
+    assert budget.mm_max_toks_per_item == {"audio": placeholder.get_num_embeds()}
+
+
 def test_multimodal_budget_sorts_modality_order_deterministically(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
