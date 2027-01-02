@@ -499,6 +499,8 @@ def _suffix_ingest_kernel(
 class SuffixSpeculator(BaseSpeculator):
     """V2-compatible GPU suffix decoding speculator."""
 
+    num_drafted_per_req: torch.Tensor
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -596,6 +598,7 @@ class SuffixSpeculator(BaseSpeculator):
         self.new_slots: list[int] = []
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        self.num_drafted_per_req[req_index].zero_()
         if self.enable_adaptive_verification:
             self.new_slots.append(req_index)
 

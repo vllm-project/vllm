@@ -281,6 +281,33 @@ def test_synthetic_rejection_keeps_only_top_p_token(
     assert list(output.outputs[0].token_ids) == [token] * 64
 
 
+@pytest.mark.parametrize("method", ["ngram_gpu", "suffix"])
+@single_gpu_only
+def test_lookup_draft_counts_on_prefix_hit(vllm_runner, method):
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        max_model_len=64,
+        max_num_seqs=1,
+        block_size=16,
+        enforce_eager=True,
+        enable_prefix_caching=True,
+        speculative_config={"method": method, "num_speculative_tokens": 4},
+        per_request_spec_decode_metrics="summary",
+    ) as runner:
+        [x] = runner.llm.get_tokenizer().encode("x", add_special_tokens=False)
+        prompt = {"prompt_token_ids": [x] * 33}
+        params = SamplingParams(temperature=0, allowed_token_ids=[x], max_tokens=1)
+        # Leave a draft in the slot, then reuse it with one uncached token.
+        runner.llm.generate(prompt, params)
+        [result] = runner.llm.generate(prompt, params)
+
+        assert result.num_cached_tokens == 32
+        metrics = result.outputs[0].spec_decode_metrics
+        assert metrics is not None
+        assert metrics.num_draft_tokens == 0
+        assert metrics.num_verified_tokens == 0
+
+
 @single_gpu_only
 def test_ngram_metrics_survive_frontend_stop(vllm_runner):
     with vllm_runner(
