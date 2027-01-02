@@ -106,8 +106,10 @@ class PrefixTokenCache:
         except ImportError:
             return None
         backend = getattr(tokenizer, "_tokenizer", None)
-        if not isinstance(backend, Tokenizer) or getattr(
-            tokenizer, "split_special_tokens", False
+        if (
+            not isinstance(backend, Tokenizer)
+            or getattr(tokenizer, "split_special_tokens", False)
+            or getattr(backend, "encode_special_tokens", False)
         ):
             return None
         added = list(backend.get_added_tokens_decoder().values())
@@ -116,6 +118,9 @@ class PrefixTokenCache:
         spec = backend.to_str()
         spec_dict = json.loads(spec)
         if _prepends_to_first_split(spec_dict.get("pre_tokenizer")):
+            return None
+        model_spec = spec_dict.get("model")
+        if isinstance(model_spec, dict) and model_spec.get("dropout"):
             return None
         contents = sorted({a.content for a in added}, key=len, reverse=True)
         # The backend splits the raw text on the non-normalized added tokens,

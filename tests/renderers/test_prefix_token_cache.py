@@ -20,12 +20,14 @@ SPECIALS = ["<|im_start|>", "<|im_end|>", "<think>", "</think>"]
 CAP = 32 << 20  # the --renderer-prefix-token-cache-tokens default
 
 
-def _tokenizer(rstrip: bool = False) -> TokenizersBackend:
+def _tokenizer(rstrip: bool = False, dropout: float | None = None) -> TokenizersBackend:
     vocab = {chr(c): i for i, c in enumerate(range(32, 127))}
     merges = [("t", "h"), ("th", "e"), ("a", "n"), ("an", "d")]
     for a, b in merges:
         vocab.setdefault(a + b, len(vocab))
-    bpe = Tokenizer(models.BPE(vocab=vocab, merges=merges, unk_token=" "))
+    bpe = Tokenizer(
+        models.BPE(vocab=vocab, merges=merges, dropout=dropout, unk_token=" ")
+    )
     bpe.pre_tokenizer = pre_tokenizers.Whitespace()
     bpe.add_special_tokens(
         [AddedToken(s, rstrip=rstrip, normalized=False) for s in SPECIALS]
@@ -82,6 +84,18 @@ def test_cap_zero_turns_the_cache_off():
 
 def test_not_created_for_stripping_added_tokens():
     assert ptc.PrefixTokenCache.maybe_create(_tokenizer(rstrip=True), CAP) is None
+
+
+def test_not_created_for_encode_special_tokens():
+    tok = _tokenizer()
+    tok._tokenizer.encode_special_tokens = True
+    assert ptc.PrefixTokenCache.maybe_create(tok, CAP) is None
+
+
+@pytest.mark.parametrize("dropout, cached", [(0.5, False), (0.0, True)])
+def test_bpe_dropout_disables_cache(dropout, cached):
+    tok = _tokenizer(dropout=dropout)
+    assert (ptc.PrefixTokenCache.maybe_create(tok, CAP) is not None) == cached
 
 
 def test_eviction_keeps_ids_exact():
