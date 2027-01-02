@@ -32,6 +32,10 @@ from vllm.distributed.weight_transfer.state import WeightUpdateState
 from vllm.envs import VLLM_ENGINE_READY_TIMEOUT_S
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
+from vllm.multimodal.cache import (
+    BaseMultiModalProcessorCache,
+    ShmObjectStoreSenderCache,
+)
 from vllm.renderers import BaseRenderer
 from vllm.tasks import SupportedTask
 from vllm.tracing import instrument
@@ -44,6 +48,7 @@ from vllm.utils.network_utils import (
 from vllm.v1.engine import (
     EEP_NOTIFICATION_CALL_ID,
     FT_STATUS_CALL_ID,
+    SHM_FANOUT_RELEASE_CALL_ID,
     CheckpointState,
     EEPNotificationType,
     EngineCoreOutputs,
@@ -123,9 +128,7 @@ class EngineCoreClient(ABC):
         # the frontend MM warmup (renderer.start_mm_warmup_in_background) once
         # the engine-core processes have been forked, so warmup overlaps
         # engine-core load without a live thread at fork() time. In-process
-        # clients do not take a renderer: the engine core is built in this
-        # process, so there is no other process to overlap with and the MM
-        # warmup runs synchronously inside renderer.warmup() instead.
+        # clients use the sender cache directly to release unused SHM handouts.
         # TODO: support this for debugging purposes.
         if asyncio_mode and not multiprocess_mode:
             raise NotImplementedError(
@@ -149,7 +152,15 @@ class EngineCoreClient(ABC):
                 renderer=renderer,
             )
 
-        return InprocClient(vllm_config, executor_class, collect_stats)
+        cache = renderer.mm_processor_cache if renderer is not None else None
+        return InprocClient(
+            vllm_config,
+            executor_class,
+            collect_stats,
+            shm_sender_cache=(
+                cache if isinstance(cache, ShmObjectStoreSenderCache) else None
+            ),
+        )
 
     @staticmethod
     @instrument(span_name="Overall Loading")
@@ -432,9 +443,6 @@ class InprocClient(EngineCoreClient):
         * pulls EngineCoreOutputs by stepping the EngineCore
     """
 
-    # Takes no renderer: this class has no _start_mm_warmup (only MPClient
-    # does), so a renderer would never be used here. EngineCore is built in
-    # this process and MM warmup runs synchronously inside renderer.warmup().
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -442,12 +450,14 @@ class InprocClient(EngineCoreClient):
         collect_stats: bool,
         *,
         executor_fail_callback: Callable | None = None,
+        shm_sender_cache: ShmObjectStoreSenderCache | None = None,
     ):
         self.engine_core = EngineCore(
             vllm_config,
             executor_class,
             collect_stats,
             executor_fail_callback=executor_fail_callback,
+            shm_sender_cache=shm_sender_cache,
         )
         # Release the executor's workers when the client is collected, as
         # MPClient does; they hold GPU memory for the life of the process
@@ -466,7 +476,11 @@ class InprocClient(EngineCoreClient):
         return self.engine_core.get_supported_tasks()
 
     def add_request(self, request: EngineCoreRequest) -> None:
-        req, request_wave = self.engine_core.preprocess_add_request(request)
+        try:
+            req, request_wave = self.engine_core.preprocess_add_request(request)
+        except Exception:
+            self.engine_core._release_unused_shm_fanout_refs([request])
+            raise
         self.engine_core.add_request(req, request_wave)
 
     def abort_requests(self, request_ids: list[str]) -> None:
@@ -1022,9 +1036,17 @@ class MPClient(EngineCoreClient):
 
 
 def _process_utility_output(
-    output: UtilityOutput, utility_results: dict[int, AnyFuture]
+    output: UtilityOutput,
+    utility_results: dict[int, AnyFuture],
+    mm_processor_cache: BaseMultiModalProcessorCache | None = None,
 ):
     """Set the result from a utility method in the waiting future."""
+    if output.call_id == SHM_FANOUT_RELEASE_CALL_ID:
+        assert isinstance(mm_processor_cache, ShmObjectStoreSenderCache)
+        assert output.result is not None
+        mm_processor_cache.release_fanout_references(output.result.result)
+        return
+
     future = utility_results.pop(output.call_id)
     failure_message = output.failure_message
     try:
@@ -1072,6 +1094,7 @@ class SyncMPClient(MPClient):
         decoder = self.decoder
         utility_results = self.utility_results
         outputs_queue = self.outputs_queue
+        mm_processor_cache = renderer.mm_processor_cache if renderer else None
 
         shutdown_path = get_open_zmq_inproc_path()
         resources = self.resources
@@ -1097,7 +1120,9 @@ class SyncMPClient(MPClient):
                     resources.validate_alive(frames)
                     outputs: EngineCoreOutputs = decoder.decode(frames)
                     if outputs.utility_output:
-                        _process_utility_output(outputs.utility_output, utility_results)
+                        _process_utility_output(
+                            outputs.utility_output, utility_results, mm_processor_cache
+                        )
                     else:
                         outputs_queue.put_nowait(outputs)
             except Exception as e:
@@ -1301,6 +1326,8 @@ class AsyncMPClient(MPClient):
         decoder = self.decoder
         utility_results = self.utility_results
         outputs_queue = self.outputs_queue
+        renderer = self._renderer
+        mm_processor_cache = renderer.mm_processor_cache if renderer else None
         output_handler: (
             Callable[[AsyncMPClient, EngineCoreOutputs], Awaitable[None]] | None
         ) = getattr(self.__class__, "process_engine_outputs", None)
@@ -1345,7 +1372,9 @@ class AsyncMPClient(MPClient):
                                 )
                         else:
                             _process_utility_output(
-                                outputs.utility_output, utility_results
+                                outputs.utility_output,
+                                utility_results,
+                                mm_processor_cache,
                             )
                         continue
 

@@ -1,13 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from copy import copy
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
+from vllm.multimodal.cache import ShmObjectStoreSenderCache
 from vllm.outputs import CompletionOutput
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.metrics.stats import IterationStats
+
+if TYPE_CHECKING:
+    from vllm.multimodal.cache import BaseMultiModalProcessorCache
+    from vllm.multimodal.inputs import MultiModalFeatureSpec
 
 
 class ParentRequest:
@@ -106,6 +113,15 @@ class ParentRequest:
     @property
     def n(self) -> int:
         return self.sampling_params.n
+
+    def reserve_shm_references(
+        self,
+        cache: "BaseMultiModalProcessorCache | None",
+        mm_features: "list[MultiModalFeatureSpec] | None",
+    ) -> AbstractContextManager[Callable[[], None] | None]:
+        if isinstance(cache, ShmObjectStoreSenderCache) and mm_features:
+            return cache.reserve_fanout_references(mm_features, self.n)
+        return nullcontext()
 
     def get_outputs(
         self,
