@@ -160,10 +160,52 @@ pub(super) enum UserInputBlock {
     Image {
         source: ImageSource,
     },
+    Document(DocumentBlock),
+    SearchResult(SearchResultBlock),
     ToolResult {
         tool_use_id: String,
         content: Option<ToolResultContent>,
     },
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct DocumentBlock {
+    pub(super) source: DocumentSource,
+    pub(super) title: Option<String>,
+    pub(super) context: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum DocumentSource {
+    Text {
+        data: String,
+    },
+    Content {
+        content: Content<ReferencePart>,
+    },
+    #[serde(rename = "base64", alias = "url", alias = "file")]
+    Unreadable,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct SearchResultBlock {
+    pub(super) source: String,
+    pub(super) title: String,
+    pub(super) content: Vec<SearchResultPart>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum SearchResultPart {
+    Text { text: String },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum ReferencePart {
+    Text { text: String },
+    Image,
 }
 
 #[derive(Debug, Deserialize)]
@@ -207,6 +249,8 @@ pub(super) enum ToolResultBlock {
     Text { text: String },
     Image { source: ImageSource },
     ToolReference { tool_name: String },
+    Document(DocumentBlock),
+    SearchResult(SearchResultBlock),
 }
 
 #[derive(Debug, Deserialize)]
