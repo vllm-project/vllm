@@ -97,9 +97,10 @@ impl EngineLoadReport {
     }
 
     /// Combine the reports of data-parallel engines into one for the whole
-    /// client: counts are summed, KV-cache usage is averaged, and the step
-    /// latency is the slowest engine's, since the engines step together. A
-    /// metric no engine reported stays `None`.
+    /// client: counts are summed, KV-cache usage is the fullest engine's, since
+    /// a mean hides an engine without room, and the step latency is the slowest
+    /// engine's, since the engines step together. A metric no engine reported
+    /// stays `None`.
     fn combine(reports: &[Self]) -> Option<Self> {
         if reports.is_empty() {
             return None;
@@ -107,8 +108,7 @@ impl EngineLoadReport {
         Some(Self {
             num_requests_running: reports.iter().map(|report| report.num_requests_running).sum(),
             num_requests_waiting: reports.iter().map(|report| report.num_requests_waiting).sum(),
-            kv_cache_usage: reports.iter().map(|report| report.kv_cache_usage).sum::<f64>()
-                / reports.len() as f64,
+            kv_cache_usage: reports.iter().map(|report| report.kv_cache_usage).fold(0.0, f64::max),
             step_latency_ms: (reports.iter())
                 .filter_map(|report| report.step_latency_ms)
                 .reduce(f64::max),
@@ -435,8 +435,8 @@ mod tests {
             .map(|reports| serde_json::to_string(&EngineLoadReport::combine(reports)).unwrap())
             .join("\n");
         expect![[r#"
-            {"num_requests_running":6,"num_requests_waiting":1,"kv_cache_usage_perc":0.375}
-            {"num_requests_running":6,"num_requests_waiting":1,"kv_cache_usage_perc":0.375,"step_latency_ms":20.0,"prefill_tokens_queued":300}"#]].assert_eq(&combined);
+            {"num_requests_running":6,"num_requests_waiting":1,"kv_cache_usage_perc":0.5}
+            {"num_requests_running":6,"num_requests_waiting":1,"kv_cache_usage_perc":0.5,"step_latency_ms":20.0,"prefill_tokens_queued":300}"#]].assert_eq(&combined);
     }
 
     #[test]
