@@ -8256,6 +8256,34 @@ def test_sparse_swa_load_backs_the_rows_before_its_hit():
     )
 
 
+@pytest.mark.parametrize(
+    ("num_tokens", "shared", "exclusive"),
+    [
+        # Two more full-attention blocks. Of the nine SWA blocks allowed,
+        # the follower can recycle one now and two after the warm request ends.
+        (140, 2 + 8, 2 + 7),
+        # Only one more SWA block fits in the remaining four tokens.
+        (104, 1, 1),
+    ],
+)
+def test_sparse_swa_reservation_accounts_for_shared_blocks(
+    num_tokens, shared, exclusive
+):
+    manager = _sparse_swa_kv_cache_manager()
+    warm = make_request("warm", list(range(100)), 4, sha256)
+    _prefill_sparse_swa_in_chunks(manager, warm, (100,))
+    manager.new_step_starts()
+
+    follower = make_request("follower", list(range(num_tokens)), 4, sha256)
+    blocks, num_hit, _ = manager.get_computed_blocks(follower)
+    assert num_hit == 96
+    _prefill_sparse_swa_in_chunks(manager, follower, (4,), blocks, num_hit)
+
+    assert manager.get_request_remaining_blocks(follower) == shared
+    manager.free(warm)
+    assert manager.get_request_remaining_blocks(follower) == exclusive
+
+
 def test_kv_cache_manager_encapsulation_helpers():
     null_blk = KVCacheBlock(block_id=0, is_null=True)
     hashed_0 = KVCacheBlock(block_id=1)

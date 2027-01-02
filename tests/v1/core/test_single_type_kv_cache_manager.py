@@ -378,13 +378,16 @@ def test_dflash_window_backs_only_each_chunks_tail():
     assert resident_blocks() == [18, 19, 20]
     assert block_pool.get_num_free_blocks() == num_free_blocks - 3
 
-    # Admission subtracts the three held blocks from the eight-block cap.
-    assert manager.get_num_blocks_to_reserve("r", 81) == 5
+    # Fulfilled extents need 0 blocks; future work subtracts the three
+    # exclusively held blocks from the eight-block cap.
+    assert manager.get_num_blocks_to_reserve("r", 81) == 0
+    assert manager.get_num_blocks_to_reserve("r", 121) == 5
 
     # A later chunk adds four blocks, with another null run before its tail.
     manager.allocate_new_blocks("r", 121, 120)
     assert block_pool.get_num_free_blocks() == num_free_blocks - 7
-    assert manager.get_num_blocks_to_reserve("r", 121) == 1
+    assert manager.get_num_blocks_to_reserve("r", 121) == 0
+    assert manager.get_num_blocks_to_reserve("r", 161) == 1
 
 
 @pytest.mark.parametrize("max_in_flight_steps", [1, 2])
