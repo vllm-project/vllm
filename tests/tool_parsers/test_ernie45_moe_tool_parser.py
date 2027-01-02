@@ -360,3 +360,80 @@ def test_extract_tool_calls_streaming_incremental(
     assert len(actual_tool_calls) > 0
     # check tool call format
     assert_tool_calls(actual_tool_calls, expected_tool_calls)
+
+
+def test_extract_tool_calls_streaming_with_end_tag_in_argument(
+    ernie45_tool_parser, ernie45_tokenizer
+):
+    """An end tag inside a string argument must not cut the streamed tool call."""
+    model_output = """<tool_call>
+{"name": "get_current_temperature", "arguments": {"location": "a </tool_call> b"}}
+</tool_call>
+<tool_call>
+{"name": "get_temperature_unit", "arguments": {"location": "Guangzhou", "unit": "c"}}
+</tool_call>
+"""
+    request = ChatCompletionRequest(model=MODEL, messages=[])
+    expected_tool_calls = [
+        ToolCall(
+            function=FunctionCall(
+                name="get_current_temperature",
+                arguments=json.dumps({"location": "a </tool_call> b"}),
+            )
+        ),
+        ToolCall(
+            function=FunctionCall(
+                name="get_temperature_unit",
+                arguments=json.dumps({"location": "Guangzhou", "unit": "c"}),
+            )
+        ),
+    ]
+
+    tool_calls_dict = {}
+    for delta_message in stream_delta_message_generator(
+        ernie45_tool_parser, ernie45_tokenizer, model_output, request
+    ):
+        for tool_call_chunk in delta_message.tool_calls or []:
+            index = tool_call_chunk.index
+            if index not in tool_calls_dict:
+                if tool_call_chunk.function.arguments is None:
+                    tool_call_chunk.function.arguments = ""
+                tool_calls_dict[index] = tool_call_chunk
+            else:
+                tool_calls_dict[index].function.arguments += (
+                    tool_call_chunk.function.arguments or ""
+                )
+
+    assert_tool_calls(list(tool_calls_dict.values()), expected_tool_calls)
+
+
+@pytest.mark.parametrize(
+    "argument",
+    [
+        '<tool_call>{"name": "f"}</tool_call>',
+        r'a \"quoted\" value }</tool_call> inside',
+        "a </tool_call> b",
+    ],
+)
+def test_tool_call_end_in_json_string(ernie45_tool_parser, argument):
+    expected = [("first", argument), ("second", "next")]
+    text = "".join(
+        "<tool_call>\n"
+        + json.dumps({"name": name, "arguments": {"x": value}})
+        + "\n</tool_call>\n"
+        for name, value in expected
+    )
+    request = ChatCompletionRequest(model=MODEL, messages=[])
+    complete = ernie45_tool_parser.extract_tool_calls(text, request).tool_calls
+
+    streamed = []
+    for part in text.split("</tool_call>"):
+        delta = ernie45_tool_parser.extract_tool_calls_streaming(
+            "", "", part + "</tool_call>", [], [], [], request
+        )
+        if delta and delta.tool_calls:
+            streamed.extend(delta.tool_calls)
+    for calls in (complete, streamed):
+        assert [(c.function.name, json.loads(c.function.arguments)["x"]) for c in calls] == (
+            expected
+        )

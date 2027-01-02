@@ -4,8 +4,6 @@
 import json
 from collections.abc import Sequence
 
-import regex as re
-
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
     DeltaMessage,
@@ -44,10 +42,6 @@ class Ernie45ToolParser(ToolParser):
         self.tool_calls_start_token = self.tool_call_start_token
         self.newline_token: str = "<0x0A>"
 
-        self.tool_call_regex = re.compile(
-            r"<tool_call>\s*(?P<json>\{.*?\})\s*</tool_call>", re.DOTALL
-        )
-
         if not self.model_tokenizer:
             raise ValueError(
                 "The model tokenizer must be passed to the ToolParser "
@@ -81,10 +75,15 @@ class Ernie45ToolParser(ToolParser):
 
         else:
             try:
-                tool_call_json_list = self.tool_call_regex.findall(model_output)
-
                 tool_calls = []
-                for tool_call_json in tool_call_json_list:
+                start = model_output.find(self.tool_call_start_token)
+                while start != -1:
+                    end = self._find_tool_call_end(model_output, start)
+                    if end == -1:
+                        break
+                    json_start = start + len(self.tool_call_start_token)
+                    json_end = end - len(self.tool_call_end_token)
+                    tool_call_json = model_output[json_start:json_end].strip()
                     tool_call_dict = json.loads(tool_call_json)
                     args_str = json.dumps(
                         tool_call_dict.get("arguments", {}), ensure_ascii=False
@@ -98,6 +97,7 @@ class Ernie45ToolParser(ToolParser):
                             ),
                         )
                     )
+                    start = model_output.find(self.tool_call_start_token, end)
 
                 content = model_output[
                     : model_output.find(self.tool_calls_start_token)
@@ -113,6 +113,41 @@ class Ernie45ToolParser(ToolParser):
                 return ExtractedToolCallInformation(
                     tools_called=False, tool_calls=[], content=model_output
                 )
+
+    def _find_tool_call_end(self, text: str, start: int) -> int:
+        """Return the index just past the `</tool_call>` that ends the call at `start`.
+
+        The JSON payload is followed to its matching closing brace so that a
+        `</tool_call>` inside a string argument does not end the call.
+        Returns -1 while the call is incomplete.
+        """
+        json_start = text.find("{", start)
+        if json_start == -1:
+            return -1
+        depth = 0
+        in_string = False
+        escaped = False
+        for i in range(json_start, len(text)):
+            char = text[i]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+            elif char == '"':
+                in_string = True
+            elif char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    end = text.find(self.tool_call_end_token, i + 1)
+                    if end != -1 and not text[i + 1 : end].strip():
+                        return end + len(self.tool_call_end_token)
+                    return -1
+        return -1
 
     def extract_tool_calls_streaming(
         self,
@@ -162,7 +197,7 @@ class Ernie45ToolParser(ToolParser):
 
             return DeltaMessage(content=content if content else None)
         logger.debug("cur_text = %s", cur_text)
-        end_idx = cur_text.find(self.tool_call_end_token)
+        end_idx = self._find_tool_call_end(cur_text, start_idx)
         if end_idx != -1:
             if self.current_tool_id == -1:
                 self.current_tool_id = 0
@@ -173,9 +208,7 @@ class Ernie45ToolParser(ToolParser):
             while len(self.streamed_args_for_tool) <= self.current_tool_id:
                 self.streamed_args_for_tool.append("")
 
-            extracted_tool_calls = self.extract_tool_calls(
-                cur_text[: end_idx + len(self.tool_call_end_token)], request
-            )
+            extracted_tool_calls = self.extract_tool_calls(cur_text[:end_idx], request)
 
             if len(extracted_tool_calls.tool_calls) == 0:
                 logger.warning("Failed to extract any tool calls.")
@@ -203,7 +236,7 @@ class Ernie45ToolParser(ToolParser):
                 ],
             )
             self.current_tool_id += 1
-            self._buffer = cur_text[end_idx + len(self.tool_call_end_token) :]
+            self._buffer = cur_text[end_idx:]
             return delta
 
         self._buffer = cur_text[start_idx:]
