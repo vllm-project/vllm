@@ -54,6 +54,8 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import ModelRunnerOutput
 
 from ...utils import create_new_process_for_each_test, multi_gpu_test
+from ..core.utils import create_requests, create_scheduler, mock_kv
+from ..kv_connector.unit.utils import create_model_runner_output
 
 if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
     pytest.skip(
@@ -1062,28 +1064,50 @@ def _checkpoint_engine_core_proc() -> tuple[EngineCoreProc, MagicMock, MagicMock
     return core, scheduler, executor
 
 
-def test_checkpoint_prepare_then_restore_run_in_order():
+@pytest.mark.parametrize("mode", ["wait", "keep"])
+def test_checkpoint_prepare_then_restore_run_in_order(mode):
     """Preparing drains and releases the KV cache and external state. Restoring
     suffixes the startup KV engine id, then brings them back. Repeating is a
-    no-op."""
-    core, scheduler = _pausable_engine_core_proc()
+    no-op. With "keep", a pending KV load must finish before the release."""
+    core, _ = _pausable_engine_core_proc()
+    scheduler = create_scheduler(use_kv_connector=mock_kv(32, is_async=True))
+    core.scheduler = scheduler
     core.vllm_config = MagicMock()
+    core.vllm_config.aux_output_config.enabled = False
     core.model_executor.is_sleeping = False
     core._reset_caches = MagicMock()  # type: ignore[method-assign]
     core.reject_new_requests = False
     kv_connector = MagicMock()
     kv_connector.supports_checkpoint.return_value = True
-    scheduler.get_kv_connector.return_value = kv_connector
+    scheduler.get_kv_connector = MagicMock(  # type: ignore[method-assign]
+        return_value=kv_connector
+    )
     core.vllm_config.kv_transfer_config.engine_id = "source"
     core._startup_kv_engine_id = "source"
     # Record the connector calls among the executor calls.
     core.model_executor.attach_mock(kv_connector, "kv_connector")
     core.model_executor.get_kv_connector_handshake_metadata.return_value = []
 
-    assert core.checkpoint_prepare("wait") is None
-    assert core.checkpoint_prepare("wait") is None
+    if mode == "keep":
+        [request] = create_requests(num_requests=1, num_tokens=48)
+        scheduler.add_request(request)
+        scheduler.update_from_output(
+            scheduler.schedule(), create_model_runner_output(reqs=[])
+        )
+
+    assert core.checkpoint_prepare(mode) is None
+    if mode == "keep":
+        assert core.checkpoint_state() == (CheckpointState.PREPARING, None)
+        core.model_executor.discard.assert_not_called()
+        scheduler.update_from_output(
+            scheduler.schedule(),
+            create_model_runner_output(reqs=[], finished_recving={request.request_id}),
+        )
+        assert not core.has_work()
+        core._notify_idle_state_callbacks()
+    assert core.checkpoint_prepare(mode) is None
     assert core.checkpoint_state() == (CheckpointState.PREPARED, None)
-    assert core.reject_new_requests
+    assert core.reject_new_requests == (mode == "wait")
     assert _executor_calls(core) == [
         "kv_connector.supports_checkpoint",
         "synchronize_device",
@@ -1108,11 +1132,11 @@ def test_checkpoint_prepare_then_restore_run_in_order():
     core.model_executor.collective_rpc.assert_any_call(
         "checkpoint_restore", None, (engine_id,), None
     )
-    scheduler.set_pause_state.assert_called_with(PauseState.UNPAUSED)
+    assert scheduler.pause_state == PauseState.UNPAUSED
     assert not core.reject_new_requests
 
     # Another cycle replaces the suffix instead of adding one.
-    assert core.checkpoint_prepare("wait") is None
+    assert core.checkpoint_prepare(mode) is None
     core.checkpoint_restore()
     next_engine_id = core.vllm_config.kv_transfer_config.engine_id
     assert next_engine_id.startswith("source_") and next_engine_id != engine_id
