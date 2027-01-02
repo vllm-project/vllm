@@ -2628,11 +2628,7 @@ class EngineCoreProc(EngineCore):
             self._send_abort_outputs(aborted_reqs)
 
         pause_state = PauseState.PAUSED_ALL if mode == "keep" else PauseState.PAUSED_NEW
-        # A checkpoint releases the KV cache once the pause completes.
-        preparing = self._checkpoint_state == CheckpointState.PREPARING
-        self.scheduler.set_pause_state(
-            pause_state, drain_kv_loads=clear_cache or preparing
-        )
+        self.scheduler.set_pause_state(pause_state, drain_kv_loads=clear_cache)
 
         if self._pause_complete():
             self._finish_pause(clear_cache, reset_connector, reset_mm_cache)
