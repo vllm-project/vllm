@@ -298,6 +298,17 @@ class DeepseekV4ScalingRotaryEmbedding(DeepseekScalingRotaryEmbedding):
 
         return query, key
 
+    def forward_xpu(
+        self,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor | None = None,
+        offsets: torch.Tensor | None = None,
+        inverse: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        # The parent XPU path requires a key and does not support inverse RoPE.
+        return self.forward_native(positions, query, key, offsets, inverse=inverse)
+
     def forward_hip(
         self,
         positions: torch.Tensor,
@@ -306,7 +317,7 @@ class DeepseekV4ScalingRotaryEmbedding(DeepseekScalingRotaryEmbedding):
         offsets: torch.Tensor | None = None,
         inverse: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        return self.forward_native(positions, query, key, offsets)
+        return self.forward_native(positions, query, key, offsets, inverse=inverse)
 
     def forward_cuda(
         self,
