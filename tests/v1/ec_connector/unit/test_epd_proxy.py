@@ -851,7 +851,7 @@ def test_encoder_handles_and_json_metadata_survive_rewrite(proxy, push, monkeypa
         )
     )
     handle = {
-        "metadata": {"image_grid_thw": [[1, 2, 3]]},
+        "metadata": {"image_grid_thw": [1, 2, 3]},
         "item_indices": [0, 1],
         "peer_port": 5601,
     }

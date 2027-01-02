@@ -450,7 +450,7 @@ async def test_http_roundtrip_preserves_payload_and_response_bytes(
                 entry = params.setdefault(
                     mm_hash,
                     {
-                        "metadata": {"image_grid_thw": [[1, 2, 2]]},
+                        "metadata": {"image_grid_thw": [1, 2, 2]},
                         "peer_port": len(seen[stage]),
                         "item_indices": [],
                     },
@@ -656,6 +656,7 @@ def test_video_audio_rewrite(proxy, monkeypatch, no_rewrite, transfer, has_metad
         video_metadata["video"]["metadata"] = {
             "video_grid_thw": [4, 2, 2],
             "second_per_grid_ts": [0.5],
+            "video_image_sizes": [[640, 480], [640, 480]],
         }
         video_metadata["audio"]["metadata"] = {"audio_feature_lengths": [100]}
     if transfer == "handle":

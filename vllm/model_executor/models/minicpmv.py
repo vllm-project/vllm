@@ -48,6 +48,7 @@ from vllm.config.multimodal import (
     ImageDummyOptions,
     MultiModalDummyOptions,
 )
+from vllm.exceptions import VLLMValidationError
 from vllm.inputs import ModalityData, MultiModalDataDict
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.resampler import (
@@ -557,10 +558,17 @@ class MiniCPMVVideoEmbeddingItems(DictEmbeddingItems):
             optional_fields=optional_fields,
             fields_factory=fields_factory,
         )
+        for index in range(self.get_count()):
+            shape = tuple(self.get(index)["video_image_sizes"].shape)
+            if len(shape) != 2 or shape[0] == 0 or shape[1] != 2:
+                raise VLLMValidationError(
+                    "video_image_sizes must have shape (num_frames, 2) with at "
+                    f"least one frame, got {shape}."
+                )
 
     def get_frame_size(self, index: int) -> ImageSize:
-        frame_size = self.get(index)["video_image_sizes"].tolist()
-        return ImageSize(width=frame_size[0], height=frame_size[1])
+        width, height = self.get(index)["video_image_sizes"][0].tolist()
+        return ImageSize(width=width, height=height)
 
     def get_num_frames(self, index: int) -> int:
         return len(self.get(index)["video_image_sizes"])

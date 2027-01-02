@@ -321,6 +321,7 @@ class MiniCPMOProcessingInfo(MiniCPMVProcessingInfo):
         return MiniCPMOMultiModalDataParser(
             target_sr=self.get_default_audio_sampling_rate(),
             expected_hidden_size=self._get_expected_hidden_size(),
+            allow_missing_mm_embeddings=self.allow_missing_mm_embeddings,
         )
 
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:

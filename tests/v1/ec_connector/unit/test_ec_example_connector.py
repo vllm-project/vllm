@@ -6,11 +6,16 @@ import hashlib
 import os
 from unittest.mock import Mock, patch
 
+import numpy as np
 import pytest
 import safetensors
 import torch
 
-from vllm.config import VllmConfig
+from examples.disaggregated.disaggregated_encoder.disagg_epd_proxy import (
+    rewrite_for_decode,
+)
+from vllm import SamplingParams
+from vllm.config import ECTransferConfig, VllmConfig
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
 from vllm.distributed.ec_transfer.ec_connector.example.connector import (
     ECExampleConnector,
@@ -19,6 +24,7 @@ from vllm.distributed.ec_transfer.ec_connector.example.connector import (
 )
 from vllm.distributed.ec_transfer.ec_connector.utils import collect_ec_item_metadata
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+from vllm.multimodal.utils import encode_video_url
 from vllm.v1.core.sched.output import SchedulerOutput
 
 
@@ -83,6 +89,39 @@ def test_audio_metadata_survives_processor_cache_hit():
             "item_indices": [0],
         }
     }
+
+
+def test_proxy_video_metadata_rebuilds_raw_prompt(vllm_runner, tmp_path):
+    """The metadata of a video stands in for its frames on an EC consumer."""
+    url = encode_video_url(np.zeros((2, 224, 224, 3), dtype=np.uint8))
+    video = {"type": "video_url", "video_url": {"url": url}, "uuid": "video"}
+    request = {"messages": [{"role": "user", "content": [video]}]}
+    params = SamplingParams(temperature=0, max_tokens=1)
+    with vllm_runner(
+        "openbmb/MiniCPM-V-4_6",
+        load_format="dummy",
+        enforce_eager=True,
+        enable_prefix_caching=False,
+        gpu_memory_utilization=0.5,
+        limit_mm_per_prompt={"image": 0, "video": 1},
+        ec_transfer_config=ECTransferConfig(
+            ec_connector="ECExampleConnector",
+            ec_role="ec_both",
+            ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
+        ),
+    ) as runner:
+        llm = runner.llm
+        [raw] = llm.chat(request["messages"], params, use_tqdm=False)
+        [(mm_hash, item)] = raw.ec_transfer_params.items()
+        rewritten = rewrite_for_decode(request, {0: [{**item, "mm_hash": mm_hash}]})
+        assert rewritten["messages"][0]["content"][0]["type"] == "video_embeds"
+
+        # Only the connector still holds the video.
+        llm.reset_mm_cache()
+        llm.reset_encoder_cache()
+        [remote] = llm.chat(rewritten["messages"], params, use_tqdm=False)
+
+    assert remote.prompt_token_ids == raw.prompt_token_ids
 
 
 @pytest.fixture
