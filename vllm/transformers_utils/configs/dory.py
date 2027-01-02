@@ -35,7 +35,8 @@ class DoryConfig(PreTrainedConfig):
     n_recurrent_layers: int | None = None
     n_output_layers: int = 0
     n_recurrent_loops: int = 1
-    # "last_loop" reuses one cache, overwritten by each recurrent loop.
+    # "last_loop" reuses one cache, overwritten by each recurrent loop. Outputs
+    # can then depend on prefill chunk boundaries and prefix-cache hits.
     recurrent_kv_cache_mode: str = "per_loop"
 
     def __post_init__(self, **kwargs):
