@@ -65,6 +65,7 @@ if TYPE_CHECKING:
     VLLM_XLA_CACHE_PATH: str = os.path.join(VLLM_CACHE_ROOT, "xla_cache")
     VLLM_XLA_CHECK_RECOMPILATION: bool = False
     VLLM_USE_FUSED_MQA_TOPK: bool = True
+    VLLM_VIT_FUSED_OPS: bool = False
     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: int = 512
     VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB: int = 2048
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
@@ -1167,6 +1168,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_USE_FUSED_MQA_TOPK": lambda: bool(
         int(os.getenv("VLLM_USE_FUSED_MQA_TOPK", "1"))
     ),
+    # Enable fused vision-encoder operators (residual-add + LayerNorm +
+    # dynamic per-token FP8 quant, GELU(tanh) + quant, and fused QKV RoPE)
+    # for Qwen3-VL / Qwen2.5-VL attention blocks. Default: off.
+    "VLLM_VIT_FUSED_OPS": lambda: bool(int(os.getenv("VLLM_VIT_FUSED_OPS", "0"))),
     # Maximum size (in MB) for logits tensor in sparse MLA indexer prefill chunks.
     # Bounds the [M, N] float32 logits tensor to prevent CUDA OOM.
     # Default: 512 MB

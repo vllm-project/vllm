@@ -47,12 +47,13 @@ def _warm_vision(model: torch.nn.Module, device: torch.device) -> None:
             grid_thw = [list(grid)]
             visual.fast_pos_embed_interpolate(grid_thw)
             cos, sin = visual.rot_pos_emb(grid_thw)
-            qk = torch.empty(
-                (2, grid[0] * grid[1] * grid[2], num_heads, head_size),
-                dtype=cos.dtype,
+            seq_len = grid[0] * grid[1] * grid[2]
+            qkv = torch.empty(
+                (seq_len, 1, 3 * num_heads * head_size),
+                dtype=visual.dtype,
                 device=cos.device,
             )
-            attention.apply_rotary_emb(qk, cos, sin)
+            attention.apply_qkv_rope(qkv, cos, sin)
 
         logger.info(
             "Warmed position embedding and vision rotary kernels on grids=%s.",
