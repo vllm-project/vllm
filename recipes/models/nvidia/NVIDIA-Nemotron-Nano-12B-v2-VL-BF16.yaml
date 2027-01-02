@@ -4,7 +4,7 @@ meta:
   provider: "NVIDIA"
   description: "NVIDIA Nemotron-Nano 12B vision-language model with video support and Efficient Video Sampling (EVS)"
   date_added: 2025-10-31
-  date_updated: 2026-04-17
+  date_updated: 2027-01-02
   tasks:
     - multimodal
   related_recipes:
@@ -103,8 +103,7 @@ guide: |
   export CHECKPOINT_PATH="nvidia/NVIDIA-Nemotron-Nano-12B-v2-VL-BF16"
   export CUDA_VISIBLE_DEVICES=0
 
-  python3 -m vllm.entrypoints.openai.api_server \
-    --model ${CHECKPOINT_PATH} \
+  vllm serve ${CHECKPOINT_PATH} \
     --trust-remote-code \
     --media-io-kwargs '{"video": {"fps": 2, "num_frames": 128}}' \
     --max-model-len 131072 \
