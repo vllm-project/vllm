@@ -20,8 +20,13 @@ use tokio_util::sync::CancellationToken;
 use tonic::transport::{Endpoint, Uri};
 use tower::service_fn;
 use vllm_chat::{ChatTemplateContentFormatOption, ParserSelection, RendererSelection};
+use vllm_engine_core_client::protocol::output::{
+    EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
+};
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
-use vllm_engine_core_client::test_utils::{IpcNamespace, spawn_mock_engine_task};
+use vllm_engine_core_client::test_utils::{
+    IpcNamespace, decode_add_request, spawn_mock_engine_task,
+};
 use vllm_engine_core_client::{EngineId, TransportMode};
 use vllm_llm::{
     BoxGenerateOutputStream, GenerateRequest, GenerationTask, Llm, LlmFingerprint, LlmInfo,
@@ -29,6 +34,8 @@ use vllm_llm::{
 };
 use vllm_metrics::METRICS;
 use vllm_mm_cache::{MmCacheConfig, MmProcessorShmCache};
+use zeromq::ZmqMessage;
+use zeromq::prelude::{SocketRecv, SocketSend};
 
 use crate::config::{
     AccessLogConfig, ApiServerOptions, CoordinatorMode, CorsConfig, EngineCoreConfig,
@@ -54,8 +61,6 @@ struct TestLlm {
     entered: Arc<Notify>,
     /// Whether `abort` was called for every request (no request ids).
     aborted_all: Arc<AtomicBool>,
-    /// Whether `abort_for_shutdown` was called.
-    aborted_for_shutdown: Arc<AtomicBool>,
 }
 
 impl TestLlm {
@@ -93,7 +98,6 @@ impl TestLlm {
             aborted,
             entered: Arc::new(Notify::new()),
             aborted_all: Arc::new(AtomicBool::new(false)),
-            aborted_for_shutdown: Arc::new(AtomicBool::new(false)),
         };
         (llm, shut_down)
     }
@@ -144,11 +148,6 @@ impl Llm for TestLlm {
             aborted.notify_one();
         }
         Ok(0)
-    }
-
-    async fn abort_for_shutdown(&self) -> vllm_llm::Result<usize> {
-        self.aborted_for_shutdown.store(true, Ordering::SeqCst);
-        self.abort(&[]).await
     }
 
     async fn shutdown(self: Box<Self>) -> vllm_llm::Result<()> {
@@ -358,8 +357,8 @@ async fn engine_death_answers_in_flight_requests_before_exit() {
     assert_eq!(error.to_string(), "LLM became permanently unhealthy");
 }
 
-/// A request still running at the drain deadline is aborted for shutdown and
-/// gets its response, and the server stops without waiting out the abort grace.
+/// A request still running at the drain deadline is aborted and gets its
+/// response, and the server stops without waiting out the abort grace.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drain_deadline_aborts_in_flight_requests() {
     let model_dir = tempfile::tempdir().expect("create temp dir");
@@ -375,7 +374,6 @@ async fn drain_deadline_aborts_in_flight_requests() {
     let (llm, _) = TestLlm::build(Some(Arc::new(Notify::new())));
     let entered = llm.entered.clone();
     let aborted_all = llm.aborted_all.clone();
-    let aborted_for_shutdown = llm.aborted_for_shutdown.clone();
     let shutdown = CancellationToken::new();
     let server = tokio::spawn(
         Server::new(
@@ -402,9 +400,6 @@ async fn drain_deadline_aborts_in_flight_requests() {
         .expect("join request");
     assert_eq!(status, 200);
     assert!(aborted_all.load(Ordering::SeqCst));
-    // Through `abort_for_shutdown`, so a real engine's requests end with the
-    // retryable error and not with a plain abort.
-    assert!(aborted_for_shutdown.load(Ordering::SeqCst));
     // Aborted at the deadline, not earlier.
     assert!(started.elapsed() >= drain, "{:?}", started.elapsed());
 
@@ -413,6 +408,101 @@ async fn drain_deadline_aborts_in_flight_requests() {
         .expect("the server stops once the request ends, before the grace ends")
         .expect("join server")
         .expect("serve");
+}
+
+/// A request still generating at the drain deadline is answered with the
+/// retryable "shutting down" error, and the engine is told to stop it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drain_deadline_answers_in_flight_requests_with_retryable_error() {
+    let model_dir = tempfile::tempdir().expect("create temp dir");
+    std::fs::write(
+        model_dir.path().join("config.json"),
+        r#"{"model_type":"qwen3","vocab_size":128}"#,
+    )
+    .expect("write config.json");
+    let socket = model_dir.path().join("server.sock");
+    let mut config = server_config(model_dir.path(), &socket);
+    config.shutdown_timeout = Duration::from_millis(300);
+    config.api_server_options.enable_scale_out = true;
+
+    let ipc = IpcNamespace::new().expect("create ipc namespace");
+    let handshake_address = ipc.handshake_endpoint();
+    let (generating_tx, generating_rx) = tokio::sync::oneshot::channel();
+    let (stop_engine, engine) = spawn_mock_engine_task(
+        handshake_address.clone(),
+        EngineId::from_engine_index(0),
+        move |dealer, push| {
+            Box::pin(async move {
+                let add = dealer.recv().await.expect("recv add request").into_vec();
+                let request_id = decode_add_request(&add).request_id;
+                let outputs: EngineCoreOutputs = RequestBatchOutputs {
+                    outputs: vec![EngineCoreOutput {
+                        request_id,
+                        new_token_ids: vec![7],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }
+                .into();
+                push.send(ZmqMessage::from(
+                    rmp_serde::to_vec_named(&outputs).expect("encode outputs"),
+                ))
+                .await
+                .expect("send outputs");
+                generating_tx.send(()).expect("report the first output");
+
+                let abort = dealer.recv().await.expect("recv abort").into_vec();
+                assert_eq!(abort[0].as_ref(), b"\x01");
+            })
+        },
+    );
+    let engine_core = engine_core_config(TransportMode::HandshakeOwner {
+        handshake_address,
+        advertised_host: "127.0.0.1".to_string(),
+        engine_start_index: 0,
+        engine_count: 1,
+        data_parallel_size: 1,
+        ready_timeout: Some(Duration::from_secs(10)),
+        local_input_address: Some(ipc.input_endpoint()),
+        local_output_address: Some(ipc.output_endpoint()),
+    });
+    let shutdown = CancellationToken::new();
+    let server = tokio::spawn(
+        Server::new(
+            config,
+            LlmSource::EngineCore(engine_core),
+            crate::builtin_registry(),
+        )
+        .serve(shutdown.clone()),
+    );
+
+    let request = tokio::spawn({
+        let socket = socket.clone();
+        async move {
+            let body = r#"{"token_ids":[11,22],"sampling_params":{"max_tokens":16}}"#;
+            request_over_unix(&socket, "POST", "/inference/v1/generate", body).await
+        }
+    });
+    generating_rx.await.expect("the engine got the request");
+    shutdown.cancel();
+
+    let (status, body) = tokio::time::timeout(Duration::from_secs(3), request)
+        .await
+        .expect("the request ends at the deadline")
+        .expect("join request");
+    assert_eq!(status, 503, "{body}");
+    assert!(
+        body.contains("Server is shutting down. Please retry on another instance."),
+        "{body}"
+    );
+
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .expect("the server stops once the request ends")
+        .expect("join server")
+        .expect("serve");
+    let _ = stop_engine.send(());
+    engine.await.expect("mock engine task");
 }
 
 /// The routes and services over engine-core follow its config.
