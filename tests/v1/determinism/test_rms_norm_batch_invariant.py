@@ -530,6 +530,82 @@ def test_rms_norm_batch_invariance(dtype):
     )
 
 
+@skip_unsupported
+@pytest.mark.parametrize("hidden_size", [128, 256, 768, 4096, 10240])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("has_weight", [True, False])
+def test_rms_norm_batch_invariant_sizes_and_invariance(
+    hidden_size: int, dtype: torch.dtype, has_weight: bool
+):
+    """Covers single-pass, non-power-of-2, and multi-pass loop paths."""
+    device = torch.device(DEVICE_TYPE)
+    torch.manual_seed(0)
+    x = torch.randn(17, hidden_size, dtype=dtype, device=device)
+    weight = (
+        torch.randn(hidden_size, dtype=dtype, device=device) if has_weight else None
+    )
+    eps = 1e-6
+
+    x_fp32 = x.float()
+    ref = x_fp32 * torch.rsqrt(x_fp32.square().mean(dim=-1, keepdim=True) + eps)
+    if weight is not None:
+        ref = ref * weight.float()
+    ref = ref.to(dtype)
+
+    out_batch = rms_norm_batch_invariant(x, weight, eps=eps)
+    out_single = rms_norm_batch_invariant(x[5:6], weight, eps=eps)
+
+    rtol, atol = (1e-1, 1e-1) if dtype == torch.bfloat16 else (1e-2, 1e-2)
+    torch.testing.assert_close(out_batch, ref, rtol=rtol, atol=atol)
+    assert torch.equal(out_single[0], out_batch[5])
+
+
+@skip_unsupported
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("head_dim", [128, 256, 192])
+def test_rms_norm_batch_invariant_strided_qk_norm(dtype: torch.dtype, head_dim: int):
+    """Non-contiguous (tokens, heads, head_dim) QKV slices avoid copies and stay
+    bitwise invariant across batch sizes."""
+    device = torch.device(DEVICE_TYPE)
+    torch.manual_seed(0)
+    tokens, q_heads, kv_heads = 19, 16, 4
+    q_size = q_heads * head_dim
+    kv_size = kv_heads * head_dim
+    qkv = torch.randn(tokens, q_size + 2 * kv_size, dtype=dtype, device=device)
+    q, k, _ = qkv.split([q_size, kv_size, kv_size], dim=-1)
+    q_3d = q.view(tokens, q_heads, head_dim)
+    k_3d = k.view(tokens, kv_heads, head_dim)
+    assert not q_3d.is_contiguous() and q_3d.stride(2) == 1
+    assert not k_3d.is_contiguous() and k_3d.stride(2) == 1
+
+    w = torch.randn(head_dim, dtype=dtype, device=device)
+    for t_view in (q_3d, k_3d):
+        out_full = rms_norm_batch_invariant(t_view, w, eps=1e-6)
+        out_contig = rms_norm_batch_invariant(t_view.contiguous(), w, eps=1e-6)
+        out_single = rms_norm_batch_invariant(t_view[7:8], w, eps=1e-6)
+        assert out_full.is_contiguous()
+        assert torch.equal(out_full, out_contig)
+        assert torch.equal(out_single[0], out_full[7])
+
+    empty = q_3d[:0]
+    out_empty = rms_norm_batch_invariant(empty, w, eps=1e-6)
+    assert out_empty.shape == empty.shape and out_empty.dtype == dtype
+
+
+@skip_unsupported
+def test_rms_norm_batch_invariant_2d_strided():
+    device = torch.device(DEVICE_TYPE)
+    torch.manual_seed(0)
+    base = torch.randn(16, 512, dtype=torch.bfloat16, device=device)
+    x = base[:, :256]
+    assert not x.is_contiguous() and x.stride(1) == 1
+    w = torch.randn(256, dtype=torch.bfloat16, device=device)
+    assert torch.equal(
+        rms_norm_batch_invariant(x, w, eps=1e-6),
+        rms_norm_batch_invariant(x.contiguous(), w, eps=1e-6),
+    )
+
+
 if __name__ == "__main__":
     # Run a quick smoke test
     print("Running quick smoke test of RMS norm implementations...")
