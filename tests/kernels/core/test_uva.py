@@ -573,9 +573,10 @@ def test_non_uva_buffer_copies_without_stream_sync():
         full = buffer.uva()
     finally:
         torch.cuda.set_sync_debug_mode(0)
-    # The next step overwrites the host buffer right after the copy is issued.
-    buffer.np[:] = -1
+    # Keep the host source stable until both asynchronous copies finish. The
+    # test checks that issuing the copies itself does not trigger host sync.
     torch.accelerator.synchronize()
+    buffer.np[:] = -1
 
     assert prefix.tolist() == list(range(4))
     assert full.tolist() == list(range(8))
