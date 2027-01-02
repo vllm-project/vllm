@@ -289,8 +289,10 @@ class InputProcessor:
         sampling_params.ignore_eos = True
         sampling_params._eos_token_id = None
         sampling_params.stop = []
+        sampling_params.output_text_buffer_length = 0
         sampling_params.stop_token_ids = []
         sampling_params._all_stop_token_ids = set()
+        sampling_params._stop_token_ids_set = frozenset()
 
     def _validate_lora(self, lora_request: LoRARequest | None) -> None:
         if lora_request is None:

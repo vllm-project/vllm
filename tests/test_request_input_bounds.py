@@ -605,6 +605,14 @@ def test_stop_token_ids_set_property():
     assert params.stop_token_ids_set == frozenset({10, 20, 30})
 
 
+def test_stop_token_ids_set_follows_generation_config_eos_ids():
+    # An EOS id listed only in generation_config.json is merged into
+    # stop_token_ids, and the derived set must follow it.
+    params = SamplingParams(stop_token_ids=[5])
+    params.update_from_generation_config({"eos_token_id": [1, 2]}, eos_token_id=1)
+    assert params.stop_token_ids_set == frozenset({2, 5})
+
+
 # --- GHSA-v782-f4x3-chvf: stop strings dedup and cap at SamplingParams ----
 
 
