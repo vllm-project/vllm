@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
+
 import pytest
 import torch
 
@@ -109,6 +111,67 @@ def test_merge_attn_states_both_empty(merge_fn, output_dtype) -> None:
     merge_fn(output, prefix_output, prefix_lse, suffix_output, suffix_lse)
 
     assert not output.isnan().any()
+
+
+@pytest.mark.parametrize(
+    "merge_fn", [merge_attn_states_native, merge_attn_states_triton]
+)
+@torch.inference_mode()
+def test_merge_attn_states_offsets_past_int32(merge_fn) -> None:
+    """`token_idx * num_heads * head_stride` used to be computed in int32, so
+    the Triton kernel's addresses wrapped once a step held past 2^31 output
+    elements and the device faulted (#74323). The native kernel indexes in
+    32-bit unsigned, which still holds for this shape."""
+    num_heads, head_size = 128, 512
+    # The first shape whose last token's offset no longer fits in int32.
+    num_tokens = 2**31 // (num_heads * head_size) + 65
+    needed_bytes = 3 * num_tokens * num_heads * head_size * 2 + 2**30
+    # Memory that earlier tests left in the caching allocator counts as used.
+    torch.accelerator.empty_cache()
+    free, _ = torch.accelerator.get_memory_info()
+    if free < needed_bytes:
+        pytest.skip(f"needs {needed_bytes / 2**30:.1f} GiB of free device memory")
+
+    dtype = torch.bfloat16
+    # Values differ per token, so a wrapped address cannot go unnoticed.
+    token = torch.arange(num_tokens, device=DEVICE)
+    prefix_output = (token % 97).to(dtype)[:, None, None]
+    suffix_output = (token % 97 * 3).to(dtype)[:, None, None]
+    prefix_output = prefix_output.expand(num_tokens, num_heads, head_size).contiguous()
+    suffix_output = suffix_output.expand(num_tokens, num_heads, head_size).contiguous()
+    output = torch.empty_like(prefix_output)
+    prefix_lse = torch.zeros(num_heads, num_tokens, dtype=torch.float32, device=DEVICE)
+    suffix_lse = torch.zeros_like(prefix_lse)
+    output_lse = torch.empty_like(prefix_lse)
+    # The later tokens take the copy path, which has the same offsets.
+    num_context = num_tokens // 2
+
+    merge_fn(
+        output,
+        prefix_output,
+        prefix_lse,
+        suffix_output,
+        suffix_lse,
+        output_lse,
+        num_context,
+    )
+
+    rows = torch.cat(
+        [
+            torch.arange(4, device=DEVICE),
+            torch.arange(num_context - 2, num_context + 2, device=DEVICE),
+            torch.arange(num_tokens - 4, num_tokens, device=DEVICE),
+        ]
+    )
+    merged = (rows < num_context)[:, None, None]
+    expected = torch.where(
+        merged,
+        (prefix_output[rows].float() + suffix_output[rows].float()) / 2,
+        suffix_output[rows].float(),
+    ).to(dtype)
+    torch.testing.assert_close(output[rows], expected)
+    expected_lse = torch.where(rows < num_context, math.log(2), 0.0)
+    torch.testing.assert_close(output_lse[:, rows], expected_lse.expand(num_heads, -1))
 
 
 def generate_markdown_table():
