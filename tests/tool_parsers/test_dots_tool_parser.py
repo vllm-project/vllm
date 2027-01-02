@@ -149,6 +149,48 @@ def test_non_stream_supports_multiple_invokes_and_json_fallback(
     ]
 
 
+CODE_ARG = "    if x:\n        return 1\n"
+
+
+def _code_call_text() -> str:
+    # The chat template writes one newline on each side of a parameter value.
+    return (
+        "<dots_function_call>\n"
+        '<invoke name="edit">\n'
+        f'<parameter name="old_str">\n{CODE_ARG}\n</parameter>\n'
+        '<parameter name="count">\n2\n</parameter>\n'
+        "</invoke>\n"
+        "</dots_function_call>"
+    )
+
+
+def _edit_request() -> ChatCompletionRequest:
+    return _request(
+        [_tool("edit", {"old_str": {"type": "string"}, "count": {"type": "integer"}})]
+    )
+
+
+def test_non_stream_keeps_string_argument_whitespace(parser: DotsToolParser) -> None:
+    result = parser.extract_tool_calls(_code_call_text(), _edit_request())
+
+    assert result.tools_called
+    assert json.loads(result.tool_calls[0].function.arguments) == {
+        "old_str": CODE_ARG,
+        "count": 2,
+    }
+
+
+def test_streaming_keeps_string_argument_whitespace(parser: DotsToolParser) -> None:
+    text = _code_call_text()
+    chunks = [text[i : i + 7] for i in range(0, len(text), 7)]
+
+    messages = _stream(parser, chunks, _edit_request())
+
+    calls = [call for message in messages for call in message.tool_calls]
+    arguments = "".join(get_function_delta(call).arguments or "" for call in calls)
+    assert json.loads(arguments) == {"old_str": CODE_ARG, "count": 2}
+
+
 def test_non_stream_unknown_tool_is_left_as_content(parser: DotsToolParser) -> None:
     request = _request([_tool("search", {"query": {"type": "string"}})])
     text = (
