@@ -112,6 +112,7 @@ from ..common.engram import (
     gather_engram_hashes,
 )
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID, image_sentinel_mask
+from ..common.topology import DeepseekV41Topology, PipelineBoundary
 from .ops.mhc import (
     MHC_OVERLAP_MAX_TOKENS,
     hc_expand,
@@ -122,7 +123,7 @@ from .ops.mhc import (
     supports_mhc_all_reduce,
     supports_mhc_overlap,
 )
-from .pipeline import PipelineBoundary, PipelineRelay, get_pipeline_boundaries
+from .pipeline import PipelineRelay
 from .specialized_decode import specialized_decode_config
 
 if typing.TYPE_CHECKING:
@@ -368,6 +369,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         self,
         vllm_config,
         prefix,
+        topology: DeepseekV41Topology,
         topk_indices_buffer: torch.Tensor | None = None,
         aux_stream_list: list[torch.cuda.Stream] | None = None,
         candidate_block_buffer: torch.Tensor | None = None,
@@ -407,6 +409,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.attn = _select_dsv4_attn_cls(vllm_config)(
             vllm_config,
             prefix=f"{prefix}.attn",
+            topology=topology,
             topk_indices_buffer=topk_indices_buffer,
             aux_stream_list=aux_stream_list,
             candidate_block_buffer=candidate_block_buffer,
@@ -808,17 +811,17 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         self.quant_config = quant_config
         self.parallel_config = vllm_config.parallel_config
         pp_size = self.parallel_config.pipeline_parallel_size
-        boundaries = (
-            get_pipeline_boundaries(
-                config,
+        # Only cross-stage planning needs the topology before PCP validation.
+        topology = None
+        boundaries: tuple[PipelineBoundary, ...] = ()
+        if pp_size > 1:
+            topology = DeepseekV41Topology.from_config(config)
+            boundaries = topology.pipeline_boundaries(
                 [
                     get_pp_indices(config.num_hidden_layers, rank, pp_size)
                     for rank in range(pp_size)
-                ],
+                ]
             )
-            if pp_size > 1
-            else ()
-        )
         needs_relay = any(boundary.needs_relay for boundary in boundaries)
         if needs_relay and (
             self.parallel_config.prefill_context_parallel_size != 1
@@ -910,16 +913,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             device=get_runtime_scratch_device(),
         )
 
-        # Two-level candidate filtering: the indexer at
-        # candidate_source_layer_id publishes the top candidate blocks of
-        # compressed positions here; later ratio-1 indexers (24/28/32/36)
-        # mask their scores with it.
-        candidate_source_layer = getattr(config, "candidate_source_layer_id", -1)
-        candidate_topk_blocks = getattr(config, "candidate_topk_blocks", 0)
-        if candidate_source_layer >= 0 and candidate_topk_blocks > 0:
+        if topology is None:
+            topology = DeepseekV41Topology.from_config(config)
+        if topology.candidate_enabled:
             self.candidate_block_buffer = torch.empty(
                 vllm_config.scheduler_config.max_num_batched_tokens,
-                candidate_topk_blocks,
+                topology.candidate_topk_blocks,
                 dtype=torch.int32,
                 device=get_runtime_scratch_device(),
             )
@@ -976,6 +975,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             lambda prefix: DeepseekV4DecoderLayer(
                 vllm_config,
                 prefix=prefix,
+                topology=topology,
                 topk_indices_buffer=self.topk_indices_buffer,
                 aux_stream_list=aux_stream_list,
                 candidate_block_buffer=self.candidate_block_buffer,
@@ -1035,7 +1035,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # (decoder_replay_layers.py).
         self.decoder_replay_layers: DecoderReplayLayers | None = None
         self.decoder_replay_start = self.end_layer
-        cut = max(config.kv_source_layer_ids)
+        cut = topology.last_kv_source
         if (
             cut < self.end_layer - 1
             and self._decoder_replay_supported(vllm_config, cut)

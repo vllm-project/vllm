@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Pipeline dependency planning, cache replicas and intermediate tensor transport."""
+"""Pipeline cache replicas and intermediate tensor transport."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -12,6 +12,7 @@ from torch import nn
 
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.models.deepseek_v41.common.topology import PipelineBoundary
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 if TYPE_CHECKING:
@@ -23,103 +24,6 @@ if TYPE_CHECKING:
     from vllm.sequence import IntermediateTensors
     from vllm.v1.attention.backend import AttentionBackend
     from vllm.v1.kv_cache_interface import KVCacheLayerConfig, KVCacheSpec
-
-
-@dataclass(frozen=True, slots=True)
-class PipelineBoundary:
-    kv_source: int | None = None
-    index_source: int | None = None
-    candidate_source: int | None = None
-    # The kv source whose indexer K cache a later non-kv-source index source reads.
-    indexer_k_source: int | None = None
-
-    @property
-    def needs_relay(self) -> bool:
-        return any(
-            source is not None
-            for source in (self.kv_source, self.index_source, self.candidate_source)
-        )
-
-
-def get_pipeline_boundaries(
-    config: Any, stage_ranges: list[tuple[int, int]]
-) -> tuple[PipelineBoundary, ...]:
-    """Resolve cache, top-k and candidate lifetimes at every stage cut."""
-    num_layers = config.num_hidden_layers
-    if (
-        not stage_ranges
-        or stage_ranges[0][0] != 0
-        or stage_ranges[-1][1] != num_layers
-        or any(start >= end for start, end in stage_ranges)
-        or any(a[1] != b[0] for a, b in zip(stage_ranges, stage_ranges[1:]))
-    ):
-        raise ValueError("DeepSeek-V4.1 pipeline stages must partition all layers")
-    ratios = config.compress_ratios
-    if len(ratios) < num_layers or any(r not in (0, 1, 2) for r in ratios):
-        raise ValueError("Invalid DeepSeek-V4.1 compress_ratios")
-    sources = {}
-    for kind, field in (
-        ("kv", "kv_source_layer_ids"),
-        ("index", "index_source_layer_ids"),
-    ):
-        values = tuple(getattr(config, field, ()) or ())
-        if (
-            values != tuple(sorted(set(values)))
-            or any(type(s) is not int or not 0 <= s < num_layers for s in values)
-            or any(ratios[s] == 0 for s in values)
-        ):
-            raise ValueError(f"Invalid DeepSeek-V4.1 {field}")
-        sources[kind] = values
-    if not set(sources["kv"]).issubset(sources["index"]):
-        raise ValueError("KV sources must also publish index keys")
-    dependencies: dict[str, list[tuple[int, int]]] = {"kv": [], "index": []}
-    for layer in range(num_layers):
-        if ratios[layer] == 0:
-            continue
-        for kind, values in sources.items():
-            preceding = [s for s in values if s <= layer]
-            if not preceding:
-                raise ValueError(f"Layer {layer} has no preceding {kind} source")
-            source = preceding[-1]
-            if ratios[source] != ratios[layer]:
-                raise ValueError(
-                    f"Layer {layer} and its {kind} source disagree on ratio"
-                )
-            dependencies[kind].append((source, layer))
-    kv_source_of = {layer: source for source, layer in dependencies["kv"]}
-    dependencies["indexer_k"] = [
-        (kv_source_of[layer], layer)
-        for layer in sources["index"]
-        if layer not in sources["kv"]
-    ]
-    candidate = getattr(config, "candidate_source_layer_id", -1)
-    candidate_enabled = (
-        candidate >= 0 and getattr(config, "candidate_topk_blocks", 0) > 0
-    )
-    if candidate_enabled and candidate not in sources["index"]:
-        raise ValueError("Candidate source must be an index source")
-    boundaries = []
-    for _, cut in stage_ranges[:-1]:
-        live = {}
-        for kind, edges in dependencies.items():
-            crossing = {s for s, consumer in edges if s < cut <= consumer}
-            assert len(crossing) <= 1
-            live[kind] = next(iter(crossing), None)
-        boundaries.append(
-            PipelineBoundary(
-                kv_source=live["kv"],
-                index_source=live["index"],
-                candidate_source=(
-                    candidate
-                    if candidate_enabled
-                    and candidate < cut
-                    and any(s >= cut for s in sources["index"])
-                    else None
-                ),
-                indexer_k_source=live["indexer_k"],
-            )
-        )
-    return tuple(boundaries)
 
 
 class PipelineCache(nn.Module, AttentionLayerBase):
