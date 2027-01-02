@@ -19,7 +19,12 @@ if not current_platform.is_rocm():
 
 pytest.importorskip("triton")
 
-from vllm.platforms.rocm import on_gfx1x, on_gfx12x, on_gfx115x, on_gfx1151  # noqa: E402
+from vllm.platforms.rocm import (  # noqa: E402
+    on_gfx1x,
+    on_gfx12x,
+    on_gfx115x,
+    on_gfx1151,
+)
 
 device = "cuda"
 
@@ -37,7 +42,6 @@ MEDIUM_SKINNY_LIMIT_ELEMENTS = hybrid_module.MEDIUM_SKINNY_LIMIT_ELEMENTS
 MIN_DENSE_M = hybrid_module.MIN_DENSE_M
 MIN_FP8_M = hybrid_module.MIN_FP8_M
 compute_w4_fp8_row_scales = hybrid_module.compute_w4_fp8_row_scales
-rdna4_w4a16_fp8_prefill_gemm = hybrid_module.rdna4_w4a16_fp8_prefill_gemm
 triton_w4a16_skinny_fmt_gemm = hybrid_module.triton_w4a16_skinny_fmt_gemm
 _select_skinny_gfx1151_config = hybrid_module._select_skinny_gfx1151_config
 
