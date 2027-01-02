@@ -583,6 +583,46 @@ def test_on_preemption_mamba_decode_resume(request_runner, async_scheduling, lim
     runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_loaded=blocks)
 
 
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_on_preemption_mamba_prompt_resume(request_runner, async_scheduling):
+    """A request that is preempted in its first output block has no decode state
+    yet, but it can resume from the last state of its prompt."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=32,
+        async_scheduling=async_scheduling,
+        kv_cache_groups=_mamba_groups(4),
+        retention_interval=0,
+        extra_config_overrides={"store_trigger": "on_preemption"},
+    )
+    manager = _attach_cpu_manager(runner)
+    scheduler = runner.scheduler
+    kv_cache_manager = scheduler.kv_cache_manager
+    runner.new_request(token_ids=[6] * 18)
+    runner.new_request(token_ids=[7] * 17)
+    runner.run(decoded_tokens=[8] * (4 if async_scheduling else 3))
+    first, second = scheduler.running
+    assert (first.num_computed_tokens, second.num_computed_tokens) == (20, 19)
+    assert not manager.seen_store_triggers
+
+    # Leave only that state, which is free but still cached. The first request
+    # needs two blocks, so the second one is preempted.
+    state = kv_cache_manager.get_cached_block_id(second.block_hashes[3], 1)
+    assert state is not None
+    kv_cache_manager.touch_block_ids([state])
+    held = occupy_free_blocks(kv_cache_manager)
+    kv_cache_manager.free_block_ids([state])
+    blocks = (*((0, i) for i in range(4)), (1, 3))
+    runner.run(decoded_tokens=[], expected_stored=blocks, expected_flushed=())
+    assert scheduler.running == [first]
+    assert manager.seen_store_triggers == [StoreTrigger.ON_PREEMPTION] * 2
+
+    scheduler.finish_requests(first.request_id, RequestStatus.FINISHED_ABORTED)
+    kv_cache_manager.free_block_ids(held)
+    assert scheduler.reset_prefix_cache()
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_loaded=blocks)
+
+
 def test_reset_running_requests_readmit_spills_on_next_preemption(request_runner):
     """After a reset, spill only the new KV if the next step preempts again."""
     runner = request_runner(

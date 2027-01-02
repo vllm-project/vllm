@@ -18,7 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_tri
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.boundary import (  # noqa: E501
     build_aligned_boundary_store_jobs,
-    resolve_cached_decode_states,
+    resolve_last_cached_states,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.candidates import (  # noqa: E501
     KeyChunk,
@@ -138,7 +138,7 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         if self._config.supports_handoff:
             # Attention KV is reusable only up to a recurrent state, so spill
             # up to the latest one that Core still caches.
-            states = resolve_cached_decode_states(
+            states = resolve_last_cached_states(
                 self._config, req_status, sink.get_cached_block_ids, num_offloadable
             )
             if not states:

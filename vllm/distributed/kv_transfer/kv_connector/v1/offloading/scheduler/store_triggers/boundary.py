@@ -74,6 +74,25 @@ def collect_finished_decode_states(
     return states
 
 
+def _cached_states_at(
+    config: SchedulerOffloadConfig,
+    req_status: RequestOffloadState,
+    cached_block_ids: CachedBlockIds,
+    boundary: int,
+) -> list[tuple[int, int, int]]:
+    group_ids = [
+        group.group_idx
+        for group in config.kv_group_configs
+        if group.requires_cow_source
+    ]
+    block_hash = req_status.req.block_hashes[boundary // config.tokens_per_hash - 1]
+    block_ids = cached_block_ids(block_hash, group_ids) or ()
+    return [
+        (group_idx, block_id, boundary)
+        for group_idx, block_id in zip(group_ids, block_ids)
+    ]
+
+
 def resolve_cached_decode_states(
     config: SchedulerOffloadConfig,
     req_status: RequestOffloadState,
@@ -85,19 +104,22 @@ def resolve_cached_decode_states(
     boundary = _last_decode_boundary(config, req_status, num_offloadable)
     if boundary is None:
         return []
-    group_ids = [
-        group.group_idx
-        for group in config.kv_group_configs
-        if group.requires_cow_source
-    ]
-    block_hash = req_status.req.block_hashes[boundary // config.tokens_per_hash - 1]
-    block_ids = cached_block_ids(block_hash, group_ids)
-    if block_ids is None:
-        return []
-    return [
-        (group_idx, block_id, boundary)
-        for group_idx, block_id in zip(group_ids, block_ids)
-    ]
+    return _cached_states_at(config, req_status, cached_block_ids, boundary)
+
+
+def resolve_last_cached_states(
+    config: SchedulerOffloadConfig,
+    req_status: RequestOffloadState,
+    cached_block_ids: CachedBlockIds,
+    num_offloadable: int,
+) -> list[tuple[int, int, int]]:
+    """Select the recurrent block states at the last common-grid boundary within
+    `num_offloadable` tokens that Core still caches, in the output or the prompt."""
+    step = config.scheduler_block_size
+    for boundary in range(round_down(num_offloadable, step), 0, -step):
+        if states := _cached_states_at(config, req_status, cached_block_ids, boundary):
+            return states
+    return []
 
 
 def build_aligned_boundary_store_jobs(
