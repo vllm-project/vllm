@@ -371,6 +371,40 @@ When `mm_device_do_normalize` is enabled (the default for models that support it
 
 Full example: [examples/generate/multimodal/vision_language_offline.py](../../examples/generate/multimodal/vision_language_offline.py)
 
+#### Video URLs in offline chat
+
+Pass a video URL in a `video_url` content item to let `LLM.chat` load the video
+directly. When using the OpenCV backend in a standalone Python script, put
+model initialization and the chat call inside an `if __name__ == "__main__":`
+guard. OpenCV decoding runs in a child process that imports the script on
+startup. The guard keeps that import from running inference again.
+
+```python
+from vllm import LLM, SamplingParams
+
+if __name__ == "__main__":
+    llm = LLM(
+        model="Qwen/Qwen2.5-VL-3B-Instruct",
+        limit_mm_per_prompt={"video": 1},
+        media_io_kwargs={"video": {"backend": "opencv"}},
+    )
+    video_url = (
+        "https://huggingface.co/datasets/raushan-testing-hf/"
+        "videos-test/resolve/main/sample_demo_1.mp4"
+    )
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "video_url", "video_url": {"url": video_url}},
+                {"type": "text", "text": "Describe this video."},
+            ],
+        },
+    ]
+    outputs = llm.chat(messages, sampling_params=SamplingParams(max_tokens=128))
+    print(outputs[0].outputs[0].text)
+```
+
 #### Video Token Pruning
 
 For supported models, vLLM can prune video tokens after the vision encoder to
