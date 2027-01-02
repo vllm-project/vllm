@@ -81,3 +81,44 @@ def test_extract_tool_calls_with_multiline_arguments(parser, streaming):
     assert [call.function.name for call in tool_calls] == ["foo", "bar"]
     assert json.loads(tool_calls[0].function.arguments) == args
     assert json.loads(tool_calls[1].function.arguments) == {"y": 2}
+
+
+@pytest.mark.parametrize("indent", [None, 2])
+def test_extract_literal_end_marker_inside_arguments(parser, indent):
+    marker = "<｜tool▁call▁end｜>"
+    args = {"text": f'Quote: "hello" \\ {marker}', "nested": [marker, 1]}
+    arguments = " \n" + json.dumps(args, ensure_ascii=False, indent=indent) + "\n "
+    model_output = (
+        "<｜tool▁calls▁begin｜>"
+        "<｜tool▁call▁begin｜>foo<｜tool▁sep｜>"
+        f"{arguments}{marker}"
+        '<｜tool▁call▁begin｜>bar<｜tool▁sep｜>{"y":2}'
+        f"{marker}<｜tool▁calls▁end｜>"
+    )
+
+    result = parser.extract_tool_calls(model_output, None)
+
+    assert result.tools_called
+    assert [call.function.name for call in result.tool_calls] == ["foo", "bar"]
+    assert result.tool_calls[0].function.arguments == arguments
+    assert json.loads(result.tool_calls[0].function.arguments) == args
+    assert result.tool_calls[1].function.arguments == '{"y":2}'
+
+
+def test_extract_malformed_arguments_keeps_existing_fallback(parser):
+    arguments = '{"text": "unfinished'
+    model_output = (
+        "<｜tool▁calls▁begin｜>"
+        f"<｜tool▁call▁begin｜>foo<｜tool▁sep｜>{arguments}<｜tool▁call▁end｜>"
+        '<｜tool▁call▁begin｜>bar<｜tool▁sep｜>{"y":2}<｜tool▁call▁end｜>'
+        "<｜tool▁calls▁end｜>"
+    )
+
+    result = parser.extract_tool_calls(model_output, None)
+
+    assert result.tools_called
+    assert [call.function.name for call in result.tool_calls] == ["foo", "bar"]
+    assert [call.function.arguments for call in result.tool_calls] == [
+        arguments,
+        '{"y":2}',
+    ]

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 from collections.abc import Sequence
 
 import regex as re
@@ -89,15 +90,36 @@ class DeepSeekV31ToolParser(ToolParser):
 
         else:
             try:
-                # there are two possible captures - between tags, or between a
-                # tag and end-of-string so the result of
-                # findall is an array of tuples where one is a function call and
-                # the other is None
-                function_call_tuples = self.tool_call_regex.findall(model_output)
-
                 tool_calls = []
-                for match in function_call_tuples:
-                    function_name, function_args = match
+                position = 0
+                decoder = json.JSONDecoder()
+                while match := self.tool_call_regex.search(model_output, position):
+                    function_name, function_args = match.groups()
+                    position = match.end()
+                    args_start, args_end = match.span("function_arguments")
+
+                    # A delimiter inside a JSON string is part of the arguments.
+                    try:
+                        _, json_end = decoder.raw_decode(
+                            model_output,
+                            args_start
+                            + len(function_args)
+                            - len(function_args.lstrip(" \t\r\n")),
+                        )
+                    except (ValueError, RecursionError):
+                        pass
+                    else:
+                        if json_end > args_end:
+                            while (
+                                json_end < len(model_output)
+                                and model_output[json_end] in " \t\r\n"
+                            ):
+                                json_end += 1
+                            if model_output.startswith(
+                                self.tool_call_end_token, json_end
+                            ):
+                                function_args = model_output[args_start:json_end]
+                                position = json_end + len(self.tool_call_end_token)
                     tool_calls.append(
                         ToolCall(
                             type="function",

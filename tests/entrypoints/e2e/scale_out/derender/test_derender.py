@@ -1545,6 +1545,71 @@ async def test_e2e_parsed_tool_call(parser_client, parser_tokenizer):
 
 
 @pytest.mark.asyncio
+async def test_e2e_deepseek_v31_literal_end_marker_in_arguments():
+    model = "deepseek-ai/DeepSeek-V3.1"
+    tokenizer = get_tokenizer(model)
+    marker = "<｜tool▁call▁end｜>"
+    arguments = f'{{"city": "Literal marker {marker} in example"}}'
+    output_text = (
+        "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>get_weather<｜tool▁sep｜>"
+        f"{arguments}{marker}"
+        '<｜tool▁call▁begin｜>get_weather<｜tool▁sep｜>{"city":"Paris"}'
+        f"{marker}<｜tool▁calls▁end｜>"
+    )
+    # Encode the literal occurrence as ordinary tokens, not a special token.
+    split = output_text.index(marker) + 2
+    output_ids = tokenizer.encode(
+        output_text[:split], add_special_tokens=False
+    ) + tokenizer.encode(output_text[split:], add_special_tokens=False)
+    assert tokenizer.decode(output_ids, skip_special_tokens=False) == output_text
+    assert output_ids.count(tokenizer.get_vocab()[marker]) == 2
+
+    chat_request = {
+        "model": model,
+        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        "tools": _E2E_TOOLS,
+        "tool_choice": "auto",
+    }
+    args = [
+        "--enable-auto-tool-choice",
+        "--tool-call-parser",
+        "deepseek_v31",
+        "--chat-template",
+        "examples/tool_chat_template_deepseekv31.jinja",
+    ]
+    with RemoteLaunchRenderServer(model, args) as remote_server:
+        async with httpx.AsyncClient(
+            base_url=remote_server.url_for(""), timeout=60.0
+        ) as client:
+            response = await client.post(
+                "/v1/chat/completions/render", json=chat_request
+            )
+            assert response.status_code == 200, response.text
+            prompt_token_ids = response.json()["token_ids"]
+            response = await client.post(
+                "/v1/chat/completions/derender",
+                json={
+                    "model": model,
+                    "generate_response": _e2e_generate_response(output_ids),
+                    "prompt_tokens": len(prompt_token_ids),
+                    "prompt_token_ids": prompt_token_ids,
+                    "chat_request": chat_request,
+                },
+            )
+            assert response.status_code == 200, response.text
+
+    calls = response.json()["choices"][0]["message"]["tool_calls"]
+    assert [call["function"]["name"] for call in calls] == [
+        "get_weather",
+        "get_weather",
+    ]
+    assert [call["function"]["arguments"] for call in calls] == [
+        arguments,
+        '{"city":"Paris"}',
+    ]
+
+
+@pytest.mark.asyncio
 async def test_e2e_parsed_reasoning_and_tool_call(parser_client, parser_tokenizer):
     """Reasoning + tool call in the same output."""
     messages = [{"role": "user", "content": "Weather in Paris?"}]
