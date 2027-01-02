@@ -108,6 +108,12 @@ class FileMapper:
                     if parallel_agnostic
                     else group.stage_layer_names or group.layer_names
                 ),
+                **(
+                    {"storage_layout": list(group.storage_layout)}
+                    if group.storage_layout is not None
+                    and not parallel.is_parallelism_agnostic
+                    else {}
+                ),
             }
             for group in config.groups
         ]
