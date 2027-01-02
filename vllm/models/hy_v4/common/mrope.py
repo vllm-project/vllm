@@ -151,8 +151,23 @@ def rope_into(
         )
 
 
-def fused_mrope_norm(rotary_emb, positions, q_c, kv_lora, q_norm, kv_norm):
-    """Normalize Q/KV and rotate K using shared per-token rows."""
+def fused_mrope_norm(
+    rotary_emb,
+    positions,
+    q_c,
+    kv_lora,
+    q_norm,
+    kv_norm,
+    kv_cache: torch.Tensor | None = None,
+    slot_mapping: torch.Tensor | None = None,
+    k_scale: torch.Tensor | None = None,
+):
+    """Normalize Q/KV and rotate K using shared per-token rows.
+
+    With `kv_cache` and `slot_mapping`, also write `[kv_c | k_pe]` of every
+    token with a slot >= 0 into the BF16 MLA cache, as concat_and_cache_mla.
+    `k_scale` is the layer's cache scale tensor, which a BF16 write never reads.
+    """
     rope_pos, cache = token_rope(
         rotary_emb, positions, rotary_emb._match_cos_sin_cache_dtype(kv_lora)
     )
@@ -176,6 +191,9 @@ def fused_mrope_norm(rotary_emb, positions, q_c, kv_lora, q_norm, kv_norm):
         0.0,
         None,
         unused_topk,
+        slot_mapping=slot_mapping if kv_cache is not None else None,
+        mla_kv_cache=kv_cache,
+        mla_k_scale=k_scale,
         has_indexer=False,
         kv_c_out=kv_out,
         k_pe_out=k_out,

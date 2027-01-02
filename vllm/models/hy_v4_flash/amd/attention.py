@@ -8,12 +8,13 @@ import torch
 from torch import nn
 
 from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.forward_context import get_forward_context
 from vllm.kernels.triton.fused_sigmoid_gate_mul import fused_sigmoid_gate_mul
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
-    ReplicatedLinear,
+    MergedColumnParallelLinear,
     RowParallelLinear,
 )
 from vllm.model_executor.layers.rotary_embedding import get_rope
@@ -23,18 +24,103 @@ from vllm.models.hy_v4.common.mrope import fused_mrope_norm, rope_into
 from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION
 
 from .compressed_indexer import FlashCompressedIndexer
+from .mla_heads import absorb_q_cat, v_up_gate
 from .swa import FlashSparseBackend, FlashSWABackend, FlashWindowIndexer
+
+# Decode batches up to this many tokens take the fused head projections.
+_FUSED_HEADS_MAX_TOKENS = 64
 
 
 class HYV4FlashMLAAttention(MLAAttention):
     # Window rows index only live slots, which fp8_ds_mla reads paged.
     supports_fp8_ds_mla_sliding_window = True
+    # Set by HYV4FlashAttention around the attention call: the elementwise
+    # output gate, which `_v_up_proj` applies when it can fuse it.
+    output_gate: torch.Tensor | None = None
+    # Leading output rows `_v_up_proj` has gated; the caller gates the rest.
+    output_gate_rows: int = 0
+
+    def _fused_heads(self, num_tokens: int) -> bool:
+        return (
+            0 < num_tokens <= _FUSED_HEADS_MAX_TOKENS
+            and self.W_UK_T.dtype == torch.bfloat16
+            and self.W_UV.dtype == torch.bfloat16
+            and self.kv_cache_dtype in ("auto", "bfloat16", "fp8_ds_mla")
+            and not self.is_aiter_triton_fp8_bmm_enabled
+            and not self.is_aiter_triton_fp4_bmm_enabled
+            and self.q_pad_num_heads is None
+            and not self.dcp_q_replicate
+            and not hasattr(self.kv_b_proj, "apply_mla_absorbed_kv_b_lora")
+        )
+
+    def _prepare_mqa_query(self, mqa_q, qrep_decode, fused_q_heads=None):
+        # W_UK absorption and the [q_nope @ W_UK | q_pe] concat the sparse
+        # backend needs, in one launch instead of a bmm plus a concat.
+        if (
+            fused_q_heads is None
+            and not qrep_decode
+            and self._fused_heads(mqa_q.shape[0])
+        ):
+            q_nope, q_pe = mqa_q.split(
+                [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+            )
+            return absorb_q_cat(q_nope, self.W_UK_T, q_pe)
+        return super()._prepare_mqa_query(mqa_q, qrep_decode, fused_q_heads)
+
+    def _v_up_proj(self, x: torch.Tensor, out: torch.Tensor):
+        num_tokens = x.shape[0]
+        gate = self.output_gate
+        if self._fused_heads(num_tokens) and (
+            gate is None or gate.shape[0] >= num_tokens
+        ):
+            # W_UV up-projection (and the output gate) in one launch.
+            v_up_gate(
+                x.view(num_tokens, self.num_heads, self.kv_lora_rank),
+                self.W_UV,
+                out,
+                None if gate is None else gate[:num_tokens],
+            )
+            self.output_gate_rows = num_tokens if gate is not None else 0
+            return
+        super()._v_up_proj(x, out)
+
+    # Set when the Q/KV prep already wrote this step's latent cache rows.
+    _kv_cache_written: bool = False
+
+    def take_kv_cache_write(
+        self, num_tokens: int
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[None, None]:
+        """The BF16 cache and slot mapping for the Q/KV prep to write this
+        step's latent rows into, after which `update_kv_cache` skips them;
+        (None, None) when the layer must write them itself."""
+        self._kv_cache_written = False
+        if (
+            self.kv_cache_dtype not in ("auto", "bfloat16")
+            or not self.writes_kv_cache
+            or self.hisparse_cache is not None
+            or self.use_pcp
+        ):
+            return None, None
+        slot_mapping = get_forward_context().slot_mapping
+        if not isinstance(slot_mapping, dict):
+            return None, None
+        slots = slot_mapping.get(self.layer_name)
+        if slots is None or slots.shape[0] < num_tokens or self.kv_cache.ndim != 3:
+            return None, None
+        self._kv_cache_written = True
+        return self.kv_cache, slots[:num_tokens]
+
+    def update_kv_cache(self, *args, **kwargs) -> None:
+        if self._kv_cache_written:
+            self._kv_cache_written = False
+            return
+        super().update_kv_cache(*args, **kwargs)
 
 
 class HYV4FlashAttention(HYV4MLAAttention):
     q_a_layernorm: RMSNorm
     q_b_proj: ColumnParallelLinear
-    kv_a_proj_with_mqa: ReplicatedLinear
+    fused_qkv_a_proj: MergedColumnParallelLinear
     linear_gate: ColumnParallelLinear
 
     def __init__(self, vllm_config, config, layer_idx, topk_indices_buffer, prefix):
@@ -105,20 +191,14 @@ class HYV4FlashAttention(HYV4MLAAttention):
         ):
             raise ValueError("Flash requires normalized ungrouped RoPE MLA")
         quant = vllm_config.quant_config
-        self.fused_qkv_a_proj = None
-        self.q_a_proj = ReplicatedLinear(
+        # q_a_proj and kv_a_proj_with_mqa read the same input: one GEMM.
+        self.fused_qkv_a_proj = MergedColumnParallelLinear(
             config.hidden_size,
-            self.q_lora_rank,
+            [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
             bias=False,
             quant_config=quant,
-            prefix=f"{prefix}.q_a_proj",
-        )
-        self.kv_a_proj_with_mqa = ReplicatedLinear(
-            config.hidden_size,
-            self.kv_lora_rank + self.qk_rope_head_dim,
-            bias=False,
-            quant_config=quant,
-            prefix=f"{prefix}.kv_a_proj_with_mqa",
+            prefix=f"{prefix}.fused_qkv_a_proj",
+            disable_tp=True,
         )
         self.q_a_layernorm = RMSNorm(self.q_lora_rank, config.rms_norm_eps)
         self.kv_a_layernorm = RMSNorm(self.kv_lora_rank, config.rms_norm_eps)
@@ -199,10 +279,12 @@ class HYV4FlashAttention(HYV4MLAAttention):
         )
 
     def forward(self, positions, hidden_states, llama_4_scaling=None):
-        q_c = self.q_a_proj(hidden_states)[0]
-        kv = self.kv_a_proj_with_mqa(hidden_states)[0]
+        q_c, kv = self.fused_qkv_a_proj(hidden_states)[0].split(
+            [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim], dim=-1
+        )
         q_shape = (-1, self.num_local_heads, self.qk_head_dim)
         if positions.ndim == 2:
+            kv_cache, slots = self.mla_attn.take_kv_cache_write(q_c.shape[0])
             q_c, kv_c, k_pe, rope_pos, cos_sin = fused_mrope_norm(
                 self.rotary_emb,
                 positions,
@@ -210,6 +292,9 @@ class HYV4FlashAttention(HYV4MLAAttention):
                 kv,
                 self.q_a_layernorm,
                 self.kv_a_layernorm,
+                kv_cache=kv_cache,
+                slot_mapping=slots,
+                k_scale=self.mla_attn._k_scale,
             )
             q = self.q_b_proj(q_c)[0].reshape(q_shape)
             q_pe = q[..., self.qk_nope_head_dim :]
@@ -231,7 +316,18 @@ class HYV4FlashAttention(HYV4MLAAttention):
             dtype=hidden_states.dtype,
             device=hidden_states.device,
         )
-        self._indexer_and_attn(hidden_states, q_c, positions, q, kv_c, k_pe, out)
-        out, _ = fused_sigmoid_gate_mul(out, self.linear_gate(hidden_states)[0])
+        gate = self.linear_gate(hidden_states)[0]
+        self.mla_attn.output_gate = gate
+        self.mla_attn.output_gate_rows = 0
+        try:
+            self._indexer_and_attn(hidden_states, q_c, positions, q, kv_c, k_pe, out)
+        finally:
+            self.mla_attn.output_gate = None
+        # The fused W_UV projection gates the leading (MQA) rows it wrote.
+        gated = self.mla_attn.output_gate_rows
+        if gated == 0:
+            out, _ = fused_sigmoid_gate_mul(out, gate)
+        elif gated < out.shape[0]:
+            out[gated:] = fused_sigmoid_gate_mul(out[gated:], gate[gated:])[0]
         out = self.o_proj(out)[0]
         return self.post_proj_norm(out) if self.post_proj_norm is not None else out

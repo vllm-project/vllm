@@ -809,11 +809,4 @@ class HYV4MLAAttention(nn.Module):
                 self.topk_snapshot[:num_rows].copy_(self.topk_indices_buffer[:num_rows])
         if self.is_sparse:
             self.mla_attn.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
-        out.copy_(
-            self.mla_attn(
-                q,
-                kv_c_normed,
-                k_pe,
-                output_shape=out.shape,
-            )
-        )
+        self.mla_attn(q, kv_c_normed, k_pe, output=out)

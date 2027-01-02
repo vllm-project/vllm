@@ -617,6 +617,171 @@ def _mrope_reference(x, positions, theta):
     return torch.stack((x1 * cos - x2 * sin, x2 * cos + x1 * sin), -1).flatten(-2)
 
 
+@requires_rocm_indexpool
+@pytest.mark.parametrize("num_tokens", [1, 37])
+def test_mrope_prep_writes_the_latent_cache(
+    num_tokens, dist_init, attention_vllm_config, workspace_init, monkeypatch
+):
+    """With M-RoPE positions the Q/KV prep writes `[kv_c | k_pe]` into the
+    BF16 MLA cache at each token's slot (skipping slot -1), and the MLA layer
+    then skips its own write for that step only."""
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.layers.attention import MLAAttention
+    from vllm.models.hy_v4.amd.model import _normalize_hyv4_config
+    from vllm.models.hy_v4.common.mrope import set_token_rope
+    from vllm.models.hy_v4_flash.amd.attention import HYV4FlashAttention
+
+    vllm_config = attention_vllm_config
+    config = _normalize_hyv4_config(vllm_config.model_config.hf_text_config)
+    buffer = torch.empty(
+        (num_tokens, config.index_topk), dtype=torch.int32, device=DEVICE
+    )
+    with set_default_torch_dtype(torch.bfloat16), torch.device(DEVICE):
+        layer = HYV4FlashAttention(
+            vllm_config, config, 0, buffer, "model.layers.0.self_attn"
+        )
+    for name in ("fused_qkv_a_proj", "q_b_proj"):
+        weight = getattr(layer, name).weight
+        weight.data.copy_(torch.randn_like(weight) * 0.5 * weight.shape[1] ** -0.5)
+    mla = layer.mla_attn
+    positions = _coordinates(torch.arange(num_tokens, device=DEVICE) * 7 + 5, True)
+    hidden = torch.randn(num_tokens, config.hidden_size, device=DEVICE).bfloat16()
+    set_token_rope(layer.rotary_emb, positions, hidden)
+    width = layer.kv_lora_rank + layer.qk_rope_head_dim
+    cache = torch.full((8, 16, width), 9.0, device=DEVICE).bfloat16()
+    monkeypatch.setattr(mla, "kv_cache", cache)
+    slots = torch.randperm(8 * 16, device=DEVICE)[:num_tokens]
+    slots[0] = -1
+    written = []
+    monkeypatch.setattr(
+        MLAAttention, "update_kv_cache", lambda self, *a, **k: written.append(a)
+    )
+    prepared = {}
+
+    def capture(hidden_states, q_c, positions, q, kv_c, k_pe, out):
+        prepared.update(kv_c=kv_c.clone(), k_pe=k_pe.clone())
+        mla.update_kv_cache(kv_c, k_pe, cache, slots, None, "auto", None)
+        out.zero_()
+
+    monkeypatch.setattr(layer, "_indexer_and_attn", capture)
+    with set_forward_context(None, vllm_config, slot_mapping={mla.layer_name: slots}):
+        layer(positions, hidden)
+
+    assert written == []
+    rows = torch.cat([prepared["kv_c"], prepared["k_pe"].flatten(1)], -1)
+    flat = cache.view(-1, width)
+    live = slots >= 0
+    torch.testing.assert_close(flat[slots[live]], rows[live])
+    untouched = torch.ones(flat.shape[0], dtype=torch.bool, device=DEVICE)
+    untouched[slots[live]] = False
+    assert bool((flat[untouched] == 9).all())
+    # The next step that did not prep the cache writes it through the layer.
+    mla.update_kv_cache(prepared["kv_c"], prepared["k_pe"], cache, slots, None)
+    assert len(written) == 1
+
+
+@requires_rocm_indexpool
+@pytest.mark.parametrize("kind", list(_LAYER_THETAS))
+def test_attention_writes_its_output_in_place(
+    kind, dist_init, attention_vllm_config, workspace_init, monkeypatch
+):
+    """The MLA layer writes straight into the caller's output buffer rather
+    than into a new tensor that is then copied over."""
+    from vllm.models.hy_v4.amd.model import _normalize_hyv4_config
+    from vllm.models.hy_v4_flash.amd.attention import HYV4FlashAttention
+
+    vllm_config = attention_vllm_config
+    config = _normalize_hyv4_config(vllm_config.model_config.hf_text_config)
+    buffer = torch.empty((4, config.index_topk), dtype=torch.int32, device=DEVICE)
+    with set_default_torch_dtype(torch.bfloat16), torch.device(DEVICE):
+        layer = HYV4FlashAttention(
+            vllm_config,
+            config,
+            list(_LAYER_THETAS).index(kind),
+            buffer,
+            "model.layers.0.self_attn",
+        )
+    written = []
+
+    def attend(self, q, kv_c_normed, k_pe, output_shape=None, **kwargs):
+        output = kwargs.get("output")
+        if output is None:
+            output = torch.empty(output_shape, dtype=q.dtype, device=q.device)
+        written.append(output)
+        return output.fill_(3.0)
+
+    monkeypatch.setattr(type(layer.mla_attn), "forward", attend)
+    monkeypatch.setattr(layer.indexer, "forward", lambda *args, **kwargs: None)
+    tokens, heads = 2, layer.num_local_heads
+    q = torch.zeros(tokens, heads, layer.qk_head_dim, device=DEVICE).bfloat16()
+    kv_c = torch.zeros(tokens, 512, device=DEVICE).bfloat16()
+    k_pe = torch.zeros(tokens, 1, 64, device=DEVICE).bfloat16()
+    out = torch.zeros(tokens, heads * layer.v_head_dim, device=DEVICE).bfloat16()
+    hidden = torch.zeros(tokens, config.hidden_size, device=DEVICE).bfloat16()
+
+    layer._indexer_and_attn(hidden, None, None, q, kv_c, k_pe, out)
+
+    assert len(written) == 1 and written[0] is out
+    assert bool((out == 3).all())
+
+
+@requires_rocm_indexpool
+@pytest.mark.parametrize("fused_rows", [4, 2, 0], ids=["all", "leading", "none"])
+def test_attention_gates_each_output_row_once(
+    fused_rows, dist_init, attention_vllm_config, workspace_init, monkeypatch
+):
+    """Rows the fused W_UV projection already gated are not gated again, and
+    rows it did not write (another path, or the unfused projection) are."""
+    from vllm.models.hy_v4.amd.model import _normalize_hyv4_config
+    from vllm.models.hy_v4_flash.amd.attention import HYV4FlashAttention
+
+    vllm_config = attention_vllm_config
+    config = _normalize_hyv4_config(vllm_config.model_config.hf_text_config)
+    buffer = torch.empty((4, config.index_topk), dtype=torch.int32, device=DEVICE)
+    with set_default_torch_dtype(torch.bfloat16), torch.device(DEVICE):
+        layer = HYV4FlashAttention(
+            vllm_config, config, 0, buffer, "model.layers.0.self_attn"
+        )
+    mla = layer.mla_attn
+    tokens, heads = 4, layer.num_local_heads
+    lora, v_dim = layer.kv_lora_rank, layer.v_head_dim
+    w_uv = (torch.randn(heads, v_dim, lora, device=DEVICE) * lora**-0.5).bfloat16()
+    monkeypatch.setattr(mla, "W_UV", w_uv.transpose(1, 2), raising=False)
+    monkeypatch.setattr(
+        mla,
+        "W_UK_T",
+        torch.empty(heads, layer.qk_nope_head_dim, lora, device=DEVICE).bfloat16(),
+        raising=False,
+    )
+    if fused_rows == 0:
+        monkeypatch.setattr(mla, "_fused_heads", lambda num_tokens: False)
+    x = torch.randn(tokens, heads, lora, device=DEVICE).bfloat16()
+    gate = (torch.randn(tokens, heads * v_dim, device=DEVICE) * 3).bfloat16()
+    projected = torch.einsum("thl,hlv->thv", x.float(), mla.W_UV.float()).flatten(1)
+
+    def attend(hidden, q_c, positions, q, kv_c, k_pe, out):
+        rows = fused_rows or tokens
+        mla._v_up_proj(x[:rows], out[:rows])
+        # Rows past the MQA ones come from a path that does not gate.
+        out[rows:] = projected[rows:].bfloat16()
+
+    reached = []
+    monkeypatch.setattr(layer, "_indexer_and_attn", attend)
+    monkeypatch.setattr(layer.linear_gate, "forward", lambda hidden: (gate, None))
+    monkeypatch.setattr(
+        layer.o_proj, "forward", lambda out: (reached.append(out) or out, None)
+    )
+    monkeypatch.setattr(layer, "post_proj_norm", None)
+    positions = torch.arange(tokens, device=DEVICE)
+    hidden = torch.randn(tokens, config.hidden_size, device=DEVICE).bfloat16() * 0.1
+
+    layer.forward(positions, hidden)
+
+    expected = projected * torch.sigmoid(gate.float())
+    torch.testing.assert_close(reached[0].float(), expected, rtol=2e-2, atol=2e-2)
+    assert mla.output_gate is None
+
+
 def _prepared_qkv(layer, positions, hidden, monkeypatch):
     """What `layer` hands its indexer and MLA backend for `hidden`."""
     prepared = {}
@@ -669,7 +834,7 @@ def test_attention_prepares_normed_rotated_qkv(
     )
     hidden = torch.randn(num_tokens, config.hidden_size, device=DEVICE).bfloat16()
     for layer in layers:
-        for name in ("q_a_proj", "kv_a_proj_with_mqa", "q_b_proj"):
+        for name in ("fused_qkv_a_proj", "q_b_proj"):
             weight = getattr(layer, name).weight
             weight.data.copy_(torch.randn_like(weight) * 0.5 * weight.shape[1] ** -0.5)
         for norm in (layer.q_a_layernorm, layer.kv_a_layernorm):
@@ -682,8 +847,12 @@ def test_attention_prepares_normed_rotated_qkv(
     for layer, theta in zip(layers, _LAYER_THETAS.values(), strict=True):
         prepared = _prepared_qkv(layer, positions, hidden, monkeypatch)
         nope = layer.qk_nope_head_dim
-        kv = layer.kv_a_proj_with_mqa(hidden)[0]
-        q_c = _rms(layer.q_a_proj(hidden)[0], layer.q_a_layernorm.weight, eps)
+        # The fused projection holds q_a_proj's rows, then kv_a_proj_with_mqa's.
+        q_a, kv_a = layer.fused_qkv_a_proj.weight.split(
+            [layer.q_lora_rank, layer.kv_lora_rank + layer.qk_rope_head_dim]
+        )
+        kv = hidden @ kv_a.t()
+        q_c = _rms(hidden @ q_a.t(), layer.q_a_layernorm.weight, eps)
         kv_c = _rms(kv[:, :512], layer.kv_a_layernorm.weight, eps)
         q = layer.q_b_proj(prepared["q_c"])[0]
         q = q.view(num_tokens, layer.num_local_heads, layer.qk_head_dim)
@@ -694,3 +863,27 @@ def test_attention_prepares_normed_rotated_qkv(
         torch.testing.assert_close(prepared["q"][..., :nope], q[..., :nope])
         torch.testing.assert_close(prepared["q"][..., nope:].float(), q_pe, **close)
         torch.testing.assert_close(prepared["k_pe"].float(), k_pe, **close)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="requires ROCm")
+def test_checkpoint_q_kv_a_projections_load_into_fused_projection():
+    """The checkpoint's separate `q_a_proj` and `kv_a_proj_with_mqa` weights
+    load as shards 0 and 1 of the layer's `fused_qkv_a_proj`."""
+    from vllm.models.hy_v4_flash.amd.model import HYV4FlashForCausalLM
+
+    mapper = HYV4FlashForCausalLM.hf_to_vllm_mapper
+    prefix = "model.layers.3.self_attn"
+    weights = [
+        (f"{prefix}.q_a_proj.weight", torch.zeros(2, 4)),
+        (f"{prefix}.kv_a_proj_with_mqa.weight", torch.ones(3, 4)),
+        (f"{prefix}.q_b_proj.weight", torch.zeros(5, 2)),
+    ]
+    mapped = [
+        (name, tensor.shape, getattr(tensor, "shard_id", None))
+        for name, tensor in mapper.apply(weights)
+    ]
+    assert mapped == [
+        (f"{prefix}.fused_qkv_a_proj.weight", (2, 4), 0),
+        (f"{prefix}.fused_qkv_a_proj.weight", (3, 4), 1),
+        (f"{prefix}.q_b_proj.weight", (5, 2), None),
+    ]
