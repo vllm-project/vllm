@@ -25,7 +25,7 @@ model:
     - "shm"
     - "--reasoning-parser"
     - "glm45"
-  base_env: {VLLM_VIDEO_LOADER_BACKEND: "glm4_6v"}
+  base_env: {}
 
 dependencies:
   - command: "uv pip install git+https://github.com/huggingface/transformers.git"
@@ -84,7 +84,6 @@ guide: |
   ### Single GPU
 
   ```bash
-  export VLLM_VIDEO_LOADER_BACKEND=glm4_6v
   vllm serve zai-org/GLM-GA \
        --tool-call-parser glm45 \
        --reasoning-parser glm45 \

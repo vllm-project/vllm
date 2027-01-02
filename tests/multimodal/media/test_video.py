@@ -339,7 +339,15 @@ class TestVideoBackendOverride2(VideoLoader):
         return FAKE_OUTPUT_2, {"video_backend": "test_video_backend_override_2"}
 
 
-def test_video_media_io_backend_kwarg_override(monkeypatch: pytest.MonkeyPatch):
+def test_video_media_io_default_backend(monkeypatch, caplog_vllm, disable_log_dedup):
+    monkeypatch.delenv("VLLM_VIDEO_LOADER_BACKEND", raising=False)
+    assert VideoMediaIO(ImageMediaIO()).video_loader_backend == "opencv"
+    assert "VLLM_VIDEO_LOADER_BACKEND" not in caplog_vllm.text
+
+
+def test_video_media_io_backend_kwarg_override(
+    monkeypatch: pytest.MonkeyPatch, caplog_vllm, disable_log_dedup
+):
     """Test that video_backend kwarg can override the VLLM_VIDEO_LOADER_BACKEND
     environment variable.
 
@@ -359,14 +367,19 @@ def test_video_media_io_backend_kwarg_override(monkeypatch: pytest.MonkeyPatch):
         frames_default, metadata_default = videoio_default.load_bytes(b"test")
         np.testing.assert_array_equal(frames_default, FAKE_OUTPUT_1)
         assert metadata_default["video_backend"] == "test_video_backend_override_1"
+        assert "VLLM_VIDEO_LOADER_BACKEND" in caplog_vllm.text
+        assert "deprecated" in caplog_vllm.text
+        assert "video.video_backend in --media-io-kwargs" in caplog_vllm.text
 
         # With video_backend kwarg, should override env var
+        caplog_vllm.clear()
         videoio_override = VideoMediaIO(
             imageio, num_frames=10, video_backend="test_video_backend_override_2"
         )
         frames_override, metadata_override = videoio_override.load_bytes(b"test")
         np.testing.assert_array_equal(frames_override, FAKE_OUTPUT_2)
         assert metadata_override["video_backend"] == "test_video_backend_override_2"
+        assert "VLLM_VIDEO_LOADER_BACKEND" not in caplog_vllm.text
 
 
 def test_video_media_io_backend_kwarg_not_passed_to_loader(
