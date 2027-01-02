@@ -12,11 +12,13 @@ from collections import defaultdict
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
+from types import BuiltinFunctionType
 from typing import Any
 
 import torch
 import torch.fx as fx
 from torch._dynamo.utils import dynamo_timed
+from torch._inductor.fx_utils import get_storage
 from torch._logging._internal import trace_structured
 from torch.fx._lazy_graph_module import _use_lazy_graph_module
 
@@ -460,6 +462,85 @@ def _merge_empty_only_subgraphs(
             prev_non_splitting_subgraph_id = subgraph_id
 
 
+_INPLACE_OPERATORS = {operator.setitem} | {
+    getattr(operator, f"i{name}")
+    for name in ("add", "sub", "mul", "truediv", "floordiv", "mod", "pow")
+    + ("matmul", "and", "or", "xor", "lshift", "rshift")
+}
+
+
+def _storage(node: Any) -> int | None:
+    value = node.meta.get("example_value") if isinstance(node, fx.Node) else None
+    if isinstance(value, torch.Tensor) and torch._C._has_storage(value):
+        return get_storage(value)
+    return None
+
+
+def _may_write(node: fx.Node, storage: int) -> bool:
+    """Whether `node` may write to `storage`: by the op schema, or by the name
+    and `out=` of a tensor method or builtin. Anything else counts as a write."""
+    aliases = {
+        arg
+        for arg in node.all_input_nodes
+        if (arg_storage := _storage(arg)) is not None and arg_storage == storage
+    }
+    if not aliases:
+        return False
+    target = node.target
+    if isinstance(target, torch._ops.OpOverloadPacket):
+        # The overload is resolved per call, so only a single one is certain.
+        overloads = target.overloads()
+        target = getattr(target, overloads[0]) if len(overloads) == 1 else None
+    if isinstance(target, torch._ops.OpOverload):
+        schema = target._schema.arguments
+        args = dict(zip((arg.name for arg in schema), node.args)) | node.kwargs
+        written: list[fx.Node] = []
+        for arg in schema:
+            if arg.is_write:
+                fx.node.map_arg(args.get(arg.name), written.append)
+        return not aliases.isdisjoint(written)
+    if node.op != "call_method" and not isinstance(target, BuiltinFunctionType):
+        return True  # e.g. F.relu(x, inplace=True), higher-order ops
+    name = target if isinstance(target, str) else target.__name__
+    return name.endswith("_") or target in _INPLACE_OPERATORS or "out" in node.kwargs
+
+
+def _sink_layout_copies(graph: fx.GraphModule, splitting_ops: list[str]) -> None:
+    """Move `reshape`, `flatten` and `contiguous` calls past splitting ops, to
+    just before their first user.
+
+    On a non-contiguous view they copy. As a subgraph output the copy is always
+    written to memory; next to its user Inductor fuses it into the user's kernel
+    (e.g. an attention output gate reshaped before attention and applied after).
+    A call moves only if it copies, nothing in between may write the tensor it
+    reads and its first user can fuse it (not a splitting op, an allocation or
+    the output).
+    """
+    for node in reversed(list(graph.graph.nodes)):
+        if node.op != "call_method" or node.target not in (
+            "contiguous",
+            "flatten",
+            "reshape",
+        ):
+            continue
+        between = []
+        first_user = node.next
+        while first_user not in node.users and first_user.op != "output":
+            between.append(first_user)
+            first_user = first_user.next
+        storage = _storage(node.args[0])
+        if (
+            storage is not None
+            and _storage(node) != storage
+            and first_user.op != "output"
+            and not should_split(first_user, splitting_ops)
+            and not _is_empty_allocation_node(first_user)
+            and any(should_split(other, splitting_ops) for other in between)
+            and not any(_may_write(other, storage) for other in between)
+        ):
+            first_user.prepend(node)
+
+
 def _decompose_size_nodes(graph: fx.GraphModule) -> None:
     """Decompose x.size() into per-dim sym_size.int calls.
 
@@ -538,6 +619,7 @@ def split_graph(
     graph: fx.GraphModule, splitting_ops: list[str]
 ) -> tuple[fx.GraphModule, list[SplitItem]]:
     _decompose_size_nodes(graph)
+    _sink_layout_copies(graph, splitting_ops)
 
     # split graph by ops
     subgraph_id = 0
