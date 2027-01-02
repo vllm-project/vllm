@@ -88,7 +88,7 @@ def _routing_kernel(
     gating_ptr = gating_output_ptr + token_id * stride_gm
     gating_scores = tl.load(
         gating_ptr + expert_offs * stride_gn, mask=expert_mask, other=-float("inf")
-    )
+    ).to(tl.float32)
     if HAS_MULTIPLIER:
         gating_scores = gating_scores * router_output_multiplier
 
