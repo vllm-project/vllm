@@ -75,7 +75,7 @@ ParallelGroupSizes = dict[ParallelGroup, PositiveInt]
 ExpertPlacementStrategy = Literal["linear", "round_robin"]
 DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
 DataParallelBackend = Literal["ray", "mp"]
-EPLBPolicyOption = Literal["default", "lpt_2d"]
+EPLBPolicyOption = Literal["default", "lpt_2d", "covariance"]
 DCPCommBackend = Literal["ag_rs", "a2a", "flashinfer_a2a_fused"]
 DBOSchedule = Literal["dispatch-combine-overlap", "all-reduce-overlap"]
 EPLBCommunicatorBackend = Literal[
@@ -257,7 +257,8 @@ class EPLBConfig:
     ("default" on built-in platforms). Validated by the platform. "lpt_2d"
     balances the expert load of decode steps and of prefill-carrying steps as
     two objectives and, once a layer is close to balanced, moves only a few
-    replicas per rearrangement.
+    replicas per rearrangement. "covariance" uses per-step load correlations
+    to swap experts between ranks without redundant replicas.
     """
 
     communicator: EPLBCommunicatorBackend | str | None = None

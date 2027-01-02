@@ -1112,6 +1112,19 @@ class MoERunner(MoERunnerInterface):
     def eplb_state(self) -> EplbLayerState | None:
         return self.router.eplb_state
 
+    @property
+    def eplb_tile_m_hint(self) -> int | None:
+        kernel = self._quant_method.moe_kernel
+        return None if kernel is None else kernel.fused_experts.eplb_tile_m_hint
+
+    @property
+    def eplb_route_copies(self) -> int | None:
+        # SP routes distinct tokens. Pre-gathered routes have local valid lengths.
+        config = self.moe_config.moe_parallel_config
+        if config.is_sequence_parallel or self.do_naive_dispatch_combine:
+            return 1
+        return 1 if config.pcp_size > 1 and not config.use_all2all_kernels else None
+
     def set_eplb_state(
         self,
         moe_layer_idx: int,

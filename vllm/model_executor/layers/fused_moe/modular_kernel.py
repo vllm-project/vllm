@@ -585,6 +585,11 @@ class FusedMoEExperts(ABC):
     # into, replacing the experts' own top-k reduction.
     post_gemm2_hook: Callable[[UnfinalizedMoEOutput, torch.Tensor], None] | None = None
 
+    @property
+    def eplb_tile_m_hint(self) -> int | None:
+        """Preferred M-tile granularity for covariance EPLB cost modeling."""
+        return None
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,

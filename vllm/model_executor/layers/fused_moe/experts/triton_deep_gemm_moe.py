@@ -21,6 +21,7 @@ from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExpert
 from vllm.utils.deep_gemm import (
     is_deep_gemm_e8m0_used,
 )
+from vllm.utils.import_utils import has_deep_gemm
 
 if TYPE_CHECKING:
     pass
@@ -36,6 +37,27 @@ class TritonOrDeepGemmExperts(FallbackExperts):
             experts=DeepGemmExperts(moe_config, quant_config),
             fallback_experts=TritonExperts(moe_config, quant_config),
         )
+
+    @property
+    def eplb_tile_m_hint(self) -> int | None:
+        if is_deep_gemm_e8m0_used():
+            return self.experts.eplb_tile_m_hint
+        if has_deep_gemm():
+            cfg = self.moe_config
+            align = self.experts.eplb_tile_m_hint
+            # Only local dispatch bounds M by the scheduler budget. For mixed
+            # workloads approximate with DeepGEMM's tile whenever it can run.
+            local = (
+                cfg.dp_size == cfg.pcp_size == cfg.sp_size == 1
+                and cfg.elastic_ep_max_dp_size in (None, 1)
+            )
+            if align is not None and _use_deep_gemm_for_shape(
+                cfg.max_num_tokens if local else align,
+                cfg.intermediate_size_per_partition,
+                cfg.hidden_dim,
+            ):
+                return align
+        return self.fallback_experts.eplb_tile_m_hint
 
     @staticmethod
     def get_clses() -> tuple[
