@@ -54,6 +54,8 @@ struct TestLlm {
     entered: Arc<Notify>,
     /// Whether `abort` was called for every request (no request ids).
     aborted_all: Arc<AtomicBool>,
+    /// Whether `abort_for_shutdown` was called.
+    aborted_for_shutdown: Arc<AtomicBool>,
 }
 
 impl TestLlm {
@@ -91,6 +93,7 @@ impl TestLlm {
             aborted,
             entered: Arc::new(Notify::new()),
             aborted_all: Arc::new(AtomicBool::new(false)),
+            aborted_for_shutdown: Arc::new(AtomicBool::new(false)),
         };
         (llm, shut_down)
     }
@@ -141,6 +144,11 @@ impl Llm for TestLlm {
             aborted.notify_one();
         }
         Ok(0)
+    }
+
+    async fn abort_for_shutdown(&self) -> vllm_llm::Result<usize> {
+        self.aborted_for_shutdown.store(true, Ordering::SeqCst);
+        self.abort(&[]).await
     }
 
     async fn shutdown(self: Box<Self>) -> vllm_llm::Result<()> {
@@ -350,8 +358,8 @@ async fn engine_death_answers_in_flight_requests_before_exit() {
     assert_eq!(error.to_string(), "LLM became permanently unhealthy");
 }
 
-/// A request still running at the drain deadline is aborted and gets its
-/// response, and the server stops without waiting out the abort grace.
+/// A request still running at the drain deadline is aborted for shutdown and
+/// gets its response, and the server stops without waiting out the abort grace.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drain_deadline_aborts_in_flight_requests() {
     let model_dir = tempfile::tempdir().expect("create temp dir");
@@ -367,6 +375,7 @@ async fn drain_deadline_aborts_in_flight_requests() {
     let (llm, _) = TestLlm::build(Some(Arc::new(Notify::new())));
     let entered = llm.entered.clone();
     let aborted_all = llm.aborted_all.clone();
+    let aborted_for_shutdown = llm.aborted_for_shutdown.clone();
     let shutdown = CancellationToken::new();
     let server = tokio::spawn(
         Server::new(
@@ -393,6 +402,9 @@ async fn drain_deadline_aborts_in_flight_requests() {
         .expect("join request");
     assert_eq!(status, 200);
     assert!(aborted_all.load(Ordering::SeqCst));
+    // Through `abort_for_shutdown`, so a real engine's requests end with the
+    // retryable error and not with a plain abort.
+    assert!(aborted_for_shutdown.load(Ordering::SeqCst));
     // Aborted at the deadline, not earlier.
     assert!(started.elapsed() >= drain, "{:?}", started.elapsed());
 

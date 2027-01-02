@@ -569,12 +569,12 @@ async fn serve(
             if !shutdown_timeout.is_zero() {
                 sleep_until(deadline).await;
             }
-            // Abort the requests still running so their clients get
-            // `finish_reason: "abort"`, as the Python frontend does. The
-            // strong reference is dropped at the end of this block.
+            // Abort the requests still running with the retryable "shutting
+            // down" error, as the Python engine does at its shutdown deadline.
+            // The strong reference is dropped at the end of this block.
             if let Some(state) = weak_state.upgrade() {
                 info!("drain deadline elapsed; aborting in-flight requests");
-                if let Err(error) = state.chat.abort(&[]).await {
+                if let Err(error) = state.chat.abort_for_shutdown().await {
                     warn!(%error, "failed to abort in-flight requests at the drain deadline");
                 }
             }

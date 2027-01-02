@@ -678,6 +678,12 @@ impl ChatLlm {
         Ok(self.text.abort(external_ids).await?)
     }
 
+    /// Abort every in-flight request because the server is shutting down.
+    /// Returns the number of engine requests aborted.
+    pub async fn abort_for_shutdown(&self) -> Result<usize> {
+        Ok(self.text.abort_for_shutdown().await?)
+    }
+
     /// Shut down the underlying LLM client and its background tasks.
     pub async fn shutdown(self) -> Result<()> {
         self.text.shutdown().await?;
