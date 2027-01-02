@@ -87,6 +87,27 @@ def _flint_kernels(
     )
 
 
+def _check_attention_impl(impl: object, flint_decode: bool) -> None:
+    """Fail closed unless the backend serves attention sinks with the cache
+    layout the fused kernel writes: FlashInfer for Flint's decode kernels,
+    FlashInfer or Triton otherwise (e.g. TRITON_ATTN on SM89)."""
+    # Imported here so the module imports on platforms without FlashInfer.
+    from vllm.v1.attention.backends.flashinfer import FlashInferImpl
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionImpl
+
+    allowed = (
+        (FlashInferImpl,) if flint_decode else (FlashInferImpl, TritonAttentionImpl)
+    )
+    if not isinstance(impl, allowed):
+        raise ValueError(
+            f"Flint does not support the {type(impl).__name__} attention "
+            "backend: it needs attention sinks and the FlashInfer/Triton KV "
+            "cache layout"
+            + ("" if flint_decode else "; use --attention-backend TRITON_ATTN")
+            + "."
+        )
+
+
 # Dequantized to BF16 (without the global scale, so exactly) at load so logits
 # can be accumulated in fp32; the global scale is applied to the fp32 logits.
 _GGUF_DEQUANTIZED = frozenset({"lm_head"})
@@ -305,25 +326,26 @@ class FlintAttention(nn.Module):
             prefix=f"{prefix}.attn",
             sinks=self.softmax_offset,
         )
-        # The fused kernel writes the KV cache itself (in the FlashInfer layout)
-        # and then calls the attention backend directly. Imported here so the
-        # module imports on platforms without FlashInfer.
-        from vllm.v1.attention.backends.flashinfer import (
-            FlashInferImpl,
-            FlashInferMetadata,
-            FlashInferTrtllmAPIDecode,
-        )
-
+        # The fused kernel writes the KV cache itself and then calls the
+        # attention backend directly, so the backend must share the cache layout
+        # (blocks, kv_heads, block_size, 2 * head_dim) of FlashInfer and Triton.
         impl = self.attn.impl
-        assert isinstance(impl, FlashInferImpl), "Flint requires FlashInfer attention"
-        self._metadata_cls = FlashInferMetadata
-        self._decode_cls = FlashInferTrtllmAPIDecode
+        # Flint decode attention and the fused low-latency decode path.
+        self.flint_decode = _flint_kernels(quant_config)
+        _check_attention_impl(impl, self.flint_decode)
         assert get_current_vllm_config().model_config.dtype == torch.bfloat16
         assert self.attn.kv_cache_dtype in ("auto", "bfloat16")
         assert impl.kv_sharing_target_layer_name is None
         self.impl = impl
-        # Flint decode attention and the fused low-latency decode path.
-        self.flint_decode = _flint_kernels(quant_config)
+        if self.flint_decode:
+            # Imported here so the module imports on platforms without FlashInfer.
+            from vllm.v1.attention.backends.flashinfer import (
+                FlashInferMetadata,
+                FlashInferTrtllmAPIDecode,
+            )
+
+            self._metadata_cls = FlashInferMetadata
+            self._decode_cls = FlashInferTrtllmAPIDecode
         # Largest pure-decode batch served by the Flint kernel; beyond it
         # FlashInfer is faster on the full-attention layers at long context.
         self.max_decode_batch = 64 if is_sliding else 8
