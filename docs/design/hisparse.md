@@ -93,6 +93,35 @@ host only their active tail pages, plus one request being admitted at its full
 footprint. Host-pool metrics are listed in
 [Metrics](../usage/metrics.md#hisparse-kv-connector-metrics).
 
+## Process checkpoints
+
+On CUDA, configure `HiSparseConnector` directly to use
+[process checkpoints](../serving/online_serving/README.md#process-checkpoint-apis)
+with a private or TP-shared host pool.
+
+```bash
+vllm serve DSA_MODEL --enable-sleep-mode --checkpoint-prepare-on-startup \
+    --kv-transfer-config '{
+      "kv_connector": "HiSparseConnector",
+      "kv_role": "kv_both",
+      "kv_connector_extra_config": {"host_pool_gib": 64}
+    }'
+```
+
+With `--checkpoint-prepare-on-startup`, HiSparse reserves the host pool's
+address range but pins only each layer's null block for warmup and CUDA graph
+capture. Without this flag, the engine pins the full pool at initialization.
+
+Preparing a checkpoint releases the CUDA registrations and discards host KV
+pages. On `/checkpoint/restore`, HiSparse pins the full pool at the same
+addresses. For a shared pool, each TP rank first pre-faults the entire
+mapping, starting at its local shard and wrapping around. The thread count
+depends on the available CPUs, local worker count, and pool size. Serving
+resumes with an empty cache.
+
+`hisparse_config.auto_total_host_mem_gib` builds a `MultiConnector`, which
+does not support process checkpoints.
+
 ## Nomenclature
 
 | Term | Meaning |
