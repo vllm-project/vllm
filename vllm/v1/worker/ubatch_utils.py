@@ -142,6 +142,8 @@ def check_ubatch_thresholds(
     if not config.use_ubatching:
         return False
     if uniform_decode:
+        if config.dbo_schedule == "tp-ep-overlap":
+            return False
         return num_tokens >= config.dbo_decode_token_threshold
     else:
         return num_tokens >= config.dbo_prefill_token_threshold

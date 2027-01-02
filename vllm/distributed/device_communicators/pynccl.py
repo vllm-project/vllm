@@ -178,6 +178,7 @@ class PyNcclCommunicator:
         # nccl communicator and stream will use this device
         # Streams with their own communicator; the others use self.comm.
         self._stream_comms: dict[int, PyNcclCommunicator] = {}
+        self._registered_windows: list[tuple[int, int]] = []
         with torch.accelerator.device_index(device.index):
             self.comm: ncclComm_t = self.nccl.ncclCommInitRank(
                 self.world_size, self.unique_id, self.rank
@@ -297,7 +298,10 @@ class PyNcclCommunicator:
         if stream_handle in self._stream_comms:
             return
         assert self.group is not None
-        self._stream_comms[stream_handle] = PyNcclCommunicator(self.group, self.device)
+        stream_comm = PyNcclCommunicator(self.group, self.device)
+        for ptr, size in self._registered_windows:
+            stream_comm.register_comm_window_raw(ptr, size)
+        self._stream_comms[stream_handle] = stream_comm
 
     def _resolve_stream(
         self, stream: torch.Stream | None
@@ -674,15 +678,18 @@ class PyNcclCommunicator:
         self.nccl.ncclGroupEnd()
 
     def register_comm_window(self, tensor: torch.Tensor):
-        return self.nccl.ncclCommWindowRegister(
-            self.comm,
-            buffer_type(tensor.data_ptr()),
-            tensor.numel() * tensor.element_size(),
-            1,
+        return self.register_comm_window_raw(
+            tensor.data_ptr(), tensor.numel() * tensor.element_size()
         )
 
     def register_comm_window_raw(self, ptr: int, size: int):
-        return self.nccl.ncclCommWindowRegister(self.comm, buffer_type(ptr), size, 1)
+        window = self.nccl.ncclCommWindowRegister(self.comm, buffer_type(ptr), size, 1)
+        key = (ptr, size)
+        if key not in self._registered_windows:
+            self._registered_windows.append(key)
+        for stream_comm in self._stream_comms.values():
+            stream_comm.register_comm_window_raw(ptr, size)
+        return window
 
     def deregister_comm_window(self, window):
         return self.nccl.ncclCommWindowDeregister(self.comm, window)
