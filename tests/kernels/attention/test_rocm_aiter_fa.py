@@ -469,13 +469,290 @@ def test_extend_warmup_registers_when_enabled(monkeypatch, enable_jit_warmup):
                 ["layer"],
                 config,
                 torch.device(current_platform.device_type),
+                block_table_width=1,
             )
 
     ops = MagicMock()
     monkeypatch.setattr(rocm_aiter_fa, "rocm_aiter_ops", ops)
+    monkeypatch.setattr(
+        rocm_aiter_fa.AiterPagedAttentionV1Kernel, "compile", lambda *_: None
+    )
     registry.warmup()
 
     assert ops.flash_attn_varlen_func.called is enable_jit_warmup
+
+
+# (sliding window, sinks, alibi, head size, decode query len, has trimmed table,
+#  shuffle KV cache) -> (single-token paged SWA kernel, unified_attention)
+DECODE_ROUTES = [
+    pytest.param((None, False, False, 128, 1, False, False), (False, False), id="full"),
+    pytest.param((None, False, False, 64, 1, False, False), (False, False), id="hd64"),
+    pytest.param((None, False, False, 128, 4, False, False), (False, True), id="spec"),
+    pytest.param((None, True, False, 128, 1, False, False), (False, True), id="sinks"),
+    pytest.param((None, False, False, 32, 1, False, False), (False, True), id="hd32"),
+    pytest.param((1024, False, False, 128, 1, True, False), (True, False), id="swa"),
+    pytest.param(
+        (1024, False, False, 128, 1, False, False), (False, True), id="swa-no-table"
+    ),
+    pytest.param(
+        (1024, False, False, 128, 4, True, False), (False, True), id="swa-spec"
+    ),
+    pytest.param(
+        (1024, True, False, 128, 1, True, False), (False, True), id="swa-sinks"
+    ),
+    pytest.param(
+        (1024, False, True, 128, 1, True, False), (False, True), id="swa-alibi"
+    ),
+    pytest.param(
+        (1024, False, False, 32, 1, True, False), (False, True), id="swa-hd32"
+    ),
+    pytest.param(
+        (1024, False, False, 128, 1, True, True), (False, True), id="swa-shuffle"
+    ),
+]
+
+
+@pytest.mark.parametrize(("layer", "routes"), DECODE_ROUTES)
+def test_decode_routing_predicates(monkeypatch, layer, routes):
+    """Which decodes `forward` sends to the single-token paged SWA kernel and
+    which to `unified_attention`. The warmup registers with the same call."""
+    from vllm.v1.attention.backends import rocm_aiter_fa
+
+    window, sinks, alibi, head_size, query_len, has_table, shuffle = layer
+    impl = object.__new__(rocm_aiter_fa.AiterFlashAttentionImpl)
+    impl.sliding_window = (-1, -1) if window is None else (window - 1, 0)
+    impl.sinks = object() if sinks else None
+    impl.alibi_slopes = object() if alibi else None
+    impl.head_size = head_size
+    monkeypatch.setattr(
+        rocm_aiter_fa.rocm_aiter_ops, "is_shuffle_kv_cache_enabled", lambda: shuffle
+    )
+
+    swa_paged, unified = routes
+    assert impl.decode_uses_swa_paged(query_len, has_table) is swa_paged
+    assert impl.decode_uses_unified_attention(query_len, has_table) is unified
+    # A decode never takes both the paged SWA kernel and unified_attention.
+    assert not (swa_paged and unified)
+
+
+@pytest.mark.parametrize(
+    ("sliding_window", "sinks", "num_speculative_tokens", "registered"),
+    [
+        (None, False, 0, False),  # paged kernels
+        (16, False, 0, False),  # single-token sliding window: trimmed paged kernel
+        (None, True, 0, True),
+        (None, False, 3, True),  # verification batches
+        (16, False, 3, True),
+    ],
+)
+def test_unified_attention_warmup_follows_decode_routing(
+    monkeypatch, sliding_window, sinks, num_speculative_tokens, registered
+):
+    """The builder registers the unified_attention sweep only for layers whose
+    decodes reach it."""
+    from tests.v1.attention.utils import (
+        create_standard_kv_cache_spec,
+        create_vllm_config,
+    )
+    from vllm.config import SpeculativeConfig, set_current_vllm_config
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+    from vllm.model_executor.warmup.rocm_aiter_unified_attn_warmup import (
+        AITER_UNIFIED_ATTENTION_WARMUP,
+    )
+    from vllm.v1.attention.backends import rocm_aiter_fa
+
+    monkeypatch.setattr(
+        rocm_aiter_fa.rocm_aiter_ops, "is_shuffle_kv_cache_enabled", lambda: False
+    )
+    config = create_vllm_config(dtype="bfloat16")
+    config.kernel_config.enable_jit_warmup = True
+    if num_speculative_tokens > 0:
+        config.speculative_config = SpeculativeConfig(
+            method="ngram", num_speculative_tokens=num_speculative_tokens
+        )
+    model_config = config.model_config
+    num_heads = model_config.get_num_attention_heads(config.parallel_config)
+    head_size = model_config.get_head_size()
+    registry = JitWarmupRegistry(config)
+    with set_current_vllm_config(config):
+        Attention(
+            num_heads,
+            head_size,
+            head_size**-0.5,
+            model_config.get_num_kv_heads(config.parallel_config),
+            cache_config=config.cache_config,
+            per_layer_sliding_window=sliding_window,
+            prefix="layer",
+            attn_backend=rocm_aiter_fa.AiterFlashAttentionBackend,
+            sinks=torch.randn(num_heads, dtype=torch.float32) if sinks else None,
+        )
+        with registry.activate():
+            rocm_aiter_fa.AiterFlashAttentionMetadataBuilder(
+                create_standard_kv_cache_spec(config),
+                ["layer"],
+                config,
+                torch.device(current_platform.device_type),
+                block_table_width=1,
+            )
+
+    assert (AITER_UNIFIED_ATTENTION_WARMUP in registry._registrations) is registered
+
+
+@pytest.mark.skipif(not on_mi3xx(), reason="MI300/MI350 ROCm only")
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
+@pytest.mark.parametrize("sliding_window", [None, 20000])
+def test_pa_v1_warmup_builds_every_decode_band(
+    monkeypatch, sliding_window, kv_cache_dtype
+):
+    """Warmup builds the paged_attention_v1 library of every decode length.
+
+    AITER builds one library per 16384 tokens of the longest sequence in the
+    step; a sliding-window decode reads only the window-trimmed block table.
+    """
+    _assert_aiter_supported()
+    import aiter  # noqa: F401
+    from csrc.cpp_itfs.pa import pa_v1
+    from csrc.cpp_itfs.utils import get_default_func_name
+
+    from tests.v1.attention.utils import (
+        BatchSpec,
+        create_common_attn_metadata,
+        create_standard_kv_cache_spec,
+        create_vllm_config,
+    )
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+    from vllm.utils.math_utils import cdiv
+    from vllm.v1.attention.backends import rocm_aiter_fa
+
+    libraries: set[str] = set()
+
+    def compile_template_op(src_template, md_name, includes, folder, **kwargs):
+        libraries.add(get_default_func_name(md_name, tuple(kwargs.values())))
+        return lambda *args: None
+
+    monkeypatch.setattr(pa_v1, "compile_template_op", compile_template_op)
+    max_model_len = 40960
+    config = create_vllm_config(dtype="bfloat16", max_model_len=max_model_len)
+    config.cache_config.cache_dtype = kv_cache_dtype
+    model_config = config.model_config
+    num_heads = model_config.get_num_attention_heads(config.parallel_config)
+    num_kv_heads = model_config.get_num_kv_heads(config.parallel_config)
+    head_size = model_config.get_head_size()
+    block_size = config.cache_config.block_size
+    num_blocks = cdiv(max_model_len, block_size)
+    registry = JitWarmupRegistry(config)
+    with set_current_vllm_config(config):
+        layer = Attention(
+            num_heads,
+            head_size,
+            head_size**-0.5,
+            num_kv_heads,
+            cache_config=config.cache_config,
+            prefix="layer",
+            per_layer_sliding_window=sliding_window,
+            attn_backend=rocm_aiter_fa.AiterFlashAttentionBackend,
+        )
+        with registry.activate():
+            builder = rocm_aiter_fa.AiterFlashAttentionMetadataBuilder(
+                create_standard_kv_cache_spec(config),
+                ["layer"],
+                config,
+                torch.device("cuda"),
+                block_table_width=num_blocks,
+            )
+    registry.warmup()
+    warmed = set(libraries)
+    libraries.clear()
+
+    kv_cache = torch.zeros(
+        num_blocks,
+        num_kv_heads,
+        block_size,
+        2 * head_size,
+        dtype=torch.uint8 if kv_cache_dtype == "fp8" else torch.bfloat16,
+    )
+    query = torch.zeros(1, num_heads, head_size, dtype=torch.bfloat16)
+    # Decode lengths on both sides of each 16384-token band edge.
+    for seq_len in (1, 16384, 16385, 32768, 32769, max_model_len):
+        common = create_common_attn_metadata(
+            BatchSpec(seq_lens=[seq_len], query_lens=[1]),
+            block_size,
+            query.device,
+            max_block_idx=num_blocks,
+        )
+        layer.impl.forward(
+            layer,
+            query,
+            None,
+            None,
+            kv_cache,
+            builder.build(0, common),
+            torch.empty_like(query),
+        )
+
+    assert warmed == libraries
+    assert len(warmed) == (3 if sliding_window is None else 2)
+
+
+@pytest.mark.skipif(not on_mi3xx(), reason="MI300/MI350 ROCm only")
+def test_pa_v1_warmup_stops_at_the_largest_band_that_links():
+    """The reduce kernel keeps npar_loops * warp_size + 1 floats in LDS, so a
+    longer max_model_len warms only the bands whose library links."""
+    from vllm.v1.attention.backends.rocm_aiter_fa import AiterPagedAttentionV1Kernel
+
+    keys = AiterPagedAttentionV1Kernel().get_warmup_keys(
+        dtype=torch.bfloat16,
+        kv_cache_dtype="auto",
+        num_heads=16,
+        num_kv_heads=8,
+        head_size=128,
+        block_size=16,
+        max_model_len=1 << 24,
+        has_alibi=False,
+        logits_soft_cap=0.0,
+        sliding_window=0,
+    )
+    props = torch.cuda.get_device_properties()
+    npar_loops = [key.npar_loops for key in keys]
+    assert npar_loops == list(range(1, len(keys) + 1))
+    lds_bytes = (npar_loops[-1] * props.warp_size + 1) * 4
+    assert lds_bytes <= props.shared_memory_per_block
+    assert lds_bytes + props.warp_size * 4 > props.shared_memory_per_block
+
+
+@pytest.mark.skipif(not on_mi3xx(), reason="MI300/MI350 ROCm only")
+def test_pa_v1_warmup_serves_long_context_without_builds(
+    vllm_runner, monkeypatch, tmp_path
+):
+    """Warmup builds the paged_attention_v1 library of every 16384-token
+    context band, so an eager decode at 17000 tokens builds none while serving."""
+    from tests.models.utils import dummy_hf_overrides
+    from vllm import SamplingParams
+
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    # The spawned engine core builds AITER's template libraries in tmp_path.
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    monkeypatch.setenv("AITER_ROOT_DIR", str(tmp_path))
+
+    def pa_v1_libraries() -> set[str]:
+        return {path.name for path in tmp_path.glob("build/pa_v1_*")}
+
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        load_format="dummy",
+        hf_overrides=dummy_hf_overrides,
+        attention_backend="ROCM_AITER_FA",
+        max_model_len=40960,
+        enforce_eager=True,
+        kernel_config={"enable_jit_warmup": True},
+    ) as runner:
+        warmed = pa_v1_libraries()
+        assert warmed
+        runner.generate([[0] * 17000], SamplingParams(max_tokens=2, ignore_eos=True))
+        assert pa_v1_libraries() == warmed
 
 
 # Kernel path tests -------------------------------------------------------
@@ -852,6 +1129,7 @@ def test_aiter_fa_shared_kv_matches_reference(
             ["target", "shared"],
             config,
             torch.device("cuda"),
+            block_table_width=1,
         )
         common = create_common_attn_metadata(
             batch_spec, BLOCK_SIZE, torch.device("cuda"), max_block_idx=32
@@ -991,6 +1269,7 @@ def test_aiter_fa_chunked_extend_with_sinks_matches_reference(monkeypatch, use_s
             ["layer"],
             config,
             torch.device("cuda"),
+            block_table_width=1,
         )
         common = create_common_attn_metadata(
             batch_spec, BLOCK_SIZE, torch.device("cuda"), max_block_idx=num_blocks
@@ -1139,6 +1418,7 @@ def test_aiter_fa_fp8_query_extend_matches_reference(
             ["layer"],
             config,
             torch.device("cuda"),
+            block_table_width=1,
         )
         common = create_common_attn_metadata(
             batch_spec, BLOCK_SIZE, torch.device("cuda"), arange_block_indices=True
@@ -1302,6 +1582,7 @@ def test_aiter_fa_sliding_window_builder_skips_chunked_context(
             [f"layer{i}" for i in range(len(layer_windows))],
             config,
             torch.device("cuda"),
+            block_table_width=1,
         )
         common = create_common_attn_metadata(
             batch_spec, BLOCK_SIZE, torch.device("cuda"), max_block_idx=num_blocks
@@ -1754,6 +2035,7 @@ def test_aiter_fa_metadata_build_does_not_sync(sliding_window, num_speculative_t
             ["layer"],
             config,
             torch.device("cuda"),
+            block_table_width=1,
         )
     assert builder.reorder_batch_threshold == decode_len
     # One decode (a verification row when speculative decoding is on), one

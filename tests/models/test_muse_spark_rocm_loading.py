@@ -305,6 +305,8 @@ def test_aiter_kv_workspace_only_for_cache_readers(
     layer.impl.num_heads = 1
     layer.impl.num_kv_heads = 1  # type: ignore[attr-defined]
     layer.impl.head_size = 64
+    layer.impl.kv_cache_dtype = "auto"
+    layer.impl.logits_soft_cap = 0.0  # type: ignore[attr-defined]
     layer.impl.use_fp8_extend_query = False  # type: ignore[attr-defined]
     layer.impl.alibi_slopes = None  # type: ignore[attr-defined]
     layer.impl.sinks = None  # type: ignore[attr-defined]
@@ -321,6 +323,7 @@ def test_aiter_kv_workspace_only_for_cache_readers(
         "model_config",
         SimpleNamespace(
             dtype=torch.bfloat16,
+            max_model_len=2048,
             get_num_attention_heads=lambda _: 1,
             get_num_kv_heads=lambda _: 1,
             get_head_size=lambda: 64,
@@ -330,7 +333,7 @@ def test_aiter_kv_workspace_only_for_cache_readers(
         block_size=16, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
     )
     builder = AiterFlashAttentionMetadataBuilder(
-        spec, ["attn"], default_vllm_config, torch.device("cpu")
+        spec, ["attn"], default_vllm_config, torch.device("cpu"), block_table_width=1
     )
     assert (builder.kv_sharing_workspace is not None) == (sharing or bypass)
 

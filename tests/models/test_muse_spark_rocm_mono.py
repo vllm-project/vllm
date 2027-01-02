@@ -842,7 +842,9 @@ class Step:
                 if (layer.self_attn.attn.impl.sliding_window == (2047, 0))
                 == (kind == "swa")
             ]
-            builder = builder_cls(spec, names, tiny.vllm_config, device)
+            builder = builder_cls(
+                spec, names, tiny.vllm_config, device, block_table_width=1
+            )
             metadata = builder.build(0, self.common)
             for name in names:
                 raw = torch.zeros(

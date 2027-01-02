@@ -99,11 +99,13 @@ def _draft_builder(builder_cls, rswa_window: int | None):
         compilation_config=SimpleNamespace(
             cudagraph_mode=CUDAGraphMode.NONE, static_forward_context={}
         ),
+        kernel_config=SimpleNamespace(enable_jit_warmup=False),
     )
     spec = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
-    return builder_cls(spec, ["layer.0"], config, "cpu")
+    kwargs = {"block_table_width": 1} if builder_cls.requires_block_table_width else {}
+    return builder_cls(spec, ["layer.0"], config, "cpu", **kwargs)
 
 
 def _draft_decode_batch(seq_lens: list[int]):

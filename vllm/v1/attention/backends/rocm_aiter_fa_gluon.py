@@ -128,8 +128,15 @@ class AiterFlashAttentionGluonMetadataBuilder(AiterFlashAttentionMetadataBuilder
         layer_names: list[str],
         vllm_config: VllmConfig,
         device: torch.device,
+        block_table_width: int,
     ):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        super().__init__(
+            kv_cache_spec,
+            layer_names,
+            vllm_config,
+            device,
+            block_table_width=block_table_width,
+        )
         layers = get_layers_from_vllm_config(vllm_config, Attention)
         self._gluon_layers = [
             layers[name]
