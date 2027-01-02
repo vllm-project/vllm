@@ -559,8 +559,10 @@ class XPUPlatformBase(Platform):
         for layer in attn_layers.values():
             b = layer.get_attn_backend()
             if b.get_name() == "GDN_ATTN":
-                kernel_block_size = 64
-                break
+                kernel_block_size = max(kernel_block_size or 0, 64)
+            index_kpool = getattr(layer, "_index_kpool", None)
+            if index_kpool is not None and index_kpool > 1:
+                kernel_block_size = max(kernel_block_size or 0, index_kpool * 64)
 
         if kernel_block_size is None:
             return
