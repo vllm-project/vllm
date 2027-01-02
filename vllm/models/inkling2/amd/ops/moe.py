@@ -667,7 +667,14 @@ def route(
             (groups, tokens, experts), dtype=torch.float32, device=device
         )
         routers = triton.cdiv(experts, block_n) * groups
-        # Token programs wait for the router programs: launch all co-resident.
+        # Token programs wait for the router programs, which have the lower
+        # program ids: in-order workgroup dispatch places every router before
+        # any token program, and the grid (at most a few dozen programs) fits
+        # on the device at once. A cooperative launch would put the kernel on
+        # ROCm's cooperative queue, so a captured graph would wait across
+        # queues twice per MoE layer; when the runtime falls back from
+        # device-resident ordering edges to host-polled signals, each of
+        # those waits costs tens of microseconds.
         _fused_route_kernel[(routers + tokens,)](
             x,
             gate_weight,
@@ -698,7 +705,6 @@ def route(
             num_warps=4,
             num_stages=4,
             enable_fp_fusion=False,
-            launch_cooperative_grid=True,
         )
         return outputs, quantized
 
