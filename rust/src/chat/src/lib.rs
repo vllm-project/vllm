@@ -749,7 +749,7 @@ mod tests {
                 },
                 None,
             );
-            let text_processor = TextRequestProcessor::new(backends.text_backend, 8192);
+            let text_processor = TextRequestProcessor::new(backends.text_backend, Some(8192));
             let mut parts = vec![ChatContentPart::text(text)];
             parts.extend(has_image.then(|| ChatContentPart::image_url(PNG)));
             let mut request = ChatRequest {
