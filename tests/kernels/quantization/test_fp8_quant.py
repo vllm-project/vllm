@@ -16,6 +16,7 @@ from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     get_fp8_min_max,
+    scaled_dequantize,
     scaled_quantize,
 )
 from vllm.platforms import current_platform
@@ -286,3 +287,28 @@ def test_static_fp8_quant_1d_scale(
     torch.testing.assert_close(ref_out.float(), ops_out.float(), rtol=0.12, atol=0.0)
 
     opcheck_fp8_quant(ops_out, x, scale=scale_1d, group_shape=group_shape)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize(
+    "group_shape, scale_shape, repeats",
+    [
+        (GroupShape.PER_TENSOR, (), (4, 6)),
+        (GroupShape.PER_TENSOR, (1,), (4, 6)),
+        (GroupShape.PER_TOKEN, (4,), (1, 6)),
+        (GroupShape.PER_CHANNEL, (6,), (4, 1)),
+        (GroupShape(2, 3), (2, 2), (2, 3)),
+    ],
+)
+def test_scaled_dequantize(group_shape, scale_shape, repeats, device):
+    x_q = torch.arange(48, device=device).reshape(2, 4, 6).to(FP8_DTYPE)
+    rows, cols = repeats
+    scale = torch.arange(2, 26, device=device).float().reshape(4, 6)[::rows, ::cols]
+    expected = scale.repeat_interleave(rows, 0).repeat_interleave(cols, 1)
+    result = scaled_dequantize(x_q, scale.reshape(scale_shape), group_shape)
+    torch.testing.assert_close(result, x_q.float() * expected)
+
+
+def test_scaled_dequantize_rejects_mismatched_scale():
+    with pytest.raises(AssertionError):
+        scaled_dequantize(torch.ones(4, 6), torch.ones(2), GroupShape.PER_TOKEN)
