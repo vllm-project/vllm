@@ -261,6 +261,7 @@ async def send_request_to_service(
     req_data["max_tokens"] = 1
     if "max_completion_tokens" in req_data:
         req_data["max_completion_tokens"] = 1
+    req_data.pop("min_tokens", None)
     if "stream_options" in req_data:
         del req_data["stream_options"]
     headers = {
