@@ -2072,15 +2072,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 hi = end
             if lo >= hi:
                 continue
-            source = CacheHitSource(
-                load_sources.get(key, CacheHitSource.EXTERNAL_UNSPECIFIED)
-            )
+            source = load_sources.get(key, CacheHitSource.EXTERNAL_UNSPECIFIED)
             if lo == run_end and source == run_source:
                 run_end = hi
                 continue
             if run_start < run_end:
                 events.extend(((run_start, 1, run_source), (run_end, -1, run_source)))
-            run_start, run_end, run_source = lo, hi, source
+            run_start, run_end, run_source = lo, hi, CacheHitSource(source)
         if run_start < run_end:
             events.extend(((run_start, 1, run_source), (run_end, -1, run_source)))
 
@@ -2277,7 +2275,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 group_end = end
 
             tokens_per_block = group_config.tokens_per_block
-            tokens_per_chunk = group_config.tokens_per_chunk
             num_gpu_blocks = cdiv(group_end, tokens_per_block)
 
             assert len(group_blocks) >= num_gpu_blocks
@@ -2299,6 +2296,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             anchor_chunk = group_config.cache_hit_first_chunk(request.num_tokens)
             if anchor_chunk is not None:
                 # prepare_load asserts every key is cached; none is below the anchor.
+                tokens_per_chunk = group_config.tokens_per_chunk
                 anchor_block = anchor_chunk * tokens_per_chunk // tokens_per_block
                 load_start_gpu_block_idx = min(
                     max(load_start_gpu_block_idx, anchor_block), num_gpu_blocks
@@ -2333,15 +2331,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         (group_start, group_end, key) for key in group_keys_to_load
                     )
                 else:
-                    for chunk_idx, key in enumerate(
-                        group_keys_to_load, start_chunk_idx
+                    cursor = load_start_gpu_block_idx * tokens_per_block
+                    for key, position in zip(
+                        group_keys_to_load, group_positions, strict=True
                     ):
-                        range_start = max(
-                            load_start_gpu_block_idx * tokens_per_block,
-                            chunk_idx * tokens_per_chunk,
-                        )
-                        range_end = min(group_end, (chunk_idx + 1) * tokens_per_chunk)
-                        req_status.load_key_ranges.append((range_start, range_end, key))
+                        if position > group_end:
+                            position = group_end
+                        req_status.load_key_ranges.append((cursor, position, key))
+                        cursor = position
 
             dst_block_ids.extend(group_blocks[load_start_gpu_block_idx:num_gpu_blocks])
             group_sizes.append(num_pending_gpu_blocks)

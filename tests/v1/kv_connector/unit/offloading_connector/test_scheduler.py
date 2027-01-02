@@ -2555,8 +2555,10 @@ def test_external_cache_hit_sources_recurrent_only_state(source):
 
 
 @pytest.mark.parametrize("sparse_kind", ["sliding", "chunked_local"])
-@pytest.mark.parametrize("blocks_per_chunk", [1, 2])
-@pytest.mark.parametrize("local_tokens", [0, 4])
+@pytest.mark.parametrize(
+    ("blocks_per_chunk", "local_tokens", "trim"),
+    [(1, 0, 0), (1, 4, 0), (2, 0, 0), (2, 4, 0), (2, 4, 4)],
+)
 @pytest.mark.parametrize("full_attention", [False, True])
 @pytest.mark.parametrize(
     "sparse_source", ["host", "disk", "p2p", "external_unspecified", "mixed"]
@@ -2565,12 +2567,15 @@ def test_external_cache_hit_sources_use_loaded_attention_ranges(
     sparse_kind,
     blocks_per_chunk,
     local_tokens,
+    trim,
     full_attention,
     sparse_source,
 ):
-    """SWA/local attention affects only loaded positions, not omitted history."""
+    """Sparse tiers apply only between the first loaded block and the hit end."""
     block_size = 4
     chunk_size = block_size * blocks_per_chunk
+    sparse_start = 2 * chunk_size + trim
+    end = 4 * chunk_size - trim
     spec_kwargs = dict(
         block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
     )
@@ -2608,15 +2613,13 @@ def test_external_cache_hit_sources_use_loaded_attention_ranges(
         state.offload_keys = [
             make_offload_key(str(i).encode(), group_idx) for i in range(4)
         ]
+        start = sparse_start // block_size if group_idx == len(groups) - 1 else 0
         block_groups.append(
             [
-                KVCacheBlock(
-                    0
-                    if group_idx == len(groups) - 1 and i < 2 * blocks_per_chunk
-                    else 1 + group_idx * 100 + i,
-                    is_null=group_idx == len(groups) - 1 and i < 2 * blocks_per_chunk,
-                )
-                for i in range(4 * blocks_per_chunk)
+                KVCacheBlock(0, is_null=True)
+                if i < start
+                else KVCacheBlock(1 + group_idx * 100 + i)
+                for i in range(end // block_size)
             ]
         )
 
@@ -2629,7 +2632,7 @@ def test_external_cache_hit_sources_use_loaded_attention_ranges(
             return sparse_source
         return "host"
 
-    count = 4 * chunk_size - local_tokens
+    count = end - local_tokens
     scheduler.update_state_after_alloc(
         request, KVCacheBlocks(tuple(block_groups)), count
     )
@@ -2644,7 +2647,7 @@ def test_external_cache_hit_sources_use_loaded_attention_ranges(
 
     expect(
         CacheHitSource.HOST if full_attention else CacheHitSource.EXTERNAL_UNSPECIFIED,
-        2 * chunk_size - local_tokens,
+        sparse_start - local_tokens,
     )
     for chunk_idx in range(2, 4):
         source = (
@@ -2652,11 +2655,41 @@ def test_external_cache_hit_sources_use_loaded_attention_ranges(
             if sparse_source == "mixed"
             else sparse_source
         )
-        expect(CacheHitSource(source), chunk_size)
+        expect(CacheHitSource(source), chunk_size - trim)
     result = scheduler.get_external_cache_hit_sources(request, count)
     assert result == expected
+    assert all(isinstance(source, CacheHitSource) for source in result)
     assert sum(result.values()) == count
+    if trim:
+        expect(CacheHitSource.EXTERNAL_UNSPECIFIED, trim)
+        extended = scheduler.get_external_cache_hit_sources(request, count + trim)
+        assert extended == expected
     assert scheduler.get_external_cache_hit_sources(request, 0) == {}
+
+
+def test_external_cache_hit_sources_after_local_prefix():
+    """A disk tail after a P2P run ends at the partial key's token position."""
+    scheduler = _make_partial_tail_scheduler()
+    request = _make_partial_tail_request(scheduler, num_tokens=62)
+    _as_mock(scheduler.manager.lookup).side_effect = _lookup_all(LookupResult.HIT)
+    _as_mock(scheduler.manager.commit_hits).return_value = CommittedHits(
+        {
+            make_offload_key(b"h7", 0): CacheHitSource.P2P,
+            make_offload_key(b"h11", 0): CacheHitSource.P2P,
+            make_offload_key(b"h14", 0): CacheHitSource.DISK,
+            make_offload_key(b"h14", 1): CacheHitSource.HOST,
+        },
+        readable=True,
+    )
+    assert scheduler.get_num_new_matched_tokens(request, 16) == (44, True)
+    full = [KVCacheBlock(i) for i in range(1, 5)]
+    recurrent = [KVCacheBlock(0, is_null=True) for _ in range(3)] + [KVCacheBlock(5)]
+    scheduler.update_state_after_alloc(request, KVCacheBlocks((full, recurrent)), 44)
+
+    assert scheduler.get_external_cache_hit_sources(request, 44) == {
+        CacheHitSource.P2P: 32,
+        CacheHitSource.DISK: 12,
+    }
 
 
 @pytest.mark.parametrize("missing_group", [0, 1])
