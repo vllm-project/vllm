@@ -29,7 +29,7 @@ use self::convert::{PreparedPrompt, ResponseOptions, prepare_completion_request}
 pub(crate) use self::types::CompletionRequest;
 use super::utils::logprobs::{
     collected_logprobs_to_openai, decoded_logprobs_to_openai, decoded_prompt_logprobs_to_openai,
-    prompt_logprobs_to_maps, text_end_offset, text_len,
+    prompt_logprobs_to_maps, text_end_offset, text_len, visible_logprob_positions,
 };
 use super::utils::metrics::PerRequestMetrics;
 use super::utils::types::{StreamResponseEnvelope, Usage};
@@ -291,6 +291,7 @@ async fn collect_completion(
         return_token_ids,
         return_tokens_as_token_ids,
         return_weight_versions,
+        include_stop_str_in_output,
     }: ResponseOptions,
 ) -> Result<CompletionResponse, ApiError> {
     let return_tokens_as_token_ids =
@@ -333,6 +334,8 @@ async fn collect_completion(
                 &collected,
                 echoed_prompt_logprobs,
                 return_tokens_as_token_ids,
+                include_stop_str_in_output,
+                tokenizer.as_ref(),
             )?)
         }
     } else {
@@ -429,6 +432,7 @@ async fn completion_chunk_stream(
         return_token_ids,
         return_tokens_as_token_ids,
         return_weight_versions,
+        include_stop_str_in_output,
     }: ResponseOptions,
     mut y: TryYielder<CompletionSseChunk, ApiError>,
 ) -> Result<(), ApiError> {
@@ -620,7 +624,12 @@ async fn completion_chunk_stream(
                 let logprobs = if requested_logprobs.is_some() {
                     let logprobs = match logprobs.as_ref() {
                         Some(decoded_logprobs) => decoded_logprobs_to_openai(
-                            decoded_logprobs,
+                            visible_logprob_positions(
+                                decoded_logprobs,
+                                finished.as_ref().map(|value| &value.finish_reason),
+                                include_stop_str_in_output,
+                                tokenizer.as_ref(),
+                            ),
                             next_text_offset,
                             return_tokens_as_token_ids,
                         )?,
@@ -1243,7 +1252,7 @@ mod tests {
                     Some(single_token_logprobs(token)),
                     (i == last).then(|| Finished {
                         usage: vllm_llm::TokenUsage::default(),
-                        finish_reason: FinishReason::Stop(None),
+                        finish_reason: FinishReason::Length,
                         kv_transfer_params: None,
                         ec_transfer_params: None,
                         spec_decode_metrics: None,

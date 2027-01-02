@@ -590,7 +590,8 @@ fn text_logprobs(
     logprobs: &DecodedLogprobs,
     return_tokens_as_token_ids: bool,
 ) -> Result<ChatLogProbs, ApiError> {
-    let mut logprobs = decoded_logprobs_to_openai_chat(logprobs, -1, return_tokens_as_token_ids)?;
+    let mut logprobs =
+        decoded_logprobs_to_openai_chat(&logprobs.positions, -1, return_tokens_as_token_ids)?;
     if return_tokens_as_token_ids {
         for content in logprobs.content.iter_mut().flatten() {
             content.bytes = None;

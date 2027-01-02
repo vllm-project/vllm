@@ -13,11 +13,11 @@ use futures::{StreamExt as _, pin_mut};
 use vllm_text::{DecodedLogprobs, DecodedPositionLogprobs};
 
 use super::{AssistantEvent, AssistantEventStream};
-use crate::Result;
 use crate::error::Error;
 use crate::event::{
     AssistantBlockKind, AssistantContentBlock, AssistantMessage, AssistantToolCall, ChatEvent,
 };
+use crate::{FinishReason, Result};
 
 /// One currently open assistant text-like block being assembled from streamed
 /// deltas.
@@ -95,10 +95,12 @@ impl StructuredEventState {
         &mut self,
         logprobs: Option<DecodedLogprobs>,
         token_ids: Vec<u32>,
+        finish_reason: Option<FinishReason>,
     ) -> Result<Vec<ChatEvent>> {
         Ok(vec![ChatEvent::LogprobsDelta {
             logprobs,
             token_ids,
+            finish_reason,
         }])
     }
 
@@ -290,8 +292,9 @@ pub(crate) async fn structured_chat_event_stream(
             AssistantEvent::LogprobsDelta {
                 logprobs,
                 token_ids,
+                finish_reason,
             } => {
-                for next in state.process_logprobs_delta(logprobs, token_ids)? {
+                for next in state.process_logprobs_delta(logprobs, token_ids, finish_reason)? {
                     y.yield_ok(next).await;
                 }
             }
