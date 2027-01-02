@@ -112,6 +112,17 @@ KNOWN_DEFECTS["zero-query-rows"] = Defect(
     ),
 )
 
+KNOWN_DEFECTS["zero-query-rows-pad-extend"] = Defect(
+    "After an extend, the batch splitter counts trailing padding as a "
+    "prefill with no tokens. The backend passes empty tensors to varlen "
+    "attention (vllm-project/vllm#63640 B8, related to #63770).",
+    tuple(
+        _DISPATCH + f"test_zero_query_rows_after_real_rows[{window}-{rows}-pad-seq0]"
+        for window in ("full", "sliding")
+        for rows in ("under-one-chunk", "exactly-one-chunk", "many-chunks")
+    ),
+)
+
 KNOWN_DEFECTS["zero-query-rows-pad-decode"] = Defect(
     "As zero-query-rows, for full-attention decode with seq_len-0 padding "
     "rows: whether the stray write lands in the checked rows depends on what "
