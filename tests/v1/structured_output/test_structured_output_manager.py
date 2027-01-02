@@ -1051,3 +1051,75 @@ def test_clear_backend_without_grammar(skip_tokenizer_init, max_num_seqs):
     for executor in executors:
         with pytest.raises(RuntimeError, match="cannot schedule new futures"):
             executor.submit(int, 0)
+
+
+def test_structured_output_activates_on_user_channel_without_ending_reasoning(
+    tokenizer,
+):
+    from vllm.reasoning import ReasoningParserManager
+
+    user_header_ids = tokenizer.encode(" to=user<|message|>")
+    manager = _create_manager(num_spec_tokens=len(user_header_ids), use_reasoner=False)
+    manager.reasoner_cls = ReasoningParserManager.get_reasoning_parser("muse_glimmer")
+    try:
+        prompt_text = "<|start|>user<|message|>Return JSON<|eot|><|start|>assistant"
+        sampling_params = SamplingParams(
+            structured_outputs=StructuredOutputsParams(json=JSON_SCHEMA)
+        )
+        assert sampling_params.structured_outputs is not None
+        sampling_params.structured_outputs._backend = "xgrammar"
+        sampling_params.update_from_generation_config({}, tokenizer.eos_token_id)
+
+        request = Request(
+            request_id="muse-glimmer-user-channel",
+            prompt_token_ids=tokenizer.encode(prompt_text),
+            sampling_params=sampling_params,
+            pooling_params=None,
+        )
+        manager.grammar_init(request)
+        _wait_for_grammar(request)
+        structured_req = request.structured_output_request
+        assert structured_req is not None
+        assert structured_req.grammar is not None
+
+        # While reasoning inside `to=self`, grammar constraints stay inactive.
+        reasoning_ids = tokenizer.encode(
+            " to=self<|message|>Plan the JSON response.<|eom|><|start|>assistant"
+        )
+        request.append_output_token_ids(reasoning_ids)
+        assert manager.accept_tokens(request, reasoning_ids)
+        assert not structured_req.reasoning_ended
+
+        bitmask = manager.grammar_bitmask(
+            requests={request.request_id: request},
+            structured_output_request_ids=[request.request_id],
+            scheduled_spec_decode_tokens={},
+        )
+        assert bitmask is not None
+        assert _row_pattern(bitmask)[0] == "U"
+
+        # Rejected speculative `to=user<|message|>` only constrains after the
+        # header completes, and must not mark `reasoning_ended` permanently.
+        bitmask = manager.grammar_bitmask(
+            requests={request.request_id: request},
+            structured_output_request_ids=[request.request_id],
+            scheduled_spec_decode_tokens={request.request_id: user_header_ids},
+        )
+        assert bitmask is not None
+        assert _row_pattern(bitmask) == "U" * len(user_header_ids) + "C"
+        assert not structured_req.reasoning_ended
+
+        # Once `to=user<|message|>` is accepted, grammar constraints activate
+        # even though `is_reasoning_end` remains False.
+        request.append_output_token_ids(user_header_ids)
+        assert manager.accept_tokens(request, user_header_ids)
+        bitmask = manager.grammar_bitmask(
+            requests={request.request_id: request},
+            structured_output_request_ids=[request.request_id],
+            scheduled_spec_decode_tokens={},
+        )
+        assert bitmask is not None
+        assert _row_pattern(bitmask)[0] == "C"
+        assert structured_req.reasoning_ended is True
+    finally:
+        manager.clear_backend()

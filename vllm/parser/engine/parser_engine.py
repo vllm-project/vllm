@@ -7,7 +7,7 @@ extraction with a single `StreamingParserEngine`.
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from functools import cached_property
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -810,6 +810,16 @@ class ParserEngine(Parser):
             if token_id == self._reasoning_start_token_id and start_opens_reasoning:
                 return False
         return not wait_for_reasoning
+
+    def is_structured_output_start(self, input_ids: Sequence[int]) -> bool:
+        """Whether structured-output constraints should be active for ``input_ids``."""
+        return self.is_reasoning_end(input_ids)
+
+    def is_structured_output_start_streaming(
+        self, input_ids: Sequence[int], delta_ids: Iterable[int]
+    ) -> bool:
+        """Streaming counterpart to :meth:`is_structured_output_start`."""
+        return self.is_structured_output_start(input_ids)
 
     def extract_content_ids(self, input_ids: list[int]) -> list[int]:
         config = self.parser_engine_config

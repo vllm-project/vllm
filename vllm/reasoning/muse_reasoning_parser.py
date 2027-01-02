@@ -195,6 +195,37 @@ class MuseReasoningParser(ReasoningParser):
     ) -> bool:
         return self.is_reasoning_end(list(input_ids))
 
+    def is_structured_output_start(self, input_ids: Sequence[int]) -> bool:
+        """Whether structured-output constraints should be active.
+
+        Unlike ``is_reasoning_end`` (which stays False for ``to=user`` so
+        ``DelegatingParser`` continues owning final-answer framing), constrained
+        decoding must turn on once the model enters a user-facing content
+        channel (``to=user`` / ``to=commentary``) as well as on tool handoffs.
+        """
+        if self.is_reasoning_end(input_ids):
+            return True
+        try:
+            text = self.model_tokenizer.decode(input_ids)
+        except Exception:
+            return False
+        if not self._glimmer_compat:
+            scoped = _muse_current_turn(text)
+            return any(
+                recipient in ("user", "commentary")
+                for recipient, _, _, _ in _muse_messages(scoped)
+            )
+        scoped = self._scoped_turn(text)
+        return any(
+            match.group("recipient") == "user"
+            for match in _CHANNEL_HEADER_RE.finditer(scoped)
+        )
+
+    def is_structured_output_start_streaming(
+        self, input_ids: Sequence[int], delta_ids: Iterable[int]
+    ) -> bool:
+        return self.is_structured_output_start(list(input_ids))
+
     def extract_content_ids(self, input_ids: list[int]) -> list[int]:
         # Content-id slicing is unreliable for multi-token markers; the serving
         # path uses extract_reasoning() for the final split.
