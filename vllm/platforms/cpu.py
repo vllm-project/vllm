@@ -373,7 +373,7 @@ class CpuPlatform(Platform):
 
         parallel_config = vllm_config.parallel_config
         if (
-            os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING", "1") == "1"
+            envs.VLLM_ENABLE_V1_MULTIPROCESSING
             and parallel_config.distributed_executor_backend == "uni"
         ):
             # OMP requires the MP executor to function correctly, UniProc

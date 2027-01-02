@@ -3,11 +3,11 @@
 
 import argparse
 import json
-import os
 import platform
 import typing
 from pathlib import Path
 
+from vllm import envs
 from vllm.entrypoints.cli.types import CLISubcommand
 
 if typing.TYPE_CHECKING:
@@ -48,7 +48,7 @@ def validate_create_args(args: argparse.Namespace) -> None:
         or args.grpc
         or args.headless
         or args.api_key
-        or os.environ.get("VLLM_API_KEY")
+        or envs.VLLM_API_KEY
         or args.uds
         or args.middleware
     )
