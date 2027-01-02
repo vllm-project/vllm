@@ -27,6 +27,7 @@ For two-tower vision encoders (e.g., DeepSeek-OCR's SAM + CLIP with dynamic tili
 | `InternVLChatModel` | `InternVL3.5`, `InternVL3`, `InternVL2.5`, `InternVL2` | ✅︎ | ✅︎ | ❌︎ |
 | `InternVLForConditionalGeneration` | `InternVL3` (HF format) | ✅︎ | ✅︎ | ❌︎ |
 | `IsaacForConditionalGeneration` | `Isaac` | ✅︎ | ❌︎ | ❌︎ |
+| `SkyworkR1VChatModel` | `Skywork-R1V` | ✅︎ | ❌︎ | ❌︎ |
 | `KimiVLForConditionalGeneration` | `Kimi-VL` | ✅︎ | ❌︎ | ❌︎ |
 | `KimiK25ForConditionalGeneration` | `Kimi-K2.5, Kimi-K2.6` | ✅︎ | ❌︎ | ❌︎ |
 | `KimiK3ForConditionalGeneration` | `Kimi-K3` | ✅︎ | ❌︎ | ❌︎ |
