@@ -37,6 +37,7 @@ class FileMapper:
         replicated_layout: bool = False,
         canonical_format: str | None = None,
         kv_cache_layout: str | None = None,
+        cp_kv_cache_interleave_size: int = 1,
     ):
         """Initialize the file mapper. Each worker constructs its own, but
         `config.json` is shared across workers since rank lives outside the hash.
@@ -82,6 +83,8 @@ class FileMapper:
             # Raise when the position of a page in a file changes. Version 1 is the
             # CPU row layout. Direct FS files without a version can have another.
             self.fields["file_layout_version"] = 1
+        if dcp_size > 1:
+            self.fields["cp_kv_cache_interleave_size"] = cp_kv_cache_interleave_size
         self.base_path: str = self._compute_base_path(root_dir, self.fields)
 
     @classmethod
@@ -128,6 +131,7 @@ class FileMapper:
             pp_size=parallel.pp_size,
             pcp_size=parallel.pcp_size,
             dcp_size=parallel.dcp_size,
+            cp_kv_cache_interleave_size=parallel.cp_kv_cache_interleave_size,
             rank=parallel.rank,
             dtype=config.model.dtype,
             kv_cache_groups=kv_cache_groups,

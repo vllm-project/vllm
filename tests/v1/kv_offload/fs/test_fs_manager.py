@@ -9,6 +9,9 @@ from collections.abc import Iterator
 
 import pytest
 
+from tests.v1.kv_connector.unit.offloading_connector.test_config import (
+    make_dcp_fs_spec,
+)
 from vllm.v1.kv_offload.base import (
     CommittedHits,
     CompletedTransfer,
@@ -325,6 +328,23 @@ def test_disk_hit_requires_every_rank_file(tmp_path, tp_size, pp_size, pcp_size)
             assert _resolve(manager, key) is expected
         finally:
             manager.shutdown()
+
+
+def test_disk_hit_requires_matching_dcp_interleave(tmp_path):
+    """Write rank 1 first in the new layout to expose false hits from stale rank 0."""
+    root, key = str(tmp_path), _key(1)
+    _write_file(make_dcp_fs_spec(root, rank=0, interleave=1).file_mapper, key)
+    _write_file(make_dcp_fs_spec(root, rank=1, interleave=64).file_mapper, key)
+
+    reader = make_dcp_fs_spec(root, rank=0, interleave=64).file_mapper
+    manager = FSOffloadingManager(reader)
+    try:
+        assert _resolve(manager, key) is LookupResult.MISS
+        _write_file(reader, key)
+        manager.on_request_finished(_CTX)
+        assert _resolve(manager, key) is LookupResult.HIT
+    finally:
+        manager.shutdown()
 
 
 def test_single_rank_lookup_ignores_other_ranks(tmp_path):
