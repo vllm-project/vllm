@@ -11,6 +11,7 @@
 
 import importlib.util
 
+import numpy as np
 import pytest
 import torch
 
@@ -23,6 +24,8 @@ if not current_platform.is_rocm():
 # this import statement is needed to ensure the ops are registered
 import vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe  # noqa: F401
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
 from vllm.model_executor.layers.fused_moe.experts import rocm_aiter_moe
 from vllm.model_executor.layers.fused_moe.router.aiter_shared_routed_fused_moe_router import (  # noqa: E501
     AiterSharedRoutedFusedMoERouter,
@@ -30,6 +33,7 @@ from vllm.model_executor.layers.fused_moe.router.aiter_shared_routed_fused_moe_r
 from vllm.model_executor.layers.fused_moe.router.router_factory import (
     create_fused_moe_router,
 )
+from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
 # need to import once to ensure the ops are registered
 # Check if aiter package is installed
@@ -755,3 +759,53 @@ def test_fused_shared_expert_rows_owned_once_after_ep_dispatch(
 
     assert not owners(localize=False).eq(1).all()
     assert owners(localize=True).eq(1).all()
+
+
+@pytest.mark.parametrize("dp_size", [1, 2])
+def test_fused_shared_expert_rows_cover_largest_pcp_dispatch(
+    aiter_shared_expert_fusion, monkeypatch: pytest.MonkeyPatch, dp_size: int
+):
+    """One-token prompts all land on PCP rank 0 and the other ranks pad to it, so
+    a full step dispatches a full batch per DP and PCP rank."""
+    monkeypatch.setattr(rocm_aiter_moe, "aiter_topK_ep_shared_cols", 0)
+    num_experts, topk, max_tokens, pcp_size = 16, 2, 8, 4
+    ep_size = dp_size * pcp_size
+    ExpertMapManager(
+        max_num_batched_tokens=max_tokens,
+        top_k=topk,
+        global_num_experts=num_experts,
+        num_redundant_experts=0,
+        num_expert_group=None,
+        moe_parallel_config=FusedMoEParallelConfig(
+            tp_size=1,
+            pcp_size=pcp_size,
+            dp_size=dp_size,
+            ep_size=ep_size,
+            tp_rank=0,
+            pcp_rank=0,
+            dp_rank=0,
+            ep_rank=0,
+            sp_size=1,
+            use_ep=True,
+            all2all_backend="allgather_reducescatter",
+            enable_eplb=False,
+        ),
+        placement_strategy="linear",
+        enable_eplb=False,
+        num_fused_shared_experts=1,
+    )
+    pcp_manager = PCPManager(
+        pcp_world_size=pcp_size,
+        pcp_rank=0,
+        device=torch.device("cuda"),
+        shard_decode_requests=True,
+    )
+    rank_tokens = pcp_manager.get_num_tokens_for_dispatch(
+        np.ones(max_tokens, dtype=np.int64), np.ones(max_tokens, dtype=np.bool_)
+    )
+    rows = ep_size * rank_tokens
+    ids = rocm_aiter_moe.localize_fused_shared_expert_ids(
+        torch.zeros((rows, topk + 2), dtype=torch.int32, device="cuda")
+    )
+    owned = (ids[:, topk] == num_experts).nonzero().flatten()
+    assert owned.tolist() == list(range(0, rows, ep_size))
