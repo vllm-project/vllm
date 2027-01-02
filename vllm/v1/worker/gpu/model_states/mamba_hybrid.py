@@ -8,6 +8,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
@@ -44,6 +45,7 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
     num_accepted_tokens: torch.Tensor | None = None
     num_decode_draft_tokens_cpu: torch.Tensor | None = None
     mamba_prefill_checkpoints: Mapping[int, dict[int, tuple[int, int]]] | None = None
+    is_dummy: bool = False
 
     def get_extra_common_attn_kwargs(
         self, kv_cache_group_id: int, num_reqs: int
@@ -55,6 +57,8 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
             is not None
         ):
             kwargs["mamba_prefill_checkpoints"] = ckpts
+        if self.is_dummy:
+            kwargs["is_dummy"] = True
         return kwargs
 
     def get_extra_attn_kwargs(
@@ -346,11 +350,13 @@ class MambaHybridModelState(DefaultModelState):
                             None if accepted is None else accepted[:graph_size],
                         )
 
+        batch_invariant = envs.VLLM_BATCH_INVARIANT
         mamba_attn_metadata = MambaHybridAttnMetadata(
             is_prefilling=is_prefilling,
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
             mamba_prefill_checkpoints=input_batch.mamba_prefill_checkpoints,
+            is_dummy=batch_invariant and input_batch.is_dummy,
         )
         attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,
@@ -370,6 +376,7 @@ class MambaHybridModelState(DefaultModelState):
             model_specific_attn_metadata=mamba_attn_metadata,
             for_cudagraph_capture=for_capture,
             rswa_prefix_lens=input_batch.prompt_lens,
+            req_idx=input_batch.idx_mapping_np if batch_invariant else None,
             spec_tree_parents=input_batch.spec_tree_parents,
             pcp_partitioned=input_batch.pcp is not None,
         )
