@@ -513,14 +513,33 @@ class MultiModalConfig:
     @classmethod
     def _validate_limit_per_prompt(
         cls,
-        value: dict[str, int | dict[str, Any]],
+        value: Mapping[str, int | Mapping[str, Any] | BaseDummyOptions],
     ) -> MultiModalDummyOptions:
+        if not isinstance(value, Mapping):
+            raise ValueError(f"Expected a mapping, got {type(value).__name__}")
+
         out = MultiModalDummyOptions()
+        options_cls_by_modality: dict[str, type[BaseDummyOptions]] = {
+            "video": VideoDummyOptions,
+            "image": ImageDummyOptions,
+            "audio": AudioDummyOptions,
+        }
 
         for k, v in value.items():
             # Handle legacy format where only count is specified
-            if isinstance(v, int):
+            if isinstance(v, int) and not isinstance(v, bool):
                 v = {"count": v}
+            elif isinstance(v, BaseDummyOptions):
+                target_cls = options_cls_by_modality.get(k, BaseDummyOptions)
+                if type(v) not in (target_cls, BaseDummyOptions):
+                    raise ValueError(
+                        f"Invalid options type {type(v).__name__} for modality {k!r}"
+                    )
+                v = vars(v)
+            elif not isinstance(v, Mapping):
+                raise ValueError(
+                    f"Expected an int or a mapping for {k!r}, got {type(v).__name__}"
+                )
 
             # Convert to the appropriate DummyOptions subclass
             if k == "video":
