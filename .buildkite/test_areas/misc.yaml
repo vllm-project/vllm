@@ -996,6 +996,8 @@ steps:
     pytest -v -s
     tests/test_pcp_dp.py
     tests/distributed/test_dcp_a2a.py::test_dcp_group_ranks_match_collective_order
+    tests/distributed/test_dcp_a2a.py::test_mamba_group_stays_within_pipeline_stage
+    tests/distributed/test_dcp_a2a.py::test_unused_mamba_parallel_group
     tests/distributed/test_dcp_a2a.py::TestLSEWeightedCombine
     --deselect=tests/test_pcp_dp.py::test_dispatch_reuses_existing_groups
     --deselect=tests/distributed/test_dcp_a2a.py::TestLSEWeightedCombine::test_importable

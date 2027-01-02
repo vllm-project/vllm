@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -63,6 +63,9 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MLAAttentionSpec,
 )
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.pcp_manager import PCPBatchMetadata
 
 logger = init_logger(__name__)
 
@@ -273,6 +276,10 @@ class DeepseekV32IndexerBackend(AttentionBackend):
 
 
 class Glm5NextIndexerBackend(DeepseekV32IndexerBackend):
+    @staticmethod
+    def get_builder_cls() -> type["Glm5NextIndexerMetadataBuilder"]:
+        return Glm5NextIndexerMetadataBuilder
+
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
         if kv_cache_spec is not None:
@@ -755,6 +762,14 @@ class DeepseekV32IndexerMetadata:
     dcp_local_seq_lens: torch.Tensor | None = None
     # See CommonAttentionMetadata.pcp_partitioned.
     pcp_partitioned: bool = False
+    # Request-ordered Kpool writes. Query fields retain their rank-local layout.
+    pcp_cache_write: "tuple[PCPBatchMetadata, torch.Tensor] | None" = None
+
+
+@dataclass
+class KpoolTailMetadata(DeepseekV32IndexerMetadata):
+    max_decode_len: int = 0
+    decode_lens: torch.Tensor | None = None
 
 
 @triton.jit(do_not_specialize=["num_reqs", "num_actual_tokens", "num_tokens"])
@@ -851,6 +866,7 @@ class KpoolTailMetadataBuilder(AttentionMetadataBuilder):
     supports_update_block_table = False
     supports_draft_decode_metadata_update = True
     reorder_batch_threshold = None
+    decode_threshold: int = 1
 
     def __init__(
         self,
@@ -860,6 +876,7 @@ class KpoolTailMetadataBuilder(AttentionMetadataBuilder):
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self.decode_threshold = 1 + vllm_config.num_speculative_tokens
         self.slot_mapping_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
             dtype=torch.int64,
@@ -871,10 +888,24 @@ class KpoolTailMetadataBuilder(AttentionMetadataBuilder):
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
-    ) -> DeepseekV32IndexerMetadata:
+    ) -> KpoolTailMetadata:
         num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
-            split_decodes_and_prefills(common_attn_metadata)
+            split_decodes_and_prefills(
+                common_attn_metadata,
+                decode_threshold=self.decode_threshold,
+            )
         )
+        max_decode_len = 0
+        decode_lens = None
+        if common_attn_metadata.pcp is not None and num_decodes > 0:
+            decode_lens_cpu = torch.diff(
+                common_attn_metadata.query_start_loc_cpu[: num_decodes + 1]
+            )
+            max_decode_len = int(decode_lens_cpu.max().item())
+            if num_decode_tokens != num_decodes * max_decode_len:
+                decode_lens = torch.diff(
+                    common_attn_metadata.query_start_loc[: num_decodes + 1]
+                )
         slot_mapping = common_attn_metadata.slot_mapping
         positions = common_attn_metadata.positions
         if positions is not None:
@@ -891,7 +922,7 @@ class KpoolTailMetadataBuilder(AttentionMetadataBuilder):
                 self.kv_cache_spec.block_size,
                 out=slot_mapping_buffer,
             )
-        return DeepseekV32IndexerMetadata(
+        return KpoolTailMetadata(
             seq_lens=common_attn_metadata.seq_lens,
             max_seq_len=common_attn_metadata.max_seq_len,
             slot_mapping=slot_mapping,
@@ -901,6 +932,8 @@ class KpoolTailMetadataBuilder(AttentionMetadataBuilder):
             num_prefill_tokens=num_prefill_tokens,
             positions=positions,
             pcp_partitioned=common_attn_metadata.pcp_partitioned,
+            max_decode_len=max_decode_len,
+            decode_lens=decode_lens,
         )
 
     def update_draft_decode_metadata(
@@ -2014,6 +2047,38 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             )
             assert schedule_metadata.shape == decode.schedule_metadata.shape
             decode.schedule_metadata.copy_(schedule_metadata)
+
+
+class Glm5NextIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
+    @classmethod
+    def get_cudagraph_support(
+        cls, vllm_config: VllmConfig, kv_cache_spec: KVCacheSpec
+    ) -> AttentionCGSupport:
+        if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+            return AttentionCGSupport.NEVER
+        return super().get_cudagraph_support(vllm_config, kv_cache_spec)
+
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+    ) -> DeepseekV32IndexerMetadata:
+        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        pcp = common_attn_metadata.pcp
+        if pcp is not None:
+            assert pcp.restore_indices is not None
+            # Restore the compressed slots in the same order as K and gate.
+            # Query metadata stays rank-local, including on idle ranks.
+            num_tokens = pcp.num_tokens
+            write_slots = torch.index_select(
+                metadata.slot_mapping,
+                0,
+                pcp.restore_indices[:num_tokens],
+                out=self.compressed_slot_mapping_buffer[:num_tokens],
+            )
+            metadata.pcp_cache_write = (pcp, write_slots)
+        return metadata
 
 
 def build_prefill_chunk_metadata(

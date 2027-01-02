@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 import torch
@@ -8,6 +8,55 @@ import torch
 from vllm.distributed.parallel_state import (
     get_pcp_group,
     get_tp_group,
+)
+from vllm.forward_context import get_forward_context
+from vllm.utils.torch_utils import direct_register_custom_op
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.pcp_manager import PCPBatchMetadata
+
+
+def _pcp_context(layer_name: str) -> "PCPBatchMetadata | None":
+    # Profiling can omit the recurrent layers' metadata.
+    metadata = get_forward_context().attn_metadata
+    assert metadata is None or isinstance(metadata, dict)
+    layer = metadata.get(layer_name) if metadata else None
+    if layer is None:
+        return None
+    pcp = getattr(layer, "pcp", None)
+    assert pcp is not None
+    return pcp
+
+
+def pcp_causal_gather(x: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:
+    ctx = _pcp_context(layer_name)
+    if ctx is None:
+        return get_pcp_group().all_gather(x.contiguous(), dim=0)
+    return ctx.gather(x)
+
+
+def pcp_causal_scatter(x: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:
+    ctx = _pcp_context(layer_name)
+    if ctx is None:
+        return x[: x.shape[0] // pcp_size].clone()
+    return ctx.scatter(x)
+
+
+direct_register_custom_op(
+    op_name="pcp_causal_gather",
+    op_func=pcp_causal_gather,
+    mutates_args=[],
+    fake_impl=lambda x, pcp_size, layer_name: x.new_empty(
+        (x.shape[0] * pcp_size, x.shape[1])
+    ),
+)
+direct_register_custom_op(
+    op_name="pcp_causal_scatter",
+    op_func=pcp_causal_scatter,
+    mutates_args=[],
+    fake_impl=lambda x, pcp_size, layer_name: x.new_empty(
+        (x.shape[0] // pcp_size, x.shape[1])
+    ),
 )
 
 
@@ -148,6 +197,13 @@ def maybe_gather_mla_latent_cache_inputs(
             return kv_c_normed[:num_slots], k_pe[:num_slots], slot_mapping
         return kv_c_normed, k_pe, slot_mapping
     assert slot_mapping is not None
+    if k_pe.shape[-1] == 0:
+        # NoPE has no positional keys to communicate.
+        (cache_kv_c,), cache_slot_mapping = _gather_prefill_cache_inputs(
+            (kv_c_normed,), slot_mapping, num_decode_tokens, pcp_shard_decode_requests
+        )
+        cache_k_pe = k_pe.new_empty((cache_kv_c.shape[0], *k_pe.shape[1:]))
+        return cache_kv_c, cache_k_pe, cache_slot_mapping
     num_tokens = kv_c_normed.shape[0]
     k_pe_flat = k_pe.reshape(num_tokens, -1)
     kv_dim = kv_c_normed.shape[-1]

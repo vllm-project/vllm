@@ -165,6 +165,8 @@ def get_deepseek_v4_quark_config(exclude: list[str]) -> dict[str, Any]:
 
 
 class _StubGlm5NextAttention(nn.Module):
+    pcp_size = 1
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__()
         self.o_proj = SimpleNamespace(reduce_results=True)

@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from contextlib import nullcontext
-from dataclasses import replace
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import MagicMock, Mock
@@ -938,25 +937,31 @@ def test_pcp_draft_steps_do_not_read_an_older_batch(monkeypatch, dummy_run):
     assert tables.gather_block_tables.called is not dummy_run
 
 
-def test_pcp_draft_prefill_reuses_the_dp_sync(monkeypatch):
-    """The target's sync has the uniform query length of the whole batch, not
-    that of this rank's partition."""
-    buffers = InputBuffers(4, 8, torch.device("cpu"))
-    batch = replace(InputBatch.make_dummy(2, 8, buffers), decode_graph_eligible=True)
-    partition = InputBatch.make_dummy(1, 4, buffers)
+@pytest.mark.parametrize(
+    "reqs,tokens,width", [(1, 4, 4), (2, 8, 4), (3, 12, 4), (2, 7, None), (2, 8, None)]
+)
+def test_pcp_draft_prefill_reuses_the_dp_sync(monkeypatch, reqs, tokens, width):
+    """Keep the target's global query width even on an idle or padded rank."""
+    device = torch.device("cpu")
+    batch = InputBatch.make_dummy(reqs, tokens, InputBuffers(4, 12, device))
+    manager = PCPManager(2, 1, device, True, 4, 12)
+    partition = manager.partition_batch(
+        batch, BatchExecutionDescriptor(CUDAGraphMode.NONE, tokens, None)
+    )
+    padded = partition.num_tokens_after_padding
     speculator = _make_pcp_proposer(monkeypatch, partition)
     speculator.dp_size = 2
     speculator.prefill_cudagraph_manager = Mock()
     sync = DPSyncState(
-        num_tokens_across_dp=torch.tensor([4, 4]),
-        uniform_token_count=4,
-        max_query_len=4,
+        num_tokens_across_dp=torch.tensor([padded, padded]),
+        uniform_token_count=width,
+        max_query_len=width,
         eager=True,
-        num_reqs=2,
+        num_reqs=reqs,
     )
 
     speculator.propose(
-        batch, {}, {}, torch.zeros(4, 3), *([None] * 7), dp_sync_state=sync
+        batch, {}, {}, torch.zeros(padded, 3), *([None] * 7), dp_sync_state=sync
     )
 
     run_steps = cast(Mock, speculator._run_multi_step_decode)

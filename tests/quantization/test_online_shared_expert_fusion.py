@@ -145,6 +145,8 @@ _QUARK_MXFP4_CONFIG = {
 
 
 class _StubAttention(torch.nn.Module):
+    pcp_size = 1
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__()
         self.o_proj = SimpleNamespace(reduce_results=True)
