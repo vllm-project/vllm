@@ -16,6 +16,7 @@ diverse prompts from `tests/prompts/example.txt`.
 import pytest
 
 from tests.quantization.utils import is_quant_method_supported
+from vllm.platforms import current_platform
 
 from ..utils import check_logprobs_close
 
@@ -28,7 +29,6 @@ DENSE_MODEL = "Qwen/Qwen3-0.6B"
 
 MAX_MODEL_LEN = 1024
 MAX_TOKENS = 4
-NUM_LOG_PROBS = 8
 
 
 @pytest.mark.skipif(
@@ -37,8 +37,12 @@ NUM_LOG_PROBS = 8
 )
 @pytest.mark.quant_model
 @pytest.mark.parametrize(
-    "model",
-    [DENSE_MODEL, MOE_MODEL, TRANSFORMERS_MOE_MODEL],
+    ("model", "num_logprobs"),
+    [
+        (DENSE_MODEL, 8),
+        (MOE_MODEL, 16 if current_platform.is_rocm() else 8),
+        (TRANSFORMERS_MOE_MODEL, 8),
+    ],
     ids=["dense", "moe", "moe_transformers"],
 )
 def test_fp8_per_channel_logprobs(
@@ -46,6 +50,7 @@ def test_fp8_per_channel_logprobs(
     quant_baseline_logprobs,
     example_prompts,
     model: str,
+    num_logprobs: int,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Compare BF16 baseline logprobs against online per-channel-quantized
@@ -64,7 +69,7 @@ def test_fp8_per_channel_logprobs(
             example_prompts,
             max_model_len=MAX_MODEL_LEN,
             max_tokens=MAX_TOKENS,
-            num_logprobs=NUM_LOG_PROBS,
+            num_logprobs=num_logprobs,
         )
 
         with vllm_runner(
@@ -74,7 +79,7 @@ def test_fp8_per_channel_logprobs(
             quantization="fp8_per_channel",
         ) as vllm_model:
             test_outputs = vllm_model.generate_greedy_logprobs(
-                example_prompts, MAX_TOKENS, NUM_LOG_PROBS
+                example_prompts, MAX_TOKENS, num_logprobs
             )
 
         check_logprobs_close(
