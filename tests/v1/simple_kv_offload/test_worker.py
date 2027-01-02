@@ -10,6 +10,7 @@ read partially written / stale blocks and silently corrupt the CPU cache.
 from __future__ import annotations
 
 import mmap
+import os
 import time
 from unittest.mock import MagicMock
 
@@ -747,6 +748,102 @@ def test_mixed_page_byte_placement_is_dcp_invariant():
     assert placements[0] == placements[1]
 
 
+def _stub_disk_worker(monkeypatch, *, is_cuda_alike: bool):
+    """Worker stub with only the state ``register_kv_caches`` touches up
+    to and including the disk-mode gate, on a fake platform reporting
+    the given cuda-alike-ness (ROCm is cuda-alike without being CUDA).
+    Returns the stub, the worker module, and a fake ``KVCacheViews``."""
+    from vllm.v1.simple_kv_offload import worker as worker_mod
+
+    platform = MagicMock()
+    platform.is_cuda_alike.return_value = is_cuda_alike
+    monkeypatch.setattr(worker_mod, "current_platform", platform)
+
+    stub = object.__new__(SimpleCPUOffloadWorker)
+    stub.kv_cache_config = MagicMock()
+    stub.kv_cache_config.pool_num_blocks.return_value = NUM_BLOCKS
+    stub.cpu_capacity_bytes = 0
+    stub.disk_capacity_bytes = NUM_BLOCKS * BLOCK_BYTES
+    stub._num_cpu_blocks_override = NUM_BLOCKS
+    stub.disk_mode = True
+    stub.disk_path = "/nonexistent/kv_offload"
+    stub.disk_buffer_slots = 2
+    stub.use_page_cache = False
+    stub.load_stream = None
+    stub.store_stream = None
+    stub._backend = None
+
+    gpu_tensor = torch.empty((2, BLOCK_BYTES), dtype=torch.int8, device="cpu")
+    segment = MagicMock()
+    segment.pool = 0
+    segment.block_stride = BLOCK_BYTES
+    memory = MagicMock()
+    memory.base_tensors = [gpu_tensor]
+    memory.segments = [segment]
+    memory.span_view.return_value = gpu_tensor
+    kv_caches = MagicMock()
+    kv_caches.memory = memory
+    return stub, worker_mod, kv_caches
+
+
+def test_disk_mode_off_cuda_fails_fast(monkeypatch):
+    """Disk mode stages through pinned buffers; without CUDA/ROCm it
+    must say so before any copy stream is created, instead of failing
+    inside ``torch.cuda.Stream`` or registering host memory later."""
+    stub, worker_mod, kv_caches = _stub_disk_worker(monkeypatch, is_cuda_alike=False)
+    constructed: list[object] = []
+
+    class FakeDiskBackend:
+        def __init__(self):
+            constructed.append(self)
+
+    monkeypatch.setattr(worker_mod, "DiskBackend", FakeDiskBackend)
+
+    stream_calls: list[tuple] = []
+    priority_range_calls: list[None] = []
+
+    class FakeStream:
+        def __init__(self, *args, **kwargs):
+            stream_calls.append((args, kwargs))
+
+        @staticmethod
+        def priority_range():
+            priority_range_calls.append(None)
+            return (-1, -1)
+
+    monkeypatch.setattr(torch.cuda, "Stream", FakeStream)
+
+    with pytest.raises(RuntimeError, match="kv_offload_backend='disk'"):
+        stub.register_kv_caches(kv_caches)
+
+    assert constructed == []
+    assert stub._backend is None
+    assert stub.load_stream is None
+    assert stub.store_stream is None
+    assert stream_calls == []
+    assert priority_range_calls == []
+
+
+def test_rocm_disk_mode_reaches_disk_backend(monkeypatch):
+    """ROCm is cuda-alike: disk mode must pass the gate in
+    ``register_kv_caches`` and reach DiskBackend.init."""
+    stub, worker_mod, kv_caches = _stub_disk_worker(monkeypatch, is_cuda_alike=True)
+    inits: list[tuple] = []
+
+    class FakeDiskBackend:
+        def init(self, *args):
+            inits.append(args)
+
+    monkeypatch.setattr(worker_mod, "DiskBackend", FakeDiskBackend)
+
+    stub.register_kv_caches(kv_caches)
+
+    assert len(inits) == 1
+    assert isinstance(stub._backend, FakeDiskBackend)
+    assert stub.load_stream is not None
+    assert stub.store_stream is not None
+
+
 @pytest.mark.parametrize(
     ("block_bytes", "use_page_cache", "expect_ok"),
     [
@@ -801,6 +898,82 @@ def test_disk_backend_alignment_only_required_for_direct_io(
         assert disk_path.stat().st_size == num_blocks * block_bytes
     finally:
         backend.shutdown()
+
+
+def test_disk_shutdown_unpins_staging_when_threads_dead(monkeypatch, tmp_path):
+    """Shutdown unregisters staging buffers only once no IO thread can
+    still DMA or preadv/pwritev into them."""
+    import queue as stdlib_queue
+
+    from vllm.v1.simple_kv_offload import disk_backend as disk_mod
+
+    unpinned: list[int] = []
+    monkeypatch.setattr(
+        disk_mod, "unpin_tensor", lambda buf: unpinned.append(buf.data_ptr())
+    )
+
+    backend = object.__new__(disk_mod.DiskBackend)
+    path = tmp_path / "kv_offload"
+    backend._shutdown = False
+    backend._store_queue = stdlib_queue.Queue()
+    backend._load_queue = stdlib_queue.Queue()
+    backend._store_thread = None
+    backend._load_thread = None
+    backend._store_stream = None
+    backend._load_stream = None
+    backend._fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    backend._disk_path = str(path)
+    store_buf = torch.zeros(16, dtype=torch.int8)
+    load_buf = torch.zeros(16, dtype=torch.int8)
+    backend._store_buffer_caches = {"k": store_buf}
+    backend._load_buffer_caches = {"k": load_buf}
+
+    backend.shutdown()
+
+    assert unpinned == [store_buf.data_ptr(), load_buf.data_ptr()]
+    assert not path.exists()
+
+
+def test_disk_shutdown_leaks_staging_when_thread_alive(monkeypatch, tmp_path):
+    """With an IO thread still alive, shutdown must still unlink the
+    prompt-bearing file, but neither close the fd nor unregister
+    staging: the thread may still DMA and preadv/pwritev."""
+    import queue as stdlib_queue
+
+    from vllm.v1.simple_kv_offload import disk_backend as disk_mod
+
+    unpinned: list[int] = []
+    monkeypatch.setattr(
+        disk_mod, "unpin_tensor", lambda buf: unpinned.append(buf.data_ptr())
+    )
+
+    class AliveThread:
+        def join(self, timeout=None):
+            pass
+
+        def is_alive(self):
+            return True
+
+    backend = object.__new__(disk_mod.DiskBackend)
+    path = tmp_path / "kv_offload"
+    backend._shutdown = False
+    backend._store_queue = stdlib_queue.Queue()
+    backend._load_queue = stdlib_queue.Queue()
+    backend._store_thread = AliveThread()
+    backend._load_thread = None
+    backend._store_stream = None
+    backend._load_stream = None
+    backend._fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    backend._disk_path = str(path)
+    backend._store_buffer_caches = {"k": torch.zeros(16, dtype=torch.int8)}
+    backend._load_buffer_caches = {"k": torch.zeros(16, dtype=torch.int8)}
+
+    backend.shutdown()
+
+    assert unpinned == []
+    assert not path.exists()  # unlinked even though the thread lives
+    os.fstat(backend._fd)  # fd still open
+    os.close(backend._fd)
 
 
 @pytest.mark.parametrize("hugepages", [False, True])

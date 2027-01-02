@@ -975,6 +975,19 @@ Example (OpenAI-compatible completions request):
 }
 ```
 
+## Disk tier with `SimpleCPUOffloadConnector`
+
+With `kv_offload_backend="disk"`, evicted blocks move through pinned
+staging buffers to a file (`disk_path`, sized by
+`disk_capacity_bytes`, default 100 GiB; one file per rank,
+`disk_path.rank_N`, with the capacity applying per rank) instead of a
+host-memory pool. The staging uses the same registered-memory DMA
+copies as the pinned `cpu` backend, so the disk tier is available on
+CUDA and ROCm; on other platforms startup fails fast. Every transfer
+goes through `disk_buffer_slots` staging slots; file I/O bypasses the
+page cache (O_DIRECT) unless `"use_page_cache": true`, which costs host
+memory.
+
 ## Huge pages for `SimpleCPUOffloadConnector`
 
 With `kv_offload_backend="cpu"`, set `cpu_hugepage_block_size` to `"2MB"` or
