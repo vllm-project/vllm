@@ -5,7 +5,7 @@
 
 use std::ffi::OsString;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use vllm_managed_engine::cli::repartition_managed_engine_args;
 
 use crate::bench::BenchCommand;
@@ -39,12 +39,33 @@ impl Cli {
             args.clone(),
             repartition_managed_engine_args::<Self>(&args, Some("serve"))?,
         );
-        let cli = <Self as Parser>::try_parse_from(&args)?;
+        let cli = <Self as Parser>::try_parse_from(&args).map_err(|err| {
+            if is_bench_serve_invocation(&args) {
+                let cmd = Self::command();
+                if let Some(serve_cmd) = cmd
+                    .find_subcommand("bench")
+                    .and_then(|bench| bench.find_subcommand("serve"))
+                {
+                    return vllm_bench::enrich_ambiguous_long_arg_error(serve_cmd, err);
+                }
+            }
+            err
+        })?;
         if let Command::Frontend(command) = &cli.command {
             command.debug_cli(&original_args, &args);
         }
         Ok(cli)
     }
+}
+
+fn is_bench_serve_invocation(args: &[OsString]) -> bool {
+    matches!(
+        (
+            args.get(1).and_then(|arg| arg.to_str()),
+            args.get(2).and_then(|arg| arg.to_str()),
+        ),
+        (Some("bench"), Some("serve"))
+    )
 }
 
 /// Supported top-level CLI commands.

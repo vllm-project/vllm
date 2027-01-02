@@ -24,6 +24,7 @@ use anyhow::Context;
 
 pub use cli::{
     BackendKind, BenchServeArgs, DatasetName, LoraAssignment, RampUpStrategy, SpeedBenchConfig,
+    enrich_ambiguous_long_arg_error,
 };
 use config::BenchConfig;
 pub use mm_processor::{MmProcessorArgs, run_mm_processor};
