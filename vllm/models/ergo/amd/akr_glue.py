@@ -10,8 +10,9 @@
   and the shared expert's partials (or the dense FFN's) plus the post-FFN
   boundary and the next layer's input norm.
 - `ergo_vocab_embed`: the fp32 vocabulary lookup, the layer-0 input RMSNorm and
-  no all-reduce, from a replicated fp32 table (+7.5 GiB per GPU). Only with
-  `kernel_config.amd_kernels.ergo_replicated_vocab_table`.
+  no all-reduce, from the TP ranks' shards in place (TP8 on one node) or, with
+  `kernel_config.amd_kernels.ergo_replicated_vocab_table`, from a replicated fp32
+  table (+7.5 GiB per GPU).
 - `ergo_aux_staging`: the DSpark/EAGLE aux hidden states are stored as column
   slices of one `[tokens, n_aux * hidden]` buffer at the micro-batch's token
   offset, and the last layer's output into one `[tokens, hidden]` buffer under
@@ -28,6 +29,10 @@ stock fallback all-reduces them itself.
 import importlib
 from typing import Any
 
+import torch
+
+from vllm.distributed import get_tp_group
+from vllm.distributed.utils import all_reduce_int
 from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import AmdKernelsRoutes
 
@@ -69,6 +74,39 @@ def prepared(route: str, handle: Any) -> Any:
         logger.info_once("amd_kernels %s: stock path (%s)", route, handle)
         return None
     return handle
+
+
+def map_vocab_shards(shard: torch.Tensor) -> Any:
+    """`VocabTable.map_shards`, or None on every TP rank if one of them cannot
+    map a peer's shard. `map_shards` is collective, and a rank that failed in it
+    would leave the others waiting: every rank first maps its peers once, and all
+    agree."""
+    from amd_kernels.embedding.vocab_embed_rmsnorm_f32_h8192 import VocabTable, ipc
+
+    tp = get_tp_group()
+    handles: list[bytes | None] = [None] * tp.world_size
+    opened: list[int] = []
+    error: Exception | None = None
+    try:
+        handles[tp.rank_in_group] = ipc.alloc_handle(shard.data_ptr())[1]
+    except Exception as e:
+        error = e
+    torch.distributed.all_gather_object(
+        handles, handles[tp.rank_in_group], group=tp.cpu_group
+    )
+    try:
+        for rank, handle in enumerate(handles):
+            if handle is not None and rank != tp.rank_in_group:
+                opened.append(ipc.open_handle(handle))
+    except Exception as e:
+        error = e
+    for pointer in opened:
+        ipc.close_handle(pointer)
+    if error is not None:
+        logger.warning("Ergo: cannot map a vocabulary shard: %r", error)
+    if not all_reduce_int(tp.cpu_group, int(error is None)):
+        return None
+    return VocabTable.map_shards(shard, tp.rank_in_group, tp.cpu_group)
 
 
 def replicated_vocab_table_enabled() -> bool:
