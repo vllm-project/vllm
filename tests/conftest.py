@@ -519,6 +519,7 @@ class HfRunner:
 
         self.config = AutoConfig.from_pretrained(
             model_name,
+            revision=revision,
             trust_remote_code=trust_remote_code,
         )
         # HF runner should use the HF config so that it's consistent with the HF model
@@ -528,6 +529,7 @@ class HfRunner:
             del CONFIG_MAPPING._extra_content[self.config.model_type]
             self.config = AutoConfig.from_pretrained(
                 model_name,
+                revision=revision,
                 trust_remote_code=trust_remote_code,
             )
         self.device = self.get_default_device()
@@ -643,6 +645,7 @@ class HfRunner:
             self.tokenizer: "PythonBackend | TokenizersBackend" = (
                 AutoTokenizer.from_pretrained(
                     tokenizer_name or model_name,
+                    revision=revision if tokenizer_name is None else None,
                     trust_remote_code=trust_remote_code,
                 )
             )
@@ -660,6 +663,7 @@ class HfRunner:
             self.processor = with_retry(
                 lambda: AutoProcessor.from_pretrained(
                     model_name,
+                    revision=revision,
                     trust_remote_code=trust_remote_code,
                 ),
                 f"Error loading processor for {model_name}",
