@@ -3,7 +3,7 @@
 """Prepare/finalize stages that do no expert-parallel communication.
 
 Selected by `all2all_backend="passthrough"`: the experts implementation
-dispatches, combines and reduces itself, so nothing is left for these stages.
+dispatches, combines and reduces itself; these stages do not exchange tokens.
 """
 
 import torch
@@ -16,8 +16,7 @@ from vllm.model_executor.layers.fused_moe.prepare_finalize.no_dp_ep import (
 
 
 class PassThroughPrepareAndFinalize(MoEPrepareAndFinalizeNoDPEPModular):
-    """Hands activations and routing straight to experts that own their EP
-    communication."""
+    """Prepares input weighting for experts that own their EP communication."""
 
     def output_is_reduced(self) -> bool:
         return True
@@ -38,4 +37,10 @@ class PassThroughPrepareAndFinalize(MoEPrepareAndFinalizeNoDPEPModular):
         quant_config: FusedMoEQuantConfig,
         defer_input_quant: bool = False,
     ) -> mk.PrepareResultType:
+        if apply_router_weight_on_input:
+            assert topk_ids.size(1) == 1, (
+                "apply_router_weight_on_input is only implemented for topk=1"
+            )
+            a1 = a1 * topk_weights.to(a1.dtype)
+            return a1, None, None, None, torch.ones_like(topk_weights)
         return a1, None, None, None, None
