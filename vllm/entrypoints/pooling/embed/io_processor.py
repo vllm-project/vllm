@@ -63,7 +63,6 @@ logger = init_logger(__name__)
 class _ChunkedPromptAggregator:
     weighted_sum: torch.Tensor | None = None
     total_weight: int = 0
-    num_chunks: int = 0
     all_chunks_l2_normalized: bool = True
 
 
@@ -200,6 +199,16 @@ class EmbedIOProcessor(PoolingIOProcessor):
                 "Chunked embedding metadata count does not match result count"
             )
 
+        # Identify multi-chunk prompts up front so we also check their first chunk.
+        prompts_to_check = (
+            {
+                meta.prompt_index
+                for meta in ctx.chunked_embedding_metadata
+                if meta.chunk_index > 0
+            }
+            if ctx.pooling_params.use_activation
+            else set()
+        )
         prompt_aggregators: dict[int, _ChunkedPromptAggregator] = {}
         for result, chunk_metadata in zip(
             ctx.final_res_batch, ctx.chunked_embedding_metadata
@@ -226,7 +235,7 @@ class EmbedIOProcessor(PoolingIOProcessor):
             weight = len(result.prompt_token_ids)
             embedding_data = result.outputs.data
             float_embedding = embedding_data.to(dtype=torch.float32)
-            if ctx.pooling_params.use_activation:
+            if prompt_idx in prompts_to_check:
                 # Custom activations need not L2-normalize; allow BF16 rounding.
                 embedding_norm = torch.linalg.vector_norm(float_embedding)
                 aggregator.all_chunks_l2_normalized &= torch.allclose(
@@ -245,7 +254,6 @@ class EmbedIOProcessor(PoolingIOProcessor):
                 aggregator.weighted_sum += weighted_embedding
 
             aggregator.total_weight += weight
-            aggregator.num_chunks += 1
 
         if ctx.original_engine_inputs is None:
             raise ValueError("Original engine inputs not available")
@@ -272,8 +280,7 @@ class EmbedIOProcessor(PoolingIOProcessor):
                     # Compute final mean embedding
                     final_embedding = weighted_sum / total_weight
                     if (
-                        ctx.pooling_params.use_activation
-                        and aggregator.num_chunks > 1
+                        prompt_idx in prompts_to_check
                         and aggregator.all_chunks_l2_normalized
                     ):
                         final_embedding = torch.nn.functional.normalize(

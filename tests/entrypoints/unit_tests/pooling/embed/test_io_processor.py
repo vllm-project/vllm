@@ -9,7 +9,9 @@ import torch
 from PIL import Image
 from pydantic import TypeAdapter, ValidationError
 
+from tests.config_utils import create_test_vllm_config
 from vllm import PoolingParams
+from vllm.config import PoolerConfig
 from vllm.entrypoints.pooling.embed.io_processor import EmbedIOProcessor
 from vllm.entrypoints.pooling.embed.protocol import (
     CohereEmbedRequest,
@@ -29,6 +31,7 @@ from vllm.inputs import mm_input, tokens_input
 from vllm.multimodal.inputs import MultiModalKwargsItems, PlaceholderRange
 from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import PoolingOutput, PoolingRequestOutput
+from vllm.renderers.hf import HfRenderer
 
 
 class TestEmbeddingRequestParsing:
@@ -470,15 +473,22 @@ class TestValidateInputType:
 class TestChunkedEmbeddingProcessing:
     """Unit tests for chunked embedding aggregation."""
 
-    class _FakeModelConfig:
-        max_model_len = 3
-
-    @classmethod
-    def _make_handler(cls):
-        handler = object.__new__(EmbedIOProcessor)
-        handler.model_config = cls._FakeModelConfig()
-        handler.enable_chunked_processing = True
-        return handler
+    @pytest.fixture
+    def handler(self):
+        config = create_test_vllm_config(
+            model_config_kwargs={
+                "runner": "pooling",
+                "max_model_len": 3,
+                "pooler_config": PoolerConfig(
+                    pooling_type="MEAN", enable_chunked_processing=True
+                ),
+            }
+        )
+        renderer = HfRenderer(config, tokenizer=None)
+        try:
+            yield EmbedIOProcessor(config, renderer, None)
+        finally:
+            renderer.shutdown()
 
     @staticmethod
     def _make_context() -> PoolingServeContext[EmbeddingCompletionRequest]:
@@ -532,10 +542,9 @@ class TestChunkedEmbeddingProcessing:
         ("chunking_enabled", "num_tokens"), [(True, 2), (True, 5), (False, 2)]
     )
     def test_multimodal_input_requires_chunking_disabled(
-        self, chunking_enabled, num_tokens
+        self, handler, chunking_enabled, num_tokens
     ):
         """Reject images before changing a mixed batch, including short inputs."""
-        handler = self._make_handler()
         handler.enable_chunked_processing = chunking_enabled
         ctx = self._make_context()
         assert ctx.engine_inputs is not None
@@ -555,8 +564,35 @@ class TestChunkedEmbeddingProcessing:
         assert ctx.engine_inputs[1]["prompts"] is image_prompt
         assert ctx.original_engine_inputs is None
 
-    def test_aggregation_uses_metadata_not_request_id_parsing(self):
-        handler = self._make_handler()
+    @pytest.mark.parametrize(
+        ("use_activation", "first_norm", "renormalize"),
+        [(True, 1.0, True), (True, 2.0, False), (False, 1.0, False)],
+    )
+    def test_normalization_per_prompt(
+        self, handler, use_activation, first_norm, renormalize
+    ):
+        ctx = self._make_context()
+        ctx.pooling_params.use_activation = use_activation
+        handler.maybe_pre_process_chunked(ctx)
+        assert ctx.prompt_request_ids is not None
+        first, second, short = ctx.prompt_request_ids
+        # The short embedding is within the L2 tolerance but must stay unchanged.
+        ctx.final_res_batch = [
+            self._make_output(first, [0, 1, 2], [first_norm, 0.0]),
+            self._make_output(second, [3, 4], [0.0, 1.0]),
+            self._make_output(short, [10, 11], [1.005, 0.0]),
+        ]
+
+        handler.post_process_online(ctx)
+
+        long_output, short_output = ctx.final_res_batch
+        expected = torch.tensor([3 * first_norm, 2.0]) / 5
+        if renormalize:
+            expected = torch.nn.functional.normalize(expected, dim=-1)
+        assert torch.equal(long_output.outputs.data, expected)
+        assert torch.equal(short_output.outputs.data, torch.tensor([1.005, 0.0]))
+
+    def test_aggregation_uses_metadata_not_request_id_parsing(self, handler):
         ctx = self._make_context()
 
         handler.maybe_pre_process_chunked(ctx)
