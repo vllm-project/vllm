@@ -120,3 +120,36 @@ def test_checkpoint_without_router_keeps_dense_head():
         HierarchicalLMHead.from_config(PreTrainedConfig(), hidden_size=4, vocab_size=8)
         is None
     )
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@torch.inference_mode()
+def test_get_top_tokens_respects_suppress_mask(device):
+    """Sparse argmax bypasses compute_logits, so suppress_mask must mask it."""
+    head = HierarchicalLMHead(4, 8, 4, 2).to(device=device, dtype=torch.float32)
+    with torch.no_grad():
+        head.centroids.weight.copy_(torch.eye(4, device=device, dtype=torch.float32))
+        head.token_ordering.copy_(torch.tensor([7, 2, 5, 0, 6, 1, 4, 3], device=device))
+    weight = torch.arange(32, dtype=torch.float32, device=device).reshape(8, 4)
+    hidden = torch.tensor([[1.0, 4.0, 2.0, 3.0]], device=device).repeat(3, 1)
+
+    # Selected tokens are [5, 0, 4, 3]; without suppression, 5 wins.
+    assert head.get_top_tokens(hidden, weight).tolist() == [5, 5, 5]
+
+    suppress_mask = torch.zeros(8, dtype=torch.bool, device=device)
+    suppress_mask[5] = True
+    dense = head(hidden, weight)
+    dense[:, 5] = -float("inf")
+    expected = dense.argmax(-1)
+    assert expected.tolist() == [4, 4, 4]
+    torch.testing.assert_close(
+        head.get_top_tokens(hidden, weight, suppress_mask=suppress_mask),
+        expected,
+    )
+    if device == "cuda":
+        torch.accelerator.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = head.get_top_tokens(hidden, weight, suppress_mask=suppress_mask)
+        graph.replay()
+        torch.testing.assert_close(captured, expected)

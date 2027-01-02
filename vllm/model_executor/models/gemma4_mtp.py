@@ -454,6 +454,7 @@ class Gemma4MTP(nn.Module):
         # graph capture in the V2 speculator, where indexing with a Python list
         # would issue an unpinned H2D copy (illegal during capture).
         self._suppress_idx: torch.Tensor | None = None
+        self._suppress_mask: torch.Tensor | None = None
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
@@ -521,6 +522,7 @@ class Gemma4MTP(nn.Module):
         return self.masked_embedding.get_top_tokens(
             hidden_states,
             self._get_full_lm_head_weight(),
+            suppress_mask=self._suppress_mask,
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -539,8 +541,17 @@ class Gemma4MTP(nn.Module):
                 self._gather_full_lm_head_weight(),
             )
         if self._suppress_token_ids and self._suppress_idx is None:
+            device = next(self.parameters()).device
             self._suppress_idx = torch.tensor(
                 self._suppress_token_ids,
                 dtype=torch.long,
-                device=next(self.parameters()).device,
+                device=device,
             )
+            if self.masked_embedding is not None:
+                mask = torch.zeros(
+                    self.masked_embedding.vocab_size,
+                    dtype=torch.bool,
+                    device=device,
+                )
+                mask[self._suppress_idx] = True
+                self._suppress_mask = mask
