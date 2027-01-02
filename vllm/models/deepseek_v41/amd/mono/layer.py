@@ -1320,8 +1320,16 @@ def _dual_offs(layout):
     return offs if x <= (1 << 20) else None
 
 
+def layout_end(layout) -> int:
+    """Past every region of `layout`, which is where the NUMA calibration word
+    and then the dual zone sit. Shared with `runner.route_view`, which has to
+    land on the zone this places rather than on a second copy of the
+    arithmetic."""
+    return max(o + n for o, n in layout.values())
+
+
 def _enable_dual(amb, layout, scratch, bid, only=None):
-    end = max(o + n for o, n in layout.values())
+    end = layout_end(layout)
     offs = _dual_offs(layout)
     if offs is None:
         return

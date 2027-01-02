@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Holds `numerics.DecodeNumerics` and the `bounds` propagators to account.
+"""Holds `numerics.DecodeNumerics`, the `bounds` propagators and the `reference`
+rounding rules they stand on to account.
 
 A harness that decides whether other people's kernels are correct has to be
 checked itself, and it cannot be checked against a real specialized decode:
@@ -16,13 +17,18 @@ route, combine) and small enough to reason about, and then:
   the thing they replace and the thing they could silently disagree with;
 - reproduces the two numbers the design rests on: that a worst-case bound
   over a deep unemulated reduction admits the all-zero output, and that
-  declaring a pinned reduction's real depth is worth 109x at K=5120.
+  declaring a pinned reduction's real depth is worth 109x at K=5120;
+- samples `bounds.nearer` against the grid points a kernel could actually
+  reach, since an emulated rounding that claims to be exact and is not
+  would be caught nowhere else: everything downstream of it compares
+  against the reference it just moved.
 
 No GPU, no FlyDSL, no device code.
 """
 
 import math
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 import torch
@@ -90,6 +96,7 @@ class SyntheticDecode:
     widths: tuple[int, ...] = WIDTHS
     max_width: int = MAX_WIDTH
     max_undetermined: float = 0.0
+    max_overlapping: int = 0
     max_excused: float = 0.0
 
     def build(self, width: int, seed: int) -> _Weights:
@@ -246,12 +253,34 @@ class SyntheticDecode:
 class TestSyntheticDecode(N.DecodeNumerics):
     """`DecodeNumerics` against a kernel that is right, which must pass."""
 
+    # This decode is written in this file to exercise the suite, so it stands
+    # in for no package in `vllm/`. Spelled out rather than left unset: the
+    # suite requires the declaration so that a real adapter cannot forget it.
+    package = None
+    widths = WIDTHS
+    max_width = MAX_WIDTH
+
     @pytest.fixture
     def spec(self) -> SyntheticDecode:
         return SyntheticDecode()
 
 
 # ------------------------------------------------------------- rejections
+def _rejects(spec: N.DecodeSpec, check: str, match: str, width: int | None = None):
+    """Assert `check` rejects `spec`, at `width` or at the first swept width
+    that does.
+
+    Calls the suite directly on a bare `DecodeNumerics`, which is the same
+    entry point a multi-GPU adapter uses from inside its workers: the suite
+    holds no state, so a mutation rejected here is rejected there."""
+    widths = (
+        (width,) if width is not None else N.sweep_widths(spec.widths, spec.max_width)
+    )
+    with pytest.raises(AssertionError, match=match):
+        for one in widths:
+            N.DecodeNumerics().check_one(check, spec, one)
+
+
 # One mutation at a time, each a way a real specialized decode has been
 # wrong, each asserted to be caught by the named test rather than by any
 # test. A suite that catches a sign flip but not a dropped expert is not
@@ -268,16 +297,22 @@ class TestSyntheticDecode(N.DecodeNumerics):
 )
 def test_a_mutated_kernel_is_outside_its_declared_bound(mutation: str):
     spec = SyntheticDecode(mutation=mutation)
-    with pytest.raises(AssertionError, match="outside the declared bound"):
-        N.DecodeNumerics().test_the_decode_lands_within_its_declared_bound(spec)
+    _rejects(
+        spec,
+        "test_the_decode_lands_within_its_declared_bound",
+        "outside the declared bound",
+    )
 
 
 def test_a_flipped_route_is_caught_by_equality_not_absorbed_by_a_tolerance():
     """The routing test must be what rejects a wrong expert. If only the
     bound caught it, a model with a wider bound would stop catching it."""
     spec = SyntheticDecode(mutation="lowest_experts")
-    with pytest.raises(AssertionError, match="cannot be the top-k"):
-        N.DecodeNumerics().test_the_routing_matches_the_reference_exactly(spec)
+    _rejects(
+        spec,
+        "test_the_routing_matches_the_reference_exactly",
+        "cannot be the top-k",
+    )
 
 
 def test_a_mutation_before_the_router_is_caught_by_the_routing_test():
@@ -287,8 +322,11 @@ def test_a_mutation_before_the_router_is_caught_by_the_routing_test():
     This is what stops the kernel's scores from being computed by a second
     code path that quietly stays correct while `run` is broken."""
     spec = SyntheticDecode(mutation="transposed_weight")
-    with pytest.raises(AssertionError, match="cannot be the top-k"):
-        N.DecodeNumerics().test_the_routing_matches_the_reference_exactly(spec)
+    _rejects(
+        spec,
+        "test_the_routing_matches_the_reference_exactly",
+        "cannot be the top-k",
+    )
 
 
 def test_a_non_finite_output_is_rejected_rather_than_passing_every_comparison():
@@ -302,8 +340,9 @@ def test_a_non_finite_output_is_rejected_rather_than_passing_every_comparison():
             out[0, 0] = float("nan")
             return out
 
-    with pytest.raises(AssertionError, match="non-finite"):
-        N.DecodeNumerics().test_the_decode_lands_within_its_declared_bound(NotANumber())
+    _rejects(
+        NotANumber(), "test_the_decode_lands_within_its_declared_bound", "non-finite"
+    )
 
 
 def test_a_kernel_that_returns_the_wrong_shape_is_rejected():
@@ -316,8 +355,11 @@ def test_a_kernel_that_returns_the_wrong_shape_is_rejected():
         def run(self, inputs: _Weights) -> torch.Tensor:
             return super().run(inputs)[None]
 
-    with pytest.raises(AssertionError, match="where the declaration says"):
-        N.DecodeNumerics().test_the_decode_lands_within_its_declared_bound(Reshaped())
+    _rejects(
+        Reshaped(),
+        "test_the_decode_lands_within_its_declared_bound",
+        "where the declaration says",
+    )
 
 
 def test_an_excusal_by_the_vllm_path_is_counted_against_the_declared_cap():
@@ -333,8 +375,183 @@ def test_an_excusal_by_the_vllm_path_is_counted_against_the_declared_cap():
             return SyntheticDecode().run(inputs) * -3.0
 
     spec = Generous(mutation="flipped_sign")
-    with pytest.raises(AssertionError, match="were excused"):
-        N.DecodeNumerics().test_the_decode_lands_within_its_declared_bound(spec)
+    _rejects(spec, "test_the_decode_lands_within_its_declared_bound", "were excused")
+
+
+def test_an_adapter_that_does_not_name_its_package_is_refused_at_import():
+    """All three have to be on the subclass itself. Inheriting them silently
+    collects the adapter under another decode's widths and counts it as
+    covering another decode's package."""
+    for missing in ("package", "widths", "max_width"):
+        body = {"package": None, "widths": WIDTHS, "max_width": MAX_WIDTH}
+        del body[missing]
+        with pytest.raises(TypeError, match=f"must set `{missing}`"):
+            type("Incomplete", (N.DecodeNumerics,), body)
+
+
+def test_an_adapter_naming_a_package_that_does_not_exist_is_refused_at_import():
+    """A typo or a renamed package would otherwise leave the adapter
+    collected, passing, and attached to nothing."""
+    with pytest.raises(ValueError, match="not a directory"):
+        type(
+            "Misnamed",
+            (N.DecodeNumerics,),
+            {
+                "package": "vllm/models/not_a_real_model/amd/mono",
+                "widths": WIDTHS,
+                "max_width": MAX_WIDTH,
+            },
+        )
+
+
+def test_a_real_package_is_accepted_from_the_layout_ci_actually_runs():
+    """The `package` check has to pass where CI runs it, not only in a
+    checkout, where `vllm/` is not beside `tests/` at all. `package_roots` says
+    why there are two roots; here both have to be real and one of them has to
+    contain a package that exists."""
+    roots = N.package_roots()
+    assert roots, "no root at all would make the check vacuous"
+    assert N.CHECKOUT_ROOT in roots
+
+    import vllm
+
+    installed = Path(vllm.__file__).resolve().parents[1]
+    assert installed in roots, (
+        f"the directory vllm imports from ({installed}) has to be a root, or "
+        "an adapter is refused wherever vllm is not beside tests/"
+    )
+
+    # An arbitrary real package, declared the way an adapter declares it. Held
+    # against the installed root specifically, because in the CI image that is
+    # the only one of the two that resolves.
+    real = "vllm/models/deepseek_v41/amd/mono"
+    assert (installed / real).is_dir(), (
+        f"{real} is not under {installed}, so an adapter naming it would be "
+        "refused wherever the checkout root is not also the import root"
+    )
+    type(
+        "Placed",
+        (N.DecodeNumerics,),
+        {"package": real, "widths": WIDTHS, "max_width": MAX_WIDTH},
+    )
+
+
+def test_the_suite_runs_every_check_it_has_rather_than_a_written_list():
+    """A multi-GPU adapter reaches the suite through `check_all`, not through
+    collection, so what it runs has to be read off the class rather than
+    written down; `checks` says what a written list costs."""
+    declared = set(N.DecodeNumerics.checks())
+    expected = {
+        name
+        for name in vars(N.DecodeNumerics)
+        if name.startswith("test_") and callable(vars(N.DecodeNumerics)[name])
+    }
+    assert declared == expected, "every check of the contract, and only those"
+    assert len(declared) >= 4, "the contract has not shrunk silently"
+
+    ran: list[str] = []
+
+    class Recording(N.DecodeNumerics):
+        package = None
+        widths = WIDTHS
+        max_width = MAX_WIDTH
+
+        def check_one(self, name, spec, width):
+            ran.append(name)
+
+    assert Recording().check_all(SyntheticDecode(), WIDTHS[0]) == tuple(ran)
+    assert set(ran) == declared, "check_all walks the whole suite"
+
+    # A subclass that adds a check of its own gets it run too, which is how a
+    # model-specific check reaches the same walk.
+    class Extended(Recording):
+        package = None
+        widths = WIDTHS
+        max_width = MAX_WIDTH
+
+        def test_something_only_this_decode_has(self, spec, width):
+            pass
+
+    assert "test_something_only_this_decode_has" in Extended.checks()
+
+
+def test_a_check_that_skips_itself_does_not_end_the_walk():
+    """A check the spec does not have (a decode with no router) skips itself,
+    which outside collection is an exception like any other. The walk goes on
+    and the skipped check is left out of the count, so a caller asserting on
+    how many ran still notices."""
+    ran: list[str] = []
+
+    class Skipping(N.DecodeNumerics):
+        package = None
+        widths = WIDTHS
+        max_width = MAX_WIDTH
+
+        def check_one(self, name, spec, width):
+            if name.endswith("_exactly"):
+                pytest.skip("this decode has no router")
+            ran.append(name)
+
+    walked = Skipping().check_all(SyntheticDecode(), WIDTHS[0])
+    assert walked == tuple(ran), "only the checks that ran are counted"
+    assert len(walked) == len(N.DecodeNumerics.checks()) - 1
+    assert not any(name.endswith("_exactly") for name in walked)
+
+
+def test_an_adapter_whose_declared_widths_are_empty_is_refused_at_import():
+    """An empty sweep collects nothing, which reads as "this decode has no
+    tests to run" rather than as a bad declaration."""
+    with pytest.raises(AssertionError, match="declares no widths"):
+        type(
+            "Widthless",
+            (N.DecodeNumerics,),
+            {"package": None, "widths": (), "max_width": MAX_WIDTH},
+        )
+
+
+def test_a_spec_that_sweeps_other_widths_than_its_class_declares_is_rejected():
+    """The collected widths come from the class and the swept widths from the
+    spec, so the two can drift. If they do, the decode is tested at widths it
+    never merges to and silently not at the ones it does."""
+
+    @dataclass(frozen=True)
+    class Elsewhere(SyntheticDecode):
+        widths: tuple[int, ...] = (MAX_WIDTH,)
+
+    spec = Elsewhere()
+    # Derived rather than written out: the two sweeps overlap on the small
+    # widths every decode is tested at, so a hardcoded width could drift into
+    # the overlap and leave this passing without comparing anything.
+    drifted = set(N.sweep_widths(WIDTHS, MAX_WIDTH)) - set(
+        N.sweep_widths(spec.widths, spec.max_width)
+    )
+    assert drifted, "the two declarations have to disagree somewhere to test this"
+    with pytest.raises(AssertionError, match="have drifted apart"):
+        N.DecodeNumerics().check_one(
+            "test_the_decode_lands_within_its_declared_bound", spec, min(drifted)
+        )
+
+
+def test_a_class_that_collects_fewer_widths_than_the_spec_sweeps_is_rejected():
+    """The drift membership alone cannot see: every width the class collects is
+    one the spec sweeps, so each id passes, while the widths only the spec names
+    are never run at all."""
+
+    class Narrow(N.DecodeNumerics):
+        package = None
+        widths = (WIDTHS[0],)
+        max_width = MAX_WIDTH
+
+    spec = SyntheticDecode()  # WIDTHS, a strict superset of the class's
+    collected = set(N.sweep_widths(Narrow.widths, Narrow.max_width))
+    swept = set(N.sweep_widths(spec.widths, spec.max_width))
+    assert collected < swept, "the class's sweep has to be the strict subset"
+    # Every collected width passes the membership check, which is the point.
+    for width in sorted(collected):
+        with pytest.raises(AssertionError, match="have drifted apart"):
+            Narrow().check_one(
+                "test_the_decode_lands_within_its_declared_bound", spec, width
+            )
 
 
 def test_a_kernel_that_accepts_too_many_tokens_is_rejected():
@@ -343,14 +560,34 @@ def test_a_kernel_that_accepts_too_many_tokens_is_rejected():
         def supports(self, width: int) -> bool:
             return width >= 1
 
+    # The only check that does not sweep: it is about the width ceiling
+    # itself, so it takes no width.
     with pytest.raises(AssertionError, match="must be refused"):
         N.DecodeNumerics().test_a_width_past_the_maximum_is_refused(Greedy())
 
 
+def _seated(routing: N.Routing, bump: float) -> N.Routing:
+    """`routing` with the (k+1)-th score lifted onto the k-th, plus `bump`.
+
+    Above zero the reference prefers the (k+1)-th and the two disagree, with
+    the whole disagreement inside the declared bound; below zero the k-th
+    survives by less than its bound, so the picks still match and the row is
+    undetermined without the excusal having to do anything."""
+    scores = routing.scores
+    tied = scores.value.clone()
+    order = tied.argsort(dim=-1, descending=True)
+    tied.scatter_(
+        -1,
+        order[:, TOPK : TOPK + 1],
+        tied.gather(-1, order[:, TOPK - 1 : TOPK]) + bump,
+    )
+    return N.Routing(routing.chosen, B.Bounded(tied, scores.error), TOPK)
+
+
 def test_an_undetermined_route_is_counted_rather_than_quietly_dropped():
-    """A row whose top-k boundary sits inside its score bound is excused,
-    and a spec that does not declare any such rows fails rather than
-    excusing them silently."""
+    """A row that picked differently and whose top-k boundary sits inside its
+    score bound is excused, and a spec that does not declare any such rows
+    fails rather than excusing them silently."""
     spec = SyntheticDecode()
     inputs = spec.build(WIDTHS[0], seed=WIDTHS[0])
     routing = spec.route(inputs)
@@ -359,23 +596,98 @@ def test_an_undetermined_route_is_counted_rather_than_quietly_dropped():
         "excusing mechanism is doing work it should not"
     )
 
-    # Seat the k-th and (k+1)-th scores on top of each other.
-    scores = routing.scores
-    tied = scores.value.clone()
-    order = tied.argsort(dim=-1, descending=True)
-    tied.scatter_(
-        -1, order[:, TOPK : TOPK + 1], tied.gather(-1, order[:, TOPK - 1 : TOPK])
+    assert _seated(routing, 0.0).undetermined().all(), (
+        "an exact tie must be undetermined"
     )
-    seated = N.Routing(routing.chosen, B.Bounded(tied, scores.error), TOPK)
-    assert seated.undetermined().all(), "an exact tie must be undetermined"
+    # Far enough past the tie for the reference to prefer the other expert,
+    # far short of the bound that separates them.
+    overtaken = _seated(routing, routing.scores.error.amin().item() / 2)
+    assert overtaken.undetermined().all()
 
     @dataclass(frozen=True)
     class Tied(SyntheticDecode):
         def route(self, inputs: _Weights) -> N.Routing:
+            return overtaken
+
+    # `overtaken` was built at this width, so the check runs at it rather than
+    # at whichever swept width happens to fail first.
+    _rejects(
+        Tied(),
+        "test_the_routing_matches_the_reference_exactly",
+        "over the declared",
+        width=WIDTHS[0],
+    )
+
+
+def test_a_near_tie_the_kernel_got_right_is_reported_and_not_charged():
+    """`max_undetermined` caps how often the excusal is *used*, not how often
+    it is available: a row whose score bounds overlap but whose experts match
+    the reference costs the comparison nothing. `DecodeSpec.max_undetermined`
+    says why charging it anyway is not a rate a spec could honestly declare."""
+    spec = SyntheticDecode()
+    inputs = spec.build(WIDTHS[0], seed=WIDTHS[0])
+    routing = spec.route(inputs)
+    seated = _seated(routing, -routing.scores.error.amin().item() / 2)
+    assert seated.undetermined().all()
+    chosen = seated.chosen.sort(dim=-1).values
+    assert (chosen == seated.reference_choice()).all(), (
+        "a boundary this side of the tie leaves the kernel's own picks "
+        "standing, which is the case this test is about"
+    )
+
+    @dataclass(frozen=True)
+    class Tied(SyntheticDecode):
+        # Every row of this construction overlaps, so the overlap is declared
+        # rather than charged to the cap that counts excusals. That is what the
+        # two caps separate: this one says the bound is wide, the other says
+        # the excusal was used, and only the second is at 0.0 here.
+        max_overlapping: int = WIDTHS[0]
+
+        def route(self, inputs: _Weights) -> N.Routing:
             return seated
 
-    with pytest.raises(AssertionError, match="over the declared"):
-        N.DecodeNumerics().test_the_routing_matches_the_reference_exactly(Tied())
+    # Passes at `max_undetermined` of 0.0, where charging the row would not.
+    N.DecodeNumerics().test_the_routing_matches_the_reference_exactly(Tied(), WIDTHS[0])
+
+
+def test_a_score_bound_wide_enough_to_excuse_everything_is_rejected():
+    """The cap that holds the score bound down from above. Nothing else in the
+    suite can: widen the declared scores without limit and a correct kernel
+    still picks what the reference picks, so `max_undetermined` stays satisfied
+    at 0.0 and `admissible` only gets easier. Each step of that is asserted
+    below before the rejection is."""
+    spec = SyntheticDecode()
+    inputs = spec.build(WIDTHS[0], seed=WIDTHS[0])
+    routing = spec.route(inputs)
+    assert not routing.undetermined().any(), "the honest bound overlaps nowhere"
+
+    # Nothing about the kernel changes. Only the declared error widens, past
+    # the gap between the k-th and (k+1)-th scores.
+    gap = routing.scores.value.sort(dim=-1, descending=True).values
+    slack = (gap[:, TOPK - 1] - gap[:, TOPK]).max().item()
+    inflated = N.Routing(
+        routing.chosen,
+        B.Bounded(routing.scores.value, torch.full_like(routing.scores.value, slack)),
+        TOPK,
+    )
+    assert inflated.undetermined().all(), "a bound this wide reaches every expert"
+    chosen = inflated.chosen.sort(dim=-1).values
+    assert (chosen == inflated.reference_choice()).all(), (
+        "the picks are unchanged, which is why the excusal cap cannot see this"
+    )
+    assert inflated.admissible().all(), "and a wider bound only admits more"
+
+    @dataclass(frozen=True)
+    class Overwide(SyntheticDecode):
+        def route(self, inputs: _Weights) -> N.Routing:
+            return inflated
+
+    _rejects(
+        Overwide(),
+        "test_the_routing_matches_the_reference_exactly",
+        "too wide to pin the routing",
+        width=WIDTHS[0],
+    )
 
 
 def test_a_wider_bound_further_down_the_order_leaves_the_route_undetermined():
@@ -447,8 +759,12 @@ def test_a_kernel_wrong_only_at_the_largest_supported_width_is_caught():
     6 but supports 8, and a mutation that fires only at 8 has to fail."""
     spec = SyntheticDecode(mutation="wrong_at_max_width")
     assert MAX_WIDTH not in spec.widths, "the mutation fires at an undeclared width"
-    with pytest.raises(AssertionError, match="outside the declared bound"):
-        N.DecodeNumerics().test_the_decode_lands_within_its_declared_bound(spec)
+    _rejects(
+        spec,
+        "test_the_decode_lands_within_its_declared_bound",
+        "outside the declared bound",
+        width=MAX_WIDTH,
+    )
 
 
 def test_routing_to_every_expert_is_refused_rather_than_indexing_off_the_end():
@@ -692,6 +1008,198 @@ def test_a_stored_input_holds_what_the_kernel_was_handed():
     assert not torch.equal(stored.value, x), "bf16 does not hold float64"
 
 
+# ------------------------------------------------------- emulated rounding
+def test_the_ulp_names_the_binade_the_value_is_actually_in():
+    """`ulp` is derived from `frexp` rather than from `floor(log2(x))`, and
+    this is the difference. Just below a high power of two, `log2` rounds up
+    to the integer and names the binade above, for a spacing twice the real
+    one. `transcendental_bound` charges an ISA accuracy in ulps, so naming the
+    wrong binade there doubles the bound it hands out."""
+    x = torch.tensor([2.0**100 * (1 - 2**-50)], dtype=R.F64)
+    assert torch.floor(torch.log2(x)).item() == 100.0, "the trap this avoids"
+    assert R.ulp(x, torch.float32).item() == 2.0**76
+
+
+def test_the_ulp_at_zero_is_the_smallest_spacing_the_format_has():
+    """`frexp(0)` reports exponent 0, which would name the spacing at 1 rather
+    than the smallest step the format has."""
+    zero = torch.zeros(3, dtype=R.F64)
+    assert (R.ulp(zero, torch.float32) == 2.0**-149).all()
+    assert (R.ulp(zero, torch.bfloat16) == 2.0**-133).all()
+
+
+def test_the_ulp_of_a_non_finite_value_is_passed_through():
+    """A spacing at infinity is not a number anyone should get back quietly.
+    `transcendental_bound` takes `assert_finite`d references, so this is the
+    behaviour at a caller that did not, and it stays loud."""
+    x = torch.tensor([float("inf"), float("-inf"), float("nan")], dtype=R.F64)
+    out = R.ulp(x, torch.float32)
+    assert out[0].item() == float("inf") and out[1].item() == float("inf")
+    assert math.isnan(out[2].item())
+
+
+def test_the_ulp_is_the_grid_the_rounding_lands_on():
+    """The two are derived the same way, so a value and the grid `rne_to` puts
+    it on can be talked about in the same sentence."""
+    x = _perturbed(seed=21, n=256)[0] * 1e3
+    for dtype in (torch.float32, torch.bfloat16):
+        rounded = R.rne_to(x, dtype)
+        quantum = R.ulp(x, dtype)
+        assert (torch.remainder(rounded.abs(), quantum) == 0).all(), (
+            f"{dtype} rounds onto a grid that is not its own ulp"
+        )
+        assert ((rounded - x).abs() <= quantum / 2).all()
+
+
+def test_an_unknown_format_is_refused_rather_than_guessed():
+    x = torch.ones(2, dtype=R.F64)
+    with pytest.raises(AssertionError, match="no rounding for"):
+        R.rne_to(x, torch.float16)
+    with pytest.raises(AssertionError, match="no ulp for"):
+        R.ulp(x, torch.float16)
+
+
+def test_an_emulated_rounding_of_a_settled_value_costs_nothing():
+    """The reason this exists rather than `rounded`: an error far under the
+    half-step cannot move the value to a different grid point, so the rounding
+    is a function of what the kernel holds and contributes no error at all."""
+    grid = R.bf16_rne(_perturbed(seed=22, n=256)[0])
+    quantum = R.ulp(grid, torch.bfloat16)
+    # A tenth of a step off the grid, and an error a thousandth of a step.
+    # Constructed rather than drawn: a draw that happened to land on a tie
+    # would make this pass or fail by its seed.
+    out = B.emulated_rounding(B.Bounded(grid + quantum / 10, quantum * 1e-3))
+    assert torch.equal(out.value, grid)
+    assert (out.error == 0).all(), "a settled rounding is an equality"
+
+
+def test_an_exact_tie_is_settled_only_when_the_input_carries_no_error():
+    """An exact input is the kernel's own bits and a rounding is a function of
+    them, so a tie is settled like anything else; an input carrying anything at
+    all over a tie may land either way."""
+    # Halfway between 1 and the next bf16 above it, which rounds down to 1
+    # under round-to-nearest-even.
+    tie = torch.tensor([1.0 + 2.0**-8], dtype=R.F64)
+    assert B.emulated_rounding(B.Bounded.exact(tie)).value.item() == 1.0
+    assert B.emulated_rounding(B.Bounded.exact(tie)).error.item() == 0.0
+    # Well above float64's own spacing at 1 and well below the bf16 step, so
+    # the interval really does straddle the tie: the low end still rounds to
+    # 1, the high end has crossed and rounds to the bf16 above.
+    nudged = B.emulated_rounding(B.Bounded(tie, torch.full_like(tie, 2.0**-30)))
+    assert nudged.error.item() == 2.0**-7
+
+
+def test_an_emulated_rounding_of_an_exactly_zero_value_is_settled():
+    """Zero is where a half-step argument is most tempting to get wrong: the
+    spacing there is the denormal one, so a reasoning that reached for the
+    spacing at 1 would call a wildly unsettled value settled. Reproducing the
+    rounding instead of measuring a gap means there is nothing to get wrong,
+    and an exact zero stays an exact zero."""
+    zero = torch.zeros(4, dtype=R.F64)
+    settled = B.emulated_rounding(B.Bounded.exact(zero))
+    assert torch.equal(settled.value, zero) and (settled.error == 0).all()
+    loose = B.emulated_rounding(B.Bounded(zero, torch.full_like(zero, 0.5)))
+    assert torch.equal(loose.value, zero)
+    assert (loose.error >= R.bf16_rne(torch.tensor(0.5, dtype=R.F64))).all()
+
+
+def test_an_emulated_rounding_is_settled_only_where_the_rounding_really_is():
+    """A value that rounds onto a power of two is the case a half-step argument
+    gets wrong: the grid just below a power of two is half the grid just above
+    it, so an error under half a step above can still reach a whole grid point
+    below. Declaring that settled would declare an equality that is one step
+    out, and every check downstream compares against the moved reference, so
+    nothing else would catch it."""
+    value = torch.ones(1, dtype=R.F64)
+    quantum = R.ulp(value, torch.bfloat16)  # 2^-7; the grid below 1 is 2^-8
+    out = B.emulated_rounding(B.Bounded(value, quantum * 0.499))
+    kernel = R.bf16_rne(value - quantum * 0.499)
+    assert kernel.item() == 1.0 - 2.0**-8, "the kernel's value crossed a step"
+    assert (out.error >= (kernel - out.value).abs()).all()
+
+
+@pytest.mark.parametrize("relative", [1e-5, 1e-2, 0.1, 4.0])
+def test_an_emulated_rounding_still_bounds_the_value_the_kernel_rounded(relative):
+    """The property the whole thing rests on, checked by sampling rather than
+    argued: wherever the kernel's value sits inside the declared error, the
+    grid point it rounds to is inside the error that comes back. A rounding
+    that called an unsettled value settled would fail here and nowhere else,
+    because every check downstream compares against the reference it moved.
+
+    `relative=4.0` is the regime where a half-step-plus-the-error argument
+    stops being a bound at all, because the error reaches across binades and
+    the step at the far end is no longer the step here. The two endpoints are
+    drawn explicitly rather than left to the sampling: that is the whole of
+    where the old derivation is unsound, by 1.8 at this width, and `rand` is
+    open at both ends, so sixteen interior draws never once see it."""
+    value = _perturbed(seed=23, n=512)[0] * 1e2
+    error = value.abs() * relative
+    out = B.emulated_rounding(B.Bounded(value, error))
+    generator = torch.Generator().manual_seed(24)
+    ends = torch.ones_like(value)
+    for offset in [-ends, ends] + [
+        torch.rand(value.shape, generator=generator, dtype=R.F64) * 2 - 1
+        for _ in range(16)
+    ]:
+        kernel = R.bf16_rne(value + offset * error)
+        assert ((kernel - out.value).abs() <= out.error).all(), (
+            "an emulated rounding let the kernel's own grid point out of the "
+            "bound it declared"
+        )
+
+
+def test_an_unsettled_rounding_declares_exactly_the_worst_grid_point():
+    """It is not a cliff, and it is not slack either. A rounding is monotone,
+    so the two ends of the declared interval round to the two extreme grid
+    points the kernel can reach, and the error that comes back is the distance
+    to the further of them: attained, so nothing smaller is sound, and nothing
+    larger is needed. Charging the step instead would give about `error + 2
+    quantum`, which this stays under."""
+    value, _ = _perturbed(seed=25, n=128)
+    wide = value.abs() * 0.1 + 1e-6
+    out = B.emulated_rounding(B.Bounded(value, wide))
+    reach = torch.maximum(
+        (R.bf16_rne(value - wide) - out.value).abs(),
+        (R.bf16_rne(value + wide) - out.value).abs(),
+    )
+    assert torch.equal(out.error, reach), "the declared error is attained"
+    quantum = R.ulp(value, torch.bfloat16)
+    assert (out.error <= wide + 2 * quantum).all(), "no worse than charging it"
+
+
+def test_an_emulated_rounding_takes_the_format_it_is_given():
+    """The seam rounds to fp32 between operations and to bf16 at its end, and
+    the two grids are 2^16 apart: a default that quietly applied bf16 to the
+    fp32 steps would understate every one of them."""
+    value, _ = _perturbed(seed=26, n=64)
+    exact = B.Bounded.exact(value)
+    assert torch.equal(
+        B.emulated_rounding(exact, torch.float32).value, R.f32_rne(value)
+    )
+    assert torch.equal(B.emulated_rounding(exact).value, R.bf16_rne(value))
+
+
+def test_an_emulated_rounding_takes_a_rule_a_dtype_cannot_name():
+    """`nearer` takes the rounding itself, the same way `Bounded.stored` does,
+    so an elementwise format with no torch dtype (an E4M3 scale) is reached by
+    passing its rule rather than by extending a table."""
+    value, error = _perturbed(seed=29, n=64)
+    out = B.nearer(B.Bounded(value, error), lambda v: R.to_e4m3_rne(v, fnuz=False))
+    assert torch.equal(out.value, R.to_e4m3_rne(value, fnuz=False))
+    kernel = R.to_e4m3_rne(value + error, fnuz=False)
+    assert ((kernel - out.value).abs() <= out.error).all()
+
+
+def test_a_replay_that_is_not_the_closed_form_is_caught_before_the_hardware():
+    """`assert_same_expression` is what stands between a mistranscribed replay
+    and a confidently wrong declaration. Loose on purpose, so it has to still
+    fire on a term in the wrong place."""
+    a, b = _perturbed(seed=27, n=64)[0], _perturbed(seed=28, n=64)[0]
+    N.assert_same_expression(R.f32_rne(a * b), a * b, "a product")
+    with pytest.raises(AssertionError, match="not the same expression"):
+        N.assert_same_expression(a * b, a + b, "a product")
+
+
 def test_a_bound_must_be_shaped_like_its_value():
     x = torch.rand(4, dtype=R.F64)
     with pytest.raises(AssertionError, match="elementwise"):
@@ -775,10 +1283,11 @@ def test_the_vacuity_check_fires_on_a_bound_that_admits_zero():
             declared = super().declare(inputs)
             return B.Bounded(declared.value, declared.value.abs() * 2)
 
-    with pytest.raises(AssertionError, match="admits the all-zero output"):
-        N.DecodeNumerics().test_the_declared_bound_can_tell_the_answer_from_a_wrong_one(
-            Overstated()
-        )
+    _rejects(
+        Overstated(),
+        "test_the_declared_bound_can_tell_the_answer_from_a_wrong_one",
+        "admits the all-zero output",
+    )
 
 
 def test_the_synthetic_decodes_bound_is_dominated_by_what_it_says_it_is():
