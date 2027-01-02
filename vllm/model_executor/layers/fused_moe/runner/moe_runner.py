@@ -14,6 +14,7 @@ from vllm.distributed import (
     get_pcp_group,
     tensor_model_parallel_all_reduce,
 )
+from vllm.distributed.ep_collective_timing import timed_ep_collective
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.forward_context import (
     ForwardContext,
@@ -895,11 +896,12 @@ class MoERunner(MoERunnerInterface):
         # NOTE: this will be removed once all kernels are migrated into the
         # MoEKernel framework.
         if self.do_naive_dispatch_combine:
-            result = get_ep_group().dispatch_router_logits(
-                hidden_states,
-                router_logits,
-                self.moe_config.is_sequence_parallel,
-            )
+            with timed_ep_collective(opens_layer=True):
+                result = get_ep_group().dispatch_router_logits(
+                    hidden_states,
+                    router_logits,
+                    self.moe_config.is_sequence_parallel,
+                )
             assert len(result) == 2
             hidden_states, router_logits = result
 
@@ -936,10 +938,11 @@ class MoERunner(MoERunnerInterface):
                     "Naive expert-parallel combine cannot consume a deferred "
                     "MoE output."
                 )
-            hidden_states = get_ep_group().combine(
-                hidden_states,
-                self.moe_config.is_sequence_parallel,
-            )
+            with timed_ep_collective(opens_layer=False):
+                hidden_states = get_ep_group().combine(
+                    hidden_states,
+                    self.moe_config.is_sequence_parallel,
+                )
 
         if (
             self.moe_config.pcp_size > 1
