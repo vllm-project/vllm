@@ -17,6 +17,7 @@ from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.forward_context import get_forward_context, set_forward_context
+from vllm.model_executor.layers.fused_moe.fused_moe import zero_experts_compute_triton
 from vllm.model_executor.layers.fused_moe.layer import FusedMoEFactory
 from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
     ZeroExpertRouter,
@@ -347,3 +348,15 @@ def test_zero_expert_slot_keeps_expert_zero(moe_backend, zero_expert_moe, num_to
 
     expected = real_output.float() + weights[:, 1:] * hidden_states.float()
     torch.testing.assert_close(output.float(), expected, atol=0.05, rtol=0.02)
+
+
+@pytest.mark.parametrize("zero_expert_type", ["zero", "half"])
+def test_zero_expert_unsupported_type_raises(zero_expert_type):
+    expert_indices = torch.zeros((8, 2), dtype=torch.int64, device="cuda")
+    expert_scales = torch.rand(8, 2, device="cuda")
+    hidden_states = torch.randn(8, 256, device="cuda", dtype=torch.float16)
+
+    with pytest.raises(ValueError, match="Unsupported zero_expert_type"):
+        zero_experts_compute_triton(
+            expert_indices, expert_scales, 4, zero_expert_type, hidden_states
+        )

@@ -1498,10 +1498,14 @@ def zero_experts_compute_triton(
     top_k = expert_indices.size(-1)
     grid = lambda meta: (triton.cdiv(N, meta["BLOCK_SIZE"]),)
 
-    if zero_expert_type == "identity":
-        zero_expert_mask = expert_indices < num_experts
-        zero_expert_scales = expert_scales.clone()
-        zero_expert_scales[zero_expert_mask] = 0.0
+    if zero_expert_type != "identity":
+        raise ValueError(
+            f"Unsupported zero_expert_type {zero_expert_type!r}; "
+            'only "identity" is implemented.'
+        )
+    zero_expert_mask = expert_indices < num_experts
+    zero_expert_scales = expert_scales.clone()
+    zero_expert_scales[zero_expert_mask] = 0.0
 
     normal_expert_mask = expert_indices >= num_experts
     expert_indices[normal_expert_mask] = 0
