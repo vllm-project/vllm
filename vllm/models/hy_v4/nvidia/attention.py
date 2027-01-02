@@ -520,6 +520,7 @@ class HYV4MLAAttention(nn.Module):
             writes_shared_kv_cache=True,
             **extra_impl_args,
         )
+        self.mla_attn.supports_sparse_pcp_cudagraph = True
         self.post_proj_norm = (
             RMSNorm(hidden_size, config.rms_norm_eps)
             if getattr(config, "attn_post_proj_norm", False)

@@ -55,6 +55,8 @@ class FlashSM120Impl(FlashInferMLASparseSM120Impl):
         self.sinks = sinks
 
     def _run_mqa_kernel(self, q, kv_cache, topk_indices_physical):
+        if q.shape[0] == 0:
+            return q.new_empty((0, self.num_heads, self.kv_lora_rank))
         # FlashInfer's SM120 prefill has no instantiation below 8 heads (TP=8).
         pad = max(0, _MIN_PREFILL_HEADS - self.num_heads)
         sinks = self.sinks
@@ -103,7 +105,7 @@ class FlashSM120SparseBackend(FlashInferMLASparseSM120Backend):
 
     @classmethod
     def supports_pcp(cls) -> bool:
-        return False
+        return True
 
     @classmethod
     def supports_dcp(cls) -> bool:

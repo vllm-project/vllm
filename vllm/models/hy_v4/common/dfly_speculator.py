@@ -179,6 +179,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         config = super().attn_vllm_config
         config.model_config = copy(self.draft_model_config)
         config.parallel_config = copy(vllm_config.parallel_config)
+        config.parallel_config.prefill_context_parallel_size = 1
         config.parallel_config.enable_expert_parallel = False
         config.parallel_config.is_moe_model = False
         config.attention_config = copy(config.attention_config)
@@ -662,9 +663,21 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             self._storage_validated = True
 
         with_attn = not (dummy_run and skip_attn_for_dummy_run)
+        if self.pcp_manager is not None and with_attn:
+            if dummy_run:
+                self.block_tables.get_dummy_block_tables(padded_batch)
+            else:
+                self.block_tables.gather_block_tables(
+                    input_batch.idx_mapping, num_reqs_padded=padded_batch
+                )
+                self.reuse.restore_pcp_snapshots(self.pcp_manager)
         if dummy_run:
             inputs, num_reqs = self._dummy_propose_inputs(), 0
         else:
+            if self.pcp_manager is not None:
+                last_hidden_states = self.pcp_manager.restore_hidden_states(
+                    last_hidden_states
+                )
             inputs = DFlyProposeInputs(
                 query_start_loc=input_batch.query_start_loc,
                 positions=input_batch.positions,

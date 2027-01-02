@@ -252,15 +252,17 @@ class HYV4FlashConfig(HYV4Config):
                     )
 
     def verify_parallel_config(self, parallel: "ParallelConfig") -> None:
-        for name in (
-            "prefill_context_parallel_size",
-            "decode_context_parallel_size",
-        ):
-            if getattr(parallel, name) != 1:
-                raise ValueError(f"HYV4 Flash requires {name}=1")
+        if parallel.decode_context_parallel_size != 1:
+            raise ValueError("HYV4 Flash requires decode_context_parallel_size=1")
         if parallel.enable_dbo:
             raise ValueError("HYV4 Flash does not support dual batch overlap")
-        tp, dp = parallel.tensor_parallel_size, parallel.data_parallel_size
+        tp = parallel.tensor_parallel_size
+        dp = parallel.data_parallel_size
+        pcp = parallel.prefill_context_parallel_size
+        if pcp > 1 and parallel.use_sequence_parallel_moe:
+            raise ValueError(
+                "HYV4 Flash does not support combining PCP with sequence parallelism"
+            )
         for name in ("num_attention_heads", "swa_num_attention_heads"):
             if getattr(self, name) % tp:
                 raise ValueError(f"{name} must be divisible by tensor_parallel_size")
@@ -271,8 +273,12 @@ class HYV4FlashConfig(HYV4Config):
             and (self.moe_intermediate_size * self.n_shared_experts) % tp
         ):
             raise ValueError("Shared expert intermediate_size must be divisible by TP")
-        if not parallel.enable_expert_parallel and self.moe_intermediate_size % tp:
-            raise ValueError("Routed expert intermediate_size must be divisible by TP")
+        if not parallel.enable_expert_parallel and self.moe_intermediate_size % (
+            tp * pcp
+        ):
+            raise ValueError(
+                "Routed expert intermediate_size must be divisible by TP * PCP"
+            )
         if (
             self.engram_layer_ids
             and tp > (self.engram_max_ngram_size - 1) * self.engram_n_head_per_ngram
@@ -280,7 +286,7 @@ class HYV4FlashConfig(HYV4Config):
             raise ValueError(
                 "Engram requires at least one complete hash head per TP rank"
             )
-        ep = dp * tp if parallel.enable_expert_parallel else 1
+        ep = dp * pcp * tp if parallel.enable_expert_parallel else 1
         if (
             parallel.enable_expert_parallel
             and not parallel.enable_eplb
@@ -302,7 +308,9 @@ class HYV4FlashConfig(HYV4Config):
         if parallel.expert_placement_strategy != "linear":
             raise ValueError("Flash DP requires linear expert placement")
         if not parallel.enable_eplb and self.n_routed_experts % ep:
-            raise ValueError("Flash DP requires experts evenly divisible by DP * TP")
+            raise ValueError(
+                "Flash DP requires experts evenly divisible by DP * PCP * TP"
+            )
         if parallel.all2all_backend not in ("allgather_reducescatter", "passthrough"):
             raise ValueError("Flash DP requires allgather_reducescatter or passthrough")
 

@@ -114,15 +114,20 @@ class HYV4FlashMoE(HYV4MoEFused):
                 quant_config=quant_config,
                 prefix=f"{prefix}.routed_expert_up_proj",
             )
+        parallel_config = get_current_vllm_config().parallel_config
         can_defer = defer_reduction and (
             up is None or getattr(up, "reduce_commutative", False)
         )
-        fuse_allreduce_norm = _fuses_allreduce_norm(config) and not can_defer
+        fuse_allreduce_norm = (
+            _fuses_allreduce_norm(config)
+            and parallel_config.prefill_context_parallel_size == 1
+            and not can_defer
+        )
         super().__init__(
             config,
             quant_config=quant_config,
             prefix=prefix,
-            enable_eplb=get_current_vllm_config().parallel_config.enable_eplb,
+            enable_eplb=parallel_config.enable_eplb,
             routed_hidden_size=latent,
             routed_input_transform=down,
             routed_output_transform=up,
