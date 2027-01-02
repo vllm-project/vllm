@@ -170,12 +170,20 @@ class ApplyMoEActivationConfig:
     """Configuration forwarded to `apply_moe_activation`."""
 
     clamp_limit: float | None = None
-    alpha: float = 1.0
+    alpha: float | None = None
     beta: float = 0.0
     activation_situ_beta: float | None = None
     activation_situ_linear_beta: float | None = None
     # Tanh clamp scale of CLAMPED_RELU2_NO_MUL.
     activation_clamped_relu2_limit: float | None = None
+
+    def alpha_or(self, default: float) -> float:
+        return default if self.alpha is None else self.alpha
+
+    def swigluoai_params(self) -> tuple[float, float]:
+        """Resolve the interleaved SwiGLU-OAI alpha and clamp limit."""
+        limit = 7.0 if self.clamp_limit is None else self.clamp_limit
+        return self.alpha_or(1.702), limit
 
     @classmethod
     def from_configs(
@@ -195,7 +203,7 @@ class ApplyMoEActivationConfig:
             beta = moe_config.swiglu_beta
         return cls(
             clamp_limit=clamp_limit,
-            alpha=1.0 if alpha is None else alpha,
+            alpha=alpha,
             beta=0.0 if beta is None else beta,
             activation_situ_beta=moe_config.activation_situ_beta,
             activation_situ_linear_beta=moe_config.activation_situ_linear_beta,
@@ -263,7 +271,7 @@ def _apply_moe_activation_masked(
     )
 
     masked_clamp_limit = 0.0 if config.clamp_limit is None else config.clamp_limit
-    masked_alpha = config.alpha
+    masked_alpha = config.alpha_or(1.0)
     if activation == MoEActivation.SILU and config.clamp_limit is not None:
         masked_activation = "silu_with_clamp"
     elif activation == MoEActivation.SITU:
@@ -271,8 +279,7 @@ def _apply_moe_activation_masked(
             "SITU requires activation_situ_beta from FusedMoEConfig"
         )
     elif activation == MoEActivation.SWIGLUOAI:
-        masked_clamp_limit = 7.0
-        masked_alpha = 1.702
+        masked_alpha, masked_clamp_limit = config.swigluoai_params()
     elif activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE:
         assert config.clamp_limit is not None, (
             "SWIGLUOAI_UNINTERLEAVE requires clamp_limit"
@@ -384,14 +391,15 @@ def apply_moe_activation(
             else config.activation_situ_linear_beta,
         )
     elif activation == MoEActivation.SWIGLUOAI:
-        torch.ops._C.swigluoai_and_mul(output, input)
+        alpha, limit = config.swigluoai_params()
+        torch.ops._C.swigluoai_and_mul(output, input, alpha, limit)
     elif activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE:
         # SwiGLU-OAI on packed w13 (gate = first half, up = second half).
         assert config.clamp_limit is not None, (
             "SWIGLUOAI_UNINTERLEAVE requires clamp_limit"
         )
         torch.ops._C.silu_and_mul_with_clamp(
-            output, input, config.clamp_limit, config.alpha, config.beta
+            output, input, config.clamp_limit, config.alpha_or(1.0), config.beta
         )
     elif activation == MoEActivation.SWIGLUSTEP:
         from vllm.model_executor.layers.activation import swiglustep_and_mul_triton

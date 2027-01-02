@@ -379,7 +379,7 @@ class Mxfp8NativeTritonExperts(Mxfp8TritonExpertsBase):
             self.w2_scale_val,
             topk_weights,
             topk_ids,
-            alpha=activation_config.alpha,
+            alpha=activation_config.alpha_or(1.0),
             beta=activation_config.beta,
             limit=activation_config.clamp_limit,
             global_num_experts=global_num_experts,
