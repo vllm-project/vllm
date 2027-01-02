@@ -25,6 +25,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.utils import refill_derived
 from vllm.platforms import current_platform
 
+from . import gfx942_decode
+
 _OPT_KV_LORA_RANK = 512
 _OPT_ROT_DIM = 64
 _OPT_MIN_SIZE = 2048
@@ -265,8 +267,11 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
 
         head_size = attn.kv_lora_rank + self.qk_rope_head_dim
         num_tokens, num_heads = ql_nope.shape[:2]
+        # Room for the heads the decode kernel is padded to, so that forward_mqa
+        # does not copy the query. Their output is dropped.
+        padded_heads = attn_metadata.decode.padded_num_heads or self._fused_q_heads
         q_out_padded = torch.empty(
-            (num_tokens, self._fused_q_heads, head_size),
+            (num_tokens, padded_heads, head_size),
             dtype=fp8_dtype,
             device=ql_nope.device,
         )
@@ -318,6 +323,10 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             else hidden_states.shape[0]
         )
         gate = None
+        if llama_4_scaling is None:
+            attn_out = gfx942_decode.try_forward(self, hidden_states, num_tokens)
+            if attn_out is not None:
+                return attn_out if skip_o_proj else self.o_proj(attn_out)[0]
 
         if self.q_lora_rank is not None:
             assert self.fused_qkv_a_proj is not None, (
