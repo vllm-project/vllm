@@ -342,8 +342,10 @@ async def test_shutdown_children_uses_engine_process_timeout(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("exitcode", [0, 17])
 async def test_handles_child_exit(
     monkeypatch: pytest.MonkeyPatch,
+    exitcode: int,
 ):
     supervisor = DPSupervisor(_make_unit_args())
     monkeypatch.setattr(
@@ -354,7 +356,7 @@ async def test_handles_child_exit(
                 name="APIServer_DPRank_4", exitcode=None, is_alive=lambda: True
             ),
             SimpleNamespace(
-                name="APIServer_DPRank_5", exitcode=17, is_alive=lambda: False
+                name="APIServer_DPRank_5", exitcode=exitcode, is_alive=lambda: False
             ),
         ],
     )
@@ -364,7 +366,8 @@ async def test_handles_child_exit(
 
     monkeypatch.setattr(dp_sup, "_probe_endpoint", fake_probe)
 
-    await supervisor._monitor_children()
+    with pytest.raises(RuntimeError, match=f"APIServer_DPRank_5.*{exitcode}"):
+        await supervisor._monitor_children()
     assert supervisor._is_ready is False
 
 
@@ -381,8 +384,57 @@ async def test_handles_probe_failure(
 
     monkeypatch.setattr(dp_sup, "_probe_endpoint", fake_probe)
 
-    await supervisor._monitor_children()
+    with pytest.raises(RuntimeError, match="1 unhealthy DP"):
+        await supervisor._monitor_children()
     assert supervisor._is_ready is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signal_first", [True, False])
+async def test_signal_during_failed_probe(
+    monkeypatch: pytest.MonkeyPatch, signal_first: bool
+):
+    supervisor = DPSupervisor(_make_unit_args(dp_supervisor_probe_interval_s=0.0))
+    supervisor.child_ports = [8000]
+    statuses = iter([200, 503])
+
+    @contextlib.asynccontextmanager
+    async def get(*args, **kwargs):
+        status = next(statuses)
+        if signal_first and status == 503:
+            supervisor._handle_signal(signal.SIGTERM)
+        yield SimpleNamespace(status=status)
+
+    @contextlib.asynccontextmanager
+    async def delayed_close(**kwargs):
+        try:
+            yield SimpleNamespace(get=get)
+        finally:
+            # The monitor may cancel the probe while its connections are closing.
+            if not signal_first:
+                supervisor._handle_signal(signal.SIGTERM)
+                await asyncio.Event().wait()
+
+    monkeypatch.setattr(dp_sup.aiohttp, "ClientSession", delayed_close)
+    monitor = asyncio.wait_for(supervisor._monitor_children(), timeout=5.0)
+    if signal_first:
+        await monitor
+    else:
+        with pytest.raises(RuntimeError, match="1 unhealthy DP"):
+            await monitor
+    assert not supervisor.is_ready
+
+
+@pytest.mark.asyncio
+async def test_probe_crash_propagates(monkeypatch: pytest.MonkeyPatch):
+    supervisor = DPSupervisor(_make_unit_args(dp_supervisor_probe_interval_s=0.01))
+
+    def failed_session(**kwargs):
+        raise ValueError("probe crashed")
+
+    monkeypatch.setattr(dp_sup.aiohttp, "ClientSession", failed_session)
+    with pytest.raises(ValueError, match="probe crashed"):
+        await asyncio.wait_for(supervisor._monitor_children(), timeout=5.0)
 
 
 @pytest.mark.asyncio
@@ -756,9 +808,9 @@ async def _run_supervisor(
     try:
         yield supervisor, task
     finally:
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        if task.cancel():
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
 
 # ---------------------------------------------------------------------------
@@ -835,6 +887,8 @@ async def test_basic_lifecycle_with_ssl(monkeypatch):
 
             assert await _await_supervisor_health(200, use_ssl=True)
             assert supervisor.is_ready
+            supervisor._handle_signal(signal.SIGTERM)
+            await asyncio.wait_for(_task, timeout=5.0)
 
 
 @pytest.mark.asyncio
@@ -855,7 +909,8 @@ async def test_failed_startup(monkeypatch):
 
         await _kill_server(port)
 
-        await asyncio.wait_for(_task, timeout=5.0)
+        with pytest.raises(RuntimeError, match="APIServer_DPRank_1.*-9"):
+            await asyncio.wait_for(_task, timeout=5.0)
         for p in supervisor._processes:
             assert not p.is_alive()
 
@@ -894,7 +949,8 @@ async def test_becomes_unhealthy(monkeypatch):
 
         await _set_unhealthy(port)
 
-        await asyncio.wait_for(_task, timeout=5.0)
+        with pytest.raises(RuntimeError, match="1 unhealthy DP"):
+            await asyncio.wait_for(_task, timeout=5.0)
         for p in supervisor._processes:
             assert not p.is_alive()
         print("everything was cleaned up!")
@@ -937,7 +993,8 @@ async def test_dp_server_fails(monkeypatch):
         await asyncio.sleep(1.0)
         assert not dp_mock_server_process.is_alive()
 
-        await asyncio.wait_for(_task, timeout=5.0)
+        with pytest.raises(RuntimeError, match="APIServer_DPRank_0.*-9|unhealthy DP"):
+            await asyncio.wait_for(_task, timeout=5.0)
         for p in supervisor._processes:
             assert not p.is_alive()
         print("everything was cleaned up!")
