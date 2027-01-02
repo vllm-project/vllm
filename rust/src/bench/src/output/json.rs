@@ -11,27 +11,27 @@ use crate::error::Result;
 use crate::metrics::{BenchmarkMetrics, MultiTurnMetrics};
 use crate::multi_turn::ConversationOutput;
 
-fn insert_server_metrics(
+/// Returns whether any timings were saved, so callers can align optional metadata.
+fn insert_server_metrics<'a>(
     result: &mut serde_json::Map<String, Value>,
-    outputs: &[RequestFuncOutput],
-) {
+    outputs: impl Iterator<Item = &'a RequestFuncOutput> + Clone,
+) -> bool {
     if !outputs
-        .iter()
+        .clone()
         .any(|output| output.server_queue_time.is_some() || output.server_ttft.is_some())
     {
-        return;
+        return false;
     }
 
     result.insert(
         "server_queue_times".into(),
-        serde_json::json!(
-            outputs.iter().map(|output| output.server_queue_time).collect::<Vec<_>>()
-        ),
+        Value::Array(outputs.clone().map(|output| Value::from(output.server_queue_time)).collect()),
     );
     result.insert(
         "server_ttfts".into(),
-        serde_json::json!(outputs.iter().map(|output| output.server_ttft).collect::<Vec<_>>()),
+        Value::Array(outputs.map(|output| Value::from(output.server_ttft)).collect()),
     );
+    true
 }
 
 /// Build the result JSON object matching the Python output schema exactly.
@@ -221,7 +221,7 @@ pub fn build_result_json(
             "start_times".into(),
             serde_json::json!(outputs.iter().map(|o| o.start_time).collect::<Vec<_>>()),
         );
-        insert_server_metrics(&mut result, outputs);
+        insert_server_metrics(&mut result, outputs.iter());
     }
 
     // Speculative decoding stats
@@ -547,6 +547,23 @@ pub fn build_multi_turn_result_json(
         .collect();
 
     result.insert("per_turn_metrics".into(), Value::Array(per_turn_json));
+
+    let turns = conversation_outputs.iter().flat_map(|conv| &conv.turns);
+    if config.save_detailed
+        && insert_server_metrics(&mut result, turns.map(|turn| &turn.request_output))
+    {
+        let mut indices = Vec::with_capacity(overall.completed + overall.failed);
+        for (conversation_index, conv) in conversation_outputs.iter().enumerate() {
+            for turn in &conv.turns {
+                indices.push(serde_json::json!({
+                    "conversation_index": conversation_index,
+                    "turn_index": turn.turn_index,
+                    "success": turn.request_output.success,
+                }));
+            }
+        }
+        result.insert("turn_indices".into(), Value::Array(indices));
+    }
 
     Value::Object(result)
 }
@@ -1187,8 +1204,74 @@ mod tests {
     }
 
     #[test]
+    fn test_multi_turn_detailed_server_timings() {
+        use crate::metrics::calculator::calculate_multi_turn_metrics;
+        use crate::multi_turn::TurnOutput;
+
+        let turn = |turn_index, success, server_queue_time, server_ttft| TurnOutput {
+            turn_index,
+            request_output: RequestFuncOutput {
+                success,
+                server_queue_time,
+                server_ttft,
+                ..Default::default()
+            },
+        };
+        let conversations = [
+            ConversationOutput {
+                conversation_id: "a".into(),
+                turns: vec![
+                    turn(0, true, Some(0.0), None),
+                    turn(1, false, None, Some(0.2)),
+                ],
+                total_duration_ms: 400.0,
+                all_success: false,
+            },
+            ConversationOutput {
+                conversation_id: "b".into(),
+                turns: vec![turn(0, true, None, None)],
+                total_duration_ms: 100.0,
+                all_success: true,
+            },
+        ];
+        let render = |outputs: &[ConversationOutput], detailed| {
+            let mut cfg = config(&["--backend", "openai-chat", "--multi-turn"]);
+            cfg.save_detailed = detailed;
+            let metrics =
+                calculate_multi_turn_metrics(outputs, 1.0, &[50.0], &GoodputConfig::default(), 2);
+            build_multi_turn_result_json(&cfg, "model", &metrics, outputs, 1.0, "", None)
+        };
+
+        for omitted in [
+            render(&conversations, false),
+            render(&conversations[1..], true),
+        ] {
+            for field in ["server_queue_times", "server_ttfts", "turn_indices"] {
+                assert!(omitted.get(field).is_none());
+            }
+        }
+        let detailed = render(&conversations, true);
+        assert_eq!(
+            detailed["server_queue_times"],
+            serde_json::json!([0.0, null, null])
+        );
+        assert_eq!(
+            detailed["server_ttfts"],
+            serde_json::json!([null, 0.2, null])
+        );
+        assert_eq!(
+            detailed["turn_indices"],
+            serde_json::json!([
+                {"conversation_index": 0, "turn_index": 0, "success": true},
+                {"conversation_index": 0, "turn_index": 1, "success": false},
+                {"conversation_index": 1, "turn_index": 0, "success": true}
+            ])
+        );
+    }
+
+    #[test]
     fn test_insert_server_metrics_preserves_alignment() {
-        let outputs = vec![
+        let outputs = [
             RequestFuncOutput {
                 server_queue_time: Some(0.0),
                 server_ttft: Some(0.2),
@@ -1202,7 +1285,7 @@ mod tests {
         ];
         let mut result = serde_json::Map::new();
 
-        insert_server_metrics(&mut result, &outputs);
+        insert_server_metrics(&mut result, outputs.iter());
 
         assert_eq!(
             result["server_queue_times"],
@@ -1214,7 +1297,7 @@ mod tests {
     #[test]
     fn test_insert_server_metrics_omits_unavailable() {
         let mut result = serde_json::Map::new();
-        insert_server_metrics(&mut result, &[RequestFuncOutput::default()]);
+        insert_server_metrics(&mut result, [RequestFuncOutput::default()].iter());
         assert!(result.is_empty());
     }
 }

@@ -307,6 +307,14 @@ multimodal preprocessing, detokenization, and transport. Client-side
 `queue_times` measures waiting for a benchmark concurrency slot before the
 request is sent, separately from the TTFT decomposition above.
 
+For multi-turn conversations, the Rust client (`vllm-bench --multi-turn`)
+saves the same two arrays with `--save-detailed`. Each position represents
+one attempted turn, ordered by collected conversation and then by turn. The
+matching entry in `turn_indices` gives the zero-based `conversation_index`,
+zero-based `turn_index`, and `success` flag. Failed attempts retain their
+positions. Turns that never ran have no entries. If no turn reports either
+metric, all three arrays are omitted.
+
 Enabling per-request metrics adds server CPU overhead, especially at high
 concurrency. Treat these as diagnostic runs rather than headline performance
 measurements.
