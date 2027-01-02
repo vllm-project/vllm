@@ -5476,3 +5476,166 @@ def test_far_hybrid_mamba_arms_and_settles(
     meta = sched.schedule().kv_connector_metadata
     assert isinstance(meta, MooncakeConnectorMetadata)
     assert meta.reqs_to_commit == {"xfer-4"} and meta.reqs_to_send == {}
+
+
+@pytest.mark.parametrize(
+    "compression_extra",
+    [{"compression": {"enable-compression-pipeline": True}}, {"raw_aggregate": True}],
+)
+def test_compression_rejects_native_lease_config_before_memory_planning(
+    compression_extra,
+):
+    config = create_vllm_config(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config={"kv_lease_duration": 30, **compression_extra},
+    )
+    with pytest.raises(ValueError, match="kv_lease_duration"):
+        MooncakeConnector.build_worker_memory_plan(config, {})
+
+
+@pytest.mark.parametrize(
+    "extra_config",
+    [
+        {"compression": {"enable-compression-pipeline": True}},
+        {"raw_aggregate": True},
+    ],
+)
+def test_compression_rejects_kv_both_before_slot_allocation(extra_config):
+    config = create_vllm_config(kv_connector="MooncakeConnector", kv_role="kv_both")
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.kv_connector_extra_config = extra_config
+    with (
+        set_current_vllm_config(config),
+        patch_worker_dependencies(),
+        pytest.raises(ValueError, match="does not support kv_both"),
+    ):
+        MooncakeConnector(config, KVConnectorRole.WORKER, _make_test_kv_cache_config())
+
+
+def test_compression_cannot_fall_through_to_raw_before_memory_init():
+    worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
+    worker._compression_configured = True
+    worker._session_process = None
+    with pytest.raises(RuntimeError, match="must be initialized"):
+        worker.start_load_kv(MooncakeConnectorMetadata())
+
+
+def test_unsafe_compression_shutdown_retains_registered_memory():
+    worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
+    worker._session_process = MagicMock()
+    worker._session_process.shutdown.side_effect = RuntimeError("writes pending")
+    worker.compression = MagicMock()
+    worker.async_zmq_ctx = MagicMock()
+    worker.shutdown()
+    worker.compression.shutdown.assert_not_called()
+    worker.async_zmq_ctx.term.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "extra_config",
+    [{"compression": {"enable-compression-pipeline": True}}, {"raw_aggregate": True}],
+)
+def test_compression_rejects_retired_inprocess_backend(monkeypatch, extra_config):
+    monkeypatch.setenv("KVSERVE_SESSION_PROCESS", "0")
+    config = create_vllm_config(kv_connector="MooncakeConnector", kv_role="kv_producer")
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.kv_connector_extra_config = extra_config
+    with (
+        set_current_vllm_config(config),
+        patch_worker_dependencies(),
+        pytest.raises(ValueError, match="no longer supported"),
+    ):
+        MooncakeConnector(config, KVConnectorRole.WORKER, _make_test_kv_cache_config())
+
+
+@pytest.mark.parametrize("compressed_layer", [0, 1, 2])
+def test_compression_transfers_swa_layers_in_unified_group(
+    monkeypatch, compressed_layer
+):
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.session_ipc import (
+        OpenProducerJob,
+    )
+
+    config = _make_worker_vllm_config(
+        "kv_producer", {"compression": {"enable-compression-pipeline": True}}
+    )
+    config.scheduler_config.disable_hybrid_kv_cache_manager = True
+    geometry = dict(
+        block_size=config.cache_config.block_size,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+    )
+    names = [f"model.layers.{i}.self_attn" for i in range(3)]
+    specs = {
+        name: FullAttentionManager.layer_config(AttentionSpec(**geometry))
+        if i == compressed_layer
+        else SlidingWindowManager.layer_config(
+            AttentionSpec(**geometry), sliding_window=32
+        )
+        for i, name in enumerate(names)
+    }
+    groups = get_kv_cache_groups(config, dict(specs))
+    assert len(groups) == 1
+    cache_config, local = _allocate_kv_caches(groups, num_blocks=4)
+    _, remote = _allocate_kv_caches(groups, num_blocks=4)
+    for i, name in enumerate(names):
+        local[name].fill_(i + 1)
+        remote[name].zero_()
+
+    def transfer(peer, srcs, dsts, lengths):
+        (source_buf,) = local.memory.base_tensors
+        (target_buf,) = remote.memory.base_tensors
+        for src, dst, length in zip(srcs, dsts, lengths, strict=True):
+            start = int(src) - source_buf.data_ptr()
+            end = int(dst) - target_buf.data_ptr()
+            size = int(length)
+            assert 0 <= start <= source_buf.nbytes - size
+            assert 0 <= end <= target_buf.nbytes - size
+            target_buf.view(torch.uint8).flatten()[end : end + size].copy_(
+                source_buf.view(torch.uint8).flatten()[start : start + size]
+            )
+        return 0
+
+    monkeypatch.setattr(
+        FakeMooncakeWrapper, "batch_transfer_sync_write", staticmethod(transfer)
+    )
+    with set_current_vllm_config(config), patch_worker_dependencies():
+        source = MooncakeConnector(config, KVConnectorRole.WORKER, cache_config)
+        target = MooncakeConnector(config, KVConnectorRole.WORKER, cache_config)
+        try:
+            source.register_kv_caches(local)
+            target.register_kv_caches(remote)
+            worker = source.connector_worker
+            assert worker is not None and target.connector_worker is not None
+            worker.compression = SimpleNamespace(
+                config=SimpleNamespace(pipeline=True, logical_blocks_per_chunk=2),
+                layout=SimpleNamespace(
+                    layer_parts=[SimpleNamespace(layer_name=names[compressed_layer])]
+                ),
+                fa_group_indices={0},
+                shutdown=lambda: None,
+            )
+            metadata = target.connector_worker._build_xfer_metadata(
+                {"d": ("xfer", [[0, 1]])}, include_regions=True
+            )
+            job = OpenProducerJob(
+                1, "xfer", "d", "n", metadata, [[1, 2]], 2 * geometry["block_size"]
+            )
+            metadata.physical_blocks_per_group = [2]
+            with pytest.raises(ValueError, match="matching kernel block splits"):
+                worker._session_job_open_producer(job)
+            for name in names:
+                assert torch.count_nonzero(remote[name]) == 0
+            metadata.physical_blocks_per_group = [1]
+            result = worker._session_job_open_producer(job)
+            assert result.total_chunks == 2
+            for i, name in enumerate(names):
+                if i == compressed_layer:
+                    assert torch.count_nonzero(remote[name]) == 0
+                else:
+                    assert torch.equal(remote[name][:2], local[name][1:3])
+        finally:
+            source.shutdown()
+            target.shutdown()
