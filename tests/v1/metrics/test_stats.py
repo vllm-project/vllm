@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from dataclasses import fields
+
 import pytest
 from prometheus_client import CollectorRegistry
 
@@ -24,6 +26,7 @@ from vllm.v1.metrics.stats import (
     RequestStateStats,
     SchedulerIterationDetails,
     SchedulerStats,
+    snapshot_request_stats,
 )
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
@@ -503,3 +506,38 @@ def test_engine_core_watermarking_overrides_frontend_flag(frontend, reported):
         lora_name=None,
     )
     assert req_stats.is_watermarked == (frontend if reported is None else reported)
+
+
+def test_request_stats_snapshot_copies_every_field():
+    stats = RequestStateStats()
+    # Distinct sentinels catch missing or transposed fields, even with equal defaults.
+    for field in fields(stats):
+        setattr(stats, field.name, object())
+
+    snapshot = snapshot_request_stats(stats)
+    assert snapshot is not None and snapshot is not stats
+    for field in fields(stats):
+        original = getattr(stats, field.name)
+        setattr(stats, field.name, object())
+        assert getattr(snapshot, field.name) is original
+    assert snapshot_request_stats(None) is None
+
+
+def test_request_stats_snapshot_preserves_subclass_state():
+    class ExtendedStats(RequestStateStats):
+        extra: list[int]
+
+    stats = ExtendedStats()
+    stats.extra = []
+    snapshot = snapshot_request_stats(stats)
+    assert isinstance(snapshot, ExtendedStats)
+    assert snapshot.extra is stats.extra
+
+
+def test_request_stats_snapshot_preserves_unset_slots():
+    stats = RequestStateStats()
+    del stats.last_token_ts
+    snapshot = snapshot_request_stats(stats)
+    assert snapshot is not None
+    assert not hasattr(snapshot, "last_token_ts")
+    assert snapshot.num_generation_tokens == stats.num_generation_tokens

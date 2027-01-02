@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import copy
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
@@ -298,6 +299,32 @@ class RequestStateStats:
 
     # Track if this request asked for the watermark but could not use it
     is_watermark_skipped: bool = False
+
+
+def snapshot_request_stats(stats: RequestStateStats | None) -> RequestStateStats | None:
+    """Shallow-copy per-token metrics without pickle reduction on the hot path."""
+    if stats is None:
+        return None
+    if type(stats) is not RequestStateStats:
+        return copy.copy(stats)
+
+    cloned = object.__new__(RequestStateStats)
+    try:
+        cloned.num_generation_tokens = stats.num_generation_tokens
+        cloned.num_preemptions = stats.num_preemptions
+        cloned.arrival_time = stats.arrival_time
+        cloned.queued_ts = stats.queued_ts
+        cloned.scheduled_ts = stats.scheduled_ts
+        cloned.first_token_ts = stats.first_token_ts
+        cloned.last_token_ts = stats.last_token_ts
+        cloned.first_token_latency = stats.first_token_latency
+        cloned.is_corrupted = stats.is_corrupted
+        cloned.is_watermarked = stats.is_watermarked
+        cloned.is_watermark_skipped = stats.is_watermark_skipped
+    except AttributeError:
+        # Preserve unset slots, just as copy.copy does.
+        return copy.copy(stats)
+    return cloned
 
 
 @dataclass(slots=True)
