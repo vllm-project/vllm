@@ -498,6 +498,11 @@ class Gemma4Parser(ParserEngine):
         self._prefix_stripped = False
         self._is_first_feed = True
 
+    @property
+    def reasoning_ended(self) -> bool:
+        # A single delta can close one channel and open another.
+        return super().reasoning_ended and self._engine.state != ParserState.REASONING
+
     def _preprocess_feed(
         self,
         delta_text: str,

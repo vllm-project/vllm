@@ -26,6 +26,7 @@ from vllm.parser.gemma4 import (
     _gemma4_arg_value_extender,
     gemma4_config,
 )
+from vllm.parser.parser_manager import ParserManager
 
 # ── Special token IDs (arbitrary but consistent) ─────────────────────
 CHANNEL_START_ID = 50  # <|channel>
@@ -193,6 +194,34 @@ def request_obj():
 
 class TestGemma4StreamingReasoningThenToolCall:
     """Streaming: reasoning followed by a tool call."""
+
+    def test_tool_call_after_reopened_channel(self, request_obj):
+        parser_cls = ParserManager.get_parser(
+            "gemma4", "gemma4", enable_auto_tools=True
+        )
+        assert parser_cls is not None
+        request_obj.tool_choice = "auto"
+        end = (CHANNEL_END_ID, "<channel|>")
+        tail = FULL_TOKEN_SEQUENCE[FULL_TOKEN_SEQUENCE.index(end) :]
+        for offset in (1, 2, 3):
+            sequence = REASONING_TOKENS[: 4 - offset] + [end] + FULL_TOKEN_SEQUENCE[:3]
+            tokenizer = _make_tokenizer(sequence + tail)
+            parser = parser_cls(
+                tokenizer, chat_template_kwargs={"enable_thinking": True}
+            )
+            results = _stream_tokens_batched(
+                parser,
+                tokenizer,
+                request_obj,
+                batch_size=5,
+                prompt_token_ids=[CHANNEL_START_ID, 3000, 3001],
+            )
+            _, content, calls = _collect_fields(results)
+            assert not content
+            functions = [tc.function for tc in calls if tc.function]
+            assert [f.name for f in functions if f.name] == ["get_current_weather"]
+            args = "".join(f.arguments or "" for f in functions)
+            assert json.loads(args)["city"] == "Dallas"
 
     def test_tool_call_extracted(self, parser, mock_tokenizer, request_obj):
         """Tool calls must be extracted from streaming output."""
