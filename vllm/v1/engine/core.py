@@ -106,6 +106,7 @@ from vllm.v1.engine import (
     UtilityResult,
     checkpoint_resources,
 )
+from vllm.v1.engine.request_pause import RequestHolds
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
     EngineHandshakeMetadata,
@@ -221,6 +222,7 @@ class EngineCore:
             block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
         )
+        self.request_holds = RequestHolds(self.scheduler)
         self._initialize_effective_attention_block_size()
         self.use_spec_decode = vllm_config.speculative_config is not None
         self.check_for_draft_tokens = (
@@ -2033,6 +2035,7 @@ class EngineCoreProc(EngineCore):
                 self._shutdown_deadline, time.monotonic() + shutdown_timeout
             )
             self.shutdown_state = EngineShutdownState.SHUTTING_DOWN
+            self.request_holds.release_all()
             if (ec_connector := self.scheduler.get_ec_connector()) is not None:
                 ec_connector.request_shutdown()
 
@@ -2637,6 +2640,12 @@ class EngineCoreProc(EngineCore):
         future = Future[Any]()
         self._idle_state_callbacks.append(partial(engine_idle_callback, future=future))
         return future
+
+    def pause_request(self, request_id: str, lease: str) -> Future[int | None]:
+        return self.request_holds.pause(request_id, lease)
+
+    def resume_request(self, request_id: str, lease: str) -> bool:
+        return self.request_holds.resume(request_id, lease)
 
     def pause_generation(
         self, mode: PauseMode = "abort", clear_cache: bool = True

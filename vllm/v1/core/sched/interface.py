@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import enum
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import TYPE_CHECKING
 
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
@@ -224,6 +224,18 @@ class SchedulerInterface(ABC):
     ) -> None:
         """`drain_kv_loads`: KV loads in flight count as unfinished in PAUSED_ALL."""
         raise NotImplementedError
+
+    def hold_request(
+        self, request_id: str, report: Callable[[int | None], None]
+    ) -> None:
+        """Stop dispatch. Report the drained token count, then None on release
+        or request completion. Report only None if the hold ends before drain.
+        """
+        raise NotImplementedError("This scheduler does not support request holds")
+
+    def release_request_hold(self, request_id: str) -> None:
+        """Remove the scheduling constraint and report the end of the hold."""
+        raise NotImplementedError("This scheduler does not support request holds")
 
     @abstractmethod
     def reset_prefix_cache(

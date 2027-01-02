@@ -5,6 +5,7 @@ import os
 import socket
 import time
 from collections.abc import AsyncGenerator, Iterable, Mapping
+from contextlib import asynccontextmanager
 from copy import copy
 from functools import partial
 from typing import Any
@@ -56,6 +57,7 @@ from vllm.tokenizers import TokenizerLike
 from vllm.tracing import init_tracer, log_tracing_disabled_warning
 from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
 from vllm.usage.usage_lib import UsageContext
+from vllm.utils import random_uuid
 from vllm.utils.async_utils import cancel_task_threadsafe, run_in_loop
 from vllm.utils.collection_utils import as_list
 from vllm.v1.engine import (
@@ -924,6 +926,8 @@ class AsyncLLM(EngineClient):
         # P0 multi-modal sender ("shadow") cache; None for text-only models.
         mm_processor_cache = renderer.mm_processor_cache
         chunk_size = envs.VLLM_V1_OUTPUT_PROC_CHUNK_SIZE
+        self._pause_waiters: set[asyncio.Event] = set()
+        pause_waiters = self._pause_waiters
 
         async def output_handler():
             try:
@@ -975,6 +979,8 @@ class AsyncLLM(EngineClient):
                                 processed_outputs.reqs_to_abort
                             )
 
+                    while pause_waiters:
+                        pause_waiters.pop().set()
                     output_processor.update_scheduler_stats(outputs.scheduler_stats)
 
                     # 4) Logging.
@@ -1001,6 +1007,9 @@ class AsyncLLM(EngineClient):
                 else:
                     logger.exception("AsyncLLM output_handler failed.")
                 output_processor.propagate_error(e)
+            finally:
+                while pause_waiters:
+                    pause_waiters.pop().set()
 
         self.output_handler = asyncio.create_task(output_handler())
 
@@ -1044,6 +1053,68 @@ class AsyncLLM(EngineClient):
             abort_immediately=True,
         )
         await self.engine_core.add_request_async(request)
+
+    @asynccontextmanager
+    async def pause_request(self, request_id: str) -> AsyncGenerator[int, None]:
+        """Temporarily stop one active text decode, retaining its slot and KV.
+
+        Use PausableAsyncScheduler (or PausableScheduler for synchronous
+        scheduling) and a single replica. The yielded token count includes
+        all drained model steps. Previously buffered output may still be
+        consumed. Exiting the context resumes the request unless it ended.
+        """
+        if self.vllm_config.parallel_config.data_parallel_size != 1:
+            raise NotImplementedError("Request pauses require a single replica")
+        processor = self.output_processor
+        ids = processor.external_req_ids.get(request_id)
+        if not ids or len(ids) != 1:
+            raise ValueError("Expected one active request with this external ID")
+        internal_id = ids[0]
+        state = processor.request_states[internal_id]
+        if (
+            state.parent_req is not None
+            or state.streaming_input
+            or state.detokenizer is None
+        ):
+            raise ValueError("Expected a single non-streaming-input text decode")
+
+        lease = random_uuid()
+        core = self.engine_core
+        try:
+            async with asyncio.timeout(30):
+                count = await core.call_utility_async(
+                    "pause_request", internal_id, lease
+                )
+                # Utility replies and token outputs use different frontend queues.
+                while (
+                    count is not None
+                    and processor.request_states.get(internal_id) is state
+                    and state.detokenizer.num_output_tokens() < count
+                ):
+                    if self.errored:
+                        raise self.dead_error
+                    progress = asyncio.Event()
+                    self._pause_waiters.add(progress)
+                    try:
+                        await progress.wait()
+                    finally:
+                        self._pause_waiters.discard(progress)
+                if (
+                    count is None
+                    or processor.request_states.get(internal_id) is not state
+                ):
+                    raise ValueError("Request ended while draining")
+                if state.detokenizer.num_output_tokens() != count:
+                    raise RuntimeError("Request advanced past its pause boundary")
+            yield count
+        finally:
+            if not self.errored:
+                await asyncio.shield(
+                    asyncio.wait_for(
+                        core.call_utility_async("resume_request", internal_id, lease),
+                        30,
+                    )
+                )
 
     async def pause_generation(
         self,
