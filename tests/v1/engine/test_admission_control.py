@@ -15,6 +15,7 @@ These tests cover:
 
 import argparse
 import asyncio
+import gc
 import logging
 import multiprocessing
 from collections.abc import Awaitable, Callable
@@ -506,6 +507,95 @@ async def test_parallel_admission_cancellation_cleans_up_all_children():
     assert llm.output_processor.get_num_unfinished_requests() == 0
     aborted_ids = llm.engine_core.abort_requests_async.await_args.args[0]
     assert set(aborted_ids) == {"0_parallel", "1_parallel", "2_parallel"}
+
+
+@pytest.mark.asyncio
+async def test_generate_submits_in_call_order_before_first_read():
+    """Streaming callers do not read generate() until Starlette starts the body;
+    submission must still happen in call order so non-streaming callers cannot
+    overtake them in the P0/P1 multimodal cache."""
+    submitted: list[str] = []
+
+    async def add_request_async(request: EngineCoreRequest) -> None:
+        submitted.append(request.request_id)
+
+    llm = _make_request_test_llm(4, add_request_async)
+    first = _make_engine_request("first", 1)
+    second = _make_engine_request("second", 1)
+
+    gen_first = llm.generate(first, first.params, first.request_id)
+    gen_second = llm.generate(second, second.params, second.request_id)
+    second_task = asyncio.create_task(anext(gen_second))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    assert submitted == ["first", "second"]
+
+    second_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await second_task
+    await gen_first.aclose()
+
+
+@pytest.mark.asyncio
+async def test_generate_aclose_before_first_read_aborts_submitted_request():
+    """Closing an eagerly submitted generator before iteration aborts it."""
+    llm = _make_request_test_llm(2, AsyncMock())
+    request = _make_engine_request("unstarted", 1)
+
+    gen = llm.generate(request, request.params, request.request_id)
+    await asyncio.sleep(0)
+    assert llm.output_processor.get_num_unfinished_requests() == 1
+
+    await gen.aclose()
+
+    assert llm.output_processor.get_num_unfinished_requests() == 0
+    llm.engine_core.abort_requests_async.assert_awaited_once_with(["unstarted"])
+
+
+@pytest.mark.asyncio
+async def test_generate_aclose_while_add_pending_cancels_submission():
+    """Closing before iteration while core submission is blocked rolls back."""
+    first_submission_started = asyncio.Event()
+
+    async def add_request_async(_request: EngineCoreRequest) -> None:
+        first_submission_started.set()
+        await asyncio.Event().wait()
+
+    llm = _make_request_test_llm(3, add_request_async)
+    request = _make_engine_request("pending-parallel", 3)
+
+    gen = llm.generate(request, request.params, request.request_id)
+    await asyncio.wait_for(first_submission_started.wait(), timeout=5.0)
+    await gen.aclose()
+
+    assert llm.engine_core.add_request_async.await_count == 1
+    assert llm.output_processor.get_num_unfinished_requests() == 0
+    aborted_ids = llm.engine_core.abort_requests_async.await_args.args[0]
+    assert set(aborted_ids) == {
+        "0_pending-parallel",
+        "1_pending-parallel",
+        "2_pending-parallel",
+    }
+
+
+@pytest.mark.asyncio
+async def test_generate_drop_unstarted_aborts_submitted_request():
+    """Dropping an eagerly submitted generator before iteration still aborts."""
+    llm = _make_request_test_llm(2, AsyncMock())
+    request = _make_engine_request("dropped", 1)
+
+    gen = llm.generate(request, request.params, request.request_id)
+    await asyncio.sleep(0)
+    assert llm.output_processor.get_num_unfinished_requests() == 1
+
+    del gen
+    gc.collect()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    assert llm.output_processor.get_num_unfinished_requests() == 0
+    llm.engine_core.abort_requests_async.assert_awaited_once_with(["dropped"])
 
 
 # ---------------------------------------------------------------------------

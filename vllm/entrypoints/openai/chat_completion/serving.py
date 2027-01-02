@@ -520,6 +520,8 @@ class OpenAIServingChat(GenerateBaseServing):
                 )
         except Exception as e:
             logger.exception("Error in parser creation.")
+            if isinstance(result_generator, AsyncGenerator):
+                await result_generator.aclose()
             yield self.create_error_response(e)
             return
 
