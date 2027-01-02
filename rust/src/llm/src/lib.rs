@@ -37,9 +37,13 @@ pub use error::{Error, Result};
 pub use fingerprint::LlmFingerprint;
 pub use output::{
     CollectedGenerateOutput, FinishReason, GenerateOutput, GenerateOutputStream,
-    GenerateOutputStreamExt, GeneratePromptInfo, PromptCacheUsage, SpecDecodeChunks, TokenUsage,
+    GenerateOutputStreamExt, GeneratePromptInfo, PromptCacheUsage, PromptContext, SpecDecodeChunks,
+    TokenUsage,
 };
-pub use request::{EncodedImage, GenerateRequest, MmInputFormat, MmInputs, StopStrings};
+pub use request::{
+    EncodedImage, GeneratePrompt, GenerateRequest, MmInputFormat, MmInputs, PromptEmbeds,
+    StopStrings,
+};
 pub use request_metrics::{RequestTimestamps, current_unix_timestamp_secs};
 pub use vllm_engine_core_client::NotReady;
 pub use vllm_engine_core_client::protocol::logprobs::{Logprobs, PositionLogprobs, TokenLogprob};
@@ -358,17 +362,17 @@ impl EngineCoreLlm {
         let prepared = req.prepare(self.randomize_request_id)?;
         self.check_mm_embeds_fit(prepared.engine_request.mm_features.as_ref())?;
         let remote_prefill_cached_tokens = prepared.remote_prefill_cached_tokens();
-        let prompt_token_ids = prepared.prompt_token_ids;
+        let prompt_context = prepared.prompt_context;
         let engine_request = prepared.engine_request;
         // An unsubmitted sample's guard drops with the error, freeing its slot.
         let mut admissions =
-            (self.admission).admit(n.get(), prompt_token_ids.len() as u64)?.into_iter();
+            (self.admission).admit(n.get(), prompt_context.num_tokens() as u64)?.into_iter();
 
         if n == NonZeroU32::MIN {
             let stream = self
                 .submit(
                     engine_request,
-                    &prompt_token_ids,
+                    prompt_context,
                     remote_prefill_cached_tokens,
                     None,
                     admissions.next().expect("one admission per sample"),
@@ -393,7 +397,7 @@ impl EngineCoreLlm {
             streams.push(
                 self.submit(
                     child,
-                    &prompt_token_ids,
+                    prompt_context.clone(),
                     remote_prefill_cached_tokens,
                     Some(parallel_sampling.clone()),
                     admissions.next().expect("one admission per sample"),
@@ -408,14 +412,14 @@ impl EngineCoreLlm {
     async fn submit(
         &self,
         engine_request: EngineCoreRequest,
-        prompt_token_ids: &Arc<[u32]>,
+        prompt_context: PromptContext,
         remote_prefill_cached_tokens: Option<usize>,
         parallel_sampling: Option<Arc<ParallelSamplingStats>>,
         admission: AdmissionGuard,
     ) -> Result<GenerateOutputStream> {
         let arrival_time = engine_request.arrival_time;
         let max_tokens_param = (engine_request.sampling_params.as_ref()).map(|p| p.max_tokens);
-        let prompt_len = prompt_token_ids.len() as u32;
+        let prompt_len = prompt_context.num_tokens() as u32;
         let watermark_requested =
             (engine_request.sampling_params.as_ref()).is_some_and(|p| p.watermarking);
 
@@ -431,7 +435,7 @@ impl EngineCoreLlm {
         );
 
         Ok(GenerateOutputStream::new(
-            prompt_token_ids.clone(),
+            prompt_context,
             remote_prefill_cached_tokens,
             stream,
             request_metrics,

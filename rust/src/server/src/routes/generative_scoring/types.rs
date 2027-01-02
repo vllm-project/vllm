@@ -65,3 +65,26 @@ pub struct GenerativeScoringItemResult {
     /// The probability of the first label token.
     pub score: f64,
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::GenerativeScoringRequest;
+
+    #[test]
+    fn prompt_embeds_are_neither_a_json_query_nor_item() {
+        let embedding = json!({ "tensor": [[1.0, 2.0]] });
+        for (query, items) in [
+            (embedding.clone(), json!(["item"])),
+            (json!("query"), json!([embedding])),
+        ] {
+            let result = serde_json::from_value::<GenerativeScoringRequest>(json!({
+                "query": query,
+                "items": items,
+                "label_token_ids": [1],
+            }));
+            result.unwrap_err();
+        }
+    }
+}

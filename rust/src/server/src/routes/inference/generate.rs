@@ -269,10 +269,11 @@ async fn generate_chunk_stream(
         let (text, sampled, finished) = match next {
             Ok(DecodedTextEvent::PrefillProgress(_)) => continue,
             Ok(DecodedTextEvent::Start {
+                prompt_token_count,
                 prompt_token_ids: start_prompt_token_ids,
                 ..
             }) => {
-                continuous_usage.set_prompt_tokens(start_prompt_token_ids.len());
+                continuous_usage.set_prompt_tokens(prompt_token_count);
                 if return_token_ids {
                     prompt_token_ids = Some(start_prompt_token_ids.to_vec());
                 }
@@ -478,7 +479,7 @@ fn collect_generate(
 
     if enable_log_requests {
         info!(
-            prompt_tokens = collected.prompt_token_ids.len(),
+            prompt_tokens = collected.usage.prompt_token_count,
             output_tokens = collected.token_ids.len(),
             %finish_reason,
             "generate finished"
@@ -860,7 +861,7 @@ mod tests {
             request_id: String::new(),
             prompt_info: prompt_token_ids.map(|ids| {
                 Box::new(GeneratePromptInfo {
-                    prompt_token_ids: Arc::from(ids),
+                    context: vllm_llm::PromptContext::TokenIds(Arc::from(ids)),
                     prompt_logprobs: None,
                     prompt_token_id_logprobs: None,
                 })

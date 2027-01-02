@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use vllm_chat::ChatRequest;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
-use vllm_llm::MmInputs;
+use vllm_llm::{GeneratePrompt, MmInputs};
 use vllm_metrics::RenderRequestType;
 use vllm_text::{PreparedTextRequest, TextRequest};
 
@@ -129,7 +129,12 @@ fn lower_render_request(
     return_token_ids: Option<bool>,
     mm_payload: MmPayload,
 ) -> Result<GenerateRequest, ApiError> {
-    let token_ids = prepared.generate_request.prompt_token_ids;
+    let GeneratePrompt::TokenIds(token_ids) = prepared.generate_request.prompt else {
+        return Err(ApiError::invalid_request(
+            "Embedding prompts cannot be rendered to token IDs",
+            Some("prompt_embeds"),
+        ));
+    };
     let features = match prepared.generate_request.mm_inputs {
         Some(MmInputs::Features(features)) if !features.is_empty() => {
             Some(MultiModalFeatures::from_prepared(features, mm_payload)?)

@@ -342,6 +342,7 @@ fn legacy_structured_output(
 /// response. `media` holds the prompt's media with only the CPU kwargs, built
 /// when `opts.prompt_media` is set.
 pub fn to_prompt_info(
+    prompt_token_count: usize,
     prompt_token_ids: &[u32],
     prompt_logprobs: Option<&DecodedPromptLogprobs>,
     cache_usage: PromptCacheUsage,
@@ -360,7 +361,7 @@ pub fn to_prompt_info(
     };
 
     pb::PromptInfo {
-        num_prompt_tokens: prompt_token_ids.len() as u32,
+        num_prompt_tokens: prompt_token_count as u32,
         token_ids,
         logprobs,
         ranks,
@@ -659,7 +660,8 @@ mod tests {
     use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
     use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
     use vllm_text::{
-        FinishReason, Finished, Prompt, SamplingHints, SamplingLimits, lower_sampling_params,
+        FinishReason, Finished, Prompt, SamplingHints, SamplingLimits, TextRequest,
+        lower_sampling_params,
     };
     use vllm_tokenizer::test_utils::TestTokenizer;
 
@@ -671,6 +673,20 @@ mod tests {
 
     fn served() -> ServedModelNames {
         ServedModelNames::new(vec!["test-model".to_string()])
+    }
+
+    #[test]
+    fn prompt_embeds_info_counts_positions_without_token_ids() {
+        let info = super::to_prompt_info(
+            3,
+            &[],
+            None,
+            Default::default(),
+            vec![],
+            &Default::default(),
+        );
+        assert_eq!(info.num_prompt_tokens, 3);
+        assert!(info.token_ids.is_empty());
     }
 
     fn base_request() -> pb::GenerateRequest {
@@ -755,8 +771,10 @@ mod tests {
             let decoded = pb::GenerateRequest::decode(encoded.as_slice()).unwrap();
             let text = to_text_request(decoded, stream, &served()).unwrap();
             let engine = vllm_text::lower_text_request(
-                text,
-                vec![1],
+                TextRequest {
+                    prompt: Prompt::TokenIds(vec![1]),
+                    ..text
+                },
                 SamplingHints::default(),
                 SamplingLimits {
                     max_model_len: 256,
@@ -789,8 +807,10 @@ mod tests {
             };
             let text = to_text_request(request, false, &served()).unwrap();
             let prepared = vllm_text::lower_text_request(
-                text,
-                vec![1],
+                TextRequest {
+                    prompt: Prompt::TokenIds(vec![1]),
+                    ..text
+                },
                 SamplingHints {
                     default_skip_special_tokens: Some(false),
                     ..Default::default()
@@ -824,8 +844,10 @@ mod tests {
         let decoded = pb::GenerateRequest::decode(request.encode_to_vec().as_slice()).unwrap();
         let text = to_text_request(decoded, false, &served()).unwrap();
         let params = vllm_text::lower_text_request(
-            text,
-            vec![1],
+            TextRequest {
+                prompt: Prompt::TokenIds(vec![1]),
+                ..text
+            },
             SamplingHints {
                 default_presence_penalty: Some(1.5),
                 default_frequency_penalty: Some(0.5),
@@ -865,8 +887,10 @@ mod tests {
         let decoded = pb::GenerateRequest::decode(request.encode_to_vec().as_slice()).unwrap();
         let text = to_text_request(decoded, false, &served()).unwrap();
         let result = vllm_text::lower_text_request(
-            text,
-            vec![1],
+            TextRequest {
+                prompt: Prompt::TokenIds(vec![1]),
+                ..text
+            },
             SamplingHints {
                 default_repetition_penalty: Some(1.5),
                 ..Default::default()
@@ -1009,8 +1033,10 @@ mod tests {
                 let text = to_text_request(request, stream, &served())
                     .expect("reasoning controls accepted");
                 let engine = vllm_text::lower_text_request(
-                    text,
-                    vec![1],
+                    TextRequest {
+                        prompt: Prompt::TokenIds(vec![1]),
+                        ..text
+                    },
                     SamplingHints::default(),
                     SamplingLimits {
                         max_model_len: 256,
@@ -1271,8 +1297,10 @@ mod tests {
                 let decoded = pb::GenerateRequest::decode(encoded.as_slice()).unwrap();
                 let text = to_text_request(decoded, stream, &served()).unwrap();
                 let engine = vllm_text::lower_text_request(
-                    text,
-                    vec![1],
+                    TextRequest {
+                        prompt: Prompt::TokenIds(vec![1]),
+                        ..text
+                    },
                     SamplingHints {
                         default_top_k: Some(8),
                         default_top_p: Some(0.9),

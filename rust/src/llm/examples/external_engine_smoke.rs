@@ -10,7 +10,9 @@ use tokio::time::timeout;
 use tracing_subscriber::EnvFilter;
 use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig, TransportMode};
-use vllm_llm::{EngineCoreLlm, FinishReason, GenerateOutputStream, GenerateRequest};
+use vllm_llm::{
+    EngineCoreLlm, FinishReason, GenerateOutputStream, GeneratePrompt, GenerateRequest,
+};
 
 const PROMPT_TOKEN_IDS: &[u32] = &[20841, 448, 6896, 25, 23811];
 
@@ -48,7 +50,7 @@ fn init_tracing() {
 fn build_request(request_id: String, max_tokens: u32) -> GenerateRequest {
     GenerateRequest {
         request_id,
-        prompt_token_ids: PROMPT_TOKEN_IDS.to_vec(),
+        prompt: GeneratePrompt::TokenIds(PROMPT_TOKEN_IDS.to_vec()),
         sampling_params: EngineCoreSamplingParams {
             max_tokens,
             ..EngineCoreSamplingParams::for_test()
