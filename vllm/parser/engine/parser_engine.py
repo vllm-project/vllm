@@ -851,6 +851,9 @@ class ParserEngine(Parser):
 
     # ── Single-pass parse helper ────────────────────────────────────────
 
+    def _filter_trailing_content(self, trailing_content: str) -> str:
+        return trailing_content
+
     def _single_pass_parse(
         self,
         text: str,
@@ -882,6 +885,11 @@ class ParserEngine(Parser):
         self._emit_arg_deltas = False
         try:
             delta = self._events_to_delta(events, finished=True)
+            deferred_delta = (
+                self._events_to_delta([], finished=True)
+                if self._deferred_content
+                else None
+            )
         finally:
             self._emit_arg_deltas = True
         tool_call_info = self._build_extracted_result()
@@ -891,6 +899,9 @@ class ParserEngine(Parser):
             reasoning = reasoning.rstrip() or None
 
         content = delta.content if delta else None
+        if deferred_delta and deferred_delta.content:
+            trailing = self._filter_trailing_content(deferred_delta.content)
+            content = ((content or "") + trailing) or None
         if content:
             content = self._strip_content_whitespace(
                 content, tool_call_info.tools_called
