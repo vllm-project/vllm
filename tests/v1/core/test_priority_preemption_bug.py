@@ -124,6 +124,56 @@ def mock_output(out, tok=100):
     )
 
 
+def test_priority_preemption_breaks_ties_in_queue_order():
+    scheduler = build_scheduler()
+    for req_id in ("B", "A"):
+        scheduler.add_request(
+            make_request(req_id, num_tokens=45, priority=0, arrival_time=1.0)
+        )
+
+    # Both requests need a third block, but only one is free.
+    for _ in range(2):
+        out = scheduler.schedule()
+        scheduler.update_from_output(out, mock_output(out))
+
+    out = scheduler.schedule()
+    assert out.preempted_req_ids == {"B"}
+    assert out.num_scheduled_tokens == {"A": LONG_PREFILL_THRESHOLD}
+
+
+def test_priority_parallel_samples_finish_after_preemption(vllm_runner, monkeypatch):
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    with vllm_runner(
+        "vllm/tiny-random-LlamaForCausalLM",
+        enforce_eager=True,
+        skip_tokenizer_init=True,
+        async_scheduling=False,
+        scheduling_policy="priority",
+        scheduler_reserve_full_isl=False,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=False,
+        long_prefill_token_threshold=32,
+        max_num_batched_tokens=64,
+        max_num_seqs=2,
+        max_model_len=160,
+        block_size=32,
+        num_gpu_blocks_override=6,  # Five usable blocks fit one sample.
+    ) as runner:
+        llm = runner.get_llm()
+        llm.enqueue(
+            TokensPrompt(prompt_token_ids=[7] * 144),
+            SamplingParams(n=2, seed=42, max_tokens=1, detokenize=False),
+            use_tqdm=False,
+        )
+        # Allow enough steps to prefill both samples sequentially.
+        for _ in range(10):
+            if outputs := llm.llm_engine.step():
+                assert outputs[0].finished
+                assert len(outputs[0].outputs) == 2
+                return
+        pytest.fail("Parallel samples did not finish")
+
+
 def test_priority_scheduler_preempt_skipped_request():
     scheduler = build_scheduler()
 
