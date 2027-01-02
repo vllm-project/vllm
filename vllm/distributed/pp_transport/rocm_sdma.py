@@ -56,7 +56,7 @@ class _Agent(ctypes.Structure):
     _fields_ = [("handle", ctypes.c_uint64)]
 
 
-class _Signal(ctypes.Structure):
+class Signal(ctypes.Structure):
     _fields_ = [("handle", ctypes.c_uint64)]
 
 
@@ -73,10 +73,10 @@ class _Hsa:
             ctypes.c_uint32,
             ctypes.c_void_p,
             ctypes.c_uint64,
-            ctypes.POINTER(_Signal),
+            ctypes.POINTER(Signal),
         ]
         lib.hsa_amd_signal_value_pointer.argtypes = [
-            _Signal,
+            Signal,
             ctypes.POINTER(ctypes.c_void_p),
         ]
         lib.hsa_amd_memory_copy_engine_status.argtypes = [
@@ -84,9 +84,9 @@ class _Hsa:
             _Agent,
             ctypes.POINTER(ctypes.c_uint32),
         ]
-        lib.hsa_signal_store_relaxed.argtypes = [_Signal, ctypes.c_int64]
+        lib.hsa_signal_store_relaxed.argtypes = [Signal, ctypes.c_int64]
         lib.hsa_signal_wait_scacquire.argtypes = [
-            _Signal,
+            Signal,
             ctypes.c_int,
             ctypes.c_int64,
             ctypes.c_uint64,
@@ -100,8 +100,8 @@ class _Hsa:
             _Agent,
             ctypes.c_size_t,
             ctypes.c_uint32,
-            ctypes.POINTER(_Signal),
-            _Signal,
+            ctypes.POINTER(Signal),
+            Signal,
             ctypes.c_uint32,
             ctypes.c_bool,
         ]
@@ -138,25 +138,25 @@ class _Hsa:
             return 0
         return mask.value
 
-    def signal(self) -> _Signal:
-        s = _Signal()
+    def signal(self) -> Signal:
+        s = Signal()
         if self.lib.hsa_amd_signal_create(
             1, 0, None, _HSA_AMD_SIGNAL_AMD_GPU_ONLY, ctypes.byref(s)
         ):
             raise RuntimeError("hsa_amd_signal_create failed")
         return s
 
-    def value_pointer(self, signal: _Signal) -> int:
+    def value_pointer(self, signal: Signal) -> int:
         p = ctypes.c_void_p()
         if self.lib.hsa_amd_signal_value_pointer(signal, ctypes.byref(p)):
             raise RuntimeError("hsa_amd_signal_value_pointer failed")
         assert p.value is not None
         return p.value
 
-    def store(self, signal: _Signal, value: int) -> None:
+    def store(self, signal: Signal, value: int) -> None:
         self.lib.hsa_signal_store_relaxed(signal, value)
 
-    def wait_zero(self, signal: _Signal) -> None:
+    def wait_zero(self, signal: Signal) -> None:
         while (
             self.lib.hsa_signal_wait_scacquire(
                 signal, _HSA_SIGNAL_CONDITION_LT, 1, 1 << 40, _HSA_WAIT_STATE_ACTIVE
@@ -172,13 +172,13 @@ class _Hsa:
         src: int,
         src_agent: _Agent,
         size: int,
-        deps: list[_Signal],
-        done: _Signal,
+        deps: list[Signal],
+        done: Signal,
         engine: int,
     ) -> None:
         """Queue a copy on `engine` that starts once every signal in `deps` is
         0 and decrements `done` when it finishes."""
-        dep_array = (_Signal * len(deps))(*deps)
+        dep_array = (Signal * len(deps))(*deps)
         if self.lib.hsa_amd_memory_async_copy_on_engine(
             dst,
             dst_agent,
@@ -214,21 +214,21 @@ def _hip() -> ctypes.CDLL:
 
 
 @functools.cache
-def _hsa() -> _Hsa:
+def get_hsa() -> _Hsa:
     return _Hsa()
 
 
-def _agent(pci: tuple[int, int, int]) -> _Agent:
+def agent_at(pci: tuple[int, int, int]) -> _Agent:
     """The HSA agent at PCI (domain, bus, device)."""
     domain, bus, device = pci
-    return _hsa().agent(domain, (bus << 8) | (device << 3))
+    return get_hsa().agent(domain, (bus << 8) | (device << 3))
 
 
 class _StepSignals(NamedTuple):
-    dep: _Signal  # Opened by the side stream.
-    data: tuple[_Signal, ...]  # One per engine, counts its data copies.
-    full: _Signal  # The copy of the step number into the receiver's `full`.
-    sent: _Signal  # The copy of the step number into this rank's `sent`.
+    dep: Signal  # Opened by the side stream.
+    data: tuple[Signal, ...]  # One per engine, counts its data copies.
+    full: Signal  # The copy of the step number into the receiver's `full`.
+    sent: Signal  # The copy of the step number into this rank's `sent`.
 
 
 class SdmaCopyEngines:
@@ -271,11 +271,11 @@ class SdmaCopyEngines:
         props = torch.cuda.get_device_properties(
             torch.accelerator.current_device_index()
         )
-        self.agent = _agent(
+        self.agent = agent_at(
             (props.pci_domain_id, props.pci_bus_id, props.pci_device_id)
         )
-        self.peer_agent = _agent(peer_pci)
-        hsa = _hsa()
+        self.peer_agent = agent_at(peer_pci)
+        hsa = get_hsa()
         free = hsa.free_engines(self.peer_agent, self.agent)
         if any(e & ~free for e in _ENGINES):
             raise RuntimeError(
@@ -302,7 +302,7 @@ class SdmaCopyEngines:
         """Queue, behind `stream`'s work, the copy of each key's first `rows`
         rows into the peer's receive region and the publish of `full = seq`,
         and make `stream` wait for them."""
-        hsa = _hsa()
+        hsa = get_hsa()
         i = seq % _RING
         sig = self.ring[i]
         if seq > _RING:
