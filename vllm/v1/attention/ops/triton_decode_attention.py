@@ -30,6 +30,7 @@ It supports page size >= 1.
 
 import logging
 import math
+from functools import lru_cache
 from typing import Any
 
 import torch
@@ -50,6 +51,27 @@ from vllm.triton_utils import (
 )
 
 is_hip_ = current_platform.is_rocm()
+
+_GROUPED_BLOCK_N = 16 if is_hip_ else 32
+_GROUPED_BLOCK_H = 16
+
+
+@triton.jit
+def _compute_split_schedule(
+    seq_len,
+    min_kv_per_split,
+    NUM_KV_SPLITS: tl.constexpr,
+    SLIDING_WINDOW: tl.constexpr,
+):
+    """Compute per-request active split count and split width shared by stages 1 & 2."""
+    window_start = tl.maximum(seq_len - SLIDING_WINDOW, 0) if SLIDING_WINDOW > 0 else 0
+    eff_seq_len = tl.maximum(seq_len - window_start, 0)
+    active_splits = tl.minimum(
+        NUM_KV_SPLITS,
+        tl.maximum(1, tl.cdiv(eff_seq_len, min_kv_per_split)),
+    )
+    kv_len_per_split = tl.cdiv(eff_seq_len, active_splits)
+    return window_start, active_splits, kv_len_per_split
 
 logger = logging.getLogger(__name__)
 
@@ -317,6 +339,7 @@ def _fwd_grouped_kernel_stage1(
     stride_mid_os,
     k_scale,
     v_scale,
+    min_kv_per_split,
     kv_group_num: tl.constexpr,
     q_head_num: tl.constexpr,
     BLOCK_DMODEL: tl.constexpr,
@@ -348,12 +371,20 @@ def _fwd_grouped_kernel_stage1(
     mask_d = offs_d < Lk
     mask_dv = offs_dv < Lv
     cur_batch_seq_len = tl.load(B_Seqlen + cur_batch)
-    cur_batch_req_idx = cur_batch
+    cur_batch_i64 = cur_batch.to(tl.int64)
+
+    window_start, active_splits, kv_len_per_split = _compute_split_schedule(
+        cur_batch_seq_len, min_kv_per_split, NUM_KV_SPLITS, SLIDING_WINDOW
+    )
+    if split_kv_id >= active_splits:
+        return
+    split_kv_start = window_start + kv_len_per_split * split_kv_id
+    split_kv_end = tl.minimum(split_kv_start + kv_len_per_split, cur_batch_seq_len)
 
     if USE_TD:
         # One KV head: the descriptor bounds are exactly mask_h and mask_d.
         q_desc = tl.make_tensor_descriptor(
-            Q + cur_batch * stride_qbs,
+            Q + cur_batch_i64 * stride_qbs,
             shape=[q_head_num, Lk],
             strides=[stride_qh, 1],
             block_shape=[BLOCK_H, BLOCK_DMODEL],
@@ -361,7 +392,9 @@ def _fwd_grouped_kernel_stage1(
         q = q_desc.load([cur_head_id * VALID_BLOCK_H, 0])
     else:
         offs_q = (
-            cur_batch * stride_qbs + cur_head[:, None] * stride_qh + offs_d[None, :]
+            cur_batch_i64 * stride_qbs
+            + cur_head[:, None].to(tl.int64) * stride_qh
+            + offs_d[None, :]
         )
         q = tl.load(
             Q + offs_q,
@@ -375,7 +408,7 @@ def _fwd_grouped_kernel_stage1(
         mask_dpe = offs_dpe < Lk
         if USE_TD:
             qpe_desc = tl.make_tensor_descriptor(
-                Q + cur_batch * stride_qbs,
+                Q + cur_batch_i64 * stride_qbs,
                 shape=[q_head_num, Lk],
                 strides=[stride_qh, 1],
                 block_shape=[BLOCK_H, BLOCK_DPE],
@@ -383,8 +416,8 @@ def _fwd_grouped_kernel_stage1(
             qpe = qpe_desc.load([cur_head_id * VALID_BLOCK_H, BLOCK_DMODEL])
         else:
             off_qpe = (
-                cur_batch * stride_qbs
-                + cur_head[:, None] * stride_qh
+                cur_batch_i64 * stride_qbs
+                + cur_head[:, None].to(tl.int64) * stride_qh
                 + offs_dpe[None, :]
             )
             qpe = tl.load(
@@ -393,14 +426,6 @@ def _fwd_grouped_kernel_stage1(
                 other=0.0,
                 cache_modifier=".ca",
             )
-
-    # A window of SLIDING_WINDOW keys ends at the sequence end.
-    window_start = 0
-    if SLIDING_WINDOW > 0:
-        window_start = tl.maximum(cur_batch_seq_len - SLIDING_WINDOW, 0)
-    kv_len_per_split = tl.cdiv(cur_batch_seq_len - window_start, NUM_KV_SPLITS)
-    split_kv_start = window_start + kv_len_per_split * split_kv_id
-    split_kv_end = tl.minimum(split_kv_start + kv_len_per_split, cur_batch_seq_len)
 
     e_max = tl.zeros([BLOCK_H], dtype=tl.float32) - float("inf")
     e_sum = tl.zeros([BLOCK_H], dtype=tl.float32)
@@ -418,7 +443,7 @@ def _fwd_grouped_kernel_stage1(
             offs_n = start_n + tl.arange(0, BLOCK_N)
             kv_page_number = tl.load(
                 Req_to_tokens
-                + stride_req_to_tokens_b * cur_batch_req_idx
+                + cur_batch_i64 * stride_req_to_tokens_b
                 + offs_n // PAGE_SIZE,
                 mask=offs_n < split_kv_end,
                 other=0,
@@ -554,7 +579,55 @@ def _decode_grouped_att_m_fwd_warmup_inputs(
         v_scale=TritonWarmupTensor(torch.float32),
         is_mla=True,
         sliding_window=sliding_window,
+        min_kv_per_split=16,
     )
+
+
+@lru_cache(maxsize=16)
+def _device_sm_count(device_index: int) -> int:
+    return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
+
+
+def _compute_min_kv_per_split(
+    q: torch.Tensor,
+    k_buffer: torch.Tensor,
+    v_buffer: torch.Tensor,
+    att_out: torch.Tensor,
+    block_n: int,
+    block_h: int,
+    is_mla: bool,
+) -> int:
+    """Compute the minimum KV length per active split from hardware & kernel
+    geometry (zero hardcoded GPU constants, CUDA-graph safe).
+
+    Each extra split writes and later reads one FP32 partial vector of length
+    ``Lv + 1`` per query head in the tile, while reading ``Lk`` (MLA) or
+    ``Lk + Lv`` (GQA) KV elements per token. Rounding the traffic break-even
+    length up to ``block_n`` prevents sub-tile splits; scaling by full-GPU SM
+    waves avoids oversplitting when the batch already saturates the device.
+    """
+    batch, head_num = q.shape[0], q.shape[1]
+    kv_group_num = head_num // k_buffer.shape[-2]
+    valid_block_h = min(block_h, kv_group_num)
+    lk = k_buffer.shape[-1]
+    lv = v_buffer.shape[-1]
+
+    mid_o_bytes_per_cta = 2 * valid_block_h * (lv + 1) * att_out.element_size()
+    kv_bytes_per_token = (lk if is_mla else lk + lv) * k_buffer.element_size()
+    break_even_tokens = triton.cdiv(mid_o_bytes_per_cta, max(1, kv_bytes_per_token))
+    min_tokens = triton.cdiv(break_even_tokens, block_n) * block_n
+
+    if q.is_cuda:
+        device_idx = (
+            q.device.index
+            if q.device.index is not None
+            else torch.cuda.current_device()
+        )
+        num_sms = _device_sm_count(device_idx)
+        base_ctas = batch * triton.cdiv(head_num, valid_block_h)
+        waves = max(1, base_ctas // max(1, num_sms))
+        min_tokens *= waves
+    return max(1, min(min_tokens, (1 << 31) - 1))
 
 
 def _use_q_tensor_descriptor(q, k_buffer, is_mla: bool) -> bool:
@@ -591,6 +664,7 @@ def _decode_grouped_att_m_fwd(
     v_scale,
     is_mla=False,
     sliding_window=0,
+    min_kv_per_split=1,
 ) -> DispatchSpec:
     # with is_mla there is only a single c_kv in smem.
     # could increase BLOCK or num_stages.
@@ -613,14 +687,12 @@ def _decode_grouped_att_m_fwd(
         BLOCK_DPE = 0
     BLOCK_DV = triton.next_power_of_2(Lv)
 
-    BLOCK = 32
-    if is_hip_:
-        BLOCK = 16
+    BLOCK = _GROUPED_BLOCK_N
 
     batch, head_num = q.shape[0], q.shape[1]
     kv_group_num = q.shape[1] // k_buffer.shape[-2]
 
-    BLOCK_H = 16
+    BLOCK_H = _GROUPED_BLOCK_H
     NUM_KV_SPLITS = num_kv_splits
     grid = (
         triton.cdiv(head_num, min(BLOCK_H, kv_group_num)),
@@ -666,6 +738,7 @@ def _decode_grouped_att_m_fwd(
         stride_mid_os=att_out.stride(2),
         k_scale=k_scale,
         v_scale=v_scale,
+        min_kv_per_split=min_kv_per_split,
         kv_group_num=kv_group_num,
         q_head_num=head_num,
         BLOCK_DMODEL=BLOCK_DMODEL,
@@ -699,6 +772,7 @@ def _fwd_kernel_stage2(
     stride_obs,
     stride_oh,
     stride_lse_bs,
+    min_kv_per_split,
     NUM_KV_SPLITS: tl.constexpr,
     BLOCK_DV: tl.constexpr,
     Lv: tl.constexpr,
@@ -707,6 +781,8 @@ def _fwd_kernel_stage2(
 ):
     cur_batch = tl.program_id(0)
     cur_head = tl.program_id(1)
+    cur_batch_i64 = cur_batch.to(tl.int64)
+    cur_head_i64 = cur_head.to(tl.int64)
 
     cur_batch_seq_len = tl.load(B_Seqlen + cur_batch)
 
@@ -717,22 +793,25 @@ def _fwd_kernel_stage2(
     e_max = -float("inf")
     acc = tl.zeros([BLOCK_DV], dtype=tl.float32)
 
-    offs_v = cur_batch.to(tl.int64) * stride_mid_ob + cur_head * stride_mid_oh + offs_d
-    offs_logic = cur_batch.to(tl.int64) * stride_mid_ob + cur_head * stride_mid_oh + Lv
+    offs_v = cur_batch_i64 * stride_mid_ob + cur_head_i64 * stride_mid_oh + offs_d
+    offs_logic = cur_batch_i64 * stride_mid_ob + cur_head_i64 * stride_mid_oh + Lv
 
-    window_start = 0
-    if SLIDING_WINDOW > 0:
-        window_start = tl.maximum(cur_batch_seq_len - SLIDING_WINDOW, 0)
-    for split_kv_id in range(0, NUM_KV_SPLITS):
-        kv_len_per_split = tl.cdiv(cur_batch_seq_len - window_start, NUM_KV_SPLITS)
+    window_start, active_splits, kv_len_per_split = _compute_split_schedule(
+        cur_batch_seq_len, min_kv_per_split, NUM_KV_SPLITS, SLIDING_WINDOW
+    )
+    for split_kv_id in range(0, active_splits):
         split_kv_start = window_start + kv_len_per_split * split_kv_id
         split_kv_end = tl.minimum(split_kv_start + kv_len_per_split, cur_batch_seq_len)
 
         if split_kv_end > split_kv_start:
             tv = tl.load(
-                Mid_O + offs_v + split_kv_id * stride_mid_os, mask=mask_d, other=0.0
+                Mid_O + offs_v + split_kv_id.to(tl.int64) * stride_mid_os,
+                mask=mask_d,
+                other=0.0,
             )
-            tlogic = tl.load(Mid_O + offs_logic + split_kv_id * stride_mid_os)
+            tlogic = tl.load(
+                Mid_O + offs_logic + split_kv_id.to(tl.int64) * stride_mid_os
+            )
             n_e_max = tl.maximum(tlogic, e_max)
 
             old_scale = tl.exp(e_max - n_e_max)
@@ -743,17 +822,22 @@ def _fwd_kernel_stage2(
             e_sum = e_sum * old_scale + exp_logic
             e_max = n_e_max
 
-    result = acc / e_sum
+    has_tokens = e_sum > 0.0
+    result = tl.where(has_tokens, acc / tl.where(has_tokens, e_sum, 1.0), 0.0)
     if OUTPUT_FP16:
         result = result.to(tl.float16)
     tl.store(
-        o + cur_batch * stride_obs + cur_head * stride_oh + offs_d,
+        o + cur_batch_i64 * stride_obs + cur_head_i64 * stride_oh + offs_d,
         result,
         mask=mask_d,
     )
-    lse_val = e_max + tl.log(e_sum)
+    lse_val = tl.where(
+        has_tokens,
+        e_max + tl.log(tl.where(has_tokens, e_sum, 1.0)),
+        -float("inf"),
+    )
     tl.store(
-        lse + cur_batch * stride_lse_bs + cur_head,
+        lse + cur_batch_i64 * stride_lse_bs + cur_head_i64,
         lse_val,
     )
 
@@ -780,6 +864,7 @@ def _decode_softmax_reducev_fwd_warmup_inputs(
         b_seq_len=TritonWarmupTensor(torch.int32),
         num_kv_splits=splits,
         sliding_window=sliding_window,
+        min_kv_per_split=WarmupChoices(1, 16),
     )
 
 
@@ -796,6 +881,7 @@ def _decode_softmax_reducev_fwd(
     b_seq_len,
     num_kv_splits,
     sliding_window=0,
+    min_kv_per_split=1,
 ) -> DispatchSpec:
     batch, head_num = q.shape[0], q.shape[1]
     Lv = v_buffer.shape[-1]
@@ -821,6 +907,7 @@ def _decode_softmax_reducev_fwd(
         stride_obs=o.stride(0),
         stride_oh=o.stride(1),
         stride_lse_bs=lse.stride(0),
+        min_kv_per_split=min_kv_per_split,
         NUM_KV_SPLITS=NUM_KV_SPLITS,
         BLOCK_DV=BLOCK_DV,
         Lv=Lv,
@@ -886,6 +973,15 @@ def decode_attention_fwd_grouped(
     is_mla=False,
     sliding_window=0,
 ):
+    min_kv_per_split = _compute_min_kv_per_split(
+        q=q,
+        k_buffer=k_buffer,
+        v_buffer=v_buffer,
+        att_out=attn_logits,
+        block_n=_GROUPED_BLOCK_N,
+        block_h=_GROUPED_BLOCK_H,
+        is_mla=is_mla,
+    )
     _decode_grouped_att_m_fwd(
         q,
         k_buffer,
@@ -901,9 +997,18 @@ def decode_attention_fwd_grouped(
         v_scale,
         is_mla=is_mla,
         sliding_window=sliding_window,
+        min_kv_per_split=min_kv_per_split,
     )
     _decode_softmax_reducev_fwd(
-        attn_logits, q, o, lse, v_buffer, b_seq_len, num_kv_splits, sliding_window
+        attn_logits,
+        q,
+        o,
+        lse,
+        v_buffer,
+        b_seq_len,
+        num_kv_splits,
+        sliding_window,
+        min_kv_per_split=min_kv_per_split,
     )
 
 
