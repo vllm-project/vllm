@@ -1129,7 +1129,10 @@ def _kv_connector_selector_config() -> AttentionSelectorConfig:
 
 
 def test_unified_attn_declares_kv_connector_support():
-    """ROCM_AITER_UNIFIED_ATTN opts into KV connectors and ROCM_ATTN does not."""
+    """ROCM_AITER_UNIFIED_ATTN opts into KV connectors unconditionally;
+    ROCM_ATTN only with the extensible KV cache enabled and the CPU
+    offload connector configured (see
+    test_rocm_attn_supports_only_cpu_offload_connector)."""
     from vllm.v1.attention.backends.rocm_aiter_unified_attn import (
         RocmAiterUnifiedAttentionBackend,
     )
@@ -1137,6 +1140,85 @@ def test_unified_attn_declares_kv_connector_support():
 
     assert RocmAiterUnifiedAttentionBackend.supports_kv_connector() is True
     assert RocmAttentionBackend.supports_kv_connector() is False
+
+
+def test_rocm_attn_supports_only_cpu_offload_connector():
+    """ROCM_ATTN reports KV connector support only with the extensible
+    KV cache enabled and every configured connector being
+    SimpleCPUOffloadConnector."""
+    from vllm.config import (
+        CacheConfig,
+        KVTransferConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.v1.attention.backends.rocm_attn import RocmAttentionBackend
+
+    def supports(kv_transfer_config, extensible=True):
+        kwargs = {}
+        if extensible is not None:
+            kwargs["cache_config"] = CacheConfig(enable_extensible_kv_cache=extensible)
+        config = VllmConfig(kv_transfer_config=kv_transfer_config, **kwargs)
+        with set_current_vllm_config(config):
+            return RocmAttentionBackend.supports_kv_connector()
+
+    assert supports(None) is False
+    assert (
+        supports(
+            KVTransferConfig(
+                kv_connector="SimpleCPUOffloadConnector", kv_role="kv_both"
+            ),
+            extensible=False,
+        )
+        is False
+    )
+    assert (
+        supports(
+            KVTransferConfig(
+                kv_connector="SimpleCPUOffloadConnector", kv_role="kv_both"
+            )
+        )
+        is True
+    )
+    assert (
+        supports(
+            KVTransferConfig(
+                kv_connector="MultiConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={
+                    "connectors": [
+                        {
+                            "kv_connector": "SimpleCPUOffloadConnector",
+                            "kv_role": "kv_both",
+                        }
+                    ]
+                },
+            )
+        )
+        is True
+    )
+    assert (
+        supports(
+            KVTransferConfig(
+                kv_connector="MultiConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={
+                    "connectors": [
+                        {
+                            "kv_connector": "SimpleCPUOffloadConnector",
+                            "kv_role": "kv_both",
+                        },
+                        {"kv_connector": "ExampleConnector", "kv_role": "kv_both"},
+                    ]
+                },
+            )
+        )
+        is False
+    )
+    assert (
+        supports(KVTransferConfig(kv_connector="ExampleConnector", kv_role="kv_both"))
+        is False
+    )
 
 
 def test_unified_attn_supports_kv_connector(mock_vllm_config, mock_get_cdna_version):

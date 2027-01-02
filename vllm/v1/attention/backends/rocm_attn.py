@@ -9,7 +9,7 @@ import torch
 
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
@@ -175,9 +175,23 @@ class RocmAttentionBackend(AttentionBackend):
 
     @classmethod
     def supports_kv_connector(cls) -> bool:
-        # ROCM_ATTN uses (2, num_blocks, ...) KV cache layout which is
-        # incompatible with KV connectors that require blocks-first layout.
-        return False
+        # Extensible layout negotiation resolves a connector-compatible
+        # layout (LBHNC) that the stride-aware fallback path serves.
+        # Validated for the CPU offload connector; scope connector
+        # support to it so other connectors keep their previous backend
+        # selection. See platforms/rocm.py.
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is None:
+            return False
+        kv_transfer_config = vllm_config.kv_transfer_config
+        if kv_transfer_config is None:
+            return False
+        if not vllm_config.cache_config.enable_extensible_kv_cache:
+            return False
+        names = kv_transfer_config.connector_names()
+        return bool(names) and all(
+            name == "SimpleCPUOffloadConnector" for name in names
+        )
 
     forward_includes_kv_cache_update: bool = False
 
