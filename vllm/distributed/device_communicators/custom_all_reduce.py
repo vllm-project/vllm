@@ -166,7 +166,20 @@ class CustomAllreduce:
 
         """
         self._IS_CAPTURING = False
-        self._capture_registered = register_graph_buffers
+        if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_rdna4
+
+            # RDNA 4 (gfx1200/gfx1201) lacks cross-GPU cache coherence when
+            # IPC-registering regular cached PyTorch allocations captured inside
+            # a HIP graph, causing graphed all-reduces to return stale/unreduced
+            # rank-0 data. Route graphed all-reduces through the pre-allocated
+            # uncached IPC buffer (`self.buffer`, hipDeviceMallocUncached)
+            # instead by disabling graph buffer registration.
+            self._capture_registered = (
+                False if on_rdna4() else register_graph_buffers
+            )
+        else:
+            self._capture_registered = register_graph_buffers
         self._ptr = 0
         self.disabled = True
         self.mnnvl_buffer = None
@@ -492,8 +505,10 @@ class CustomAllreduce:
                 self.register_graph_buffers()
 
     def register_graph_buffers(self):
-        if self.mnnvl_only:
-            # MNNVL collectives use pre-registered symmetric memory, not CUDA IPC.
+        if self.mnnvl_only or not self._capture_registered:
+            # MNNVL collectives use pre-registered symmetric memory, and
+            # platforms with `_capture_registered=False` (e.g. RDNA 4) route
+            # graphed all-reduces through the pre-allocated uncached IPC buffer.
             return
         handle, offset = ops.get_graph_buffer_ipc_meta(self._ptr)
         logger.debug("Registering %d cuda graph addresses", len(offset))
