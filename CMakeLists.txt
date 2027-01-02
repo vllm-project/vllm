@@ -1139,6 +1139,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   set(VLLM_SKINNY_SRC
     "csrc/rocm/skinny_gemms_llmm1.cu"
     "csrc/rocm/skinny_gemms_swmmac.cu"
+    "csrc/rocm/skinny_gemms_wmma_gfx11.cu"
     "csrc/rocm/skinny_gemms_wvsplitk.cu"
     "csrc/rocm/skinny_gemms_wvsplitkrc.cu"
     "csrc/rocm/skinny_gemms_wvsplitkq.cu")

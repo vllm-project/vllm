@@ -50,6 +50,10 @@ torch::stable::Tensor swmmacGEMM(
     const std::optional<torch::stable::Tensor>& in_bias,
     const int64_t logical_M, const int64_t CuCount);
 
+torch::stable::Tensor wmmaSkinnyGEMM(
+    const torch::stable::Tensor& in_a, const torch::stable::Tensor& in_b,
+    const std::optional<torch::stable::Tensor>& in_bias, const int64_t CuCount);
+
 void wvSplitKQ(const torch::stable::Tensor& in_a,
                const torch::stable::Tensor& in_b,
                const std::optional<torch::stable::Tensor>& in_bias,

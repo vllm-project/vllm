@@ -55,6 +55,10 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
   rocm_ops.def(
       "swmmacGEMM(Tensor in_a, Tensor in_b, "
       "Tensor? in_bias, int logical_M, int CuCount) -> Tensor");
+
+  rocm_ops.def(
+      "wmmaSkinnyGEMM(Tensor in_a, Tensor in_b, "
+      "Tensor? in_bias, int CuCount) -> Tensor");
 #endif  // VLLM_SKIP_SKINNY_GEMMS
 
   // Compute the attention between an input query and the cached
@@ -156,6 +160,7 @@ STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CUDA, rocm_ops) {
   rocm_ops.impl("wvSplitKrc", TORCH_BOX(&wvSplitKrc));
   rocm_ops.impl("wvSplitKQ", TORCH_BOX(&wvSplitKQ));
   rocm_ops.impl("swmmacGEMM", TORCH_BOX(&swmmacGEMM));
+  rocm_ops.impl("wmmaSkinnyGEMM", TORCH_BOX(&wmmaSkinnyGEMM));
 #endif  // VLLM_SKIP_SKINNY_GEMMS
   rocm_ops.impl("paged_attention", TORCH_BOX(&paged_attention));
 #ifdef VLLM_ROCM_GFX1100
