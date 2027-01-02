@@ -227,7 +227,7 @@ class P2PSession:
         """Why the connection died, for the manager's peer-down log.
 
         A connection the control transport marked dead itself (heartbeat
-        timeout, socket closed) has no recorded cause.
+        timeout, socket closed, released by the peer) has no recorded cause.
         """
         return self._death_reason or "control connection lost"
 
@@ -454,6 +454,8 @@ class P2PSession:
         if self._conn is not None:
             with contextlib.suppress(Exception):
                 self._conn.send({TYPE_KEY: DisconnectMsg.TYPE})
+            if not retained:
+                self._conn.tell_released()
             self._conn.close()
             self._conn = None
 

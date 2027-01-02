@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import time
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import NamedTuple
@@ -39,6 +40,9 @@ _SNDHWM = 1000
 # for an unreachable peer make Context.destroy() hang forever, since its
 # linger only applies to sockets that are still open.
 _DEALER_LINGER_MS = 500
+
+# Sent to a peer's own DEALER: the connection it opened is gone on this side.
+_RELEASED = b"released"
 
 # Events that indicate a fatal connection failure — the peer will never
 # become reachable through this socket.
@@ -83,6 +87,8 @@ def _apply_heartbeat(sock: zmq.Socket) -> None:
 class _Sockets:
     dealer: zmq.Socket
     monitor: zmq.Socket
+    # The transport's own, shared by its connections.
+    router: zmq.Socket
 
 
 class _RoutingId(NamedTuple):
@@ -125,6 +131,12 @@ class _RoutingId(NamedTuple):
         ):
             return None
         return cls(peer_id, *own_nonce, replies_to)
+
+
+def _send_released(router: zmq.Socket, peer_dealer: _RoutingId) -> None:
+    """Tell a peer, on its own DEALER, that the connection is gone here."""
+    with contextlib.suppress(zmq.ZMQError):
+        router.send_multipart([peer_dealer.encode(), _RELEASED], zmq.NOBLOCK)
 
 
 def _decode_nonce(nonce: str) -> tuple[int, int] | None:
@@ -196,6 +208,10 @@ class ZmqConnection(ControlConnection):
         self._sockets.monitor.close()
         self._sockets.dealer.close()
 
+    def tell_released(self) -> None:
+        if self._peer_dealer is not None:
+            _send_released(self._sockets.router, self._peer_dealer)
+
     def enqueue(self, msg: dict) -> None:
         """Buffer an incoming message."""
         self._inbox.append(msg)
@@ -231,6 +247,8 @@ class ZmqTransport(ControlTransport):
         self._pending_inbound: dict[str, tuple[_RoutingId, list[dict]]] = {}
         # Per peer: the newest DEALER it has opened to this ROUTER.
         self._newest_dealers: dict[str, _RoutingId] = {}
+        # This side's latest DEALERs released before their peer answered.
+        self._unanswered: deque[tuple[int, int]] = deque(maxlen=64)
         self._incarnation = time.time_ns()
         # Numbers each opened connection: its routing id and its inproc
         # monitor endpoint must both differ from every earlier connection's.
@@ -281,9 +299,17 @@ class ZmqTransport(ControlTransport):
 
         - Receives messages (buffered in each connection's inbox)
         - Creates connections for new inbound peers (connect msg in inbox)
-        - Checks monitors for disconnections
+        - Checks for disconnections
         - Removes and closes dead connections
         """
+        # Before the ROUTER is read: a dead connection still takes what the
+        # peer sent on it, but not the peer's next connection.
+        for conn in self._connections.values():
+            dealer = conn._sockets.dealer
+            while conn.alive and dealer.get(zmq.EVENTS) & zmq.POLLIN:
+                # Ignore anything else: a newer peer may send more here.
+                if dealer.recv_multipart(zmq.NOBLOCK) == [_RELEASED]:
+                    conn.mark_dead()
         self._recv_router()
         self._check_monitors()
         self._sweep_dead_connections()
@@ -399,7 +425,7 @@ class ZmqTransport(ControlTransport):
             dealer.close(linger=0)
             raise
 
-        sockets = _Sockets(dealer=dealer, monitor=monitor_sock)
+        sockets = _Sockets(dealer=dealer, monitor=monitor_sock, router=self._router)
         conn = ZmqConnection(peer_id, sockets)
         conn._own_dealer = (self._incarnation, seq)
         self._connections[peer_id] = conn
@@ -419,7 +445,10 @@ class ZmqTransport(ControlTransport):
 
     def _release(self, peer_id: str) -> None:
         """Unregister and close a dead connection."""
-        self._connections.pop(peer_id).close()
+        conn = self._connections.pop(peer_id)
+        if conn._peer_dealer is None:
+            self._unanswered.append(conn._own_dealer)
+        conn.close()
 
     def _recv_router(self) -> None:
         """Non-blocking: receive all pending messages from ROUTER."""
@@ -481,6 +510,9 @@ class ZmqTransport(ControlTransport):
         """
         peer_id = routing_id.peer_id
         conn = self._connections.get(peer_id)
+        if conn is not None and not conn.alive and conn._peer_dealer is None:
+            self._release(peer_id)
+            conn = None
         if routing_id.replies_to is not None:
             # A late reply to a released connection cannot bind its retry.
             if (
@@ -496,6 +528,9 @@ class ZmqTransport(ControlTransport):
                     self._local_id,
                     routing_id,
                 )
+                # Only now known whom to tell. No handshake, so no WRITE runs.
+                if routing_id.replies_to in self._unanswered:
+                    _send_released(self._router, routing_id)
             return
         pending = self._pending_inbound.get(peer_id)
         newest = self._newest_dealers.get(peer_id)

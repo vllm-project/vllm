@@ -37,6 +37,8 @@ Implementor contracts
 - ControlConnection.recv() returns all messages received since the
   last call (may be empty). Messages are dicts (already deserialized).
 - ControlConnection.alive returns False after mark_dead() or close().
+- ControlTransport.poll() marks a connection dead once it receives that the
+  peer called tell_released() on its side, or released its side unanswered.
 - ControlTransport.poll() returns newly accepted connections only —
   not previously returned ones. Each connection appears exactly once.
 - ControlTransport.connect() creates an outbound connection to a peer
@@ -104,6 +106,16 @@ class ControlConnection(ABC):
         After this call, alive returns False. The session should
         stop using this connection and the transport will clean it up.
         Resources are not released here — close() must still run.
+        """
+        ...
+
+    @abstractmethod
+    def tell_released(self) -> None:
+        """Tell the peer that this side has dropped the connection.
+
+        Best effort, in the direction the peer opened: send() uses the other
+        one, which may be lost without this side knowing. The peer then frees
+        its load destinations, so never call this while a WRITE to it may run.
         """
         ...
 

@@ -230,6 +230,7 @@ class FakeConnection:
         self._closed = False
         # When True, send() raises to simulate a broken/dead connection.
         self.fail_send = False
+        self.told_released = False
 
     @property
     def alive(self) -> bool:
@@ -250,6 +251,9 @@ class FakeConnection:
 
     def mark_dead(self) -> None:
         self._closed = True
+
+    def tell_released(self) -> None:
+        self.told_released = True
 
     def close(self) -> None:
         self._closed = True
@@ -4248,7 +4252,8 @@ class TestDisconnect:
 
         It cancels in wait mode; a transfer still running is reported as
         retained with its store job, which stays pinned, and only the jobs
-        no transfer reads are returned as failed.
+        no transfer reads are returned as failed. tell_released() is not
+        called: the peer would free the chunks being written.
         """
         session, conn, data = _make_session()
         _activate(session, conn)
@@ -4265,6 +4270,7 @@ class TestDisconnect:
         assert tid in data._transfers
         assert result.retained == {tid: frozenset({1})}
         assert result.stores == [StoreResult(job_id=2, success=False)]
+        assert not conn.told_released
 
     def test_close_releases_stopped_transfer(self):
         """A transfer that has already stopped is released, not retained."""
@@ -4279,6 +4285,7 @@ class TestDisconnect:
         assert data._transfers == {}
         assert result.retained == {}
         assert result.stores == [StoreResult(job_id=1, success=False)]
+        assert conn.told_released
 
     def test_close_flushes_pending_store_results(self):
         """close() must return uncollected entries in `_pending_store_results`."""

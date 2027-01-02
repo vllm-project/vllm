@@ -1819,8 +1819,14 @@ class TestShutdownDrain:
             still_queue=[[42]],
             inflight_ids=[42],
         )
+        cancelled_at_close = []
+        mgr._sessions["peer:1"].close = lambda: cancelled_at_close.extend(
+            data.cancel_calls
+        )
         mgr.shutdown()
 
+        # The session must still see the running WRITE when it closes.
+        assert cancelled_at_close == [([42], "wait")]
         wait_calls = [c for c in data.cancel_calls if c[1] == "wait"]
         immediate_calls = [c for c in data.cancel_calls if c[1] == "immediate"]
         assert len(wait_calls) == 1
@@ -1928,6 +1934,9 @@ class _LoopbackConnection:
 
     def mark_dead(self) -> None:
         self._closed = True
+
+    def tell_released(self) -> None:
+        pass
 
     def close(self) -> None:
         self._closed = True
@@ -2211,6 +2220,8 @@ class TestBidirectionalManager:
 
     @staticmethod
     def _close_zmq_managers(managers, monitor) -> None:
+        # First: an event without a reader would block libzmq's I/O thread.
+        managers[1]._control._router.disable_monitor()
         monitor.close(linger=0)
         # Avoid queuing shutdown messages to an already closed peer.
         for mgr in managers:
@@ -2285,12 +2296,15 @@ class TestBidirectionalManager:
         finally:
             self._close_zmq_managers((mgr_a, mgr_b), monitor)
 
-    def test_reconnect_replaces_session_the_peer_left(self):
+    def test_reconnect_replaces_session_the_peer_left(self, monkeypatch):
         """A reconnect replaces the session its peer dropped without a word.
 
         A's connection to B dies without a disconnect reaching B, so B's
         session for A is still open when A's new ConnectMsg arrives.
         """
+        from vllm.v1.kv_offload.tiering.p2p.control.zmq import ZmqConnection
+
+        monkeypatch.setattr(ZmqConnection, "tell_released", lambda self: None)
         (mgr_a, mgr_b), monitor = self._zmq_manager_pair()
         try:
             peer_a, peer_b = mgr_a._local_id, mgr_b._local_id
@@ -2320,12 +2334,62 @@ class TestBidirectionalManager:
         finally:
             self._close_zmq_managers((mgr_a, mgr_b), monitor)
 
-    def test_rejected_connect_tells_the_peer(self):
+    def test_producer_drops_the_fetch_of_a_consumer_it_stopped_hearing(self):
+        """B drops the fetch on the poll after A's notice arrives.
+
+        A's connection to B silently drops everything, so neither A's
+        DisconnectMsg nor the end of the connection reaches B. B's own
+        connection to A still works.
+        """
+        from unittest.mock import MagicMock
+
+        (mgr_a, mgr_b), monitor = self._zmq_manager_pair()
+        lost_dealer = None
+        try:
+            peer_a, peer_b = mgr_a._local_id, mgr_b._local_id
+            params = _remote_prefiller_kv_params(
+                "127.0.0.1", int(peer_b.rsplit(":", 1)[1])
+            )
+            managers = (mgr_a, mgr_b)
+            mgr_a.on_new_request(_req_context(params))
+            self._poll_until(managers, lambda: self._both_ready(mgr_a, mgr_b))
+            mgr_a.submit_load(_job_metadata(1, kv_params=params))
+            self._poll_until(managers, lambda: "req-1" in mgr_b._kv_to_session)
+
+            session = mgr_a._sessions[peer_b]
+            sockets = session._conn._sockets
+            lost_dealer = sockets.dealer
+            sockets.dealer = MagicMock(
+                get=lost_dealer.get, disable_monitor=lost_dealer.disable_monitor
+            )
+            mgr_b._data.write_blocks = MagicMock()
+            session._disconnect("lookup response timed out")
+            assert JobResult(job_id=1, success=False) in mgr_a.get_finished_jobs()
+            dealer_b = mgr_b._sessions[peer_a]._conn._sockets.dealer
+            assert dealer_b.poll(2000), "B was not told"
+            list(mgr_b.get_finished_jobs())
+            assert peer_a not in mgr_b._sessions
+            assert "req-1" not in mgr_b._kv_to_session
+
+            mgr_b.submit_store(
+                _job_metadata(2, kv_params=_remote_decoder_kv_params("req-1"))
+            )
+            mgr_b._data.write_blocks.assert_not_called()
+        finally:
+            if lost_dealer is not None:
+                sockets.dealer = lost_dealer
+            self._close_zmq_managers((mgr_a, mgr_b), monitor)
+
+    def test_rejected_connect_tells_the_peer(self, monkeypatch):
         """A peer whose ConnectMsg is rejected learns it before its own timeout.
 
         A ROUTER keeps answering the peer's heartbeats after this side gives up
-        on the connection, so only a DisconnectMsg tells the peer.
+        on the connection, so this side has to tell the peer. An older peer
+        reads only the DisconnectMsg.
         """
+        from vllm.v1.kv_offload.tiering.p2p.control.zmq import ZmqConnection
+
+        monkeypatch.setattr(ZmqConnection, "tell_released", lambda self: None)
         (mgr_a, mgr_b), monitor = self._zmq_manager_pair()
         try:
             peer_b = mgr_b._local_id

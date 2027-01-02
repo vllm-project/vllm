@@ -146,7 +146,7 @@ def _make_mock_connection(peer_id: str = "test:1234") -> ZmqConnection:
     """Create a ZmqConnection with mock sockets for unit testing."""
     from unittest.mock import MagicMock
 
-    sockets = _Sockets(dealer=MagicMock(), monitor=MagicMock())
+    sockets = _Sockets(dealer=MagicMock(), monitor=MagicMock(), router=MagicMock())
     return ZmqConnection(peer_id, sockets)
 
 
@@ -933,6 +933,197 @@ class TestZmqReconnect:
                 _WEDGED_TRANSPORTS.append(transport_b)
             else:
                 transport_b.close()
+
+
+class TestReleasedConnectionNotice:
+    """A side that drops a connection can tell the peer on the peer's own one."""
+
+    @pytest.mark.parametrize("state", ["open", "dead", "closed"])
+    def test_tell_released_reaches_the_peers_own_connection(self, state):
+        """It works when this side's own DEALER is already lost or closed."""
+        transport, port = _make_transport()
+        ctx = zmq.Context()
+        _, dealer, listener = _fake_peer(ctx, port)
+        try:
+            sock = dealer(1)
+            _send(sock, 1)
+            conn = _wait_for_inbound(transport)[0]
+            if state != "open":
+                conn.mark_dead()
+            if state == "closed":
+                transport.poll()
+            conn.tell_released()
+            assert sock.poll(2000), "the peer was not told"
+            assert sock.recv_multipart() == [zmq_module._RELEASED]
+        finally:
+            transport.close()
+            ctx.destroy(linger=0)
+
+    def test_tell_released_before_the_peer_answered_does_nothing(self):
+        transport, _ = _make_transport()
+        try:
+            transport.connect("127.0.0.1:1").tell_released()
+        finally:
+            transport.close()
+
+    @pytest.mark.parametrize("swept_before_answer", [True, False])
+    def test_loss_before_the_first_message_is_read_ends_the_connection(
+        self, swept_before_answer
+    ):
+        """The peer is gone before this side knows its DEALER."""
+        transport_a, _ = _make_transport()
+        transport_b, port_b = _make_transport()
+        monitor = transport_b._router.get_monitor_socket(zmq.EVENT_DISCONNECTED)
+        try:
+            conn_a = transport_a.connect(f"127.0.0.1:{port_b}")
+            conn_a.send({"n": 1})
+            assert transport_b._router.poll(2000), "message never arrived"
+            conn_a.close()
+            if swept_before_answer:
+                transport_a.poll()
+            assert monitor.poll(2000), "the DEALER never disconnected"
+
+            conn_b = _wait_for_inbound(transport_b)[0]
+            conn_b.send({"n": 2})
+            assert transport_a._router.poll(2000), "answer never arrived"
+            transport_a.poll()
+            assert conn_b._sockets.dealer.poll(2000), "the peer was not told"
+            transport_b.poll()
+            assert not conn_b.alive
+        finally:
+            transport_b._router.disable_monitor()
+            transport_a.close()
+            transport_b.close()
+
+    def test_late_message_to_an_answered_connection_sends_no_notice(self):
+        """Its WRITE may still run, which only its session knows."""
+        transport_a, _ = _make_transport()
+        transport_b, port_b = _make_transport()
+        try:
+            # An earlier attempt that was released unanswered changes nothing.
+            transport_a.connect(f"127.0.0.1:{port_b}").close()
+            conn_a = transport_a.connect(f"127.0.0.1:{port_b}")
+            conn_a.send({"n": 1})
+            conn_b = _wait_for_inbound(transport_b)[0]
+            conn_b.send({"n": 2})
+            _wait_for_messages(transport_a, conn_a, 1)
+            conn_a.mark_dead()
+            transport_a.poll()
+
+            conn_b.send({"n": 3})
+            assert transport_a._router.poll(2000), "late message never arrived"
+            transport_a.poll()
+            # Sent last on the same route, so a notice would arrive before it.
+            transport_a._router.send_multipart([conn_a._peer_dealer.encode(), b"end"])
+            assert conn_b._sockets.dealer.poll(2000)
+            assert conn_b._sockets.dealer.recv() == b"end"
+        finally:
+            transport_a.close()
+            transport_b.close()
+
+    def test_notice_keeps_messages_that_arrived_before_it(self, monkeypatch):
+        """Both land after poll() has read the ROUTER."""
+        transport, port = _make_transport()
+        ctx = zmq.Context()
+        _, dealer, listener = _fake_peer(ctx, port)
+        try:
+            sock = dealer(1)
+            _send(sock, 1)
+            conn = _wait_for_inbound(transport)[0]
+            assert _wait_for_messages(transport, conn, 1) == [{"n": 1}]
+            conn.send({"n": 0})
+            assert listener.poll(2000), "B's own connection to A never opened"
+            own_id, _ = listener.recv_multipart()
+
+            recv_router = transport._recv_router
+
+            def recv_then_peer_releases():
+                recv_router()
+                _send(sock, 2)
+                assert transport._router.poll(2000), "message never arrived"
+                listener.send_multipart([own_id, zmq_module._RELEASED])
+                assert conn._sockets.dealer.poll(2000), "notice never arrived"
+
+            with monkeypatch.context() as m:
+                m.setattr(transport, "_recv_router", recv_then_peer_releases)
+                transport.poll()
+            transport.poll()
+            assert not conn.alive
+            assert conn.recv() == [{"n": 2}]
+        finally:
+            transport.close()
+            ctx.destroy(linger=0)
+
+    def test_unknown_message_is_ignored(self):
+        """A later version may send more to this side's DEALER."""
+        from unittest.mock import MagicMock
+
+        transport, port = _make_transport()
+        ctx = zmq.Context()
+        _, dealer, listener = _fake_peer(ctx, port)
+        try:
+            sock = dealer(1)
+            _send(sock, 1)
+            conn = _wait_for_inbound(transport)[0]
+            assert _wait_for_messages(transport, conn, 1) == [{"n": 1}]
+            conn.send({"n": 0})
+            assert listener.poll(2000), "B's own connection to A never opened"
+            own_id, _ = listener.recv_multipart()
+
+            for unknown in ([b""], [b"new"], [zmq_module._RELEASED, b"new"]):
+                listener.send_multipart([own_id, *unknown])
+                assert conn._sockets.dealer.poll(2000), "message never arrived"
+                transport.poll()
+                assert conn.alive
+            _send(sock, 2)
+            assert _wait_for_messages(transport, conn, 1) == [{"n": 2}]
+
+            # One poll() finds a notice that is waiting behind an unknown message.
+            def recv_when_next_waits(flags):
+                frames = own.recv_multipart(flags)
+                assert frames == [zmq_module._RELEASED] or own.poll(2000), "no notice"
+                return frames
+
+            own = conn._sockets.dealer
+            conn._sockets.dealer = MagicMock(
+                wraps=own, recv_multipart=recv_when_next_waits
+            )
+            listener.send_multipart([own_id, b"new"])
+            listener.send_multipart([own_id, zmq_module._RELEASED])
+            assert own.poll(2000), "message never arrived"
+            transport.poll()
+            assert not conn.alive
+        finally:
+            transport.close()
+            ctx.destroy(linger=0)
+
+    def test_notice_does_not_end_the_peers_next_connection(self):
+        """The peer released a connection it never answered, then opened its own.
+
+        One poll() sees the notice and the new connection's first message.
+        """
+        transport, port = _make_transport()
+        ctx = zmq.Context()
+        peer_id, dealer, listener = _fake_peer(ctx, port)
+        try:
+            unanswered = transport.connect(peer_id)
+            unanswered.send({"n": 0})
+            assert listener.poll(2000), "the connection never opened"
+            own_id, _ = listener.recv_multipart()
+            listener.send_multipart([own_id, zmq_module._RELEASED])
+            assert unanswered._sockets.dealer.poll(2000), "notice never arrived"
+            opener = dealer(1)
+            _send(opener, 1)
+            assert transport._router.poll(2000), "message never arrived"
+
+            (conn,) = transport.poll()
+            assert not unanswered.alive
+            transport.poll()
+            assert conn.alive
+            assert conn.recv() == [{"n": 1}]
+        finally:
+            transport.close()
+            ctx.destroy(linger=0)
 
 
 class TestExpandedMonitorEvents:

@@ -1465,12 +1465,15 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         if not self.is_ready():
             self._control.close()
             return
-        self._drain_inflight_for_shutdown()
+        still = self._drain_inflight_for_shutdown()
         for session in self._sessions.values():
             # Orphan ctxs from close() are intentionally dropped: the manager
             # is being torn down, so there is no next serve_external_requests
             # to flush them and no TieringManager left to release.
             session.close()
+        if still:
+            # After close(), which must see that these WRITEs may still run.
+            self._data.cancel(still, mode="immediate")
         self._sessions.clear()
         self._kv_to_session.clear()
         self._fetching.clear()
@@ -1493,20 +1496,20 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         self._control.close()
         self._data.close()
 
-    def _drain_inflight_for_shutdown(self) -> None:
+    def _drain_inflight_for_shutdown(self) -> list[int]:
         """Best-effort drain of inflight transfers before closing _data.
 
         Collects inflight transfer_ids from each session, repeatedly calls
         _data.cancel(..., mode="wait") and _data.poll() so handles can
-        surface as done/failed. Unlike session._drain_abort, which never
-        force-releases, it falls back to mode="immediate" once
-        _SHUTDOWN_DRAIN_TIMEOUT_S elapses: the engine is exiting, and a
-        wedged peer must not hang shutdown.
+        surface as done/failed. Returns the transfers still inflight once
+        _SHUTDOWN_DRAIN_TIMEOUT_S elapses. Unlike session._drain_abort, which
+        never force-releases, the caller then does: the engine is exiting, and
+        a wedged peer must not hang shutdown.
         """
         ids = [tid for s in self._sessions.values() for tid in s.inflight_transfer_ids]
         ids.extend(self._retained)
         if not ids:
-            return
+            return ids
         deadline = time.monotonic() + _SHUTDOWN_DRAIN_TIMEOUT_S
         still: list[int] = ids
         while still and time.monotonic() < deadline:
@@ -1525,4 +1528,4 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 _SHUTDOWN_DRAIN_TIMEOUT_S,
                 len(still),
             )
-            self._data.cancel(still, mode="immediate")
+        return still
