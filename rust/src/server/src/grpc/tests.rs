@@ -40,7 +40,8 @@ use vllm_engine_core_client::mock_engine::{
 use vllm_engine_core_client::protocol::decode_value;
 use vllm_engine_core_client::protocol::dtype::TensorDtype;
 use vllm_engine_core_client::protocol::handshake::{
-    EngineCoreReadyResponse, KvEventsConfig, PrefixHashConfig,
+    EngineCoreReadyResponse, KvCacheGroupLayout, KvCacheGroupMetadata, KvCacheLayout,
+    KvEventsConfig, PrefixHashConfig,
 };
 use vllm_engine_core_client::protocol::kv_events::{
     BlockRemoved, BlockStored, ExternalBlockHash, ExtraKeyValue, KvCacheEvent, KvEventBatch,
@@ -3945,9 +3946,33 @@ async fn control_aggregates_multi_engine_capacity() {
         ready_1.data_parallel_rank = start_rank + 1;
         // Both engines hash blocks, but with different lookaheads.
         ready_1.prefix_hash_config = Some(PrefixHashConfig {
+            hash_algo: "sha256_cbor".into(),
             num_lookahead_tokens: 2,
             ..ready_0.prefix_hash_config.clone().expect("prefix hash config")
         });
+
+        for (ready, lookahead) in [(&mut ready_0, 1), (&mut ready_1, 2)] {
+            ready.kv_cache_groups.push(KvCacheGroupMetadata {
+                group_idx: 0,
+                kind: "sliding_window".into(),
+                block_size: 16,
+                sliding_window: Some(32),
+            });
+            ready.kv_cache_layout = Some(KvCacheLayout {
+                hash_block_size: 16,
+                hash_lookahead_tokens: lookahead,
+                scheduled_spec_tokens: 3,
+                partial_hash_hits: false,
+                prefix_caching_enabled: Some(ready.data_parallel_rank == start_rank),
+                groups: vec![KvCacheGroupLayout {
+                    window_reach: Some(33),
+                    draft_window: true,
+                    prefix_cacheable: false,
+                    prefix_replay_tokens: 32,
+                    states: vec![(Some("sparse".into()), "4".into())],
+                }],
+            });
+        }
 
         let listener_fd = |address: &str| {
             let path = address.strip_prefix("ipc://").expect("IPC test endpoint");
@@ -4007,6 +4032,28 @@ async fn control_aggregates_multi_engine_capacity() {
         assert_eq!(server.total_kv_blocks, 30);
         assert!(server.effective_attention_block_size.is_none());
         assert!(server.num_hash_lookahead_tokens.is_none());
+        // Cache layouts are available even without an event publisher.
+        assert_eq!(server.kv_cache_layouts.len(), 2);
+        for layout in &server.kv_cache_layouts {
+            assert_eq!(
+                layout.hash_lookahead_tokens,
+                layout.data_parallel_rank - start_rank + 1
+            );
+            assert_eq!(layout.scheduled_spec_tokens, 3);
+            let first = layout.data_parallel_rank == start_rank;
+            assert_eq!(layout.prefix_caching_enabled, Some(first));
+            assert_eq!(
+                layout.hash_algo.as_deref(),
+                Some(if first { "sha256" } else { "sha256_cbor" })
+            );
+            assert_eq!(layout.groups[0].window_reach, Some(33));
+            assert!(layout.groups[0].draft_window);
+            assert_eq!(layout.groups[0].prefix_cacheable, Some(false));
+            assert_eq!(layout.groups[0].prefix_replay_tokens, Some(32));
+            let state = &layout.groups[0].states[0];
+            assert_eq!(state.cache_role.as_deref(), Some("sparse"));
+            assert_eq!(state.tokens_per_state, "4");
+        }
         let rl = server.rl_capabilities.expect("RL capabilities");
         assert!(!rl.weight_transfer_enabled);
         assert!(rl.weight_transfer_backend.is_empty());

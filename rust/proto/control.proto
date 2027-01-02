@@ -70,6 +70,43 @@ message ServerInfo {
   optional uint64 effective_attention_block_size = 14;
   // Tokens after each block that its hash also covers; absent if engines don't hash or disagree.
   optional uint32 num_hash_lookahead_tokens = 15;
+  // One layout per local engine with a KV cache, independent of event publishing.
+  repeated KvCacheLayout kv_cache_layouts = 16;
+}
+
+message KvCacheLayout {
+  uint32 data_parallel_rank = 1;
+  repeated KvCacheGroup groups = 2;
+  uint32 hash_block_size = 3;
+  uint32 hash_lookahead_tokens = 4;
+  // Maximum drafts scheduled per request after applying the engine's draft policy.
+  uint32 scheduled_spec_tokens = 5;
+  bool partial_hash_hits = 6;
+  optional bool prefix_caching_enabled = 7;
+  // Connectors may require block hashes even when local prefix caching is off.
+  optional string hash_algo = 8;
+}
+
+message KvCacheGroup {
+  uint32 group_idx = 1;
+  string kind = 2;
+  uint32 block_size = 3;
+  optional uint32 sliding_window = 4;
+  // Past tokens retained, including any additional speculative reach.
+  optional uint32 window_reach = 5;
+  // Draft windows are anchored at the end of the request.
+  bool draft_window = 6;
+  // Group capability, independent of the server's prefix caching setting.
+  optional bool prefix_cacheable = 7;
+  optional uint32 prefix_replay_tokens = 8;
+  // Distinct role and ratio pairs for token-aligned states in this group.
+  repeated KvCacheState states = 9;
+}
+
+message KvCacheState {
+  optional string cache_role = 1;
+  // Exact positive integer or fraction, e.g. "4" or "1/2".
+  string tokens_per_state = 2;
 }
 
 message RlCapabilities {

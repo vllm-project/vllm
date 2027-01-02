@@ -587,6 +587,8 @@ class EngineCoreReadyResponse:
     kv_cache_size_tokens: int | None = None
     kv_cache_max_concurrency: float | None = None
     kv_events_config: KVEventsConfig | None = None
+    kv_cache_groups: list[dict] = field(default_factory=list)
+    kv_cache_layout: dict | None = None
     weight_transfer_backend: str | None = None
     enable_sleep_mode: bool = False
     supports_draft_weight_updates: bool = False
@@ -649,6 +651,29 @@ ready_response = EngineCoreReadyResponse(
         topic="kv",
         snapshot_endpoint="tcp://127.0.0.1:5559",
     ),
+    kv_cache_groups=[
+        {
+            "group_idx": 0,
+            "kind": "sliding_window",
+            "block_size": 16,
+            "sliding_window": 32,
+        }
+    ],
+    kv_cache_layout={
+        "hash_block_size": 16,
+        "hash_lookahead_tokens": 1,
+        "scheduled_spec_tokens": 0,
+        "partial_hash_hits": True,
+        "groups": [
+            {
+                "window_reach": 31,
+                "draft_window": True,
+                "prefix_cacheable": True,
+                "prefix_replay_tokens": 0,
+                "states": [(None, "1")],
+            }
+        ],
+    },
     vllm_config={
         "model_config": {"model": "test-model", "max_model_len": 32768},
         "cache_config": {"num_gpu_blocks": 1000, "gpu_memory_utilization": 0.9},

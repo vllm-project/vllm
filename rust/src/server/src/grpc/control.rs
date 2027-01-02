@@ -213,7 +213,7 @@ impl pb::control_server::Control for ControlServiceImpl {
         _request: Request<pb::GetServerInfoRequest>,
     ) -> Result<Response<pb::ServerInfo>, Status> {
         let ready = self.ready();
-        Ok(Response::new(pb::ServerInfo {
+        let mut info = pb::ServerInfo {
             engine_version: ready.vllm_version.clone(),
             api_version: GRPC_API_VERSION.to_string(),
             instance_id: ready.instance_id.clone(),
@@ -228,7 +228,20 @@ impl pb::control_server::Control for ControlServiceImpl {
             proto_version: pb::VERSION.to_string(),
             effective_attention_block_size: self.client().effective_attention_block_size(),
             num_hash_lookahead_tokens: self.client().num_hash_lookahead_tokens(),
-        }))
+            kv_cache_layouts: self
+                .client()
+                .ready_responses()
+                .into_iter()
+                .filter_map(kv_cache_layout)
+                .collect(),
+        };
+        // Keep the original server info readable within tonic's default receive limit.
+        use prost::Message as _;
+        const MAX_SIZE: usize = 4 * 1024 * 1024;
+        if info.encoded_len() > MAX_SIZE {
+            info.kv_cache_layouts.clear();
+        }
+        Ok(Response::new(info))
     }
 
     async fn get_model_info(
@@ -581,6 +594,46 @@ impl pb::control_server::Control for ControlServiceImpl {
             .map_err(|error| utility_status("stop_profile", error))?;
         Ok(Response::new(pb::StopProfileResponse {}))
     }
+}
+
+fn kv_cache_layout(engine: &EngineCoreReadyResponse) -> Option<pb::KvCacheLayout> {
+    let layout = engine.kv_cache_layout.as_ref()?;
+    if engine.kv_cache_groups.is_empty() || engine.kv_cache_groups.len() != layout.groups.len() {
+        return None;
+    }
+    let groups = engine
+        .kv_cache_groups
+        .iter()
+        .zip(&layout.groups)
+        .map(|(group, details)| pb::KvCacheGroup {
+            group_idx: group.group_idx,
+            kind: group.kind.clone(),
+            block_size: group.block_size,
+            sliding_window: group.sliding_window,
+            window_reach: details.window_reach,
+            draft_window: details.draft_window,
+            prefix_cacheable: Some(details.prefix_cacheable),
+            prefix_replay_tokens: Some(details.prefix_replay_tokens),
+            states: details
+                .states
+                .iter()
+                .map(|(role, ratio)| pb::KvCacheState {
+                    cache_role: role.clone(),
+                    tokens_per_state: ratio.clone(),
+                })
+                .collect(),
+        })
+        .collect();
+    Some(pb::KvCacheLayout {
+        data_parallel_rank: engine.data_parallel_rank,
+        groups,
+        hash_block_size: layout.hash_block_size,
+        hash_lookahead_tokens: layout.hash_lookahead_tokens,
+        scheduled_spec_tokens: layout.scheduled_spec_tokens,
+        partial_hash_hits: layout.partial_hash_hits,
+        prefix_caching_enabled: layout.prefix_caching_enabled,
+        hash_algo: engine.prefix_hash_config.as_ref().map(|config| config.hash_algo.clone()),
+    })
 }
 
 /// The engine's ZMQ publisher, and the `KvEvents` stream of this server when

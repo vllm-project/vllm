@@ -2,29 +2,43 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from copy import deepcopy
+from dataclasses import replace
+from fractions import Fraction
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from tests.v1.core.utils import new_kv_cache_group
+from tests.config_utils import create_test_vllm_config
+from tests.v1.core.utils import new_kv_cache_group, new_mla_spec
+from tests.v1.kv_connector.unit.utils import make_kv_cache_config, set_mtp_config
 from vllm.config import (
     CacheConfig,
     DeviceConfig,
     KVTransferConfig,
     ParallelConfig,
+    SpeculativeConfig,
     VllmConfig,
 )
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.engine.core import EngineCore
+from vllm.v1.engine.kv_cache_layout import get_kv_cache_layout
 from vllm.v1.executor.abstract import Executor
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     MambaSpec,
     MLAAttentionSpec,
+    SparseCacheRole,
 )
+from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.worker.worker_base import WorkerBase
 
 pytestmark = pytest.mark.cpu_test
@@ -150,3 +164,94 @@ def test_kv_cache_group_metadata_uses_effective_dcp_block_sizes() -> None:
     assert [item["block_size"] for item in metadata] == [
         manager.block_size for manager in managers
     ]
+
+
+@pytest.mark.parametrize(
+    "mode,lookahead,scheduled",
+    [
+        ("full", 0, 0),
+        ("no_apc", 0, 0),
+        ("window", 0, 0),
+        ("bounded", 0, 0),
+        ("rebuilt", 0, 0),
+        ("mixed", 0, 0),
+        ("draft", 0, 0),
+        ("ngram", 0, 3),
+        ("mtp", 3, 3),
+        ("skip", 1, 0),
+    ],
+)
+def test_kv_cache_layout_without_events(mode, lookahead, scheduled, request):
+    skip = mode == "skip"
+    window = mode in ("window", "draft", "bounded", "rebuilt")
+    transfer = None
+    if skip:
+        transfer = KVTransferConfig(
+            kv_connector="MooncakeConnector",
+            kv_role="kv_producer",
+        )
+    config = create_test_vllm_config(
+        kv_transfer_config=transfer,
+        cache_config=CacheConfig(block_size=16, enable_prefix_caching=mode != "no_apc"),
+    )
+    if mode == "ngram":
+        config.speculative_config = SpeculativeConfig(
+            model="ngram",
+            num_speculative_tokens=3,
+        )
+    elif mode in ("mtp", "skip"):
+        set_mtp_config(config, num_lookahead=lookahead)
+        if skip:
+            assert config.speculative_config is not None
+            config.speculative_config.num_speculative_tokens = 3
+            config.speculative_config.prefill_skip_draft_verification = True
+
+    kv = make_kv_cache_config(
+        16,
+        swa_enabled=window,
+        sw_size=32,
+        mamba_enabled=mode == "skip",
+        enable_prefix_caching=True,
+    )
+    if mode == "draft":
+        kv.kv_cache_groups[1].manager_config = DFlashSlidingWindowManager.config(
+            sliding_window=32
+        )
+    elif mode in ("bounded", "rebuilt"):
+        kv.kv_cache_groups[1].manager_config = SlidingWindowManager.config(
+            sliding_window=32,
+            bounded_replay=mode == "bounded",
+            rebuilt_by_replay=mode == "rebuilt",
+        )
+    elif mode == "mixed":
+        spec = new_mla_spec()
+        kv.kv_cache_groups[0].kv_cache_specs = {
+            role.value: replace(spec, cache_role=role, tokens_per_state=ratio)
+            for role, ratio in (
+                (SparseCacheRole.SPARSE, 4),
+                (SparseCacheRole.INDEXER, Fraction(1, 2)),
+            )
+        }
+    kv.hash_block_size = 16
+    config.cache_config.num_gpu_blocks = kv.num_blocks
+    scheduler = Scheduler(config, kv, StructuredOutputManager(config), block_size=16)
+    request.addfinalizer(scheduler.shutdown)
+
+    layout = get_kv_cache_layout(scheduler)
+    assert layout is not None
+    assert layout["prefix_caching_enabled"] == (mode != "no_apc")
+    assert layout["hash_block_size"] == 16
+    assert layout["hash_lookahead_tokens"] == lookahead
+    assert layout["scheduled_spec_tokens"] == scheduled
+    groups = layout["groups"]
+    assert groups[0]["prefix_cacheable"]
+    assert groups[0]["window_reach"] is None
+    if window:
+        assert groups[1]["window_reach"] == 31
+        assert groups[1]["draft_window"] == (mode == "draft")
+        assert groups[1]["prefix_cacheable"] == (mode not in ("bounded", "rebuilt"))
+        assert groups[1]["prefix_replay_tokens"] == (32 if mode == "bounded" else 0)
+    if mode == "mixed":
+        assert groups[0]["states"] == [("sparse", "4"), ("indexer", "1/2")]
+    else:
+        assert groups[0]["states"] == [(None, "1")]

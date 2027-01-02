@@ -64,6 +64,37 @@ pub struct PrefixHashConfig {
     pub num_lookahead_tokens: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KvCacheGroupMetadata {
+    pub group_idx: u32,
+    pub kind: String,
+    pub block_size: u32,
+    pub sliding_window: Option<u32>,
+}
+
+/// Effective layout parameters that supplement the scheduler's cache groups.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KvCacheLayout {
+    pub hash_block_size: u32,
+    pub hash_lookahead_tokens: u32,
+    pub scheduled_spec_tokens: u32,
+    pub partial_hash_hits: bool,
+    #[serde(default)]
+    pub prefix_caching_enabled: Option<bool>,
+    #[serde(default)]
+    pub groups: Vec<KvCacheGroupLayout>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KvCacheGroupLayout {
+    pub window_reach: Option<u32>,
+    pub draft_window: bool,
+    pub prefix_cacheable: bool,
+    pub prefix_replay_tokens: u32,
+    /// Distinct (cache role, exact tokens per state) pairs.
+    pub states: Vec<(Option<String>, String)>,
+}
+
 /// Post-initialization configuration sent from each engine on the input socket
 /// registration message, after the handshake completes.
 ///
@@ -122,6 +153,10 @@ pub struct EngineCoreReadyResponse {
     /// KV-event publisher configuration, if configured.
     #[serde(default)]
     pub kv_events_config: Option<KvEventsConfig>,
+    #[serde(default)]
+    pub kv_cache_groups: Vec<KvCacheGroupMetadata>,
+    #[serde(default)]
+    pub kv_cache_layout: Option<KvCacheLayout>,
     /// Configured RL weight-transfer backend, if weight transfer is enabled.
     #[serde(default)]
     pub weight_transfer_backend: Option<String>,

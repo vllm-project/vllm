@@ -211,6 +211,8 @@ class EngineCoreReadyResponse:
     # Pooling task the frontend serves by default (`get_pooling_task`), which
     # selects the `/v1/embeddings` handler, for the same frontends.
     pooling_task: PoolingTask | None = None
+    # Effective scheduling and lookup parameters for the cache groups.
+    kv_cache_layout: dict[str, Any] | None = None
 
 
 class EngineCoreRequest(
