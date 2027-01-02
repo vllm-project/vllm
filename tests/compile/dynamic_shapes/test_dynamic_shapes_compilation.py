@@ -48,6 +48,9 @@ def get_dynamic_shapes_test_cases():
     """Pairwise-cover compilation options and smoke-test model classes."""
     reference_model = "Qwen/Qwen3-0.6B"
     cases = [
+        DynamicShapesTestCase(
+            "TitanML/tiny-mixtral", DynamicShapesType.UNBACKED, True, False
+        ),
         DynamicShapesTestCase(reference_model, DynamicShapesType.BACKED, False, True),
         DynamicShapesTestCase(reference_model, DynamicShapesType.BACKED, True, False),
         DynamicShapesTestCase(
