@@ -1482,3 +1482,30 @@ def test_pcp_batch_invariance_across_request_positions(vllm_runner):
             actual = output[position].outputs[0]
             assert actual.token_ids == baseline.token_ids, f"position={position}"
             assert actual.logprobs == baseline.logprobs, f"position={position}"
+
+
+@skip_if_not_cuda_alike
+@pytest.mark.parametrize("executor", ["uni", "mp"])
+def test_triton_mla_prefix_caching_off_in_scheduler(executor: str):
+    """TRITON_MLA turns prefix caching off under batch invariance while the model
+    is built. With the "mp" executor the model is built in worker processes, as
+    with tensor_parallel_size > 1, and the scheduler must still see it off."""
+    llm = LLM(
+        model="deepseek-ai/DeepSeek-V2-Lite-Chat",
+        load_format="dummy",
+        hf_overrides={"num_hidden_layers": 1},
+        attention_config={"backend": "TRITON_MLA"},
+        enable_prefix_caching=True,
+        enforce_eager=True,
+        max_model_len=2048,
+        gpu_memory_utilization=0.4,
+        distributed_executor_backend=executor,
+    )
+    prompt = TokensPrompt(prompt_token_ids=list(range(1000, 1512)))
+    sp = SamplingParams(temperature=0.0, max_tokens=4)
+    try:
+        _, repeated = (llm.generate([prompt], sp, use_tqdm=False)[0] for _ in range(2))
+        assert repeated.num_cached_tokens == 0
+    finally:
+        with contextlib.suppress(Exception):
+            llm.llm_engine.engine_core.shutdown()
