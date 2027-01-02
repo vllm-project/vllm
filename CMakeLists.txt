@@ -144,7 +144,7 @@ define_extension_target(
   DESTINATION vllm
   NO_TORCH
   LANGUAGE CXX
-  SOURCES csrc/fs_io.cpp
+  SOURCES csrc/fs_io.cpp csrc/ple_aio.cpp
   USE_SABI 3.11
   WITH_SOABI)
 
