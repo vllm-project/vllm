@@ -108,7 +108,10 @@ class SchedulerConfig:
     Ignored when chunked prefill is disabled.
 
     The cap is not applied when the request is the only one in the batch,
-    since there is no other request for it to starve."""
+    since there is no other request for it to starve. On a single-stage
+    engine, schedule-ahead waits for an uncapped chunk scheduled under this
+    exemption, so the cap re-engages right behind the in-flight chunk when
+    another request arrives. Multi-stage engines keep schedule-ahead."""
 
     enable_prefill_progress: bool = False
     """Report per-request prefill progress to the frontend, so a router can
