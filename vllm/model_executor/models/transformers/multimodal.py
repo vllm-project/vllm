@@ -718,15 +718,23 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
 
         return owned
 
-    def _get_slice_dim(self, data: Any, total_rows: int) -> int:
+    def _get_slice_dim(
+        self, hf_inputs: "BatchFeature", data: torch.Tensor, total_rows: int
+    ) -> int:
         """Which dimension of a field holds the rows belonging to each item.
 
         Some processors (e.g., Idefics3) return image fields with a leading batch
-        dimension, putting the rows one dimension further in.
+        dimension, putting the rows one dimension further in. In other fields that
+        dimension holds padded patches (LLaVA-NeXT), channels or features (e.g.,
+        Molmo2's grids).
         """
-        if not isinstance(data, torch.Tensor) or data.ndim < 2:
-            return 0
-        if data.shape[0] != total_rows and data.shape[1] == total_rows:
+        pixels = hf_inputs.get("pixel_values")
+        is_nested = (
+            isinstance(pixels, torch.Tensor)
+            and pixels.ndim > 4  # (batch, rows, channels, height, width)
+            and data.shape[:2] == pixels.shape[:2]
+        )
+        if is_nested and data.shape[0] != total_rows and data.shape[1] == total_rows:
             return 1
         return 0
 
@@ -849,29 +857,32 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             sizes = torch.as_tensor(hf_inputs["num_local_patches"])
 
         total = int(sizes.sum())
-        dim = self._get_slice_dim(data, total)
-        if modality != "video":
-            return MultiModalFieldConfig.flat_from_sizes(modality, sizes, dim=dim)
-
+        dim = self._get_slice_dim(hf_inputs, data, total)
         rows = data.shape[dim]
-        if rows == len(sizes):
-            return MultiModalFieldConfig.batched("video")
+        # Rows matching both items and patches: flat for images, whose rows can sit
+        # in dimension 1, batched for videos
+        if rows == len(sizes) and (modality == "video" or rows != total):
+            return MultiModalFieldConfig.batched(modality)
         if rows == total:
-            return MultiModalFieldConfig.flat_from_sizes("video", sizes, dim=dim)
-        num_frames = hf_inputs.get("num_frames_per_video")
+            return MultiModalFieldConfig.flat_from_sizes(modality, sizes, dim=dim)
+        num_frames = hf_inputs.get(f"num_frames_per_{modality}")
         if num_frames is not None and rows == int(num_frames.sum()):
-            return MultiModalFieldConfig.flat_from_sizes("video", num_frames, dim=dim)
-        # VideoLLaMA3's compression mask has one row per token the processor counts
-        num_video_tokens = hf_inputs["num_video_tokens"]
-        if rows == int(num_video_tokens.sum()):
+            return MultiModalFieldConfig.flat_from_sizes(modality, num_frames, dim=dim)
+        # Molmo2's token pooling and VideoLLaMA3's compression mask have one row per
+        # token the processor counts
+        num_tokens = hf_inputs[f"num_{modality}_tokens"]
+        if rows == int(num_tokens.sum()):
+            return MultiModalFieldConfig.flat_from_sizes(modality, num_tokens, dim=dim)
+        # A lone item owns every row (Molmo2 takes one video per prompt)
+        if len(sizes) == 1:
             return MultiModalFieldConfig.flat_from_sizes(
-                "video", num_video_tokens, dim=dim
+                modality, torch.tensor([rows]), dim=dim
             )
         # NOTE: Any other layout would need a per-model guess, which we'd like to avoid
         raise ValueError(
             f"{type(self.info.get_hf_processor()).__name__} returned {rows} row(s) of "
-            f"`{key}` for {len(sizes)} video(s) with {total} patch(es), so the rows "
-            "cannot be attributed to a video."
+            f"`{key}` for {len(sizes)} {modality}(s) with {total} patch(es), so the "
+            "rows cannot be attributed to an item."
         )
 
     def _postprocess_prompt(self, prompt: list[int]) -> list[int]:
@@ -1072,7 +1083,7 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         image_data = hf_inputs.get("pixel_values", hf_inputs.get("image_patches"))
         if isinstance(image_data, torch.Tensor):
             total = int(num_patches.sum())
-            rows = image_data.shape[self._get_slice_dim(image_data, total)]
+            rows = image_data.shape[self._get_slice_dim(hf_inputs, image_data, total)]
             if rows != total:
                 raise ValueError(
                     f"{type(self.info.get_hf_processor()).__name__} returned "
@@ -1198,8 +1209,10 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         if load_audio_from_video:
             hf_inputs["use_audio_in_video"] = torch.tensor(True)
 
-        # Drop the inputs the model would reject
+        # Drop the per-prompt token types and labels, which no item owns
+        hf_inputs.pop("labels", None)
         hf_inputs.pop("mm_token_type_ids", None)
+        hf_inputs.pop("moe_mm_token_type_ids", None)
         hf_inputs.pop("token_type_ids", None)
 
         offsets = hf_inputs.pop("text_replacement_offsets", None)
@@ -1271,6 +1284,8 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
 
 class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
     def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
+        if vllm_config.model_config.hf_config.model_type == "molmo2":
+            self.check_version("5.25.0", "Molmo2")
         # Skip SupportsMRoPE.__init__ and call the next class in MRO
         super(SupportsMRoPE, self).__init__(vllm_config=vllm_config, prefix=prefix)
         self._init_deepstack(vllm_config)

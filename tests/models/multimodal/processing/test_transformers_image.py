@@ -312,30 +312,82 @@ def test_image_rows_counted_with_request_kwargs():
     assert rows == [5, 3]
 
 
-def test_nested_image_fields_split_per_image():
-    """Idefics3 returns image fields with a leading batch dimension, putting the rows
-    belonging to each image one dimension further in. Slicing the batch dimension
-    instead handed the first image every row and the second an empty tensor."""
-    model_id = "HuggingFaceTB/SmolVLM-256M-Instruct"
+@pytest.mark.parametrize(
+    ("model_id", "image_sizes", "shapes"),
+    [
+        # Idefics3 nests the rows of each image under a batch dimension
+        (
+            "HuggingFaceTB/SmolVLM-256M-Instruct",
+            [(100, 120), (130, 100)],
+            {"pixel_values": [(1, 17, 3, 512, 512), (1, 17, 3, 512, 512)]},
+        ),
+        # Granite Docling nests a 2-D mask of its tiles
+        pytest.param(
+            "ibm-granite/granite-docling-v2-500m",
+            [(640, 480), (64, 64)],
+            {"pixel_attention_mask": [(1, 13), (1, 1)]},
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.23.0"),
+                reason="Granite Docling needs Transformers 5.23",
+            ),
+        ),
+        # Molmo2: one grid per image and one pooling row per image token, beside a
+        # row per crop. Two two-crop images make the grids' 4 columns match 4 crops
+        pytest.param(
+            "allenai/Molmo2-8B",
+            [(100, 120), (130, 100)],
+            {
+                "image_grids": [(4,), (4,)],
+                "image_token_pooling": [(392, 4), (392, 4)],
+            },
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.20.0"),
+                reason="Molmo2 needs Transformers 5.20",
+            ),
+        ),
+        # One merge size per image
+        (
+            "vllm/VideoLLaMA3-2B-Image-HF",
+            [(640, 480), (64, 64)],
+            {"image_merge_sizes": [(), ()]},
+        ),
+        # One target size per slice of a lone image
+        (
+            "hf-internal-testing/tiny-processor-minicpmv4_6",
+            [(640, 480)],
+            {"target_sizes": [(3, 2)]},
+        ),
+        # Per-prompt fields belong to no image: PaliGemma's labels, ERNIE 4.5 VL MoE's
+        # token types
+        (
+            "google/paligemma-3b-mix-224",
+            [(640, 480), (64, 64)],
+            {"pixel_values": [(1, 3, 224, 224), (1, 3, 224, 224)]},
+        ),
+        (
+            "hf-internal-testing/tiny-processor-ernie4_5_vl_moe",
+            [(640, 480), (64, 64)],
+            {"pixel_values": [(192, 48), (196, 48)]},
+        ),
+    ],
+)
+def test_per_image_rows_stay_with_their_image(model_id, image_sizes, shapes):
     mm_processor = MULTIMODAL_REGISTRY.create_processor(
         ModelConfig(model=model_id, model_impl="transformers")
     )
     image = ImageAsset("cherry_blossom").pil_image
+    images = [image.resize(size) for size in image_sizes]
     result = mm_processor(
-        prompt="<image> and <image>",
-        mm_items=mm_processor.info.parse_mm_data({"image": [image, image]}),
+        prompt=mm_processor.dummy_inputs.get_dummy_text({"image": len(images)}),
+        mm_items=mm_processor.info.parse_mm_data({"image": images}),
         hf_processor_mm_kwargs={},
     )
 
-    items = result["mm_kwargs"]["image"]
-    assert len(items) == 2
-    for item in items:
-        assert item is not None
-        pixel_values = item["pixel_values"].data
-        num_image_patches = item["num_image_patches"].data
-        assert isinstance(pixel_values, torch.Tensor)
-        assert isinstance(num_image_patches, torch.Tensor)
-        assert pixel_values.shape[1] == int(num_image_patches)
+    items = result["mm_kwargs"].require_data()["image"]
+    assert {
+        key: [tuple(torch.as_tensor(item[key].data).shape) for item in items]
+        for key in shapes
+    } == shapes
 
 
 @pytest.mark.parametrize(
