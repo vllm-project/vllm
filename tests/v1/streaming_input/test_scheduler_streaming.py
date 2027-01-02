@@ -57,6 +57,7 @@ class DummyRequest(Request):
         prompt_token_ids=None,
         mm_features: list[MultiModalFeatureSpec] | None = None,
         max_tokens: int | None = 16,
+        arrival_time: float | None = None,
     ):
         super().__init__(
             request_id=request_id,
@@ -65,13 +66,28 @@ class DummyRequest(Request):
                 stop_token_ids=[STOP_TOKEN], max_tokens=max_tokens
             ),
             pooling_params=None,
+            arrival_time=arrival_time,
             mm_features=mm_features,
             resumable=resumable,
         )
 
 
-def create_scheduler(max_model_len: int = 1024) -> Scheduler:
+def create_scheduler(
+    max_model_len: int = 1024,
+    scheduling_policy: str = "fcfs",
+    max_num_seqs: int | None = None,
+    max_num_batched_tokens: int | None = None,
+    enable_logging_iteration_details: bool = False,
+) -> Scheduler:
     vllm_config = VllmConfig(device_config=DeviceConfig("cpu"))
+    vllm_config.scheduler_config.policy = scheduling_policy
+    if max_num_seqs is not None:
+        vllm_config.scheduler_config.max_num_seqs = max_num_seqs
+    if max_num_batched_tokens is not None:
+        vllm_config.scheduler_config.max_num_batched_tokens = max_num_batched_tokens
+    vllm_config.observability_config.enable_logging_iteration_details = (
+        enable_logging_iteration_details
+    )
     vllm_config.model_config = MagicMock()
     vllm_config.model_config.skip_tokenizer_init = True
     vllm_config.model_config.is_multimodal_model = False
@@ -719,6 +735,119 @@ class TestStreamingScheduler(unittest.TestCase):
             cached_state_cycle1["prompt_token_ids"]
             is not cached_state_cycle3["prompt_token_ids"]
         ), "Cached states from different cycles should be independent objects."
+
+    def test_streaming_resume_reorders_priority_queue_and_clears_deferred(self):
+        """Resuming parked streaming sessions updates arrival_time, so they must
+        be re-enqueued to preserve PriorityRequestQueue heap order and cleared
+        from deferred_waiting."""
+        scheduler = create_scheduler(
+            scheduling_policy="priority",
+            max_num_seqs=2,
+            max_num_batched_tokens=4,
+            enable_logging_iteration_details=True,
+        )
+        s1 = DummyRequest("s1", prompt_token_ids=[1, 2], arrival_time=1.0)
+        s2 = DummyRequest("s2", prompt_token_ids=[3, 4], arrival_time=2.0)
+        scheduler.add_request(s1)
+        scheduler.add_request(s2)
+
+        turn1 = scheduler.schedule()
+        scheduler.update_from_output(
+            turn1,
+            ModelRunnerOutput(
+                req_ids=["s1", "s2"],
+                sampled_token_ids=[[STOP_TOKEN], [STOP_TOKEN]],
+                logprobs=None,
+                prompt_logprobs_dict={},
+                pooler_output=[],
+            ),
+        )
+        assert s1.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+        assert s2.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+        assert scheduler.deferred_waiting == {s1, s2}
+
+        # Resume s1 with a later arrival_time than s2's next turn.
+        scheduler.add_request(
+            DummyRequest("s1", prompt_token_ids=[10, 11, 12, 13], arrival_time=10.0)
+        )
+        scheduler.add_request(
+            DummyRequest("s2", prompt_token_ids=[20, 21, 22, 23], arrival_time=5.0)
+        )
+
+        assert not scheduler.deferred_waiting
+        stats = scheduler.make_stats()
+        assert stats is not None
+        assert stats.num_waiting_reqs == 2
+        assert stats.num_skipped_waiting_reqs == 0
+        assert stats.queued_workload is not None
+        assert stats.queued_workload.num_prefill_requests == 2
+        assert stats.queued_workload.sum_prefill_tokens == 12
+        assert scheduler.kv_holding_waiting.peek_request() is s2
+
+        # Budget fits only one 4-token continuation; s2 (earlier arrival_time)
+        # must run first, and s1 remaining unscheduled marks capacity-bound.
+        turn2 = scheduler.schedule()
+        assert list(turn2.num_scheduled_tokens) == ["s2"]
+        assert scheduler.prefill_capacity_bound
+
+    def test_streaming_resume_reorders_fcfs_queue(self):
+        """Resuming a parked session under FCFS re-enqueues it in turn-arrival
+        order and clears deferred_waiting."""
+        scheduler = create_scheduler(
+            scheduling_policy="fcfs",
+            max_num_seqs=2,
+            max_num_batched_tokens=4,
+        )
+        s1 = DummyRequest("s1", prompt_token_ids=[1, 2])
+        s2 = DummyRequest("s2", prompt_token_ids=[3, 4])
+        scheduler.add_request(s1)
+        scheduler.add_request(s2)
+
+        turn1 = scheduler.schedule()
+        scheduler.update_from_output(
+            turn1,
+            ModelRunnerOutput(
+                req_ids=["s1", "s2"],
+                sampled_token_ids=[[STOP_TOKEN], [STOP_TOKEN]],
+                logprobs=None,
+                prompt_logprobs_dict={},
+                pooler_output=[],
+            ),
+        )
+
+        # s2 resumes before s1.
+        scheduler.add_request(DummyRequest("s2", prompt_token_ids=[20, 21, 22, 23]))
+        scheduler.add_request(DummyRequest("s1", prompt_token_ids=[10, 11, 12, 13]))
+
+        assert not scheduler.deferred_waiting
+        turn2 = scheduler.schedule()
+        assert list(turn2.num_scheduled_tokens) == ["s2"]
+        assert scheduler.prefill_capacity_bound
+
+    def test_streaming_overflow_update_keeps_session_deferred(self):
+        """A dropped overflow update leaves the parked session deferred and
+        unchanged in its queue."""
+        scheduler = create_scheduler(max_model_len=8, scheduling_policy="priority")
+        s1 = DummyRequest("s1", prompt_token_ids=[1, 2, 3], arrival_time=1.0)
+        scheduler.add_request(s1)
+
+        turn1 = scheduler.schedule()
+        scheduler.update_from_output(turn1, _model_output("s1", [STOP_TOKEN]))
+        assert scheduler.deferred_waiting == {s1}
+
+        # (4 - 1) + 5 + 1 = 9 > max_model_len=8 -> dropped.
+        scheduler.add_request(
+            DummyRequest("s1", prompt_token_ids=[10, 11, 12, 13, 14], arrival_time=99.0)
+        )
+
+        assert s1.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+        assert s1.arrival_time == 1.0
+        assert scheduler.deferred_waiting == {s1}
+        assert s1 in scheduler.kv_holding_waiting
+        stats = scheduler.make_stats()
+        assert stats is not None
+        assert stats.num_waiting_reqs == 0
+        assert stats.num_skipped_waiting_reqs == 1
 
 
 def _model_output(request_id: str, token_ids: list[int]) -> ModelRunnerOutput:
