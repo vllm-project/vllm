@@ -162,30 +162,40 @@ class KimiMLP(nn.Module):
 
 
 class KimiRoutedInputLinear(ReplicatedLinear):
-    """Distribute large prefill projections over identical TP/DCP groups."""
+    """Distribute large prefill projections over the TP8 ranks (TP or DCP group)."""
 
-    # Measured crossover on MI355X: smaller batches lose to gather overhead.
     min_sharded_tokens = 8192
     _token_group = None
 
     def enable_token_sharding(self) -> None:
-        from vllm.platforms.rocm import on_gfx950
+        """Shard on gfx942/gfx950 at TP8, over the TP group or an identical DCP8."""
+        from vllm.platforms.rocm import on_gfx942, on_gfx950
 
         config = get_current_vllm_config()
         parallel = config.parallel_config
+        dcp_size = parallel.decode_context_parallel_size
         if (
-            not on_gfx950()
+            not (on_gfx942() or on_gfx950())
             or config.lora_config is not None
             or parallel.use_ubatching
             or parallel.tensor_parallel_size != 8
-            or parallel.decode_context_parallel_size != 8
+            or dcp_size not in (1, 8)
             or self.input_size != 7168
             or self.output_size != 3584
         ):
             return
-        tp, dcp = get_tp_group(), get_dcp_group()
-        if tp.ranks == dcp.ranks and tp.rank_in_group == dcp.rank_in_group:
+        tp = get_tp_group()
+        if dcp_size == 1:
+            self._token_group = tp
+        else:
+            dcp = get_dcp_group()
+            if tp.ranks != dcp.ranks or tp.rank_in_group != dcp.rank_in_group:
+                return
             self._token_group = dcp
+        # From these sizes (measured on MI355X and MI325X) the gather costs less
+        # than the GEMM work it saves. Both are above the default ROCm CUDA graph
+        # capture sizes (at most 512 tokens), so captured batches stay replicated.
+        self.min_sharded_tokens = 8192 if on_gfx950() else 2048
 
     def forward(self, x: torch.Tensor):
         group = self._token_group
