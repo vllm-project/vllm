@@ -10,7 +10,7 @@ import numpy as np
 import regex as re
 import torch
 import torch.nn as nn
-from transformers import AutoProcessor, BatchFeature
+from transformers import BatchFeature
 
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.linear import (
@@ -70,6 +70,9 @@ from vllm.multimodal.processing.processor import (
     PlaceholderFeaturesInfo,
 )
 from vllm.sequence import IntermediateTensors
+from vllm.transformers_utils.processors.bailing_moe_v3_vl import (
+    BailingMM2Processor,
+)
 
 from .model import BailingMoeV3ForCausalLM
 
@@ -148,9 +151,8 @@ class BailingMoeV3VLProcessingInfo(Qwen2VLProcessingInfo):
     def get_hf_config(self):
         return self.ctx.get_hf_config()
 
-    def get_hf_processor(self, **kwargs: object) -> AutoProcessor:
-        # The checkpoint supplies its processor through trust_remote_code.
-        return self.ctx.get_hf_processor(**kwargs)
+    def get_hf_processor(self, **kwargs: object) -> BailingMM2Processor:
+        return self.ctx.get_hf_processor(BailingMM2Processor, **kwargs)
 
     def get_data_parser(self):
         return Qwen2VLMultiModalDataParser(
@@ -199,8 +201,8 @@ class BailingMoeV3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen2VLProcessin
         processor = self.info.get_hf_processor(**hf_kwargs)
         image_processor = processor.image_processor
 
-        # Call the image processor directly because the remote processor's
-        # `__call__` is incompatible with Transformers v5.23.
+        # Call the image processor directly so vLLM keeps control over video
+        # frame metadata and timestamp expansion.
         result = BatchFeature()
         if images := hf_data.get("images"):
             merged_kwargs = self.info._merge_and_resolve_mm_processor_kwargs(hf_kwargs)

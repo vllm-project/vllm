@@ -2,12 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Bailing prompt expansion tests without downloading a checkpoint."""
 
+import json
+
 import numpy as np
 import pytest
 import torch
 from PIL import Image
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers
-from transformers import TokenizersBackend
+from transformers import AutoTokenizer, TokenizersBackend
 
 from vllm.config import ModelConfig
 from vllm.models.bailing_v3.common.multimodal import (
@@ -34,12 +36,12 @@ from vllm.multimodal.parse import (
 from vllm.multimodal.processing.context import InputProcessingContext
 from vllm.multimodal.processing.inputs import ProcessorInputs
 from vllm.transformers_utils.configs.bailing_moe_v3_vl import BailingMoeV3VLConfig
+from vllm.transformers_utils.processor import get_processor
 
 pytestmark = pytest.mark.cpu_test
 
 
-@pytest.fixture
-def processor(tmp_path):
+def _make_bailing_tokenizer() -> TokenizersBackend:
     vocab = {
         token: index
         for index, token in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))
@@ -51,7 +53,7 @@ def processor(tmp_path):
         add_prefix_space=False, use_regex=False
     )
     backend.decoder = decoders.ByteLevel()
-    tokenizer = TokenizersBackend(
+    return TokenizersBackend(
         tokenizer_object=backend,
         additional_special_tokens=[
             "<|vision_start|>",
@@ -63,6 +65,11 @@ def processor(tmp_path):
         ],
         clean_up_tokenization_spaces=False,
     )
+
+
+@pytest.fixture
+def processor(tmp_path):
+    tokenizer = _make_bailing_tokenizer()
     BailingMoeV3VLConfig().save_pretrained(tmp_path)
     model_config = ModelConfig(
         model=str(tmp_path),
@@ -304,3 +311,92 @@ def test_video_timestamp_metadata_changes_cache_key(processor):
         inputs = ProcessorInputs(prompt=[], mm_data_items=items)
         hashes.append(inputs.get_mm_hashes("bailing", "sha256")["video"][0])
     assert hashes[0] != hashes[1]
+
+
+def test_published_processor_config_loads_without_remote_code(tmp_path):
+    model_path = tmp_path / "model"
+    model_path.mkdir()
+    tokenizer = _make_bailing_tokenizer()
+    tokenizer.save_pretrained(model_path)
+    BailingMoeV3VLConfig().save_pretrained(model_path)
+    (model_path / "preprocessor_config.json").write_text(
+        json.dumps(
+            {
+                "auto_map": {
+                    "AutoImageProcessor": (
+                        "image_processing_bailingmm2.BailingMM2ImageProcessor"
+                    ),
+                    "AutoProcessor": "processing_bailingmm2.BailingMM2Processor",
+                },
+                "processor_class": "BailingMM2Processor",
+                "image_processor_type": "BailingMM2ImageProcessor",
+                "min_pixels": 4096,
+                "max_pixels": 4194304,
+                "patch_size": 16,
+                "temporal_patch_size": 2,
+                "merge_size": 2,
+                "use_interleaved_frame_timestamp": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=False)
+    model_config = ModelConfig(
+        str(model_path),
+        dtype="float32",
+        max_model_len=128,
+        skip_tokenizer_init=True,
+        enable_mm_embeds=True,
+        limit_mm_per_prompt={"image": 1, "video": 1},
+    )
+    context = InputProcessingContext(model_config, tokenizer)
+    info = BailingMoeV3VLProcessingInfo(context)
+    hf_processor = info.get_hf_processor()
+    assert type(hf_processor).__name__ == "BailingMM2Processor"
+    assert (
+        type(hf_processor).__module__
+        == "vllm.transformers_utils.processors.bailing_moe_v3_vl"
+    )
+    assert hf_processor.image_processor.use_interleaved_frame_timestamp
+
+    mm_processor = BailingMoeV3VLMultiModalProcessor(
+        info, BailingMoeV3VLDummyInputsBuilder(info)
+    )
+    image_result = mm_processor._apply_hf_processor_main(
+        info.parse_mm_data({"image": [Image.new("RGB", (64, 64), "red")]}),
+        {},
+    )
+    assert image_result["image_grid_thw"].tolist() == [[1, 4, 4]]
+    assert image_result["pixel_values"].shape == (16, 1536)
+
+    frames = np.zeros((4, 64, 64, 3), dtype=np.uint8)
+    video_result = mm_processor._apply_hf_processor_main(
+        info.parse_mm_data(
+            {
+                "video": [
+                    (
+                        frames,
+                        {"fps": 2.0, "frames_indices": [0, 1, 2, 3]},
+                    )
+                ]
+            }
+        ),
+        {},
+    )
+    assert video_result["video_grid_thw"].tolist() == [[2, 4, 4]]
+    assert video_result["pixel_values_videos"].shape == (32, 1536)
+    video_prompt = tokenizer.decode(video_result["video_prompt_ids"][0])
+    assert "<0.2 seconds>" in video_prompt
+    assert "<1.2 seconds>" in video_prompt
+
+    auto_processor = get_processor(model_path, trust_remote_code=False)
+    assert type(auto_processor).__name__ == "BailingMM2Processor"
+    image_call = auto_processor(
+        text="<|vision_start|><|image_pad|><|vision_end|>",
+        images=[Image.new("RGB", (64, 64), "red")],
+        padding=False,
+        return_tensors="pt",
+    )
+    assert image_call["image_grid_thw"].tolist() == [[1, 4, 4]]
+    assert image_call["pixel_values"].shape == (16, 1536)

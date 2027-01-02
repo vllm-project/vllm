@@ -11,6 +11,8 @@ import importlib
 
 __all__ = [
     "BagelProcessor",
+    "BailingMM2ImageProcessor",
+    "BailingMM2Processor",
     "CohereASRProcessor",
     "DeepseekVLV2Processor",
     "FireRedASR2Processor",
@@ -51,6 +53,8 @@ __all__ = [
 
 _CLASS_TO_MODULE: dict[str, str] = {
     "BagelProcessor": "vllm.transformers_utils.processors.bagel",
+    "BailingMM2ImageProcessor": "vllm.transformers_utils.processors.bailing_moe_v3_vl",
+    "BailingMM2Processor": "vllm.transformers_utils.processors.bailing_moe_v3_vl",
     "CohereASRProcessor": "vllm.transformers_utils.processors.cohere_asr",
     "DeepseekVLV2Processor": "vllm.transformers_utils.processors.deepseek_vl2",
     "FireRedASR2Processor": "vllm.transformers_utils.processors.fireredasr2",
