@@ -8,13 +8,11 @@ import pytest
 import torch
 
 import vllm._custom_ops as ops
+from tests.kernels.quant_utils import native_per_token_group_quant_int8
 from tests.kernels.utils import fp8_allclose, fp8_ulp_distance, opcheck
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
-)
-from vllm.model_executor.layers.quantization.utils.int8_utils import (
-    per_token_group_quant_int8,
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
@@ -167,8 +165,8 @@ def ref_dynamic_per_token_or_block_quant(
             )
         else:
             assert quant_dtype == torch.int8
-            torch_out, scales = per_token_group_quant_int8(
-                torch_out, group_size=group_size[1]
+            torch_out, scales = native_per_token_group_quant_int8(
+                torch_out, group_size[1]
             )
     else:
         if quant_dtype == current_platform.fp8_dtype():
