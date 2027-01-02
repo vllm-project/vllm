@@ -864,11 +864,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.compilation_config.cudagraph_mode,
                 piecewise_capture_available=piecewise_capture_available,
             )
+        cudagraph_kv_cache_config = self.kv_cache_config
+        if (
+            extensible
+            and not self.cache_config.uses_measured_kv_cache_sizing
+            and self.cache_config.num_gpu_blocks is not None
+        ):
+            cudagraph_kv_cache_config = replace(
+                self.kv_cache_config, num_blocks=self.cache_config.num_gpu_blocks
+            )
         cudagraph_mode = self.compilation_config.resolve_cudagraph_mode_and_sizes(
             attn_cg_support.min_cg_support,
             attn_cg_support.min_cg_attn_backend,
             self.decode_query_len,
-            kv_cache_config=self.kv_cache_config,
+            kv_cache_config=cudagraph_kv_cache_config,
             max_num_reqs=self.max_num_reqs,
             is_profiling=is_profiling,
             piecewise_capture_available=piecewise_capture_available,
@@ -953,7 +962,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
             # AuxOutput connector requires resolved kv_cache_config.
-            if (connector := attach_aux_output_connector(self)) is not None:
+            if (
+                connector := attach_aux_output_connector(self)
+            ) is not None and not extensible:
                 connector.initialize_output_storage(kv_cache_config)
 
     def _init_kv_zero_meta(self) -> None:
@@ -1231,8 +1242,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     @torch.inference_mode()
     def profile_cudagraph_memory(self) -> int:
         """Estimate the GPU memory required to capture CUDA graphs."""
-        if self.cache_config.enable_extensible_kv_cache:
-            # The extensible KV cache measures the capture footprint after warmup.
+        if self.cache_config.uses_measured_kv_cache_sizing:
+            # Post-warmup measured sizing measures capture after warmup.
             return 0
         # Runs before the KV cache exists, outside compile_or_warm_up_model.
         with self.eplb.suppress():

@@ -431,7 +431,12 @@ class TritonAttentionImpl(AttentionImpl):
 
         Scale shape: `(num_blocks, block_size, num_kv_heads)`
         """
-        if self._k_scale_cache is not None:
+        if (
+            self._k_scale_cache is not None
+            and self._k_scale_cache.shape[0] == kv_cache.shape[0]
+            and self._k_scale_cache.untyped_storage().data_ptr()
+            == kv_cache.untyped_storage().data_ptr()
+        ):
             return
         from vllm.utils.torch_utils import get_dtype_size
 

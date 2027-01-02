@@ -224,9 +224,25 @@ class Platform:
     @classmethod
     def get_vmm_driver_cls(cls) -> str | None:
         """Return the fully qualified `VmmDriver` class name for this platform,
-        or None if VMM is not supported. Platforms returning a driver class must
-        expose `set_per_process_memory_fraction` on their torch device module."""
+        or None if VMM is not supported. Platforms returning a driver class may
+        also override `set_device_memory_fraction` when their torch device
+        module does not expose `set_per_process_memory_fraction`."""
         return None
+
+    @classmethod
+    def set_device_memory_fraction(
+        cls, fraction: float, device: torch.device | None = None
+    ) -> None:
+        """Cap what torch's caching allocator reserves on `device` to
+        `fraction` of total device memory (`1.0` lifts the cap).
+
+        Out-of-tree platforms whose device module uses a different API can
+        override this hook alongside `get_vmm_driver_cls()`.
+        """
+        # torch.accelerator has no per-process memory fraction.
+        torch.get_device_module(device).set_per_process_memory_fraction(
+            fraction, device
+        )
 
     def is_rocm(self) -> bool:
         return self._enum == PlatformEnum.ROCM

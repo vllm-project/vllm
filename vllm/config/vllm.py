@@ -3727,16 +3727,6 @@ class VllmConfig:
         unsupported = None
         if current_platform.get_vmm_driver_cls() is None:
             unsupported = "the current platform does not provide a VMM driver"
-        elif cache_config.kv_cache_memory_bytes is not None:
-            unsupported = (
-                "it sizes the KV cache from measured memory, which "
-                "kv_cache_memory_bytes overrides"
-            )
-        elif cache_config.num_gpu_blocks_override is not None:
-            unsupported = (
-                "it sizes the KV cache from measured memory, which "
-                "num_gpu_blocks_override overrides"
-            )
         elif cache_config.kv_cache_host_pinned:
             unsupported = (
                 "kv_cache_host_pinned backs its KV cache with registered host memory"

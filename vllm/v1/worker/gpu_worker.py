@@ -6,7 +6,7 @@ import copy
 import gc
 import os
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from datetime import timedelta
@@ -104,7 +104,11 @@ from vllm.triton_utils import HAS_TRITON
 from vllm.utils.extensible_tensor import granule_size
 from vllm.utils.flashinfer import warn_if_flashinfer_kernels_missing
 from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
-from vllm.utils.gpu_sync_debug import enable_gpu_sync_check, with_gpu_sync_check
+from vllm.utils.gpu_sync_debug import (
+    enable_gpu_sync_check,
+    gpu_sync_allowed,
+    with_gpu_sync_check,
+)
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import (
     MemoryProfilingResult,
@@ -184,6 +188,17 @@ def _num_workspace_lanes(vllm_config: VllmConfig) -> int:
     return (
         2 if spec_config is not None and spec_config.uses_separate_workspace_lane else 1
     )
+
+
+def _max_kv_view_byte_span(caches: Sequence[torch.Tensor]) -> int:
+    """Largest byte span addressed by any KV cache tensor view."""
+    max_span = 0
+    for region in caches:
+        if region.numel() == 0:
+            continue
+        last = sum((n - 1) * s for n, s in zip(region.shape, region.stride()))
+        max_span = max(max_span, (last + 1) * region.element_size())
+    return max_span
 
 
 def maybe_rocm_profiling_fallback(profile_result: MemoryProfilingResult) -> int | None:
@@ -852,12 +867,34 @@ class Worker(WorkerBase):
 
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
             # still need a profile run which compiles the model for
-            # max_num_batched_tokens
-            with set_current_vllm_config(self.vllm_config):
-                self.model_runner.profile_run(
-                    randomize_inputs=self.randomize_dummy_inputs
+            # max_num_batched_tokens; track its transient activation peak when
+            # the extensible cache is active so `reserved_headroom_bytes` stays
+            # populated even when `enforce_eager` disables `warmup_kernels`.
+            tracker = (
+                PeakTracker(self.device)
+                if getattr(self.cache_config, "enable_extensible_kv_cache", False)
+                and hasattr(self, "device")
+                else None
+            )
+            peak_token = (
+                active_peak_tracker.set(tracker) if tracker is not None else None
+            )
+            try:
+                with set_current_vllm_config(self.vllm_config):
+                    self.model_runner.profile_run(
+                        randomize_inputs=self.randomize_dummy_inputs
+                    )
+                    self._reserve_dbo_workspaces()
+            finally:
+                if peak_token is not None:
+                    active_peak_tracker.reset(peak_token)
+            if tracker is not None:
+                torch.accelerator.synchronize()
+                stats = torch.accelerator.memory_stats(self.device)
+                self.peak_activation_memory = max(
+                    tracker.peak() - stats.get("allocated_bytes.all.current", 0),
+                    current_platform.kv_cache_transient_reserve_bytes(self.vllm_config),
                 )
-                self._reserve_dbo_workspaces()
 
             msg = (
                 f"Initial free memory {format_gib(self.init_snapshot.free_memory)} "
@@ -910,7 +947,11 @@ class Worker(WorkerBase):
         may_capture_graphs = (
             current_platform.is_cuda_alike() or current_platform.is_xpu()
         )
-        if may_capture_graphs and envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS:
+        if (
+            may_capture_graphs
+            and envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS
+            and self.cache_config.num_gpu_blocks_override is None
+        ):
             cudagraph_memory_estimate = self.model_runner.profile_cudagraph_memory()
 
         init_free_memory = self.init_snapshot.free_memory
@@ -934,8 +975,8 @@ class Worker(WorkerBase):
                 profile_result.total_consumed + profile_result.transient_peak_headroom
             )
 
-        if not self.cache_config.enable_extensible_kv_cache:
-            # The extensible KV cache measures the serving growth after warmup.
+        if not self.cache_config.uses_measured_kv_cache_sizing:
+            # Post-warmup measured sizing measures serving growth directly.
             floor = current_platform.kv_cache_transient_reserve_bytes(self.vllm_config)
             shortfall = floor - profile_result.transient_peak_headroom
             if shortfall > 0:
@@ -1002,9 +1043,10 @@ class Worker(WorkerBase):
         elif (
             may_capture_graphs
             and not envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS
-            and not self.cache_config.enable_extensible_kv_cache
+            and not self.cache_config.uses_measured_kv_cache_sizing
+            and self.cache_config.num_gpu_blocks_override is None
         ):
-            # The extensible KV cache measures the capture footprint after
+            # Post-warmup measured sizing measures the capture footprint after
             # warmup, so the disabled estimate loses nothing there.
             logger.warning(
                 "CUDA graph memory profiling is disabled "
@@ -1068,9 +1110,10 @@ class Worker(WorkerBase):
     @instrument(span_name="Allocate KV cache")
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Allocate GPU KV cache with the specified kv_cache_config."""
+        planned_num_blocks = kv_cache_config.num_blocks
         # Update local config with adjusted num blocks after profiling,
         # so that it's available to the warmup stage.
-        self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
+        self.cache_config.num_gpu_blocks = planned_num_blocks
 
         # Adopt the engine core's layout and prefix-cache granularity; workers
         # spawned after resolution (e.g. elastic EP scale-up) only see them
@@ -1089,11 +1132,26 @@ class Worker(WorkerBase):
         # related to kv cache connector (e.g. kv cache sharing layers).
         allocation_context = self._maybe_get_memory_pool_context(tag="kv_cache")
         if self.cache_config.enable_extensible_kv_cache:
+            init_snapshot = getattr(self, "init_snapshot", None)
+            if init_snapshot is not None:
+                weights_bytes = max(
+                    int(getattr(self.model_runner, "model_memory_usage", 0)), 0
+                ) + getattr(
+                    getattr(self, "_external_weight_charges", None),
+                    "current_bytes",
+                    0,
+                )
+                max_kv_bytes: int | None = max(
+                    int(init_snapshot.total_memory) - weights_bytes, 0
+                )
+            else:
+                max_kv_bytes = None
             kv_cache_config = pad_kv_cache_segments(
                 kv_cache_config,
                 self.cache_config.get_resolved_kv_cache_layout(),
                 granule_size(torch.accelerator.current_device_index()),
                 registers_memory=registers_kv_cache_memory(self.vllm_config),
+                max_kv_bytes=max_kv_bytes,
             )
             # The connector is created in `extend_kv_cache`, once the
             # memory it registers is final.
@@ -1128,10 +1186,21 @@ class Worker(WorkerBase):
                 kv_cache.reserved_headroom_bytes = getattr(
                     self, "peak_activation_memory", 0
                 )
-                # Every rank must warm up the same shapes.
-                kv_cache.warmup_committable_blocks = _min_across_ranks(
-                    kv_cache.committable_blocks()
-                )
+                # Every rank must warm up the same shapes, and warmup must not
+                # exceed an explicit utilization or manual KV cache budget.
+                if self.cache_config.uses_measured_kv_cache_sizing:
+                    init_free = getattr(self, "init_free_memory", None)
+                    requested = getattr(self, "requested_memory", None)
+                    if init_free is not None and requested is not None:
+                        committable = kv_cache.committable_blocks(
+                            init_free_memory=int(init_free),
+                            requested_memory=int(requested),
+                        )
+                    else:
+                        committable = kv_cache.committable_blocks()
+                else:
+                    committable = min(kv_cache.committable_blocks(), planned_num_blocks)
+                kv_cache.warmup_committable_blocks = _min_across_ranks(committable)
             else:
                 self.model_runner.initialize_kv_cache(
                     kv_cache_config, kv_cache_allocation_context=allocation_context
@@ -1176,12 +1245,43 @@ class Worker(WorkerBase):
 
     def extend_kv_cache(self, num_blocks: int) -> None:
         """Commit the final size of an extensible KV cache."""
+        prev_max_span = _max_kv_view_byte_span(self.model_runner.kv_caches)
         extend_kv_cache(self.model_runner, self._kv_cache_config, num_blocks)
         self.cache_config.num_gpu_blocks = num_blocks
+        new_max_span = _max_kv_view_byte_span(self.model_runner.kv_caches)
+        if (
+            current_platform.is_rocm()
+            and self.vllm_config.kernel_config.enable_jit_warmup
+            and prev_max_span > (1 << 31)
+            and 0 < new_max_span <= (1 << 31) + (1 << 20)
+        ):
+            # ROCm Triton specializes kernels on `ptr_range() <= 2 GiB`. When
+            # committing shrinks per-layer views across that boundary, warm the
+            # 32-bit buffer-addressing variants before activating `jit_monitor`.
+            self.model_runner.kv_connector.set_disabled(True)
+            try:
+                with (
+                    self.model_runner.eplb.suppress(),
+                    preserve_serving_state(self.model_runner),
+                    gpu_sync_allowed(),
+                ):
+                    warmup_kernels(
+                        self.model_runner, self.execute_model, self.sample_tokens
+                    )
+            finally:
+                self.model_runner.kv_connector.set_disabled(False)
+            kv_cache = self.model_runner.extensible_kv_cache
+            if kv_cache is not None:
+                for i, stride in enumerate(kv_cache.segment_strides):
+                    kv_cache.buffer.segment_view(i)[:stride].zero_()
+            set_random_seed(
+                self.model_config.seed, self.parallel_config.data_parallel_index
+            )
         if getattr(self.model_runner, "adaptive_verification", None) is not None:
             # Capture profiled step costs with only a block or two committed,
             # so their KV reads hit L2; profile again against the final cache.
             self.model_runner.profile_adaptive_verification()
+        self._maybe_activate_jit_monitor()
 
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
@@ -1190,6 +1290,7 @@ class Worker(WorkerBase):
             return self._compile_or_warm_up_model()
 
     def _compile_or_warm_up_model(self) -> CompilationTimes:
+        uses_measured_sizing = self.cache_config.uses_measured_kv_cache_sizing
         if self.cache_config.enable_extensible_kv_cache:
             # Track the transient peak of the warmup steps themselves; they
             # reach shapes (spec-decode drafts, encoder batches) profiling
@@ -1243,15 +1344,16 @@ class Worker(WorkerBase):
         # cuda graph capture.
         kernel_warmup(self)
 
-        # An extensible KV cache is sized from the peak of these full-batch
-        # steps, so they also run when JIT warmup is off (enforce_eager).
-        if (
-            self.vllm_config.kernel_config.enable_jit_warmup
-            or self.cache_config.enable_extensible_kv_cache
-        ):
+        # An extensible KV cache sized from measured memory needs the peak of
+        # these full-batch steps, so they also run when JIT warmup is off
+        # (enforce_eager).
+        ran_warmup_kernels = (
+            self.vllm_config.kernel_config.enable_jit_warmup or uses_measured_sizing
+        )
+        if ran_warmup_kernels:
             # A workspace resize after capture frees what the graphs point at.
             warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
-        if self.cache_config.enable_extensible_kv_cache:
+        if uses_measured_sizing:
             kv_cache = self.model_runner.extensible_kv_cache
             assert kv_cache is not None
             # The blocks warmup_kernels committed hold garbage and can take
@@ -1271,6 +1373,16 @@ class Worker(WorkerBase):
             # Sliding-window attention loads the null block under mask, where a
             # NaN would still propagate: remap it to drop the steps' KV.
             kv_cache.release_physical()
+            kv_cache.recommit()
+        elif self.cache_config.enable_extensible_kv_cache:
+            kv_cache = self.model_runner.extensible_kv_cache
+            assert kv_cache is not None
+            kv_cache.record_transient_peak()
+            active_peak_tracker.reset(peak_tracker_token)
+            # Drop any blocks warmup committed and remap a clean null block
+            # before CUDA graph capture.
+            kv_cache.release_physical()
+            kv_cache.num_committed_blocks = kv_cache.min_committed_blocks
             kv_cache.recommit()
 
         cuda_graph_memory_bytes = 0
@@ -1406,7 +1518,10 @@ class Worker(WorkerBase):
 
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.
-        self._maybe_activate_jit_monitor()
+        # Under the extensible KV cache, `extend_kv_cache()` still runs
+        # post-capture startup steps and activates monitoring when done.
+        if not self.cache_config.enable_extensible_kv_cache:
+            self._maybe_activate_jit_monitor()
 
         # Unfreeze and run GC (also frees cyclic garbage objects since init_device),
         # then refreeze so that GC won't scan static objects (model weights, KV caches,
@@ -1420,7 +1535,7 @@ class Worker(WorkerBase):
         enable_gpu_sync_check()
 
         num_kv_blocks = None
-        if self.cache_config.enable_extensible_kv_cache:
+        if uses_measured_sizing:
             kv_cache = self.model_runner.extensible_kv_cache
             assert kv_cache is not None
             # Every rank must size the KV cache identically.

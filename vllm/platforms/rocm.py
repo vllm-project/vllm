@@ -1259,6 +1259,19 @@ class RocmPlatform(Platform):
         return super().free_device_memory(device) if free is None else free
 
     @classmethod
+    def set_device_memory_fraction(
+        cls, fraction: float, device: torch.device | None = None
+    ) -> None:
+        """Cap torch's caching allocator on ROCm and enable expandable segments
+        while capped so free memory can be released in 20 MiB chunks."""
+        from vllm.device_allocator.alloc_conf import (
+            set_expandable_segments_unless_env_set,
+        )
+
+        super().set_device_memory_fraction(fraction, device)
+        set_expandable_segments_unless_env_set(fraction < 1.0)
+
+    @classmethod
     def get_device_communicator_cls(cls) -> str:
         return (
             "vllm.distributed.device_communicators.cuda_communicator.CudaCommunicator"  # noqa

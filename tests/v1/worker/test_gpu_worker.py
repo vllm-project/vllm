@@ -441,9 +441,11 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
         randomize_dummy_inputs=False,
         cache_config=SimpleNamespace(
             kv_cache_memory_bytes=None,
+            num_gpu_blocks_override=None,
             gpu_memory_utilization=0.9,
             resolved_gpu_memory_utilization=0.9,
             enable_extensible_kv_cache=extensible,
+            uses_measured_kv_cache_sizing=extensible,
         ),
         model_config=SimpleNamespace(multimodal_config=None),
         parallel_config=SimpleNamespace(),
@@ -766,7 +768,9 @@ def test_every_pp_rank_runs_a_forward_before_the_sync_check(
             kernel_config=SimpleNamespace(enable_jit_warmup=False),
         ),
         cache_config=SimpleNamespace(
-            enable_extensible_kv_cache=False, kv_cache_memory_bytes=None
+            enable_extensible_kv_cache=False,
+            kv_cache_memory_bytes=None,
+            uses_measured_kv_cache_sizing=False,
         ),
         model_config=SimpleNamespace(enforce_eager=True, seed=0),
         parallel_config=SimpleNamespace(data_parallel_index=0),
@@ -848,6 +852,7 @@ def test_extensible_init_defers_the_connector(monkeypatch: pytest.MonkeyPatch):
     worker = SimpleNamespace(
         cache_config=SimpleNamespace(
             enable_extensible_kv_cache=True,
+            uses_measured_kv_cache_sizing=True,
             # Block-outermost layouts are not padded, so the config is kept as is.
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLNHC,
         ),
@@ -862,6 +867,11 @@ def test_extensible_init_defers_the_connector(monkeypatch: pytest.MonkeyPatch):
     assert runner.extensible_kv_cache.warmup_committable_blocks == 40
     assert log == ["initialize_kv_cache"]
     assert worker._kv_cache_config is kv_cache_config
+
+    # Under manual sizing, warmup commits at most the planned startup blocks.
+    worker.cache_config.uses_measured_kv_cache_sizing = False
+    Worker.initialize_from_config(worker, kv_cache_config)
+    assert runner.extensible_kv_cache.warmup_committable_blocks == 6
 
 
 @pytest.mark.parametrize(
@@ -1013,6 +1023,7 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
         ),
         kv_cache_config=SimpleNamespace(
             num_blocks=4,
+            has_mamba_layers=False,
             kv_cache_tensors=[
                 SimpleNamespace(host_resident=True, layers=["host"]),
                 SimpleNamespace(host_resident=False, layers=["device"]),

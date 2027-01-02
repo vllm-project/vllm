@@ -2594,6 +2594,29 @@ def test_finalize_extensible_kv_cache_keeps_measured_count():
     assert config.num_blocks == 997
     assert vllm_config.cache_config.num_gpu_blocks == 997
 
+    # Post-warmup measurements are bounded by each worker's decoupled VA
+    # ceiling rather than the pre-warmup estimate, while manual sizing (no
+    # worker measurements) keeps the planned `num_blocks`.
+    config_exceeding = _single_stage_config(vllm_config, groups, capacity)
+    exceeding_pre_warmup = [CompilationTimes(0.0, 0.0, num_kv_blocks=1200)]
+    assert (
+        kv_cache_planning.finalize_extensible_kv_cache(
+            vllm_config, config_exceeding, exceeding_pre_warmup
+        )
+        == 1200
+    )
+    assert config_exceeding.num_blocks == 1200
+
+    config_manual = _single_stage_config(vllm_config, groups, 64)
+    manual_sizing = [CompilationTimes(0.0, 0.0, num_kv_blocks=None)]
+    assert (
+        kv_cache_planning.finalize_extensible_kv_cache(
+            vllm_config, config_manual, manual_sizing
+        )
+        == 64
+    )
+    assert config_manual.num_blocks == 64
+
 
 def test_finalize_extensible_kv_cache_refits_auto_max_model_len():
     """With `--max-model-len auto`, the context length fitted to the reserved
@@ -2670,3 +2693,54 @@ def test_finalize_extensible_kv_cache_auto_max_model_len_no_room():
     measured = [CompilationTimes(0.0, 0.0, num_kv_blocks=1)]
     with pytest.raises(ValueError, match="gpu_memory_utilization"):
         kv_cache_planning.finalize_extensible_kv_cache(vllm_config, config, measured)
+
+
+@pytest.mark.parametrize(
+    ("override", "expected_flag"),
+    [
+        (dict(kv_cache_memory_bytes=16 << 20), "kv_cache_memory_bytes"),
+        (dict(num_gpu_blocks_override=3), "num_gpu_blocks_override"),
+    ],
+)
+def test_more_kv_cache_memory_hint_respects_manual_sizing(
+    override, expected_flag, monkeypatch, caplog_vllm
+):
+    """Manual sizing errors point to the manual override instead of claiming
+    the extensible KV cache already consumes all remaining device memory."""
+    from tests.config_utils import create_test_vllm_config
+
+    vllm_config = create_test_vllm_config(
+        model_config_kwargs={"max_model_len": 64},
+        cache_config=CacheConfig(enable_extensible_kv_cache=True, **override),
+    )
+    hint = kv_cache_planning._more_kv_cache_memory_hint(vllm_config)
+    assert expected_flag in hint
+    assert "already takes all device memory" not in hint
+
+    # Short auto-fitted context length warnings also point to the manual knob.
+    spec = new_kv_cache_spec()
+    fitted = spec.block_size * 2
+    monkeypatch.setattr(kv_cache_planning, "AUTO_FIT_SHORT_MAX_MODEL_LEN", fitted + 1)
+    model_config = ModelConfig(max_model_len=spec.block_size * 16)
+    model_config.original_max_model_len = -1
+    auto_vllm_config = VllmConfig(
+        model_config=model_config,
+        cache_config=CacheConfig(enable_extensible_kv_cache=True, **override),
+    )
+    auto_vllm_config.cache_config.kv_cache_layout = "LBNHC"
+    groups = [new_kv_cache_group(["layer.0"], spec)]
+    caplog_vllm.clear()
+    scheduler_config, _ = kv_cache_planning.plan_kv_cache(
+        auto_vllm_config,
+        [{"layer.0": full_layer(spec)}],
+        [3 * spec.page_size_bytes],
+        groups,
+    )
+    assert scheduler_config.num_blocks == 3
+    assert auto_vllm_config.model_config.max_model_len == fitted
+    records = [
+        r for r in caplog_vllm.records if "auto reduced max_model_len" in r.getMessage()
+    ]
+    assert len(records) == 1
+    assert records[0].levelname == "WARNING"
+    assert f"Increase `{expected_flag}`" in records[0].getMessage()

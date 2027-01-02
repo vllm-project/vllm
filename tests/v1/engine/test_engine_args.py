@@ -275,10 +275,12 @@ def test_extensible_kv_cache_defaults():
         UsageContext.OPENAI_API_SERVER
     )
     assert config.cache_config.enable_extensible_kv_cache
+    assert config.cache_config.uses_measured_kv_cache_sizing
     assert config.cache_config.gpu_memory_utilization is None
     assert config.cache_config.resolved_gpu_memory_utilization == 1.0
 
     config.cache_config.enable_extensible_kv_cache = False
+    assert not config.cache_config.uses_measured_kv_cache_sizing
     assert config.cache_config.resolved_gpu_memory_utilization == 0.92
 
     config = EngineArgs(
@@ -290,37 +292,45 @@ def test_extensible_kv_cache_defaults():
         model="facebook/opt-125m", gpu_memory_utilization=0.5
     ).create_engine_config(UsageContext.OPENAI_API_SERVER)
     assert config.cache_config.enable_extensible_kv_cache
+    assert config.cache_config.uses_measured_kv_cache_sizing
     assert config.cache_config.resolved_gpu_memory_utilization == 0.5
     config.cache_config.enable_extensible_kv_cache = False
     assert config.cache_config.resolved_gpu_memory_utilization == 0.5
 
-    # Manual KV sizing leaves the feature off by default but rejects an
-    # explicit request.
+    # Manual KV sizing keeps the extensible KV cache on by default (reserving
+    # device-wide VA space while committing the manual target) without running
+    # post-warmup measured sizing, so unset utilization keeps the 0.92 default.
     config = EngineArgs(
         model="facebook/opt-125m", kv_cache_memory_bytes=1 << 30
     ).create_engine_config(UsageContext.OPENAI_API_SERVER)
-    assert not config.cache_config.enable_extensible_kv_cache
+    assert config.cache_config.enable_extensible_kv_cache
+    assert not config.cache_config.uses_measured_kv_cache_sizing
     assert config.cache_config.resolved_gpu_memory_utilization == 0.92
     config = EngineArgs(
         model="facebook/opt-125m", num_gpu_blocks_override=64
     ).create_engine_config(UsageContext.OPENAI_API_SERVER)
-    assert not config.cache_config.enable_extensible_kv_cache
+    assert config.cache_config.enable_extensible_kv_cache
+    assert not config.cache_config.uses_measured_kv_cache_sizing
+    assert config.cache_config.resolved_gpu_memory_utilization == 0.92
 
 
+@pytest.mark.parametrize("requested", [None, True, False])
 @pytest.mark.parametrize(
     "manual_size",
     [dict(kv_cache_memory_bytes=1 << 30), dict(num_gpu_blocks_override=64)],
 )
 @requires_vmm_device
-def test_extensible_kv_cache_rejects_manual_kv_cache_size(manual_size):
-    """Measured sizing and a manual size conflict: silently clamping the manual
-    one would misreport the cache, so an explicit request is an error."""
-    (arg_name,) = manual_size
-    engine_args = EngineArgs(
-        model="facebook/opt-125m", enable_extensible_kv_cache=True, **manual_size
-    )
-    with pytest.raises(ValueError, match=arg_name):
-        engine_args.create_engine_config(UsageContext.OPENAI_API_SERVER)
+def test_extensible_kv_cache_accepts_manual_kv_cache_size(requested, manual_size):
+    """Manual KV cache sizing decouples initial commit target from VA ceiling,
+    so both default and explicit `enable_extensible_kv_cache` are accepted."""
+    config = EngineArgs(
+        model="facebook/opt-125m",
+        enable_extensible_kv_cache=requested,
+        **manual_size,
+    ).create_engine_config(UsageContext.OPENAI_API_SERVER)
+    expected = requested is not False
+    assert config.cache_config.enable_extensible_kv_cache is expected
+    assert not config.cache_config.uses_measured_kv_cache_sizing
 
 
 _EXPORTS_FD_CONNECTOR = {
@@ -593,7 +603,6 @@ def test_lmcache_mp_connector_without_hook_uses_legacy_ipc(
 def _nixl_config_for_extensible_kv_cache(
     monkeypatch, *, rocm, requested, imex_channel, transfer=None, xpu=False
 ):
-
     import vllm.platforms
 
     if transfer is None:
@@ -761,13 +770,16 @@ def test_extensible_kv_cache_off_with_lmcache_mp(monkeypatch, multi, requested):
 @pytest.mark.parametrize(
     "kwargs, match",
     [
-        (dict(kv_cache_memory_bytes=1 << 30), "kv_cache_memory_bytes"),
+        (dict(kv_cache_host_pinned=True), "kv_cache_host_pinned"),
         (dict(enable_extensible_kv_cache=False), "it is disabled"),
     ],
 )
-def test_posix_fd_importer_needs_the_extensible_kv_cache(kwargs, match):
+def test_posix_fd_importer_needs_the_extensible_kv_cache(monkeypatch, kwargs, match):
     """Only the extensible KV cache is exportable as POSIX file descriptors:
-    without it the connector's import would fail later, less clearly."""
+    without it the connector's import would fail later, less clearly. Manual
+    KV sizing keeps the extensible cache enabled and is accepted."""
+    if kwargs.get("kv_cache_host_pinned"):
+        monkeypatch.setattr(current_platform, "is_integrated_gpu", lambda *a: True)
     engine_args = EngineArgs(
         model="facebook/opt-125m",
         kv_transfer_config=KVTransferConfig(**_EXPORTS_FD_CONNECTOR),
@@ -775,6 +787,13 @@ def test_posix_fd_importer_needs_the_extensible_kv_cache(kwargs, match):
     )
     with pytest.raises(ValueError, match=match):
         engine_args.create_engine_config(UsageContext.OPENAI_API_SERVER)
+
+    config = EngineArgs(
+        model="facebook/opt-125m",
+        kv_transfer_config=KVTransferConfig(**_EXPORTS_FD_CONNECTOR),
+        kv_cache_memory_bytes=1 << 30,
+    ).create_engine_config(UsageContext.OPENAI_API_SERVER)
+    assert config.cache_config.enable_extensible_kv_cache
 
 
 def test_posix_fd_importer_keeps_the_extensible_kv_cache_next_to_nixl(

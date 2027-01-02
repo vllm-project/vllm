@@ -14,14 +14,6 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from vllm.config.kv_transfer import KVCacheAccess
-from vllm.device_allocator.alloc_conf import (
-    EXPANDABLE_SEGMENTS,
-    alloc_conf_from_env,
-    current_alloc_conf,
-    expandable_segments_enabled,
-    set_alloc_conf,
-    with_conf_flag,
-)
 from vllm.distributed.kv_transfer import (
     ensure_kv_transfer_initialized,
     get_kv_transfer_group,
@@ -35,7 +27,6 @@ from vllm.utils.extensible_tensor import ExtensibleTensor
 from vllm.utils.math_utils import round_up
 from vllm.utils.mem_utils import (
     active_peak_tracker,
-    device_memory_info,
     format_gib,
 )
 from vllm.utils.vmm_driver import (
@@ -124,6 +115,7 @@ class ExtensibleKVCache:
             kv_cache_config, layout
         )
         self.bytes_per_block = sum(self.segment_strides)
+        self.max_kv_bytes = self.capacity_blocks * self.bytes_per_block
         self.num_committed_blocks = 0
         # Memory to keep free while committing before the final sizing, e.g.
         # the profiled activation peak the warmup steps are about to hit.
@@ -276,15 +268,20 @@ class ExtensibleKVCache:
         )
         return stats
 
-    def committable_blocks(self) -> int:
+    def committable_blocks(
+        self,
+        *,
+        init_free_memory: int | None = None,
+        requested_memory: int | None = None,
+    ) -> int:
         """Blocks that can be committed now without eating into the headroom.
 
         Bounds what warmup may commit: free memory plus the committed prefix,
         less the sizing margin and the larger of reserved_headroom_bytes and
-        a share of the headroom, never below what is already committed nor
-        above the capacity.
+        a share of the headroom (and within `requested_memory` when given),
+        never below what is already committed nor above the capacity.
         """
-        free_memory, _ = device_memory_info(self.buffer.device)
+        free_memory = current_platform.free_device_memory(self.buffer.device)
         headroom = free_memory + self.physical_bytes
         reserve = max(
             self.reserved_headroom_bytes,
@@ -294,6 +291,9 @@ class ExtensibleKVCache:
             KV_CACHE_MARGIN_FLOOR_BYTES, int(reserve * KV_CACHE_MARGIN_FRACTION)
         )
         budget = headroom - margin - reserve
+        if init_free_memory is not None and requested_memory is not None:
+            non_kv_used = init_free_memory - free_memory - self.physical_bytes
+            budget = min(budget, requested_memory - non_kv_used - reserve)
         return max(self.blocks_within(budget), self.num_committed_blocks)
 
     @property
@@ -386,35 +386,14 @@ class ExtensibleKVCache:
     def set_torch_memory_limit(self, num_bytes: int | None) -> None:
         """Cap what torch's caching allocator reserves on this device, or lift
         the cap (None). At the cap it releases cached segments before growing,
-        rather than taking memory other allocations need.
-
-        On ROCm, torch allocates from expandable segments while capped, whose
-        free memory it can release in 20 MiB chunks. Otherwise a small tensor
-        placed in a cached block keeps the rest of the block reserved, and a
-        larger request fails at the cap with that memory free. An
-        `expandable_segments` setting in the environment is left alone.
+        rather than taking memory other allocations need. Platform-specific
+        allocator adjustments are handled by
+        `Platform.set_device_memory_fraction()`.
         """
         self.torch_memory_limit = num_bytes
         total = torch.accelerator.get_memory_info(self.buffer.device)[1]
         fraction = 1.0 if num_bytes is None else min(num_bytes / total, 1.0)
-        # torch.accelerator has no per-process memory fraction.
-        torch.get_device_module(self.buffer.device).set_per_process_memory_fraction(
-            fraction, self.buffer.device
-        )
-        if current_platform.is_rocm():
-            self._set_expandable_segments(num_bytes is not None)
-
-    @staticmethod
-    def _set_expandable_segments(enabled: bool) -> None:
-        if EXPANDABLE_SEGMENTS in alloc_conf_from_env():
-            return
-        if expandable_segments_enabled() is (not enabled):
-            if not enabled:
-                # Torch does not reuse cached expandable blocks once it is off.
-                torch.accelerator.empty_cache()
-            set_alloc_conf(
-                with_conf_flag(current_alloc_conf(), EXPANDABLE_SEGMENTS, enabled)
-            )
+        current_platform.set_device_memory_fraction(fraction, self.buffer.device)
 
     def free(self) -> None:
         # The process may start another engine, which must not inherit the cap.
@@ -456,31 +435,92 @@ def pad_kv_cache_segments(
     granule: int,
     *,
     registers_memory: bool = False,
+    max_kv_bytes: int | None = None,
 ) -> KVCacheConfig:
-    """Start every layer's region on a granule.
+    """Reserve address space up to `max_kv_bytes` and align layer segments.
 
-    Committing the null block then backs each layer's first granule, which
-    TMA gathers with out-of-bounds indices touch beyond the rows they address.
-    It also lets a defragmenting commit of any block count back each segment
-    with one physical chunk, as RDMA registration (registers_memory) requires.
+    When `max_kv_bytes` is set, expands the device pool's virtual-address
+    capacity to `max(num_blocks, max_kv_bytes // bytes_per_block)` so later
+    commits can grow past the initial startup block count without moving the
+    base pointer or recapturing CUDA graphs. Host-resident pools stay as
+    planned.
+
+    For block-compact layer-outermost layouts, starts every layer's region on a
+    granule. Committing the null block then backs each layer's first granule,
+    which TMA gathers with out-of-bounds indices touch beyond the rows they
+    address. It also lets a defragmenting commit of any block count back each
+    segment with one physical chunk, as RDMA registration (registers_memory)
+    requires.
 
     Only address space grows: commits already map whole granules per segment.
-    Block-outermost layouts (one segment at offset 0, see `allocate`) are
-    returned as is, and so are other layouts that are not block-compact, unless
-    registers_memory.
     """
-    if layout.is_block_outermost:
+    if layout.is_block_outermost and max_kv_bytes is None:
         return kv_cache_config
-    if not layout.is_block_compact:
+    if not layout.is_block_compact and max_kv_bytes is None:
         assert not registers_memory, f"{layout.name} has no per-layer segments."
         return kv_cache_config
+    device_tensors = [
+        tensor
+        for tensor in kv_cache_config.kv_cache_tensors
+        if not tensor.host_resident
+    ]
+    if not device_tensors:
+        return kv_cache_config
     num_blocks = kv_cache_config.num_blocks
-    tensors = kv_cache_config.kv_cache_tensors
-    assert all(t.layer_stride == num_blocks * t.block_stride for t in tensors)
+    if num_blocks <= 0:
+        raise ValueError(f"Invalid KV cache capacity {num_blocks}.")
+    sizes = {tensor.size for tensor in device_tensors}
+    assert len(sizes) == 1, "KV cache tensors must share one backing allocation."
+    raw_size = sizes.pop()
+    assert raw_size % num_blocks == 0
+    bytes_per_block = raw_size // num_blocks
+    capacity_blocks = num_blocks
+    if max_kv_bytes is not None and bytes_per_block > 0:
+        # Block IDs live in int32 block tables.
+        capacity_blocks = max(
+            num_blocks, min(max_kv_bytes // bytes_per_block, (1 << 31) - 1)
+        )
+
+    if layout.is_block_outermost:
+        if capacity_blocks == num_blocks:
+            return kv_cache_config
+        new_size = capacity_blocks * bytes_per_block
+        padded = copy.copy(kv_cache_config)
+        padded.num_blocks = capacity_blocks
+        padded.kv_cache_tensors = [
+            tensor if tensor.host_resident else replace(tensor, size=new_size)
+            for tensor in kv_cache_config.kv_cache_tensors
+        ]
+        return padded
+
+    if not layout.is_block_compact:
+        assert not registers_memory, f"{layout.name} has no per-layer segments."
+        if capacity_blocks == num_blocks:
+            return kv_cache_config
+        padded = copy.copy(kv_cache_config)
+        padded.num_blocks = capacity_blocks
+        padded.kv_cache_tensors = [
+            tensor
+            if tensor.host_resident
+            else replace(
+                tensor,
+                size=(tensor.size // num_blocks) * capacity_blocks,
+                offset=(tensor.offset // num_blocks) * capacity_blocks,
+                layer_stride=(tensor.layer_stride // num_blocks) * capacity_blocks,
+            )
+            for tensor in kv_cache_config.kv_cache_tensors
+        ]
+        return padded
+
+    assert all(t.layer_stride == num_blocks * t.block_stride for t in device_tensors)
+    assert all(t.offset % num_blocks == 0 for t in device_tensors)
     # Cache groups alias each other's layer regions.
     regions = {
-        tensor.offset + layer_idx * tensor.layer_stride: tensor.layer_stride
-        for tensor in tensors
+        (tensor.offset // num_blocks) * capacity_blocks
+        + layer_idx * capacity_blocks * tensor.block_stride: (
+            capacity_blocks * tensor.block_stride
+        )
+        for tensor in device_tensors
         for layer_idx in range(len(tensor.layers))
     }
     padded_offsets: dict[int, int] = {}
@@ -491,14 +531,17 @@ def pad_kv_cache_segments(
         end += regions[offset]
         padded_end += round_up(regions[offset], granule)
     padded = copy.copy(kv_cache_config)
+    padded.num_blocks = capacity_blocks
     padded.kv_cache_tensors = [
-        replace(
+        tensor
+        if tensor.host_resident
+        else replace(
             tensor,
             size=padded_end,
-            offset=padded_offsets[tensor.offset],
-            layer_stride=round_up(tensor.layer_stride, granule),
+            offset=padded_offsets[(tensor.offset // num_blocks) * capacity_blocks],
+            layer_stride=round_up(capacity_blocks * tensor.block_stride, granule),
         )
-        for tensor in tensors
+        for tensor in kv_cache_config.kv_cache_tensors
     ]
     return padded
 
@@ -556,10 +599,25 @@ def extend_kv_cache(
         defragment=registers_kv_cache_memory(runner.vllm_config),
         shrink=True,
     )
-    runner.kv_cache_config.num_blocks = kv_cache.num_committed_blocks
+    prev_num_blocks = runner.kv_cache_config.num_blocks
+    committed_blocks = kv_cache.num_committed_blocks
+    if (
+        runner.kv_cache_config.has_mamba_layers
+        and runner.compilation_config.cudagraph_mode.has_full_cudagraphs()
+        and runner.max_num_reqs > committed_blocks
+    ):
+        raise ValueError(
+            f"max_num_seqs ({runner.max_num_reqs}) exceeds available Mamba cache "
+            f"blocks ({committed_blocks}). Each decode sequence requires one "
+            "Mamba cache block, so full CUDA graphs cannot run. Please lower "
+            f"max_num_seqs to at most {committed_blocks} or increase "
+            "gpu_memory_utilization."
+        )
+    kv_cache.warmup_committable_blocks = committed_blocks
+    runner.kv_cache_config.num_blocks = committed_blocks
     logger.info(
         "Extended KV cache to %d blocks (%.2f GiB).",
-        kv_cache.num_committed_blocks,
+        committed_blocks,
         kv_cache.physical_bytes / (1 << 30),
     )
     forward_context = runner.compilation_config.static_forward_context
@@ -568,6 +626,16 @@ def extend_kv_cache(
         runner.kv_cache_config, layout, runner.kernel_block_sizes
     )
     views: dict[str, torch.Tensor] = runner.kv_caches_by_layer
+    host_resident_layers: set[str] = set()
+    for tensor in runner.kv_cache_config.kv_cache_tensors:
+        if tensor.host_resident:
+            host_resident_layers.update(tensor.layers)
+    if committed is None and prev_num_blocks != committed_blocks:
+        committed = {
+            name: cache[: committed_blocks * (cache.shape[0] // prev_num_blocks)]
+            for name, cache in views.items()
+            if name not in host_resident_layers
+        }
     if committed is not None:
         if runner.vllm_config.attention_config.hisparse_config is not None:
             rebind_hisparse_device_caches(
@@ -584,10 +652,6 @@ def extend_kv_cache(
         ]
         # Host-resident layers do not move: they stay bound as at allocation,
         # and their views resolve the layers sharing their KV.
-        host_resident_layers: set[str] = set()
-        for tensor in runner.kv_cache_config.kv_cache_tensors:
-            if tensor.host_resident:
-                host_resident_layers.update(tensor.layers)
         layers_to_rebind = {
             name: layer
             for name, layer in forward_context.items()
@@ -611,6 +675,8 @@ def extend_kv_cache(
         runner.kv_caches_by_layer,
         runner.output_copy_stream,
     )
+    if (aux_connector := getattr(runner, "aux_output_connector", None)) is not None:
+        aux_connector.initialize_output_storage(runner.kv_cache_config)
 
 
 def measure_kv_cache_bytes(
