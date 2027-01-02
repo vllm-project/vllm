@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import copy
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -654,6 +656,21 @@ def _pin_ssd_configs(
     for kernel, kwargs, stages_warps in _ssd_pins(scan_cfg, state_cfg):
         config = _find_config(kernel, kwargs, stages_warps)
         assert config is not None, (kernel.fn.__name__, kwargs, stages_warps)
+        # These four-stage tiles exceed the 99 KiB per block on SM12x.
+        # Keep the same tiles on both paths without changing the autotuner's configs.
+        if (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+            and (
+                (kernel is _chunk_scan_fwd_kernel and scan_cfg == (128, 64, 64, 4, 4))
+                or (
+                    kernel is ssd_chunk_state._chunk_state_fwd_kernel
+                    and state_cfg == (64, 256, 32, 4, 4)
+                )
+            )
+        ):
+            config = copy.copy(config)
+            config.num_stages = 2
         monkeypatch.setattr(kernel, "configs", [config])
 
 
