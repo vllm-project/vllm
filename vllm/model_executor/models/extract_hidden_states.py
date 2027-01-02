@@ -10,7 +10,7 @@ extract_hidden_states speculative decoding method.
 
 from collections.abc import Iterable
 from dataclasses import replace
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 import torch
 import torch.nn as nn
@@ -24,6 +24,7 @@ from vllm.model_executor.layers.attention.kv_transfer_utils import (
 )
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models.utils import maybe_prefix
+from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -84,6 +85,11 @@ def basic_cache(
     kv_cache: torch.Tensor,  # shape: [num_blocks, num_heads, block_size, head_size]
     slot_mapping: torch.Tensor,  # shape: [seq_len]
 ):
+    if kv_cache.device.type == "npu":
+        from vllm_ascend.ops.triton.hidden_state_cache import transfer_rows
+
+        transfer_rows(kv_cache, slot_mapping, to_cache)
+        return
     # Padding slots are -1; redirect them to the null block (block 0, never
     # allocated to a request) so the scatter stays branch-free and sync-free.
     block_size = kv_cache.shape[2]
@@ -317,6 +323,16 @@ class CacheOnlyAttentionLayer(nn.Module, AttentionLayerBase):
 
 
 class ExtractHiddenStatesModel(nn.Module):
+    # Only the target model relays activations. The extractor runs locally
+    # on the last stage and consumes the already assembled hidden states.
+    supports_pp: ClassVar[Literal[True]] = True
+
+    @staticmethod
+    def make_empty_intermediate_tensors(
+        batch_size: int, dtype: torch.dtype, device: torch.device
+    ) -> IntermediateTensors:
+        return IntermediateTensors({})
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
 
@@ -356,15 +372,19 @@ class ExtractHiddenStatesModel(nn.Module):
             }
         )
 
-    def forward(self, hidden_states: torch.Tensor) -> None:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        intermediate_tensors: "IntermediateTensors | None" = None,
+    ) -> None:
         """Process and cache hidden states.
 
         Args:
             hidden_states: Hidden states from target model
                           shape: [num_tokens, num_hidden_states, hidden_size]
 
-        Returns:
-            Tuple of (dummy_output, dummy_output) - both unused
+            intermediate_tensors: Unused. The last stage receives the
+                target model's combined hidden states via `hidden_states`.
 
         """
         # Call dummy attention layer to cache hidden states

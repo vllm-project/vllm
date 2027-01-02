@@ -121,6 +121,9 @@ def input_guard(fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
 
 @functools.cache
 def get_available_device() -> str:
+    # Avoid initializing the Ascend Triton driver before worker device setup.
+    if current_platform.device_type == "npu":
+        return "npu"
     try:
         return triton.runtime.driver.active.get_current_target().backend
     except (RuntimeError, AttributeError):

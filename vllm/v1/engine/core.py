@@ -16,7 +16,7 @@ from functools import partial
 from inspect import isclass, signature
 from logging import DEBUG
 from multiprocessing.queues import Queue
-from typing import Any, TypeVar, cast, get_args
+from typing import TYPE_CHECKING, Any, TypeVar, cast, get_args
 
 import msgspec
 import pydantic
@@ -131,6 +131,9 @@ from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder, bytestr
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.version import __version__ as VLLM_VERSION
 
+if TYPE_CHECKING:
+    from vllm.v1.core.sched.scheduler import Scheduler as V1Scheduler
+
 logger = init_logger(__name__)
 
 
@@ -241,6 +244,22 @@ class EngineCore:
         # schedule and execute batches, and is required by pipeline parallelism
         # to eliminate pipeline bubbles.
         self.batch_queue_size = vllm_config.max_concurrent_batches
+        # PP + PCP with hidden-state extraction. Allow independent
+        # prefill chunks to overlap, but never outrun a sampled output.
+        parallel = vllm_config.parallel_config
+        self._pp_hs_fence = (
+            parallel.pipeline_parallel_size > 1
+            and parallel.prefill_context_parallel_size > 1
+            and getattr(vllm_config.speculative_config, "method", None)
+            == "extract_hidden_states"
+        )
+        self._pp_hs_drain = False
+        if self._pp_hs_fence:
+            logger.info(
+                "PP hidden-state fence enabled: queue=%d async=%s",
+                self.batch_queue_size,
+                vllm_config.scheduler_config.async_scheduling,
+            )
         self.batch_queue: (
             deque[tuple[Future[ModelRunnerOutput], SchedulerOutput, Future[Any]]] | None
         ) = None
@@ -791,10 +810,55 @@ class EngineCore:
         # Note that this is not blocking.
         assert len(batch_queue) < self.batch_queue_size
 
-        model_executed = False
-        # Workers need a deferred step's sample_tokens() before the next step.
-        if self.deferred_step is None and self.scheduler.should_schedule():
+        # Queue only single-request, one-token chunked prefill. A
+        # connector can keep has_requests() true after the last request
+        # finished. Empty cleanup and PP cadence steps must finish their
+        # worker response before the engine loop can run a dummy pass.
+        if self._pp_hs_fence and not batch_queue:
+            sched = cast("V1Scheduler", self.scheduler)
+            if sched.running:
+                chunked = all(
+                    req.is_prefill_chunk and req.max_tokens == 1
+                    for req in sched.running
+                )
+            else:
+                head = sched.waiting.peek_request() if sched.waiting else None
+                chunked = (
+                    head is not None
+                    and head.max_tokens == 1
+                    and head.num_prompt_tokens > sched.max_num_scheduled_tokens
+                )
+                if (
+                    head is not None
+                    and head.max_tokens > 1
+                    and (head.num_prompt_tokens > sched.max_num_scheduled_tokens)
+                ):
+                    logger.info_once("PP hidden-state long generation: using step")
+            chunked = chunked and sched.get_num_unfinished_requests() == 1
+            if not chunked:
+                logger.info_once("PP hidden-state serial work: using step")
+                return self.step()
+            logger.info_once("PP hidden-state chunked prefill: using batch queue")
+
+        # A scheduled final prefill or decode must reach update_from_output
+        # before another schedule. Drain older FIFO entries first. Do not
+        # submit empty batches while waiting for this output.
+        draining = bool(batch_queue) and self._pp_hs_drain
+        # Draining does real work. Report progress so the engine loop does
+        # not run its idle KV-connector dummy pass between dependent steps.
+        model_executed = draining
+        if (
+            not draining
+            and self.deferred_step is None
+            and self.scheduler.should_schedule()
+        ):
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+            if self._pp_hs_fence:
+                sched = cast("V1Scheduler", self.scheduler)
+                self._pp_hs_drain = not scheduler_output.num_scheduled_tokens or any(
+                    not sched.requests[req_id].is_prefill_chunk
+                    for req_id in scheduler_output.num_scheduled_tokens
+                )
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
                     scheduler_output, non_block=True
@@ -844,7 +908,7 @@ class EngineCore:
             # is non-empty.
             return None, False
 
-        if self._wait_for_new_request(batch_queue):
+        if not draining and self._wait_for_new_request(batch_queue):
             # Schedule the newly arrived request into the free slot.
             return None, model_executed
 
@@ -1909,8 +1973,21 @@ class EngineCoreProc(EngineCore):
             # Publish request counts before and after GPU step to ensure freshness.
             self._maybe_publish_request_counts()
             # 2) Step the engine core and return the outputs.
-            self._process_engine_step()
+            model_executed = self._process_engine_step()
             self._maybe_publish_request_counts()
+            # when requests are pending but no model ran
+            # (e.g. delayed KV-connector frees waiting for connector
+            # done_sending), run a dummy pass so the worker-side connector
+            # still polls get_finished. Mirrors the DP multi-engine loop.
+            if (
+                not model_executed
+                and not self.batch_queue
+                and getattr(self.vllm_config.speculative_config, "method", None)
+                == "extract_hidden_states"
+                and self.scheduler.has_requests()
+                and not self.model_executor.is_sleeping
+            ):
+                self.execute_dummy_batch()
 
         raise SystemExit
 

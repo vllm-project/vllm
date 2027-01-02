@@ -378,6 +378,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 max_num_reqs=self.max_num_reqs,
                 num_speculative_steps=self.num_speculative_steps,
                 device=self.device,
+                hs_cpu_broadcast=(
+                    current_platform.device_type == "npu"
+                    and self.speculative_config is not None
+                    and self.speculative_config.method == "extract_hidden_states"
+                ),
             )
 
         # Samplers and decode_query_len created in load_model() after

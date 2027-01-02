@@ -8,6 +8,9 @@ import pytest
 import torch
 
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
+from vllm.distributed.kv_transfer.kv_connector.v1 import (
+    example_hidden_states_connector as connector,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.example_hidden_states_connector import (  # noqa: E501
     ExampleHiddenStatesConnector,
 )
@@ -190,6 +193,31 @@ def _bare_connector() -> ExampleHiddenStatesConnector:
     conn._req_copy_events = {}
     conn._accumulated_finished_req_ids = set()
     return conn
+
+
+@pytest.mark.parametrize("last_stage", [False, True])
+def test_missing_capture_layer_across_pp_stages(monkeypatch, last_stage):
+    conn = _bare_connector()
+    conn._vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=2, prefill_context_parallel_size=1
+        )
+    )
+    monkeypatch.setattr(connector, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(
+        connector,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_last_rank=last_stage),
+        raising=False,
+    )
+    monkeypatch.setattr(connector, "get_layers_from_vllm_config", lambda *args: {})
+
+    if last_stage:
+        with pytest.raises(AssertionError, match="Expected 1 CacheOnlyAttentionLayer"):
+            conn.register_kv_caches({})
+    else:
+        conn.register_kv_caches({})
+        assert conn.get_finished({"req"}) == (None, None)
 
 
 def test_get_finished_count_is_one():

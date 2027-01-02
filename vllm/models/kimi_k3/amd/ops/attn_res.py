@@ -12,8 +12,16 @@ import torch
 
 from vllm import envs
 from vllm.model_executor.layers.quantization.utils.quant_utils import get_fp8_min_max
-from vllm.platforms.rocm import on_gfx950
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+
+
+def on_gfx950() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx950 as probe
+
+    return probe()
 
 
 @triton.jit

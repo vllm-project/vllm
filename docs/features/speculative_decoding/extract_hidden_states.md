@@ -119,6 +119,14 @@ The `kv_connector_extra_config` dict accepts these server-level options:
 | `num_writer_threads` | `8` | Thread pool size for async disk writes |
 | `use_synchronization_lock` | `True` | Use file locks so concurrent readers block until writes complete. Can be disabled for batch generation where synchronization is not needed. |
 
+## Pipeline parallelism
+
+If the target model supports forwarding auxiliary hidden states across
+pipeline stages, use global layer IDs even when the layers are on different
+stages. Only the last stage hosts the extraction cache. When prefill context
+parallelism is also enabled, the writer on that stage uses the restored
+prompt order. Each data-parallel replica writes one file per request.
+
 ## Output Format
 
 Each request produces a `.safetensors` file containing:
