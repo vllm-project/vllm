@@ -25,7 +25,8 @@ def _relu_squared_static_fp8_quant_kernel(
     FP8_MAX: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    # int64: num_elements can exceed 2**31.
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < num_elements
     x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
     input_is_nan = x != x
