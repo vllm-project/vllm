@@ -12,6 +12,7 @@ from vllm import LLM, SamplingParams
 from vllm.config import CompilationConfig, CUDAGraphMode
 from vllm.outputs import RequestOutput
 from vllm.platforms import current_platform
+from vllm.utils.flashinfer import has_flashinfer
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 
@@ -117,6 +118,56 @@ def llm_pair(request):
     )
 
 
+def _generate_batch(
+    llm: LLM, prompts: list[str], sampling_params: SamplingParams
+) -> list[RequestOutput]:
+    # Queue the whole batch before scheduling to avoid timing-dependent sub-batches.
+    llm.sleep(level=0, mode="keep")
+    try:
+        llm.enqueue(prompts, sampling_params)
+    finally:
+        llm.wake_up(tags=["scheduling"])
+    return llm.wait_for_completion(output_type=RequestOutput)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not current_platform.is_device_capability_family(80)
+    or not has_flashinfer(),
+    reason="FlashInfer native FA2 speculative decode requires SM8x",
+)
+def test_flashinfer_draft_model_graphs(vllm_runner):
+    """The draft's extra correction token must fit in full and padded batches."""
+    from tests.v1.e2e.spec_decode.utils import compute_acceptance_rate
+
+    model = "Qwen/Qwen3-0.6B"
+    with vllm_runner(
+        model,
+        max_num_seqs=4,
+        max_model_len=256,
+        disable_log_stats=False,
+        attention_config={"backend": "FLASHINFER"},
+        speculative_config={
+            "method": "draft_model",
+            "model": model,
+            "num_speculative_tokens": 4,
+        },
+        compilation_config=CompilationConfig(
+            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+            prefill_cudagraph_capture_token_sizes=[32],
+            decode_cudagraph_capture_request_sizes=[4],
+        ),
+    ) as runner:
+        llm = runner.llm
+        params = SamplingParams(temperature=0, max_tokens=64, ignore_eos=True)
+        for size in (4, 3):
+            prompts = [f"Count up from {i}:" for i in range(size)]
+            before = llm.get_metrics()
+            outputs = _generate_batch(llm, prompts, params)
+            assert len(outputs) == size
+            assert compute_acceptance_rate(llm.get_metrics(), before) > 0.9
+
+
 @pytest.mark.parametrize(
     "llm_pair",
     [
@@ -165,17 +216,8 @@ class TestFullCUDAGraph:
             temperature=0.0, max_tokens=max_tokens, top_p=1.0
         )
 
-        responses = []
-        for llm in (piecewise_llm, full_cudagraph_llm):
-            # Queue the whole batch before scheduling so both engines exercise
-            # the requested batch size instead of timing-dependent sub-batches.
-            llm.sleep(level=0, mode="keep")
-            try:
-                llm.enqueue(prompts, sampling_params)
-            finally:
-                llm.wake_up(tags=["scheduling"])
-            responses.append(llm.wait_for_completion(output_type=RequestOutput))
-        piecewise_responses, full_responses = responses
+        piecewise_responses = _generate_batch(piecewise_llm, prompts, sampling_params)
+        full_responses = _generate_batch(full_cudagraph_llm, prompts, sampling_params)
 
         # Check that all responses are the same
         assert len(piecewise_responses) == len(full_responses) == batch_size
