@@ -89,6 +89,8 @@ By default, a **compatibility hash** is checked during handshake. P and D instan
 - EAGLE/MTP-style speculative method and draft-model configuration
 - NIXL transfer mode (push vs pull) — a push (WRITE) connector and a pull (READ)
   connector use incompatible transfer protocols and must never be paired
+- Push mode only: the number of prompt tokens a multi-token (MTP) drafter
+  leaves to the decode instance
 
 !!! warning
     Disable the hash check with `--kv-transfer-config '{"kv_connector_extra_config": {"enforce_handshake_compat": false}}'` at your own risk.
@@ -98,7 +100,8 @@ By default, a **compatibility hash** is checked during handshake. P and D instan
 - `tensor-parallel-size` (heterogeneous TP, subject to model restrictions above)
 - `block-size` (heterogeneous block size, subject to restrictions above)
 - Number of KV cache blocks (determined by available memory on each instance)
-- `num_speculative_tokens` (prefill and decode may use different draft depths)
+- `num_speculative_tokens` (prefill and decode may use different draft depths,
+  except where push mode requires them to match, see above)
 - Draft-model `attention_backend` (each instance auto-selects independently; the
   resulting KV block layout is validated at handshake time rather than via the
   compatibility hash)

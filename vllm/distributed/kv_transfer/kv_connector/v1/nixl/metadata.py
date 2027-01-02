@@ -198,6 +198,7 @@ def get_nixl_compatibility_factors(
     - EAGLE/MTP configuration that affects transferred state
     - Transfer mode (push vs pull)
     - Push mode: the Mamba checkpoint backoff, when enabled
+    - Push mode: the drafter's reprefillable token count, when non-zero
 
     The transfer mode is included because the push (WRITE) and pull (READ)
     connectors use incompatible transfer protocols; a push connector and a
@@ -252,6 +253,9 @@ def get_nixl_compatibility_factors(
         and kv_transfer_config.get_from_extra_config("mamba_checkpoint_backoff", False)
     ):
         factors["mamba_checkpoint_backoff"] = True
+    # The same holds for the tokens a multi-token drafter leaves to the decoder.
+    if transfer_mode == "push" and vllm_config.num_reprefillable_tokens:
+        factors["num_reprefillable_tokens"] = vllm_config.num_reprefillable_tokens
     return factors
 
 

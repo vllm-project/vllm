@@ -18,7 +18,7 @@ from concurrent.futures import Future
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, PropertyMock, call, patch
 
 import msgspec
 import numpy as np
@@ -5095,6 +5095,29 @@ def test_mamba_checkpoint_backoff_compatibility_hash(mode):
 
     assert off_hash == default_hash
     assert (on_hash == default_hash) is (mode == "pull")
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("mode", ["pull", "push"])
+def test_reprefillable_tokens_compatibility_hash(mode):
+    # A multi-token drafter makes P stop further before the prompt end. Push
+    # mode registers D's blocks at D's own cut, so both must agree on it.
+    hashes = []
+    for num_tokens in (0, 1, 2):
+        vllm_config = create_vllm_config()
+        with patch.object(
+            type(vllm_config),
+            "num_reprefillable_tokens",
+            new_callable=PropertyMock,
+            return_value=num_tokens,
+        ):
+            hashes.append(
+                compute_nixl_compatibility_hash(
+                    vllm_config, "FLASH_ATTN", transfer_mode=mode
+                )
+            )
+
+    assert len(set(hashes)) == (3 if mode == "push" else 1)
 
 
 @pytest.mark.skip_global_cleanup
