@@ -33,6 +33,10 @@ from vllm.v1.kv_offload.cpu.common import (
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.hints import DEFAULT_RETENTION_TTL_S, MAX_RETENTION_TTL_S
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+from vllm.v1.kv_offload.cpu.memory import (
+    CPUOffloadMemoryBackend,
+    CPUOffloadMemoryConfig,
+)
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
@@ -74,6 +78,7 @@ def _all_workers_barrier() -> None:
 class CPUOffloadingSpec(OffloadingSpec):
     supports_per_group_layout = True
     BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    SUPPORTS_SHARED_MEMORY_BACKENDS = False
     SHARED_REGION_PER_RANK = True
     _shared_region_barrier = staticmethod(_all_workers_barrier)
     STORE_TRIGGERS_ALLOWED = (
@@ -85,6 +90,9 @@ class CPUOffloadingSpec(OffloadingSpec):
         "async_init_pin_pace",
         "cache_policy_module_path",
         "cpu_bytes_to_use",
+        "cpu_hugepage_block_size",
+        "cpu_memory_backend",
+        "cpu_memory_path",
         "default_retention_ttl_s",
         "eviction_policy",
         "max_tracker_size",
@@ -212,6 +220,25 @@ class CPUOffloadingSpec(OffloadingSpec):
 
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
+        raw_memory_backend = self.extra_config.get("cpu_memory_backend")
+        if isinstance(raw_memory_backend, CPUOffloadMemoryBackend):
+            raw_memory_backend = raw_memory_backend.value
+        if not self.SUPPORTS_SHARED_MEMORY_BACKENDS and str(
+            raw_memory_backend
+        ).lower() in (
+            CPUOffloadMemoryBackend.SHM.value,
+            CPUOffloadMemoryBackend.HUGETLBFS.value,
+        ):
+            raise ValueError(
+                "cpu_memory_backend is only supported by TieringOffloadingSpec; "
+                "To select a shared-memory backend, use "
+                "spec_name='TieringOffloadingSpec' for shared mmap "
+                "or hugetlbfs CPU primary tiering."
+            )
+        self.cpu_memory_config = CPUOffloadMemoryConfig.from_extra_config(
+            self.extra_config
+        )
+
         self._runtime = get_device_runtime()
 
         # Pre-fault and pin the region in the background; the engine serves

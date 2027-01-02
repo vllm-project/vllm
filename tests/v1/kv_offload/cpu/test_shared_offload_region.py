@@ -5,6 +5,7 @@
 import contextlib
 import ctypes
 import errno
+import io
 import mmap
 import os
 import tempfile
@@ -25,7 +26,15 @@ from tests.v1.kv_offload.cpu.helpers import (
     _region,
 )
 from vllm.utils.system_utils import get_mp_context
+from vllm.v1.kv_offload.cpu import memory as memory_module
 from vllm.v1.kv_offload.cpu import shared_offload_region as region_module
+from vllm.v1.kv_offload.cpu.memory import (
+    HUGEPAGE_1GB,
+    HUGEPAGE_2MB,
+    CPUOffloadMemoryBackend,
+    CPUOffloadMemoryConfig,
+    MountInfo,
+)
 from vllm.v1.kv_offload.cpu.platforms import cuda as cuda_module
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
@@ -1178,6 +1187,274 @@ def test_cleanup_after_create_next_worker_view_releases_mmap(iid):
 # ---------------------------------------------------------------------------
 
 
+def test_memory_config_defaults_to_shm_path(iid):
+    """No new keys must preserve the existing /dev/shm mmap path."""
+    config = CPUOffloadMemoryConfig.from_extra_config({})
+
+    assert config.backend == CPUOffloadMemoryBackend.DEFAULT
+    assert config.effective_backend == CPUOffloadMemoryBackend.SHM
+    assert config.mmap_path(iid) == f"/dev/shm/vllm_offload_{iid}.mmap"
+    assert config.mapped_size(PAGE_SIZE) == PAGE_SIZE
+
+
+def test_memory_config_invalid_backend_raises():
+    with pytest.raises(ValueError, match="Invalid cpu_memory_backend"):
+        CPUOffloadMemoryConfig.from_extra_config({"cpu_memory_backend": "invalid"})
+
+
+def test_memory_config_hugetlbfs_requires_path():
+    with pytest.raises(ValueError, match="cpu_memory_path is required"):
+        CPUOffloadMemoryConfig.from_extra_config({"cpu_memory_backend": "hugetlbfs"})
+
+
+def test_memory_config_invalid_hugepage_block_size_raises(tmp_path):
+    with pytest.raises(ValueError, match="cpu_hugepage_block_size"):
+        CPUOffloadMemoryConfig.from_extra_config(
+            {
+                "cpu_memory_backend": "hugetlbfs",
+                "cpu_memory_path": str(tmp_path),
+                "cpu_hugepage_block_size": "4MB",
+            }
+        )
+
+
+def test_shm_memory_path_changes_mmap_path(tmp_path, iid):
+    """An explicit shm path should relocate the shared mmap file."""
+    config = CPUOffloadMemoryConfig.from_extra_config(
+        {"cpu_memory_backend": "shm", "cpu_memory_path": str(tmp_path)}
+    )
+
+    with _region(iid, memory_config=config, unlink_owner=False) as r:
+        assert r.mmap_path == str(tmp_path / f"vllm_offload_{iid}.mmap")
+        assert os.path.exists(r.mmap_path)
+        assert os.path.getsize(r.mmap_path) == r.total_size_bytes
+
+
+def test_hugetlbfs_rejects_dev_shm(iid):
+    config = CPUOffloadMemoryConfig.from_extra_config(
+        {"cpu_memory_backend": "hugetlbfs", "cpu_memory_path": "/dev/shm"}
+    )
+
+    with pytest.raises(ValueError, match="must not be under /dev/shm"):
+        _make_region(iid, memory_config=config)
+
+
+@pytest.fixture
+def unreadable_mountinfo(monkeypatch):
+    def deny_mountinfo(*args, **kwargs):
+        raise PermissionError("mountinfo is unreadable")
+
+    monkeypatch.setattr(memory_module, "open", deny_mountinfo, raising=False)
+
+
+@pytest.mark.usefixtures("unreadable_mountinfo")
+@pytest.mark.parametrize(
+    ("stat_available", "error"),
+    [(True, "must be backed by hugetlbfs"), (False, "Could not verify hugetlbfs")],
+)
+def test_hugetlbfs_rejects_unverified_backing(
+    monkeypatch, tmp_path, iid, stat_available, error
+):
+    if not stat_available:
+        monkeypatch.setenv("PATH", str(tmp_path))
+    config = CPUOffloadMemoryConfig(
+        backend=CPUOffloadMemoryBackend.HUGETLBFS, path=str(tmp_path)
+    )
+
+    with pytest.raises(ValueError, match=error), _region(iid, memory_config=config):
+        pass
+
+    assert not os.path.exists(config.mmap_path(iid))
+
+
+@pytest.mark.parametrize(
+    ("mount_page_size", "configured_size"),
+    [("2M", HUGEPAGE_1GB), ("1024M", HUGEPAGE_2MB)],
+)
+def test_hugetlbfs_rejects_mount_page_size_mismatch(
+    monkeypatch, tmp_path, iid, mount_page_size, configured_size
+):
+    config = CPUOffloadMemoryConfig(
+        backend=CPUOffloadMemoryBackend.HUGETLBFS,
+        path=str(tmp_path),
+        hugepage_block_size=configured_size,
+    )
+    monkeypatch.setattr(
+        memory_module,
+        "_get_mount_info",
+        lambda _: MountInfo(
+            mount_point=str(tmp_path),
+            fs_type="hugetlbfs",
+            options=(f"pagesize={mount_page_size}",),
+        ),
+    )
+
+    with (
+        pytest.raises(ValueError, match="does not match hugetlbfs mount"),
+        _region(iid, memory_config=config),
+    ):
+        pass
+
+
+@pytest.mark.parametrize("top_first", [False, True])
+def test_hugetlbfs_validates_visible_stacked_mount(monkeypatch, tmp_path, top_first):
+    mount_point = tmp_path / "hugepages"
+    mount_point.mkdir()
+    mounts = [
+        f"40 1 0:40 / {mount_point} rw - hugetlbfs none rw,pagesize=1024M\n",
+        f"41 40 0:41 / {mount_point} rw - hugetlbfs none rw,pagesize=2M\n",
+    ]
+    if top_first:
+        mounts.reverse()
+    mounts.append(f"1 1 0:1 / {tmp_path} rw - tmpfs none rw\n")
+    monkeypatch.setattr(
+        memory_module,
+        "open",
+        lambda *args, **kwargs: io.StringIO("".join(mounts)),
+        raising=False,
+    )
+
+    CPUOffloadMemoryConfig(
+        backend=CPUOffloadMemoryBackend.HUGETLBFS, path=str(mount_point)
+    ).validate()
+
+
+def test_hugetlbfs_accepts_kernel_1gb_page_size(monkeypatch, tmp_path):
+    config = CPUOffloadMemoryConfig.from_extra_config(
+        {
+            "cpu_memory_backend": "hugetlbfs",
+            "cpu_memory_path": str(tmp_path),
+            "cpu_hugepage_block_size": "1024M",
+        }
+    )
+    monkeypatch.setattr(
+        memory_module,
+        "_get_mount_info",
+        lambda _: MountInfo(str(tmp_path), "hugetlbfs", ("pagesize=1024M",)),
+    )
+
+    config.validate()
+    assert config.hugepage_block_size == HUGEPAGE_1GB
+
+
+def test_hugetlbfs_maps_aligned_size_but_exposes_logical_view(
+    monkeypatch, tmp_path, iid
+):
+    config = CPUOffloadMemoryConfig.from_extra_config(
+        {"cpu_memory_backend": "hugetlbfs", "cpu_memory_path": str(tmp_path)}
+    )
+    monkeypatch.setattr(
+        memory_module,
+        "_get_mount_info",
+        lambda _: MountInfo(
+            mount_point=str(tmp_path), fs_type="hugetlbfs", options=("pagesize=2M",)
+        ),
+    )
+
+    with _region(iid, num_chunks=1, memory_config=config, unlink_owner=False) as r:
+        assert r.total_size_bytes == PAGE_SIZE
+        assert r.mapped_size_bytes == HUGEPAGE_2MB
+        assert len(r.mmap_obj) == HUGEPAGE_2MB
+        assert os.path.getsize(r.mmap_path) == HUGEPAGE_2MB
+        assert r.base_tensor.numel() == PAGE_SIZE
+
+        view = r.create_kv_memoryview()
+        assert view.nbytes == PAGE_SIZE
+        assert view.shape == (1, PAGE_SIZE)
+        del view
+
+
+@pytest.mark.parametrize("mountinfo_available", [True, False])
+def test_hugetlbfs_allocation_with_env_path(iid, mountinfo_available, request):
+    hugepage_path = os.environ.get("VLLM_TEST_HUGETLBFS_PATH")
+    if not hugepage_path:
+        pytest.skip("VLLM_TEST_HUGETLBFS_PATH is not set")
+    assert hugepage_path is not None
+    if not mountinfo_available:
+        request.getfixturevalue("unreadable_mountinfo")
+
+    config = CPUOffloadMemoryConfig.from_extra_config(
+        {
+            "cpu_memory_backend": "hugetlbfs",
+            "cpu_memory_path": hugepage_path,
+            "cpu_hugepage_block_size": os.environ.get(
+                "VLLM_TEST_HUGETLBFS_BLOCK_SIZE", "2MB"
+            ),
+        }
+    )
+
+    with _region(iid, num_chunks=1, memory_config=config, unlink_owner=False) as r:
+        assert r.mmap_path == os.path.join(hugepage_path, f"vllm_offload_{iid}.mmap")
+        assert r.total_size_bytes == PAGE_SIZE
+        assert r.mapped_size_bytes == config.hugepage_block_size
+        assert os.path.exists(r.mmap_path)
+
+
+def test_hugetlbfs_joiner_closes_fd_after_creator_unlinks(monkeypatch, tmp_path, iid):
+    config = CPUOffloadMemoryConfig(
+        backend=CPUOffloadMemoryBackend.HUGETLBFS, path=str(tmp_path)
+    )
+    monkeypatch.setattr(
+        memory_module,
+        "_get_mount_info",
+        lambda _: MountInfo(str(tmp_path), "hugetlbfs", ("pagesize=2M",)),
+    )
+    path = config.mmap_path(iid)
+    with open(path, "xb"):
+        pass
+
+    real_open = os.open
+    joiner_fd = -1
+
+    def open_then_unlink(name, flags, *args, **kwargs):
+        nonlocal joiner_fd
+        fd = real_open(name, flags, *args, **kwargs)
+        if name == path and flags == os.O_RDWR:
+            joiner_fd = fd
+            os.unlink(path)
+        return fd
+
+    monkeypatch.setattr(memory_module.os, "open", open_then_unlink)
+    try:
+        with pytest.raises(RuntimeError, match="creator failed"):
+            _make_region(iid, rank=1, memory_config=config)
+        assert joiner_fd >= 0
+        with pytest.raises(OSError) as exc_info:
+            os.fstat(joiner_fd)
+        assert exc_info.value.errno == errno.EBADF
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(joiner_fd)
+
+
+def test_hugetlbfs_sizing_failure_cleans_up_creator(monkeypatch, tmp_path, iid):
+    """A hugetlbfs creator that cannot size the file unlinks it and raises a
+    clear error mentioning the backend."""
+    config = CPUOffloadMemoryConfig(
+        backend=CPUOffloadMemoryBackend.HUGETLBFS,
+        path=str(tmp_path),
+    )
+    monkeypatch.setattr(
+        memory_module,
+        "_get_mount_info",
+        lambda _: MountInfo(
+            mount_point=str(tmp_path), fs_type="hugetlbfs", options=("pagesize=2M",)
+        ),
+    )
+    mock_unlink = MagicMock()
+    monkeypatch.setattr(memory_module.os, "unlink", mock_unlink)
+    monkeypatch.setattr(
+        memory_module.os,
+        "ftruncate",
+        MagicMock(side_effect=OSError("insufficient hugepages")),
+    )
+
+    with pytest.raises(OSError, match="Failed to size offload mmap file"):
+        _make_region(iid, memory_config=config)
+
+    mock_unlink.assert_called_once()
+
+
 def test_wait_for_file_size_already_large_enough(tmp_path):
     """_wait_for_file_size must return immediately when file is already big enough."""
     fd = os.open(str(tmp_path / "ready.mmap"), os.O_CREAT | os.O_RDWR, 0o600)
@@ -1352,6 +1629,38 @@ def test_ftruncate_failure_removes_newly_created_file(monkeypatch):
         monkeypatch.undo()
         os.close(fd)
         _cleanup_file(mmap_path)
+
+
+def test_hugetlbfs_mmap_enomem_reports_reservation_failure(monkeypatch, tmp_path, iid):
+    config = CPUOffloadMemoryConfig(
+        backend=CPUOffloadMemoryBackend.HUGETLBFS, path=str(tmp_path)
+    )
+    monkeypatch.setattr(
+        memory_module,
+        "_get_mount_info",
+        lambda _: MountInfo(str(tmp_path), "hugetlbfs", ("pagesize=2M",)),
+    )
+    mapped_fds = []
+
+    def fail_mmap(fd, length, **kwargs):
+        assert length == HUGEPAGE_2MB
+        assert os.fstat(fd).st_size == length
+        mapped_fds.append(fd)
+        raise OSError(errno.ENOMEM, "Cannot allocate memory")
+
+    monkeypatch.setattr(mmap, "mmap", fail_mmap)
+    with pytest.raises(OSError, match="check the hugepage pool") as exc_info:
+        _make_region(iid, num_chunks=1, memory_config=config)
+
+    path = config.mmap_path(iid)
+    assert exc_info.value.errno == errno.ENOMEM
+    assert exc_info.value.filename == path
+    assert f"{HUGEPAGE_2MB} bytes" in str(exc_info.value)
+    assert not os.path.exists(path)
+    (fd,) = mapped_fds
+    with pytest.raises(OSError) as closed_fd:
+        os.fstat(fd)
+    assert closed_fd.value.errno == errno.EBADF
 
 
 # ---------------------------------------------------------------------------

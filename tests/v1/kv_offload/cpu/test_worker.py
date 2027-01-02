@@ -15,6 +15,7 @@ import pytest
 import torch
 
 from tests.v1.kv_offload.conftest import make_offloading_config
+from tests.v1.kv_offload.cpu.helpers import PAGE_SIZE, _region
 from vllm import _custom_ops as ops
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
@@ -41,6 +42,7 @@ from vllm.v1.kv_offload.cpu.engines.base import (
     CopyStream,
 )
 from vllm.v1.kv_offload.cpu.engines.torch import TorchCopyEngine, TorchEngineConfig
+from vllm.v1.kv_offload.cpu.memory import CPUOffloadMemoryConfig
 from vllm.v1.kv_offload.cpu.platforms import cuda as cuda_module
 from vllm.v1.kv_offload.cpu.platforms.base import RuntimeCapabilities
 from vllm.v1.kv_offload.cpu.platforms.cuda import CudaRuntime
@@ -64,6 +66,40 @@ DEVICE_TYPE = current_platform.device_type
 DEVICES = [f"{DEVICE_TYPE}:0"]
 NUM_MAPPINGS = [3]
 NUM_MAPPINGS_PER_GROUP = [2]
+
+
+def test_local_endpoint_uses_configured_shared_region(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(local_endpoint_module, "PIN_MEMORY", False)
+    config = CPUOffloadMemoryConfig.from_extra_config(
+        {"cpu_memory_backend": "shm", "cpu_memory_path": str(tmp_path)}
+    )
+    kv_caches = CanonicalKVCaches(
+        tensors=[
+            CanonicalKVCacheTensor(
+                tensor=torch.zeros((4, PAGE_SIZE), dtype=torch.int8),
+                page_size_bytes=PAGE_SIZE,
+            ),
+        ],
+        group_data_refs=[
+            [CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=PAGE_SIZE)]
+        ],
+    )
+    engine_id = str(uuid.uuid4())
+    with _region(
+        engine_id, num_chunks=3, cpu_page_size=2 * PAGE_SIZE, memory_config=config
+    ) as region:
+        endpoint = LocalCPUEndpoint(
+            kv_caches=kv_caches,
+            blocks_per_chunk=2,
+            num_cpu_chunks=3,
+            mmap_region=region,
+        )
+        try:
+            assert region.mmap_path == config.mmap_path(engine_id)
+            assert endpoint._cpu_tensors[0].shape == (3, 2 * PAGE_SIZE)
+            assert endpoint._cpu_tensors[0].data_ptr() == region.base_tensor.data_ptr()
+        finally:
+            endpoint.cleanup()
 
 
 class FakeCopyStream(CopyStream):

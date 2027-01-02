@@ -193,6 +193,62 @@ cause an OOM kill after the server becomes healthy.
 
 An engine can pass `/health` while a P2P tier is still preparing for handoff.
 
+## Hugepage CPU Primary Tier
+
+Hugepage-backed CPU memory is opt-in and applies only to the
+`TieringOffloadingSpec` CPU primary tier. With no hugepage keys, vLLM preserves
+the existing defaults: `TieringOffloadingSpec` uses a shared mmap file under `/dev/shm`.
+
+Before starting vLLM, reserve enough hugepages and mount a hugetlbfs directory
+on the host. vLLM validates and maps an existing hugetlbfs path; it does not
+reserve hugepages or create the mount for you.
+
+```bash
+sudo mkdir -p /dev/hugepages
+sudo mount -t hugetlbfs -o pagesize=2M none /dev/hugepages
+sudo mkdir -p /dev/hugepages/vllm
+```
+
+Then set `cpu_memory_backend` to `"hugetlbfs"` and point `cpu_memory_path` at
+the hugetlbfs directory:
+
+```bash
+vllm serve <model> \
+  --kv-transfer-config '{
+    "kv_connector": "OffloadingConnector",
+    "kv_role": "kv_both",
+    "kv_connector_extra_config": {
+      "spec_name": "TieringOffloadingSpec",
+      "cpu_memory_backend": "hugetlbfs",
+      "cpu_memory_path": "/dev/hugepages/vllm",
+      "cpu_hugepage_block_size": "2MB",
+      "cpu_bytes_to_use": 10737418240,
+      "block_size": 16,
+      "eviction_policy": "lru",
+      "secondary_tiers": []
+    }
+  }'
+```
+
+Invalid or unavailable hugepage mappings fail startup with an actionable error.
+Examples include a missing or unwritable `cpu_memory_path`, using `/dev/shm` for
+`hugetlbfs`, an unverified or non-hugetlbfs filesystem, a detected mount page size
+that does not match `cpu_hugepage_block_size`, or too few available hugepages
+when reserving the mapping. If `/proc/self/mountinfo` cannot identify the
+filesystem, vLLM uses `stat -f` from `PATH` to verify its type.
+
+To verify that the offload region is backed by hugepages, inspect the vLLM
+process mappings and look for the offload file under `cpu_memory_path`:
+
+```bash
+PID=<vllm-worker-pid>
+grep -A20 '/dev/hugepages/vllm/vllm_offload_' /proc/${PID}/smaps
+```
+
+The matching mapping should report the hugetlbfs file path and hugepage
+properties such as `KernelPageSize` matching the configured page size or
+`VmFlags` containing `ht`.
+
 ## Direct Storage Setup
 
 Set `spec_name` to `"FSOffloadingSpec"` to transfer blocks directly between GPU memory and files under `root_dir`. The worker backend is selected by `fs_backend`:
@@ -238,6 +294,9 @@ Use a separate `root_dir` for each weight version or give each version a distinc
 | `fs_backend_module_path` | no | — | direct storage | Python import path for a custom `FSOffloadingWorker` class named by `fs_backend`. Required only when `fs_backend` is not built-in (advanced). |
 | `gds_max_io_threads` | no | `32` | direct storage | Thread pool size for the `gds` backend's cuFile calls. |
 | `hipfile_max_io_threads` | no | `32` | direct storage | Thread pool size for the `hipfile` backend's hipFile calls. |
+| `cpu_memory_backend` | no | `default` | both | `default`, `shm`, or `hugetlbfs`. `default` preserves current behavior. Explicit `shm` and `hugetlbfs` are supported only by `TieringOffloadingSpec`. |
+| `cpu_memory_path` | no | `/dev/shm` for shared mmap | multi-tier | Directory for shared mmap files. Required for `cpu_memory_backend="hugetlbfs"`; optional for `shm`. |
+| `cpu_hugepage_block_size` | no | `2MB` | multi-tier | Expected hugetlbfs page size, either `2MB` or `1GB` (`1024M`). vLLM aligns the mapped file size to this value and validates the mount page size when it can detect it. |
 | `block_size` | no | GPU block size | both | Offloaded block size in tokens; must be a multiple of the GPU block size. Mutually exclusive with `blocks_per_chunk`. |
 | `blocks_per_chunk` | no | `1` | both | Offloaded chunk size in GPU blocks; must be > 0. Alternative to `block_size` for models whose KV cache groups have different block sizes. |
 | `eviction_policy` | no | `lru` | both | Primary tier policy: built-in `lru`/`arc`, or a custom `CachePolicy` name (see [Custom Eviction Policies](#custom-eviction-policies)). |
@@ -947,6 +1006,14 @@ A tier's `lookup()` receives an ordered batch of keys and returns one `LookupRes
 ## Tuning Tips
 
 - `cpu_bytes_to_use`: a bigger CPU tier means fewer trips to slower secondary tiers and a higher hit rate. The value is total across all workers, not per-worker. Leave headroom for the rest of the host workload.
+- Hugepages: reserve enough hugepages for the aligned mmap size before starting
+  vLLM. Keep additional host-memory headroom for model runtime, request state,
+  networking, and secondary-tier clients; `cpu_bytes_to_use` is only the logical
+  KV capacity and does not include general process memory.
+- Containers: mount the hugetlbfs directory into the container and, on
+  Kubernetes, request the corresponding hugepage resources. vLLM must see the
+  same `cpu_memory_path` inside the container that you configure in
+  `kv_connector_extra_config`.
 - For single-tier (CPU-only) setups, set `cpu_bytes_to_use` larger than the aggregate GPU KV cache. Because offloading is immediate, a smaller CPU tier just mirrors what the GPU already holds and adds no hit rate.
 - `block_size` / `blocks_per_chunk`: larger offloaded chunks reduce per-block bookkeeping overhead but increase the granularity of lookups.
 - FS thread counts: tune `n_read_threads` and `n_write_threads` to the parallelism your storage can sustain. Reads are latency-sensitive on the prefill path, so prefer more read threads when prefill hit rates are high.

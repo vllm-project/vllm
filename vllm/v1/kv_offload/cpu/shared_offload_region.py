@@ -23,6 +23,10 @@ from vllm.distributed.device_communicators.shm_broadcast import (
 from vllm.logger import init_logger
 from vllm.utils.host_memory import exclude_from_core_dump
 from vllm.utils.math_utils import cdiv, round_up
+from vllm.v1.kv_offload.cpu.memory import (
+    CPUOffloadMemoryBackend,
+    CPUOffloadMemoryConfig,
+)
 
 logger = init_logger(__name__)
 
@@ -307,6 +311,7 @@ class SharedOffloadRegion:
         registrar: HostRegistrar | None = None,
         layer_major: bool = False,
         tensor_page_sizes: Sequence[int] | None = None,
+        memory_config: CPUOffloadMemoryConfig | None = None,
     ) -> None:
         assert not private or (
             unlink_owner and barrier is None and populate_shard is None
@@ -323,9 +328,16 @@ class SharedOffloadRegion:
         self.total_size_bytes = self.num_chunks * self._row_stride
         self.cpu_page_size = cpu_page_size
 
-        self.mmap_path = mmap_path or os.path.join(
-            SHM_PATH, f"vllm_offload_{engine_id}.mmap"
+        self.memory_config = memory_config or CPUOffloadMemoryConfig()
+        use_hugetlbfs = (
+            self.memory_config.effective_backend == CPUOffloadMemoryBackend.HUGETLBFS
         )
+        self.mapped_size_bytes = self.memory_config.mapped_size(self.total_size_bytes)
+        self.mmap_path = mmap_path or os.path.join(
+            self.memory_config.path or SHM_PATH, f"vllm_offload_{engine_id}.mmap"
+        )
+        if use_hugetlbfs:
+            num_segments = 1
         num_segments = min(num_segments, self.total_size_bytes // _MIN_SEGMENT_BYTES)
         alignment = 2 << 20 if num_chunks == 1 else self._row_stride
         segment_bytes = round_up(
@@ -340,6 +352,8 @@ class SharedOffloadRegion:
             )
             for i, offset in enumerate(range(0, self.total_size_bytes, segment_bytes))
         ]
+        if use_hugetlbfs:
+            self._segments = [(self.mmap_path, 0, self.mapped_size_bytes)]
         self._mmap_identities: dict[str, tuple[int, int]] = {}
         self.rank = rank
         self.fd: int | None = None
@@ -394,6 +408,9 @@ class SharedOffloadRegion:
         created_path = False
         barriers_remaining = 2 if populate_shard is not None else 1
         try:
+            region_dir = os.path.dirname(os.path.abspath(self.mmap_path))
+            if self.memory_config.path is not None or use_hugetlbfs:
+                self.memory_config.validate(region_dir)
             try:
                 self.fd = os.open(
                     self.mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
@@ -431,12 +448,12 @@ class SharedOffloadRegion:
                             os.unlink(path)
                 if creator_memory_check is not None:
                     creator_memory_check(self.total_size_bytes)
-                region_dir = os.path.dirname(os.path.abspath(self.mmap_path))
-                check_shm_free_space(
-                    self.total_size_bytes,
-                    shm_path=region_dir,
-                    allocation_name=f"CPU KV offload shared region in {region_dir}",
-                )
+                if not use_hugetlbfs:
+                    check_shm_free_space(
+                        self.total_size_bytes,
+                        shm_path=region_dir,
+                        allocation_name=f"CPU KV offload shared region in {region_dir}",
+                    )
                 for path, _, length in self._segments[1:]:
                     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
                     try:
@@ -446,7 +463,17 @@ class SharedOffloadRegion:
                     finally:
                         os.close(fd)
                 # Joiners wait for the first file, so size it last.
-                os.ftruncate(self.fd, self._segments[0][2])
+                try:
+                    os.ftruncate(self.fd, self._segments[0][2])
+                except OSError as exc:
+                    if not use_hugetlbfs:
+                        raise
+                    raise OSError(
+                        f"Failed to size offload mmap file {self.mmap_path!r} to "
+                        f"{self.mapped_size_bytes} bytes for "
+                        "cpu_memory_backend='hugetlbfs'; "
+                        "verify cpu_memory_path and available hugepages"
+                    ) from exc
                 logger.info(
                     "Created mmap file %s (%.2f GB)",
                     self.mmap_path,
@@ -455,12 +482,23 @@ class SharedOffloadRegion:
 
             single = len(self._segments) == 1
             if single:
-                self.mmap_obj = mmap.mmap(
-                    self.fd,
-                    self.total_size_bytes,
-                    flags=mmap.MAP_SHARED,
-                    prot=mmap.PROT_READ | mmap.PROT_WRITE,
-                )
+                try:
+                    self.mmap_obj = mmap.mmap(
+                        self.fd,
+                        self.mapped_size_bytes,
+                        flags=mmap.MAP_SHARED,
+                        prot=mmap.PROT_READ | mmap.PROT_WRITE,
+                    )
+                except OSError as exc:
+                    if not use_hugetlbfs or exc.errno != errno.ENOMEM:
+                        raise
+                    raise OSError(
+                        errno.ENOMEM,
+                        f"Failed to mmap {self.mapped_size_bytes} bytes on hugetlbfs; "
+                        "check the hugepage pool for "
+                        f"{self.memory_config.hugepage_block_size}-byte pages",
+                        self.mmap_path,
+                    ) from exc
             else:
                 reservation = os.memfd_create("vllm_offload_reservation")
                 try:
@@ -517,7 +555,9 @@ class SharedOffloadRegion:
         self._created_for_peers = created_path and not mmap_path and not unlink_owner
         try:
             self._mmap_view = memoryview(self.mmap_obj)
-            self._base = torch.frombuffer(self._mmap_view, dtype=torch.int8)
+            self._base = torch.frombuffer(
+                self._mmap_view, dtype=torch.int8, count=self.total_size_bytes
+            )
             self._views = []
             self.is_pinned = False
             self.pinned_addresses = []

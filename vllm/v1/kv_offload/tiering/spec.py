@@ -108,6 +108,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
     """
 
     BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    SUPPORTS_SHARED_MEMORY_BACKENDS = True
     SHARED_REGION_PER_RANK = False
     # create_worker certifies every layer for canonical offload.
     supports_canonical_layout = True
@@ -515,6 +516,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                         join_only=True,
                         num_segments=REGION_SEGMENTS,
                         populate=False,
+                        memory_config=self.cpu_memory_config,
                     )
 
                 # Create primary tier (CPU-based)
@@ -684,6 +686,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             populate_shard=None if self.async_init else prefault_shard,
             populate=not self.async_init,
             registrar=runtime,
+            memory_config=self.cpu_memory_config,
         )
         endpoint = LocalCPUEndpoint(
             kv_caches=kv_caches,
