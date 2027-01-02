@@ -198,6 +198,7 @@ def get_nixl_compatibility_factors(
     - EAGLE/MTP configuration that affects transferred state
     - Transfer mode (push vs pull)
     - Push mode: the Mamba checkpoint backoff, when enabled
+    - The KV identity
 
     The transfer mode is included because the push (WRITE) and pull (READ)
     connectors use incompatible transfer protocols; a push connector and a
@@ -239,6 +240,7 @@ def get_nixl_compatibility_factors(
         "speculative_config": _get_speculative_compatibility_factors(vllm_config),
         # push (WRITE) and pull (READ) connectors are protocol-incompatible
         "transfer_mode": transfer_mode,
+        "kv_identity": cache_config.kv_identity,
     }
     if per_layer := cache_config.resolved_kv_cache_dtype_per_layer:
         factors["cache_dtype_per_layer"] = per_layer
