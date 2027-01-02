@@ -18,11 +18,14 @@ from vllm.config import (
 from vllm.distributed import get_tp_group
 from vllm.distributed.parallel_state import get_dcp_world_size_and_rank
 from vllm.forward_context import get_forward_context
-from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.models.common.ops.sequence_parallel import sp_all_gather
+from vllm.models.nemotron_shortcut.nvidia.gdp import (
+    ShortcutAttention,
+    attention_config,
+)
 from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import (
     SDSA_CORE_HEAD_SIZE,
     SdsaAttentionBackend,
@@ -72,7 +75,7 @@ from vllm.utils.torch_utils import (
     direct_register_custom_op,
 )
 from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig, is_quantized_kv_cache
 from vllm.v1.worker.workspace import current_workspace_manager
 
 E4M3 = torch.float8_e4m3fn
@@ -126,6 +129,16 @@ class SdsaIndexerCache(DeepseekV32IndexerCache):
         key_bytes = sum(INDEXER_FORMATS[sdsa_config.indexer_dtype][1:])
         super().__init__(key_bytes, torch.uint8, prefix, cache_config)
         self.sdsa_config = sdsa_config
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        # The MTP cache config can predate the worker's hybrid block alignment.
+        layer_config = super().get_kv_cache_config(vllm_config)
+        spec = layer_config.spec.copy_with_new_block_size(
+            vllm_config.cache_config.block_size
+        )
+        return attention_config(
+            dataclasses.replace(layer_config, spec=spec), vllm_config
+        )
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return SdsaIndexerBackend
@@ -297,7 +310,7 @@ class SdsaAttention(nn.Module):
         super().__init__()
         if sdsa_config.indexer_dtype not in INDEXER_FORMATS:
             raise ValueError(
-                "SdsaAttention needs the k cache dtype, nvfp4 or bf16, got "
+                "SdsaAttention needs the k cache dtype, nvfp4, fp8 or bf16, got "
                 f"{sdsa_config.indexer_dtype!r}"
             )
         self.sdsa_config = sdsa_config
@@ -379,7 +392,7 @@ class SdsaAttention(nn.Module):
         # model's attention pages with the first attention backend it finds,
         # which must be the core's (NVFP4 K/V pack its pages), not the indexer's.
         indexer_cache_name = f"{prefix}{SDSA_INDEXER_CACHE_SUFFIX}"
-        self.core = Attention(
+        self.core = ShortcutAttention(
             num_heads,
             SDSA_CORE_HEAD_SIZE,
             scale if scale is not None else SDSA_CORE_HEAD_SIZE**-0.5,
@@ -555,12 +568,14 @@ class SdsaAttention(nn.Module):
             num_query_rows += len(prefill.query_rows)
         # Prefill tiles' padding rows hold no query; zeroed, their scores are 0.
         new_rows = key.new_empty if prefill is None else key.new_zeros
-        if key_scales is None:  # BF16, as it is
-            packed_query = new_rows(num_query_rows, key_cache.shape[2])
+        if key_scales is None:  # BF16 as it is, or FP8
+            packed_query = new_rows(
+                num_query_rows, key_cache.shape[2], dtype=key_cache.dtype
+            )
             write_index_qk(
                 key[:num_keys],
                 slots,
-                key_cache.flatten(0, 1),
+                key_cache,
                 query,
                 query_slots,
                 packed_query,

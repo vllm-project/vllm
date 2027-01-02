@@ -26,6 +26,7 @@ import vllm.benchmarks.lib.endpoint_request_func as request_func_module
 from vllm.benchmarks.lib.endpoint_request_func import (
     RequestFuncInput,
     RequestFuncOutput,
+    StreamedResponseHandler,
     _update_server_metrics,
     async_request_openai_audio,
     async_request_openai_chat_completions,
@@ -437,6 +438,29 @@ def test_prompt_len_comes_from_server_usage(
     STREAMING_ENDPOINTS,
     ids=[e[0] for e in STREAMING_ENDPOINTS],
 )
+def test_zero_prompt_tokens_keeps_client_estimate(
+    endpoint_id: str,
+    request_func,
+    api_url: str,
+    chat: bool,
+) -> None:
+    """Some OpenAI-compatible servers send `prompt_tokens: 0` as a placeholder.
+
+    vllm-bench keeps the client estimate in that case, and so does this client.
+    """
+    n_tokens = 3
+    chunks = _build_stream(n_tokens, chat=chat)
+    chunks[-2] = (0.0, _usage_chunk(n_tokens, prompt_tokens=0))
+    output = _run(request_func, api_url, endpoint_id, chunks, n_tokens)
+
+    assert output.prompt_len == 7
+
+
+@pytest.mark.parametrize(
+    "endpoint_id,request_func,api_url,chat",
+    STREAMING_ENDPOINTS,
+    ids=[e[0] for e in STREAMING_ENDPOINTS],
+)
 def test_decode_span_identity_holds_with_real_clock(
     endpoint_id: str,
     request_func,
@@ -493,6 +517,9 @@ _BOUNDARY_TEXT = " leading 中 trailing "
 
 
 @pytest.mark.parametrize(
+    "separator", ["\n\n", "\r\n\r\n", "\r\r"], ids=["lf", "crlf", "cr"]
+)
+@pytest.mark.parametrize(
     "endpoint_id,request_func,api_url,chat",
     STREAMING_ENDPOINTS,
     ids=[e[0] for e in STREAMING_ENDPOINTS],
@@ -502,9 +529,11 @@ def test_streamed_output_is_invariant_to_transport_chunk_boundaries(
     request_func,
     api_url: str,
     chat: bool,
+    separator: str,
 ) -> None:
-    """iter_any() yields arbitrary transport fragments, so parsing must
-    give the same result no matter where the byte stream is split."""
+    """iter_any() yields arbitrary transport fragments, so parsing must give
+    the same result no matter where the byte stream is split, for every SSE
+    event separator the spec allows."""
     if chat:
         choice: dict[str, Any] = {"index": 0, "delta": {"content": _BOUNDARY_TEXT}}
     else:
@@ -513,7 +542,7 @@ def test_streamed_output_is_invariant_to_transport_chunk_boundaries(
     event = json.dumps(
         {"id": "cmpl-test", "object": "x", "choices": [choice]}, ensure_ascii=False
     )
-    stream = f"data: {event}\n\ndata: [DONE]\n\n".encode()
+    stream = f"data: {event}{separator}data: [DONE]{separator}".encode()
 
     async def run_all_splits() -> list[tuple[int, bool, str, str]]:
         failures = []
@@ -562,6 +591,15 @@ def test_error_event_stream_is_not_reported_as_success(
 
     assert not output.success
     assert _STREAM_ERROR_MESSAGE in output.error
+
+
+def test_early_emit_fires_after_separator_split_across_reads() -> None:
+    """A separator split across reads leaves a leading newline in the buffer;
+    the next complete event must still be emitted early (its timestamp is the
+    token's arrival) rather than waiting for its own separator."""
+    handler = StreamedResponseHandler()
+    assert handler.add_chunk(b'data: {"a": 1}\n') == ['data: {"a": 1}']
+    assert handler.add_chunk(b'\ndata: {"a": 2}') == ['data: {"a": 2}']
 
 
 # ``benchmarks/backend_request_func.py`` is a standalone script rather than a

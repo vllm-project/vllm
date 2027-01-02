@@ -36,6 +36,11 @@ from vllm.distributed.aux_output_connector.params import prepare_object_request
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
 )
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    measure_mrope_position_limit,
+    validate_transferred_mrope_position_delta,
+)
+from vllm.distributed.weight_transfer.state import WeightVersionState
 from vllm.envs import enable_envs_cache
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import configure_logging, init_logger
@@ -131,6 +136,12 @@ logger = init_logger(__name__)
 
 HANDSHAKE_TIMEOUT_MINS = 5
 
+ENGINE_SHUTTING_DOWN_ERROR = RequestError(
+    code="engine_shutting_down",
+    message="Server is shutting down. Please retry on another instance.",
+    retryable=True,
+)
+
 _R = TypeVar("_R")  # Return type for collective_rpc
 
 
@@ -167,7 +178,7 @@ class EngineCore:
 
         self.collect_stats = collect_stats
         # Opaque weight version supplied by the caller.
-        self._weight_version = "default"
+        self._weight_version = WeightVersionState()
 
         # Setup Model.
         self.model_executor = executor_class(vllm_config)
@@ -262,6 +273,7 @@ class EngineCore:
                 hash_block_size,
                 caching_hash_fn,
                 vllm_config.num_hash_lookahead_tokens,
+                kv_cache_utils.num_prompt_embeds_hash_threads(vllm_config),
             )
             self.prefix_hash_config = PrefixHashConfig(
                 hash_algo=vllm_config.cache_config.prefix_caching_hash_algo,
@@ -414,6 +426,7 @@ class EngineCore:
             kv_transfer_config is not None
             and kv_transfer_config.is_kv_transfer_instance
         ):
+            measure_mrope_position_limit(vllm_config, self.collective_rpc)
             self.collective_rpc("notify_kv_cache_ready")
 
         elapsed = time.time() - start
@@ -684,7 +697,7 @@ class EngineCore:
     def _attach_weight_version(self, outputs: dict[int, EngineCoreOutputs]) -> None:
         # Weight versions change only while generation is paused.
         for eco in outputs.values():
-            eco.weight_version = self._weight_version
+            eco.weight_version = self._weight_version.current
 
     def _should_throttle_prefills(self) -> bool:
         """Whether to defer prefills this step, to run them every Nth step.
@@ -1070,7 +1083,7 @@ class EngineCore:
             self.scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
 
         pause_state = PauseState.PAUSED_ALL if mode == "keep" else PauseState.PAUSED_NEW
-        self.scheduler.set_pause_state(pause_state)
+        self.scheduler.set_pause_state(pause_state, drain_kv_loads=clear_cache)
         if clear_cache and not reset_connector:
             # Pending connector stores still read the KV cache that a sleep
             # discards. Step until they finish, as EngineCoreProc does before
@@ -1242,8 +1255,8 @@ class EngineCore:
     def execute_dummy_batch(self):
         self.model_executor.execute_dummy_batch()
 
-    def compute_weight_checksums(self) -> list[dict[str, str]]:
-        return self.collective_rpc("compute_weight_checksums")
+    def compute_weight_checksums(self, model: str = "target") -> list[dict[str, str]]:
+        return self.collective_rpc("compute_weight_checksums", args=(model,))
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
         return self.model_executor.add_lora(lora_request)
@@ -1276,12 +1289,20 @@ class EngineCore:
     ) -> list[_R]:
         return self.model_executor.collective_rpc(method, timeout, args, kwargs)
 
-    def set_weight_version(self, weight_version: str) -> None:
-        self._weight_version = weight_version
+    def set_weight_version(
+        self, weight_version: str, from_finish: bool = False
+    ) -> None:
+        self._weight_version.set(weight_version, from_finish=from_finish)
+
+    def finish_weight_update(self, weight_version: str | None = None) -> None:
+        self._weight_version.finish(weight_version, self.collective_rpc)
 
     def get_weight_version(self) -> str:
         """Return the latest committed weight version."""
-        return self._weight_version
+        return self._weight_version.current
+
+    def get_weight_info(self) -> tuple[str, str]:
+        return self._weight_version.get_info(self.collective_rpc)
 
     def preprocess_add_request(self, request: EngineCoreRequest) -> tuple[Request, int]:
         """Preprocess the request.
@@ -1331,12 +1352,13 @@ class EngineCore:
                 warn_watermarking_override()
             params.watermarking = True
 
-        if self.vllm_config.aux_output_config.object_key_prefix is not None:
-            prepare_object_request(self.vllm_config, request)
+        prepare_object_request(self.vllm_config, request)
         frontend_hashes = frontend_block_hashes(request, self.prefix_hash_config)
         req = Request.from_engine_core_request(
             request, self.request_block_hasher, frontend_hashes
         )
+        if req.kv_transfer_params:
+            validate_transferred_mrope_position_delta(self.vllm_config, req)
         if req.use_structured_output:
             # Note on thread safety: no race condition.
             # `grammar_init` is only invoked in input processing thread. For
@@ -1773,7 +1795,10 @@ class EngineCoreProc(EngineCore):
                     "[shutdown] EngineCore: trigger received signal=%s",
                     signal_name,
                 )
-                if signum == signal.SIGTERM:
+                if (
+                    signum == signal.SIGTERM
+                    and vllm_config.watchdog_config.dump_on_termination
+                ):
                     get_watch_dog().handle_failure(signal_name)
                 # Record the request first so it survives the construction window.
                 shutdown_requested = True
@@ -1823,7 +1848,6 @@ class EngineCoreProc(EngineCore):
                 and engine_core is not None
                 and engine_core.shutdown_state == EngineShutdownState.SHUTTING_DOWN
                 and not engine_core.has_work()
-                and engine_core.vllm_config.shutdown_timeout == 0
             )
             raise
         except Exception as e:
@@ -1841,13 +1865,10 @@ class EngineCoreProc(EngineCore):
             if engine_core is not None:
                 engine_core.shutdown()
             if clean_shutdown:
-                from vllm.platforms import current_platform
-
-                if current_platform.is_rocm():
-                    # Cleanup above already unfreezes and collects the heap.
-                    # Freeze the surviving graph to skip another slow cyclic-GC
-                    # scan during finalization; process exit reclaims it.
-                    gc.freeze()
+                # Cleanup above already unfreezes and collects the heap.
+                # Freeze the surviving graph to skip another slow cyclic-GC
+                # scan during finalization; process exit reclaims it.
+                gc.freeze()
 
     def _init_data_parallel(self, vllm_config: VllmConfig):
         pass
@@ -2024,7 +2045,13 @@ class EngineCoreProc(EngineCore):
                     "[shutdown] EngineCore: aborting in-flight requests count=%d",
                     len(aborted_reqs),
                 )
-                self._send_abort_outputs(aborted_reqs)
+                for request in aborted_reqs:
+                    self._send_finish_outputs_to_client(
+                        [request.request_id],
+                        request.client_index,
+                        FinishReason.ERROR,
+                        ENGINE_SHUTTING_DOWN_ERROR,
+                    )
 
         # Exit when no work remaining
         if not self.has_work():
@@ -2117,11 +2144,7 @@ class EngineCoreProc(EngineCore):
         """Reject new requests with a retryable error while the engine is
         shutting down or paused."""
         if self.shutdown_state != EngineShutdownState.RUNNING:
-            error = RequestError(
-                code="engine_shutting_down",
-                message="Server is shutting down. Please retry on another instance.",
-                retryable=True,
-            )
+            error = ENGINE_SHUTTING_DOWN_ERROR
         elif self.reject_new_requests:
             error = RequestError(
                 code="engine_paused",
@@ -2585,7 +2608,7 @@ class EngineCoreProc(EngineCore):
         - `wait`: Set PAUSED_NEW (queue adds, keep stepping); when drained,
           optionally clear caches, then complete the returned Future.
         - `keep`: Set PAUSED_ALL; return a Future that completes when the
-          output queue is empty.
+          output queue is empty and, if clearing caches, KV loads finish.
         """
         if mode not in get_args(PauseMode):
             raise ValueError(f"Invalid pause mode: {mode}")
@@ -2605,7 +2628,7 @@ class EngineCoreProc(EngineCore):
             self._send_abort_outputs(aborted_reqs)
 
         pause_state = PauseState.PAUSED_ALL if mode == "keep" else PauseState.PAUSED_NEW
-        self.scheduler.set_pause_state(pause_state)
+        self.scheduler.set_pause_state(pause_state, drain_kv_loads=clear_cache)
 
         if self._pause_complete():
             self._finish_pause(clear_cache, reset_connector, reset_mm_cache)
@@ -3269,6 +3292,7 @@ class EngineCoreActorMixin:
                 ),
             )
             vllm_config.parallel_config.assigned_physical_gpu_ids = physical_gpu_ids
+            vllm_config.parallel_config.assigned_visible_device_ids = None
         except IndexError as e:
             raise Exception(
                 f"Error computing assigned_physical_gpu_ids: "

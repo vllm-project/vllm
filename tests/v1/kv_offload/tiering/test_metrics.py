@@ -14,6 +14,7 @@ from vllm.v1.kv_offload.tiering.base import (
     TieringOffloadingMetrics,
 )
 from vllm.v1.kv_offload.tiering.manager import (
+    JobKind,
     JobMetadata,
     TieringTransferJob,
 )
@@ -36,12 +37,12 @@ def create_promotion_job(
 ) -> TieringTransferJob:
     """Build a TieringTransferJob that materializes to the given chunk ids."""
 
-    def primary_alloc_fn(keys, ctx):
+    def primary_alloc_fn(keys, _positions, ctx):
         tracker.on_promotion_allocated(tier_idx, len(chunk_ids))
         return (list(keys), np.array(chunk_ids, dtype=np.int32))
 
     return TieringTransferJob(
-        job_id, _CTX, keys, is_promotion=True, alloc_fn=primary_alloc_fn
+        job_id, _CTX, keys, kind=JobKind.PROMOTION, alloc_fn=primary_alloc_fn
     )
 
 
@@ -53,7 +54,7 @@ def create_cascade_job(
         job_id,
         _CTX,
         keys,
-        is_promotion=False,
+        kind=JobKind.STORE,
         chunk_ids=np.array(chunk_ids, dtype=np.int32),
     )
 
@@ -345,13 +346,14 @@ def test_tiering_metrics_tracker_records_promotion_latency_histogram(monkeypatch
     promotion_job.transfer_job.materialize()
     clock += 1.5
     tracker.on_job_finished(
-        promotion_job, JobResult(job_id=0, success=True, transfer_time=0.42)
+        promotion_job,
+        JobResult(job_id=0, success=True, transfer_time=0.42, finished_at=clock - 0.5),
     )
 
     stats = tracker.take_stats()
     assert stats is not None
     observations = stats.data["data"][TieringOffloadingMetrics.PROMOTION_LATENCY]
-    assert observations == {("2:p2p", "success"): [1.5]}
+    assert observations == {("2:p2p", "success"): [1.0]}
 
     cascade_job = JobMetadata(create_cascade_job(1, to_keys([2]), [2]), 1)
     tracker.on_job_registered(cascade_job)
@@ -407,19 +409,74 @@ def test_tiering_metrics_tracker_records_promotion_latency_without_transfer_time
     assert len(observations[("1:p2p", "success")]) == 1
 
 
-def test_tiering_metrics_tracker_records_promotion_allocation_failures():
+def test_tiering_metrics_tracker_counts_requests_without_promotion_space_once():
     tracker = TieringMetricsTracker(
         tier_types=["fs"],
         num_primary_chunks=1,
         primary_chunk_size=16,
     )
+    first, second = ReqContext(req_id="first"), ReqContext(req_id="second")
+    for ctx in (first, second):
+        tracker.on_new_request(ctx)
 
-    tracker.on_promotion_allocation_failure()
+    tracker.on_promotion_without_space(first)
+    for ctx in (first, second):
+        tracker.on_promotion_allocation_failure(ctx)
 
     stats = tracker.take_stats()
     assert stats is not None
     values = stats.data["data"]
-    assert values[TieringOffloadingMetrics.PROMOTION_ALLOCATION_FAILURES][()] == 1
+    assert values[TieringOffloadingMetrics.PROMOTION_FAILED_REQUESTS] == {
+        ("no_space",): 2
+    }
+    assert values[TieringOffloadingMetrics.PROMOTION_ALLOCATION_FAILURES][()] == 2
+
+
+@pytest.mark.parametrize(
+    "failure,expected",
+    [
+        ("transfer", {("transfer_error",): 1}),
+        # The tier gives up before it claims the job's slots.
+        ("before_allocation", {("transfer_error",): 1}),
+        # The tier reports a job without slots as failed, too.
+        ("allocation", {("no_space",): 1}),
+        ("cancelled", {}),
+        ("request_over", {}),
+    ],
+)
+def test_metrics_failed_promotion_jobs_count_their_request_once(failure, expected):
+    tracker = TieringMetricsTracker(
+        tier_types=["fs"], num_primary_chunks=5, primary_chunk_size=16
+    )
+    tracker.on_new_request(_CTX)
+
+    def refuse(_keys, _positions, ctx):
+        tracker.on_promotion_allocation_failure(ctx)
+
+    for job_id, key in enumerate(to_keys(range(2))):
+        if failure == "allocation":
+            transfer_job = TieringTransferJob(
+                job_id, _CTX, [key], kind=JobKind.PROMOTION, alloc_fn=refuse
+            )
+        else:
+            transfer_job = create_promotion_job(
+                job_id, [key], [job_id], tracker=tracker, tier_idx=0
+            )
+        job = JobMetadata(transfer_job, 0)
+        tracker.on_job_registered(job)
+        if failure == "cancelled":
+            assert transfer_job.maybe_cancel()
+        elif failure != "before_allocation":
+            assert transfer_job.materialize() is (failure != "allocation")
+        if failure == "request_over":
+            tracker.on_request_finished(_CTX)
+        tracker.on_job_finished(job, JobResult(job_id=job_id, success=False))
+
+    stats = tracker.take_stats()
+    assert stats is not None
+    values = stats.data["data"]
+    counted = values.get(TieringOffloadingMetrics.PROMOTION_FAILED_REQUESTS, {})
+    assert counted == expected
 
 
 def test_metrics_promotion_chunk_count_at_acquisition():

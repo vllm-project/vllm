@@ -11,9 +11,10 @@ import numpy as np
 import torch
 
 from vllm import _custom_ops as ops
-from vllm.config import CUDAGraphMode, get_current_vllm_config
+from vllm.config import CUDAGraphMode, ParallelGroup, get_current_vllm_config
 from vllm.distributed import (
     get_dcp_group,
+    get_dcp_world_size_and_rank,
     get_tensor_model_parallel_world_size,
 )
 from vllm.logger import init_logger
@@ -35,9 +36,9 @@ from vllm.model_executor.layers.attention.mla_attention import (
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import has_flashinfer
+from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.torch_utils import (
     PIN_MEMORY,
-    async_tensor_h2d,
     np_to_pinned_tensor,
 )
 from vllm.v1.attention.backend import AttentionLayer, AttentionMetadataBuilder
@@ -54,14 +55,10 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_filter_and_convert_dcp_index,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
-from vllm.v1.attention.ops.cp_common import symm_mem_available
+from vllm.v1.attention.ops.cp_common import direct_cp_enabled
 from vllm.v1.attention.ops.dcp import MLADCPManager
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
-from vllm.v1.attention.ops.shardq import (
-    ShardQMetadata,
-    ShardQSplit,
-    build_shardq_split,
-)
+from vllm.v1.attention.ops.shardq import build_shardq_split, get_shardq_settings
 from vllm.v1.hisparse.runtime import (
     HiSparsePrefillStagingPlan,
     build_hisparse_prefill_staging_plan,
@@ -74,10 +71,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.model_executor.layers.linear import ColumnParallelLinear
     from vllm.v1.attention.backend import CommonAttentionMetadata
-    from vllm.v1.attention.ops.dcp_shardq.context import (
-        DcpShardQContext,
-        DcpShardQPlanner,
-    )
+    from vllm.v1.attention.ops.dcp_shardq.context import DcpShardQPlanner
     from vllm.v1.kv_cache_interface import AttentionSpec
 
 logger = init_logger(__name__)
@@ -284,6 +278,8 @@ class SparseMLACommonMetadata(MLACommonMetadata[MLACommonDecodeMetadata]):
     num_decode_tokens: int = 0
     decode_max_query_len: int = 0
     prefill_max_seq_len: int = 0
+    prefill_total_seq_len: int = 0
+    prefill_seq_lens_cpu: torch.Tensor | None = None
     prefill: SparseMLAPrefillMetadata | None = None
     cp_kv_cache_interleave_size: int = 1
     # Index of the first query token's top-k in the top-k buffer.
@@ -294,48 +290,6 @@ class SparseMLACommonMetadata(MLACommonMetadata[MLACommonDecodeMetadata]):
 
 
 T = TypeVar("T", bound=SparseMLACommonMetadata)
-
-
-def build_shardq_metadata(
-    split: ShardQSplit,
-    metadata: SparseMLACommonMetadata,
-    device: torch.device,
-    gathered_context: "DcpShardQContext | None" = None,
-) -> ShardQMetadata:
-    """This step's ShardQ, with `metadata` narrowed to this rank's tokens.
-    Under DCP, those tokens attend the step's `gathered_context`."""
-    num_decode_tokens = split.num_decode_tokens
-    shardq = ShardQMetadata(
-        num_decode_tokens=num_decode_tokens,
-        num_tokens_per_rank=split.num_tokens_per_rank.tolist(),
-        sequence_parallel=split.sequence_parallel,
-        token_ids=async_tensor_h2d(split.token_ids, device=device),
-        local_token_ids_cpu=split.local_token_ids,
-        rank_offsets=async_tensor_h2d(
-            np.r_[0, np.cumsum(split.num_tokens_per_rank)], device=device
-        ),
-        gathered_context=gathered_context,
-    )
-    if gathered_context is not None:
-        # These tokens attend the gathered context instead of the DCP-local
-        # cache.
-        metadata = replace(
-            metadata,
-            block_table=gathered_context.block_table,
-            block_size=gathered_context.block_size,
-            kv_gathered=True,
-        )
-    # The indexer wrote these tokens' top-k compactly after the decodes.
-    shardq.attn_metadata = replace(
-        metadata,
-        num_decodes=0,
-        num_decode_tokens=0,
-        req_id_per_token=metadata.req_id_per_token[
-            shardq.local_token_ids + num_decode_tokens
-        ],
-        topk_start=num_decode_tokens,
-    )
-    return shardq
 
 
 class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
@@ -360,20 +314,21 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             dtype=torch.int32,
             device=device,
         )
+        parallel_config = vllm_config.parallel_config
+        self.pcp_world_size = parallel_config.prefill_context_parallel_size
+        self.use_pcp = self.pcp_world_size > 1
+        # Zigzag PCP splits each prefill request into up to 2 chunks per rank
+        # (matching PCPManager's max_num_local_reqs = 2 * max_num_reqs).
+        max_num_reqs = vllm_config.scheduler_config.max_num_seqs
+        if self.use_pcp:
+            max_num_reqs *= 2
         self._context_lens_cpu = torch.empty(
-            vllm_config.scheduler_config.max_num_seqs,
+            max_num_reqs,
             dtype=torch.int32,
             device="cpu",
             pin_memory=PIN_MEMORY,
         )
-        parallel_config = vllm_config.parallel_config
-        self.pcp_world_size = parallel_config.prefill_context_parallel_size
-        self.use_pcp = self.pcp_world_size > 1
-        try:
-            self.dcp_world_size = get_dcp_group().world_size
-        except AssertionError:
-            # DCP might not be initialized in testing
-            self.dcp_world_size = 1
+        self.dcp_world_size, _ = get_dcp_world_size_and_rank(kv_cache_spec.dcp_sharded)
         self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
         self.dcp_local_block_size = self.cp_kv_cache_interleave_size
         self.dcp_virtual_block_size = self.dcp_local_block_size * self.dcp_world_size
@@ -384,9 +339,9 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         workspace_head_size = (
             self.mla_dims.kv_lora_rank + self.mla_dims.qk_rope_head_dim
         )
-        attention_layer = vllm_config.compilation_config.static_forward_context[
-            layer_names[0]
-        ]
+        context = vllm_config.compilation_config.static_forward_context
+        layers = [context[name] for name in layer_names]
+        attention_layer = layers[0]
         layer_prefill_backend = attention_layer.prefill_backend
         kv_cache_dtype = attention_layer.kv_cache_dtype
         self.q_data_type = self.model_config.dtype
@@ -457,10 +412,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         self._prefill_backend = (
             layer_prefill_backend.clone() if layer_prefill_backend is not None else None
         )
-        layers = vllm_config.compilation_config.static_forward_context
-        self.use_shardq = any(
-            getattr(layers[name], "use_shardq", False) for name in layer_names
-        )
+        self.use_shardq, use_q_proj_pcp = get_shardq_settings(layers)
         # Under DCP, ShardQ steps attend a gathered copy of their context.
         self.dcp_shardq: DcpShardQPlanner | None = None
         if self.use_shardq and self.dcp_world_size > 1:
@@ -469,18 +421,13 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             )
 
             # Only MLAAttention layers set use_shardq.
-            mla_layer = layers[layer_names[0]]
-            assert isinstance(mla_layer, MLAAttention)
+            assert isinstance(attention_layer, MLAAttention)
             self.dcp_shardq = make_dcp_shardq_planner(
-                kv_cache_spec, mla_layer, self.device
+                kv_cache_spec, attention_layer, self.device
             )
             self.use_shardq = self.dcp_shardq is not None
-        self.use_sp_shardq = (
-            self.use_shardq
-            and self.dcp_world_size == 1
-            and all(
-                getattr(layers[name], "use_sp_shardq", False) for name in layer_names
-            )
+        self.use_q_proj_pcp = (
+            self.use_shardq and self.dcp_world_size == 1 and use_q_proj_pcp
         )
 
     def _init_reorder_batch_threshold(
@@ -570,7 +517,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         num_decodes, num_prefills, num_decode_tokens, _ = split_decodes_and_prefills(
             common_attn_metadata,
             decode_threshold=self.reorder_batch_threshold or 1,
-            treat_short_extends_as_decodes=not self.use_pcp,
+            treat_short_extends_as_decodes=not common_attn_metadata.pcp_partitioned,
             require_uniform=self.require_uniform_decodes,
         )
         (
@@ -592,7 +539,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
 
         shardq_split = (
             build_shardq_split(
-                common_attn_metadata, self.vllm_config, self.use_sp_shardq
+                common_attn_metadata, self.vllm_config, self.use_q_proj_pcp
             )
             if self.use_shardq
             else None
@@ -601,10 +548,15 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         if self.dcp_shardq is not None and shardq_split is not None:
             # Under DCP, a step whose prefill requests do not fit the gathered
             # context workspace keeps the DCP path whole.
-            gathered_context = self.dcp_shardq(common_attn_metadata, shardq_split)
+            gathered_context = self.dcp_shardq(
+                common_attn_metadata,
+                shardq_split.num_decode_tokens,
+                shardq_split.local_token_ids_cpu,
+            )
             if gathered_context is None:
                 shardq_split = None
-        prefill_max_seq_len = 0
+        prefill_max_seq_len = prefill_total_seq_len = 0
+        prefill_seq_lens_cpu = None
         prefill: SparseMLAPrefillMetadata | None = None
         if num_prefills > 0 and (
             self._prefill_backend is not None
@@ -612,9 +564,11 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         ):
             seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
             assert seq_lens_cpu is not None
-            prefill_max_seq_len = int(
-                seq_lens_cpu[num_decodes : num_decodes + num_prefills].max().item()
-            )
+            prefill_seq_lens_cpu = seq_lens_cpu[
+                num_decodes : num_decodes + num_prefills
+            ]
+            prefill_max_seq_len = int(prefill_seq_lens_cpu.max().item())
+            prefill_total_seq_len = int(prefill_seq_lens_cpu.sum().item())
             block_table = common_attn_metadata.block_table_tensor[num_decodes:, ...]
             chunked_context = self._build_chunked_context_fields(
                 common_attn_metadata,
@@ -629,7 +583,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                     common_attn_metadata.seq_lens[num_decodes:],
                     self.kv_cache_spec.block_size,
                     hisparse_staging_block_capacity(
-                        seq_lens_cpu[num_decodes : num_decodes + num_prefills],
+                        prefill_seq_lens_cpu,
                         self.kv_cache_spec.block_size,
                     ),
                     first_request=num_decodes,
@@ -666,6 +620,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
             query_start_loc=common_attn_metadata.query_start_loc,
             slot_mapping=common_attn_metadata.slot_mapping,
+            pcp_partitioned=common_attn_metadata.pcp_partitioned,
             block_table=common_attn_metadata.block_table_tensor,
             req_id_per_token=req_id_per_token,
             seq_lens=common_attn_metadata.seq_lens,
@@ -676,13 +631,27 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             num_decode_tokens=num_decode_tokens,
             decode_max_query_len=decode_max_query_len,
             prefill_max_seq_len=prefill_max_seq_len,
+            prefill_total_seq_len=prefill_total_seq_len,
+            prefill_seq_lens_cpu=prefill_seq_lens_cpu,
             prefill=prefill,
             cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
         )
         if shardq_split is not None:
-            metadata.shardq = build_shardq_metadata(
-                shardq_split, metadata, self.device, gathered_context
+            # The indexer wrote these tokens' top-k compactly after the decodes.
+            start = shardq_split.num_decode_tokens
+            shardq_split.attn_metadata = replace(
+                metadata,
+                num_decodes=0,
+                num_decode_tokens=0,
+                req_id_per_token=req_id_per_token[shardq_split.local_token_ids + start],
+                topk_start=start,
             )
+            if gathered_context is not None:
+                shardq_split.gathered_context = gathered_context
+                shardq_split.attn_metadata.block_table = gathered_context.block_table
+                shardq_split.attn_metadata.block_size = gathered_context.block_size
+                shardq_split.attn_metadata.kv_gathered = True
+            metadata.shardq = shardq_split
         return metadata
 
     def _prefill_route(
@@ -965,8 +934,6 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
     # Reuse the index group's top-k conversion only for uniform decode batches
     # of multi-layer groups; other batches convert per layer.
     group_conversion_decode_only: ClassVar[bool] = False
-    # Whether forward_mqa runs ShardQ metadata and is validated.
-    supports_shardq: ClassVar[bool] = False
     # Whether forward_mqa also runs a DCP ShardQ step's gathered context
     # (kv_gathered metadata) and is validated.
     supports_dcp_shardq: ClassVar[bool] = False
@@ -1051,6 +1018,21 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             vllm_config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
         )
         dcp_size = parallel_config.decode_context_parallel_size
+        attention = parallel_config.for_group(ParallelGroup.ATTENTION)
+        attention_pcp_size = attention.prefill_context_parallel_size
+        indexer = parallel_config.for_group(ParallelGroup.INDEXER)
+        indexer_dcp_size = indexer.decode_context_parallel_size
+        # The indexer follows this layer's split of the tokens.
+        if (
+            parallel_config.use_attention_pcp
+            and max(dcp_size, indexer_dcp_size) > 1
+            and {attention_pcp_size, dcp_size, indexer_dcp_size}
+            != {parallel_config.tensor_parallel_size}
+        ):
+            raise ValueError(
+                "ShardQ with DCP currently requires pcp.attention, dcp and "
+                "dcp.indexer to all equal tp."
+            )
         kv_transfer_config = vllm_config.kv_transfer_config
         # A disaggregated decode instance receives its prefills' KV, so it
         # would hold the gathered-context workspace for nothing.
@@ -1061,24 +1043,22 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         # The attention layer decides whether to use ShardQ.
         self.use_shardq = (
             self.supports_shardq
-            and vllm_config.attention_config.sparse_mla_shard_q
-            and parallel_config.tensor_parallel_size > 1
+            and parallel_config.use_attention_pcp
             and (
                 dcp_size == 1
                 or (
                     self.supports_dcp_shardq
                     and not decode_instance
-                    and dcp_size == parallel_config.tensor_parallel_size
                     # The gathered context is laid out for interleave 1, in
                     # one workspace that micro-batches would share, and its
                     # exchanges need symmetric memory.
                     and parallel_config.cp_kv_cache_interleave_size == 1
                     and not parallel_config.use_ubatching
                     and current_platform.is_device_capability_family(100)
-                    and symm_mem_available
+                    and has_cutedsl()
+                    and direct_cp_enabled(get_dcp_group(), torch.uint8, None)
                 )
             )
-            and parallel_config.prefill_context_parallel_size == 1
             and cudagraph_mode.mixed_mode() != CUDAGraphMode.FULL
         )
 

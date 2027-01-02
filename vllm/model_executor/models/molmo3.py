@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Annotated, Any
+from functools import cached_property
+from typing import TYPE_CHECKING, Annotated, Any
 
 import numpy as np
 import torch
@@ -21,6 +22,10 @@ from vllm.distributed import (
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import MultiModalDataDict, MultiModalHashes
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fusion.mm_input_norm import (
+    IdentityInputNorm,
+    build_mm_input_norm,
+)
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -61,10 +66,19 @@ from vllm.multimodal.video import (
     VideoSourceMetadata,
     VideoTargetMetadata,
 )
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.molmo3 import Molmo3AdapterConfig, Molmo3Config
 from vllm.transformers_utils.processors.molmo3 import Molmo3Processor, _sample_times
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.utils.torch_utils import async_tensor_h2d
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+elif current_platform.uses_standalone_cpu_model_runner():
+    from vllm.v1.worker.cpu.model_states.default import DefaultModelState
+else:
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 from .interfaces import (
     MultiModalEmbeddings,
@@ -92,6 +106,9 @@ from .utils import (
 )
 
 logger = init_logger(__name__)
+
+if TYPE_CHECKING:
+    from vllm.v1.core.sched.output import NewRequestData
 
 # Unused pointing/segmentation grounding head weights in Molmo3 checkpoints.
 _GROUNDING_WEIGHT_PREFIXES = (
@@ -216,10 +233,12 @@ class Molmo3VisionBackbone(nn.Module, SupportsQuant):
         adapter_config: Molmo3AdapterConfig,
         patch_pos_embed_size: int = 512,
         quant_config: QuantizationConfig | None = None,
+        input_norm: nn.Module | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
         self.adapter_config = adapter_config
+        self.input_norm = input_norm if input_norm is not None else IdentityInputNorm()
         self.sinusoid_dim = patch_pos_embed_size
         self.vit_layers = [
             layer if layer >= 0 else layer + vit_config.num_hidden_layers
@@ -264,8 +283,11 @@ class Molmo3VisionBackbone(nn.Module, SupportsQuant):
         patch_pos_ids: torch.Tensor,
     ) -> torch.Tensor:
         ref = self.image_vit.patch_embedding.weight
-        hidden_states = self.image_vit(images.to(device=ref.device, dtype=ref.dtype))
-        feats = torch.cat([hidden_states[i] for i in self.vit_layers], dim=-1)
+        # Patches are channel-last RGB, so normalize per pixel.
+        images = images.to(device=ref.device)
+        images = self.input_norm(images.reshape(-1, 3), ref.dtype).view(images.shape)
+        hidden_states = self.image_vit(images, output_layers=self.vit_layers)
+        feats = torch.cat(hidden_states, dim=-1)
         if n_pre := self.image_vit.num_prefix_tokens:
             feats = feats[:, n_pre:]
         feats = feats.reshape(-1, feats.shape[-1])
@@ -299,10 +321,9 @@ class Molmo3VisionBackbone(nn.Module, SupportsQuant):
             if self.adapter_config.pooling_attention_mask
             else None,
         )
-        projected = self.image_projector(pooled).reshape(
+        return self.image_projector(pooled).reshape(
             -1, self.adapter_config.text_hidden_size
         )
-        return projected[valid.any(-1)]
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return AutoWeightsLoader(self).load_weights(
@@ -713,6 +734,56 @@ def _split_ff_proj(
             yield name, weight
 
 
+class Molmo3ModelState(DefaultModelState):
+    """Per-request bidirectional spans covering Molmo3's vision layout tokens."""
+
+    @cached_property
+    def _vision_token_ids(self) -> frozenset[int]:
+        return frozenset(self.model_config.hf_config.vision_token_ids)
+
+    def get_mm_prefix_ranges(
+        self, new_req_data: "NewRequestData"
+    ) -> list[tuple[int, int]]:
+        if not new_req_data.mm_features:
+            return []
+        prompt_ids = new_req_data.prompt_token_ids
+        sliding_window = (
+            None
+            if self.mm_prefix_clamp_sliding_window
+            else self.model_config.get_sliding_window()
+        )
+        ranges: list[tuple[int, int]] = []
+        for mm_feature in new_req_data.mm_features:
+            pos = mm_feature.mm_position
+            if mm_feature.modality == "image":
+                spans = [(pos.offset, pos.offset + pos.length - 1)]
+            elif mm_feature.modality == "video":
+                if prompt_ids is None:
+                    spans = pos.extract_embeds_range()
+                else:
+                    spans = []
+                    run_start: int | None = None
+                    end_offset = pos.offset + pos.length
+                    for idx in range(pos.offset, end_offset):
+                        if prompt_ids[idx] in self._vision_token_ids:
+                            if run_start is None:
+                                run_start = idx
+                        elif run_start is not None:
+                            spans.append((run_start, idx - 1))
+                            run_start = None
+                    if run_start is not None:
+                        spans.append((run_start, end_offset - 1))
+            else:
+                continue
+            for start, end in spans:
+                if start >= end:
+                    continue
+                if sliding_window is not None and (end - start + 1) > sliding_window:
+                    continue
+                ranges.append((start, end))
+        return ranges
+
+
 @MULTIMODAL_REGISTRY.register_processor(
     Molmo3MultiModalProcessor,
     info=Molmo3ProcessingInfo,
@@ -721,6 +792,8 @@ def _split_ff_proj(
 class Molmo3ForConditionalGeneration(
     nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA, SupportsQuant
 ):
+    supports_mm_device_do_normalize = True
+
     hf_to_vllm_mapper = WeightsMapper(
         weights_transforms=[_merge_wte_embeddings, _split_ff_proj],
         orig_to_new_prefix={
@@ -758,6 +831,10 @@ class Molmo3ForConditionalGeneration(
         **Molmo3VisionBackbone.packed_modules_mapping,
     }
 
+    @staticmethod
+    def get_model_state_cls() -> type[Molmo3ModelState]:
+        return Molmo3ModelState
+
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
         if modality.startswith("image"):
@@ -792,6 +869,7 @@ class Molmo3ForConditionalGeneration(
                 config.adapter_config,
                 config.patch_position_embedding_size,
                 quant_config=vllm_config.quant_config,
+                input_norm=build_mm_input_norm(vllm_config.model_config),
                 prefix=maybe_prefix(prefix, "vision_backbone"),
             )
         with self._mark_language_model(vllm_config):
@@ -836,7 +914,12 @@ class Molmo3ForConditionalGeneration(
             n_patches = inp["num_crops"] * pv_t.shape[1]
             offsets = (n_patches.cumsum(0) - n_patches).repeat_interleave(n_pooled)
             tp = inp["token_pooling"]
-            tp = torch.where(tp >= 0, tp + offsets[:, None].to(tp.device), tp)
+            offsets_dev = (
+                async_tensor_h2d(offsets[:, None], tp.device)
+                if offsets.is_cpu and tp.device.type == "cuda"
+                else offsets[:, None].to(tp.device)
+            )
+            tp = torch.where(tp >= 0, tp + offsets_dev, tp)
             feats = self.vision_backbone(pv_t, tp, inp["patch_pos_ids"])
             embeds.extend(feats.split(n_pooled.tolist(), dim=0))
         return tuple(embeds) if embeds else None

@@ -50,6 +50,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.model_executor.utils import refill_derived
 from vllm.models.nemotron_shortcut.nvidia.moe.config import (
     activation_clamp,
+    cutlass_chunk_size,
     ordered_mxfp8_finalize,
 )
 from vllm.platforms import current_platform
@@ -152,6 +153,9 @@ class NemotronShortcutFlashInferExperts(FlashInferExperts):
         self.max_num_tokens: int = (
             moe_config.max_num_tokens * parallel.dp_size * parallel.pcp_size
         )
+        self._chunk_size = cutlass_chunk_size()
+        if self._chunk_size > 0:
+            self.max_num_tokens = min(self.max_num_tokens, self._chunk_size)
         self._workspace_bytes: int | None = None
 
     @staticmethod
@@ -250,6 +254,34 @@ class NemotronShortcutFlashInferExperts(FlashInferExperts):
                 apply_router_weight_on_input,
             )
         assert not apply_router_weight_on_input
+        # Each row's routes, expert outputs and final sum are independent.
+        # Split only the local computation between dispatch and combine. The
+        # chunks reuse the same workspace in compute-stream order, including
+        # when the launches are captured in a CUDA graph.
+        n = hidden_states.size(0)
+        if 0 < self._chunk_size < n:
+            for start in range(0, n, self._chunk_size):
+                rows = slice(start, start + self._chunk_size)
+                self._apply_cutlass(
+                    output[rows],
+                    hidden_states[rows],
+                    w1,
+                    w2,
+                    topk_weights[rows],
+                    topk_ids[rows],
+                )
+            return
+        self._apply_cutlass(output, hidden_states, w1, w2, topk_weights, topk_ids)
+
+    def _apply_cutlass(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> None:
         flashinfer_cutlass_fused_moe(
             input=hidden_states,
             token_selected_experts=topk_ids.to(torch.int),
@@ -468,6 +500,8 @@ class NemotronShortcutCuteDslNvFp4Experts(FlashInferCuteDSLExperts):
     the result is rounded.
     """
 
+    kept_constants = (*FlashInferCuteDSLExperts.kept_constants, "clamp_limit")
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -494,9 +528,13 @@ class NemotronShortcutCuteDslNvFp4Experts(FlashInferCuteDSLExperts):
         parallel = moe_config.moe_parallel_config
         if moe_config.in_dtype != torch.bfloat16:
             raise NotImplementedError("NVFP4 experts require BF16 activations")
-        if not _tokens_replicated(parallel):
+        # The kernels also skip routes outside the local expert interval, so
+        # they take the one-sided all-to-all's tokens with their global routes
+        # (-1 for rows it delivers but did not route here).
+        if not (_tokens_replicated(parallel) or parallel.use_fi_nvl_one_sided_kernels):
             raise NotImplementedError(
-                "NVFP4 experts with DP require the allgather_reducescatter backend"
+                "NVFP4 experts with DP require the allgather_reducescatter or "
+                "flashinfer_nvlink_one_sided backend"
             )
         if moe_config.num_experts % parallel.ep_size:
             raise NotImplementedError(

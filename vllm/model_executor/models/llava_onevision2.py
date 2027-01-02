@@ -49,10 +49,6 @@ from transformers.models.qwen2_vl import Qwen2VLImageProcessor
 from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize
 from typing_extensions import Buffer
 
-from vllm.compilation.decorators import (
-    should_torch_compile_mm_encoder,
-    support_torch_compile,
-)
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.distributed import parallel_state
@@ -61,6 +57,7 @@ from vllm.inputs import ModalityData, MultiModalDataDict
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
+from vllm.model_executor.layers.layernorm import LayerNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
@@ -116,6 +113,7 @@ from vllm.transformers_utils.processor import _merge_mm_kwargs
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 from vllm.transformers_utils.utils import convert_model_repo_to_path
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.utils.torch_utils import async_tensor_h2d
 
 logger = init_logger(__name__)
 
@@ -1000,16 +998,6 @@ class LlavaOnevision2VisionAttn(nn.Module):
         return output
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "x": 0,
-        "cu_seqlens": 0,
-        "rotary_pos_emb": 0,
-        "sequence_lengths": 0,
-    },
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class LlavaOnevision2VisionTowerBlock(nn.Module):
     def __init__(
         self,
@@ -1022,8 +1010,8 @@ class LlavaOnevision2VisionTowerBlock(nn.Module):
         use_data_parallel: bool = False,
     ) -> None:
         super().__init__()
-        self.layer_norm1 = nn.LayerNorm(dim, eps=norm_eps)
-        self.layer_norm2 = nn.LayerNorm(dim, eps=norm_eps)
+        self.layer_norm1 = LayerNorm(dim, eps=norm_eps, enforce_enable=True)
+        self.layer_norm2 = LayerNorm(dim, eps=norm_eps, enforce_enable=True)
         self.self_attn = LlavaOnevision2VisionAttn(
             embed_dim=dim,
             num_heads=num_heads,
@@ -1049,14 +1037,15 @@ class LlavaOnevision2VisionTowerBlock(nn.Module):
         max_seqlen: torch.Tensor | None = None,
         sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        x = x + self.self_attn(
+        attn_out = self.self_attn(
             self.layer_norm1(x),
             cu_seqlens=cu_seqlens,
             rotary_pos_emb=rotary_pos_emb,
             max_seqlen=max_seqlen,
             sequence_lengths=sequence_lengths,
         )
-        x = x + self.mlp(self.layer_norm2(x))
+        normed, x = self.layer_norm2(attn_out, residual=x)
+        x = x + self.mlp(normed)
         return x
 
 
@@ -1254,7 +1243,9 @@ class LlavaOnevision2VisionTower(nn.Module):
         x = self.layernorm_pre(x)
 
         rotary_pos_emb = self.rotary_pos_emb.forward_from_positions(
-            patch_positions.to(self.device)
+            async_tensor_h2d(patch_positions, self.device)
+            if patch_positions.is_cpu and self.device.type == "cuda"
+            else patch_positions.to(self.device)
         )
 
         # Build window cu_seqlens, then derive backend-specific attention
@@ -2031,6 +2022,7 @@ class LlavaOnevision2ForConditionalGeneration(
 
     supports_mm_device_do_normalize = True
 
+    language_model_architectures = ["Qwen3ForCausalLM"]
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "model.language_model.": "language_model.model.",
@@ -2071,16 +2063,13 @@ class LlavaOnevision2ForConditionalGeneration(
                 prefix=maybe_prefix(prefix, "visual"),
             )
 
-        # OV2 LLM is plain Qwen3 -- 1-D positions, no M-RoPE. The wrapper
-        # LlavaOnevision2Config keeps text/vision configs nested (unlike OV1.5
-        # which promoted text fields), so explicitly hand text_config to the
-        # Qwen3 init path or qwen3.py will hit AttributeError on vocab_size.
-        self.language_model = init_vllm_registered_model(
-            vllm_config=vllm_config,
-            hf_config=config.text_config,
-            prefix=maybe_prefix(prefix, "language_model"),
-            architectures=["Qwen3ForCausalLM"],
-        )
+        with self._mark_language_model(vllm_config):
+            self.language_model = init_vllm_registered_model(
+                vllm_config=vllm_config,
+                hf_config=config.text_config,
+                prefix=maybe_prefix(prefix, "language_model"),
+                architectures=self.language_model_architectures,
+            )
 
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors

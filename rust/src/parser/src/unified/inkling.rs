@@ -518,6 +518,7 @@ fn parse_tool_json_close_event(input: &mut InklingInput<'_>) -> ModalResult<Inkl
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::sync::Arc;
 
     use super::{CONTENT_TEXT, CONTENT_THINKING, END_MESSAGE, InklingUnifiedParser, MESSAGE_MODEL};
@@ -618,7 +619,7 @@ mod tests {
             self.events
                 .iter()
                 .filter_map(|event| match event {
-                    UnifiedParserEvent::Text(piece) => Some(piece.text.as_str()),
+                    UnifiedParserEvent::Text { text: piece, .. } => Some(piece.text.as_str()),
                     _ => None,
                 })
                 .collect()
@@ -1051,6 +1052,7 @@ mod tests {
                 tool_strict_level: Default::default(),
                 parallel_tool_calls: true,
                 answer,
+                commentary: None,
             });
             built.map(|built| {
                 built.map(|built| {
@@ -1067,7 +1069,7 @@ mod tests {
         );
         // Only JSON answers are framed; any other answer would exclude the
         // calls `auto` allows, and the parser builds no tool-call grammar.
-        assert!(matches!(
+        assert_matches!(
             grammar(
                 test_inkling2_parser(),
                 INKLING2_PROMPT,
@@ -1075,9 +1077,9 @@ mod tests {
                 Some(&Format::regex("a+"))
             ),
             Err(OutputGrammarError::UnsupportedRequest(_))
-        ));
+        );
         // Nor can a forced call be composed with the answer.
-        assert!(matches!(
+        assert_matches!(
             grammar(
                 test_inkling2_parser(),
                 INKLING2_PROMPT,
@@ -1085,7 +1087,7 @@ mod tests {
                 Some(&answer)
             ),
             Err(OutputGrammarError::UnsupportedRequest(_))
-        ));
+        );
         // Inkling leaves the answer constraint unframed.
         assert_eq!(
             grammar(
@@ -1128,6 +1130,7 @@ mod tests {
                     tool_strict_level: Default::default(),
                     parallel_tool_calls: true,
                     answer: Some(&answer),
+                    commentary: None,
                 })
                 .unwrap()
         };
@@ -1176,10 +1179,8 @@ mod tests {
             tool_strict_level: Default::default(),
             parallel_tool_calls: true,
             answer: Some(&answer),
+            commentary: None,
         });
-        assert!(matches!(
-            result,
-            Err(OutputGrammarError::UnsupportedRequest(_))
-        ));
+        assert_matches!(result, Err(OutputGrammarError::UnsupportedRequest(_)));
     }
 }

@@ -9,10 +9,12 @@ so one all-reduce yields whole rows for the per-expert norm; and the
   output RMSNorm and the weighted top-k sum (`moe.relu2_norm_experts`), in
   place of AITER's BF16-activation ReLU² stages and the Triton finalize.
 - `moe_router`: the gate GEMM, sigmoid + bias top-8, renormalize and routed
-  scaling, the rank's expert sort and the MXFP8 rows in one launch at decode
-  sizes (`moe.expert_routing`, up to `ROUTER_MAX_ROWS`), in place of the gate
-  linear and vLLM's router, on its own copy of the gate (+4 MiB per layer).
-  Needs `moe_experts`, which reads its MXFP8 rows.
+  scaling and the MXFP8 rows in one launch at decode sizes
+  (`moe.expert_routing`, up to `ROUTER_MAX_ROWS`), in place of the gate linear
+  and vLLM's router, on its own copy of the gate (+4 MiB per layer). Where the
+  installed release takes `sort=False` the launch leaves out the expert sort,
+  which `moe_experts` does itself. Needs `moe_experts`, which reads its MXFP8
+  rows.
 - `moe_fused_ep`: on token-sharded prefill steps (`VLLM_RESIDUAL_SP_MIN_TOKENS`
   + `kernel_config.amd_kernels.ergo_fused_ep_prefill`), runs `amd_kernels`
   fused expert-parallel MoE (`moe.relu2_norm_expert_parallel`, BF16 combine)
@@ -30,6 +32,7 @@ path. `amd_kernels` imports are lazy.
 """
 
 import importlib
+import inspect
 from collections.abc import Callable
 from typing import Any
 
@@ -61,9 +64,10 @@ ROUTES = AmdKernelsRoutes(
 
 # Smallest step the MoE routes serve.
 MIN_ROWS = 1
-# Largest step of `moe_router`: above it the experts re-sort the routing launch's
-# rows, and at 2048 rows the stock gate + router are faster.
-ROUTER_MAX_ROWS = 288
+# Largest step of `moe_router`; below it the amd_kernels entry's rows decide.
+# Above it, releases without `sort` run the routing's sorting prefill pair,
+# whose sort the experts repeat.
+ROUTER_MAX_ROWS = 1024
 # Smallest per-rank row count where fused EP dispatch/combine beats all-gather
 # + local experts + reduce-scatter on token-sharded prefill steps.
 FUSED_EP_MIN_ROWS_PER_RANK = 64
@@ -400,6 +404,13 @@ class AkrExperts:
         assert offset is not None
         routing = None
         if ROUTES.on("moe_router"):
+            # the experts sort the top-k themselves: the routing skips its sort
+            # where the installed amd_kernels offers that
+            no_sort = (
+                {"sort": False}
+                if "sort" in inspect.signature(prepare_expert_routing).parameters
+                else {}
+            )
             routing = prepared(
                 "moe_router",
                 prepare_expert_routing(
@@ -408,6 +419,7 @@ class AkrExperts:
                     moe.top_k,
                     float(moe.routed_scaling_factor),
                     expert_offset=offset,
+                    **no_sort,
                 ),
             )
         akr = cls(weights, routed.expert_output_norm_scale, moe.top_k, offset, routing)
@@ -468,7 +480,7 @@ class AkrExperts:
         ok = self._routes.get(n)
         if ok is None:
             reason = (
-                f"{n} rows: above {ROUTER_MAX_ROWS}, the stock router is faster"
+                f"{n} rows: above {ROUTER_MAX_ROWS}"
                 if n > ROUTER_MAX_ROWS
                 else h.blocker(x)
             )

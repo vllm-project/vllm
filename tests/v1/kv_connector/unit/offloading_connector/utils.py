@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -59,6 +59,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
+    CommittedHits,
     DevicePointers,
     GPULoadStoreSpec,
     LoadStoreSpec,
@@ -164,6 +165,9 @@ class MockLoadStoreSpec(LoadStoreSpec):
     def __init__(self, offload_keys: Iterable[OffloadKey]):
         self.offload_keys: list[OffloadKey] = list(offload_keys)
 
+    def select_chunks(self, indices: Sequence[int]) -> "MockLoadStoreSpec":
+        return MockLoadStoreSpec([self.offload_keys[i] for i in indices])
+
     def __repr__(self) -> str:
         return repr(self.offload_keys)
 
@@ -238,6 +242,7 @@ def record_transfers(manager: MagicMock, context: StepEndContext) -> StepResult:
         else:
             manager.complete_store(
                 transfer.keys,
+                transfer.positions,
                 transfer.req_context,
                 trigger=transfer.trigger,
                 success=transfer.success,
@@ -257,9 +262,13 @@ class MockOffloadingSpec(OffloadingSpec):
         self.async_init = bool(self.extra_config.get("async_init", False))
 
         self.manager = MagicMock(spec=OffloadingManager)
-        self.manager.prepare_load = lambda keys, req_context: MockLoadStoreSpec(keys)
-        self.manager.lookup.return_value = LookupResult.MISS
-        self.manager.commit_hits.return_value = {}
+        self.manager.prepare_load = lambda keys, positions, req_context: (
+            MockLoadStoreSpec(keys)
+        )
+        self.manager.lookup.side_effect = lambda keys, req_context, **_: (
+            [LookupResult.MISS] * len(keys)
+        )
+        self.manager.commit_hits.return_value = CommittedHits({}, readable=True)
         self.manager.prepare_store.return_value.keys_to_retry = []
         self.manager.on_schedule_end.return_value = False
         self.manager.complete_load = MagicMock()
@@ -623,12 +632,11 @@ class RequestRunner:
                 self.completed_loads.append(transfer_summary)
 
     def _update_gpu_blocks(self):
-        for group_idx, manager in enumerate(
-            self.scheduler.kv_cache_manager.coordinator.single_type_managers
-        ):
-            for blocks in manager.req_to_blocks.values():
-                for block_idx, block in enumerate(blocks):
-                    self.gpu_blocks[block.block_id] = GPUBlock(group_idx, block_idx)
+        manager = self.scheduler.kv_cache_manager
+        for request_id in self.scheduler.requests:
+            for group_idx, ids in enumerate(manager.get_block_ids(request_id)):
+                for block_idx, block_id in enumerate(ids):
+                    self.gpu_blocks[block_id] = GPUBlock(group_idx, block_idx)
 
     def _run(
         self,
@@ -650,18 +658,18 @@ class RequestRunner:
         token_id = next(tokens_iter, None)
         prev_scheduler_output = None
         prev_model_runner_output = None
+        empty_steps = 0
         while True:
             # Strict-always-False frees the request immediately on EOS, but
             # the worker may still have a deferred store queued. In production
             # the next request's step drains it; in single-request tests we
-            # must keep stepping until the scheduler sees no in-flight jobs,
-            # no pending finished_req_ids awaiting build_connector_meta, and no
-            # drain that another idle step can advance.
+            # must keep stepping until build_connector_meta has seen the
+            # finished requests and the connector has no pending push work.
+            idle = not self.scheduler.requests
             if (
-                not self.scheduler.requests
-                and not self.connector_scheduler._job_statuses
-                and not self.connector_scheduler._retry_drains
+                idle
                 and not self.scheduler.finished_req_ids
+                and not self.connector_scheduler.has_pending_push_work()
             ):
                 break
 
@@ -671,6 +679,11 @@ class RequestRunner:
             kv_connector_metadata = scheduler_output.kv_connector_metadata
             assert kv_connector_metadata is not None
             assert isinstance(kv_connector_metadata, OffloadingConnectorMetadata)
+            if idle and not kv_connector_metadata.store_jobs:
+                empty_steps += 1
+                assert empty_steps <= 100, "Offloading connector did not go idle"
+            else:
+                empty_steps = 0
 
             self.worker_connector.handle_preemptions(kv_connector_metadata)
 
@@ -695,6 +708,7 @@ class RequestRunner:
                 reqs=self.scheduler.running,
                 finished_sending=transfer_results.finished_sending,
                 finished_recving=transfer_results.finished_recving,
+                invalid_block_ids=self.worker_connector.get_block_ids_with_load_errors(),
                 token_id=token_id or 0,
                 kv_connector_worker_meta=worker_meta,
                 failed_recving=transfer_results.failed_recving,
@@ -750,10 +764,7 @@ class RequestRunner:
                     break
                 if not self.scheduler.finished_req_ids and (
                     not complete_transfers
-                    or not (
-                        self.connector_scheduler._job_statuses
-                        or self.connector_scheduler._retry_drains
-                    )
+                    or not self.connector_scheduler.has_pending_push_work()
                 ):
                     break
 
@@ -924,3 +935,18 @@ def generate_store_output(keys: Iterable[OffloadKey]):
         store_spec=MockLoadStoreSpec(keys),
         evicted_keys=[],
     )
+
+
+def store_missing(
+    held: Iterable[OffloadKey] = (),
+) -> Callable[..., PrepareStoreOutput]:
+    """A prepare_store side effect that stores each key once, as a manager that
+    keeps what it stored. `held` are the keys it starts with."""
+    held_keys = set(held)
+
+    def prepare_store(keys, positions, req_context, **_):
+        missing = [key for key in keys if key not in held_keys]
+        held_keys.update(missing)
+        return generate_store_output(missing)
+
+    return prepare_store

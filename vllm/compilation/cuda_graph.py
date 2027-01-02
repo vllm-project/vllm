@@ -228,17 +228,12 @@ class CUDAGraphWrapper:
         self.runtime_mode = runtime_mode
         self.compilation_config = vllm_config.compilation_config
 
-        self.first_run_finished = False
         self.is_debugging_mode = logger.isEnabledFor(logging.DEBUG)
         self._runnable_str = str(runnable) if self.is_debugging_mode else None
 
         # assert runtime_mode is not NONE(no cudagraph), otherwise, we don't
         # need to initialize a CUDAGraphWrapper.
         assert self.runtime_mode != CUDAGraphMode.NONE
-        # TODO: in the future, if we want to use multiple
-        # streams, it might not be safe to share a global pool.
-        # only investigate this when we use multiple streams
-        self.graph_pool = current_platform.get_global_graph_pool()
 
         if cudagraph_options is None:
             cudagraph_options = CUDAGraphOptions()
@@ -265,10 +260,6 @@ class CUDAGraphWrapper:
         runnable = self.runnable
         # Recurse through nested wrappers.
         return runnable.unwrap() if hasattr(runnable, "unwrap") else runnable
-
-    @property
-    def cudagraph_wrapper(self) -> "CUDAGraphWrapper":
-        return self
 
     def clear_graphs(self) -> None:
         self.concrete_cudagraph_entries.clear()
@@ -353,8 +344,11 @@ class CUDAGraphWrapper:
                             )
                         )
 
+                # A wrapper can outlive the pool used for its last capture.
                 graph_pool = stack.enter_context(
-                    capture_pool(self.graph_pool, self.vllm_config)
+                    capture_pool(
+                        current_platform.get_global_graph_pool(), self.vllm_config
+                    )
                 )
 
                 # Sync offloader's copy stream before capture.

@@ -4,6 +4,7 @@ import copy
 
 import pytest
 
+from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, KVConnectorOutput
 from vllm.v1.request import FinishReason, RequestStatus
 
@@ -68,11 +69,11 @@ def test_basic_lifecycle():
 
     # ... but blocks should not be freed.
     assert len(scheduler.requests) == 1
-    blocks = scheduler.kv_cache_manager.coordinator.single_type_managers[
-        0
-    ].req_to_blocks[request_id]
-    for block in blocks:
-        assert block.ref_cnt == 1
+    blocks = scheduler.kv_cache_manager.get_block_ids(request_id)[0]
+    assert blocks
+    assert all(
+        scheduler.kv_cache_manager.get_block_ref_count(bid) == 1 for bid in blocks
+    )
 
     # STEP (2): Send Finished to PB.
     # (2a): schedule() - pass finished request to PB.
@@ -281,6 +282,11 @@ def test_pending_kv_transfers_until_send_finishes():
         scheduler_output, create_model_runner_output(reqs=[request])
     )
     assert request.is_finished()
+    # A pause that drains KV loads keeps stepping for the send, but does not
+    # count it as unfinished, which would keep all DP ranks running.
+    scheduler.set_pause_state(PauseState.PAUSED_ALL, drain_kv_loads=True)
+    assert scheduler.has_requests()
+    assert not scheduler.has_unfinished_requests()
     scheduler_output = scheduler.schedule()
     assert scheduler_output.has_pending_kv_transfers
 

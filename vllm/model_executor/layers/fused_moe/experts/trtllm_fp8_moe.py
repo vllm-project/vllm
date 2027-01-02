@@ -241,7 +241,7 @@ class TrtLlmFp8ExpertsModular(TrtLlmFp8ExpertsBase, mk.FusedMoEExpertsModular):
     """Fp8 TRTLLM-Gen MoE kernels. Supports modular interface.
 
     The TRTLLM-Gen kernel skips padding rows at tile granularity, so it can
-    consume the padded contiguous layout produced by DeepEP v2.
+    consume the padded contiguous layout produced by DeepEP V2 or Mooncake EP V2.
     """
 
     @staticmethod
@@ -254,6 +254,7 @@ class TrtLlmFp8ExpertsModular(TrtLlmFp8ExpertsBase, mk.FusedMoEExpertsModular):
             not moe_parallel_config.use_all2all_kernels
             or moe_parallel_config.use_ag_rs_all2all_kernels
             or moe_parallel_config.use_deepep_v2_kernels
+            or moe_parallel_config.use_mooncake_ep_v2_kernels
             or moe_parallel_config.use_fi_nvl_one_sided_kernels
             or moe_parallel_config.use_fi_nvl_two_sided_kernels
         )
