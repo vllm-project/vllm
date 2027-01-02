@@ -39,6 +39,7 @@ def _build(
             get_num_kv_heads=lambda _: num_kv_heads,
             get_head_size=lambda: 128,
             rswa_window=None,
+            is_mm_prefix_lm=False,
         ),
         parallel_config=None,
         scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
