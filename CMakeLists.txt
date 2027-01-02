@@ -790,12 +790,21 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     include(cmake/external_projects/deepgemm.cmake)
     optional_cuda_sources(fused_mqa_topk
       ARCHS 12.9: 10.0f
-      SRCS "csrc/attention/dsa/fused_mqa_topk/fused_mqa_topk.cu"
+      SRCS
+        "csrc/attention/dsa/fused_mqa_topk/fused_mqa_topk.cu"
+        "csrc/attention/dsa/fused_mqa_topk/fp8_indexer.cu"
       DEFINES VLLM_ENABLE_FUSED_MQA_TOPK=1
       INCLUDE_DIRECTORIES
         "${deepgemm_SOURCE_DIR}/deep_gemm/include"
         "${deepgemm_SOURCE_DIR}/third-party/cutlass/include"
     )
+    # NVVM rematerialization causes register spills or longer scan loops
+    # in the FP8 producer on CUDA 12.9 through 13.4.
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.5)
+      set_property(SOURCE "csrc/attention/dsa/fused_mqa_topk/fp8_indexer.cu"
+        APPEND PROPERTY COMPILE_OPTIONS
+        "$<$<COMPILE_LANGUAGE:CUDA>:-Xcicc;-disable-new-nvvm-remat>")
+    endif()
   endif()
 
   # if CUDA endif

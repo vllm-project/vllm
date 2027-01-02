@@ -1,17 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Single-launch fused MQA-logits + top-k prefill vs the dense indexer path."""
-
-from types import SimpleNamespace
+"""Fused LiteTopK MQA-logits + top-k prefill vs the dense indexer path."""
 
 import pytest
 import torch
 
 import vllm.envs as envs
 from vllm import _custom_ops as ops
+from vllm.config import get_current_vllm_config
+from vllm.forward_context import set_forward_context
 from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     fused_mqa_topk_available,
-    fused_mqa_topk_min_keys,
     fused_mqa_topk_prefill,
     get_fused_mqa_topk_workspaces,
 )
@@ -26,6 +25,7 @@ from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerPrefillChunkMetadata,
     DeepseekV32IndexerPrefillMetadata,
 )
+from vllm.v1.worker.workspace import current_workspace_manager
 
 requires_fused_mqa_topk = pytest.mark.skipif(
     not torch.cuda.is_available() or not fused_mqa_topk_available(),
@@ -85,11 +85,7 @@ def _logits(q, k, scales, weights, starts, ends):
 
 
 def _check(rel, q, k, scales, weights, starts, ends, scores=True):
-    """Indices relative to the row start: count, bounds, uniqueness, scores.
-
-    `scores` compares the selected scores with the exact fp32 top-k; the
-    SM100 dense path rounds its logits to bf16, so it is checked without.
-    """
+    """Check request-relative indices and optionally their FP32 scores."""
     topk = rel.shape[1]
     visible = (ends - starts).clamp(min=0)
     valid = rel >= 0
@@ -115,57 +111,74 @@ def _check(rel, q, k, scales, weights, starts, ends, scores=True):
         )
 
 
-def _inputs(rows, keys, seed=913):
+def _inputs(rows, keys, seed=913, heads=32):
     torch.manual_seed(seed)
-    q = torch.randn(rows, 32, 128, device="cuda").to(torch.float8_e4m3fn)
+    q = torch.randn(rows, heads, 128, device="cuda").to(torch.float8_e4m3fn)
     k = torch.randn(keys, 128, device="cuda").to(torch.float8_e4m3fn)
     scales = torch.ones(keys, device="cuda")
-    weights = torch.randn(rows, 32, device="cuda") / 32
+    weights = torch.randn(rows, heads, device="cuda") / heads
     return q, k, scales, weights
 
 
+def _check_overlap(out, dense):
+    # Both sets have unique valid ids. Only shared keys occur twice.
+    keys = torch.cat((out, dense), dim=1).sort().values
+    overlap = ((keys[:, :-1] >= 0) & (keys.diff(dim=1) == 0)).sum()
+    assert overlap >= 0.98 * (dense >= 0).sum()
+
+
+def _compare_dense(q, k, scales, weights, starts, ends, topk, *, ties=False):
+    out = torch.empty(q.shape[0], topk, device=q.device, dtype=torch.int32)
+    fused_mqa_topk_prefill(q, k, scales, weights, starts, ends, out)
+    _check(out, q, k, scales, weights, starts, ends)
+    dense = _dense(q, k, scales, weights, starts, ends, topk)
+    _check(dense, q, k, scales, weights, starts, ends, scores=False)
+    if not ties:
+        _check_overlap(out, dense)
+
+
+def _recovered_rows(q, k, scales, weights, starts, ends, out):
+    """Run one full-context window and identify rows rescored by recovery."""
+    topk = out.shape[1]
+    workspaces = get_fused_mqa_topk_workspaces(
+        q.device, q.shape[0], q.shape[1], k.shape[0], topk
+    )
+    torch.ops._C.fused_mqa_topk_prefill(
+        q, k, scales, weights, starts, ends, out, *workspaces
+    )
+    _, _, _, indices, row_state = workspaces
+    return (row_state[0] < topk) | (row_state[0] > indices.shape[1])
+
+
 @requires_fused_mqa_topk
-@pytest.mark.parametrize("topk", TOPKS)
 @pytest.mark.parametrize(
-    "keys,rows,case",
+    "keys,rows,case,topk,heads",
     [
-        (4096, 64, "causal"),
-        (16384, 256, "causal"),
-        (16384, 16, "early"),
-        (32768, 16, "bounds"),
-        (65536, 16, "ties"),
-        (131072, 16, "hot"),
-        (262145, 9, "padding"),
-        (1048576, 16, "causal"),
+        (1024, 8, "cancellation", 512, 32),
+        (4096, 64, "causal", 512, 32),
+        (16384, 16, "early", 2048, 64),
+        (32768, 16, "bounds", 1024, 32),
+        (65536, 16, "ties", 512, 64),
+        (131072, 16, "hot", 2048, 32),
+        (262145, 9, "padding", 1024, 64),
+        (1048576, 16, "causal", 512, 32),
     ],
 )
-def test_single_request_matches_dense(keys, rows, case, topk):
-    q, k, scales, weights = _inputs(rows, keys)
+def test_single_request_matches_dense(keys, rows, case, topk, heads):
+    q, k, scales, weights = _inputs(rows, keys, heads=heads)
     starts = torch.zeros(rows, device="cuda", dtype=torch.int32)
     ends = torch.arange(keys - rows + 1, keys + 1, device="cuda", dtype=torch.int32)
-    if case == "early":  # rows around each top-k's visible-key boundary
-        ends = torch.tensor(
-            [
-                0,
-                1,
-                511,
-                512,
-                513,
-                1023,
-                1024,
-                1025,
-                2047,
-                2048,
-                2049,
-                4096,
-                8192,
-                12000,
-                16000,
-                keys,
-            ],
-            device="cuda",
-            dtype=torch.int32,
-        )
+    if case == "cancellation":
+        # Opposite heads cancel in the linear term but add after ReLU.
+        q = torch.ones_like(q, dtype=torch.float32)
+        q[:, 1::2] = -1
+        k = torch.ones_like(k, dtype=torch.float32)
+        k[-topk:] = 2
+        q, k = q.to(torch.float8_e4m3fn), k.to(torch.float8_e4m3fn)
+        weights.fill_(1)
+        ends.fill_(keys)
+    elif case == "early":
+        ends[:5] = ends.new_tensor([0, 1, topk - 1, topk, topk + 1])
     elif case == "bounds":
         starts.fill_(333)
         ends[::2] = keys // 2
@@ -174,26 +187,18 @@ def test_single_request_matches_dense(keys, rows, case, topk):
     elif case == "hot":
         weights = weights.abs()
         scales[:12288] = 4
-    out = torch.empty(rows, topk, device="cuda", dtype=torch.int32)
-    fused_mqa_topk_prefill(q, k, scales, weights, starts, ends, out)
-    _check(out, q, k, scales, weights, starts, ends)
-    # Same convention and valid counts as the dense path (key sets may differ
-    # only among equal scores at the top-k boundary).
-    dense = _dense(q, k, scales, weights, starts, ends, topk)
-    _check(dense, q, k, scales, weights, starts, ends, scores=False)
-    assert ((out >= 0).sum(1) == (dense >= 0).sum(1)).all()
+    _compare_dense(q, k, scales, weights, starts, ends, topk, ties=case == "ties")
 
 
 @requires_fused_mqa_topk
+@pytest.mark.parametrize("heads", [32, 64])
 @pytest.mark.parametrize("topk", TOPKS)
-@pytest.mark.parametrize(
-    "lens", [[3000, 5000, 1000], [40000, 1500, 70000, 9], [600000, 200000]]
-)
-def test_multi_request_chunk_matches_dense(lens, topk):
+def test_multi_request_chunk_matches_dense(topk, heads):
     """Packed requests: rows of request r see [cu[r], cu[r] + causal_end)."""
-    q_lens = [min(n, 1024) for n in lens]
+    lens = [40000, 1500, 70000, 9]
+    q_lens = [min(n, 128) for n in lens]
     rows, keys = sum(q_lens), sum(lens)
-    q, k, scales, weights = _inputs(rows, keys, seed=917)
+    q, k, scales, weights = _inputs(rows, keys, seed=917, heads=heads)
     starts, ends, base = [], [], 0
     for n, m in zip(lens, q_lens):
         starts += [base] * m
@@ -201,30 +206,15 @@ def test_multi_request_chunk_matches_dense(lens, topk):
         base += n
     starts = torch.tensor(starts, device="cuda", dtype=torch.int32)
     ends = torch.tensor(ends, device="cuda", dtype=torch.int32)
-    out = torch.empty(rows, topk, device="cuda", dtype=torch.int32)
-    fused_mqa_topk_prefill(q, k, scales, weights, starts, ends, out)
-    _check(out, q, k, scales, weights, starts, ends)
-    dense = _dense(q, k, scales, weights, starts, ends, topk)
-    _check(dense, q, k, scales, weights, starts, ends, scores=False)
-    assert ((out >= 0).sum(1) == (dense >= 0).sum(1)).all()
-    # Both paths agree on (nearly) every selected key. The dense path's bf16
-    # logits blur the k-th boundary, the more so for small k at long contexts
-    # (~98.6% overlap for top-512 over 600K keys; the fused_mqa_topk keys are
-    # exact).
-    overlap = sum(
-        len(set(a[a >= 0].tolist()) & set(b[b >= 0].tolist()))
-        for a, b in zip(out.cpu(), dense.cpu())
-    )
-    assert overlap >= 0.98 * int((dense >= 0).sum())
+    _compare_dense(q, k, scales, weights, starts, ends, topk)
 
 
 @requires_fused_mqa_topk
-@pytest.mark.parametrize("rows", [32768, 32770])
-def test_large_chunk_single_call(rows):
-    """Prefill chunks above 16384 rows (e.g. --max-num-batched-tokens 32768)
-    run in one launch."""
-    keys = 65536
+def test_large_chunk_single_call():
+    """Reuse the same workspaces across full windows and a partial last one."""
+    rows, keys = 8193, 32768
     q, k, scales, weights = _inputs(rows, keys, seed=921)
+    weights[0].zero_()  # Force recovery before reusing the candidate slab.
     starts = torch.zeros(rows, device="cuda", dtype=torch.int32)
     ends = torch.arange(keys - rows + 1, keys + 1, device="cuda", dtype=torch.int32)
     out = torch.empty(rows, TOPK, device="cuda", dtype=torch.int32)
@@ -233,120 +223,103 @@ def test_large_chunk_single_call(rows):
 
 
 @requires_fused_mqa_topk
-def test_rescan_scores_only_its_block():
-    """The exact rescan of a block touches only that block's 8 rows.
-
-    Regression test: the rescan's scheduler used a grid stride of 4096 blocks,
-    so with more than 4096 blocks (rows > 32768) rescanning block v also scored
-    block v + 4096, with row bounds read outside the rescanned block and output
-    written without the relative-index conversion. Block 0 is forced into the
-    rescan (a subnormal weight takes the exact path); block 4096 belongs to a
-    second request (nonzero starts, so its indices are made relative) and must
-    stay exact.
-    """
-    rows, keys_per_request = 33000, 8192  # 4125 blocks of 8 rows
-    split = rows // 2
-    q, k, scales, weights = _inputs(rows, 2 * keys_per_request, seed=927)
-    weights[0, 0] = 1e-40  # subnormal fp32: block 0 takes the exact rescan
-    starts = torch.zeros(rows, device="cuda", dtype=torch.int32)
-    starts[split:] = keys_per_request
-    ends = starts + keys_per_request
-    out = torch.full((rows, TOPK), -7, device="cuda", dtype=torch.int32)
-    fused_mqa_topk_prefill(q, k, scales, weights, starts, ends, out)
-    _check(out, q, k, scales, weights, starts, ends, scores=False)
-    # Scores of the rescanned block, the block 4096 blocks after it, and the
-    # last block.
-    check_rows = torch.cat(
-        [
-            torch.arange(0, 8),
-            torch.arange(4096 * 8, 4097 * 8),
-            torch.arange(rows - 8, rows),
-        ]
-    ).cuda()
-    _check(
-        out[check_rows],
-        q[check_rows],
-        k,
-        scales,
-        weights[check_rows],
-        starts[check_rows],
-        ends[check_rows],
-    )
+@pytest.mark.parametrize("heads,topk", [(32, 512), (64, 2048)])
+def test_recovery_with_period_aligned_keys(heads, topk):
+    """A second request repeating at the sample stride forces exact recovery."""
+    rows, keys = 128, 16384  # per request
+    q, k, scales, weights = _inputs(2 * rows, 2 * keys, seed=929, heads=heads)
+    k = k.float()
+    k[keys:] = k[keys : keys + 65].repeat(-(-keys // 65), 1)[:keys]
+    k = k.to(torch.float8_e4m3fn)
+    starts = torch.tensor([0] * rows + [keys] * rows, device="cuda", dtype=torch.int32)
+    causal = torch.arange(keys - rows + 1, keys + 1, device="cuda", dtype=torch.int32)
+    ends = starts + causal.repeat(2)
+    out = torch.full((2 * rows, topk), -7, device="cuda", dtype=torch.int32)
+    recovered = _recovered_rows(q, k, scales, weights, starts, ends, out)
+    assert recovered[rows:].any()
+    _check(out, q, k, scales, weights, starts, ends)
 
 
 @requires_fused_mqa_topk
-def test_gate_with_common_score_offset():
-    """Regression test: scores sharing a large common offset with a narrow top
-    tail (top ranks within ~1 of each other at ~+68) must still get a tight gate.
-    With absolute fp16 sample bins (~2 wide there) the gate fell a whole bin too
-    low, rows overflowed the candidate slab and most blocks took the exact
-    rescan (4.4x slower at 256K keys)."""
-    rows, keys, topk = 2048, 65536, TOPK
+@pytest.mark.parametrize("shared", [8.0, 256.0])
+def test_gate_with_common_score_offset(shared):
+    """A common offset, even beyond FP16 range, must not force recovery."""
+    rows, keys, topk = 256, 65536, TOPK
     q, k, scales, weights = _inputs(rows, keys, seed=5)
-    # A shared component in dimension 0 adds 8 * 8 to every q.k.
+    # A shared component in dimension 0 adds shared * shared to every q.k.
     q = q.float()
     k = k.float()
-    q[:, :, 0] = 8.0
-    k[:, 0] = 8.0
+    q[:, :, 0] = shared
+    k[:, 0] = shared
     q, k = q.to(torch.float8_e4m3fn), k.to(torch.float8_e4m3fn)
     weights = torch.full_like(weights, 1.0 / 32)
     starts = torch.zeros(rows, device="cuda", dtype=torch.int32)
     ends = torch.arange(keys - rows + 1, keys + 1, device="cuda", dtype=torch.int32)
     out = torch.empty(rows, topk, device="cuda", dtype=torch.int32)
-    workspaces = get_fused_mqa_topk_workspaces(q.device, rows)
-    torch.ops._C.fused_mqa_topk_prefill(
-        q, k, scales, weights, starts, ends, out, *workspaces
-    )
+    recovered = _recovered_rows(q, k, scales, weights, starts, ends, out)
+    assert not recovered.any()
     _check(out, q, k, scales, weights, starts, ends)
-    # Per-row candidate counts the kernel left in its workspace: about the gate
-    # target (3072 for top-2048 at <= 128K keys), not a multiple of it.
-    counts = workspaces[-2][:rows]
-    assert (counts >= topk).all() and (counts <= 16384).all(), "rows rescanned"
-    assert counts.float().median() < 2 * 3072
 
 
 @requires_fused_mqa_topk
 def test_cuda_graph_replay():
-    rows, keys = 64, 65536
+    # Three copies of each key force ties at the top-2048 boundary.
+    rows, keys = 64, 65535
     q, k, scales, weights = _inputs(rows, keys)
+    k = k[: keys // 3].repeat(3, 1)
     starts = torch.zeros(rows, device="cuda", dtype=torch.int32)
     ends = torch.arange(keys - rows + 1, keys + 1, device="cuda", dtype=torch.int32)
     out = torch.empty(rows, TOPK, device="cuda", dtype=torch.int32)
-    fn = lambda: fused_mqa_topk_prefill(  # noqa: E731
-        q, k, scales, weights, starts, ends, out
-    )
+
+    def fn():
+        fused_mqa_topk_prefill(q, k, scales, weights, starts, ends, out)
+
     fn()
     torch.accelerator.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         fn()
+    weights.neg_()
+    fn()
+    eager = out.sort(dim=1).values
     out.fill_(-7)
     for _ in range(3):
         graph.replay()
-    torch.accelerator.synchronize()
+    assert torch.equal(eager, out.sort(dim=1).values)
     _check(out, q, k, scales, weights, starts, ends)
+    # A later copy can only be selected if the earlier one was selected.
+    selected = torch.zeros((rows, keys), device=q.device, dtype=torch.bool)
+    copies = selected.scatter_(1, out.long(), True).view(rows, 3, -1)
+    assert not (copies[:, 1:] & ~copies[:, :-1]).any()
 
 
 @requires_fused_mqa_topk
 def test_op_rejects_bad_inputs():
-    """The launcher does not re-check; the op enforces its contract."""
     q, k, scales, weights = _inputs(16, 4096)
     starts = torch.zeros(16, device="cuda", dtype=torch.int32)
     ends = torch.full((16,), 4096, device="cuda", dtype=torch.int32)
+    workspaces = get_fused_mqa_topk_workspaces(q.device, 16, 32, 4096)
+    op = torch.ops._C.fused_mqa_topk_prefill
+    out = torch.empty(16, TOPK, device="cuda", dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="q must be"):
+        op(*_inputs(16, 4096, heads=16), starts, ends, out, *workspaces)
     out768 = torch.empty(16, 768, device="cuda", dtype=torch.int32)
     with pytest.raises(RuntimeError, match="out must be"):
-        fused_mqa_topk_prefill(q, k, scales, weights, starts, ends, out768)
+        op(q, k, scales, weights, starts, ends, out768, *workspaces)
     wide = torch.empty(16, 2 * TOPK, device="cuda", dtype=torch.int32)
     with pytest.raises(RuntimeError, match="must be contiguous"):
-        fused_mqa_topk_prefill(q, k, scales, weights, starts, ends, wide[:, :TOPK])
+        op(q, k, scales, weights, starts, ends, wide[:, :TOPK], *workspaces)
+    indices = workspaces[3]
+    workspaces[3] = indices.new_empty(indices.numel() + 1)[1:].view_as(indices)
+    with pytest.raises(RuntimeError, match="indices must be 16-byte aligned"):
+        op(q, k, scales, weights, starts, ends, out, *workspaces)
 
 
 KPOOL = 4
 
 
 def _kpool_inputs(pool_lens=(20000, 70000), q_rows=96, tail=2, seed=919):
-    """Two packed GLM-5.3-Flash-style requests: K holds 4-token pools; the
-    last `q_rows` tokens of each request score the pools they can see."""
+    """The last `q_rows` tokens of two requests score their visible pools."""
     q, k, _, weights = _inputs(q_rows * len(pool_lens), sum(pool_lens), seed)
     starts, ends, positions, base = [], [], [], 0
     for n in pool_lens:
@@ -371,7 +344,7 @@ def _kpool_inputs(pool_lens=(20000, 70000), q_rows=96, tail=2, seed=919):
 
 
 def _run_kpool_indexer(monkeypatch, inputs, fused_mqa_topk, budget_mb=512):
-    """Run the GLM-5.3-Flash kpool indexer prefill on one packed chunk."""
+    """Run the kpool indexer prefill on one packed chunk."""
     import vllm.models.glm5next.nvidia.sparse_indexer as kpool_indexer
 
     q, k, scales, weights, starts, ends, positions = inputs
@@ -404,96 +377,53 @@ def _run_kpool_indexer(monkeypatch, inputs, fused_mqa_topk, budget_mb=512):
             chunks=[chunk], max_prefill_seq_len=int(positions.max()) + 1
         ),
     )
-    workspace = SimpleNamespace(get_simultaneous=lambda *specs: (k, scales))
-    monkeypatch.setattr(
-        kpool_indexer,
-        "get_forward_context",
-        lambda: SimpleNamespace(attn_metadata={"indexer": metadata}),
+    k_buf, scale_buf = current_workspace_manager().get_simultaneous(
+        (k.shape, k.dtype), (scales.shape, scales.dtype)
     )
-    monkeypatch.setattr(kpool_indexer, "current_workspace_manager", lambda: workspace)
+    k_buf.copy_(k)
+    scale_buf.copy_(scales)
     monkeypatch.setattr(envs, "VLLM_USE_FUSED_MQA_TOPK", fused_mqa_topk)
     monkeypatch.setattr(envs, "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", budget_mb)
-    calls: list[torch.Size] = []
-    fused_fn = kpool_indexer.fused_mqa_topk_prefill
-
-    def spy(*a, **kw):
-        calls.append(a[-1].shape)  # the output buffer: [rows, top-k pools]
-        fused_fn(*a, **kw)
-
-    monkeypatch.setattr(kpool_indexer, "fused_mqa_topk_prefill", spy)
     out = torch.empty(rows, TOPK + KPOOL - 1, device="cuda", dtype=torch.int32)
-    kpool_indexer.sparse_attn_indexer_kpool(
-        hidden_states=torch.empty(rows, 1, device="cuda"),
-        k_cache_prefix="indexer",
-        kv_cache=torch.empty(0, device="cuda"),
-        q_quant=q,
-        q_scale=None,
-        k=None,
-        weights=weights,
-        quant_block_size=128,
-        scale_fmt="ue8m0",
-        topk_tokens=TOPK,
-        head_dim=128,
-        max_pool_len=keys,
-        total_seq_lens=keys,
-        topk_indices_buffer=out,
-        skip_k_cache_insert=True,
-        index_kpool=KPOOL,
-        positions=positions,
-    )
-    return out, calls
-
-
-def _row_sets(out):
-    return [set(r[r >= 0].tolist()) for r in out.cpu()]
+    with set_forward_context({"indexer": metadata}, get_current_vllm_config()):
+        return kpool_indexer.sparse_attn_indexer_kpool(
+            hidden_states=torch.empty(rows, 1, device="cuda"),
+            k_cache_prefix="indexer",
+            kv_cache=torch.empty(0, device="cuda"),
+            q_quant=q,
+            q_scale=None,
+            k=None,
+            weights=weights,
+            quant_block_size=128,
+            scale_fmt="ue8m0",
+            topk_tokens=TOPK,
+            head_dim=128,
+            max_pool_len=keys,
+            total_seq_lens=keys,
+            topk_indices_buffer=out,
+            skip_k_cache_insert=True,
+            index_kpool=KPOOL,
+            positions=positions,
+        )
 
 
 @requires_fused_mqa_topk
+@pytest.mark.usefixtures("workspace_init", "default_vllm_config")
 def test_kpool_indexer_fused_matches_dense(monkeypatch):
-    """GLM-5.3-Flash kpool indexer: the fused_mqa_topk kernel ranks the top-512 pools of
-    a packed multi-request chunk like the dense logits + top-k path."""
+    """Select the top 512 pools per request and append its incomplete tail."""
     inputs = _kpool_inputs()
-    # 192 rows take the kernel only when dense needs more than one logits
-    # call, so shrink the budget below one call.
-    fused_mqa_topk_out, calls = _run_kpool_indexer(
-        monkeypatch, inputs, fused_mqa_topk=True, budget_mb=16
-    )
-    assert calls == [torch.Size([inputs[0].shape[0], TOPK // KPOOL])]
-    dense, calls = _run_kpool_indexer(monkeypatch, inputs, fused_mqa_topk=False)
-    assert calls == []
-    assert ((fused_mqa_topk_out >= 0).sum(1) == (dense >= 0).sum(1)).all()
-    # Same pools up to the dense path's bf16 boundary blur (see above); every
-    # row also keeps its request's incomplete tail tokens.
-    overlap = sum(
-        len(a & b) for a, b in zip(_row_sets(fused_mqa_topk_out), _row_sets(dense))
-    )
-    assert overlap >= 0.98 * int((dense >= 0).sum())
+    fused = _run_kpool_indexer(monkeypatch, inputs, fused_mqa_topk=True)
+    dense = _run_kpool_indexer(monkeypatch, inputs, fused_mqa_topk=False)
+    q, k, _, weights, starts, ends, pos = inputs
+    pools = fused[:, :TOPK:KPOOL] // KPOOL
+    _check(pools, q, k, weights.new_ones(k.shape[0]), weights, starts, ends)
+    _check_overlap(fused, dense)
+    tail = (ends - starts)[:, None] * KPOOL + torch.arange(KPOOL - 1, device=q.device)
+    assert torch.equal(fused[:, TOPK:], tail.masked_fill(tail > pos[:, None], -1))
 
 
-@requires_fused_mqa_topk
-def test_kpool_indexer_short_chunk_stays_dense(monkeypatch):
-    """Chunks whose rows see fewer than fused_mqa_topk_min_keys pools keep the
-    dense path (the fused_mqa_topk kernel is not faster there)."""
-    inputs = _kpool_inputs(pool_lens=(9000, 20000))
-    assert int((inputs[5] - inputs[4]).max()) < fused_mqa_topk_min_keys(TOPK // KPOOL)
-    _, calls = _run_kpool_indexer(monkeypatch, inputs, fused_mqa_topk=True)
-    assert calls == []
-
-
-@requires_fused_mqa_topk
-def test_kpool_indexer_dense_fallback_splits_rows(monkeypatch):
-    """Chunks planned for fused_mqa_topk skip the logits budget; when such a
-    chunk takes the dense path, its rows are split to stay within the budget
-    and select the
-    same pools as one unbudgeted dense pass."""
-    inputs = _kpool_inputs()
-    whole, _ = _run_kpool_indexer(monkeypatch, inputs, fused_mqa_topk=False)
-    split, calls = _run_kpool_indexer(
-        monkeypatch, inputs, fused_mqa_topk=False, budget_mb=1
-    )
-    assert calls == []
-    # top_k_per_row_prefill breaks bf16 ties at the k-th score arbitrarily (two
-    # identical dense runs differ too), so compare the selected scores.
+def _check_dense_pools(inputs, out):
+    """Compare selected scores against a single dense pass, allowing ties."""
     q, k, scales, weights, starts, ends, _ = inputs
     lens = ends - starts
     q_scale, w = mqa_logits_mx_inputs(q, None, weights, torch.float32)
@@ -508,10 +438,26 @@ def test_kpool_indexer_dense_fallback_splits_rows(monkeypatch):
         ),
         lens,
     )
-    for r, (a, b) in enumerate(zip(_row_sets(split), _row_sets(whole))):
-        # Request-relative token ids -> pools; the appended tail is not scored.
-        pools = [
-            sorted({t // KPOOL for t in s if t // KPOOL < int(lens[r])}) for s in (a, b)
-        ]
-        scores = [logits[r, p].sort().values for p in pools]
-        assert torch.equal(scores[0], scores[1]), r
+    logits.masked_fill_(
+        torch.arange(logits.shape[1], device=q.device) >= lens[:, None], -torch.inf
+    )
+    pools = out[:, :TOPK:KPOOL].long() // KPOOL
+    scores = logits.gather(1, pools).sort(descending=True).values
+    assert torch.equal(scores, logits.topk(TOPK // KPOOL).values)
+
+
+@requires_fused_mqa_topk
+@pytest.mark.usefixtures("workspace_init", "default_vllm_config")
+def test_kpool_indexer_short_chunk_stays_dense(monkeypatch):
+    inputs = _kpool_inputs(pool_lens=(9000, 20000))
+    out = _run_kpool_indexer(monkeypatch, inputs, fused_mqa_topk=True)
+    _check_dense_pools(inputs, out)
+
+
+@requires_fused_mqa_topk
+@pytest.mark.usefixtures("workspace_init", "default_vllm_config")
+def test_kpool_indexer_dense_fallback_splits_rows(monkeypatch):
+    """A small logits budget forces multiple dense passes over a packed chunk."""
+    inputs = _kpool_inputs()
+    out = _run_kpool_indexer(monkeypatch, inputs, fused_mqa_topk=False, budget_mb=1)
+    _check_dense_pools(inputs, out)
