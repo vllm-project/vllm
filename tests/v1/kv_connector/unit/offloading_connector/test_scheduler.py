@@ -13404,7 +13404,7 @@ def test_on_compute_prompt_only_retries_declined_and_partial_stores(
         offered_batches.append(list(keys))
         if len(offered_batches) == 1:
             return None
-        if len(offered_batches) == 2:
+        if len(offered_batches) == 3:
             out = generate_store_output(keys[:1])
             out.keys_to_retry = list(keys[1:])
             return out
@@ -13421,7 +13421,7 @@ def test_on_compute_prompt_only_retries_declined_and_partial_stores(
     reads_after_complete: list[int] = []
 
     def track_post_complete_reads() -> None:
-        if len(offered_batches) == 3:
+        if len(offered_batches) == 4:
             reads_after_complete.append(counted_keys.num_len_reads)
 
     runner.run(
@@ -13432,8 +13432,9 @@ def test_on_compute_prompt_only_retries_declined_and_partial_stores(
 
     assert offered_batches == [
         all_prompt_keys,
-        all_prompt_keys,
+        all_prompt_keys[:1],
         all_prompt_keys[1:],
+        all_prompt_keys[2:],
     ]
     assert len(reads_after_complete) >= 2
     assert len(set(reads_after_complete)) == 1

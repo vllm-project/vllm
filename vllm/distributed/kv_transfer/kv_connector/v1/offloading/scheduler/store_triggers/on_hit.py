@@ -99,6 +99,7 @@ class OnHitStoreHandler(OnComputeStoreHandler):
         sink: StoreJobSink,
         *,
         drain: bool,
+        max_chunks: int | None = None,
     ) -> _OfferResult:
         req_id = req_status.req.request_id
         next_idxs = self._next_stored_chunk_idxs[req_id]
@@ -108,10 +109,11 @@ class OnHitStoreHandler(OnComputeStoreHandler):
             req_status,
             next_idxs,
             num_hit_tokens=self._hits[req_id],
+            max_chunks=max_chunks,
         )
         result = self._store_candidates(
             req_status, next_idxs, candidates, sink, drain=drain
         )
-        if result.done:
+        if result.done and max_chunks is None:
             self._hits.pop(req_id)
         return result

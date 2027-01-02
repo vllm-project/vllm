@@ -224,9 +224,11 @@ def test_declined_hit_chunks_are_offered_again(request_runner, async_scheduling)
     tier must delay a hit chunk, not drop it."""
     runner = _make_runner(request_runner, None, async_scheduling=async_scheduling)
     offers = _run_gpu_hit(
-        runner, lambda call, keys: [None, 1, 0, 2][call], [0] * 6 + [EOS_TOKEN_ID]
+        runner,
+        lambda call, keys: [None, None, 1, 0, 1, 1][call],
+        [0] * 6 + [EOS_TOKEN_ID],
     )
-    assert offers == [[0, 1, 2], [0, 1, 2], [1, 2], [1, 2]]
+    assert offers == [[0, 1, 2], [0], [0], [1, 2], [1], [2]]
 
 
 @pytest.mark.parametrize("async_scheduling", [True, False])
