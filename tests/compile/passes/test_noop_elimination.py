@@ -7,7 +7,13 @@ import torch
 import vllm
 from tests.compile.backend import TestBackend
 from vllm.compilation.passes.utility.noop_elimination import NoOpEliminationPass
-from vllm.config import CompilationConfig, CompilationMode, PassConfig, VllmConfig
+from vllm.config import (
+    CompilationConfig,
+    CompilationMode,
+    PassConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.platforms import current_platform
 
 DEVICE_TYPE = current_platform.device_type
@@ -117,6 +123,31 @@ def test_non_noop_slice_preserved():
         torch.testing.assert_close(ref, out)
         # The slice should remain (not a no-op).
         assert backend.op_count(torch.ops.aten.slice.Tensor) == 1
+        assert backend.op_count(torch.ops.aten.slice_scatter.default) == 1
+
+
+def test_slice_scatter_with_omitted_end_preserved():
+    """A `slice_scatter` traced without its trailing default arguments compiles
+    and, as it is not a no-op, stays in the graph."""
+    torch.set_default_device(DEVICE_TYPE)
+    x = torch.randn(12, 16)
+
+    class Model(torch.nn.Module):
+        def forward(self, x):
+            return torch.slice_scatter(torch.ones(16, 16), x + 1, start=4)
+
+    vllm_config = VllmConfig(
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.VLLM_COMPILE,
+            pass_config=PassConfig(eliminate_noops=True),
+        )
+    )
+    with set_current_vllm_config(vllm_config):
+        backend = TestBackend(NoOpEliminationPass(vllm_config))
+        model = Model()
+        ref = model(x)
+        out = torch.compile(model, backend=backend)(x)
+        torch.testing.assert_close(ref, out)
         assert backend.op_count(torch.ops.aten.slice_scatter.default) == 1
 
 
