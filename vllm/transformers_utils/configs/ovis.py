@@ -91,19 +91,20 @@ class OvisConfig(PreTrainedConfig):
         conversation_formatter_class=None,
         llm_attn_implementation=None,
         disable_tie_weight=False,
+        text_config: PreTrainedConfig | dict | None = None,
         **kwargs,
     ):
         super().__init__(**kwargs)
+        # Original checkpoints use llm_config, saved configs use text_config.
+        if llm_config is None:
+            llm_config = text_config
         if llm_config is not None:
             assert isinstance(llm_config, (PreTrainedConfig, dict)), (
                 f"expect `llm_config` to be instance of PreTrainedConfig or dict, but got {type(llm_config)} type"
             )
             if not isinstance(llm_config, PreTrainedConfig):
-                model_type = llm_config["model_type"]
-                llm_config.pop("model_type")
-                llm_config = AutoConfig.for_model(model_type, **llm_config)
+                llm_config = AutoConfig.for_model(**llm_config)
 
-        # map llm_config to text_config
         self.text_config = llm_config
         if visual_tokenizer_config is not None:
             assert isinstance(visual_tokenizer_config, (PreTrainedConfig, dict)), (
