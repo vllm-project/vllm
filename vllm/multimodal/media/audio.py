@@ -183,7 +183,13 @@ def load_audio_pyav(
             abs_tol=1e-6,
         )
         resampler = (
-            av.AudioResampler(format="fltp", layout="mono", rate=sr)
+            av.AudioResampler(
+                # Use packed `flt` when preserving multi-channel layouts to
+                # avoid PyAV planar `to_ndarray()` failures on >=8 channels.
+                format="fltp" if mono else "flt",
+                layout="mono" if mono else None,
+                rate=sr,
+            )
             if needs_resampling
             else None
         )
@@ -193,6 +199,11 @@ def load_audio_pyav(
                     assert resampler is not None
                     for out_frame in resampler.resample(frame):
                         arr = out_frame.to_ndarray()
+                        if not out_frame.format.is_planar:
+                            # Packed frames are (1, samples * channels) with
+                            # interleaved channels; deinterleave to
+                            # (channels, samples).
+                            arr = arr.reshape(-1, out_frame.layout.nb_channels).T
                         total_samples += arr.shape[-1]
                         total_decode_bytes += arr.nbytes
                         chunks.append(arr)
