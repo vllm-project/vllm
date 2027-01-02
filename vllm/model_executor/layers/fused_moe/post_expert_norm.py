@@ -60,7 +60,19 @@ def _post_expert_finalize_kernel(
         w = tl.load(w_ptr + offs, mask=h_mask, other=0.0).to(tl.float32) + gain_center
         if WEIGHT_FIRST:
             x = x * w[None, :]
-    scale = tl.rsqrt(tl.sum(x * x, axis=1) / H + eps) * tw
+    sum_sq = tl.sum(x * x, axis=1)
+    overflow = sum_sq == float("inf")
+    if tl.sum(overflow.to(tl.int32), axis=0) > 0:
+        # Power-of-two scaling keeps even the largest finite FP32 row's
+        # squared sum in range for H <= 16384. Only rescale affected routes.
+        factor: tl.constexpr = 2.0**-80
+        x = tl.where(overflow[:, None], x * factor, x)
+        scaled_eps = tl.sqrt(eps) * factor
+        route_eps = tl.where(overflow, scaled_eps * scaled_eps, eps)
+        sum_sq = tl.sum(x * x, axis=1)
+        scale = tl.rsqrt(sum_sq / H + route_eps) * tw
+    else:
+        scale = tl.rsqrt(sum_sq / H + eps) * tw
     acc = tl.sum(x * scale[:, None], axis=0)
     if HAS_WEIGHT and not WEIGHT_FIRST:
         acc = acc * w
@@ -123,8 +135,14 @@ def _post_expert_finalize_loop_kernel(
             w = tl.load(w_k, mask=mask & local, other=0.0).to(tl.float32) + gain_center
         if HAS_WEIGHT and WEIGHT_FIRST:
             x = x * w
-        var = tl.sum(x * x, axis=0) / H
-        y = x * tl.rsqrt(var + eps)
+        sum_sq = tl.sum(x * x, axis=0)
+        if sum_sq == float("inf"):
+            factor: tl.constexpr = 2.0**-80
+            x = x * factor
+            scaled_eps = tl.sqrt(eps) * factor
+            y = x * tl.rsqrt(tl.sum(x * x, axis=0) / H + scaled_eps * scaled_eps)
+        else:
+            y = x * tl.rsqrt(sum_sq / H + eps)
         if HAS_WEIGHT and not WEIGHT_FIRST:
             y = y * w
         if ROUND_ROUTES:
