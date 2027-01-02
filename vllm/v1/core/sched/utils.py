@@ -5,24 +5,36 @@ from collections.abc import Sequence
 
 from vllm.sampling_params import RepetitionDetectionParams
 from vllm.v1.request import Request, RequestStatus
+from vllm.v1.utils import ConstantList
 
 
-def _has_repeating_pattern(
-    token_ids: Sequence[int],
-    pattern_len: int,
-    repetition_min_count: int,
+def _has_repeating_pattern_z(
+    seq: list[int] | tuple[int, ...] | ConstantList[int],
+    end: int,
+    min_pattern_size: int,
+    max_pattern_size: int,
+    min_count: int,
 ) -> bool:
-    """Check if the tail of token_ids contains a repeating pattern.
-
-    Compares the last pattern_len tokens against the preceding
-    (repetition_min_count - 1) repetitions of the same length.
-    """
-    for n in range(1, pattern_len + 1):
-        target_token = token_ids[-n]
-        for m in range(1, repetition_min_count):
-            if token_ids[-(pattern_len * m + n)] != target_token:
-                return False
-    return True
+    """Linear-time Z-algorithm check for a repeating tail pattern."""
+    n = max_pattern_size * min_count
+    rev = seq[end - 1 : end - n - 1 : -1] if end > n else seq[end - 1 :: -1]
+    z = [0] * (max_pattern_size + 1)
+    left = right = 0
+    needed_mult = min_count - 1
+    for i in range(1, max_pattern_size + 1):
+        if i < right and z[i - left] < right - i:
+            zi = z[i - left]
+        else:
+            zi = right - i if i < right else 0
+            while i + zi < n and rev[zi] == rev[i + zi]:
+                zi += 1
+            if i + zi > right:
+                left = i
+                right = i + zi
+        if i >= min_pattern_size and zi >= i * needed_mult:
+            return True
+        z[i] = zi
+    return False
 
 
 def check_sequence_repetition(
@@ -49,14 +61,41 @@ def check_sequence_repetition(
     if max_pattern_size <= 0 or min_count < 2 or min_pattern_size > max_pattern_size:
         return False
 
-    for pattern_len in range(
-        min_pattern_size,
-        max_pattern_size + 1,
-    ):
-        if pattern_len * min_count > len(token_ids):
-            return False
+    seq_len = len(token_ids)
+    eff_max = min(max_pattern_size, seq_len // min_count)
+    if eff_max < min_pattern_size:
+        return False
 
-        if _has_repeating_pattern(token_ids, pattern_len, min_count):
+    window = eff_max * min_count
+    seq: list[int] | tuple[int, ...] | ConstantList[int] = (
+        token_ids
+        if isinstance(token_ids, (list, tuple, ConstantList))
+        else [token_ids[i] for i in range(seq_len - window, seq_len)]
+    )
+
+    end = len(seq)
+    last = seq[end - 1]
+    pos = end - 1 - eff_max
+    hi = end - min_pattern_size
+    needed_mult = min_count - 1
+    budget = window
+
+    while pos < hi:
+        try:
+            pos = seq.index(last, pos, hi)
+        except ValueError:
+            return False
+        p = end - 1 - pos
+        pos += 1
+        if (min_count > 2 and seq[end - 1 - p * needed_mult] != last) or (
+            seq[end - 2 * p] != seq[end - p]
+        ):
+            continue
+        span = p * needed_mult
+        budget -= span
+        if budget < 0:
+            return _has_repeating_pattern_z(seq, end, min_pattern_size, p, min_count)
+        if seq[end - p * min_count : end - p] == seq[end - span : end]:
             return True
 
     return False
