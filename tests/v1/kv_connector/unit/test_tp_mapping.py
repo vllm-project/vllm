@@ -512,6 +512,18 @@ def test_smaller_remote_blocks_fill_a_rank_with_fewer_heads():
     assert ranges == [{0: [(0, sub_block, sub_block)]}]
 
 
+def test_groups_scaling_differently_are_refused():
+    """Gemma 4's sliding and full layers have different KV heads: between two
+    TP sizes the block size of only one of the two groups may change."""
+    worker = _worker(0, 1, {"sliding": 8, "full": 2})
+    meta = _remote_meta(worker, 2)
+    worker._tp_byte_ranges(meta, [(0, 0)], 2, 1, receiving=True)
+    # The remote's sliding blocks stay as they are, its full ones halve.
+    meta.block_size = 2
+    with pytest.raises(NotImplementedError, match="'sliding' scale differently"):
+        worker._tp_byte_ranges(meta, [(1, 1), (0, 0)], 2, 1, receiving=True)
+
+
 def test_padded_state_page_moves_without_its_padding():
     """As on main, a recurrent state page moves its states, not the page
     padding after them."""
