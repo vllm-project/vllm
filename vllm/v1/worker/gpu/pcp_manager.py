@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -10,8 +9,14 @@ import torch
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
+from vllm.v1.attention.ops.pcp import (
+    QuerySegment,
+    segment_token_ids,
+    zigzag_partition,
+)
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
@@ -20,6 +25,7 @@ from vllm.v1.worker.gpu.input_batch import (
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.dp_utils import DPSyncState
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
 logger = init_logger(__name__)
@@ -27,27 +33,24 @@ logger = init_logger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class PCPBatchMetadata:
-    """Per-step metadata of a PCP rank-local batch."""
+    """Per-step metadata of a PCP-partitioned batch.
+
+    Presence on `InputBatch.pcp` marks the batch as PCP-partitioned (see
+    `CommonAttentionMetadata.pcp_partitioned`). Global-batch fields are
+    populated by `partition_batch` and left `None` on unsharded capture/dummy
+    batches.
+    """
 
     # Unpadded token count before PCP partitioning. Under adaptive verification,
     # this can be smaller than the sum of global_query_lens_np.
-    global_num_tokens: int
+    global_num_tokens: int | None = None
     # [num_reqs], aligned with local request segments; requests may repeat.
-    global_query_lens_np: np.ndarray
-    global_seq_lens_cpu_upper_bound_np: np.ndarray
+    global_query_lens_np: np.ndarray | None = None
+    global_seq_lens_cpu_upper_bound_np: np.ndarray | None = None
     # [num_reqs_after_padding], set only under PCP+DCP.
     dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class RankSegment:
-    global_batch_req_idx: int
-    global_batch_slice: slice
-    rank_local_batch_slice: slice
-
-    @property
-    def num_tokens(self) -> int:
-        return self.global_batch_slice.stop - self.global_batch_slice.start
+    # Maximum number of request segments over all PCP ranks, at least one.
+    max_num_segments: int | None = None
 
 
 class PCPManager:
@@ -80,6 +83,7 @@ class PCPManager:
         self.dcp_rank = dcp_rank
         self.cp_interleave = cp_interleave
         self.shard_decode_requests = shard_decode_requests
+        self.moe_gathers_tokens = moe_gathers_tokens
 
         self._global_batch: InputBatch | None = None
         self._local_batch: InputBatch | None = None
@@ -170,8 +174,24 @@ class PCPManager:
             raise NotImplementedError(
                 "MRV2 PCP does not support encoder-decoder models yet."
             )
-        if supports_mm_inputs:
-            raise NotImplementedError("MRV2 PCP does not support MM inputs yet.")
+        if supports_mm_inputs and model_config.is_mm_prefix_lm:
+            raise NotImplementedError(
+                "MRV2 PCP does not support bidirectional multimodal PrefixLM."
+            )
+        if supports_mm_inputs and not (
+            current_platform.is_cuda()
+            and model_config.architecture
+            in (
+                "DeepseekV41ForCausalLM",
+                "GlmLoopForConditionalGeneration",
+                "KimiVLForConditionalGeneration",
+                "KimiK25ForConditionalGeneration",
+            )
+        ):
+            raise NotImplementedError(
+                "MRV2 PCP supports MM inputs on CUDA for DeepSeek-V4.1, "
+                "GLM-5.4, Kimi-VL, and Kimi-K2.5/K2.6."
+            )
         if vllm_config.lora_config is not None:
             raise NotImplementedError("MRV2 PCP does not support LoRA yet.")
         speculative_config = vllm_config.speculative_config
@@ -183,21 +203,10 @@ class PCPManager:
             raise NotImplementedError(reason)
         cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
         is_sparse_mla = hasattr(model_config.hf_text_config, "index_topk")
-        if parallel_config.decode_context_parallel_size > 1 and not is_sparse_mla:
+        if parallel_config.max_dcp_size > 1 and not is_sparse_mla:
             # Dense MLA prefill sizes its DCP KV gather from each rank's own
             # chunk rows, so the ranks' collectives diverge (#53573).
             raise NotImplementedError("MRV2 PCP + DCP supports sparse MLA models only.")
-        if (
-            is_sparse_mla
-            and parallel_config.decode_context_parallel_size == 1
-            and cudagraph_mode != CUDAGraphMode.NONE
-            and getattr(model_config.hf_text_config, "model_type", None)
-            not in ("deepseek_v32", "glm_moe_dsa")
-        ):
-            raise NotImplementedError(
-                "MRV2 sparse MLA PCP supports CUDA graphs only for DeepSeek-V3.2 "
-                "and GLM-5.2/5.3. Set -cc.cudagraph_mode=NONE."
-            )
         if (
             cudagraph_mode.has_full_cudagraphs()
             and not cudagraph_mode.separate_routine()
@@ -207,39 +216,13 @@ class PCPManager:
                 "Use FULL_DECODE_ONLY, FULL_AND_PIECEWISE, PIECEWISE, or NONE."
             )
         if (
-            parallel_config.decode_context_parallel_size > 1
+            parallel_config.max_dcp_size > 1
             and parallel_config.dcp_comm_backend != "ag_rs"
         ):
             raise NotImplementedError(
                 "MRV2 PCP + DCP requires dcp_comm_backend='ag_rs'; got "
                 f"'{parallel_config.dcp_comm_backend}'."
             )
-
-    @staticmethod
-    def _reorder_segments(
-        segments: list[RankSegment], is_prefilling: np.ndarray
-    ) -> list[RankSegment]:
-        """Order this rank's rows decodes-first, then prefills, canonically."""
-
-        def sort_key(segment: RankSegment) -> tuple[bool, int, int]:
-            req_idx = segment.global_batch_req_idx
-            return (
-                bool(is_prefilling[req_idx]),
-                req_idx,
-                segment.global_batch_slice.start,
-            )
-
-        segments.sort(key=sort_key)
-        rank_offset = 0
-        for index, segment in enumerate(segments):
-            segments[index] = replace(
-                segment,
-                rank_local_batch_slice=slice(
-                    rank_offset, rank_offset + segment.num_tokens
-                ),
-            )
-            rank_offset += segment.num_tokens
-        return segments
 
     def replicated_requests(
         self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
@@ -254,78 +237,35 @@ class PCPManager:
             replicated |= drops_a_chunk
         return replicated
 
-    def _iter_rank_chunks(
-        self,
-        rank: int,
-        num_scheduled_tokens: np.ndarray,
-        is_prefilling: np.ndarray,
-    ) -> Iterator[tuple[int, int, int]]:
-        """Yield `(request index, query offset, length)` for one PCP rank.
+    def _partition_queries(
+        self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
+    ) -> list[list[QuerySegment]]:
+        """Split the batch over the PCP ranks: decodes first, then prefills.
 
-        PCP=4 partitions each prefill into eight chunks:
-
-            full:  | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
-            rank 0:  0                           7
-            rank 1:      1                   6
-            rank 2:          2           5
-            rank 3:              3   4
-
-        Decodes, and prefills too short to fill all eight, are replicated instead.
+        Returns segments indexed by `[rank][segment]`.
         """
-        decode_ordinal = 0
-        num_chunks = 2 * self.pcp_world_size
-        replicated = self.replicated_requests(num_scheduled_tokens, is_prefilling)
-        for global_batch_req_idx, num_tokens in enumerate(num_scheduled_tokens):
-            query_len = int(num_tokens)
-            if query_len == 0:
-                continue
-            chunk_indices: tuple[int, ...]
-            if not replicated[global_batch_req_idx]:
-                chunk_size = (query_len + num_chunks - 1) // num_chunks
-                chunk_indices = (rank, num_chunks - 1 - rank)
-            elif self.shard_decode_requests:
-                chunk_size = query_len
-                # KV and hidden states are gathered back to every PCP rank, so
-                # decode ownership does not need to persist across steps. Use a
-                # compact decode-only ordinal to keep each step exactly
-                # balanced even when prefills and zero-token rows are present.
-                owner_rank = decode_ordinal % self.pcp_world_size
-                decode_ordinal += 1
-                chunk_indices = (0,) if rank == owner_rank else ()
-            else:  # DCP requires decode queries on every participating rank.
-                chunk_size = query_len
-                chunk_indices = (0,)
-
-            for chunk_idx in chunk_indices:
-                chunk_offset = chunk_idx * chunk_size
-                chunk_len = min(chunk_size, query_len - chunk_offset)
-                if chunk_len <= 0:
-                    continue
-                yield global_batch_req_idx, chunk_offset, chunk_len
-
-    def _get_rank_segments(
-        self,
-        rank: int,
-        num_scheduled_tokens: np.ndarray,
-        is_prefilling: np.ndarray,
-        query_start_loc_np: np.ndarray,
-    ) -> list[RankSegment]:
-        rank_segments = []
-        rank_offset = 0
-        for global_batch_req_idx, chunk_offset, chunk_len in self._iter_rank_chunks(
-            rank, num_scheduled_tokens, is_prefilling
-        ):
-            global_batch_start = int(query_start_loc_np[global_batch_req_idx])
-            chunk_start = global_batch_start + chunk_offset
-            rank_segments.append(
-                RankSegment(
-                    global_batch_req_idx=global_batch_req_idx,
-                    global_batch_slice=slice(chunk_start, chunk_start + chunk_len),
-                    rank_local_batch_slice=slice(rank_offset, rank_offset + chunk_len),
-                )
-            )
-            rank_offset += chunk_len
-        return self._reorder_segments(rank_segments, is_prefilling)
+        num_decode_tokens = np.where(is_prefilling, 0, num_scheduled_tokens)
+        decodes = [
+            QuerySegment(request, 0, length)
+            for request, length in enumerate(num_decode_tokens.tolist())
+            if length
+        ]
+        prefills_by_rank = zigzag_partition(
+            num_scheduled_tokens - num_decode_tokens,
+            self.pcp_world_size,
+            # Equal first chunks let every rank derive the same DCP chunk plan.
+            distribute_evenly=False,
+            replicated_mask=self.replicated_requests(
+                num_scheduled_tokens, is_prefilling
+            ),
+        )
+        # KV and hidden states are gathered back to every PCP rank, so decode
+        # ownership does not need to persist across steps.
+        num_owners = self.pcp_world_size if self.shard_decode_requests else 1
+        return [
+            decodes[rank % num_owners :: num_owners] + prefills
+            for rank, prefills in enumerate(prefills_by_rank)
+        ]
 
     def _build_batch_layout(
         self,
@@ -334,20 +274,11 @@ class PCPManager:
         is_prefilling: np.ndarray,
         query_start_loc_np: np.ndarray,
         padded_num_tokens: int | None = None,
-    ) -> tuple[list[list[RankSegment]], list[int]]:
-        replicated = self.replicated_requests(num_scheduled_tokens, is_prefilling)
-        segments_by_rank = []
-        per_rank_num_tokens = []
-        for rank in range(self.pcp_world_size):
-            segments = self._get_rank_segments(
-                rank,
-                num_scheduled_tokens,
-                is_prefilling,
-                query_start_loc_np,
-            )
-            num_rank_tokens = sum(segment.num_tokens for segment in segments)
-            segments_by_rank.append(segments)
-            per_rank_num_tokens.append(num_rank_tokens)
+    ) -> tuple[list[list[QuerySegment]], list[int]]:
+        segments_by_rank = self._partition_queries(num_scheduled_tokens, is_prefilling)
+        per_rank_num_tokens = [
+            sum(segment.length for segment in segments) for segments in segments_by_rank
+        ]
 
         # PCP=2 example:
         #   global batch:       [A B C D E F G]
@@ -369,36 +300,17 @@ class PCPManager:
         padded_gather_idx = np.zeros(num_expanded_tokens, dtype=np.int64)
         gathered_kv_write_mask = np.zeros(num_expanded_tokens, dtype=np.bool_)
         for rank, segments in enumerate(segments_by_rank):
-            expanded_rank_offset = rank * padded_num_tokens
-            for segment in segments:
-                padded_gathered_slice = slice(
-                    expanded_rank_offset + segment.rank_local_batch_slice.start,
-                    expanded_rank_offset + segment.rank_local_batch_slice.stop,
-                )
-                padded_gather_idx[padded_gathered_slice] = np.arange(
-                    segment.global_batch_slice.start,
-                    segment.global_batch_slice.stop,
-                    dtype=np.int64,
-                )
-                # Replicated rows contain identical KV, so rank 0 is the
-                # canonical writer. A sharded decode has exactly one owner and
-                # therefore needs no de-duplication here.
-                is_sharded_decode = (
-                    not bool(is_prefilling[segment.global_batch_req_idx])
-                    and self.shard_decode_requests
-                )
-                if (
-                    replicated[segment.global_batch_req_idx]
-                    and not is_sharded_decode
-                    and rank != 0
-                ):
-                    continue
-                gathered_kv_write_mask[padded_gathered_slice] = True
-                hidden_restore_idx[segment.global_batch_slice] = np.arange(
-                    padded_gathered_slice.start,
-                    padded_gathered_slice.stop,
-                    dtype=np.int64,
-                )
+            start = rank * padded_num_tokens
+            end = start + per_rank_num_tokens[rank]
+            padded_gather_idx[start:end] = segment_token_ids(
+                segments, query_start_loc_np
+            )
+        # Replicated rows contain identical KV, so rank 0 is the canonical
+        # writer: assigning in reverse keeps each token's first occurrence.
+        hidden_restore_idx[padded_gather_idx[::-1]] = np.arange(
+            num_expanded_tokens, dtype=np.int64
+        )[::-1]
+        gathered_kv_write_mask[hidden_restore_idx] = True
 
         self._hidden_restore_idx = async_tensor_h2d(
             hidden_restore_idx, device=self.device
@@ -417,14 +329,9 @@ class PCPManager:
         is_prefilling: np.ndarray,
     ) -> int:
         """Return the largest real rank-local batch before graph padding."""
+        segments_by_rank = self._partition_queries(num_scheduled_tokens, is_prefilling)
         return max(
-            sum(
-                chunk_len
-                for _, _, chunk_len in self._iter_rank_chunks(
-                    rank, num_scheduled_tokens, is_prefilling
-                )
-            )
-            for rank in range(self.pcp_world_size)
+            sum(segment.length for segment in segments) for segments in segments_by_rank
         )
 
     @staticmethod
@@ -481,15 +388,10 @@ class PCPManager:
             padded_num_tokens=padded_num_tokens,
         )
 
-        local_segments = segments_by_rank[self.pcp_rank]
-        if not local_segments:
-            local_segments = [
-                RankSegment(
-                    global_batch_req_idx=0,
-                    global_batch_slice=slice(0, 0),
-                    rank_local_batch_slice=slice(0, 0),
-                )
-            ]
+        local_segments = segments_by_rank[self.pcp_rank] or [QuerySegment(0, 0, 0)]
+        local_to_global_batch_req_idx_np, local_offsets, local_num_scheduled_tokens = (
+            np.array(local_segments, dtype=np.int32).T
+        )
 
         num_local_reqs = len(local_segments)
         num_reqs_after_padding = self._resolve_num_reqs_after_padding(
@@ -501,26 +403,9 @@ class PCPManager:
                 f"{num_reqs_after_padding} > {input_buffers.max_num_reqs}."
             )
 
-        local_to_global_batch_req_idx_np = np.fromiter(
-            (segment.global_batch_req_idx for segment in local_segments),
-            dtype=np.intp,
-            count=num_local_reqs,
-        )
-        local_start_pos_np = np.fromiter(
-            (
-                num_computed_tokens[segment.global_batch_req_idx]
-                + segment.global_batch_slice.start
-                - global_batch.query_start_loc_np[segment.global_batch_req_idx]
-                for segment in local_segments
-            ),
-            dtype=np.int32,
-            count=num_local_reqs,
-        )
-        local_num_scheduled_tokens = np.fromiter(
-            (segment.num_tokens for segment in local_segments),
-            dtype=np.int32,
-            count=num_local_reqs,
-        )
+        local_start_pos_np = (
+            num_computed_tokens[local_to_global_batch_req_idx_np] + local_offsets
+        ).astype(np.int32, copy=False)
         local_to_global_req_idx_np = global_batch.idx_mapping_np[
             local_to_global_batch_req_idx_np
         ]
@@ -622,21 +507,6 @@ class PCPManager:
                 gathered.ravel(), out=self._moe_is_padding[: gathered.size]
             )
 
-        total_num_logits = num_local_reqs if num_local_tokens > 0 else 0
-        if total_num_logits > 0:
-            cu_num_logits_np = np.arange(num_local_reqs + 1, dtype=np.int32)
-            cu_num_logits = torch.arange(
-                num_local_reqs + 1, device=self.device, dtype=torch.int32
-            )
-        else:
-            cu_num_logits_np = np.zeros(num_local_reqs + 1, dtype=np.int32)
-            cu_num_logits = torch.zeros(
-                num_local_reqs + 1, device=self.device, dtype=torch.int32
-            )
-        # Local logits are never sampled. The complete hidden-state tensor is
-        # restored first and sampled with the untouched global InputBatch.
-        logits_indices = local_query_start_loc[1:] - 1
-
         local_prefill_len_np = global_batch.prefill_len_np[
             local_to_global_batch_req_idx_np
         ]
@@ -673,6 +543,7 @@ class PCPManager:
                 real_dcp_local_seq_lens_cpu_upper_bound
             )
 
+        # Sampling uses the global batch after the hidden states are restored.
         self._local_batch = replace(
             input_batch,
             req_ids=local_req_ids,
@@ -680,13 +551,9 @@ class PCPManager:
             num_reqs_after_padding=num_reqs_after_padding,
             idx_mapping=local_to_global_req_idx,
             idx_mapping_np=local_to_global_req_idx_np,
-            expanded_idx_mapping=local_to_global_req_idx,
-            expanded_local_pos=input_batch.expanded_local_pos.new_zeros(num_local_reqs),
             num_scheduled_tokens=local_num_scheduled_tokens,
             num_tokens=num_local_tokens,
             num_tokens_after_padding=num_local_tokens_padded,
-            num_draft_tokens=0,
-            num_draft_tokens_per_req=None,
             query_start_loc=local_query_start_loc,
             query_start_loc_np=local_query_start_loc_np[: num_reqs_after_padding + 1],
             seq_lens=seq_lens,
@@ -701,6 +568,7 @@ class PCPManager:
                     local_to_global_batch_req_idx_np
                 ],
                 dcp_local_seq_lens_cpu_upper_bound=dcp_local_seq_lens_cpu_upper_bound,
+                max_num_segments=max(1, max(map(len, segments_by_rank))),
             ),
             num_computed_tokens_np=local_start_pos_np,
             prefill_len_np=local_prefill_len_np,
@@ -713,22 +581,48 @@ class PCPManager:
             input_ids=input_buffers.input_ids[:num_local_tokens_padded],
             positions=input_buffers.positions[:num_local_tokens_padded],
             is_padding=is_padding,
-            logits_indices=logits_indices,
-            cu_num_logits=cu_num_logits,
-            cu_num_logits_np=cu_num_logits_np,
             prompt_lens=None,
         )
         return self._local_batch
 
+    def should_partition_profile(self, is_profile: bool) -> bool:
+        """Profile a rank-local prefill only when MoE keeps tokens local."""
+        return is_profile and not self.moe_gathers_tokens
+
     def prepare_inputs_for_capture_or_profile(
-        self, input_batch: InputBatch
-    ) -> InputBatch:
-        """Stage a capture or dummy batch in persistent PCP input buffers."""
+        self,
+        input_batch: InputBatch,
+        batch_desc: "BatchExecutionDescriptor | None" = None,
+        dp_sync_state: "DPSyncState | None" = None,
+    ) -> tuple[InputBatch, "DPSyncState | None"]:
+        """Shard fresh profile prefills and stage all other dummy batches in full.
+
+        Unsharded batches are still marked partitioned: their slot mappings
+        come from `get_dummy_slot_mappings`, which covers every PCP rank's rows.
+        """
+        if input_batch.has_prefill:
+            assert batch_desc is not None
+            input_batch = self.partition_batch(input_batch, batch_desc)
+            if dp_sync_state is not None:
+                # Each DP rank runs the same padded PCP shard size. The forward
+                # context and drafter must see that size and prefill semantics.
+                dp_sync_state = replace(
+                    dp_sync_state,
+                    num_tokens_across_dp=torch.full_like(
+                        dp_sync_state.num_tokens_across_dp,
+                        input_batch.num_tokens_after_padding,
+                    ),
+                    uniform_token_count=None,
+                    max_query_len=None,
+                )
+            return input_batch, dp_sync_state
+
         input_buffers = self.input_buffers
         num_reqs = input_batch.num_reqs_after_padding
         num_tokens = input_batch.num_tokens_after_padding
         input_batch = replace(
             input_batch,
+            pcp=PCPBatchMetadata(),
             input_ids=input_buffers.input_ids[:num_tokens].copy_(input_batch.input_ids),
             positions=input_buffers.positions[:num_tokens].copy_(input_batch.positions),
             is_padding=self.moe_is_padding(
@@ -739,7 +633,7 @@ class PCPManager:
             ),
             seq_lens=input_buffers.seq_lens[:num_reqs].copy_(input_batch.seq_lens),
         )
-        return input_batch
+        return input_batch, dp_sync_state
 
     def moe_is_padding(self, is_padding: torch.Tensor) -> torch.Tensor:
         """Expand a capture/dummy padding mask, identical on every PCP rank, to
@@ -817,6 +711,14 @@ class PCPManager:
             out=gathered_kv_slot_mappings,
         )
         return gathered_kv_slot_mappings
+
+    def restore_buffer(self, buf: torch.Tensor) -> None:
+        """Restore global batch rows in `buf` from each PCP rank's padded rows."""
+        if self._padded_gather_idx is None:
+            return
+        num_local = self._padded_gather_idx.shape[0] // self.pcp_world_size
+        rows = self.restore_hidden_states(buf[:num_local])
+        buf[: len(rows)] = rows
 
     def restore_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self._hidden_restore_idx is None:
@@ -913,7 +815,7 @@ def maybe_build_pcp_manager(
     cls.validate_config(vllm_config, supports_mm_inputs)
 
     pcp_rank = get_pcp_group().rank_in_group
-    dcp_size = parallel_config.decode_context_parallel_size
+    dcp_size = parallel_config.max_dcp_size
     dcp_rank = get_dcp_group().rank_in_group if dcp_size > 1 else 0
 
     return cls(

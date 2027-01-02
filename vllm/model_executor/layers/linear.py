@@ -3,17 +3,19 @@
 
 from abc import abstractmethod
 from collections.abc import Callable, Iterable
+from functools import partial
 from typing import Any
 
 import torch
 from torch.nn.parameter import Parameter
 
 import vllm.envs as envs
-from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
+from vllm.config import ParallelGroup, get_current_vllm_config_or_none
 from vllm.distributed import (
     divide,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group_override,
     split_tensor_along_last_dim,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
@@ -23,6 +25,7 @@ from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.determinism.batch_invariant import (
     linear_batch_invariant,
 )
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization import resolve_quant_method
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
@@ -216,17 +219,6 @@ class UnquantizedLinearMethod(LinearMethodBase):
             from vllm.model_executor.layers.utils import dispatch_cpu_unquantized_gemm
 
             dispatch_cpu_unquantized_gemm(layer, remove_weight=True)
-        elif current_platform.is_xpu():
-            # Opt-in: F.linear on XPU is faster with an N-contiguous (N, K) weight
-            # when K > N, but oneDNN's ab-weights matmul is not run-to-run bitwise
-            # bitwise reproducible. Off by default.
-            weight = layer.weight.data
-            if (
-                envs.VLLM_XPU_FORCE_N_CONTIG_WEIGHT
-                and weight.ndim == 2
-                and weight.stride(0) != 1
-            ):
-                layer.weight.data = weight.t().contiguous().t()
         elif current_platform.is_rocm():
             layer.weight.data = maybe_pad_weight_avoid_cache_aliasing(layer.weight.data)
         elif self._gemm_impl is cuda_unquantized_gemm:
@@ -243,6 +235,23 @@ class UnquantizedLinearMethod(LinearMethodBase):
         ):
             return linear_batch_invariant(x, layer.weight, bias)
         return self._gemm_impl(layer, x, layer.weight, bias)
+
+
+def apply_flattened(
+    fn: Callable[[Any], torch.Tensor], x: torch.Tensor | QuantizedActivation
+) -> torch.Tensor:
+    """Call `fn` on `x` flattened to 2D, if that can be done without a copy.
+
+    Linear methods and kernels may assume 2D activations, but callers such as
+    the Transformers modeling backend pass `[batch, seq, hidden]` activations.
+    """
+    if isinstance(x, QuantizedActivation):
+        if len(x.orig_shape) <= 2:
+            return fn(x)
+        return fn(x.flatten()).view(*x.orig_shape[:-1], -1)
+    if x.ndim <= 2 or not x.is_contiguous():
+        return fn(x)
+    return fn(x.view(-1, x.shape[-1])).view(*x.shape[:-1], -1)
 
 
 class LinearBase(PluggableLayer):
@@ -420,7 +429,7 @@ class ReplicatedLinear(LinearBase):
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
         bias = self.bias if not self.skip_bias_add else None
 
-        output = self.quant_method.apply(self, x, bias)
+        output = apply_flattened(partial(self.quant_method.apply, self, bias=bias), x)
 
         if not self.return_bias:
             return output
@@ -459,8 +468,7 @@ class ColumnParallelLinear(LinearBase):
         return_bias: If true, return bias together with outputs in forward pass.
         disable_tp: If true, weights matrix won't be sharded through tp rank.
         tp_rank: Override the tensor-parallel rank used for sharding. Defaults to
-            the global TP rank. Used to shard at a coarser granularity than one
-            shard per rank (see `DCPGroupColumnParallelLinear`).
+            the global TP rank.
         tp_size: Override the tensor-parallel world size used for sharding.
             Defaults to the global TP world size.
 
@@ -623,7 +631,8 @@ class ColumnParallelLinear(LinearBase):
         bias = self.bias if not self.skip_bias_add else None
 
         # Matrix multiply.
-        output_parallel = self.quant_method.apply(self, input_, bias)
+        apply = partial(self.quant_method.apply, self, bias=bias)
+        output_parallel = apply_flattened(apply, input_)
 
         if self.gather_output and self.tp_size > 1:
             # All-gather across the partitions.
@@ -643,47 +652,6 @@ class ColumnParallelLinear(LinearBase):
         s += f", tp_size={self.tp_size}"
         s += f", gather_output={self.gather_output}"
         return s
-
-
-class DCPGroupColumnParallelLinear(ColumnParallelLinear):
-    """Column-parallel linear whose weight is sharded across DCP groups.
-
-    With Decode Context Parallelism (DCP) the KV cache is sharded across a DCP
-    group, so MLA decode must attend the group's full head set. This layer shards
-    its output across DCP *groups* (effective tp size `tp_size //
-    dcp_world_size`) rather than across every rank, so each rank in a group
-    holds the whole group's heads, letting decode skip the query all-gather.
-
-    `forward` returns the group's full head set. `_local_view`
-    extracts this rank's TP shard for prefill.
-    """
-
-    def __init__(self, *args, **kwargs):
-        dcp_world_size = (
-            get_current_vllm_config().parallel_config.decode_context_parallel_size
-        )
-        rank = get_tensor_model_parallel_rank()
-        world_size = get_tensor_model_parallel_world_size()
-        self.group_size = max(dcp_world_size, 1)
-        self.qrep_active = self.group_size > 1
-        self.rank_in_group = rank % self.group_size
-        super().__init__(
-            *args,
-            **kwargs,
-            tp_rank=rank // self.group_size,
-            tp_size=world_size // self.group_size,
-        )
-
-    def _local_view(self, out: torch.Tensor) -> torch.Tensor:
-        """Slice this rank's tp head shard from a group-heads output.
-
-        `out` is head-shaped, i.e. `(..., group_heads, head_dim)`.
-        """
-        if self.group_size == 1:
-            return out
-        n = out.shape[-2] // self.group_size
-        start = self.rank_in_group * n
-        return out[..., start : start + n, :].contiguous()
 
 
 class StackedColumnParallelLinear(ColumnParallelLinear):
@@ -807,17 +775,17 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
             return_bias=return_bias,
             disable_tp=disable_tp,
         )
-        for name in self.padding_fill_params():
-            param = getattr(self, name)
-            self._zero_output_padding(param)
-            set_weight_attrs(
-                param, {"weight_loader_numel": param[:-padding_size].numel()}
-            )
-
-    def padding_fill_params(self) -> list[str]:
-        if not self.padding_size:
-            return []
-        return ["weight"] + (["bias"] if self.bias is not None else [])
+        if padding_size:
+            for param in (self.weight, self.bias):
+                if param is None:
+                    continue
+                self._zero_output_padding(param)
+                set_weight_attrs(
+                    param, {"weight_loader_numel": param[:-padding_size].numel()}
+                )
+                # The loader zeroes the padding too, but a load plan skips loader
+                # fills: direct reload zero-fills it at begin instead.
+                param.fill_on_reload = True
 
     def _zero_output_padding(self, param: torch.Tensor) -> None:
         if self.padding_size and (param is self.weight or param is self.bias):
@@ -1127,6 +1095,7 @@ class QKVParallelLinear(StackedColumnParallelLinear):
         return_bias: bool = True,
         disable_tp: bool = False,
         v_head_size: int | None = None,
+        parallel_group: ParallelGroup | None = None,
     ):
         self.hidden_size = hidden_size
         self.head_size = head_size
@@ -1137,6 +1106,9 @@ class QKVParallelLinear(StackedColumnParallelLinear):
         self.total_num_kv_heads = total_num_kv_heads
         # Divide the weight matrix along the last dimension.
         tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
+        tp_rank = None
+        if tp_size > 1 and (tp := get_tp_group_override(parallel_group)):
+            tp_rank, tp_size = tp.rank_in_group, tp.world_size
         self.num_heads = divide(self.total_num_heads, tp_size)
         if tp_size >= self.total_num_kv_heads:
             self.num_kv_heads = 1
@@ -1163,6 +1135,8 @@ class QKVParallelLinear(StackedColumnParallelLinear):
             prefix=prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
         )
 
     def _get_shard_offset_mapping(self, loaded_shard_id: str):
@@ -1872,7 +1846,8 @@ class RowParallelLinear(LinearBase):
         # Only fuse bias add into GEMM for rank 0 (this ensures that
         # bias will not get added more than once in TP>1 case)
         bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
-        output_parallel = self.quant_method.apply(self, input_parallel, bias_)
+        apply = partial(self.quant_method.apply, self, bias=bias_)
+        output_parallel = apply_flattened(apply, input_parallel)
 
         if self.reduce_results and self.tp_size > 1:
             output = tensor_model_parallel_all_reduce(output_parallel)

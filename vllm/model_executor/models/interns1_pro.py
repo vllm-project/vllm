@@ -25,20 +25,21 @@
 """Inference-only InternS1Pro model compatible with HuggingFace weights."""
 
 import functools
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any, ClassVar
 
 import torch
 from torch import nn
 from transformers import AutoProcessor, PreTrainedConfig
+from transformers.models.qwen3_vl.video_processing_qwen3_vl import smart_resize
 
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import (
     get_ep_group,
+    get_pp_group,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
-from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import (
@@ -60,6 +61,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.utils.math_utils import cdiv
 
 from .interfaces import MixtureOfExperts
 from .qwen3_moe import (
@@ -75,12 +77,11 @@ from .qwen3_vl import (
 from .qwen3_vl_moe import Qwen3MoeLLMModel
 from .utils import (
     AutoWeightsLoader,
+    PPMissingLayer,
     WeightsMapper,
     extract_layer_index,
     maybe_prefix,
 )
-
-logger = init_logger(__name__)
 
 
 class InternS1ProProcessingInfo(Qwen3VLProcessingInfo):
@@ -89,6 +90,33 @@ class InternS1ProProcessingInfo(Qwen3VLProcessingInfo):
 
     def get_hf_processor(self, **kwargs: object) -> AutoProcessor:
         return self.ctx.get_hf_processor(**kwargs)
+
+    def _get_num_video_patches(
+        self,
+        video_processor: Any,
+        num_frames: int,
+        height: int,
+        width: int,
+        videos_kwargs: Mapping[str, Any],
+    ) -> int:
+        # The remote-code video processor has no patch counter.
+        size = videos_kwargs.get("size", video_processor.size)
+        patch_size = videos_kwargs.get("patch_size", video_processor.patch_size)
+        merge_size = videos_kwargs.get("merge_size", video_processor.merge_size)
+        temporal_patch_size = videos_kwargs.get(
+            "temporal_patch_size", video_processor.temporal_patch_size
+        )
+        height, width = smart_resize(
+            num_frames=num_frames,
+            height=height,
+            width=width,
+            factor=patch_size * merge_size,
+            temporal_factor=temporal_patch_size,
+            min_pixels=size["shortest_edge"],
+            max_pixels=size["longest_edge"],
+        )
+        grid_t = cdiv(num_frames, temporal_patch_size)
+        return grid_t * (height // patch_size) * (width // patch_size)
 
 
 class InternS1ProMoeMLP(nn.Module):
@@ -461,14 +489,17 @@ class InternS1ProMoeLLMForCausalLM(Qwen3MoeForCausalLM):
         self.model = InternS1ProMoeLLMModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
-        self.lm_head = ParallelLMHead(
-            self.config.vocab_size,
-            self.config.hidden_size,
-            quant_config=self.quant_config,
-            prefix=maybe_prefix(prefix, "lm_head"),
-        )
-        if self.config.tie_word_embeddings:
-            self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
+        if get_pp_group().is_last_rank:
+            self.lm_head = ParallelLMHead(
+                self.config.vocab_size,
+                self.config.hidden_size,
+                quant_config=self.quant_config,
+                prefix=maybe_prefix(prefix, "lm_head"),
+            )
+            if self.config.tie_word_embeddings:
+                self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
+        else:
+            self.lm_head = PPMissingLayer()
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors

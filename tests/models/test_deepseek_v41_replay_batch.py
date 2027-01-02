@@ -170,6 +170,29 @@ def test_replay_builders_built_before_first_trimmed_step(state, monkeypatch):
     assert replay is not None and len(copies) == 2
 
 
+def test_decoder_replay_rebuilds_groups_after_kv_cache_reinit(state):
+    # A profiling pass can have more local groups than the final KV cache.
+    extra = SimpleNamespace(
+        layer_names=["extra"], prefix_cacheable=False, prefix_replay_tokens=WINDOW
+    )
+    profiling = SimpleNamespace(kv_cache_groups=[*GROUPS.kv_cache_groups, extra])
+    batch = _input_batch([1], [1], [False])
+    for config in (profiling, GROUPS):
+        num_groups = len(config.kv_cache_groups)
+        state.initialize_kv_cache(config, MagicMock())
+        state.prepare_attn(
+            batch,
+            CUDAGraphMode.NONE,
+            BLOCK_TABLES[:1] * num_groups,
+            torch.zeros(num_groups, 1, dtype=torch.int64, device=DEVICE),
+            [[] for _ in range(num_groups)],
+            config,
+        )
+        assert state._kept_slot_mappings.shape[0] == num_groups
+        replay_groups, first_swa_groups = state._replay_attn_groups
+        assert len(replay_groups) == len(first_swa_groups) == num_groups
+
+
 def test_replay_batch_keeps_each_request_window(state):
     state._replay_start_np[2] = 50  # the encoder-side replay start of request 2
     batch = _input_batch(QUERY_LENS, SEQ_LENS, PREFILLING)
@@ -363,6 +386,23 @@ def test_pcp_replay_keeps_global_tail_after_prefix_hit(state, monkeypatch):
     state._keeps_rows_np[1] = True
     state.prepare_attn(batch, CUDAGraphMode.NONE, BLOCK_TABLES, slots, [], GROUPS)
     assert state.decoder_replay_layers.replay_batch is None
+    # Replay CUDA-graph capture passes an unexpanded 1-token dummy batch; on
+    # PCP>1 its gathered replay sub-batch must still be marked PCP-partitioned.
+    dummy = InputBatch.make_dummy(1, 1, InputBuffers(16, 1024, DEVICE))
+    state._prepare_replay_batch(
+        dummy,
+        CUDAGraphMode.NONE,
+        BLOCK_TABLES,
+        torch.full((2, 1), -1, dtype=torch.int64, device=DEVICE),
+        [],
+        GROUPS,
+        state._replay_start[:1].zero_(),
+        capture_desc=BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 1, None),
+    )
+    capture_build = state.builds[-1]
+    assert capture_build.batch.pcp is not None
+    assert capture_build.batch.pcp.global_num_tokens is None
+    assert capture_build.slot_mappings.shape == (2, 2)
 
 
 @pytest.mark.parametrize("cg_mode", [CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE])
@@ -447,7 +487,7 @@ def dp_state(state, monkeypatch):
     state.vllm_config.parallel_config.data_parallel_size = 2
     state.vllm_config.parallel_config.data_parallel_rank = 0
     state.vllm_config.parallel_config.is_moe_model = True
-    state.other = (False, 0)  # type: ignore[attr-defined]
+    state.other = (False, 0)
 
     def all_reduce(tensor, group):
         tensor[:, 1] = torch.tensor(state.other, dtype=torch.int32)
@@ -556,6 +596,7 @@ def test_zero_prefix_window_warms_gather_and_skips_pad(monkeypatch):
         [],
         groups,
     )
+    assert state._replay is not None
     assert state._replay[0] == 0
     assert calls == {"pad_warmup": 0, "gather_warmup": 1, "pad_launch": 0}
     assert state._replay_start[:1].tolist() == [16]

@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import copy
 from collections.abc import Iterable
 from dataclasses import dataclass
 
 import numpy as np
 import torch
 
+from vllm.config import VllmConfig
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import DraftTokenIds
-from vllm.v1.worker.gpu.async_utils import async_copy_to_np, new_d2h_stream
+from vllm.v1.worker.gpu.async_utils import async_copy_to_np, new_d2h_stream, stream
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
 
@@ -17,6 +19,26 @@ def max_num_tokens_after_draft_slots(
 ) -> int:
     """Return the input-token budget after reserving each request's draft slots."""
     return max_num_tokens - num_reqs * max_num_new_slots_per_req
+
+
+def get_draft_vllm_config(vllm_config: VllmConfig) -> VllmConfig:
+    """The target's config with the parallelism of the draft's own layers."""
+    spec = vllm_config.speculative_config
+    assert spec is not None
+    vllm_config = copy.copy(vllm_config)
+    parallel_config = copy.copy(vllm_config.parallel_config)
+    parallel_config.prefill_context_parallel_group_sizes = {}
+    parallel_config.decode_context_parallel_group_sizes = {}
+    if spec.draft_decode_context_parallel_size:
+        parallel_config.decode_context_parallel_size = (
+            spec.draft_decode_context_parallel_size
+        )
+    # Only MLA drafts with DCP inherit the target's TP group sizes.
+    uses_dcp = parallel_config.decode_context_parallel_size > 1
+    if not (uses_dcp and spec.draft_model_config.use_mla):
+        parallel_config.tensor_parallel_group_sizes = {}
+    vllm_config.parallel_config = parallel_config
+    return vllm_config
 
 
 def get_drafter_hidden_states(
@@ -41,7 +63,7 @@ def get_drafter_hidden_states(
 @dataclass(slots=True)
 class _PendingCopy:
     # Cleared once synchronized, to skip redundant driver calls.
-    event: torch.cuda.Event | None
+    event: torch.Event | None
 
     def wait(self) -> None:
         if self.event is not None:
@@ -84,11 +106,11 @@ class DraftTokensHandler:
 
         # For spec decoding + structured outputs, we must transfer the
         # draft tokens back to the scheduler for grammar validation.
-        # Blocking (sleep) event to avoid busy-polling the CUDA driver lock.
-        copy_event = torch.cuda.Event(blocking=True)
-        current_stream = torch.cuda.current_stream(self.device)
+        # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
+        copy_event = torch.Event(blocking=True)
+        current_stream = torch.accelerator.current_stream(self.device)
         self.copy_stream.wait_stream(current_stream)
-        with torch.cuda.stream(self.copy_stream):
+        with stream(self.copy_stream, current_stream):
             draft_tokens_np = async_copy_to_np(draft_tokens)
             # draft_tokens is a temporary allocation on the main stream and read here on
             # copy_stream; without record_stream, the caching allocator may reuse its

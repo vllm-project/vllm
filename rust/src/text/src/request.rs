@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vllm_engine_core_client::protocol::kv_hints::KvHintsEnvelope;
 use vllm_engine_core_client::protocol::lora::LoraRequest;
-use vllm_engine_core_client::protocol::multimodal::MmFeatures;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
+use vllm_llm::MmInputs;
 
 use crate::error::{Error, Result};
 use crate::output::TextDecodeOptions;
@@ -201,18 +201,69 @@ impl Default for SamplingParams {
     }
 }
 
+impl SamplingParams {
+    /// vLLM's neutral sampling defaults, set explicitly: temperature 1, no
+    /// top-k, top-p or min-p truncation, and no penalties, so the sampler sees
+    /// the model's own distribution.
+    ///
+    /// Unlike [`Self::default`], whose unset fields inherit the model's
+    /// generation config during lowering, these lower the same under any
+    /// generation config, as with `--generation-config vllm`.
+    pub fn neutral() -> Self {
+        Self {
+            temperature: Some(1.0),
+            top_p: Some(1.0),
+            top_k: Some(0),
+            min_p: Some(0.0),
+            frequency_penalty: Some(0.0),
+            presence_penalty: Some(0.0),
+            repetition_penalty: Some(1.0),
+            ..Self::default()
+        }
+    }
+
+    /// Validate explicit sampling-parameter invariants that do not depend on
+    /// model defaults, vocabulary size, or prompt length.
+    ///
+    /// Lowering still runs the full check after applying model defaults and
+    /// engine limits; upper layers such as `vllm-chat` may call this early to
+    /// short-circuit before expensive work like template rendering or outbound
+    /// media fetches.
+    pub fn validate(&self) -> Result<()> {
+        crate::lower::sampling::validate_explicit_sampling_params(self)?;
+        if let (Some(min_tokens), Some(max_tokens)) = (self.min_tokens, self.max_tokens)
+            && min_tokens > max_tokens
+        {
+            return Err(Error::MinTokensExceedsMaxTokens {
+                min_tokens,
+                max_tokens,
+            });
+        }
+        crate::lower::normalize_thinking_token_budget(self.thinking_token_budget)?;
+        crate::lower::validate_repetition_detection(self.repetition_detection.as_ref())?;
+        crate::lower::logprobs::validate_explicit_logprobs(
+            self.logprobs,
+            self.prompt_logprobs,
+            self.logprob_token_ids.as_deref(),
+            self.prompt_logprob_token_ids.as_deref(),
+            self.prompt_logprob_start,
+        )?;
+        Ok(())
+    }
+}
+
 /// One raw text-generation request ready to be tokenized or sent directly to
 /// the engine.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TextRequest {
     /// Stable caller-supplied request ID.
     pub request_id: String,
     /// Prompt text or prompt token IDs for this request.
     pub prompt: Prompt,
-    /// Multimodal features prepared by a higher-level frontend. Raw text
+    /// Multimodal inputs prepared by a higher-level frontend. Raw text
     /// requests keep this empty; multimodal chat uses it with pre-tokenized
     /// prompt IDs.
-    pub mm_features: Option<MmFeatures>,
+    pub mm_inputs: Option<MmInputs>,
     /// User-facing sampling parameters accepted by `vllm-text`.
     pub sampling_params: SamplingParams,
     /// Incremental detokenization options for the response path.
@@ -229,23 +280,18 @@ pub struct TextRequest {
     /// Salt for prefix cache isolation in multi-user environments.
     pub cache_salt: Option<String>,
     /// Prompt-truncation policy resolved by the caller.
-    #[serde(default)]
     pub prompt_truncation: Option<PromptTruncation>,
     /// Whether to add special tokens (e.g. BOS) during prompt tokenization.
     pub add_special_tokens: bool,
     /// Override data parallel rank.
-    #[serde(default)]
     pub data_parallel_rank: Option<u32>,
     /// Stable session identity shared by related requests.
-    #[serde(default)]
     pub session_id: Option<String>,
     /// Optional orchestrator-originated KV hints.
-    #[serde(default)]
     pub kv_hints: Option<KvHintsEnvelope>,
     /// Reasoning-parser kwargs forwarded to engine-side structured output
     /// logic. The engine consults them only when it owns grammar activation;
     /// see [`Self::reasoning_ended`].
-    #[serde(default)]
     pub reasoning_parser_kwargs: ReasoningParserKwargs,
     /// Optional engine reasoning-gate override selected by a higher-level frontend.
     ///
@@ -253,16 +299,13 @@ pub struct TextRequest {
     /// the first generated token, so the engine masks and advances immediately
     /// instead of waiting for its reasoning parser. Unset for final-output-only
     /// grammars and for requests without a grammar.
-    #[serde(default)]
     pub reasoning_ended: Option<bool>,
     /// LoRA adapter selected for this request.
-    #[serde(default)]
     pub lora_request: Option<LoraRequest>,
     /// Wall-clock unix timestamp (seconds) when this request arrived at the
     /// frontend, stamped before render/tokenize to match Python's
     /// renderer-entry arrival_time. When unset, it is stamped before
     /// tokenization.
-    #[serde(default)]
     pub arrival_time: Option<f64>,
 }
 
@@ -272,7 +315,7 @@ impl TextRequest {
         Self {
             request_id: "test-request".to_string(),
             prompt: Prompt::Text("test".to_string()),
-            mm_features: None,
+            mm_inputs: None,
             sampling_params: SamplingParams::default(),
             decode_options: TextDecodeOptions::default(),
             intermediate: true,
@@ -291,47 +334,39 @@ impl TextRequest {
     }
 
     /// Validate the minimum invariants before tokenization or request lowering.
+    ///
+    /// Keep prompt-independent checks shared with `vllm_chat::ChatRequest::validate`
+    /// so chat requests short-circuit before rendering and outbound media fetches.
     pub fn validate(&self) -> Result<()> {
         if matches!(&self.prompt, Prompt::TokenIds(ids) if ids.is_empty()) {
             return Err(Error::EmptyPromptTokenIds {
                 request_id: self.request_id.clone(),
             });
         }
-        if self
-            .decode_options
-            .stop_strings
-            .as_ref()
-            .is_some_and(|stops| stops.iter().any(String::is_empty))
-        {
-            return Err(Error::EmptyStopString {
-                request_id: self.request_id.clone(),
-            });
+        self.sampling_params.validate()?;
+        self.decode_options.validate(&self.request_id)?;
+        if let Some(salt) = self.cache_salt.as_deref() {
+            validate_cache_salt(salt)?;
         }
-        if !self.decode_options.detokenize
-            && self.decode_options.stop_strings.as_ref().is_some_and(|stops| !stops.is_empty())
-        {
-            return Err(Error::StopStringsRequireDetokenize {
-                request_id: self.request_id.clone(),
-            });
-        }
-        if self.cache_salt.as_deref().is_some_and(|salt| !is_valid_cache_salt(salt)) {
-            return Err(Error::InvalidCacheSalt);
-        }
-        if self.mm_features.is_some() && self.prompt_truncation.is_some() {
+        if self.mm_inputs.is_some() && self.prompt_truncation.is_some() {
             return Err(Error::TruncateUnsupportedWithMultimodal);
         }
         Ok(())
     }
 }
 
-/// Whether a cache salt is safe to hand to downstream cache backends, which
-/// may use these characters as key separators or terminators. Mirrors Python's
-/// `validate_cache_salt`, which counts length in code points.
-fn is_valid_cache_salt(salt: &str) -> bool {
+/// Validate a prefix-cache salt before handing it to downstream cache
+/// backends, which may use `@`, `/`, `\`, or `\0` as key separators or
+/// terminators. Mirrors Python's `validate_cache_salt`, which counts length in
+/// code points.
+pub fn validate_cache_salt(salt: &str) -> Result<()> {
     const MAX_LEN: usize = 128;
     const FORBIDDEN: [char; 4] = ['@', '/', '\\', '\0'];
 
-    !salt.is_empty() && salt.chars().count() <= MAX_LEN && !salt.contains(FORBIDDEN)
+    if salt.is_empty() || salt.chars().count() > MAX_LEN || salt.contains(FORBIDDEN) {
+        return Err(Error::InvalidCacheSalt);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -358,7 +393,7 @@ mod tests {
             let result = request.validate();
             assert_eq!(result.is_ok(), valid, "{salt:?}");
             if let Err(err) = result {
-                assert!(err.is_request_validation_error());
+                assert!(err.kind().is_invalid_request());
             }
         }
     }
@@ -371,9 +406,27 @@ mod tests {
 
         let err = request.validate().expect_err("empty stop strings should be rejected");
 
-        assert!(err.is_request_validation_error());
+        assert!(err.kind().is_invalid_request());
         assert!(err.to_string().contains("stop strings cannot be empty"));
         assert!(err.to_string().contains("req-empty-stop"));
+    }
+
+    #[test]
+    fn validate_enforces_stop_string_limit_at_shared_chokepoint() {
+        let mut request = TextRequest::for_test();
+        request.decode_options.stop_strings =
+            Some(["one", "two", "three", "four"].into_iter().map(str::to_string).collect());
+        request.validate().expect("four stop strings should be accepted");
+
+        request.decode_options.stop_strings = Some(
+            ["one", "two", "three", "four", "five"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        );
+        let err = request.validate().expect_err("five stop strings should be rejected");
+        assert_eq!(err.kind(), crate::ErrorKind::invalid_param("stop"));
+        assert!(err.to_string().contains("Too many stop strings: 5"));
     }
 
     #[test]

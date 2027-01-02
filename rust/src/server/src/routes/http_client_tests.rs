@@ -5,6 +5,7 @@
 //! real TCP connection using the `async-openai` client library, backed by a
 //! mock engine.
 
+use std::assert_matches;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -20,7 +21,8 @@ use futures::StreamExt as _;
 use serial_test::serial;
 use vllm_chat::{
     ChatBackend, ChatLlm, ChatRenderer, ChatRequest, ChatTextBackend, DefaultChatOutputProcessor,
-    DynChatOutputProcessor, DynChatRenderer, NewChatOutputProcessorOptions, RenderedPrompt,
+    DynChatOutputProcessor, DynChatRenderer, NewChatOutputProcessorOptions, ParserSelection,
+    RenderedPrompt, ResolvedParsers,
 };
 use vllm_engine_core_client::protocol::output::{
     EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
@@ -161,14 +163,18 @@ impl ChatBackend for FakeChatBackend {
     fn new_chat_output_processor(
         &self,
         request: &mut ChatRequest,
-        options: NewChatOutputProcessorOptions<'_>,
+        options: NewChatOutputProcessorOptions,
     ) -> vllm_chat::Result<DynChatOutputProcessor> {
-        Ok(Box::new(DefaultChatOutputProcessor::new(
-            request,
+        let parsers = ResolvedParsers::new(
             self.model_id(),
             self.tokenizer(),
-            options.tool_call_parser,
-            options.reasoning_parser,
+            &ParserSelection::Auto,
+            &ParserSelection::Auto,
+            &crate::builtin_registry(),
+        )?;
+        Ok(Box::new(DefaultChatOutputProcessor::new(
+            request,
+            &parsers,
             options.tool_strict_level,
         )?))
     }
@@ -406,10 +412,10 @@ async fn streaming_responses_via_http_client() {
         events.push(event.expect("stream event"));
     }
 
-    assert!(matches!(
+    assert_matches!(
         events.first(),
         Some(ResponseStreamEvent::ResponseCreated(_))
-    ));
+    );
     let text = events
         .iter()
         .filter_map(|event| match event {

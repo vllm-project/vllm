@@ -13,6 +13,7 @@ from transformers import LlamaConfig
 
 from tests.v1.attention.utils import (
     BatchSpec,
+    assert_draft_decode_metadata_matches_rebuild,
     create_common_attn_metadata,
     create_standard_kv_cache_spec,
     create_vllm_config,
@@ -31,7 +32,6 @@ from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
     STR_DTYPE_TO_TORCH_DTYPE,
-    is_torch_equal_or_newer,
     nvfp4_kv_cache_full_dim,
     set_random_seed,
 )
@@ -77,6 +77,7 @@ DEVICE_TYPE = current_platform.device_type
 FP8_KV_CACHE_DTYPES = {
     "fp8": current_platform.fp8_dtype(),
     "fp8_e4m3": current_platform.fp8_dtype(),
+    "fp8_e5m2": torch.float8_e5m2,
 }
 
 # Remove flashinfer from the list if it's not available
@@ -86,13 +87,19 @@ except ImportError:
     BACKENDS_TO_TEST.remove(AttentionBackendEnum.FLASHINFER)
 
 if current_platform.is_rocm():
-    from vllm._aiter_ops import is_aiter_found_and_supported
+    from vllm._aiter_ops import (
+        is_aiter_found_and_supported,
+        is_aiter_found_and_supported_on_rdna,
+    )
 
     if is_aiter_found_and_supported():
         BACKENDS_TO_TEST += [
             AttentionBackendEnum.ROCM_AITER_FA,
             AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN,
         ]
+    elif is_aiter_found_and_supported_on_rdna():
+        # RDNA has aiter's Triton kernels but no CK build, so no ROCM_AITER_FA.
+        BACKENDS_TO_TEST.append(AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
 
 
 def _convert_dtype_to_torch(dtype):
@@ -155,6 +162,8 @@ def create_and_prepopulate_kv_cache(
     layout: KVCacheLayout,
     randomize_blocks: bool = True,
     kv_cache_dtype: str = "auto",
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
 ) -> torch.Tensor:
     """Create and prepopulate a KV cache with context data.
 
@@ -173,6 +182,8 @@ def create_and_prepopulate_kv_cache(
         randomize_blocks: Whether to randomly permute blocks
                           or use sequential order
         kv_cache_dtype: Cache dtype string; fp8 caches use fp8 storage
+        k_scale: Scale an fp8 cache's keys are stored with
+        v_scale: Scale an fp8 cache's values are stored with
 
     Returns:
         A 4D tensor in logical `(num_blocks, num_kv_heads, block_size,
@@ -214,6 +225,8 @@ def create_and_prepopulate_kv_cache(
     start_block_idx = 1
     for i in range(batch_size):
         k_context, v_context = k_contexts[i], v_contexts[i]
+        if fp8_kv_cache:
+            k_context, v_context = k_context / k_scale, v_context / v_scale
         t = torch.arange(k_context.shape[0], device=device)
         blk = start_block_idx + t // block_size
         off = t % block_size
@@ -283,6 +296,8 @@ class MockAttentionLayer:
         self._q_scale_float = q_scale
         self._k_scale_float = k_scale
         self._v_scale_float = v_scale
+        self.use_mm_prefix = True
+        self.mm_prefix_clamp_sliding_window = False
 
 
 def _clone_kv_cache_in_layout(
@@ -322,9 +337,7 @@ def run_attention_backend(
     layer_q_scale: float = 1.0,
 ) -> torch.Tensor:
     """Run attention computation using the specified backend's AttentionImpl."""
-    use_direct_block_mask = is_torch_equal_or_newer("2.9.0.dev0")
-    if backend == "FLEX_ATTENTION_SLOW":
-        use_direct_block_mask = False
+    use_direct_block_mask = backend != "FLEX_ATTENTION_SLOW"
     backend = _actual_backend(backend)
 
     builder_cls, impl_cls = try_get_attention_backend(backend)
@@ -342,7 +355,7 @@ def run_attention_backend(
             head_size = vllm_config.model_config.get_head_size()
             return {
                 layer_name: PerLayerParameters(
-                    window_left=-1,  # No sliding window
+                    window_left=sliding_window - 1 if sliding_window else -1,
                     logits_soft_cap=0.0,  # No soft cap
                     sm_scale=1.0 / (head_size**0.5),  # Standard scale
                     has_sinks=sinks is not None,
@@ -420,7 +433,7 @@ def run_attention_backend(
     if not try_backend_includes_kv_cache_update(backend):
         # only impls whose backend sets forward_includes_kv_cache_update=False define it
         impl.do_kv_cache_update(  # type: ignore[attr-defined]
-            mock_layer, key, value, kv_cache, attn_metadata.slot_mapping
+            mock_layer, key, value, kv_cache, common_attn_metadata.slot_mapping
         )
     if use_cuda_graph:
         impl.forward(
@@ -472,6 +485,7 @@ def _test_backend_correctness(
     layer_v_scale: float = 1.0,
     layer_q_scale: float = 1.0,
     attention_config: AttentionConfig | None = None,
+    head_layout: tuple[int, int, int] | None = None,
 ):
     """Test that all backends produce similar outputs to a reference implementation
     using FlexAttention or an explicit attention-sink reference.
@@ -520,6 +534,16 @@ def _test_backend_correctness(
         num_gpu_blocks=8192,
         hf_config_override=hf_config_override,
     )
+    if head_layout is not None:
+        # (query heads, KV heads, head size). The backends read these from
+        # model_arch_config, which is resolved when ModelConfig is built, so
+        # an hf_config override would not reach them.
+        vllm_config.model_config.model_arch_config = replace(
+            vllm_config.model_config.model_arch_config,
+            total_num_attention_heads=head_layout[0],
+            total_num_kv_heads=head_layout[1],
+            head_size=head_layout[2],
+        )
     if max_num_seqs is not None:
         vllm_config.scheduler_config.max_num_seqs = max_num_seqs
     if max_num_batched_tokens is not None:
@@ -551,6 +575,8 @@ def _test_backend_correctness(
         else None
     )
     head_size = vllm_config.model_config.get_head_size()
+    if head_layout is not None:
+        assert (num_q_heads, num_kv_heads, head_size) == head_layout
     sliding_window = vllm_config.model_config.get_sliding_window()
     dtype = _convert_dtype_to_torch(vllm_config.model_config.dtype)
     block_size = vllm_config.cache_config.block_size
@@ -560,6 +586,9 @@ def _test_backend_correctness(
     if fp8_kv_cache:
         query_fp8_dtype = current_platform.fp8_dtype()
         kv_fp8_dtype = FP8_KV_CACHE_DTYPES[kv_cache_dtype]
+        model_dtype_query = (
+            vllm_config.attention_config.disable_flashinfer_q_quantization
+        )
         atol = max(atol, 6e-2)
         rtol = max(rtol, 1e-1)
 
@@ -579,9 +608,9 @@ def _test_backend_correctness(
         v_full = torch.randn(s_len, num_kv_heads, head_size, dtype=dtype, device=device)
 
         if fp8_kv_cache:
-            q_ref = q.to(query_fp8_dtype).to(dtype)
-            k_ref = k_full.to(kv_fp8_dtype).to(dtype)
-            v_ref = v_full.to(kv_fp8_dtype).to(dtype)
+            q_ref = q if model_dtype_query else q.to(query_fp8_dtype).to(dtype)
+            k_ref = (k_full / layer_k_scale).to(kv_fp8_dtype).to(dtype) * layer_k_scale
+            v_ref = (v_full / layer_v_scale).to(kv_fp8_dtype).to(dtype) * layer_v_scale
         else:
             q_ref, k_ref, v_ref = q, k_full, v_full
 
@@ -688,6 +717,8 @@ def _test_backend_correctness(
         layout=layout,
         randomize_blocks=True,
         kv_cache_dtype=kv_cache_dtype,
+        k_scale=layer_k_scale,
+        v_scale=layer_v_scale,
     )
 
     # 4. Run vLLM backends and compare
@@ -871,11 +902,7 @@ def test_causal_backend_correctness(
         return (q_idx + context_len) >= kv_idx
 
     batch_spec = BATCH_SPECS[batch_spec_name]
-    LARGE_BLOCK_BACKENDS = (
-        [AttentionBackendEnum.FLEX_ATTENTION]
-        if is_torch_equal_or_newer("2.9.0.dev0")
-        else []
-    )
+    LARGE_BLOCK_BACKENDS = [AttentionBackendEnum.FLEX_ATTENTION]
 
     if current_platform.is_rocm():
         SMALL_BLOCK_BACKENDS = [
@@ -990,8 +1017,8 @@ def test_flash_attn_fa4_unit_fp8_descale_is_exact(default_vllm_config):
     AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST,
     reason="FlashInfer is not available.",
 )
-def test_flashinfer_xqa_bmm1_scale_matches_decode_q_dtype():
-    """XQA decode should only apply q_scale when decode Q is FP8."""
+def test_flashinfer_bmm1_scale_matches_decode_q_dtype():
+    """Apply q_scale only when decode Q is FP8."""
     from vllm.v1.attention.backends import flashinfer as flashinfer_backend
 
     class MockLayer:
@@ -1002,8 +1029,8 @@ def test_flashinfer_xqa_bmm1_scale_matches_decode_q_dtype():
     impl.scale = 0.5
     impl.kv_cache_dtype = "fp8"
 
-    assert impl.get_xqa_bmm1_scale(MockLayer, torch.bfloat16) == 1.5
-    assert impl.get_xqa_bmm1_scale(MockLayer, torch.float8_e4m3fn) == 3.0
+    assert impl.get_bmm1_scale(MockLayer, torch.bfloat16) == 1.5
+    assert impl.get_bmm1_scale(MockLayer, torch.float8_e4m3fn) == 3.0
 
 
 @pytest.mark.skipif(
@@ -1015,11 +1042,13 @@ def test_flashinfer_xqa_bmm1_scale_matches_decode_q_dtype():
     [("fp8", False), ("fp8", True), ("auto", False)],
 )
 @pytest.mark.parametrize("batch_spec_name", ["small_decode", "small_prefill"])
-def test_flashinfer_bf16_query_ignores_q_scale(
+def test_flashinfer_bf16_query_applies_scales_once(
     default_vllm_config, batch_spec_name, kv_cache_dtype, use_trtllm_attention
 ):
     """A BF16 query was never quantized with the layer's q_scale, so FlashInfer
-    prefill and decode must not descale it."""
+    prefill and decode must not descale it, and an FP8 KV cache's k/v scales
+    must be applied exactly once (TRTLLM prefill dequantizes them already)."""
+    fp8_kv = kv_cache_dtype == "fp8"
 
     def causal_mask_mod(b, h, q_idx, kv_idx, *, context_len):
         return (q_idx + context_len) >= kv_idx
@@ -1036,8 +1065,47 @@ def test_flashinfer_bf16_query_ignores_q_scale(
         [AttentionBackendEnum.FLASHINFER],
         causal_mask_mod,
         kv_cache_dtype=kv_cache_dtype,
+        layer_k_scale=0.5 if fp8_kv else 1.0,
+        layer_v_scale=2.0 if fp8_kv else 1.0,
         layer_q_scale=0.25,
         attention_config=attention_config,
+    )
+
+
+@pytest.mark.skipif(
+    AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST
+    or not (
+        current_platform.is_device_capability(90)
+        or current_platform.is_device_capability_family(120)
+    ),
+    reason="FlashInfer selects XQA decode only on SM90 and SM12x.",
+)
+def test_flashinfer_fp8_e5m2_decodes_natively(default_vllm_config):
+    """XQA cannot read an e5m2 KV cache, so FlashInfer must decode it natively."""
+    from vllm.v1.attention.backends.flashinfer import FlashInferMetadataBuilder
+
+    def causal_mask_mod(b, h, q_idx, kv_idx, *, context_len):
+        return (q_idx + context_len) >= kv_idx
+
+    config = create_vllm_config()
+    config.cache_config.cache_dtype = "fp8_e5m2"
+    spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=8,
+        head_size=128,
+        dtype=torch.uint8,
+        kv_quant_mode=KVQuantMode.FP8_PER_TENSOR,
+    )
+    _test_backend_correctness(
+        BATCH_SPECS["mixed_small"],
+        "Qwen/Qwen3-0.6B",
+        [AttentionBackendEnum.FLASHINFER],
+        causal_mask_mod,
+        kv_cache_dtype="fp8_e5m2",
+    )
+    assert (
+        FlashInferMetadataBuilder.get_cudagraph_support(config, spec)
+        == AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
     )
 
 
@@ -1097,7 +1165,6 @@ def test_flashinfer_sink_prefill_and_dcp_decode_q_scale(
     attn_metadata = flashinfer_backend.FlashInferMetadata(
         kv_cache_layout=KVCacheLayout.LBHNC,
         num_actual_tokens=2,
-        slot_mapping=torch.empty(0, dtype=torch.int64),
         q_data_type_prefill=q_dtype,
         q_data_type_decode=q_dtype,
         num_decodes=num_decodes,
@@ -1137,7 +1204,7 @@ def test_flashinfer_xqa_draft_masks():
     causal = flashinfer_backend._make_xqa_draft_block_mask(3, True, device)
     full = flashinfer_backend._make_xqa_draft_block_mask(3, False, device)
     ragged = flashinfer_backend._make_xqa_ragged_draft_block_mask(
-        [2, 3], 3, True, device
+        torch.tensor([2, 3]), 3, True, device
     )
 
     assert torch.equal(
@@ -1154,6 +1221,30 @@ def test_flashinfer_xqa_draft_masks():
             dtype=torch.int16,
         ),
     )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST,
+    reason="FlashInfer with CUDA is required.",
+)
+def test_flashinfer_xqa_ragged_draft_mask_does_not_sync():
+    """Ragged spec-decode steps rebuild this mask, so it must not sync."""
+    from vllm.v1.attention.backends import flashinfer as flashinfer_backend
+
+    q_lens = torch.tensor([4, 4, 0, 2, 4])
+    expected = flashinfer_backend._make_xqa_ragged_draft_block_mask(
+        q_lens, 4, True, torch.device("cpu")
+    )
+    prev_mode = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        mask = flashinfer_backend._make_xqa_ragged_draft_block_mask(
+            q_lens, 4, True, torch.device("cuda")
+        )
+    finally:
+        torch.cuda.set_sync_debug_mode(prev_mode)
+    assert torch.equal(mask.cpu(), expected)
 
 
 @pytest.mark.skipif(
@@ -1177,7 +1268,8 @@ def test_flashinfer_xqa_query_lens_preserve_cudagraph_padding():
     )
 
     assert q_len == 6
-    assert q_lens == [3, 6, 6, 0]
+    assert q_lens is not None
+    assert q_lens.tolist() == [3, 6, 6, 0]
     assert q_cu_seq_lens is not None
     assert q_cu_seq_lens.tolist() == [0, 3, 9, 15, 15]
 
@@ -1220,7 +1312,6 @@ def test_flashinfer_xqa_single_token_decode_preserves_cudagraph_padding(monkeypa
     attn_metadata = flashinfer_backend.FlashInferMetadata(
         kv_cache_layout=KVCacheLayout.LBHNC,
         num_actual_tokens=2,
-        slot_mapping=torch.empty(0, dtype=torch.int64),
         q_data_type_prefill=torch.bfloat16,
         q_data_type_decode=torch.bfloat16,
         num_decodes=4,
@@ -1322,6 +1413,69 @@ def test_flashinfer_resolves_layerwise_cache_dtype(
 
 
 @pytest.mark.skipif(
+    not (
+        current_platform.is_cuda()
+        and AttentionBackendEnum.FLASHINFER in BACKENDS_TO_TEST
+        and (
+            current_platform.is_device_capability(90)
+            or current_platform.is_device_capability_family(120)
+        )
+    ),
+    reason="Requires CUDA SM90 or SM12x with FlashInfer.",
+)
+@pytest.mark.parametrize("head_size,expected", [(256, True), (512, False)])
+@torch.inference_mode()
+def test_flashinfer_xqa_draft_decode_metadata_update(
+    monkeypatch: pytest.MonkeyPatch, head_size: int, expected: bool
+):
+    """XQA decode metadata tracks in-place seq_lens updates; native decode does not."""
+    from vllm.v1.attention.backends import flashinfer as flashinfer_backend
+    from vllm.v1.attention.backends.utils import PerLayerParameters
+
+    monkeypatch.setattr(
+        flashinfer_backend,
+        "get_per_layer_parameters",
+        lambda *args: {
+            "layer.0": PerLayerParameters(
+                window_left=-1, logits_soft_cap=0.0, sm_scale=head_size**-0.5
+            )
+        },
+    )
+    block_size = 16
+    device = torch.device(DEVICE_TYPE)
+    config = create_vllm_config(
+        model_name="Qwen/Qwen3.5-0.8B-Base",
+        dtype="bfloat16",
+        max_model_len=512,
+        block_size=block_size,
+        num_gpu_blocks=64,
+    )
+    spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=2,
+        head_size=head_size,
+        dtype=torch.bfloat16,
+    )
+    with set_current_vllm_config(config):
+        builder = flashinfer_backend.FlashInferMetadataBuilder(
+            spec, ["layer.0"], config, device
+        )
+
+    assert builder.use_xqa is expected
+    assert builder.supports_draft_decode_metadata_update is expected
+    if not expected:
+        return
+
+    assert_draft_decode_metadata_matches_rebuild(
+        builder,
+        BatchSpec(seq_lens=[block_size, 40], query_lens=[1, 1]),
+        block_size,
+        device,
+        expected_decode_type=flashinfer_backend.FlashInferTrtllmAPIDecode,
+    )
+
+
+@pytest.mark.skipif(
     AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST,
     reason="FlashInfer is not available.",
 )
@@ -1399,7 +1553,8 @@ def test_flashinfer_xqa_query_lens_require_exact_uniform_product():
     )
 
     assert q_len == 3
-    assert q_lens == [3, 0, 0]
+    assert q_lens is not None
+    assert q_lens.tolist() == [3, 0, 0]
     assert q_cu_seq_lens is not None
     assert q_cu_seq_lens.tolist() == [0, 3, 3, 3]
 
@@ -1974,6 +2129,164 @@ def test_flashinfer_varlen_decode_graph_replays_changed_layout(
 
 
 @pytest.mark.skipif(
+    AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST
+    or not current_platform.is_device_capability_family(100),
+    reason="Mixed causal attention needs FlashInfer TRTLLM-Gen on SM100-family GPUs",
+)
+@pytest.mark.parametrize(
+    "head_size,sliding_window,num_kv_heads",
+    [
+        pytest.param(256, 32, 8, id="sliding-window"),
+        pytest.param(512, None, 2, id="full-attention"),
+    ],
+)
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
+def test_flashinfer_mixed_causal_backend(
+    tmp_path, monkeypatch, head_size, sliding_window, num_kv_heads, kv_cache_dtype
+):
+    """Per-request causal flags through the FlashInfer builder and impl.
+
+    Bidirectional queries longer than the window reach its right bound, and
+    CUDA graph padding tokens follow the real ones.
+    """
+    from vllm.v1.attention.backends import flashinfer as fi
+    from vllm.v1.attention.backends.utils import PerLayerParameters
+
+    set_random_seed(0)
+    block_size = 16
+    num_heads = 16
+    num_blocks = 64
+    dtype = torch.bfloat16
+    device = torch.device("cuda")
+    scale = head_size**-0.5
+    # (query_len, context_len, causal)
+    reqs = [(1, 127, True), (48, 252, False), (16, 184, True), (48, 0, False)]
+    num_query_tokens = sum(q for q, _, _ in reqs)
+    num_tokens = num_query_tokens + 3
+    LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        hidden_size=num_heads * head_size,
+        head_dim=head_size,
+        num_attention_heads=num_heads,
+        num_key_value_heads=num_kv_heads,
+        num_hidden_layers=1,
+        max_position_embeddings=4096,
+    ).save_pretrained(tmp_path)
+    config = create_vllm_config(
+        model_name=str(tmp_path),
+        max_model_len=4096,
+        dtype=dtype,
+        num_gpu_blocks=num_blocks,
+        block_size=block_size,
+        max_num_seqs=8,
+        max_num_batched_tokens=256,
+    )
+    config.cache_config.cache_dtype = kv_cache_dtype
+    config.cache_config.kv_cache_layout = "BLHNC"
+    config.attention_config.use_trtllm_attention = True
+    config.diffusion_config = DiffusionConfig(canvas_length=48)
+    spec = create_standard_kv_cache_spec(config)
+    monkeypatch.setattr(
+        fi,
+        "get_per_layer_parameters",
+        lambda *_: {
+            "layer": PerLayerParameters(
+                window_left=-1 if sliding_window is None else sliding_window - 1,
+                logits_soft_cap=0.0,
+                sm_scale=scale,
+                has_sinks=False,
+            ),
+        },
+    )
+
+    common = create_common_attn_metadata(
+        BatchSpec(
+            seq_lens=[q + c for q, c, _ in reqs], query_lens=[q for q, _, _ in reqs]
+        ),
+        block_size,
+        device,
+    )
+    common.causal = torch.tensor(
+        [causal for _, _, causal in reqs], dtype=torch.int32, device=device
+    )
+    ks = [
+        torch.randn(c, num_kv_heads, head_size, dtype=dtype, device=device)
+        for _, c, _ in reqs
+    ]
+    vs = [torch.randn_like(k) for k in ks]
+    cache = create_and_prepopulate_kv_cache(
+        ks,
+        vs,
+        block_size,
+        num_kv_heads,
+        head_size,
+        dtype,
+        device,
+        num_blocks,
+        common,
+        KVCacheLayout.BLHNC,
+        kv_cache_dtype=kv_cache_dtype,
+    )
+    common.num_actual_tokens = num_tokens
+    query = torch.randn(num_tokens, num_heads, head_size, dtype=dtype, device=device)
+    key = torch.randn(num_tokens, num_kv_heads, head_size, dtype=dtype, device=device)
+    value = torch.randn_like(key)
+    output = torch.empty_like(query)
+    with set_current_vllm_config(config):
+        builder = fi.FlashInferMetadataBuilder(spec, ["layer"], config, device)
+        metadata = builder.build(0, common)
+        impl = fi.FlashInferImpl(
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_size=head_size,
+            scale=scale,
+            alibi_slopes=None,
+            sliding_window=sliding_window,
+            kv_cache_dtype=kv_cache_dtype,
+            attn_type=AttentionType.DECODER,
+        )
+    assert metadata.num_prefills == len(reqs)
+    layer = MockAttentionLayer(device)
+    impl.do_kv_cache_update(
+        layer,
+        key[:num_query_tokens],
+        value[:num_query_tokens],
+        cache,
+        common.slot_mapping,
+    )
+    impl.forward(layer, query, key, value, cache, metadata, output=output)
+
+    def stored(x: torch.Tensor) -> torch.Tensor:
+        if kv_cache_dtype == "auto":
+            return x.float()
+        return x.to(current_platform.fp8_dtype()).float()
+
+    groups = num_heads // num_kv_heads
+    start = 0
+    for i, (q_len, context_len, causal) in enumerate(reqs):
+        end = start + q_len
+        full_k = stored(torch.cat((ks[i], key[start:end]))).repeat_interleave(
+            groups, dim=1
+        )
+        full_v = stored(torch.cat((vs[i], value[start:end]))).repeat_interleave(
+            groups, dim=1
+        )
+        scores = torch.einsum("qhd,khd->hqk", stored(query[start:end]), full_k)
+        q_pos = torch.arange(q_len, device=device)[:, None] + context_len
+        k_pos = torch.arange(context_len + q_len, device=device)[None, :]
+        allowed = (k_pos <= q_pos) | (not causal)
+        if sliding_window is not None:
+            allowed &= (k_pos - q_pos).abs() < sliding_window
+        probs = (scores * scale).masked_fill(~allowed[None], float("-inf")).softmax(-1)
+        reference = torch.einsum("hqk,khd->qhd", probs, full_v)
+        atol, rtol = (2e-2, 2e-2) if kv_cache_dtype == "auto" else (6e-2, 2e-2)
+        torch.testing.assert_close(
+            output[start:end].float(), reference, atol=atol, rtol=rtol
+        )
+        start = end
+
+
+@pytest.mark.skipif(
     AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST,
     reason="FlashInfer is not available.",
 )
@@ -2273,6 +2586,41 @@ def test_flashinfer_fa2_spec_decode_correctness(default_vllm_config, use_cuda_gr
     assert plan.call_args.kwargs["q_len_per_req"] == 4
 
 
+@pytest.mark.skipif(
+    AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN not in BACKENDS_TO_TEST,
+    reason="aiter unified attention is not available.",
+)
+@pytest.mark.parametrize("use_sinks", [False, True])
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
+@pytest.mark.parametrize("use_cuda_graph", [False, True])
+@pytest.mark.parametrize("q_len", [1, 4])
+def test_rocm_aiter_unified_decode_correctness(
+    default_vllm_config, q_len, use_cuda_graph, kv_cache_dtype, use_sinks
+):
+    """The ROCm counterpart of the FlashInfer XQA and NVFP4 decode tests.
+    Single-token and spec-decode queries at GQA 6 and head_dim 256 decode
+    through aiter's unified attention, eager and replayed, with and without
+    attention sinks, and match SDPA."""
+    if kv_cache_dtype == "fp8" and not current_platform.supports_fp8():
+        pytest.skip("FP8 is not supported on this hardware.")
+
+    def causal_mask_mod(b, h, q_idx, kv_idx, *, context_len):
+        return (q_idx + context_len) >= kv_idx
+
+    _test_backend_correctness(
+        BatchSpec(seq_lens=[40, 300, 1027], query_lens=[q_len] * 3),
+        "Qwen/Qwen3-0.6B",
+        [AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN],
+        causal_mask_mod,
+        # GQA 6 at head_dim 256, as in the FlashInfer NVFP4 decode test.
+        head_layout=(24, 4, 256),
+        kv_cache_dtype=kv_cache_dtype,
+        use_sinks=use_sinks,
+        use_cuda_graph=use_cuda_graph,
+        num_speculative_tokens=q_len - 1,
+    )
+
+
 if current_platform.is_rocm():
     # FLASH_ATTN is not supported on ROCm
     SLIDING_WINDOW_BACKENDS_TO_TEST = [
@@ -2280,7 +2628,7 @@ if current_platform.is_rocm():
         AttentionBackendEnum.TRITON_ATTN,
         "FLEX_ATTENTION_SLOW",
     ]
-    if is_aiter_found_and_supported():
+    if AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN in BACKENDS_TO_TEST:
         SLIDING_WINDOW_BACKENDS_TO_TEST.append(
             AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN
         )
@@ -2342,11 +2690,7 @@ def test_sliding_window_backend_correctness(
         sliding_window_mask_mod, sliding_window=sliding_window
     )
 
-    LARGE_BLOCK_BACKENDS = (
-        [AttentionBackendEnum.FLEX_ATTENTION]
-        if is_torch_equal_or_newer("2.9.0.dev0")
-        else []
-    )
+    LARGE_BLOCK_BACKENDS = [AttentionBackendEnum.FLEX_ATTENTION]
     SMALL_BLOCK_BACKENDS = [
         x for x in SLIDING_WINDOW_BACKENDS_TO_TEST if x not in LARGE_BLOCK_BACKENDS
     ]
@@ -2368,6 +2712,53 @@ def test_sliding_window_backend_correctness(
             block_size=128,
             tensor_parallel_size=tensor_parallel_size,
         )
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-specific test")
+@pytest.mark.parametrize(
+    "batch_spec",
+    [
+        pytest.param(
+            BatchSpec(seq_lens=[24, 96], query_lens=[24, 40]),
+            id="prefill_before_extend",
+        ),
+        pytest.param(
+            BatchSpec(seq_lens=[32, 24, 96, 40, 80], query_lens=[1, 24, 16, 40, 8]),
+            id="interleaved",
+        ),
+    ],
+)
+def test_rocm_aiter_fa_unordered_batch(
+    default_vllm_config,
+    monkeypatch: pytest.MonkeyPatch,
+    batch_spec: BatchSpec,
+):
+    """A request with context may follow one without it and must still read it."""
+    from vllm._aiter_ops import is_aiter_found_and_supported
+    from vllm.v1.attention.backends import rocm_aiter_fa
+
+    if not is_aiter_found_and_supported():
+        pytest.skip("AITER is required")
+
+    # Chunk the context so shorter contexts run out before the last chunk.
+    monkeypatch.setattr(rocm_aiter_fa, "_CP_TOKENS_PER_ITER_ROCM", 64)
+
+    def causal_mask_mod(
+        b: torch.Tensor,
+        h: torch.Tensor,
+        q_idx: torch.Tensor,
+        kv_idx: torch.Tensor,
+        *,
+        context_len: int,
+    ):
+        return (q_idx + context_len) >= kv_idx
+
+    _test_backend_correctness(
+        batch_spec,
+        "Qwen/Qwen3-0.6B",
+        [AttentionBackendEnum.ROCM_AITER_FA],
+        causal_mask_mod,
+    )
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-specific test")
@@ -2497,11 +2888,7 @@ def test_non_causal_backend_correctness(
         return q_idx >= 0  # Always True
 
     batch_spec = BATCH_SPECS[batch_spec_name]
-    LARGE_BLOCK_BACKENDS = (
-        [AttentionBackendEnum.FLEX_ATTENTION]
-        if is_torch_equal_or_newer("2.9.0.dev0")
-        else []
-    )
+    LARGE_BLOCK_BACKENDS = [AttentionBackendEnum.FLEX_ATTENTION]
 
     SMALL_BLOCK_BACKENDS = [
         x for x in NON_CAUSAL_BACKENDS_TO_TEST if x not in LARGE_BLOCK_BACKENDS
@@ -2524,3 +2911,87 @@ def test_non_causal_backend_correctness(
             causal=False,
             block_size=128,
         )
+
+
+@pytest.mark.skipif(
+    AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST
+    or not current_platform.is_device_capability_family(100),
+    reason="NVFP4 TRTLLM-gen context attention requires Blackwell.",
+)
+@pytest.mark.parametrize("block_size", [64, 1024])
+@pytest.mark.parametrize("use_cuda_graph", [False, True])
+@pytest.mark.parametrize("sliding_window", [None, 5])
+def test_flashinfer_nvfp4_noncausal_context(
+    default_vllm_config, block_size, use_cuda_graph, sliding_window
+):
+    """Non-causal NVFP4 context attention sees the keys inside its window."""
+    from vllm.v1.attention.backends.flashinfer import FlashInferMetadataBuilder
+
+    device = torch.device("cuda")
+    config = create_vllm_config(block_size=block_size)
+    config.model_config.model_arch_config = replace(
+        config.model_config.model_arch_config,
+        total_num_attention_heads=8,
+        total_num_kv_heads=2,
+        head_size=256,
+    )
+    config.cache_config.kv_cache_layout = "BLHNC"
+    config.cache_config.cache_dtype = "nvfp4"
+    config.attention_config.use_non_causal = True
+    spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=2,
+        head_size=256,
+        dtype=torch.uint8,
+        kv_quant_mode=KVQuantMode.NVFP4,
+    )
+    builder = FlashInferMetadataBuilder
+    assert (
+        builder.get_cudagraph_support(config, spec) == AttentionCGSupport.UNIFORM_BATCH
+    )
+    assert builder.get_varlen_cudagraph_max_query_len(config, spec) is None
+    lengths = [8, 8] if use_cuda_graph else [8, 16]
+    num_tokens = sum(lengths)
+    metadata = create_common_attn_metadata(
+        BatchSpec(seq_lens=lengths, query_lens=lengths),
+        block_size,
+        device,
+        arange_block_indices=True,
+    )
+    metadata.causal = False
+    metadata.slot_mapping = torch.cat(
+        [torch.arange(n, device=device) + i * block_size for i, n in enumerate(lengths)]
+    )
+    cache = torch.zeros(
+        2, 4, block_size, nvfp4_kv_cache_full_dim(256), dtype=torch.uint8, device=device
+    )
+    q = torch.zeros(num_tokens, 8, 256, dtype=torch.bfloat16, device=device)
+    k = torch.ones(num_tokens, 2, 256, dtype=q.dtype, device=device)
+    v = torch.zeros_like(k)
+    v[7] = v[-1] = 6.0
+    with set_current_vllm_config(config):
+        output = run_attention_backend(
+            AttentionBackendEnum.FLASHINFER,
+            spec,
+            ["placeholder"],
+            config,
+            device,
+            metadata,
+            q,
+            k,
+            v,
+            cache,
+            kv_cache_dtype="nvfp4",
+            sliding_window=sliding_window,
+            use_cuda_graph=use_cuda_graph,
+        )
+    # Zero queries give uniform attention over the visible keys.
+    expected = torch.empty_like(q)
+    for values, out in zip(v.split(lengths), expected.split(lengths)):
+        radius = (sliding_window or len(values)) - 1
+        for i in range(len(values)):
+            visible = values[max(0, i - radius) : i + radius + 1]
+            out[i].fill_(visible[:, 0, 0].mean())
+    # The NVFP4 context kernel rounds its output to FP8.
+    expected = expected.to(current_platform.fp8_dtype()).to(q.dtype)
+    torch.testing.assert_close(output, expected, atol=0.02, rtol=0.02)

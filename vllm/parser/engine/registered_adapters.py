@@ -11,6 +11,7 @@ from vllm.parser.deepseek_v4 import DeepSeekV4Parser
 from vllm.parser.deepseek_v32 import DeepSeekV32Parser
 from vllm.parser.deepseek_v41 import DeepSeekV41Parser
 from vllm.parser.engine.adapters import make_adapters
+from vllm.parser.ergo import ErgoParser
 from vllm.parser.gemma4 import Gemma4Parser
 from vllm.parser.glm47_moe import Glm47MoeParser
 from vllm.parser.granite import GraniteParser
@@ -23,9 +24,11 @@ from vllm.parser.mimo import MiMoParser
 from vllm.parser.minimax_m2 import MinimaxM2Parser
 from vllm.parser.minimax_m3 import MinimaxM3Parser
 from vllm.parser.mistral import MistralParser
+from vllm.parser.muse import MuseParser
 from vllm.parser.nemotron_v3 import NemotronV3Parser
 from vllm.parser.plamo3 import Plamo3Parser
 from vllm.parser.qwen3 import Qwen3Parser
+from vllm.parser.qwen4 import Qwen4Parser
 from vllm.parser.ripple import RippleParser
 from vllm.parser.seed_oss import SeedOssParser
 from vllm.parser.step3p5 import Step3p5Parser
@@ -55,6 +58,11 @@ from vllm.parser.zaya import ZayaParser
     MinimaxM3ParserReasoningAdapter,
     MinimaxM3ParserToolAdapter,
 ) = make_adapters(MinimaxM3Parser)
+
+(
+    ErgoParserReasoningAdapter,
+    ErgoParserToolAdapter,
+) = make_adapters(ErgoParser)
 
 (
     Gemma4ParserReasoningAdapter,
@@ -90,6 +98,11 @@ from vllm.parser.zaya import ZayaParser
     Qwen3ParserReasoningAdapter,
     Qwen3ParserToolAdapter,
 ) = make_adapters(Qwen3Parser)
+
+(
+    Qwen4ParserReasoningAdapter,
+    Qwen4ParserToolAdapter,
+) = make_adapters(Qwen4Parser)
 
 (
     ZayaParserReasoningAdapter,
@@ -140,3 +153,8 @@ from vllm.parser.zaya import ZayaParser
     RippleParserReasoningAdapter,
     RippleParserToolAdapter,
 ) = make_adapters(RippleParser)
+
+(
+    MuseParserReasoningAdapter,
+    MuseParserToolAdapter,
+) = make_adapters(MuseParser)

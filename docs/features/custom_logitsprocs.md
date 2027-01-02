@@ -37,6 +37,9 @@ Custom logits processors must subclass `vllm.v1.worker.gpu.sample.logits_process
     * Apply logits processor transformation at batch granularity
     * Return a transformed logits tensor. You can modify the input logits in-place or out-of-place; in-place is more memory-efficient
 
+!!! note
+    On the CPU model runner used without Triton (non-x86 CPUs), the `.gpu`, `.cpu` and `.np` views of each `req_states` field alias one host tensor. Processors written with PyTorch ops work there; processors that create their own `StagedWriteTensor` fail at startup.
+
 ### Passing Custom Argument to a Custom Logits Processor
 
 Unlike built-in logits processors, custom logits processors may require configuration arguments that are not hard-coded into `SamplingParams` or the vLLM server REST API. To solve this problem, custom logits processors may leverage vLLM [custom arguments](./custom_arguments.md) support to receive configuration settings from the user (although you are also free to design a custom logits processor which utilizes the pre-existing fields in `SamplingParams`.)
@@ -107,7 +110,7 @@ This section details different ways of making your logits processor visible to v
 This method is supported in both offline and online vLLM usage scenarios. The custom logits processor's FQCN (in the form of `dotted.path.to.module:ClassName`) can be passed as an argument to the `LLM` and `AsyncLLM` Python constructors, or as a CLI argument to `vllm serve` with the following syntax
 
 ``` bash
-vllm serve ... --logits_processors <logits processor 1> <logits processor 2> ...
+vllm serve ... --logits-processors <logits processor 1> <logits processor 2> ...
 ```
 
 The only requirements on the FQCN are
@@ -142,7 +145,7 @@ See examples below:
 ??? code "Passing custom logits processor FQCN to vLLM server via CLI"
 
     ```bash
-    vllm serve facebook/opt-125m --logits_processors your.module.path:TargetTokenLogitsProcessor
+    vllm serve facebook/opt-125m --logits-processors your.module.path:TargetTokenLogitsProcessor
     ```
 
 ### Method 2: Automatically Detect Custom Logits Processors Installed in Your Python Environment As Entry Points

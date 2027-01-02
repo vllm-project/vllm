@@ -65,9 +65,9 @@ A `summary` response's `metrics` looks like:
 | `acceptance_histogram` | Dense list of length `num_spec_tokens + 1`; index `j` is the number of steps that accepted exactly `j` draft tokens. Excludes the always-accepted bonus token. |
 | `num_spec_steps` | Number of verification steps for this request (the sum of the histogram). |
 | `num_accepted_draft_tokens` | Total accepted draft tokens, excluding bonus tokens. |
-| `num_draft_tokens` | Total draft tokens proposed by the draft model. Includes tokens rejected by structured-output grammars or skipped by adaptive verification. |
+| `num_draft_tokens` | Total draft tokens proposed by the draft model. Includes tokens rejected by structured-output grammars or skipped by adaptive verification. Excludes the slots that an n-gram or suffix lookup could not fill, unless verification accepted them. |
 | `num_spec_tokens` | Configured `num_speculative_tokens` (`k`), i.e. the maximum draft length per step. |
-| `num_verified_draft_tokens` | Total draft tokens the target model ran a forward pass on, excluding bonus tokens. Smaller than `num_draft_tokens` when adaptive verification skips draft tokens, or when synchronous scheduling drops grammar-invalid draft tokens before the forward pass. |
+| `num_verified_draft_tokens` | Total draft tokens the target model ran a forward pass on, excluding bonus tokens. Smaller than `num_draft_tokens` when adaptive verification skips draft tokens, or when synchronous scheduling drops grammar-invalid draft tokens before the forward pass. The slots that an n-gram or suffix lookup could not fill also go through the forward pass, but count here only when they are accepted. |
 
 The counts always satisfy `num_draft_tokens >= num_verified_draft_tokens >= num_accepted_draft_tokens`, both in total and at each step.
 
@@ -104,3 +104,10 @@ all-`n == 1` workloads):
 | `num_draft_tokens` | `vllm:spec_decode_num_draft_tokens_total` |
 | `num_accepted_draft_tokens` | `vllm:spec_decode_num_accepted_tokens_total` |
 | `num_verified_draft_tokens` | `vllm:spec_decode_num_verified_tokens_total` |
+
+The per-position counters `vllm:spec_decode_num_accepted_tokens_per_pos_total`
+and `vllm:spec_decode_num_draft_tokens_per_pos_total` (label `position`) give
+the per-position acceptance rate, accepted over drafted at each position. A
+draft shorter than `num_speculative_tokens` (for example under dynamic
+speculative decoding) does not count toward the positions it did not reach, so divide by the per-position draft counter rather than by
+`vllm:spec_decode_num_drafts_total`.

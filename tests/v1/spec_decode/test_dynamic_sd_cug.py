@@ -51,6 +51,7 @@ def _create_vllm_config_for_dsd(
 
     vllm_config = MagicMock(spec=VllmConfig)
     vllm_config.compilation_config = compilation_config
+    vllm_config.model_config.max_model_len = 8192
     vllm_config.scheduler_config = SchedulerConfig.default_factory(
         max_num_seqs=max_num_seqs,
         max_num_batched_tokens=max_capture_tokens,
@@ -99,10 +100,8 @@ def _create_vllm_config_for_dsd(
 def test_dynamic_sd_full_cudagraph_covers_all_uniform_decode_shapes(monkeypatch):
     """Dynamic SD should create FULL decode candidates for every k in [1, K+1].
 
-    This validates the MRv2 CudaGraphManager path directly: once candidate
-    shapes have been built, dispatch() should pick a FULL graph for every
-    uniform decode batch shape DSD produces, i.e. up to the largest batch the
-    schedule drafts k - 1 tokens for.
+    The plan should match each uniform decode batch DSD produces, up to the
+    largest batch the schedule drafts k - 1 tokens for.
     """
     max_num_seqs = 512
     max_spec_tokens = 7
@@ -130,10 +129,7 @@ def test_dynamic_sd_full_cudagraph_covers_all_uniform_decode_shapes(monkeypatch)
         cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
         decode_query_lens=query_lens,
     )
-
-    # dispatch() only uses the precomputed candidate table after graphs are
-    # considered captured. The actual graph objects are irrelevant here.
-    manager._graphs_captured = True
+    plan = manager.prepare_capture()
 
     for max_query_len, max_reqs in query_lens.items():
         for num_reqs in range(1, max_reqs + 1):
@@ -151,11 +147,11 @@ def test_dynamic_sd_full_cudagraph_covers_all_uniform_decode_shapes(monkeypatch)
             # decode batch, which is what enables FULL decode graph selection.
             assert uniform_tok_count == max_query_len
 
-            desc = manager.dispatch(
+            desc = plan.match(
                 num_reqs=num_reqs,
                 num_tokens=num_tokens,
                 uniform_token_count=uniform_tok_count,
-                num_active_loras=0,
+                effective_num_loras=0,
             )
 
             # With DSD enabled, MRv2 should have captured a FULL candidate for
@@ -191,9 +187,10 @@ def test_dynamic_sd_cudagraphs_use_clamped_query_length(monkeypatch):
         cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
         decode_query_lens=VllmConfig.get_decode_cudagraph_query_lens(vllm_config, 4),
     )
+    plan = manager.prepare_capture()
 
     full_query_lens = {
-        desc.uniform_token_count for desc in manager._capture_descs[CUDAGraphMode.FULL]
+        desc.uniform_token_count for desc in plan.capture_descs[CUDAGraphMode.FULL]
     }
     assert full_query_lens == {4}
 
@@ -228,15 +225,15 @@ def test_dynamic_sd_non_uniform_batch_falls_back_to_piecewise(monkeypatch):
             vllm_config, max_spec_tokens + 1
         ),
     )
-    manager._graphs_captured = True
+    plan = manager.prepare_capture()
 
     # This shape is intentionally non-uniform: 3 tokens across 2 requests
     # cannot correspond to a single per-request query length.
-    desc = manager.dispatch(
+    desc = plan.match(
         num_reqs=2,
         num_tokens=3,
         uniform_token_count=None,
-        num_active_loras=0,
+        effective_num_loras=0,
     )
 
     assert desc.cg_mode == CUDAGraphMode.PIECEWISE
@@ -275,7 +272,7 @@ def test_prompt_chunks_shaped_like_spec_decode_miss_the_full_graph(monkeypatch):
             vllm_config, decode_query_len
         ),
     )
-    manager._graphs_captured = True
+    plan = manager.prepare_capture()
 
     num_decodes, num_chunks = 6, 2
     num_reqs = num_decodes + num_chunks
@@ -294,11 +291,11 @@ def test_prompt_chunks_shaped_like_spec_decode_miss_the_full_graph(monkeypatch):
         num_reqs, num_tokens, decode_query_len, decode_graph_eligible=False
     )
     assert uniform_tok_count is None
-    desc = manager.dispatch(
+    desc = plan.match(
         num_reqs=num_reqs,
         num_tokens=num_tokens,
         uniform_token_count=uniform_tok_count,
-        num_active_loras=0,
+        effective_num_loras=0,
     )
     assert desc.cg_mode == CUDAGraphMode.PIECEWISE
     assert desc.uniform_token_count is None
@@ -308,11 +305,11 @@ def test_prompt_chunks_shaped_like_spec_decode_miss_the_full_graph(monkeypatch):
         num_reqs, num_tokens, decode_query_len, decode_graph_eligible=True
     )
     assert uniform_tok_count == decode_query_len
-    desc = manager.dispatch(
+    desc = plan.match(
         num_reqs=num_reqs,
         num_tokens=num_tokens,
         uniform_token_count=uniform_tok_count,
-        num_active_loras=0,
+        effective_num_loras=0,
     )
     assert desc.cg_mode == CUDAGraphMode.FULL
     assert desc.uniform_token_count == decode_query_len
@@ -349,7 +346,7 @@ def test_basic_sd_does_not_capture_shorter_full_decode_shapes(monkeypatch):
             vllm_config, max_decode_query_len
         ),
     )
-    manager._graphs_captured = True
+    plan = manager.prepare_capture()
 
     for num_reqs in range(1, max_num_seqs + 1):
         for max_query_len in range(1, max_decode_query_len):
@@ -364,11 +361,11 @@ def test_basic_sd_does_not_capture_shorter_full_decode_shapes(monkeypatch):
             )
             assert uniform_tok_count == max_query_len
 
-            desc = manager.dispatch(
+            desc = plan.match(
                 num_reqs=num_reqs,
                 num_tokens=num_tokens,
                 uniform_token_count=uniform_tok_count,
-                num_active_loras=0,
+                effective_num_loras=0,
             )
 
             assert desc.cg_mode == CUDAGraphMode.PIECEWISE
@@ -419,7 +416,7 @@ def test_dynamic_sd_only_captures_scheduled_query_lengths(monkeypatch):
         cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
         decode_query_lens=query_lens,
     )
-    manager._graphs_captured = True
+    plan = manager.prepare_capture()
 
     for max_query_len in range(1, max_decode_query_len + 1):
         # A query length's batches have at most its schedule tier's requests.
@@ -433,11 +430,11 @@ def test_dynamic_sd_only_captures_scheduled_query_lengths(monkeypatch):
             )
             assert uniform_tok_count == max_query_len
 
-            desc = manager.dispatch(
+            desc = plan.match(
                 num_reqs=num_reqs,
                 num_tokens=num_tokens,
                 uniform_token_count=uniform_tok_count,
-                num_active_loras=0,
+                effective_num_loras=0,
             )
 
             if max_query_len in scheduled_query_lens:

@@ -82,6 +82,15 @@ SYMM_MEM_ALL_REDUCE_MAX_SIZES = {
     },
 }
 
+# Inclusive per-rank input limit (bytes) for FlashInfer PCIe IPC all-reduce,
+# keyed by (compute capability, world size); unlisted entries are disabled.
+# Tuned on full-P2P PCIe RTX PRO 4500/6000 hosts.
+FLASHINFER_PCIE_IPC_ALL_REDUCE_MAX_SIZES: dict[tuple[int, int], int] = {
+    (120, 2): 8 * MiB,
+    (120, 4): 16 * KiB,
+    (120, 8): 1 * MiB,
+}
+
 # Inclusive per-rank input limit for standalone FlashInfer MNNVL all-reduce.
 # The key is (compute capability, world size, node count).
 FI_MNNVL_ALLREDUCE_MAX_SIZE_MB: dict[tuple[int, int, int], float] = {
@@ -91,6 +100,8 @@ FI_MNNVL_ALLREDUCE_MAX_SIZE_MB: dict[tuple[int, int, int], float] = {
     (103, 8, 1): 128,
     (103, 8, 2): 128,
     (103, 16, 4): 8,
+    (107, 4, 1): 128,
+    (107, 8, 2): 128,
 }
 
 # NCCL symmetric memory allreduce configuration based on H100 and GB200 benchmarks.
@@ -193,7 +204,7 @@ def producer(
             consumer_queue.get()
             # check if the memory is modified
             host_data = (ctypes.c_char * 1024)()
-            lib.cudaMemcpy(host_data, pointer, 1024)  # type: ignore
+            lib.cudaMemcpy(host_data, pointer, 1024)
             for i in range(1024):
                 if ord(host_data[i]) != 2:
                     open_success = False
@@ -218,7 +229,7 @@ def consumer(
         handle = producer_queue.get()
         open_success = False
         try:
-            pointer = lib.cudaIpcOpenMemHandle(handle)  # type: ignore
+            pointer = lib.cudaIpcOpenMemHandle(handle)
             open_success = True
         except RuntimeError:
             # cannot error out here, because the producer process
@@ -234,7 +245,7 @@ def consumer(
             consumer_queue.put(0)
             # check if the memory is modified
             host_data = (ctypes.c_char * 1024)()
-            lib.cudaMemcpy(host_data, pointer, 1024)  # type: ignore
+            lib.cudaMemcpy(host_data, pointer, 1024)
             for i in range(1024):
                 if ord(host_data[i]) != 2:
                     open_success = False

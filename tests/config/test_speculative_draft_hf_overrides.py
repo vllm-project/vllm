@@ -12,6 +12,7 @@ when the target itself is shrunk — which is what kept spec-decode archs like
 """
 
 import functools
+import json
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -60,6 +61,25 @@ def test_max_position_embeddings_dict_override_stays_target_only():
     hf_config = composed(_make_hf_config(model_type="deepseek_v3"))
     assert hf_config.architectures == ["DeepSeekMTPModel"]
     assert getattr(hf_config, "max_position_embeddings", None) != 1234
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("aux_hidden_state", ["hc_mean", "hc_mix"])
+def test_aux_hidden_state_dict_override_is_forwarded_to_draft(
+    aux_hidden_state: str,
+):
+    """Draft-consumed `aux_hidden_state` overrides reach the draft config."""
+    composed = SpeculativeConfig.compose_draft_hf_overrides(
+        {"aux_hidden_state": aux_hidden_state, "num_hidden_layers": 1}
+    )
+    hf_config = composed(
+        _make_hf_config(
+            architectures=["DFlash2DraftModel"],
+            model_type="dflash2",
+        )
+    )
+    assert getattr(hf_config, "aux_hidden_state", None) == aux_hidden_state
+    assert getattr(hf_config, "num_hidden_layers", None) != 1
 
 
 @pytest.mark.cpu_test
@@ -155,6 +175,72 @@ def test_dspark_width_is_independent_of_mtp_stages(
     assert config.draft_model_config.hf_config.architectures == [architecture]
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("case", ["embedded", "independent"])
+def test_dspark_online_targets(tmp_path, case):
+    """An embedded DeepSeek DSpark draft takes the target's online targets; a
+    separate draft checkpoint does not."""
+    from vllm.config import LoadConfig
+    from vllm.config.quantization import resolve_quantization_config
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.layers.quantization.online.fp8 import (
+        Fp8PerBlockOnlineMoEMethod,
+    )
+    from vllm.model_executor.model_loader.weight_utils import get_quant_config
+
+    config = {
+        "architectures": ["DeepseekV41ForCausalLM"],
+        "model_type": "deepseek_v41",
+        "dtype": "bfloat16",
+        "quantization_config": {
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [32, 32],
+            "scale_fmt": "ue8m0",
+            "expert_dtype": "fp4",
+        },
+        "text_config": {
+            "num_hidden_layers": 4,
+            "hidden_size": 512,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 1,
+            "vocab_size": 1024,
+            "max_position_embeddings": 1024,
+            "num_nextn_predict_layers": 1,
+            "dspark_block_size": 5,
+        },
+    }
+    for name in ("target", "independent"):
+        directory = tmp_path / name
+        directory.mkdir()
+        (directory / "config.json").write_text(json.dumps(config))
+    target = ModelConfig(
+        model=str(tmp_path / "target"),
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        quantization_config=resolve_quantization_config(
+            None, {"targets": {"*ffn.experts*": "fp8_per_block"}}
+        ),
+    )
+    spec = SpeculativeConfig(
+        method="dspark",
+        model=str(tmp_path / "independent") if case == "independent" else None,
+        num_speculative_tokens=5,
+        target_model_config=target,
+        target_parallel_config=ParallelConfig(),
+    )
+    draft = spec.draft_model_config
+    online = get_quant_config(draft, LoadConfig()).online_quantization_config
+    if case == "embedded":
+        assert online is not None
+        selected = online.resolve_quant_method_cls(
+            RoutedExperts, "model.layers.4.ffn.experts"
+        )
+        assert selected is not None and selected[-1] is Fp8PerBlockOnlineMoEMethod
+    else:
+        assert online is None
+
+
 def _make_minimax_dspark_hf_kwargs() -> dict:
     return dict(
         model_type="minimax_m3_vl",
@@ -222,6 +308,63 @@ def test_minimax_dspark_without_subfolder_raises(tmp_path):
             model=None,
             method="dspark",
         )
+
+
+_EAGLE3_TARGET_CONFIG = {
+    "architectures": ["LlamaForCausalLM"],
+    "model_type": "llama",
+    "hidden_size": 64,
+    "intermediate_size": 128,
+    "num_hidden_layers": 4,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 4,
+    "head_dim": 16,
+    "vocab_size": 1000,
+    "max_position_embeddings": 128,
+}
+
+_EAGLE3_DRAFT_CONFIG = {
+    **_EAGLE3_TARGET_CONFIG,
+    "architectures": ["Eagle3LlamaForCausalLM"],
+    "num_hidden_layers": 1,
+    "draft_vocab_size": 500,
+    "target_hidden_size": 64,
+    "eagle_config": {
+        "use_aux_hidden_state": True,
+        "eagle_aux_hidden_state_layer_ids": [1, 2, 3],
+    },
+}
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "draft_dir,subfolder",
+    [("eagle3", None), ("draft", "draft")],
+    ids=["method-default", "explicit"],
+)
+def test_draft_from_target_subfolder(tmp_path, draft_dir, subfolder):
+    """Without `model`, the draft is taken from `subfolder` of the target
+    checkpoint, which defaults to the method name."""
+    (tmp_path / "config.json").write_text(json.dumps(_EAGLE3_TARGET_CONFIG))
+    (tmp_path / draft_dir).mkdir()
+    (tmp_path / draft_dir / "config.json").write_text(json.dumps(_EAGLE3_DRAFT_CONFIG))
+    target = ModelConfig(
+        model=str(tmp_path),
+        tokenizer=str(tmp_path),
+        skip_tokenizer_init=True,
+        max_model_len=128,
+    )
+
+    spec = SpeculativeConfig(
+        method="eagle3",
+        subfolder=subfolder,
+        num_speculative_tokens=3,
+        target_model_config=target,
+        target_parallel_config=ParallelConfig(),
+    )
+
+    assert spec.model == str(tmp_path / draft_dir)
+    assert spec.draft_model_config.hf_config.architectures == ["Eagle3LlamaForCausalLM"]
 
 
 @pytest.mark.cpu_test
@@ -342,7 +485,7 @@ def test_arch_mapping_applies_before_callable_override():
 def test_inkling_override_exposes_all_mtp_depths():
     text_config = _make_hf_config(
         architectures=["InklingForCausalLM"],
-        model_type="inkling_model",
+        model_type="inkling_text",
         local_layer_ids=[1, 3],
     )
     config = _make_hf_config(

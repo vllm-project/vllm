@@ -19,7 +19,7 @@ wait_for_server() {
 MODEL="Qwen/Qwen3-Next-80B-A3B-Instruct"
 
 # Set BACKENDS and platform-specific args based on platform
-if command -v rocm-smi &> /dev/null || [[ -d /opt/rocm ]] || [[ -n "${ROCM_PATH:-}" ]]; then
+if command -v amd-smi &> /dev/null || [[ -d /opt/rocm ]] || [[ -n "${ROCM_PATH:-}" ]]; then
   # ROCm platform
   BACKENDS=("allgather_reducescatter")
   # Disable MOE padding for ROCm since it is causing eplb to fail
@@ -54,7 +54,6 @@ for BACK in "${BACKENDS[@]}"; do
     --all2all-backend "$BACK" \
     --eplb-config '{"window_size":200,"step_interval":600,"use_async":true}' \
     --speculative-config '{"method":"qwen3_next_mtp","num_speculative_tokens":1}' \
-    --trust-remote-code \
     --max-model-len 2048 \
     "${PLATFORM_ARGS[@]}" \
     --port "$PORT" &

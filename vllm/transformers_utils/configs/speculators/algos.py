@@ -117,6 +117,44 @@ def update_dflash2(config_dict: dict, pre_trained_config: dict) -> None:
             pre_trained_config["dflash_config"][key] = config_dict[key]
 
 
+@register_speculator("lilicorr")
+def update_lilicorr(config_dict: dict, pre_trained_config: dict) -> None:
+    """Convert a LiLiCorr checkpoint to its DFlash-backed vLLM config."""
+    update_dflash(config_dict, pre_trained_config)
+    pre_trained_config["architectures"] = ["LiLiCorrDraftModel"]
+
+    dflash_config = pre_trained_config["dflash_config"]
+    block_size = config_dict.get("block_size")
+    if not isinstance(block_size, int) or block_size < 2:
+        raise ValueError("LiLiCorr config must provide a block_size of at least 2.")
+    dflash_config["block_size"] = block_size
+    dflash_config.update(
+        {
+            key: value
+            for key, value in config_dict.items()
+            if key.startswith("lilicorr_")
+        }
+    )
+    dflash_config["lilicorr_enabled"] = True
+
+
+@register_speculator("dspine")
+def update_dspine(config_dict: dict, pre_trained_config: dict) -> None:
+    """Apply DSpine's causal injection and transition-cache configuration."""
+    update_dflash(config_dict, pre_trained_config)
+    pre_trained_config["architectures"] = ["DSpineDraftModel"]
+    pre_trained_config["dflash_config"]["causal"] = True
+    for key in (
+        "block_size",
+        "transfer_dim",
+        "message_dim",
+        "transition_top_k",
+        "transfer_space_eps",
+    ):
+        if config_dict.get(key) is not None:
+            pre_trained_config["dflash_config"][key] = config_dict[key]
+
+
 @register_speculator("dspark")
 def update_dspark(config_dict: dict, pre_trained_config: dict) -> None:
     """Apply DSpark specific configuration transformations to the `dict` used to

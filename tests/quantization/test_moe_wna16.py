@@ -11,6 +11,16 @@ from compressed_tensors.quantization import (
     QuantizationType,
 )
 
+from vllm.model_executor.layers.fused_moe import (
+    RoutedExperts,
+    UnquantizedFusedMoEMethod,
+)
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.config import (
+    FusedMoEConfig,
+    FusedMoEParallelConfig,
+    RoutingMethodType,
+)
 from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
     WNA16MoEBackend,
     _backend_incompatibility_reason,
@@ -127,6 +137,34 @@ def test_moe_wna16_accepts_channelwise_gptq_activation_order():
             False,
             "group-wise scales",
         ),
+        (
+            WNA16MoEBackend.RDNA_HYBRID,
+            QuantizationArgs(
+                num_bits=4,
+                type=QuantizationType.INT,
+                strategy=QuantizationStrategy.GROUP,
+                symmetric=False,
+                dynamic=False,
+                group_size=128,
+            ),
+            True,
+            False,
+            "asymmetric",
+        ),
+        (
+            WNA16MoEBackend.RDNA_HYBRID,
+            QuantizationArgs(
+                num_bits=4,
+                type=QuantizationType.INT,
+                strategy=QuantizationStrategy.GROUP,
+                symmetric=True,
+                dynamic=False,
+                group_size=32,
+            ),
+            False,
+            False,
+            "group size",
+        ),
     ],
 )
 def test_wna16_oracle_rejects_incompatible_quant_structures(
@@ -225,7 +263,12 @@ def test_moe_wna16_setup_forwards_selected_backend(monkeypatch):
     )
     layer = SimpleNamespace(_expert_routing_tables=lambda: (None, None, None))
     captured = {}
-    kernel = object()
+    processed_layers: list[object] = []
+    kernel = SimpleNamespace(
+        fused_experts=SimpleNamespace(
+            process_weights_after_loading=processed_layers.append
+        )
+    )
 
     def fake_make_wna16_moe_kernel(**kwargs):
         captured.update(kwargs)
@@ -237,12 +280,16 @@ def test_moe_wna16_setup_forwards_selected_backend(monkeypatch):
 
     assert method.moe_kernel is kernel
     assert captured["backend"] == WNA16MoEBackend.HUMMING
+    assert processed_layers == [layer]
 
 
-def test_moe_wna16_humming_adapter_repacks_uint8_tensors():
+@pytest.mark.parametrize("num_groups", [1, 2])
+def test_moe_wna16_humming_adapter_repacks_uint8_tensors(num_groups):
+    """Four zero-point bytes along the packed-N axis become one little-endian
+    int32 word, including for a shard with a single scale group."""
     qweight = torch.arange(32, dtype=torch.uint8).reshape(1, 4, 8)
     scales = torch.arange(16, dtype=torch.float16).reshape(1, 4, 4)
-    qzeros = torch.arange(16, dtype=torch.uint8).reshape(1, 8, 2)
+    qzeros = torch.arange(8 * num_groups, dtype=torch.uint8).reshape(1, 8, num_groups)
 
     converted = _convert_moe_wna16_humming_tensors(
         {"qweight": qweight, "scales": scales, "qzeros": qzeros},
@@ -252,15 +299,15 @@ def test_moe_wna16_humming_adapter_repacks_uint8_tensors():
     assert torch.equal(converted["weight"], qweight.view(torch.int32))
     assert converted["weight"].shape == (1, 4, 2)
     assert torch.equal(converted["weight_scale"], scales)
+    bytes_ = qzeros.to(torch.int64).reshape(1, 2, 4, num_groups)
     expected_qzeros = (
-        qzeros.transpose(-1, -2)
-        .contiguous()
-        .view(torch.int32)
-        .transpose(-1, -2)
-        .contiguous()
-    )
+        bytes_[..., 0, :]
+        | bytes_[..., 1, :] << 8
+        | bytes_[..., 2, :] << 16
+        | bytes_[..., 3, :] << 24
+    ).to(torch.int32)
     assert torch.equal(converted["zero_point"], expected_qzeros)
-    assert converted["zero_point"].shape == (1, 2, 2)
+    assert converted["zero_point"].shape == (1, 2, num_groups)
 
 
 def test_moe_wna16_uses_humming_quant_config(monkeypatch):
@@ -621,3 +668,91 @@ def test_moe_wna16_w13_qzeros_shard_split_int8_asym_gptq(monkeypatch):
     expected_w3 = raw_w3.view(torch.uint8).T + 1
     assert torch.equal(layer.w13_qzeros[0, :intermediate].cpu(), expected_w1)
     assert torch.equal(layer.w13_qzeros[0, intermediate:].cpu(), expected_w3)
+
+
+def _routed_experts_layer() -> RoutedExperts:
+    layer = object.__new__(RoutedExperts)
+    layer.moe_config = FusedMoEConfig(
+        num_experts=4,
+        experts_per_token=2,
+        hidden_dim=128,
+        intermediate_size=128,
+        num_local_experts=4,
+        num_logical_experts=4,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        activation=MoEActivation.SILU,
+        in_dtype=torch.bfloat16,
+        device="cpu",
+        routing_method=RoutingMethodType.Default,
+        intermediate_size_per_partition_unpadded=128,
+    )
+    return layer
+
+
+_GPTQ_BASE = {
+    "quant_method": "gptq",
+    "bits": 4,
+    "group_size": 128,
+    "desc_act": False,
+    "sym": True,
+}
+
+
+def _wna16_config(full_config: dict) -> MoeWNA16Config:
+    return MoeWNA16Config(
+        linear_quant_method=full_config.get("quant_method", "gptq"),
+        weight_bits=4,
+        group_size=128,
+        has_zp=False,
+        lm_head_quantized=False,
+        modules_to_not_convert=None,
+        full_config=full_config,
+    )
+
+
+_MAIN_EXPERTS = "language_model.model.layers.0.mlp.experts"
+_MTP_EXPERTS = "mtp.layers.0.mlp.experts"
+
+
+@pytest.mark.parametrize(
+    "extra, prefix, unquantized",
+    [
+        # The checkpoint keeps its MTP draft head out of quantization.
+        ({"dynamic": {r"-:.*mtp.*": {}}}, _MTP_EXPERTS, True),
+        # ... and its main-model experts stay quantized.
+        ({"dynamic": {r"-:.*mtp.*": {}}}, _MAIN_EXPERTS, False),
+        # A checkpoint that says nothing keeps every layer quantized.
+        ({}, _MTP_EXPERTS, False),
+        # A positive rule listed before the catch-all wins, as in
+        # navispace/Qwen3.6-35B-A3B-W8A16-GPTQ (its MTP experts are int8).
+        (
+            {"dynamic": {r"+:.*layers\.\d+\.mlp\.experts$": {}, "-:.*": {}}},
+            _MTP_EXPERTS,
+            False,
+        ),
+        # The quantized-module list names only the main model's experts.
+        (
+            {"modules_in_block_to_quantize": [f"{_MAIN_EXPERTS}.0.down_proj"]},
+            _MTP_EXPERTS,
+            True,
+        ),
+    ],
+)
+def test_moe_wna16_experts_follow_the_checkpoint_exclusions(
+    extra, prefix, unquantized, monkeypatch, default_vllm_config
+):
+    """Routed experts the checkpoint left unquantized must not get WNA16 kernels.
+
+    `--quantization moe_wna16` only knew `modules_to_not_convert`, so a GPTQ
+    checkpoint that declares its exclusions in `dynamic` rules or in
+    `modules_in_block_to_quantize` used to allocate `*_qweight` for a layer whose
+    weights are plain BF16.
+    """
+    monkeypatch.setattr(
+        moe_wna16, "select_wna16_moe_backend", lambda **kwargs: (None, None)
+    )
+    config = _wna16_config({**_GPTQ_BASE, **extra})
+
+    method = config.get_quant_method(_routed_experts_layer(), prefix)
+
+    assert isinstance(method, UnquantizedFusedMoEMethod) is unquantized

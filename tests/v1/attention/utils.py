@@ -3,10 +3,11 @@
 """Utility functions for attention-related v1 tests."""
 
 import os
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass, replace
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -132,6 +133,40 @@ def create_common_attn_metadata(
     )
 
 
+def assert_draft_decode_metadata_matches_rebuild(
+    builder: AttentionMetadataBuilder,
+    batch_spec: BatchSpec,
+    block_size: int,
+    device: torch.device,
+    *,
+    expected_decode_type: type[Any] | None = None,
+) -> None:
+    """Assert fused draft decode metadata reuse matches a step-2 rebuild."""
+    step2_spec = replace(
+        batch_spec, seq_lens=[length + 1 for length in batch_spec.seq_lens]
+    )
+    step1 = create_common_attn_metadata(step2_spec, block_size, device)
+    step1.seq_lens.sub_(1)
+    step1 = replace(step1, seq_lens_cpu_upper_bound=step1.seq_lens.cpu())
+    reused = builder.build(common_prefix_len=0, common_attn_metadata=step1)
+    step1.seq_lens.add_(1)
+    builder.update_draft_decode_metadata(reused)
+    step2 = replace(step1, seq_lens_cpu_upper_bound=step1.seq_lens.cpu())
+    rebuilt = builder.build(common_prefix_len=0, common_attn_metadata=step2)
+
+    if expected_decode_type is not None:
+        assert isinstance(reused.decode, expected_decode_type)
+    assert type(reused.decode) is type(rebuilt.decode)
+    assert is_dataclass(reused.decode)
+    for field in fields(reused.decode):
+        value = getattr(reused.decode, field.name)
+        expected = getattr(rebuilt.decode, field.name)
+        if isinstance(value, torch.Tensor):
+            assert torch.equal(value, expected), field.name
+        else:
+            assert value == expected, field.name
+
+
 def try_get_attention_backend(
     backend: AttentionBackendEnum,
 ) -> tuple[type[AttentionMetadataBuilder], type[AttentionImplBase]]:
@@ -177,7 +212,7 @@ def registered_attention_layers(
     layer_names: list[str],
     attn_type: str = AttentionType.DECODER,
     sliding_window: int | None = None,
-) -> Iterator[None]:
+) -> Generator[None]:
     """Register stand-in `Attention` layers for builders that read the
     attention type or window from their group's layers."""
     from vllm.model_executor.layers.attention import Attention
@@ -197,15 +232,20 @@ def registered_attention_layers(
 
 
 class CheckpointingMambaLayer(MambaBase):
-    """Stand-in Mamba layer whose KV cache reserves prefill checkpoints at
-    a fixed alignment."""
+    """Stand-in Mamba layer that exports prefill checkpoints at a fixed alignment."""
 
     mamba_type = MambaAttentionBackendEnum.GDN_ATTN
 
-    def __init__(self, checkpoint_alignment: int | None):
+    def __init__(
+        self,
+        checkpoint_alignment: int | None,
+        *,
+        requires_grid: bool = False,
+    ):
         self.checkpoint_alignment = checkpoint_alignment
+        self.requires_grid_checkpoint_alignment = requires_grid
 
-    def get_kv_cache_checkpoint_alignment(self, vllm_config: VllmConfig) -> int | None:
+    def get_cache_checkpoint_alignment(self) -> int | None:
         return self.checkpoint_alignment
 
     def get_state_shape(self):
@@ -433,19 +473,20 @@ class MockMambaBuilder(BaseMambaAttentionMetadataBuilder[BaseMambaAttentionMetad
 
 
 def dense_kv_cache_tensor(
-    raw: torch.Tensor,
+    size: int,
     spec: KVCacheSpec,
     num_blocks: int,
     num_layers: int,
     layout: KVCacheLayout,
     layer_names: list[str] | None = None,
 ) -> KVCacheTensor:
-    """The `KVCacheTensor` for a dense allocation of `num_layers` layers."""
+    """The `KVCacheTensor` for a dense allocation of `size` bytes holding
+    `num_layers` layers."""
     layer_stride, block_stride, _, _, _ = compute_layout_strides(
         spec, num_blocks, num_layers, layout
     )
     return KVCacheTensor(
-        size=raw.numel(),
+        size=size,
         layers=layer_names or [str(i) for i in range(num_layers)],
         layer_stride=layer_stride,
         block_stride=block_stride,
@@ -461,7 +502,7 @@ def dense_kv_cache_views(
     kernel_block_size: int | None = None,
 ) -> list[torch.Tensor]:
     """`create_kv_cache_views` for a dense allocation of `num_layers` layers."""
-    tensor = dense_kv_cache_tensor(raw, spec, num_blocks, num_layers, layout)
+    tensor = dense_kv_cache_tensor(raw.numel(), spec, num_blocks, num_layers, layout)
     return create_kv_cache_views(
         raw,
         spec,

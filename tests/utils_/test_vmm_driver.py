@@ -230,3 +230,59 @@ def test_imex_channel_available_needs_a_channel_that_opens(monkeypatch, tmp_path
 
     (tmp_path / "channel1").touch()
     assert imex_channel_available()
+
+
+class _FakeVmmDriver:
+    pass
+
+
+def test_get_vmm_driver_uses_platform_hook(monkeypatch):
+    """`get_vmm_driver` instantiates and caches the class returned by
+    `Platform.get_vmm_driver_cls()`, and fails when the platform returns None."""
+    import vllm.platforms
+    from vllm.platforms.interface import Platform, PlatformEnum
+    from vllm.utils.vmm_driver import get_vmm_driver
+
+    class _CustomVmmPlatform(Platform):
+        _enum = PlatformEnum.OOT
+        device_name = "custom"
+        device_type = "custom"
+
+        @classmethod
+        def get_vmm_driver_cls(cls) -> str | None:
+            return f"{__name__}._FakeVmmDriver"
+
+    class _NoVmmPlatform(Platform):
+        _enum = PlatformEnum.OOT
+        device_name = "novmm"
+        device_type = "novmm"
+
+    monkeypatch.setattr(vllm.platforms, "current_platform", _CustomVmmPlatform())
+    driver = get_vmm_driver()
+    assert isinstance(driver, _FakeVmmDriver)
+    assert get_vmm_driver() is driver
+
+    monkeypatch.setattr(vllm.platforms, "current_platform", _NoVmmPlatform())
+    with pytest.raises(RuntimeError, match="VMM driver"):
+        get_vmm_driver()
+
+
+def test_extensible_tensor_accelerator_device(monkeypatch):
+    """`ExtensibleTensor` accepts the active accelerator (by None, int, str, or
+    `torch.device`) and rejects mismatched or non-accelerator devices."""
+    from vllm.utils.extensible_tensor import ExtensibleTensor
+
+    monkeypatch.setattr(
+        torch.accelerator, "current_accelerator", lambda: torch.device("hpu")
+    )
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 2)
+    monkeypatch.setattr("vllm.utils.extensible_tensor._VirtualBuffer", lambda *a: None)
+    for dev in (None, 2, "hpu", "hpu:2", torch.device("hpu:2")):
+        assert ExtensibleTensor(4096, device=dev).device == torch.device("hpu:2")
+    for bad in ("cpu", "meta", "cuda:0"):
+        with pytest.raises(ValueError, match="hpu"):
+            ExtensibleTensor(4096, device=bad)
+
+    monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: None)
+    with pytest.raises(ValueError, match="accelerator"):
+        ExtensibleTensor(4096, device="cpu")

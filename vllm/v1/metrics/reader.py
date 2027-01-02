@@ -3,7 +3,7 @@
 
 from dataclasses import dataclass
 
-from prometheus_client import REGISTRY
+from prometheus_client import REGISTRY, CollectorRegistry
 from prometheus_client import Metric as PromMetric
 from prometheus_client.samples import Sample
 
@@ -28,12 +28,19 @@ class Counter(Metric):
     value: int
 
 
+# Counters labeled with 'position', collected as one `Vector` each.
+_PER_POS_COUNTERS = (
+    "vllm:spec_decode_num_accepted_tokens_per_pos",
+    "vllm:spec_decode_num_draft_tokens_per_pos",
+)
+
+
 @dataclass
 class Vector(Metric):
     """An ordered array of integer counters.
 
-    This type - which doesn't exist in Prometheus - models one very
-    specific metric, vllm:spec_decode_num_accepted_tokens_per_pos.
+    This type - which doesn't exist in Prometheus - models the per-position
+    speculative decoding counters in `_PER_POS_COUNTERS`.
     """
 
     values: list[int]
@@ -67,7 +74,7 @@ class Histogram(Metric):
     buckets: dict[str, int]
 
 
-def get_metrics_snapshot() -> list[Metric]:
+def get_metrics_snapshot(*, registry: CollectorRegistry | None = None) -> list[Metric]:
     """An API for accessing in-memory Prometheus metrics.
 
     Example:
@@ -85,7 +92,9 @@ def get_metrics_snapshot() -> list[Metric]:
 
     """
     collected: list[Metric] = []
-    for metric in REGISTRY.collect():
+    if registry is None:
+        registry = REGISTRY
+    for metric in registry.collect():
         if not metric.name.startswith("vllm:"):
             continue
         if metric.type == "gauge":
@@ -96,13 +105,13 @@ def get_metrics_snapshot() -> list[Metric]:
                 )
         elif metric.type == "counter":
             samples = _get_samples(metric, "_total")
-            if metric.name == "vllm:spec_decode_num_accepted_tokens_per_pos":
+            if metric.name in _PER_POS_COUNTERS:
                 #
-                # Ugly vllm:num_accepted_tokens_per_pos special case.
+                # Ugly special case for the per-position counters.
                 #
-                # This metric is a vector of counters - for each spec
+                # These metrics are vectors of counters - for each spec
                 # decoding token position, we observe the number of
-                # accepted tokens using a Counter labeled with 'position'.
+                # tokens using a Counter labeled with 'position'.
                 # We convert these into a vector of integer values.
                 #
                 for labels, values in _digest_num_accepted_by_pos_samples(samples):

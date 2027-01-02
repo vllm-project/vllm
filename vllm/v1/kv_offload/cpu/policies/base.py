@@ -1,43 +1,50 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import ctypes
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+
+import msgspec
 
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 
 
-def order_request_keys(
-    key_groups: Sequence[Sequence[OffloadKey]], req_context: ReqContext
-) -> list[OffloadKey]:
-    """Return one head-to-tail order across all KV cache groups."""
-    keys = [key for group in key_groups for key in group]
-    positions = {
-        key: position
-        for key in keys
-        if (position := req_context.get_offload_key_position(key)) is not None
-    }
-    if len(positions) == len(keys):
-        keys.sort(key=positions.__getitem__)
-    return keys
-
-
-class ChunkStatus(ctypes.Structure):
+class ChunkStatus(
+    msgspec.Struct,
+    eq=False,
+    gc=False,  # type: ignore[call-arg]
+):
     """Offloading status for a single chunk of KV data.
     Holds the following information:
 
+    chunk_id - index of the first physical CPU buffer slot.
+    num_slots - physical slots owned by this key.
     ref_cnt - the current number of transfers using this chunk as a source.
         A value of -1 indicates the chunk is not yet ready to be read.
-    chunk_id - index of the physical CPU buffer slot.
+    lease_cnt - the number of leases preferring to keep the chunk resident.
+    ready_time - monotonic time at which the chunk became readable.
+    last_demand_time - monotonic time of the last demand, or ready_time
+        if there was none.
+    ever_used - whether a GPU load or a peer demanded the chunk.
+    invalidated - whether an invalidate hint dropped the chunk while it was
+        in use; lookups miss it and it is removed once its transfers complete.
+
+    One is kept per cached CPU chunk, so it is untracked by the cyclic GC:
+    keep fields free of tracked containers.
     """
 
-    _fields_ = [("ref_cnt", ctypes.c_int32), ("chunk_id", ctypes.c_int64)]
+    chunk_id: int
+    num_slots: int = 1
+    ref_cnt: int = -1
+    lease_cnt: int = 0
+    ready_time: float = 0.0
+    last_demand_time: float = 0.0
+    ever_used: bool = False
+    invalidated: bool = False
 
-    def __init__(self, chunk_id: int):
-        super().__init__()
-        # initialize chunk as "not ready" (ref_cnt = -1)
-        self.ref_cnt = -1
-        self.chunk_id = chunk_id
+    @property
+    def retained(self) -> bool:
+        """Return whether this chunk has an active retention lease."""
+        return self.lease_cnt > 0
 
     @property
     def is_ready(self) -> bool:
@@ -61,11 +68,15 @@ class CachePolicy(ABC):
 
     @abstractmethod
     def insert(
-        self, key: OffloadKey, chunk: ChunkStatus, req_context: ReqContext
+        self,
+        key: OffloadKey,
+        chunk: ChunkStatus,
+        position: int | None,
+        req_context: ReqContext,
     ) -> None:
         """Add a newly allocated chunk with the storing request's context.
 
-        For ARC: also removes from ghost lists.
+        `position` is the key's end-token position in that request, if known.
         """
 
     @abstractmethod
@@ -85,41 +96,45 @@ class CachePolicy(ABC):
     def on_request_access(
         self,
         keys: Iterable[OffloadKey],
+        positions: Mapping[OffloadKey, int],
         req_context: ReqContext,
     ) -> None:
         """Observe first accesses without allocating new chunks.
 
         Keys first observed here may not yet be resident. This hook can
         maintain prefix order during a request without committing the
-        frequency access handled by `on_request_finished`.
+        frequency access handled by `on_request_finished`. `positions` holds
+        the end-token positions the request has for these keys.
         """
         return
 
     @abstractmethod
     def on_request_finished(
         self,
-        key_groups: Sequence[Sequence[OffloadKey]],
-        insertion_only_keys: set[OffloadKey],
+        keys: Sequence[OffloadKey],
         reused_keys: set[OffloadKey],
         req_context: ReqContext,
     ) -> None:
         """Apply one request-scoped cache access in prefix order.
 
-        `key_groups` contains keys observed for each KV cache group in
-        head-to-tail order. `insertion_only_keys` and `reused_keys`
-        distinguish chunks only created by this request from ready chunks it
+        `keys` contains the keys the request observed, in head-to-tail order
+        across all KV cache groups. `reused_keys` holds the ready chunks it
         actually reused, which matters for policies such as ARC where reuse
-        changes frequency but insertion and pending observations do not.
+        changes frequency but a first store and pending observations do not.
         """
 
     @abstractmethod
     def evict(
         self, n: int, protected: set[OffloadKey]
     ) -> list[tuple[OffloadKey, ChunkStatus]] | None:
-        """Evict exactly n chunks, skipping any in protected.
+        """Evict keys owning at least n slots, skipping any in protected.
+
+        Built-in policies prefer eligible non-retained chunks, falling back
+        to eligible retained chunks if needed. Retention is optional for
+        external policies.
 
         Returns a list of (key, chunk) for the evicted chunks,
-        or None if n evictions cannot be satisfied. The operation is atomic:
+        or None if n slots cannot be reclaimed. The operation is atomic:
         if None is returned, no state changes are made.
 
         For ARC: ghost list cleanup (trimming to cache_capacity) is performed
@@ -133,8 +148,15 @@ class CachePolicy(ABC):
         Ghost lists and adaptive state are also reset.
         """
 
-    def mark_evictable(self, key: OffloadKey) -> None:
-        """Called when a chunk's ref_cnt transitions to 0."""
+    def on_retention_changed(self, key: OffloadKey, retained: bool) -> None:
+        """Called whenever a resident chunk gains its first lease or loses its last."""
+        return
+
+    def mark_evictable(self, keys: Iterable[OffloadKey]) -> None:
+        """Called when the ref_cnt of each chunk transitions to 0.
+
+        `keys` may arrive in any order. A policy that needs an order sorts them.
+        """
         return
 
     def mark_non_evictable(self, key: OffloadKey) -> None:

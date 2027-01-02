@@ -9,7 +9,11 @@ import dataclasses
 import pytest
 import torch
 
-from tests.v1.kv_connector.unit.utils import MockKVConfig, create_model_runner_output
+from tests.v1.kv_connector.unit.utils import (
+    MockKVConfig,
+    MockKVConnector,
+    create_model_runner_output,
+)
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
@@ -35,9 +39,11 @@ def _replay_scheduler(
     *,
     long_prefill_token_threshold: int = 0,
     use_kv_connector: MockKVConfig | str | None = None,
+    rebuilt_state_window: int | None = None,
 ) -> Scheduler:
     """A hybrid layout: one prefix-cacheable full-attention group and one
-    replayed sliding-window group."""
+    replayed sliding-window group, plus optionally a state group the replay
+    rebuilds (as DeepSeek-V4's compressor states)."""
     base = create_scheduler(
         block_size=BLOCK_SIZE,
         enable_prefix_caching=True,
@@ -48,6 +54,8 @@ def _replay_scheduler(
     kv_cache_config = KVCacheConfig(
         num_blocks=10000,
         kv_cache_tensors=[],
+        # The float32 and bfloat16 caches make planning require zeroing.
+        needs_kv_cache_zeroing=True,
         kv_cache_groups=[
             new_kv_cache_group(
                 ["full"],
@@ -73,11 +81,27 @@ def _replay_scheduler(
             ),
         ],
     )
+    if rebuilt_state_window is not None:
+        kv_cache_config.kv_cache_groups.append(
+            new_kv_cache_group(
+                ["state"],
+                SlidingWindowManager.layer_config(
+                    MLAAttentionSpec(
+                        block_size=BLOCK_SIZE,
+                        num_kv_heads=1,
+                        head_size=64,
+                        dtype=torch.float32,
+                    ),
+                    sliding_window=rebuilt_state_window,
+                    rebuilt_by_replay=True,
+                ),
+            )
+        )
     scheduler = Scheduler(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
         block_size=BLOCK_SIZE,
-        log_stats=True,
+        collect_stats=True,
         structured_output_manager=StructuredOutputManager(vllm_config),
     )
     assert scheduler.prefix_replay_tokens == WINDOW
@@ -136,24 +160,91 @@ def test_hit_replays_window_without_reallocating():
         out.num_scheduled_tokens[second.request_id] == NUM_PROMPT_TOKENS - replay_start
     )
 
-    first_blocks = manager.get_blocks(first.request_id).blocks
-    second_blocks = manager.get_blocks(second.request_id).blocks
+    first_blocks = manager.get_block_ids(first.request_id)
+    second_blocks = manager.get_block_ids(second.request_id)
     # The full-attention hit is shared (replayed tokens included); only the
     # tail block is new.
     num_hit_blocks = HIT_TOKENS // BLOCK_SIZE
     assert second_blocks[FULL][:num_hit_blocks] == first_blocks[FULL][:num_hit_blocks]
-    assert all(b.ref_cnt == 2 for b in second_blocks[FULL][:num_hit_blocks])
+    assert all(
+        manager.get_block_ref_count(b) == 2
+        for b in second_blocks[FULL][:num_hit_blocks]
+    )
     assert len(second_blocks[FULL]) == num_hit_blocks + 1
     # The window group never hits: blocks below the window are null, the
     # window (replayed and new tokens) gets fresh blocks.
     num_skipped_blocks = (HIT_TOKENS - WINDOW + 1) // BLOCK_SIZE
-    assert all(b.is_null for b in second_blocks[SWA][:num_skipped_blocks])
+    assert not any(second_blocks[SWA][:num_skipped_blocks])
     num_window_blocks = len(second_blocks[SWA]) - num_skipped_blocks
     assert num_window_blocks == -(-NUM_PROMPT_TOKENS // BLOCK_SIZE) - num_skipped_blocks
-    assert not any(b.is_null for b in second_blocks[SWA][num_skipped_blocks:])
+    assert all(second_blocks[SWA][num_skipped_blocks:])
 
     scheduler.update_from_output(out, _step_output(out, [first, second]))
     assert second.num_computed_tokens == NUM_PROMPT_TOKENS
+
+
+@pytest.mark.parametrize("via_connector", [False, True])
+def test_throttle_defers_prefix_replay(via_connector):
+    """A one-token cache-hit tail still needs prefill when its window replays."""
+    scheduler = _replay_scheduler(
+        use_kv_connector=MockKVConfig() if via_connector else None
+    )
+    first, second = create_requests(
+        num_requests=2,
+        num_tokens=HIT_TOKENS + 1,
+        same_prompt=not via_connector,
+        block_size=BLOCK_SIZE,
+    )
+    _prefill(scheduler, first)
+    if via_connector:
+        assert isinstance(scheduler.connector, MockKVConnector)
+        scheduler.connector.config = dataclasses.replace(
+            scheduler.connector.config, matched_tokens=HIT_TOKENS
+        )
+    scheduler.add_request(second)
+
+    for _ in range(2):
+        out = scheduler.schedule(throttle_prefills=True)
+        assert out.num_scheduled_tokens == {first.request_id: 1}
+        assert second.num_computed_tokens == 0
+        assert second.replay_start == 0
+        scheduler.update_from_output(out, _step_output(out, [first]))
+
+    out = scheduler.schedule()
+    assert out.num_scheduled_tokens == {
+        first.request_id: 1,
+        second.request_id: WINDOW + 1,
+    }
+    new_req = _new_req_data(out, second)
+    assert new_req.num_computed_tokens == HIT_TOKENS - WINDOW
+    assert new_req.replay_start == HIT_TOKENS - WINDOW
+
+
+def test_state_rebuilt_by_replay_is_not_prefix_cached():
+    """A state group rebuilt by the SWA replay neither hits nor adds a second
+    replay window; the hit still replays the SWA window once."""
+    state_window = 8
+    scheduler = _replay_scheduler(rebuilt_state_window=state_window)
+    state_group = scheduler.kv_cache_config.kv_cache_groups[2]
+    assert not state_group.prefix_cacheable
+    assert state_group.prefix_replay_tokens == 0
+    assert scheduler.prefix_replay_tokens == WINDOW
+
+    first, second = create_requests(
+        num_requests=2,
+        num_tokens=NUM_PROMPT_TOKENS,
+        same_prompt=True,
+        block_size=BLOCK_SIZE,
+    )
+    _prefill(scheduler, first)
+    scheduler.add_request(second)
+    out = scheduler.schedule()
+
+    assert _new_req_data(out, second).replay_start == HIT_TOKENS - WINDOW
+    first_state = scheduler.kv_cache_manager.get_block_ids(first.request_id)[2]
+    second_state = scheduler.kv_cache_manager.get_block_ids(second.request_id)[2]
+    live = set(second_state) - {0}
+    assert live and live.isdisjoint(first_state)
 
 
 def test_replay_only_chunks_make_progress():
@@ -174,7 +265,7 @@ def test_replay_only_chunks_make_progress():
     scheduler.add_request(second)
 
     def full_blocks():
-        return scheduler.kv_cache_manager.get_blocks(second.request_id).blocks[FULL]
+        return scheduler.kv_cache_manager.get_block_ids(second.request_id)[FULL]
 
     scheduled: list[int] = []
     while second.num_computed_tokens < NUM_PROMPT_TOKENS:
@@ -242,9 +333,8 @@ def test_remote_kv_hit_is_taken_in_whole_blocks():
     hit = 3 * BLOCK_SIZE
     assert new_req.replay_start == hit - WINDOW
     assert new_req.num_computed_tokens == hit - WINDOW
-    swa_manager = scheduler.kv_cache_manager.coordinator.single_type_managers[SWA]
-    swa_blocks = scheduler.kv_cache_manager.get_blocks(request.request_id).blocks[SWA]
-    assert swa_blocks[new_req.replay_start // BLOCK_SIZE] is not swa_manager._null_block
+    swa_blocks = scheduler.kv_cache_manager.get_block_ids(request.request_id)[SWA]
+    assert swa_blocks[new_req.replay_start // BLOCK_SIZE] != 0
 
 
 @pytest.mark.parametrize("is_async", [False, True])
@@ -259,7 +349,10 @@ def test_kv_load_carrying_window_does_not_replay(is_async, matched):
     request = create_requests(
         num_requests=1, num_tokens=NUM_PROMPT_TOKENS, block_size=BLOCK_SIZE
     )[0]
-    scheduler.connector.get_loaded_kv_cache_group_ids = lambda request: (FULL, SWA)
+    assert scheduler.connector is not None
+    scheduler.connector.get_loaded_kv_cache_group_ids = (  # type: ignore[method-assign]
+        lambda request: (FULL, SWA)
+    )
     scheduler.add_request(request)
     out = scheduler.schedule()
     if is_async:
@@ -274,15 +367,19 @@ def test_kv_load_carrying_window_does_not_replay(is_async, matched):
     assert out.num_scheduled_tokens[request.request_id] == NUM_PROMPT_TOKENS - matched
 
 
-def test_decode_bench_fill_does_not_replay():
+@pytest.mark.parametrize("throttle_prefills", [False, True])
+def test_decode_bench_fill_does_not_replay(throttle_prefills):
     """DecodeBenchConnector fills every group like a P/D transfer, so a filled
     request starts with a one-token decode step, not a replay."""
     scheduler = _replay_scheduler(use_kv_connector="DecodeBenchConnector")
-    request = create_requests(
-        num_requests=1, num_tokens=NUM_PROMPT_TOKENS, block_size=BLOCK_SIZE
-    )[0]
-    scheduler.add_request(request)
+    first, request = create_requests(
+        num_requests=2, num_tokens=NUM_PROMPT_TOKENS, block_size=BLOCK_SIZE
+    )
+    scheduler.add_request(first)
     out = scheduler.schedule()
+    scheduler.update_from_output(out, _step_output(out, [first]))
+    scheduler.add_request(request)
+    out = scheduler.schedule(throttle_prefills=throttle_prefills)
     assert _new_req_data(out, request).replay_start == 0
     assert out.num_scheduled_tokens[request.request_id] == 1
 
@@ -321,6 +418,24 @@ def test_hit_no_longer_than_window_is_ignored(via_connector):
     assert out.num_scheduled_tokens[request.request_id] == NUM_PROMPT_TOKENS
 
 
+@pytest.mark.parametrize("num_tokens", [WINDOW + 8, NUM_PROMPT_TOKENS, HIT_TOKENS + 1])
+def test_waiting_prefill_estimate_counts_replay(num_tokens: int):
+    """The backlog estimate of a waiting request with a prefix hit matches what
+    the scheduler then runs: a hit no longer than the window is ignored, a
+    longer one replays its last window, even when only one token is uncached."""
+    scheduler = _replay_scheduler()
+    first, request = create_requests(
+        num_requests=2, num_tokens=num_tokens, same_prompt=True, block_size=BLOCK_SIZE
+    )
+    _prefill(scheduler, first)
+    scheduler.add_request(request)
+
+    estimate = scheduler.prefill_estimator.num_prefill_tokens(request)
+    out = scheduler.schedule()
+    assert estimate == out.num_scheduled_tokens[request.request_id]
+    assert estimate > num_tokens % BLOCK_SIZE
+
+
 @pytest.mark.parametrize("is_async", [True, False])
 @pytest.mark.parametrize("loads_window", [True, False])
 def test_kv_load_zeroing_respects_loaded_groups(is_async, loads_window):
@@ -328,15 +443,19 @@ def test_kv_load_zeroing_respects_loaded_groups(is_async, loads_window):
     the non-cacheable window; stores leave it to be initialized locally."""
     local = 5 * BLOCK_SIZE
     scheduler = _replay_scheduler(use_kv_connector=MockKVConfig())
+    connector = scheduler.connector
+    assert isinstance(connector, MockKVConnector)
     if loads_window:
-        scheduler.connector.get_loaded_kv_cache_group_ids = lambda request: (FULL, SWA)
+        connector.get_loaded_kv_cache_group_ids = (  # type: ignore[method-assign]
+            lambda request: (FULL, SWA)
+        )
     assert scheduler.needs_kv_cache_zeroing
     first = create_requests(
         num_requests=1, num_tokens=local, same_prompt=True, block_size=BLOCK_SIZE
     )[0]
     _prefill(scheduler, first)
-    scheduler.connector.config = dataclasses.replace(
-        scheduler.connector.config,
+    connector.config = dataclasses.replace(
+        connector.config,
         matched_tokens=NUM_PROMPT_TOKENS - 1 - local,
         is_async=is_async,
     )
@@ -352,18 +471,13 @@ def test_kv_load_zeroing_respects_loaded_groups(is_async, loads_window):
 
     manager = scheduler.kv_cache_manager
     hit_ids = {
-        b.block_id for g in manager.get_blocks(first.request_id).blocks for b in g
+        bid for group in manager.get_block_ids(first.request_id) for bid in group
     }
-    swa_blocks = manager.get_blocks(request.request_id).blocks[SWA]
-    assert any(
-        not b.is_null and b.block_id not in hit_ids
-        for b in swa_blocks[: local // BLOCK_SIZE]
-    )
+    swa_blocks = manager.get_block_ids(request.request_id)[SWA]
+    assert any(bid and bid not in hit_ids for bid in swa_blocks[: local // BLOCK_SIZE])
     zeroed = set(out.new_block_ids_to_zero or ())
-    for group_id, blocks in enumerate(manager.get_blocks(request.request_id).blocks):
-        new_ids = {
-            b.block_id for b in blocks if not b.is_null and b.block_id not in hit_ids
-        }
+    for group_id, blocks in enumerate(manager.get_block_ids(request.request_id)):
+        new_ids = set(blocks) - hit_ids - {0}
         assert new_ids
         if is_async and (group_id == FULL or loads_window):
             assert not new_ids & zeroed

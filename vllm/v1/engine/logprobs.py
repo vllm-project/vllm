@@ -2,12 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
-from collections.abc import Iterable
 from dataclasses import dataclass
 
 import numpy as np
 
-from vllm.logger import init_logger
 from vllm.logprobs import (
     FlatLogprobs,
     PromptLogprobs,
@@ -17,13 +15,13 @@ from vllm.logprobs import (
     create_sample_logprobs,
 )
 from vllm.tokenizers.detokenizer_utils import (
+    INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET,
     TokenizerLike,
     convert_ids_list_to_tokens,
+    get_leading_space_marker,
 )
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors
-
-logger = init_logger(__name__)
 
 NONES = itertools.repeat(None)
 
@@ -42,6 +40,13 @@ class LogprobsProcessor:
     num_prompt_logprobs: int | None
     # [num_scored_rows, num_token_ids], set once on the final prefill chunk.
     prompt_token_id_logprobs: np.ndarray | None = None
+    # False keeps sample logprobs without decoded token strings.
+    detokenize_sample_logprobs: bool = True
+    # The ids before the output text starts, all decoding to no text, or None
+    # once it has started. decode() drops the leading space of the token that
+    # starts the text, so that token's restored space is not in the text.
+    text_start_ids: list[int] | None = None
+    skip_special_tokens: bool = True
 
     @classmethod
     def from_new_request(
@@ -59,6 +64,17 @@ class LogprobsProcessor:
             # Positions up to prompt_logprob_start are not scored.
             for _ in range(sampling_params.prompt_logprob_start or 0):
                 prompt_logprobs.append(None)
+        text_start_ids = None
+        skip = sampling_params.skip_special_tokens
+        if (
+            num_logprobs is not None
+            and sampling_params._detokenize_logprobs
+            and tokenizer is not None
+            and get_leading_space_marker(tokenizer) is not None
+        ):
+            text_start_ids = cls._prompt_ids_without_text(
+                tokenizer, request.prompt_token_ids, skip
+            )
         return cls(
             tokenizer=tokenizer,
             cumulative_logprob=(None if num_logprobs is None else 0.0),
@@ -70,7 +86,29 @@ class LogprobsProcessor:
             prompt_logprobs=prompt_logprobs,
             num_prompt_logprobs=num_prompt_logprobs,
             num_logprobs=num_logprobs,
+            detokenize_sample_logprobs=sampling_params._detokenize_logprobs,
+            text_start_ids=text_start_ids,
+            skip_special_tokens=skip,
         )
+
+    @staticmethod
+    def _prompt_ids_without_text(
+        tokenizer: TokenizerLike,
+        prompt_token_ids: list[int] | None,
+        skip_special_tokens: bool,
+    ) -> list[int] | None:
+        """The prompt's ids if they decode to no text, so that the output text
+        starts at the first sampled token, else None."""
+        # Prompt embeds have no ids, and their output text starts from scratch.
+        ids = [] if prompt_token_ids is None else prompt_token_ids
+        # The last few ids settle almost every prompt. Lone "▁" ids decode to
+        # no text alone but to spaces together, so the whole prompt decides.
+        if any(
+            tokenizer.decode([token_id], skip_special_tokens=skip_special_tokens)
+            for token_id in reversed(ids[-INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET:])
+        ) or tokenizer.decode(ids, skip_special_tokens=skip_special_tokens):
+            return None
+        return list(ids)
 
     def _update_sample_logprobs(self, logprobs_lists: LogprobsLists) -> None:
         """Update with sample logprobs from EngineCore.
@@ -86,42 +124,18 @@ class LogprobsProcessor:
         assert self.logprobs is not None
         assert self.cumulative_logprob is not None
 
-        token_ids_lst, logprobs_lst, ranks_lst, _ = logprobs_lists
-
-        for rank_np, logprobs_np, token_ids_np in zip(
-            ranks_lst, logprobs_lst, token_ids_lst
-        ):
-            rank = rank_np.tolist()
-            logprobs = logprobs_np.tolist()
-            token_ids = token_ids_np.tolist()
-            # Detokenize (non-incrementally).
-            decoded_tokens: list[str] | Iterable[None]
-            if self.tokenizer is None:
-                decoded_tokens = NONES
-            else:
-                decoded_tokens_list = convert_ids_list_to_tokens(
-                    self.tokenizer, token_ids
-                )
-                context_token_ids = self._get_sampled_context_ids(self.logprobs)
-                decoded_tokens = self._verify_tokens(
-                    decoded_tokens_list=decoded_tokens_list,
-                    tokens=token_ids,
-                    context_token_ids=context_token_ids,
-                )
-
-            # Sampler puts the sampled logprob in first.
-            sampled_token_logprob = logprobs[0]
+        token_ids, logprobs, ranks, _ = logprobs_lists
+        # Sampler puts the sampled logprob in first.
+        for sampled_token_logprob in logprobs[:, 0].tolist():
             self.cumulative_logprob += sampled_token_logprob
-
-            # Update with the Logprob container for this pos.
-            append_logprobs_for_next_position(
-                self.logprobs,
-                token_ids,
-                logprobs,
-                decoded_tokens,
-                rank,
-                self.num_logprobs,
-            )
+        self._append_rows(
+            self.logprobs,
+            self.num_logprobs,
+            token_ids,
+            logprobs,
+            ranks,
+            self.detokenize_sample_logprobs,
+        )
 
     def _update_prompt_logprobs(
         self,
@@ -139,56 +153,104 @@ class LogprobsProcessor:
         assert self.prompt_logprobs is not None
 
         token_ids, logprobs, ranks, *_ = prompt_logprobs_tensors
-
-        # Recover shapes.
-        num_prompt_tokens, num_logprobs = logprobs.shape
-
-        # Detokenize non-incrementally.
-        # Output is flat: [num_tok, num_lps] -> [num_tok * num_lps]
-        all_decoded_tokens: list[str] | None = (
-            None
-            if self.tokenizer is None
-            else convert_ids_list_to_tokens(
-                self.tokenizer, token_ids.flatten().tolist()
-            )
+        self._append_rows(
+            self.prompt_logprobs,
+            self.num_prompt_logprobs,
+            token_ids.numpy(),
+            logprobs.numpy(),
+            ranks.numpy(),
+            detokenize=True,
         )
 
-        # Pythonize the torch tensors.
-        prompt_token_ranks = ranks.tolist()
-        prompt_logprobs = logprobs.tolist()
-        token_ids_list = token_ids.tolist()
-
-        # Make Logprob for each position.
-        for pos in range(num_prompt_tokens):
-            # Handle flattening and UTF-8 correction per position
-            offset = pos * num_logprobs
-            offset_end = offset + num_logprobs
-
-            decoded_tokens_for_pos: list[str] | Iterable[None]
-            if all_decoded_tokens is None:
-                decoded_tokens_for_pos = NONES
-            else:
-                # Extract decoded tokens for this position
-                decoded_tokens_slice = all_decoded_tokens[offset:offset_end]
-                # Context: preceding prompt tokens accumulated in
-                # self.prompt_logprobs from previous loop iterations.
-                context_token_ids = self._get_sampled_context_ids(self.prompt_logprobs)
-                # Apply UTF-8 correction within this position's token boundaries
-                decoded_tokens_for_pos = self._verify_tokens(
-                    decoded_tokens_list=decoded_tokens_slice,
-                    tokens=token_ids_list[pos],
-                    context_token_ids=context_token_ids,
-                )
-
-            # Update with the Logprob container for this pos.
+    def _append_rows(
+        self,
+        container: SampleLogprobs | PromptLogprobs,
+        num_logprobs: int,
+        token_ids: np.ndarray,
+        logprobs: np.ndarray,
+        ranks: np.ndarray,
+        detokenize: bool,
+    ) -> None:
+        """Appends `[n, S]` engine rows, cut to the requested width, with the
+        `[n]` ranks of their sampled tokens."""
+        width = token_ids.shape[1] if num_logprobs == -1 else num_logprobs + 1
+        token_ids, logprobs = token_ids[:, :width], logprobs[:, :width]
+        decoded = (
+            self._decode_rows(token_ids, container)
+            if detokenize and self.tokenizer is not None
+            else None
+        )
+        if isinstance(container, FlatLogprobs):
+            container.append_rows(token_ids, logprobs, ranks, decoded)
+            return
+        for i, (row_ids, row_logprobs, rank) in enumerate(
+            zip(token_ids.tolist(), logprobs.tolist(), ranks.tolist())
+        ):
             append_logprobs_for_next_position(
-                self.prompt_logprobs,
-                token_ids_list[pos],
-                prompt_logprobs[pos],
-                decoded_tokens_for_pos,
-                prompt_token_ranks[pos],
-                self.num_prompt_logprobs,
+                container,
+                row_ids,
+                row_logprobs,
+                NONES if decoded is None else decoded[i * width : (i + 1) * width],
+                rank,
+                num_logprobs,
             )
+
+    def _decode_rows(
+        self,
+        token_ids: np.ndarray,
+        logprobs_source: SampleLogprobs | PromptLogprobs,
+    ) -> list[str]:
+        """The decoded tokens of `[n, S]` rows about to be appended to
+        `logprobs_source`, flattened. Rows with a byte-fallback piece are
+        corrected using the tokens of the positions before them: the
+        source's last positions and this batch's earlier rows."""
+        assert self.tokenizer is not None
+        width = token_ids.shape[1]
+        decoded = convert_ids_list_to_tokens(self.tokenizer, token_ids.ravel().tolist())
+        for row in sorted(
+            {i // width for i, t in enumerate(decoded) if t.endswith("�")}
+        ):
+            in_batch = token_ids[max(0, row - 4) : row, 0].tolist()
+            context = (
+                self._get_sampled_context_ids(logprobs_source, 4 - len(in_batch))
+                + in_batch
+            )
+            begin, end = row * width, (row + 1) * width
+            decoded[begin:end] = self._verify_tokens(
+                decoded_tokens_list=decoded[begin:end],
+                tokens=token_ids[row].tolist(),
+                context_token_ids=context,
+            )
+        if self.text_start_ids is not None and logprobs_source is self.logprobs:
+            self._decode_text_start(token_ids, decoded)
+        return decoded
+
+    def _decode_text_start(self, token_ids: np.ndarray, decoded: list[str]) -> None:
+        """Replace each sampled token's string with the text it adds, until the
+        output text starts. Every slot of the row that holds the sampled id
+        changes, because the top-k can repeat it."""
+        assert self.tokenizer is not None and self.text_start_ids is not None
+        width = token_ids.shape[1]
+        for row, row_ids in enumerate(token_ids.tolist()):
+            sampled = row_ids[0]
+            text = self.tokenizer.decode(
+                self.text_start_ids + [sampled],
+                skip_special_tokens=self.skip_special_tokens,
+            )
+            if not text and not decoded[row * width].isspace():
+                # A skipped special token adds no text and keeps its spelling.
+                # decode() drops it, so it is not kept as context either.
+                continue
+            # A byte-fallback piece was already corrected from its context.
+            if not text.endswith("�"):
+                for col, token_id in enumerate(row_ids):
+                    if token_id == sampled:
+                        decoded[row * width + col] = text
+            if text:
+                self.text_start_ids = None
+                return
+            # A lone "▁" adds no text either: decode() strips its space here.
+            self.text_start_ids.append(sampled)
 
     def pop_prompt_logprobs(self) -> PromptLogprobs | None:
         """Pop and return all request prompt logprobs.
@@ -244,11 +306,7 @@ class LogprobsProcessor:
 
         # Efficient path for FlatLogprobs: access token_ids directly.
         if isinstance(logprobs_source, FlatLogprobs):
-            return [
-                logprobs_source.token_ids[logprobs_source.start_indices[i]]
-                for i in range(start, n)
-                if logprobs_source.start_indices[i] < logprobs_source.end_indices[i]
-            ]
+            return logprobs_source.first_token_ids(start, n)
 
         # list[dict] path
         result: list[int] = []
@@ -359,9 +417,19 @@ class LogprobsProcessor:
 
         return decoded_tokens_list
 
-    def update_from_output(self, output: EngineCoreOutput) -> None:
-        if output.new_logprobs is not None:
-            self._update_sample_logprobs(output.new_logprobs)
+    def update_from_output(
+        self,
+        output: EngineCoreOutput,
+        packed_logprobs: LogprobsLists | None = None,
+        output_idx: int = 0,
+    ) -> None:
+        if packed_logprobs is not None and self.num_logprobs is not None:
+            sample_logprobs = packed_logprobs.slice_request(output_idx)
+            num_tokens = len(output.new_token_ids)
+            if len(sample_logprobs.logprobs) > num_tokens:
+                # Drop the rows of tokens trimmed at a stop string.
+                sample_logprobs = sample_logprobs.slice_request(0, num_tokens)
+            self._update_sample_logprobs(sample_logprobs)
         if output.new_prompt_logprobs_tensors is not None:
             self._update_prompt_logprobs(output.new_prompt_logprobs_tensors)
         if output.prompt_token_id_logprobs is not None:

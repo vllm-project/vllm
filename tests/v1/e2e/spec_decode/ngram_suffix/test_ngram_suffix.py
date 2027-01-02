@@ -46,7 +46,6 @@ def test_ngram_and_suffix_correctness(
         model_name,
         block_size=None,
         # Keep LLM defaults; VllmRunner only provides lifecycle cleanup here.
-        trust_remote_code=False,
         enable_chunked_prefill=None,
         speculative_config=speculative_config,
         max_model_len=4096,
@@ -71,7 +70,6 @@ def test_ngram_gpu_default_with_async_scheduling(
     with vllm_runner(
         qwen3_model,
         block_size=None,
-        trust_remote_code=False,
         speculative_config={
             "method": "ngram_gpu",
             "prompt_lookup_max": 3,
@@ -105,7 +103,6 @@ def test_suffix_cross_request_acceptance(
     with vllm_runner(
         model_name,
         block_size=None,
-        trust_remote_code=False,
         speculative_config={"method": "suffix", "num_speculative_tokens": k},
         max_model_len=1024,
         disable_log_stats=False,
@@ -132,6 +129,37 @@ def test_suffix_cross_request_acceptance(
     summary = f"accepted per draft: first={first:.2f}, second={second:.2f}"
     # Without the corpus, the repeated pass stays close to the first.
     assert second > 2 * first, summary
+
+
+@single_gpu_only
+def test_unmatched_lookup_counts_only_accepted_slots(model_name: str, vllm_runner):
+    """Slots a lookup cannot fill repeat the last token: a context shorter than
+    `prompt_lookup_min` never matches, so a slot counts as a draft token only when
+    verification accepts it, as it does here because the text repeats one token."""
+    with vllm_runner(
+        model_name,
+        block_size=None,
+        speculative_config={
+            "method": "ngram",
+            "prompt_lookup_min": 64,
+            "prompt_lookup_max": 64,
+            "num_speculative_tokens": 3,
+        },
+        max_model_len=1024,
+        disable_log_stats=False,
+        enable_chunked_prefill=None,
+        compilation_config=CompilationConfig(),
+    ) as spec_runner:
+        spec_runner.llm.generate(
+            " a" * 32, SamplingParams(temperature=0, max_tokens=16, ignore_eos=True)
+        )
+        metrics = spec_runner.llm.get_metrics()
+
+    counts = {
+        name: get_spec_decode_metric_value(metrics, f"vllm:spec_decode_num_{name}")
+        for name in ("draft_tokens", "accepted_tokens")
+    }
+    assert counts["draft_tokens"] == counts["accepted_tokens"] > 0, counts
 
 
 @single_gpu_only
@@ -206,3 +234,75 @@ def test_ngram_verification_applies_logit_bias_and_min_p(
         unfiltered, _ = generate(prompts, SamplingParams(**stochastic))
         num_unfiltered_below = num_below_min_p(unfiltered)
         assert num_unfiltered_below > 0
+
+
+@single_gpu_only
+def test_synthetic_rejection_keeps_only_top_p_token(
+    model_name: str,
+    vllm_runner,
+):
+    """Synthetic acceptance rejects drafts without looking at the target. The
+    prompt repeats one token and logit_bias makes it the one token top_p keeps,
+    so every n-gram draft is that token and rejecting it empties the residual.
+    The recovered token is drawn from the target, so it is that token too."""
+    with vllm_runner(
+        model_name,
+        speculative_config={
+            "method": "ngram",
+            "prompt_lookup_max": 5,
+            "prompt_lookup_min": 2,
+            "num_speculative_tokens": 3,
+            "rejection_sample_method": "synthetic",
+            # Reject every draft, so every step resamples from the residual.
+            "synthetic_acceptance_length": 1.0,
+        },
+        max_model_len=2048,
+        enforce_eager=True,
+        disable_log_stats=False,
+    ) as runner:
+        llm = runner.llm
+        [token] = llm.get_tokenizer().encode(" fox", add_special_tokens=False)
+        params = SamplingParams(
+            temperature=1.0,
+            top_p=1e-6,
+            logit_bias={token: 100},
+            max_tokens=64,
+            ignore_eos=True,
+        )
+
+        def metric(name: str) -> float:
+            return get_spec_decode_metric_value(llm.get_metrics(), name)
+
+        [output] = llm.generate({"prompt_token_ids": [token] * 32}, params)
+        num_drafts = metric("vllm:spec_decode_num_draft_tokens")
+        num_accepted = metric("vllm:spec_decode_num_accepted_tokens")
+    assert num_drafts > 0
+    assert num_accepted == 0
+    assert list(output.outputs[0].token_ids) == [token] * 64
+
+
+@single_gpu_only
+def test_ngram_metrics_survive_frontend_stop(vllm_runner):
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        max_model_len=64,
+        enforce_eager=True,
+        speculative_config={
+            "method": "ngram",
+            "prompt_lookup_min": 1,
+            "prompt_lookup_max": 3,
+            "num_speculative_tokens": 3,
+        },
+        per_request_spec_decode_metrics="detailed",
+    ) as runner:
+        [x] = runner.llm.get_tokenizer().encode("x", add_special_tokens=False)
+        # Force the target to accept each n-gram. Only the frontend recognizes
+        # the text stop after prefill and two verification outputs (1+4+4).
+        params = SamplingParams(
+            temperature=0, stop="x" * 9, allowed_token_ids=[x], max_tokens=16
+        )
+        [result] = runner.llm.generate({"prompt_token_ids": [x] * 12}, params)
+        [output] = result.outputs
+        assert output.stop_reason == "x" * 9
+        assert output.spec_decode_metrics is not None
+        assert output.spec_decode_metrics.per_step_accepted == [3, 3]

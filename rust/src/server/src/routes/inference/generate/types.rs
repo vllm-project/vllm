@@ -7,8 +7,7 @@ use llm_multimodal::MediaContentPart;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use serde_with::DefaultOnNull;
-use validator::Validate;
-use vllm_engine_core_client::protocol::output::StopReason;
+use vllm_engine_core_client::protocol::output::{AuxObject, StopReason};
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_llm::WeightVersionSpan;
 use vllm_text::SamplingParams;
@@ -18,7 +17,7 @@ use crate::routes::openai::utils::metrics::{
     SpeculativeDecodingMetrics, StreamingSpeculativeDecodingMetrics,
 };
 use crate::routes::openai::utils::types::{
-    ChatLogProbs, Normalizable, StreamOptions, StringOrArray, Usage,
+    ChatLogProbs, PromptLogprobs, StreamOptions, StringOrArray, Usage,
 };
 
 /// Sampling parameters for the token-in/token-out generate API.
@@ -51,6 +50,9 @@ pub struct GenerateSamplingParams {
     /// Decode token IDs to replay instead of sampling, gated by
     /// `--enable-trace-replay` in Python. Not supported.
     pub trace_decode_token_ids: Option<Vec<u32>>,
+    /// Auxiliary collection bounds are not supported by this frontend yet.
+    pub aux_output_start: Option<usize>,
+    pub aux_output_end: Option<usize>,
     /// The supported sampling parameters, lowered to the engine.
     #[serde(flatten)]
     pub inner: SamplingParams,
@@ -59,7 +61,7 @@ pub struct GenerateSamplingParams {
 /// vLLM-compatible request type for the token-in/token-out generate API.
 #[serde_with::skip_serializing_none]
 #[serde_with::serde_as]
-#[derive(Debug, Clone, Deserialize, Serialize, Validate)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GenerateRequest {
     pub request_id: Option<String>,
     pub model: Option<String>,
@@ -74,7 +76,9 @@ pub struct GenerateRequest {
     pub priority: i32,
     pub kv_transfer_params: Option<HashMap<String, Value>>,
     pub ec_transfer_params: Option<HashMap<String, Value>>,
-    /// Raw multimodal input; server resolves media. Mutually exclusive with `features`.
+    /// Raw multimodal input; server resolves media and expands its
+    /// placeholders. With `features`, these placeholders must follow the last
+    /// `features` range, which is left as is.
     pub content_parts: Option<Vec<MediaContentPart>>,
     /// Multimodal items already preprocessed by render, aligned with the
     /// expanded placeholders in `token_ids`.
@@ -91,8 +95,6 @@ pub struct GenerateRequest {
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
-
-impl Normalizable for GenerateRequest {}
 
 /// Response level of the generate API, mirroring Python's `OutputMode`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -138,6 +140,9 @@ pub(super) struct GenerateResponseChoice {
     pub routed_experts: Option<String>,
     pub sampling_mask: Option<Vec<Vec<u32>>>,
     pub weight_versions: Option<Vec<WeightVersionSpan>>,
+    /// Listing of the auxiliary outputs in the object store, set when the
+    /// engine writes them there.
+    pub aux_objects: Option<Vec<AuxObject>>,
 }
 
 /// Mirrors the Python vLLM `GenerateResponseStreamChoice` class.
@@ -157,6 +162,9 @@ pub(super) struct GenerateResponseStreamChoice {
     pub sampling_mask: Option<Vec<Vec<u32>>>,
     /// Set on the final chunk only; covers the whole output.
     pub weight_versions: Option<Vec<WeightVersionSpan>>,
+    /// Listing of the auxiliary outputs in the object store, set on the final
+    /// chunk when the engine writes them there.
+    pub aux_objects: Option<Vec<AuxObject>>,
 }
 
 /// Mirrors the Python vLLM `GenerateStreamResponse` class.
@@ -170,6 +178,7 @@ pub(super) struct GenerateStreamResponse {
     pub usage: Option<Usage>,
     pub prompt_token_ids: Option<Vec<u32>>,
     pub mm_placeholders: Option<MultiModalPlaceholders>,
+    pub mm_hashes: Option<MultiModalHashes>,
     pub metrics: Option<PerRequestMetrics<StreamingSpeculativeDecodingMetrics>>,
 }
 
@@ -184,11 +193,12 @@ pub(super) struct GenerateResponse {
     pub usage: Usage,
     pub output_mode: GenerateOutputMode,
     pub choices: Vec<GenerateResponseChoice>,
-    pub prompt_logprobs: Option<Vec<Option<HashMap<u32, GenerateLogprob>>>>,
+    pub prompt_logprobs: Option<PromptLogprobs>,
     /// Base64 `.npy` float32 array, as Python `numpy2base64` encodes it.
     pub prompt_token_id_logprobs: Option<String>,
     pub prompt_token_ids: Option<Vec<u32>>,
     pub mm_placeholders: Option<MultiModalPlaceholders>,
+    pub mm_hashes: Option<MultiModalHashes>,
     pub kv_transfer_params: Option<Value>,
     pub ec_transfer_params: Option<Value>,
     pub metrics: Option<PerRequestMetrics<SpeculativeDecodingMetrics>>,
@@ -200,6 +210,17 @@ pub(super) struct PerRequestMetrics<T> {
 }
 
 pub(super) type MultiModalPlaceholders = HashMap<String, Vec<PlaceholderRangeInfo>>;
+
+/// Per-modality processor cache keys, parallel to [`MultiModalPlaceholders`].
+pub(super) type MultiModalHashes = HashMap<String, Vec<String>>;
+
+/// The multimodal prompt layout a response echoes back, so a caller can send
+/// the items again as `features` without `kwargs_data`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct MmResponseInfo {
+    pub mm_placeholders: MultiModalPlaceholders,
+    pub mm_hashes: MultiModalHashes,
+}
 
 /// Mirrors the Python vLLM `PlaceholderRangeInfo` class.
 #[serde_with::skip_serializing_none]
@@ -225,7 +246,7 @@ pub(super) struct GenerateLogProbs {
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct GenerateLogProbsContent {
     pub token_id: u32,
-    pub logprob: f32,
+    pub logprob: f64,
     pub rank: Option<u32>,
     pub top_logprobs: Vec<GenerateLogProb>,
 }
@@ -234,16 +255,8 @@ pub(super) struct GenerateLogProbsContent {
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct GenerateLogProb {
     pub token_id: u32,
-    pub logprob: f32,
+    pub logprob: f64,
     pub rank: Option<u32>,
-}
-
-/// Mirrors the Python vLLM `Logprob` class used in prompt-logprobs payloads.
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct GenerateLogprob {
-    pub logprob: f32,
-    pub rank: Option<u32>,
-    pub decoded_token: Option<String>,
 }
 
 #[cfg(test)]

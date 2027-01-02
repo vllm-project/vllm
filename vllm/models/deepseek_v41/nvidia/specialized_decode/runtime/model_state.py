@@ -1,19 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The model state of the specialized decode.
+"""The model states of the specialized decode.
 
-`DeepseekV41SpecializedDecodeModelState` is `DeepseekV41ModelState` plus:
+`DeepseekV41MetadataGraphModelState` is `DeepseekV41ModelState` plus:
 
-- the decode executors of the target and of the DSpark draft model, built and
-  warmed up once the weights are loaded (the model runner creates the model
-  state after loading the target and draft models, and before memory
-  profiling);
 - CUDA graphs of the attention metadata builds of FULL decode steps
   (`metadata_graphs`), recorded with the inner CUDA graphs and replayed in
   place of the eager build. A step that replays one gathers its engram
   lookback windows on a side stream beside it, so the metadata graph hands
   off to the forward's graph with no eager kernel between them;
 - no replay-start upload for decode steps whose starts are known to be zero.
+
+`DeepseekV41SpecializedDecodeModelState` adds the decode executors of the
+target and of the DSpark draft model, built and warmed up once the weights are
+loaded (the model runner creates the model state after loading the target and
+draft models, and before memory profiling).
 """
 
 from dataclasses import replace
@@ -42,9 +43,10 @@ from .warmup import warm_up
 def padded_decode_batch(
     key: GraphKey, input_buffers: InputBuffers, max_model_len: int
 ) -> InputBatch:
-    """A dummy uniform decode batch padded like a runtime step of `key`. Like
-    a capture, it takes worst-case sequence lengths, which bound host values
-    only, so its recorded build serves every step of the key."""
+    """A dummy decode batch, its tokens spread evenly over its requests, padded
+    like a runtime step of `key`. Like a capture, it takes worst-case sequence
+    lengths, which bound host values only, so its recorded build serves every
+    step of the key."""
     num_reqs, num_reqs_padded, num_tokens, num_tokens_padded = key
     input_batch = InputBatch.make_dummy(num_reqs, num_tokens, input_buffers)
     # The padded requests are empty.
@@ -66,7 +68,10 @@ def padded_decode_batch(
     )
 
 
-class DeepseekV41SpecializedDecodeModelState(DeepseekV41ModelState):
+class DeepseekV41MetadataGraphModelState(DeepseekV41ModelState):
+    """`DeepseekV41ModelState` with recorded metadata builds of FULL decode
+    steps. Its users run without micro-batching."""
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -75,20 +80,6 @@ class DeepseekV41SpecializedDecodeModelState(DeepseekV41ModelState):
         device: torch.device,
     ):
         super().__init__(vllm_config, model, encoder_cache, device)
-        language_model = (
-            model.get_language_model()
-            if hasattr(model, "get_language_model")
-            else model
-        )
-        self.decode = language_model.build_specialized_decode()
-        # The DSpark draft model, loaded before the model state, runs on the
-        # target's executor.
-        drafts = [
-            draft.build_specialized_decode(self.decode) for draft in take_drafts()
-        ]
-        if drafts:
-            check_low_batch_graph(vllm_config)
-        warm_up(self.decode, vllm_config, drafts)
         self.graphs = AttnMetadataCudaGraphs(
             vllm_config,
             vllm_config.num_speculative_tokens + self.num_new_sampled_tokens_per_step,
@@ -106,12 +97,9 @@ class DeepseekV41SpecializedDecodeModelState(DeepseekV41ModelState):
         # and the event that ends it.
         self._staged_lookback: tuple[InputBatch, torch.cuda.Event] | None = None
 
-    def initialize_kv_cache(
-        self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
-    ) -> None:
-        super().initialize_kv_cache(kv_cache_config, block_tables)
-        # Memory profiling's recordings wrote the builders of its KV cache.
+    def release_inner_cudagraphs(self) -> None:
         self.graphs.release()
+        super().release_inner_cudagraphs()
 
     def _upload_replay_start(self, values: np.ndarray, num_reqs: int) -> torch.Tensor:
         # Decode steps upload only zeros; the capture's zeroing is the only
@@ -190,7 +178,6 @@ class DeepseekV41SpecializedDecodeModelState(DeepseekV41ModelState):
         if not for_capture and self.graphs.can_record(attn_groups):
             key = self.graphs.key(input_batch, cudagraph_mode)
             if key is not None:
-                # decode_backend=latency_specialized refuses micro-batching.
                 assert ubatch_idx == 0
                 self._stage_lookback(input_batch)
                 attn_metadata = self.graphs.replay(key)
@@ -236,3 +223,28 @@ class DeepseekV41SpecializedDecodeModelState(DeepseekV41ModelState):
         super().capture_inner_cudagraphs(
             input_buffers, block_tables, attn_groups, kv_cache_config, stream
         )
+
+
+class DeepseekV41SpecializedDecodeModelState(DeepseekV41MetadataGraphModelState):
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        model: nn.Module,
+        encoder_cache: EncoderCache | None,
+        device: torch.device,
+    ):
+        super().__init__(vllm_config, model, encoder_cache, device)
+        language_model = (
+            model.get_language_model()
+            if hasattr(model, "get_language_model")
+            else model
+        )
+        self.decode = language_model.build_specialized_decode()
+        # The DSpark draft model, loaded before the model state, runs on the
+        # target's executor.
+        drafts = [
+            draft.build_specialized_decode(self.decode) for draft in take_drafts()
+        ]
+        if drafts:
+            check_low_batch_graph(vllm_config)
+        warm_up(self.decode, vllm_config, drafts)

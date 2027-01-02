@@ -33,6 +33,7 @@ class NixlKVConnectorStats(KVConnectorStats):
     def reset(self):
         # Must be serializable
         self.data: dict[str, list[float | int]] = {
+            "prepare_duration": [],
             "transfer_duration": [],
             "post_duration": [],
             "bytes_transferred": [],
@@ -42,7 +43,11 @@ class NixlKVConnectorStats(KVConnectorStats):
             "num_failed_handshakes": [],
             "num_kv_expired_reqs": [],
             "num_notifications_after_expiry": [],
+            "num_declined_expired_reads": [],
         }
+
+    def record_prepare(self, duration_s: float) -> None:
+        self.data["prepare_duration"].append(duration_s)
 
     def record_transfer(self, res: "nixlXferTelemetry | None"):
         # Keep metrics units consistent with rest of the code: time us->s
@@ -73,26 +78,24 @@ class NixlKVConnectorStats(KVConnectorStats):
         """Record a completion notification that arrived after its request expired."""
         self.data["num_notifications_after_expiry"].append(1)
 
+    def record_declined_expired_read(self):
+        """Record a remote read declined because the remote's lease ran out."""
+        self.data["num_declined_expired_reads"].append(1)
+
     def clone_and_reset(self) -> "NixlKVConnectorStats":
         old = copy.copy(self)
         self.reset()
         return old
 
     def is_empty(self) -> bool:
-        # Do not discard metrics update that are entirely failures related.
-        return (
-            self.num_successful_transfers == 0
-            and len(self.data["num_failed_transfers"]) == 0
-            and len(self.data["num_failed_notifications"]) == 0
-            and len(self.data["num_failed_handshakes"]) == 0
-            and len(self.data["num_kv_expired_reqs"]) == 0
-            and len(self.data["num_notifications_after_expiry"]) == 0
-        )
+        # Preparation, completion and failures can arrive in separate updates.
+        return not any(self.data.values())
 
     def aggregate(self, other: KVConnectorStats) -> KVConnectorStats:
         if not other.is_empty():
             for k, v in other.data.items():
-                accumulator = self.data[k]
+                # Older workers omit preparation timings.
+                accumulator = self.data.setdefault(k, [])
                 assert isinstance(accumulator, list)
                 accumulator.extend(v)
         return self
@@ -104,18 +107,24 @@ class NixlKVConnectorStats(KVConnectorStats):
         # lower-transport-layer events, while KV expiry is reported separately
         # as it is an actionable autoscaler signal rather than a transport
         # issue. Notifications arriving after expiry are surfaced too, as the
-        # reader may have consumed KV blocks that were already reused.
+        # reader may have consumed KV blocks that were already reused. Declined
+        # expired reads are the consumer-side view of expiry.
         failure_counts = {
             "Num failed transfers": len(self.data["num_failed_transfers"])
             + len(self.data["num_failed_handshakes"])
             + len(self.data["num_failed_notifications"]),
             "Num KV expired reqs": len(self.data["num_kv_expired_reqs"]),
             "Num notifs after expiry": len(self.data["num_notifications_after_expiry"]),
+            "Num declined expired reads": len(self.data["num_declined_expired_reads"]),
         }
+        prepare_stats = {}
+        if durations := self.data.get("prepare_duration"):
+            prepare_ms = np.asarray(durations) * 1e3
+            prepare_stats = {
+                "Avg prepare time (ms)": round(prepare_ms.mean().item(), 3),
+                "P90 prepare time (ms)": round(np.percentile(prepare_ms, 90).item(), 3),
+            }
         if self.num_successful_transfers == 0:
-            # Timing / throughput stats only cover successful transfers. If
-            # all requests in the interval were unsuccessful, the failure
-            # counts above still surface what happened.
             return {
                 "Num successful transfers": 0,
                 "Avg xfer time (ms)": 0,
@@ -125,6 +134,7 @@ class NixlKVConnectorStats(KVConnectorStats):
                 "Avg MB per transfer": 0,
                 "Throughput (MB/s)": 0,
                 "Avg number of descriptors": 0,
+                **prepare_stats,
                 **failure_counts,
             }
 
@@ -151,6 +161,7 @@ class NixlKVConnectorStats(KVConnectorStats):
             "Avg MB per transfer": round(avg_mb.item(), 3),
             "Throughput (MB/s)": round(throughput_mb_s.item(), 3),
             "Avg number of descriptors": round(descs.mean().item(), 1),
+            **prepare_stats,
             **failure_counts,
         }
 
@@ -202,6 +213,33 @@ class NixlPromMetrics(KVConnectorPromMetrics):
         )
         self.nixl_histogram_post_time = create_metric_per_engine(
             nixl_histogram_post_time, self.per_engine_labelvalues
+        )
+        nixl_histogram_prepare_time = self._histogram_cls(
+            name="vllm:nixl_prepare_time_seconds",
+            documentation="Time spent in successful NIXL make_prepped_xfer calls "
+            "in seconds.",
+            buckets=[
+                0.00001,
+                0.000025,
+                0.00005,
+                0.0001,
+                0.00025,
+                0.0005,
+                0.001,
+                0.0025,
+                0.005,
+                0.01,
+                0.025,
+                0.05,
+                0.1,
+                0.25,
+                0.5,
+                1.0,
+            ],
+            labelnames=labelnames,
+        )
+        self.nixl_histogram_prepare_time = create_metric_per_engine(
+            nixl_histogram_prepare_time, self.per_engine_labelvalues
         )
         # uniform 2kb to 16gb range
         buckets = [2 ** (10 + i) for i in range(1, 25, 2)]
@@ -284,7 +322,21 @@ class NixlPromMetrics(KVConnectorPromMetrics):
             counter_nixl_num_notifications_after_expiry, self.per_engine_labelvalues
         )
 
+        counter_nixl_num_declined_expired_reads = self._counter_cls(
+            name="vllm:nixl_num_declined_expired_reads",
+            documentation="Number of remote KV reads declined because the remote "
+            "had released the blocks (lease expired) before the read. Each one "
+            "is a request that follows kv_load_failure_policy. NOTE: This metric "
+            "is tracked on the reading (consumer) instance.",
+            labelnames=labelnames,
+        )
+        self.counter_nixl_num_declined_expired_reads = create_metric_per_engine(
+            counter_nixl_num_declined_expired_reads, self.per_engine_labelvalues
+        )
+
     def observe(self, transfer_stats_data: dict[str, Any], engine_idx: int = 0):
+        for duration in transfer_stats_data.get("prepare_duration", ()):
+            self.nixl_histogram_prepare_time[engine_idx].observe(duration)
         for prom_obj, list_item_key in zip(
             [
                 self.nixl_histogram_xfer_time,
@@ -307,6 +359,7 @@ class NixlPromMetrics(KVConnectorPromMetrics):
                 self.counter_nixl_num_failed_notifications,
                 self.counter_nixl_num_kv_expired_reqs,
                 self.counter_nixl_num_notifications_after_expiry,
+                self.counter_nixl_num_declined_expired_reads,
             ],
             [
                 # Transfer, handshake and notification failures are grouped:
@@ -321,6 +374,7 @@ class NixlPromMetrics(KVConnectorPromMetrics):
                 ("num_failed_notifications",),
                 ("num_kv_expired_reqs",),
                 ("num_notifications_after_expiry",),
+                ("num_declined_expired_reads",),
             ],
         ):
             for counter_item_key in counter_item_keys:

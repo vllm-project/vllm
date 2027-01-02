@@ -3,6 +3,7 @@
 
 import multiprocessing
 import random
+import threading
 import time
 import traceback
 import unittest
@@ -291,6 +292,33 @@ class TestSingleWriterShmObjectStorage(unittest.TestCase):
             reader.touch("key", address, monotonic_id, signature)
 
 
+class TestMsgpackSerdeMarkerFormat(unittest.TestCase):
+    """Format-marker payloads written by the Rust frontend's shm cache."""
+
+    def test_deserialize_marker_prefixed_msgpack_body(self):
+        """A payload starting with 0x01 decodes as a raw msgpack body."""
+        serde = MsgpackSerde()
+        value = _dummy_item({"field1": 10, "field2": 20})
+
+        # All tensors are small, so they stay inline as ext type 3 raw views.
+        (body,) = serde.encoder.encode(value)
+        payload = b"\x01" + bytes(body)
+
+        result = serde.deserialize(memoryview(payload))
+        self.assertEqual(result, value)
+
+    def test_deserialize_legacy_pickle_format_unchanged(self):
+        """Legacy payloads start with \\x80 (pickle PROTO), not the marker."""
+        serde = MsgpackSerde()
+        value = _dummy_item({"field1": 10})
+        frames, _, metadata, _ = serde.serialize(value)
+        payload = metadata + b"".join(bytes(frame) for frame in frames)
+        self.assertEqual(payload[0], 0x80)
+
+        result = serde.deserialize(memoryview(payload))
+        self.assertEqual(result, value)
+
+
 class TestShmObjectStorageReferenceCounting(unittest.TestCase):
     """One writer and four readers, as with tensor-parallel workers."""
 
@@ -375,6 +403,51 @@ class TestShmObjectStorageReferenceCounting(unittest.TestCase):
         self.writer.touch("image")
         self.assertFalse(self._is_evictable("image"))
         self.writer.release_touches()
+        self.assertTrue(self._is_evictable("image"))
+
+    def test_touch_refcounted_per_thread(self):
+        reference = self._reference("image")
+        for reader in self.readers:
+            reader.get(*reference)
+
+        both_touched = threading.Barrier(3, timeout=5)
+        a_released = threading.Event()
+        allow_b_release = threading.Event()
+        errors: list[BaseException] = []
+
+        def worker_a() -> None:
+            try:
+                self.writer.touch("image")
+                both_touched.wait()
+                self.writer.release_touches()
+                a_released.set()
+            except BaseException as exc:
+                errors.append(exc)
+
+        def worker_b() -> None:
+            try:
+                self.writer.touch("image")
+                both_touched.wait()
+                assert allow_b_release.wait(timeout=5)
+                self.writer.release_touches()
+            except BaseException as exc:
+                errors.append(exc)
+
+        t_a = threading.Thread(target=worker_a)
+        t_b = threading.Thread(target=worker_b)
+        t_a.start()
+        t_b.start()
+        try:
+            both_touched.wait()
+            self.assertTrue(a_released.wait(timeout=5))
+            # Worker A releasing its touches must not drop Worker B's pin.
+            self.assertFalse(self._is_evictable("image"))
+        finally:
+            allow_b_release.set()
+            t_a.join(timeout=5)
+            t_b.join(timeout=5)
+
+        self.assertEqual(errors, [])
         self.assertTrue(self._is_evictable("image"))
 
 

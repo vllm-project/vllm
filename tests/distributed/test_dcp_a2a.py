@@ -55,7 +55,12 @@ def _packed_a2a_reference(
         .contiguous()
         .float()
     )
-    lses = cp_attn_lse.view(B, world_size, h_per_rank).permute(1, 0, 2).contiguous()
+    lses = (
+        cp_attn_lse.view(B, world_size, h_per_rank)
+        .permute(1, 0, 2)
+        .contiguous()
+        .float()
+    )
     return _lse_weighted_combine(
         outputs,
         lses,
@@ -163,6 +168,7 @@ class TestLSEWeightedCombine:
         lses = torch.randn(1, 2, 4)
 
         result = _lse_weighted_combine(outputs, lses)
+        assert isinstance(result, torch.Tensor)
 
         assert result.shape == (2, 4, 8)
         torch.testing.assert_close(result, outputs.squeeze(0), rtol=1e-5, atol=1e-5)
@@ -186,6 +192,7 @@ class TestLSEWeightedCombine:
         )
 
         result = _lse_weighted_combine(outputs, lses)
+        assert isinstance(result, torch.Tensor)
 
         expected = (outputs[0] + outputs[1]) / 2
         assert result.shape == (B, H, D)
@@ -210,6 +217,7 @@ class TestLSEWeightedCombine:
         )
 
         result = _lse_weighted_combine(outputs, lses)
+        assert isinstance(result, torch.Tensor)
 
         assert result.shape == (B, H, D)
         torch.testing.assert_close(result, outputs[1], atol=1e-5, rtol=1e-5)
@@ -573,7 +581,7 @@ def _distributed_packed_a2a_worker(env: dict[str, str]) -> None:
         lses = torch.stack(
             [t[:, rank * h_per_rank : (rank + 1) * h_per_rank] for t in gathered_lse],
             dim=0,
-        )
+        ).float()
         from vllm.v1.attention.ops.dcp import _lse_weighted_combine
 
         expected_out, expected_lse = _lse_weighted_combine(
@@ -729,15 +737,27 @@ def test_dcp_group_ranks_match_collective_order(
     from vllm.distributed import parallel_state
 
     world_size = tp_size * pcp_size
+    group_sizes = (tp_size, dcp_size) == (4, 2)
     config = SimpleNamespace(
         model_config=None,
-        parallel_config=ParallelConfig(distributed_executor_backend="mp"),
+        parallel_config=ParallelConfig(
+            distributed_executor_backend="mp",
+            tensor_parallel_size=tp_size,
+            prefill_context_parallel_size=pcp_size,
+            decode_context_parallel_size=dcp_size,
+            tensor_parallel_group_sizes={"q_proj": 2} if group_sizes else {},
+            prefill_context_parallel_group_sizes=(
+                {"attention": 2} if group_sizes else {}
+            ),
+        ),
         engram_config=None,
     )
     for name in ("_TP", "_ETP", "_ENGRAM_DP", "_DCP", "_PCP", "_PP", "_DP"):
         monkeypatch.setattr(parallel_state, name, None)
     monkeypatch.setattr(parallel_state, "_EP", None)
     monkeypatch.setattr(parallel_state, "_EPLB", None)
+    monkeypatch.setattr(parallel_state, "_TP_BY_GROUP", {})
+    monkeypatch.setattr(parallel_state, "_PCP_BY_GROUP", {})
     monkeypatch.setattr(parallel_state, "_WORLD", SimpleNamespace(local_rank=0))
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_world_size", lambda: world_size)
@@ -766,6 +786,10 @@ def test_dcp_group_ranks_match_collective_order(
     assert sorted(r for ranks in dcp_groups for r in ranks) == list(range(world_size))
     if pcp_size > 1 and dcp_size == pcp_size:
         assert dcp_groups == groups["pcp"]
+    if group_sizes:
+        # Adjacent ranks hold the same query shard, and split each prefill.
+        assert groups["tp.q_proj"] == [[0, 2], [1, 3]]
+        assert groups["pcp.attention"] == [[0, 1], [2, 3]]
 
 
 if __name__ == "__main__":

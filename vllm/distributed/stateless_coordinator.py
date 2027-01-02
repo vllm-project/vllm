@@ -5,12 +5,12 @@ from typing import Any, Optional
 import torch
 from torch.distributed import Backend, ProcessGroup, Store
 
-from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
 from vllm.distributed.parallel_state import (
     GroupCoordinator,
     TensorMetadata,
     _get_unique_name,
     _register_group,
+    _RetiredDeviceGroup,
     _split_tensor_dict,
 )
 from vllm.distributed.utils import (
@@ -22,10 +22,7 @@ from vllm.distributed.utils import (
     stateless_destroy_torch_distributed_process_group,
     stateless_init_torch_distributed_process_group,
 )
-from vllm.logger import init_logger
 from vllm.utils.import_utils import resolve_obj_by_qualname
-
-logger = init_logger(__name__)
 
 # device, cpu and tcp-store groups each get one port
 _NUM_GROUP_PORTS = 3
@@ -136,6 +133,7 @@ class StatelessGroupCoordinator(GroupCoordinator):
         self.cpu_group = self_cpu_group
         self.device_group = self_device_group
         self.tcp_store_group = self_tcp_store_group
+        self.dead_dp_ranks: set[int] = set()
 
         if current_platform.is_cuda_alike():
             visible_device_index = (
@@ -159,8 +157,7 @@ class StatelessGroupCoordinator(GroupCoordinator):
             device_comm_cls = resolve_obj_by_qualname(
                 current_platform.get_device_communicator_cls()
             )
-            assert device_comm_cls == CudaCommunicator
-            self.device_communicator = CudaCommunicator(
+            self.device_communicator = device_comm_cls(
                 cpu_group=self.cpu_group,
                 device=self.device,
                 device_group=self.device_group,
@@ -182,7 +179,9 @@ class StatelessGroupCoordinator(GroupCoordinator):
         if self.device_communicator:
             self.device_communicator.destroy()
         if self.device_group:
-            stateless_destroy_torch_distributed_process_group(self.device_group)
+            device_group = self.device_group
+            if not isinstance(device_group, _RetiredDeviceGroup):
+                stateless_destroy_torch_distributed_process_group(device_group)
         if self.cpu_group:
             stateless_destroy_torch_distributed_process_group(self.cpu_group)
 

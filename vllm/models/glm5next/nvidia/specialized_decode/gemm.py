@@ -17,6 +17,7 @@ from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
     SkinnyGemmConfig,
     shape_dynamic_skinny_gemm,
 )
+from vllm.platforms import current_platform
 
 # (block size, outputs per block, K unroll) per token count, by weight (N, K),
 # from a GB300 sweep with the weights rotated out of L2.
@@ -28,6 +29,13 @@ TACTICS = {
     (38720, 4096): {1: (128, 2, 1), 2: (128, 2, 1)},  # LM head shard
 }
 DEFAULT = {1: (64, 4, 2), 2: (64, 8, 2), 4: (64, 8, 2)}
+if current_platform.is_device_capability_family(100):  # TP8 shards, B300 sweep
+    TACTICS |= {
+        (3336, 4096): {1: DEFAULT[1], 2: (128, 1, 1), 4: (32, 2, 1)},  # KDA in_proj
+        (4096, 1024): {1: (64, 8, 1), 2: DEFAULT[2], 4: (64, 4, 1)},  # KDA o_proj
+        (2048, 1536): {1: DEFAULT[1], 2: (64, 4, 1)},  # DSA q_b_proj
+        (19360, 4096): TACTICS[38720, 4096],  # LM head
+    }
 
 # Split-K (N tile, token tile, K split, stages) by weight (N, K) and token tile,
 # from the same sweep (us, cuBLAS -> split-K, at each tile's token count). Token
@@ -53,6 +61,10 @@ SPLIT_K = {
     (4096, 1536): {8: (64, 8, 2, 6), 16: (128, 16, 2, 6), 32: (64, 32, 2, 8)},
     # DSA o_proj: 8 9.0 -> 6.6, 16 10.9 -> 6.7, 32 8.9 -> 7.1
     (4096, 4096): {8: (64, 8, 2, 8), 16: (64, 16, 2, 10), 32: (64, 32, 2, 8)},
+    # TP8 LM head, DSA q_b_proj and o_proj (B300)
+    (19360, 4096): {8: (128, 8, 2, 6)},
+    (2048, 1536): {8: (64, 8, 2, 8), 16: (64, 16, 2, 6), 32: (64, 32, 1, 8)},
+    (4096, 2048): {8: (128, 8, 4, 4), 16: (128, 16, 2, 6), 32: (64, 32, 1, 8)},
 }
 
 
@@ -77,7 +89,7 @@ class Projection:
             if tile is not None:
                 policies[m] = tactics[tile]
         self.split_k = None
-        if policies:
+        if policies and current_platform.is_device_capability_family(100):
             from .cutedsl.projection import PreparedProjection
 
             self.split_k = PreparedProjection(weight, policies).prepare()

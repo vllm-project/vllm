@@ -6,9 +6,9 @@
 weights for loading and, once loaded, dequantizes each expert to bf16 and
 quantizes it to MXFP4 (e2m1 values, e8m0 block-32 scales) for the aiter MXFP4
 MoE kernels: half the expert bytes of FP8. `VLLM_FP8_MOE_REQUANT_ACT` selects
-the activation dtype: a8w4 (fp8 per-token; aiter's interleaved FlyDSL kernels,
-the `AITER_MXFP4_BF16` backend; default), a4w4 (MXFP4 activations,
-`AITER_MXFP4_MXFP4`) or a16w4 (bf16, `AITER_TRITON_MXFP4_BF16`).
+the activation dtype: a8w4 (MXFP8 activations quantized inside AITER,
+`AITER_MXFP4_MXFP8`; default), a4w4 (MXFP4 activations, `AITER_MXFP4_MXFP4`),
+or a16w4 (BF16 activations, `AITER_TRITON_MXFP4_BF16`).
 """
 
 import torch
@@ -25,6 +25,7 @@ from vllm.model_executor.layers.quantization.online.mxfp4 import (
     MXFP4_BLOCK_SIZE,
     Mxfp4OnlineMoEMethod,
 )
+from vllm.model_executor.layers.quantization.utils.fp8_utils import dequant_block_fp8
 from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
     mxfp4_quantize,
 )
@@ -35,17 +36,6 @@ from vllm.model_executor.model_loader.reload.layerwise import (
 from vllm.model_executor.utils import replace_parameter
 
 logger = init_logger(__name__)
-
-
-def dequant_block_fp8_to_bf16(
-    weight: torch.Tensor, scale_inv: torch.Tensor, block_size: list[int]
-) -> torch.Tensor:
-    """`[N, K]` fp8 x `[ceil(N/bn), ceil(K/bk)]` fp32 block scales -> bf16."""
-    n, k = weight.shape
-    bn, bk = block_size
-    scale = scale_inv.to(torch.float32)
-    scale = scale.repeat_interleave(bn, dim=0)[:n].repeat_interleave(bk, dim=1)[:, :k]
-    return (weight.to(torch.float32) * scale).to(torch.bfloat16)
 
 
 class Fp8BlockExpertsAsMxfp4FusedMoE(Mxfp4OnlineMoEMethod):
@@ -69,10 +59,9 @@ class Fp8BlockExpertsAsMxfp4FusedMoE(Mxfp4OnlineMoEMethod):
 
         act = envs.VLLM_FP8_MOE_REQUANT_ACT.lower()
         moe_config = layer.moe_config
-        # a4w4 asks for MXFP4 activations (AITER_MXFP4_MXFP4). With bf16
-        # activations the oracle picks AITER_MXFP4_BF16, whose interleaved
-        # weight layout makes aiter quantize activations to fp8 (a8w4); true
-        # bf16 activations need the aiter Triton backend.
+        # a4w4 requests MXFP4 directly. For a8w4, AITER_MXFP4_MXFP8 takes
+        # BF16 inputs and explicitly selects MXFP8 inside AITER. For a16w4,
+        # the Triton backend keeps BF16 activations.
         self.activation_quant_key = kMxfp4Dynamic if act == "a4w4" else None  # type: ignore[assignment]
         # The FP8 method only creates/loads the block-FP8 parameters; build it
         # before the MXFP4 backend override below (it resolves moe_backend too).
@@ -161,8 +150,8 @@ class Fp8BlockExpertsAsMxfp4FusedMoE(Mxfp4OnlineMoEMethod):
             device=weight.device,
         )
         for e in range(num_experts):
-            bf16 = dequant_block_fp8_to_bf16(
-                weight[e], scale_inv[e], self.fp8_block_size
+            bf16 = dequant_block_fp8(
+                weight[e], scale_inv[e], self.fp8_block_size, torch.bfloat16
             )
             q, s = mxfp4_quantize(bf16)
             out[e] = q.view(torch.uint8)

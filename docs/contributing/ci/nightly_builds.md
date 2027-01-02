@@ -12,7 +12,7 @@ Regular builds produce the CUDA 13.2 wheels for x86_64 and aarch64. Additional
 wheel variants and ROCm builds can be unblocked on demand and run automatically
 when `NIGHTLY=1`:
 
-- **Backend variants**: `cpu` and `cuXXX` (e.g., `cu129`, `cu132`).
+- **Backend variants**: `cpu` and `cuXXX` (e.g., `cu132`).
 - **Architecture variants**: `x86_64` and `aarch64`.
 
 Each build step:
@@ -79,7 +79,7 @@ Indices are organized by variant:
 
 - **Default variant**: Wheels without variant suffix (i.e., built with the current `VLLM_MAIN_CUDA_VERSION`) are placed in the root.
 - **Variant subdirectories**: Wheels with variant suffixes (e.g., `+cu130`, `.cpu`) are organized in subdirectories.
-- **Alias to default**: The default variant can have an alias (e.g., `cu129` for now) for consistency and convenience.
+- **Alias to default**: The default variant can have an alias (e.g., `cu132` for now) for consistency and convenience.
 
 The variant is extracted from the wheel filename (as described in the [file name convention](https://packaging.python.org/en/latest/specifications/binary-distribution-format/#file-name-convention)):
 
@@ -134,6 +134,7 @@ When installing vLLM with `VLLM_USE_PRECOMPILED=1`, the `setup.py` script:
 
 1. **Determines wheel location** via `precompiled_wheel_utils.determine_wheel_url()`:
     - Env var `VLLM_PRECOMPILED_WHEEL_LOCATION` (user-specified URL/path) always takes precedence and skips all other steps.
+    - If ROCm is detected on the system, selects a ROCm wheel, unless `VLLM_PRECOMPILED_WHEEL_VARIANT` names a non-ROCm variant such as `cpu` or `cu132`.
     - For CUDA, uses `VLLM_PRECOMPILED_WHEEL_VARIANT` when specified. Otherwise, an explicitly set `VLLM_MAIN_CUDA_VERSION` selects the variant; if unset, the CUDA version is detected from PyTorch or nvidia-smi, with the default `VLLM_MAIN_CUDA_VERSION` used if detection fails.
     - Determines the _base commit_ (explained later) of this branch (can be overridden with env var `VLLM_PRECOMPILED_WHEEL_COMMIT`).
 2. **For CUDA, fetches metadata** for the selected variant from `https://wheels.vllm.ai/{commit}/{variant}/vllm/metadata.json`.

@@ -16,7 +16,10 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MegaMoEActivation,
 )
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
-from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptMixedPrecisionConfig,
+    ModelOptMxFp8Config,
+)
 from vllm.model_executor.layers.quantization.online.base import (
     OnlineQuantizationConfig,
 )
@@ -189,6 +192,23 @@ def test_expert_formats_follow_checkpoint_and_quantization_config():
     )
     config = _with_online(mxfp8, moe="mxfp4")
     assert mega_moe_expert_formats(config, prefix) == ("mxfp8", MEGA_MOE_MXFP4)
+
+    nvfp4 = "model.layers.4.mlp.experts"
+    mixed = ModelOptMixedPrecisionConfig.from_config(
+        {
+            "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {
+                prefix: {"quant_algo": "MXFP8"},
+                nvfp4: {"quant_algo": "NVFP4"},
+            },
+        }
+    )
+    config = SimpleNamespace(quant_config=mixed)
+    assert mega_moe_expert_formats(config, prefix) == ("mxfp8", MEGA_MOE_MXFP8)
+    # Routed experts absent from quantized_layers are BF16.
+    assert mega_moe_expert_formats(config, other) == ("bf16", MEGA_MOE_BF16)
+    with pytest.raises(NotImplementedError, match="MegaMoE reads"):
+        mega_moe_expert_formats(config, nvfp4)
 
     bf16 = SimpleNamespace(quant_config=None)
     assert mega_moe_expert_formats(bf16, prefix) == ("bf16", MEGA_MOE_BF16)

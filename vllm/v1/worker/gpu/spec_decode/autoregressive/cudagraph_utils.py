@@ -6,8 +6,8 @@ from dataclasses import dataclass, replace
 import torch
 
 from vllm.config.compilation import CUDAGraphMode
+from vllm.config.speculative import build_dynamic_sd_schedule_lookup
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
@@ -58,7 +58,9 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
         specialize_spec_tokens: bool = False,
         slot_mappings_buffer: torch.Tensor | None = None,
     ) -> None:
+        capture_descs = None
         if specialize_spec_tokens:
+            plan = self.prepare_capture()
             speculative_config = self.vllm_config.speculative_config
             assert speculative_config is not None
             dense_schedule = build_dynamic_sd_schedule_lookup(
@@ -66,21 +68,29 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                 vllm_max_batch_size=self.max_num_reqs,
                 vllm_num_speculative_tokens=self.vllm_config.num_speculative_tokens,
             )
-            self._capture_descs = {
+            # K follows the unpadded scheduled request count, so one graph
+            # size can need several widths.
+            reachable = {
+                (plan.match(n, n, uniform_token_count=1, effective_num_loras=0), k)
+                for n, k in enumerate(dense_schedule)
+                if k > 1
+            }
+            widths = sorted(set(dense_schedule), reverse=True)
+            capture_descs = {
                 mode: [
                     SpeculatorBatchDescriptor(**vars(desc), num_speculative_tokens=k)
                     for desc in descs
-                    for k in sorted(set(dense_schedule) - {0, 1}, reverse=True)
+                    for k in widths
+                    if (desc, k) in reachable
                 ]
-                for mode, descs in self._capture_descs.items()
+                for mode, descs in plan.capture_descs.items()
             }
 
         def create_forward_fn(
             desc: BatchExecutionDescriptor,
-            warmup: bool,
         ) -> Callable[[CUDAGraphMode], None]:
             num_tokens = desc.num_tokens
-            num_reqs = desc.num_reqs or min(num_tokens, self.max_num_reqs)
+            num_reqs = desc.dummy_num_reqs(self.max_num_reqs)
             num_tokens_across_dp = (
                 torch.full((self.dp_size,), num_tokens, dtype=torch.int32, device="cpu")
                 if self.dp_size > 1
@@ -100,7 +110,12 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
             )
 
             forward_kwargs = {}
-            if self.decode_query_len == 1:
+            # Only draft decode takes num_speculative_steps. Draft prefill can also
+            # have query length 1 when verification is disabled.
+            if (
+                self.decode_query_len == 1
+                and self.vllm_config.num_spec_tokens_for_verification > 0
+            ):
                 forward_kwargs["num_speculative_steps"] = (
                     desc.num_speculative_tokens
                     if isinstance(desc, SpeculatorBatchDescriptor)
@@ -116,4 +131,6 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                 **forward_kwargs,
             )
 
-        super().capture(create_forward_fn, progress_bar_desc)
+        super().capture(
+            create_forward_fn, progress_bar_desc, capture_descs=capture_descs
+        )

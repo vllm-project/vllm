@@ -1,18 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import asyncio
 from collections.abc import Iterable
-from typing import cast
+from contextvars import copy_context
+from itertools import groupby
+from threading import Event
+from typing import Any, cast
 
 import torch
 
-from vllm import PromptType, TextPrompt
+from vllm import PromptType, TextPrompt, envs
 from vllm.config import ModelConfig
+from vllm.connections import global_http_connection
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import MultiModalDataDict, MultiModalUUIDDict
+from vllm.multimodal.media.connector import global_thread_pool
+from vllm.multimodal.processing import BaseMultiModalProcessor
 from vllm.renderers.chat_utils import (
     BaseMultiModalItemTracker,
     ChatCompletionContentPartParam,
     ChatCompletionContentPartTextParam,
+    ChatTemplateContentFormat,
     ConversationMessage,
     MultiModalItemTracker,
     parse_chat_message_content_parts,
@@ -45,7 +53,16 @@ def truncate_text_to_tokens(
     tokenizer,
     max_tokens: int,
 ) -> str:
-    """Truncate text to a maximum number of content tokens.
+    """Truncate text to a maximum number of content tokens."""
+    return _truncate_text_to_tokens(text, tokenizer, max_tokens)[0]
+
+
+def _truncate_text_to_tokens(
+    text: str,
+    tokenizer,
+    max_tokens: int,
+) -> tuple[str, int]:
+    """Return truncated text and its validated content-token count.
 
     Uses offset_mapping to slice the original text at the exact character
     boundary, avoiding lossy encode→decode round-trips that can shift
@@ -54,13 +71,15 @@ def truncate_text_to_tokens(
     the token count of the sliced text is re-checked either way.
     """
     if max_tokens <= 0:
-        return ""
+        return "", 0
 
+    is_mistral = is_mistral_tokenizer(tokenizer)
     while text:
-        if is_mistral_tokenizer(tokenizer):
+        if is_mistral:
             token_ids = tokenizer.encode(text, add_special_tokens=False)
-            if len(token_ids) <= max_tokens:
-                break
+            num_tokens = len(token_ids)
+            if num_tokens <= max_tokens:
+                return text, num_tokens
 
             # Unless special tokens are skipped, SentencePiece pieces such as
             # "▁" and "<0x0A>" are decoded verbatim.
@@ -73,8 +92,9 @@ def truncate_text_to_tokens(
                 return_offsets_mapping=True,
             )
             offsets = encoding["offset_mapping"]
-            if len(encoding["input_ids"]) <= max_tokens:
-                break
+            num_tokens = len(encoding["input_ids"])
+            if num_tokens <= max_tokens:
+                return text, num_tokens
 
             char_end = min(offsets[max_tokens - 1][1], offsets[max_tokens][0])
 
@@ -82,7 +102,7 @@ def truncate_text_to_tokens(
             char_end = len(text) - 1
         text = text[:char_end]
 
-    return text
+    return "", 0
 
 
 def compute_maxsim_score(q_emb: torch.Tensor, d_emb: torch.Tensor) -> torch.Tensor:
@@ -159,6 +179,8 @@ def score_data_to_prompts(
     data_list: list[ScoreData],
     role: str,
     model_config: ModelConfig,
+    media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+    mm_processor: BaseMultiModalProcessor | None = None,
 ) -> list[PromptType]:
     """Convert a list of ScoreData into PromptType objects.
 
@@ -175,14 +197,121 @@ def score_data_to_prompts(
         if isinstance(data, str):
             prompts.append(data)
         else:
-            text, mm_data, mm_uuids = parse_score_data_single(data, role, model_config)
-            prompt: TextPrompt = TextPrompt(prompt=text)
-            if mm_data is not None:
-                prompt["multi_modal_data"] = mm_data
-            if mm_uuids is not None:
-                prompt["multi_modal_uuids"] = mm_uuids
-            prompts.append(prompt)
+            prompts.append(
+                _score_prompt(data, role, model_config, media_io_kwargs, mm_processor)
+            )
     return prompts
+
+
+async def score_data_to_prompts_async(
+    scoring_data: ScoringData,
+    model_config: ModelConfig,
+    media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+    mm_processor: BaseMultiModalProcessor | None = None,
+) -> list[PromptType]:
+    prompts: list[PromptType] = []
+    loop = asyncio.get_running_loop()
+    batch: list[tuple[int, str, list[ScoreContentPartParam]]] = []
+    use_cache = bool(envs.VLLM_MEDIA_CACHE)
+
+    def content_parts(
+        data: list[ScoreContentPartParam],
+        cancelled: Event,
+    ) -> Iterable[ScoreContentPartParam]:
+        for part in data:
+            if cancelled.is_set():
+                raise asyncio.CancelledError
+            yield part
+
+    async def collect() -> None:
+        cancelled = [Event() for _ in batch]
+
+        def resolve(i: int) -> TextPrompt:
+            if cancelled[i].is_set():
+                raise asyncio.CancelledError
+            _, role, data = batch[i]
+            global_http_connection.media_fetch_cancel_event.set(cancelled[i])
+            try:
+                return _score_prompt(
+                    content_parts(data, cancelled[i]),
+                    role,
+                    model_config,
+                    media_io_kwargs,
+                    mm_processor,
+                )
+            except BaseException:
+                # Earlier prompts can still determine the reported error.
+                for event in cancelled[i + 1 :]:
+                    event.set()
+                raise
+
+        pending: list[asyncio.Future[TextPrompt]] = []
+        try:
+            for i in range(len(batch)):
+                pending.append(
+                    loop.run_in_executor(
+                        global_thread_pool, copy_context().run, resolve, i
+                    )
+                )
+            for (index, _, _), future in zip(batch, pending):
+                prompts[index] = await future
+        except BaseException:
+            for event in cancelled:
+                event.set()
+            for future in pending:
+                future.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            raise
+        batch.clear()
+
+    for role, items in (
+        ("query", scoring_data.data_1),
+        ("document", scoring_data.data_2),
+    ):
+        for data in items:
+            if isinstance(data, str):
+                prompts.append(data)
+                continue
+            # A later HTTP fetch can evict an earlier prompt's cached image.
+            ordered = use_cache and _has_http_media(data)
+            if batch and ordered:
+                await collect()
+            batch.append((len(prompts), role, data))
+            prompts.append("")
+            if ordered or len(batch) >= envs.VLLM_MEDIA_LOADING_THREAD_COUNT:
+                await collect()
+    if batch:
+        await collect()
+    return prompts
+
+
+def _has_http_media(data: list[ScoreContentPartParam]) -> bool:
+    for part in data:
+        if not isinstance(part, dict):
+            continue
+        source = part.get("image_url") or part.get("video_url")
+        url = source.get("url") if isinstance(source, dict) else None
+        if isinstance(url, str) and url[:8].lower().startswith(("http://", "https://")):
+            return True
+    return False
+
+
+def _score_prompt(
+    data: Iterable[ScoreContentPartParam],
+    role: str,
+    model_config: ModelConfig,
+    media_io_kwargs: dict[str, dict[str, Any]] | None,
+    mm_processor: BaseMultiModalProcessor | None,
+) -> TextPrompt:
+    text, mm_data, mm_uuids = parse_score_data_single(
+        data, role, model_config, media_io_kwargs, mm_processor
+    )
+    prompt = TextPrompt(prompt=text)
+    if mm_data is not None:
+        prompt["multi_modal_data"] = mm_data
+    if mm_uuids is not None:
+        prompt["multi_modal_uuids"] = mm_uuids
+    return prompt
 
 
 def _ensure_str(content: list[ConversationMessage]) -> str:
@@ -190,14 +319,15 @@ def _ensure_str(content: list[ConversationMessage]) -> str:
     assert len(content) == 1
     prompt = content[0]["content"]
     if prompt is not None and isinstance(prompt, str):
-        return cast(str, prompt)
+        return prompt
     raise ValueError(f"Only string content is supported, but got {content}.")
 
 
 def _parse_score_content(
     role: str,
-    data: ScoreData,
+    data: str | Iterable[ScoreContentPartParam],
     mm_tracker: BaseMultiModalItemTracker,
+    content_format: ChatTemplateContentFormat = "string",
 ) -> list[ConversationMessage]:
     parts: Iterable[ChatCompletionContentPartParam]
     if isinstance(data, str):
@@ -209,26 +339,28 @@ def _parse_score_content(
         role=role,
         parts=parts,
         mm_tracker=mm_tracker,
-        wrap_dicts=False,
+        wrap_dicts=(content_format == "openai"),
         interleave_strings=False,
         multimodal_content_part_separator="",
     )
 
 
 def parse_score_data_single(
-    data: ScoreData,
+    data: str | Iterable[ScoreContentPartParam],
     role: str,
     model_config: ModelConfig,
+    media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+    mm_processor: BaseMultiModalProcessor | None = None,
 ) -> tuple[str, MultiModalDataDict | None, MultiModalUUIDDict | None]:
     """Parse **one** ScoreData into a text prompt and its own multi-modal
     data.
 
-    Unlike `parse_score_data`, each call creates an **independent**
+    Unlike `parse_score_messages`, each call creates an **independent**
     `MultiModalItemTracker` so multi-modal items are kept separate.
     This is the correct behaviour for late-interaction scoring, where
     query and document are encoded independently.
     """
-    mm_tracker = MultiModalItemTracker(model_config)
+    mm_tracker = MultiModalItemTracker(model_config, media_io_kwargs, mm_processor)
     content = _parse_score_content(role, data, mm_tracker)
 
     prompt = _ensure_str(content)
@@ -236,29 +368,50 @@ def parse_score_data_single(
     return prompt, mm_items, mm_uuids
 
 
-def parse_score_data(
+def parse_score_messages(
     data_1: ScoreData,
     data_2: ScoreData,
     model_config: ModelConfig,
-) -> tuple[str, str, MultiModalDataDict | None, MultiModalUUIDDict | None]:
-    """Parse a query-document pair into text prompts and shared multi-modal
-    data.
-
-    Uses a **single** `MultiModalItemTracker` so that multi-modal
-    items from both inputs are merged into one `mm_data` dict.  This is
-    the correct behaviour for cross-encoder scoring, where query and
-    document are concatenated into a single model prompt.
-    """
-    mm_tracker = MultiModalItemTracker(model_config)
-
-    content_1 = _parse_score_content("query", data_1, mm_tracker)
-    content_2 = _parse_score_content("document", data_2, mm_tracker)
-
-    prompt_1 = _ensure_str(content_1)
-    prompt_2 = _ensure_str(content_2)
+    content_format: ChatTemplateContentFormat = "string",
+    media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+    mm_processor: BaseMultiModalProcessor | None = None,
+) -> tuple[
+    list[ConversationMessage], MultiModalDataDict | None, MultiModalUUIDDict | None
+]:
+    """Parse a scoring pair, retaining content blocks for OpenAI-format templates."""
+    mm_tracker = MultiModalItemTracker(model_config, media_io_kwargs, mm_processor)
+    conversation = _parse_score_content("query", data_1, mm_tracker, content_format)
+    conversation += _parse_score_content("document", data_2, mm_tracker, content_format)
     mm_items, mm_uuids = mm_tracker.resolve_items()
+    return conversation, mm_items, mm_uuids
 
-    return prompt_1, prompt_2, mm_items, mm_uuids
+
+def truncate_score_content(
+    content: str | list[dict[str, str]],
+    tokenizer,
+    max_tokens: int,
+) -> str | list[dict[str, str]]:
+    """Limit text tokens across content blocks without dropping media blocks."""
+    if isinstance(content, str):
+        return truncate_text_to_tokens(content, tokenizer, max_tokens)
+
+    result = []
+    for is_text, group in groupby(content, key=lambda part: part["type"] == "text"):
+        parts = list(group)
+        if not is_text:
+            result.extend(parts)
+            continue
+
+        # Tokenize adjacent text together: token counts are not additive.
+        text, num_tokens = _truncate_text_to_tokens(
+            "".join(part["text"] for part in parts), tokenizer, max_tokens
+        )
+        max_tokens -= num_tokens
+        for part in parts:
+            length = len(part["text"])
+            result.append({**part, "text": text[:length]})
+            text = text[length:]
+    return result
 
 
 def compress_token_type_ids(token_type_ids: list[int]) -> tuple[int, int]:

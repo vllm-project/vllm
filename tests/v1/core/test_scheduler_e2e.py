@@ -6,7 +6,7 @@ import pytest
 from vllm import LLM
 from vllm.sampling_params import SamplingParams
 
-MODEL = "vllm-project/tiny-random-LlamaForCausalLM"
+MODEL = "vllm/tiny-random-LlamaForCausalLM"
 PROMPT = "Hello my name is Robert and I"
 
 
