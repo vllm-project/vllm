@@ -2,11 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
 from math import gcd
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import regex as re
 import torch
 
+import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 import vllm.utils.humming as _hm
 from vllm import envs
 from vllm.model_executor.layers.fused_moe import (
@@ -15,6 +16,11 @@ from vllm.model_executor.layers.fused_moe import (
     FusedMoEQuantConfig,
     RoutedExperts,
     SharedExperts,
+)
+from vllm.model_executor.layers.fused_moe.oracle.base import (
+    BackendT,
+    MoEKernelOracle,
+    make_moe_kernel,
 )
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod,
@@ -36,15 +42,21 @@ from vllm.model_executor.layers.quantization.utils.humming import (
     get_humming_moe_quant_config,
     humming_update_schema_hadamard_block_size,
     input_schema_to_quant_key,
-    make_humming_moe_kernel,
     resolve_humming_layer_config,
-    select_humming_moe_experts,
     weight_schema_to_quant_key,
 )
 from vllm.model_executor.layers.quantization.utils.humming.linear import (
     HummingLinearForward,
     kernel_parameters,
     replace_layer_parameters,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    FP8_DTYPE,
+    QuantKey,
+    kMxfp4Static,
+    kMxfp6E2M3Static,
+    kMxfp8Static,
+    kNvfp4Static,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.parameter import (
@@ -58,6 +70,7 @@ from vllm.model_executor.parameter import (
     RowvLLMParameter,
 )
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.scalar_type import ScalarType
 
 if TYPE_CHECKING:
     from vllm.model_executor.models.utils import WeightsMapper
@@ -414,7 +427,7 @@ class HummingLinearMethod(LinearMethodBase):
                     for name, _ in list(layer.named_parameters()):
                         if name != "bias":
                             delattr(layer, name)
-                    self.__class__ = UnquantizedLinearMethod
+                    cast(LinearMethodBase, self).__class__ = UnquantizedLinearMethod
                     tensor = torch.empty(
                         (
                             layer.output_partition_sizes_sum,
@@ -605,6 +618,49 @@ class HummingLinearMethod(LinearMethodBase):
         return self.humming(x, skip_bias_add=bias is None)
 
 
+def _select_moe_experts(
+    moe: FusedMoEConfig,
+    weight_key: QuantKey,
+    activation_key: QuantKey | None,
+) -> type[mk.FusedMoEExperts] | None:
+    """Probe only Humming, since this method packs weights for that backend."""
+    from vllm.model_executor.layers.fused_moe.oracle import (
+        fp8,
+        int8,
+        int_wna16,
+        mxfp4,
+        mxfp6,
+        mxfp8,
+        nvfp4,
+    )
+
+    def probe(
+        oracle_cls: type[MoEKernelOracle[BackendT]], backend: BackendT
+    ) -> type[mk.FusedMoEExperts] | None:
+        oracle = oracle_cls(moe, weight_key, activation_key)
+        experts_cls, _ = oracle.try_backend(backend)
+        return experts_cls
+
+    # MXFP8 shares the FP8 dtype, and both FP4 formats share uint8
+    # storage with packed low-bit integers. Match full keys first.
+    if weight_key == kMxfp4Static:
+        return probe(mxfp4.Mxfp4MoEKernelOracle, mxfp4.Mxfp4MoeBackend.HUMMING)
+    if weight_key == kMxfp6E2M3Static:
+        return probe(mxfp6.Mxfp6MoEKernelOracle, mxfp6.Mxfp6MoeBackend.HUMMING)
+    if weight_key == kNvfp4Static:
+        return probe(nvfp4.NvFp4MoEKernelOracle, nvfp4.NvFp4MoeBackend.HUMMING)
+    if weight_key == kMxfp8Static:
+        return probe(mxfp8.Mxfp8MoEKernelOracle, fp8.Fp8MoeBackend.HUMMING)
+    dtype = weight_key.dtype
+    if dtype == FP8_DTYPE:
+        return probe(fp8.Fp8MoEKernelOracle, fp8.Fp8MoeBackend.HUMMING)
+    if dtype == torch.int8:
+        return probe(int8.Int8MoEKernelOracle, int8.Int8MoeBackend.HUMMING)
+    if dtype == torch.uint8 or (isinstance(dtype, ScalarType) and dtype.is_integer()):
+        return probe(int_wna16.WNA16MoEKernelOracle, int_wna16.WNA16MoEBackend.HUMMING)
+    return None
+
+
 class HummingMoEMethod(FusedMoEMethodBase):
     def __init__(
         self, quant_config: HummingLayerQuantizationConfig, moe: "FusedMoEConfig"
@@ -632,12 +688,7 @@ class HummingMoEMethod(FusedMoEMethodBase):
         )
         activation_key = input_schema_to_quant_key(runtime_input_schema, moe.in_dtype)
 
-        # Select Humming MoE experts
-        self.experts_cls = select_humming_moe_experts(
-            config=self.moe,
-            weight_key=weight_key,
-            activation_key=activation_key,
-        )
+        self.experts_cls = _select_moe_experts(self.moe, weight_key, activation_key)
 
     def prepare_weight_loader(self, layer, weight_loader):
         def new_weight_loader(
@@ -792,7 +843,7 @@ class HummingMoEMethod(FusedMoEMethodBase):
         self.moe_quant_config = self.get_fused_moe_quant_config(layer)
         assert self.moe_quant_config is not None
         assert self.experts_cls is not None
-        self.moe_kernel = make_humming_moe_kernel(
+        self.moe_kernel = make_moe_kernel(
             self.moe_quant_config,
             self.moe,
             self.experts_cls,

@@ -100,16 +100,10 @@ def backend_to_kernel_cls(
     """Return the experts class for the given backend, or None for NONE."""
     if backend == WNA16MoEBackend.HUMMING:
         from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
-            BatchedHummingGroupedExperts,
-            HummingGroupedExperts,
-            HummingIndexedExperts,
+            humming_moe_experts,
         )
 
-        return [
-            BatchedHummingGroupedExperts,
-            HummingGroupedExperts,
-            HummingIndexedExperts,
-        ]
+        return humming_moe_experts()
     elif backend == WNA16MoEBackend.MARLIN:
         return [MarlinExperts]
     elif backend == WNA16MoEBackend.BATCHED_MARLIN:

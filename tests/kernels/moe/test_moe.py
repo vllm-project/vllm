@@ -2445,6 +2445,149 @@ def _apply_humming_experts(
     return output
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Humming requires CUDA")
+@pytest.mark.parametrize(
+    "gemm_type,batched,expected",
+    [
+        ("auto", False, "HummingGroupedExperts"),
+        ("indexed", False, "HummingIndexedExperts"),
+        ("grouped_masked", True, "BatchedHummingGroupedExperts"),
+        ("indexed", True, None),
+    ],
+)
+def test_humming_moe_experts_match_ep_layout(monkeypatch, gemm_type, batched, expected):
+    """A GEMM override cannot bypass the family oracle's activation format check."""
+    pytest.importorskip("humming")
+    from vllm.model_executor.layers.quantization.humming import (
+        HummingLayerQuantizationConfig,
+        HummingMoEMethod,
+    )
+    from vllm.utils import humming
+
+    monkeypatch.setenv("VLLM_HUMMING_MOE_GEMM_TYPE", gemm_type)
+    moe = make_dummy_moe_config()
+    moe.moe_parallel_config.use_ep = True
+    if batched:
+        moe.moe_parallel_config.dp_size = 2
+        moe.moe_parallel_config.all2all_backend = "deepep_low_latency"
+    config = HummingLayerQuantizationConfig(humming.ModeloptNvfp4WeightSchema())
+    experts = HummingMoEMethod(config, moe).experts_cls
+    assert (experts.__name__ if experts is not None else None) == expected
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Humming requires CUDA")
+def test_humming_moe_requantization_uses_effective_schemas(monkeypatch):
+    """The target format must drive both input compatibility and expert selection."""
+    pytest.importorskip("humming")
+    from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+        HummingIndexedExperts,
+    )
+    from vllm.model_executor.layers.quantization.humming import (
+        HummingLayerQuantizationConfig,
+        HummingMoEMethod,
+    )
+    from vllm.utils import humming
+
+    monkeypatch.setenv("VLLM_HUMMING_MOE_GEMM_TYPE", "indexed")
+    moe = make_dummy_moe_config()
+
+    # E3M2 and E2M3 use the same grouping, but only E2M3 has a packed MoE kernel.
+    def mx_weight(dtype):
+        return humming.HummingWeightSchema(
+            b_dtype=dtype,
+            bs_dtype=humming.dtypes.float8e8m0,
+            weight_scale_group_size=32,
+        )
+
+    source = mx_weight(humming.dtypes.float6e3m2)
+    target = mx_weight(humming.dtypes.float6e2m3)
+    assert (
+        HummingMoEMethod(HummingLayerQuantizationConfig(source), moe).experts_cls
+        is None
+    )
+    config = HummingLayerQuantizationConfig(
+        source,
+        humming.HummingInputSchema(a_dtype=humming.dtypes.int8),
+        force_weight_schema=target,
+        force_input_schema=humming.HummingInputSchema(),
+        allow_input_schema_fallback=False,
+    )
+    assert HummingMoEMethod(config, moe).experts_cls is HummingIndexedExperts
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Humming requires CUDA")
+@pytest.mark.parametrize("gemm_type", ["indexed", "grouped"])
+def test_humming_moe_method_matches_torch(
+    monkeypatch, dist_init, workspace_init, gemm_type
+):
+    """Exercise native checkpoint loading, kernel assembly and top-2 routing."""
+    pytest.importorskip("humming")
+    from tests.config_utils import create_test_vllm_config
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.layers.fused_moe import FusedMoEFactory
+    from vllm.model_executor.layers.quantization.humming import (
+        HummingConfig,
+        HummingMoEMethod,
+    )
+
+    monkeypatch.setenv("VLLM_HUMMING_MOE_GEMM_TYPE", gemm_type)
+    set_random_seed(42)
+    config = create_test_vllm_config(
+        model_config_kwargs={"dtype": "bfloat16", "quantization": "humming"}
+    )
+    quant_config = HummingConfig(
+        {
+            "quant_method": "modelopt",
+            "quant_algo": "NVFP4",
+            "config_groups": {"group_0": {"targets": ["Linear"], "weights": {}}},
+        }
+    )
+    with set_current_vllm_config(config), torch.device("cuda"):
+        layer = FusedMoEFactory(
+            num_experts=4,
+            top_k=2,
+            hidden_size=256,
+            intermediate_size=256,
+            params_dtype=torch.bfloat16,
+            quant_config=quant_config,
+            prefix="model.layers.0.mlp.experts",
+        ).routed_experts
+        method = layer.quant_method
+        assert isinstance(method, HummingMoEMethod)
+        for name, param in layer.named_parameters():
+            if name.endswith("_weight"):
+                param.data.random_(0, 256)
+            else:
+                param.data.fill_(0.125 if name.endswith("weight_scale_2") else 0.25)
+
+        reference_weights = []
+        for name in ("w13", "w2"):
+            tensors = {
+                k.removeprefix(name + "_"): v
+                for k, v in layer.state_dict().items()
+                if k.startswith(name + "_")
+            }
+            schema, tensors = method.weight_schema.convert_humming(
+                tensors,
+                shape_n_stacks=[256, 256] if name == "w13" else [256],
+                shape_k_stacks=[256],
+                param_dtype=torch.bfloat16,
+                num_experts=4,
+            )
+            reference_weights.append(schema.dequant_tensors(tensors).to(torch.bfloat16))
+
+        method.process_weights_after_loading(layer)
+        x = torch.randn(17, 256, dtype=torch.bfloat16) * 0.2
+        scores = torch.randn(17, 4)
+        topk_weights, topk_ids = scores.softmax(-1).topk(2)
+        with set_forward_context(None, config, num_tokens=17):
+            actual = method.apply(
+                layer, x, topk_weights, topk_ids.to(torch.int32), None, None
+            )
+        expected = torch_moe(x, reference_weights[0], reference_weights[1], scores, 2)
+        torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.05)
+
+
 def test_humming_indexed_writes_supplied_output_buffer():
     experts, layer = _make_humming_experts(MoEActivation.SILU)
     moe_config = experts.moe_config

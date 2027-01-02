@@ -3,10 +3,6 @@
 
 import torch
 
-from vllm import envs
-from vllm.config import get_current_vllm_config_or_none
-from vllm.config.quantization import user_activation_override
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     FusedMoeWeightScaleSupported,
     RoutedExperts,
@@ -16,6 +12,10 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEQuantConfig,
 )
+from vllm.model_executor.layers.fused_moe.oracle.base import make_moe_kernel
+from vllm.model_executor.layers.fused_moe.oracle.mxfp6 import (
+    select_mxfp6_moe_backend,
+)
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe import (  # noqa: E501
     CompressedTensorsMoEMethod,
 )
@@ -23,23 +23,16 @@ from vllm.model_executor.layers.quantization.utils.humming import (
     convert_to_humming_moe_kernel_format,
     get_humming_moe_quant_config,
     humming_moe_input_schema,
-    make_humming_moe_kernel,
-    select_humming_moe_experts,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     MXFP_SCALE_DTYPE,
     QuantKey,
-    kMxfp6E2M3Static,
-    kMxfp8Dynamic,
 )
 from vllm.model_executor.utils import (
     move_parameter,
     replace_parameter,
     set_weight_attrs,
 )
-from vllm.platforms import current_platform
-
-logger = init_logger(__name__)
 
 MXFP6_GROUP_SIZE = 32
 
@@ -69,40 +62,9 @@ class CompressedTensorsW6A8Mxfp6MoEMethod(CompressedTensorsMoEMethod):
         super().__init__(moe)
         if moe.has_bias:
             raise ValueError("MXFP6 MoE does not support expert biases.")
-        if moe.moe_backend not in ("auto", "humming"):
-            raise ValueError(
-                f"MXFP6 MoE runs only on Humming, got moe_backend={moe.moe_backend!r}."
-            )
-        override, override_is_set = user_activation_override(
-            "moe", get_current_vllm_config_or_none()
+        _, self.experts_cls, self.activation_key = select_mxfp6_moe_backend(
+            moe, activation_key
         )
-        if override_is_set:
-            activation_key = override
-        if activation_key not in (None, kMxfp8Dynamic):
-            raise ValueError(
-                f"MXFP6 MoE supports 16-bit or MXFP8 activations, got {activation_key}."
-            )
-        # Humming's MXFP8 activations (E8M0 scales) need SM100+.
-        if activation_key is not None and not current_platform.has_device_capability(
-            100
-        ):
-            if override_is_set or envs.VLLM_STRICT_QUANT_SCHEME:
-                raise ValueError("MXFP6 MoE with MXFP8 activations requires SM100+.")
-            logger.warning_once(
-                "MXFP6 MoE runs MXFP8 activations as 16-bit below SM100. Set "
-                "VLLM_STRICT_QUANT_SCHEME=1 to forbid this fallback."
-            )
-            activation_key = None
-        self.activation_key = activation_key
-        self.experts_cls = select_humming_moe_experts(
-            config=moe,
-            weight_key=kMxfp6E2M3Static,
-            activation_key=activation_key,
-        )
-        if self.experts_cls is None:
-            raise ValueError(
-                "MXFP6 MoE requires Humming (CUDA SM75+ with humming installed)."
-            )
 
     def create_weights(
         self,
@@ -179,7 +141,7 @@ class CompressedTensorsW6A8Mxfp6MoEMethod(CompressedTensorsMoEMethod):
         self.moe_quant_config = self.get_fused_moe_quant_config(layer)
         assert self.moe_quant_config is not None
         assert self.experts_cls is not None
-        self.moe_kernel = make_humming_moe_kernel(
+        self.moe_kernel = make_moe_kernel(
             self.moe_quant_config,
             self.moe,
             self.experts_cls,
