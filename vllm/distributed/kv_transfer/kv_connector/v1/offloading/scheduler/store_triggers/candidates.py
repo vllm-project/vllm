@@ -421,6 +421,13 @@ def window_is_masked(
     )
 
 
+def _find_null(block_ids: list[int], start: int, end: int) -> int:
+    try:
+        return block_ids.index(0, start, end)
+    except ValueError:
+        return end
+
+
 def iter_store_chunks(
     config: SchedulerOffloadConfig,
     group_config: GroupOffloadConfig,
@@ -444,6 +451,17 @@ def iter_store_chunks(
         final_segment_end_chunk_idx=final_segment_end_chunk_idx,
         reachable_boundaries=reachable_boundaries,
     )
+
+    if block_mask is None:
+        end = end_chunk_idx * blocks_per_chunk
+        next_null = _find_null(block_ids, start_chunk_idx * blocks_per_chunk, end)
+        for chunk_idx in range(start_chunk_idx, end_chunk_idx):
+            chunk_end = (chunk_idx + 1) * blocks_per_chunk
+            if next_null >= chunk_end:
+                yield chunk_idx
+            else:
+                next_null = _find_null(block_ids, chunk_end, end)
+        return
 
     if block_mask is not None and decode_tail:
         # A replicated SWA group uses its own block span. Passing a token
