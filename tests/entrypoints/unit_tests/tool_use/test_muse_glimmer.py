@@ -30,6 +30,7 @@ import pytest
 
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+from vllm.parser import ParserManager
 from vllm.reasoning.muse_glimmer_reasoning_parser import MuseGlimmerReasoningParser
 from vllm.tool_parsers.muse_glimmer_tool_parser import MuseGlimmerToolParser
 
@@ -439,3 +440,82 @@ def test_recipient_less_content_keeps_glimmer_behavior(chunk):
             reasoning.append(delta.reasoning or "")
     assert "".join(content) == "Hello."
     assert "".join(reasoning) == ""
+
+
+def test_tool_choice_none_strips_message_framing():
+    request = ChatCompletionRequest(
+        model="m",
+        messages=[{"role": "user", "content": "Weather in Paris?"}],
+        tools=[{"type": "function", "function": {"name": "get_weather"}}],
+        tool_choice="none",
+    )
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="muse_glimmer",
+        reasoning_parser_name="muse_glimmer",
+        enable_auto_tools=True,
+    )
+    assert parser_cls is not None
+    raw = (
+        "to=self<|message|>Use the tool.<|eom|>"
+        "<|start|>assistant to=commentary<|message|>Checking.<|eom|>"
+        + _call("get_weather")
+    )
+
+    _, content, calls = parser_cls(object()).parse(raw, request)
+
+    assert content == "Checking."
+    assert not calls
+
+
+def test_auto_tool_choice_without_a_call_strips_message_framing():
+    request = ChatCompletionRequest(
+        model="m",
+        messages=[{"role": "user", "content": "Why is the sky blue?"}],
+        tools=[{"type": "function", "function": {"name": "get_weather"}}],
+        tool_choice="auto",
+    )
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="muse_glimmer",
+        enable_auto_tools=True,
+    )
+    assert parser_cls is not None
+    raw = (
+        "to=self<|message|>Just answer.<|eom|>"
+        "<|start|>assistant to=user<|message|>Scattering."
+    )
+
+    _, content, calls = parser_cls(object()).parse(raw, request, enable_auto_tools=True)
+
+    assert content == "Scattering."
+    assert not calls
+
+
+@pytest.mark.parametrize("chunk", [1, 3, 7, 1000])
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        # `response_format`: the grammar leaves no room for a header.
+        ('{"capital": "Paris"}', '{"capital": "Paris"}'),
+        ('{"tag": "<a>"}<|eot|>', '{"tag": "<a>"}'),
+        # `continue_final_message`: the header is already in the prompt.
+        (" time there was a fox.<|eot|>", " time there was a fox."),
+        (
+            " time.<|eom|><|start|>assistant to=user<|message|> The end.<|eot|>",
+            " time. The end.",
+        ),
+        # Framed output is unaffected.
+        (" to=user<|message|>Hello.<|eot|>", "Hello."),
+        ("<|start|>assistant to=user<|message|>Hello.<|eot|>", "Hello."),
+    ],
+)
+def test_unframed_text_is_streamed_as_content(chunk, raw, expected):
+    content = []
+    for end in range(chunk, len(raw) + chunk, chunk):
+        previous, current = raw[: max(0, end - chunk)], raw[:end]
+        delta = T.extract_tool_calls_streaming(
+            previous, current, current[len(previous) :], [], [], [], _fake_req()
+        )
+        if delta:
+            content.append(delta.content or "")
+
+    assert "".join(content) == expected

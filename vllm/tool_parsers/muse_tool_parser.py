@@ -103,6 +103,7 @@ _PARAM_RE = re.compile(
     re.DOTALL,
 )
 _FUNCTION_CALLS_OPEN = "<atem:function_calls>"
+_TOOL_BLOCK_TAGS = (_FUNCTION_CALLS_OPEN, "<atem:invoke")
 
 
 def _decode_value(raw: str):
@@ -183,6 +184,37 @@ def _safe_open_body(body: str) -> str:
     return body[: len(body) - partial] if partial else body
 
 
+def _unframed_lead(text: str, *, growing: bool) -> str:
+    """Return the text generated before the first message header.
+
+    Output can have no header at all (a grammar from `response_format`), or
+    only later ones (`continue_final_message`). `growing` holds back a tail
+    that could still turn into a header or a tool block.
+    """
+    # Framed output starts with a header; wait until it can be recognised.
+    start = text.lstrip()
+    if start.startswith(("<|", "to=")) or "to=".startswith(start):
+        return ""
+
+    cuts = [
+        match.start()
+        for match in (_MSG_HEADER_RE.search(text), _MSG_END_RE.search(text))
+        if match is not None
+    ]
+    cuts += [i for tag in _TOOL_BLOCK_TAGS if (i := text.find(tag)) != -1]
+    if cuts:
+        return text[: min(cuts)]
+    if not growing:
+        return text
+
+    body = _safe_open_body(text)
+    for tag in _TOOL_BLOCK_TAGS:
+        for size in range(min(len(body), len(tag) - 1), 0, -1):
+            if tag.startswith(body[-size:]):
+                return body[:-size]
+    return body
+
+
 class MuseToolParser(ToolParser):
     _preserve_string_parameters = True
     _reasoning_recipients: tuple[str | None, ...] = (None, "self")
@@ -197,6 +229,7 @@ class MuseToolParser(ToolParser):
     # routes named/required through extract_tool_calls /
     # extract_tool_calls_streaming -- the same path "auto" already uses.
     supports_required_and_named = False
+    parses_content = True
 
     def __init__(
         self,
@@ -401,12 +434,10 @@ class MuseToolParser(ToolParser):
     def _extract_content(cls, text: str) -> str | None:
         """Return the user-facing body, or the raw text when unframed."""
         content, reasoning, _c_open, _r_open = cls._visible_channels(text)
-        if content:
-            return content
         # No framing at all -> the whole thing is plain content.
         if not reasoning and _MSG_HEADER_RE.search(text) is None:
             return text or None
-        return None
+        return _unframed_lead(text, growing=False) + content or None
 
     # ---------------- non-streaming ----------------
 
@@ -511,6 +542,8 @@ class MuseToolParser(ToolParser):
                 content = _safe_open_body(content)
             if reasoning_open:
                 reasoning = _safe_open_body(reasoning)
+            # Same fallback as `_extract_content`: unframed text is content.
+            content = _unframed_lead(current_text, growing=True) + content
 
             content_delta = content[self._streamed_content_len :]
             reasoning_delta = reasoning[self._streamed_reasoning_len :]
