@@ -10,6 +10,7 @@ PrometheusInstrumentatorMiddleware before being caught by ServerErrorMiddleware.
 from argparse import Namespace
 
 import httpx
+import jinja2
 import pytest
 from fastapi import HTTPException
 from prometheus_client import CollectorRegistry
@@ -117,6 +118,14 @@ def app(registry):
     async def raise_runtime_error():
         raise RuntimeError("unexpected server error")
 
+    @app.get("/raise_template_error")
+    async def raise_template_error():
+        raise jinja2.TemplateError("invalid chat template")
+
+    @app.get("/raise_template_syntax_error")
+    async def raise_template_syntax_error():
+        raise jinja2.TemplateSyntaxError("unexpected 'end of template'", 1)
+
     @app.get("/success")
     async def success():
         return {"status": "ok"}
@@ -158,6 +167,8 @@ def _get_http_requests_total(registry, method: str, handler: str):
         ("/raise_overflow_error", "4xx", 400, {}),
         ("/raise_not_implemented_error", "5xx", 501, {}),
         ("/raise_runtime_error", "5xx", 500, {}),
+        ("/raise_template_error", "4xx", 400, {}),
+        ("/raise_template_syntax_error", "4xx", 400, {}),
         ("/success", "2xx", 200, {}),
     ],
     ids=[
@@ -172,6 +183,8 @@ def _get_http_requests_total(registry, method: str, handler: str):
         "OverflowError->4xx",
         "NotImplementedError->5xx",
         "RuntimeError->5xx",
+        "TemplateError->4xx",
+        "TemplateSyntaxError->4xx",
         "success->2xx",
     ],
 )

@@ -946,11 +946,17 @@ def safe_apply_chat_template(
             "Chat template does not support the 'developer' message role. "
             "Converting developer messages to 'system' role.",
         )
-    resolved_kwargs = resolve_chat_template_kwargs(
-        tokenizer=tokenizer,
-        chat_template=chat_template,
-        chat_template_kwargs=kwargs,
-    )
+    try:
+        resolved_kwargs = resolve_chat_template_kwargs(
+            tokenizer=tokenizer,
+            chat_template=chat_template,
+            chat_template_kwargs=kwargs,
+        )
+    except jinja2.TemplateError as e:
+        # Parse errors from a malformed chat template are client-caused and
+        # must surface as 400 rather than escaping unwrapped.
+        logger.warning("Chat template rejected the request: %s", e)
+        raise VLLMValidationError(_template_error_reason(e)) from e
 
     # transformers v5 changed the default of `return_dict` to True, which
     # makes `apply_chat_template(tokenize=True)` return a `BatchEncoding`

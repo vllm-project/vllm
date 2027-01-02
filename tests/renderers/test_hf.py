@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from unittest.mock import MagicMock
+
 import jinja2
 import pytest
 import torch
@@ -1256,3 +1258,17 @@ class TestGranite20bFcSystemMessage:
             add_generation_prompt=True,
         )
         assert result.rstrip().endswith("ASSISTANT:")
+
+
+def test_malformed_chat_template_raises_validation_error():
+    """A Jinja syntax error in a client-supplied template is a 400, not 500."""
+    tokenizer = MagicMock()
+    tokenizer.get_chat_template = lambda template, tools=None: template
+    with pytest.raises(VLLMValidationError, match="unexpected 'end of template'"):
+        safe_apply_chat_template(  # ty: ignore[no-matching-overload]
+            None,  # type: ignore[arg-type]
+            tokenizer,
+            [{"role": "user", "content": "hello"}],
+            chat_template="{% if",
+            tokenize=False,
+        )
