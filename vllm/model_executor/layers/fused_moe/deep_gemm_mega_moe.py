@@ -407,6 +407,28 @@ class DeepGemmMegaMoEExperts(nn.Module):
             )
 
         self.prefix = prefix
+        self._checkpoint_buffers = None
+        if envs.VLLM_MEGAMOE_CHECKPOINT:
+            from vllm.distributed.device_communicators.cuda_communicator import (
+                CudaCommunicator,
+            )
+
+            ep = self._group()
+            comm = ep.device_communicator
+            parallel = vllm_config.parallel_config
+            if (
+                not parallel.enable_expert_parallel
+                or parallel.enable_elastic_ep
+                or parallel.enable_eplb
+                or ep.world_size < 2
+                or not isinstance(comm, CudaCommunicator)
+                or comm.device_group is not ep.device_group
+                or comm.cpu_group is not ep.cpu_group
+            ):
+                raise RuntimeError(
+                    "Checkpointable MegaMoE requires fixed, contiguous multi-rank EP"
+                )
+            self._checkpoint_buffers = comm.megamoe_buffers
         self.capture_fn: Callable[[torch.Tensor], None] | None = None
         self.num_experts = num_experts
         self.num_local_experts = num_local_experts
@@ -1044,14 +1066,60 @@ class DeepGemmMegaMoEExperts(nn.Module):
         dst = dst.permute(0, 3, 1, 2, *range(4, dst.dim()))
         return dst, src.reshape(-1, 4, 2, 8, *k)
 
+    def _checkpoint_bytes(self, deep_gemm, args) -> int:
+        group, experts, tokens, top_k, hidden, intermediate = args
+        if (
+            group.size() * self.num_local_experts != experts
+            or group.rank() * self.num_local_experts != self.experts_start_idx
+            or self.weight_format not in (MEGA_MOE_NVFP4, MEGA_MOE_BF16)
+        ):
+            raise ValueError("Expected contiguous EP for NVFP4 or BF16 MegaMoE")
+        # Match the aligned layout that DeepGEMM slices out of the base.
+        ops = deep_gemm._C
+        if self.weight_format.uses_nvfp4_api:
+            alignment = ops.get_token_alignment_for_nvfp4_mega_moe()
+            size, _ = ops.get_symm_buffer_size_for_nvfp4_mega_moe(
+                group.size(),
+                experts,
+                round_up(tokens, alignment),
+                top_k,
+                hidden,
+                intermediate,
+                self.num_shared_experts,
+                self.shared_spec is not None
+                and self.shared_spec.dtype == torch.bfloat16,
+            )
+        else:
+            alignment = ops.get_token_alignment_for_mega_moe()
+            size, _ = ops.get_symm_buffer_size_for_mega_moe(
+                group.size(),
+                experts,
+                round_up(tokens, alignment),
+                top_k,
+                hidden,
+                intermediate,
+                self.weight_format.mma_type,
+                self.activation.name,
+                self.num_shared_experts,
+            )
+        return size
+
+    @staticmethod
+    def _check_buffer_layout(cpu_group, layout, checkpoint: bool) -> None:
+        # A rank-local choice here would send peers into different collectives.
+        descriptors = [None] * cpu_group.size()
+        torch.distributed.all_gather_object(
+            descriptors, (layout, checkpoint), group=cpu_group
+        )
+        if any(d != descriptors[0] for d in descriptors):
+            raise ValueError("Inconsistent MegaMoE layout or checkpoint setting")
+
     def get_symm_buffer(self):
         from vllm.utils.deep_gemm import _import_deep_gemm
 
         deep_gemm = _import_deep_gemm()
         group = self._group().device_group
-        key = (
-            id(group),
-            torch.accelerator.current_device_index(),
+        layout = (
             self.num_experts,
             self.max_num_tokens,
             self.top_k,
@@ -1059,12 +1127,24 @@ class DeepGemmMegaMoEExperts(nn.Module):
             self.intermediate_size,
             self.num_shared_experts,
             None if self.shared_spec is None else self.shared_spec.dtype,
+            self.weight_format.name,
             self.weight_format.mma_type,
             self.activation.name,
             self.post_expert_norm_eps is not None,
         )
-        symm_buffer = self._symm_buffers.get(key)
+        key = (id(group), torch.accelerator.current_device_index(), *layout)
+        buffers = self._checkpoint_buffers
+        if buffers is None:
+            buffers = self._symm_buffers
+        symm_buffer = buffers.get(key)
         if symm_buffer is None:
+            from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
+
+            ep = self._group()
+            if ep.world_size > 1 and not isinstance(ep, StatelessGroupCoordinator):
+                self._check_buffer_layout(
+                    ep.cpu_group, layout, self._checkpoint_buffers is not None
+                )
             args = (
                 group,
                 self.num_experts,
@@ -1073,30 +1153,23 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 self.hidden_size,
                 self.intermediate_size,
             )
-            if self.weight_format.uses_nvfp4_api:
-                symm_buffer = deep_gemm.NVFP4SymmBuffer(
-                    *args,
-                    num_shared_experts=self.num_shared_experts,
-                    shared_dtype=torch.float8_e4m3fn
-                    if self.shared_spec is None
-                    else self.shared_spec.dtype,
-                )
+            if self._checkpoint_buffers is None:
+                symm_buffer = self._make_symm_buffer(deep_gemm, args, None)
             else:
-                kwargs = (
-                    {"shared_dtype": torch.bfloat16}
-                    if self._shared_takes_x_bf16
-                    else {}
+                from vllm.distributed.device_communicators.checkpoint_buffer import (
+                    CheckpointBuffer,
                 )
-                if self.post_expert_norm_eps is not None:
-                    kwargs["with_post_expert_norm"] = True
-                symm_buffer = deep_gemm.get_symm_buffer_for_mega_moe(
-                    *args,
-                    num_shared_experts=self.num_shared_experts,
-                    mma_type=self.weight_format.mma_type,
-                    activation=self.activation.name,
-                    **kwargs,
+
+                base = CheckpointBuffer(
+                    group,
+                    self._group().cpu_group,
+                    layout,
+                    lambda: self._checkpoint_bytes(deep_gemm, args),
                 )
-            self._symm_buffers[key] = symm_buffer
+                symm_buffer = base.bind(
+                    lambda: self._make_symm_buffer(deep_gemm, args, base)
+                )
+            buffers[key] = symm_buffer
             # DeepGEMM measures the SM locality-domain map that MegaMoE reads through
             # an MPS helper process, which stays alive until released. vLLM
             # localizes no weights, so cache the map and stop the helper now.
@@ -1105,6 +1178,29 @@ class DeepGemmMegaMoEExperts(nn.Module):
             ):
                 deep_gemm.destroy_localizer()
         return symm_buffer
+
+    def _make_symm_buffer(self, deep_gemm, args, base):
+        kwargs: dict[str, Any] = {} if base is None else {"base": base}
+        if self.weight_format.uses_nvfp4_api:
+            return deep_gemm.NVFP4SymmBuffer(
+                *args,
+                num_shared_experts=self.num_shared_experts,
+                shared_dtype=torch.float8_e4m3fn
+                if self.shared_spec is None
+                else self.shared_spec.dtype,
+                **kwargs,
+            )
+        if self._shared_takes_x_bf16:
+            kwargs["shared_dtype"] = torch.bfloat16
+        if self.post_expert_norm_eps is not None:
+            kwargs["with_post_expert_norm"] = True
+        return deep_gemm.get_symm_buffer_for_mega_moe(
+            *args,
+            num_shared_experts=self.num_shared_experts,
+            mma_type=self.weight_format.mma_type,
+            activation=self.activation.name,
+            **kwargs,
+        )
 
     def get_block_m(self, num_tokens: int) -> int:
         """BLOCK_M the MegaMoE kernel picks for `num_tokens`: this rank's tokens,

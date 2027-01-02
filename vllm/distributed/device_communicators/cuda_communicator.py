@@ -3,6 +3,7 @@
 
 from collections.abc import Generator
 from contextlib import contextmanager
+from typing import Any
 
 import torch
 from torch.distributed import ProcessGroup
@@ -88,6 +89,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.use_flashinfer_allreduce = use_flashinfer_allreduce
         self.use_flashinfer_pcie_ipc_allreduce = use_flashinfer_pcie_ipc_allreduce
         self.use_aiter_allreduce = use_aiter_allreduce
+        self.megamoe_buffers: dict[tuple, Any] = {}
 
         # lazy import to avoid documentation build error
         from vllm.distributed.device_communicators.custom_all_reduce import (
@@ -940,6 +942,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             raise ValueError("No PyNCCL communicator found")
 
     def destroy(self):
+        for workspace in self.megamoe_buffers.values():
+            workspace.handle.close()
+        self.megamoe_buffers.clear()
         if self.pynccl_comm is not None:
             self.pynccl_comm.destroy()
             self.pynccl_comm = None
@@ -1006,20 +1011,22 @@ class CudaCommunicator(DeviceCommunicatorBase):
         checkpoint_restore_fi_ar_workspaces(self.cpu_group, skip_unsupported=True)
 
     def checkpoint_prepare(self) -> None:
-        # Only FlashInfer all-reduce and FlashInfer all2all are supported for now.
         from .flashinfer_all_reduce import checkpoint_prepare_fi_ar_workspaces
 
+        for workspace in reversed(self.megamoe_buffers.values()):
+            workspace.handle.checkpoint_prepare()
         checkpoint_prepare_fi_ar_workspaces(self.cpu_group)
         if self.all2all_manager is not None:
             self.all2all_manager.checkpoint_prepare()
 
     def checkpoint_restore(self) -> None:
-        # Only FlashInfer all-reduce and FlashInfer all2all are supported for now.
         from .flashinfer_all_reduce import checkpoint_restore_fi_ar_workspaces
 
         checkpoint_restore_fi_ar_workspaces(self.cpu_group)
         if self.all2all_manager is not None:
             self.all2all_manager.checkpoint_restore()
+        for workspace in self.megamoe_buffers.values():
+            workspace.handle.checkpoint_restore()
 
     def all_gatherv(
         self,
