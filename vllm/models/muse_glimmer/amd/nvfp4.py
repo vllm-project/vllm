@@ -254,10 +254,6 @@ def _linear(
                 bm, bn, bk, instr = 64, 64, 128, 0
             else:
                 bk, warps, instr = 128, 8, 32
-        elif m == 256 and n >= 6000:
-            bm, warps = 256, 8
-            if k >= 16384:
-                instr = 32
     tmp = x.new_empty((sk, m, n), dtype=torch.float32) if sk > 1 else y
     grid = (triton.cdiv(n, bn), triton.cdiv(m, bm), sk)
     _gemm[grid](
