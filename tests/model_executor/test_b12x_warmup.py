@@ -187,7 +187,9 @@ def test_b12x_mxfp8_warmup_unit(monkeypatch) -> None:
         out_features=256,
         weight=SimpleNamespace(values=torch.empty(1)),
     )
-    layer = SimpleNamespace(b12x_mxfp8_packed_weight=packed_weight)
+    layer = SimpleNamespace(
+        b12x_mxfp8_packed_weight=packed_weight, b12x_mxfp8_plan=None
+    )
     kernel = object.__new__(B12xMxfp8LinearKernel)
 
     unit = kernel.get_b12x_warmup_unit(layer, (1, 8), torch.float16)
