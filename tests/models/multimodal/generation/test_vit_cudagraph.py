@@ -199,6 +199,24 @@ def _llava_next_dummy_hf_overrides(hf_config):
     return hf_config
 
 
+def _molmo3_dummy_hf_overrides(hf_config):
+    """Shrink Molmo3 while keeping vision_feature_layer indices in range."""
+    hf_config = dummy_hf_overrides(
+        hf_config,
+        model_arch="Molmo3ForConditionalGeneration",
+    )
+    if hasattr(hf_config, "vision_config") and hasattr(hf_config, "adapter_config"):
+        n_layers = max(len(hf_config.adapter_config.vision_feature_layer), 1)
+        hf_config.vision_config.update(
+            {
+                "num_layers": n_layers,
+                "num_hidden_layers": n_layers,
+            }
+        )
+        hf_config.adapter_config.vision_feature_layer = list(reversed(range(n_layers)))
+    return hf_config
+
+
 MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
     "pixtral": VitCudagraphTestConfig(
         model="mistralai/Ministral-3-3B-Instruct-2512",
@@ -830,6 +848,20 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
         vllm_runner_kwargs={
             "load_format": "dummy",
             "hf_overrides": _llava_next_dummy_hf_overrides,
+        },
+        marks=[pytest.mark.core_model],
+    ),
+    "molmo3": VitCudagraphTestConfig(
+        model="allenai/Molmo3-4B",
+        # Image only: video falls back to the eager path.
+        modalities=["image"],
+        image_prompt="<|image|>What is in this image?",
+        compilation_config_overrides={
+            "encoder_cudagraph_token_budgets": [1536],
+        },
+        vllm_runner_kwargs={
+            "load_format": "dummy",
+            "hf_overrides": _molmo3_dummy_hf_overrides,
         },
         marks=[pytest.mark.core_model],
     ),
@@ -3055,3 +3087,177 @@ def test_kimi_capture_matches_budget(
         0,
     ).values
     assert not EncoderCudaGraphManager._replay_exceeds_capture(captured, replay)
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Skip if not cuda or rocm"
+)
+def test_molmo3_encoder_cudagraph(dist_init):
+    """Verify Molmo3ForConditionalGeneration encoder graph capture, multi-image
+    replay with token_pooling offsets, buffer isolation, and eager fallback."""
+    from typing import Any
+
+    import numpy as np
+    import torch
+    from PIL import Image
+
+    from vllm.config import CompilationConfig, ModelConfig, VllmConfig
+    from vllm.distributed.parallel_state import graph_capture
+    from vllm.model_executor.model_loader.utils import initialize_model
+    from vllm.model_executor.models.molmo3 import (
+        Molmo3ForConditionalGeneration,
+        Molmo3ProcessingInfo,
+    )
+    from vllm.multimodal import MULTIMODAL_REGISTRY
+    from vllm.multimodal.utils import group_and_batch_mm_kwargs
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
+
+    device = torch.device(current_platform.device_type, 0)
+    dtype = torch.bfloat16
+
+    model_cfg = ModelConfig(
+        "allenai/Molmo3-4B",
+        dtype="bfloat16",
+        max_model_len=4096,
+        hf_overrides=_molmo3_dummy_hf_overrides,
+        limit_mm_per_prompt={"image": 2},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(model_cfg)
+    assert isinstance(processor.info, Molmo3ProcessingInfo)
+
+    def make_image(width: int, height: int, seed: int) -> Image.Image:
+        rng = np.random.default_rng(seed)
+        arr = rng.integers(0, 256, size=(height, width, 3), dtype=np.uint8)
+        return Image.fromarray(arr)
+
+    def make_batch(images: list[Image.Image]) -> dict[str, Any]:
+        prompt = processor.dummy_inputs.get_dummy_text({"image": len(images)})
+        processed = processor(
+            prompt,
+            mm_items=processor.info.parse_mm_data({"image": images}),
+        )
+        items = [("image", item) for item in processed["mm_kwargs"]["image"]]
+        batches = list(group_and_batch_mm_kwargs(items, device=device))
+        assert len(batches) == 1
+        return dict(batches[0][2])
+
+    tilings = sorted(processor.info.iter_image_tilings(), key=lambda t: (t[1], t[2]))
+    small_size, small_crops, _ = tilings[0]
+    wide_size, _, _ = next(t for t in tilings if t[1] > small_crops)
+    large_size = max(tilings, key=lambda t: t[2])[0]
+
+    img_small = make_image(small_size.width, small_size.height, seed=11)
+    img_wide = make_image(wide_size.width, wide_size.height, seed=23)
+    img_large = make_image(large_size.width, large_size.height, seed=37)
+
+    small_batch = make_batch([img_small])
+    multi_batch = make_batch([img_small, img_wide])
+    overflow_batch = make_batch([img_large])
+
+    def total_pooled(batch: dict[str, Any]) -> int:
+        g = batch["image_grids"]
+        return int((g[:, :2].prod(1) + g[:, 2:].prod(1)).sum().item())
+
+    small_tokens = total_pooled(small_batch)
+    multi_tokens = total_pooled(multi_batch)
+    overflow_tokens = total_pooled(overflow_batch)
+    assert small_tokens < multi_tokens
+    assert small_tokens < overflow_tokens
+
+    vllm_cfg = VllmConfig(
+        model_config=model_cfg,
+        compilation_config=CompilationConfig(
+            cudagraph_mm_encoder=True,
+            encoder_cudagraph_token_budgets=[multi_tokens],
+            encoder_cudagraph_max_vision_items_per_batch=2,
+        ),
+    )
+    with set_default_torch_dtype(dtype):
+        model = initialize_model(vllm_cfg)
+        assert isinstance(model, Molmo3ForConditionalGeneration)
+        model = model.to(device).eval()
+
+    torch.manual_seed(0)
+    for name, param in model.named_parameters():
+        if "norm" in name and param.ndim == 1:
+            param.data.zero_() if "bias" in name else param.data.fill_(1.0)
+        else:
+            param.data.normal_(std=0.02)
+
+    cg_cfg = model.get_encoder_cudagraph_config()
+    assert cg_cfg.modalities == ["image"]
+
+    mgr = EncoderCudaGraphManager(
+        vllm_config=vllm_cfg, device=device, dtype=dtype, model=model
+    )
+    assert mgr.supports_batch("image", multi_batch)
+    assert not mgr.supports_batch("video", multi_batch)
+
+    with graph_capture(device=device):
+        mgr.capture(graph_pool=current_platform.graph_pool_handle())
+
+    if overflow_tokens > multi_tokens:
+        fallback_mgr = mgr
+    else:
+        fallback_cfg = VllmConfig(
+            model_config=model_cfg,
+            compilation_config=CompilationConfig(
+                cudagraph_mm_encoder=True,
+                encoder_cudagraph_token_budgets=[small_tokens],
+                encoder_cudagraph_max_vision_items_per_batch=1,
+            ),
+        )
+        fallback_mgr = EncoderCudaGraphManager(
+            vllm_config=fallback_cfg, device=device, dtype=dtype, model=model
+        )
+        with graph_capture(device=device):
+            fallback_mgr.capture(graph_pool=current_platform.graph_pool_handle())
+
+    with torch.inference_mode():
+        # Multi-image batch with distinct crop counts exercises item specs,
+        # selection, and token_pooling cumulative patch offset shifting.
+        specs = model.get_encoder_cudagraph_item_specs(multi_batch)
+        assert len(specs) == 2
+        assert specs[0].input_size < specs[1].input_size
+
+        eager_multi = model.embed_multimodal(**multi_batch)
+        assert eager_multi is not None
+        before = mgr.get_cumulative_stats()
+        cg_multi = mgr.execute(multi_batch)
+        after = mgr.get_cumulative_stats()
+        assert after["graph_hits"] - before["graph_hits"] == 2
+        assert after["graph_misses"] - before["graph_misses"] == 0
+        for spec, actual, ref in zip(specs, cg_multi, eager_multi):
+            assert actual.shape[0] == spec.output_tokens
+            assert not torch.isnan(actual).any()
+            torch.testing.assert_close(actual, ref, rtol=0.016, atol=0.016)
+        saved_multi = [t.clone() for t in cg_multi]
+
+        # Replaying a smaller image into the same graph must pad tail
+        # token_pooling rows with -1 without NaNs, stale-buffer leakage, or
+        # mutating previous outputs.
+        eager_small = model.embed_multimodal(**small_batch)
+        assert eager_small is not None
+        before = mgr.get_cumulative_stats()
+        cg_small = mgr.execute(small_batch)
+        after = mgr.get_cumulative_stats()
+        assert after["graph_hits"] - before["graph_hits"] == 1
+        assert after["graph_misses"] - before["graph_misses"] == 0
+        assert not torch.isnan(cg_small[0]).any()
+        torch.testing.assert_close(cg_small[0], eager_small[0], rtol=0.016, atol=0.016)
+        for prev, snap in zip(cg_multi, saved_multi):
+            torch.testing.assert_close(prev, snap, rtol=0.0, atol=0.0)
+
+        # Single oversized image exceeding the captured budget falls back to eager.
+        eager_overflow = model.embed_multimodal(**overflow_batch)
+        assert eager_overflow is not None
+        before = fallback_mgr.get_cumulative_stats()
+        fallback_out = fallback_mgr.execute(overflow_batch)
+        after = fallback_mgr.get_cumulative_stats()
+        assert after["graph_hits"] - before["graph_hits"] == 0
+        assert after["graph_misses"] - before["graph_misses"] == 1
+        torch.testing.assert_close(
+            fallback_out[0], eager_overflow[0], rtol=0.016, atol=0.016
+        )
