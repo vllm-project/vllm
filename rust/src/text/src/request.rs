@@ -66,6 +66,7 @@ impl Default for Prompt {
 /// Original Python definition:
 /// <https://github.com/vllm-project/vllm/blob/f22d6e026798a74e6542a52ef776c054f2de572a/vllm/sampling_params.py#L155-L291>
 #[serde_with::skip_serializing_none]
+#[serde_with::serde_as]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SamplingParams {
@@ -127,6 +128,8 @@ pub struct SamplingParams {
     pub ignore_eos: bool,
     /// Modify the likelihood of specified tokens appearing in the completion.
     /// Keys are token IDs.
+    // A `#[serde(flatten)]` parent passes JSON object keys on as strings.
+    #[serde_as(as = "Option<HashMap<serde_with::DisplayFromStr, _>>")]
     pub logit_bias: Option<HashMap<u32, f32>>,
     /// Restrict output to these token IDs only.
     pub allowed_token_ids: Option<Vec<u32>>,
