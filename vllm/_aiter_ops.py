@@ -417,16 +417,9 @@ def _rocm_aiter_fused_moe_impl(
         0 if moe_sorting_dispatch_policy is None else moe_sorting_dispatch_policy
     )
 
-    extra_kwargs: dict = {}
-    if gate_mode and rocm_aiter_ops.fused_moe_supports_gate_mode():
-        extra_kwargs["gate_mode"] = gate_mode
-    if (
-        getattr(ActivationType, "Situv2", None) is not None
-        and activation == ActivationType.Situv2
-    ):
-        extra_kwargs["beta"] = beta
-        extra_kwargs["linear_beta"] = linear_beta
-
+    extra_kwargs = _rocm_aiter_fused_moe_extra_kwargs(
+        activation_method, gate_mode, beta, linear_beta, q_dtype_a
+    )
     if has_shared_expert:
         extra_kwargs.update(
             shared_w1=shared_w1,
@@ -435,9 +428,6 @@ def _rocm_aiter_fused_moe_impl(
             shared_w2_scale=shared_w2_scale,
             shared_expert_id=shared_expert_id,
         )
-    if q_dtype_a is not None:
-        # Explicit MXFP4/MXFP8 activation dtype; requires AITER >= 0.1.29.
-        extra_kwargs["quant_dtype_a"] = q_dtype_a
 
     return fused_moe(
         hidden_states,
@@ -462,6 +452,93 @@ def _rocm_aiter_fused_moe_impl(
         moe_sorting_dispatch_policy=moe_sorting_dispatch_policy,
         swiglu_limit=swiglu_limit,
         **extra_kwargs,
+    )
+
+
+def _rocm_aiter_fused_moe_extra_kwargs(
+    activation_method: int,
+    gate_mode: str,
+    beta: float | None,
+    linear_beta: float | None,
+    q_dtype_a: torch.dtype | None,
+) -> dict:
+    from aiter import ActivationType
+
+    extra_kwargs: dict = {}
+    if gate_mode and rocm_aiter_ops.fused_moe_supports_gate_mode():
+        extra_kwargs["gate_mode"] = gate_mode
+    if (
+        getattr(ActivationType, "Situv2", None) is not None
+        and ActivationType(activation_method) == ActivationType.Situv2
+    ):
+        extra_kwargs["beta"] = beta
+        extra_kwargs["linear_beta"] = linear_beta
+    if q_dtype_a is not None:
+        # Explicit MXFP4/MXFP8 activation dtype; requires AITER >= 0.1.29.
+        extra_kwargs["quant_dtype_a"] = q_dtype_a
+    return extra_kwargs
+
+
+def _rocm_aiter_fused_moe_stage2_override(
+    stage2_override: Callable,
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    topk_weight: torch.Tensor,
+    topk_ids: torch.Tensor,
+    expert_mask: torch.Tensor | None,
+    activation_method: int,
+    quant_method: int,
+    doweight_stage1: bool,
+    w1_scale: torch.Tensor | None,
+    w2_scale: torch.Tensor | None,
+    a1_scale: torch.Tensor | None,
+    a2_scale: torch.Tensor | None,
+    num_local_tokens: torch.Tensor | None,
+    output_dtype: torch.dtype | None,
+    hidden_pad: int,
+    intermediate_pad: int,
+    gate_mode: str,
+    bias1: torch.Tensor | None,
+    bias2: torch.Tensor | None,
+    moe_sorting_dispatch_policy: int,
+    swiglu_limit: float,
+    beta: float | None,
+    linear_beta: float | None,
+    q_dtype_a: torch.dtype | None,
+) -> torch.Tensor:
+    """`_rocm_aiter_fused_moe_impl` without shared experts, with AITER's
+    two-stage GEMM2 call replaced by `stage2_override` (see
+    `rocm_aiter_ops.fused_moe_supports_stage2_override`). Not a custom op, as
+    those cannot take a callable: the caller must already run inside one."""
+    from aiter.fused_moe import _fused_moe_impl
+
+    return _fused_moe_impl(
+        hidden_states,
+        w1,
+        w2,
+        topk_weight,
+        topk_ids,
+        expert_mask=expert_mask,
+        activation=activation_method,
+        quant_type=quant_method,
+        doweight_stage1=doweight_stage1,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        a1_scale=a1_scale,
+        a2_scale=a2_scale,
+        num_local_tokens=num_local_tokens,
+        moe_sorting_dispatch_policy=moe_sorting_dispatch_policy,
+        dtype=output_dtype,
+        hidden_pad=hidden_pad,
+        intermediate_pad=intermediate_pad,
+        bias1=bias1,
+        bias2=bias2,
+        swiglu_limit=swiglu_limit,
+        _stage2_override=stage2_override,
+        **_rocm_aiter_fused_moe_extra_kwargs(
+            activation_method, gate_mode, beta, linear_beta, q_dtype_a
+        ),
     )
 
 
@@ -3386,6 +3463,21 @@ class rocm_aiter_ops:
     @classmethod
     @if_aiter_supported
     @functools.cache
+    def fused_moe_supports_stage2_override(cls) -> bool:
+        """Probe whether AITER's `_fused_moe_impl` takes `_stage2_override`,
+        a callable run in place of its two-stage GEMM2 call (see
+        `fused_moe(stage2_override=...)`). Older AITER does not have it."""
+        import inspect
+
+        try:
+            from aiter.fused_moe import _fused_moe_impl
+        except ImportError:
+            return False
+        return "_stage2_override" in inspect.signature(_fused_moe_impl).parameters
+
+    @classmethod
+    @if_aiter_supported
+    @functools.cache
     def fused_moe_fp8_applies_swiglu_limit(cls) -> bool:
         """Probe whether AITER's FP8 SiLU MoE applies a finite `swiglu_limit`.
 
@@ -4321,7 +4413,43 @@ class rocm_aiter_ops:
         shared_w2_scale: torch.Tensor | None = None,
         shared_expert_id: int = -1,
         q_dtype_a: torch.dtype | None = None,
+        stage2_override: Callable | None = None,
     ) -> torch.Tensor:
+        """AITER fused MoE. Given `stage2_override` (only where
+        `fused_moe_supports_stage2_override()`), AITER calls
+        `stage2_override(ordinary_stage2=, stage2_args=, stage2_kwargs=)` in
+        place of its two-stage GEMM2 and returns what it returns. Such calls do
+        not go through a custom op, so make them from inside one."""
+        if stage2_override is not None:
+            assert shared_expert_id == -1 and shared_w1 is None
+            return _rocm_aiter_fused_moe_stage2_override(
+                stage2_override,
+                hidden_states,
+                w1,
+                w2,
+                topk_weight,
+                topk_ids,
+                expert_mask,
+                activation_method,
+                quant_method,
+                doweight_stage1,
+                w1_scale,
+                w2_scale,
+                a1_scale,
+                a2_scale,
+                num_local_tokens,
+                output_dtype,
+                hidden_pad,
+                intermediate_pad,
+                gate_mode,
+                bias1,
+                bias2,
+                moe_sorting_dispatch_policy,
+                swiglu_limit,
+                beta,
+                linear_beta,
+                q_dtype_a,
+            )
         return torch.ops.vllm.rocm_aiter_fused_moe(
             hidden_states,
             w1,
