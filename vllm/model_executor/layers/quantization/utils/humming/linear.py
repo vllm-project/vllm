@@ -57,8 +57,8 @@ def replace_layer_parameters(
 
     A param in `names` that gets no new tensor stays registered: an alias of a
     replaced param follows it; one whose storage a new tensor is in, or a large
-    one, is also registered under a new name (see `move_parameter`); any other
-    keeps its data, retired."""
+    one whose storage nothing else uses, is also registered under a new name
+    (see `move_parameter`); any other keeps its data, retired."""
     params = layer._parameters
     replaced = {id(p) for name in tensors if (p := params.get(name)) is not None}
     leftovers = {
@@ -84,8 +84,19 @@ def replace_layer_parameters(
         if ptr and src is not None:
             adopt(src, name)
     limit = _KEEP_UNUSED_FRACTION * max(map(_nbytes, tensors.values()), default=0)
+    # A leftover whose storage a tensor or its destination uses (e.g. `weight` in
+    # the loaded `weight_packed`) must not take another tensor's data.
+    used = {
+        ptr
+        for t in (*tensors.values(), *map(params.get, tensors))
+        if t is not None and (ptr := t.untyped_storage().data_ptr())
+    }
     large = sorted(
-        (n for n, p in leftovers.items() if _nbytes(p) > limit),
+        (
+            n
+            for n, p in leftovers.items()
+            if _nbytes(p) > limit and p.untyped_storage().data_ptr() not in used
+        ),
         key=lambda n: _nbytes(leftovers[n]),
         reverse=True,
     )
