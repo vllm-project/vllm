@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
+import pytest
 import torch
 
 from vllm.v1.attention.backend import CommonAttentionMetadata
@@ -234,6 +235,37 @@ def test_spec_decodes_lead_short_prefill_tail():
     )
     assert (num_decodes, num_prefills) == (8, 1)
     assert (num_decode_tokens, num_prefill_tokens) == (16, 1)
+
+
+@pytest.mark.parametrize("prompt_first", [False, True])
+@pytest.mark.parametrize("prompt_len", [1, 4, 5, 6])
+def test_decode_without_drafts_leads_short_prompt(prompt_len, prompt_first):
+    # K=4: a running request can have no drafts (dynamic K, or the context is
+    # full) and schedule one token. Recurrent-state backends read a row's state
+    # from the prefill slot once any prefill precedes it, so every decode must
+    # come before the prompt, also if the prompt has exactly K+1 tokens.
+    batch = {"spec": (16, 16), "decode": (16, 16), "prompt": (0, prompt_len)}
+    num_scheduled_tokens = {"spec": 5, "decode": 1, "prompt": prompt_len}
+    if prompt_first:
+        num_scheduled_tokens = dict(reversed(num_scheduled_tokens.items()))
+    runner = _make_runner(batch, decode_query_len=5)
+    scheduler_output = SimpleNamespace(
+        num_scheduled_tokens=num_scheduled_tokens,
+        total_num_scheduled_tokens=6 + prompt_len,
+        scheduled_spec_decode_tokens={"spec": [1, 2, 3, 4]},
+    )
+
+    state, _ = runner.gather_batch_req_state(scheduler_output, False)
+    assert state is not None
+    assert state.req_ids == ["spec", "decode", "prompt"]
+
+    metadata = _make_common_attn_metadata(state.num_scheduled_tokens.tolist())
+    split = split_decodes_and_prefills(
+        metadata.replace(is_prefilling=torch.from_numpy(state.is_prefilling_np)),
+        decode_threshold=5,
+        treat_short_extends_as_decodes=False,
+    )
+    assert split == (2, 1, 6, prompt_len)
 
 
 def test_uniform_decode_uses_state_index_not_batch_position():
