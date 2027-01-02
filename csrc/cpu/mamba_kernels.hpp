@@ -138,8 +138,10 @@ inline void selective_state_update_kernel(
     // dt_bias: (nheads,) float32 — scalar per head (nullptr if not used)
     const float* __restrict__ dt_bias_ptr, out_t* __restrict__ out_ptr,
     int64_t stride_out_n, int64_t stride_out_h,
-    const int32_t* __restrict__ state_batch_indices,
-    const int32_t* __restrict__ dst_state_batch_indices, int32_t null_block_id,
+    const int32_t* __restrict__ state_batch_indices, int64_t stride_sbi_n,
+    int64_t stride_sbi_t, bool sbi_is_2d,
+    const int32_t* __restrict__ dst_state_batch_indices, int64_t stride_dsbi_n,
+    int64_t stride_dsbi_t, bool dsbi_is_2d, int32_t null_block_id,
     const int32_t* __restrict__ num_accepted_tokens,
     const int32_t* __restrict__ cu_seqlens, int64_t N, int64_t nheads,
     int64_t ngroups, int64_t dim, int64_t dstate, bool dt_softplus,
@@ -168,25 +170,39 @@ inline void selective_state_update_kernel(
       seq_len = 1;
     }
 
-    const int64_t state_read_idx = (state_batch_indices != nullptr)
-                                       ? state_batch_indices[seq_idx]
-                                       : seq_idx;
+    int64_t state_read_idx = seq_idx;
+    if (state_batch_indices != nullptr) {
+      const int64_t init_t =
+          (sbi_is_2d && num_accepted_tokens != nullptr)
+              ? std::max<int64_t>(
+                    static_cast<int64_t>(num_accepted_tokens[seq_idx]) - 1, 0)
+              : 0;
+      state_read_idx =
+          state_batch_indices[seq_idx * stride_sbi_n + init_t * stride_sbi_t];
+    }
     if (state_read_idx == null_block_id) continue;
 
     const int64_t state_write_idx =
         (num_accepted_tokens == nullptr)
             ? ((dst_state_batch_indices != nullptr)
-                   ? dst_state_batch_indices[seq_idx]
+                   ? dst_state_batch_indices[seq_idx * stride_dsbi_n]
                    : state_read_idx)
             : -1;
 
     // This task's rows of the state, and how to copy them to another slot.
     const int64_t rows_offset = h * stride_state_h + d_begin * stride_state_d;
     state_t* s_rows = state_ptr + state_read_idx * stride_state_n + rows_offset;
-    const int64_t rows_size = (d_end - d_begin) * stride_state_d;
     auto copy_rows_to = [&](int64_t slot) {
-      std::memmove(state_ptr + slot * stride_state_n + rows_offset, s_rows,
-                   rows_size * sizeof(state_t));
+      state_t* dst_rows = state_ptr + slot * stride_state_n + rows_offset;
+      if (stride_state_d == dstate) {
+        std::memmove(dst_rows, s_rows,
+                     (d_end - d_begin) * dstate * sizeof(state_t));
+      } else {
+        for (int64_t d = 0; d < d_end - d_begin; ++d) {
+          std::memmove(dst_rows + d * stride_state_d,
+                       s_rows + d * stride_state_d, dstate * sizeof(state_t));
+        }
+      }
     };
 
     alignas(64) float B_f[kSSUMaxDstate];
@@ -254,7 +270,9 @@ inline void selective_state_update_kernel(
       if (num_accepted_tokens != nullptr &&
           dst_state_batch_indices != nullptr) {
         const int64_t token_dst_idx =
-            dst_state_batch_indices[seq_idx * seq_len + t];
+            dsbi_is_2d ? dst_state_batch_indices[seq_idx * stride_dsbi_n +
+                                                 t * stride_dsbi_t]
+                       : dst_state_batch_indices[token_idx * stride_dsbi_n];
         if (token_dst_idx != null_block_id && token_dst_idx != state_read_idx) {
           copy_rows_to(token_dst_idx);
         }
