@@ -4,7 +4,7 @@ meta:
   provider: "Google"
   description: "Google's Gemma 4 MoE multimodal model (26B total / 4B active) with 128 fine-grained experts, top-8 routing, thinking mode, and tool-use protocol."
   date_added: 2026-04-02
-  date_updated: 2026-11-24
+  date_updated: 2026-12-08
   tasks:
     - multimodal
     - text
@@ -61,6 +61,14 @@ features:
       - "examples/tool_chat_template_gemma4.jinja"
     hardware_overrides:
       dgx_spark_gb10:
+        args:
+          - "--enable-auto-tool-choice"
+          - "--tool-call-parser"
+          - "gemma4"
+      # vLLM-TorchTPU installs vLLM as a package, so the source tree's
+      # examples/ template isn't there; tpu-recipes serves Gemma 4 tool
+      # calling with the parser alone.
+      tpu:
         args:
           - "--enable-auto-tool-choice"
           - "--tool-call-parser"
@@ -278,7 +286,79 @@ hardware_overrides:
 
 strategy_overrides:
   single_node_tp:
-    tp: 1
+    # One GPU holds the BF16 weights. A TPU host shards them over all 8
+    # devices, as both tpu-recipes deployments do: TP=8 on a Trillium v6e-8
+    # and on an Ironwood tpu7x-standard-4t (2x2x1, 4 chips, 8 TensorCores).
+    tp: { default: 1, tpu: 8 }
+
+# The vLLM-TorchTPU deployments from AI-Hypercomputer/tpu-recipes: a
+# text-only throughput configuration, so both stay opt-in.
+presets:
+  trillium_torchtpu: &gemma4_26b_torchtpu
+    label: "tpu-recipes (text-only)"
+    hardware: trillium
+    strategy: single_node_tp
+    variants: [default]
+    workload: "Text-only serving, FP8 KV cache"
+    description: "The tpu-recipes vLLM-TorchTPU deployment: TP=8, text-only Gemma4ForCausalLM, FP8 KV cache, 9,216-token context, async scheduling, no prefix caching."
+    source:
+      label: "tpu-recipes: Gemma4-26B on Trillium (vLLM-TorchTPU)"
+      href: "https://github.com/AI-Hypercomputer/tpu-recipes/tree/b0585f4212f67ad7e6a2a09c267671a21b50ee7a/inference/trillium/vLLM/vLLM-TorchTPU/Gemma4-26B"
+      revision: b0585f4
+    tp: 8
+    select:
+      features: { text_only: true, tool_calling: false, reasoning: false, spec_decoding: false }
+    args:
+      - "--attention-backend"
+      - "CUSTOM"
+      - "--kv-cache-dtype"
+      - "fp8"
+      - "--gpu-memory-utilization"
+      - "0.9"
+      - "--block-size"
+      - "256"
+      - "--max-model-len"
+      - "9216"
+      - "--max-num-seqs"
+      - "64"
+      - "--max-num-batched-tokens"
+      - "8192"
+      - "--async-scheduling"
+      - "--no-enable-prefix-caching"
+      - "--limit-mm-per-prompt"
+      - '{"image": 0, "video": 0, "audio": 0}'
+      - "--hf-overrides"
+      - '{"architectures": ["Gemma4ForCausalLM"]}'
+    env:
+      VLLM_ENGINE_READY_TIMEOUT_S: "6000"
+    points:
+      long:
+        label: "1k/8k · 8k/1k"
+        description: "The manifest's defaults, used for the 1K/8K and 8K/1K workloads."
+        default: true
+      short:
+        label: "1k/500"
+        description: "Peak throughput for the 1K-input / 500-output workload."
+        args: ["--max-model-len", "1524", "--max-num-seqs", "256"]
+    runbook: |
+      Validated with `vllm/vllm-torchtpu:v0.29.0` on GKE, with the HF cache,
+      `VLLM_XLA_CACHE_PATH` and `VLLM_TORCH_COMPILE_CACHE_DIR` on a mounted
+      volume so warm restarts skip compilation. The first start compiles the
+      TPU graphs for every batch shape and takes several minutes, hence the
+      long engine-ready timeout. vLLM-TorchTPU v0.34.0 fixes Gemma 4's
+      proportional RoPE frequencies on TPU (vllm-torchtpu#3645), so prefer it
+      over the tested tag.
+
+      The recipe benchmarks three random-dataset workloads with the InferenceX
+      serving client: 1K input / 500 output (2,048 prompts), 1K / 8K and
+      8K / 1K.
+  ironwood_torchtpu:
+    <<: *gemma4_26b_torchtpu
+    hardware: ironwood
+    source:
+      label: "tpu-recipes: Gemma4-26B on Ironwood (vLLM-TorchTPU)"
+      href: "https://github.com/AI-Hypercomputer/tpu-recipes/tree/b0585f4212f67ad7e6a2a09c267671a21b50ee7a/inference/ironwood/vLLM/vLLM-TorchTPU/Gemma4-26B"
+      revision: b0585f4
 
 guide: |
   ## Overview
@@ -296,7 +376,7 @@ guide: |
   - **Function Calling**: Custom tool-call protocol with dedicated special tokens.
   - **Dynamic Vision Resolution**: Per-request configurable vision token budget (70, 140, 280, 560, 1120 tokens).
 
-  TPU support is provided through [vLLM TPU](https://github.com/vllm-project/tpu-inference) with recipes for [Trillium](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Gemma4) and [Ironwood](https://github.com/AI-Hypercomputer/tpu-recipes/blob/main/inference/ironwood/vLLM/Gemma4/).
+  On Cloud TPU, Gemma 4 is served by [vLLM TorchTPU](https://github.com/vllm-project/vllm-torchtpu), with tpu-recipes deployments for [Trillium](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/vLLM-TorchTPU/Gemma4-26B) and [Ironwood](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/ironwood/vLLM/vLLM-TorchTPU/Gemma4-26B). Both are available as presets in the command builder.
 
   ## Prerequisites
 
@@ -332,8 +412,9 @@ guide: |
   docker pull vllm/vllm-openai-rocm:latest   # AMD
   docker pull vllm/vllm-openai-cpu:latest-x86_64 # For Intel Xeon 6
   docker pull vllm/vllm-openai-xpu:latest # Intel XPU (B60 / B70)
+  docker pull vllm/vllm-torchtpu:latest # Cloud TPU (Trillium / Ironwood)
   ```
-  TPU images are published separately by [vllm-project/tpu-inference](https://github.com/vllm-project/tpu-inference); see the Trillium / Ironwood tpu-recipes below for the pinned tag.
+  On Cloud TPU, `uv pip install vllm-torchtpu --torch-backend cpu` (Python 3.12) is the pip equivalent.
 
   ## Deployment Configurations
 
@@ -384,19 +465,20 @@ guide: |
   ```
 
   ### Docker (Cloud TPU — Trillium / Ironwood)
-  TPU uses the separate `vllm/vllm-tpu` image (no pip wheel). Pull the tag specified by the upstream [Trillium](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Gemma4) or [Ironwood](https://github.com/AI-Hypercomputer/tpu-recipes/blob/main/inference/ironwood/vLLM/Gemma4/) recipe, then run:
+  TPU serves through the vLLM-TorchTPU image. Its default command is a shell, so pass `vllm serve` explicitly:
   ```bash
   docker run -itd --name gemma4-tpu \
-    --privileged --network host --shm-size 16G \
-    -v /dev/shm:/dev/shm -e HF_TOKEN=$HF_TOKEN \
-    vllm/vllm-tpu:latest \
-      --model google/gemma-4-26B-A4B-it \
+    --privileged --network host --ipc=host \
+    -v /dev/shm:/dev/shm \
+    -v ~/.cache/huggingface:/root/.cache/huggingface \
+    -e HF_TOKEN=$HF_TOKEN \
+    vllm/vllm-torchtpu:latest \
+    vllm serve google/gemma-4-26B-A4B-it \
       --tensor-parallel-size 8 \
       --max-model-len 16384 \
-      --disable_chunked_mm_input \
       --host 0.0.0.0 --port 8000
   ```
-  Trillium requires a 4-chip slice minimum; Ironwood runs on a single chip.
+  Both tpu-recipes deployments shard the model over 8 devices: a Trillium v6e-8 (8 chips), or one Ironwood tpu7x-standard-4t host (4 chips, 8 TensorCores). The first start compiles the TPU graphs and takes several minutes.
 
   ### Intel Xeon 6 Deployment via Docker
 
@@ -572,6 +654,7 @@ guide: |
   - [NVIDIA ModelOpt NVFP4 variant](https://huggingface.co/nvidia/Gemma-4-26B-A4B-NVFP4)
   - [Gemma docs](https://ai.google.dev/gemma/docs)
   - [vLLM Gemma 4 tool-call template](https://github.com/vllm-project/vllm/blob/main/examples/tool_chat_template_gemma4.jinja)
-  - [TPU recipes: Trillium](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Gemma4)
-  - [TPU recipes: Ironwood](https://github.com/AI-Hypercomputer/tpu-recipes/blob/main/inference/ironwood/vLLM/Gemma4/)
+  - [TPU recipes: Gemma4-26B on Trillium (vLLM-TorchTPU)](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/vLLM-TorchTPU/Gemma4-26B)
+  - [TPU recipes: Gemma4-26B on Ironwood (vLLM-TorchTPU)](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/ironwood/vLLM/vLLM-TorchTPU/Gemma4-26B)
+  - [vLLM TorchTPU documentation](https://vllm-torchtpu.readthedocs.io/en/latest/)
   - [Xeon 6 recipe: Gemma 4 26B-A4B IT](https://aiswcatalog.intel.com/models/google-gemma-4-26b-a4b-it)

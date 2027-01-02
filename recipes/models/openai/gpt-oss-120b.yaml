@@ -4,7 +4,7 @@ meta:
   provider: "OpenAI"
   description: "OpenAI's gpt-oss family (20B / 120B) with MXFP4 MoE, attention-sinks, built-in tools via Responses API"
   date_added: 2025-08-05
-  date_updated: 2026-09-22
+  date_updated: 2026-12-08
   tasks:
     - text
   related_recipes: []
@@ -108,7 +108,11 @@ hardware_overrides:
       VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
       VLLM_WORKER_MULTIPROC_METHOD: "spawn"
 
-strategy_overrides: {}
+strategy_overrides:
+  single_node_tp:
+    # tpu-recipes serves Ironwood as TP=2 replicas (one chip, two TensorCores)
+    # with DP=4 across the host; other hardware keeps the automatic fit.
+    tp: { ironwood: 2 }
 
 guide: |
   ## Overview
@@ -173,27 +177,23 @@ guide: |
 
   Hopper (H100/H200): same as Blackwell without `kv-cache-dtype` and without the FlashInfer MoE flags.
 
-  TPU v7 (Ironwood), verified on a `tpu7x-standard-4t` host (topology `2x2x1`, TP=2 × DP=4). Served via the OpenAI API-server entrypoint from the nightly TPU image (e.g. `vllm/vllm-tpu:nightly-20260316-e778980-57a314d`):
+  TPU v7 (Ironwood) is served by [vLLM TorchTPU](https://github.com/vllm-project/vllm-torchtpu) (`vllm/vllm-torchtpu` image, or `uv pip install vllm-torchtpu --torch-backend cpu` on Python 3.12). The [tpu-recipes Ironwood deployment](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/ironwood/vLLM/GPT-OSS) runs TP=2 × DP=4 on a `tpu7x-standard-4t` host (topology `2x2x1`); the builder renders one TP=2 replica. That deployment was validated with the earlier vLLM JAX image (`vllm/vllm-tpu`), whose `TPU_BACKEND_TYPE` and `MODEL_IMPL_TYPE` settings don't apply to vLLM TorchTPU. Its flags on the whole host:
 
   ```bash
-  export TPU_BACKEND_TYPE=jax
-  export MODEL_IMPL_TYPE=vllm
-  export HF_HOME=/data
-  export HUGGING_FACE_HUB_TOKEN=<your HF token>
   vllm serve openai/gpt-oss-120b \
-    --host 0.0.0.0 \
-    --port 8000 \
-    --seed 42 \
     --tensor-parallel-size 2 \
     --data-parallel-size 4 \
+    --api-server-count 1 \
     --max-model-len 9216 \
     --max-num-batched-tokens 16384 \
     --max-num-seqs 2048 \
+    --gpu-memory-utilization 0.86 \
     --kv-cache-dtype fp8 \
-    --load-format runai_streamer \
     --no-enable-prefix-caching \
     --async-scheduling
   ```
+
+  `--api-server-count 1` keeps one API server for the four DP ranks, as the vLLM-TorchTPU CI does, so per-rank servers don't race to load the model. The recipe also streams the weights from Cloud Storage with `--load-format runai_streamer`.
 
   AMD MI300X/MI325X:
 
@@ -298,3 +298,4 @@ guide: |
   - [amd/gpt-oss-120b-w-mxfp4-a-fp8](https://huggingface.co/amd/gpt-oss-120b-w-mxfp4-a-fp8)
   - [Eagle3 draft model](https://huggingface.co/nvidia/gpt-oss-120b-Eagle3-v3)
   - [gpt-oss-120b on Ironwood (TPU v7)](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/ironwood/vLLM/GPT-OSS)
+  - [vLLM TorchTPU documentation](https://vllm-torchtpu.readthedocs.io/en/latest/)
