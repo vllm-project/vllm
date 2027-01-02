@@ -127,6 +127,13 @@ class SchedulerConfig:
     number of stages and rounding up. Individual chunks can be smaller.
     Set to 0 to disable this limit without disabling chunked prefill."""
 
+    pp_decode_microbatching: bool = True
+    """Whether to split running decodes across pipeline stages. With pipeline
+    parallelism and async scheduling, each request then decodes once every
+    `pipeline_parallel_size` steps, which keeps all stages busy. If disabled,
+    every step decodes all running requests, which can be faster when a stage's
+    step time barely depends on the batch size."""
+
     max_num_queued_reqs: int | None = Field(default=None, ge=0)
     """Maximum number of requests that can be in-flight (waiting or running)
     at the same time, or None for no limit. When the limit is reached, new
@@ -383,6 +390,7 @@ class SchedulerConfig:
             "long_prefill_token_threshold",
             "long_prefill_token_threshold_adaptive",
             "pp_microbatch_min_tokens",
+            "pp_decode_microbatching",
             "enable_prefill_progress",
             "max_num_queued_reqs",
             "max_num_queued_tokens",

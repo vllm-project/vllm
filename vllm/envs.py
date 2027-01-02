@@ -987,8 +987,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (CPU backend only) whether to use SGLang INT4 W4A8 kernels for AWQ, and on
     # Zen CPUs zentorch DA8W4 kernels for int4, and DA8W8 for grouped int8 MoE.
     "VLLM_CPU_INT4_W4A8": lambda: bool(int(os.getenv("VLLM_CPU_INT4_W4A8", "1"))),
-    # Using a flag to control microbatch on XPU device, users on XPU device can
-    # decide to disable it when they needed.
+    # Deprecated: use --no-pp-decode-microbatching instead.
+    # This environment variable will be removed in v0.37.0.
+    # Set to 0 to disable PP decode microbatching on XPU.
     "VLLM_XPU_PP_MICROBATCH": lambda: bool(
         int(os.getenv("VLLM_XPU_PP_MICROBATCH", "1"))
     ),
