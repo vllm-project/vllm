@@ -443,6 +443,7 @@ class BenchmarkMetrics:
     max_output_tokens_per_s: float
     max_concurrent_requests: int
     rtfx: float = 0.0  # Inverse Real-Time Factor for ASR benchmarks
+    num_goodput_requests_with_unknown_tpot: int = 0
 
 
 @dataclass(slots=True)
@@ -735,6 +736,8 @@ def calculate_metrics(
         else:
             actual_output_lens.append(0)
 
+    successful_outputs = [output for output in outputs if output.success]
+    num_unknown_tpot = 0
     if goodput_config_dict:
         valid_metrics = []
         slo_values = []
@@ -755,10 +758,13 @@ def calculate_metrics(
                 goodput_config_dict["e2el"] / MILLISECONDS_TO_SECONDS_CONVERSION
             )
 
-        for req_metric in zip(*valid_metrics):
+        needs_server_count = "tpot" in goodput_config_dict and tokenizer is None
+        for output, req_metric in zip(successful_outputs, zip(*valid_metrics)):
             is_good_req = all([s >= r for s, r in zip(slo_values, req_metric)])
             if is_good_req:
                 good_completed += 1
+                if needs_server_count and not output.output_tokens:
+                    num_unknown_tpot += 1
 
     if completed == 0:
         warnings.warn(
@@ -771,8 +777,6 @@ def calculate_metrics(
     max_output_tokens_per_s = 0.0
     max_concurrent_requests = 0
 
-    # Find the time range across all successful requests
-    successful_outputs = [output for output in outputs if output.success]
     failed_outputs = [output for output in outputs if not output.success]
 
     if len(failed_outputs) > 0:
@@ -781,6 +785,7 @@ def calculate_metrics(
             print(f"Error {i}: {err.error}")
 
     if successful_outputs:
+        # Find the time range across all successful requests
         min_start_time = min(output.start_time for output in successful_outputs)
         max_end_time = max(
             output.start_time + output.latency for output in successful_outputs
@@ -858,6 +863,7 @@ def calculate_metrics(
         total_output=sum(actual_output_lens),
         request_throughput=completed / dur_s,
         request_goodput=good_completed / dur_s,
+        num_goodput_requests_with_unknown_tpot=num_unknown_tpot,
         output_throughput=sum(actual_output_lens) / dur_s,
         total_token_throughput=(total_input + sum(actual_output_lens)) / dur_s,
         mean_ttft_ms=ttft.mean,
@@ -1377,6 +1383,12 @@ async def benchmark(
                 "Request goodput (req/s):", metrics.request_goodput
             )
         )
+        if count := metrics.num_goodput_requests_with_unknown_tpot:
+            print(
+                "WARNING: Request goodput may be overstated. "
+                f"TPOT could not be measured for {count} of the included requests. "
+                "Enable the tokenizer or use a backend that reports token counts."
+            )
     if isinstance(metrics, BenchmarkMetrics):
         if tokenizer:
             print(
@@ -1471,6 +1483,10 @@ async def benchmark(
             "max_concurrent_requests": metrics.max_concurrent_requests,
             "rtfx": metrics.rtfx,
         }
+        if "tpot" in goodput_config_dict:
+            result["num_goodput_requests_with_unknown_tpot"] = (
+                metrics.num_goodput_requests_with_unknown_tpot
+            )
     else:
         result = {
             "duration": benchmark_duration,

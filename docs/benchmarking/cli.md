@@ -255,6 +255,14 @@ In this example, the benchmark observes two 40 ms ITL samples. The three tokens
 in the second streamed output do not create additional ITL samples, so mean ITL
 is 40 ms. TPOT is `(180 ms - 100 ms) / (5 - 1) = 20 ms/token`.
 
+For request goodput, the Python client treats TPOT as zero for single-token
+outputs and outputs of unknown length. With `--skip-tokenizer-init`, missing or
+zero output token counts from the server can therefore overstate goodput.
+Only generation runs with a TPOT target in `--goodput` include
+`num_goodput_requests_with_unknown_tpot` in the saved JSON. It counts requests
+included in goodput with unknown output length. If the count is nonzero, the
+client prints one summary warning per run.
+
 **Peak output token throughput** is the maximum over fixed, non-overlapping
 one-second buckets, with each streamed output weighted by its request's mean
 tokens per output. When chunk sizes vary, such as under speculative decoding,

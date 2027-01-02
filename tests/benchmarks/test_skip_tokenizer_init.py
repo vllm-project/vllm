@@ -9,8 +9,13 @@ import numpy as np
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+from transformers import TokenizersBackend
 
-from vllm.benchmarks.serve import add_cli_args, main_async
+from vllm.benchmarks.lib.endpoint_request_func import RequestFuncOutput
+from vllm.benchmarks.serve import add_cli_args, calculate_metrics, main_async
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 # Exact prompt payload from the failing benchmark run against a
@@ -91,6 +96,24 @@ async def test_custom_pooling_sends_object_prompt_without_tokenizer(
 async def test_stream_latency_without_tokenizer(
     tmp_path: Path, counts: list[int | None], expect_tpot: bool
 ):
+    result = await _run_stream_benchmark(tmp_path, counts, "--save-detailed")
+
+    assert result["completed"] == len(counts)
+    assert "num_goodput_requests_with_unknown_tpot" not in result
+    assert ("p99_tpot_ms" in result) == expect_tpot
+    assert result["p99_ttft_ms"] == pytest.approx(
+        np.percentile(result["ttfts"], 99) * 1000
+    )
+    if all(count == 1 for count in counts):
+        assert "p99_itl_ms" not in result
+    else:
+        itls = [t for row in result["itls"] for t in row]
+        assert result["p99_itl_ms"] == pytest.approx(np.percentile(itls, 99) * 1000)
+
+
+async def _run_stream_benchmark(
+    tmp_path: Path, counts: list[int | None], *extra_args: str
+):
     dataset = tmp_path / "prompts.jsonl"
     dataset.write_text('{"prompt": "hello"}\n' * len(counts))
     replies = iter(counts)
@@ -128,18 +151,80 @@ async def test_stream_latency_without_tokenizer(
                 str(len(counts)),
                 "--ready-check-timeout-sec",
                 "0",
-                "--save-detailed",
+                *extra_args,
             ]
         )
-        result = await main_async(args)
+        return await main_async(args)
 
-    assert result["completed"] == len(counts)
-    assert ("p99_tpot_ms" in result) == expect_tpot
-    assert result["p99_ttft_ms"] == pytest.approx(
-        np.percentile(result["ttfts"], 99) * 1000
+
+@pytest.mark.skip_global_cleanup
+def test_unknown_tpot_only_counts_requests_meeting_other_objectives():
+    outputs = [
+        RequestFuncOutput(success=True, ttft=0.1, latency=0.2),
+        RequestFuncOutput(success=False),
+        RequestFuncOutput(success=True, ttft=0.03, latency=0.03, output_tokens=1),
+        RequestFuncOutput(success=True, ttft=0.03, latency=0.4),
+        RequestFuncOutput(success=True, ttft=0.03, latency=0.2),
+    ]
+    metrics, _ = calculate_metrics(
+        [], outputs, 2.0, None, [], {"ttft": 50, "tpot": 0, "e2el": 300}
     )
-    if all(count == 1 for count in counts):
-        assert "p99_itl_ms" not in result
+    assert metrics.request_goodput == 1.0
+    assert metrics.num_goodput_requests_with_unknown_tpot == 1
+
+
+@pytest.mark.skip_global_cleanup
+def test_tokenizer_fallback_resolves_unknown_tpot():
+    backend = Tokenizer(WordLevel({"red": 0, "green": 1, "blue": 2}))
+    backend.pre_tokenizer = Whitespace()
+    tokenizer = TokenizersBackend(tokenizer_object=backend)
+    output = RequestFuncOutput(
+        success=True, generated_text="red green blue", ttft=0.05, latency=0.25
+    )
+    metrics, lengths = calculate_metrics(
+        [], [output], 1.0, tokenizer, [], {"tpot": 200}
+    )
+    assert lengths == [3]
+    assert metrics.request_goodput == 1.0
+    assert metrics.num_goodput_requests_with_unknown_tpot == 0
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "counts,goal,expected",
+    [
+        ([2, 1], "tpot:0", 0),
+        ([2, None], "tpot:0", 1),
+        ([2, 0], "tpot:0", 1),
+        ([None] * 3, "tpot:0", 3),
+        ([None], "ttft:50", None),
+        ([None], "e2el:50", None),
+    ],
+)
+async def test_goodput_with_unknown_tpot(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    counts: list[int | None],
+    goal: str,
+    expected: int | None,
+):
+    await _run_stream_benchmark(
+        tmp_path,
+        counts,
+        "--goodput",
+        goal,
+        "--save-result",
+        f"--result-dir={tmp_path}",
+        "--result-filename=result.json",
+    )
+    saved = json.loads((tmp_path / "result.json").read_text())
+    key = "num_goodput_requests_with_unknown_tpot"
+    if expected is None:
+        assert key not in saved
     else:
-        itls = [t for row in result["itls"] for t in row]
-        assert result["p99_itl_ms"] == pytest.approx(np.percentile(itls, 99) * 1000)
+        assert saved[key] == expected
+    out = capsys.readouterr().out
+    assert out.count("Request goodput may be overstated") == (1 if expected else 0)
+    if expected:
+        assert f"TPOT could not be measured for {expected} " in out
