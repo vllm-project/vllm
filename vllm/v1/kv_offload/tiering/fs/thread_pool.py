@@ -21,27 +21,18 @@ logger = init_logger(__name__)
 _JobIdT = TypeVar("_JobIdT")
 
 
-# FinishedJob.error_errno of a job whose failing task raised no errno.
-UNKNOWN_ERRNO = -1
-
-
 class FinishedJob(NamedTuple, Generic[_JobIdT]):
     job_id: _JobIdT
     success: bool
     transfer_time: float
     # `time.monotonic()` when the job's last task finished.
     finished_at: float
-    # errno of the job's first failing task: None if no task failed, and
-    # UNKNOWN_ERRNO if it failed without one.
-    error_errno: int | None = None
 
 
 class JobState(Generic[_JobIdT]):
     """Thread-safe completion tracker for a set of per-block I/O tasks.
 
-    Each task calls task_done(success, start_time, finish_time) when it
-    finishes. The errno of the first failing task, if any, is kept for the
-    job's result.
+    Each task calls task_done(success, start_time, finish_time) when it finishes.
     """
 
     __slots__ = (
@@ -49,7 +40,6 @@ class JobState(Generic[_JobIdT]):
         "_n_tasks",
         "_completed",
         "_success",
-        "_error_errno",
         "_start_time",
         "_finish_time",
         "_lock",
@@ -60,7 +50,6 @@ class JobState(Generic[_JobIdT]):
         self._n_tasks = n_tasks
         self._completed = 0
         self._success = True
-        self._error_errno: int | None = None
         self._start_time = inf
         self._finish_time = -inf
         self._lock = threading.Lock()
@@ -72,20 +61,11 @@ class JobState(Generic[_JobIdT]):
     def _is_job_completed(self) -> bool:
         return self._completed == self._n_tasks
 
-    def task_done(
-        self,
-        success: bool,
-        start_time: float,
-        finish_time: float,
-        error_errno: int | None = None,
-    ) -> bool:
-        """Returns if job completed. `error_errno` is the failed task's errno
-        (UNKNOWN_ERRNO if it had none); only the first failure's is kept."""
+    def task_done(self, success: bool, start_time: float, finish_time: float) -> bool:
+        """Returns if job completed."""
         assert finish_time >= start_time
         with self._lock:
             self._completed += 1
-            if not success and self._success:
-                self._error_errno = error_errno
             self._success = self._success and success
             self._start_time = min(self._start_time, start_time)
             self._finish_time = max(self._finish_time, finish_time)
@@ -94,13 +74,7 @@ class JobState(Generic[_JobIdT]):
     def as_finished_job(self) -> FinishedJob[_JobIdT]:
         assert self._is_job_completed()
         transfer_time = self._finish_time - self._start_time
-        return FinishedJob(
-            self.job_id,
-            self._success,
-            transfer_time,
-            self._finish_time,
-            self._error_errno,
-        )
+        return FinishedJob(self.job_id, self._success, transfer_time, self._finish_time)
 
 
 class DualQueueThreadPool(Generic[_JobIdT]):
@@ -225,7 +199,6 @@ class DualQueueThreadPool(Generic[_JobIdT]):
                 start_time = time.monotonic()
                 task()
                 task_success = True
-                task_errno = None
                 finish_time = time.monotonic()
             except Exception as exc:
                 task_success = False
@@ -235,13 +208,8 @@ class DualQueueThreadPool(Generic[_JobIdT]):
                     state.job_id,
                     exc,
                 )
-                task_errno = (
-                    exc.errno
-                    if isinstance(exc, OSError) and exc.errno is not None
-                    else UNKNOWN_ERRNO
-                )
 
-            if state.task_done(task_success, start_time, finish_time, task_errno):
+            if state.task_done(task_success, start_time, finish_time):
                 finished_job = state.as_finished_job()
                 with self._condition:
                     self._finished_q.append(finished_job)

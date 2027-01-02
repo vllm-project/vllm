@@ -21,10 +21,9 @@ _TRANSIENT_ERRNOS = frozenset(
 )
 
 
-def classify_errno(err: int) -> IOFailureKind:
+def classify_errno(err: int | None) -> IOFailureKind:
     """Map the errno of a failed FS-tier I/O job to an `IOFailureKind`. Any
-    errno not listed above, and `thread_pool.UNKNOWN_ERRNO` from a failure without one,
-    is UNKNOWN."""
-    if err in _TRANSIENT_ERRNOS:
+    errno not listed above, and None for a failure without one, is UNKNOWN."""
+    if err is not None and err in _TRANSIENT_ERRNOS:
         return IOFailureKind.TRANSIENT
     return IOFailureKind.UNKNOWN

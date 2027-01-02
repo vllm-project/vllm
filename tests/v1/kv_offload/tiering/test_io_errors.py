@@ -7,7 +7,6 @@ import errno
 import pytest
 
 from vllm.v1.kv_offload.tiering.fs.io_errors import classify_errno
-from vllm.v1.kv_offload.tiering.fs.thread_pool import UNKNOWN_ERRNO
 from vllm.v1.kv_offload.tiering.io_errors import IOFailureKind
 
 
@@ -22,7 +21,7 @@ from vllm.v1.kv_offload.tiering.io_errors import IOFailureKind
         (errno.ENOSPC, IOFailureKind.UNKNOWN),
         (errno.EIO, IOFailureKind.UNKNOWN),
         (errno.EBUSY, IOFailureKind.UNKNOWN),
-        (UNKNOWN_ERRNO, IOFailureKind.UNKNOWN),
+        (None, IOFailureKind.UNKNOWN),
     ],
 )
 def test_fs_classify_errno(err, kind):

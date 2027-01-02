@@ -49,11 +49,7 @@ from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.fs.manager import (
     FileSystemTierManager,
 )
-from vllm.v1.kv_offload.tiering.fs.thread_pool import (
-    UNKNOWN_ERRNO,
-    DualQueueThreadPool,
-    JobState,
-)
+from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool, JobState
 from vllm.v1.kv_offload.tiering.io_errors import IOFailureKind
 from vllm.v1.kv_offload.tiering.manager import (
     JobKind,
@@ -2092,23 +2088,9 @@ class TestFSPromotion:
 
 
 class TestFailedJobReporting:
-    """Failed jobs report why they failed: the thread pool keeps the errno of
-    the first failing task, and the FS tier turns it into
-    `JobResult.failure_kind`."""
-
-    @staticmethod
-    def _raise(exc):
-        def task():
-            raise exc
-
-        return task
-
-    @staticmethod
-    def _wait_finished(pool, n):
-        pool.wait_idle()
-        finished = pool.get_finished()
-        assert len(finished) == n
-        return {f.job_id: f for f in finished}
+    """Failed FS-tier jobs report why they failed in
+    `JobResult.failure_kind`, classified from the errno of the OSError that
+    failed the job's task."""
 
     @staticmethod
     def _select_io_path(monkeypatch, use_c_ext):
@@ -2123,43 +2105,20 @@ class TestFailedJobReporting:
         keys = [key(100 * job_id + i) for i in range(n)]
         return make_job(job_id, keys, list(range(n)), is_promotion=is_promotion)
 
-    def test_thread_pool_reports_first_failing_errno(self):
-        pool = DualQueueThreadPool(n_read_threads=1, n_write_threads=0)
-        try:
-            pool.enqueue_store(1, 1, [lambda: None])
-            pool.enqueue_store(2, 1, [self._raise(OSError(errno.ENOSPC, "full"))])
-            pool.enqueue_store(3, 1, [self._raise(ValueError("not an OSError"))])
-            pool.enqueue_load(4, 1, [self._raise(OSError("no errno"))])
-            results = self._wait_finished(pool, 4)
-        finally:
-            pool.shutdown()
+    def test_fs_tier_reports_transient_store_failure(self, fs_tier, monkeypatch):
+        import vllm.v1.kv_offload.tiering.fs.manager as mgr_mod
 
-        assert results[1].success is True and results[1].error_errno is None
-        assert results[2].success is False and results[2].error_errno == errno.ENOSPC
-        assert results[3].success is False
-        assert results[3].error_errno == UNKNOWN_ERRNO
-        assert results[4].success is False
-        assert results[4].error_errno == UNKNOWN_ERRNO
+        tier, _ = fs_tier
 
-    def test_thread_pool_keeps_errno_of_first_failed_task(self):
-        # One thread runs the tasks in order, so EDQUOT fails first.
-        pool = DualQueueThreadPool(n_read_threads=1, n_write_threads=0)
-        try:
-            pool.enqueue_store(
-                7,
-                3,
-                [
-                    lambda: None,
-                    self._raise(OSError(errno.EDQUOT, "quota")),
-                    self._raise(OSError(errno.EIO, "io")),
-                ],
-            )
-            results = self._wait_finished(pool, 1)
-        finally:
-            pool.shutdown()
+        def out_of_fds(*args, **kwargs):
+            raise OSError(errno.EMFILE, "Too many open files")
 
-        assert results[7].success is False
-        assert results[7].error_errno == errno.EDQUOT
+        monkeypatch.setattr(mgr_mod, "batch_store_block", out_of_fds)
+        tier.submit_store(self._job(1, 1))
+        (result,) = drain(tier)
+
+        assert result.success is False
+        assert result.failure_kind is IOFailureKind.TRANSIENT
 
     @pytest.mark.parametrize("use_c_ext", [True, False])
     def test_fs_tier_reports_failed_store(
@@ -2183,9 +2142,7 @@ class TestFailedJobReporting:
         assert result.failure_kind is IOFailureKind.UNKNOWN  # ENOTDIR
 
     @pytest.mark.parametrize("use_c_ext", [True, False])
-    def test_fs_tier_reports_failed_load_and_none_on_success(
-        self, fs_tier, monkeypatch, use_c_ext
-    ):
+    def test_fs_tier_reports_failed_load(self, fs_tier, monkeypatch, use_c_ext):
         self._select_io_path(monkeypatch, use_c_ext)
         tier, _ = fs_tier
         tier.submit_store(self._job(1, 1))
@@ -2194,6 +2151,6 @@ class TestFailedJobReporting:
         tier.submit_load(self._job(2, 1, is_promotion=True))
         (loaded,) = drain(tier)
 
-        assert stored.success is True and stored.failure_kind is None
+        assert stored.success is True
         assert loaded.success is False
         assert loaded.failure_kind is IOFailureKind.UNKNOWN  # ENOENT

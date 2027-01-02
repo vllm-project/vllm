@@ -67,6 +67,8 @@ class _JobRecord:
     job: TransferJob
     # Blocks actually read or written; reported as transfer_bytes.
     transferred_blocks: int | None = None
+    # errno of the OSError that failed the job's task, if it had one.
+    error_errno: int | None = None
 
 
 class FileSystemTierManager(SecondaryTierManager):
@@ -223,13 +225,17 @@ class FileSystemTierManager(SecondaryTierManager):
         offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
 
         def store_task() -> None:
-            record.transferred_blocks = batch_store_block(
-                paths,
-                self._primary_kv_view,
-                offsets,
-                self._block_size,
-                self._use_o_direct,
-            )
+            try:
+                record.transferred_blocks = batch_store_block(
+                    paths,
+                    self._primary_kv_view,
+                    offsets,
+                    self._block_size,
+                    self._use_o_direct,
+                )
+            except OSError as exc:
+                record.error_errno = exc.errno
+                raise
 
         self._pool.enqueue_store(job_id, 1, [store_task])
 
@@ -272,6 +278,7 @@ class FileSystemTierManager(SecondaryTierManager):
                 # write precedes task_done, so the scheduler reads it safely
                 # under the GIL once the finished queue hands back this job.
                 record.transferred_blocks = getattr(exc, "num_succeeded", 0)
+                record.error_errno = exc.errno
                 # Surfaces errno (e.g. EMFILE "Too many open files") for both
                 # the C and Python load paths.
                 logger.debug(
@@ -330,7 +337,7 @@ class FileSystemTierManager(SecondaryTierManager):
                         transfer_time=finished.transfer_time,
                         transfer_bytes=transfer_bytes,
                         finished_at=finished.finished_at,
-                        failure_kind=classify_errno(finished.error_errno),
+                        failure_kind=classify_errno(record.error_errno),
                     )
                 )
                 continue
@@ -342,11 +349,7 @@ class FileSystemTierManager(SecondaryTierManager):
                     transfer_time=finished.transfer_time,
                     transfer_bytes=transfer_bytes,
                     finished_at=finished.finished_at,
-                    failure_kind=(
-                        None
-                        if finished.success
-                        else classify_errno(finished.error_errno)
-                    ),
+                    failure_kind=classify_errno(record.error_errno),
                 )
             )
         return results

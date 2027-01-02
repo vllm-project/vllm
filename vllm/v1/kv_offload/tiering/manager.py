@@ -63,7 +63,6 @@ from vllm.v1.kv_offload.tiering.base import (
     SecondaryTierManager,
     TransferJob,
 )
-from vllm.v1.kv_offload.tiering.io_errors import IOFailureKind
 from vllm.v1.kv_offload.tiering.metrics import TieringMetricsTracker, TierLabel
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
@@ -1028,9 +1027,7 @@ class TieringOffloadingManager(OffloadingManager):
                 finished_at = time.monotonic()
             detector.update(finished_at - tj.submit_time, num_bytes)
         else:
-            detector.on_store_failed(
-                completed_job.failure_kind or IOFailureKind.UNKNOWN
-            )
+            detector.on_store_failed(completed_job.failure_kind)
         if detector.is_under_pressure() != was_under_pressure:
             tier_idx = self._tier_index[tier]
             logger.info(

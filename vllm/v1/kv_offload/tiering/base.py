@@ -182,10 +182,10 @@ class JobResult:
     # I/O can no longer touch those chunks; the manager applies the release on
     # its own polling path.
     deferred_release: threading.Event | None = None
-    # Only applicable to failed jobs: why the job failed, if the tier knows
-    # (None means unknown). The manager uses it to decide whether a failed
-    # store counts as back-pressure.
-    failure_kind: IOFailureKind | None = None
+    # Only applicable to failed jobs: why the job failed, if the tier knows.
+    # The back-pressure detector uses it to decide whether a failed store
+    # counts toward its failure threshold.
+    failure_kind: IOFailureKind = IOFailureKind.UNKNOWN
 
 
 @dataclass(frozen=True)
