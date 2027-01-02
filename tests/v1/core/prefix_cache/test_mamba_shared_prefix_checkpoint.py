@@ -19,9 +19,11 @@ from tests.v1.core.test_prefix_caching import (
     make_kv_cache_manager,
     make_request,
 )
+from vllm.distributed.kv_events import BlockStored
 from vllm.utils.hashing import sha256
-from vllm.v1.core.kv_cache_utils import init_none_hash
+from vllm.v1.core.kv_cache_utils import init_none_hash, maybe_convert_block_hash
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.kv_cache_interface import KVCacheSpecKind
 
 PREFIX = list(range(1, 20_001))
 
@@ -31,6 +33,7 @@ def _manager(
     hash_block_size,
     *,
     shared_prefix_checkpoint=True,
+    enable_kv_cache_events=False,
     num_blocks=8192,
     num_hash_lookahead_tokens=1,
 ):
@@ -40,6 +43,7 @@ def _manager(
         kv_cache_config=config,
         max_model_len=1 << 20,
         enable_caching=True,
+        enable_kv_cache_events=enable_kv_cache_events,
         hash_block_size=hash_block_size,
         enable_mamba_shared_prefix_checkpoint=shared_prefix_checkpoint,
         num_hash_lookahead_tokens=num_hash_lookahead_tokens,
@@ -385,3 +389,59 @@ def test_disabled_by_default():
     )
     request.shared_prefix_boundary = 2000
     assert Scheduler._mamba_block_aligned_split(stub, request, 8192) == 1536
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("enabled", [False, True])
+def test_shared_prefix_checkpoint_events_match_sibling_reuse(enabled):
+    """A sibling can reuse the attention tail only once Mamba reports it too."""
+    block_size, hash_block_size = 16, 4
+    manager = _manager(
+        block_size,
+        hash_block_size,
+        shared_prefix_checkpoint=enabled,
+        enable_kv_cache_events=True,
+        num_blocks=16,
+    )
+    stub = _stub(manager, block_size, hash_block_size)
+    _orphaned_full_attention_tail(manager, stub, prompt_len=31)
+    producer_events = manager.take_events()
+
+    # The hash at token 28 includes one lookahead token shared by all three requests.
+    shared = 29
+    consumer = make_request(
+        "consumer",
+        PREFIX[:shared] + [-1] * block_size,
+        hash_block_size,
+        sha256,
+        num_hash_lookahead_tokens=stub.num_hash_lookahead_tokens,
+    )
+    _, hit, junction = manager.get_computed_blocks(consumer)
+    assert hit == 0
+    assert junction == 28
+
+    def stores_at(events, end):
+        block_hash = maybe_convert_block_hash(
+            consumer.block_hashes[end // hash_block_size - 1]
+        )
+        return [
+            (event.kv_cache_spec_kind, event.token_ids)
+            for event in events
+            if isinstance(event, BlockStored) and block_hash in event.block_hashes
+        ]
+
+    tail = PREFIX[junction - hash_block_size : junction]
+    assert stores_at(producer_events, junction) == [
+        (KVCacheSpecKind.FULL_ATTENTION.value, tail)
+    ]
+
+    _prefill(manager, stub, consumer)
+    events = manager.take_events()
+    hit = _sibling_hit(manager, shared, [-2] * block_size, hash_block_size)
+    if enabled:
+        assert hit == junction
+        assert stores_at(events, hit) == [(KVCacheSpecKind.MAMBA.value, tail)]
+    else:
+        assert hit == block_size
+        assert not stores_at(events, junction)
+        assert (KVCacheSpecKind.MAMBA.value, PREFIX[:hit]) in stores_at(events, hit)
