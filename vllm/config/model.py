@@ -2054,6 +2054,10 @@ class ModelConfig:
         return self.model_arch_config.is_mm_prefix_lm
 
     @property
+    def mm_prefix_whole_prompt(self) -> bool:
+        return self.model_arch_config.mm_prefix_whole_prompt
+
+    @property
     def rswa_window(self) -> int | None:
         return self.model_arch_config.rswa_window
 
@@ -2608,6 +2612,13 @@ class ModelConfig:
     def is_chunked_prefill_supported(self) -> bool:
         attn_type = self.attn_type
 
+        if self.mm_prefix_whole_prompt:
+            logger.debug(
+                "Models whose whole prompt is one bidirectional block do not "
+                "support chunked prefill."
+            )
+            return False
+
         if pooler_config := self.pooler_config:
             # for pooling models
             if attn_type == "encoder_only":
@@ -2653,6 +2664,14 @@ class ModelConfig:
     @property
     def is_prefix_caching_supported(self) -> bool:
         attn_type = self.attn_type
+
+        if self.mm_prefix_whole_prompt:
+            # The KV of every prompt token depends on the tokens after it.
+            logger.debug(
+                "Models whose whole prompt is one bidirectional block do not "
+                "support prefix caching."
+            )
+            return False
 
         if pooler_config := self.pooler_config:
             # for pooling models
