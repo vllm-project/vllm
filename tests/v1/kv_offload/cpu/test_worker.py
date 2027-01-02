@@ -450,6 +450,7 @@ def _submit(handler, job_id: int) -> bool:
         group_block_counts=(1,),
         group_data_ref_counts=(1,),
         block_indices=(0,),
+        block_ids=np.array([0], dtype=np.int32),
     )
     cpu_spec = CPULoadStoreSpec(block_ids=[0])
     return handler.transfer_async(job_id, device_ptrs, cpu_spec)
@@ -1713,6 +1714,7 @@ def test_async_init_load_splits_across_deferred_registrations(
             group_block_counts=(num_chunks,),
             group_data_ref_counts=(1,),
             block_indices=(0,),
+            block_ids=np.arange(num_chunks, dtype=np.int32),
         )
         assert worker.submit_load(
             1, CPULoadStoreSpec(list(range(num_chunks))), dev_ptrs

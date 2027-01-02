@@ -63,6 +63,7 @@ def test_canonical_descriptors(device_to_cpu: bool) -> None:
         group_block_counts=(1,),
         group_data_ref_counts=(1,),
         block_indices=(0,),
+        block_ids=np.array([0], dtype=np.int32),
     )
     src, dst, sizes = _plan(planner, device_ptrs, CPULoadStoreSpec([0]))
 
@@ -101,6 +102,7 @@ def test_descriptors_across_groups(device_to_cpu: bool, canonical_layout: bool) 
 
     gpu_spec = GPULoadStoreSpec([9, 4, 7, 1, 3], (3, 0, 2), block_indices=(5, 0, 1))
     device_ptrs = resolve_device_pointers(gpu_spec, kv_caches)
+    np.testing.assert_array_equal(device_ptrs.block_ids, [9, 4, 7, 1, 3])
     src, dst, sizes = _plan(planner, device_ptrs, CPULoadStoreSpec([6, 2, 5]))
 
     # Four ranks take turns storing canonical pages. This one stores every fourth.
@@ -130,6 +132,7 @@ def _device_ptrs(*ptrs: int, size: int = PAGE) -> DevicePointers:
         group_block_counts=(len(ptrs),),
         group_data_ref_counts=(1,),
         block_indices=(0,),
+        block_ids=np.arange(len(ptrs), dtype=np.int32),
     )
 
 
@@ -186,6 +189,7 @@ def test_direct_coalesces_blocks_per_chunk_with_skip(layer_major: bool) -> None:
         group_block_counts=(8,),
         group_data_ref_counts=(1,),
         block_indices=(2,),
+        block_ids=np.arange(8, dtype=np.int32),
     )
     src, dst, sizes = _plan(planner, dev_ptrs, CPULoadStoreSpec([1, 2, 5]))
     if layer_major:
@@ -312,6 +316,7 @@ def test_direct_coalescing_multilayer_partial_boundary_split() -> None:
         group_block_counts=(4,),
         group_data_ref_counts=(3,),
         block_indices=(0,),
+        block_ids=np.arange(4, dtype=np.int32),
     )
     src, dst, sizes = _plan(planner, dev_ptrs, CPULoadStoreSpec([0, 1, 4, 5]))
     np.testing.assert_array_equal(
@@ -368,6 +373,7 @@ def test_direct_coalescing_multilayer_uniform_and_heterogeneous_breaks() -> None
         group_block_counts=(3,),
         group_data_ref_counts=(2,),
         block_indices=(0,),
+        block_ids=np.arange(3, dtype=np.int32),
     )
     src, dst, sizes = _plan(planner, dev_ptrs, CPULoadStoreSpec([0, 1, 2]))
     np.testing.assert_array_equal(src, [0x2000, 0x4000, 0x5000, 0x7000])
@@ -394,6 +400,7 @@ def test_direct_coalescing_multilayer_uniform_and_heterogeneous_breaks() -> None
         group_block_counts=(3,),
         group_data_ref_counts=(2,),
         block_indices=(0,),
+        block_ids=np.arange(3, dtype=np.int32),
     )
     src, dst, sizes = _plan(planner, dev_ptrs_het, CPULoadStoreSpec([0, 1, 2]))
     np.testing.assert_array_equal(src, [0x2000, 0x5000, 0x9000])
@@ -416,6 +423,7 @@ def test_direct_store_skips_replica_and_uses_rank_slots() -> None:
         group_block_counts=(1, 2),
         group_data_ref_counts=(1, 1),
         block_indices=(0, 0),
+        block_ids=np.arange(3, dtype=np.int32),
     )
     cpu = CPULoadStoreSpec([0, 1, 2], rank_chunk_ids=[[0, 1, 2], [0, 4, 5]])
     src, dst, sizes = _plan(planner, device, cpu)
@@ -464,6 +472,7 @@ def test_direct_coalescing_across_multiple_groups_and_partial_page() -> None:
         group_block_counts=(3, 2),
         group_data_ref_counts=(1, 2),
         block_indices=(0, 0),
+        block_ids=np.arange(5, dtype=np.int32),
     )
     src, dst, sizes = _plan(planner, dev_ptrs, CPULoadStoreSpec([1, 2, 3, 4, 5]))
     np.testing.assert_array_equal(src, [0x8000, 0xA000, 0xC000, 0xC000 + PAGE])

@@ -115,6 +115,7 @@ def test_store_ops_match_device_pages_of_every_group(monkeypatch):
         group_block_counts=(1, 3),
         group_data_ref_counts=(1, 2),
         block_indices=(0, 1),
+        block_ids=np.arange(4, dtype=np.int32),
     )
     worker.submit_store(1, device_ptrs, FSLoadStoreSpec(_keys(3)))
 
@@ -148,6 +149,7 @@ def _make_device_ptrs(
         group_block_counts=(0, n_blocks),
         group_data_ref_counts=(0, n_data_refs),
         block_indices=(0, *block_indices),
+        block_ids=np.arange(n_blocks, dtype=np.int32),
     )
 
 

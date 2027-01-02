@@ -387,6 +387,7 @@ def test_flush_preserves_failed_store_for_completion_poll(worker, fake, kv_cache
         group_block_counts=(1,),
         group_data_ref_counts=(1,),
         block_indices=(0,),
+        block_ids=np.array([0], dtype=np.int32),
     )
     key = make_offload_key(b"failed-store", 0)
     fake.fail = "Write"
@@ -449,6 +450,7 @@ def test_failed_store_flush_waits_for_remaining_io(
             group_block_counts=(len(blocks),),
             group_data_ref_counts=(1,),
             block_indices=(0,),
+            block_ids=np.asarray(blocks, dtype=np.int32),
         )
 
     keys = [make_offload_key(name, 0) for name in (b"failed", b"pending")]

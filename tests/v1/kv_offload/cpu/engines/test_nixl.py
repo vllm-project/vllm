@@ -1220,6 +1220,7 @@ def test_handler_with_nixl_engine_keeps_per_entry_descriptors(
         group_block_counts=(count,),
         group_data_ref_counts=(1,),
         block_indices=(0,),
+        block_ids=np.arange(count, dtype=np.int32),
     )
     try:
         assert handler.transfer_async(1, dev_ptrs, CPULoadStoreSpec([0, 1]))
