@@ -1180,29 +1180,28 @@ class LoRAModelManager:
             .contiguous()
         )
 
-        # Split the fused gate_up_proj output dim into separate w1 / w3
-        # halves. GPT-OSS interleaves them along the output dim, all other
-        # 3D MoE checkpoints we know about concatenate them.
+        # Split the fused gate_up_proj output dim into w1 / w3 halves:
+        # GPT-OSS interleaves them, other gated checkpoints concatenate
+        # them; non-gated MoE aliases the full up tensor as w3 (pack_moe).
         intermediate_x2 = gate_up_b.shape[1]
-        if intermediate_x2 % 2 != 0:
+        if intermediate_x2 % 2 != 0 and not self._is_non_gated_moe:
             raise ValueError(
                 "Expected gate_up_proj LoRA-B output dim to be 2 * intermediate, "
                 f"got {intermediate_x2}."
             )
         intermediate = intermediate_x2 // 2
         base_arch = self.model.config.architectures[0]
-        if base_arch == "GptOssForCausalLM":
+        if self._is_non_gated_moe:
+            w1_b = gate_up_b
+            w3_b = gate_up_b
+        elif base_arch == "GptOssForCausalLM":
             w1_b = gate_up_b[:, ::2, :].contiguous()
             w3_b = gate_up_b[:, 1::2, :].contiguous()
         else:
             w1_b = gate_up_b[:, :intermediate, :].contiguous()
             w3_b = gate_up_b[:, intermediate:, :].contiguous()
-
-        # In the 3D layout w1 and w3 share the same rank-r mid
-        # representation, so they reuse the same lora_a tensor. The 2D
-        # wrapper's set_lora copies whatever it gets here into independent
-        # per-slice buffers, so the sharing is purely a CPU-side memory
-        # optimization and does not affect numerics.
+        # In the 3D layout w1 and w3 share the same lora_a tensor; the
+        # 2D wrapper copies it into independent per-slice buffers.
         down_proj_lora.lora_a = [gate_up_a, down_a, gate_up_a]
         down_proj_lora.lora_b = [w1_b, down_b, w3_b]
         # Drop the redundant base_layer entry to avoid double pin_memory
