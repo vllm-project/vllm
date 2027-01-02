@@ -20,7 +20,9 @@ from vllm.model_executor.utils import weights_already_processed
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 
-def _mixed_precision_config() -> ModelOptMixedPrecisionConfig:
+def _mixed_precision_config(
+    quant_algo: str = "W4A16_NVFP4",
+) -> ModelOptMixedPrecisionConfig:
     config = ModelOptMixedPrecisionConfig.from_config(
         {
             "quantization": {
@@ -30,7 +32,7 @@ def _mixed_precision_config() -> ModelOptMixedPrecisionConfig:
                 "group_size": 16,
                 "quantized_layers": {
                     "model.embed_tokens": {
-                        "quant_algo": "W4A16_NVFP4",
+                        "quant_algo": quant_algo,
                         "group_size": 16,
                     }
                 },
@@ -43,7 +45,8 @@ def _mixed_precision_config() -> ModelOptMixedPrecisionConfig:
 
 @pytest.mark.skip_global_cleanup
 @override_parallel_groups(SingleRankGroup())
-def test_nvfp4_embedding_matches_reference_dequant():
+@pytest.mark.parametrize("quant_algo", ["W4A16_NVFP4", "NVFP4"])
+def test_nvfp4_embedding_matches_reference_dequant(quant_algo):
     torch.manual_seed(0)
     # The layer pads the vocabulary, so a size that is not a multiple of the
     # padding also covers the loader's narrowing.
@@ -52,7 +55,7 @@ def test_nvfp4_embedding_matches_reference_dequant():
         vocab,
         hidden,
         params_dtype=torch.bfloat16,
-        quant_config=_mixed_precision_config(),
+        quant_config=_mixed_precision_config(quant_algo),
         prefix="model.embed_tokens",
     )
     assert isinstance(layer.quant_method, ModelOptNvFp4EmbeddingMethod)
