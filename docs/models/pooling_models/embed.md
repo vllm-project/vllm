@@ -490,14 +490,18 @@ The `truncate` parameter controls how inputs exceeding the model's maximum seque
 
 #### Input type and prompt prefixes
 
-The `input_type` field selects a prompt prefix to prepend to each text input. The available values
+The `input_type` field selects a prompt prefix for each text input. The available values
 depend on the model:
 
 - **Models with `task_instructions` in `config.json`**: The keys from the `task_instructions` dict are
-  the valid `input_type` values and the corresponding value is prepended to each text.
+  the valid `input_type` values. The corresponding value is sent as the system message if the model has
+  a chat template, and is prepended to each text otherwise.
 - **Models with `config_sentence_transformers.json` prompts**: The keys from the `prompts` dict are
   the valid `input_type` values. For example, `Snowflake/snowflake-arctic-embed-xs` defines `"query"`,
   so setting `input_type: "query"` prepends `"Represent this sentence for searching relevant passages: "`.
+  As in Sentence Transformers, the prompt is prepended even if the tokenizer has a chat template, unless
+  the `modality_config` in `sentence_bert_config.json` has a `message` entry. In that case, it is sent as
+  the system message.
 - **Other models**: `input_type` is not accepted and will raise a validation error if passed.
 
 ## More examples

@@ -78,9 +78,14 @@ class EmbedIOProcessor(PoolingIOProcessor):
         self.enable_chunked_processing = self.pooler_config.enable_chunked_processing
 
         # Load task instructions from HF config or sentence-transformers config
-        self.task_instructions: dict[str, str] | None = self._load_task_instructions(
-            self.model_config.hf_config
-        ) or self._load_st_prompts(self.model_config.model, self.model_config.revision)
+        model, revision = self.model_config.model, self.model_config.revision
+        instructions = self._load_task_instructions(self.model_config.hf_config)
+        st_prompts = None if instructions else self._load_st_prompts(model, revision)
+        self.task_instructions: dict[str, str] | None = instructions or st_prompts
+        # Whether a chat template, if any, gets the instruction as a system prompt
+        self.instruction_as_system_prompt = not st_prompts or self._st_renders_messages(
+            model, revision
+        )
         if self.task_instructions:
             logger.info(
                 "Loaded prompt prefixes for input_type: %s",
@@ -391,6 +396,24 @@ class EmbedIOProcessor(PoolingIOProcessor):
         return {k: v for k, v in prompts.items() if isinstance(v, str)}
 
     @staticmethod
+    def _st_renders_messages(model: str | Any, revision: str | None) -> bool:
+        """Whether Sentence Transformers renders the model's inputs as messages.
+
+        It then sends the prompt as a system message. Otherwise, including for
+        checkpoints saved without a `modality_config`, it prepends the prompt to
+        the text, even if the tokenizer has a chat template.
+        """
+        from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
+
+        try:
+            cfg = get_hf_file_to_dict("sentence_bert_config.json", str(model), revision)
+        except (ValueError, OSError):
+            return False
+
+        modality_config = cfg.get("modality_config") if cfg else None
+        return isinstance(modality_config, dict) and "message" in modality_config
+
+    @staticmethod
     def _mixed_input_to_messages(
         inp: CohereEmbedInput,
         *,
@@ -477,8 +500,10 @@ class EmbedIOProcessor(PoolingIOProcessor):
     ) -> Sequence[AnyRenderParam]:
         """Convert a `CohereEmbedRequest` into engine prompts.
 
-        If a model has a chat template the task instruction are rendered
-        as a system prompt. Otherwise they are just prepended to the input text.
+        For `texts`, the task instruction is rendered as a system prompt if the
+        model has a chat template. It is prepended to the text if there is no
+        chat template, or if it is a Sentence Transformers prompt of a model
+        whose inputs are not rendered as messages.
 
         Images and mixed inputs are always batch-rendered through the chat
         template in one `render_chat` call.
@@ -518,16 +543,16 @@ class EmbedIOProcessor(PoolingIOProcessor):
                     truncation_side,
                 )
 
-            all_messages = [
-                self._mixed_input_to_messages(
-                    CohereEmbedInput(
-                        content=[CohereEmbedContent(type="text", text=text)]
-                    ),
-                    task_prefix=task_prefix,
-                )
-                for text in texts
-            ]
-            if self.has_chat_template:
+            if self.instruction_as_system_prompt and self.has_chat_template:
+                all_messages = [
+                    self._mixed_input_to_messages(
+                        CohereEmbedInput(
+                            content=[CohereEmbedContent(type="text", text=text)]
+                        ),
+                        task_prefix=task_prefix,
+                    )
+                    for text in texts
+                ]
                 return self._batch_render_chat(
                     ctx,
                     all_messages,
