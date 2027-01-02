@@ -5,7 +5,7 @@ meta:
   provider: "NVIDIA"
   description: "120B total / 12B active vision-language model with NVFP4, FP8, and BF16 recipes for H100, H200, GB200, DGX Spark, and RTX Pro 6000"
   date_added: 2026-10-15
-  date_updated: 2026-10-15
+  date_updated: 2026-12-14
   tasks:
     - multimodal
   related_recipes:
@@ -234,6 +234,10 @@ variants:
     tp: 4
     extra_args: ["--enable-expert-parallel", "--max-num-seqs", "512", "--max-model-len", "28672", "--no-enable-prefix-caching", "--async-scheduling", "--mamba-backend", "flashinfer", "--mamba-ssm-cache-dtype", "float32", "--chat-template-content-format", "string"]
 
+kv_offload_support:
+  offloading_cpu: verified
+  offloading_fs: verified
+
 compatible_strategies:
   - single_node_tp
 
@@ -312,6 +316,13 @@ guide: |
   `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` or the BF16 model ID,
   depending on the selected variant. The cookbook includes image and video
   requests, tool calls, and reasoning output examples.
+
+  ## KV cache offloading
+
+  KV offloading requires vLLM 0.31.0+ (validation used v0.34.0 on the
+  NVFP4 checkpoint, 2×H100 TP2, text-only requests). Sizing
+  observations from the validation runs are in
+  [#74107](https://github.com/vllm-project/vllm/pull/74107).
 
   ## References
 
