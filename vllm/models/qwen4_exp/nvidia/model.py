@@ -74,6 +74,7 @@ from vllm.model_executor.models.utils import (
     maybe_fuse_shared_experts,
     maybe_prefix,
 )
+from vllm.model_executor.utils import get_runtime_scratch_device
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_all_gather_packed,
@@ -1166,7 +1167,8 @@ class Qwen4ExpForConditionalGeneration(
         self.use_deepstack = (
             not self.language_model_only
             and bool(config.vision_config.deepstack_visual_indexes)
-            and not isinstance(self.visual, StageMissingLayer)
+            and get_pp_group().is_first_rank
+            and multimodal_config.accepts_any_modality("image", "video")
         )
         self.deepstack_num_level = (
             len(config.vision_config.deepstack_visual_indexes)
@@ -1181,6 +1183,7 @@ class Qwen4ExpForConditionalGeneration(
                 torch.zeros(
                     vllm_config.scheduler_config.max_num_batched_tokens,
                     config.text_config.hidden_size,
+                    device=get_runtime_scratch_device(),
                 )
                 for _ in range(self.deepstack_num_level)
             ]
@@ -1205,13 +1208,6 @@ class Qwen4ExpForConditionalGeneration(
                 "len(deepstack_visual_indexes)"
             )
         self.set_moe_parameters(self.language_model.model.layers)
-
-    def process_weights_after_loading(self) -> None:
-        if self.use_deepstack and self.deepstack_input_embeds[0].is_meta:
-            self.deepstack_input_embeds = [
-                torch.zeros_like(embed, device=self.visual.device)
-                for embed in self.deepstack_input_embeds
-            ]
 
     def embed_input_ids(
         self,
