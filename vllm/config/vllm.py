@@ -2484,6 +2484,21 @@ class VllmConfig:
         self._validate_adaptive_verification()
         self._validate_kv_checksum()
 
+        # Validate final token budgets after model and platform config updates
+        # (e.g., prefix-LM hooks may raise max_num_batched_tokens, while XPU
+        # may lower it when MLA is enabled).
+        if (
+            self.scheduler_config.max_num_scheduled_tokens is not None
+            and self.scheduler_config.max_num_scheduled_tokens
+            > self.scheduler_config.max_num_batched_tokens
+        ):
+            raise ValueError(
+                "max_num_scheduled_tokens "
+                f"({self.scheduler_config.max_num_scheduled_tokens}) cannot be "
+                "greater than max_num_batched_tokens "
+                f"({self.scheduler_config.max_num_batched_tokens})."
+            )
+
         # Re-compute compile ranges after platform-specific config updates
         # (e.g., XPU may lower max_num_batched_tokens when MLA is enabled)
         self._set_compile_ranges()
