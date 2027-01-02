@@ -204,16 +204,7 @@ class PrefetchOffloader(BaseOffloader):
             )
             whitelist = []
             for name, param in module.named_parameters():
-                offload = (
-                    selected
-                    and param.device.type not in ("cpu", "meta")
-                    and (
-                        not self.offload_params
-                        or any(
-                            f".{p}." in f".{prefix}{name}." for p in self.offload_params
-                        )
-                    )
-                )
+                offload = selected and self.should_offload(f"{prefix}{name}", param)
                 key = id(param)
                 if key in seen and (seen[key] or offload):
                     raise ValueError(

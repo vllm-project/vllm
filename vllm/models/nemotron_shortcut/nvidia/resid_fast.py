@@ -1474,8 +1474,8 @@ def _configure_weight_offload() -> bool:
         # can also offload decoder weights.
         return (
             offloader.uva_offloading
-            and bool(offloader.cpu_offload_params)
-            and offloader.cpu_offload_params <= {"embed_tokens", "embed_tokens.weight"}
+            and bool(offloader.offload_params)
+            and offloader.offload_params <= {"embed_tokens", "embed_tokens.weight"}
         )
     # The preceding layer already reads the next layer's norms and scales.
     # Only the routed matrices can safely wait until their own layer.
