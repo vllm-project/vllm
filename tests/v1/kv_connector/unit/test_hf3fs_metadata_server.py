@@ -75,6 +75,66 @@ class TestRankFileMetadata:
         assert rank_meta.get_free_page_count() == 3
 
 
+
+class TestGlobalMetadataRegression:
+    def test_mixed_cached_and_new_batch_allocates_new_keys(self):
+        """Cached keys must not consume the page budget of the batch."""
+        state = GlobalMetadataState()
+        state.initialize_rank(0, 3)
+        state.key_metadata["K0"] = KeyMetadata(
+            key="K0", rank_to_page={0: 7}, tp_world_size=1
+        )
+
+        results = state.allocate_pages_for_keys(
+            0, [("K0", ""), ("K1", ""), ("K2", ""), ("K3", "")]
+        )
+
+        assert results["K0"] == 7
+        assert all(results[k] >= 0 for k in ("K1", "K2", "K3"))
+        assert len({results[k] for k in ("K1", "K2", "K3")}) == 3
+
+    def test_duplicate_uncached_key_allocates_one_page(self):
+        """A key repeated in one batch must not leak a page."""
+        state = GlobalMetadataState()
+        state.initialize_rank(0, 4)
+
+        results = state.allocate_pages_for_keys(0, [("dup", ""), ("dup", "")])
+
+        assert results == {"dup": results["dup"]}
+        assert results["dup"] >= 0
+        assert state.rank_metadata[0].get_free_page_count() == 3
+
+    def test_confirm_overwrite_releases_previous_page(self):
+        """Confirming a new page for an existing key releases the old page."""
+        state = GlobalMetadataState()
+        state.initialize_rank(0, 4)
+        first = state.allocate_pages_for_keys(0, [("k", "")])["k"]
+        second = state.allocate_pages_for_keys(0, [("k", "")])["k"]
+        assert second != first
+
+        state.confirm_write_for_keys(0, [("k", first)])
+        state.confirm_write_for_keys(0, [("k", second)])
+
+        assert state.key_metadata["k"].get_rank_page(0) == second
+        assert sorted(state.rank_metadata[0].free_pages) == sorted(
+            [p for p in range(4) if p != second]
+        )
+
+    def test_early_confirm_keeps_tp_world_size_current(self):
+        """Rank 0 confirming before rank 1 is initialized must not freeze size 1."""
+        state = GlobalMetadataState()
+        state.initialize_rank(0, 4)
+        page0 = state.allocate_pages_for_keys(0, [("k", "")])["k"]
+        state.confirm_write_for_keys(0, [("k", page0)])
+
+        state.initialize_rank(1, 4)
+        page1 = state.allocate_pages_for_keys(1, [("k", "")])["k"]
+        state.confirm_write_for_keys(1, [("k", page1)])
+
+        assert state.key_metadata["k"].is_complete() is True
+        assert state.batch_key_exists(["k"]) == [True]
+
+
 # ===========================================================================
 # TestKeyMetadata
 # ===========================================================================

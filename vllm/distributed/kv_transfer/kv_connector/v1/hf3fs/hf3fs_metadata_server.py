@@ -97,6 +97,10 @@ class GlobalMetadataState:
                 self.rank_metadata[rank] = RankFileMetadata(
                     rank, num_pages, list(range(num_pages))
                 )
+                # A key confirmed before this rank joined was sized for fewer
+                # ranks; keep its expected world size current.
+                for key_meta in self.key_metadata.values():
+                    key_meta.tp_world_size = len(self.rank_metadata)
                 logger.info("Initialized rank %s with %s pages", rank, num_pages)
 
     def allocate_pages_for_keys(
@@ -116,34 +120,38 @@ class GlobalMetadataState:
             if rank not in self.rank_metadata:
                 raise ValueError(f"Rank {rank} not initialized")
 
-            # Batch allocate pages for all keys
-            num_pages_needed = len(keys)
-            allocated_pages = self.rank_metadata[rank].allocate_pages(num_pages_needed)
-
-            if len(allocated_pages) < num_pages_needed:
-                logger.warning(
-                    "Rank %s only allocated %s pages for %s keys",
-                    rank,
-                    len(allocated_pages),
-                    num_pages_needed,
-                )
-
-            allocation_results = {}
-            for i, (key, _) in enumerate(keys):
+            allocation_results: dict[str, int] = {}
+            keys_to_allocate: list[str] = []
+            for key, _ in keys:
+                if key in allocation_results:
+                    # Duplicate keys in one batch share one page instead of
+                    # overwriting each other's page index and leaking one.
+                    continue
                 if key in self.key_metadata:
                     key_meta = self.key_metadata[key]
                     if key_meta.is_complete() and rank in key_meta.rank_to_page:
                         # key is already fully written, reuse the existing page
-                        # and release the allocated pages back to the free pool.
-                        if i < len(allocated_pages):
-                            self.rank_metadata[rank].release_pages([allocated_pages[i]])
                         allocation_results[key] = key_meta.rank_to_page[rank]
                         continue
 
-                if i < len(allocated_pages):
-                    allocation_results[key] = allocated_pages[i]
-                else:
-                    allocation_results[key] = -1  # No pages available
+                allocation_results[key] = -1  # No pages available
+                keys_to_allocate.append(key)
+
+            # Allocate only for uncached unique keys in this batch
+            allocated_pages = self.rank_metadata[rank].allocate_pages(
+                len(keys_to_allocate)
+            )
+
+            if len(allocated_pages) < len(keys_to_allocate):
+                logger.warning(
+                    "Rank %s only allocated %s pages for %s keys",
+                    rank,
+                    len(allocated_pages),
+                    len(keys_to_allocate),
+                )
+
+            for key, page_index in zip(keys_to_allocate, allocated_pages):
+                allocation_results[key] = page_index
 
             return allocation_results
 
@@ -169,8 +177,14 @@ class GlobalMetadataState:
                     tp_world_size = len(self.rank_metadata)
                     self.key_metadata[key] = KeyMetadata(key, {}, tp_world_size)
 
-                # Add confirmed page to key metadata
-                self.key_metadata[key].add_rank_page(rank, page_index)
+                key_meta = self.key_metadata[key]
+                key_meta.tp_world_size = len(self.rank_metadata)
+                previous_page = key_meta.get_rank_page(rank)
+                if previous_page is not None and previous_page != page_index:
+                    # Overlapping writer or retry: release the page whose
+                    # mapping is being replaced instead of leaking it.
+                    self.rank_metadata[rank].release_pages([previous_page])
+                key_meta.add_rank_page(rank, page_index)
 
             # Release specified pages back to free pool
             if pages_to_release:
