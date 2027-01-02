@@ -28,6 +28,13 @@ if TYPE_CHECKING:
     from .qsa import Qwen4ExpQSAAttention
 
 
+# The compressed keys' storage per `indexer_kv_dtype`.
+QSA_INDEXER_KV_DTYPES: dict[str, torch.dtype] = {
+    "bf16": torch.bfloat16,
+    "fp8": torch.float8_e4m3fn,
+}
+
+
 def apply_qsa_rope(
     rotary_emb: nn.Module,
     positions: torch.Tensor,
@@ -168,21 +175,18 @@ class QSAIndexer(nn.Module):
         self.indexer_kv_dtype = vllm_config.attention_config.resolve_indexer_kv_dtype(
             "bf16"
         )
-        if self.indexer_kv_dtype == "fp8":
-            # The indexer's Triton kernels use e4m3 (fp8e4nv), which needs SM89+.
-            if not current_platform.supports_fp8():
-                raise ValueError(
-                    "indexer_kv_dtype='fp8' requires SM89+ for the Qwen4Exp QSA "
-                    "indexer; use indexer_kv_dtype='bf16' or 'auto'."
-                )
-            indexer_dtype = torch.float8_e4m3fn
-        elif self.indexer_kv_dtype == "bf16":
-            indexer_dtype = torch.bfloat16
-        else:
+        if self.indexer_kv_dtype not in QSA_INDEXER_KV_DTYPES:
             raise NotImplementedError(
                 f"indexer_kv_dtype={self.indexer_kv_dtype!r} is not supported "
                 "by the Qwen4Exp QSA indexer (only 'bf16' or 'fp8')."
             )
+        # The indexer's Triton kernels use e4m3 (fp8e4nv), which needs SM89+.
+        if self.indexer_kv_dtype == "fp8" and not current_platform.supports_fp8():
+            raise ValueError(
+                "indexer_kv_dtype='fp8' requires SM89+ for the Qwen4Exp QSA "
+                "indexer; use indexer_kv_dtype='bf16' or 'auto'."
+            )
+        indexer_dtype = QSA_INDEXER_KV_DTYPES[self.indexer_kv_dtype]
         self.indexer_dtype = indexer_dtype
         self.raw_key_cache = QSARawKeyCache(
             head_size=self.index_head_dim,
