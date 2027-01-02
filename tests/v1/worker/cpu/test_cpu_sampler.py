@@ -16,6 +16,7 @@ from vllm.v1.watermarking.gumbel import (
     DualKeyGumbelWatermarker,
     GumbelWatermarker,
 )
+from vllm.v1.worker.cpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.cpu.logits_processors import LogitsContext
 from vllm.v1.worker.cpu.sampler import (
     CPUSampler,
@@ -298,6 +299,42 @@ def test_cpu_greedy_sampling_applies_thinking_budget(monkeypatch, tmp_path) -> N
     )
 
     assert logits[0, END] == pytest.approx(1.0e9)
+
+
+@pytest.mark.parametrize("logprobs_mode", ["raw_logprobs", "processed_logprobs"])
+def test_cpu_grammar_mask_excluded_from_raw_logprobs(logprobs_mode) -> None:
+    sampler = CPUSampler(
+        vllm_config=VllmConfig(),
+        max_num_reqs=4,
+        vocab_size=VOCAB_SIZE,
+        device=torch.device("cpu"),
+        req_states=_make_req_states([1, 2]),
+        logprobs_mode=logprobs_mode,
+    )
+    # The dummy batch holds request state 0.
+    sampler.add_request(0, SamplingParams(temperature=0.0, logprobs=1))
+    buffers = InputBuffers(max_num_reqs=1, max_num_tokens=1, device=torch.device("cpu"))
+    input_batch = InputBatch.make_dummy(1, 1, buffers)
+    allowed, preferred = 3, 5
+    logits = torch.zeros((1, VOCAB_SIZE))
+    logits[0, preferred] = 2.0
+    unmasked = logits.clone()
+
+    def apply_grammar(logits: torch.Tensor) -> None:
+        allowed_logit = logits[0, allowed].item()
+        logits.fill_(-torch.inf)
+        logits[0, allowed] = allowed_logit
+
+    output = sampler(logits, input_batch, apply_grammar)
+
+    assert output.sampled_token_ids.tolist() == [[allowed]]
+    logprobs = output.logprobs_tensors
+    if logprobs_mode == "raw_logprobs":
+        expected = unmasked.log_softmax(-1)[0, [allowed, preferred]]
+        assert logprobs.logprob_token_ids.tolist() == [[allowed, preferred]]
+        torch.testing.assert_close(logprobs.logprobs[0], expected)
+    else:
+        assert logprobs.logprobs[0, 0] == 0.0
 
 
 def test_cpu_trace_replay_uses_current_decode_step() -> None:

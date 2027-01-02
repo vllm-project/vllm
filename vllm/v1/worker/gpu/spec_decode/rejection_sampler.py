@@ -24,6 +24,7 @@ from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
     rejection_sample,
 )
+from vllm.v1.worker.gpu.structured_outputs import GrammarMask
 
 # Cap on the FP32 target-logits buffer materialized by apply_sampling_params.
 # TODO(mgoin): Chunking is a workaround. The rejection kernels already upcast
@@ -314,6 +315,7 @@ class ChainRejectionSampler(RejectionSampler):
         expanded_idx_mapping: torch.Tensor,
         expanded_local_pos: torch.Tensor,
         seq_lens_upper_bound_np: np.ndarray,
+        grammar_mask: GrammarMask | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         processed_logits = self.sampler.apply_sampling_params(
             logits,
@@ -324,6 +326,7 @@ class ChainRejectionSampler(RejectionSampler):
             draft_sampled,
             expanded_local_pos,
             seq_lens_upper_bound_np,
+            grammar_mask,
         )
         temperature = self.sampler.sampling_states.temperature.gpu
         restore_logits: Callable[[], None] | None = None
@@ -385,6 +388,7 @@ class ChainRejectionSampler(RejectionSampler):
         pos: torch.Tensor,
         max_chunk_logits: int,
         logprobs_dims: tuple[int, int] | None,
+        grammar_mask: GrammarMask | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -434,6 +438,7 @@ class ChainRejectionSampler(RejectionSampler):
                 input_batch.expanded_idx_mapping[lo:hi],
                 input_batch.expanded_local_pos[lo:hi],
                 input_batch.seq_lens_cpu_upper_bound.numpy()[start:end],
+                grammar_mask.for_rows(lo, hi) if grammar_mask is not None else None,
             )
             chunk_logprobs = self._get_logprobs_tensors(
                 sampled,
@@ -497,10 +502,13 @@ class ChainRejectionSampler(RejectionSampler):
         input_batch: InputBatch,
         draft_logits: DraftLogitsCache | None = None,
         num_drafts: torch.Tensor | None = None,
+        grammar_mask: GrammarMask | None = None,
     ) -> SamplerOutput:
         """`num_drafts`: per request state, the drafts its drafter made, if it
         can stop before filling every draft slot. Verification treats the slots
-        past it as placeholders and samples the first from the target."""
+        past it as placeholders and samples the first from the target.
+
+        `grammar_mask`: masks the verified logits but not the raw logprobs."""
         # NOTE(woosuk): We intentionally compute num_nans before sampling to make clear
         # that num_nans is computed before applying penalties and temperature.
         num_nans = (
@@ -534,6 +542,7 @@ class ChainRejectionSampler(RejectionSampler):
             pos,
             chunk_logit_limit,
             logprobs_dims,
+            grammar_mask,
         )
 
         num_sampled, num_rejected = get_num_sampled_and_rejected(

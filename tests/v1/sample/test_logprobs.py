@@ -27,6 +27,7 @@ from vllm.distributed import cleanup_dist_env_and_memory
 from vllm.exceptions import VLLMValidationError
 from vllm.logprobs import Logprob
 from vllm.platforms import current_platform
+from vllm.sampling_params import StructuredOutputsParams
 from vllm.v1.engine.input_processor import InputProcessor
 
 from ...conftest import HfRunner, VllmRunner
@@ -595,6 +596,32 @@ def test_zero_logprobs(vllm_model, example_prompts):
         # prompt token
         assert prompt_logprobs is not None
         assert len(prompt_token_ids) == len(prompt_logprobs)
+
+
+def test_raw_logprobs_exclude_structured_outputs(vllm_model):
+    """Raw logprobs describe the model's distribution, so a constrained request
+    must report the same top logprobs as an unconstrained one."""
+    prompt = "The capital of France is"
+    free_params = SamplingParams(temperature=0, max_tokens=1, logprobs=5)
+    constrained_params = SamplingParams(
+        temperature=0,
+        max_tokens=1,
+        logprobs=5,
+        structured_outputs=StructuredOutputsParams(choice=[" not"]),
+    )
+    free, constrained = vllm_model.llm.generate(
+        [prompt, prompt], [free_params, constrained_params]
+    )
+
+    assert free.outputs[0].text == " Paris"
+    assert " not".startswith(constrained.outputs[0].text)
+    free_logprobs = free.outputs[0].logprobs[0]
+    constrained_logprobs = constrained.outputs[0].logprobs[0]
+    for token_id, logprob in free_logprobs.items():
+        assert constrained_logprobs[token_id].rank == logprob.rank
+        assert constrained_logprobs[token_id].logprob == pytest.approx(
+            logprob.logprob, abs=1e-3
+        )
 
 
 def test_all_logprobs(example_prompts):

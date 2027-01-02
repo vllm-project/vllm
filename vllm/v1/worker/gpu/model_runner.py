@@ -204,7 +204,7 @@ from vllm.v1.worker.gpu.spec_decode.utils import (
     get_drafter_hidden_states,
 )
 from vllm.v1.worker.gpu.states import RequestState
-from vllm.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
+from vllm.v1.worker.gpu.structured_outputs import GrammarMask, StructuredOutputsWorker
 from vllm.v1.worker.gpu.ubatch_utils import (
     UBatchRunner,
     UBatchState,
@@ -1160,7 +1160,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
         # Default pass: compiles the kernels the first real step uses (logits in
-        # the model dtype, no per-request processing).
+        # the model dtype, no per-request processing). warmup_kernels requests
+        # logprobs, which may move the grammar mask to an FP32 copy.
+        assert self.structured_outputs_worker is not None
+        grammar_mask = self.structured_outputs_worker.prepare_grammar_mask(
+            dummy_input_batch,
+            dummy_input_batch.req_ids[:1],
+            np.full((self.decode_query_len, cdiv(self.vocab_size, 32)), -1, np.int32),
+        )
+        assert grammar_mask is not None
+        grammar_mask.apply(logits)
         self.sampler(logits, dummy_input_batch)
         if current_platform.is_cpu():
             # The CPU worker sizes the KV cache from process RSS, which would
@@ -1876,17 +1885,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
 
+        grammar_mask: GrammarMask | None = None
         # A diffusion prefill has no logit rows even when a bitmask row
         # arrived for it.
         if grammar_output is not None and logits.shape[0] > 0:
-            # Apply grammar bitmask to the logits in-place.
             assert self.structured_outputs_worker is not None
-            self.structured_outputs_worker.apply_grammar_bitmask(
-                logits,
+            grammar_mask = self.structured_outputs_worker.prepare_grammar_mask(
                 input_batch,
                 grammar_output.structured_output_request_ids,
                 grammar_output.grammar_bitmask,
             )
+            # Mask the logits in place unless raw logprobs are read from them.
+            if grammar_mask is not None and not (
+                isinstance(self.sampler, Sampler)
+                and self.sampler.needs_raw_logits(input_batch.idx_mapping_np)
+            ):
+                grammar_mask.apply(logits)
+                grammar_mask = None
+        # Custom samplers do not take a mask.
+        mask_kwargs = {} if grammar_mask is None else {"grammar_mask": grammar_mask}
 
         sampler_output: SamplerOutput | None
         if input_batch.num_reqs == 0:
@@ -1895,7 +1912,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             sampler_output = None
         elif input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
             assert self.sampler is not None
-            sampler_output = self.sampler(logits, input_batch)
+            sampler_output = self.sampler(logits, input_batch, **mask_kwargs)
         else:
             # Rejection sampling for spec decoding.
             assert self.rejection_sampler is not None
@@ -1910,6 +1927,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     if self.draft_early_exit is not None
                     else None
                 ),
+                **mask_kwargs,
             )
 
         if shard_metadata is not None:

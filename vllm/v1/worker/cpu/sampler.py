@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
@@ -611,7 +611,20 @@ class CPUSampler:
         num_logprobs = max_num_logprobs if max_num_logprobs != NO_LOGPROBS else 0
         return num_logprobs, max_token_ids
 
-    def __call__(self, logits: torch.Tensor, input_batch: InputBatch) -> SamplerOutput:
+    def needs_raw_logits(self, idx_mapping_np: np.ndarray) -> bool:
+        """Whether logprobs of the given requests are read from the input logits."""
+        return (
+            self.logprobs_mode not in PROCESSED_LOGPROBS_MODES
+            and self.get_logprobs_dims(idx_mapping_np) is not None
+        )
+
+    def __call__(
+        self,
+        logits: torch.Tensor,
+        input_batch: InputBatch,
+        apply_grammar: Callable[[torch.Tensor], None] | None = None,
+    ) -> SamplerOutput:
+        """`apply_grammar`: masks the sampled logits but not the raw logprobs."""
         expanded_idx_mapping = input_batch.expanded_idx_mapping
         idx_mapping = input_batch.idx_mapping
         idx_mapping_np = input_batch.idx_mapping_np
@@ -637,6 +650,7 @@ class CPUSampler:
             expanded_local_pos,
             seq_lens_upper_bound_np,
             return_logprobs=logprobs_dims is not None,
+            apply_grammar=apply_grammar,
         )
 
         if self.trace_replay_state is not None:
@@ -707,13 +721,18 @@ class CPUSampler:
         input_ids: torch.Tensor,
         expanded_local_pos: torch.Tensor,
         seq_lens_upper_bound_np: np.ndarray,
+        apply_grammar: Callable[[torch.Tensor], None] | None = None,
         skip_top_k_top_p: bool = False,
     ) -> torch.Tensor:
-        if not np.any(self.needs_logits_processing[idx_mapping_np]):
+        if apply_grammar is None and not np.any(
+            self.needs_logits_processing[idx_mapping_np]
+        ):
             return logits
 
         # Copy logits to a new FP32 tensor.
         logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
+        if apply_grammar is not None:
+            apply_grammar(logits)
         ctx = LogitsContext(
             expanded_idx_mapping=expanded_idx_mapping,
             idx_mapping=idx_mapping,
@@ -757,6 +776,7 @@ class CPUSampler:
         expanded_local_pos: torch.Tensor,
         seq_lens_upper_bound_np: np.ndarray,
         return_logprobs: bool = False,
+        apply_grammar: Callable[[torch.Tensor], None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         del return_logprobs
         processed_logits = self.apply_sampling_params(
@@ -768,6 +788,7 @@ class CPUSampler:
             input_ids,
             expanded_local_pos,
             seq_lens_upper_bound_np,
+            apply_grammar,
             skip_top_k_top_p=True,
         )
         top_k, top_p = self.sampling_states.get_top_k_top_p(
