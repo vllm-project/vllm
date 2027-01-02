@@ -508,6 +508,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             attn_metadata.block_table,
             token_to_req,
             output[:num_tokens],
+            compress_ratio=layer.indexer.compress_ratio,
         )
         return output
 
