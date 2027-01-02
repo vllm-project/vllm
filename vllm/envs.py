@@ -2543,7 +2543,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(os.getenv("VLLM_USE_SIMPLE_KV_OFFLOAD", "0"))
     ),
     # Direct DCP ops default on when applicable. Set to 1 to bypass feature
-    # heuristics (but not topology safety), or 0 to disable.
+    # heuristics (but not topology safety), or 0 to disable. The A2A also
+    # defaults on for ROCm gfx1250; other ROCm GPUs can opt in with 1.
     "VLLM_USE_DIRECT_DCP_A2A": lambda: maybe_convert_bool(
         os.getenv("VLLM_USE_DIRECT_DCP_A2A")
     ),

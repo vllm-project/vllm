@@ -73,6 +73,7 @@ class FlashInferDCPWorkspace:
         self.group = group
         self.world_size = group.size()
         self.rank = group.rank()
+        self.min_num_tokens = 1
         self.max_num_tokens = max_num_tokens
         self.heads_per_rank = heads_per_rank
         self.head_dim = head_dim

@@ -12,6 +12,8 @@ import torch.distributed as dist
 
 import vllm.v1.attention.ops.cp_common as cp_common
 import vllm.v1.attention.ops.dcp as dcp
+from tests.distributed.test_dcp_a2a import _FakeCPGroup
+from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
 from vllm.utils.system_utils import update_environment_variables
 
@@ -348,7 +350,12 @@ def test_mla_dcp_manager_selects_direct_backends(monkeypatch):
 
     group = MagicMock(world_size=2)
     monkeypatch.setattr(dcp_manager, "get_dcp_group", lambda: group)
-    direct_a2a = MagicMock(max_num_tokens=16, cutedsl_counters=None)
+    direct_a2a = MagicMock(
+        min_num_tokens=1,
+        max_num_tokens=16,
+        cutedsl_counters=None,
+        triton_counters=None,
+    )
     direct_query = MagicMock(max_num_tokens=16)
     direct_kv = MagicMock()
     monkeypatch.setattr(
@@ -401,6 +408,20 @@ def test_mla_dcp_manager_selects_direct_backends(monkeypatch):
     direct_a2a.lse_reduce.assert_called_once_with(
         output, lse, False, seq_lens, query_start_loc
     )
+    # Batches below the workspace's token range take the NCCL combine.
+    fallback_combine = MagicMock()
+    monkeypatch.setattr(dcp_manager, "dcp_a2a_lse_reduce", fallback_combine)
+    direct_a2a.min_num_tokens = 2
+    manager.combine(output, lse, seq_lens=seq_lens, query_start_loc=query_start_loc)
+    fallback_combine.assert_called_once_with(
+        output,
+        lse,
+        cp_group=group,
+        is_lse_base_on_e=False,
+        seq_lens=seq_lens,
+        query_start_loc=query_start_loc,
+    )
+    direct_a2a.lse_reduce.assert_called_once()
 
 
 def test_mla_dcp_manager_selects_fallback_backends(monkeypatch):
@@ -1146,6 +1167,24 @@ def _distributed_direct_a2a_worker(env: dict[str, str]) -> None:
                 assert value.stride() == (1, value.shape[0])
             return value
 
+        # On ROCm the Triton kernels replace the RCCL combine: match it exactly.
+        rccl_group = (
+            _FakeCPGroup(world_size, dist.group.WORLD)
+            if current_platform.is_rocm()
+            else None
+        )
+
+        def assert_matches_rccl(actual, partial_output, partial_lse, **masks):
+            if rccl_group is not None:
+                expected = dcp.dcp_a2a_lse_reduce(
+                    partial_output,
+                    partial_lse,
+                    rccl_group,
+                    is_lse_base_on_e=is_lse_base_on_e,
+                    **masks,
+                )
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
         def check(num_tokens: int, iteration: int, padded: bool) -> None:
             generator = torch.Generator(device=device)
             generator.manual_seed(1234 + rank + iteration * world_size)
@@ -1174,6 +1213,7 @@ def _distributed_direct_a2a_worker(env: dict[str, str]) -> None:
             active_ubatch[0] = iteration % 2
             actual = lse_reduce(partial_output, partial_lse, is_lse_base_on_e)
             torch.accelerator.synchronize()
+            assert_matches_rccl(actual, partial_output, partial_lse)
 
             # Layout alone must not alter even one output bit.
             packed = lse_reduce(
@@ -1270,6 +1310,13 @@ def _distributed_direct_a2a_worker(env: dict[str, str]) -> None:
                 query_start_loc=query_start_loc,
             )
             torch.accelerator.synchronize()
+            assert_matches_rccl(
+                actual,
+                partial_output,
+                partial_lse,
+                seq_lens=seq_lens,
+                query_start_loc=query_start_loc,
+            )
 
             gathered_output = [
                 torch.empty_like(partial_output) for _ in range(world_size)
@@ -1343,6 +1390,7 @@ def _distributed_direct_a2a_worker(env: dict[str, str]) -> None:
         for _ in range(3):
             graph.replay()
         torch.accelerator.synchronize()
+        assert_matches_rccl(actual, partial_output, partial_lse)
 
         packed = lse_reduce(partial_output, partial_lse.contiguous(), is_lse_base_on_e)
         torch.testing.assert_close(actual, packed, rtol=0, atol=0)

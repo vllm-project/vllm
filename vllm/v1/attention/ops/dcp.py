@@ -35,10 +35,12 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.import_utils import has_cutedsl
 from vllm.v1.attention.backend import CommonAttentionMetadata, max_decode_query_len
 from vllm.v1.attention.backends.utils import split_decodes_prefills_and_extends
+from vllm.v1.attention.ops import dcp_direct_a2a_triton
 from vllm.v1.attention.ops.cp_common import (
     DirectCPWorkspace,
     direct_cp_enabled,
     direct_cp_multicast_enabled,
+    symm_mem_available,
 )
 from vllm.v1.attention.ops.flashinfer_dcp import (
     FlashInferDCPWorkspace,
@@ -1269,6 +1271,7 @@ class DirectDCPA2AWorkspace(DirectCPWorkspace):
                 f"Direct DCP A2A requires at least one ubatch slot, got {num_ubatches}"
             )
         super().__init__(group, device, num_ubatches)
+        self.min_num_tokens = 1
         self.max_num_tokens = max_num_tokens
         self.heads_per_rank = heads_per_rank
         self.head_dim = head_dim
@@ -1305,6 +1308,17 @@ class DirectDCPA2AWorkspace(DirectCPWorkspace):
                 dtype=torch.int32,
                 device=self.device,
             )
+        # Set on ROCm, where Triton kernels implement the op (same buffers and
+        # protocol): one push counter per ubatch.
+        self.triton_counters: torch.Tensor | None = None
+        if current_platform.is_rocm():
+            for ptrs in (self.peer_output_ptrs, self.peer_lse_ptrs):
+                # The kernels address peers as aligned offsets of local buffers.
+                assert bool(((ptrs - ptrs[:, self.rank, None]) % 256 == 0).all())
+            self.triton_counters = torch.zeros(
+                num_ubatches, dtype=torch.int32, device=self.device
+            )
+            self.min_num_tokens = dcp_direct_a2a_triton.MIN_NUM_TOKENS
 
     def lse_reduce(
         self,
@@ -1337,7 +1351,11 @@ class DirectDCPA2AWorkspace(DirectCPWorkspace):
             self.max_num_tokens,
             is_lse_base_on_e,
         )
-        if self.cutedsl_counters is None:
+        if self.triton_counters is not None:
+            dcp_direct_a2a_triton.direct_dcp_a2a_lse_reduce_triton(
+                *args, counter=self.triton_counters[ubatch : ubatch + 1]
+            )
+        elif self.cutedsl_counters is None:
             torch.ops._C.direct_dcp_a2a_lse_reduce(*args)
         else:
             from vllm.v1.attention.ops.dcp_direct_a2a_cutedsl import (
@@ -1360,9 +1378,18 @@ def get_direct_dcp_a2a_workspace(
     dtype: torch.dtype,
     num_ubatches: int,
 ) -> DirectDCPA2AWorkspace | None:
-    if not direct_cp_enabled(
-        group, dtype, envs.VLLM_USE_DIRECT_DCP_A2A, _A2A_SUPPORTED_DTYPES
-    ):
+    use_direct = envs.VLLM_USE_DIRECT_DCP_A2A
+    if use_direct is None and current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx1250
+
+        # The Triton kernels are validated on gfx1250 only.
+        use_direct = (
+            on_gfx1250()
+            and symm_mem_available
+            and dtype in _A2A_SUPPORTED_DTYPES
+            and head_dim == triton.next_power_of_2(head_dim)
+        )
+    if not direct_cp_enabled(group, dtype, use_direct, _A2A_SUPPORTED_DTYPES):
         return None
     return DirectDCPA2AWorkspace(
         group.device_group,
@@ -1730,10 +1757,11 @@ class MLADCPManager:
                 (self.direct_a2a is None and not self.use_flashinfer)
                 or self.max_num_tokens
                 < vllm_config.scheduler_config.max_num_batched_tokens
+                or (self.direct_a2a is not None and self.direct_a2a.min_num_tokens > 1)
             )
         ):
             # dcp_a2a_lse_reduce is the combine without a direct workspace,
-            # and otherwise the fallback for batches larger than it.
+            # and otherwise the fallback for batches outside its token range.
             _dcp_a2a_pack_send.register_warmup(
                 output_dtype=output_dtype,
                 num_heads=num_heads * self.group.world_size,
@@ -1757,6 +1785,19 @@ class MLADCPManager:
             from vllm.v1.attention.ops import dcp_direct_a2a_cutedsl
 
             dcp_direct_a2a_cutedsl.register_warmup(self.group.world_size, num_heads)
+        if (
+            vllm_config.kernel_config.enable_jit_warmup
+            and self.direct_a2a is not None
+            and self.direct_a2a.triton_counters is not None
+        ):
+            dcp_direct_a2a_triton.register_warmup(
+                output_dtype,
+                num_heads,
+                output_head_dim,
+                self.group.world_size,
+                self.direct_a2a.max_num_tokens,
+                is_lse_base_on_e,
+            )
         # Largest batch the query gather serves without NCCL; 0 if never.
         self.direct_query_gather_max_tokens = 0
         self.query_gather = (
@@ -1842,9 +1883,15 @@ class MLADCPManager:
         query_start_loc: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # Forced MQA path pass all batch tokens (including prefill) into combine,
-        # which may exceed the direct symmetric-memory workspace. Fall back to
-        # the nccl a2a combine for those cases.
-        if partial_output.shape[0] <= direct_workspace.max_num_tokens:
+        # which may exceed the direct symmetric-memory workspace, and small
+        # batches can be faster through NCCL. Fall back to the nccl a2a combine
+        # for those cases.
+        num_tokens = partial_output.shape[0]
+        if (
+            direct_workspace.min_num_tokens
+            <= num_tokens
+            <= direct_workspace.max_num_tokens
+        ):
             return direct_workspace.lse_reduce(
                 partial_output,
                 partial_lse,
