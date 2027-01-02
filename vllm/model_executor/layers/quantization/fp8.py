@@ -4,6 +4,7 @@
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, Literal
 
+import regex as re
 import torch
 
 import vllm.envs as envs
@@ -292,6 +293,16 @@ class Fp8Config(QuantizationConfig):
         }
         cache_scale_mapper = WeightsMapper(orig_to_new_suffix=orig_to_new_suffix)
         return cache_scale_mapper | QuantizationConfig.get_cache_scale_mapper()
+
+    def get_checkpoint_weight_mapper(self) -> "WeightsMapper":  # type: ignore[override]
+        from vllm.model_executor.models.utils import WeightsMapper
+
+        mapper = super().get_checkpoint_weight_mapper()
+        if self.store_dtype == "mxfp4":
+            # Mxfp4MoEMethod registers expert scales without the _inv suffix.
+            scale_inv = re.compile(r"(\.experts\.\d+\..+\.weight_scale)_inv$")
+            mapper |= WeightsMapper(orig_to_new_regex={scale_inv: r"\1"})
+        return mapper
 
 
 class Fp8LinearMethod(LinearMethodBase):
