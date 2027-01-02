@@ -17,6 +17,18 @@ from vllm.parser.qwen3 import (
 
 
 def _mimo_arg_converter(raw_args: str, partial: bool) -> str:
+    body = raw_args.strip()
+    if body.startswith("{"):
+        if partial:
+            # Wait for the complete JSON object instead of letting XML tag
+            # regexes match literal <parameter=...> text inside JSON values.
+            return ""
+        try:
+            obj = json.loads(body)
+        except json.JSONDecodeError:
+            obj = None
+        if isinstance(obj, dict):
+            return json.dumps(obj, ensure_ascii=False)
     params = {m.group(1): m.group(2) for m in _PARAM_RE.finditer(raw_args)}
     if partial:
         match = _PARTIAL_PARAM_RE.search(_PARAM_RE.sub("", raw_args))
