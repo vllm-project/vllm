@@ -193,6 +193,42 @@ class PlaceholderRange:
         if self.is_embed is None:
             return [(self.offset, self.offset + self.length - 1)]
 
+        if self.is_embed.ndim != 1:
+            raise ValueError(
+                f"Expected 1D is_embed tensor, got shape {tuple(self.is_embed.shape)}"
+            )
+
+        if self.is_embed.dtype == torch.bool:
+            mask = self.is_embed.detach().cpu().numpy()
+            n = mask.shape[0]
+            if n == 0:
+                return []
+
+            # Boolean transitions alternate between run starts and exclusive ends.
+            # The first mask value determines which transitions are starts.
+            transitions = np.flatnonzero(mask[:-1] != mask[1:]) + 1
+            offset = int(self.offset)
+            if transitions.size == 0:
+                return [(offset, offset + n - 1)] if bool(mask[0]) else []
+
+            if bool(mask[0]):
+                starts = np.concatenate(([0], transitions[1::2]))
+                ends_excl = transitions[0::2]
+            else:
+                starts = transitions[0::2]
+                ends_excl = transitions[1::2]
+            if bool(mask[-1]):
+                ends_excl = np.concatenate((ends_excl, [n]))
+
+            # Compute inclusive ends before adding offset to avoid int64 overflow
+            # when offset == INT64_MIN.
+            return list(
+                zip(
+                    (starts + offset).tolist(),
+                    ((ends_excl - 1) + offset).tolist(),
+                )
+            )
+
         mask_i = self.is_embed.int()
         starts = torch.nonzero(
             torch.diff(mask_i, prepend=mask_i.new_zeros(1)) == 1
