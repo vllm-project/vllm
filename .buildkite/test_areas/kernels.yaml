@@ -305,6 +305,7 @@ steps:
       - pytest -v -s tests/models/test_deepseek_v4_aiter_mega_moe.py
       - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v41/amd/test_amd_kernels_routes.py
       - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v41/amd/test_expert_placement.py
+      - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v41/amd/test_rocm_prefill_retained_kv.py
 
 # Own job so mHC never shares a process with FlashInfer's import-time
 # ptxas override.
