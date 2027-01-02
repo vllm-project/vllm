@@ -227,6 +227,57 @@ def test_multi_module_mtp_reused_slot_has_only_current_request_inputs(
         assert list(output.outputs[0].token_ids) == [42] * 8
 
 
+@single_gpu_only
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graph WHILE")
+def test_mtp_early_exit_drops_previous_batch_threshold(vllm_runner, monkeypatch):
+    """A fresh prefill drafts all positions, then respects its own verify budget."""
+    # Schedule all four prompts together, independent of worker startup timing.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+
+    def set_costs(worker):
+        # At batch size 4 the stop threshold is at least (32/3) * 4/40 > 1,
+        # above any single request's gain. At size 1 verification favors zero
+        # drafts: one token in 2 ms beats even four tokens in 9 ms.
+        worker.model_runner.adaptive_verification.set_cost_curves(
+            draft_curve=[(1, 1.0), (4, 32.0)],
+            verify_curve=[(1, 1.0), (2, 8.0), (4, 8.0)],
+        )
+
+    with vllm_runner(
+        "Qwen/Qwen3.5-0.8B",
+        block_size=None,
+        max_model_len=256,
+        max_num_batched_tokens=256,
+        max_num_seqs=4,
+        language_model_only=True,
+        enable_prefix_caching=False,
+        attention_backend="TRITON_ATTN",
+        compilation_config={"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"},
+        per_request_spec_decode_metrics="detailed",
+        speculative_config={
+            "method": "mtp",
+            "num_speculative_tokens": 3,
+            "enable_adaptive_verification": True,
+            "draft_early_exit": True,
+            "use_local_argmax_reduction": False,
+        },
+    ) as runner:
+        llm = runner.llm
+        llm.collective_rpc(set_costs)
+        llm.generate(
+            ["The capital of France is"] * 4,
+            SamplingParams(temperature=0, max_tokens=2, ignore_eos=True),
+        )
+        (output,) = llm.generate(
+            ["One, two, three,"],
+            SamplingParams(temperature=0, max_tokens=3, ignore_eos=True),
+        )
+        metrics = output.outputs[0].spec_decode_metrics
+        assert metrics is not None
+        assert metrics.per_step_drafted == [3, 1]
+        assert metrics.per_step_verified == [0, 0]
+
+
 @pytest.mark.parametrize(
     ["model_setup", "mm_enabled", "expected_accuracy_threshold"],
     [

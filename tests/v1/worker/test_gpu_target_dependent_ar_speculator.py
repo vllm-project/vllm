@@ -892,6 +892,7 @@ def _make_pcp_proposer(monkeypatch, partition=None) -> _TestSpeculator:
     """A speculator whose `propose` runs with stand-ins for its GPU steps."""
     speculator = _make_speculator(monkeypatch, torch.zeros(4, 3))
     speculator.num_speculative_steps = 3
+    speculator.early_exit = None
     speculator.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=64), parallel_config=None
     )
