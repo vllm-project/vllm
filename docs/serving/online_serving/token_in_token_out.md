@@ -245,7 +245,7 @@ The config's fields are:
 - `max_object_bytes`: the largest object the server downloads. Default: 1 GiB.
 - `max_request_bytes`: the largest total size of the objects one request references. A request over it fails with a 400 before anything is downloaded. Default: 1 GiB.
 - `max_reserved_bytes`: the memory one API server reserves for referenced tensors. Each request reserves twice the declared size of its objects, for the downloaded bytes and the decoded tensors, and keeps the reservation until it finishes, even if the client disconnects. Requests wait in arrival order until their reservation fits. It must be at least twice `max_request_bytes`. Default: 8 GiB.
-- `max_concurrent_reads`: how many requests per API server can download references at once. Default: 32.
+- `max_concurrent_reads`: how many references per API server can download at once. A request downloads its references in parallel while no other request is waiting for a read. Default: 32.
 
 The endpoint and credentials come from the server's environment, never from the request:
 
