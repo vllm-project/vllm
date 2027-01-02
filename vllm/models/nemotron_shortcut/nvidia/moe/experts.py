@@ -654,7 +654,11 @@ class NemotronShortcutModelOptNvFp4MoEMethod(ModelOptNvFp4FusedMoE):
             raise NotImplementedError(
                 "Nemotron Shortcut NVFP4 experts require block-16"
             )
-        if quant_config.moe_activation_override is not None:
+        from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
+            has_nvfp4_moe_activation_override,
+        )
+
+        if has_nvfp4_moe_activation_override(quant_config.moe_spec):
             raise NotImplementedError(
                 "Nemotron Shortcut NVFP4 experts do not support activation overrides"
             )

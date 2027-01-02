@@ -16,6 +16,7 @@ from safetensors import safe_open
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.kernel import KernelConfig
+from vllm.config.quantization import QuantSpec
 from vllm.model_executor.kernels.linear import init_nvfp4_linear_kernel
 from vllm.model_executor.kernels.linear.nvfp4.emulation import (
     EmulationNvFp4LinearKernel,
@@ -903,7 +904,7 @@ def test_modelopt_per_token_nvfp4_backend(moe_backend: str) -> None:
         moe_backend=moe_backend,
     )
     config = ModelOptNvFp4Config(is_checkpoint_nvfp4_serialized=True)
-    config.moe_activation_override = kNvfp4DynamicToken
+    config.moe_spec = QuantSpec(activation=kNvfp4DynamicToken)
     with set_current_vllm_config(VllmConfig()):
         if moe_backend == "cutlass":
             with pytest.raises(ValueError, match="does not support per-token NVFP4"):

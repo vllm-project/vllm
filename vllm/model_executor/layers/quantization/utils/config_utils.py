@@ -76,14 +76,21 @@ def get_effective_quant_keys(
         ValueError: If the checkpoint method rejects the layer's config.
 
     """
+    from vllm.config.quantization import layer_target_spec_scope
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
     online_quant_config = quant_config.online_quantization_config
     target = None
+    target_spec = None
     if online_quant_config is not None:
         # As `resolve_quant_method` does, for the shards of packed layers.
         online_quant_config.packed_modules_mapping = quant_config.packed_modules_mapping
         target = online_quant_config.resolve_quant_method_cls(layer_type, prefix)
+        if target is None and online_quant_config.args.targets is not None:
+            target_meta = online_quant_config._resolve_targets_quant_method_metadata(
+                prefix, layer_type
+            )
+            target_spec = target_meta[3] if target_meta is not None else None
     if target is not None:
         _, _, _, quant_spec, method_cls = target
         if method_cls in (None, UnquantizedLinearMethod):
@@ -92,9 +99,10 @@ def get_effective_quant_keys(
         # activation key: the user override when explicit, else the method's
         # default.
         return quant_spec.weight, quant_spec.activation
-    return _get_checkpoint_quant_keys(
-        quant_config, prefix, layer_type, apply_moe_override=True
-    )
+    with layer_target_spec_scope(target_spec):
+        return _get_checkpoint_quant_keys(
+            quant_config, prefix, layer_type, apply_moe_override=True
+        )
 
 
 def get_checkpoint_quant_keys(

@@ -9,6 +9,7 @@ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import envs
 from vllm.config import get_current_vllm_config
 from vllm.config.kernel import MoEBackend
+from vllm.config.quantization import QuantSpec
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -38,6 +39,7 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import 
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
+    kNvfp4Dynamic,
     kNvfp4DynamicToken,
 )
 from vllm.model_executor.utils import move_parameter, refill_derived
@@ -197,6 +199,66 @@ def map_nvfp4_backend(runner_backend: MoEBackend) -> NvFp4MoeBackend:
         f"moe_backend='{runner_backend}' is not supported for NvFP4 MoE. "
         f"Expected one of {list(mapping.keys())}."
     )
+
+
+def _nvfp4_moe_activation_override(
+    moe_spec: QuantSpec | None = None,
+) -> tuple[QuantKey | None, bool]:
+    """Return `(activation, is_set)` for an NVFP4 checkpoint MoE layer.
+
+    Requantization sources ignore overrides so an online target's weight and
+    activation never reach the checkpoint dequantization method. Otherwise a
+    per-layer `targets` override wins over the global `moe_spec`, and any
+    `QuantSpec` carrying `weight` (an online target) is ignored.
+    """
+    from vllm.config import get_current_vllm_config_or_none
+    from vllm.config.quantization import user_quant_spec
+    from vllm.model_executor.layers.quantization.online.requantization import (
+        is_requantization_source,
+    )
+
+    if is_requantization_source():
+        return None, False
+    # A matching per-layer `targets` spec replaces global `moe` settings rather
+    # than falling through to them, matching `user_activation_override`.
+    target_spec = user_quant_spec("moe", None)
+    spec = target_spec if target_spec is not None else moe_spec
+    if spec is None:
+        spec = user_quant_spec("moe", get_current_vllm_config_or_none())
+    if spec is None or spec.weight is not None:
+        return None, False
+    return spec.activation, "activation" in spec.fields_set
+
+
+def has_nvfp4_moe_activation_override(
+    moe_spec: QuantSpec | None = None,
+) -> bool:
+    """Whether an explicit NVFP4 MoE activation override (incl. null) applies."""
+    return _nvfp4_moe_activation_override(moe_spec)[1]
+
+
+def resolve_nvfp4_moe_activation_key(
+    checkpoint_activation_key: QuantKey | None,
+    moe_spec: QuantSpec | None = None,
+) -> QuantKey | None:
+    """FC1 input scheme of an NVFP4 MoE layer: the checkpoint's, unless
+    quantization_config.moe.activation (or a matching per-layer target)
+    overrides it. None runs W4A16, which an explicit `activation: null`
+    requests."""
+    override, override_is_set = _nvfp4_moe_activation_override(moe_spec)
+    if not override_is_set:
+        return checkpoint_activation_key
+    if override is None:
+        return None
+    if checkpoint_activation_key is None:
+        raise ValueError("NVFP4 activation overrides require a W4A4 checkpoint.")
+    if override not in (kNvfp4Dynamic, kNvfp4DynamicToken):
+        raise ValueError(
+            f"Unsupported NVFP4 MoE activation override: {override}. Use "
+            "quantization_config.moe.activation='nvfp4_per_token' or null, "
+            "or omit the override."
+        )
+    return override
 
 
 def _use_a16(backend: NvFp4MoeBackend, checkpoint_uses_a16: bool) -> bool:
@@ -361,13 +423,15 @@ def convert_to_nvfp4_moe_kernel_format(
     torch.Tensor,
 ]:
     use_a16 = _use_a16(nvfp4_backend, use_a16)
+    if use_a16:
+        # A16 kernels read no activation scales and A16 checkpoints carry none:
+        # give the backend preparation below neutral ones.
+        num_experts = w13.shape[0]
+        a13_scale = torch.ones(num_experts, dtype=torch.float32, device=w13.device)
+        a2_scale = torch.ones(num_experts, dtype=torch.float32, device=w2.device)
     if nvfp4_backend == NvFp4MoeBackend.B12X:
         if a13_scale is None or a2_scale is None:
-            if not use_a16:
-                raise ValueError("b12x NVFP4 MoE requires activation scales")
-            num_experts = w13.shape[0]
-            a13_scale = torch.ones(num_experts, dtype=torch.float32, device=w13.device)
-            a2_scale = torch.ones(num_experts, dtype=torch.float32, device=w2.device)
+            raise ValueError("b12x NVFP4 MoE requires activation scales")
         (
             w13,
             w13_scale,

@@ -23,7 +23,7 @@ from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.load import LoadConfig
 from vllm.config.model import ModelConfig
-from vllm.config.quantization import QuantizationConfigArgs
+from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.kernels.linear import (
     FlashInferCuteDslNvFp4W4A16LinearKernel,
@@ -1866,6 +1866,244 @@ def test_modelopt_nvfp4_moe_validates_activation_override(
 
 
 @pytest.mark.parametrize(
+    "ckpt_key,moe_spec,target_spec,is_requant_source,expected,error",
+    [
+        # Unset override preserves checkpoint scheme.
+        (kNvfp4Dynamic, None, None, False, kNvfp4Dynamic, None),
+        (kNvfp4Dynamic, QuantSpec(), None, False, kNvfp4Dynamic, None),
+        # Explicit null selects W4A16 on both W4A4 and W4A16 checkpoints.
+        (kNvfp4Dynamic, QuantSpec(activation=None), None, False, None, None),
+        (None, QuantSpec(activation=None), None, False, None, None),
+        # Non-null overrides validate checkpoint scheme and allowed keys.
+        (
+            kNvfp4Dynamic,
+            QuantSpec(activation=kNvfp4DynamicToken),
+            None,
+            False,
+            kNvfp4DynamicToken,
+            None,
+        ),
+        (None, QuantSpec(activation=kNvfp4DynamicToken), None, False, None, "W4A4"),
+        (
+            kNvfp4Dynamic,
+            QuantSpec(activation=kMxfp8Dynamic),
+            None,
+            False,
+            None,
+            "Unsupported.*activation override",
+        ),
+        # Requantization sources and weight-bearing target specs are ignored.
+        (
+            kNvfp4Dynamic,
+            QuantSpec(weight="mxfp4", activation="mxfp8"),
+            None,
+            False,
+            kNvfp4Dynamic,
+            None,
+        ),
+        (
+            kNvfp4Dynamic,
+            QuantSpec(activation=kMxfp8Dynamic),
+            None,
+            True,
+            kNvfp4Dynamic,
+            None,
+        ),
+        # Per-layer `targets` override takes precedence over global moe_spec.
+        (
+            kNvfp4Dynamic,
+            QuantSpec(activation=kNvfp4DynamicToken),
+            QuantSpec(activation=None),
+            False,
+            None,
+            None,
+        ),
+        (
+            kNvfp4Dynamic,
+            None,
+            QuantSpec(activation=kNvfp4DynamicToken),
+            False,
+            kNvfp4DynamicToken,
+            None,
+        ),
+        (
+            kNvfp4Dynamic,
+            None,
+            QuantSpec(activation=kMxfp8Dynamic),
+            False,
+            None,
+            "Unsupported.*activation override",
+        ),
+        (
+            kNvfp4Dynamic,
+            QuantSpec(activation=None),
+            QuantSpec(),
+            False,
+            kNvfp4Dynamic,
+            None,
+        ),
+    ],
+)
+def test_resolve_nvfp4_moe_activation_key(
+    ckpt_key, moe_spec, target_spec, is_requant_source, expected, error
+):
+    from contextlib import nullcontext
+
+    from vllm.config.quantization import layer_target_spec_scope
+    from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
+        resolve_nvfp4_moe_activation_key,
+    )
+    from vllm.model_executor.layers.quantization.online.requantization import (
+        skip_checkpoint_backend_selection,
+    )
+
+    with (
+        layer_target_spec_scope(target_spec),
+        skip_checkpoint_backend_selection() if is_requant_source else nullcontext(),
+    ):
+        if error is not None:
+            with pytest.raises(ValueError, match=error):
+                resolve_nvfp4_moe_activation_key(ckpt_key, moe_spec)
+        else:
+            assert resolve_nvfp4_moe_activation_key(ckpt_key, moe_spec) == expected
+
+
+@pytest.mark.parametrize("use_target_scope", [False, True])
+def test_modelopt_nvfp4_moe_explicit_null_activation_override(use_target_scope):
+    from vllm.config.quantization import layer_target_spec_scope
+    from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4FusedMoE
+
+    null_spec = QuantSpec(activation=None)
+    config = ModelOptNvFp4Config(
+        quant_method="NVFP4",
+        is_checkpoint_nvfp4_serialized=True,
+        quantization_args=None
+        if use_target_scope
+        else QuantizationConfigArgs(moe=null_spec),
+    )
+    mock_select = MagicMock(return_value=(MagicMock(), MagicMock()))
+    with (
+        layer_target_spec_scope(null_spec if use_target_scope else None),
+        patch(
+            "vllm.model_executor.layers.quantization.modelopt.select_nvfp4_moe_backend",
+            mock_select,
+        ),
+        patch(
+            "vllm.model_executor.layers.quantization.modelopt."
+            "is_global_sf_supported_for_nvfp4_backend",
+            return_value=False,
+        ),
+    ):
+        method = ModelOptNvFp4FusedMoE(config, MagicMock())
+    assert method.use_a16 is True
+    assert mock_select.call_args.kwargs["activation_key"] is None
+
+
+@pytest.mark.parametrize(
+    "online_moe_spec,target_spec,in_requant_scope,expected_a16,expected_key",
+    [
+        # Explicit null selects W4A16 on a CT NVFP4 W4A4 checkpoint.
+        (QuantSpec(activation=None), None, False, True, None),
+        # Requantizing CT NVFP4 -> MXFP4/MXFP8 must not reject source NVFP4 method.
+        (
+            QuantSpec(weight="mxfp4", activation="mxfp8"),
+            None,
+            True,
+            False,
+            kNvfp4Dynamic,
+        ),
+        (
+            QuantSpec(weight="mxfp4", activation="mxfp8"),
+            None,
+            False,
+            False,
+            kNvfp4Dynamic,
+        ),
+        # Per-layer targets override global moe spec.
+        (
+            QuantSpec(activation=kNvfp4DynamicToken),
+            QuantSpec(activation=None),
+            False,
+            True,
+            None,
+        ),
+        (
+            None,
+            QuantSpec(activation=kNvfp4DynamicToken),
+            False,
+            False,
+            kNvfp4DynamicToken,
+        ),
+        (None, QuantSpec(), False, False, kNvfp4Dynamic),
+    ],
+)
+def test_ct_nvfp4_moe_activation_override_and_requantization(
+    online_moe_spec, target_spec, in_requant_scope, expected_a16, expected_key
+):
+    from contextlib import nullcontext
+
+    from vllm.config.quantization import layer_target_spec_scope
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe import (  # noqa: E501
+        CompressedTensorsMoEMethod,
+    )
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_nvfp4 import (  # noqa: E501
+        CompressedTensorsW4A4Nvfp4MoEMethod,
+    )
+    from vllm.model_executor.layers.quantization.online.requantization import (
+        skip_checkpoint_backend_selection,
+    )
+
+    quant_config = SimpleNamespace(
+        _add_fused_moe_to_target_scheme_map=lambda: None,
+        get_scheme_dict=lambda _layer, _name: {
+            "weights": "nvfp4",
+            "input_activations": "nvfp4",
+        },
+        _is_mxfp4_w4a8_fp8=lambda *_: False,
+        _is_mxfp4=lambda *_: False,
+        _is_mxfp6=lambda *_: False,
+        _is_mxfp8=lambda *_: False,
+        _is_wNa16_group_channel=lambda *_: False,
+        _is_nvfp4_format=lambda scheme: scheme == "nvfp4",
+        online_quantization_config=(
+            SimpleNamespace(args=QuantizationConfigArgs(moe=online_moe_spec))
+            if online_moe_spec is not None
+            else None
+        ),
+    )
+    layer = SimpleNamespace(
+        ckpt_gate_proj_name="gate_proj",
+        ckpt_up_proj_name="up_proj",
+        ckpt_down_proj_name="down_proj",
+        moe_config=Mock(),
+    )
+    mock_select = MagicMock(return_value=(MagicMock(), MagicMock()))
+    with (
+        layer_target_spec_scope(target_spec),
+        skip_checkpoint_backend_selection() if in_requant_scope else nullcontext(),
+        patch(
+            "vllm.model_executor.layers.quantization.compressed_tensors."
+            "compressed_tensors_moe.compressed_tensors_moe_w4a4_nvfp4."
+            "select_nvfp4_moe_backend",
+            mock_select,
+        ),
+        patch(
+            "vllm.model_executor.layers.quantization.compressed_tensors."
+            "compressed_tensors_moe.compressed_tensors_moe_w4a4_nvfp4."
+            "is_global_sf_supported_for_nvfp4_backend",
+            return_value=False,
+        ),
+    ):
+        method = CompressedTensorsMoEMethod.get_moe_method(
+            quant_config, layer, "layers.0.mlp.experts"
+        )
+    assert isinstance(method, CompressedTensorsW4A4Nvfp4MoEMethod)
+    assert method.use_a16 is expected_a16
+    assert method.activation_key == expected_key
+    assert mock_select.call_args.kwargs["activation_key"] == expected_key
+
+
+@pytest.mark.parametrize(
     "per_layer_algo, expected_weight, expected_activation",
     [
         ("NVFP4", kNvfp4Static, kNvfp4Dynamic),
@@ -1963,13 +2201,18 @@ def test_modelopt_checkpoint_quant_keys():
             QuantizationConfigArgs(moe={"activation": "nvfp4_per_token"}),
             kNvfp4DynamicToken,
         ),
-        # ModelOptNvFp4FusedMoE ignores these.
-        (QuantizationConfigArgs(moe={"activation": None}), kNvfp4Dynamic),
+        # Explicit `activation: null` runs W4A16, and matching per-layer targets
+        # override the checkpoint default just like `ModelOptNvFp4FusedMoE`.
+        (QuantizationConfigArgs(moe={"activation": None}), None),
         (
             QuantizationConfigArgs(
                 targets={"*.experts": {"activation": "nvfp4_per_token"}}
             ),
-            kNvfp4Dynamic,
+            kNvfp4DynamicToken,
+        ),
+        (
+            QuantizationConfigArgs(targets={"*.experts": {"activation": None}}),
+            None,
         ),
     ],
 )
@@ -2020,7 +2263,7 @@ def test_modelopt_nvfp4_experts_activation_override_keys(args, activation):
     "quant_algo, activation, error",
     [
         ("W4A16_NVFP4", kNvfp4DynamicToken, "W4A4 checkpoint"),
-        ("NVFP4", kMxfp8Dynamic, "Unsupported ModelOpt NVFP4 MoE activation override"),
+        ("NVFP4", kMxfp8Dynamic, "Unsupported.*NVFP4 MoE activation override"),
     ],
 )
 def test_modelopt_nvfp4_experts_quant_keys_reject_unsupported_override(

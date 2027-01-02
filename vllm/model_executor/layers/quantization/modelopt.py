@@ -65,6 +65,7 @@ from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
     make_nvfp4_moe_kernel,
     make_nvfp4_moe_quant_config,
     nvfp4_backend_supports_csf_scales,
+    resolve_nvfp4_moe_activation_key,
     select_nvfp4_moe_backend,
 )
 from vllm.model_executor.layers.fusion.quant_activation import (
@@ -825,9 +826,12 @@ class ModelOptNvFp4Config(ModelOptQuantConfigBase):
         self.quant_method = quant_method
         self.is_checkpoint_nvfp4_serialized = is_checkpoint_nvfp4_serialized
         moe_spec = quantization_args.moe if quantization_args is not None else None
-        self.moe_activation_override: QuantKey | None = (
-            moe_spec.activation if moe_spec is not None else None
-        )
+        if moe_spec is not None and moe_spec.weight is not None:
+            moe_spec = None
+        # The user's quantization_config.moe activation-only spec, if any. It
+        # keeps whether activation was set, which explicit `activation: null`
+        # (W4A16) needs.
+        self.moe_spec = moe_spec
         if weight_scale_encoding is not None and (
             weight_scale_encoding not in CSF_SCALE_ENCODINGS
         ):
@@ -850,22 +854,29 @@ class ModelOptNvFp4Config(ModelOptQuantConfigBase):
                 f"Supported: {' / '.join(supported)}."
             )
 
+    @property
+    def moe_activation_override(self) -> QuantKey | None:
+        """The FC1 input scheme named by quantization_config.moe, if any.
+
+        `moe_activation_key` resolves the scheme from `moe_spec`; this
+        accessor is for callers that only check for an override or set one.
+        """
+        if self.moe_spec is None or self.moe_spec.weight is not None:
+            return None
+        return self.moe_spec.activation
+
+    @moe_activation_override.setter
+    def moe_activation_override(self, key: QuantKey | None) -> None:
+        self.moe_spec = None if key is None else QuantSpec(activation=key)
+
     def moe_activation_key(self) -> QuantKey | None:
         """The activation key routed experts run with: the checkpoint's, or the
-        `quantization_config.moe` override of a W4A4 checkpoint."""
-        use_a16 = self.quant_method == "W4A16_NVFP4"
-        override = self.moe_activation_override
-        if override is None:
-            return None if use_a16 else kNvfp4Dynamic
-        if use_a16:
-            raise ValueError("NVFP4 activation overrides require a W4A4 checkpoint.")
-        if override not in (kNvfp4Dynamic, kNvfp4DynamicToken):
-            raise ValueError(
-                f"Unsupported ModelOpt NVFP4 MoE activation override: {override}. "
-                "Use quantization_config.moe.activation='nvfp4_per_token' or omit "
-                "the override."
-            )
-        return override
+        `quantization_config.moe` override of a W4A4 checkpoint (including
+        explicit `activation: null` for W4A16)."""
+        return resolve_nvfp4_moe_activation_key(
+            None if self.quant_method == "W4A16_NVFP4" else kNvfp4Dynamic,
+            self.moe_spec,
+        )
 
     def get_name(self) -> QuantizationMethods:
         return "modelopt_fp4"
@@ -976,12 +987,12 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
     ) -> None:
         super().__init__(moe_config)
         self.quant_config = quant_config
-        self.use_a16 = quant_config.quant_method == "W4A16_NVFP4"
         if scale_encoding is None:
             scale_encoding = quant_config.weight_scale_encoding
         # Whether the selected backend reads the activation input scales.
         self.uses_input_scales = True
         activation_key = quant_config.moe_activation_key()
+        self.use_a16 = activation_key is None
         self.per_token_activation = activation_key == kNvfp4DynamicToken
 
         self.nvfp4_backend, self.experts_cls = select_nvfp4_moe_backend(
