@@ -7,6 +7,37 @@ pub mod steady_state;
 use serde::{Deserialize, Serialize};
 pub use steady_state::SteadyStateMetrics;
 
+/// In-flight count after each event. Treat successful requests as half-open
+/// intervals: a completion frees its slot before a start at the same time.
+fn concurrency_events(
+    outputs: &[crate::backends::RequestFuncOutput],
+) -> impl Iterator<Item = (f64, usize)> {
+    let mut events = Vec::with_capacity(2 * outputs.len());
+    for output in outputs.iter().filter(|o| o.success) {
+        let start = output.start_time;
+        let end = start + output.latency;
+        if end > start {
+            events.extend([(start, true), (end, false)]);
+        }
+    }
+    events.sort_unstable_by(|(a, start_a), (b, start_b)| {
+        a.total_cmp(b).then_with(|| start_a.cmp(start_b))
+    });
+    let mut active = 0usize;
+    events.into_iter().map(move |(time, start)| {
+        if start {
+            active += 1;
+        } else {
+            active -= 1;
+        }
+        (time, active)
+    })
+}
+
+fn peak_concurrency(outputs: &[crate::backends::RequestFuncOutput]) -> usize {
+    concurrency_events(outputs).map(|(_, active)| active).max().unwrap_or(0)
+}
+
 /// Multi-turn benchmark metrics with overall and per-turn breakdown.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MultiTurnMetrics {
