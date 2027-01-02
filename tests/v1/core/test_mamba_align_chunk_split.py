@@ -1071,6 +1071,21 @@ def test_cache_hit_leaves_more_than_one_token(num_tokens, expected):
     assert _prefill_chunks(scheduler, warm) == [expected]
 
 
+def test_aligned_prefill_budget_uses_active_limit_without_prefix_caching():
+    scheduler = _aligned_scheduler(
+        block_size=576,
+        max_num_seqs=16,
+        max_num_active_seqs=2,
+        max_num_batched_tokens=66,
+    )
+    (a,) = create_requests(1, num_tokens=2, block_size=576, req_ids=["a"])
+    (b,) = create_requests(1, num_tokens=577, block_size=576, req_ids=["b"])
+    _, chunks = _prefill_chunks(scheduler, a, b)
+    # The last 65 tokens fit alongside one decode.
+    assert chunks[-1] == (512, 577)
+    assert a.num_output_tokens == len(chunks)
+
+
 def test_encoder_cap_keeps_the_alignment():
     """The second image waits for the encoder budget, 100 tokens into "b"."""
     scheduler = _aligned_scheduler(
@@ -1092,7 +1107,23 @@ def test_encoder_cap_keeps_the_alignment():
 @pytest.mark.parametrize(
     ("kwargs", "message"),
     [
-        ({"max_num_batched_tokens": 79}, "max_num_batched_tokens >= 80"),
+        (
+            {"max_num_batched_tokens": 79},
+            "max_num_batched_tokens >= 80.*max_num_active_seqs=16",
+        ),
+        (
+            {"max_num_batched_tokens": 65, "max_num_active_seqs": 2},
+            "max_num_batched_tokens >= 66.*max_num_active_seqs=2",
+        ),
+        (
+            {
+                "block_size": 576,
+                "prefix_caching": True,
+                "max_num_active_seqs": 2,
+                "max_num_batched_tokens": 66,
+            },
+            "max_num_batched_tokens >= 80",
+        ),
         ({"long_prefill_token_threshold": 64}, "long_prefill_token_threshold"),
         ({"disable_chunked_mm_input": True}, "disable_chunked_mm_input"),
         ({"block_size": 48, "prefix_caching": True}, "Prefix caching every 48"),

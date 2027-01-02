@@ -152,6 +152,15 @@ Other models may also work, but these have been explicitly validated. If you enc
 !!! tip
     For more end-to-end RL recipes with zero train-inference mismatch (models, hardware and parallel configurations beyond the list above), see [zero-mismatch-rl](https://github.com/vllm-project/zero-mismatch-rl) first. The vLLM changes it relies on are being upstreamed to `main` gradually.
 
+### Token budget for GatedDeltaNet models
+
+When sizing `max_num_batched_tokens`, leave room for both the final aligned
+prefill chunk and concurrent decodes. For example, with prefix caching disabled,
+no speculative decoding, 64-token alignment and `max_num_active_seqs=2`, a
+577-token prompt can finish with a 65-token chunk while another request decodes
+one token. This requires a budget of at least 66 tokens, even with 16 runner
+slots (`max_num_seqs=16`).
+
 ## Implementation Details
 
 When batch invariance is enabled, vLLM:
