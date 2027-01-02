@@ -132,6 +132,100 @@ def test_filter_by_weight_name_drops_shards_without_wanted_weights(mtp_checkpoin
     assert filter_safetensors_files_by_weight_name(files, lambda _: True) == files
 
 
+def test_filter_by_weight_name_uses_index_without_safe_open(
+    mtp_checkpoint, monkeypatch
+):
+    """When a valid index covers all shards, avoid opening individual shards."""
+    from vllm.model_executor.model_loader import weight_utils
+
+    (mtp_checkpoint / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "model.layers.0.weight": "model-00001-of-00003.safetensors",
+                    "model.layers.1.weight": "model-00002-of-00003.safetensors",
+                    "mtp.a.weight": "model-00002-of-00003.safetensors",
+                    "mtp.b.weight": "model-00003-of-00003.safetensors",
+                }
+            }
+        )
+    )
+    files = sorted(str(f) for f in mtp_checkpoint.glob("*.safetensors"))
+
+    def _forbid_safe_open(*args, **kwargs):
+        raise AssertionError("safe_open should not be called when index covers shards")
+
+    monkeypatch.setattr(weight_utils, "safe_open", _forbid_safe_open)
+
+    kept = filter_safetensors_files_by_weight_name(
+        files,
+        _skip_non_mtp,
+        hf_folder=str(mtp_checkpoint),
+        index_file="model.safetensors.index.json",
+    )
+    assert kept == files[1:]
+    assert (
+        filter_safetensors_files_by_weight_name(
+            files,
+            lambda _: True,
+            hf_folder=str(mtp_checkpoint),
+            index_file="model.safetensors.index.json",
+        )
+        == files
+    )
+
+
+def test_filter_by_weight_name_falls_back_for_unindexed_or_corrupt_index(
+    mtp_checkpoint, monkeypatch
+):
+    """Unindexed shards or corrupt index files fall back cleanly to safe_open."""
+    from safetensors import safe_open as real_safe_open
+
+    from vllm.model_executor.model_loader import weight_utils
+
+    files = sorted(str(f) for f in mtp_checkpoint.glob("*.safetensors"))
+    # Index lists only shard 1 and shard 2; shard 3 must fall back to safe_open.
+    (mtp_checkpoint / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "model.layers.0.weight": "model-00001-of-00003.safetensors",
+                    "model.layers.1.weight": "model-00002-of-00003.safetensors",
+                    "mtp.a.weight": "model-00002-of-00003.safetensors",
+                }
+            }
+        )
+    )
+    opened: list[str] = []
+
+    def _spy_safe_open(path, *args, **kwargs):
+        opened.append(os.path.basename(path))
+        return real_safe_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(weight_utils, "safe_open", _spy_safe_open)
+
+    kept = filter_safetensors_files_by_weight_name(
+        files,
+        _skip_non_mtp,
+        hf_folder=str(mtp_checkpoint),
+        index_file="model.safetensors.index.json",
+    )
+    assert kept == files[1:]
+    assert opened == ["model-00003-of-00003.safetensors"]
+
+    # Corrupt JSON falls back to safe_open for all shards.
+    opened.clear()
+    (mtp_checkpoint / "model.safetensors.index.json").write_text("{not-json")
+    kept = filter_safetensors_files_by_weight_name(
+        files,
+        _skip_non_mtp,
+        hf_folder=str(mtp_checkpoint),
+        index_file="model.safetensors.index.json",
+    )
+    assert kept == files[1:]
+    assert len(opened) == 3
+
+
 def test_loader_does_not_read_shards_the_model_skips(mtp_checkpoint, monkeypatch):
     """Whole-file loaders such as InstantTensor only see the kept shards."""
     opened: list[list[str]] = []
@@ -158,6 +252,51 @@ def test_loader_does_not_read_shards_the_model_skips(mtp_checkpoint, monkeypatch
     assert opened == [
         ["model-00002-of-00003.safetensors", "model-00003-of-00003.safetensors"],
         sorted(f.name for f in mtp_checkpoint.glob("*.safetensors")),
+    ]
+
+
+def test_loader_filters_shards_via_index_without_safe_open(mtp_checkpoint, monkeypatch):
+    """DefaultModelLoader passes index_file so indexed checkpoints avoid safe_open."""
+    from vllm.model_executor.model_loader import weight_utils
+
+    (mtp_checkpoint / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "model.layers.0.weight": "model-00001-of-00003.safetensors",
+                    "model.layers.1.weight": "model-00002-of-00003.safetensors",
+                    "mtp.a.weight": "model-00002-of-00003.safetensors",
+                    "mtp.b.weight": "model-00003-of-00003.safetensors",
+                }
+            }
+        )
+    )
+    opened: list[list[str]] = []
+
+    def fake_iterator(hf_weights_files, *args, **kwargs):
+        opened.append(sorted(os.path.basename(f) for f in hf_weights_files))
+        return iter(())
+
+    def _forbid_safe_open(*args, **kwargs):
+        raise AssertionError("safe_open should not be called during indexed filter")
+
+    monkeypatch.setattr(weight_utils, "safe_open", _forbid_safe_open)
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.default_loader."
+        "instanttensor_weights_iterator",
+        fake_iterator,
+    )
+
+    class Drafter(torch.nn.Module):
+        def is_unused_checkpoint_weight(self, name: str) -> bool:
+            return _skip_non_mtp(name)
+
+    loader = DefaultModelLoader(LoadConfig(load_format="instanttensor"))
+    model_config = SimpleNamespace(model=str(mtp_checkpoint), revision=None)
+    list(loader.get_all_weights(model_config, Drafter()))
+
+    assert opened == [
+        ["model-00002-of-00003.safetensors", "model-00003-of-00003.safetensors"]
     ]
 
 
