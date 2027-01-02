@@ -776,7 +776,8 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
             disable_tp=disable_tp,
         )
         if padding_size:
-            for param in (self.weight, self.bias):
+            # A quant method may store no `weight` (e.g. WNA16 `weight_packed`).
+            for param in (getattr(self, "weight", None), self.bias):
                 if param is None:
                     continue
                 self._zero_output_padding(param)
@@ -788,7 +789,9 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
                 param.fill_on_reload = True
 
     def _zero_output_padding(self, param: torch.Tensor) -> None:
-        if self.padding_size and (param is self.weight or param is self.bias):
+        if self.padding_size and (
+            param is getattr(self, "weight", None) or param is self.bias
+        ):
             param.data[-self.padding_size :].zero_()
 
     @property
