@@ -20,6 +20,16 @@ DEVICES = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _reset_uva_pool_registry():
+    """Keep completion-registry tests independent of their execution order."""
+    token = buffer_utils._ACTIVE_POOL_REGISTRY.set(None)
+    try:
+        yield
+    finally:
+        buffer_utils._ACTIVE_POOL_REGISTRY.reset(token)
+
+
 @pytest.mark.skipif(not is_uva_available(), reason="UVA is not available.")
 @pytest.mark.parametrize("device", DEVICES)
 def test_cpu_write(device):
