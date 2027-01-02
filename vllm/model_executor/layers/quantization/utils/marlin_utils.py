@@ -19,6 +19,7 @@ from vllm.utils.math_utils import round_up
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from .marlin_dequant import marlin_dequant_gemm, should_use_marlin_dequant_gemm
 from .quant_utils import pack_cols, unpack_cols
 
 logger = init_logger(__name__)
@@ -452,6 +453,45 @@ def _marlin_gemm(
     use_fp32_reduce: bool = False,
     is_zp_float: bool = False,
 ) -> torch.Tensor:
+    if should_use_marlin_dequant_gemm(
+        a=a,
+        b_q_weight=b_q_weight,
+        b_bias=b_bias,
+        b_scales=b_scales,
+        global_scale=global_scale,
+        b_zeros=b_zeros,
+        b_q_type_id=b_q_type_id,
+        size_m=size_m,
+        size_n=size_n,
+        size_k=size_k,
+        is_zp_float=is_zp_float,
+    ):
+        # During unlocked warmup/profile_run, still register marlin_locks so
+        # subsequent post-lock small-M decode calls never miss the cache.
+        if workspace is None:
+            from vllm.v1.worker.workspace import (
+                current_workspace_manager,
+                is_workspace_manager_initialized,
+            )
+
+            if (
+                is_workspace_manager_initialized()
+                and not current_workspace_manager().is_locked()
+            ):
+                get_marlin_workspace(a.device)
+        out = marlin_dequant_gemm(
+            a=a,
+            b_q_weight=b_q_weight,
+            b_bias=b_bias,
+            b_scales=b_scales,
+            b_zeros=b_zeros,
+            b_q_type_id=b_q_type_id,
+            size_m=size_m,
+            size_n=size_n,
+            size_k=size_k,
+        )
+        if out is not None:
+            return out
     if workspace is None:
         workspace = get_marlin_workspace(a.device)
     return torch.ops._C.marlin_gemm(
