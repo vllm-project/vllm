@@ -209,6 +209,7 @@ The `--api-key` flag (or `VLLM_API_KEY` environment variable) provides authentic
 
 When `--api-key` is configured, the following endpoints require Bearer token authentication:
 
+- `/v1/admin/engine` - [Live Update](../features/live_update.md), available only with `--live-update-root` on a private Unix socket. This endpoint always requires a separate `X-vLLM-Admin-Key`. Restrict it to trusted operators with code execution privileges.
 - `/v1/models` - List available models
 - `/v1/chat/completions` - Chat completions
 - `/v1/chat/completions/batch` - Batch chat completions

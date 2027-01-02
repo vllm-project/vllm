@@ -67,6 +67,10 @@ async def init_app_state(
     ]
 
     state.engine_client = engine_client
+    if getattr(args, "live_update_root", None) is not None:
+        from vllm.v1.live_update.coordinator import LiveUpdateCoordinator
+
+        state.live_update = LiveUpdateCoordinator(engine_client)
     state.log_stats = not args.disable_log_stats
     state.keep_alive_on_engine_death = resolve_keep_alive_on_engine_death(
         getattr(args, "keep_alive_on_engine_death", False)
