@@ -85,6 +85,7 @@ from vllm.utils.gpu_sync_debug import with_gpu_sync_check
 from vllm.utils.torch_utils import weak_ref_tensor
 from vllm.utils.vmm_driver import imex_channel_available
 from vllm.v1.attention.backends.short_conv_attn import (
+    PleShortConvAttentionBackend,
     PleShortConvAttentionMetadata,
     PleShortConvAttentionMetadataBuilder,
 )
@@ -3116,3 +3117,39 @@ def test_amd_ngram_embedding_matches_reference(
     )
     expected = loaded_weight[ngram_ids.cpu()].flatten(-2).to(device)
     torch.testing.assert_close(output.float(), expected.float(), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_ple_conv_batch_invariant() -> None:
+    """Alone, batched, or with its prefill split: the same output and state bits."""
+    assert PleShortConvAttentionBackend.supports_batch_invariance()
+    torch.manual_seed(0)
+    rand = lambda *shape: torch.randn(*shape, device="cuda").bfloat16()
+    weights, i32 = rand(2048, 4), dict(dtype=torch.int32, device="cuda")
+
+    def conv(state, mode, at, *reqs):  # reqs: (x, slot, has_initial_state)
+        xs, slots, init = zip(*reqs)
+        x, ns = torch.cat(xs), [len(t) for t in xs]
+        qsl = torch.tensor([0, *accumulate(ns)], **i32) if mode == "prefill" else None
+        init, out = torch.tensor(init, device="cuda"), torch.zeros_like(x)
+        kw = dict(mode=mode, dilation=3, query_start_loc=qsl, has_initial_states=init)
+        ple_conv(x, out, state, weights, torch.tensor(slots, **i32), None, **kw)
+        return out.split(ns)[at]
+
+    prompt, steps = rand(37, 2048), [rand(1, 2048) for _ in range(3)]
+    states = alone, batched, split = [rand(8, 2048, 9) * 0 for _ in range(3)]
+    a, b = (rand(5, 2048), 1, False), (rand(128, 2048), 5, False)
+    first = conv(split, "prefill", 0, (prompt[:20], 3, False))
+    outs = [
+        [conv(alone, "prefill", 0, (prompt, 3, False))],
+        [conv(batched, "prefill", 1, a, (prompt, 3, False), b)],
+        [torch.cat([first, conv(split, "prefill", 0, (prompt[20:], 3, True))])],
+    ]
+    for x in steps:
+        a, b = (rand(1, 2048), 1, True), (rand(1, 2048), 5, True)
+        outs[0].append(conv(alone, "decode", 0, (x, 3, True)))
+        outs[1].append(conv(batched, "decode", 1, a, (x, 3, True), b))
+        outs[2].append(conv(split, "decode", 0, (x, 3, True)))
+    for got, state in zip(outs[1:], states[1:]):
+        assert all(torch.equal(x, y) for x, y in zip(outs[0], got))
+        assert torch.equal(alone[3], state[3])

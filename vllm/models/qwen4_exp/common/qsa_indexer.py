@@ -823,6 +823,11 @@ class QSAIndexerBackend(AttentionBackend):
     def get_name() -> str:
         return "QWEN4_EXP_QSA_INDEXER"
 
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        # The ROCm and XPU top-k paths are not batch invariant yet.
+        return current_platform.is_cuda()
+
     @staticmethod
     def get_impl_cls():
         raise NotImplementedError(
