@@ -6,12 +6,13 @@ from __future__ import annotations
 
 import threading
 from concurrent.futures import Future
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
-from prometheus_client import Counter, Gauge, Histogram
+from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
 
 from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorLogging
 from vllm.distributed.ec_transfer.ec_connector.mooncake.connector import (
@@ -65,10 +66,12 @@ class _FakeMetric:
         self.increments.append(value)
 
 
-def _make_prom(per_engine_labelvalues=None) -> ECMooncakeConnectorProm:
+def _make_prom(
+    per_engine_labelvalues=None, counter_cls=_FakeMetric
+) -> ECMooncakeConnectorProm:
     prom = ECMooncakeConnector.build_prom_metrics(
         vllm_config=Mock(),
-        metric_types={Gauge: _FakeMetric, Counter: _FakeMetric, Histogram: _FakeMetric},
+        metric_types={Gauge: _FakeMetric, Counter: counter_cls, Histogram: _FakeMetric},
         labelnames=["model_name", "engine"],
         per_engine_labelvalues=per_engine_labelvalues or {0: ["model", "0"]},
     )
@@ -191,6 +194,9 @@ def test_prom_registration_and_engine_isolation():
         ECMooncakeMetricName.LOAD_FAILURES,
         ECMooncakeMetricName.EXPIRED_TRANSFERS,
         ECMooncakeMetricName.UNAVAILABLE_REQUESTS,
+        ECMooncakeMetricName.STORE_LOOKUPS,
+        ECMooncakeMetricName.STORE_HITS,
+        ECMooncakeMetricName.STORE_LOOKUP_FAILURES,
     }
 
     prom.observe(
@@ -213,6 +219,27 @@ def test_prom_registration_and_engine_isolation():
         0.005,
         0.015,
     ]
+
+
+def test_store_counters_export_per_engine():
+    counts = {
+        ECMooncakeMetricName.STORE_LOOKUPS: 5,
+        ECMooncakeMetricName.STORE_HITS: 2,
+        ECMooncakeMetricName.STORE_LOOKUP_FAILURES: 1,
+    }
+    stats = ECMooncakeConnectorStats()
+    for name, value in counts.items():
+        stats.increase_counter(name, value)
+
+    registry = CollectorRegistry()
+    prom = _make_prom(
+        {0: ["model", "0"], 1: ["model", "1"]}, partial(Counter, registry=registry)
+    )
+    prom.observe(stats.data, engine_idx=1)
+    for name, value in counts.items():
+        for engine, expected in [("0", 0), ("1", value)]:
+            labels = {"model_name": "model", "engine": engine}
+            assert registry.get_sample_value(f"{name}_total", labels) == expected
 
 
 def test_ec_connector_logging_with_mooncake_stats():

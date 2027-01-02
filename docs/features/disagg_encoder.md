@@ -695,6 +695,9 @@ When stats collection is enabled (the default; disabled with `--disable-log-stat
 | `vllm:ec_mooncake_load_failures_total` | Counter | Consumer | Failed consumer cache loads across receiving ranks. |
 | `vllm:ec_mooncake_expired_transfers_total` | Counter | Scheduler | Transfers timed out by scheduler expiration (both unconsumed `AVAILABLE -> EXPIRED` and timed-out `LOADING -> UNAVAILABLE` transitions). |
 | `vllm:ec_mooncake_unavailable_requests_total` | Counter | Scheduler | Requests marked unavailable due to transfer failures or timeouts. |
+| `vllm:ec_mooncake_store_lookups_total` | Counter | Producer scheduler | Cross-encoder Store keys submitted to scheduler `batch_exists`, including failed calls. |
+| `vllm:ec_mooncake_store_hits_total` | Counter | Producer scheduler | Keys that scheduler `batch_exists` reports present, even if the subsequent load is skipped or fails. |
+| `vllm:ec_mooncake_store_lookup_failures_total` | Counter | Producer scheduler | One per failed scheduler lookup batch, including recoverable lookup client setup errors. |
 
 ### Troubleshoot Mooncake transfers
 

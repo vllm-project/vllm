@@ -498,12 +498,21 @@ class ECMooncakeScheduler:
             if self._store_lookup_client is None:
                 self._store_lookup_client = create_mooncake_embedding_lookup_client()
             namespace = build_embedding_namespace(self._vllm_config)
+            if self._collect_stats:
+                self._stats.increase_counter(
+                    ECMooncakeMetricName.STORE_LOOKUPS, len(expected)
+                )
             exists = self._store_lookup_client.batch_exists(
                 [make_embedding_key(namespace, key) for key in expected]
             )
         except (EmbeddingStoreOperationError, OSError):
+            if self._collect_stats:
+                self._stats.increase_counter(ECMooncakeMetricName.STORE_LOOKUP_FAILURES)
             return set()
-        return {key for key, hit in zip(expected, exists, strict=True) if hit}
+        hits = {key for key, hit in zip(expected, exists, strict=True) if hit}
+        if self._collect_stats and hits:
+            self._stats.increase_counter(ECMooncakeMetricName.STORE_HITS, len(hits))
+        return hits
 
     def _is_outbound_push(self, request: Any) -> bool:
         if not self._is_producer:
