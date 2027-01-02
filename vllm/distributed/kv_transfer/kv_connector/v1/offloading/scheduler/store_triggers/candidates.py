@@ -421,6 +421,13 @@ def window_is_masked(
     )
 
 
+def _find_null(block_ids: list[int], start: int, end: int) -> int:
+    try:
+        return block_ids.index(0, start, end)
+    except ValueError:
+        return end
+
+
 def iter_store_chunks(
     config: SchedulerOffloadConfig,
     group_config: GroupOffloadConfig,
@@ -445,6 +452,17 @@ def iter_store_chunks(
         reachable_boundaries=reachable_boundaries,
     )
 
+    if block_mask is None:
+        end = end_chunk_idx * blocks_per_chunk
+        next_null = _find_null(block_ids, start_chunk_idx * blocks_per_chunk, end)
+        for chunk_idx in range(start_chunk_idx, end_chunk_idx):
+            chunk_end = (chunk_idx + 1) * blocks_per_chunk
+            if next_null >= chunk_end:
+                yield chunk_idx
+            else:
+                next_null = _find_null(block_ids, chunk_end, end)
+        return
+
     if block_mask is not None and decode_tail:
         # A replicated SWA group uses its own block span. Passing a token
         # boundary through the global DCP multiplier would mark the wrong blocks.
@@ -453,22 +471,9 @@ def iter_store_chunks(
 
     # Leading nulls are safe only outside both the store mask and the reader's suffix.
     required_from = max(0, blocks_per_chunk - group_config.required_suffix_blocks)
-    check_pair = block_mask is None and blocks_per_chunk == 2
-    # Avoid copying a long slice when an early null can end the scan.
-    use_slice = block_mask is None and 2 < blocks_per_chunk <= 64
-    last_offset = blocks_per_chunk - 1
     for chunk_idx in range(start_chunk_idx, end_chunk_idx):
         start = chunk_idx * blocks_per_chunk
-        last = start + last_offset
-        if block_ids[last] == 0:
-            continue
-        if check_pair:
-            if block_ids[start]:
-                yield chunk_idx
-            continue
-        if use_slice:
-            if 0 not in block_ids[start:last]:
-                yield chunk_idx
+        if block_ids[start + blocks_per_chunk - 1] == 0:
             continue
         offset = (chunk_idx - start_chunk_idx) * blocks_per_chunk
         if block_mask is not None and not any(
