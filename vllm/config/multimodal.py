@@ -549,6 +549,14 @@ class MultiModalConfig:
 
     @model_validator(mode="after")
     def _validate_multimodal_config(self):
+        if "torchcodec" in (
+            self.media_io_kwargs.get("video", {}).get("backend"),
+            self.media_io_kwargs.get("audio", {}).get("audio_backend"),
+        ):
+            from vllm.utils.import_utils import check_torchcodec_available
+
+            check_torchcodec_available()
+
         if self.mm_processor_cache_type != "shm" and (
             self.mm_shm_cache_max_object_size_mb
             != MultiModalConfig.mm_shm_cache_max_object_size_mb
