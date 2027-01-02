@@ -229,6 +229,33 @@ def test_score_flash_matches_fp64_oracle():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize(
+    "dtype,query_len,dim",
+    [(torch.float32, 18, 96), (torch.bfloat16, 32, 128)],
+)
+def test_flash_maxsim_avoids_fp16_document_copy(dtype, query_len, dim):
+    from vllm.v1.pool.flash_maxsim import flash_maxsim_rerank_direct
+
+    torch.manual_seed(0)
+    q = torch.randn(query_len, dim, device="cuda", dtype=dtype)
+    docs = torch.randn(2048, dim, device="cuda", dtype=dtype)
+    offsets = torch.arange(0, 2048, 256, device="cuda", dtype=torch.int32)
+    lengths = torch.full_like(offsets, 256)
+
+    expected = flash_maxsim_rerank_direct(q, docs.half(), offsets, lengths, 256)
+    # Compile the kernel before measuring temporary allocations.
+    flash_maxsim_rerank_direct(q, docs, offsets, lengths, 256)
+    torch.accelerator.synchronize()
+    torch.accelerator.reset_peak_memory_stats()
+    allocated = torch.accelerator.memory_allocated()
+    scores = flash_maxsim_rerank_direct(q, docs, offsets, lengths, 256)
+
+    peak = torch.accelerator.max_memory_allocated() - allocated
+    assert peak < docs.numel() * torch.float16.itemsize
+    torch.testing.assert_close(scores, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_score_multi_query_uses_reference_path():
     """Distinct queries per pair route to the reference scorer and agree
     with it exactly (no kernel dispatch for the N:N pattern)."""
@@ -283,6 +310,38 @@ def _prune(monkeypatch, budget: int, named_args: dict):
 def _est(cfg, d_pad: int) -> int:
     bq, bd = cfg.kwargs["BLOCK_Q"], cfg.kwargs["BLOCK_D"]
     return (bq * d_pad + bd * d_pad) * 2 + bq * bd * 4
+
+
+@pytest.mark.parametrize("query_len,dim", [(33, 128), (32, 129)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_flash_maxsim_precasts_long_or_wide_documents(query_len, dim, dtype):
+    from vllm.v1.pool.flash_maxsim.flash_maxsim_rerank import _prepare_documents
+
+    docs = torch.arange(dim * 2, dtype=dtype).reshape(dim, 2).T
+    prepared = _prepare_documents(docs, query_len)
+    assert prepared.is_contiguous()
+    torch.testing.assert_close(prepared, docs.half())
+
+
+def test_short_query_avoids_online_autotuning(monkeypatch):
+    docs = torch.empty(16, 128, dtype=torch.float32)
+    configs = _prune(monkeypatch, 98_304, {"Lq": 18, "d_pad": 128, "D_ptr": docs})
+    assert len(configs) == 1
+    assert configs[0].kwargs["BLOCK_Q"] == 32
+
+    # Keep the autotuning grid for the existing fp16 path.
+    fp16 = _prune(monkeypatch, 98_304, {"Lq": 18, "d_pad": 128, "D_ptr": docs.half()})
+    assert len(fp16) > 1
+
+
+def test_short_query_pruning_accounts_for_fp32_document_loads(monkeypatch):
+    docs = torch.empty(16, 128, dtype=torch.float32)
+    budget = 40 * 1024
+    configs = _prune(monkeypatch, budget, {"Lq": 18, "d_pad": 128, "D_ptr": docs})
+    # A 32x64 tile fits at fp16 (32 KiB) but exceeds the budget at fp32 (48 KiB).
+    for cfg in configs:
+        bq, bd = cfg.kwargs["BLOCK_Q"], cfg.kwargs["BLOCK_D"]
+        assert (2 * bq + 4 * bd) * 128 + 4 * bq * bd <= budget
 
 
 def test_prune_configs_uses_padded_dim(monkeypatch):
