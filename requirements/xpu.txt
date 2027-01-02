@@ -3,7 +3,8 @@
 --extra-index-url=https://wheels.vllm.ai/xpu/
 triton==3.9.1+xpu
 
-ray>=2.9
+ray>=2.57.0
+msgpack>=1.2.3 # Security floor for a dependency of Ray.
 cmake>=3.26.1
 packaging>=24.2
 setuptools-scm>=8

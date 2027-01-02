@@ -3,5 +3,5 @@
 # hybrid-test-deps.txt; regenerate that file with the command in its header.
 ninja
 packaging>=24.2
-setuptools>=77.0.3,<81.0.0
+setuptools>=84.1.0
 wheel
