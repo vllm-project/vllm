@@ -228,8 +228,8 @@ def run_benchmark_with_batch_invariant(
 
 def main():
     # Check platform support
-    if not (current_platform.is_cuda() and current_platform.has_device_capability(90)):
-        print("ERROR: Requires CUDA and >= Hopper (SM90)")
+    if not (current_platform.is_cuda() and current_platform.has_device_capability(80)):
+        print("ERROR: Requires CUDA and >= Ampere (SM80)")
         print(f"Current platform: {current_platform.device_type}")
         if current_platform.is_cuda():
             print(f"Device capability: {current_platform.get_device_capability()}")
