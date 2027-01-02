@@ -41,6 +41,10 @@ class HummingMxFp6LinearKernel(MxFp6LinearKernel):
         return True, None
 
     @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
+
+    @classmethod
     def can_implement(cls, config: MxFp6LinearLayerConfig) -> tuple[bool, str | None]:
         try:
             quant_key_to_input_schema(config.activation_quant_key)
