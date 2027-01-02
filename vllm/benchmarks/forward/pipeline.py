@@ -25,6 +25,7 @@ from vllm.distributed.parallel_state import (
     get_world_group,
     graph_capture,
 )
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.v1.executor.uniproc_executor import ExecutorWithExternalLauncher
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -318,9 +319,15 @@ class PipelineBench(ForwardBench):
             prof.export_chrome_trace(trace)
             with gzip.open(trace, "rt") as f:
                 events = json.load(f)["traceEvents"]
+            skip = len(self.state_views)
+            if current_platform.is_rocm() and self.profile_prefix is not None:
+                from vllm.benchmarks.forward.profile import count_gpu_activities
+
+                # A copy into a view spanning over 2 GiB runs as several kernels.
+                skip = count_gpu_activities(self._restore)
             summary = {
                 "trace": trace,
-                **summarize(events, count + 2 * margin, len(self.state_views)),
+                **summarize(events, count + 2 * margin, skip),
             }
             summary_path = f"{self.profile_prefix}.kernels.json"
             with open(summary_path, "w") as f:
