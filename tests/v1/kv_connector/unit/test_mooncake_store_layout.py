@@ -341,6 +341,48 @@ def test_rank_local_splits_interleaved_blocks_per_head():
     assert sizes == [[BLOCK_SIZE * 64] * 2]
 
 
+def test_rank_local_keys_isolate_incompatible_kernel_block_splits():
+    """One logical page split differently across kernel blocks stores
+    different bytes, so the layouts must not share rank-local Store keys."""
+    metadata = KeyMetadata(
+        "test-model", 0, 0, 0, (0, 1), store_namespace="@store_format:rank_local"
+    )
+    page = torch.arange(16, dtype=torch.uint8).view(1, 2, 8, 1)
+    layouts = {}
+    payloads = {}
+    caches = {}
+    for kernel_size in (8, 4):
+        cache = (
+            page.unflatten(2, (-1, kernel_size))
+            .transpose(1, 2)
+            .reshape(-1, 2, kernel_size, 1)
+            .contiguous()
+        )
+        caches[kernel_size] = cache
+        layout = _rank_local_layout([cache], 1, metadata=metadata, block_size=8)
+        layouts[kernel_size] = layout
+        addrs, sizes, _ = layout.prepare_values([(0, 8)], [0], [0])
+        payloads[kernel_size] = _read_segments(addrs[0], sizes[0])
+
+    assert payloads[8] != payloads[4]
+    key8 = layouts[8].key_for(0, BlockHash(b"h"))
+    key4 = layouts[4].key_for(0, BlockHash(b"h"))
+    assert key8 != key4
+    assert "@store_format:rank_local@store_layout:" not in key8
+    assert "@store_format:rank_local@store_layout:" in key4
+    assert layouts[8].lookup_key_prefixes([(0, 0, 0)]) != layouts[
+        4
+    ].lookup_key_prefixes([(0, 0, 0)])
+
+    more_blocks = _rank_local_layout(
+        [caches[8].repeat(3, 1, 1, 1).contiguous()],
+        3,
+        metadata=metadata,
+        block_size=8,
+    )
+    assert more_blocks.key_for(0, BlockHash(b"h")) == key8
+
+
 def test_rank_local_layout_skips_block_padding():
     """A state padded up to a larger page, like a Mamba state padded to the
     attention page size, is stored without the padding."""

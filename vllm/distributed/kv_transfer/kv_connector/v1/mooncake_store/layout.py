@@ -7,7 +7,7 @@
 
 import hashlib
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import NamedTuple
 
@@ -233,6 +233,7 @@ class RankLocalStoreLayout(StoreLayout):
     ) -> None:
         super().__init__(block_size, hash_block_size)
         self.range_objects = range_objects
+        self._base_metadata = range_objects.metadata
         self._key_prefixes = [PoolKey.build_prefix(m) for m in range_objects.metadata]
         self._shard_ids = tuple(range(len(self._key_prefixes)))
         # Per range: block-0 addresses and block strides of its segments as
@@ -242,6 +243,58 @@ class RankLocalStoreLayout(StoreLayout):
     @property
     def local_shard_ids(self) -> tuple[StoreShardId, ...]:
         return self._shard_ids
+
+    def _bind_cache_layout(
+        self,
+        kv_caches: Sequence[torch.Tensor],
+        num_blocks: int,
+        order: Sequence[tuple[int, int]],
+    ) -> None:
+        """Namespace keys by the payload layout of each range's caches.
+
+        A rank-local page holds the raw bytes of its caches, so endpoints
+        whose attention backends split the page into different kernel blocks
+        order those bytes differently even when the logical cache layout
+        matches.
+        """
+        range_caches: list[list[tuple[object, ...]]] = [
+            [] for _ in self._base_metadata
+        ]
+        split_ranges = [False] * len(self._base_metadata)
+        for cache_index, range_index in order:
+            cache = kv_caches[cache_index]
+            kernel_blocks = cache.shape[0] // num_blocks
+            if kernel_blocks > 1:
+                split_ranges[range_index] = True
+            range_caches[range_index].append(
+                (
+                    kernel_blocks,
+                    *cache.shape[1:],
+                    *cache.stride()[1:],
+                    *((cache.stride(0),) if kernel_blocks > 1 else ()),
+                    str(cache.dtype),
+                )
+            )
+        metadata = []
+        for base, caches, split in zip(
+            self._base_metadata, range_caches, split_ranges, strict=True
+        ):
+            if split:
+                signature = _schema_fingerprint(
+                    (self.block_size, self.hash_block_size, tuple(caches))
+                )
+                base = replace(
+                    base,
+                    store_namespace=f"{base.store_namespace}"
+                    f"@store_layout:{signature}",
+                )
+            metadata.append(base)
+        self.range_objects = LayerRangeObjects(
+            tuple(metadata), self.range_objects.layers
+        )
+        self._key_prefixes = [
+            PoolKey.build_prefix(m) for m in self.range_objects.metadata
+        ]
 
     def key_for(self, shard_id: StoreShardId, chunk_hash: BlockHash) -> str:
         return PoolKey.build_key_string(self._key_prefixes[shard_id], chunk_hash.hex())
@@ -266,11 +319,11 @@ class RankLocalStoreLayout(StoreLayout):
     ) -> None:
         """Adjacent byte runs in one buffer, such as the layers of one KV cache
         spec in a block-outermost buffer, form one segment."""
+        order = _object_order(self.range_objects, len(kv_caches), layer_names)
+        self._bind_cache_layout(kv_caches, num_blocks, order)
         # Segments as [address, block stride, length, buffer address].
         ranges: list[list[list[int]]] = [[] for _ in self._key_prefixes]
-        for cache_index, range_index in _object_order(
-            self.range_objects, len(kv_caches), layer_names
-        ):
+        for cache_index, range_index in order:
             cache = kv_caches[cache_index]
             buffer = cache.untyped_storage().data_ptr()
             segments = ranges[range_index]

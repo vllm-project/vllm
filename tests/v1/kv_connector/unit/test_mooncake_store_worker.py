@@ -3747,6 +3747,39 @@ def test_rank_local_component_transfer(pp_stage_worker, ratio):
 
 
 @pytest.mark.cpu_test
+def test_rank_local_keys_isolate_kernel_block_splits(pp_stage_worker):
+    """Rank-local keys and lookup prefixes must include the payload layout so
+    caches split into different kernel block sizes cannot share them."""
+    keys = {}
+    prefixes = {}
+    for ratio in (1, 2):
+        w = pp_stage_worker(1, 0)
+        caches = {
+            f"model.layers.{layer}.self_attn.attn": torch.zeros(
+                (10 * ratio, 2, 16 // ratio, 1), dtype=torch.uint8
+            )
+            for layer in range(2)
+        }
+        w.store.register_buffer.return_value = 0
+        _register_with_mocked_threads(w, _store_views(caches))
+        db = w.token_dbs[0]
+        keys[ratio] = db.store_layout.key_for(0, BlockHash(b"h"))
+        prefixes[ratio] = (
+            db.store_layout.lookup_key_prefixes([(0, 0, 0)])[0],
+            w._lookup_key_prefixes[0][0],
+        )
+
+    assert keys[1] != keys[2]
+    assert "@layers:0-2@" in keys[1]
+    assert "@store_layout:" not in keys[1]
+    assert "@store_layout:" in keys[2]
+    for ratio, key in keys.items():
+        prefix, worker_prefix = prefixes[ratio]
+        assert prefix == worker_prefix
+        assert key.startswith(prefix + "@")
+
+
+@pytest.mark.cpu_test
 def test_sharded_store_rejects_components(pp_stage_worker):
     w = pp_stage_worker(1, 0, {"store_tp_size": 2}, num_layers=1)
     raw = torch.zeros(10, 4)
