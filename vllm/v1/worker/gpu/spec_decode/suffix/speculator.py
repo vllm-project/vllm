@@ -105,15 +105,18 @@ def _suffix_local_scan_kernel(
     pos = blk * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     active = (pos >= 1) & (pos < seq_len) & (num_sampled > 0)
     match_len = tl.zeros([BLOCK], dtype=tl.int64)
-    for t in range(MAX_DEPTH):
-        # Request token t back from its end (newest first).
-        tail_pos = seq_len - 1 - t
-        tail_tok = tl.load(row + tail_pos, mask=tail_pos >= 0, other=-2)
-        src_pos = pos - 1 - t
-        ok = active & (src_pos >= 0) & (tail_pos >= 0)
-        tok = tl.load(row + src_pos, mask=ok, other=-1)
-        active = ok & (tok == tail_tok)
-        match_len += active.to(tl.int64)
+    t = 0
+    while (t < MAX_DEPTH) and (tl.max(active.to(tl.int32), axis=0) != 0):
+        for u in tl.static_range(4):
+            # Request token t + u back from its end (newest first).
+            tail_pos = seq_len - 1 - t - u
+            tail_tok = tl.load(row + tail_pos, mask=tail_pos >= 0, other=-2)
+            src_pos = pos - 1 - t - u
+            ok = active & (src_pos >= 0) & (tail_pos >= 0) & (t + u < MAX_DEPTH)
+            tok = tl.load(row + src_pos, mask=ok, other=-1)
+            active = ok & (tok == tail_tok)
+            match_len += active.to(tl.int64)
+        t += 4
 
     score = tl.where(match_len > 0, match_len * Lp1 + pos, 0)
     tl.store(scratch_ptr + scratch_off, tl.max(score, axis=0))
@@ -251,7 +254,7 @@ def _corpus_draft(
     return best_len, best_chain, best_n
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_blocks"])
 def _suffix_finalize_kernel(
     token_ids_ptr,  # *int32  [max_num_reqs, token_ids_stride]
     token_ids_stride,
@@ -722,7 +725,12 @@ class SuffixSpeculator(BaseSpeculator):
             if self.num_steps % _STATS_HALF_LIFE == 0:
                 self.accept_stats.bitwise_right_shift_(1)
 
-        _suffix_local_scan_kernel[(num_reqs, self.n_blocks)](
+        num_blocks = self.n_blocks
+        ub = getattr(input_batch, "seq_lens_cpu_upper_bound", None)
+        if ub is not None and num_reqs > 0:
+            max_len = max(ub.tolist()[:num_reqs]) + 1  # total_len <= seq_len + 1
+            num_blocks = min(num_blocks, triton.cdiv(max_len, self.block_l))
+        _suffix_local_scan_kernel[(num_reqs, num_blocks)](
             token_ids,
             token_ids.stride(0),
             idx_mapping,
@@ -744,7 +752,7 @@ class SuffixSpeculator(BaseSpeculator):
             last_sampled.view(-1),
             self.scratch,
             self.scratch.stride(0),
-            self.n_blocks,
+            num_blocks,
             self.max_model_len + 1,
             self.corpus,
             self.corpus.shape[0],
