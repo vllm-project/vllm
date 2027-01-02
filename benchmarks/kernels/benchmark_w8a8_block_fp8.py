@@ -21,6 +21,8 @@ from vllm.triton_utils import triton
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.platform_utils import get_device_name_as_file_name
 
+FP8_DTYPE = current_platform.fp8_dtype()
+
 mp.set_start_method("spawn", force=True)
 
 assert (
@@ -87,7 +89,7 @@ def w8a8_block_matmul(
             triton.cdiv(M, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),
         )
 
-    if A.dtype == torch.float8_e4m3fn:
+    if A.dtype == FP8_DTYPE:
         kernel = _w8a8_triton_block_scaled_mm
     else:
         raise RuntimeError("Currently, only support tune w8a8 block fp8 kernel.")
@@ -233,19 +235,19 @@ def tune(M, N, K, block_size, out_dtype, search_space, input_type):
     factor_for_scale = 1e-2
 
     if input_type == "fp8":
-        fp8_info = torch.finfo(torch.float8_e4m3fn)
+        fp8_info = torch.finfo(FP8_DTYPE)
         fp8_max, fp8_min = fp8_info.max, fp8_info.min
 
         device = current_platform.device_type
         A_fp32 = (
             (torch.rand(M, K, dtype=torch.float32, device=device) - 0.5) * 2 * fp8_max
         )
-        A = A_fp32.clamp(min=fp8_min, max=fp8_max).to(torch.float8_e4m3fn)
+        A = A_fp32.clamp(min=fp8_min, max=fp8_max).to(FP8_DTYPE)
 
         B_fp32 = (
             (torch.rand(N, K, dtype=torch.float32, device=device) - 0.5) * 2 * fp8_max
         )
-        B = B_fp32.clamp(min=fp8_min, max=fp8_max).to(torch.float8_e4m3fn)
+        B = B_fp32.clamp(min=fp8_min, max=fp8_max).to(FP8_DTYPE)
     else:
         raise RuntimeError("Currently, only support tune w8a8 block fp8 kernel.")
 
