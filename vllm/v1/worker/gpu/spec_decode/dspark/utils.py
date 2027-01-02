@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import copy
+
 import torch.nn as nn
 
-from vllm.config import ModelConfig, ParallelConfig, VllmConfig, replace
+from vllm.config import CacheConfig, ModelConfig, ParallelConfig, VllmConfig, replace
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -81,6 +83,28 @@ def _get_dspark_parallel_config(
     )
 
 
+# KV cache formats only MLA backends serve. A sparse MLA target writes these
+# back into the shared cache_config, which a non-MLA drafter must not inherit.
+_MLA_ONLY_KV_CACHE_DTYPES = ("fp8_ds_mla", "nvfp4_ds_mla")
+
+
+def _draft_cache_config(vllm_config: VllmConfig) -> CacheConfig:
+    speculative_config = vllm_config.speculative_config
+    assert speculative_config is not None
+    cache_config = vllm_config.cache_config
+    if speculative_config.kv_cache_dtype is not None:
+        return replace(cache_config, cache_dtype=speculative_config.kv_cache_dtype)
+    if (
+        cache_config.cache_dtype in _MLA_ONLY_KV_CACHE_DTYPES
+        and not speculative_config.draft_model_config.use_mla
+    ):
+        # copy.copy keeps init=False state such as kv_cache_layout.
+        draft_cache_config = copy.copy(cache_config)
+        draft_cache_config.cache_dtype = "auto"
+        return draft_cache_config
+    return cache_config
+
+
 def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
@@ -116,14 +140,7 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
                 use_non_causal=dflash_has_any_non_causal(draft_model_config.hf_config),
                 backend=draft_attention_backend,
             ),
-            cache_config=(
-                replace(
-                    vllm_config.cache_config,
-                    cache_dtype=speculative_config.kv_cache_dtype,
-                )
-                if speculative_config.kv_cache_dtype is not None
-                else vllm_config.cache_config
-            ),
+            cache_config=_draft_cache_config(vllm_config),
             load_config=get_draft_load_config(vllm_config),
         )
     )
