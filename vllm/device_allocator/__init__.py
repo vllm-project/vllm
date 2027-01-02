@@ -24,6 +24,10 @@ class AllocationData:
     is_asleep: bool = False
     # Mapped, but wake_up has not restored the contents yet.
     needs_restore: bool = False
+    # Whether `cpu_backup_tensor` holds the allocation's current contents, so a
+    # later offload may skip the device-to-host copy (see
+    # `CuMemAllocator.reuse_cpu_backup_tags`).
+    cpu_backup_valid: bool = False
 
 
 def discardable_allocations(
