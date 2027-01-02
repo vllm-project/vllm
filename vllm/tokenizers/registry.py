@@ -18,6 +18,7 @@ from vllm.transformers_utils.repo_utils import (
     is_mistral_model_repo,
     maybe_download_from_modelscope,
 )
+from vllm.transformers_utils.tokenizer import validate_tokenizer_config
 from vllm.utils.import_utils import resolve_obj_by_qualname
 
 from .hf import CachedHfTokenizer, HfTokenizer
@@ -97,6 +98,7 @@ class _TokenizerRegistry:
 
         return resolve_obj_by_qualname(f"{module}.{class_name}")
 
+    @validate_tokenizer_config()
     def load_tokenizer(self, tokenizer_mode: str, *args, **kwargs) -> TokenizerLike:
         tokenizer_cls = self.load_tokenizer_cls(tokenizer_mode)
         return tokenizer_cls.from_pretrained(*args, **kwargs)
@@ -202,6 +204,7 @@ def tokenizer_args_from_config(config: "ModelConfig", **kwargs):
 _T = TypeVar("_T", bound=TokenizerLike, default=TokenizerLike)
 
 
+@validate_tokenizer_config()
 def get_tokenizer(
     tokenizer_name: str | Path,
     *args,

@@ -36,6 +36,8 @@ from transformers.utils import TensorType
 from transformers.video_processing_utils import BaseVideoProcessor
 from transformers.video_utils import group_videos_by_shape, reorder_videos
 
+from vllm.transformers_utils.tokenizer import validate_tokenizer_config
+
 # Maximum allowed aspect ratio before compute_aligned_size rejects the input.
 MAX_RATIO = 200
 
@@ -546,6 +548,7 @@ class MiniMaxVLProcessor(ProcessorMixin):
     VISION_END_TOKEN = "]<]end of image[>["
 
     @classmethod
+    @validate_tokenizer_config()
     def from_pretrained(cls, pretrained_model_name_or_path, **kwargs):
         # Bypass ProcessorMixin's dynamic module lookup, which breaks in
         # transformers >= 5.9 when image_processor_class is a string: the

@@ -16,6 +16,7 @@ from transformers.processing_utils import ProcessorMixin
 from transformers.utils import TensorType
 
 from vllm.logger import init_logger
+from vllm.transformers_utils.tokenizer import validate_tokenizer_config
 from vllm.utils.import_utils import LazyLoader
 
 if TYPE_CHECKING:
@@ -254,6 +255,7 @@ class FireRedASR2Processor(ProcessorMixin):
     tokenizer_class = ("Qwen2Tokenizer", "Qwen2TokenizerFast")
 
     @classmethod
+    @validate_tokenizer_config()
     def from_pretrained(cls, pretrained_model_name_or_path, **kwargs):
         # Bypass ProcessorMixin's dynamic module lookup, see MiniMaxVLProcessor
         tokenizer = kwargs.pop("tokenizer", None)

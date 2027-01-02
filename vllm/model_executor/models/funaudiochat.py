@@ -53,6 +53,7 @@ from vllm.multimodal.processing import (
 )
 from vllm.multimodal.processing.context import is_profiling_media
 from vllm.sequence import IntermediateTensors
+from vllm.transformers_utils.tokenizer import validate_tokenizer_config
 from vllm.utils.import_utils import _has_module
 
 from .interfaces import MultiModalEmbeddings, SupportsMultiModal, SupportsPP
@@ -527,6 +528,7 @@ class FunAudioChatProcessingInfo(BaseProcessingInfo):
         )
 
     @cached_property
+    @validate_tokenizer_config()
     def speech_tokenizer(self) -> TokenizersBackend:
         return TokenizersBackend.from_pretrained(
             self.model_id,

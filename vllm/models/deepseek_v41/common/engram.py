@@ -64,6 +64,7 @@ from vllm.models.deepseek_v41.common.ops.query_quant import (
     mxfp8_scale_offset,
 )
 from vllm.platforms import current_platform
+from vllm.transformers_utils.tokenizer import validate_tokenizer_config
 from vllm.triton_utils import tl, triton
 from vllm.utils.cpu_resource_utils import get_available_memory
 from vllm.utils.host_memory import (
@@ -399,11 +400,12 @@ class NgramHashState(nn.Module):
         model_config = vllm_config.model_config
         from transformers import AutoTokenizer
 
-        tokenizer = AutoTokenizer.from_pretrained(
-            model_config.tokenizer,
-            trust_remote_code=model_config.trust_remote_code,
-            revision=model_config.revision,
-        )
+        with validate_tokenizer_config():
+            tokenizer = AutoTokenizer.from_pretrained(
+                model_config.tokenizer,
+                trust_remote_code=model_config.trust_remote_code,
+                revision=model_config.revision,
+            )
         token_map, vocab_size = build_compressed_token_map(tokenizer)
         if vocab_size != layout.compressed_vocab_size:
             raise ValueError(
