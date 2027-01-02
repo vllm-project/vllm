@@ -2429,6 +2429,20 @@ def test_reserve_running_prefills_holds_back_second_prompt(reserve: bool):
         assert [first.num_preemptions, second.num_preemptions] == [0, 0]
 
 
+def test_reserve_running_prefills_holds_back_a_last_token_prompt():
+    """A prompt whose prefill samples its last token needs no decode step for
+    its own admission, but it still waits for the running prefill."""
+    scheduler = _reserving_scheduler()
+    [first] = create_requests(1, num_tokens=960, max_tokens=2, req_ids=["first"])
+    [last] = create_requests(1, num_tokens=960, max_tokens=1, req_ids=["last"])
+    scheduler.add_request(first)
+    scheduler.add_request(last)
+
+    assert _step(scheduler).num_scheduled_tokens == {"first": 128}
+    _step_until_finished(scheduler, [first, last])
+    assert [first.num_preemptions, last.num_preemptions] == [0, 0]
+
+
 def test_reserve_running_prefills_admits_once_blocks_are_free():
     """A held-back request starts as soon as the blocks it needs are free: here
     when a short request finishes, while a long one is still prefilling."""
