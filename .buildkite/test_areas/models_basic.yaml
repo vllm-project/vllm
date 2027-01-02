@@ -729,6 +729,13 @@ steps:
   # PLE and QSA import conflicting HC registrations in a shared process.
   - pytest -v -s tests/models/qwen4_exp/test_ple.py
   - pytest -v -s tests/models/qwen4_exp/test_hc_ops_amd.py
+  # The gfx942 arm of (MI355) Qwen4 Exp Specialized Decode: the split plan's
+  # launches with bf16 experts (the full mode of test_mono_full.py is not
+  # built on gfx942).
+  - >-
+    pytest -v -s
+    tests/models/qwen4_exp/amd_specialized_decode/test_mono_forward_dispatch.py
+    tests/models/qwen4_exp/amd_specialized_decode/test_mono_gdn.py
 
 - label: ":computer: (CPU) Qwen4 Exp"
   key: qwen4-exp-unit-tests-cpu

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Qwen4-35B monokernel GDN launches on one gfx950 GPU against a torch reference of
+"""Qwen4-35B monokernel GDN launches on one gfx950 GPU (or an MI300X, gfx942: bf16
+experts, launches of at most GFX942_MAX_T rows) against a torch reference of
 vLLM's GDN decoder layer (HC mixers, in_proj, causal conv1d + gated delta rule in
 vLLM's speculative state layout, gated RMSNorm, out_proj, router, MoE), on random
 weights: bf16 or MXFP4 routed experts (vLLM's AITER layout) and a bf16 shared
@@ -11,11 +12,14 @@ import torch
 import torch.nn.functional as F
 
 pytest.importorskip("flydsl")
-if (
-    not torch.cuda.is_available()
-    or "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName
-):
-    pytest.skip("gfx950 only", allow_module_level=True)
+from vllm.models.qwen4_exp.amd.specialized_decode.runtime import (  # noqa: E402
+    launch_arch,
+)
+
+ARCH = launch_arch() if torch.cuda.is_available() else None
+if ARCH is None:
+    pytest.skip("gfx950 or MI300X (gfx942) only", allow_module_level=True)
+GFX942 = ARCH == "gfx942"
 
 from vllm.models.qwen4_exp.amd.specialized_decode.mono.common.plan import (  # noqa: E402
     BLOCKS,
@@ -38,6 +42,7 @@ from vllm.models.qwen4_exp.amd.specialized_decode.mono.config import (  # noqa: 
     GDN_KEY_DIM,
     GDN_QKVZ,
     GDN_VAL_DIM,
+    GFX942_MAX_T,
     HC,
     HC_DIM,
     HC_LOWRANK,
@@ -322,8 +327,35 @@ def runner():
     return MonoRunner(DEV, max_layers=4)
 
 
+def skip_unbuilt(fmt: str, R: int, L: int) -> None:
+    """Skip a case gfx942 does not build (README: MI300X)."""
+    if not GFX942:
+        return
+    if fmt == "mxfp4":
+        pytest.skip("gfx942 has no MXFP4 MFMA")
+    if R * L > GFX942_MAX_T:
+        pytest.skip(f"gfx942: its LDS fits launches of {GFX942_MAX_T} rows")
+
+
+# gfx942: every width its runtime plans beside the ones below (README: 1-3
+# requests x 4 rows under MTP3, 1-12 requests x 1 row without)
+GFX942_ROWS = (
+    [(3, 4)] + [(r, 1) for r in (2, 3, 4, 5, 6, 7, 9, 10, 11, 12)] if GFX942 else []
+)
+# and the verify steps of 1-3 requests for the launches of several layers
+GFX942_VERIFY = [(1, 4), (2, 4), (3, 4)] if GFX942 else []
+
+
+def skip_covered(fmt: str) -> None:
+    """The bf16-expert variant of a case written for MXFP4: run where MXFP4 cannot
+    (gfx942), skipped where MXFP4 covers it."""
+    if fmt == "bf16" and not GFX942:
+        pytest.skip("covered by mxfp4")
+
+
 @pytest.fixture(scope="module", params=["mxfp4", "bf16"])
 def layer(request):
+    skip_unbuilt(request.param, 1, 1)
     return gdn_layer(request.param, seed=1 if request.param == "mxfp4" else 2)
 
 
@@ -331,13 +363,14 @@ def layer(request):
     "ssm_dtype", [torch.float32, torch.bfloat16], ids=["f32", "bf16"]
 )
 @pytest.mark.parametrize(
-    "R,L", [(1, 4), (2, 4), (8, 4), (1, 1), (8, 1), (16, 1), (32, 1)]
+    "R,L", [(1, 4), (2, 4), (8, 4), (1, 1), (8, 1), (16, 1), (32, 1)] + GFX942_ROWS
 )
 def test_gdn_launch(runner, layer, R, L, ssm_dtype):
     if R * L > 32:
         pytest.skip("past the kernel's rows")
     if R > 16:
         pytest.skip("decode steps of more than 16 requests: not yet")
+    skip_unbuilt(layer["moe"]["fmt"], R, L)
     S = R * L
     h = rnd(gen(10 + S), S, HC_DIM).bfloat16()
     conv, ssm, sidx, nacc = caches(R, L, ssm_dtype, seed=20 + S, dim_first=R % 2 == 1)
@@ -365,19 +398,24 @@ def test_gdn_launch(runner, layer, R, L, ssm_dtype):
     assert torch.equal(conv[~cs], conv_ref[~cs])
 
 
-@pytest.mark.parametrize("R,L", [(2, 4), (8, 4), (4, 1)])
-def test_gdn_launch_3_layers(runner, R, L):
+@pytest.mark.parametrize("fmt", ["mxfp4", "bf16"])
+@pytest.mark.parametrize(
+    "R,L", [(2, 4), (8, 4), (4, 1)] + [w for w in GFX942_VERIFY if w != (2, 4)]
+)
+def test_gdn_launch_3_layers(runner, R, L, fmt):
     """A 3-layer launch as vLLM's hybrid KV cache lays its states out: the layers
     share one conv / SSM cache tensor, each with its own state slots (its KV cache
     group's spec state indices)."""
-    lays = [gdn_layer(fmt, seed=3 + k) for k, fmt in enumerate(("mxfp4",) * 3)]
+    skip_covered(fmt)
+    skip_unbuilt(fmt, R, L)
+    lays = [gdn_layer(fmt, seed=3 + k) for k in range(3)]
     S = R * L
     h = rnd(gen(30 + S), S, HC_DIM).bfloat16()
     conv, ssm, sidx0, nacc = caches(3 * R, L, torch.bfloat16, seed=40 + S)
     sidxs = [sidx0[k * R : (k + 1) * R].contiguous() for k in range(3)]
     conv_ref, ssm_ref = conv.clone(), ssm.clone()
     key = MonoBuild(
-        plan="gdn,gdn,gdn", nreq=R, ntok=L, moe="mxfp4", conv_slot=conv.stride(0),
+        plan="gdn,gdn,gdn", nreq=R, ntok=L, moe=fmt, conv_slot=conv.stride(0),
         conv_ch=conv.stride(1), conv_win=conv.stride(2), conv_len=conv.shape[2],
         ssm_slot=ssm.stride(0), sidx_row=sidx0.stride(0), ssm_bf16=True,
     )  # fmt: skip
@@ -407,14 +445,19 @@ def test_gdn_launch_3_layers(runner, R, L):
 @pytest.mark.parametrize("fmt", ["mxfp4", "bf16"])
 @pytest.mark.parametrize("kind", ["moe", "qsa"])
 @pytest.mark.parametrize("n_gdn", [0, 1, 3])
-@pytest.mark.parametrize("R,L", [(1, 1), (4, 1), (16, 1), (1, 4), (4, 4)])
+@pytest.mark.parametrize(
+    "R,L",
+    [(1, 1), (4, 1), (16, 1), (1, 4), (4, 4)]
+    + [w for w in GFX942_VERIFY if w != (1, 4)],
+)
 def test_qsa_head_launch(runner, fmt, kind, n_gdn, R, L):
     """A launch that starts with a QSA layer's half after its attention, alone or
     ahead of GDN layers. `moe`: the combine of vLLM's attention output with its
     injection logits, MLP mix, router, MoE; `qsa`: from the attention output
     before its sigmoid gate and o_proj."""
-    if fmt == "bf16" and (n_gdn == 3 or kind == "moe"):
+    if fmt == "bf16" and (n_gdn == 3 or kind == "moe") and not GFX942:
         pytest.skip("covered by mxfp4")
+    skip_unbuilt(fmt, R, L)
     S = R * L
     q = gdn_layer(fmt, seed=50)
     wq = q["w"] | {"hcm": q["t"]["hcm"]}
@@ -474,19 +517,26 @@ def test_qsa_head_launch(runner, fmt, kind, n_gdn, R, L):
     torch.testing.assert_close(hout, packing.residual_ssq(out), rtol=1e-3, atol=1e-3)
 
 
-@pytest.mark.parametrize("R,L", [(1, 1), (4, 1), (16, 1), (1, 4), (4, 4)])
-def test_mix_tail_launch(runner, R, L):
+@pytest.mark.parametrize("fmt", ["mxfp4", "bf16"])
+@pytest.mark.parametrize(
+    "R,L",
+    [(1, 1), (4, 1), (16, 1), (1, 4), (4, 4)]
+    + [w for w in GFX942_VERIFY if w != (1, 4)],
+)
+def test_mix_tail_launch(runner, R, L, fmt):
     """A launch that ends with the next QSA layer's attention mix (`mix`): its
     block input and injection logits for vLLM, next to the residual streams."""
+    skip_covered(fmt)
+    skip_unbuilt(fmt, R, L)
     S = R * L
-    lay = gdn_layer("mxfp4", seed=80)
+    lay = gdn_layer(fmt, seed=80)
     hca = _hc(gen(81))
     hca_t = packing.pack_hc(**hca)  # the table holds its pointers
     h = rnd(gen(82 + S), S, HC_DIM).bfloat16()
     conv, ssm, sidx, nacc = caches(R, L, torch.bfloat16, seed=90 + S)
     conv_ref, ssm_ref = conv.clone(), ssm.clone()
     key = MonoBuild(
-        plan="gdn,mix", nreq=R, ntok=L, moe="mxfp4", conv_slot=conv.stride(0),
+        plan="gdn,mix", nreq=R, ntok=L, moe=fmt, conv_slot=conv.stride(0),
         conv_ch=conv.stride(1), conv_win=conv.stride(2), conv_len=conv.shape[2],
         ssm_slot=ssm.stride(0), sidx_row=sidx.stride(0), ssm_bf16=True,
     )  # fmt: skip
@@ -514,3 +564,138 @@ def test_mix_tail_launch(runner, R, L):
     x, inj = ref_mix(out, hca)
     assert _rel(xout, x) < 1e-2, _rel(xout, x)
     assert (injout - inj).abs().max() < 2e-2, (injout - inj).abs().max()
+
+
+@pytest.fixture(scope="module")
+def runner5():
+    return MonoRunner(DEV, max_layers=5)
+
+
+# The GDN caches `runtime` bound when serving the BF16 checkpoint on an MI300X
+# (--max-model-len auto, MTP3): vLLM's [slots, len, dim] conv layout and f32 SSM
+# states inside the hybrid KV cache's blocks, whose pitches (elements) these were.
+# They depend on the deployment; with them the build keys are the served ones.
+SERVING_CONV_SLOT, SERVING_SSM_SLOT = 12638208, 6319104
+
+
+def serving_caches(R, L, seed):
+    """`caches` in that geometry -> (conv [slots, dim, len], ssm, sidx, nacc, the
+    two blocks the states are views of)."""
+    g = gen(seed)
+    n = 4 * R + 2
+    conv_len = GDN_CONV_K - 1 + NUM_SPEC
+    cbig = torch.zeros(n * SERVING_CONV_SLOT, dtype=torch.bfloat16, device=DEV)
+    conv = cbig.as_strided(
+        (n, GDN_CONV_DIM, conv_len), (SERVING_CONV_SLOT, 1, GDN_CONV_DIM)
+    )
+    conv.copy_(rnd(g, n, conv_len, GDN_CONV_DIM, scale=0.5).bfloat16().transpose(1, 2))
+    sbig = torch.zeros(n * SERVING_SSM_SLOT, dtype=torch.float32, device=DEV)
+    ssm = sbig.as_strided(
+        (n, GDN_HV, GDN_DV, GDN_DK), (SERVING_SSM_SLOT, GDN_DV * GDN_DK, GDN_DK, 1)
+    )
+    ssm.copy_(rnd(g, n, GDN_HV, GDN_DV, GDN_DK, scale=0.1))
+    sidx = 1 + 4 * torch.arange(R, device=DEV)[:, None] + torch.arange(4, device=DEV)
+    nacc = torch.randint(1, L + 1, (R,), generator=g, device=DEV).int()
+    return conv, ssm, sidx.int().contiguous(), nacc, (cbig, sbig)
+
+
+@pytest.mark.parametrize("head", [None, "moe", "qsa"])
+@pytest.mark.parametrize(
+    "R,L,geom",
+    [(1, 4, "test"), (2, 4, "test"), (3, 4, "test"), (1, 1, "test")]
+    + [(1, 4, "serving"), (2, 4, "serving"), (3, 4, "serving")],
+)
+def test_split_plan_launch(runner5, head, R, L, geom):
+    """The split plan's launches as `runtime` builds them for the model, each as one
+    launch: `gdn,gdn,mix` (layers 1, 2 and the next QSA layer's attention mix) and
+    `moe|qsa,gdn,gdn,gdn,mix` (a QSA layer's half, its GDN run, the next mix); on
+    the tests' caches and on the served geometry (`serving_caches`). The references
+    and bounds are those of the launches' parts above."""
+    if not GFX942:
+        pytest.skip("gfx942 case: not validated on gfx950")
+    fmt = "bf16"
+    n_gdn = 2 if head is None else 3
+    S = R * L
+    lays = [gdn_layer(fmt, seed=101 + k) for k in range(n_gdn)]
+    hca = _hc(gen(110))
+    hca_t = packing.pack_hc(**hca)  # the table holds its pointers
+    g = gen(120 + S)
+    h = rnd(g, S, HC_DIM).bfloat16()
+    att = gate = inj = None
+    rows = []
+    if head is not None:
+        q = gdn_layer(fmt, seed=100)
+        wq = q["w"] | {"hcm": q["t"]["hcm"]}
+        if head == "qsa":
+            wq["o_proj"] = q["w"]["out_proj"]
+            att = rnd(g, S, GDN_VAL_DIM).bfloat16()
+            gate = rnd(g, S, GDN_VAL_DIM).bfloat16()
+            blk = (
+                (att * torch.sigmoid(gate)).float() @ wq["o_proj"].float().T
+            ).bfloat16()
+        else:
+            att = blk = rnd(g, S, HIDDEN).bfloat16()
+        inj = rnd(g, S, HC).float().contiguous()
+        tq = packing.pack_moe_layer(wq, q["moe"], q["t"]["shared"])
+        rows.append(packing.moe_ptr_row(tq))  # the table holds tq's pointers
+    blocks = None
+    if geom == "serving":
+        conv, ssm, sidx0, nacc, blocks = serving_caches(n_gdn * R, L, seed=130 + S)
+        blocks_ref = [b.clone() for b in blocks]
+    else:
+        conv, ssm, sidx0, nacc = caches(n_gdn * R, L, torch.bfloat16, seed=130 + S)
+    sidxs = [sidx0[k * R : (k + 1) * R].contiguous() for k in range(n_gdn)]
+    conv_ref, ssm_ref = conv.clone(), ssm.clone()
+    key = MonoBuild(
+        plan=",".join(([head] if head else []) + ["gdn"] * n_gdn + ["mix"]),
+        nreq=R, ntok=L, moe=fmt, conv_slot=conv.stride(0), conv_ch=conv.stride(1),
+        conv_win=conv.stride(2), conv_len=conv.shape[2], ssm_slot=ssm.stride(0),
+        sidx_row=sidx0.stride(0), ssm_bf16=ssm.dtype == torch.bfloat16,
+    )  # fmt: skip
+    nacc = nacc[:R].contiguous()
+    hin, out = packing.residual_ssq(h), torch.empty_like(h)
+    hout = torch.zeros_like(hin)
+    xout = torch.zeros(S, HIDDEN, dtype=torch.bfloat16, device=DEV)
+    injout = torch.zeros(S, HC, dtype=torch.float32, device=DEV)
+    rows += [
+        packing.gdn_ptr_row(lays[k]["t"], conv, ssm, sidxs[k]) for k in range(n_gdn)
+    ]
+    rows += [packing.mix_ptr_row(hca_t), packing.global_ptr_row(nacc, hin, hout)]
+    table = torch.tensor(rows, dtype=torch.int64, device=DEV)
+    tag = int(runner5.epoch[0].item()) * LY.LAUNCH_SLOTS + 1
+    runner5.launch(key, h, out, table, 0, att, gate, inj, xout=xout, injout=injout)
+    runner5.end_step()
+    torch.accelerator.synchronize()
+    assert not runner5.failed()
+
+    def logits(k):
+        v = mailbox(runner5, key, k, "logit", S * LY.ROUTER_ROWS, tag)
+        return v.view(torch.float32).view(S, -1)[:, : N_EXPERTS + 1]
+
+    want, first = h, 0
+    if head is not None:
+        h1 = ref_combine(h, blk, inj)
+        x2, inj2 = ref_mix(h1, q["w"]["hcm"])
+        assert _rel(logits(0), ref_logits(q["w"], x2)) < 1e-2
+        want = ref_combine(h1, ref_moe(q["w"], q["moe"], x2, logits(0)), inj2)
+        first = 1
+    for k in range(n_gdn):
+        want, _ = ref_layer(
+            lays[k], want, R, L, conv_ref, ssm_ref, sidxs[k], nacc, logits(first + k)
+        )
+    rel = _rel(out, want)
+    cos = F.cosine_similarity(out.float() - h.float(), want.float() - h.float(), dim=1)
+    assert rel < 3e-2 and cos.min() > 0.99, (rel, cos.min())
+    torch.testing.assert_close(hout, packing.residual_ssq(out), rtol=1e-3, atol=1e-3)
+    assert _rel(ssm, ssm_ref) < 2e-2 and _rel(conv, conv_ref) < 1e-2
+    if blocks is not None:
+        # nothing written outside the states: the blocks are the blocks before the
+        # launch with the states after it
+        cbig, sbig = blocks_ref
+        cbig.as_strided(conv.shape, conv.stride()).copy_(conv)
+        sbig.as_strided(ssm.shape, ssm.stride()).copy_(ssm)
+        assert torch.equal(blocks[0], cbig) and torch.equal(blocks[1], sbig)
+    # the mix of the launch's own output streams
+    x, inj_want = ref_mix(out, hca)
+    assert _rel(xout, x) < 1e-2, _rel(xout, x)
+    assert (injout - inj_want).abs().max() < 2e-2, (injout - inj_want).abs().max()

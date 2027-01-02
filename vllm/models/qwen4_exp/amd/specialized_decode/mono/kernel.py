@@ -59,7 +59,9 @@ from flydsl.expr.typing import Int32, Int64, T, as_ir_value
 
 from . import layout as LY
 from .common import guard
+from .common.arch import GFX942
 from .common.epoch import kernel_symbol
+from .common.gfx942 import mfma_bf16_k32
 from .common.ops import (
     CM_DEV,
     CM_NT,
@@ -91,6 +93,7 @@ from .config import (
     GDN_KEY_DIM,
     GDN_QKVZ,
     GDN_VAL_DIM,
+    GFX942_MAX_T,
     HC,
     HC_DIM,
     HC_LOWRANK,
@@ -107,7 +110,8 @@ from .layout import scratch_layout
 SOURCES = kernel_sources(__name__)
 
 POLL_MAX = 24
-LDS_WORDS = 40448  # 158 KB arena (gfx950: 160 KB per CU)
+# 158 KB arena (gfx950: 160 KB per CU); gfx942: its whole 64 KB (one CTA a CU)
+LDS_WORDS = 16384 if GFX942 else 40448
 RED_OFF = 0  # MFMA accumulator exchange: [tile][column tile][wave][lane][4] f32
 NEG_INF = -3.0e38
 
@@ -198,6 +202,17 @@ def build_qwen4_mono_kernel(key: MonoBuild):
     assert 1 <= R <= MAX_R and 1 <= NT <= MAX_T
     n_layers = len(plan)
     final_mix, front, prelude = key.final_mix, key.front, key.prelude
+    if GFX942 and ("att" in plan or final_mix or front or prelude or MOE_FMT != "bf16"):
+        # no MXFP4 MFMA, FNUZ FP8 conversions, 64 KB of LDS (the QSA attention's
+        # work areas need 135 KB)
+        raise ValueError(
+            f"{key}: gfx942 builds the split plan's launches (gdn, qsa / moe "
+            "heads, mix tails) with bf16 experts only"
+        )
+    if GFX942 and NT > GFX942_MAX_T:
+        raise ValueError(
+            f"{key}: {NT} rows, gfx942's LDS fits launches of {GFX942_MAX_T}"
+        )
     KV_PAGE, COMP_PAGE, RAW_ROW = key.kv_page, key.comp_page, key.raw_row
     rope_in_ring = key.rope_in_ring
     KV_BF16, IDX_BF16 = key.kv_bf16, key.idx_bf16
@@ -216,7 +231,9 @@ def build_qwen4_mono_kernel(key: MonoBuild):
     S_ACT = act_stride(KH)  # [S][2560 / KPH] activation rows
     # OP_KS: out_proj / o_proj K parts staged one after the other (og [S][4096 / OP_KS] bf16 in the LDS);
     # OG_BATCH: og polls per round (next to the out_proj weight vectors)
-    OP_KS = 1 if NT <= 8 else 2
+    # (gfx942: two parts from 5 rows; one part of [S][4096] bf16 rows fits its LDS up to 6)
+    OP_1 = 4 if GFX942 else 8  # rows staged in one part
+    OP_KS = 1 if NT <= OP_1 else 2
     S_OG = act_stride(GDN_VAL_DIM // OP_KS)
     OG_BATCH = 12
     # branch-aligned mixer K split: 4 K slices, one 2560-wide slice a residual branch, rstd applied after the GEMV
@@ -238,8 +255,9 @@ def build_qwen4_mono_kernel(key: MonoBuild):
     RED_SLOT = WAVES * 64 * 4  # words of one (tile, column tile) accumulator slot
     KPG = LY.gu_kphases(NT)  # K phases (CTA halves) of the MoE gate/up
     S_GU = act_stride(HIDDEN // KPG)  # [S][2560 / KPG] gate/up activation rows
-    # work area above the accumulator slots of tile 0 (NCT = 1: 4 tiles)
-    W0 = (4 if NCT == 1 else NCT) * RED_SLOT
+    # work area above the accumulator slots of tile 0 (NCT = 1: 4 tiles; gfx942:
+    # the one tile the launches' stages exchange, its LDS has no room to spare)
+    W0 = (4 if NCT == 1 and not GFX942 else NCT) * RED_SLOT
 
     # ---- LDS map (f32 words); stage work areas alias each other above W0
     # tail (every CTA, whole launch): batch tokens, rope positions, per-request tables, work prefix sums
@@ -313,15 +331,20 @@ def build_qwen4_mono_kernel(key: MonoBuild):
     ATT_P_OFF = ATT_S_OFF + 2 * 16 * 64  # S [2][16][64] f32
     # P [2][16][72] bf16; then m[16], l[16], token flags [64] at + 64
     ATT_M_OFF = ATT_P_OFF + 2 * 16 * ATT_VS // 2
-    assert ATT_M_OFF + 128 <= TAIL_OFF
+    # (the att stages' areas: not built for gfx942, see above)
+    assert GFX942 or ATT_M_OFF + 128 <= TAIL_OFF
     KEYS_OFF = W0
     QI_OFF = W0 + 64  # scores: [4 S][QS] words of index q rows
     PREP_OFF = W0  # prep scratch
     PREP_KEYS = W0 + 2048  # raw index keys of a request's tokens: [L][128] f32
-    assert QI_OFF + 4 * NT * 68 <= TAIL_OFF and PREP_KEYS + L * 128 <= TAIL_OFF
+    assert GFX942 or (
+        QI_OFF + 4 * NT * 68 <= TAIL_OFF and PREP_KEYS + L * 128 <= TAIL_OFF
+    )
     # a prep CTA runs one task: q / KV heads write [S][128] words at PREP_OFF, the
     # index path [4 L][64] words there and its raw keys at PREP_KEYS
-    assert PREP_OFF + NT * 128 <= TAIL_OFF and PREP_OFF + 4 * L * 64 <= PREP_KEYS
+    assert GFX942 or (
+        PREP_OFF + NT * 128 <= TAIL_OFF and PREP_OFF + 4 * L * 64 <= PREP_KEYS
+    )
 
     @fx.struct
     class Smem:
@@ -700,11 +723,15 @@ def build_qwen4_mono_kernel(key: MonoBuild):
                                 b = fx.ptr_load(
                                     xs + (bw(ct) + sp * BSTEP), result_type=v4f
                                 ).bitcast(fx.BFloat16)
-                                c = fx.Vector(
-                                    rocdl.mfma_f32_16x16x32_bf16(
-                                        T.vec(4, T.f32), [a, b, c]
+                                if const_expr(GFX942):
+                                    # no 16x16x32 bf16 MFMA: two 16x16x16
+                                    c = mfma_bf16_k32(a, b, c)
+                                else:
+                                    c = fx.Vector(
+                                        rocdl.mfma_f32_16x16x32_bf16(
+                                            T.vec(4, T.f32), [a, b, c]
+                                        )
                                     )
-                                )
                             for e in range_constexpr(4):
                                 if const_expr(cf is None):
                                     acc[ct * 4 + e] = acc[ct * 4 + e] + c[e]
