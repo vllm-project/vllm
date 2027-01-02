@@ -5,6 +5,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.model_executor.layers.fused_moe.expert_map_manager import (
+    determine_expert_map,
+)
+from vllm.model_executor.layers.quantization.mxfp4 import GptOssMxfp4Config
+from vllm.model_executor.models import gpt_oss
 from vllm.model_executor.models.gpt_oss import (
     GptOssForCausalLM,
     GptOssModel,
@@ -190,3 +195,31 @@ def test_streamed_channelwise_w2_scale_is_not_split(tp_rank: int) -> None:
 
     assert _load(experts, "w2_weight_scale", loaded_weight, "gpt_oss_w2")
     assert torch.equal(experts.w2_weight_scale[0], loaded_weight)
+
+
+@pytest.mark.parametrize("ep_rank", [0, 1, 2])
+def test_fused_experts_follow_expert_map(
+    monkeypatch: pytest.MonkeyPatch, ep_rank: int
+) -> None:
+    """With 8 experts on 3 EP ranks, every rank loads the experts it owns."""
+    for name, size, rank in (("ep", 3, ep_rank), ("dp", 1, 0), ("pcp", 1, 0)):
+        group = SimpleNamespace(world_size=size, rank_in_group=rank)
+        monkeypatch.setattr(gpt_oss, f"get_{name}_group", lambda group=group: group)
+    monkeypatch.setattr(gpt_oss, "get_tensor_model_parallel_world_size", lambda: 1)
+    num_local_experts, expert_map, _ = determine_expert_map(3, ep_rank, 8)
+    assert expert_map is not None
+
+    model = GptOssModel.__new__(GptOssModel)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(
+        num_local_experts=8,
+        intermediate_size=4,
+        quantization_config={"quant_method": "mxfp4"},
+    )
+    model.parallel_config = SimpleNamespace(enable_expert_parallel=True)
+    model.experts = _TestExperts("w2_bias", (num_local_experts, 1))
+    model.experts.quant_config = GptOssMxfp4Config()
+    model.load_weights([("experts.w2_bias", torch.arange(8.0)[:, None])])
+
+    local_experts = (expert_map >= 0).nonzero()
+    assert torch.equal(model.experts.w2_bias.long(), local_experts)
