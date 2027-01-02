@@ -451,6 +451,28 @@ def test_model_config_hash_ignores_renderer_and_quantization_validation():
     assert key(dtype="float32") != base_hash
 
 
+@pytest.mark.parametrize(
+    "encoder_kwargs",
+    [
+        {"cudagraph_mm_encoder": True},
+        {"encoder_cudagraph_token_budgets": [256, 512]},
+        {"encoder_cudagraph_max_token_budget": None},
+        {"encoder_cudagraph_max_vision_items_per_batch": 4},
+        {"encoder_cudagraph_max_frames_per_batch": 8},
+    ],
+)
+def test_compilation_config_hash_ignores_encoder_cudagraphs(encoder_kwargs):
+    """Encoder CUDA graphs do not change the compiled language model."""
+
+    def key(**kwargs) -> str:
+        compilation_config = CompilationConfig(**kwargs)
+        return hash_config(
+            create_test_vllm_config(compilation_config=compilation_config)
+        )
+
+    assert key(**encoder_kwargs) == key()
+
+
 def test_model_config_hash_ignores_hub_errors():
     """A Hub error while resolving the revision must not change the key, or the
     next start with a reachable Hub misses the compile cache."""

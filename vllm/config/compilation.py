@@ -33,6 +33,15 @@ else:
 
 logger = init_logger(__name__)
 
+ENCODER_CUDAGRAPH_FIELDS = (
+    "cudagraph_mm_encoder",
+    "encoder_cudagraph_token_budgets",
+    "encoder_cudagraph_max_token_budget",
+    "encoder_cudagraph_max_vision_items_per_batch",
+    "encoder_cudagraph_max_frames_per_batch",
+)
+"""`CompilationConfig` fields that only control encoder CUDA graph capture."""
+
 
 def _inductor_supports_batch_invariant() -> bool:
     from torch._inductor import config as inductor_config
@@ -998,6 +1007,7 @@ class CompilationConfig:
             "static_forward_context",
             "cudagraph_copy_inputs",
             "compile_mm_encoder",
+            *ENCODER_CUDAGRAPH_FIELDS,
         }
 
         if self.mode == CompilationMode.NONE:
