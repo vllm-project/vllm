@@ -1508,7 +1508,7 @@ class Platform:
     def prepare_ubatch_streams(
         cls,
         device: torch.device,
-        streams: tuple[torch.cuda.Stream, ...],
+        streams: tuple[torch.Stream, ...],
         num_threads: int,
     ) -> None:
         """Set up per-stream library state before dual batch overlap runs its

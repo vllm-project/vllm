@@ -128,11 +128,11 @@ def _launch_on_side_stream(
     side = _side_streams.get(device)
     if side is None:
         side = _side_streams[device] = torch.cuda.Stream(device)
-    if side == current_stream():
+    if side.native_handle == current_stream().native_handle:
         result = launch()
         done.record(side)
         return result
-    done.record(current_stream())
+    done.record()
     side.wait_event(done)
     with torch.cuda.stream(side):
         result = launch()
@@ -448,7 +448,7 @@ class NemotronShortcutMoERunner(MoERunner):
         if routed.dispatch_pending and (
             self.joins_in_full_graph or not _capturing_full_graph()
         ):
-            current_stream().wait_event(self._dispatch_done)
+            self._dispatch_done.wait()
             routed.dispatch_pending = False
 
     def _experts_impl(self, dependency: torch.Tensor) -> torch.Tensor:
@@ -485,7 +485,7 @@ class NemotronShortcutMoERunner(MoERunner):
         self, routed: _Routed, tokens: DispatchedTokens
     ) -> _Combined:
         if routed.dispatch_pending:
-            current_stream().wait_event(self._dispatch_done)
+            self._dispatch_done.wait()
         kernel = self._quant_method.moe_kernel
         assert kernel is not None
         fused_output = run_experts(
@@ -526,7 +526,7 @@ class NemotronShortcutMoERunner(MoERunner):
             raise RuntimeError(f"{self.layer_name}: run_staged_experts was not called")
         self._combined[slot] = None
         if combined.fused_output is not None:
-            current_stream().wait_event(self._combine_done)
+            self._combine_done.wait()
         # The same steps as MoERunner.forward after its custom op.
         output = combined.output
         if combined.pre_transform_trunc_size is not None:

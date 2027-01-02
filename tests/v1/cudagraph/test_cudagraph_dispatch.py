@@ -75,11 +75,14 @@ def _create_vllm_config(
 
 @pytest.mark.skipif(not HAS_DEVICE_GRAPH, reason="Requires CUDA, ROCm or XPU graph")
 class TestCUDAGraphWrapper:
-    def setup_method(self):
-        self.vllm_config = _create_vllm_config(CompilationConfig())
-        self.model = SimpleMLP().to(DEVICE_TYPE)
-        self.persistent_input_buffer = torch.zeros(1, 10, device=DEVICE_TYPE)
-        self.input_tensor = torch.randn(1, 10, device=DEVICE_TYPE)
+    @pytest.fixture(autouse=True)
+    def _setup(self):
+        with torch.Stream():
+            self.vllm_config = _create_vllm_config(CompilationConfig())
+            self.model = SimpleMLP().to(DEVICE_TYPE)
+            self.persistent_input_buffer = torch.zeros(1, 10, device=DEVICE_TYPE)
+            self.input_tensor = torch.randn(1, 10, device=DEVICE_TYPE)
+            yield
 
     def test_capture_and_replay(self):
         wrapper = CUDAGraphWrapper(
@@ -106,10 +109,12 @@ class TestCUDAGraphWrapper:
             ),
             patch("torch.cuda.graph", wraps=torch.cuda.graph) as mock_cuda_graph,
         ):
+            caller_stream = torch.accelerator.current_stream()
             output1 = wrapper(self.input_tensor)
             # capturing phase should generate a zero output
             assert torch.allclose(output1, torch.zeros_like(output1))
             mock_cuda_graph.assert_called_once()
+            assert mock_cuda_graph.call_args.kwargs["stream"] == caller_stream
 
         assert batch_descriptor in wrapper.concrete_cudagraph_entries
         entry = wrapper.concrete_cudagraph_entries[batch_descriptor]
@@ -228,6 +233,7 @@ def test_capture_replay_bypass_logic():
         cudagraph_capture_sizes=[1, 2],
     )
     vllm_config = _create_vllm_config(comp_config)
+    torch.accelerator.set_stream(torch.Stream())
     model = SimpleMLP().to(DEVICE_TYPE)
     full_wrapper = CUDAGraphWrapper(model, vllm_config, CUDAGraphMode.FULL)
     max_bs = 16
@@ -290,6 +296,7 @@ def test_nested_wrappers():
         cudagraph_capture_sizes=[1],
     )
     vllm_config = _create_vllm_config(comp_config)
+    torch.accelerator.set_stream(torch.Stream())
     model = SimpleMLP().to(DEVICE_TYPE)
     full_wrapper = CUDAGraphWrapper(model, vllm_config, CUDAGraphMode.FULL)
     input_1 = torch.randn(1, 10, device=DEVICE_TYPE)

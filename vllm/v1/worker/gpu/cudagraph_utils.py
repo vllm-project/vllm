@@ -128,13 +128,9 @@ def capture_while_body(pred: torch.Tensor) -> Generator[None]:
     """
     graph = torch.cuda.CUDAGraph.get_currently_capturing_graph()
     graph.begin_capture_to_while_node(pred)
-    # PyTorch captures the body on a stream it makes current in C++, which the
-    # current_stream() that vLLM caches does not follow.
-    torch.cuda.set_stream(torch.cuda.current_stream())
     yield
     graph.set_conditional_handle_for_current_node(pred)
     graph.end_capture_to_conditional_node()
-    torch.cuda.set_stream(torch.cuda.current_stream())
 
 
 class CudaGraphPlan:
@@ -499,7 +495,7 @@ class CudaGraphManager:
         """Run the prepared forward eagerly before capturing this descriptor."""
         forward_fn(CUDAGraphMode.NONE)
 
-    def _capture_stream(self, desc: BatchExecutionDescriptor) -> torch.cuda.Stream:
+    def _capture_stream(self, desc: BatchExecutionDescriptor) -> torch.Stream:
         """Capture on the stream used by the microbatch threads."""
         if desc.num_ubatches > 1:
             assert self.ubatch_runner is not None

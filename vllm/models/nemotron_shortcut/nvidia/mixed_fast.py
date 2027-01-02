@@ -594,7 +594,7 @@ def inplace_gatherv(tp: Any, tensors: tuple, sizes: list[int]) -> bool:
     from vllm.utils.torch_utils import current_stream
 
     nccl, handle = comm.nccl, comm.comm
-    stream = cudaStream_t(current_stream().cuda_stream)
+    stream = cudaStream_t(current_stream().native_handle)
     nccl.ncclGroupStart()
     try:
         for base, row, size, dtype in plans:

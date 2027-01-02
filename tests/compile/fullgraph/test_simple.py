@@ -103,9 +103,8 @@ def _run_simple_model(
             intermediate_unbacked=intermediate_unbacked,
         )
 
-    input_buffer = torch.randn(100).cuda()
-
     with (
+        torch.Stream(),
         compilation_counter.expect(
             num_graphs_seen=1,  # one graph for the model
             num_piecewise_graphs_seen=expected_num_piecewise_graphs_seen,
@@ -115,6 +114,7 @@ def _run_simple_model(
         ),
         set_forward_context(None, vllm_config=vllm_config),
     ):  # background context
+        input_buffer = torch.randn(100).cuda()
         # warm up with background context
         model(input_buffer)
 

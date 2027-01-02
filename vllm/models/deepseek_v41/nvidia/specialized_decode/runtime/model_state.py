@@ -138,7 +138,7 @@ class DeepseekV41MetadataGraphModelState(DeepseekV41ModelState):
         staged, self._staged_lookback = self._staged_lookback, None
         if staged is None:
             return None
-        current_stream().wait_event(staged[1])
+        staged[1].wait()
         return staged[0]
 
     def _fill_lookback(self, input_batch: InputBatch, req_states: RequestState) -> None:
