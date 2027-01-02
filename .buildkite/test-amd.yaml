@@ -1202,6 +1202,7 @@ steps:
   - vllm/_aiter_ops.py
   - vllm/platforms/rocm.py
   - tests/kernels/test_fused_qk_norm_rope_gate.py
+  - vllm/models/muse_spark/amd/ops/fused_norm_expand.py
   optional: true
   commands:
   - >-

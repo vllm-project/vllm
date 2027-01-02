@@ -12,11 +12,8 @@ from vllm.models.muse_spark.amd.ops.fused_norm_expand import (
 from vllm.models.muse_spark.common.ops.fused_rmsnorm import fused_rmsnorm_fwd
 from vllm.platforms import current_platform
 
-pytestmark = pytest.mark.skipif(
-    not current_platform.is_rocm(), reason="requires a ROCm GPU"
-)
 
-
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="requires a ROCm GPU")
 @pytest.mark.parametrize("input_scale", [False, True])
 @torch.inference_mode()
 def test_rmsnorm_expand_hands_aiter_the_norm_once_per_route(input_scale: bool) -> None:
@@ -39,3 +36,21 @@ def test_rmsnorm_expand_hands_aiter_the_norm_once_per_route(input_scale: bool) -
         atol=0,
         rtol=0,
     )
+
+
+@pytest.mark.parametrize("input_scale", [False, True])
+@pytest.mark.parametrize(
+    "weight",
+    [torch.ones(16)[::2], torch.ones(1).expand(8)],
+    ids=["strided", "expanded"],
+)
+def test_rmsnorm_expand_rejects_a_non_contiguous_weight(
+    weight: torch.Tensor, input_scale: bool
+) -> None:
+    """The kernel loads the weight flat, so any other layout scales wrongly."""
+    # No rows, so no kernel runs and the check needs no GPU.
+    x = torch.empty(0, 8)
+    dense = fused_rmsnorm_expand(x, weight.contiguous(), 1e-6, 1.0, input_scale, 2)
+    assert dense.shape == (0, 8)
+    with pytest.raises(ValueError, match="contiguous weight"):
+        fused_rmsnorm_expand(x, weight, 1e-6, 1.0, input_scale, 2)
