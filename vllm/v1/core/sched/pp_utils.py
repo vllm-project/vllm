@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
 class PPMicrobatchCap:
     """Caps each PP step's token budget at the uncached prefill backlog /
-    pp_size (at least `min_tokens`) plus running decode tokens, so a light
+    pp_size (at least `min_tokens`) plus decode tokens due this step, so a light
     prefill load is split into chunks that fill every pipeline stage."""
 
     def __init__(self, scheduler: "Scheduler", pp_size: int, min_tokens: int):
@@ -55,6 +55,7 @@ class PPMicrobatchCap:
             1 + len(request.spec_token_ids)
             for request in scheduler.running
             if request.num_computed_tokens >= request.num_prompt_tokens
+            and scheduler.current_step >= request.next_decode_eligible_step
             and not scheduler._needs_no_more_steps(request)
         )
         num_prefill_tokens = scheduler.prefill_estimator.num_prefill_tokens
