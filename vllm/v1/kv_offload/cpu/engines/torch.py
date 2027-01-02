@@ -9,6 +9,7 @@ including CUDA's Triton fast path, live in `platforms/`.
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import cycle
 from typing import Any
 
 import numpy as np
@@ -32,6 +33,7 @@ class TorchEngineConfig:
     clear_error: Callable[[], None] | None = None
     # When False, transfers are not timed and elapsed_seconds() returns None.
     enable_timing: bool = True
+    num_copy_streams: int = 0
 
 
 class TorchCopyStream(CopyStream):
@@ -39,12 +41,16 @@ class TorchCopyStream(CopyStream):
 
     def __init__(self, engine: "TorchCopyEngine"):
         self._engine = engine
-        self._stream = engine.config.device_module.Stream()
+        if engine.streams is None:
+            self._stream = engine.config.device_module.Stream()
         enable_timing = engine.config.enable_timing
         self._start = torch.Event(enable_timing=enable_timing)
         self._end = torch.Event(enable_timing=enable_timing)
 
     def wait_for_compute(self) -> None:
+        # The worker reuses completed transfers. Bind a stream before either wait.
+        if self._engine.streams is not None:
+            self._stream = next(self._engine.streams)
         self._stream.wait_stream(torch.accelerator.current_stream())
 
     def make_compute_wait(self) -> None:
@@ -97,6 +103,12 @@ class TorchCopyEngine(CopyEngine):
         self.config = config
         self.device_to_cpu = device_to_cpu
         self.ptr_dtype = config.ptr_dtype
+        # Allocate on first use so idle directions need no device streams.
+        self.streams = (
+            cycle(config.device_module.Stream() for _ in range(config.num_copy_streams))
+            if config.num_copy_streams
+            else None
+        )
 
     def new_stream(self) -> CopyStream:
         return TorchCopyStream(self)

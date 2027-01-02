@@ -217,6 +217,61 @@ def test_torch_stream_times_transfers_only_when_enabled(
     assert stream.elapsed_seconds() == expected
 
 
+@pytest.mark.parametrize(
+    "count,expected",
+    [(0, [0, 1, 1, 0, 2]), (1, [0] * 5), (2, [0, 1, 0, 1, 0]), (4, [0, 1, 2, 3, 0])],
+)
+def test_copy_stream_rotation_on_reuse(monkeypatch, count, expected):
+    """Rotate on each transfer, even when the worker reuses a completed wrapper."""
+    streams = [MagicMock() for _ in range(5)]
+    create = MagicMock(side_effect=streams)
+    select = MagicMock()
+    monkeypatch.setattr(torch.cuda, "Stream", create)
+    monkeypatch.setattr(torch.cuda, "stream", select)
+    monkeypatch.setattr(torch, "Event", MagicMock)
+    compute = MagicMock()
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: compute)
+    endpoint = LocalCPUEndpoint(
+        kv_caches=CanonicalKVCaches(tensors=[], group_data_refs=[]),
+        blocks_per_chunk=1,
+        num_cpu_chunks=1,
+        runtime=CudaRuntime(),
+        num_copy_streams=count,
+    )
+    store = endpoint.create_engine(device_to_cpu=True)
+    load = endpoint.create_engine(device_to_cpu=False)
+    assert create.call_count == 0
+    first, second = store.new_stream(), store.new_stream()
+    batch = store.new_batch(0)
+    first.wait_for_compute()
+    first.submit(batch, 0)
+    second.wait_for_compute()
+    second.wait_for(first)
+    second.submit(batch, 0)
+    # Even on a single device stream, in-flight transfers have separate fences.
+    first.make_compute_wait()
+    second.make_compute_wait()
+    first_end, second_end = [c.args[0] for c in compute.wait_event.call_args_list]
+    assert first_end is not second_end
+    assert streams[expected[1]].wait_event.call_args.args[0] is first_end
+    second.synchronize()
+
+    for transfer in (second, first, store.new_stream()):
+        transfer.wait_for_compute()
+        transfer.submit(batch, 0)
+        transfer.synchronize()
+
+    assert [c.args[0] for c in select.call_args_list] == [streams[i] for i in expected]
+    assert create.call_count == len(set(expected))
+    # A load must not take a stream from the store engine.
+    other = load.new_stream()
+    other.wait_for_compute()
+    other.submit(load.new_batch(0), 0)
+    assert select.call_args.args[0] is streams[len(set(expected))]
+    other.synchronize()
+    endpoint.cleanup()
+
+
 def test_worker_shutdown_stops_setup_and_runs_both_handlers() -> None:
     """Host setup stops, both directions drain, then the endpoint is released."""
     worker = CPUOffloadingWorker.__new__(CPUOffloadingWorker)
@@ -1299,8 +1354,11 @@ def test_transfer_multi_group(
     not current_platform.is_cuda_alike(),
     reason="stream ordering test requires a CUDA-like platform",
 )
+@pytest.mark.parametrize("num_copy_streams", [0, 2])
 @torch.inference_mode()
-def test_load_waits_for_pending_compute_stream_writes(default_vllm_config) -> None:
+def test_load_waits_for_pending_compute_stream_writes(
+    default_vllm_config, num_copy_streams: int
+) -> None:
     """A CPU load must land after pending writes to its GPU destination."""
     device = DEVICES[0]
     page_size_bytes = 128 * 1024
@@ -1324,6 +1382,7 @@ def test_load_waits_for_pending_compute_stream_writes(default_vllm_config) -> No
         kv_caches=kv_caches,
         blocks_per_chunk=1,
         num_cpu_chunks=num_blocks,
+        num_copy_streams=num_copy_streams,
     )
     worker = CPUOffloadingWorker(endpoint=endpoint)
     endpoint._cpu_tensors[0].fill_(sentinel)
@@ -1642,6 +1701,7 @@ def test_async_init_load_splits_across_deferred_registrations(
             device_to_cpu: bool,
             host_memory_is_pinned: bool,
             page_sizes: list[int],
+            num_copy_streams: int = 0,
         ) -> FakeCopyEngine:
             return FakeCopyEngine(
                 submit_fn=None if device_to_cpu else record_load,

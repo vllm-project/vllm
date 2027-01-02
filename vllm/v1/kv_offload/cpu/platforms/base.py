@@ -40,6 +40,7 @@ class DeviceRuntime(ABC):
         device_to_cpu: bool,
         host_memory_is_pinned: bool,
         page_sizes: Sequence[int],
+        num_copy_streams: int = 0,
     ) -> CopyEngine:
         """Create the copy engine for one transfer direction."""
 

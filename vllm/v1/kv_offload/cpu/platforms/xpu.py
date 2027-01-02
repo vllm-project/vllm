@@ -36,12 +36,14 @@ class XPURuntime(DeviceRuntime):
         device_to_cpu: bool,
         host_memory_is_pinned: bool,
         page_sizes: Sequence[int],
+        num_copy_streams: int = 0,
     ) -> CopyEngine:
         # Resolved here, not at module import, so importing this module on a
         # non-XPU build is safe.
         return CopyEngineFactory.create(
             "torch",
             config=TorchEngineConfig(
+                num_copy_streams=num_copy_streams,
                 device_module=torch.xpu,
                 copy_fn=ops.swap_blocks_batch,
                 ptr_dtype=torch.uint64,

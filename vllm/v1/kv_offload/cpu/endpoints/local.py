@@ -233,6 +233,7 @@ class LocalCPUEndpoint(CPUEndpoint):
         groups: tuple[OffloadingGroupConfig, ...] = (),
         rank: int = 0,
         slot_layouts: Mapping[int, GroupSlotLayout] | None = None,
+        num_copy_streams: int = 0,
     ):
         """defer_host_setup leaves pre-faulting and pinning mmap_region to
         start(); prefault_shard is then the share this worker pre-faults first,
@@ -247,6 +248,7 @@ class LocalCPUEndpoint(CPUEndpoint):
         self._deferred_pin_chunk_bytes = _DEFERRED_PIN_CHUNK_BYTES
         self._prefault_shard = prefault_shard
         self._pin_pace = pin_pace
+        self._num_copy_streams = num_copy_streams
         self._setup_stop = threading.Event()
         self._ready = threading.Event()
         self._setup_thread: threading.Thread | None = None
@@ -423,6 +425,7 @@ class LocalCPUEndpoint(CPUEndpoint):
             device_to_cpu=device_to_cpu,
             host_memory_is_pinned=self._host_memory_is_pinned,
             page_sizes=self._page_sizes,
+            num_copy_streams=self._num_copy_streams,
         )
 
     def start(self) -> None:
