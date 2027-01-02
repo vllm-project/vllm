@@ -75,7 +75,7 @@ ParallelGroupSizes = dict[ParallelGroup, PositiveInt]
 ExpertPlacementStrategy = Literal["linear", "round_robin"]
 DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
 DataParallelBackend = Literal["ray", "mp"]
-EPLBPolicyOption = Literal["default", "lpt_2d"]
+EPLBPolicyOption = Literal["default", "lpt_2d", "resident"]
 DCPCommBackend = Literal["ag_rs", "a2a", "flashinfer_a2a_fused"]
 DBOSchedule = Literal["dispatch-combine-overlap", "all-reduce-overlap"]
 EPLBCommunicatorBackend = Literal[
@@ -257,7 +257,8 @@ class EPLBConfig:
     ("default" on built-in platforms). Validated by the platform. "lpt_2d"
     balances the expert load of decode steps and of prefill-carrying steps as
     two objectives and, once a layer is close to balanced, moves only a few
-    replicas per rearrangement.
+    replicas per rearrangement. "resident" keeps spare weights for DeepSeek-V4.1
+    MegaMoE and activates a second host for hot experts.
     """
 
     communicator: EPLBCommunicatorBackend | str | None = None
@@ -1597,6 +1598,10 @@ class ParallelConfig:
             )
 
         if self.enable_eplb:
+            if self.eplb_config.policy == "resident":
+                from vllm.distributed.eplb.resident_state import configure_resident
+
+                configure_resident(self)
             current_platform.check_and_update_eplb_config(self)
 
     @property

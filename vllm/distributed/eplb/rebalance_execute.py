@@ -66,6 +66,17 @@ class AsyncEplbLayerResult:
     """
 
 
+@dataclass(slots=True)
+class ResidentTransfer:
+    """Whole resident layers sharing one layer's receive buffer."""
+
+    end: int
+    rows: dict[int, tuple[list[int], list[int]]]
+    sends: list[tuple[int, int, int, int]]
+    """(layer, local source row, destination rank, buffer row)."""
+    has_transfers: bool = False
+
+
 def get_ep_ranks_with_experts_batch(
     expert_ids: np.ndarray,
     num_local_experts: int,
