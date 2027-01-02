@@ -5711,6 +5711,16 @@ class rocm_aiter_ops:
         return w13, w2, w13_scale, w2_scale
 
     @staticmethod
+    @functools.cache
+    def is_opus_varlen_available() -> bool:
+        try:
+            from aiter.ops.mha import fmha_fwd_bf16_opus_varlen_fwd  # noqa: F401
+
+            return True
+        except ImportError:
+            return False
+
+    @staticmethod
     def flash_attn_varlen_func(
         q: torch.Tensor,
         k: torch.Tensor,
@@ -5728,6 +5738,7 @@ class rocm_aiter_ops:
         return_lse: bool = False,
         out: torch.Tensor | None = None,
         sink_ptr: torch.Tensor | None = None,
+        use_opus: bool = False,
     ):
         """Flash attention with variable length sequences.
 
@@ -5735,8 +5746,46 @@ class rocm_aiter_ops:
         to allow explicit backend selection via attention_config to work
         even when VLLM_ROCM_USE_AITER=0.
 
+        With `use_opus`, the call runs on AITER's OPUS BF16 varlen kernel.
+        Calls with ALiBi, sinks, a sliding window, dropout, a minimum query
+        length or a KV extent past 32 bits stay on the default dispatch. The
+        caller checks gfx950, BF16 and head size 128.
+
         Note: This performs lazy import of aiter.flash_attn_varlen_func
         """
+        if use_opus and rocm_aiter_ops.is_opus_varlen_available():
+            # The kernel addresses each sequence's K/V with 32-bit byte offsets.
+            kv_bytes = max_seqlen_k * max(
+                k.stride(-3) * k.element_size(), v.stride(-3) * v.element_size()
+            )
+            if (
+                alibi_slopes is None
+                and sink_ptr is None
+                and window_size in (None, (-1, -1))
+                and dropout_p == 0.0
+                and not min_seqlen_q
+                and all(x.stride(-1) == 1 for x in (q, k, v))
+                and min(max_seqlen_q, max_seqlen_k) > 0
+                and kv_bytes < 2**32
+            ):
+                from aiter.ops.mha import fmha_fwd_bf16_opus_varlen_fwd
+
+                return fmha_fwd_bf16_opus_varlen_fwd(
+                    q,
+                    k,
+                    v,
+                    softmax_scale=(
+                        q.size(-1) ** -0.5 if softmax_scale is None else softmax_scale
+                    ),
+                    causal=causal,
+                    seqstart_q=cu_seqlens_q,
+                    seqstart_k=cu_seqlens_k,
+                    max_seqlen_q=max_seqlen_q,
+                    max_seqlen_k=max_seqlen_k,
+                    out=out,
+                    return_lse=return_lse,
+                )
+
         from aiter import flash_attn_varlen_func
 
         return flash_attn_varlen_func(
