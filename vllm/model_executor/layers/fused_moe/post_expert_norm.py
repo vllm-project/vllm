@@ -33,7 +33,7 @@ def _post_expert_finalize_kernel(
     HAS_WEIGHT: tl.constexpr,
     WEIGHT_FIRST: tl.constexpr,
 ):
-    t = tl.program_id(0)
+    t = tl.program_id(0).to(tl.int64)
     k = tl.arange(0, BLOCK_K)
     offs = tl.arange(0, BLOCK_H)
     k_mask = k < K
@@ -97,7 +97,7 @@ def _post_expert_finalize_loop_kernel(
     PER_EXPERT_WEIGHT: tl.constexpr,
     ROUND_ROUTES: tl.constexpr,
 ):
-    t = tl.program_id(0)
+    t = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK_H)
     mask = offs < H
     if HAS_WEIGHT and not PER_EXPERT_WEIGHT:
