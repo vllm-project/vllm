@@ -3680,6 +3680,9 @@ class Scheduler(SchedulerInterface):
                     self.deferred_loads.pop(request.request_id, None) is None
                     and request.request_id not in self.finished_recving_kv_req_ids
                 )
+                if request.request_id not in self.finished_recving_kv_req_ids:
+                    # Free the blocks of an unfinished load without caching them.
+                    request.num_computed_tokens = 0
                 self.finished_recving_kv_req_ids.discard(request.request_id)
                 self.failed_recving_kv_req_ids.discard(request.request_id)
 

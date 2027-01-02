@@ -2879,11 +2879,13 @@ class MambaManager(SingleTypeKVCacheManager):
     def _decode_resume_block_idx(
         self, request_id: str, processed_tokens: int, num_prompt_tokens: int
     ) -> int | None:
-        """Index of the state block at the latest common boundary past the
-        prompt, or `None` if there is none."""
+        """Index of the state block at the latest common boundary, or `None` if
+        there is none. Once the prefill is done, only boundaries past the prompt
+        count."""
         boundary = round_down(processed_tokens, self.scheduler_block_size)
         idx = boundary // self.block_size - 1
-        if idx < num_prompt_tokens // self.block_size:
+        in_prompt = idx < num_prompt_tokens // self.block_size
+        if idx < 0 or (in_prompt and processed_tokens >= num_prompt_tokens):
             return None
         blocks = self.req_to_blocks.get(request_id, ())
         if idx < len(blocks) and blocks[idx].is_null:
@@ -2893,14 +2895,18 @@ class MambaManager(SingleTypeKVCacheManager):
         return idx
 
     def cache_retained_blocks(self, request: Request) -> None:
-        """Cache the held latest decode-crossed boundary state."""
+        """Cache the held latest decode-crossed boundary state, or that of an
+        unfinished prefill, so that a retry resumes there."""
         if self.keep_decode_resume_state:
             blocks = self.req_to_blocks.get(request.request_id, [])
-            idx = self._decode_resume_block_idx(
-                request.request_id,
-                max(0, request.num_computed_tokens - request.num_in_flight_tokens),
-                request.num_prompt_tokens,
+            processed_tokens = max(
+                0, request.num_computed_tokens - request.num_in_flight_tokens
             )
+            idx = self._decode_resume_block_idx(
+                request.request_id, processed_tokens, request.num_prompt_tokens
+            )
+            if idx is None and 0 < processed_tokens < request.num_prompt_tokens:
+                idx = self._decode_resume_blocks.get(request.request_id)
             num_hashed_tokens = (
                 len(request.block_hashes) * self.block_pool.hash_block_size
             )

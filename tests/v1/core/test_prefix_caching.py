@@ -7282,6 +7282,60 @@ def test_mamba_decode_retains_only_latest_common_boundary(
 
 
 @pytest.mark.parametrize(
+    "status", [RequestStatus.FINISHED_ABORTED, RequestStatus.PREEMPTED]
+)
+@pytest.mark.parametrize(
+    "dcp,chunk,stop,resume",
+    [
+        (1, 32, 160, 160),
+        (8, 96, 480, 384),
+        (8, 96, 288, 0),
+    ],
+)
+def test_mamba_unfinished_prefill_resumes_at_latest_common_boundary(
+    dcp, chunk, stop, resume, status
+):
+    """A retry continues an aborted or preempted prefill from its last usable
+    state, and holding that state adds no block beyond the reserved ones."""
+    config = _make_hybrid_kv_cache_config(16, 200, ["full", "mamba"])
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=2048,
+        enable_caching=True,
+        hash_block_size=16,
+        scheduler_block_size=16 * dcp,
+        dcp_world_size=dcp,
+        retention_interval=0,
+    )
+    prompt = list(range(1000))
+
+    def prefill(request, start, end):
+        peak = 0
+        for pos in range(start, end, chunk):
+            manager.new_step_starts()
+            step = min(chunk, end - pos)
+            assert manager.allocate_slots(request, step) is not None
+            request.num_computed_tokens = pos + step
+            states = manager.get_block_ids(request.request_id)[1]
+            peak = max(peak, sum(block_id != 0 for block_id in states))
+        return peak
+
+    first = make_request("first", prompt, 16, sha256)
+    assert prefill(first, 0, stop) <= (2 if dcp == 1 else 3)
+    first.status = status
+    manager.free(first)
+
+    manager.new_step_starts()
+    retry = make_request("retry", prompt, 16, sha256)
+    assert manager.get_computed_blocks(retry)[1] == resume
+
+    assert all(
+        manager.get_block_ref_count(block_id) == 0
+        for block_id in range(config.num_blocks)
+    )
+
+
+@pytest.mark.parametrize(
     "attn_block_size,dcp,retention_interval,expected_blocks",
     [
         (16, 1, 0, 2),
