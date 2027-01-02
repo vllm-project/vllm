@@ -36,7 +36,7 @@ For two-tower vision encoders (e.g., DeepSeek-OCR's SAM + CLIP with dynamic tili
 | `LlavaNextForConditionalGeneration` | `LLaVA-NeXT` | ✅︎ | ❌︎ | ❌︎ |
 | `LlavaOnevisionForConditionalGeneration` | `LLaVA-OneVision` | ✅︎ | ✅︎ | ❌︎ |
 | `Mistral3ForConditionalGeneration` | `Mistral 3` | ✅︎ | ❌︎ | ❌︎ |
-| `Molmo2ForConditionalGeneration` | `Molmo2` | ✅︎ | ❌︎ | ❌︎ |
+| `Molmo2ForConditionalGeneration` | `Molmo2` | ✅︎ | ✅︎ | ✅︎ |
 | `NemotronParseForConditionalGeneration` | `Nemotron-Parse` | ✅︎ | ❌︎ | ❌︎ |
 | `PaddleOCRVLForConditionalGeneration` | `PaddleOCR-VL` | ✅︎ | ❌︎ | ❌︎ |
 | `Phi4ForCausalLMV` | `Phi-4-reasoning-vision` | ✅︎ | ❌︎ | ❌︎ |
@@ -72,6 +72,14 @@ Audio frontend optimizations also apply when encoder graphs are disabled.
 ### LLaVA-OneVision capture limits
 
 LLaVA-OneVision declares each vision tile as a fixed-size item on its encoder path. The manager captures integer tile counts using the path's minimum token budget. For the usual 729-token tiles, the default `encoder_cudagraph_max_token_budget` of 5120 covers up to seven image tiles or video frames per batch. Larger any-resolution images and videos with more than seven frames use the eager encoder path. Increase `encoder_cudagraph_max_token_budget` or supply `encoder_cudagraph_token_budgets` to capture larger groups within the model and frame limits. For example, a maximum budget of 8192 covers up to eleven 729-token tiles or frames.
+
+Molmo2 uses separate image and video graphs because their pooling windows differ.
+Video budgets are multiples of the tokens per frame (83 for Molmo2-4B). For
+example, with `encoder_cudagraph_max_frames_per_batch=8`, the video path
+captures at most 664 tokens even if images use a larger budget. Videos in
+the same batch share the frame limit. A batch above either limit runs
+eagerly. Set `limit_mm_per_prompt={"video": 0}`
+to capture only image graphs.
 
 ## Motivation
 

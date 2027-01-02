@@ -2444,15 +2444,52 @@ class Molmo2ForConditionalGeneration(
 
     # -- SupportsEncoderCudaGraph protocol methods --
 
+    @staticmethod
+    def _encoder_input_keys(mm_kwargs: dict[str, Any]) -> tuple[str, str]:
+        if "pixel_values_videos" in mm_kwargs:
+            return "video", "pixel_values_videos"
+        return "image", "pixel_values"
+
+    @cached_property
+    def _encoder_modalities(self) -> tuple[str, ...]:
+        assert self.multimodal_config is not None
+        return tuple(
+            name
+            for name in ("image", "video")
+            if self.multimodal_config.get_limit_per_prompt(name) > 0
+        )
+
+    @cached_property
+    def _video_graph_layout(self) -> tuple[int, int, int]:
+        info = MULTIMODAL_REGISTRY.get_processing_info(self.model_config)
+        assert isinstance(info, Molmo2ProcessingInfo)
+        processor = info.get_hf_processor().video_processor
+        cols, rows = info.get_base_grid_size(processor)
+        # build_flat_video_bool_length includes frame start/end, not timestamps.
+        return rows * cols + 2, math.prod(processor.pooling_size), processor.num_frames
+
     def get_encoder_cudagraph_config(self) -> "EncoderCudaGraphConfig":
-        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphConfig,
+            EncoderCudaGraphPathConfig,
+        )
 
         # Dynamic FP8 scales mutate state across calls; keep the eager path.
         has_dynamic_fp8 = any(
             getattr(m, "_fp8_dynamic_scale", False)
             for m in self.vision_backbone.modules()
         )
-        modalities = [] if has_dynamic_fp8 else ["image"]
+        modalities = [] if has_dynamic_fp8 else list(self._encoder_modalities)
+        paths = {}
+        if "image" in modalities:
+            paths["default"] = EncoderCudaGraphPathConfig()
+        max_frames = 1
+        if "video" in modalities:
+            per_frame, _, max_frames = self._video_graph_layout
+            # A rounded image budget can pad a video by a whole extra frame.
+            paths["video"] = EncoderCudaGraphPathConfig(
+                min_token_budget=per_frame, items_are_frames=True
+            )
 
         def _pad_token_pooling(dst: torch.Tensor, src: torch.Tensor) -> None:
             dst.fill_(-1)
@@ -2465,6 +2502,8 @@ class Molmo2ForConditionalGeneration(
 
         return EncoderCudaGraphConfig(
             modalities=modalities,
+            paths=paths or {"default": EncoderCudaGraphPathConfig()},
+            max_frames_per_video=max_frames,
             buffer_keys=[
                 "pixel_values",
                 "token_pooling",
@@ -2485,6 +2524,9 @@ class Molmo2ForConditionalGeneration(
         self, vllm_config: VllmConfig
     ) -> tuple[int, int]:
         min_budget = min(tokens for _, tokens in self._encoder_tilings)
+        if self._encoder_modalities == ("video",):
+            # The processor samples at least two frames.
+            min_budget = min(min_budget, 2 * self._video_graph_layout[0])
         _, max_budget = super().get_encoder_cudagraph_budget_range(vllm_config)
         return min(min_budget, max_budget), max_budget
 
@@ -2493,13 +2535,15 @@ class Molmo2ForConditionalGeneration(
     ) -> list["EncoderItemSpec"]:
         from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
 
-        num_crops = _flatten_ints(mm_kwargs["image_num_crops"])
-        num_tokens = _flatten_ints(mm_kwargs["num_image_tokens"])
-        patches_per_crop = mm_kwargs["pixel_values"].shape[1]
+        modality, pixels = self._encoder_input_keys(mm_kwargs)
+        num_crops = _flatten_ints(mm_kwargs[f"{modality}_num_crops"])
+        num_tokens = _flatten_ints(mm_kwargs[f"num_{modality}_tokens"])
+        patches_per_crop = mm_kwargs[pixels].shape[1]
         return [
             EncoderItemSpec(
                 input_size=crops * patches_per_crop,
                 output_tokens=tokens,
+                path_output_tokens={"video": tokens} if modality == "video" else {},
             )
             for crops, tokens in zip(num_crops, num_tokens)
         ]
@@ -2507,44 +2551,48 @@ class Molmo2ForConditionalGeneration(
     def select_encoder_cudagraph_items(
         self, mm_kwargs: dict[str, Any], indices: list[int]
     ) -> dict[str, Any]:
-        pixel_values = mm_kwargs["pixel_values"]
-        token_pooling = mm_kwargs["image_token_pooling"]
-        image_tokens = mm_kwargs["image_tokens"]
-        num_crops = _flatten_ints(mm_kwargs["image_num_crops"])
-        num_pooled = _flatten_ints(mm_kwargs["image_num_pooled_patches"])
-        num_tokens = _flatten_ints(mm_kwargs["num_image_tokens"])
-        patches_per_crop = pixel_values.shape[1]
+        modality, pixels = self._encoder_input_keys(mm_kwargs)
+        num_crops = _flatten_ints(mm_kwargs[f"{modality}_num_crops"])
+        num_pooled = _flatten_ints(mm_kwargs[f"{modality}_num_pooled_patches"])
+        num_tokens = _flatten_ints(mm_kwargs[f"num_{modality}_tokens"])
 
-        cum_crops = _cumsum(num_crops)
-        cum_pooled = _cumsum(num_pooled)
-        cum_tokens = _cumsum(num_tokens)
+        def select(key: str, counts: list[int]) -> torch.Tensor:
+            data = mm_kwargs[key]
+            if not indices:
+                return data[:0]
+            offsets = _cumsum(counts)
+            return torch.cat([data[offsets[i] : offsets[i + 1]] for i in indices])
 
-        new_pixel_values = []
-        new_token_pooling = []
-        new_image_tokens = []
-        new_cum_patches = 0
-        for i in indices:
-            new_pixel_values.append(pixel_values[cum_crops[i] : cum_crops[i + 1]])
-            rows = token_pooling[cum_pooled[i] : cum_pooled[i + 1]]
-            # token_pooling indices are local to each image; rebase them onto
-            # the concatenated crops of the selected items.
-            new_token_pooling.append(
-                torch.where(rows >= 0, rows + new_cum_patches, rows)
+        def sizes(counts: list[int]) -> torch.Tensor:
+            return torch.tensor(
+                [counts[i] for i in indices], device="cpu", dtype=torch.long
             )
-            new_image_tokens.append(image_tokens[cum_tokens[i] : cum_tokens[i + 1]])
-            new_cum_patches += (cum_crops[i + 1] - cum_crops[i]) * patches_per_crop
-
-        def _cat(tensors: list[torch.Tensor], like: torch.Tensor) -> torch.Tensor:
-            return torch.cat(tensors) if tensors else like[:0]
 
         return {
-            "pixel_values": _cat(new_pixel_values, pixel_values),
-            "image_token_pooling": _cat(new_token_pooling, token_pooling),
-            "image_tokens": _cat(new_image_tokens, image_tokens),
-            "image_num_crops": torch.tensor([num_crops[i] for i in indices]),
-            "image_num_pooled_patches": torch.tensor([num_pooled[i] for i in indices]),
-            "num_image_tokens": torch.tensor([num_tokens[i] for i in indices]),
+            pixels: select(pixels, num_crops),
+            f"{modality}_token_pooling": select(
+                f"{modality}_token_pooling", num_pooled
+            ),
+            f"{modality}_tokens": select(f"{modality}_tokens", num_tokens),
+            f"{modality}_num_crops": sizes(num_crops),
+            f"{modality}_num_pooled_patches": sizes(num_pooled),
+            f"num_{modality}_tokens": sizes(num_tokens),
         }
+
+    def postprocess_encoder_output(
+        self,
+        outputs: dict[str, torch.Tensor],
+        indices: list[int],
+        per_item_out_tokens: list[int],
+        dest: dict[int, torch.Tensor] | list[torch.Tensor | None],
+        clone: bool = False,
+        batch_mm_kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        from vllm.model_executor.models.utils import scatter_output_slices
+
+        # The runner groups items by modality, so exactly one path ran.
+        (output,) = outputs.values()
+        scatter_output_slices(output, indices, per_item_out_tokens, dest, clone)
 
     def prepare_encoder_cudagraph_capture_inputs(
         self,
@@ -2563,9 +2611,14 @@ class Molmo2ForConditionalGeneration(
         vit_config = self.vision_backbone.vit_config
         patch_h, patch_w = vit_config.image_num_patch
         pixel_dim = vit_config.image_patch_size**2 * 3
-        costs = _min_tokens_by_crop_count(self._encoder_tilings, max_batch_size)
-        # Explicit budgets below the smallest image still need a nonempty buffer.
-        max_crops = max(1, int(np.flatnonzero(costs <= token_budget)[-1]))
+        if path == "video":
+            per_frame, pool_width, _ = self._video_graph_layout
+            max_crops = max(1, min(max_frames_per_batch, token_budget // per_frame))
+        else:
+            pool_width = 4
+            costs = _min_tokens_by_crop_count(self._encoder_tilings, max_batch_size)
+            # Explicit budgets below the smallest image still need a nonempty buffer.
+            max_crops = max(1, int(np.flatnonzero(costs <= token_budget)[-1]))
 
         values = {
             "pixel_values": torch.zeros(
@@ -2576,8 +2629,7 @@ class Molmo2ForConditionalGeneration(
                 dtype=dtype,
             ),
             "token_pooling": torch.full(
-                # 2x2 pooling window -> 4 indices per pooled token.
-                (token_budget, 4),
+                (token_budget, pool_width),
                 -1,
                 device=device,
                 dtype=torch.int64,
@@ -2601,9 +2653,23 @@ class Molmo2ForConditionalGeneration(
         )
 
         device = self.vision_backbone.device
-        pixel_values = mm_kwargs["pixel_values"].to(device, non_blocking=True)
-        token_pooling = mm_kwargs["image_token_pooling"].to(device, non_blocking=True)
-        image_tokens = mm_kwargs["image_tokens"].to(device, non_blocking=True)
+        modality, pixels = self._encoder_input_keys(mm_kwargs)
+        pixel_values = mm_kwargs[pixels].to(device, non_blocking=True)
+        token_pooling = mm_kwargs[f"{modality}_token_pooling"].to(
+            device, non_blocking=True
+        )
+        image_tokens = mm_kwargs[f"{modality}_tokens"].to(device, non_blocking=True)
+        # DP sharding and batch sorting can both select items. Rebase local
+        # indices once, after the final permutation, preserving masked entries.
+        crops = _flatten_ints(mm_kwargs[f"{modality}_num_crops"])
+        if len(crops) > 1:
+            pooled = _flatten_ints(mm_kwargs[f"{modality}_num_pooled_patches"])
+            token_pooling = torch.cat(
+                [
+                    torch.where(rows >= 0, rows + offset * pixel_values.shape[1], rows)
+                    for rows, offset in zip(token_pooling.split(pooled), _cumsum(crops))
+                ]
+            )
         # Each unpadded pooling row corresponds to one patch token.
         patch_positions = torch.nonzero_static(
             image_tokens == self.img_patch_id, size=token_pooling.shape[0]
@@ -2635,8 +2701,9 @@ class Molmo2ForConditionalGeneration(
         mm_kwargs: dict[str, Any],
         path: str = "default",
     ) -> torch.Tensor:
+        modality, _ = self._encoder_input_keys(mm_kwargs)
         buffers = self.prepare_encoder_cudagraph_replay_buffers(
-            mm_kwargs, len(mm_kwargs["num_image_tokens"]), 0, path=path
+            mm_kwargs, len(mm_kwargs[f"num_{modality}_tokens"]), 0, path=path
         )
         return self.encoder_cudagraph_forward(buffers.values, path=path)
 

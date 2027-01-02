@@ -57,6 +57,10 @@ class EncoderCudaGraphPathConfig:
     allow_zero_tokens: bool = False
     """Whether a batch may omit this path entirely."""
 
+    items_are_frames: bool = False
+    """Each fixed-size item is one video frame. Limit this path's item
+    count to the manager's frame budget without limiting other paths."""
+
 
 @dataclass(slots=True)
 class EncoderCudaGraphConfig:

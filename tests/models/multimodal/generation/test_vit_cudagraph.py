@@ -781,9 +781,9 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
     ),
     "molmo2": VitCudagraphTestConfig(
         model="allenai/Molmo2-4B",
-        # Image only: video falls back to the eager path.
-        modalities=["image"],
         image_prompt="<|image|>What is in this image?",
+        video_prompt="<|video|>What happens in this video?",
+        needs_video_metadata=True,
         compilation_config_overrides={
             "encoder_cudagraph_token_budgets": [1536],
         },
@@ -2885,7 +2885,8 @@ def test_llava_next_encoder_cudagraph(dist_init, tmp_path):
 
 
 @pytest.mark.core_model
-def test_molmo2_encoder_cudagraph_budgets(dist_init):
+@pytest.mark.parametrize("with_video", [False, True])
+def test_molmo2_encoder_cudagraph_budgets(dist_init, with_video):
     import torch
 
     from vllm.config import ModelConfig, VllmConfig
@@ -2894,12 +2895,57 @@ def test_molmo2_encoder_cudagraph_budgets(dist_init):
 
     config = VllmConfig(
         model_config=ModelConfig(
-            MODEL_CONFIGS["molmo2"].model, trust_remote_code=True, max_model_len=4096
+            MODEL_CONFIGS["molmo2"].model,
+            trust_remote_code=True,
+            max_model_len=4096,
+            limit_mm_per_prompt={"video": int(with_video)},
         )
     )
     with torch.device("meta"):
         model = initialize_model(config)
     assert isinstance(model, Molmo2ForConditionalGeneration)
+
+    graph = model.get_encoder_cudagraph_config()
+    assert ("video" in graph.modalities) == with_video
+    if with_video:
+        from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
+
+        # One 9x9 grid and two boundary tokens per frame.
+        assert graph.paths["video"].min_token_budget == 83
+
+        def path_budgets(budgets, frame_limit):
+            compilation = config.compilation_config
+            compilation.encoder_cudagraph_token_budgets = budgets
+            compilation.encoder_cudagraph_max_frames_per_batch = frame_limit
+            manager = EncoderCudaGraphManager(
+                config, torch.device("meta"), torch.bfloat16, model
+            )
+            return manager.path_token_budgets
+
+        # 996 tokens fit 12 frames, but only eight can enter the video graph.
+        paths = path_budgets([410, 996], 8)
+        assert paths["video"] == [83 * i for i in range(1, 9)]
+        assert paths["default"] == [410, 996]
+        assert 664 in path_budgets([], None)["video"]
+        assert path_budgets([996], 0)["video"] == []
+        assert path_budgets([82], 8)["video"] == []
+        # Beyond 16 frames the grid is sparse. Retain the exact last bucket.
+        assert path_budgets([4096], 17)["video"][-1] == 17 * 83
+
+        for budget, limit, frames in [(331, 4, 3), (332, 4, 4), (664, 4, 4)]:
+            video = model.prepare_encoder_cudagraph_capture_inputs(
+                budget,
+                2,
+                limit,
+                torch.device("meta"),
+                torch.bfloat16,
+                path="video",
+            )
+            assert video.values["pixel_values"].shape[0] == frames
+            assert video.values["token_pooling"].shape[1] == 9
+        return
+
+    assert set(graph.paths) == {"default"}
 
     def capacity(budget, batch_size=64):
         inputs = model.prepare_encoder_cudagraph_capture_inputs(

@@ -224,7 +224,16 @@ class EncoderCudaGraphManager:
         self.path_token_budgets: dict[str, list[int]] = {}
         for path, path_config in self.config.paths.items():
             min_path_budget = path_config.min_token_budget
-            if min_path_budget is None:
+            if path_config.items_are_frames:
+                if min_path_budget is None or min_path_budget <= 0:
+                    raise ValueError(f"Invalid frame token budget for path {path!r}")
+                # Cap before spacing the buckets so the last usable frame
+                # count is captured even when it falls between grid points.
+                frame_cap = self.max_frames_per_batch * min_path_budget
+                budgets = self._item_multiple_budgets(
+                    min_path_budget, min(max_budget, frame_cap)
+                )
+            elif min_path_budget is None:
                 budgets = list(self.token_budgets)
             else:
                 if min_path_budget <= 0 or min_path_budget > max_budget:
@@ -292,6 +301,9 @@ class EncoderCudaGraphManager:
         16 items fit their budget exactly.
         """
         max_items = max_budget // item_tokens
+        if max_items == 0:
+            # No graph fits a full frame. Route nonempty requests to eager.
+            return []
         counts = {c for c in range(1, 17) if c <= max_items} | {max_items}
         count = 16
         while count < max_items:
