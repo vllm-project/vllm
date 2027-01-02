@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Run CPU EPLB planning over a trusted, inherited socket to a child interpreter."""
 
+import io
 import os
+import pickle
 import signal
 import socket
 import struct
@@ -12,7 +14,9 @@ import threading
 import time
 import traceback
 import weakref
+from collections.abc import Sequence
 from contextlib import suppress
+from typing import Any
 
 import cloudpickle
 import torch
@@ -44,30 +48,110 @@ def _shutdown(
         connection.close()
 
 
-def _send(connection: socket.socket, payload: bytes, deadline: float | None) -> None:
+def _set_timeout(connection: socket.socket, deadline: float | None) -> None:
     remaining = None if deadline is None else deadline - time.monotonic()
     if remaining is not None and remaining <= 0:
         raise TimeoutError("EPLB policy process timed out")
     connection.settimeout(remaining)
-    connection.sendall(struct.pack("!Q", len(payload)) + payload)
 
 
-def _receive(connection: socket.socket, deadline: float | None) -> bytes:
-    def receive_exactly(size: int) -> bytes:
-        result = bytearray()
-        while len(result) < size:
-            remaining = None if deadline is None else deadline - time.monotonic()
-            if remaining is not None and remaining <= 0:
-                raise TimeoutError("EPLB policy process timed out")
-            connection.settimeout(remaining)
-            chunk = connection.recv(min(size - len(result), 1024 * 1024))
-            if not chunk:
-                raise EOFError("EPLB policy process disconnected")
-            result.extend(chunk)
-        return bytes(result)
+def _send(
+    connection: socket.socket, payload: bytes | memoryview, deadline: float | None
+) -> None:
+    for part in (struct.pack("!Q", len(payload)), payload):
+        _set_timeout(connection, deadline)
+        connection.sendall(part)
 
-    size = struct.unpack("!Q", receive_exactly(8))[0]
-    return receive_exactly(size)
+
+def _recv_into(
+    connection: socket.socket, view: memoryview, deadline: float | None
+) -> None:
+    while view:
+        _set_timeout(connection, deadline)
+        received = connection.recv_into(view)
+        if not received:
+            raise EOFError("EPLB policy process disconnected")
+        view = view[received:]
+
+
+def _tensor_byte_view(tensor: torch.Tensor) -> torch.Tensor:
+    # Exporting a storage slice keeps the caller's storage resizable.
+    tensor = tensor.contiguous()
+    start = tensor.storage_offset() * tensor.element_size()
+    part = tensor.untyped_storage()[start : start + tensor.nbytes]
+    return torch.empty(0, dtype=torch.uint8, device="cpu").set_(part)
+
+
+def _dumps_object(obj: object) -> tuple[bytes, list[torch.Tensor]]:
+    tensors: list[torch.Tensor] = []
+    seen: dict[torch.Tensor, int] = {}
+
+    def persistent_id(value: Any) -> tuple[int, tuple[int, ...], torch.dtype] | None:
+        if (
+            type(value) is not torch.Tensor
+            or value.device.type != "cpu"
+            or value.layout != torch.strided
+            or value.requires_grad
+            or value.is_quantized
+            or value.is_conj()
+            or value.is_neg()
+            or value.__dict__
+        ):
+            return None
+        idx = seen.get(value)
+        if idx is None:
+            idx = len(tensors)
+            seen[value] = idx
+            tensors.append(_tensor_byte_view(value))
+        return idx, tuple(value.shape), value.dtype
+
+    buf = io.BytesIO()
+    pickler = cloudpickle.CloudPickler(buf)
+    pickler.persistent_id = persistent_id
+    pickler.dump(obj)
+    return buf.getvalue(), tensors
+
+
+def _send_frames(
+    connection: socket.socket,
+    meta: bytes,
+    tensors: Sequence[torch.Tensor],
+    deadline: float | None,
+) -> None:
+    _send(connection, meta, deadline)
+    _set_timeout(connection, deadline)
+    connection.sendall(struct.pack("!Q", len(tensors)))
+    for tensor in tensors:
+        _send(connection, memoryview(tensor.numpy()), deadline)
+
+
+@torch.inference_mode(False)
+def _receive_object(connection: socket.socket, deadline: float | None) -> Any:
+    header = memoryview(bytearray(8))
+
+    def receive_size() -> int:
+        _recv_into(connection, header, deadline)
+        return struct.unpack("!Q", header)[0]
+
+    meta = bytearray(receive_size())
+    _recv_into(connection, memoryview(meta), deadline)
+    raw = []
+    for _ in range(receive_size()):
+        buf = torch.empty(receive_size(), dtype=torch.uint8, device="cpu")
+        _recv_into(connection, memoryview(buf.numpy()), deadline)
+        raw.append(buf)
+
+    cache: dict[int, torch.Tensor] = {}
+
+    def persistent_load(pid: tuple[int, tuple[int, ...], torch.dtype]) -> torch.Tensor:
+        idx, shape, dtype = pid
+        if idx not in cache:
+            cache[idx] = raw[idx].view(dtype).reshape(shape)
+        return cache[idx]
+
+    unpickler = pickle.Unpickler(io.BytesIO(meta))
+    unpickler.persistent_load = persistent_load
+    return unpickler.load()
 
 
 class EplbPolicyProcess:
@@ -122,16 +206,16 @@ class EplbPolicyProcess:
             self, _shutdown, self._connection, self._process, death_writer
         )
         try:
-            self._request(payload)
+            self._request(payload, ())
         except BaseException:
             self.close()
             raise
 
-    def _request(self, payload: bytes):
+    def _request(self, meta: bytes, tensors: Sequence[torch.Tensor]):
         deadline = time.monotonic() + self._timeout
         try:
-            _send(self._connection, payload, deadline)
-            result, error = cloudpickle.loads(_receive(self._connection, deadline))
+            _send_frames(self._connection, meta, tensors, deadline)
+            result, error = _receive_object(self._connection, deadline)
             if error is not None:
                 raise RuntimeError(f"EPLB policy process failed:\n{error}")
             return result
@@ -147,7 +231,7 @@ class EplbPolicyProcess:
     ) -> torch.Tensor:
         """Return the CPU placement for this immutable planning snapshot."""
         try:
-            return self._request(cloudpickle.dumps((stats, old_global_expert_indices)))
+            return self._request(*_dumps_object((stats, old_global_expert_indices)))
         except Exception as exc:
             self.close()
             raise EplbPolicyProcessError(str(exc)) from exc
@@ -170,22 +254,20 @@ def _main(fd: int, death_reader: int) -> None:
         torch.set_num_interop_threads(1)
     with socket.socket(fileno=fd) as connection:
         try:
-            policy = cloudpickle.loads(_receive(connection, None))
-            _send(connection, cloudpickle.dumps((None, None)), None)
+            policy = _receive_object(connection, None)
+            _send_frames(connection, *_dumps_object((None, None)), None)
             while True:
-                stats, old_map = cloudpickle.loads(_receive(connection, None))
+                stats, old_map = _receive_object(connection, None)
                 result = policy.rebalance_experts(stats, old_map)
                 if result.device.type != "cpu":
                     raise ValueError("EPLB policy must return a CPU tensor")
-                _send(connection, cloudpickle.dumps((result, None)), None)
+                _send_frames(connection, *_dumps_object((result, None)), None)
         except (EOFError, ConnectionError):
             return
         except Exception:
             with suppress(OSError):
-                _send(
-                    connection,
-                    cloudpickle.dumps((None, traceback.format_exc())),
-                    None,
+                _send_frames(
+                    connection, *_dumps_object((None, traceback.format_exc())), None
                 )
 
 
