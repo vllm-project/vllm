@@ -167,25 +167,39 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
         this oracle's enum."""
         raise NotImplementedError
 
-    def select_backend(
-        self,
-        moe_config: FusedMoEConfig,
-        weight_key: "QuantKey | None" = None,
-        activation_key: "QuantKey | None" = None,
-    ) -> tuple[BackendT, type[mk.FusedMoEExperts] | None]:
-        """Primary entry point: choose the best supported backend for
-        the given `moe_config`.
+    def select_backend(self) -> tuple[BackendT, type[mk.FusedMoEExperts] | None]:
+        """Choose the first supported experts class for this configuration."""
+        source = self.maybe_skip_for_requantization_source()
+        if source is not None:
+            return source
 
-        `weight_key` / `activation_key` carry the quantization scheme of
-        the weights and activations and are consumed by quantized oracles
-        (fp8, nvfp4, int8, ...) to disambiguate backends. The unquantized
-        oracle ignores them. Subclasses with additional selection inputs
-        (e.g. int_wna16 needs `weight_bits`, fp8 needs
-        `allow_vllm_cutlass`) widen the signature in their override; a
-        per-oracle config object is the longer-term target tracked in
-        the #37753 follow-up PRs.
-        """
-        raise NotImplementedError
+        oot_selection = self.select_oot_backend()
+        if oot_selection is not None:
+            return oot_selection
+
+        available = self.get_priority_backends(self.moe_config)
+        requested = self.moe_config.moe_backend
+        if requested != "auto":
+            return self.return_or_raise(self.map_backend(requested), available)
+
+        if selection := self.select_first_supported(available):
+            return selection
+        raise NotImplementedError(
+            f"No {self.name} MoE backend supports the deployment configuration "
+            f"(weight_key={self.weight_key}, activation_key={self.activation_key}). "
+            "Set `VLLM_LOGGING_LEVEL=DEBUG` to see per-backend unsupported reasons."
+        )
+
+    def select_first_supported(
+        self, available: list[BackendT]
+    ) -> tuple[BackendT, type[mk.FusedMoEExperts]] | None:
+        """Try the candidates in policy order after any platform-specific filtering."""
+        for backend in available:
+            experts_cls, _ = self.try_backend(backend)
+            if experts_cls is not None:
+                logger.debug_once(self.make_log_backend(backend, available))
+                return backend, experts_cls
+        return None
 
     def make_kernel(
         self,
