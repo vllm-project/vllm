@@ -1426,15 +1426,9 @@ class CompressedTensorsKVCacheMethod(BaseKVCacheMethod):
         )
 
         # Set the _float variants that the attention backend uses.
-        def _to_scalar(tensor: torch.Tensor) -> float:
-            # For n_scales > 1 (e.g., ATTN_HEAD strategy), take max
-            if tensor.numel() > 1:
-                return tensor.max().item()
-            return tensor.item()
-
-        layer._k_scale_float = _to_scalar(layer._k_scale)
-        layer._v_scale_float = _to_scalar(layer._v_scale)
-        layer._q_scale_float = _to_scalar(layer._q_scale)
+        layer._k_scale_float = self._scale_to_float(layer._k_scale)
+        layer._v_scale_float = self._scale_to_float(layer._v_scale)
+        layer._q_scale_float = self._scale_to_float(layer._q_scale)
 
         # Sync host (cpu) scale copies read by AITER fused kernels.
         layer._k_scale_cpu.fill_(layer._k_scale_float)

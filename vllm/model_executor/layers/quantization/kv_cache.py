@@ -75,16 +75,24 @@ class BaseKVCacheMethod(QuantizeMethodBase):
     def apply(self, layer: torch.nn.Module) -> torch.Tensor:
         raise RuntimeError(f"{self.__class__.__name__}.apply should not be called.")
 
+    @staticmethod
+    def _scale_to_float(scale: torch.Tensor) -> float:
+        return (scale.max() if scale.numel() > 1 else scale).item()
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if is_weights_pre_processed():
             # Scale buffers were exported with post-processed values; rebuild the
             # host-side copies.
             if hasattr(layer, "_k_scale"):
-                layer._k_scale_float = layer._k_scale.item()
-                layer._v_scale_float = layer._v_scale.item()
-                layer._q_scale_float = layer._q_scale.item()
-                layer._k_scale_cpu = layer._k_scale.detach().to("cpu")
-                layer._v_scale_cpu = layer._v_scale.detach().to("cpu")
+                layer._k_scale_float = self._scale_to_float(layer._k_scale)
+                layer._v_scale_float = self._scale_to_float(layer._v_scale)
+                layer._q_scale_float = self._scale_to_float(layer._q_scale)
+                layer._k_scale_cpu = torch.tensor(
+                    layer._k_scale_float, dtype=torch.float32
+                )
+                layer._v_scale_cpu = torch.tensor(
+                    layer._v_scale_float, dtype=torch.float32
+                )
             return
 
         # skip if there are no weights to process

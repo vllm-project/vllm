@@ -65,7 +65,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+from vllm.model_executor.model_loader.utils import _register_processed_tensors
 from vllm.model_executor.models.utils import WeightsMapper
+from vllm.model_executor.utils import weights_already_processed
 from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
 from vllm.utils.import_utils import has_humming
@@ -532,6 +534,67 @@ def test_compressed_tensors_kv_scales_fnuz_doubling(
     assert [layer._k_scale.data_ptr(), layer._q_scale.data_ptr()] == ptrs
     assert layer._k_scale_float == pytest.approx(kv_expected)
     assert layer._q_scale_float == pytest.approx(q_expected)
+
+
+@pytest.mark.parametrize("strategy", ["tensor", "attn_head"])
+def test_compressed_tensors_kv_scales_preprocessed_reload(strategy):
+    """Pre-processed reloads must preserve normal-load KV scalar host scales."""
+    k_scales = [0.1, 0.4, 0.2, 0.3]
+    v_scales = [0.5, 0.2, 0.7, 0.1]
+    q_scales = [0.2, 0.3, 0.6, 0.1]
+    scheme = {"type": "float", "num_bits": 8, "strategy": strategy, "symmetric": True}
+    method = CompressedTensorsKVCacheMethod(
+        CompressedTensorsConfig(
+            target_scheme_map={},
+            ignore=[],
+            quant_format="float-quantized",
+            kv_cache_scheme=scheme,
+        )
+    )
+
+    def _build_model() -> torch.nn.Module:
+        model = torch.nn.Module()
+        model.attn = torch.nn.Module()
+        set_default_quant_scales(model.attn, register_buffer=True)
+        model.attn.kv_cache_dtype = "fp8"
+        model.attn.num_kv_heads = len(k_scales)
+        method.create_weights(model.attn)
+        return model
+
+    src = _build_model()
+    n = src.attn.k_scale.numel()
+    src.attn.k_scale.data.copy_(torch.tensor(k_scales[:n]))
+    src.attn.v_scale.data.copy_(torch.tensor(v_scales[:n]))
+    src.attn.q_scale.data.copy_(torch.tensor(q_scales[:n]))
+    method.process_weights_after_loading(src.attn)
+
+    tensors = {}
+    manifest: dict[str, dict[str, dict[str, bool]]] = {"tensors": {}}
+    for name, param in src.named_parameters():
+        tensors[name] = param.detach().clone()
+        manifest["tensors"][name] = {"is_param": True}
+    for name, buf in src.named_buffers():
+        tensors[name] = buf.detach().clone()
+        manifest["tensors"][name] = {"is_param": False}
+
+    dst = _build_model()
+    _register_processed_tensors(dst, tensors, manifest, aliases={})
+    with weights_already_processed():
+        method.process_weights_after_loading(dst.attn)
+
+    assert dst.attn._k_scale.shape == src.attn._k_scale.shape
+    assert dst.attn._k_scale_float == pytest.approx(src.attn._k_scale_float)
+    assert dst.attn._v_scale_float == pytest.approx(src.attn._v_scale_float)
+    assert dst.attn._q_scale_float == pytest.approx(src.attn._q_scale_float)
+    for name, expected in (
+        ("_k_scale_cpu", src.attn._k_scale_float),
+        ("_v_scale_cpu", src.attn._v_scale_float),
+    ):
+        host_scale = getattr(dst.attn, name)
+        assert host_scale.shape == ()
+        assert host_scale.dtype == torch.float32
+        assert host_scale.device == torch.device("cpu")
+        assert host_scale.item() == pytest.approx(expected)
 
 
 @pytest.mark.parametrize(
