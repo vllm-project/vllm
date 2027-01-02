@@ -17,6 +17,7 @@ import vllm.envs as envs
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 from .activation import _situ
@@ -225,10 +226,27 @@ class HummingExperts:
                 use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
                 gemm_type=GemmType.INDEXED,
             )
+            is_sm120 = current_platform.is_device_capability_family(120)
             # Stream-K adds the K slices into the output with bf16 atomics,
             # whose order (and so the result) changes from run to run.
             for _, _, kernel_config in tuning:
                 kernel_config["use_stream_k"] = False
+                if is_sm120:
+                    # Avoid PDL spin-wait SM contention with downstream SiTU
+                    # quantize and combine kernels on 188-SM SM120, and use the
+                    # deterministic 2-CTA/SM (16, 128, 128) w13 tile (1 K-warp
+                    # sequential FP32 accumulation, 376 persistent CTAs).
+                    kernel_config["use_pdl"] = False
+                    if (
+                        name == "w13"
+                        and tuple(kernel_config.get("block_shape", ()))
+                        == (16, 128, 256)
+                        and tuple(kernel_config.get("warp_shape", ()))
+                        == (16, 32, 128)
+                        and kernel_config.get("num_ctas_per_sm") == 1
+                    ):
+                        kernel_config["block_shape"] = (16, 128, 128)
+                        kernel_config["num_ctas_per_sm"] = 2
             self.configs[name] = config
             self.tensors[name] = tensors
             self.tunings[name] = tuning

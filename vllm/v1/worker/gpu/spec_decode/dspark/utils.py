@@ -87,9 +87,12 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
     draft_model_config = speculative_config.draft_model_config
 
     from vllm.compilation.backends import set_model_tag
+    from vllm.config import set_current_vllm_config
     from vllm.model_executor.model_loader import get_model
     from vllm.model_executor.models.qwen3_dflash import dflash_has_any_non_causal
     from vllm.model_executor.models.utils import get_draft_quant_config
+    from vllm.platforms import current_platform
+    from vllm.utils.import_utils import has_humming
     from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
         get_target_lm_head,
         maybe_share_target_embed,
@@ -152,12 +155,28 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
         getattr(draft_model_config.hf_config, "draft_vocab_size", None)
         or draft_model_config.get_vocab_size()
     )
-    draft_lm_head = share_target_lm_head(
-        draft_model,
-        get_target_lm_head(target_model, target_language_model),
-        speculative_config.draft_lm_head_quantization,
-        can_share=draft_output_vocab_size == target_vocab_size,
-    )
+    kc = vllm_config.kernel_config
+    prev_per_quant = kc.linear_backend_per_quant
+    if (
+        speculative_config.draft_lm_head_quantization is not None
+        and current_platform.is_device_capability_family(120)
+        and kc.linear_backend == "auto"
+        and (prev_per_quant is None or "nvfp4_w4a16" not in prev_per_quant)
+        and has_humming()
+    ):
+        merged = dict(prev_per_quant) if prev_per_quant is not None else {}
+        merged["nvfp4_w4a16"] = "humming"
+        kc.linear_backend_per_quant = merged
+    try:
+        with set_current_vllm_config(vllm_config):
+            draft_lm_head = share_target_lm_head(
+                draft_model,
+                get_target_lm_head(target_model, target_language_model),
+                speculative_config.draft_lm_head_quantization,
+                can_share=draft_output_vocab_size == target_vocab_size,
+            )
+    finally:
+        kc.linear_backend_per_quant = prev_per_quant
     if speculative_config.target_lm_head_quantization is not None:
         target_language_model.use_quantized_lm_head(draft_lm_head)
         logger.info(
