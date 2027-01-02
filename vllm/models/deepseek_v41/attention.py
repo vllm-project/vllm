@@ -193,16 +193,25 @@ def _indexer_k_cache_head_dim(index_head_dim: int, use_fp4_kv: bool) -> int:
     return index_head_dim + index_head_dim // 128 * 4
 
 
-# SM100 uses V4.1 MXFP8 records (512 E4M3 values including RoPE and 16 UE8M0
-# scales). Hopper keeps FlashMLA's 584-byte V4 layout (448 FP8 NoPE, 64 BF16
-# RoPE, 7 UE8M0 scales and a pad byte).
+# SM100 and SM120 (with FlashInfer dsv4_1_inline) use V4.1 MXFP8 records
+# (512 E4M3 values including RoPE and 16 UE8M0 scales; 288-byte NVFP4 for the
+# compressed cache under nvfp4_ds_mla). Hopper keeps FlashMLA's 584-byte V4
+# layout (448 FP8 NoPE, 64 BF16 RoPE, 7 UE8M0 scales and a pad byte).
 def _use_v41_mxfp8_kv_record() -> bool:
     if current_platform.is_xpu():
         from vllm.utils.import_utils import mayiuse_deepklox
 
         # deepklox's Xe3P sparse decode reads the V4.1 record.
         return mayiuse_deepklox()
-    return current_platform.is_device_capability_family(100)
+    if current_platform.is_device_capability_family(100):
+        return True
+    if not current_platform.is_cuda():
+        return False
+    if current_platform.is_device_capability_family(120):
+        from vllm.utils.flashinfer import has_flashinfer_sparse_mla_sm120_dsv41_inline
+
+        return has_flashinfer_sparse_mla_sm120_dsv41_inline()
+    return False
 
 
 def _resolve_dsv4_kv_cache_dtype(
@@ -598,8 +607,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         self.kv_page_alignment = 512 if self.kv_mxfp8 else 576
         if self.kv_cache_dtype == "nvfp4_ds_mla" and not self.kv_mxfp8:
             raise ValueError(
-                "nvfp4_ds_mla needs the V4.1 KV records, which FlashMLA "
-                "decodes only on SM100."
+                "nvfp4_ds_mla requires V4.1 KV record support (SM100, or SM120 "
+                "with a FlashInfer build supporting dsv4_1_inline)."
             )
 
         swa_bounded_replay = cache_config.swa_bounded_replay
