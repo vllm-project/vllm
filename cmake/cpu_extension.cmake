@@ -599,6 +599,7 @@ if (ENABLE_X86_ISA)
         "csrc/cpu/sgl-kernels/compressor.cpp"
         "csrc/cpu/sgl-kernels/paged_mqa_logits.cpp"
         "csrc/cpu/sgl-kernels/qsa.cpp"
+        "csrc/cpu/sgl-kernels/qsa_vec.cpp"
         "csrc/cpu/sgl-kernels/hyperconnection.cpp"
         "csrc/cpu/sgl-kernels/gdn.cpp"
         "csrc/cpu/sgl-kernels/qwen_moe.cpp"
