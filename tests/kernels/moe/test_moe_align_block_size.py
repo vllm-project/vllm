@@ -8,6 +8,7 @@ Run `pytest tests/kernels/moe/test_moe_align_block_size.py`.
 import pytest
 import torch
 
+from vllm import _custom_ops as ops
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     batched_moe_align_block_size,
     moe_align_block_size,
@@ -226,6 +227,79 @@ def test_moe_align_block_size_rejects_noncontiguous_topk_ids():
 
     with pytest.raises(RuntimeError, match="topk_ids must be contiguous"):
         moe_align_block_size(topk_ids, block_size=4, num_experts=4)
+
+
+@pytest.mark.parametrize(
+    "num_experts,m,topk,block_size",
+    [
+        (256, 0, 8, 64),
+        (1024, 0, 2, 16),
+        (65, 1, 2, 32),
+        (128, 8, 6, 128),
+        (160, 64, 8, 64),  # 512 routes, the single-CTA limit
+        (160, 513, 1, 64),
+        (64, 512, 2, 32),
+        (384, 1024, 8, 16),
+        (512, 1025, 8, 64),
+        (1023, 2048, 2, 128),
+        (1023, 8192, 2, 16),
+        (1024, 9000, 2, 32),
+        (1025, 512, 6, 64),
+    ],
+)
+@pytest.mark.parametrize("dtype,pad", [(torch.int32, False), (torch.int64, True)])
+def test_moe_align_dispatch_boundaries(num_experts, m, topk, block_size, dtype, pad):
+    """Check expert grouping and padding across launch and scan boundaries."""
+    ids = torch.arange(m * topk, dtype=dtype).reshape(m, topk) % num_experts
+    sorted_ids, experts, total = moe_align_block_size(
+        ids.cuda(), block_size, num_experts, pad_sorted_ids=pad
+    )
+    ref_ids, ref_experts, ref_total = torch_moe_align_block_size(
+        ids, block_size, num_experts, pad_sorted_ids=pad
+    )
+    torch.testing.assert_close(total.cpu(), ref_total)
+    torch.testing.assert_close(experts.cpu(), ref_experts)
+    sorted_ids = sorted_ids.cpu()
+    assert torch.equal(sorted_ids == ids.numel(), ref_ids == ids.numel())
+    _verify_expert_level_sorting(
+        sorted_ids, ref_ids, ref_experts, block_size, ref_total.item(), ids.numel()
+    )
+
+
+@pytest.mark.parametrize("m", [8, 2048])
+@pytest.mark.parametrize("offset", [1, 2, 3])
+def test_moe_align_unaligned_masked_output(m, offset):
+    """All-masked routes leave only sentinels, including both scalar ends."""
+    ids = torch.arange(m * 8, device="cuda").reshape(m, 8) % 128
+    expert_map = torch.full((128,), -1, device="cuda", dtype=torch.int32)
+    size = ids.numel() + 128 * 63 + 1
+    buf = ids.new_full((size + offset + 1,), -2, dtype=torch.int32)
+    experts = buf.new_full((cdiv(size, 64),), -2)
+    total = buf.new_full((1,), -2)
+    scatter = buf.new_full((ids.numel(), 1), -2)
+    ops.moe_align_block_size(
+        ids, 128, 64, buf[offset:-1], experts, total, expert_map, scatter
+    )
+    assert total.item() == 0
+    assert (experts == -1).all() and (scatter == -1).all()
+    assert (buf[:offset] == -2).all() and buf[-1].item() == -2
+    assert (buf[offset:-1] == ids.numel()).all()
+
+
+def test_moe_align_graph_replay():
+    """Replay with new routes and verify that old counts and padding are gone."""
+    ids = torch.arange(64, device="cuda", dtype=torch.int32).reshape(8, 8)
+    moe_align_block_size(ids, 16, 128, return_scatter_idx=True)
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outputs = moe_align_block_size(ids, 16, 128, return_scatter_idx=True)
+    graph.replay()
+    ids[:, ::2] = -1
+    graph.replay()
+    expected = moe_align_block_size(ids, 16, 128, return_scatter_idx=True)
+    for actual, ref in zip(outputs, expected):
+        torch.testing.assert_close(actual, ref)
 
 
 @pytest.mark.parametrize("m", NUM_TOKENS)
