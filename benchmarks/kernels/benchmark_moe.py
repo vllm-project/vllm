@@ -131,13 +131,17 @@ def benchmark_config(
     block_quant_shape: list[int] = None,
     use_deep_gemm: bool = False,
     per_act_token_quant: bool = False,
+    is_gated: bool = True,
 ) -> float:
+    gate_factor = 2 if is_gated else 1
+    activation = MoEActivation.SILU if is_gated else MoEActivation.RELU2_NO_MUL
+
     init_dtype = torch.float16 if use_fp8_w8a8 else dtype
     x = torch.randn(num_tokens, hidden_size, dtype=dtype)
     if use_int4_w4a16:
         # Int4 packed weights: 2 int4 values per uint8 byte
         # K dimension is packed (halved)
-        intermediate_size = shard_intermediate_size // 2  # after silu_and_mul
+        intermediate_size = shard_intermediate_size // gate_factor  # after act_fn
         w1 = torch.randint(
             0,
             255,
@@ -175,7 +179,7 @@ def benchmark_config(
             (
                 num_experts,
                 hidden_size,
-                shard_intermediate_size // 2,
+                shard_intermediate_size // gate_factor,
             ),
             dtype=torch.int8,
         )
@@ -184,7 +188,7 @@ def benchmark_config(
             num_experts, shard_intermediate_size, hidden_size, dtype=init_dtype
         )
         w2 = torch.randn(
-            num_experts, hidden_size, shard_intermediate_size // 2, dtype=init_dtype
+            num_experts, hidden_size, shard_intermediate_size // gate_factor, dtype=init_dtype
         )
     gating_output = torch.randn(num_iters, num_tokens, num_experts, dtype=torch.float32)
 
@@ -217,10 +221,10 @@ def benchmark_config(
         if block_quant_shape:
             block_n, block_k = block_quant_shape[0], block_quant_shape[1]
             E = num_experts
-            N = shard_intermediate_size // 2
+            N = shard_intermediate_size // gate_factor
             K = hidden_size
             factor_for_scale = 1e-2
-            n_tiles_w1 = (2 * N + block_n - 1) // block_n
+            n_tiles_w1 = (shard_intermediate_size + block_n - 1) // block_n
             n_tiles_w2 = (K + block_n - 1) // block_n
             k_tiles_w1 = (K + block_k - 1) // block_k
             k_tiles_w2 = (N + block_k - 1) // block_k
@@ -286,7 +290,7 @@ def benchmark_config(
                     intermediate_size=shard_intermediate_size,
                     num_local_experts=num_experts,
                     num_logical_experts=num_experts,
-                    activation=MoEActivation.SILU,
+                    activation=activation,
                     moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
                     in_dtype=init_dtype,
                     routing_method=RoutingMethodType.TopK,
@@ -318,7 +322,7 @@ def benchmark_config(
                     w2,
                     topk_weights,
                     topk_ids,
-                    activation=MoEActivation.SILU,
+                    activation=activation,
                     global_num_experts=num_experts,
                     apply_router_weight_on_input=False,
                     expert_map=False,
@@ -330,6 +334,7 @@ def benchmark_config(
                 topk_weights,
                 topk_ids,
                 quant_config=quant_config,
+                activation=activation,
             )
 
     # JIT compilation & warmup
@@ -624,6 +629,7 @@ class BenchmarkWorker:
         block_quant_shape: list[int] = None,
         use_deep_gemm: bool = False,
         per_act_token_quant: bool = False,
+        is_gated: bool = True,
     ) -> tuple[dict[str, int], float]:
         # local import to allow serialization by ray
 
@@ -635,11 +641,13 @@ class BenchmarkWorker:
             use_int4_w4a16=use_int4_w4a16,
         )
         # NOTE(woosuk): The current naming convention uses w2.shape[2], which
-        # is the intermediate size after silu_and_mul.
+        # is the intermediate size after silu_and_mul (or, for non-gated
+        # activations like NemotronH relu2, the intermediate size as-is).
+        gate_factor = 2 if is_gated else 1
         block_n = block_quant_shape[0] if block_quant_shape else None
         block_k = block_quant_shape[1] if block_quant_shape else None
         op_config = get_moe_configs(
-            num_experts, shard_intermediate_size // 2, dtype_str, block_n, block_k
+            num_experts, shard_intermediate_size // gate_factor, dtype_str, block_n, block_k
         )
         if op_config is None:
             config = get_default_config(
@@ -668,6 +676,7 @@ class BenchmarkWorker:
             block_quant_shape=block_quant_shape,
             use_deep_gemm=use_deep_gemm,
             per_act_token_quant=per_act_token_quant,
+            is_gated=is_gated,
         )
         return config, kernel_time
 
@@ -686,6 +695,7 @@ class BenchmarkWorker:
         block_quant_shape: list[int],
         use_deep_gemm: bool,
         per_act_token_quant: bool = False,
+        is_gated: bool = True,
     ) -> dict[str, int]:
         # local import to allow serialization by ray
         from vllm.platforms import current_platform
@@ -734,6 +744,7 @@ class BenchmarkWorker:
                         block_quant_shape=block_quant_shape,
                         use_deep_gemm=use_deep_gemm,
                         per_act_token_quant=per_act_token_quant,
+                        is_gated=is_gated,
                     )
                 except triton.runtime.autotuner.OutOfResources:
                     # Some configurations may be invalid and fail to compile.
@@ -798,6 +809,7 @@ def save_configs(
     use_int4_w4a16: bool,
     block_quant_shape: list[int],
     save_dir: str,
+    is_gated: bool = True,
 ) -> None:
     dtype_str = _get_config_dtype_str(
         dtype,
@@ -807,9 +819,11 @@ def save_configs(
     )
 
     # NOTE(woosuk): The current naming convention uses w2.shape[2], which
-    # is the intermediate size after silu_and_mul.
+    # is the intermediate size after silu_and_mul (or, for non-gated
+    # activations, the intermediate size as-is -- see gate_factor below).
+    gate_factor = 2 if is_gated else 1
     filename = get_config_file_name(
-        num_experts, shard_intermediate_size // 2, dtype_str, block_quant_shape
+        num_experts, shard_intermediate_size // gate_factor, dtype_str, block_quant_shape
     )
     os.makedirs(save_dir, exist_ok=True)
     filename = os.path.join(save_dir, filename)
@@ -862,6 +876,10 @@ def get_model_params(config):
     architectures = getattr(config, "architectures", None) or [type(config).__name__]
     architecture = architectures[0]
 
+    # Default: gated activation (silu_and_mul). Non-gated architectures
+    # (e.g. NemotronH relu2) override this below.
+    is_gated = True
+
     if architecture in (
         "DeepseekV2ForCausalLM",
         "DeepseekV3ForCausalLM",
@@ -870,13 +888,25 @@ def get_model_params(config):
         "GlmMoeDsaForCausalLM",
         "Glm4MoeForCausalLM",
         "Glm4MoeLiteForCausalLM",
-        "NemotronHForCausalLM",
         "MistralLarge3ForCausalLM",
     ):
         E = config.n_routed_experts
         topk = config.num_experts_per_tok
         intermediate_size = config.moe_intermediate_size
         hidden_size = config.hidden_size
+    elif architecture == "NemotronHForCausalLM":
+        # NemotronH routes through a latent MoE: experts operate on
+        # moe_latent_size (not the model's full hidden_size), and use a
+        # non-gated relu2 activation, so there is no gate-projection
+        # doubling of the intermediate width.
+        E = config.n_routed_experts
+        topk = config.num_experts_per_tok
+        intermediate_size = config.moe_intermediate_size
+        moe_latent_size = getattr(config, "moe_latent_size", None)
+        hidden_size = (
+            moe_latent_size if moe_latent_size is not None else config.hidden_size
+        )
+        is_gated = False
     elif architecture in (
         "BailingMoeV3ForCausalLM",
         "BeamForCausalLM",
@@ -967,7 +997,7 @@ def get_model_params(config):
             f"{architecture} has no MoE experts in its config; "
             "benchmark_moe.py only tunes MoE layers."
         )
-    return E, topk, intermediate_size, hidden_size
+    return E, topk, intermediate_size, hidden_size, is_gated
 
 
 def resolve_dtype(config) -> torch.dtype:
@@ -1025,15 +1055,19 @@ def main(args: argparse.Namespace):
     config = get_config(model=args.model, trust_remote_code=args.trust_remote_code)
     if args.model_prefix:
         config = getattr(config, args.model_prefix)
-    E, topk, intermediate_size, hidden_size = get_model_params(config)
+    E, topk, intermediate_size, hidden_size, is_gated = get_model_params(config)
+    # gate_factor accounts for architectures whose activation concatenates a
+    # gate projection with the up projection (e.g. silu_and_mul -> 2), versus
+    # non-gated activations (e.g. NemotronH relu2 -> 1).
+    gate_factor = 2 if is_gated else 1
     enable_ep = bool(args.enable_expert_parallel)
     if enable_ep:
         ensure_divisibility(E, args.tp_size, "Number of experts")
         E = E // args.tp_size
-        shard_intermediate_size = 2 * intermediate_size
+        shard_intermediate_size = gate_factor * intermediate_size
     else:
         ensure_divisibility(intermediate_size, args.tp_size, "intermediate_size")
-        shard_intermediate_size = 2 * intermediate_size // args.tp_size
+        shard_intermediate_size = gate_factor * intermediate_size // args.tp_size
     dtype = resolve_dtype(config)
     use_fp8_w8a8 = args.dtype == "fp8_w8a8"
     use_int8_w8a16 = args.dtype == "int8_w8a16"
@@ -1143,6 +1177,7 @@ def main(args: argparse.Namespace):
                     block_quant_shape,
                     use_deep_gemm,
                     per_act_token_quant,
+                    is_gated,
                 )
                 for batch_size in batch_sizes
             ],
@@ -1162,6 +1197,7 @@ def main(args: argparse.Namespace):
             use_int4_w4a16,
             block_quant_shape,
             args.save_dir,
+            is_gated,
         )
         end = time.time()
         print(f"Tuning took {end - start:.2f} seconds")
@@ -1182,6 +1218,7 @@ def main(args: argparse.Namespace):
                     block_quant_shape,
                     use_deep_gemm,
                     per_act_token_quant,
+                    is_gated,
                 )
                 for batch_size in batch_sizes
             ],
