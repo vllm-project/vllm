@@ -9,6 +9,7 @@ import pytest
 
 from tests.v1.core.utils import uniform_spec
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.core.sched.request_queue import FCFSRequestQueue, TalliedRequestQueue
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     SlidingWindowManager,
@@ -262,6 +263,1077 @@ def test_inflight_kv_loads_follow_connector_may_load_async(monkeypatch):
     assert scheduler.running == [local]
     assert early.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     assert late.status == RequestStatus.WAITING
+
+
+def test_preempted_async_load_request_requeues_to_async_kv_waiting(monkeypatch):
+    """A preempted request whose connector still reports may_load_async=True
+    returns to async_kv_waiting so throttling it does not starve local waiting
+    requests and it can start loading early once an in-flight slot frees up."""
+    cfg = create_vllm_config(max_num_seqs=2, max_num_batched_tokens=64, block_size=16)
+    cfg.cache_config.enable_prefix_caching = False
+    cfg.scheduler_config.max_num_inflight_kv_loads = 1
+    sched = create_scheduler(cfg, num_blocks=10)
+
+    remote_preempted = create_request(
+        1, num_tokens=32, do_remote_prefill=True, num_remote_blocks=2
+    )
+    local_running = create_request(2, num_tokens=32)
+    remote_inflight = create_request(
+        3, num_tokens=32, do_remote_prefill=True, num_remote_blocks=2
+    )
+    local_waiting = create_request(4, num_tokens=16)
+
+    # Simulate a connector that can still asynchronously load KV for a
+    # preempted request (e.g. an external KV cache / offloading connector).
+    monkeypatch.setattr(
+        sched.connector,
+        "may_load_async",
+        lambda req: req in (remote_preempted, remote_inflight),
+    )
+
+    # Step 1: remote_preempted loads KV and finishes; local_running runs.
+    sched.add_request(remote_preempted)
+    sched.add_request(local_running)
+    out = sched.schedule()
+    sched.update_from_output(
+        out,
+        create_model_runner_output(
+            [local_running], finished_recving={remote_preempted.request_id}
+        ),
+    )
+
+    # Step 2: remote_preempted runs; remote_inflight holds the sole in-flight
+    # async KV load slot; local_waiting waits.
+    sched.add_request(remote_inflight)
+    sched.add_request(local_waiting)
+    out = sched.schedule()
+    assert sched.running == [local_running, remote_preempted]
+    assert remote_inflight.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert local_waiting.status == RequestStatus.WAITING
+
+    # Step 3: deliver Step 2 output, then preempt remote_preempted (keeping
+    # do_remote_prefill=True so the next lookup still requests an async load).
+    sched.update_from_output(
+        out, create_model_runner_output([local_running, remote_preempted])
+    )
+    remote_preempted.kv_transfer_params["do_remote_prefill"] = True
+    sched.running.remove(remote_preempted)
+    sched._preempt_request(remote_preempted, timestamp=0.0)
+    assert remote_preempted.status == RequestStatus.PREEMPTED
+    assert list(sched.async_kv_waiting) == [remote_preempted]
+    assert list(sched.waiting) == [local_waiting]
+
+    # Step 4: in-flight cap is held by remote_inflight, so remote_preempted
+    # stays throttled in async_kv_waiting while local_waiting is admitted.
+    out = sched.schedule()
+    assert sched.running == [local_running, local_waiting]
+    assert local_waiting.status == RequestStatus.RUNNING
+    assert remote_preempted.status == RequestStatus.PREEMPTED
+    assert list(sched.async_kv_waiting) == [remote_preempted]
+
+    # Step 5: freeing the in-flight slot lets remote_preempted start its async
+    # KV load even while the running batch is full (loads_only).
+    sched.update_from_output(
+        out,
+        create_model_runner_output(
+            list(sched.running), finished_recving={remote_inflight.request_id}
+        ),
+    )
+    sched.finish_requests(remote_inflight.request_id, RequestStatus.FINISHED_ABORTED)
+    out = sched.schedule()
+    assert remote_preempted.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert list(sched.async_kv_waiting) == []
+
+    # Clean up and verify no leaked queue, deferred, or KV block state.
+    sched.update_from_output(
+        out,
+        create_model_runner_output(
+            list(sched.running), finished_recving={remote_preempted.request_id}
+        ),
+    )
+    sched.finish_requests(
+        [
+            local_running.request_id,
+            local_waiting.request_id,
+            remote_preempted.request_id,
+        ],
+        RequestStatus.FINISHED_ABORTED,
+    )
+    sched.schedule()
+    assert_scheduler_empty(sched)
+
+
+@pytest.mark.parametrize("max_inflight, max_per_step", [(1, None), (None, 1)])
+def test_throttled_async_load_in_waiting_queue_does_not_starve_local(
+    monkeypatch, max_inflight, max_per_step
+):
+    """Even when a connector's may_load_async returns False so an async-loading
+    request sits in `waiting`, hitting an async-load limit defers only that
+    request and still admits eligible local requests behind it."""
+    vllm_config = create_vllm_config(max_num_seqs=2)
+    vllm_config.scheduler_config.max_num_inflight_kv_loads = max_inflight
+    vllm_config.scheduler_config.max_async_kv_loads_per_step = max_per_step
+    scheduler = create_scheduler(vllm_config)
+    block_size = vllm_config.cache_config.block_size
+
+    monkeypatch.setattr(scheduler.connector, "may_load_async", lambda _req: False)
+
+    remote_first = create_request(
+        1, block_size=block_size, num_tokens=block_size * 3, do_remote_prefill=True
+    )
+    remote_throttled = create_request(
+        2, block_size=block_size, num_tokens=block_size * 3, do_remote_prefill=True
+    )
+    local = create_request(3, block_size=block_size, num_tokens=block_size)
+
+    for request in (remote_first, remote_throttled, local):
+        scheduler.add_request(request)
+    assert list(scheduler.async_kv_waiting) == []
+    assert list(scheduler.waiting) == [remote_first, remote_throttled, local]
+
+    out = scheduler.schedule()
+    assert remote_first.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert remote_throttled.status == RequestStatus.WAITING
+    assert list(scheduler.waiting) == []
+    assert list(scheduler.async_kv_waiting) == [remote_throttled]
+    assert remote_throttled not in scheduler.deferred_waiting
+    assert scheduler.running == [local]
+
+    # Once remote_first finishes and frees the cap, remote_throttled starts
+    # loading and runs cleanly without leaving stale deferred state.
+    scheduler.update_from_output(
+        out,
+        create_model_runner_output([local], finished_recving={remote_first.request_id}),
+    )
+    scheduler.finish_requests(remote_first.request_id, RequestStatus.FINISHED_ABORTED)
+    out = scheduler.schedule()
+    assert remote_throttled.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+    scheduler.update_from_output(
+        out,
+        create_model_runner_output(
+            [local], finished_recving={remote_throttled.request_id}
+        ),
+    )
+    out = scheduler.schedule()
+    assert scheduler.running == [local, remote_throttled]
+
+    scheduler.update_from_output(
+        out, create_model_runner_output([local, remote_throttled])
+    )
+    scheduler.finish_requests(
+        [local.request_id, remote_throttled.request_id],
+        RequestStatus.FINISHED_ABORTED,
+    )
+    scheduler.schedule()
+    assert_scheduler_empty(scheduler)
+
+
+def test_throttled_waiting_backlog_avoids_repeat_lookups(monkeypatch):
+    """When the in-flight cap is full and `waiting` holds many remote requests
+    whose connector returned may_load_async=False, the first step classifies
+    them into `async_kv_waiting` so subsequent steps stop at its head (O(1)
+    lookup) instead of re-probing the entire backlog every step."""
+    vllm_config = create_vllm_config(max_num_seqs=4)
+    vllm_config.scheduler_config.max_num_inflight_kv_loads = 1
+    scheduler = create_scheduler(vllm_config)
+    block_size = vllm_config.cache_config.block_size
+
+    monkeypatch.setattr(scheduler.connector, "may_load_async", lambda _req: False)
+
+    holder = create_request(
+        1, block_size=block_size, num_tokens=block_size * 3, do_remote_prefill=True
+    )
+    backlog = [
+        create_request(
+            i,
+            block_size=block_size,
+            num_tokens=block_size * 3,
+            do_remote_prefill=True,
+        )
+        for i in range(2, 12)
+    ]
+    local_1 = create_request(20, block_size=block_size, num_tokens=block_size)
+
+    for request in (holder, *backlog, local_1):
+        scheduler.add_request(request)
+    assert list(scheduler.async_kv_waiting) == []
+
+    looked_up: list[str] = []
+    orig_lookup = scheduler.connector.get_num_new_matched_tokens
+
+    def counting_lookup(req, num_local):
+        looked_up.append(req.request_id)
+        return orig_lookup(req, num_local)
+
+    monkeypatch.setattr(
+        scheduler.connector, "get_num_new_matched_tokens", counting_lookup
+    )
+
+    # Step 1: holder fills cap; backlog requests move to async_kv_waiting once
+    # in FCFS order, and local_1 behind them is admitted.
+    out = scheduler.schedule()
+    assert holder.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert scheduler.running == [local_1]
+    assert list(scheduler.waiting) == []
+    assert list(scheduler.async_kv_waiting) == backlog
+    assert len(looked_up) == 1 + len(backlog) + 1
+
+    # Step 2 (cap still full, empty waiting): only the head of async_kv_waiting
+    # is probed, matching O(1) steady-state lookup cost.
+    looked_up.clear()
+    scheduler.update_from_output(out, create_model_runner_output([local_1]))
+    out = scheduler.schedule()
+    assert looked_up == [backlog[0].request_id]
+    assert list(scheduler.async_kv_waiting) == backlog
+
+    # Step 3 (cap still full, new local request arrives): probes only
+    # async_kv_waiting's head plus the new local request, and admits local_2.
+    local_2 = create_request(21, block_size=block_size, num_tokens=block_size)
+    scheduler.add_request(local_2)
+    looked_up.clear()
+    scheduler.update_from_output(out, create_model_runner_output([local_1]))
+    out = scheduler.schedule()
+    assert looked_up == [backlog[0].request_id, local_2.request_id]
+    assert scheduler.running == [local_1, local_2]
+    assert list(scheduler.async_kv_waiting) == backlog
+
+    # Cleanup.
+    scheduler.update_from_output(
+        out,
+        create_model_runner_output(
+            [local_1, local_2], finished_recving={holder.request_id}
+        ),
+    )
+    scheduler.finish_requests(
+        [
+            holder.request_id,
+            local_1.request_id,
+            local_2.request_id,
+            *(req.request_id for req in backlog),
+        ],
+        RequestStatus.FINISHED_ABORTED,
+    )
+    scheduler.schedule()
+    assert_scheduler_empty(scheduler)
+
+
+def test_failed_async_kv_load_recompute_avoids_priority_deadlock(monkeypatch):
+    """A request whose async KV load failed with 0 valid blocks under
+    kv_load_failure_policy='recompute' has skip_reading_external_kv=True and
+    must route to `waiting` rather than `async_kv_waiting` even when the
+    connector's may_load_async stays True.
+
+    Under PRIORITY + max_num_inflight_kv_loads=1, routing it to
+    `async_kv_waiting` behind a higher-priority async request would deadlock:
+    the failed request still holds the completed-waiting slot while sitting
+    behind the higher-priority request that cannot start until that slot frees.
+    """
+    cfg = create_vllm_config(max_num_seqs=2, max_num_batched_tokens=64, block_size=16)
+    cfg.cache_config.enable_prefix_caching = False
+    cfg.scheduler_config.policy = "priority"
+    cfg.scheduler_config.max_num_inflight_kv_loads = 1
+    cfg.kv_transfer_config.kv_load_failure_policy = "recompute"
+    sched = create_scheduler(cfg, num_blocks=10)
+
+    failed_req = create_request(
+        1, num_tokens=32, do_remote_prefill=True, num_remote_blocks=2
+    )
+    failed_req.priority = 10
+    higher_prio_async = create_request(
+        2, num_tokens=32, do_remote_prefill=True, num_remote_blocks=2
+    )
+    higher_prio_async.priority = 0
+
+    # Simulate an offloading/external-cache connector whose may_load_async
+    # stays True for requests regardless of past load failures.
+    monkeypatch.setattr(sched.connector, "may_load_async", lambda _req: True)
+
+    # Step 1: failed_req starts loading and holds the sole in-flight slot;
+    # higher_prio_async arrives and waits in async_kv_waiting.
+    sched.add_request(failed_req)
+    out = sched.schedule()
+    assert failed_req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    sched.add_request(higher_prio_async)
+    assert list(sched.async_kv_waiting) == [higher_prio_async]
+
+    # Step 2: failed_req finishes receiving with all blocks invalid (0 valid
+    # prefix blocks -> recompute with skip_reading_external_kv=True).
+    failed_blocks = set(sched.kv_cache_manager.get_block_ids(failed_req.request_id)[0])
+    sched.update_from_output(
+        out,
+        create_model_runner_output(
+            [],
+            finished_recving={failed_req.request_id},
+            invalid_block_ids=failed_blocks,
+        ),
+    )
+    assert failed_req.skip_reading_external_kv
+
+    # Step 3: failed_req must route to `waiting` and be scheduled for local
+    # recompute instead of deadlocking behind higher_prio_async in
+    # `async_kv_waiting`.
+    out = sched.schedule()
+    assert sched.running == [failed_req]
+    assert failed_req.status == RequestStatus.RUNNING
+
+    # Step 4: scheduling failed_req released the completed-waiting slot, so
+    # higher_prio_async now starts loading from `async_kv_waiting`.
+    sched.update_from_output(out, create_model_runner_output([failed_req]))
+    out = sched.schedule()
+    assert higher_prio_async.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert list(sched.async_kv_waiting) == []
+
+    # Cleanup.
+    sched.update_from_output(
+        out,
+        create_model_runner_output(
+            [failed_req], finished_recving={higher_prio_async.request_id}
+        ),
+    )
+    sched.finish_requests(
+        [failed_req.request_id, higher_prio_async.request_id],
+        RequestStatus.FINISHED_ABORTED,
+    )
+    sched.schedule()
+    assert_scheduler_empty(sched)
+
+
+def test_failed_kv_load_recompute_does_not_hol_block_async_kv_waiting(monkeypatch):
+    """Under FCFS + loads_only (running batch full), a preempted request with
+    skip_reading_external_kv=True (e.g. after a failed KV load) must return to
+    `waiting` rather than the head of `async_kv_waiting`, so healthy async loads
+    behind it are not head-of-line blocked."""
+    cfg = create_vllm_config(max_num_seqs=2, max_num_batched_tokens=64, block_size=16)
+    cfg.cache_config.enable_prefix_caching = False
+    cfg.scheduler_config.max_num_inflight_kv_loads = 1
+    cfg.kv_transfer_config.kv_load_failure_policy = "recompute"
+    sched = create_scheduler(cfg, num_blocks=10)
+
+    local_running = create_request(1, num_tokens=16)
+    failed_req = create_request(2, num_tokens=32)
+    local_fill = create_request(3, num_tokens=16)
+    healthy_async = create_request(
+        4, num_tokens=32, do_remote_prefill=True, num_remote_blocks=2
+    )
+
+    monkeypatch.setattr(
+        sched.connector,
+        "may_load_async",
+        lambda req: req in (failed_req, healthy_async),
+    )
+
+    # Step 1: local_running and failed_req run (filling max_num_seqs=2).
+    sched.add_request(local_running)
+    sched.add_request(failed_req)
+    out = sched.schedule()
+    assert sched.running == [local_running, failed_req]
+    sched.update_from_output(
+        out, create_model_runner_output([local_running, failed_req])
+    )
+
+    # Step 2: healthy_async is queued in async_kv_waiting; failed_req suffers a
+    # KV load failure and is preempted with skip_reading_external_kv=True,
+    # while local_fill fills the freed running slot (so loads_only triggers).
+    sched.add_request(healthy_async)
+    failed_req.has_failed_kv_load = True
+    assert failed_req.skip_reading_external_kv
+    sched.running.remove(failed_req)
+    sched._preempt_request(failed_req, timestamp=0.0)
+    sched.add_request(local_fill)
+
+    assert list(sched.waiting) == [failed_req, local_fill]
+    assert list(sched.async_kv_waiting) == [healthy_async]
+
+    # Step 3: failed_req is recomputed from `waiting` (filling max_num_seqs=2),
+    # and in loads_only mode healthy_async is NOT head-of-line blocked behind
+    # failed_req in `async_kv_waiting` and starts its async KV load immediately.
+    out = sched.schedule()
+    assert sched.running == [local_running, failed_req]
+    assert healthy_async.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert list(sched.async_kv_waiting) == []
+
+    # Cleanup.
+    sched.update_from_output(
+        out,
+        create_model_runner_output(
+            [local_running, failed_req], finished_recving={healthy_async.request_id}
+        ),
+    )
+    sched.finish_requests(
+        [
+            local_running.request_id,
+            failed_req.request_id,
+            local_fill.request_id,
+            healthy_async.request_id,
+        ],
+        RequestStatus.FINISHED_ABORTED,
+    )
+    sched.schedule()
+    assert_scheduler_empty(sched)
+
+
+def test_preempted_local_miss_in_async_kv_waiting_moves_to_waiting_under_loads_only(
+    monkeypatch,
+):
+    """A preempted request in async_kv_waiting whose next connector lookup
+    misses (load_kv_async=False) needs a running slot. Under loads_only it must
+    move back to the front of `waiting` so healthy async loads behind it are
+    not head-of-line blocked, and later loads_only steps do not re-probe it."""
+    cfg = create_vllm_config(max_num_seqs=2, max_num_batched_tokens=64, block_size=16)
+    cfg.cache_config.enable_prefix_caching = False
+    cfg.scheduler_config.max_num_inflight_kv_loads = 1
+    sched = create_scheduler(cfg, num_blocks=10)
+
+    local_running = create_request(1, num_tokens=16)
+    preempted_miss = create_request(2, num_tokens=32)
+    local_fill = create_request(3, num_tokens=16)
+    local_waiting = create_request(4, num_tokens=16)
+    healthy_async = create_request(
+        5, num_tokens=32, do_remote_prefill=True, num_remote_blocks=2
+    )
+
+    monkeypatch.setattr(
+        sched.connector,
+        "may_load_async",
+        lambda req: req in (preempted_miss, healthy_async),
+    )
+
+    lookup_counts: dict[str, int] = {}
+    orig_lookup = sched.connector.get_num_new_matched_tokens
+
+    def counting_lookup(req, num_computed_tokens):
+        lookup_counts[req.request_id] = lookup_counts.get(req.request_id, 0) + 1
+        if req is preempted_miss:
+            return 0, False
+        return orig_lookup(req, num_computed_tokens)
+
+    monkeypatch.setattr(sched.connector, "get_num_new_matched_tokens", counting_lookup)
+
+    # Step 1: local_running and preempted_miss fill max_num_seqs=2.
+    sched.add_request(local_running)
+    sched.add_request(preempted_miss)
+    out = sched.schedule()
+    assert sched.running == [local_running, preempted_miss]
+    sched.update_from_output(
+        out, create_model_runner_output([local_running, preempted_miss])
+    )
+
+    # Step 2: healthy_async waits in async_kv_waiting; preempted_miss is
+    # preempted while may_load_async stays True -> prepended to async_kv_waiting.
+    # local_fill (earlier arrival_time) will take the freed running slot first,
+    # transitioning the same schedule() pass into loads_only with local_waiting
+    # still queued in `waiting`.
+    sched.add_request(healthy_async)
+    sched.running.remove(preempted_miss)
+    sched._preempt_request(preempted_miss, timestamp=0.0)
+    assert list(sched.async_kv_waiting) == [preempted_miss, healthy_async]
+
+    local_fill.arrival_time = preempted_miss.arrival_time - 1.0
+    sched.add_request(local_fill)
+    sched.add_request(local_waiting)
+
+    # Step 3: local_fill takes the free slot -> loads_only=True; preempted_miss
+    # misses (0, False) and moves to the front of `waiting` (ahead of
+    # local_waiting), unblocking healthy_async to start its async KV load.
+    lookup_counts.clear()
+    out = sched.schedule()
+    assert sched.running == [local_running, local_fill]
+    assert list(sched.waiting) == [preempted_miss, local_waiting]
+    assert list(sched.async_kv_waiting) == []
+    assert healthy_async.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert lookup_counts[preempted_miss.request_id] == 1
+    assert lookup_counts[healthy_async.request_id] == 1
+
+    # Step 4 (still loads_only=True): preempted_miss is in `waiting` and is
+    # not re-probed.
+    lookup_counts.clear()
+    sched.update_from_output(
+        out, create_model_runner_output([local_running, local_fill])
+    )
+    out = sched.schedule()
+    assert lookup_counts.get(preempted_miss.request_id, 0) == 0
+
+    # Cleanup.
+    sched.update_from_output(
+        out,
+        create_model_runner_output(
+            [local_running, local_fill], finished_recving={healthy_async.request_id}
+        ),
+    )
+    sched.finish_requests(
+        [
+            local_running.request_id,
+            preempted_miss.request_id,
+            local_fill.request_id,
+            local_waiting.request_id,
+            healthy_async.request_id,
+        ],
+        RequestStatus.FINISHED_ABORTED,
+    )
+    sched.schedule()
+    assert_scheduler_empty(sched)
+
+
+def test_fresh_local_miss_in_async_kv_waiting_moves_to_waiting_under_loads_only(
+    monkeypatch,
+):
+    """A fresh request in async_kv_waiting whose connector lookup misses under
+    loads_only moves to `waiting` in arrival_time order under FCFS (after
+    earlier arrivals and before later ones), unblocking healthy async loads
+    behind it."""
+    cfg = create_vllm_config(max_num_seqs=1, max_num_batched_tokens=64, block_size=16)
+    cfg.cache_config.enable_prefix_caching = False
+    cfg.scheduler_config.max_num_inflight_kv_loads = 1
+    sched = create_scheduler(cfg, num_blocks=10)
+
+    local_running = create_request(1, num_tokens=16)
+    local_earlier = create_request(2, num_tokens=16)
+    fresh_miss = create_request(3, num_tokens=32)
+    local_later = create_request(4, num_tokens=16)
+    healthy_async = create_request(
+        5, num_tokens=32, do_remote_prefill=True, num_remote_blocks=2
+    )
+
+    monkeypatch.setattr(
+        sched.connector,
+        "may_load_async",
+        lambda req: req in (fresh_miss, healthy_async),
+    )
+
+    # Step 1: local_running fills the sole running slot.
+    sched.add_request(local_running)
+    out = sched.schedule()
+    assert sched.running == [local_running]
+    sched.update_from_output(out, create_model_runner_output([local_running]))
+
+    # Step 2: arrivals occur in order local_earlier (t=1) < fresh_miss (t=2) <
+    # local_later (t=3) < healthy_async (t=4). Under loads_only, fresh_miss
+    # misses and must land between local_earlier and local_later in `waiting`,
+    # while healthy_async starts immediately.
+    local_earlier.arrival_time = 1.0
+    fresh_miss.arrival_time = 2.0
+    local_later.arrival_time = 3.0
+    healthy_async.arrival_time = 4.0
+    sched.add_request(local_earlier)
+    sched.add_request(fresh_miss)
+    sched.add_request(local_later)
+    sched.add_request(healthy_async)
+    assert list(sched.waiting) == [local_earlier, local_later]
+    assert list(sched.async_kv_waiting) == [fresh_miss, healthy_async]
+
+    out = sched.schedule()
+    assert list(sched.waiting) == [local_earlier, fresh_miss, local_later]
+    assert list(sched.async_kv_waiting) == []
+    assert healthy_async.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+    # Cleanup.
+    sched.update_from_output(
+        out,
+        create_model_runner_output(
+            [local_running], finished_recving={healthy_async.request_id}
+        ),
+    )
+    sched.finish_requests(
+        [
+            local_running.request_id,
+            local_earlier.request_id,
+            fresh_miss.request_id,
+            local_later.request_id,
+            healthy_async.request_id,
+        ],
+        RequestStatus.FINISHED_ABORTED,
+    )
+    sched.schedule()
+    assert_scheduler_empty(sched)
+
+
+@pytest.mark.parametrize("enable_tally", [False, True])
+def test_fresh_local_miss_tail_append_fast_path_avoids_waiting_scan(
+    monkeypatch, enable_tally
+):
+    """When a fresh local miss demoted under loads_only is the latest arrival,
+    _insert_by_arrival_time takes the O(1) tail-append fast path
+    without iterating or rebuilding `self.waiting` (for both FCFSRequestQueue
+    and TalliedRequestQueue)."""
+    cfg = create_vllm_config(max_num_seqs=1, max_num_batched_tokens=64, block_size=16)
+    cfg.cache_config.enable_prefix_caching = False
+    cfg.scheduler_config.max_num_inflight_kv_loads = 1
+    cfg.observability_config.enable_logging_iteration_details = enable_tally
+    sched = create_scheduler(cfg, num_blocks=10)
+    expected_queue_cls = TalliedRequestQueue if enable_tally else FCFSRequestQueue
+    assert isinstance(sched.waiting, expected_queue_cls)
+
+    local_running = create_request(1, num_tokens=16)
+    local_1 = create_request(2, num_tokens=16)
+    local_2 = create_request(3, num_tokens=16)
+    fresh_miss = create_request(4, num_tokens=32)
+    healthy_async = create_request(
+        5, num_tokens=32, do_remote_prefill=True, num_remote_blocks=2
+    )
+
+    monkeypatch.setattr(
+        sched.connector,
+        "may_load_async",
+        lambda req: req in (fresh_miss, healthy_async),
+    )
+
+    # Step 1: local_running fills the sole running slot.
+    sched.add_request(local_running)
+    out = sched.schedule()
+    assert sched.running == [local_running]
+    sched.update_from_output(out, create_model_runner_output([local_running]))
+
+    # Step 2: fresh_miss arrives after all local requests in `waiting`.
+    local_1.arrival_time = 1.0
+    local_2.arrival_time = 2.0
+    fresh_miss.arrival_time = 3.0
+    healthy_async.arrival_time = 4.0
+    sched.add_request(local_1)
+    sched.add_request(local_2)
+    sched.add_request(fresh_miss)
+    sched.add_request(healthy_async)
+
+    iter_calls = 0
+    remove_calls = 0
+    queue_cls = type(sched.waiting)
+    orig_iter = queue_cls.__iter__
+    orig_remove = queue_cls.remove_requests
+
+    def counting_iter(self):
+        nonlocal iter_calls
+        if self is sched.waiting:
+            iter_calls += 1
+        return orig_iter(self)
+
+    def counting_remove(self, requests):
+        nonlocal remove_calls
+        if self is sched.waiting:
+            remove_calls += 1
+        return orig_remove(self, requests)
+
+    monkeypatch.setattr(queue_cls, "__iter__", counting_iter)
+    monkeypatch.setattr(queue_cls, "remove_requests", counting_remove)
+
+    out = sched.schedule()
+    assert iter_calls == 0
+    assert remove_calls == 0
+    assert healthy_async.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+    monkeypatch.setattr(queue_cls, "__iter__", orig_iter)
+    monkeypatch.setattr(queue_cls, "remove_requests", orig_remove)
+    assert list(sched.waiting) == [local_1, local_2, fresh_miss]
+    assert list(sched.async_kv_waiting) == []
+    if enable_tally:
+        assert sched.queued_workload_tally is not None
+        summary = sched.queued_workload_tally.summary()
+        assert summary.num_prefill_requests == 3
+        assert summary.num_decode_requests == 1
+
+    # Cleanup.
+    sched.update_from_output(
+        out,
+        create_model_runner_output(
+            [local_running], finished_recving={healthy_async.request_id}
+        ),
+    )
+    sched.finish_requests(
+        [
+            local_running.request_id,
+            local_1.request_id,
+            local_2.request_id,
+            fresh_miss.request_id,
+            healthy_async.request_id,
+        ],
+        RequestStatus.FINISHED_ABORTED,
+    )
+    sched.schedule()
+    assert_scheduler_empty(sched)
+
+
+def test_fresh_local_miss_out_of_order_stays_behind_preempted_in_waiting(monkeypatch):
+    """Under FCFS + loads_only, out-of-order fresh misses stay behind any
+    preempted request already in `waiting` while merging in arrival_time order
+    among fresh requests, and take the O(1) tail fast path when `waiting` holds
+    only preempted requests."""
+    cfg = create_vllm_config(max_num_seqs=2, max_num_batched_tokens=64, block_size=16)
+    cfg.cache_config.enable_prefix_caching = False
+    cfg.scheduler_config.max_num_inflight_kv_loads = 1
+    sched = create_scheduler(cfg, num_blocks=12)
+
+    local_running = create_request(1, num_tokens=16)
+    preempted_in_waiting = create_request(2, num_tokens=16)
+    local_fill = create_request(3, num_tokens=16)
+    local_earlier = create_request(4, num_tokens=16)
+    local_later = create_request(5, num_tokens=16)
+    fresh_miss_mid = create_request(6, num_tokens=32)
+    fresh_miss_early = create_request(7, num_tokens=32)
+    healthy_async = create_request(
+        8, num_tokens=32, do_remote_prefill=True, num_remote_blocks=2
+    )
+
+    monkeypatch.setattr(
+        sched.connector,
+        "may_load_async",
+        lambda req: req in (fresh_miss_mid, fresh_miss_early, healthy_async),
+    )
+
+    # Step 1: local_running and preempted_in_waiting run (filling max_num_seqs=2).
+    preempted_in_waiting.arrival_time = 10.0
+    sched.add_request(local_running)
+    sched.add_request(preempted_in_waiting)
+    out = sched.schedule()
+    assert sched.running == [local_running, preempted_in_waiting]
+    sched.update_from_output(
+        out, create_model_runner_output([local_running, preempted_in_waiting])
+    )
+
+    # Step 2: preempted_in_waiting (arrival_time=10.0) is preempted to the front
+    # of `waiting`; local_fill fills the freed slot in step 2; then under
+    # loads_only, fresh_miss_mid (t=3.0) and fresh_miss_early (t=0.5) are both
+    # demoted from `async_kv_waiting` while `waiting` has
+    # [preempted_in_waiting(t=10.0), local_earlier(t=1.0), local_later(t=5.0)].
+    sched.running.remove(preempted_in_waiting)
+    sched._preempt_request(preempted_in_waiting, timestamp=0.0)
+
+    local_fill.arrival_time = 0.1
+    local_earlier.arrival_time = 1.0
+    fresh_miss_early.arrival_time = 0.5
+    fresh_miss_mid.arrival_time = 3.0
+    local_later.arrival_time = 5.0
+    healthy_async.arrival_time = 6.0
+
+    # Fill the second running slot first so step 3 starts in loads_only with
+    # preempted_in_waiting still at the front of `waiting`.
+    sched.add_request(local_fill)
+    sched.waiting.remove_request(local_fill)
+    sched.waiting.prepend_request(local_fill)
+    out = sched.schedule()
+    assert sched.running == [local_running, local_fill]
+    assert list(sched.waiting) == [preempted_in_waiting]
+    sched.update_from_output(
+        out, create_model_runner_output([local_running, local_fill])
+    )
+
+    # Sub-check A: `waiting` has ONLY [preempted_in_waiting(t=10.0)]. Demoting
+    # fresh_miss_early(t=0.5) takes the O(1) fast path without scanning
+    # `waiting` and places it behind preempted_in_waiting.
+    sched.add_request(fresh_miss_early)
+    iter_calls = 0
+    queue_cls = type(sched.waiting)
+    orig_iter = queue_cls.__iter__
+
+    def counting_iter(self):
+        nonlocal iter_calls
+        if self is sched.waiting:
+            iter_calls += 1
+        return orig_iter(self)
+
+    monkeypatch.setattr(queue_cls, "__iter__", counting_iter)
+    out = sched.schedule()
+    assert iter_calls == 0
+    monkeypatch.setattr(queue_cls, "__iter__", orig_iter)
+    assert list(sched.waiting) == [preempted_in_waiting, fresh_miss_early]
+    sched.update_from_output(
+        out, create_model_runner_output([local_running, local_fill])
+    )
+
+    # Move fresh_miss_early back to async_kv_waiting to test multi-miss
+    # out-of-order merge with preempted + local_earlier + local_later.
+    sched.waiting.remove_request(fresh_miss_early)
+    sched.add_request(local_earlier)
+    sched.add_request(local_later)
+    sched.add_request(fresh_miss_mid)
+    sched.async_kv_waiting.add_request(fresh_miss_early)
+    sched.add_request(healthy_async)
+    assert list(sched.waiting) == [preempted_in_waiting, local_earlier, local_later]
+    assert list(sched.async_kv_waiting) == [
+        fresh_miss_mid,
+        fresh_miss_early,
+        healthy_async,
+    ]
+
+    # Step 4 (loads_only): both misses demote in one step; preempted_in_waiting
+    # stays first, followed by fresh requests in arrival_time order, and
+    # healthy_async starts immediately.
+    out = sched.schedule()
+    assert list(sched.waiting) == [
+        preempted_in_waiting,
+        fresh_miss_early,
+        local_earlier,
+        fresh_miss_mid,
+        local_later,
+    ]
+    assert list(sched.async_kv_waiting) == []
+    assert healthy_async.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+    # Cleanup.
+    sched.update_from_output(
+        out,
+        create_model_runner_output(
+            [local_running, local_fill], finished_recving={healthy_async.request_id}
+        ),
+    )
+    sched.finish_requests(
+        [
+            local_running.request_id,
+            preempted_in_waiting.request_id,
+            local_fill.request_id,
+            local_earlier.request_id,
+            local_later.request_id,
+            fresh_miss_mid.request_id,
+            fresh_miss_early.request_id,
+            healthy_async.request_id,
+        ],
+        RequestStatus.FINISHED_ABORTED,
+    )
+    sched.schedule()
+    assert_scheduler_empty(sched)
+
+
+def test_fresh_local_miss_with_cache_aware_window(monkeypatch):
+    """With cache_aware_window > 0, demoting fresh misses preserves both the
+    cache-aware front order and FCFS relative to earlier arrivals behind a
+    promoted cached request."""
+    cfg = create_vllm_config(max_num_seqs=1, max_num_batched_tokens=64, block_size=16)
+    cfg.cache_config.enable_prefix_caching = True
+    cfg.scheduler_config.max_num_inflight_kv_loads = 1
+    cfg.scheduler_config.cache_aware_admission_window = 4
+    cfg.scheduler_config.cache_aware_admission_threshold = 0.0
+    sched = create_scheduler(cfg, num_blocks=16)
+    assert sched.cache_aware_window == 4
+
+    local_running = create_request(1, num_tokens=16)
+    local_old = create_request(2, num_tokens=16)
+    local_mid = create_request(3, num_tokens=16)
+    local_cached = create_request(4, num_tokens=16)
+    local_late = create_request(5, num_tokens=16)
+    fresh_miss_latest = create_request(6, num_tokens=32)
+    fresh_miss_mid = create_request(7, num_tokens=32)
+    healthy_async = create_request(
+        8, num_tokens=32, do_remote_prefill=True, num_remote_blocks=2
+    )
+
+    monkeypatch.setattr(
+        sched.connector,
+        "may_load_async",
+        lambda req: req in (fresh_miss_latest, fresh_miss_mid, healthy_async),
+    )
+    monkeypatch.setattr(
+        sched.kv_cache_manager,
+        "get_num_cached_tokens",
+        lambda req: 16 if req is local_cached else 0,
+    )
+
+    # Step 1: fill the sole running slot.
+    sched.add_request(local_running)
+    out = sched.schedule()
+    assert sched.running == [local_running]
+    sched.update_from_output(out, create_model_runner_output([local_running]))
+
+    local_old.arrival_time = 1.0
+    local_mid.arrival_time = 2.0
+    local_cached.arrival_time = 10.0
+    local_late.arrival_time = 12.0
+    fresh_miss_latest.arrival_time = 15.0
+    fresh_miss_mid.arrival_time = 5.0
+    healthy_async.arrival_time = 16.0
+
+    sched.add_request(local_old)
+    sched.add_request(local_mid)
+    sched.add_request(local_cached)
+    sched.add_request(local_late)
+    sched.add_request(fresh_miss_latest)
+
+    # Step 2 (loads_only): _reorder_waiting_by_cached_prefix promotes
+    # local_cached to the front of the window, then fresh_miss_latest (t=15.0)
+    # appends at the tail without rebuilding `waiting` during insertion.
+    out = sched.schedule()
+    assert list(sched.waiting) == [
+        local_cached,
+        local_old,
+        local_mid,
+        local_late,
+        fresh_miss_latest,
+    ]
+    sched.update_from_output(out, create_model_runner_output([local_running]))
+
+    # Step 3 (loads_only): fresh_miss_mid (t=5.0) must land after local_mid
+    # (t=2.0) and before local_late (t=12.0) — NOT ahead of local_cached /
+    # local_old / local_mid — while healthy_async starts immediately.
+    sched.add_request(fresh_miss_mid)
+    sched.add_request(healthy_async)
+    out = sched.schedule()
+    assert list(sched.waiting) == [
+        local_cached,
+        local_old,
+        local_mid,
+        fresh_miss_mid,
+        local_late,
+        fresh_miss_latest,
+    ]
+    assert list(sched.async_kv_waiting) == []
+    assert healthy_async.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+    # Cleanup.
+    sched.update_from_output(
+        out,
+        create_model_runner_output(
+            [local_running], finished_recving={healthy_async.request_id}
+        ),
+    )
+    sched.finish_requests(
+        [
+            local_running.request_id,
+            local_old.request_id,
+            local_mid.request_id,
+            local_cached.request_id,
+            local_late.request_id,
+            fresh_miss_latest.request_id,
+            fresh_miss_mid.request_id,
+            healthy_async.request_id,
+        ],
+        RequestStatus.FINISHED_ABORTED,
+    )
+    sched.schedule()
+    assert_scheduler_empty(sched)
+
+
+def test_throttled_preempted_waiting_request_keeps_front_position_in_async_kv_waiting(
+    monkeypatch,
+):
+    """When the async KV load cap is full and a preempted request sits in
+    `waiting` (may_load_async=False) whose lookup comes back async, moving it
+    to `async_kv_waiting` must keep its front-of-queue priority (and FIFO order
+    among multiple preempted requests) ahead of existing requests in
+    `async_kv_waiting`, while fresh requests merge by arrival_time."""
+    cfg = create_vllm_config(max_num_seqs=4, max_num_batched_tokens=128, block_size=16)
+    cfg.cache_config.enable_prefix_caching = False
+    cfg.scheduler_config.max_num_inflight_kv_loads = 1
+    sched = create_scheduler(cfg, num_blocks=32)
+
+    holder = create_request(
+        1, num_tokens=32, do_remote_prefill=True, num_remote_blocks=2
+    )
+    p1 = create_request(2, num_tokens=32, do_remote_prefill=True, num_remote_blocks=2)
+    p2 = create_request(3, num_tokens=32, do_remote_prefill=True, num_remote_blocks=2)
+    existing_async_early = create_request(
+        4, num_tokens=32, do_remote_prefill=True, num_remote_blocks=2
+    )
+    fresh_from_waiting = create_request(
+        5, num_tokens=32, do_remote_prefill=True, num_remote_blocks=2
+    )
+    existing_async_late = create_request(
+        6, num_tokens=32, do_remote_prefill=True, num_remote_blocks=2
+    )
+    local_req = create_request(7, num_tokens=16)
+
+    monkeypatch.setattr(
+        sched.connector,
+        "may_load_async",
+        lambda req: req in (holder, existing_async_early, existing_async_late),
+    )
+
+    orig_lookup = sched.connector.get_num_new_matched_tokens
+    allow_p_async = False
+
+    def lookup(req, num_computed_tokens):
+        if req in (p1, p2) and not allow_p_async:
+            return 0, False
+        return orig_lookup(req, num_computed_tokens)
+
+    monkeypatch.setattr(sched.connector, "get_num_new_matched_tokens", lookup)
+
+    # Step 1: p1 and p2 run locally, while holder fills max_num_inflight_kv_loads=1.
+    holder.arrival_time = 0.1
+    p1.arrival_time = 10.0
+    p2.arrival_time = 11.0
+    sched.add_request(holder)
+    sched.add_request(p1)
+    sched.add_request(p2)
+    out = sched.schedule()
+    assert holder.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert sched.running == [p1, p2]
+    sched.update_from_output(out, create_model_runner_output([p1, p2]))
+
+    # Step 2: preempt p2 then p1 -> waiting=[p1, p2] (may_load_async=False).
+    # Queue existing_async_early (t=1) and existing_async_late (t=5) in
+    # async_kv_waiting, and fresh_from_waiting (t=3, may_load_async=False) +
+    # local_req (t=6) behind [p1, p2] in waiting.
+    p1.kv_transfer_params["do_remote_prefill"] = True
+    p2.kv_transfer_params["do_remote_prefill"] = True
+    sched.running.remove(p2)
+    sched._preempt_request(p2, timestamp=0.0)
+    sched.running.remove(p1)
+    sched._preempt_request(p1, timestamp=0.0)
+
+    existing_async_early.arrival_time = 1.0
+    fresh_from_waiting.arrival_time = 3.0
+    existing_async_late.arrival_time = 5.0
+    local_req.arrival_time = 6.0
+    sched.add_request(existing_async_early)
+    sched.add_request(fresh_from_waiting)
+    sched.add_request(existing_async_late)
+    sched.add_request(local_req)
+
+    assert list(sched.waiting) == [p1, p2, fresh_from_waiting, local_req]
+    assert list(sched.async_kv_waiting) == [existing_async_early, existing_async_late]
+
+    # Now p1 and p2 return async hits while the in-flight cap is still full.
+    # Both preempted requests must land at the front of async_kv_waiting in
+    # [p1, p2] order, fresh_from_waiting (t=3) must land between
+    # existing_async_early (t=1) and existing_async_late (t=5), and local_req
+    # must admit without being starved.
+    allow_p_async = True
+    out = sched.schedule()
+    assert sched.running == [local_req]
+    assert list(sched.waiting) == []
+    assert list(sched.async_kv_waiting) == [
+        p1,
+        p2,
+        existing_async_early,
+        fresh_from_waiting,
+        existing_async_late,
+    ]
+
+    # Step 3: holder finishes its transfer and enters `running`, freeing the
+    # in-flight slot -> p1 (preempted) must start its async KV load first,
+    # ahead of existing_async_early.
+    sched.update_from_output(
+        out,
+        create_model_runner_output([local_req], finished_recving={holder.request_id}),
+    )
+    out = sched.schedule()
+    assert holder in sched.running
+    assert p1.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert list(sched.async_kv_waiting) == [
+        p2,
+        existing_async_early,
+        fresh_from_waiting,
+        existing_async_late,
+    ]
+
+    # Cleanup.
+    sched.update_from_output(
+        out,
+        create_model_runner_output(
+            [local_req, holder], finished_recving={p1.request_id}
+        ),
+    )
+    sched.finish_requests(
+        [
+            holder.request_id,
+            p1.request_id,
+            p2.request_id,
+            existing_async_early.request_id,
+            fresh_from_waiting.request_id,
+            existing_async_late.request_id,
+            local_req.request_id,
+        ],
+        RequestStatus.FINISHED_ABORTED,
+    )
+    sched.schedule()
+    assert_scheduler_empty(sched)
 
 
 def test_basic_lifecycle():

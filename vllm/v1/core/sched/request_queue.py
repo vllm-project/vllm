@@ -36,6 +36,14 @@ class RequestQueue(ABC):
         """Peek at the request at the front of the queue without removing it."""
         pass
 
+    def peek_last_request(self) -> Request:
+        """Peek at the request at the back of the queue without removing it.
+
+        Only defined for positional queues such as FCFSRequestQueue."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support peek_last_request"
+        )
+
     @abstractmethod
     def prepend_request(self, request: Request) -> None:
         """Prepend a request to the front of the queue."""
@@ -89,6 +97,12 @@ class FCFSRequestQueue(deque[Request], RequestQueue):
         if not self:
             raise IndexError("peek from an empty queue")
         return self[0]
+
+    def peek_last_request(self) -> Request:
+        """Peek at the last request in the queue without removing it."""
+        if not self:
+            raise IndexError("peek from an empty queue")
+        return self[-1]
 
     def prepend_request(self, request: Request) -> None:
         """Prepend a request to the front of the queue."""
@@ -216,6 +230,9 @@ class TalliedRequestQueue(RequestQueue):
 
     def peek_request(self) -> Request:
         return self._queue.peek_request()
+
+    def peek_last_request(self) -> Request:
+        return self._queue.peek_last_request()
 
     def prepend_request(self, request: Request) -> None:
         self._queue.prepend_request(request)

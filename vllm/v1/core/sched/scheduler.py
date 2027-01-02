@@ -1190,8 +1190,12 @@ class Scheduler(SchedulerInterface):
                 self._reorder_waiting_by_cached_prefix()
 
             step_skipped_waiting: deque[Request] = deque()
+            step_demoted_preempted: deque[Request] = deque()
+            step_demoted_fresh: list[Request] = []
             step_skipped_kv_holding: deque[Request] = deque()
             step_skipped_async_kv: deque[Request] = deque()
+            step_throttled_preempted_async_kv: deque[Request] = deque()
+            step_throttled_fresh_async_kv: list[Request] = []
             # Async loads started this step: newer than any block-holder.
             step_started_kv_loads: list[Request] = []
 
@@ -1256,7 +1260,9 @@ class Scheduler(SchedulerInterface):
                 ):
                     # Its async KV load failed with no valid prefix, so
                     # _update_waiting_for_remote_kv freed its blocks.
-                    self.waiting.prepend_request(request_queue.pop_request())
+                    self._waiting_queue_for(request).prepend_request(
+                        request_queue.pop_request()
+                    )
                     continue
 
                 if request.num_stale_output_tokens and not request.drop_stale_output:
@@ -1479,18 +1485,49 @@ class Scheduler(SchedulerInterface):
                 # has arrived (_update_waiting_for_remote_kv).
                 num_replay_tokens = 0
 
-                if (
-                    load_kv_async
-                    and (
-                        num_async_kv_loads >= max_async_kv_loads
-                        or not self._admits_inflight_kv_load()
-                    )
-                ) or (loads_only and not load_kv_async):
-                    # Past an async KV load limit, or needs a running slot while none
-                    # is free. It waits at the head of its queue; others may admit.
+                if load_kv_async and (
+                    num_async_kv_loads >= max_async_kv_loads
+                    or not self._admits_inflight_kv_load()
+                ):
+                    # Past an async KV load limit. Stop taking from
+                    # async_kv_waiting; if this request came from `waiting`
+                    # (e.g. a connector whose may_load_async returned False),
+                    # move it to async_kv_waiting so later steps stop at its
+                    # head instead of re-probing every throttled request,
+                    # while local requests behind it can still admit. Preempted
+                    # requests keep front-of-queue priority under FCFS; fresh
+                    # FCFS requests keep arrival_time order in async_kv_waiting.
+                    take_async_kv = False
+                    if request_queue is self.waiting:
+                        self.deferred_waiting.discard(request)
+                        popped = request_queue.pop_request()
+                        if popped.num_preemptions > 0:
+                            step_throttled_preempted_async_kv.appendleft(popped)
+                        elif self.policy == SchedulingPolicy.PRIORITY:
+                            self.async_kv_waiting.add_request(popped)
+                        else:
+                            step_throttled_fresh_async_kv.append(popped)
+                    elif request_queue is not self.async_kv_waiting:
+                        skip_request(request_queue)
+                    continue
+
+                if loads_only and not load_kv_async:
+                    # Needs a running slot while none is free.
                     if request_queue is not self.async_kv_waiting:
                         break
-                    take_async_kv = False
+                    # Confirmed local execution (no async KV load): move it back
+                    # to `waiting` so healthy async loads behind it are not
+                    # head-of-line blocked under loads_only. Preempted requests
+                    # keep front-of-queue priority under FCFS; fresh FCFS misses
+                    # keep arrival_time order in `waiting`.
+                    self.deferred_waiting.discard(request)
+                    popped = request_queue.pop_request()
+                    if popped.num_preemptions > 0:
+                        step_demoted_preempted.appendleft(popped)
+                    elif self.policy == SchedulingPolicy.PRIORITY:
+                        self.waiting.add_request(popped)
+                    else:
+                        step_demoted_fresh.append(popped)
                     continue
 
                 if load_kv_async:
@@ -1872,8 +1909,20 @@ class Scheduler(SchedulerInterface):
                 self.kv_holding_waiting.prepend_requests(step_skipped_kv_holding)
             for request in step_started_kv_loads:
                 self.kv_holding_waiting.add_request(request)
+            if step_demoted_fresh:
+                self._insert_by_arrival_time(self.waiting, step_demoted_fresh)
+            if step_demoted_preempted:
+                self.waiting.prepend_requests(step_demoted_preempted)
             if step_skipped_waiting:
                 self.waiting.prepend_requests(step_skipped_waiting)
+            if step_throttled_fresh_async_kv:
+                self._insert_by_arrival_time(
+                    self.async_kv_waiting, step_throttled_fresh_async_kv
+                )
+            if step_throttled_preempted_async_kv:
+                self.async_kv_waiting.prepend_requests(
+                    step_throttled_preempted_async_kv
+                )
             if step_skipped_async_kv:
                 self.async_kv_waiting.prepend_requests(step_skipped_async_kv)
 
@@ -2151,8 +2200,9 @@ class Scheduler(SchedulerInterface):
             self._num_preempted_reqs += 1
             request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
 
-        # Put the request back to the waiting queue.
-        self.waiting.prepend_request(request)
+        # Put the request back to its waiting queue so a throttled async KV
+        # load does not block local waiting requests.
+        self._waiting_queue_for(request).prepend_request(request)
         self.reset_preempted_req_ids.add(request.request_id)
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
@@ -3278,22 +3328,70 @@ class Scheduler(SchedulerInterface):
         if self.queued_workload_tally is not None:
             self.queued_workload_tally.refresh(request)
 
-    def _enqueue_waiting_request(self, request: Request) -> None:
-        if self._is_blocked_waiting_status(request.status):
-            self.deferred_waiting.add(request)
-        if self._holds_kv_blocks(request):
-            self.kv_holding_waiting.add_request(request)
-        elif (
+    def _waiting_queue_for(self, request: Request) -> RequestQueue:
+        if (
             self.connector is not None
+            and not request.skip_reading_external_kv
             and (
                 self.scheduler_config.max_num_inflight_kv_loads
                 or self.scheduler_config.max_async_kv_loads_per_step
             )
             and self.connector.may_load_async(request)
         ):
-            self.async_kv_waiting.add_request(request)
+            return self.async_kv_waiting
+        return self.waiting
+
+    @staticmethod
+    def _insert_by_arrival_time(queue: RequestQueue, requests: list[Request]) -> None:
+        """Insert fresh FCFS requests into `queue` in arrival_time order,
+        behind any preempted requests."""
+        if not requests:
+            return
+        ordered = (
+            requests
+            if len(requests) == 1
+            else sorted(requests, key=lambda r: r.arrival_time)
+        )
+        if not queue:
+            for request in ordered:
+                queue.add_request(request)
+            return
+
+        # Fast path: O(1) tail check avoids copying or scanning `queue`.
+        # A fresh request must stay behind any preempted request at the tail and
+        # behind any fresh tail whose arrival_time is <= the earliest inserted
+        # request (even if `cache_aware_window` reordered earlier requests).
+        tail = queue.peek_last_request()
+        if tail.num_preemptions > 0 or tail.arrival_time <= ordered[0].arrival_time:
+            for request in ordered:
+                queue.add_request(request)
+            return
+
+        existing = list(queue)
+        rev_merged: list[Request] = []
+        pending = list(ordered)
+        for queued in reversed(existing):
+            if queued.num_preemptions > 0:
+                while pending:
+                    rev_merged.append(pending.pop())
+            else:
+                while pending and pending[-1].arrival_time >= queued.arrival_time:
+                    rev_merged.append(pending.pop())
+            rev_merged.append(queued)
+        while pending:
+            rev_merged.append(pending.pop())
+
+        queue.remove_requests(existing)
+        for request in reversed(rev_merged):
+            queue.add_request(request)
+
+    def _enqueue_waiting_request(self, request: Request) -> None:
+        if self._is_blocked_waiting_status(request.status):
+            self.deferred_waiting.add(request)
+        if self._holds_kv_blocks(request):
+            self.kv_holding_waiting.add_request(request)
         else:
-            self.waiting.add_request(request)
+            self._waiting_queue_for(request).add_request(request)
 
     def _reorder_waiting_by_cached_prefix(self) -> None:
         """Move waiting requests with a cached prefix to the front of the window.
