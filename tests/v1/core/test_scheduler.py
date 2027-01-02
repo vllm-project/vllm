@@ -4089,6 +4089,38 @@ def test_spec_decode_padding_resumed_request_without_running_requests():
     assert out.scheduled_spec_decode_tokens[resumed.request_id] == [-1] * num_spec
 
 
+@pytest.mark.parametrize("budget", [4, 7])
+def test_spec_decode_padding_accounts_for_draft_slots(budget):
+    """Defer padding only if it can fit in an otherwise empty step."""
+    model = "facebook/opt-125m"
+    scheduler = create_scheduler(
+        max_num_seqs=2,
+        max_num_batched_tokens=budget,
+        speculative_config=SpeculativeConfig(
+            method="draft_model",
+            model=model,
+            num_speculative_tokens=3,
+            target_model_config=ModelConfig(model=model),
+            target_parallel_config=ParallelConfig(),
+        ),
+        use_kv_connector=mock_kv(matched_tokens=16, is_async=False),
+    )
+    first, second = create_requests(num_requests=2, num_tokens=17, max_tokens=1)
+    scheduler.add_request(first)
+    scheduler.add_request(second)
+
+    out = scheduler.schedule()
+    # Each request needs one extra input slot for the draft model.
+    if budget == 4:
+        assert out.num_scheduled_tokens == {first.request_id: 1, second.request_id: 1}
+        assert not out.scheduled_spec_decode_tokens
+    else:
+        assert out.num_scheduled_tokens == {first.request_id: 4}
+        _model_output(scheduler, out, [[100]])
+        out = scheduler.schedule()
+        assert out.num_scheduled_tokens == {second.request_id: 4}
+
+
 def test_spec_decode_padding_skipped_for_diffusion():
     """Diffusion spec tokens are the fixed-size denoising canvas, not
     rejectable drafts: a first-decode-step request must keep its 1-token span

@@ -1536,11 +1536,16 @@ class Scheduler(SchedulerInterface):
                             + self.num_sampled_tokens_per_step
                             <= self.max_model_len
                         ):
-                            if padded_num_tokens > request_token_budget:
-                                # Prefer to not schedule than schedule un-padded.
+                            if padded_num_tokens <= request_token_budget:
+                                num_new_tokens = padded_num_tokens
+                                pad_spec_decode = True
+                            elif padded_num_tokens <= min(
+                                self.max_num_scheduled_tokens,
+                                self.scheduler_config.max_num_batched_tokens
+                                - draft_slots,
+                            ):
+                                # Only defer if padding can fit in an empty step.
                                 break
-                            num_new_tokens = padded_num_tokens
-                            pad_spec_decode = True
 
                     if 0 < long_prefill_token_threshold < num_new_tokens:
                         num_new_tokens = long_prefill_token_threshold
