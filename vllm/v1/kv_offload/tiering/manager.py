@@ -1160,8 +1160,8 @@ class TieringOffloadingManager(OffloadingManager):
         probe: Callable[[int, Sequence[OffloadKey]], Sequence[LookupResult]],
         hit_result: LookupResult,
         sources: list[int | None] | None = None,
-    ) -> list[int]:
-        """Record the first eligible hit per key and return unresolved indices."""
+    ) -> None:
+        """Probe each eligible tier once for the keys still unresolved."""
         for i, tier in enumerate(self.secondary_tiers):
             if i == exclude_tier_idx or not tier.access_mode.can_read:
                 continue
@@ -1184,7 +1184,6 @@ class TieringOffloadingManager(OffloadingManager):
             unresolved = remaining
             if not unresolved:
                 break
-        return unresolved
 
     @override
     def commit_hits(
@@ -1263,7 +1262,7 @@ class TieringOffloadingManager(OffloadingManager):
         to_promote: list[tuple[int, OffloadKey]] = []
         to_pin: list[OffloadKey] = []
         for key, result, source_tier in self._locate(
-            list(wanted), req_context, stop_on_miss=True
+            list(wanted), req_context, require_all=True
         ):
             if result is LookupResult.HIT:
                 if key not in state.commit_pins:
@@ -1661,38 +1660,31 @@ class TieringOffloadingManager(OffloadingManager):
         exclude_tier_idx: int | None = None,
         *,
         promote: bool = True,
-        stop_on_miss: bool = False,
+        require_all: bool = False,
     ) -> Iterable[tuple[OffloadKey, LookupResult, int | None]]:
-        """Batch the primary lookup. Only commits can stop secondary probes early."""
+        """Locate keys in batches. Commits need every key, claims can be partial."""
         if not keys:
             return zip((), (), ())
         results = self._lookup_primary(keys, req_context)
         sources: list[int | None] = [None] * len(keys)
         if promote and LookupResult.MISS in results:
-            misses = (
-                idx for idx, result in enumerate(results) if result is LookupResult.MISS
-            )
-
-            def probe(i: int, batch: Sequence[OffloadKey]) -> Sequence[LookupResult]:
-                return self.secondary_tiers[i].lookup(batch, req_context)
-
-            # A commit stops at the first unavailable key. Claims need every result.
-            batches = ([idx] for idx in misses) if stop_on_miss else (list(misses),)
-            for batch in batches:
-                if stop_on_miss and self._promotion_cannot_hit(keys[batch[0]]):
-                    break
-                remaining = self._lookup_secondary(
+            misses = [i for i, r in enumerate(results) if r is LookupResult.MISS]
+            # One invalidated key rules out the whole commit before any probes.
+            if not (
+                require_all and any(self._promotion_cannot_hit(keys[i]) for i in misses)
+            ):
+                self._lookup_secondary(
                     keys,
                     req_context,
                     exclude_tier_idx,
-                    batch,
+                    misses,
                     results,
-                    probe=probe,
+                    probe=lambda i, batch: self.secondary_tiers[i].lookup(
+                        batch, req_context
+                    ),
                     hit_result=LookupResult.HIT_PENDING,
                     sources=sources,
                 )
-                if remaining:
-                    break
         return zip(keys, results, sources, strict=True)
 
     def _flush_pending_promotions(

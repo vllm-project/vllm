@@ -527,7 +527,7 @@ def recording_tiers(manager_lock, request):
 
 
 @pytest.mark.parametrize("answer", [LookupResult.MISS, LookupResult.RETRY])
-def test_commit_stops_at_unavailable_first_key(recording_tiers, answer):
+def test_commit_batches_past_unavailable_first_key(recording_tiers, answer):
     manager, primary, first, second, peer = recording_tiers
     keys = to_keys([1, 2])
     a, b = keys
@@ -536,7 +536,8 @@ def test_commit_stops_at_unavailable_first_key(recording_tiers, answer):
 
     assert manager.commit_hits(keys, positions_for(keys), _CTX) is None
     assert primary.batches == [keys]
-    assert first.batches == second.batches == peer.batches == [[a]]
+    assert first.batches == [keys]
+    assert second.batches == peer.batches == [[a]]
 
 
 def test_commit_continues_past_inflight_first_key(recording_tiers):
@@ -605,15 +606,17 @@ def test_commit_uses_first_secondary_hit_for_each_key(recording_tiers):
         c: CacheHitSource.DISK,
     }
     assert primary.batches == [[a, b, c]]
-    assert first.batches == [[a], [b], [c]]
-    assert second.batches == [[a], [c]]
+    assert first.batches == [[a, b, c]]
+    assert second.batches == [[a, c]]
     assert not peer.batches
 
 
 @pytest.mark.parametrize("recording_tiers", [10], indirect=True)
 @pytest.mark.parametrize("answer", [LookupResult.MISS, LookupResult.RETRY])
 @pytest.mark.parametrize("missing", [1, 2])
-def test_commit_stops_at_first_unavailable_key(recording_tiers, answer, missing):
+def test_commit_rejects_whole_batch_on_unavailable_key(
+    recording_tiers, answer, missing
+):
     manager, primary, first, second, peer = recording_tiers
     keys = to_keys(range(10))
     manager.on_new_request(_CTX)
@@ -626,12 +629,12 @@ def test_commit_stops_at_first_unavailable_key(recording_tiers, answer, missing)
 
     assert manager.commit_hits(keys, positions_for(keys), _CTX) is None
     assert primary.batches == [keys]
-    assert first.batches == [[key] for key in misses[: missing + 1]]
+    assert first.batches == [misses]
     assert second.batches == peer.batches == [[misses[missing]]]
 
-    # A refused commit must not leave earlier hits queued for promotion.
+    # A refused commit must not promote hits on either side of a miss.
     first.answers.clear()
-    assert manager.lookup(misses[:missing], _CTX) == [LookupResult.MISS] * missing
+    assert manager.lookup(misses, _CTX) == [LookupResult.MISS] * len(misses)
 
 
 @pytest.mark.parametrize("recording_tiers", [130], indirect=True)
@@ -646,7 +649,7 @@ def test_commit_probes_primary_once_for_secondary_hits(recording_tiers):
     assert plan is not None and not plan.readable
     assert list(plan.sources) == keys
     assert primary.batches == [keys]
-    assert first.batches == [[key] for key in keys]
+    assert first.batches == [keys]
 
 
 def test_commit_batches_residents_once(recording_tiers):
@@ -803,7 +806,7 @@ def test_discovery_and_rechecks_share_tier_order_without_double_counting(
     assert manager.lookup([a, b], _CTX) == [LookupResult.HIT_PENDING] * 2
     assert manager.commit_hits([a, b], [16, 32], _CTX) is not None
 
-    assert first.batches == [[a, b], [a], [b]]
+    assert first.batches == [[a, b], [a, b]]
     assert second.batches == [[a], [a]]
     assert not peer.batches
     stats = manager.get_stats()
@@ -6009,7 +6012,7 @@ def test_invalidated_primary_chunk_not_treated_as_pending_promotion():
 
 
 def test_commit_hits_skips_secondary_lookup_for_invalidated_primary_chunk(monkeypatch):
-    """commit_hits stops before probing secondary tiers for an invalidated key."""
+    """An invalidated key anywhere in the batch rules out the entire commit."""
     mgr, sec = _make_hint_tiering(2)
     trigger = StoreTrigger.ON_COMPUTE
     k1, k2 = to_keys([1, 2])
@@ -6033,6 +6036,7 @@ def test_commit_hits_skips_secondary_lookup_for_invalidated_primary_chunk(monkey
     other = ReqContext("other")
     mgr.on_new_request(other)
     assert mgr.commit_hits([k1, k2], [16, 32], other) is None
+    assert mgr.commit_hits([k2, k1], [16, 32], other) is None
     assert probed == []
 
 
