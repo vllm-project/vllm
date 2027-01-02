@@ -3294,11 +3294,16 @@ class LookupKeyClient:
                 self.discard(req_id)
         return success
 
-    def close(self):
+    def close(self) -> None:
         for req_id in list(self._lookups):
             self.discard(req_id)
-        self.executor.shutdown(wait=False, cancel_futures=True)
-        self.socket.close(linger=0)
+        # Drain the single-worker executor before closing the non-thread-safe
+        # ZMQ REQ socket and terminating its context.
+        self.executor.shutdown(wait=True, cancel_futures=True)
+        try:
+            self.socket.close(linger=0)
+        finally:
+            self.ctx.destroy(linger=0)
 
 
 def get_zmq_rpc_path_lookup(vllm_config: VllmConfig) -> str:
