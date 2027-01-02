@@ -1572,6 +1572,8 @@ def _can_pack_output_gate(vllm_config: VllmConfig, prefix: str) -> bool:
     quant = vllm_config.quant_config
     if quant is None:
         return True
+    if quant.get_name() == "fractional_q4":
+        return current_platform.is_cuda()
     if quant.get_name() != "modelopt_mixed":
         return False
 
