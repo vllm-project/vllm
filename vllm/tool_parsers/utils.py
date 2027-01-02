@@ -656,16 +656,16 @@ def _ast_callable_dotted_name(node: ast.expr) -> str:
     return ".".join(reversed(parts))
 
 
-def handle_single_tool(call: ast.Call) -> ToolCall:
+def handle_single_tool(call: ast.Call, *, strict: bool = False) -> ToolCall:
     """Convert a single AST function call node into a ToolCall object.
 
     Accepts both bare names (`foo(...)`) and dotted attribute chains
     (`a.b.c(...)`); the resulting tool call `name` field preserves the
-    dotted form.
+    dotted form. In strict mode, require unique named arguments and finite JSON.
 
     Raises:
-        UnexpectedAstError: If the call target is neither a simple name
-            nor a chain of attribute accesses bottoming out in a name.
+        UnexpectedAstError: If the call target or arguments are unsupported.
+        ValueError: If strict mode encounters a non-finite JSON number.
 
     """
     if not isinstance(call.func, (ast.Name, ast.Attribute)):
@@ -675,14 +675,18 @@ def handle_single_tool(call: ast.Call) -> ToolCall:
         )
         raise UnexpectedAstError("Invalid tool call name")
     function_name = _ast_callable_dotted_name(call.func)
+    if strict and call.args:
+        raise UnexpectedAstError("Tool call arguments must be named")
     arguments = {}
     for keyword in call.keywords:
+        if strict and (keyword.arg is None or keyword.arg in arguments):
+            raise UnexpectedAstError("Tool call arguments must have unique names")
         arguments[keyword.arg] = get_parameter_value(keyword.value)
     return ToolCall(
         type="function",
         function=FunctionCall(
             name=function_name,
-            arguments=json.dumps(arguments, ensure_ascii=False),
+            arguments=json.dumps(arguments, ensure_ascii=False, allow_nan=not strict),
         ),
     )
 
@@ -1040,30 +1044,110 @@ def make_valid_python(text: str) -> tuple[str, str] | None:
             are detected.
 
     """
-    bracket_stack: list[str] = []
-    for index, char in enumerate(text):
-        # Inside a string literal only an unescaped matching quote is
-        # significant; brackets are literal text. Without this guard a bracket
-        # in a string argument (e.g. `cmd='grep -F "]"'`) corrupts the bracket
-        # stack and the whole tool call is rejected as mismatched.
-        if bracket_stack and bracket_stack[-1] in {"'", '"'}:
-            if char == bracket_stack[-1] and not _is_escaped(text, index):
-                bracket_stack.pop()
-            continue
-        if char in {"[", "(", "{"}:
-            bracket_stack.append(char)
-        elif char == "]":
-            if not bracket_stack or bracket_stack.pop() != "[":
-                raise UnexpectedAstError("Mismatched square brackets")
-        elif char == ")":
-            if not bracket_stack or bracket_stack.pop() != "(":
-                raise UnexpectedAstError("Mismatched parentheses")
-        elif char == "}":
-            if not bracket_stack or bracket_stack.pop() != "{":
-                raise UnexpectedAstError("Mismatched curly braces")
-        elif char in {"'", '"'}:
-            bracket_stack.append(char)
+    stack, _ = _scan_python(text)
+    result = _complete_python(text, stack)
+    return result[:2] if result is not None else None
 
+
+def parse_pythonic_stream(
+    text: str, delta_start: int
+) -> tuple[list[ToolCall], str] | None:
+    """Convert calls in order, stopping at the first malformed call."""
+    stack, separators = _scan_python(text, delta_start)
+    result = _complete_python(text, stack)
+    if result is not None:
+        _, added_text, module = result
+        parsed = getattr(module.body[0], "value", None)
+        if not isinstance(parsed, ast.List):
+            return None
+        nodes = parsed.elts
+        # Preserve normal conversion. Only recovered prefixes need strict checks.
+        if all(isinstance(node, ast.Call) for node in nodes):
+            try:
+                return [handle_single_tool(node) for node in nodes], added_text
+            except (UnexpectedAstError, TypeError, ValueError):
+                pass
+    elif separators:
+        # A syntax error may point past the first bad call. Parse disjoint
+        # comma-terminated slices so each character is retried at most once.
+        nodes = []
+        added_text = "]"
+        start = 0
+        for end in separators:
+            fragment = text[start : end + 1]
+            if start:
+                fragment = "[" + fragment
+            try:
+                part = ast.parse(fragment + "]", mode="eval").body
+            except (SyntaxError, ValueError):
+                break
+            if not isinstance(part, ast.List) or not part.elts:
+                break
+            nodes.extend(part.elts)
+            start = end + 1
+    else:
+        return None
+    calls = []
+    for node in nodes:
+        if not isinstance(node, ast.Call):
+            return calls, "]"
+        try:
+            calls.append(handle_single_tool(node, strict=True))
+        except (UnexpectedAstError, TypeError, ValueError):
+            return calls, "]"
+    return calls, added_text
+
+
+def _scan_python(
+    text: str, delta_start: int | None = None
+) -> tuple[list[str] | None, list[int]]:
+    bracket_stack: list[str] = []
+    separators: list[int] = []
+    opening = {"]": "[", ")": "(", "}": "{"}
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "#":
+            while index < len(text) and text[index] not in "\r\n":
+                index += 1
+        elif char in {"'", '"'}:
+            quote = char * 3 if text.startswith(char * 3, index) else char
+            end = text.find(quote, index + len(quote))
+            while end >= 0 and _is_escaped(text, end):
+                end = text.find(quote, end + 1)
+            if end < 0:
+                if len(quote) == 3:
+                    return None, separators
+                bracket_stack.append(char)
+                break
+            # An empty string at the end of a delta may open a triple quote.
+            if delta_start is not None and index + 2 == len(text):
+                return None, separators
+            index = end + len(quote)
+            continue
+        elif char in {"[", "(", "{"}:
+            bracket_stack.append(char)
+        elif char in opening:
+            if not bracket_stack or bracket_stack.pop() != opening[char]:
+                if not separators:
+                    raise UnexpectedAstError(f"Mismatched closing delimiter: {char}")
+                return None, separators
+        elif (
+            char == ","
+            and delta_start is not None
+            and index >= delta_start
+            and bracket_stack == ["["]
+        ):
+            separators.append(index)
+        index += 1
+    return bracket_stack, separators
+
+
+def _complete_python(
+    text: str, bracket_stack: list[str] | None
+) -> tuple[str, str, ast.Module] | None:
+    if bracket_stack is None:
+        return None
     text = text.rstrip()
     if text.endswith("=") or text.endswith(":"):
         return None
@@ -1110,7 +1194,7 @@ def make_valid_python(text: str) -> tuple[str, str] | None:
     # calling.
     try:
         module = ast.parse(candidate)
-    except SyntaxError:
+    except (SyntaxError, ValueError):
         return None
     if not module.body:
         return None
@@ -1119,7 +1203,7 @@ def make_valid_python(text: str) -> tuple[str, str] | None:
             if isinstance(node, ast.Set):
                 return None
 
-    return candidate, added_text
+    return candidate, added_text, module
 
 
 def extract_types_from_schema(schema: Any) -> list[str]:

@@ -24,7 +24,7 @@ from vllm.tool_parsers.utils import (
     UnexpectedAstError,
     compute_tool_delta,
     handle_single_tool,
-    make_valid_python,
+    parse_pythonic_stream,
 )
 
 logger = init_logger(__name__)
@@ -122,18 +122,10 @@ class PythonicToolParser(ToolParser):
             return DeltaMessage(content=delta_text)
 
         try:
-            valid_and_added_text = make_valid_python(current_text)
-            if valid_and_added_text is None:
+            result = parse_pythonic_stream(current_text, len(previous_text))
+            if result is None:
                 return None
-            valid_text, added_text = valid_and_added_text
-
-            module = ast.parse(valid_text)
-            parsed = getattr(module.body[0], "value", None)
-            if not isinstance(parsed, ast.List) or not all(
-                isinstance(e, ast.Call) for e in parsed.elts
-            ):
-                raise UnexpectedAstError("Tool output must be a list of function calls")
-            tool_calls = [handle_single_tool(e) for e in parsed.elts]
+            tool_calls, added_text = result
 
             tool_deltas = []
             for index, new_call in enumerate(tool_calls):
