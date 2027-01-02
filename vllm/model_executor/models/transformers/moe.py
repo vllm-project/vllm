@@ -322,7 +322,9 @@ class MoEMixin(MixtureOfExperts, Base):
         top_k_names = CONFIG_FIELD_ALIASES["num_experts_per_token"]
         top_k = getattr_iter(text_config, top_k_names, None)
         assert top_k is not None
-        hidden_size = text_config.hidden_size
+        # None or 0 if the experts are as wide as the model
+        latent_size = getattr(text_config, "moe_latent_size", None)
+        hidden_size = latent_size or text_config.hidden_size
         intermediate_size_names = CONFIG_FIELD_ALIASES["moe_intermediate_size"]
         intermediate_size = getattr_iter(text_config, intermediate_size_names, None)
         assert intermediate_size is not None
@@ -399,7 +401,7 @@ class MoEMixin(MixtureOfExperts, Base):
                 is_modulelist = isinstance(child_module, nn.ModuleList)
                 # Packed implementations will have experts as 3D tensors of shapes like:
                 # gate_up_proj = (num_experts, 2 * intermediate_size, hidden_size)
-                # down_proj = (num_experts, intermediate_size, hidden_size)
+                # down_proj = (num_experts, hidden_size, intermediate_size)
                 params = list(child_module.parameters())
                 is_3d = len(params) > 0 and all(p.ndim == 3 for p in params)
                 if child_name == experts_name and (is_modulelist or is_3d):
