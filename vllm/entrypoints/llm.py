@@ -426,6 +426,19 @@ class LLM(
 
         self._cached_model_inspection: str | None = None
 
+    def shutdown(self) -> None:
+        """Shut down the engine and release its resources.
+
+        Called automatically on exit when the `LLM` is used as a context manager.
+        """
+        self.llm_engine.shutdown()
+
+    def __enter__(self) -> "LLM":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.shutdown()
+
     @classmethod
     def from_engine_args(cls, engine_args: EngineArgs) -> "LLM":
         """Create an LLM instance from EngineArgs."""

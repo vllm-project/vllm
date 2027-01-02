@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import gc
 import random
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, call
@@ -136,6 +137,24 @@ def test_invalid_profile_controls_rejected_before_engine_core_dispatch(kwargs):
         engine.start_profile(**kwargs)
 
     engine.engine_core.profile.assert_not_called()
+
+
+def test_offline_multiprocess_frontend_heap_freeze_lifecycle(monkeypatch):
+    """The process running `step()` keeps its startup heap out of GC scans, and
+    gives it back on teardown so that repeated `LLM` lifecycles do not leak."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
+    gc.collect()
+    before = gc.get_freeze_count()
+    with LLM(
+        MODEL,
+        dtype=DTYPE,
+        max_model_len=128,
+        enforce_eager=True,
+        gpu_memory_utilization=0.5,
+    ):
+        frozen = gc.get_freeze_count()
+        assert frozen > before
+    assert gc.get_freeze_count() < frozen
 
 
 def _vllm_model(
