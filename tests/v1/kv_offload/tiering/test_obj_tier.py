@@ -26,6 +26,7 @@ from tests.v1.kv_offload.tiering.conftest import (
     make_gqa_offloading_spec,
     run_eviction_and_cross_tp_restart_promotion,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading import canonical_mapping
 from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
@@ -1631,6 +1632,41 @@ def test_obj_tier_direct_head_sharded_misses_across_tp_sizes(make_tier):
     assert lookup_and_wait(direct_tp2, keys) == [LookupResult.MISS] * 2
     assert canon_reader._file_mapper.base_path != direct_writer._file_mapper.base_path
     assert lookup_and_wait(canon_reader, keys) == [LookupResult.MISS] * 2
+
+
+@pytest.mark.parametrize("versions", [(2, 3), (3, 2)])
+def test_obj_tier_canonical_upgrade_isolates_versions(make_tier, versions):
+    """Rolling-upgrade peers sharing a key must recover their own bytes."""
+    shared_objects: dict[str, bytes] = {}
+    keys = [key(1)]
+
+    def open_tier(version: int):
+        with patch.object(canonical_mapping, "CANONICAL_FORMAT_VERSION", version):
+            spec = _gqa_obj_spec(1, canonical=True)
+        page = np.zeros((1, spec.kv_bytes_per_chunk), dtype=np.uint8)
+        tier, _ = make_tier(
+            offloading_spec=spec,
+            primary_kv_view=memoryview(page),
+            shared_objects=shared_objects,
+        )
+        return tier, page
+
+    for version in versions:
+        writer, page = open_tier(version)
+        if version == versions[1]:
+            assert lookup_and_wait(writer, keys) == [LookupResult.MISS]
+        page.fill(version)
+        writer.submit_store(make_job(1, keys))
+        results = drain(writer)
+        assert len(results) == 1 and results[0].success
+
+    for version in versions:
+        reader, page = open_tier(version)
+        assert lookup_and_wait(reader, keys) == [LookupResult.HIT]
+        reader.submit_load(make_job(2, keys))
+        results = drain(reader)
+        assert len(results) == 1 and results[0].success
+        assert (page == version).all()
 
 
 def test_obj_tier_canonical_isolates_incompatible_kv_layouts(make_tier):
