@@ -148,6 +148,22 @@ mod tests {
     }
 
     #[test]
+    fn self_closing_invoke_preserves_the_next_call() {
+        let mut parser = DeepSeekV4ToolParser::new(&test_tools(), &tokenizer());
+        let chunks = [
+            "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"submit\"",
+            "/",
+            ">\n<｜DSML｜invoke name=\"get_weather\">\n",
+            "<｜DSML｜parameter name=\"location\" string=\"true\">SF</｜DSML｜parameter>\n",
+            "</｜DSML｜invoke>\n</｜DSML｜tool_calls>",
+        ];
+        let text = chunks.concat();
+        let expected = parser.parse_complete(&text.replace("/>", "></｜DSML｜invoke>")).unwrap();
+        assert_eq!(parser.parse_complete(&text).unwrap(), expected);
+        assert_eq!(collect_stream(&mut parser, &chunks), expected);
+    }
+
+    #[test]
     fn deepseek_v4_streaming_handles_tool_calls_token_split_across_chunks() {
         let mut parser = DeepSeekV4ToolParser::new(&test_tools(), &tokenizer());
         let output = collect_stream(
