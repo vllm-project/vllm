@@ -272,6 +272,14 @@ class SchedulerStats:
 
 
 @dataclass(slots=True)
+class GrammarTiming:
+    """Durations in seconds for a successful structured output grammar build."""
+
+    compile_time: float
+    queue_time: float | None = None
+
+
+@dataclass(slots=True)
 class RequestStateStats:
     """Stats that need to be tracked across delta updates."""
 
@@ -286,6 +294,7 @@ class RequestStateStats:
     scheduled_ts: float = 0.0
     first_token_ts: float = 0.0
     last_token_ts: float = 0.0
+    grammar_timing: GrammarTiming | None = None
 
     # first token latency
     first_token_latency: float = 0.0
@@ -331,6 +340,7 @@ class PrefillStats:
         num_local_cached_tokens: Tokens to be prefilled from local prefix cache.
         num_external_cached_tokens: Tokens to be prefilled from external KV transfer.
         num_cache_creation_tokens: Tokens computed and written to the prefix cache.
+        grammar_timing: Grammar build durations when request tracing is enabled.
     """
 
     num_prompt_tokens: int = 0
@@ -339,6 +349,7 @@ class PrefillStats:
     num_local_cached_tokens: int = 0
     num_external_cached_tokens: int = 0
     num_cache_creation_tokens: int = 0
+    grammar_timing: GrammarTiming | None = None
 
     def set(
         self,
@@ -550,6 +561,7 @@ class IterationStats:
         if is_prefilling:
             if output.prefill_stats is not None:
                 self.prompt_token_stats.update_from_output(output.prefill_stats)
+                req_stats.grammar_timing = output.prefill_stats.grammar_timing
 
             first_token_latency = self._time_since(req_stats.arrival_time)
             self.time_to_first_tokens_iter.append(first_token_latency)
