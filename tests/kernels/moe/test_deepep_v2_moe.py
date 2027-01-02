@@ -470,6 +470,24 @@ def _deep_ep_v2_moe(
 
                 dg.deepgemm_moe_permute = unexpected_permutation
                 dg.deepgemm_unpermute_and_reduce = unexpected_permutation
+                if experts_backend == "deep_gemm" and (
+                    current_platform.is_device_capability_family(90)
+                ):
+                    # DeepEP's expert ends go to DeepGEMM as they are.
+                    def unexpected_prepare(*args, **kwargs):
+                        raise AssertionError("Expanded DeepGEMM must use DeepEP ends")
+
+                    dg.prepare_expanded_deepgemm_input = unexpected_prepare
+
+                    # Padding rows of the expert output stay unwritten, so
+                    # combine must not read them.
+                    expert_apply = fused_experts.apply
+
+                    def apply_on_nan_output(output, *args, **kwargs):
+                        output.fill_(float("nan"))
+                        return expert_apply(output, *args, **kwargs)
+
+                    fused_experts.apply = apply_on_nan_output
 
         def apply():
             return mk_kernel.apply(
@@ -569,7 +587,7 @@ def test_deep_ep_v2_moe(
 @pytest.mark.parametrize("topk", [6])
 @pytest.mark.parametrize("world_dp_size", [(2, 1)])
 @pytest.mark.parametrize("experts_backend", EXPERTS_BACKENDS)
-@pytest.mark.parametrize("do_expand", [False, True])
+@pytest.mark.parametrize("do_expand", [False, True], ids=["compact", "expanded"])
 @pytest.mark.parametrize("do_cpu_sync", [False, True])
 @multi_gpu_test(num_gpus=2)
 @requires_deep_ep_v2
@@ -585,6 +603,7 @@ def test_deep_ep_v2_moe_backends(
     do_cpu_sync: bool,
     workspace_init,
 ):
+    """Check dispatch and combine, including unwritten padding on Hopper."""
     if experts_backend in ("flashinfer_trtllm", "trtllm_fp8") and (
         not has_flashinfer() or not current_platform.has_device_capability(100)
     ):

@@ -163,6 +163,9 @@ class ExpertTokensMetadata:
     rank_expert_offset: int | None = None
     expert_input_alignment: int | None = None
     """Alignment of input rows already grouped by expert, including padding."""
+    expert_input_ends: torch.Tensor | None = None
+    """[E] int32 end row of each expert's live rows in the grouped input.
+    Experts using it may leave the padding rows of their output unwritten."""
 
     @staticmethod
     def make_from_list(
