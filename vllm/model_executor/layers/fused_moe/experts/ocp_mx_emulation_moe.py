@@ -19,12 +19,18 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEQuantConfig,
 )
+from vllm.model_executor.layers.fused_moe.experts.mxfp4_fused_triton_moe import (
+    fused_mxfp4_moe_align,
+    invoke_fused_mxfp4_moe_gemm,
+    invoke_fused_mxfp4_moe_gemv,
+)
 from vllm.model_executor.layers.fused_moe.experts.ocp_mx_routed_dequant import (
     can_dequant_routed_mxfp4,
     dedup_routed_experts,
     dequant_routed_mxfp4,
 )
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
+from vllm.model_executor.layers.fused_moe.utils import _resize_cache
 from vllm.model_executor.layers.quantization.utils.mxfp4_utils import dequant_mxfp4
 from vllm.model_executor.layers.quantization.utils.mxfp6_utils import dequant_mxfp6
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import (
@@ -34,6 +40,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
 )
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.import_utils import has_quark
 
 logger = init_logger(__name__)
@@ -276,6 +283,101 @@ class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
         assert w2.dtype == torch.uint8
 
         w1_scale, w2_scale = self.w1_scale_val, self.w2_scale_val
+        if (
+            HAS_TRITON
+            and w1.is_cuda
+            and self._quant_dtype is None
+            and isinstance(self.ocp_mx_scheme, str)
+            and self.ocp_mx_scheme.startswith("w_mxfp4")
+            and hidden_states.dtype in (torch.bfloat16, torch.float16)
+            and w1_scale is not None
+            and w2_scale is not None
+            and self._lora_context is None
+            and self.quant_config.w1_bias is None
+            and self.quant_config.w2_bias is None
+            and not self.defer_finalize
+            and can_dequant_routed_mxfp4(w1, w1_scale)
+            and can_dequant_routed_mxfp4(w2, w2_scale)
+        ):
+            num_tokens, top_k = topk_ids.shape
+            if num_tokens == 0:
+                return
+            n1 = w1.shape[1]
+            k2 = w2.shape[2] * 2
+            n2 = w2.shape[1]
+            intermediate_cache1 = _resize_cache(workspace13, (num_tokens, top_k, n1))
+            intermediate_cache2 = _resize_cache(workspace2, (num_tokens * top_k, k2))
+            intermediate_cache3 = _resize_cache(workspace13, (num_tokens, top_k, n2))
+            mul_rw_gemm2 = self._apply_router_weight_in_gemm2(
+                apply_router_weight_on_input
+            )
+            if num_tokens <= 16:
+                invoke_fused_mxfp4_moe_gemv(
+                    hidden_states,
+                    w1,
+                    w1_scale,
+                    intermediate_cache1,
+                    topk_ids,
+                    topk_weights,
+                    a_is_expanded=False,
+                    mul_routed_weight=apply_router_weight_on_input,
+                    expert_map=expert_map,
+                )
+                self.activation(
+                    activation,
+                    intermediate_cache2,
+                    intermediate_cache1.view(-1, n1),
+                )
+                invoke_fused_mxfp4_moe_gemv(
+                    intermediate_cache2,
+                    w2,
+                    w2_scale,
+                    intermediate_cache3,
+                    topk_ids,
+                    topk_weights,
+                    a_is_expanded=True,
+                    mul_routed_weight=mul_rw_gemm2,
+                    expert_map=expert_map,
+                )
+            else:
+                sorted_token_ids, expert_ids, num_tokens_post_padded = (
+                    fused_mxfp4_moe_align(topk_ids, 16, global_num_experts, expert_map)
+                )
+                invoke_fused_mxfp4_moe_gemm(
+                    hidden_states,
+                    w1,
+                    w1_scale,
+                    intermediate_cache1,
+                    topk_weights,
+                    sorted_token_ids,
+                    expert_ids,
+                    num_tokens_post_padded,
+                    top_k_div=top_k,
+                    num_valid_tokens=num_tokens * top_k,
+                    mul_routed_weight=apply_router_weight_on_input,
+                )
+                self.activation(
+                    activation,
+                    intermediate_cache2,
+                    intermediate_cache1.view(-1, n1),
+                )
+                invoke_fused_mxfp4_moe_gemm(
+                    intermediate_cache2,
+                    w2,
+                    w2_scale,
+                    intermediate_cache3,
+                    topk_weights,
+                    sorted_token_ids,
+                    expert_ids,
+                    num_tokens_post_padded,
+                    top_k_div=1,
+                    num_valid_tokens=num_tokens * top_k,
+                    mul_routed_weight=mul_rw_gemm2,
+                )
+            self._finalize_expert_output(
+                intermediate_cache3, output, topk_ids, expert_map
+            )
+            return
         # Dequantizing every local expert writes the whole layer in bf16/fp16
         # on each call. Dequantize only the batch's experts where possible.
         routed = None
