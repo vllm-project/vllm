@@ -102,6 +102,43 @@ def test_dynamic_scaled_int8_azp_quant(
     opcheck_int8_quant_dynamic(ops_out, x, False)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_dynamic_int8_azp_constant_rows(dtype):
+    x = torch.tensor([[0.0], [1.5], [-1.5]], device="cuda", dtype=dtype).expand(-1, 17)
+    q, scale, azp = scaled_int8_quant(x, symmetric=False)
+    assert azp is not None
+    assert (scale > 0).all()
+    torch.testing.assert_close((q.int() - azp) * scale, x.float(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "hidden_size,lo,hi,dtype",
+    [
+        pytest.param(2048, 1.0, 1.0625, torch.bfloat16, id="safe-offset"),
+        pytest.param(3968, 1.0, 1.0625, torch.bfloat16, id="subtraction-overflow"),
+        pytest.param(4096, 1.0, 1.0625, torch.bfloat16, id="product-overflow"),
+        pytest.param(4097, 1.5, 1.5 + 2**-23, torch.float32, id="zero-point-overflow"),
+    ],
+)
+def test_dynamic_int8_azp_keeps_correction_and_result_in_int32(
+    hidden_size, lo, hi, dtype
+):
+    row = torch.full((hidden_size,), hi, device="cuda", dtype=dtype)
+    row[0] = lo
+    x = torch.stack((row, -row))
+    q, scale, azp = scaled_int8_quant(x, symmetric=False)
+    assert azp is not None
+    centered = q.long() - azp
+    max_sum = torch.iinfo(torch.int32).max // 128
+    assert (azp.long().abs() * hidden_size <= max_sum).all()
+    assert (centered.abs().sum(dim=1) <= max_sum).all()
+    restored = centered * scale.double()
+    assert ((restored - x).abs() <= 0.51 * scale).all()
+    torch.testing.assert_close(restored.to(dtype), x, rtol=0, atol=2**-22)
+    if hidden_size == 2048:
+        torch.testing.assert_close(scale, torch.full_like(scale, (hi - lo) / 255))
+
+
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
 @pytest.mark.parametrize("hidden_size", HIDDEN_SIZES)
 @pytest.mark.parametrize("dtype", DTYPES)
