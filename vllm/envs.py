@@ -408,7 +408,7 @@ def maybe_convert_json_str_or_file(value: str | None) -> dict[str, Any] | None:
     if value is None:
         return None
     if os.path.exists(value):
-        with open(value) as f:
+        with open(value, encoding="utf-8") as f:
             return json.load(f)
     return json.loads(value)
 

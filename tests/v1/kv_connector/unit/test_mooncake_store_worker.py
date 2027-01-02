@@ -968,6 +968,21 @@ def test_device_name_per_gpu_rejects_invalid_config(tmp_path, store_config):
         mooncake_store.MooncakeStoreConfig.from_file(str(path))
 
 
+def test_mooncake_store_config_from_file_reads_utf8(tmp_path):
+    path = tmp_path / "mooncake_config.json"
+    config_data = {
+        "metadata_server": "http://café.local:8080/metadata",
+        "master_server_address": "127.0.0.1:50051",
+        "protocol": "tcp",
+        "global_segment_size": 1024,
+        "local_buffer_size": 1024,
+    }
+    path.write_text(json.dumps(config_data, ensure_ascii=False), encoding="utf-8")
+
+    config = mooncake_store.MooncakeStoreConfig.from_file(str(path))
+    assert config.metadata_server == "http://café.local:8080/metadata"
+
+
 def test_get_requester_local_hostname_prefers_override(monkeypatch):
     monkeypatch.setenv("MOONCAKE_REQUESTER_LOCAL_HOSTNAME", "worker-a:50053")
 
