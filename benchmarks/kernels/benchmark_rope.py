@@ -17,15 +17,15 @@ num_heads_range = [32, 48]
 configs = list(itertools.product(batch_size_range, seq_len_range, num_heads_range))
 
 
-def get_benchmark(head_size, rotary_dim, is_neox_style, device):
+def get_benchmark(head_size, rotary_dim, is_neox_style, device, dtype=torch.bfloat16):
     @triton.testing.perf_report(
         triton.testing.Benchmark(
             x_names=["batch_size", "seq_len", "num_heads"],
             x_vals=[list(_) for _ in configs],
             line_arg="provider",
-            line_vals=["torch", "flashinfer", "vllm"],
-            line_names=["PyTorch", "FlashInfer", "vLLM"],
-            styles=[("blue", "-"), ("green", "-"), ("red", "-")],
+            line_vals=["torch", "torch-compile", "flashinfer", "vllm"],
+            line_names=["PyTorch", "PyTorch (compiled)", "FlashInfer", "vLLM"],
+            styles=[("blue", "-"), ("orange", "--"), ("green", "-"), ("red", "-")],
             ylabel="us",
             plot_name=f"rope-perf{'-neox-style' if is_neox_style else ''}",
             args={},
@@ -33,7 +33,6 @@ def get_benchmark(head_size, rotary_dim, is_neox_style, device):
     )
     @default_vllm_config()
     def benchmark(batch_size, seq_len, num_heads, provider):
-        dtype = torch.bfloat16
         max_position = 8192
         rope_parameters = {"partial_rotary_factor": rotary_dim / head_size}
         rope = get_rope(head_size, max_position, is_neox_style, rope_parameters)
@@ -51,6 +50,14 @@ def get_benchmark(head_size, rotary_dim, is_neox_style, device):
         if provider == "torch":
             ms, min_ms, max_ms = triton.testing.do_bench(
                 lambda: rope.forward_native(positions, query.clone(), key.clone()),
+                quantiles=quantiles,
+            )
+        elif provider == "torch-compile":
+            compiled_rope = torch.compile(rope.forward_native)
+            # Trigger compilation before benchmarking.
+            compiled_rope(positions, query.clone(), key.clone())
+            ms, min_ms, max_ms = triton.testing.do_bench(
+                lambda: compiled_rope(positions, query.clone(), key.clone()),
                 quantiles=quantiles,
             )
         elif provider == "flashinfer":
@@ -93,7 +100,7 @@ if __name__ == "__main__":
     )
     parser.add_argument("--rotary-dim", type=int, choices=[16, 32], default=32)
     parser.add_argument(
-        "--dtype", type=str, choices=["bfloat16", "float"], default="float"
+        "--dtype", type=str, choices=["bfloat16", "float"], default="bfloat16"
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
@@ -102,9 +109,10 @@ if __name__ == "__main__":
     parser.add_argument("--save-path", type=str, default="./configs/rope/")
     args = parser.parse_args()
 
+    dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float32
     # Get the benchmark function
     benchmark = get_benchmark(
-        args.head_size, args.rotary_dim, args.is_neox_style, args.device
+        args.head_size, args.rotary_dim, args.is_neox_style, args.device, dtype=dtype
     )
     # Run performance benchmark
     benchmark.run(print_data=True, save_path=args.save_path)
