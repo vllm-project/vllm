@@ -1,4 +1,29 @@
-{%- macro format_parameters(properties, required, filter_keys=false) -%}
+{%- macro resolve_schema(schema, refs, path) -%}
+    {%- set refs.result = (schema, path) -%}
+    {%- set prefix = '#/$defs/' -%}
+    {%- set ref = schema['$ref'] -%}
+    {%- if refs.remaining and ref is string and ref.startswith(prefix)
+           and ref not in path and refs.defs is mapping -%}
+        {%- set name = ref[prefix|length:] -%}
+        {%- set target = refs.defs.get(name) -%}
+        {%- if '/' not in name and target is mapping -%}
+            {# Keep the original schema when constraints would need an intersection. #}
+            {%- set siblings = dict(schema.items() | rejectattr(0, 'equalto', '$ref')) -%}
+            {%- set merge = namespace(safe=true) -%}
+            {%- for key in siblings if key not in ['title', 'description'] -%}
+                {%- if key in target and target[key] != siblings[key] -%}
+                    {%- set merge.safe = false -%}
+                {%- endif -%}
+            {%- endfor -%}
+            {%- if merge.safe -%}
+                {%- set refs.remaining = refs.remaining - 1 -%}
+                {%- set value = dict(target, **siblings) if siblings else target -%}
+                {%- set refs.result = (value, path + [ref]) -%}
+            {%- endif -%}
+        {%- endif -%}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro format_parameters(properties, refs, path=[], filter_keys=false) -%}
     {%- set standard_keys = ['description', 'type', 'properties', 'required', 'nullable'] -%}
     {%- set ns = namespace(found_first=false) -%}
     {%- for key, value in properties | dictsort -%}
@@ -6,6 +31,8 @@
         {%- if not filter_keys or key not in standard_keys -%}
             {%- if ns.found_first %},{% endif -%}
             {%- set ns.found_first = true -%}
+            {{- resolve_schema(value, refs, path) -}}
+            {%- set value, value_path = refs.result -%}
             {{ key }}:{
             {%- if value['description'] -%}
                 description:<|"|>{{ value['description'] }}<|"|>
@@ -19,16 +46,18 @@
             {%- elif value['type'] | upper == 'ARRAY' -%}
                 {%- if value['items'] is mapping and value['items'] -%}
                     {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}
+                    {{- resolve_schema(value['items'], refs, value_path) -}}
+                    {%- set items, items_path = refs.result -%}
                     items:{
                     {%- set ns_items = namespace(found_first=false) -%}
-                    {%- for item_key, item_value in value['items'] | dictsort -%}
+                    {%- for item_key, item_value in items | dictsort -%}
                         {%- if item_value is not none -%}
                             {%- if ns_items.found_first %},{% endif -%}
                             {%- set ns_items.found_first = true -%}
                             {%- if item_key == 'properties' -%}
                                 properties:{
                                 {%- if item_value is mapping -%}
-                                    {{- format_parameters(item_value, value['items']['required'] | default([])) -}}
+                                    {{- format_parameters(item_value, refs, items_path) -}}
                                 {%- endif -%}
                                 }
                             {%- elif item_key == 'required' -%}
@@ -60,12 +89,12 @@
                 {%- if value['properties'] is defined and value['properties'] is mapping -%}
                     {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}
                     properties:{
-                    {{- format_parameters(value['properties'], value['required'] | default([])) -}}
+                    {{- format_parameters(value['properties'], refs, value_path) -}}
                     }
                 {%- elif value is mapping -%}
                     {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}
                     properties:{
-                    {{- format_parameters(value, value['required'] | default([]), filter_keys=true) -}}
+                    {{- format_parameters(value, refs, value_path, filter_keys=true) -}}
                     }
                 {%- endif -%}
                 {%- if value['required'] -%}
@@ -89,7 +118,9 @@
     {%- if params -%}
         ,parameters:{
         {%- if params['properties'] -%}
-            properties:{ {{- format_parameters(params['properties'], params['required']) -}} },
+            {# Bound total expansion even when many branches share the same definition. #}
+            {%- set refs = namespace(defs=params['$defs'], remaining=32) -%}
+            properties:{ {{- format_parameters(params['properties'], refs) -}} },
         {%- endif -%}
         {%- if params['required'] -%}
             required:[
