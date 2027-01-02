@@ -35,7 +35,7 @@ use super::types::{
     ResponseInputReasoning, ResponseInputRole, ResponseItemStatus, ResponseMessageContent,
     ResponseObject, ResponseTextConfig, ResponseTextFormat, ResponseToolChoice,
     ResponseToolChoiceObject, ResponseTruncation, ResponseUsage, ResponsesInput,
-    ResponsesReasoning, ResponsesRequest, ResponsesResponse, ResponsesTool, ServiceTier,
+    ResponsesReasoning, ResponsesRequest, ResponsesResponse, ResponsesTool, ServiceTier, TextPart,
 };
 use super::validate;
 use crate::error::{ApiError, bail_invalid_request, chat_request_error};
@@ -808,23 +808,32 @@ impl AssistantTurn {
     }
 }
 
+fn join_reasoning_parts(parts: &[TextPart]) -> String {
+    parts
+        .iter()
+        .map(TextPart::text)
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Extract the reasoning text from one reasoning input item, mirroring the
-/// Python converter: prefer full `content`, fall back to the first summary
-/// text with a warning.
+/// Python converter: prefer full `content`, fall back to `summary` text with
+/// a warning.
 fn reasoning_content_string(reasoning: &ResponseInputReasoning) -> String {
     if let Some(content) = &reasoning.content
-        && let Some(first) = content.first()
+        && !content.is_empty()
     {
-        return first.text().to_string();
+        return join_reasoning_parts(content);
     }
     if let Some(summary) = &reasoning.summary
-        && let Some(first) = summary.first()
+        && !summary.is_empty()
     {
         warn!(
             item_id = reasoning.id.as_deref().unwrap_or_default(),
             "Using summary text as reasoning content; use content instead"
         );
-        return first.text().to_string();
+        return join_reasoning_parts(summary);
     }
     String::new()
 }
@@ -1889,6 +1898,78 @@ mod tests {
                 image(None),
                 image(Some(llm_multimodal::ImageDetail::High))
             ])
+        );
+    }
+
+    #[test]
+    fn reasoning_joins_multiple_summary_entries() {
+        let messages = convert_messages(json!([
+            {"role": "user", "content": "Recall both codes."},
+            {
+                "type": "reasoning",
+                "summary": [
+                    {"type": "summary_text", "text": "First code is ALPHA-111"},
+                    {"type": "summary_text", "text": "Second code is BRAVO-222"}
+                ]
+            }
+        ]))
+        .expect("convert Responses input");
+
+        assert_eq!(
+            messages[1],
+            ChatMessage::assistant_blocks(vec![AssistantContentBlock::Reasoning {
+                text: "First code is ALPHA-111\nSecond code is BRAVO-222".to_string(),
+            }])
+        );
+    }
+
+    #[test]
+    fn reasoning_joins_multiple_content_entries_and_skips_empty() {
+        let messages = convert_messages(json!([
+            {"role": "user", "content": "Continue."},
+            {
+                "type": "reasoning",
+                "content": [
+                    {"type": "reasoning_text", "text": "Step 1"},
+                    {"type": "reasoning_text", "text": ""},
+                    {"type": "reasoning_text", "text": "Step 2"}
+                ],
+                "summary": [
+                    {"type": "summary_text", "text": "Ignored summary"}
+                ]
+            }
+        ]))
+        .expect("convert Responses input");
+
+        assert_eq!(
+            messages[1],
+            ChatMessage::assistant_blocks(vec![AssistantContentBlock::Reasoning {
+                text: "Step 1\nStep 2".to_string(),
+            }])
+        );
+    }
+
+    #[test]
+    fn reasoning_empty_content_falls_back_to_all_summary_entries() {
+        let messages = convert_messages(json!([
+            {"role": "user", "content": "Continue."},
+            {
+                "type": "reasoning",
+                "content": [],
+                "summary": [
+                    {"type": "summary_text", "text": "Sum 1"},
+                    {"type": "summary_text", "text": ""},
+                    {"type": "summary_text", "text": "Sum 2"}
+                ]
+            }
+        ]))
+        .expect("convert Responses input");
+
+        assert_eq!(
+            messages[1],
+            ChatMessage::assistant_blocks(vec![AssistantContentBlock::Reasoning {
+                text: "Sum 1\nSum 2".to_string(),
+            }])
         );
     }
 }

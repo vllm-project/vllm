@@ -505,6 +505,18 @@ def construct_chat_messages_with_tool_call(
     return messages
 
 
+def _join_reasoning_parts(parts: Iterable[Any]) -> str:
+    texts = (
+        part.get("text", "")
+        if isinstance(part, dict)
+        else part.text
+        if hasattr(part, "text")
+        else part
+        for part in parts
+    )
+    return "\n".join(text for text in texts if text)
+
+
 def _construct_message_from_response_item(
     item: ResponseInputOutputItem,
     prev_msg: ChatCompletionMessageParam | None = None,
@@ -591,9 +603,9 @@ def _construct_message_from_response_item(
                 parameter="input",
             )
         elif item.content and len(item.content) >= 1:
-            reasoning = item.content[0].text
+            reasoning = _join_reasoning_parts(item.content)
         elif len(item.summary) >= 1:
-            reasoning = item.summary[0].text
+            reasoning = _join_reasoning_parts(item.summary)
             logger.warning(
                 "Using summary text as reasoning content for item %s. "
                 "Please use content instead of summary for "
@@ -657,20 +669,19 @@ def _construct_message_from_response_item(
         # Pydantic may leave Iterable fields as ValidatorIterator objects,
         # so materialise them with list() before indexing.
         reasoning_content = ""
-        content = item.get("content")
-        summary = item.get("summary")
+        content = list(item["content"]) if item.get("content") is not None else []
         if content:
-            content = list(content)
-            if len(content) >= 1:
-                text = content[0]
-                reasoning_content = (
-                    text.get("text", "") if isinstance(text, dict) else text
+            reasoning_content = _join_reasoning_parts(content)
+        else:
+            summary = list(item["summary"]) if item.get("summary") is not None else []
+            if summary:
+                reasoning_content = _join_reasoning_parts(summary)
+                logger.warning(
+                    "Using summary text as reasoning content for item %s. "
+                    "Please use content instead of summary for "
+                    "reasoning items.",
+                    item.get("id", ""),
                 )
-        elif summary:
-            summary = list(summary)
-            if len(summary) >= 1:
-                s = summary[0]
-                reasoning_content = s.get("text", "") if isinstance(s, dict) else s
         if prev_assistant_msg:
             previous_reasoning = prev_assistant_msg.get("reasoning")
             if previous_reasoning is None:
