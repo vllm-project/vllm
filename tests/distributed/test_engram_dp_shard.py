@@ -1001,6 +1001,7 @@ def _check_dummy_hash_model_forward(
     model.use_mega_moe = False
     model.use_sequence_parallel = False
     model.fuse_mhc_all_reduce = False
+    model.shard_prefill_mhc = False
     model.engram_batch = None
     model.engram_hash = state
     model.engram_swa_prefix = "swa"

@@ -80,6 +80,7 @@ def _reference_engram_post_wkv(
         (0, 0, 4, 96, 4, 0, False),
     ],
 )
+@pytest.mark.parametrize("sharded", [False, True])
 def test_fused_engram_post_wkv_matches_reference(
     num_tokens,
     num_kv_tokens,
@@ -88,9 +89,12 @@ def test_fused_engram_post_wkv_matches_reference(
     tp_size,
     tp_rank,
     use_mask,
+    sharded,
     monkeypatch,
 ):
     """Preserve gate math, WKV layout, masking, and SP padding semantics."""
+    if sharded and num_tokens == num_kv_tokens:
+        pytest.skip("The hidden states are not a shard")
     torch.manual_seed(0)
     device = "cuda"
     hidden_states = torch.randn(
@@ -109,9 +113,10 @@ def test_fused_engram_post_wkv_matches_reference(
         token_mask = torch.arange(num_kv_tokens, device=device) % 2 == 0
     eps = 1e-20
     clamp_value = 1e-6
-    use_sequence_parallel = tp_size > 1
+    # SP projects only its shard; `sharded` slices the full batch's projection.
+    use_sequence_parallel = tp_size > 1 and not sharded
     shard_size = (num_kv_tokens + tp_size - 1) // tp_size
-    kv_start = tp_rank * shard_size if use_sequence_parallel else 0
+    kv_start = tp_rank * shard_size
 
     expected = _reference_engram_post_wkv(
         hidden_states,
@@ -148,7 +153,7 @@ def test_fused_engram_post_wkv_matches_reference(
     module.wkv = torch.nn.Identity()
 
     def check_local_projection(_, args):
-        assert args[0].shape[0] == num_tokens
+        assert args[0].shape[0] == (num_kv_tokens if sharded else num_tokens)
 
     module.wkv.register_forward_pre_hook(check_local_projection)
     module.q_weight = torch.nn.Parameter(q_weight, requires_grad=False)

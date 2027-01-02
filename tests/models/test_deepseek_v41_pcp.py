@@ -213,6 +213,7 @@ def test_pcp_gathers_routing_ids_once_after_local_input_preparation(
         ),
         use_native_mega_moe=False,
         use_sequence_parallel=use_sp,
+        shard_prefill_mhc=False,
         engram_hash=None,
         embed_input_ids=embed,
         start_layer=0,
