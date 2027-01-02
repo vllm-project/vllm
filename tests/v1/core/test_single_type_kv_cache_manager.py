@@ -810,6 +810,49 @@ def test_sliding_window_records_new_blocks_for_zeroing():
     assert manager.take_new_block_ids() == []
 
 
+@pytest.mark.parametrize("enable_prefix_caching", [False, True])
+def test_mamba_records_new_blocks_for_zeroing(enable_prefix_caching):
+    """Kernels may leave part of a state unwritten. Blocks are recycled from
+    other groups, so TP ranks holding copies of a state would otherwise keep
+    different bytes in it."""
+    block_size = 128
+    spec = MambaManager.layer_config(
+        MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,)),
+        enable_prefix_caching=enable_prefix_caching,
+        num_speculative_blocks=1,
+        num_prefill_checkpoint_blocks=int(enable_prefix_caching),
+        prefill_checkpoint_alignment=16,
+    )
+    pool = BlockPool(
+        num_gpu_blocks=16,
+        enable_caching=enable_prefix_caching,
+        hash_block_size=block_size,
+    )
+    manager = MambaManager(
+        new_kv_cache_group(["layer"], spec),
+        block_pool=pool,
+        enable_caching=enable_prefix_caching,
+        kv_cache_group_id=0,
+        scheduler_block_size=block_size,
+        needs_kv_cache_zeroing=True,
+    )
+    prompt_tokens = 2 * block_size + 50
+
+    blocks = manager.allocate_new_blocks("r", prompt_tokens, prompt_tokens)
+    ckpt = manager.prepare_prefill_checkpoint(
+        None, 0, prompt_tokens, num_prompt_tokens=prompt_tokens
+    )
+    assert (ckpt is not None) == enable_prefix_caching
+    new_blocks = [block for block in blocks if not block.is_null]
+    if ckpt is not None:
+        new_blocks.append(ckpt[1])
+
+    assert manager.records_new_block_ids
+    assert sorted(manager.take_new_block_ids()) == sorted(
+        block.block_id for block in new_blocks
+    )
+
+
 def test_chunked_local_attention_records_new_blocks_for_zeroing():
     block_size = 2
     spec = ChunkedLocalAttentionManager.layer_config(

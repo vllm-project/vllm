@@ -1081,16 +1081,16 @@ def test_decode_bench_connector_startup_fill_encodes_fp8_caches(fill_std):
 
 
 def test_decode_bench_connector_startup_fill_keeps_zeroed_groups_per_request():
-    """Attention blocks the engine zeroes on allocation are filled per request."""
+    """Blocks the engine zeroes on allocation are filled per request."""
     vllm_config = create_vllm_config(
         block_size=16,
         max_num_batched_tokens=1000,
         kv_connector="DecodeBenchConnector",
         kv_connector_extra_config={"startup_fill": True},
     )
-    # Mamba layers make planning require zeroing new attention blocks.
+    # Mamba layers make planning require zeroing new blocks.
     kv_cache_config = KVCacheConfig(
-        num_blocks=4,
+        num_blocks=5,
         kv_cache_tensors=[],
         needs_kv_cache_zeroing=True,
         kv_cache_groups=[
@@ -1120,30 +1120,34 @@ def test_decode_bench_connector_startup_fill_keeps_zeroed_groups_per_request():
     blocks = KVCacheBlocks(
         (
             [KVCacheBlock(block_id=1), KVCacheBlock(block_id=2)],
-            [KVCacheBlock(block_id=3)],
+            [KVCacheBlock(block_id=3), KVCacheBlock(block_id=4)],
         )
     )
     scheduler_connector.update_state_after_alloc(request, blocks, num_external_tokens)
     metadata = scheduler_connector.build_connector_meta(SchedulerOutput.make_empty())
     assert isinstance(metadata, DecodeBenchConnectorMetadata)
     assert metadata.reqs_to_fill == {
-        request.request_id: (([1, 2], []), num_external_tokens)
+        request.request_id: (([1, 2], [3, 4]), num_external_tokens)
     }
 
     worker_connector = DecodeBenchConnector(
         vllm_config, KVConnectorRole.WORKER, kv_cache_config
     )
-    attention = torch.full((4, 2), -1.0)
-    mamba_states = (torch.zeros(4, 4), torch.zeros(4, 4))
+    attention = torch.full((5, 2), -1.0)
+    mamba_states = (torch.full((5, 4), -1.0), torch.full((5, 4), -1.0))
     worker_connector.register_kv_caches({"attention": attention, "mamba": mamba_states})
     assert torch.all(attention == -1.0)
+    for state in mamba_states:
+        assert torch.all(state == -1.0)
 
     worker_connector.bind_connector_metadata(metadata)
     worker_connector.start_load_kv(
         ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
     )
     torch.testing.assert_close(attention[1:3], torch.full_like(attention[1:3], 0.015))
-    assert torch.all(attention[[0, 3]] == -1.0)
+    assert torch.all(attention[[0, 3, 4]] == -1.0)
+    for state in mamba_states:
+        torch.testing.assert_close(state, torch.full_like(state, 0.015))
 
 
 def test_decode_bench_connector_startup_fill_skips_per_step_fill():

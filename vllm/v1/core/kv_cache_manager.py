@@ -1175,7 +1175,7 @@ class KVCacheManager:
         return self.create_kv_cache_blocks(tuple(truncated))
 
     def take_new_block_ids(self) -> list[int]:
-        """Drain and return new attention block IDs for zeroing."""
+        """Drain and return new block IDs for zeroing."""
         ids: list[int] = []
         for mgr in self.coordinator.single_type_managers:
             ids.extend(mgr.take_new_block_ids())

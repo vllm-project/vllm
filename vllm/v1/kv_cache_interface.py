@@ -1004,7 +1004,7 @@ class KVCacheConfig:
     both halves of a KV connector see every stage."""
 
     needs_kv_cache_zeroing: bool = False
-    """Whether newly allocated attention blocks must be zeroed before use,
+    """Whether newly allocated KV cache blocks must be zeroed before use,
     resolved by planning across every pipeline stage."""
 
     def stage_groups(self, layers: Container[str]) -> list[KVCacheGroup]:
