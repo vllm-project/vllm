@@ -140,6 +140,8 @@ class LoadRecoveryExampleConnector(ExampleConnector):
             meta = LoadRecoveryExampleConnectorMetadata()
             if self._requests_need_load:
                 for req_id, request in self._requests_need_load.items():
+                    num_external_tokens = self._requests_external_tokens[req_id]
+                    skip_tokens = request.num_computed_tokens - num_external_tokens
                     meta.add_request(
                         token_ids=request.prompt_token_ids,
                         block_ids=self._req_to_block_ids[req_id],
@@ -147,9 +149,12 @@ class LoadRecoveryExampleConnector(ExampleConnector):
                         is_store=False,
                         mm_hashes=[],
                         num_hash_lookahead_tokens=self._num_hash_lookahead_tokens,
+                        skip_tokens=skip_tokens,
+                        end_tokens=request.num_computed_tokens,
                     )
                 # Clear state
                 self._requests_need_load.clear()
+                self._requests_external_tokens.clear()
         meta.req_to_block_ids = self._req_to_block_ids
         self._req_to_block_ids = dict()
         return meta
