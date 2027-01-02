@@ -13,120 +13,56 @@ Requires running servers started by run_multi_connector_edge_case_test.sh.
 
 import os
 import time
-import urllib.request
+from functools import cache
 
-import openai
-import regex as re
+import requests
 
-# ── Server configuration from environment ─────────────────────────────────
+from tests.v1.kv_connector.pd_test_utils import (
+    PROMPT_SOURCES,
+    complete,
+    fetch_metrics,
+    metrics_delta,
+)
 
-PREFILL_HOST = os.getenv("PREFILL_HOST", "localhost")
-PREFILL_PORT = os.environ["PREFILL_PORT"]
-DECODE_HOST = os.getenv("DECODE_HOST", "localhost")
-DECODE_PORT = os.environ["DECODE_PORT"]
-PROXY_HOST = os.getenv("PROXY_HOST", "localhost")
-PROXY_PORT = os.environ["PROXY_PORT"]
+
+def _url(role: str) -> str:
+    host = os.getenv(f"{role}_HOST", "localhost")
+    return f"http://{host}:{os.environ[f'{role}_PORT']}"
+
+
+PREFILL = _url("PREFILL")
+DECODE = _url("DECODE")
+PROXY = _url("PROXY")
 BLOCK_SIZE = int(os.getenv("BLOCK_SIZE", "128"))
-
-# ── OpenAI clients ────────────────────────────────────────────────────────
-
-decode_client = openai.OpenAI(
-    api_key="EMPTY",
-    base_url=f"http://{DECODE_HOST}:{DECODE_PORT}/v1",
-)
-prefill_client = openai.OpenAI(
-    api_key="EMPTY",
-    base_url=f"http://{PREFILL_HOST}:{PREFILL_PORT}/v1",
-)
-proxy_client = openai.OpenAI(
-    api_key="EMPTY",
-    base_url=f"http://{PROXY_HOST}:{PROXY_PORT}/v1",
-)
-
-_MODEL = None
+NIXL_BYTES = "vllm:nixl_bytes_transferred_sum"
+LOAD_BYTES = "vllm:kv_offload_load_bytes_total"
 
 
+@cache
 def _get_model() -> str:
-    global _MODEL
-    if _MODEL is None:
-        models = decode_client.models.list()
-        _MODEL = models.data[0].id
-    return _MODEL
+    response = requests.get(f"{DECODE}/v1/models", timeout=10)
+    response.raise_for_status()
+    return response.json()["data"][0]["id"]
 
 
-def _complete(client: openai.OpenAI, prompt: str, max_tokens: int = 20):
-    """Send a completion request and return (text, prompt_tokens)."""
-    resp = client.completions.create(
-        model=_get_model(),
-        prompt=prompt,
-        max_tokens=max_tokens,
-        temperature=0,
-    )
-    return resp.choices[0].text, resp.usage.prompt_tokens
+def _complete(url: str, prompt: str, max_tokens: int = 20) -> tuple[str, int]:
+    response = complete(url, _get_model(), prompt, max_tokens)
+    return response["choices"][0]["text"], response["usage"]["prompt_tokens"]
 
 
-# ── Prometheus metrics helpers ────────────────────────────────────────────
+def _decode(prompt: str, *, direct: bool = False) -> tuple[str, int, dict[str, float]]:
+    before = fetch_metrics(DECODE, NIXL_BYTES)
+    text, tokens = _complete(DECODE if direct else PROXY, prompt)
 
-_METRIC_RE = re.compile(
-    r'vllm:prompt_tokens_by_source_total\{.*?source="([^"]+)".*?\}\s+'
-    r"([\d.eE+\-]+)"
-)
-
-
-def _fetch_metrics(host: str, port: str) -> dict[str, float]:
-    """Scrape prompt_tokens_by_source counters from a vLLM server."""
-    body = urllib.request.urlopen(f"http://{host}:{port}/metrics").read().decode()
-    result = {
-        "local_compute": 0.0,
-        "local_cache_hit": 0.0,
-        "external_kv_transfer": 0.0,
-    }
-    for m in _METRIC_RE.finditer(body):
-        source, val = m.group(1), float(m.group(2))
-        if source in result:
-            result[source] += val
-    return result
-
-
-def _fetch_decode_metrics() -> dict[str, float]:
-    return _fetch_metrics(DECODE_HOST, DECODE_PORT)
-
-
-def _fetch_prefill_metrics() -> dict[str, float]:
-    return _fetch_metrics(PREFILL_HOST, PREFILL_PORT)
-
-
-_NIXL_BYTES_RE = re.compile(r"vllm:nixl_bytes_transferred_sum\b.*?\s+([\d.eE+\-]+)")
-
-
-def _fetch_nixl_bytes(host: str, port: str) -> float:
-    """Scrape total NIXL bytes transferred from a vLLM server."""
-    body = urllib.request.urlopen(f"http://{host}:{port}/metrics").read().decode()
-    total = 0.0
-    for m in _NIXL_BYTES_RE.finditer(body):
-        total += float(m.group(1))
-    return total
-
-
-_OFFLOAD_BYTES_RE = re.compile(
-    r'vllm:kv_offload_total_bytes_total\{.*?transfer_type="([^"]+)".*?\}\s+'
-    r"([\d.eE+\-]+)"
-)
-
-
-def _fetch_offload_bytes(host: str, port: str) -> dict[str, float]:
-    """Scrape kv_offload_total_bytes counters (CPU_to_GPU / GPU_to_CPU)."""
-    body = urllib.request.urlopen(f"http://{host}:{port}/metrics").read().decode()
-    result = {"CPU_to_GPU": 0.0, "GPU_to_CPU": 0.0}
-    for m in _OFFLOAD_BYTES_RE.finditer(body):
-        transfer_type, val = m.group(1), float(m.group(2))
-        if transfer_type in result:
-            result[transfer_type] += val
-    return result
-
-
-def _metrics_delta(before: dict, after: dict) -> dict[str, float]:
-    return {k: after.get(k, 0) - before.get(k, 0) for k in before}
+    # Wait for this request's prompt accounting and the asynchronous NIXL stats.
+    deadline = time.monotonic() + 15
+    while True:
+        delta = metrics_delta(before, fetch_metrics(DECODE, NIXL_BYTES))
+        accounted = sum(delta[key] for key in PROMPT_SOURCES)
+        if accounted >= tokens and (direct or delta[NIXL_BYTES] > 0):
+            return text, tokens, delta
+        assert time.monotonic() < deadline, f"Missing decode metrics: {delta}"
+        time.sleep(0.2)
 
 
 # ── Prompts (unique per test to avoid cross-test cache interference) ──────
@@ -199,92 +135,33 @@ PARTIAL_CACHE_EXTENDED = PARTIAL_CACHE_PREFIX + (
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+def _check_transfer(prompt: str):
+    proxy_text, _, delta = _decode(prompt)
+    prefill_text, _ = _complete(PREFILL, prompt)
+    assert proxy_text == prefill_text
+    assert delta["external_kv_transfer"] > 0, (
+        f"Decode may have silently fallen back to local compute: {delta}"
+    )
+
+
 def test_short_prompt_correctness():
     """Short prompt (< block_size): output matches prefill, NIXL used."""
-    n0 = _fetch_nixl_bytes(DECODE_HOST, DECODE_PORT)
-    m0 = _fetch_decode_metrics()
-    proxy_text, _ = _complete(proxy_client, SHORT_PROMPT)
-    time.sleep(1)
-    m1 = _fetch_decode_metrics()
-    n1 = _fetch_nixl_bytes(DECODE_HOST, DECODE_PORT)
-    d = _metrics_delta(m0, m1)
-
-    prefill_text, _ = _complete(prefill_client, SHORT_PROMPT)
-    print(f"SHORT PROMPT: {proxy_text=}, nixl_bytes_delta={n1 - n0}")
-    assert proxy_text == prefill_text
-    assert d["external_kv_transfer"] > 0, (
-        "NIXL transfer did not occur — decode may have silently fallen back "
-        "to local compute"
-    )
-    assert n1 - n0 > 0, (
-        f"expected nixl_bytes_transferred to increase, got delta={n1 - n0}"
-    )
+    _check_transfer(SHORT_PROMPT)
 
 
 def test_block_boundary_correctness():
     """Exactly block_size tokens: output matches prefill, NIXL used."""
-    n0 = _fetch_nixl_bytes(DECODE_HOST, DECODE_PORT)
-    m0 = _fetch_decode_metrics()
-    proxy_text, pt = _complete(proxy_client, BLOCK_BOUNDARY_PROMPT)
-    time.sleep(1)
-    m1 = _fetch_decode_metrics()
-    n1 = _fetch_nixl_bytes(DECODE_HOST, DECODE_PORT)
-    d = _metrics_delta(m0, m1)
-
-    prefill_text, _ = _complete(prefill_client, BLOCK_BOUNDARY_PROMPT)
-    print(f"BLOCK BOUNDARY: {pt} prompt tokens, nixl_bytes_delta={n1 - n0}")
-    assert proxy_text == prefill_text
-    assert d["external_kv_transfer"] > 0, (
-        "NIXL transfer did not occur — decode may have silently fallen back "
-        "to local compute"
-    )
-    assert n1 - n0 > 0, (
-        f"expected nixl_bytes_transferred to increase, got delta={n1 - n0}"
-    )
+    _check_transfer(BLOCK_BOUNDARY_PROMPT)
 
 
 def test_above_block_boundary_correctness():
     """Just above block_size (partial second block): output matches prefill."""
-    n0 = _fetch_nixl_bytes(DECODE_HOST, DECODE_PORT)
-    m0 = _fetch_decode_metrics()
-    proxy_text, pt = _complete(proxy_client, ABOVE_BOUNDARY_PROMPT)
-    time.sleep(1)
-    m1 = _fetch_decode_metrics()
-    n1 = _fetch_nixl_bytes(DECODE_HOST, DECODE_PORT)
-    d = _metrics_delta(m0, m1)
-
-    prefill_text, _ = _complete(prefill_client, ABOVE_BOUNDARY_PROMPT)
-    print(f"ABOVE BOUNDARY: {pt} prompt tokens, nixl_bytes_delta={n1 - n0}")
-    assert proxy_text == prefill_text
-    assert d["external_kv_transfer"] > 0, (
-        "NIXL transfer did not occur — decode may have silently fallen back "
-        "to local compute"
-    )
-    assert n1 - n0 > 0, (
-        f"expected nixl_bytes_transferred to increase, got delta={n1 - n0}"
-    )
+    _check_transfer(ABOVE_BOUNDARY_PROMPT)
 
 
 def test_multi_block_correctness():
-    """Multi-block prompt (~4x block_size): output matches prefill."""
-    n0 = _fetch_nixl_bytes(DECODE_HOST, DECODE_PORT)
-    m0 = _fetch_decode_metrics()
-    proxy_text, pt = _complete(proxy_client, MULTI_BLOCK_PROMPT)
-    time.sleep(1)
-    m1 = _fetch_decode_metrics()
-    n1 = _fetch_nixl_bytes(DECODE_HOST, DECODE_PORT)
-    d = _metrics_delta(m0, m1)
-
-    prefill_text, _ = _complete(prefill_client, MULTI_BLOCK_PROMPT)
-    print(f"MULTI BLOCK: {pt} prompt tokens, nixl_bytes_delta={n1 - n0}")
-    assert proxy_text == prefill_text
-    assert d["external_kv_transfer"] > 0, (
-        "NIXL transfer did not occur — decode may have silently fallen back "
-        "to local compute"
-    )
-    assert n1 - n0 > 0, (
-        f"expected nixl_bytes_transferred to increase, got delta={n1 - n0}"
-    )
+    """Multi-block prompt (~4x block_size): output matches prefill, NIXL used."""
+    _check_transfer(MULTI_BLOCK_PROMPT)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -297,16 +174,9 @@ def test_multi_block_correctness():
 
 def test_cold_decode_no_cache_hit_metrics():
     """Cold decode: external_kv_transfer==P, local_cache_hit==0, local_compute==0."""
-    n0 = _fetch_nixl_bytes(DECODE_HOST, DECODE_PORT)
-    m0 = _fetch_decode_metrics()
-    proxy_text, P = _complete(proxy_client, MEDIUM_PROMPT)
-    time.sleep(1)
-    m1 = _fetch_decode_metrics()
-    n1 = _fetch_nixl_bytes(DECODE_HOST, DECODE_PORT)
-    d = _metrics_delta(m0, m1)
+    proxy_text, P, d = _decode(MEDIUM_PROMPT)
 
     print(f"COLD DECODE: {P} prompt tokens, metrics delta: {d}")
-    print(f"  nixl_bytes_delta={n1 - n0}")
     assert len(proxy_text) > 0, "proxy returned empty response"
     assert d["external_kv_transfer"] == P, (
         f"expected external_kv_transfer={P}, got {d['external_kv_transfer']}"
@@ -317,28 +187,19 @@ def test_cold_decode_no_cache_hit_metrics():
     assert d["local_cache_hit"] == 0, (
         f"expected local_cache_hit=0, got {d['local_cache_hit']}"
     )
-    assert n1 - n0 > 0, (
-        f"expected nixl_bytes_transferred to increase, got delta={n1 - n0}"
-    )
 
 
 def test_full_decode_gpu_cache_hit_metrics():
     """Prime decode, resend via proxy: local_cache_hit==cached blocks."""
-    decode_text, _ = _complete(decode_client, FULL_CACHE_HIT_PROMPT)
+    _decode(FULL_CACHE_HIT_PROMPT, direct=True)
 
-    n0 = _fetch_nixl_bytes(DECODE_HOST, DECODE_PORT)
-    m0 = _fetch_decode_metrics()
-    proxy_text, P = _complete(proxy_client, FULL_CACHE_HIT_PROMPT)
-    time.sleep(1)
-    m1 = _fetch_decode_metrics()
-    n1 = _fetch_nixl_bytes(DECODE_HOST, DECODE_PORT)
-    d = _metrics_delta(m0, m1)
+    proxy_text, P, d = _decode(FULL_CACHE_HIT_PROMPT)
 
     cached = (P // BLOCK_SIZE) * BLOCK_SIZE
     expected_nixl = P - cached
 
     print(f"FULL CACHE HIT: {P} tokens, cached={cached}, nixl={expected_nixl}")
-    print(f"  metrics delta: {d}, nixl_bytes_delta={n1 - n0}")
+    print(f"  metrics delta: {d}")
     assert len(proxy_text) > 0, "proxy returned empty response"
     assert d["local_cache_hit"] == cached, (
         f"expected local_cache_hit={cached}, got {d['local_cache_hit']}"
@@ -350,33 +211,23 @@ def test_full_decode_gpu_cache_hit_metrics():
     assert d["local_compute"] == 0, (
         f"expected local_compute=0, got {d['local_compute']}"
     )
-    assert n1 - n0 > 0, (
-        f"expected nixl_bytes_transferred to increase (partial NIXL for "
-        f"uncached tail), got delta={n1 - n0}"
-    )
 
 
 def test_partial_decode_gpu_cache_hit_metrics():
     """Prime with prefix, extend via proxy: partial local_cache_hit."""
-    _, prefix_tokens = _complete(decode_client, PARTIAL_CACHE_PREFIX)
+    _, prefix_tokens, _ = _decode(PARTIAL_CACHE_PREFIX, direct=True)
     cached = (prefix_tokens // BLOCK_SIZE) * BLOCK_SIZE
     assert cached >= BLOCK_SIZE, (
         f"PARTIAL_CACHE_PREFIX too short ({prefix_tokens} tokens) for partial "
         f"cache hit test with block_size={BLOCK_SIZE}"
     )
 
-    n0 = _fetch_nixl_bytes(DECODE_HOST, DECODE_PORT)
-    m0 = _fetch_decode_metrics()
-    proxy_text, P = _complete(proxy_client, PARTIAL_CACHE_EXTENDED)
-    time.sleep(1)
-    m1 = _fetch_decode_metrics()
-    n1 = _fetch_nixl_bytes(DECODE_HOST, DECODE_PORT)
-    d = _metrics_delta(m0, m1)
+    proxy_text, P, d = _decode(PARTIAL_CACHE_EXTENDED)
 
     expected_nixl = P - cached
 
     print(f"PARTIAL CACHE HIT: {P} tokens, cached={cached}, nixl={expected_nixl}")
-    print(f"  metrics delta: {d}, nixl_bytes_delta={n1 - n0}")
+    print(f"  metrics delta: {d}")
     assert len(proxy_text) > 0, "proxy returned empty response"
     assert d["external_kv_transfer"] == expected_nixl, (
         f"expected external_kv_transfer={expected_nixl}, "
@@ -388,25 +239,14 @@ def test_partial_decode_gpu_cache_hit_metrics():
     assert d["local_compute"] == 0, (
         f"expected local_compute=0, got {d['local_compute']}"
     )
-    assert n1 - n0 > 0, (
-        f"expected nixl_bytes_transferred to increase (NIXL for uncached "
-        f"tail), got delta={n1 - n0}"
-    )
 
 
 def test_decode_direct_all_local_compute():
     """Direct decode (no proxy): local_compute==P, no transfers."""
     prompt = "The speed of light is approximately"
-    n0 = _fetch_nixl_bytes(DECODE_HOST, DECODE_PORT)
-    m0 = _fetch_decode_metrics()
-    text, P = _complete(decode_client, prompt)
-    time.sleep(1)
-    m1 = _fetch_decode_metrics()
-    n1 = _fetch_nixl_bytes(DECODE_HOST, DECODE_PORT)
-    d = _metrics_delta(m0, m1)
+    text, P, d = _decode(prompt, direct=True)
 
     print(f"DIRECT DECODE: {text!r} ({P} tokens), metrics delta: {d}")
-    print(f"  nixl_bytes_delta={n1 - n0}")
     assert len(text.strip()) > 0, "empty output from direct decode"
     assert d["local_compute"] == P, (
         f"expected local_compute={P}, got {d['local_compute']}"
@@ -414,9 +254,7 @@ def test_decode_direct_all_local_compute():
     assert d["external_kv_transfer"] == 0, (
         f"expected external_kv_transfer=0, got {d['external_kv_transfer']}"
     )
-    assert n1 - n0 == 0, (
-        f"expected no nixl_bytes_transferred for direct decode, got delta={n1 - n0}"
-    )
+    assert d[NIXL_BYTES] == 0, f"Unexpected NIXL transfer on direct decode: {d}"
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -448,31 +286,25 @@ EVICTION_PROMPT = (  # noqa: E501
 
 def test_prefill_cpu_offload_after_gpu_eviction():
     """Prefill-side: evict GPU, re-request directly, CPU offload restores KV."""
-    text1, P = _complete(prefill_client, EVICTION_PROMPT, max_tokens=30)
+    text1, _ = _complete(PREFILL, EVICTION_PROMPT, max_tokens=30)
 
     for i in range(100):
-        _complete(prefill_client, f"Eviction prompt number {i}: " + _make_prompt(200))
+        _complete(PREFILL, f"Eviction prompt number {i}: " + _make_prompt(200))
 
-    ob0 = _fetch_offload_bytes(PREFILL_HOST, PREFILL_PORT)
-    m0 = _fetch_prefill_metrics()
-    text2, _ = _complete(prefill_client, EVICTION_PROMPT, max_tokens=30)
+    # Offload counters are created on the first transfer.
+    before = fetch_metrics(PREFILL, LOAD_BYTES).get(LOAD_BYTES, 0)
+    text2, _ = _complete(PREFILL, EVICTION_PROMPT, max_tokens=30)
 
-    cpu_to_gpu_delta = 0.0
-    for _ in range(10):
-        time.sleep(1)
-        ob1 = _fetch_offload_bytes(PREFILL_HOST, PREFILL_PORT)
-        cpu_to_gpu_delta = ob1["CPU_to_GPU"] - ob0["CPU_to_GPU"]
-        if cpu_to_gpu_delta > 0:
+    deadline = time.monotonic() + 10
+    while True:
+        after = fetch_metrics(PREFILL, LOAD_BYTES).get(LOAD_BYTES, 0)
+        if after > before:
             break
-
-    m1 = _fetch_prefill_metrics()
-    d = _metrics_delta(m0, m1)
+        assert time.monotonic() < deadline, (
+            f"Missing CPU to GPU load: {before=} {after=}"
+        )
+        time.sleep(0.2)
 
     print(f"PREFILL CPU OFFLOAD: run1={text1[:60]!r}, run2={text2[:60]!r}")
-    print(f"  prefill metrics delta: {d}")
-    print(f"  cpu_to_gpu bytes delta: {cpu_to_gpu_delta}")
+    print(f"  CPU to GPU bytes: {after - before}")
     assert text1 == text2, f"inconsistent after eviction: {text1=!r}, {text2=!r}"
-    assert cpu_to_gpu_delta > 0, (
-        f"expected cpu_to_gpu bytes > 0 (OffloadingConnector should restore "
-        f"KV from CPU to GPU), got {cpu_to_gpu_delta}"
-    )
