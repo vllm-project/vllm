@@ -2685,6 +2685,31 @@ def test_masked_amax_scale_ignores_unrouted_rows(quant_dtype, scale_max, mode):
 
 
 @pytest.mark.parametrize(
+    ("shape", "strides"),
+    [((3, 1), (1 << 30, 1)), ((1, 3), (1, 1 << 30))],
+)
+@torch.inference_mode()
+def test_masked_amax_scale_int64_strides(
+    shape: tuple[int, int], strides: tuple[int, int]
+):
+    """Row or column offsets crossing 2^31 must use 64-bit arithmetic."""
+    free, _ = torch.accelerator.get_memory_info()
+    if free < 10 * (1024**3):
+        pytest.skip("not enough free device memory")
+
+    s = 1 << 30
+    backing = torch.zeros((4 * s + 1,), device="cuda", dtype=torch.bfloat16)
+    x = backing.as_strided(shape, strides, 2 * s)
+    x.fill_(1.0)
+    x[-1, -1] = 448.0
+    num_valid = torch.tensor([shape[0]], device="cuda", dtype=torch.int32)
+    scale = masked_amax_scale(x, torch.float8_e4m3fn, num_valid=num_valid)
+    torch.testing.assert_close(
+        scale, torch.tensor([1.0], device="cuda", dtype=torch.float32)
+    )
+
+
+@pytest.mark.parametrize(
     ("kwargs", "expected"),
     [
         ({}, True),

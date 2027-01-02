@@ -23,6 +23,7 @@
 #include <cuda_runtime.h>
 
 #include <cuda_fp8.h>
+#include <limits>
 
 #include "cuda_utils.h"
 #include "launch_bounds_utils.h"
@@ -56,9 +57,10 @@ __global__ void __launch_bounds__(512, VLLM_BLOCKS_PER_SM(512))
 #endif
 
   // Precompute SF layout parameter (constant for entire kernel).
-  int32_t const numKTiles = (outputCols + 63) / 64;
+  int32_t const numKTiles =
+      static_cast<int32_t>((static_cast<int64_t>(outputCols) + 63) / 64);
 
-  int const sf_m = round_up<int>(numRows, 128);
+  uint32_t const sf_m = static_cast<uint32_t>(round_up<int>(numRows, 128));
 
   // Get the global scaling factor, which will be applied to the SF.
   // Note SFScale is the same as next GEMM's alpha, which is
@@ -70,14 +72,16 @@ __global__ void __launch_bounds__(512, VLLM_BLOCKS_PER_SM(512))
 
   // Iterate over all rows and cols including padded ones -
   //  ensures we visit every single scale factor address to initialize it.
-  for (int rowIdx = blockIdx.x; rowIdx < sf_m; rowIdx += gridDim.x) {
+  for (uint32_t rowIdxU = blockIdx.x; rowIdxU < sf_m; rowIdxU += gridDim.x) {
     if (colIdx < num_padded_cols) {
+      int32_t const rowIdx = static_cast<int32_t>(rowIdxU);
+      int64_t const row64 = static_cast<int64_t>(rowIdxU);
+      int64_t const inColsPerRow =
+          static_cast<int64_t>(numCols) * 2 / CVT_FP4_ELTS_PER_THREAD;
       PackedVec in_vec;
       PackedVec in_vec2;
-      int64_t inOffset =
-          rowIdx * (numCols * 2 / CVT_FP4_ELTS_PER_THREAD) + colIdx;
-      int64_t inOffset2 = rowIdx * (numCols * 2 / CVT_FP4_ELTS_PER_THREAD) +
-                          numCols / CVT_FP4_ELTS_PER_THREAD + colIdx;
+      int64_t inOffset = row64 * inColsPerRow + colIdx;
+      int64_t inOffset2 = inOffset + numCols / CVT_FP4_ELTS_PER_THREAD;
 
       // If we are outside valid rows/columns, feed zeros
       bool valid = (rowIdx < numRows) && (colIdx < num_packed_cols);
@@ -121,13 +125,13 @@ __global__ void __launch_bounds__(512, VLLM_BLOCKS_PER_SM(512))
       // (scaled_fp4_quant's padded_n); out_val is zero there.
       if (rowIdx < numRows && elem_idx < outputCols) {
         if constexpr (CVT_FP4_PACK16) {
-          int64_t outOffset = rowIdx * (outputCols / 8) + colIdx * 2;
+          int64_t outOffset = row64 * (outputCols / 8) + colIdx * 2;
           uint64_t packed64 =
               (uint64_t(out_val.hi) << 32) | uint64_t(out_val.lo);
           reinterpret_cast<uint64_t*>(out)[outOffset >> 1] = packed64;
         } else {
           int64_t outOffset =
-              rowIdx * (outputCols / CVT_FP4_ELTS_PER_THREAD) + colIdx;
+              row64 * (outputCols / CVT_FP4_ELTS_PER_THREAD) + colIdx;
           reinterpret_cast<fp4_packed_t*>(out)[outOffset] = out_val;
         }
       }
@@ -142,9 +146,24 @@ void silu_and_mul_nvfp4_quant_sm1xxa(
     torch::stable::Tensor& output_sf,
     torch::stable::Tensor& input,  // [..., 2 * d]
     torch::stable::Tensor& input_sf) {
-  int32_t m = input.size(0);
-  int32_t n = input.size(1) / 2;
-  int32_t output_n = output.size(1) * 2;
+  int64_t const m64 = input.size(0);
+  int64_t const in_cols64 = input.size(1);
+  int64_t const n64 = in_cols64 / 2;
+  int64_t const output_n64 = output.size(1) * 2;
+  constexpr int64_t kMaxRows = std::numeric_limits<int32_t>::max() - 128;
+  constexpr int64_t kMaxCols = std::numeric_limits<int32_t>::max() - 128;
+  constexpr int64_t kMaxGridDimY = 65535;
+  STD_TORCH_CHECK(m64 >= 0 && m64 <= kMaxRows,
+                  "The M dimension exceeds the supported int32 row limit.");
+  STD_TORCH_CHECK(
+      in_cols64 > 0 && in_cols64 <= kMaxCols && output_n64 <= kMaxCols,
+      "The N dimension exceeds the supported int32 column limit.");
+  int32_t m = static_cast<int32_t>(m64);
+  int32_t n = static_cast<int32_t>(n64);
+  int32_t output_n = static_cast<int32_t>(output_n64);
+  if (m == 0) {
+    return;
+  }
 
   STD_TORCH_CHECK(n % 16 == 0, "The N dimension must be multiple of 16.");
   STD_TORCH_CHECK(output_n % 16 == 0 && output_n >= n,
@@ -168,15 +187,20 @@ void silu_and_mul_nvfp4_quant_sm1xxa(
   int const numBlocksPerSM =
       vllm_runtime_blocks_per_sm(static_cast<int>(block.x));
 
-  int num_packed_cols = int(n / CVT_FP4_ELTS_PER_THREAD);
+  int64_t const num_packed_cols64 = n64 / CVT_FP4_ELTS_PER_THREAD;
 
   // The swizzled scale tensor is padded to 128 rows x 4 scale columns; the
   // grid covers the padding so the kernel can initialize it.
-  int sf_n_int = int(vllm::round_up(output_n / CVT_FP4_SF_VEC_SIZE, 4) / 4);
-  int num_padded_cols =
-      sf_n_int * 4 * CVT_FP4_SF_VEC_SIZE / CVT_FP4_ELTS_PER_THREAD;
-
-  int grid_y = vllm::div_round_up(num_padded_cols, static_cast<int>(block.x));
+  int64_t const sf_n_int64 = ((output_n64 / CVT_FP4_SF_VEC_SIZE) + 3) / 4;
+  int64_t const num_padded_cols64 =
+      sf_n_int64 * 4 * CVT_FP4_SF_VEC_SIZE / CVT_FP4_ELTS_PER_THREAD;
+  int64_t const grid_y64 = (num_padded_cols64 + block.x - 1) / block.x;
+  STD_TORCH_CHECK(
+      num_padded_cols64 <= kMaxCols && grid_y64 <= kMaxGridDimY,
+      "The N dimension exceeds the supported CUDA grid.y launch limit.");
+  int num_packed_cols = static_cast<int>(num_packed_cols64);
+  int num_padded_cols = static_cast<int>(num_padded_cols64);
+  int grid_y = static_cast<int>(grid_y64);
   int grid_x =
       std::min(vllm::computeEffectiveRows(m),
                std::max(1, (multiProcessorCount * numBlocksPerSM) / grid_y));

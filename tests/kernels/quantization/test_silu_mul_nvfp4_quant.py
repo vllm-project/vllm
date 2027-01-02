@@ -139,3 +139,20 @@ def test_silu_mul_nvfp4_quant_scale_padding_initialized(
     assert torch.count_nonzero(full_scale[:m, d // BLOCK_SIZE :]) == 0
     # Valid entries must have been written (no leftover 0x7F == NaN fill).
     assert not torch.isnan(full_scale[:m, : d // BLOCK_SIZE]).any()
+
+
+@torch.inference_mode()
+def test_silu_mul_nvfp4_quant_rejects_oversized_grid_y(default_vllm_config) -> None:
+    """Widths requiring grid.y > 65535 must fail with a host shape guard."""
+    k = 1 << 29  # 33,554,432 packs / 512 threads = 65,536 blocks
+    free, _ = torch.accelerator.get_memory_info()
+    if free < 4 * (1024**3):
+        pytest.skip("not enough free device memory")
+
+    device = "cuda:0"
+    x = torch.empty((1, 2 * k), dtype=torch.bfloat16, device=device)
+    out = torch.empty((1, k // 2), dtype=FP4_DTYPE, device=device)
+    sf = torch.empty((128, 1), dtype=torch.int32, device=device).view(FP8_DTYPE)
+    gscale = torch.ones((1,), dtype=torch.float32, device=device)
+    with pytest.raises(RuntimeError, match=r"grid\.y"):
+        torch.ops._C.silu_and_mul_nvfp4_quant(out, sf, x, gscale)

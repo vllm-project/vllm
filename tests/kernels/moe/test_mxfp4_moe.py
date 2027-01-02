@@ -811,5 +811,58 @@ def test_mxfp4_experts_quant_shared_offsets_path(num_experts, fuse_silu_mul):
         )
 
 
+@pytest.mark.skipif(
+    not is_sm100_supported(), reason="mxfp4_experts_quant requires CUDA SM100"
+)
+@pytest.mark.parametrize("fuse_silu_mul", [False, True])
+@torch.inference_mode()
+def test_mxfp4_experts_quant_shared_mem_expert_boundary(fuse_silu_mul: bool) -> None:
+    """Grouped MXFP4 quant must succeed on both sides of the smem expert limit."""
+    set_random_seed(0)
+    dev = "cuda:0"
+    props = torch.cuda.get_device_properties(dev)
+    max_shared_experts = props.shared_memory_per_block // 4 - 1
+    max_threads = props.multi_processor_count * props.max_threads_per_multi_processor
+    m_topk = max(4096, ((2 * max_threads // 256 + 255) // 256) * 256)
+    half, w = m_topk // 2, 8192 if fuse_silu_mul else 4096
+
+    x = torch.randn((m_topk, w), dtype=torch.bfloat16, device=dev)
+    quant = (
+        ops.silu_and_mul_mxfp4_experts_quant
+        if fuse_silu_mul
+        else ops.mxfp4_experts_quant
+    )
+    ref_off = torch.tensor([0, half, m_topk], dtype=torch.int32, device=dev)
+    ref_out, ref_sf = quant(x, ref_off, ref_off, n_experts=2, topk=1)
+
+    for n_experts in (max_shared_experts, max_shared_experts + 1):
+        off = torch.full((n_experts + 1,), half, dtype=torch.int32, device=dev)
+        off[0], off[-1] = 0, m_topk
+        out, sf = quant(x, off, off, n_experts=n_experts, topk=1)
+        assert torch.equal(out, ref_out)
+        assert torch.equal(sf[:m_topk], ref_sf[:m_topk])
+
+
+@pytest.mark.skipif(
+    not is_sm100_supported(), reason="mxfp4_experts_quant requires CUDA SM100"
+)
+def test_mxfp4_experts_quant_rejects_int32_max_experts() -> None:
+    """n_experts == INT32_MAX must be rejected before n_experts + 1 overflows."""
+    dev = "cuda:0"
+    z = torch.zeros((2,), dtype=torch.int32, device=dev)
+    with pytest.raises(
+        RuntimeError, match="n_experts exceeds the supported int32 limit"
+    ):
+        torch.ops._C.mxfp4_experts_quant(
+            torch.empty((1, 16), dtype=torch.uint8, device=dev),
+            torch.empty((128, 1), dtype=torch.int32, device=dev),
+            torch.empty((1, 32), dtype=torch.bfloat16, device=dev),
+            z,
+            z,
+            (1 << 31) - 1,
+            None,
+        )
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-s"])

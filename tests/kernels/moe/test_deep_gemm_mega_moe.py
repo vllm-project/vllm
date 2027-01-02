@@ -1868,6 +1868,49 @@ def test_deep_gemm_mega_moe_matches_reference(dist_init, fmt_name, shared, act_n
     assert F.cosine_similarity(output.float(), expected, dim=-1).min() > 0.99
 
 
+@pytest.mark.parametrize("use_nvfp4", [False, True])
+@torch.inference_mode()
+def test_prepare_megamoe_inputs_int64_strides(use_nvfp4: bool) -> None:
+    """Output and padding strides crossing 2^31 elements need 64-bit offsets."""
+    free, _ = torch.accelerator.get_memory_info()
+    if free < 6 * (1024**3):
+        pytest.skip("not enough free device memory")
+
+    torch.manual_seed(0)
+    dev, s, n_tok, h = "cuda", 1 << 30, 3, 128
+    hidden = torch.randn((n_tok, h), dtype=torch.bfloat16, device=dev)
+    weights = torch.full((n_tok, 2), 0.5, device=dev)
+    ids = torch.tensor([[1, 2], [3, 4], [5, 6]], dtype=torch.int32, device=dev)
+    topk_idx = torch.empty((n_tok, 2), dtype=torch.int64, device=dev)
+    topk_w = torch.empty_like(weights)
+
+    backing = torch.full((4 * s + 256,), -1, dtype=torch.int8, device=dev)
+    backing[128] = 1  # True sentinel if int32 wraps to -2^31
+    is_padding = backing.view(torch.bool).as_strided((n_tok,), (s,), 2 * s + 128)
+    is_padding.fill_(False)
+
+    width = h // 2 if use_nvfp4 else h
+    dtype = torch.int8 if use_nvfp4 else torch.float8_e4m3fn
+    x = backing.view(dtype).as_strided((n_tok, width), (s, 1), 2 * s)
+    ref_x = torch.empty((n_tok, width), dtype=dtype, device=dev)
+    x_sf = torch.empty((n_tok, 2 if use_nvfp4 else 1), dtype=torch.int32, device=dev)
+    x_scales = torch.empty((n_tok,), device=dev)
+    for dst, pad in ((ref_x, None), (x, is_padding)):
+        if use_nvfp4:
+            prepare_megamoe_nvfp4_inputs(
+                hidden, weights, ids, dst, x_sf, x_scales, topk_idx, topk_w, pad
+            )
+        else:
+            prepare_megamoe_inputs(
+                hidden, weights, ids, dst, x_sf, topk_idx, topk_w, pad
+            )
+
+    assert torch.equal(x.view(torch.int8), ref_x.view(torch.int8))
+    assert (backing[:width] == -1).all()
+    assert torch.equal(topk_idx, ids.to(torch.int64))
+    assert torch.equal(topk_w, weights)
+
+
 @pytest.mark.skipif(
     not (is_sm100 and is_deep_gemm_supported()),
     reason="DeepGEMM MegaMoE with ReLU² needs SM100",
