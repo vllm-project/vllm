@@ -7,6 +7,7 @@ from concurrent.futures import Future
 import pytest
 from transformers import AutoTokenizer
 
+from tests.config_utils import create_test_vllm_config
 from vllm.config import StructuredOutputsConfig, VllmConfig
 from vllm.config.model import ModelConfig
 from vllm.config.parallel import ParallelConfig
@@ -49,6 +50,22 @@ def test_backend_guidance_rejects_grammar_matcher_cannot_build():
             StructuredOutputOptions.JSON,
             json.dumps({"type": "array", "uniqueItems": True}),
         )
+
+
+def test_guidance_serialization_cache_keeps_matchers_independent():
+    tokenizer = AutoTokenizer.from_pretrained(TOKENIZER)
+    backend = GuidanceBackend(
+        create_test_vllm_config(), tokenizer=tokenizer, vocab_size=len(tokenizer)
+    )
+    first = backend.compile_grammar(StructuredOutputOptions.REGEX, "ab")
+    second = backend.compile_grammar(StructuredOutputOptions.REGEX, "ab")
+    assert backend._cached_serialize.cache_info().hits == 1
+
+    a, b = tokenizer.encode("a"), tokenizer.encode("b")
+    assert first.accept_tokens("", a)
+    assert first.validate_tokens(b) == b
+    assert second.validate_tokens(b) == []
+    assert second.validate_tokens(a) == a
 
 
 def test_backend_guidance_rollback_terminated():

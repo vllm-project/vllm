@@ -5,6 +5,7 @@ import copy
 import json
 import os
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -184,6 +185,7 @@ class GuidanceBackend(StructuredOutputBackend):
                 "if you see this, please report an issue."
             )
         self.ll_tokenizer = self._build_ll_tokenizer(self.tokenizer, self.vocab_size)
+        self._cached_serialize = lru_cache(maxsize=256)(serialize_guidance_grammar)
 
     def compile_grammar(
         self,
@@ -191,7 +193,13 @@ class GuidanceBackend(StructuredOutputBackend):
         grammar_spec: str,
         stop_token_ids: set[int] | None = None,
     ) -> StructuredOutputGrammar:
-        self.serialized_grammar = serialize_guidance_grammar(
+        # Avoid retaining large user-supplied schemas in the cache.
+        serialize = (
+            self._cached_serialize
+            if isinstance(grammar_spec, str) and len(grammar_spec) <= 64 * 1024
+            else serialize_guidance_grammar
+        )
+        self.serialized_grammar = serialize(
             request_type,
             grammar_spec,
             self.disable_any_whitespace,
@@ -214,7 +222,7 @@ class GuidanceBackend(StructuredOutputBackend):
         )
 
     def destroy(self):
-        pass
+        self._cached_serialize.cache_clear()
 
 
 @dataclass
