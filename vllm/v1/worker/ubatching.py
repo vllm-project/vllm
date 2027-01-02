@@ -3,10 +3,10 @@
 import threading
 
 import torch
-from torch.cuda import current_stream
 
 from vllm import forward_context
 from vllm.forward_context import ForwardContext
+from vllm.utils.torch_utils import current_stream
 
 _THREAD_ID_TO_CONTEXT: dict = {}
 # Here we hardcode the number of microbatches to 2 for default.
@@ -21,8 +21,8 @@ class UBatchContext:
     def __init__(
         self,
         id: int,
-        comm_stream: torch.cuda.Stream,
-        compute_stream: torch.cuda.Stream,
+        comm_stream: torch.Stream,
+        compute_stream: torch.Stream,
         forward_context: ForwardContext,
         ready_barrier: threading.Barrier,
         cpu_wait_event: threading.Event,
@@ -77,7 +77,7 @@ class UBatchContext:
     def update_stream(self, stream):
         self.current_stream = stream
         if current_stream() != self.current_stream:
-            torch.cuda.set_stream(self.current_stream)
+            torch.accelerator.set_stream(self.current_stream)
 
     def _signal_comm_done(self):
         self.gpu_comm_done_event.record(self.comm_stream)
@@ -219,14 +219,14 @@ def dbo_get_previous_event(func, *args, **kwargs):
         ctx_idx = _THREAD_ID_TO_CONTEXT[threading.get_ident()]
         ctx = _CURRENT_CONTEXTS[ctx_idx]
         # execute callable on the ubatch compute stream to record/wait events there
-        with torch.cuda.stream(ctx.compute_stream):
+        with ctx.compute_stream:
             return func(*args, **kwargs)
 
 
 def make_ubatch_contexts(
     num_micro_batches: int,
-    compute_stream: torch.cuda.Stream,
-    comm_stream: torch.cuda.Stream,
+    compute_stream: torch.Stream,
+    comm_stream: torch.Stream,
     forward_contexts: list[ForwardContext],
     ready_barrier: threading.Barrier,
     schedule: str | None = "default",

@@ -135,26 +135,27 @@ def test_common_broadcastable_dtype(dtypes, expected_result):
     assert common_broadcastable_dtype(dtypes) == expected_result
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.skipif(not torch.accelerator.is_available(), reason="needs an accelerator")
 def test_current_stream_follows_native_stream_changes():
     main = current_stream()
-    side = torch.cuda.Stream()
+    side = torch.Stream()
     with side:
-        assert current_stream().native_handle == side.native_handle
-        torch.accelerator.set_stream(main)
-        assert current_stream().native_handle == main.native_handle
-    assert current_stream().native_handle == main.native_handle
+        assert current_stream() == side
+        other = torch.Stream()
+        torch.accelerator.set_stream(other)
+        assert current_stream() == other
+    assert current_stream() == main
 
 
 def _test_stream_thread(main_expected_stream: torch.Stream):
     import threading
 
-    child_stream = torch.cuda.Stream()
+    child_stream = torch.Stream()
     thread_stream_ready = threading.Event()
     thread_can_exit = threading.Event()
 
     def child_thread_func():
-        with torch.cuda.stream(child_stream):
+        with child_stream:
             thread_stream_ready.set()
             thread_can_exit.wait(timeout=10)
 
@@ -168,7 +169,7 @@ def _test_stream_thread(main_expected_stream: torch.Stream):
 
         main_current_stream = current_stream()
 
-        assert main_current_stream.native_handle != child_stream.native_handle, (
+        assert main_current_stream != child_stream, (
             "Main thread's current_stream was contaminated by child thread"
         )
         assert main_current_stream == main_expected_stream, (
@@ -184,13 +185,10 @@ def _test_stream_thread(main_expected_stream: torch.Stream):
             pytest.fail("Child thread failed to exit properly")
 
 
+@pytest.mark.skipif(not torch.accelerator.is_available(), reason="needs an accelerator")
 def test_current_stream_multithread():
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA not available")
-
-    with torch.cuda.Stream() as main:
-        assert current_stream().native_handle == main.native_handle
-        _test_stream_thread(current_stream())
+    with torch.Stream() as main:
+        _test_stream_thread(main)
 
 
 @pytest.fixture

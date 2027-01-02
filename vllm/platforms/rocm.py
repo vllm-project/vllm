@@ -1318,7 +1318,7 @@ class RocmPlatform(Platform):
     def prepare_ubatch_streams(
         cls,
         device: torch.device,
-        streams: tuple[torch.cuda.Stream, ...],
+        streams: tuple[torch.Stream, ...],
         num_threads: int,
     ) -> None:
         """Fill torch's hipBLASLt handle pool for the microbatch threads.

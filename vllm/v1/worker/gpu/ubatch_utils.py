@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import torch
-from torch.cuda import current_stream
 
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_dcp_group, get_tp_group
@@ -23,6 +22,7 @@ from vllm.forward_context import (
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.utils.torch_utils import current_stream
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
@@ -374,11 +374,11 @@ class UBatchRunner:
             else None
             for _ in range(self.num_ubatches)
         ]
-        self.comm_stream = torch.cuda.Stream(
+        self.comm_stream = torch.Stream(
             device=device, priority=dbo_comm_stream_priority()
         )
         # Threads and graph capture must use the same compute stream.
-        self.capture_stream = torch.cuda.Stream(device=device)
+        self.capture_stream = torch.Stream(device=device)
         # The microbatch threads plus the thread that starts them.
         self.ready_barrier = threading.Barrier(self.num_ubatches + 1)
         if self.parallel_config.dbo_schedule == "all-reduce-overlap":

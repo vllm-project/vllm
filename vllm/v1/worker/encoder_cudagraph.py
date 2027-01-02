@@ -24,7 +24,7 @@ from vllm.model_executor.models.utils import scatter_output_slices
 from vllm.model_executor.models.vision import get_load_balance_assignment
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import round_up_to
-from vllm.utils.torch_utils import current_stream
+from vllm.utils.torch_utils import current_capture_stream
 from vllm.v1.worker.encoder_cudagraph_defs import (
     ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG,
     EncoderCudaGraphConfig,
@@ -476,7 +476,9 @@ class EncoderCudaGraphManager:
         graph = torch.cuda.CUDAGraph()
         with (
             torch.inference_mode(),
-            torch.cuda.graph(graph, pool=self.graph_pool, stream=current_stream()),
+            torch.cuda.graph(
+                graph, pool=self.graph_pool, stream=current_capture_stream()
+            ),
         ):
             output = self.model.encoder_cudagraph_forward({**values}, path=path)
             output_buffer.copy_(output)
