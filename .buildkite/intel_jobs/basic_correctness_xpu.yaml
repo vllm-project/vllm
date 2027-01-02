@@ -1,0 +1,79 @@
+group: Basic Correctness XPU
+depends_on:
+  - image-build-xpu
+steps:
+- label: ':nvidia: (H200 MIG 18GB) Basic Correctness Models'
+  key: basic-correctness
+  device: intel_gpu_k8s
+  timeout_in_minutes: 136
+  parallelism: 4
+  num_devices: 1
+  optional: true
+  working_dir: /vllm-workspace/
+  env:
+    VLLM_TEST_DEVICE: xpu
+  resource_claim_template: b70-1
+  source_file_dependencies: &basic-correctness-deps
+  - vllm/
+  - '!vllm/distributed/kv_transfer/'
+  - tests/basic_correctness/
+  commands:
+  - export PYTEST_ADDOPTS="--num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB" || true
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn || true
+  - pytest --continue-on-collection-errors -v -s tests/basic_correctness/models || true
+- label: ':nvidia: (H200 MIG 18GB) Basic Correctness CuMem'
+  key: basic-correctness-cumem
+  device: intel_gpu_k8s
+  timeout_in_minutes: 136
+  num_devices: 1
+  optional: true
+  working_dir: /vllm-workspace/
+  env:
+    VLLM_TEST_DEVICE: xpu
+  resource_claim_template: b70-1
+  source_file_dependencies: *basic-correctness-deps
+  commands:
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn || true
+  - pytest --continue-on-collection-errors -v -s tests/basic_correctness/memory/cumem || true
+- label: ':nvidia: (H200 MIG 18GB) Basic Correctness Sleep Mode'
+  key: basic-correctness-sleep-mode
+  device: intel_gpu_k8s
+  timeout_in_minutes: 136
+  num_devices: 1
+  optional: true
+  working_dir: /vllm-workspace/
+  env:
+    VLLM_TEST_DEVICE: xpu
+  resource_claim_template: b70-1
+  source_file_dependencies: *basic-correctness-deps
+  commands:
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn || true
+  - pytest --continue-on-collection-errors -v -s tests/basic_correctness/memory/sleep_mode || true
+- label: ':nvidia: (H200 MIG 18GB) Basic Correctness CPU Offload'
+  key: basic-correctness-cpu-offload
+  device: intel_gpu_k8s
+  timeout_in_minutes: 136
+  num_devices: 1
+  optional: true
+  working_dir: /vllm-workspace/
+  env:
+    VLLM_TEST_DEVICE: xpu
+  resource_claim_template: b70-1
+  source_file_dependencies: *basic-correctness-deps
+  commands:
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn || true
+  - pytest --continue-on-collection-errors -v -s tests/basic_correctness/cpu_offload || true
+- label: ':nvidia: (H200 MIG 18GB) Basic Correctness Prefetch Offload'
+  key: basic-correctness-prefetch-offload
+  device: intel_gpu_k8s
+  timeout_in_minutes: 136
+  num_devices: 1
+  optional: true
+  working_dir: /vllm-workspace/
+  env:
+    VLLM_TEST_DEVICE: xpu
+  resource_claim_template: b70-1
+  source_file_dependencies: *basic-correctness-deps
+  commands:
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn || true
+  - pytest --continue-on-collection-errors -v -s tests/basic_correctness/prefetch_offload || true
