@@ -26,10 +26,12 @@ from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
 from vllm.v1.watermarking.spec_decode import (
     DraftWatermarker,
     create_speculative_draft_watermarker,
+    speculative_target_watermark_key,
 )
 from vllm.v1.worker.gpu.attn_utils import (
     build_attn_metadata,
     build_slot_mappings_by_layer,
+    check_spec_tree_support,
     init_attn_backend,
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
@@ -48,6 +50,12 @@ from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
+    ChainRejectionSampler,
+    RejectionSampler,
+)
+from vllm.v1.worker.gpu.spec_decode.spec_tree import SpecTreeInputs
+from vllm.v1.worker.gpu.spec_decode.tree_rejection_sampler import TreeRejectionSampler
 from vllm.v1.worker.gpu.spec_decode.utils import get_draft_vllm_config
 from vllm.v1.worker.utils import (
     AttentionGroup,
@@ -87,11 +95,19 @@ class BaseSpeculator(ABC):
     allocates draft KV cache for.
     """
 
+    vllm_config: VllmConfig
+    device: torch.device
     num_query_per_req: int = 1
     supports_mm_inputs: bool = False
     # Draft logits for probabilistic rejection sampling, or None for
     # greedy-draft verification and for speculators without a draft model.
     draft_logits: DraftLogitsCache | None = None
+    # For speculators that draft trees (`DraftModelSpeculator`s whose config
+    # sets `drafts_trees`): `[max_num_reqs, num_speculative_tokens + 1]`
+    # int32, allocated in `__init__`, the parent of each verify row of the
+    # request in that request-state slot (-1 at the root), written by
+    # `propose` with its draft tokens. None: chains.
+    spec_tree_parents: torch.Tensor | None = None
     # Per request state, how many of its draft slots hold a draft; None when
     # `propose` always drafts every slot.
     num_drafted_per_req: torch.Tensor | None = None
@@ -144,6 +160,41 @@ class BaseSpeculator(ABC):
         """Prepare draft-side watermarking before `propose`. No-op by default."""
         return
 
+    def build_rejection_sampler(
+        self, sampler: "Sampler", custom_sampling: bool
+    ) -> RejectionSampler:
+        """The target's rejection sampler, by default for chains.
+        `custom_sampling`: the model state overrides the sampler or custom
+        logits processors are loaded. A rejection sampler from the model state
+        replaces this one."""
+        spec = self.vllm_config.speculative_config
+        assert spec is not None
+        return ChainRejectionSampler(
+            sampler,
+            spec,
+            self.device,
+            watermark_key=speculative_target_watermark_key(
+                self.vllm_config.watermark_config
+            ),
+        )
+
+    def update_input_batch(self, input_batch: InputBatch, dummy: bool) -> None:
+        """Called every step, dummy runs and CUDA graph capture included, once
+        the target's slot mappings are computed and before its attention
+        metadata is built. No-op by default."""
+        return
+
+    def commit_spec_tree(
+        self, input_batch: InputBatch, num_sampled: torch.Tensor
+    ) -> None:
+        """Called every step after verification and before the target's
+        state is post-processed (e.g. saved for prefix caching). A speculator
+        that drafts trees moves the accepted path's KV and recurrent state into
+        chain order here. The path is `input_batch.spec_tree_path` (None when
+        nothing was verified), `num_sampled` rows per request. No-op by
+        default."""
+        return
+
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         """A new or resumed request was assigned request-state slot
         `req_index`, e.g. to reset per-slot state. No-op by default."""
@@ -178,6 +229,8 @@ class DraftModelSpeculator(BaseSpeculator):
     # forward's attention metadata. Otherwise the drafter rebuilds it.
     can_reuse_target_attn_metadata: bool = True
     cudagraph_manager: CudaGraphManager | None = None
+    # Tree verify inputs, set by `load_model` when the speculator drafts trees.
+    spec_tree: SpecTreeInputs | None = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         vllm_config = get_draft_vllm_config(vllm_config)
@@ -359,6 +412,9 @@ class DraftModelSpeculator(BaseSpeculator):
                 self.device,
             )
 
+        if self.spec_tree_parents is not None:
+            self.spec_tree = SpecTreeInputs(*self.spec_tree_parents.shape, self.device)
+
     def free_unused_weights(self, target_model: nn.Module) -> None:
         """Free the draft weights this instance never reads. The model runner
         calls this after `load_model` (and its overrides) and EPLB setup."""
@@ -459,6 +515,40 @@ class DraftModelSpeculator(BaseSpeculator):
         self.target_input_buffers = target_input_buffers
         self.target_attn_groups = target_attn_groups
         self._configure_decode_metadata_update()
+        if self.spec_tree is not None:
+            check_spec_tree_support(target_attn_groups, self.draft_attn_layer_names)
+
+    def build_rejection_sampler(
+        self, sampler: "Sampler", custom_sampling: bool
+    ) -> RejectionSampler:
+        drafts_trees = self.speculative_config.speculator_config.drafts_trees
+        if drafts_trees != (self.spec_tree is not None):
+            raise ValueError(
+                "A speculator drafts trees if and only if its SpeculatorConfig "
+                "sets drafts_trees and it sets spec_tree_parents."
+            )
+        if self.spec_tree is None:
+            return super().build_rejection_sampler(sampler, custom_sampling)
+        if custom_sampling:
+            raise ValueError(
+                "Tree speculative decoding does not support a model-specific "
+                "sampler or custom logits processors."
+            )
+        return TreeRejectionSampler(
+            sampler, self.max_num_reqs, self.spec_tree.parents.shape[1], self.device
+        )
+
+    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        """Overrides must call super().add_request()."""
+        super().add_request(req_index, new_req_data)
+        if self.spec_tree is not None:
+            self.spec_tree.add_request(req_index, new_req_data.sampling_params)
+
+    def update_input_batch(self, input_batch: InputBatch, dummy: bool) -> None:
+        super().update_input_batch(input_batch, dummy)
+        if self.spec_tree is not None:
+            assert self.spec_tree_parents is not None
+            self.spec_tree.gather_parents(self.spec_tree_parents, input_batch, dummy)
 
     def _build_drafter_attn_metadata(
         self,
