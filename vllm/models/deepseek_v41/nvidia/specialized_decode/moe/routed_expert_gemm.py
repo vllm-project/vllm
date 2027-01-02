@@ -598,7 +598,8 @@ def _front_config(runner: torch.nn.Module) -> FrontConfig | str:
         return "hash routing or fused shared experts"
     if runner.gate is None or runner._fse_fuse_gate:
         return "no plain router gate"
-    bias, bias_vl = router.e_score_correction_bias, router.bias_vl
+    # The front runs decode steps only, so it never routes the start token.
+    bias, bias_vl = router.default_biases
     for tensor in (bias, bias_vl):
         if tensor is not None and (
             tensor.dtype != torch.float32
@@ -630,7 +631,7 @@ def front_applies(gemm: RoutedExpertGemm, runner: torch.nn.Module) -> bool:
         or router._routing_replay_out is not None
     ):
         return False
-    bias, bias_vl = router.e_score_correction_bias, router.bias_vl
+    bias, bias_vl = router.default_biases
     return (
         bias is not None
         and bias.data_ptr() == config.bias.data_ptr()

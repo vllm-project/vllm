@@ -350,6 +350,51 @@ def test_zero_expert_routing_is_unspecified() -> None:
     assert router.routing_method_type == RoutingMethodType.Unspecified
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="DeepSeek V4 top-k needs a GPU kernel."
+)
+def test_reserved_experts_serve_only_their_token() -> None:
+    torch.manual_seed(0)
+    reserved = [7, 300]
+    bias = torch.randn(384, device=DEVICE)
+    hidden_states, logits = make_test_data(m=8, k=32, num_experts=384)
+    logits[:, reserved] = 1000.0
+    input_ids = torch.tensor([0, 5, 6, 7, 8, 0, 9, 10], device=DEVICE)
+    is_start = input_ids == 0
+    router = create_fused_moe_router(
+        top_k=6,
+        global_num_experts=384,
+        scoring_func="sqrtsoftplus",
+        renormalize=True,
+        e_score_correction_bias=bias,
+    )
+    before = router.select_experts(
+        hidden_states, logits, topk_indices_dtype=torch.int32, input_ids=input_ids
+    )
+
+    is_hit = before[1].unsqueeze(-1) == torch.tensor(reserved, device=DEVICE)
+    assert is_hit.any(1).all()
+
+    router.reserve_experts(reserved, token_id=0)
+    weights, ids = router.select_experts(
+        hidden_states, logits, topk_indices_dtype=torch.int32, input_ids=input_ids
+    )
+
+    assert torch.equal(weights[is_start], before[0][is_start])
+    assert torch.equal(ids[is_start], before[1][is_start])
+    scores = torch.nn.functional.softplus(logits).sqrt() + bias
+    scores[:, reserved] = -torch.inf
+    expected = scores.topk(6).indices.sort().values
+    assert torch.equal(ids.sort().values[~is_start].long(), expected[~is_start])
+
+    # After a weight reload, captured CUDA graphs must see the refreshed copy.
+    masked = router.default_biases[0]
+    bias += 1
+    router.reserve_experts(reserved, token_id=0)
+    assert router.default_biases[0] is masked
+    assert masked[0] == bias[0]
+
+
 def setup_eplb_state(
     enable_eplb: bool, global_num_experts: int
 ) -> EplbLayerState | None:

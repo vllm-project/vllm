@@ -234,6 +234,7 @@ if TYPE_CHECKING:
     VLLM_USE_FUSED_MOE_GROUPED_TOPK: bool = True
     VLLM_MOE_SKIP_PADDING: bool = True
     VLLM_DSV41_EXPERT_COUNTS: str = ""
+    VLLM_DSV41_NON_BOS_EXPERT_GUARD: bool = False
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
@@ -1848,6 +1849,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # planner `python -m vllm.models.deepseek_v41.amd.expert_placement_plan`.
     # Empty: nothing is counted.
     "VLLM_DSV41_EXPERT_COUNTS": lambda: os.getenv("VLLM_DSV41_EXPERT_COUNTS", ""),
+    # DeepSeek-V4.1-Flash-1214 on NVIDIA GPUs: set to 1 if replies to short prompts
+    # ignore the prompt. Tokens other than the start token (BOS) then no longer
+    # reach the 22 experts that this checkpoint uses for the start token. Only for
+    # the 1214 weights; not available with `--moe-backend deep_gemm_mega_moe`.
+    "VLLM_DSV41_NON_BOS_EXPERT_GUARD": lambda: bool(
+        int(os.getenv("VLLM_DSV41_NON_BOS_EXPERT_GUARD", "0"))
+    ),
     # Step5 SP dense/shared MLPs: opt into TP-sharded weights with AG/RS
     # instead of replicated weights and local-token computation.
     "VLLM_STEP5_SHARD_SP_SHARED_EXPERT": lambda: bool(
