@@ -2392,11 +2392,17 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
 
         # RoutedExperts expert prefix is e.g. "...moe.experts", while ModelOpt's
         # quantized_layers entries use "...moe.gate_proj" / "...moe.up_proj".
+        # Shared experts and the router are siblings, not routed experts: their
+        # entries must not decide the format of unlisted (BF16) routed experts.
         if prefix.endswith(".experts"):
             parent_dot = prefix.rsplit(".experts", 1)[0] + "."
             for key, info in self.quantized_layers.items():
-                if key.startswith(parent_dot):
-                    return value(info)
+                if not key.startswith(parent_dot):
+                    continue
+                sibling = key.removeprefix(parent_dot).split(".", 1)[0]
+                if sibling == "gate" or sibling.startswith("shared_expert"):
+                    continue
+                return value(info)
 
         # 4. Parent-prefix fallback for fused projections whose config lists
         # shard names instead of vLLM's packed module name.
