@@ -178,12 +178,34 @@ class BaseServing:
                 and isinstance(message["content"], list)
             ):
                 for content_dict in message["content"]:
-                    if "type" in content_dict:
-                        content_type = content_dict["type"]
-                        if content_type.startswith("input_"):
-                            message_types.add(content_type.removeprefix("input_"))
+                    if not isinstance(content_dict, Mapping):
+                        continue
+                    content_type = content_dict.get("type")
+                    if not isinstance(content_type, str):
+                        if content_type is not None:
+                            continue
+                        if any(
+                            k in content_dict
+                            for k in ("image_url", "image_pil", "image_embeds")
+                        ):
+                            content_type = "image_url"
+                        elif any(
+                            k in content_dict for k in ("video_url", "video_embeds")
+                        ):
+                            content_type = "video_url"
+                        elif any(
+                            k in content_dict
+                            for k in ("audio_url", "input_audio", "audio_embeds")
+                        ):
+                            content_type = "audio_url"
                         else:
-                            message_types.add(content_type.split("_")[0])
+                            continue
+                    if not content_type:
+                        continue
+                    if content_type.startswith("input_"):
+                        message_types.add(content_type.removeprefix("input_"))
+                    else:
+                        message_types.add(content_type.split("_")[0])
         return message_types
 
     def _get_active_default_mm_loras(
