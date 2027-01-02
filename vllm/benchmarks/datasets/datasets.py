@@ -442,9 +442,8 @@ def process_video(video: Any) -> Mapping[str, Any]:
     1. Dictionary with raw video bytes: - Expects a dict with a 'bytes' key
        containing raw video data.
 
-    2. String input: - Treats the string as a URL or local file path.  -
-       Prepends "file://" if the string doesn't start with "http://" or
-       "file://".  - Returns a dictionary with the image URL.
+    2. String input: Preserves HTTP, HTTPS, file, and video data URLs.
+       Prepends "file://" to local paths.
 
     Raises:
         ValueError: If the input is not a supported type.
@@ -461,13 +460,14 @@ def process_video(video: Any) -> Mapping[str, Any]:
     if isinstance(video, str):
         video_url = (
             video
-            if video.startswith(("http://", "https://", "file://"))
+            if video.startswith(("http://", "https://", "file://", "data:video/"))
             else f"file://{video}"
         )
         return {"type": "video_url", "video_url": {"url": video_url}}
 
     raise ValueError(
-        f"Invalid video input {video}. Must be a string of local path/remote url, or a dictionary with raw video bytes in the form of `{{'bytes': raw_video_bytes}}`."  # noqa: E501
+        f"Invalid video input {video}. Must be a URL, file path, video data URL, "
+        "or dictionary with raw video bytes."
     )
 
 
