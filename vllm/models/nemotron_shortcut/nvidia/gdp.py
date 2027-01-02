@@ -77,6 +77,7 @@ from vllm.models.nemotron_shortcut.nvidia.mixed_fast import (
     gdp_spec_first_split,
     metadata_cached,
 )
+from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 from vllm.utils.math_utils import round_down
 from vllm.utils.torch_utils import (
@@ -192,6 +193,43 @@ def missing_gdp_kernels() -> tuple[str, ...]:
     return tuple(missing)
 
 
+@functools.cache
+def _short_cake_enabled(device_index: int) -> bool:
+    if current_platform.get_device_capability(device_index) not in ((10, 0), (10, 3)):
+        return False
+    from flashinfer.cake_gdp_backend import cake_jit
+
+    # Regular CAKE is available on the pinned release. For builds with ZX,
+    # FLASHINFER_CAKE_GDP_ZX_ROUTE=0 opts into the same route at startup.
+    return not getattr(cake_jit, "_ZX_ON", False)
+
+
+def _prefill_offsets_cpu(
+    metadata: GDNAttentionMetadata,
+    cu_seqlens: torch.Tensor,
+    num_tokens: int,
+) -> torch.Tensor | None:
+    context = get_forward_context()
+    offsets = context.query_start_loc_cpu
+    if offsets is None or context.ubatch_slices is not None:
+        return None
+    spec_rows = metadata.spec_sequence_masks_cpu
+    if spec_rows is not None:
+        if offsets.numel() != spec_rows.numel() + 1:
+            return None
+
+        def non_spec_offsets() -> torch.Tensor:
+            lengths = offsets.diff()[~spec_rows]
+            return nn.functional.pad(lengths.cumsum(0, dtype=offsets.dtype), (1, 0))
+
+        offsets = metadata_cached(
+            metadata, "_gdp_prefill_offsets_cpu", offsets, non_spec_offsets
+        )
+    if offsets.numel() == cu_seqlens.numel() and int(offsets[-1]) == num_tokens:
+        return offsets
+    return None
+
+
 def gdp_prefill(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -202,6 +240,8 @@ def gdp_prefill(
     cu_seqlens: torch.Tensor,
     out: torch.Tensor | None = None,
     gates: tuple[torch.Tensor, torch.Tensor] | None = None,
+    *,
+    attn_metadata: GDNAttentionMetadata | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Chunked GDP prefill over packed sequences: the outputs and each
     sequence's final state. `key`, `value` and `beta` hold each token's
@@ -211,17 +251,40 @@ def gdp_prefill(
     `beta` are then unused."""
     # FlashInfer takes a token's steps as consecutive sub-token rows and the
     # decay in linear space, whose neutral value is 1.
-    return gdp_prefill_fast.gdp_prefill(
+    operands = (
         query,
         key.flatten(0, 1),
         value.flatten(0, 1),
         decay.exp() if gates is None else gates[0],
         beta.flatten(0, 1).float() if gates is None else gates[1].flatten(0, 1),
         key.size(1),
-        initial_state,
-        cu_seqlens,
-        out,
     )
+    if (
+        attn_metadata is not None
+        and 0 < query.size(0) < 2048
+        and key.size(1) == 3
+        and query.dtype == key.dtype == value.dtype == torch.bfloat16
+        and initial_state.dtype == torch.float32
+        and query.size(2) == key.size(3) == 128
+        and value.size(3) == 64
+        and query.size(1) == key.size(2) == value.size(2)
+        and _short_cake_enabled(query.device.index or 0)
+    ):
+        offsets = _prefill_offsets_cpu(attn_metadata, cu_seqlens, query.size(0))
+        if offsets is not None:
+            from flashinfer.gdp_prefill import chunk_gated_delta_product
+
+            return chunk_gated_delta_product(
+                *operands,
+                initial_state=initial_state,
+                output_final_state=True,
+                cu_seqlens=cu_seqlens,
+                use_qk_l2norm_in_kernel=False,
+                output=out,
+                backend="cake",
+                cu_seqlens_cpu=offsets,
+            )
+    return gdp_prefill_fast.gdp_prefill(*operands, initial_state, cu_seqlens, out)
 
 
 # The most sequences a warm-up prefill step holds. Past it a step of the largest
@@ -1758,6 +1821,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 query_start_loc,
                 out,
                 gates=gates,
+                attn_metadata=attn_metadata,
             )
             # The final-state scatter in one PDL launch, else index_put_.
             if not (pdl and gdp_pdl.scatter_rows(ssm_state, state_indices, last_state)):
