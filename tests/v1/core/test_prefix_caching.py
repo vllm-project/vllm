@@ -1492,6 +1492,41 @@ def test_hisparse_streaming_resume_under_pressure(tmp_path, resume_tokens):
     assert scheduler.schedule().num_scheduled_tokens["B"] == 1
 
 
+def test_hisparse_restored_prompt_is_admitted_on_an_idle_engine():
+    """The device pages past an external hit are capped like those of a cold prompt.
+
+    Without the cap this prompt needs 73 free pages instead of 46. It would wait
+    forever on an idle engine, and so would the requests behind it.
+    """
+    from tests.v1.kv_connector.unit.utils import (
+        create_request,
+        create_scheduler,
+        create_vllm_config,
+    )
+
+    config = create_vllm_config(
+        kv_connector="MockKVConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"matched_tokens": 0, "is_async": True},
+    )
+    # 72 free device pages, of which the long prompt takes 44 without a hit.
+    scheduler = create_scheduler(
+        config,
+        kv_cache_config=make_hisparse_kv_cache_config(73, host_num_blocks=200),
+        hash_block_size=HISPARSE_BLOCK_SIZE,
+    )
+    get_hisparse_coordinator(scheduler.kv_cache_manager)
+    long = create_request(1, num_tokens=640, block_size=HISPARSE_BLOCK_SIZE)
+    short = create_request(2, num_tokens=32, block_size=HISPARSE_BLOCK_SIZE)
+    # The connector has 10 of the 40 pages of the long prompt.
+    scheduler.connector.get_num_new_matched_tokens = lambda request, _: (
+        (160, True) if request is long else (0, False)
+    )
+    scheduler.add_request(long)
+    scheduler.add_request(short)
+    assert any(scheduler.schedule().num_scheduled_tokens for _ in range(200))
+
+
 def test_hisparse_async_admission_fits_beside_inflight_import(tmp_path):
     """The in-flight import's three prompt pages stay reserved, so the waiting
     request's four prompt pages fit in eight host blocks including the null
