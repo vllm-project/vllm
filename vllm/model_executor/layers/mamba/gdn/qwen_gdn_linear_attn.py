@@ -2418,6 +2418,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         assert isinstance(attn_metadata, GDNAttentionMetadata)
 
+        if attn_metadata.is_mixed_full_cudagraph:
+            return self._forward_core_mixed_full_graph(
+                mixed_qkv=mixed_qkv,
+                b=b,
+                a=a,
+                core_attn_out=core_attn_out,
+                attn_metadata=attn_metadata,
+            )
+
         if (
             (self.use_replayssm or self.enable_packed_recurrent_decode)
             and attn_metadata.spec_sequence_masks is None
@@ -3024,6 +3033,200 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 core_attn_out.index_copy_(
                     0, non_spec_token_indx, core_attn_out_non_spec.squeeze(0)
                 )
+
+    def _forward_core_mixed_full_graph(
+        self,
+        mixed_qkv: torch.Tensor,
+        b: torch.Tensor,
+        a: torch.Tensor,
+        core_attn_out: torch.Tensor,
+        attn_metadata: GDNAttentionMetadata,
+    ) -> None:
+        """Run mixed prefill and speculative verify in one captured graph.
+
+        Tokens are compacted into non-spec, spec, then padding partitions. The
+        non-spec partition runs the prefill convolution and FlashInfer chunk
+        kernel; the spec partition runs the decode convolution and fused
+        recurrent update. Both routines launch with fixed shapes, while their
+        device query bounds and state indices select the live partition.
+        """
+        num_actual_tokens = attn_metadata.num_actual_tokens
+        mixed_qkv = mixed_qkv[:num_actual_tokens]
+        a = a[:num_actual_tokens]
+        b = b[:num_actual_tokens]
+
+        perm = attn_metadata.mixed_token_perm
+        non_spec_query_start_loc = attn_metadata.mixed_non_spec_query_start_loc
+        spec_query_start_loc = attn_metadata.mixed_spec_query_start_loc
+        non_spec_state_indices = attn_metadata.mixed_non_spec_state_indices
+        spec_conv_state_indices = attn_metadata.mixed_spec_conv_state_indices
+        spec_state_indices = attn_metadata.mixed_spec_state_indices
+        has_initial_state = attn_metadata.prefill_has_initial_state
+        num_accepted_tokens = attn_metadata.num_accepted_tokens
+        spec_token_masks = attn_metadata.mixed_token_spec_masks
+        valid_token_masks = attn_metadata.mixed_token_valid_masks
+        assert (
+            perm is not None
+            and non_spec_query_start_loc is not None
+            and spec_query_start_loc is not None
+            and non_spec_state_indices is not None
+            and spec_conv_state_indices is not None
+            and spec_state_indices is not None
+            and has_initial_state is not None
+            and num_accepted_tokens is not None
+            and spec_token_masks is not None
+            and valid_token_masks is not None
+        )
+        assert self.conv1d.bias is None
+        assert self.activation in ("silu", "swish")
+
+        conv_state = (
+            self.kv_cache[0]
+            if is_conv_state_dim_first()
+            else self.kv_cache[0].transpose(-1, -2)
+        )
+        ssm_state = self.kv_cache[1]
+        conv_weights = self.conv1d.weight.view(
+            self.conv1d.weight.size(0), self.conv1d.weight.size(2)
+        )
+        x = mixed_qkv.index_select(0, perm)
+        a_compact = a.index_select(0, perm)
+        b_compact = b.index_select(0, perm)
+        assert gdn_prefill_conv_supported(
+            x,
+            conv_weights,
+            conv_state,
+            self.head_k_dim,
+            self.head_v_dim,
+        )
+
+        q_non_spec, k_non_spec, v_non_spec, g_non_spec, beta_non_spec = (
+            gdn_prefill_conv(
+                x,
+                conv_weights,
+                conv_state,
+                query_start_loc=non_spec_query_start_loc,
+                cache_indices=non_spec_state_indices,
+                has_initial_state=has_initial_state,
+                a=a_compact,
+                b=b_compact,
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                num_k_heads=self.num_k_heads // self.tp_size,
+                head_dim=self.head_k_dim,
+                output_g_exp=True,
+                beta_scale=self.beta_scale,
+            )
+        )
+
+        conv_spec = causal_conv1d_update(
+            x,
+            conv_state,
+            conv_weights,
+            self.conv1d.bias,
+            self.activation,
+            conv_state_indices=spec_conv_state_indices,
+            num_accepted_tokens=num_accepted_tokens,
+            query_start_loc=spec_query_start_loc,
+            max_query_len=attn_metadata.mixed_spec_query_len,
+            out=torch.empty_like(x),
+            validate_data=False,
+        )
+        q_spec, k_spec, v_spec, _, _ = fused_post_conv_prep(
+            conv_output=conv_spec,
+            a=a_compact,
+            b=b_compact,
+            A_log=self.A_log,
+            dt_bias=self.dt_bias,
+            num_k_heads=self.num_k_heads // self.tp_size,
+            head_k_dim=self.head_k_dim,
+            head_v_dim=self.head_v_dim,
+            apply_l2norm=True,
+            output_g_exp=False,
+            beta_scale=self.beta_scale,
+        )
+
+        spec_tokens = spec_token_masks[:, None, None]
+        q = torch.where(spec_tokens, q_spec, q_non_spec)
+        k = torch.where(spec_tokens, k_spec, k_non_spec)
+        v = torch.where(spec_tokens, v_spec, v_non_spec)
+
+        read_indices = torch.where(
+            has_initial_state & (non_spec_state_indices != NULL_BLOCK_ID),
+            non_spec_state_indices,
+            -1,
+        ).to(torch.int32)
+        write_indices = non_spec_state_indices.masked_fill(
+            non_spec_state_indices == NULL_BLOCK_ID, -1
+        )
+
+        plan = attn_metadata.flashinfer_checkpoint_plan
+        state_checkpoints = None
+        if plan is not None:
+            (state_checkpoints,) = current_workspace_manager().get_simultaneous(
+                self._checkpoint_buffer_spec
+            )
+            state_checkpoints = state_checkpoints[: plan.num_checkpoints]
+
+        non_spec_out, _ = fi_chunk_gated_delta_rule(
+            q=q.unsqueeze(0),
+            k=k.unsqueeze(0),
+            v=v.unsqueeze(0),
+            g=g_non_spec.unsqueeze(0),
+            beta=beta_non_spec.unsqueeze(0),
+            initial_state=ssm_state,
+            output_final_state=True,
+            cu_seqlens=non_spec_query_start_loc,
+            use_qk_l2norm_in_kernel=False,
+            use_cp=False,
+            output=torch.empty_like(v),
+            state_checkpoints=state_checkpoints,
+            checkpoint_cu_starts=None if plan is None else plan.cu_starts,
+            checkpoint_every_n_tokens=0 if plan is None else plan.every_n_tokens,
+            checkpoint_state_indices=None if plan is None else plan.slots,
+            state_indices=read_indices,
+            output_state_indices=write_indices,
+        )
+        non_spec_out = non_spec_out.squeeze(0)
+
+        if plan is not None:
+            assert attn_metadata.checkpoint is not None
+            assert state_checkpoints is not None
+            self._checkpoint_exporter.export(
+                attn_metadata.checkpoint,
+                raw_qkv=x,
+                conv_state=conv_state,
+                recurrent_checkpoint=state_checkpoints,
+                recurrent_state=ssm_state,
+                cu_seqlens=non_spec_query_start_loc,
+                recurrent_rows=plan.rows,
+            )
+
+        spec_out, _ = fused_sigmoid_gating_delta_rule_update(
+            A_log=self.A_log,
+            a=a_compact,
+            b=b_compact,
+            dt_bias=self.dt_bias,
+            q=q.unsqueeze(0),
+            k=k.unsqueeze(0),
+            v=v.unsqueeze(0),
+            initial_state=ssm_state,
+            inplace_final_state=True,
+            cu_seqlens=spec_query_start_loc,
+            ssm_state_indices=spec_state_indices,
+            num_accepted_tokens=num_accepted_tokens,
+            use_qk_l2norm_in_kernel=False,
+            beta_scale=self.beta_scale,
+        )
+        spec_out = spec_out.squeeze(0)
+
+        out = torch.where(spec_tokens, spec_out, non_spec_out)
+        out = torch.where(
+            valid_token_masks[:, None, None],
+            out,
+            torch.zeros((), dtype=out.dtype, device=out.device),
+        )
+        core_attn_out[:num_actual_tokens].index_copy_(0, perm, out)
 
     def _split_conv_output(
         self, conv_output: torch.Tensor

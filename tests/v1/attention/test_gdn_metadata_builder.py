@@ -6,6 +6,7 @@ Covers the fix for https://github.com/vllm-project/vllm/issues/34845.
 """
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -25,10 +26,14 @@ from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionBackend,
     GDNAttentionMetadata,
     GDNAttentionMetadataBuilder,
+    _supports_mixed_full_cuda_graph,
     build_flashinfer_kda_checkpoint_plan,
     plan_flashinfer_checkpoints,
 )
-from vllm.v1.attention.backends.utils import mamba_get_block_table_tensor
+from vllm.v1.attention.backends.utils import (
+    NULL_BLOCK_ID,
+    mamba_get_block_table_tensor,
+)
 from vllm.v1.kv_cache_interface import MambaSpec
 
 BLOCK_SIZE = 16
@@ -199,6 +204,57 @@ def _create_gdn_builder(
     )
     return GDNAttentionMetadataBuilder(
         kv_cache_spec=mamba_spec,
+        layer_names=["layer.0"],
+        vllm_config=vllm_config,
+        device=DEVICE,
+    )
+
+
+def _create_mixed_full_graph_builder(
+    *,
+    num_speculative_tokens: int = 3,
+    enable_prefix_caching: bool = False,
+    block_size: int = BLOCK_SIZE,
+    prefix_match_unit: int | None = None,
+    max_num_batched_tokens: int = 8192,
+) -> GDNAttentionMetadataBuilder:
+    """Create a mixed-FULL builder without model-registry/device discovery."""
+    compilation_config = SimpleNamespace(
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        max_cudagraph_capture_size=None,
+        static_forward_context={},
+    )
+    vllm_config = SimpleNamespace(
+        num_spec_tokens_for_verification=num_speculative_tokens,
+        cache_config=SimpleNamespace(
+            use_replayssm=False,
+            use_kda_recoverssm=False,
+            enable_prefix_caching=enable_prefix_caching,
+            prefix_match_unit=prefix_match_unit,
+            mamba_block_size=block_size,
+            replayssm_buffer_len=None,
+        ),
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=num_speculative_tokens,
+            enable_adaptive_verification=False,
+            max_num_new_slots_for_drafting=0,
+        ),
+        compilation_config=compilation_config,
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=256,
+            max_num_batched_tokens=max_num_batched_tokens,
+        ),
+        additional_config=None,
+    )
+    if enable_prefix_caching:
+        register_mamba_layers(vllm_config, ["layer.0"], block_size)
+    return GDNAttentionMetadataBuilder(
+        kv_cache_spec=MambaSpec(
+            block_size=block_size,
+            shapes=((16, 64),),
+            dtypes=(torch.float16,),
+        ),
         layer_names=["layer.0"],
         vllm_config=vllm_config,
         device=DEVICE,
@@ -497,6 +553,416 @@ def test_cudagraph_capture_batch_stays_decode_only():
     assert staged is not None
     assert staged.data_ptr() == builder.non_spec_state_indices_tensor.data_ptr()
     torch.testing.assert_close(staged, common_attn_metadata.block_table_tensor[:, 0])
+
+
+def test_mixed_full_cudagraph_support_includes_mtp(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn as qwen_gdn
+    import vllm.v1.attention.backends.gdn_attn as gdn_attn
+
+    vllm_config = SimpleNamespace(
+        num_spec_tokens_for_verification=3,
+        cache_config=SimpleNamespace(
+            use_replayssm=False,
+            enable_prefix_caching=False,
+        ),
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            hf_text_config=SimpleNamespace(
+                linear_key_head_dim=128,
+                linear_value_head_dim=128,
+                linear_conv_kernel_dim=4,
+                hidden_act="silu",
+            ),
+        ),
+    )
+    monkeypatch.setattr(gdn_attn.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(gdn_attn, "_has_gdn_prefill_conv", lambda: True)
+    monkeypatch.setattr(
+        qwen_gdn,
+        "_resolve_gdn_prefill_backend",
+        lambda _: ("flashinfer", "flashinfer"),
+    )
+
+    assert _supports_mixed_full_cuda_graph(vllm_config)
+    mamba_spec = MambaSpec(
+        block_size=BLOCK_SIZE,
+        shapes=((16, 64),),
+        dtypes=(torch.float16,),
+    )
+    assert (
+        GDNAttentionMetadataBuilder.get_cudagraph_support(vllm_config, mamba_spec)
+        is gdn_attn.AttentionCGSupport.ALWAYS
+    )
+
+    vllm_config.cache_config.use_replayssm = True
+    assert not _supports_mixed_full_cuda_graph(vllm_config)
+    assert (
+        GDNAttentionMetadataBuilder.get_cudagraph_support(vllm_config, mamba_spec)
+        is gdn_attn.AttentionCGSupport.UNIFORM_BATCH
+    )
+
+
+def test_mixed_full_cudagraph_replays_changed_compositions(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn as qwen_gdn
+    import vllm.v1.attention.backends.gdn_attn as gdn_attn
+
+    monkeypatch.setattr(gdn_attn, "_supports_mixed_full_cuda_graph", lambda _: True)
+    monkeypatch.setattr(
+        qwen_gdn,
+        "_resolve_gdn_prefill_backend",
+        lambda _: ("flashinfer", "flashinfer"),
+    )
+    builder = _create_mixed_full_graph_builder(
+        num_speculative_tokens=3,
+    )
+    capture = _common_attn_metadata(
+        builder,
+        BatchSpec(seq_lens=[2, 2, 2], query_lens=[2, 2, 2]),
+    ).replace(
+        num_actual_tokens=8,
+        max_query_len=8,
+        is_mixed_full_cudagraph=True,
+    )
+
+    captured = builder.build_for_cudagraph_capture(capture)
+    assert captured.is_mixed_full_cudagraph
+    assert captured.num_prefills == 3
+    assert captured.num_decodes == 0
+    assert captured.num_spec_decodes == 0
+
+    common = _common_attn_metadata(
+        builder,
+        BatchSpec(seq_lens=[8, 10, 0], query_lens=[3, 3, 0]),
+    ).replace(
+        num_actual_tokens=8,
+        max_query_len=8,
+        is_mixed_full_cudagraph=True,
+    )
+    runtime = builder.build(
+        0,
+        common,
+        num_decode_draft_tokens_cpu=torch.tensor([2, -1, -1], dtype=torch.int32),
+        num_accepted_tokens=torch.tensor([2, 1, 1], dtype=torch.int32),
+    )
+
+    assert runtime.is_mixed_full_cudagraph
+    assert runtime.mixed_token_perm is not None
+    assert runtime.mixed_token_inv_perm is not None
+    assert runtime.mixed_non_spec_query_start_loc is not None
+    assert runtime.mixed_spec_query_start_loc is not None
+    assert runtime.mixed_non_spec_state_indices is not None
+    assert runtime.mixed_spec_conv_state_indices is not None
+    assert runtime.mixed_spec_state_indices is not None
+    assert runtime.mixed_token_spec_masks is not None
+    assert runtime.mixed_token_valid_masks is not None
+
+    # Capture and replay use the same persistent buffers. The batch changes
+    # from all non-spec to spec+prefill+padding without changing graph shape.
+    for field in (
+        "mixed_query_start_loc",
+        "mixed_non_spec_query_start_loc",
+        "mixed_spec_query_start_loc",
+        "mixed_non_spec_state_indices",
+        "mixed_spec_conv_state_indices",
+        "mixed_spec_state_indices",
+        "mixed_token_perm",
+        "mixed_token_inv_perm",
+        "mixed_token_spec_masks",
+        "mixed_token_valid_masks",
+    ):
+        assert getattr(captured, field).data_ptr() == getattr(runtime, field).data_ptr()
+
+    # The spec row precedes the prefill row in the input. Compaction puts the
+    # non-spec tokens first, then spec tokens, then two tail padding tokens.
+    torch.testing.assert_close(
+        runtime.mixed_token_perm,
+        torch.tensor([3, 4, 5, 0, 1, 2, 6, 7], dtype=torch.int64),
+    )
+    torch.testing.assert_close(
+        runtime.mixed_token_inv_perm,
+        torch.argsort(runtime.mixed_token_perm),
+    )
+    torch.testing.assert_close(
+        runtime.mixed_non_spec_query_start_loc,
+        torch.tensor([0, 0, 3, 3], dtype=torch.int32),
+    )
+    torch.testing.assert_close(
+        runtime.mixed_spec_query_start_loc,
+        torch.tensor([3, 6, 6, 6], dtype=torch.int32),
+    )
+    assert runtime.mixed_token_spec_masks.tolist() == [
+        False,
+        False,
+        False,
+        True,
+        True,
+        True,
+        False,
+        False,
+    ]
+    assert runtime.mixed_token_valid_masks.tolist() == [
+        True,
+        True,
+        True,
+        True,
+        True,
+        True,
+        False,
+        False,
+    ]
+
+    table = common.block_table_tensor
+    torch.testing.assert_close(
+        runtime.mixed_non_spec_state_indices,
+        torch.tensor([NULL_BLOCK_ID, table[1, 0], NULL_BLOCK_ID], dtype=torch.int32),
+    )
+    torch.testing.assert_close(
+        runtime.mixed_spec_conv_state_indices,
+        torch.tensor([table[0, 0], NULL_BLOCK_ID, NULL_BLOCK_ID], dtype=torch.int32),
+    )
+    expected_spec_states = torch.full((3, 4), NULL_BLOCK_ID, dtype=torch.int32)
+    expected_spec_states[0] = table[0, :4]
+    torch.testing.assert_close(
+        runtime.mixed_spec_state_indices,
+        expected_spec_states,
+    )
+    assert runtime.num_accepted_tokens.tolist() == [2, 1, 1]
+    assert runtime.prefill_has_initial_state.tolist() == [True, True, False]
+
+
+def test_mixed_full_cudagraph_stages_checkpoint_plan(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn as qwen_gdn
+    import vllm.v1.attention.backends.gdn_attn as gdn_attn
+
+    monkeypatch.setattr(gdn_attn, "_supports_mixed_full_cuda_graph", lambda _: True)
+    monkeypatch.setattr(
+        qwen_gdn,
+        "_resolve_gdn_prefill_backend",
+        lambda _: ("flashinfer", "flashinfer"),
+    )
+    builder = _create_mixed_full_graph_builder(
+        num_speculative_tokens=3,
+        enable_prefix_caching=True,
+        block_size=64,
+        prefix_match_unit=64,
+    )
+    assert builder.plan_flashinfer_checkpoints
+
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[200, 100, 140, 0], query_lens=[130, 4, 70, 0]),
+        64,
+        DEVICE,
+        arange_block_indices=True,
+    )
+    table = common.block_table_tensor + 1
+    extra = 1000 + torch.arange(4 * 3, dtype=table.dtype).view(4, 3)
+    common = common.replace(
+        block_table_tensor=torch.cat([table, extra], dim=1),
+        num_actual_tokens=206,
+        max_query_len=130,
+        is_mixed_full_cudagraph=True,
+        mamba_prefill_checkpoints={
+            0: (128, 41),
+            1: (64, 99),
+            2: (64, 42),
+        },
+    )
+
+    captured = builder.build_for_cudagraph_capture(
+        common.replace(mamba_prefill_checkpoints=None)
+    )
+    actual = builder.build(
+        0,
+        common,
+        num_decode_draft_tokens_cpu=torch.tensor([-1, 3, -1, -1], dtype=torch.int32),
+        num_accepted_tokens=torch.ones(4, dtype=torch.int32),
+    )
+    assert actual.is_mixed_full_cudagraph
+    assert actual.checkpoint is not None
+    plan = actual.flashinfer_checkpoint_plan
+    assert plan is not None
+    assert plan.every_n_tokens == 64
+    assert plan.num_checkpoints == (8192 + 63) // 64
+    assert plan.num_checkpoints == captured.flashinfer_checkpoint_plan.num_checkpoints
+
+    torch.testing.assert_close(
+        actual.checkpoint.checkpoint_offsets,
+        torch.tensor([128, 0, 64, 0], dtype=torch.int32),
+    )
+    torch.testing.assert_close(
+        actual.checkpoint.state_indices,
+        torch.tensor([41, NULL_BLOCK_ID, 42, NULL_BLOCK_ID], dtype=torch.int32),
+    )
+    torch.testing.assert_close(
+        plan.cu_starts,
+        torch.tensor([0, 2, 2, 3, 3], dtype=torch.int64),
+    )
+    assert plan.rows.tolist() == [0, 0, 1, 0]
+    assert plan.slots is not None
+    # Emitted states 0 and 2 belong to the checkpoint rows; the spec row and
+    # padding row scatter only into the trailing sentinel slots.
+    assert plan.slots[:3].tolist() == [-1, 0, 1]
+    assert torch.count_nonzero(plan.slots != -1) == 2
+    assert plan.slots.numel() >= 8192 // 64 + 4
+
+
+def test_mixed_full_cudagraph_forward_routes_compact_partitions(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """CPU-only dispatch check for the two routines and output permutation."""
+    import vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn as qwen_gdn
+
+    monkeypatch.setattr(
+        qwen_gdn,
+        "gdn_prefill_conv_supported",
+        lambda *args, **kwargs: True,
+    )
+    monkeypatch.setattr(qwen_gdn, "is_conv_state_dim_first", lambda: True)
+
+    calls: dict[str, dict] = {}
+    H, HV, D, T = 1, 2, 4, 5
+
+    def fake_gdn_prefill_conv(x, weight, conv_state, **kwargs):
+        calls["non_spec"] = kwargs
+        v = torch.arange(T, dtype=x.dtype)[:, None, None].expand(T, HV, D)
+        return (
+            torch.zeros(T, H, D, dtype=x.dtype),
+            torch.zeros(T, H, D, dtype=x.dtype),
+            v,
+            torch.zeros(T, HV, dtype=torch.float32),
+            torch.zeros(T, HV, dtype=torch.float32),
+        )
+
+    def fake_causal_conv1d_update(x, *args, **kwargs):
+        calls["spec_conv"] = kwargs
+        return x.clone()
+
+    def fake_fused_post_conv_prep(*, conv_output, **kwargs):
+        calls["spec_prep"] = kwargs
+        t = conv_output.shape[0]
+        v = torch.arange(t, dtype=conv_output.dtype)[:, None, None].expand(t, HV, D)
+        return (
+            torch.zeros(t, H, D, dtype=conv_output.dtype),
+            torch.zeros(t, H, D, dtype=conv_output.dtype),
+            v + 100,
+            torch.zeros(t, HV, dtype=torch.float32),
+            torch.zeros(t, HV, dtype=torch.float32),
+        )
+
+    def fake_fi_chunk_gated_delta_rule(*, v, **kwargs):
+        calls["non_spec_recurrent"] = kwargs
+        return v + 10, None
+
+    def fake_fused_sigmoid_gating_delta_rule_update(*, v, **kwargs):
+        calls["spec_recurrent"] = kwargs
+        return v + 20, None
+
+    monkeypatch.setattr(qwen_gdn, "gdn_prefill_conv", fake_gdn_prefill_conv)
+    monkeypatch.setattr(qwen_gdn, "causal_conv1d_update", fake_causal_conv1d_update)
+    monkeypatch.setattr(qwen_gdn, "fused_post_conv_prep", fake_fused_post_conv_prep)
+    monkeypatch.setattr(
+        qwen_gdn, "fi_chunk_gated_delta_rule", fake_fi_chunk_gated_delta_rule
+    )
+    monkeypatch.setattr(
+        qwen_gdn,
+        "fused_sigmoid_gating_delta_rule_update",
+        fake_fused_sigmoid_gating_delta_rule_update,
+    )
+
+    layer = SimpleNamespace(
+        conv1d=SimpleNamespace(
+            weight=torch.zeros((2 * H + HV) * D, 1, 4),
+            bias=None,
+        ),
+        kv_cache=(
+            torch.zeros(8, (2 * H + HV) * D, 3),
+            torch.zeros(8, HV, D, D),
+        ),
+        head_k_dim=D,
+        head_v_dim=D,
+        num_k_heads=H,
+        num_v_heads=HV,
+        A_log=torch.zeros(HV),
+        dt_bias=torch.zeros(HV),
+        tp_size=1,
+        beta_scale=1.0,
+        activation="silu",
+    )
+    metadata = GDNAttentionMetadata(
+        num_prefills=2,
+        num_prefill_tokens=T,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_spec_decodes=0,
+        num_spec_decode_tokens=0,
+        num_actual_tokens=T,
+        is_mixed_full_cudagraph=True,
+        mixed_non_spec_query_start_loc=torch.tensor([0, 0, 2], dtype=torch.int32),
+        mixed_spec_query_start_loc=torch.tensor([2, 4, 4], dtype=torch.int32),
+        mixed_non_spec_state_indices=torch.tensor(
+            [NULL_BLOCK_ID, 9], dtype=torch.int32
+        ),
+        mixed_spec_conv_state_indices=torch.tensor(
+            [5, NULL_BLOCK_ID], dtype=torch.int32
+        ),
+        mixed_spec_state_indices=torch.tensor(
+            [[5, 6, 7], [0, 0, 0]], dtype=torch.int32
+        ),
+        mixed_spec_query_len=3,
+        mixed_token_perm=torch.tensor([2, 3, 0, 1, 4], dtype=torch.int64),
+        mixed_token_spec_masks=torch.tensor([False, False, True, True, False]),
+        mixed_token_valid_masks=torch.tensor([True, True, True, True, False]),
+        prefill_has_initial_state=torch.tensor([True, True]),
+        num_accepted_tokens=torch.tensor([2, 1], dtype=torch.int32),
+    )
+    mixed_qkv = torch.arange(T * (2 * H + HV) * D, dtype=torch.float32).view(
+        T, (2 * H + HV) * D
+    )
+    a = torch.zeros(T, HV)
+    b = torch.zeros(T, HV)
+    core_attn_out = torch.empty(T, HV, D)
+
+    qwen_gdn.QwenGatedDeltaNetAttention._forward_core_mixed_full_graph(
+        layer,
+        mixed_qkv,
+        b,
+        a,
+        core_attn_out,
+        metadata,
+    )
+
+    assert calls["non_spec"]["query_start_loc"].tolist() == [0, 0, 2]
+    assert calls["non_spec"]["cache_indices"].tolist() == [NULL_BLOCK_ID, 9]
+    assert calls["non_spec"]["output_g_exp"] is True
+    assert calls["spec_conv"]["query_start_loc"].tolist() == [2, 4, 4]
+    assert calls["spec_conv"]["conv_state_indices"].tolist() == [
+        5,
+        NULL_BLOCK_ID,
+    ]
+    assert calls["spec_conv"]["max_query_len"] == 3
+    assert calls["spec_conv"]["num_accepted_tokens"].tolist() == [2, 1]
+    assert calls["non_spec_recurrent"]["use_qk_l2norm_in_kernel"] is False
+    assert calls["non_spec_recurrent"]["use_cp"] is False
+    assert calls["non_spec_recurrent"]["state_indices"].tolist() == [-1, 9]
+    assert calls["non_spec_recurrent"]["output_state_indices"].tolist() == [-1, 9]
+    assert calls["spec_recurrent"]["use_qk_l2norm_in_kernel"] is False
+    assert calls["spec_recurrent"]["cu_seqlens"].tolist() == [2, 4, 4]
+    assert calls["spec_recurrent"]["ssm_state_indices"].tolist() == [
+        [5, 6, 7],
+        [0, 0, 0],
+    ]
+
+    # Compact order is non-spec [2, 3], spec [0, 1], invalid [4]. Non-spec
+    # output is compact_index + 10; spec is compact_index + 120.
+    expected = torch.tensor([122.0, 123.0, 10.0, 11.0, 0.0])
+    torch.testing.assert_close(core_attn_out[:, 0, 0], expected)
+    torch.testing.assert_close(core_attn_out[:, 1, 3], expected)
 
 
 def _create_checkpoint_builder_and_batch(
