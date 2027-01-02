@@ -162,8 +162,10 @@ class KimiK3ToolParser(ToolParser):
         self._sent_content_idx = 0
         self._sent_tool_call_count = 0
         self._stream_tool_idx = 0
+        self._last_committed_tool_end = 0
         self._stream_call: _StreamingCall | None = None
         self._stream_tools_closed = False
+        self._finalized: bool = False
 
         if not self.model_tokenizer:
             raise ValueError(
@@ -389,6 +391,7 @@ class KimiK3ToolParser(ToolParser):
                 pos = m_call.end()
                 if index is not None:
                     self._sent_tool_call_count += 1
+                    self._last_committed_tool_end = pos
                     deltas.append(
                         DeltaToolCall(
                             index=index,
@@ -419,6 +422,8 @@ class KimiK3ToolParser(ToolParser):
                 pos = match.end()
                 if match is m_close:
                     self._append_arguments(deltas, call.index, "}")
+                    if call.index is not None:
+                        self._last_committed_tool_end = pos
                     self._stream_call = None
                     continue
                 attrs = self._attrs(match["attrs"])
@@ -471,6 +476,8 @@ class KimiK3ToolParser(ToolParser):
                 # String text was already streamed, so close it as valid JSON.
                 suffix = '"}' if string_open else "}"
                 self._append_arguments(deltas, call.index, suffix)
+                if call.index is not None:
+                    self._last_committed_tool_end = m_call_close.end()
                 self._stream_call = None
                 pos = m_call_close.end()
                 continue
@@ -506,19 +513,98 @@ class KimiK3ToolParser(ToolParser):
                 self._stream_call = None
             self._stream_tools_closed = True
             pos = m_tools_close.end()
+            self._last_committed_tool_end = pos
         self._stream_tool_idx = pos
         return deltas
+
+    @staticmethod
+    def _is_xtml_marker_prefix(s: str, marker: str) -> bool:
+        s_stripped = s.lstrip()
+        if not s_stripped.startswith("<|"):
+            return False
+        s_norm = re.sub(r"\s+", "", s_stripped)
+        return bool(s_norm) and marker.startswith(s_norm)
+
+    @staticmethod
+    def _strip_trailing_xtml_prefix(s: str, marker: str) -> str:
+        start = max(0, len(s) - len(marker) - 32)
+        idx = s.find("<|", start)
+        while idx != -1:
+            tail_norm = re.sub(r"\s+", "", s[idx:])
+            if 2 <= len(tail_norm) < len(marker) and marker.startswith(tail_norm):
+                return s[:idx]
+            idx = s.find("<|", idx + 2)
+        return s
+
+    def _has_named_call_opener(self, text: str) -> bool:
+        for m in self._call_open_re.finditer(text):
+            if self._attrs(m["attrs"]).get("tool", ""):
+                return True
+        return False
+
+    def _extract_nonstream_public_before_tools(self, text: str) -> str | None:
+        """Context-aware non-streaming extraction before an opened tools channel.
+
+        Mirrors streaming finalize_streaming() rules exactly:
+        - Suppress partial `<|` response/message wrapper prefixes without
+          stripping ordinary text ending in `<`.
+        - Preserve preceding response prose before a partial closing wrapper.
+        - After confirmed `<|close|>response<|sep|>`, preserve post-response
+          public prefix (e.g. `<|open|>` / `<|open|>tools` at mt=10,11).
+        """
+        m_ro = self._response_open_re.search(text)
+        m_rc = self._response_close_re.search(
+            text, m_ro.end() if m_ro is not None else 0
+        )
+        parts: list[str] = []
+
+        if m_rc is not None:
+            body = (
+                text[m_ro.end() : m_rc.start()]
+                if m_ro is not None
+                else text[: m_rc.start()]
+            )
+            if body:
+                parts.append(body)
+            post_resp = self._message_close_re.sub("", text[m_rc.end() :])
+            if post_resp and not self._is_xtml_marker_prefix(
+                post_resp, "<|close|>message<|sep|>"
+            ):
+                parts.append(post_resp)
+        elif m_ro is not None:
+            body = self._message_close_re.sub("", text[m_ro.end() :])
+            body = self._strip_trailing_xtml_prefix(body, self.response_close)
+            body = self._strip_trailing_xtml_prefix(body, "<|close|>message<|sep|>")
+            if body:
+                parts.append(body)
+        else:
+            cleaned = self._message_close_re.sub("", text)
+            cleaned = self._strip_trailing_xtml_prefix(cleaned, self.response_open)
+            cleaned = self._strip_trailing_xtml_prefix(cleaned, self.response_close)
+            cleaned = self._strip_trailing_xtml_prefix(
+                cleaned, "<|close|>message<|sep|>"
+            )
+            if cleaned:
+                parts.append(cleaned)
+
+        joined = "".join(parts)
+        return joined or None
 
     def extract_tool_calls(
         self, model_output: str, request: ChatCompletionRequest
     ) -> ExtractedToolCallInformation:
+        is_auto = request.tool_choice in (None, "auto")
         m_open = self._tools_open_re.search(model_output)
         if m_open is None:
-            # no tools channel -> content is the response channel (unwrapped)
+            content = (
+                self._extract_nonstream_public_before_tools(model_output)
+                if is_auto
+                else self._content(model_output, model_output)
+            )
             return ExtractedToolCallInformation(
                 tools_called=False,
                 tool_calls=[],
-                content=self._content(model_output, model_output),
+                content=content,
             )
         try:
             before = model_output[: m_open.start()]
@@ -530,21 +616,64 @@ class KimiK3ToolParser(ToolParser):
                 else model_output[start : m_close.start()]
             )
 
-            tool_calls = [
-                tc
-                for m in self._call_re.finditer(section)
-                if (tc := self._decode_call(m["attrs"], m["body"])) is not None
-            ]
+            closed_pairs = []
+            for m in self._call_re.finditer(section):
+                tc = self._decode_call(m["attrs"], m["body"])
+                if tc is not None:
+                    closed_pairs.append((m, tc))
+            tool_calls = [tc for _, tc in closed_pairs]
+            base_content = (
+                self._extract_nonstream_public_before_tools(before)
+                if is_auto
+                else self._content(model_output, before)
+            )
+
             if not tool_calls:
+                # Only recover an actually unfinished tools channel (m_close is None).
+                # Complete empty or invalid closed tools blocks remain suppressed,
+                # matching streaming (_stream_tools_closed=True). When prose already
+                # exists and a named call opener already committed (as in streaming),
+                # avoid publishing unfinished tool arguments as prose.
+                if (
+                    is_auto
+                    and m_close is None
+                    and (not base_content or not self._has_named_call_opener(section))
+                ):
+                    uncommitted = self._message_close_re.sub(
+                        "", model_output[m_open.start() :]
+                    )
+                    combined = (base_content or "") + uncommitted
+                    return ExtractedToolCallInformation(
+                        tools_called=False,
+                        tool_calls=[],
+                        content=combined or None,
+                    )
                 return ExtractedToolCallInformation(
                     tools_called=False,
                     tool_calls=[],
-                    content=self._content(model_output, before),
+                    content=base_content,
                 )
+
+            recovered_tail = ""
+            # Only recover trailing uncommitted text inside an unclosed tools section;
+            # never cross m_close or replay a committed named call opener.
+            if is_auto and m_close is None:
+                tail = section[closed_pairs[-1][0].end() :]
+                cleaned_tail = self._message_close_re.sub("", tail)
+                if (
+                    cleaned_tail.strip()
+                    and not self._has_named_call_opener(cleaned_tail)
+                    and not self._is_xtml_marker_prefix(cleaned_tail, self.tools_close)
+                    and not self._is_xtml_marker_prefix(
+                        cleaned_tail, "<|close|>message<|sep|>"
+                    )
+                ):
+                    recovered_tail = cleaned_tail
+            combined = ((base_content or "") + recovered_tail) or None
             return ExtractedToolCallInformation(
                 tools_called=True,
                 tool_calls=tool_calls,
-                content=self._content(model_output, before),
+                content=combined,
             )
         except Exception:
             logger.exception("Error extracting K3 tool calls.")
@@ -568,7 +697,108 @@ class KimiK3ToolParser(ToolParser):
             return DeltaMessage(content=content) if content else None
 
         self._stream_tool_idx = max(self._stream_tool_idx, m_tools.end())
+        self._last_committed_tool_end = max(
+            self._last_committed_tool_end, m_tools.end()
+        )
         deltas = self._stream_tool_calls(current_text)
         if not deltas:
             return DeltaMessage(content=content) if content else None
         return DeltaMessage(content=content, tool_calls=deltas)
+
+    def finalize_streaming(
+        self,
+        current_text: str,
+        request: ChatCompletionRequest,
+    ) -> DeltaMessage | None:
+        """Context-aware EOF finalization for Kimi K3 XTML incremental streaming.
+
+        Rules:
+        - Suppress partial `<|` response/message wrapper prefixes without
+          stripping ordinary text ending in `<`.
+        - Preserve preceding response prose before a partial closing wrapper.
+        - After confirmed `<|close|>response<|sep|>`, recover uncommitted
+          post-response tool prefix (e.g. `<|open|>`, `<|open|>tools`) or
+          uncommitted truncated calls inside an unclosed tools section.
+        - Never replay raw text for an already-committed streaming tool call
+          (`self._stream_call.index is not None`) and never fabricate JSON.
+        """
+        if self._finalized:
+            return None
+        self._finalized = True
+
+        if not getattr(request, "tools", None) or request.tool_choice not in (
+            None,
+            "auto",
+        ):
+            return None
+
+        parts: list[str] = []
+        m_tools = self._tools_open_re.search(current_text)
+        m_resp_open = self._response_open_re.search(current_text)
+        m_resp_close = self._response_close_re.search(
+            current_text, m_resp_open.end() if m_resp_open is not None else 0
+        )
+
+        # Region 1: Before tools channel opened
+        if m_tools is None:
+            if m_resp_close is not None:
+                post_resp = self._message_close_re.sub(
+                    "", current_text[m_resp_close.end() :]
+                )
+                if post_resp and not self._is_xtml_marker_prefix(
+                    post_resp, "<|close|>message<|sep|>"
+                ):
+                    parts.append(post_resp)
+            elif m_resp_open is not None:
+                start = max(self._sent_content_idx, m_resp_open.end())
+                if start < len(current_text):
+                    tail = self._message_close_re.sub("", current_text[start:])
+                    tail = self._strip_trailing_xtml_prefix(tail, self.response_close)
+                    tail = self._strip_trailing_xtml_prefix(
+                        tail, "<|close|>message<|sep|>"
+                    )
+                    if tail:
+                        parts.append(tail)
+                        self._sent_content_idx = len(current_text)
+            else:
+                start = self._sent_content_idx
+                if start < len(current_text):
+                    tail = self._message_close_re.sub("", current_text[start:])
+                    tail = self._strip_trailing_xtml_prefix(tail, self.response_open)
+                    tail = self._strip_trailing_xtml_prefix(tail, self.response_close)
+                    tail = self._strip_trailing_xtml_prefix(
+                        tail, "<|close|>message<|sep|>"
+                    )
+                    if tail:
+                        parts.append(tail)
+                        self._sent_content_idx = len(current_text)
+
+        # Region 2: Inside unclosed tools channel -> recover only uncommitted tail
+        # starting from _last_committed_tool_end (never _stream_tool_idx).
+        elif not self._stream_tools_closed:
+            active_committed = (
+                self._stream_call is not None and self._stream_call.index is not None
+            )
+            if not active_committed:
+                if self._sent_tool_call_count == 0:
+                    uncommitted = self._message_close_re.sub(
+                        "", current_text[m_tools.start() :]
+                    )
+                else:
+                    raw_tail = current_text[self._last_committed_tool_end :]
+                    cleaned = self._message_close_re.sub("", raw_tail)
+                    if (
+                        cleaned.strip()
+                        and not self._is_xtml_marker_prefix(cleaned, self.tools_close)
+                        and not self._is_xtml_marker_prefix(
+                            cleaned, "<|close|>message<|sep|>"
+                        )
+                    ):
+                        uncommitted = cleaned
+                    else:
+                        uncommitted = ""
+                if uncommitted:
+                    parts.append(uncommitted)
+
+        recovered = "".join(parts)
+        return DeltaMessage(content=recovered) if recovered else None

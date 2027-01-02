@@ -656,3 +656,46 @@ def test_streaming_waits_for_marker_text_held_back_by_stop_strings(with_close):
             content += delta.content or ""
 
     assert (reasoning, content) == ("plan", "answer")
+
+
+@pytest.mark.parametrize(
+    ("chunks", "expected"),
+    [
+        pytest.param(
+            ["\n\n", RESPONSE_OPEN, "Hello"],
+            "\n\nHello",
+            id="whitespace-before-opener",
+        ),
+        pytest.param(
+            ["\n\n", RESPONSE_OPEN + "Hello"],
+            "\n\nHello",
+            id="opener-and-reply-same-chunk",
+        ),
+        pytest.param(
+            ["0123456789", RESPONSE_OPEN, "Hi"],
+            "0123456789Hi",
+            id="pre-opener-longer-than-reply",
+        ),
+        pytest.param(
+            ["Use the operator <", CLOSE + "response", SEP],
+            "Use the operator <",
+            id="trailing-lt-before-response-close",
+        ),
+    ],
+)
+def test_strip_content_streaming_resets_watermark_on_response_opener(
+    chunks: list[str], expected: str
+):
+    parser = KimiK3ReasoningParser(DummyTokenizer())
+    prev = ""
+    out: list[str] = []
+    for i, chunk in enumerate(chunks):
+        curr = prev + chunk
+        delta = parser.strip_content_streaming(
+            prev, curr, finished=i == len(chunks) - 1
+        )
+        if delta is not None and delta.content:
+            out.append(delta.content)
+        prev = curr
+
+    assert "".join(out) == expected

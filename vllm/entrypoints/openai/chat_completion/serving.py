@@ -1031,6 +1031,40 @@ class OpenAIServingChat(GenerateBaseServing):
             # metadata cached on the reasoning parser.
             message = self._finalize_response_message(message, parser=parser)
 
+            # Pure server-side K3 structural-only length-truncation recovery
+            # (exact parity with ChatStreamProcessor).
+            recover_fn = getattr(parser, "recover_structural_truncation", None)
+            if callable(recover_fn):
+                if (
+                    output.finish_reason == "length"
+                    and not message.content
+                    and not getattr(message, "reasoning", None)
+                    and not getattr(message, "reasoning_content", None)
+                    and not message.tool_calls
+                    and output.text
+                ):
+                    recovered = recover_fn(
+                        output.text,
+                        include_reasoning=request.include_reasoning,
+                        output_token_ids=token_ids,
+                        prompt_token_ids=final_res.prompt_token_ids,
+                    )
+                    if recovered is not None:
+                        if recovered.reasoning:
+                            message.reasoning = recovered.reasoning
+                        if recovered.content:
+                            message.content = recovered.content
+
+                # Explicit empty string on genuinely empty K3 completions
+                # for parity with streaming explicit terminal content="".
+                if (
+                    message.content is None
+                    and not getattr(message, "reasoning", None)
+                    and not getattr(message, "reasoning_content", None)
+                    and not message.tool_calls
+                ):
+                    message.content = ""
+
             routed_experts_b64 = (
                 numpy2base64(output.routed_experts)
                 if output.routed_experts is not None

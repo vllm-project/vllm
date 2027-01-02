@@ -78,6 +78,25 @@ def _newest_marker(haystack: Sequence[int], a: Sequence[int], b: Sequence[int]) 
     return -1 if not a or not b else rfind_token_sequences(haystack, (a, b))[1]
 
 
+def _is_xtml_marker_prefix(s: str, marker: str) -> bool:
+    s_stripped = s.lstrip()
+    if not s_stripped.startswith("<|"):
+        return False
+    s_norm = re.sub(r"\s+", "", s_stripped)
+    return bool(s_norm) and marker.startswith(s_norm)
+
+
+def _strip_trailing_xtml_prefix(s: str, marker: str) -> str:
+    start = max(0, len(s) - len(marker) - 32)
+    idx = s.find("<|", start)
+    while idx != -1:
+        tail_norm = re.sub(r"\s+", "", s[idx:])
+        if 2 <= len(tail_norm) < len(marker) and marker.startswith(tail_norm):
+            return s[:idx]
+        idx = s.find("<|", idx + 2)
+    return s
+
+
 # Kinds of marker that leave the think channel.
 _THINK_CLOSE, _RESPONSE_OPEN, _RESPONSE_CLOSE = range(3)
 
@@ -165,6 +184,8 @@ class KimiK3ReasoningParser(ReasoningParser):
         self._exit_index = -1
         self._exit_kind = -1
         self.content_started = not self._thinking_enabled
+        self._emitted_content_len = 0
+        self._response_opened = False
 
     def _first_think_exit(
         self, token_ids: Sequence[int], start: int = 0
@@ -391,27 +412,47 @@ class KimiK3ReasoningParser(ReasoningParser):
             i += 1
         return count
 
-    def _strip_content_wrapper(self, text: str) -> str:
+    def _strip_content_wrapper(
+        self, text: str, *, preserve_trailing: bool = False
+    ) -> str:
         """Strip `<|open|>response<|sep|>…<|close|>response<|sep|>` wrapper and
         `<|close|>message<|sep|>` from *text*.
 
         When Kimi K3 tool parsing is active it needs the raw XTML
         `response` + `tools` channels. Otherwise the reasoning parser cleans
         up the response wrapper itself so API users do not see XTML markers.
+        When `preserve_trailing=True` (undeclared tools), public post-response
+        XTML text after `</response>` is preserved while stripping message-close
+        markers.
         """
-        # Try structured unwrap first: extract body of response channel
         m_ro = self._response_open_re.search(text)
         m_rc = self._response_close_re.search(text, m_ro.end() if m_ro else 0)
         if m_ro is not None and m_rc is not None:
-            text = text[m_ro.end() : m_rc.start()]
+            if preserve_trailing:
+                post = self._message_close_re.sub("", text[m_rc.end() :])
+                if _is_xtml_marker_prefix(post, self._message_close):
+                    post = ""
+                text = text[: m_ro.start()] + text[m_ro.end() : m_rc.start()] + post
+            else:
+                text = text[m_ro.end() : m_rc.start()]
         elif m_ro is not None:
-            # response opened but not closed (truncated)
-            text = text[m_ro.end() :]
+            body = self._message_close_re.sub("", text[m_ro.end() :])
+            body = _strip_trailing_xtml_prefix(body, self._response_close)
+            body = _strip_trailing_xtml_prefix(body, self._message_close)
+            text = text[: m_ro.start()] + body
+        elif m_rc is not None:
+            if preserve_trailing:
+                post = self._message_close_re.sub("", text[m_rc.end() :])
+                if _is_xtml_marker_prefix(post, self._message_close):
+                    post = ""
+                text = text[: m_rc.start()] + post
+            else:
+                text = text[: m_rc.start()]
         else:
-            # No response wrapper — strip stray markers if present
-            text = self._response_open_re.sub("", text)
-            text = self._response_close_re.sub("", text)
-        text = self._message_close_re.sub("", text)
+            text = self._message_close_re.sub("", text)
+            text = _strip_trailing_xtml_prefix(text, self._response_open)
+            text = _strip_trailing_xtml_prefix(text, self._response_close)
+            text = _strip_trailing_xtml_prefix(text, self._message_close)
         return text
 
     @staticmethod
@@ -429,7 +470,21 @@ class KimiK3ReasoningParser(ReasoningParser):
     ) -> str | None:
         if self._should_preserve_tool_channels(request):
             return text or None
-        return self._strip_content_wrapper(text) or None
+        preserve_trailing = not getattr(request, "tools", None)
+        return (
+            self._strip_content_wrapper(text, preserve_trailing=preserve_trailing)
+            or None
+        )
+
+    def _strip_unclosed_reasoning_markers(self, text: str) -> str:
+        for marker in (
+            self._think_open,
+            self._think_close,
+            self._response_open,
+            self._response_close,
+        ):
+            text = _strip_trailing_xtml_prefix(text, marker)
+        return text
 
     def extract_reasoning(
         self,
@@ -469,7 +524,11 @@ class KimiK3ReasoningParser(ReasoningParser):
             )
             if m_exit is None:
                 # Still reasoning; markers in the text are only quoted.
-                return model_output[content_start:] or None, None
+                # Suppress partial `<|` think/response prefixes at truncation.
+                safe_reasoning = self._strip_unclosed_reasoning_markers(
+                    model_output[content_start:]
+                )
+                return safe_reasoning or None, None
             # A think close before the think open belongs to an earlier block:
             # the text search below takes the reopened one.
             if kind == _RESPONSE_OPEN or (
@@ -498,8 +557,11 @@ class KimiK3ReasoningParser(ReasoningParser):
             reasoning = model_output[content_start : m_close.start()]
             rest = model_output[m_close.end() :]
             return (reasoning or None, self._content_after_reasoning(rest, request))
-        # think not closed -> still reasoning, no content yet
-        return (model_output[content_start:] or None, None)
+        # think not closed -> still reasoning, no content yet; suppress `<|` prefixes
+        safe_reasoning = self._strip_unclosed_reasoning_markers(
+            model_output[content_start:]
+        )
+        return (safe_reasoning or None, None)
 
     def _reasoning_text_ready_to_emit(self, text: str) -> str:
         """Return the reasoning prefix that is safe to stream now.
@@ -540,16 +602,35 @@ class KimiK3ReasoningParser(ReasoningParser):
                     break
         return text[:-overlap] if overlap else text
 
-    def _content_ready_to_emit(self, text: str) -> str:
+    def _content_ready_to_emit(
+        self,
+        text: str,
+        *,
+        finished: bool = False,
+        preserve_trailing: bool = True,
+    ) -> str:
         """Return the content prefix that is safe to stream now.
 
         Mirrors `_reasoning_text_ready_to_emit` but for the post-reasoning
         content phase.  Strips the `<|open|>response<|sep|>` prefix, holds back
         any partial marker suffix, and removes complete
         `<|close|>response<|sep|>` / `<|close|>message<|sep|>` markers.
+        When `preserve_trailing=False` (declared tools with `tool_choice="none"`
+        and no tool parser), stops at `<|close|>response<|sep|>` so trailing
+        XTML tools blocks are suppressed consistently with non-streaming.
         """
-        # Strip response-open prefix
         m_open = self._response_open_re.search(text)
+        m_close = self._response_close_re.search(
+            text, m_open.end() if m_open is not None else 0
+        )
+        if m_close is not None and not preserve_trailing:
+            text = (
+                text[m_open.end() : m_close.start()]
+                if m_open is not None
+                else text[: m_close.start()]
+            )
+            return self._message_close_re.sub("", text)
+
         if m_open is not None:
             text = text[m_open.end() :]
 
@@ -557,7 +638,24 @@ class KimiK3ReasoningParser(ReasoningParser):
         text = self._response_close_re.sub("", text)
         text = self._message_close_re.sub("", text)
 
-        # Hold back partial markers at the end
+        if finished:
+            if m_close is not None:
+                return _strip_trailing_xtml_prefix(text, self._message_close)
+            text = _strip_trailing_xtml_prefix(text, self._response_open)
+            text = _strip_trailing_xtml_prefix(text, self._response_close)
+            return _strip_trailing_xtml_prefix(text, self._message_close)
+
+        # Hold back partial markers at the end while streaming (whitespace-aware
+        # for `<|` prefixes so EOF never shrinks below an already-emitted prefix).
+        before_prefix_strip = text
+        for marker in (
+            self._response_open,
+            self._response_close,
+            self._message_close,
+        ):
+            text = _strip_trailing_xtml_prefix(text, marker)
+        if text != before_prefix_strip:
+            return text
         overlap = 0
         for marker in (
             self._response_open,
@@ -575,22 +673,38 @@ class KimiK3ReasoningParser(ReasoningParser):
         self,
         previous_text: str,
         current_text: str,
+        *,
+        finished: bool = False,
+        preserve_trailing: bool = True,
     ) -> DeltaMessage | None:
         """Strip XTML content wrappers from streaming deltas after reasoning.
 
-        Called by KimiK3Parser when no tool parser is configured, so the
-        reasoning parser handles `<|open|>response<|sep|>` /
-        `<|close|>response<|sep|>` / `<|close|>message<|sep|>` stripping itself.
+        Called by KimiK3Parser when no tool parser is configured or no tools
+        were declared, so the reasoning parser handles
+        `<|open|>response<|sep|>` / `<|close|>response<|sep|>` /
+        `<|close|>message<|sep|>` stripping itself.
 
         Works from accumulated text (`previous_text` / `current_text`
         already contain only post-reasoning content).
         """
-        current_safe = self._content_ready_to_emit(current_text)
-        previous_safe = self._content_ready_to_emit(previous_text)
-        if current_safe.startswith(previous_safe):
-            delta = current_safe[len(previous_safe) :]
-        else:
-            delta = current_safe
+        if not previous_text:
+            self._emitted_content_len = 0
+            self._response_opened = False
+        if (
+            not self._response_opened
+            and self._response_open_re.search(current_text) is not None
+        ):
+            self._response_opened = True
+            self._emitted_content_len = 0
+        current_safe = self._content_ready_to_emit(
+            current_text,
+            finished=finished,
+            preserve_trailing=preserve_trailing,
+        )
+        if len(current_safe) <= self._emitted_content_len:
+            return None
+        delta = current_safe[self._emitted_content_len :]
+        self._emitted_content_len = len(current_safe)
         return DeltaMessage(content=delta) if delta else None
 
     def extract_reasoning_streaming(
