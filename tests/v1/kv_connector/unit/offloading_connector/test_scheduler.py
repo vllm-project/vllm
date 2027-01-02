@@ -13444,11 +13444,11 @@ def test_on_compute_prompt_only_retries_declined_and_partial_stores(
 def test_on_compute_resumable_session_stores_next_turn_prompt(
     request_runner, async_scheduling: bool
 ):
-    """Under offload_prompt_only, a resumable session still stores a later
-    turn's prompt chunks when streaming raises num_prompt_tokens."""
-    block_size = 4
+    """Under offload_prompt_only, a resumable session skips selection during
+    decode past the next chunk boundary and stores a later turn's prompt chunks
+    when streaming raises num_prompt_tokens."""
     runner = request_runner(
-        block_size=block_size,
+        block_size=4,
         num_gpu_blocks=16,
         async_scheduling=async_scheduling,
         extra_config_overrides={"offload_prompt_only": True},
@@ -13456,11 +13456,31 @@ def test_on_compute_resumable_session_stores_next_turn_prompt(
     runner.manager.prepare_store.side_effect = store_missing()
 
     runner.new_request(token_ids=list(range(1, 9)), req_id="s", resumable=True)
-    runner.run(decoded_tokens=[10, 11, 12, 13, EOS_TOKEN_ID], expected_stored=(0, 1))
+    (group,) = runner.connector_scheduler._req_status["s"].group_states
+    keys = _LenCountingSequence(group.offload_keys)
+    group.offload_keys = keys
+
+    turn1_reads: list[int] = []
+    # Prompt is 8 tokens (2 chunks); decoding crosses the 12- and 16-token
+    # chunk boundaries while num_prompt_tokens stays 8.
+    runner.run(
+        decoded_tokens=[10, 11, 12, 13, 14, 15, 16, 17, EOS_TOKEN_ID],
+        expected_stored=(0, 1),
+        post_step_fn=lambda: turn1_reads.append(keys.num_len_reads),
+    )
+    assert turn1_reads[0] > 0
+    assert len(set(turn1_reads)) == 1
 
     # Turn 2 appends a new prompt chunk after the first turn's decode tokens.
+    turn2_reads: list[int] = []
     runner.new_request(token_ids=list(range(20, 28)), req_id="s", resumable=True)
-    runner.run(decoded_tokens=[30, 31], expected_stored=(2, 3, 4))
+    runner.run(
+        decoded_tokens=[30, 31, 32, 33, 34, 35],
+        expected_stored=(2, 3, 4, 5),
+        post_step_fn=lambda: turn2_reads.append(keys.num_len_reads),
+    )
+    assert turn2_reads[0] > turn1_reads[-1]
+    assert len(set(turn2_reads)) == 1
 
 
 @pytest.mark.cpu_test
