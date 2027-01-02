@@ -32,6 +32,8 @@ from transformers import PreTrainedConfig
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, ModelConfig, VllmConfig
 from vllm.config.parallel import ParallelConfig
+from vllm.distributed import get_dp_group, get_node_count
+from vllm.forward_context import in_piecewise_cudagraph
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -343,6 +345,38 @@ class NemotronShortcutMTP(
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # Only full draft graphs agree on the padded row count across workers.
+        # Eager and piecewise execution must not introduce DP collectives.
+        parallel = self.vllm_config.parallel_config
+        processor = self.logits_processor
+        if (
+            parallel.data_parallel_size == 4
+            and parallel.enable_expert_parallel
+            and get_node_count() == 1
+            and not parallel.enable_elastic_ep
+            and parallel.tensor_parallel_size == 1
+            and parallel.pipeline_parallel_size == 1
+            and parallel.decode_context_parallel_size == 1
+            and parallel.prefill_context_parallel_size == 1
+            and self.vllm_config.lora_config is None
+            and processor.soft_cap is None
+            and processor.scale == 1.0
+            and processor.head_dtype in (None, torch.bfloat16)
+            and getattr(self, "draft_id_to_target_id", None) is None
+            and hidden_states.is_cuda
+            and torch.cuda.is_current_stream_capturing()
+            and not in_piecewise_cudagraph()
+        ):
+            from .draft import sharded_top_tokens
+
+            tokens = sharded_top_tokens(
+                hidden_states, self.lm_head, processor.org_vocab_size, get_dp_group()
+            )
+            if tokens is not None:
+                return tokens
+        return super().get_top_tokens(hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return load_nemotron_shortcut_weights(self, weights, self.hf_to_vllm_mapper)
