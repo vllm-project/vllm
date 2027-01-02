@@ -4,6 +4,7 @@
 import json
 
 import pytest
+from llguidance import LLMatcher
 from mistral_common.protocol.instruct.messages import (
     AssistantMessage,
     ThinkChunk,
@@ -417,6 +418,48 @@ def test_parse_delta_keeps_reasoning_open_after_closed_think_prompt(
     assert "because two plus two is four" in reasoning
     assert "because two plus two is four" not in content
     assert "The answer is 4." in content
+
+
+@pytest.mark.parametrize(
+    "thinking", ["", "🧮"], ids=["before_any_text", "inside_a_character"]
+)
+@pytest.mark.parametrize("tool_choice", ["none", "auto"])
+def test_grammar_lets_a_budget_end_thinking(
+    mistral_tokenizer: MistralTokenizer, thinking: str, tool_choice: str
+) -> None:
+    """`thinking_token_budget` can force `[/THINK]` after any token."""
+    # The emoji takes several tokens. Only the first one fits the budget.
+    thinking_ids = mistral_tokenizer.tokenizer.encode(thinking, False, False)[:1]
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="mistral",
+        reasoning_parser_name="mistral",
+        enable_auto_tools=True,
+    )
+    assert parser_cls is not None
+    request = parser_cls(mistral_tokenizer, None).adjust_request(
+        ChatCompletionRequest(
+            messages=[],
+            model="test",
+            tools=_SAMPLE_TOOLS,
+            tool_choice=tool_choice,
+            thinking_token_budget=len(thinking_ids),
+        )
+    )
+    assert request.structured_outputs is not None
+    matcher = LLMatcher(
+        mistral_tokenizer.llg_tokenizer,
+        LLMatcher.grammar_from_lark(request.structured_outputs.grammar),
+    )
+    instruct = mistral_tokenizer.instruct
+    assert matcher.consume_tokens([instruct.BEGIN_THINK, *thinking_ids])
+
+    # Other special tokens stay out of the thinking.
+    assert matcher.validate_tokens([instruct.BEGIN_THINK]) == 0
+    answer = [
+        instruct.END_THINK,
+        *mistral_tokenizer.tokenizer.encode("Hello", False, False),
+    ]
+    assert matcher.try_consume_tokens(answer) == len(answer)
 
 
 def _encode_gen(tokenizer: MistralTokenizer, text: str) -> list[int]:
