@@ -12,6 +12,7 @@ from json import JSONDecodeError, JSONDecoder
 from typing import Any, TypeAlias
 
 import partial_json_parser
+import regex as re
 from openai.types.responses import (
     CustomTool,
     FunctionTool,
@@ -1195,11 +1196,54 @@ _TYPE_ALIASES: dict[str, str] = {
 }
 
 
+_PYTHON_TOKEN_RE = re.compile(
+    r"""'([^'\\]*(?:\\.[^'\\]*)*)'|"([^"\\]*(?:\\.[^"\\]*)*)"|[A-Za-z]+|['"]""",
+    re.DOTALL,
+)
+_PYTHON_ESCAPE_RE = re.compile(
+    r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|(.))", re.DOTALL
+)
+_PYTHON_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", "'": "'", '"': '"'}
+# ``e`` is the exponent of a float.
+_PYTHON_WORDS = {"True": "true", "False": "false", "None": "null", "e": "e"}
+
+
+def _decode_python_escape(match: re.Match) -> str:
+    if match[4] is not None:
+        return _PYTHON_ESCAPES[match[4]]
+    char = chr(int(match[1] or match[2] or match[3], 16))
+    if "\ud800" <= char <= "\udfff":
+        raise ValueError("lone surrogate")
+    return char
+
+
+def _python_token_to_json(match: re.Match) -> str:
+    body = match[1] if match[1] is not None else match[2]
+    if body is None:
+        return _PYTHON_WORDS[match[0]]
+    return json.dumps(_PYTHON_ESCAPE_RE.sub(_decode_python_escape, body))
+
+
+def _parse_python_literal(value: str) -> Any:
+    """Parse Python's `str` of a JSON value, or return `None`.
+
+    A chat template that prints an argument without `tojson` shows the model
+    `['a', None]` instead of `["a", null]`, and the model writes its calls the
+    same way. Only strings, `True`, `False` and `None` are spelled differently
+    from JSON, so rewrite those and let the JSON parser decide about the rest.
+    """
+    try:
+        return json.loads(_PYTHON_TOKEN_RE.sub(_python_token_to_json, value))
+    except (ValueError, KeyError, OverflowError, RecursionError):
+        return None
+
+
 def coerce_to_schema_type(value: str, schema_type: str | list[str]) -> Any:
     """Best-effort coercion of a raw string value to a JSON Schema type.
 
     Tries each type in priority order (null > integer > number > boolean >
     object > array > string) and returns the first successful coercion.
+    Objects and arrays may be spelled as JSON or the way Python prints them.
     Falls back to the original string when no coercion succeeds.
 
     Args:
@@ -1268,7 +1312,9 @@ def coerce_to_schema_type(value: str, schema_type: str | list[str]) -> Any:
             try:
                 parsed = json.loads(value)
             except (json.JSONDecodeError, ValueError, TypeError):
-                continue
+                parsed = _parse_python_literal(value)
+                if not isinstance(parsed, dict if candidate_type == "object" else list):
+                    continue
             if _is_json_finite(parsed):
                 return parsed
             # Non-finite floats (e.g. "[1e999]" -> [inf]) cannot be

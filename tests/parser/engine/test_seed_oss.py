@@ -23,6 +23,9 @@ from tests.parser.engine.streaming_helpers import (
     simulate_reasoning_streaming,
     simulate_tool_streaming,
 )
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    ChatCompletionToolsParam,
+)
 from vllm.parser.engine.registered_adapters import (
     SeedOssParserReasoningAdapter,
     SeedOssParserToolAdapter,
@@ -125,6 +128,50 @@ def test_single_tool_call(tool_parser, mock_request):
     assert result.tools_called is True
     assert result.tool_calls[0].function.name == "get_weather"
     assert json.loads(result.tool_calls[0].function.arguments) == {"city": "Tokyo"}
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_python_repr_arguments(mock_tokenizer, mock_request, streaming):
+    """The Seed-OSS chat template prints lists and dicts with Python's `str`."""
+    properties = {
+        "tags": {"type": "array", "items": {"type": "string"}},
+        "settings": {"type": "object"},
+        "note": {"type": "string"},
+    }
+    mock_request.tools = [
+        ChatCompletionToolsParam(
+            function={
+                "name": "update",
+                "parameters": {"type": "object", "properties": properties},
+            }
+        )
+    ]
+    parser = SeedOssParser(
+        mock_tokenizer,
+        mock_request.tools,
+        chat_template_kwargs={"enable_thinking": False},
+    )
+    text = (
+        f"{TOOL_CALL_START}\n<function=update>\n"
+        r"<parameter=tags>['it\'s late', 'follow up']</parameter>"
+        "\n<parameter=settings>{'dark_theme': True, 'volume': 40}</parameter>\n"
+        "<parameter=note>['a']</parameter>\n"
+        f"</function>\n{TOOL_CALL_END}"
+    )
+    if streaming:
+        body = text.removeprefix(TOOL_CALL_START).removesuffix(TOOL_CALL_END)
+        chunks = [TOOL_CALL_START, *body, TOOL_CALL_END]
+        results = simulate_tool_streaming(parser, mock_request, chunks)
+        arguments = collect_tool_arguments(results)
+    else:
+        result = parser.extract_tool_calls(text, mock_request)
+        arguments = result.tool_calls[0].function.arguments
+
+    assert json.loads(arguments) == {
+        "tags": ["it's late", "follow up"],
+        "settings": {"dark_theme": True, "volume": 40},
+        "note": "['a']",
+    }
 
 
 def test_malformed_function_end_does_not_drop_siblings(tool_parser, mock_request):
