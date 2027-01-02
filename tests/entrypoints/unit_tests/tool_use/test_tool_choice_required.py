@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
+import random
 from copy import deepcopy
 
 import pytest
@@ -414,6 +415,241 @@ TWO_CALLS = [
 def _split_at(text: str, cuts: list[int]) -> list[str]:
     bounds = [0, *cuts, len(text)]
     return [text[a:b] for a, b in zip(bounds, bounds[1:])]
+
+
+@pytest.mark.parametrize("count", [1, 128])
+@pytest.mark.parametrize("chunk", [1, 4, "random", "all"])
+def test_streaming_exact_deltas(count: int, chunk: int | str) -> None:
+    """Compare each delta with the known argument ranges in the serialized input."""
+    calls = [
+        {"name": f'call"{i}\\', "parameters": {} if i % 2 else {"x": 'a"}\\☃'}}
+        for i in range(count)
+    ]
+    text = json.dumps(calls)
+    ranges = []
+    end = 0
+    for call in calls:
+        args = json.dumps(call["parameters"])
+        start = text.index(args, end)
+        end = start + len(args)
+        ranges.append((start, end))
+
+    if isinstance(chunk, int):
+        deltas = _fixed_len_deltas(text, chunk)
+    elif chunk == "random":
+        cuts = random.Random(0).sample(range(1, len(text)), len(text) // 16)
+        deltas = _split_at(text, sorted(cuts))
+    else:
+        deltas = [text]
+
+    scanner = RequiredToolCallScanner()
+    sent = started = 0
+    for delta in ["", *deltas, "", "\n"]:
+        msg, returned = extract_required_tool_call_streaming(
+            delta_text=delta,
+            scanner=scanner,
+            tool_call_idx=5 + started,
+            tool_call_id_type="kimi_k2",
+        )
+        end = sent + len(delta)
+        expected = []
+        for i, (left, right) in enumerate(ranges):
+            if left >= end:
+                break
+            args = text[max(sent, left) : min(end, right)]
+            if not args:
+                continue
+            name = calls[i]["name"] if sent <= left else None
+            tc = {"index": i, "function": {"name": name, "arguments": args}}
+            if name is not None:
+                tc.update(id=f"functions.{name}:{5 + i}", type="function")
+                started += 1
+            expected.append(tc)
+        actual = msg.model_dump(exclude_unset=True) if msg else None
+        assert actual == ({"tool_calls": expected} if expected else None)
+        assert returned == (end > ranges[0][0])
+        sent = end
+    assert scanner.text == text + "\n"
+    assert len(scanner.spans) == count
+
+
+@pytest.mark.parametrize(
+    "first", ['{"name":"missing"}', r'{"name":"bad\x","parameters":{}}']
+)
+def test_streaming_unready_call_blocks_emission_but_not_readiness(first: str) -> None:
+    scanner = RequiredToolCallScanner()
+    for delta, ready in [
+        (f"[{first},", False),
+        ('{"name":"ok","parameters":{}}]', True),
+        ("", True),
+    ]:
+        assert extract_required_tool_call_streaming(
+            delta_text=delta,
+            scanner=scanner,
+            tool_call_idx=None,
+            tool_call_id_type="kimi_k2",
+        ) == (None, ready)
+
+
+def test_streaming_repeated_name_after_arguments() -> None:
+    """A repeated key can still change the open element after its arguments close."""
+    scanner = RequiredToolCallScanner()
+    for delta, name in [
+        ('[{"name":"one","parameters":{}', "one"),
+        (',"name":"two"}]', "two"),
+    ]:
+        msg, ready = extract_required_tool_call_streaming(
+            delta_text=delta,
+            scanner=scanner,
+            tool_call_idx=0,
+            tool_call_id_type="kimi_k2",
+        )
+        assert ready and msg is not None
+        (tc,) = msg.tool_calls
+        assert tc.index == 0 and tc.id == f"functions.{name}:0"
+        assert tc.function is not None and tc.function.arguments == "{}"
+
+
+@pytest.mark.parametrize(
+    "truncated",
+    [
+        '[{"name": "get_cur',
+        '[{"name": "get_current_weather", "parameters": ',
+        '[{"parameters": {"city": "Vienna"}, "name": "get_cur',
+    ],
+)
+@pytest.mark.parametrize("delta_len", [1, 4, 9999])
+def test_streaming_truncated_before_call_ready(truncated: str, delta_len: int) -> None:
+    """Streams ending before a call has both a closed name and started
+    parameters emit nothing and leave readiness False."""
+    scanner = RequiredToolCallScanner()
+    for delta in [*_fixed_len_deltas(truncated, delta_len), ""]:
+        msg, returned = extract_required_tool_call_streaming(
+            delta_text=delta,
+            scanner=scanner,
+            tool_call_idx=0,
+            tool_call_id_type="kimi_k2",
+        )
+        assert msg is None
+        assert returned is False
+    assert scanner.text == truncated
+    assert scanner.next_span_idx == 0
+
+
+@pytest.mark.parametrize("delta_len", [1, 4, 9999])
+def test_streaming_truncated_single_call_mid_arguments(delta_len: int) -> None:
+    """A single call cut off mid-arguments streams its partial arguments up to
+    EOF without raising or emitting spurious trailing deltas."""
+    truncated = '[{"name": "get_current_weather", "parameters": {"city": "Vie'
+    partial_args = '{"city": "Vie'
+    args_start = truncated.index(partial_args)
+
+    scanner = RequiredToolCallScanner()
+    emitted: list[dict] = []
+    sent = 0
+    for delta in [*_fixed_len_deltas(truncated, delta_len), ""]:
+        msg, returned = extract_required_tool_call_streaming(
+            delta_text=delta,
+            scanner=scanner,
+            tool_call_idx=3 if not emitted else 4,
+            tool_call_id_type="kimi_k2",
+        )
+        end = sent + len(delta)
+        expected_args = truncated[max(sent, args_start) : end]
+        if expected_args:
+            assert msg is not None
+            (tc,) = msg.tool_calls
+            if sent <= args_start:
+                assert tc.model_dump(exclude_unset=True) == {
+                    "id": "functions.get_current_weather:3",
+                    "type": "function",
+                    "index": 0,
+                    "function": {
+                        "name": "get_current_weather",
+                        "arguments": expected_args,
+                    },
+                }
+            else:
+                assert tc.model_dump(exclude_unset=True) == {
+                    "index": 0,
+                    "function": {"name": None, "arguments": expected_args},
+                }
+            emitted.append(tc.model_dump(exclude_unset=True))
+        else:
+            assert msg is None
+        assert returned == (end > args_start)
+        sent = end
+
+    assert "".join(tc["function"]["arguments"] for tc in emitted) == partial_args
+    assert scanner.text == truncated
+    assert scanner.next_span_idx == 0
+
+
+@pytest.mark.parametrize(
+    "trailing,expected_partial_args",
+    [
+        ('{"name": "get_for', None),
+        ('{"name": "get_forecast", "parameters": ', None),
+        ('{"name": "get_forecast", "parameters": {"city": "Ber', '{"city": "Ber'),
+    ],
+)
+@pytest.mark.parametrize("delta_len", [1, 4, 9999])
+def test_streaming_truncated_trailing_call_after_parallel_calls(
+    trailing: str, expected_partial_args: str | None, delta_len: int
+) -> None:
+    """Completed parallel calls keep their exact indices/IDs when a trailing
+    call is cut off before completion, and any started trailing arguments
+    stream cleanly up to EOF."""
+    completed = [
+        {"name": "get_current_weather", "parameters": {"city": "Vienna"}},
+        {"name": "get_forecast", "parameters": {"city": "Dallas", "days": 3}},
+        {"name": "get_current_weather", "parameters": {}},
+    ]
+    prefix = json.dumps(completed)[:-1] + ", "
+    truncated = prefix + trailing
+
+    ranges: list[tuple[int, int, str]] = []
+    pos = 0
+    for call in completed:
+        args = json.dumps(call["parameters"])
+        start = truncated.index(args, pos)
+        pos = start + len(args)
+        ranges.append((start, pos, call["name"]))
+    if expected_partial_args is not None:
+        start = truncated.index(expected_partial_args, len(prefix))
+        ranges.append((start, len(truncated), "get_forecast"))
+
+    scanner = RequiredToolCallScanner()
+    sent = started = 0
+    for delta in [*_fixed_len_deltas(truncated, delta_len), ""]:
+        msg, returned = extract_required_tool_call_streaming(
+            delta_text=delta,
+            scanner=scanner,
+            tool_call_idx=5 + started,
+            tool_call_id_type="kimi_k2",
+        )
+        end = sent + len(delta)
+        expected = []
+        for i, (left, right, call_name) in enumerate(ranges):
+            if left >= end:
+                break
+            args = truncated[max(sent, left) : min(end, right)]
+            if not args:
+                continue
+            name = call_name if sent <= left else None
+            tc: dict = {"index": i, "function": {"name": name, "arguments": args}}
+            if name is not None:
+                tc.update(id=f"functions.{name}:{5 + i}", type="function")
+                started += 1
+            expected.append(tc)
+        actual = msg.model_dump(exclude_unset=True) if msg else None
+        assert actual == ({"tool_calls": expected} if expected else None)
+        assert returned == (end > ranges[0][0])
+        sent = end
+
+    assert started == len(ranges)
+    assert scanner.text == truncated
+    assert scanner.next_span_idx == len(completed)
 
 
 def test_streaming_multiple_calls_completed_in_one_delta():

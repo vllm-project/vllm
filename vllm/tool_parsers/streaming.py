@@ -3,6 +3,7 @@
 
 import json
 from dataclasses import dataclass, field
+from io import StringIO
 from typing import TYPE_CHECKING
 
 from vllm.entrypoints.generate.base.protocol import (
@@ -116,7 +117,10 @@ class RequiredToolCallScanner:
     """Incremental scanner owning the text of one required-tool-call stream."""
 
     spans: list[_RequiredToolCallSpan] = field(default_factory=list)
-    text: str = ""
+    next_span_idx: int = 0
+    text_len: int = 0
+    _buffer: StringIO = field(default_factory=StringIO, repr=False)
+    _closed_ready: bool = False
     depth: int = 0
     in_string: bool = False
     escaped: bool = False
@@ -127,37 +131,58 @@ class RequiredToolCallScanner:
     value_start: int = 0
     done: bool = False
 
+    @property
+    def text(self) -> str:
+        return self._buffer.getvalue()
+
+    def text_slice(self, start: int, end: int) -> str:
+        """Read a range spanning deltas and restore the append position."""
+        self._buffer.seek(start)
+        result = self._buffer.read(max(0, end - start))
+        self._buffer.seek(self.text_len)
+        return result
+
+    @property
+    def has_ready_span(self) -> bool:
+        # A malformed earlier element may block emission of a later ready call.
+        return self._closed_ready or (self.cur is not None and self.cur.ready)
+
+    def _span_for_update(self) -> _RequiredToolCallSpan:
+        assert self.cur is not None
+        # A repeated key can change the last call after its arguments closed.
+        if self.next_span_idx == len(self.spans):
+            self.next_span_idx -= 1
+        return self.cur
+
     def scan(self, delta_text: str) -> list[_RequiredToolCallSpan]:
         """Append and scan new text, retaining lexical state across deltas."""
-        start = len(self.text)
-        self.text += delta_text
-        text = self.text
+        start = self.text_len
+        self._buffer.write(delta_text)
+        self.text_len += len(delta_text)
         if self.done:
             return self.spans
 
         def end_value(pos: int) -> None:
-            assert self.cur is not None
             if self.key == "parameters":
-                self.cur.args_end = pos
+                self._span_for_update().args_end = pos
             elif self.key == "name" and self.expect == _IN_STRING_VALUE:
+                span = self._span_for_update()
                 try:
-                    self.cur.name = json.loads(text[self.value_start : pos])
-                    self.cur.name_end = pos
+                    span.name = json.loads(self.text_slice(self.value_start, pos))
+                    span.name_end = pos
                 except json.JSONDecodeError:
                     # Not a valid JSON string: the call can never become ready,
                     # which matches the non-streaming path rejecting the array.
-                    self.cur.name = None
+                    span.name = None
             self.expect = _AFTER_VALUE
 
         def start_value(pos: int, value_state: int) -> None:
-            assert self.cur is not None
             self.value_start = pos
             if self.key == "parameters":
-                self.cur.args_start = pos
+                self._span_for_update().args_start = pos
             self.expect = value_state
 
-        for i in range(start, len(text)):
-            ch = text[i]
+        for i, ch in enumerate(delta_text, start):
             if self.in_string:
                 if self.escaped:
                     self.escaped = False
@@ -167,7 +192,7 @@ class RequiredToolCallScanner:
                     self.in_string = False
                     if self.depth == 2 and self.cur is not None:
                         if self.expect == _EXPECT_KEY:
-                            self.key = text[self.string_start + 1 : i]
+                            self.key = self.text_slice(self.string_start + 1, i)
                             self.expect = _EXPECT_COLON
                         elif self.expect == _IN_STRING_VALUE:
                             end_value(i + 1)
@@ -221,6 +246,8 @@ class RequiredToolCallScanner:
                 ):
                     end_value(i + 1)
                 elif self.depth == 1:
+                    if self.cur is not None and self.cur.ready:
+                        self._closed_ready = True
                     self.cur = None
                 elif self.depth <= 0:
                     self.done = True
@@ -260,30 +287,31 @@ def extract_required_tool_call_streaming(
     subsequent chunks carry only new argument text. A delta may start several
     calls. The scanner owns accumulated text and lexical state.
     """
-    sent_len = len(scanner.text)
+    sent_len = scanner.text_len
     spans = scanner.scan(delta_text)
-    current_text = scanner.text
 
     tool_calls: list[DeltaToolCall] = []
     started = 0
-    for index, span in enumerate(spans):
+    for index in range(scanner.next_span_idx, len(spans)):
+        span = spans[index]
         if not span.ready:
-            # Elements are generated in order: nothing later can be ready.
             break
         assert span.args_start is not None
-        end = span.args_end if span.args_end is not None else len(current_text)
+        end = span.args_end
+        if end is None:
+            end = scanner.text_len
+        else:
+            # This delta emits any remaining arguments for the completed call.
+            scanner.next_span_idx = index + 1
         if span.ready_at(sent_len):
-            # Already announced: send only the new argument text.
-            sent_end = min(end, sent_len)
-            new_arguments = current_text[sent_end:end]
-            if new_arguments:
+            if end > sent_len:
                 tool_calls.append(
                     DeltaToolCall(
                         index=index,
                         function=DeltaFunctionCall(
                             # OpenAI API returns None instead of name every time
                             name=None,
-                            arguments=new_arguments,
+                            arguments=delta_text[: end - sent_len],
                         ),
                     )
                 )
@@ -300,12 +328,11 @@ def extract_required_tool_call_streaming(
                 index=index,
                 function=DeltaFunctionCall(
                     name=span.name,
-                    arguments=current_text[span.args_start : end],
+                    arguments=scanner.text_slice(span.args_start, end),
                 ),
             )
         )
 
-    function_name_returned = any(span.ready for span in spans)
     if not tool_calls:
-        return None, function_name_returned
-    return DeltaMessage(tool_calls=tool_calls), function_name_returned
+        return None, scanner.has_ready_span
+    return DeltaMessage(tool_calls=tool_calls), True
