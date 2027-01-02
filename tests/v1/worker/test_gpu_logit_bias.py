@@ -50,8 +50,14 @@ def _only_stop_token_left(num_rows: int) -> torch.Tensor:
     return logits
 
 
-def _apply(logits: torch.Tensor, structured: list[bool]) -> torch.Tensor:
-    """Run the fused bias kernel with one logits row per request."""
+def _apply(
+    logits: torch.Tensor,
+    structured: list[bool],
+    *,
+    expanded_idx_mapping: list[int] | None = None,
+    positions: list[int] | None = None,
+) -> torch.Tensor:
+    """Run the fused bias kernel over the supplied logits rows."""
     req_states = RequestState(
         max_num_reqs=4,
         max_model_len=64,
@@ -69,16 +75,35 @@ def _apply(logits: torch.Tensor, structured: list[bool]) -> torch.Tensor:
     state.apply_staged_writes()
 
     num_reqs = len(structured)
+    if expanded_idx_mapping is None:
+        expanded_idx_mapping = list(range(num_reqs))
+    if positions is None:
+        positions = [POS] * len(expanded_idx_mapping)
+    assert logits.shape[0] == len(expanded_idx_mapping)
+
     idx_mapping = torch.arange(num_reqs, dtype=torch.int32, device=DEVICE)
+    expanded_mapping = torch.tensor(
+        expanded_idx_mapping, dtype=torch.int32, device=DEVICE
+    )
+    local_positions = []
+    seen: dict[int, int] = {}
+    for req_idx in expanded_idx_mapping:
+        local_positions.append(seen.get(req_idx, 0))
+        seen[req_idx] = local_positions[-1] + 1
+
     state.apply(
         logits,
         LogitsContext(
-            expanded_idx_mapping=idx_mapping,
+            expanded_idx_mapping=expanded_mapping,
             idx_mapping=idx_mapping,
             idx_mapping_np=np.arange(num_reqs, dtype=np.intp),
-            expanded_local_pos=torch.zeros(num_reqs, dtype=torch.int32, device=DEVICE),
-            input_ids=torch.zeros(num_reqs, dtype=torch.int32, device=DEVICE),
-            pos=torch.full((num_reqs,), POS, dtype=torch.int32, device=DEVICE),
+            expanded_local_pos=torch.tensor(
+                local_positions, dtype=torch.int32, device=DEVICE
+            ),
+            input_ids=torch.zeros(
+                len(expanded_idx_mapping), dtype=torch.int32, device=DEVICE
+            ),
+            pos=torch.tensor(positions, dtype=torch.int32, device=DEVICE),
             seq_lens_upper_bound_np=np.full(num_reqs, POS + 1, dtype=np.int64),
         ),
     )
@@ -106,6 +131,25 @@ def test_v2_min_tokens_keeps_masking_when_other_candidates_remain():
 
     assert torch.isneginf(out[0, STOP_TOKEN])
     assert out[0, OTHER_TOKEN] == 2.0
+
+
+def test_v2_min_tokens_uses_each_logits_row_position():
+    """Stop masking follows each expanded row's sequence position."""
+    min_len = PROMPT_LEN + MIN_TOKENS
+    out = _apply(
+        _only_stop_token_left(5),
+        structured=[False, False],
+        expanded_idx_mapping=[0, 0, 0, 1, 1],
+        positions=[min_len - 2, min_len - 1, min_len, min_len - 2, min_len - 1],
+    )
+
+    assert [torch.isneginf(out[row, STOP_TOKEN]).item() for row in range(5)] == [
+        True,
+        False,
+        False,
+        True,
+        False,
+    ]
 
 
 def test_v2_min_tokens_mixed_batch_gates_restore_per_request():

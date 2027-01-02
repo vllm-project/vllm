@@ -156,6 +156,24 @@ def test_cpu_min_tokens_keeps_masking_when_another_token_remains() -> None:
     assert actual[0, OTHER_TOKEN] == 2.0
 
 
+def test_cpu_min_tokens_uses_each_logits_row_position() -> None:
+    min_len = PROMPT_LEN + MIN_TOKENS
+    actual = _apply(
+        _only_stop_token_left(5),
+        [_min_tokens_params(False), _min_tokens_params(False)],
+        idx_mapping=[0, 0, 0, 1, 1],
+        positions=[min_len - 2, min_len - 1, min_len, min_len - 2, min_len - 1],
+    )
+
+    assert [torch.isneginf(actual[row, STOP_TOKEN]).item() for row in range(5)] == [
+        True,
+        False,
+        False,
+        True,
+        False,
+    ]
+
+
 def test_cpu_min_tokens_restores_only_structured_rows_in_mixed_batch() -> None:
     actual = _apply(
         _only_stop_token_left(2),
