@@ -27,6 +27,11 @@ In v1, an extensive set of metrics are exposed via a Prometheus-compatible `/met
 - `vllm:kv_cache_usage_perc` (Gauge) - Fraction of used KV cache blocks (0–1).
 - `vllm:prefix_cache_queries` (Counter) - Number of prefix cache queries.
 - `vllm:prefix_cache_hits` (Counter) - Number of prefix cache hits.
+- `vllm:prefix_cache_shared_prefix_misses` (Counter) - Shared-prefix tokens the local hybrid lookup matched but excluded from the final hit for new requests.
+  Each cache group can match only as far as the previous group, so deeper matches in later groups are invisible.
+  If attention matches 80 tokens and Mamba can resume only at 64-token boundaries, the remaining 16 count as misses even with dense retention.
+  A KV connector may still load the counted tokens.
+  Connectors that handle divergent per-group hits (NIXL, and Mooncake or MoRIIO when transferring Mamba state) report zero on that path unless the scheduler falls back to the local lookup.
 - `vllm:prompt_tokens_total` (Counter) - Total number of prompt tokens processed.
 - `vllm:generation_tokens_total` (Counter) - Total number of generated tokens.
 - `vllm:request_success_total` (Counter) - Number of finished requests (by finish reason).
