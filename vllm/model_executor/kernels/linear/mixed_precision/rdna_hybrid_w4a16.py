@@ -7,6 +7,9 @@ Routes based on the activation shape:
       HIP skinny GEMM (wvSplitK_int4_g)
   M >= MIN_DENSE_M[dtype]:  dense GEMM on a cached dequantized copy, when
       `KernelConfig.rdna_hybrid_w4a16_prefill_dequant` is "enable"
+  M >= MIN_FP8_M (gfx12x):  on-the-fly W4->FP8 dequant into a single shared
+      scratch buffer + dynamic per-token FP8 `torch._scaled_mm`, when
+      `KernelConfig.rdna_hybrid_w4a16_prefill_dequant` is "fp8"
   otherwise: Triton W4A16 fused dequant GEMM
 
 Stores the weights ONCE as int8 [N, K//2] (ExLlama shuffle packed). Both
@@ -104,6 +107,11 @@ MEDIUM_SKINNY_LIMIT_ELEMENTS = int(LDS_CAPACITY_ELEMENTS * 1.2)
 # the Triton GEMM is compute bound. On gfx1151 that happens much earlier for
 # bf16, which dequantizes in scalar ALU (no packed bf16 FMA on RDNA3).
 MIN_DENSE_M = {torch.float16: 256, torch.bfloat16: 65}
+# Minimum prefill batch size for on-the-fly W4->FP8 dequant + torch._scaled_mm
+# on gfx12x (RDNA4). Below this threshold the kernel is weight-bandwidth bound,
+# so fusing dequant inside the Triton W4A16 GEMM avoids writing the FP8 scratch.
+MIN_FP8_M = 768
+_FP8_MAX = 448.0
 
 
 # ---------------------------------------------------------------------------
@@ -718,6 +726,351 @@ def pack_scale_zp_carrier(scales: torch.Tensor, zp: torch.Tensor) -> torch.Tenso
 
 
 # ---------------------------------------------------------------------------
+# RDNA4 (gfx12x) on-the-fly W4->FP8 prefill kernels + shared scratch pool
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _row_amax_w4_kernel(
+    b_ptr,
+    s_ptr,
+    zp_ptr,
+    amax_ptr,
+    N,
+    K8,
+    num_groups,
+    stride_bn,
+    stride_sn,
+    ZP_BIAS: tl.constexpr,
+    HAS_ZP: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Compute per-output-channel abs-max of ExLlama-packed int4 weights."""
+    pid_n = tl.program_id(0)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_n = offs_n < N
+    NUM_G: tl.constexpr = BLOCK_K // GROUP_SIZE
+    exllama_shifts = (tl.arange(0, 8) // 2) * 4 + (tl.arange(0, 8) % 2) * 16
+    acc = tl.full((BLOCK_N,), 1e-12, dtype=tl.float32)
+
+    for k0 in range(0, K8, BLOCK_K // 8):
+        offs_k8 = k0 + tl.arange(0, BLOCK_K // 8)
+        mask_k8 = offs_k8 < K8
+        bp = tl.load(
+            b_ptr + offs_n[:, None] * stride_bn + offs_k8[None, :],
+            mask=mask_n[:, None] & mask_k8[None, :],
+            other=0,
+        )
+        b = ((bp[:, :, None] >> exllama_shifts[None, None, :]) & 0xF).to(tl.float16)
+        b = tl.reshape(b, (BLOCK_N, NUM_G, GROUP_SIZE))
+        g0 = (k0 * 8) // GROUP_SIZE
+        offs_g = g0 + tl.arange(0, NUM_G)
+        mask_g = offs_g < num_groups
+        s = tl.load(
+            s_ptr + offs_n[:, None] * stride_sn + offs_g[None, :],
+            mask=mask_n[:, None] & mask_g[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        if HAS_ZP:
+            zp_w = tl.load(
+                zp_ptr + (offs_n[:, None] // 8) * stride_sn + offs_g[None, :],
+                mask=mask_n[:, None] & mask_g[None, :],
+                other=0,
+            )
+            zp = ((zp_w >> (4 * (offs_n[:, None] % 8))) & 0xF).to(tl.float32)
+            val = (b.to(tl.float32) - zp[:, :, None]) * s[:, :, None]
+        else:
+            val = (b.to(tl.float32) - ZP_BIAS) * s[:, :, None]
+        val = tl.reshape(val, (BLOCK_N, BLOCK_K))
+        acc = tl.maximum(acc, tl.max(tl.abs(val), axis=1))
+
+    tl.store(amax_ptr + offs_n, acc, mask=mask_n)
+
+
+@triton.jit
+def _dequant_w4_to_fp8_packed_kernel(
+    b_ptr,
+    s_ptr,
+    zp_ptr,
+    out_ptr,
+    inv_rs_ptr,
+    N,
+    K,
+    K8,
+    num_groups,
+    stride_bn,
+    stride_sn,
+    ZP_BIAS: tl.constexpr,
+    HAS_ZP: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Dequantize ExLlama-packed int4 weights directly to float8_e4m3fn using
+    packed `v_and_or_b32` unpacking and pre-folded per-channel inverse scales."""
+    pid_n = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_n = offs_n < N
+    NUM_G: tl.constexpr = BLOCK_K // GROUP_SIZE
+
+    offs_k8 = pid_k * (BLOCK_K // 8) + tl.arange(0, BLOCK_K // 8)
+    mask_k8 = offs_k8 < K8
+    bp = tl.load(
+        b_ptr + offs_n[:, None] * stride_bn + offs_k8[None, :],
+        mask=mask_n[:, None] & mask_k8[None, :],
+        other=0,
+    )
+    shifts4 = (tl.arange(0, 4) * 4)[None, None, :]
+    bp_shift = tl.reshape(bp[:, :, None] >> shifts4, (BLOCK_N, BLOCK_K // 2))
+    packed_hl = _int4_pair_to_fp16x2(bp_shift)
+    lo = (packed_hl & 0xFFFF).to(tl.uint16).to(tl.float16, bitcast=True)
+    hi = (packed_hl >> 16).to(tl.uint16).to(tl.float16, bitcast=True)
+    b_raw = tl.reshape(tl.interleave(lo, hi), (BLOCK_N, NUM_G, GROUP_SIZE))
+
+    offs_g = pid_k * NUM_G + tl.arange(0, NUM_G)
+    mask_g = offs_g < num_groups
+    s = tl.load(
+        s_ptr + offs_n[:, None] * stride_sn + offs_g[None, :],
+        mask=mask_n[:, None] & mask_g[None, :],
+        other=1.0,
+    ).to(tl.float32)
+
+    inv_rs = tl.load(inv_rs_ptr + offs_n, mask=mask_n, other=1.0)
+    s_eff = (s * inv_rs[:, None]).to(tl.float16)
+
+    c1024 = tl.full((), 1024.0, tl.float16)
+    if HAS_ZP:
+        zp_w = tl.load(
+            zp_ptr + (offs_n[:, None] // 8) * stride_sn + offs_g[None, :],
+            mask=mask_n[:, None] & mask_g[None, :],
+            other=0,
+        )
+        zp_off = c1024 + ((zp_w >> (4 * (offs_n[:, None] % 8))) & 0xF).to(tl.float16)
+        val = (b_raw - zp_off[:, :, None]) * s_eff[:, :, None]
+    else:
+        val = (b_raw - (c1024 + ZP_BIAS)) * s_eff[:, :, None]
+
+    val = tl.clamp(tl.reshape(val, (BLOCK_N, BLOCK_K)), -448.0, 448.0)
+    offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+    out_ptrs = out_ptr + offs_n.to(tl.int64)[:, None] * K + offs_k[None, :]
+    tl.store(
+        out_ptrs,
+        val.to(out_ptr.type.element_ty),
+        mask=mask_n[:, None] & (offs_k[None, :] < K),
+    )
+
+
+@triton.jit
+def _quant_act_rowwise_fp8_kernel(
+    x_ptr,
+    out_ptr,
+    scale_ptr,
+    K,
+    stride_am,
+    BLOCK_K: tl.constexpr,
+):
+    """Dynamic per-token quantization to float8_e4m3fn."""
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_K)
+    amax = tl.full((), 1e-12, dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        k = k0 + offs
+        v = tl.load(x_ptr + row * stride_am + k, mask=k < K, other=0.0).to(tl.float32)
+        amax = tl.maximum(amax, tl.max(tl.abs(v), axis=0))
+    sc = amax / 448.0
+    inv_sc = 448.0 / amax
+    tl.store(scale_ptr + row, sc)
+    for k0 in range(0, K, BLOCK_K):
+        k = k0 + offs
+        v = tl.load(x_ptr + row * stride_am + k, mask=k < K, other=0.0).to(tl.float32)
+        q = tl.clamp(v * inv_sc, -448.0, 448.0)
+        tl.store(
+            out_ptr + row * K + k,
+            q.to(out_ptr.type.element_ty),
+            mask=k < K,
+        )
+
+
+class _Fp8ScratchPool:
+    """Single per-device scratch pool shared across all W4->FP8 prefill layers."""
+
+    def __init__(self, device: torch.device):
+        self.device = device
+        self.w_buf = torch.empty((0,), dtype=torch.float8_e4m3fn, device=device)
+        self.x_buf = torch.empty((0,), dtype=torch.float8_e4m3fn, device=device)
+        self.sa_buf = torch.empty((0,), dtype=torch.float32, device=device)
+
+    def ensure_w(self, elems: int) -> torch.Tensor:
+        if self.w_buf.numel() < elems:
+            if torch.cuda.is_current_stream_capturing():
+                return torch.empty(
+                    (elems,), dtype=torch.float8_e4m3fn, device=self.device
+                )
+            self.w_buf = torch.empty(
+                (elems,), dtype=torch.float8_e4m3fn, device=self.device
+            )
+        return self.w_buf[:elems]
+
+    def ensure_x(self, elems: int, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+        capturing = torch.cuda.is_current_stream_capturing()
+        if self.x_buf.numel() < elems:
+            if capturing:
+                x_out = torch.empty(
+                    (elems,), dtype=torch.float8_e4m3fn, device=self.device
+                )
+            else:
+                self.x_buf = torch.empty(
+                    (elems,), dtype=torch.float8_e4m3fn, device=self.device
+                )
+                x_out = self.x_buf[:elems]
+        else:
+            x_out = self.x_buf[:elems]
+
+        if self.sa_buf.numel() < rows:
+            if capturing:
+                sa_out = torch.empty((rows,), dtype=torch.float32, device=self.device)
+            else:
+                self.sa_buf = torch.empty(
+                    (rows,), dtype=torch.float32, device=self.device
+                )
+                sa_out = self.sa_buf[:rows]
+        else:
+            sa_out = self.sa_buf[:rows]
+        return x_out, sa_out
+
+
+_FP8_SCRATCH_POOLS: dict[torch.device, _Fp8ScratchPool] = {}
+
+
+def _get_fp8_scratch_pool(device: torch.device) -> _Fp8ScratchPool:
+    pool = _FP8_SCRATCH_POOLS.get(device)
+    if pool is None:
+        pool = _Fp8ScratchPool(device)
+        _FP8_SCRATCH_POOLS[device] = pool
+    return pool
+
+
+def compute_w4_fp8_row_scales(
+    w_q_i32: torch.Tensor,
+    w_s: torch.Tensor,
+    w_zp: torch.Tensor | None,
+    group_size: int,
+    zp_bias: int = 8,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute per-output-channel FP8 scales `(row_scale [1, N], inv_row_scale [N])`
+    for an ExLlama-packed int4 weight `[N, K//8]`."""
+    N, K8 = w_q_i32.shape
+    K = K8 * 8
+    num_groups = K // group_size
+    bk = (
+        256
+        if (K % 256 == 0 and group_size <= 128)
+        else (128 if (K % 128 == 0 and group_size <= 128) else group_size)
+    )
+    amax = torch.empty((N,), dtype=torch.float32, device=w_q_i32.device)
+    _row_amax_w4_kernel[(triton.cdiv(N, 32),)](
+        w_q_i32,
+        w_s,
+        w_zp if w_zp is not None else w_s,
+        amax,
+        N,
+        K8,
+        num_groups,
+        w_q_i32.stride(0),
+        w_s.stride(0),
+        ZP_BIAS=zp_bias,
+        HAS_ZP=w_zp is not None,
+        GROUP_SIZE=group_size,
+        BLOCK_N=32,
+        BLOCK_K=bk,
+        num_warps=4,
+    )
+    row_scale = (amax / _FP8_MAX).clamp(min=1e-12).view(1, N).contiguous()
+    inv_row_scale = (1.0 / row_scale.view(N)).contiguous()
+    return row_scale, inv_row_scale
+
+
+def rdna4_w4a16_fp8_prefill_gemm(
+    x_2d: torch.Tensor,
+    w_q_i32: torch.Tensor,
+    w_s: torch.Tensor,
+    w_zp: torch.Tensor | None,
+    w_fp8_scale: torch.Tensor,
+    w_fp8_inv_scale: torch.Tensor,
+    group_size: int,
+    zp_bias: int = 8,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """On-the-fly W4->FP8 packed dequant into shared scratch + dynamic per-token
+    FP8 `torch._scaled_mm` for gfx12x prefill."""
+    M, K = x_2d.shape
+    N, K8 = w_q_i32.shape
+    num_groups = K // group_size
+
+    pool = _get_fp8_scratch_pool(x_2d.device)
+    w_buf = pool.ensure_w(N * K).view(N, K)
+    x_buf_flat, sa_flat = pool.ensure_x(M * K, M)
+    x_buf = x_buf_flat.view(M, K)
+    sa = sa_flat.view(M, 1)
+
+    if K % 512 == 0:
+        bn, bk = 4, 512
+    elif K % 256 == 0:
+        bn, bk = 8, 256
+    elif K % 128 == 0:
+        bn, bk = 8, 128
+    else:
+        bn, bk = 8, group_size
+    grid_dq = (triton.cdiv(N, bn), triton.cdiv(K, bk))
+    _dequant_w4_to_fp8_packed_kernel[grid_dq](
+        w_q_i32,
+        w_s,
+        w_zp if w_zp is not None else w_s,
+        w_buf,
+        w_fp8_inv_scale,
+        N,
+        K,
+        K8,
+        num_groups,
+        w_q_i32.stride(0),
+        w_s.stride(0),
+        ZP_BIAS=zp_bias,
+        HAS_ZP=w_zp is not None,
+        GROUP_SIZE=group_size,
+        BLOCK_N=bn,
+        BLOCK_K=bk,
+        num_warps=4,
+    )
+
+    _quant_act_rowwise_fp8_kernel[(M,)](
+        x_2d,
+        x_buf,
+        sa,
+        K,
+        x_2d.stride(0),
+        BLOCK_K=1024,
+        num_warps=4,
+    )
+    # hipBLASLt rowwise _scaled_mm requires bfloat16 output on ROCm; cast back
+    # only when the caller's activation dtype is float16.
+    out = torch._scaled_mm(
+        x_buf,
+        w_buf.t(),
+        scale_a=sa,
+        scale_b=w_fp8_scale,
+        out_dtype=torch.bfloat16,
+    )
+    if x_2d.dtype != torch.bfloat16:
+        out = out.to(x_2d.dtype)
+    if bias is not None:
+        out.add_(bias)
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Hybrid dispatch logic
 # ---------------------------------------------------------------------------
 
@@ -758,6 +1111,8 @@ def _rdna_hybrid_w4a16_apply_impl(
     group_size: int,
     w_dequant: torch.Tensor | None = None,
     w_scale_zp_carrier: torch.Tensor | None = None,
+    w_fp8_scale: torch.Tensor | None = None,
+    w_fp8_inv_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Dispatch between skinny GEMM and Triton based on batch size M.
 
@@ -765,6 +1120,8 @@ def _rdna_hybrid_w4a16_apply_impl(
     `w_dequant` is the optional dense [N, K] copy used for prefill.
     `w_scale_zp_carrier` is the optional `pack_scale_zp_carrier` output for
     the packed fp16 Triton path.
+    `w_fp8_scale` and `w_fp8_inv_scale` are the optional per-channel FP8
+    weight scales for on-the-fly W4->FP8 prefill on gfx12x.
     """
     import vllm._custom_ops as ops
 
@@ -783,6 +1140,26 @@ def _rdna_hybrid_w4a16_apply_impl(
     if w_dequant is not None and MIN_DENSE_M[x_2d.dtype] <= M:
         with _profile_scope(f"hybrid_dequant_w4a16 {M}x{N}x{K}"):
             return rocm_unquantized_gemm_impl(x_2d, w_dequant, bias)
+
+    if (
+        w_fp8_scale is not None
+        and w_fp8_inv_scale is not None
+        and MIN_FP8_M <= M
+        and N % 16 == 0
+        and K % 16 == 0
+        and _on_gfx12x()
+    ):
+        with _profile_scope(f"hybrid_fp8_w4a16 {M}x{N}x{K} g={group_size} {symmetry}"):
+            return rdna4_w4a16_fp8_prefill_gemm(
+                x_2d=x_2d,
+                w_q_i32=w_q.view(torch.int32),
+                w_s=w_s,
+                w_zp=w_zp,
+                w_fp8_scale=w_fp8_scale,
+                w_fp8_inv_scale=w_fp8_inv_scale,
+                group_size=group_size,
+                bias=bias,
+            )
 
     with _profile_scope(f"hybrid_triton_w4a16 {M}x{N}x{K} g={group_size} {symmetry}"):
         output = triton_w4a16_skinny_fmt_gemm(
@@ -808,6 +1185,8 @@ def _rdna_hybrid_w4a16_apply_fake(
     group_size: int,
     w_dequant: torch.Tensor | None = None,
     w_scale_zp_carrier: torch.Tensor | None = None,
+    w_fp8_scale: torch.Tensor | None = None,
+    w_fp8_inv_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     M = x_2d.size(0)
     N = w_q.size(0)
@@ -838,6 +1217,8 @@ class RDNAHybridW4A16LinearKernel(MPLinearKernel):
     ]
 
     DEQUANT_WEIGHT_NAME = "_rdna_hybrid_w4a16_prefill_dequant"
+    FP8_SCALE_NAME = "_rdna_hybrid_w4a16_fp8_row_scale"
+    FP8_INV_SCALE_NAME = "_rdna_hybrid_w4a16_fp8_inv_row_scale"
 
     @classmethod
     def get_min_capability(cls) -> int:
@@ -923,7 +1304,15 @@ class RDNAHybridW4A16LinearKernel(MPLinearKernel):
         w_q_raw = getattr(layer, self.w_q_name)
 
         kernel_config = get_current_vllm_config().kernel_config
-        cache_dequant = kernel_config.rdna_hybrid_w4a16_prefill_dequant == "enable"
+        prefill_mode = kernel_config.rdna_hybrid_w4a16_prefill_dequant
+        cache_dequant = prefill_mode == "enable"
+        use_fp8_prefill = prefill_mode == "fp8"
+        if use_fp8_prefill and not _on_gfx12x():
+            logger.warning_once(
+                "kernel_config.rdna_hybrid_w4a16_prefill_dequant='fp8' "
+                "requires gfx12x (RDNA4); falling back to Triton W4A16 prefill."
+            )
+            use_fp8_prefill = False
         if cache_dequant:
             unpacked = unpack_quantized_values_into_int32(
                 w_q_raw.data, c.weight_type, packed_dim=w_q_raw.packed_dim
@@ -964,6 +1353,31 @@ class RDNAHybridW4A16LinearKernel(MPLinearKernel):
             self._cache_dequant_weight(
                 layer, unpacked, w_s.data, w_zp.data if w_zp is not None else None
             )
+        elif use_fp8_prefill:
+            w_q_param, w_s_param, w_zp_param = self._get_weight_params(layer)
+            w_q_i32 = w_q_param.data.view(torch.int32)
+            N_dim, K8_dim = w_q_i32.shape
+            K_dim = K8_dim * 8
+            if N_dim % 16 == 0 and K_dim % 16 == 0:
+                logger.info_once(
+                    "Using on-the-fly W4->FP8 prefill dequant + torch._scaled_mm "
+                    "on gfx12x (kernel_config.rdna_hybrid_w4a16_prefill_dequant='fp8') "
+                    "with a single shared FP8 scratch buffer."
+                )
+                zp_bias = c.weight_type.bias if c.weight_type.bias is not None else 8
+                row_scale, inv_row_scale = compute_w4_fp8_row_scales(
+                    w_q_i32,
+                    w_s_param.data,
+                    w_zp_param.data if w_zp_param is not None else None,
+                    c.group_size,
+                    zp_bias=zp_bias,
+                )
+                layer.register_buffer(self.FP8_SCALE_NAME, row_scale, persistent=False)
+                layer.register_buffer(
+                    self.FP8_INV_SCALE_NAME, inv_row_scale, persistent=False
+                )
+                # Pre-size the shared scratch pool so graph capture never reallocates.
+                _get_fp8_scratch_pool(w_q_i32.device).ensure_w(N_dim * K_dim)
 
         # Only the packed fp16 dequant, gfx1151-only, reads the carrier. At g32
         # it is no faster than the zero-point gather from M = 257 and costs 25%
@@ -1008,5 +1422,7 @@ class RDNAHybridW4A16LinearKernel(MPLinearKernel):
             c.group_size,
             getattr(layer, self.DEQUANT_WEIGHT_NAME, None),
             getattr(layer, "_hybrid_w_scale_zp_carrier", None),
+            getattr(layer, self.FP8_SCALE_NAME, None),
+            getattr(layer, self.FP8_INV_SCALE_NAME, None),
         )
         return output.reshape(out_shape)

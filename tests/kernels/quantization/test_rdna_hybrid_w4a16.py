@@ -19,7 +19,7 @@ if not current_platform.is_rocm():
 
 pytest.importorskip("triton")
 
-from vllm.platforms.rocm import on_gfx1x, on_gfx115x, on_gfx1151  # noqa: E402
+from vllm.platforms.rocm import on_gfx1x, on_gfx12x, on_gfx115x, on_gfx1151  # noqa:E402
 
 device = "cuda"
 
@@ -35,6 +35,8 @@ MAX_SKINNY_BATCH_SIZE = hybrid_module.MAX_SKINNY_BATCH_SIZE
 LDS_CAPACITY_ELEMENTS = hybrid_module.LDS_CAPACITY_ELEMENTS
 MEDIUM_SKINNY_LIMIT_ELEMENTS = hybrid_module.MEDIUM_SKINNY_LIMIT_ELEMENTS
 MIN_DENSE_M = hybrid_module.MIN_DENSE_M
+MIN_FP8_M = hybrid_module.MIN_FP8_M
+compute_w4_fp8_row_scales = hybrid_module.compute_w4_fp8_row_scales
 triton_w4a16_skinny_fmt_gemm = hybrid_module.triton_w4a16_skinny_fmt_gemm
 _select_skinny_gfx1151_config = hybrid_module._select_skinny_gfx1151_config
 
@@ -753,7 +755,13 @@ def _prefill_dequant_vllm_config(mode: str):
 
 @pytest.mark.parametrize(
     "value, expected",
-    [("Enable", "enable"), ("DISABLE", "disable"), (True, None), ("on", None)],
+    [
+        ("Enable", "enable"),
+        ("DISABLE", "disable"),
+        ("FP8", "fp8"),
+        (True, None),
+        ("on", None),
+    ],
 )
 def test_rdna_hybrid_w4a16_prefill_dequant_mode_normalized(value, expected):
     """Mode strings are case-insensitive; booleans are not modes."""
@@ -1399,3 +1407,180 @@ def test_triton_prefill_gemm_rows_past_int32_offsets(K, N):
     w = (w_int4 - 8).to(torch.bfloat16) * scales.repeat_interleave(G, dim=1)
     ref = (x[-64:].float() @ w.float().t()).to(torch.bfloat16)
     torch.testing.assert_close(out[-64:], ref, rtol=1e-2, atol=5e-2)
+
+
+# ---------------------------------------------------------------------------
+# RDNA4 (gfx12x) on-the-fly W4->FP8 prefill dequant + torch._scaled_mm
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not on_gfx12x(), reason="W4->FP8 prefill path is gfx12x only")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("group_size", SUPPORTED_GROUP_SIZES)
+@pytest.mark.parametrize("has_zp", [False, True])
+@pytest.mark.parametrize("with_bias", [False, True])
+@pytest.mark.parametrize("M", [MIN_FP8_M, MIN_FP8_M + 129])
+def test_rdna4_w4a16_fp8_prefill_matches_reference(
+    dtype, group_size, has_zp, with_bias, M
+):
+    """Validate gfx12x on-the-fly W4->FP8 prefill GEMM against FP32 reference."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA/HIP device not available")
+
+    from vllm.utils.platform_utils import num_compute_units
+
+    set_random_seed(0)
+    K, N = 1024, 256
+    x_mk = (0.25 * torch.randn((M, K), device=device, dtype=torch.float32)).to(dtype)
+    w_int4_nk = torch.randint(0, 16, (N, K), device=device, dtype=torch.int32)
+    w_q_i32 = pack_int4_exllama_shuffle(w_int4_nk).contiguous()
+    w_q = w_q_i32.view(torch.int8)
+    scales_nkg = (
+        0.05 * torch.rand((N, K // group_size), device=device, dtype=torch.float32)
+    ).to(dtype)
+    if has_zp:
+        zp_nkg = torch.randint(
+            0, 16, (N, K // group_size), device=device, dtype=torch.int32
+        )
+        w_zp = _pack_zp_rows_for_kernel(zp_nkg)
+    else:
+        zp_nkg = None
+        w_zp = None
+    bias = (
+        (0.1 * torch.randn((N,), device=device, dtype=torch.float32)).to(dtype)
+        if with_bias
+        else None
+    )
+
+    row_scale, inv_row_scale = compute_w4_fp8_row_scales(
+        w_q_i32, scales_nkg, w_zp, group_size
+    )
+    out = torch.ops.vllm.rdna_hybrid_w4a16_apply(
+        x_mk,
+        w_q,
+        scales_nkg,
+        w_zp,
+        bias,
+        num_compute_units(),
+        group_size,
+        None,
+        None,
+        row_scale,
+        inv_row_scale,
+    )
+    ref = _rdna_hybrid_w4a16_reference(
+        x_mk, w_int4_nk, scales_nkg, zp_nkg, group_size, bias=bias
+    )
+
+    assert out.shape == (M, N)
+    assert out.dtype == dtype
+    out_f = out.float().flatten()
+    ref_f = ref.float().flatten()
+    cos = torch.nn.functional.cosine_similarity(out_f, ref_f, dim=0).item()
+    rel_l2 = (torch.linalg.norm(out_f - ref_f) / torch.linalg.norm(ref_f)).item()
+    assert cos > 0.998, f"FP8 prefill cosine similarity too low: {cos:.6f}"
+    assert rel_l2 < 0.06, f"FP8 prefill relative L2 error too high: {rel_l2:.6f}"
+
+
+@pytest.mark.skipif(not on_gfx12x(), reason="W4->FP8 prefill path is gfx12x only")
+@pytest.mark.parametrize("has_zp", [False, True])
+def test_rdna_hybrid_w4a16_prefill_dequant_fp8_e2e(has_zp, dist_init):
+    """End-to-end KernelConfig(rdna_hybrid_w4a16_prefill_dequant='fp8') test:
+    verifies no 4x dense weight copy is cached, FP8 row scales are non-persistent,
+    and decode (M=1) + prefill (M>=MIN_FP8_M) both match reference."""
+    from vllm.config import set_current_vllm_config
+
+    set_random_seed(0)
+    K, N, G = 512, 256, 128
+    layer, kernel, w_int4_nk, scales_nkg, zp_nkg = _build_prefill_dequant_case(
+        K, N, G, has_zp
+    )
+
+    with set_current_vllm_config(_prefill_dequant_vllm_config("fp8")):
+        kernel.process_weights_after_loading(layer)
+
+    assert not hasattr(layer, _W_DEQUANT_ATTR)
+    assert hasattr(layer, RDNAHybridW4A16LinearKernel.FP8_SCALE_NAME)
+    assert hasattr(layer, RDNAHybridW4A16LinearKernel.FP8_INV_SCALE_NAME)
+    assert RDNAHybridW4A16LinearKernel.FP8_SCALE_NAME not in layer.state_dict()
+    assert RDNAHybridW4A16LinearKernel.FP8_INV_SCALE_NAME not in layer.state_dict()
+
+    for M in (1, MIN_FP8_M):
+        x = (0.25 * torch.randn((M, K), device=device, dtype=torch.float32)).to(
+            torch.float16
+        )
+        out = kernel.apply_weights(layer, x)
+        ref = _rdna_hybrid_w4a16_reference(x, w_int4_nk, scales_nkg, zp_nkg, G, None)
+        cos = torch.nn.functional.cosine_similarity(
+            out.float().flatten(), ref.float().flatten(), dim=0
+        ).item()
+        assert cos > 0.998, f"M={M} cosine similarity too low: {cos:.6f}"
+
+
+@pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "M,has_fp8,is_gfx12,expected_path",
+    [
+        (1, True, True, "hip"),
+        (MIN_FP8_M - 1, True, True, "triton"),
+        (MIN_FP8_M, True, True, "fp8"),
+        (MIN_FP8_M, False, True, "triton"),
+        (MIN_FP8_M, True, False, "triton"),
+    ],
+    ids=[
+        "decode_stays_hip",
+        "below_fp8_threshold",
+        "at_fp8_threshold",
+        "fp8_off",
+        "non_gfx12x_fallback",
+    ],
+)
+def test_rdna_hybrid_w4a16_fp8_dispatch(
+    dtype, M, has_fp8, is_gfx12, expected_path, monkeypatch
+):
+    """Verify FP8 prefill dispatch boundaries without relying only on accuracy.
+
+    Decode (M=1) must stay on HIP skinny, M < MIN_FP8_M must stay on Triton
+    W4A16, M >= MIN_FP8_M must route to FP8 on gfx12x, and non-gfx12x or
+    disabled FP8 scales must fall back to Triton.
+    """
+    import vllm._custom_ops as ops
+
+    N, K, G = 64, 512, 128
+    x_mk = torch.empty((M, K), dtype=dtype)
+    w_q = torch.empty((N, K // 2), dtype=torch.int8)
+    scales = torch.empty((N, K // G), dtype=dtype)
+    w_fp8_scale = torch.empty((1, N), dtype=torch.float32) if has_fp8 else None
+    w_fp8_inv_scale = torch.empty((N,), dtype=torch.float32) if has_fp8 else None
+    called = []
+
+    def fake(path):
+        def record(*args, **kwargs):
+            called.append(path)
+            return torch.empty((M, N), dtype=x_mk.dtype)
+
+        return record
+
+    monkeypatch.setattr(ops, "wvSplitK_int4_g", fake("hip"))
+    monkeypatch.setattr(hybrid_module, "triton_w4a16_skinny_fmt_gemm", fake("triton"))
+    monkeypatch.setattr(hybrid_module, "rocm_unquantized_gemm_impl", fake("dense"))
+    monkeypatch.setattr(hybrid_module, "rdna4_w4a16_fp8_prefill_gemm", fake("fp8"))
+    monkeypatch.setattr(hybrid_module, "_on_gfx12x", lambda: is_gfx12)
+    monkeypatch.setattr(hybrid_module, "_on_gfx115x", lambda: False)
+
+    hybrid_module._rdna_hybrid_w4a16_apply_impl(
+        x_mk,
+        w_q,
+        scales,
+        None,
+        None,
+        40,
+        G,
+        None,
+        None,
+        w_fp8_scale,
+        w_fp8_inv_scale,
+    )
+
+    assert called == [expected_path]

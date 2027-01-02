@@ -325,7 +325,7 @@ LinearBackend = Literal[
 ]
 
 
-RDNAHybridW4A16PrefillDequantMode = Literal["enable", "disable"]
+RDNAHybridW4A16PrefillDequantMode = Literal["enable", "disable", "fp8"]
 
 
 @config
@@ -674,6 +674,11 @@ class KernelConfig:
     - "disable": Keep prefill on the int4 path (default)
     - "enable": Cache every layer's copy; startup fails if they do not fit in
       the budget
+    - "fp8": On gfx12x (RDNA4) GPUs, dequantize int4 weights on-the-fly into a
+      single shared float8_e4m3fn scratch buffer (~O(max_N * max_K) bytes
+      total instead of 4x per-layer weight memory) and run dynamic per-token
+      FP8 WMMA via torch._scaled_mm for prefill batches. Decode stays on int4.
+      Falls back to the int4 Triton path on non-gfx12x GPUs.
     """
 
     enable_compressed_scales: bool | None = None

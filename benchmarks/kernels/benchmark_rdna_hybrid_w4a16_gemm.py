@@ -17,6 +17,7 @@ import torch
 
 from vllm.model_executor.kernels.linear.mixed_precision.rdna_hybrid_w4a16 import (
     _to_skinny_int4,
+    compute_w4_fp8_row_scales,
     pack_int4_exllama_shuffle,
     pack_scale_zp_carrier,
 )
@@ -89,7 +90,14 @@ def prepare_hybrid_weights(K, N, group_size, dtype=torch.float16, device="cuda")
 # ---------------------------------------------------------------------------
 # Benchmark
 # ---------------------------------------------------------------------------
-PROVIDERS = ["torch-fp16", "hybrid-w4a16", "hybrid-w4a16-zp", "hybrid-w4a16-scale-zp"]
+PROVIDERS = [
+    "torch-fp16",
+    "hybrid-w4a16",
+    "hybrid-w4a16-zp",
+    "hybrid-w4a16-scale-zp",
+    "hybrid-w4a16-fp8",
+    "hybrid-w4a16-zp-fp8",
+]
 
 
 @triton.testing.perf_report(
@@ -125,7 +133,13 @@ def benchmark(batch_size, provider, N, K, group_size, dtype, weights):
             lambda: torch.nn.functional.linear(a, w_fp16),
             quantiles=quantiles,
         )
-    elif provider in ("hybrid-w4a16", "hybrid-w4a16-zp", "hybrid-w4a16-scale-zp"):
+    elif provider in (
+        "hybrid-w4a16",
+        "hybrid-w4a16-zp",
+        "hybrid-w4a16-scale-zp",
+        "hybrid-w4a16-fp8",
+        "hybrid-w4a16-zp-fp8",
+    ):
         from vllm.model_executor.kernels.linear.mixed_precision import (
             rdna_hybrid_w4a16 as _k,
         )
@@ -135,10 +149,24 @@ def benchmark(batch_size, provider, N, K, group_size, dtype, weights):
 
         w = weights
         cu_count = num_compute_units()
-        use_zp = provider != "hybrid-w4a16"
+        use_zp = provider in (
+            "hybrid-w4a16-zp",
+            "hybrid-w4a16-scale-zp",
+            "hybrid-w4a16-zp-fp8",
+        )
         use_scale_zp_carrier = provider == "hybrid-w4a16-scale-zp"
+        use_fp8 = provider in ("hybrid-w4a16-fp8", "hybrid-w4a16-zp-fp8")
         if use_scale_zp_carrier and w["w_scale_zp_carrier"] is None:
             return 0.0, 0.0, 0.0
+        if use_fp8 and not _k._on_gfx12x():
+            return 0.0, 0.0, 0.0
+        fp8_scale, fp8_inv_scale = (
+            (w["w_fp8_zp_scale"], w["w_fp8_zp_inv_scale"])
+            if (use_fp8 and use_zp)
+            else (w["w_fp8_scale"], w["w_fp8_inv_scale"])
+            if use_fp8
+            else (None, None)
+        )
 
         def run():
             return _rdna_hybrid_w4a16_apply_impl(
@@ -149,7 +177,11 @@ def benchmark(batch_size, provider, N, K, group_size, dtype, weights):
                 None,  # bias
                 cu_count,
                 group_size,
-                w["w_scale_zp_carrier"] if use_scale_zp_carrier else None,
+                w_scale_zp_carrier=(
+                    w["w_scale_zp_carrier"] if use_scale_zp_carrier else None
+                ),
+                w_fp8_scale=fp8_scale,
+                w_fp8_inv_scale=fp8_inv_scale,
             )
 
         ms, min_ms, max_ms = triton.testing.do_bench(
@@ -203,6 +235,13 @@ if __name__ == "__main__":
             K, N, group_size, dtype
         )
 
+        w_fp8_scale, w_fp8_inv_scale = compute_w4_fp8_row_scales(
+            w_q_skinny.view(torch.int32), w_s_skinny, None, group_size
+        )
+        w_fp8_zp_scale, w_fp8_zp_inv_scale = compute_w4_fp8_row_scales(
+            w_q_skinny.view(torch.int32), w_s_skinny, w_zp, group_size
+        )
+
         weights = {
             "w_q_skinny": w_q_skinny,
             "w_s_skinny": w_s_skinny,
@@ -213,6 +252,10 @@ if __name__ == "__main__":
                 if dtype == torch.float16
                 else None
             ),
+            "w_fp8_scale": w_fp8_scale,
+            "w_fp8_inv_scale": w_fp8_inv_scale,
+            "w_fp8_zp_scale": w_fp8_zp_scale,
+            "w_fp8_zp_inv_scale": w_fp8_zp_inv_scale,
         }
 
         save_path = args.save_path or f"bench_int4_res_n{N}_k{K}"
