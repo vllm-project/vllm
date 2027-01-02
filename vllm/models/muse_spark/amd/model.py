@@ -81,7 +81,7 @@ from vllm.transformers_utils.configs.muse_spark import (
 
 from . import fp8_dense
 from . import ulysses_sp as usp
-from .decode_moe import MuseSparkDecodeMoE
+from .decode_moe import MuseSparkDecodeMoE, prequant_input_supported
 from .mono import MuseSparkMono, maybe_attach_mono
 from .muse_moe_runner import (
     MuseMoERunner,
@@ -102,6 +102,8 @@ logger = init_logger(__name__)
 
 # Below this the fp32 Triton router GEMM is at least as fast in serving.
 _ROUTER_BF16X3_MIN_TOKENS = 16
+# Above this many routes an unsharded MXFP4 MoE step quantizes each token once.
+_PREQUANT_MIN_ROUTES = 32768
 
 
 def _supports_router_bf16x3_device() -> bool:
@@ -498,11 +500,17 @@ class MuseSparkMoE(nn.Module):
         if self.pooler is not None:
             hidden_states = self.pool_projection(hidden_states, fp8_act)
         if (
-            isinstance(shard, UlyssesShard)
-            and self._experts_take_expanded_input
+            self._experts_take_expanded_input
             and issubclass(
                 self.experts.routed_experts.quant_method.experts_cls,
                 MuseSparkAiterMxfp4Experts,
+            )
+            and (
+                shard is not None
+                or hidden_states.shape[0] * self.top_k > _PREQUANT_MIN_ROUTES
+            )
+            and prequant_input_supported(
+                self, hidden_states.shape[0] if shard is None else shard.num_tokens
             )
         ):
             return self._gather_mxfp4(hidden_states, shard)
@@ -540,16 +548,22 @@ class MuseSparkMoE(nn.Module):
         )
         return logits.new_empty(()).expand(shard.num_tokens, logits.shape[1])
 
-    def _gather_mxfp4(self, pooled: torch.Tensor, shard: UlyssesShard) -> torch.Tensor:
-        """Pre-expert norm and MXFP4 quantization on the token shard, then gather the
-        FP4 rows and E8M0 scales. Returns a placeholder `[T, hidden]` input that
-        carries them, one row per token, to the experts.
+    def _gather_mxfp4(
+        self, pooled: torch.Tensor, shard: TokenShard | None
+    ) -> torch.Tensor:
+        """Pre-expert norm and MXFP4 quantization on the token shard (or all tokens),
+        then gather the FP4 rows and E8M0 scales. Returns a placeholder `[T, hidden]`
+        input that carries them, one row per token, to the experts.
         """
         from aiter.ops.quant import per_1x32_f4_quant_hip
 
         assert self.pre_expert_norm is not None
         normed = self.pre_expert_norm(pooled, out_dtype=pooled.dtype).contiguous()
         a1, a1_scale = per_1x32_f4_quant_hip(normed, shuffle=False)
+        logger.info_once("Muse Spark: MXFP4 MoE input quantized once a token.")
+        if shard is None:
+            usp.attach_prequant(pooled, a1, a1_scale)
+            return pooled
         placeholder = pooled.new_empty((shard.num_tokens, pooled.shape[1]))
         usp.attach_prequant(
             placeholder,
@@ -597,7 +611,7 @@ class MuseSparkMoE(nn.Module):
                 experts_out = shard.reduce_scatter(experts_out)
             elif self.defer_reduce:
                 experts_out = tensor_model_parallel_all_reduce(experts_out)
-        if isinstance(shard, UlyssesShard) and usp.take_prequant(hidden_states):
+        if usp.take_prequant(hidden_states):
             raise RuntimeError("The MoE experts did not take the MXFP4 input.")
         if self.moe_router.take_precomputed_routes() is not None:
             raise RuntimeError("The MoE router did not take the gathered routes.")
@@ -1431,14 +1445,6 @@ class MuseSparkModel(LlamaModel):
             if token_sharded_stream_supported(vllm_config)
             else 0
         )
-        # TP-sharded experts reduce-scatter the [T, top_k, H]. Padding to a
-        # multiple of TP would require copying, so shard only when they split
-        # evenly.
-        self.token_shard_divisor = (
-            1
-            if vllm_config.parallel_config.enable_expert_parallel
-            else get_tensor_model_parallel_world_size()
-        )
 
         self.fuse_across_layers = get_pp_group().world_size == 1
         self.make_empty_intermediate_tensors = self._make_empty_intermediate_tensors
@@ -1504,7 +1510,6 @@ class MuseSparkModel(LlamaModel):
             mono_out is None
             and self.token_shard_min_tokens
             and num_tokens >= self.token_shard_min_tokens
-            and num_tokens % self.token_shard_divisor == 0
             and not torch.cuda.is_current_stream_capturing()
         ):
             shard = (UlyssesShard if self.ulysses_prefill else TokenShard)(num_tokens)

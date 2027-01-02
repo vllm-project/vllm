@@ -181,3 +181,81 @@ def test_muse_spark_decode_moe_matches_the_per_route_path(
         [1, 8, 37, 512, 513, 2048] if config_kind is None else [8, 513],
         config_kind,
     )
+
+
+def prefill_moe_prequant_matches_the_per_route_path(
+    env: dict[str, str], world_size: int, checkpoint: str
+) -> None:
+    set_env_vars_and_device(env)
+    from vllm.config import set_current_vllm_config
+    from vllm.distributed.parallel_state import ensure_model_parallel_initialized
+    from vllm.forward_context import set_forward_context
+    from vllm.models.muse_spark.amd import model as amd_model
+    from vllm.models.muse_spark.amd import ulysses_sp as usp
+    from vllm.models.muse_spark.amd.muse_moe_runner import MuseSparkAiterMxfp4Experts
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    config = _vllm_config(checkpoint, world_size)
+    with set_current_vllm_config(config):
+        ensure_model_parallel_initialized(world_size, 1)
+        init_workspace_manager(torch.device("cuda", int(env["LOCAL_RANK"])))
+        moe = _moe_layer(config)
+    experts_cls = moe.experts.routed_experts.quant_method.experts_cls
+    assert issubclass(experts_cls, MuseSparkAiterMxfp4Experts)
+
+    # Count the steps that hand the experts MXFP4 rows quantized once a token.
+    prequant_rows: list[int] = []
+    attach = usp.attach_prequant
+    usp.attach_prequant = lambda x, *a: (
+        prequant_rows.append(x.shape[0]) or attach(x, *a)
+    )
+    min_routes = amd_model._PREQUANT_MIN_ROUTES
+
+    def run(x, shard=None, prequant=True):
+        # Without prequant, an unsharded step takes the per-route norm it replaces.
+        amd_model._PREQUANT_MIN_ROUTES = min_routes if prequant else 1 << 62
+        prequant_rows.clear()
+        with set_forward_context(None, config):
+            return moe(x, shard), list(prequant_rows)
+
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    results = []
+    with torch.inference_mode():
+        # 4096 tokens x top-8 = min_routes keep the per-route norm; one more does not.
+        for num_tokens in (4096, 4097):
+            x = torch.randn(
+                num_tokens, TEXT["hidden_size"], device="cuda", generator=generator
+            ).to(torch.bfloat16)
+            expected, _ = run(x, prequant=False)
+            output, rows = run(x)
+            once = [num_tokens] if num_tokens * moe.top_k > min_routes else []
+            results.append((output, expected, rows, once, True))
+            shard = amd_model.TokenShard(num_tokens)
+            output, rows = run(shard.local(x), shard)
+            results.append((output, shard.local(expected), rows, [num_tokens], False))
+    # After the collectives: a rank that fails does not leave the other waiting.
+    # A sharded step routes its own rows (a router GEMM over fewer tokens) and
+    # reduce-scatters, so it only matches the unsharded reference closely.
+    for output, expected, rows, expected_rows, exact in results:
+        assert rows == expected_rows
+        if exact:
+            assert torch.equal(output, expected)
+        else:
+            error = (output.float() - expected.float()).norm()
+            assert error <= 1e-2 * expected.float().norm()
+
+
+@multi_gpu_test(num_gpus=2)
+def test_muse_spark_prefill_moe_prequant_matches_the_per_route_path(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unsharded steps over 32768 routes quantize the MXFP4 MoE input once a token
+    and give the bits of the per-route norm and quantization; token-sharded steps
+    take the same path."""
+    from vllm.platforms.rocm import on_gfx950
+
+    if not on_gfx950():
+        pytest.skip("the AITER MXFP4 experts run on gfx950")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    (tmp_path / "config.json").write_text(json.dumps(_checkpoint_config(TEXT)))
+    distributed_run(prefill_moe_prequant_matches_the_per_route_path, 2, str(tmp_path))
