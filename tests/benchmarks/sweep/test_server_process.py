@@ -7,6 +7,8 @@ import socket
 import sys
 
 import pytest
+from fastapi import FastAPI, Response
+from fastapi.testclient import TestClient
 
 from vllm.benchmarks.sweep.server import ServerProcess
 
@@ -73,3 +75,31 @@ with socket.create_connection(("127.0.0.1", int(sys.argv[1]))) as connection:
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(server._server_process.pid, signal.SIGKILL)
                 server._server_process.wait(timeout=10)
+
+
+@pytest.mark.parametrize("success", [True, False, None])
+def test_after_bench_checks_prefix_cache_reset(monkeypatch, success):
+    server = ServerProcess(["vllm", "serve"], [], show_stdout=False)
+    app = FastAPI()
+    calls = []
+
+    @app.post("/{endpoint}")
+    def reset_cache(endpoint: str):
+        calls.append(endpoint)
+        if endpoint == "reset_prefix_cache" and success is not None:
+            return {"success": success}
+        return Response(status_code=200)
+
+    with TestClient(app) as client:
+        monkeypatch.setattr("requests.post", client.post)
+        if success is False:
+            with pytest.raises(RuntimeError, match="prefix cache"):
+                server.after_bench()
+            assert calls == ["reset_prefix_cache"]
+        else:
+            server.after_bench()
+            assert calls == [
+                "reset_prefix_cache",
+                "reset_mm_cache",
+                "reset_encoder_cache",
+            ]
