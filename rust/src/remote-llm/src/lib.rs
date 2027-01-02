@@ -344,6 +344,8 @@ async fn generate_outputs_from_proto(
                     .and_then(|f| f.num_cached_tokens)
                     .or(prompt_cached_tokens)
                     .unwrap_or_default() as usize,
+                // The frames carry only the total.
+                cached_tokens_by_source: Default::default(),
                 cache_creation_token_count: prompt_cache_creation_tokens.unwrap_or_default()
                     as usize,
             },
@@ -654,6 +656,7 @@ mod tests {
             PromptCacheUsage {
                 cached_token_count: 2,
                 cache_creation_token_count: 3,
+                ..Default::default()
             }
         );
     }
@@ -672,7 +675,7 @@ mod tests {
             output.unwrap().usage.prompt_cache_usage,
             PromptCacheUsage {
                 cached_token_count: 3,
-                cache_creation_token_count: 0,
+                ..Default::default()
             }
         );
     }

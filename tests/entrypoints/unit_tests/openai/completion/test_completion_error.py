@@ -946,6 +946,7 @@ async def test_completion_stream_matches_model_serialization(
                     ],
                     finished=finish_reason is not None,
                     num_cached_tokens=2,
+                    cached_tokens_by_source={"device": 2},
                     kv_transfer_params={"remote": "cache"},
                 )
                 yield prompt_idx, result
@@ -1001,6 +1002,7 @@ async def test_completion_stream_matches_model_serialization(
     )
     assert usage.prompt_tokens_details is not None
     assert usage.prompt_tokens_details.cached_tokens == 2
+    assert usage.prompt_tokens_details.cached_tokens_details == {"device": 2}
     assert len(logs) == 12
     assert sum("(streaming complete)" in log for log in logs) == 4
     if request.return_token_ids:

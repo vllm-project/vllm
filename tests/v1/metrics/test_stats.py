@@ -257,6 +257,26 @@ def test_prefix_cache_stats_hits_by_source_serialization():
     }
 
 
+def test_prefill_stats_cached_tokens_by_source():
+    stats = PrefillStats()
+    stats.set(
+        num_prompt_tokens=100, num_local_cached_tokens=16, num_external_cached_tokens=48
+    )
+    unattributed = {"device": 16, "external_unspecified": 48}
+    assert stats.cached_tokens_by_source == unattributed
+    # A connector miscount never changes the totals.
+    stats.set_external_sources({CacheHitSource.HOST: 32})
+    assert stats.cached_tokens_by_source == unattributed
+
+    stats.set_external_sources({CacheHitSource.HOST: 32, CacheHitSource.DISK: 16})
+    encoded = MsgpackEncoder().encode(
+        EngineCoreOutput(request_id="0", new_token_ids=[1], prefill_stats=stats)
+    )
+    decoded = MsgpackDecoder(EngineCoreOutput).decode(encoded).prefill_stats
+    assert decoded.cached_tokens_by_source == {"device": 16, "host": 32, "disk": 16}
+    assert decoded.num_external_cached_tokens == 48
+
+
 def test_prefill_kv_computed_with_cache():
     """Test that prefill KV compute correctly excludes cached tokens."""
     iteration_stats = IterationStats()

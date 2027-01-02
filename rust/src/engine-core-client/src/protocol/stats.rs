@@ -36,12 +36,23 @@ pub struct PrefillStats {
     /// Tokens to be prefilled from local prefix cache.
     #[serde(default)]
     pub num_local_cached_tokens: u32,
-    /// Tokens to be prefilled from external KV transfer.
+    /// Tokens to be prefilled from external KV transfer, by the cache tier that
+    /// supplied them.
     #[serde(default)]
-    pub num_external_cached_tokens: u32,
+    pub external_tokens_by_source: CachedTokensBySource,
     /// Prompt tokens newly admitted into the local prefix cache.
     #[serde(default)]
     pub num_cache_creation_tokens: u32,
+}
+
+impl PrefillStats {
+    /// `num_cached_tokens` by the cache tier that supplied them.
+    pub fn cached_tokens_by_source(&self) -> CachedTokensBySource {
+        CachedTokensBySource {
+            device: self.num_local_cached_tokens.into(),
+            ..self.external_tokens_by_source
+        }
+    }
 }
 
 /// Scheduler-side details for one engine iteration, which the frontend logs

@@ -3,6 +3,8 @@
 
 //! Prefix-cache counters, including the connector-backed external cache path.
 
+use std::ops::AddAssign;
+
 use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::registry::Registry;
@@ -68,6 +70,27 @@ impl CachedTokensBySource {
             self.disk,
             self.external_unspecified,
         ]
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl AddAssign for CachedTokensBySource {
+    fn add_assign(&mut self, other: Self) {
+        let Self {
+            device,
+            host,
+            p2p,
+            disk,
+            external_unspecified,
+        } = other;
+        self.device += device;
+        self.host += host;
+        self.p2p += p2p;
+        self.disk += disk;
+        self.external_unspecified += external_unspecified;
     }
 }
 
