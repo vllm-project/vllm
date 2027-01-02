@@ -114,3 +114,91 @@ def test_solve_tril_int64_offsets():
             output_dtype=torch.bfloat16,
         )
         torch.testing.assert_close(Ai[:, start:end], ref, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_rocm(),
+    reason="Kimi-K3 AMD KDA kernels require ROCm",
+)
+@torch.inference_mode()
+def test_kimi_k3_amd_chunk_gla_fwd_o_int64_offsets():
+    """Chunk state offsets (i_tg * H + i_h) * K * V overflow int32 past 87K tokens.
+
+    For Kimi-K3 TP1 (H=96, K=128, V=128, BT=64), chunk index i_tg=1366 pushes
+    (i_tg * H) * K * V past 2^31 in chunk_gla_fwd_kernel_o.
+    """
+    from vllm.models.kimi_k3.amd.ops.third_party.kda.chunk import chunk_gla_fwd_o_gk
+
+    H, K, V = 96, 128, 128
+    # First chunk whose base offset in h passes 2^31: ceil(2^31 / (H * K * V)).
+    chunks_1 = (2**31 // (H * K * V)) + 1  # 1366 -> 87,424 tokens
+    L1, L2 = chunks_1 * BT, 2 * BT
+    T = L1 + L2
+    num_chunks = T // BT
+    # q, v, o (bf16), g (fp32), A (bf16), h (bf16).
+    need = (
+        T * H * (3 * K * 2 + K * 4 + BT * 2)
+        + num_chunks * H * V * K * 2
+        + L2 * H * V * 2
+    )
+    torch.accelerator.empty_cache()
+    _skip_if_low_memory(need)
+
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(0)
+    q = torch.zeros((1, T, H, K), device=device, dtype=torch.bfloat16)
+    v = torch.zeros((1, T, H, V), device=device, dtype=torch.bfloat16)
+    o = torch.zeros((1, T, H, V), device=device, dtype=torch.bfloat16)
+    g = torch.zeros((1, T, H, K), device=device, dtype=torch.float32)
+    A = torch.zeros((1, T, H, BT), device=device, dtype=torch.bfloat16)
+    h = torch.zeros((1, num_chunks, H, V, K), device=device, dtype=torch.bfloat16)
+
+    q[:, L1:] = (
+        torch.randn((1, L2, H, K), device=device, generator=gen, dtype=torch.bfloat16)
+        * 0.2
+    )
+    v[:, L1:] = (
+        torch.randn((1, L2, H, V), device=device, generator=gen, dtype=torch.bfloat16)
+        * 0.2
+    )
+    g[:, L1:] = (
+        torch.rand((1, L2, H, K), device=device, generator=gen, dtype=torch.float32)
+        * -0.05
+    )
+    A[:, L1:] = (
+        torch.randn((1, L2, H, BT), device=device, generator=gen, dtype=torch.bfloat16)
+        * 0.1
+    )
+    h[:, chunks_1:] = (
+        torch.randn(
+            (1, L2 // BT, H, V, K), device=device, generator=gen, dtype=torch.bfloat16
+        )
+        * 0.1
+    )
+    cu_seqlens = torch.tensor([0, L1, T], dtype=torch.int32, device=device)
+
+    chunk_gla_fwd_o_gk(
+        q=q,
+        v=v,
+        g=g,
+        A=A,
+        h=h,
+        o=o,
+        scale=K**-0.5,
+        cu_seqlens=cu_seqlens,
+        chunk_size=BT,
+    )
+
+    o_ref = torch.empty((1, L2, H, V), device=device, dtype=torch.bfloat16)
+    chunk_gla_fwd_o_gk(
+        q=q[:, L1:].contiguous(),
+        v=v[:, L1:].contiguous(),
+        g=g[:, L1:].contiguous(),
+        A=A[:, L1:].contiguous(),
+        h=h[:, chunks_1:].contiguous(),
+        o=o_ref,
+        scale=K**-0.5,
+        cu_seqlens=torch.tensor([0, L2], dtype=torch.int32, device=device),
+        chunk_size=BT,
+    )
+    torch.testing.assert_close(o[:, L1:], o_ref, atol=0, rtol=0)

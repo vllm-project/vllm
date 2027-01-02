@@ -99,25 +99,26 @@ def recompute_w_u_fwd_kernel(
             tl.load(cu_seqlens + i_n + 1).to(tl.int32),
         )
         T = eos - bos
+        bos_i64 = bos.to(tl.int64)
     else:
-        bos, eos = i_b * T, i_b * T + T
+        bos_i64 = i_b.to(tl.int64) * T
     o_b = i_t * BT + tl.arange(0, BT)
-    b_b = tl.load(beta + (bos + o_b) * H + i_h, mask=o_b < T, other=0).to(tl.float32)
+    b_b = tl.load(beta + (bos_i64 + o_b) * H + i_h, mask=o_b < T, other=0).to(tl.float32)
 
-    desc_A = make_tensor_descriptor(A + (bos * H + i_h) * BT, [T, BT], [H * BT, 1], [BT, BT])
+    desc_A = make_tensor_descriptor(A + (bos_i64 * H + i_h) * BT, [T, BT], [H * BT, 1], [BT, BT])
     b_A = desc_A.load([i_t * BT, 0])
 
-    desc_v = make_tensor_descriptor(v + (bos * H + i_h) * V, [T, V], [H * V, 1], [BT, BV])
-    desc_u = make_tensor_descriptor(u + (bos * H + i_h) * V, [T, V], [H * V, 1], [BT, BV])
+    desc_v = make_tensor_descriptor(v + (bos_i64 * H + i_h) * V, [T, V], [H * V, 1], [BT, BV])
+    desc_u = make_tensor_descriptor(u + (bos_i64 * H + i_h) * V, [T, V], [H * V, 1], [BT, BV])
     for i_v in range(tl.cdiv(V, BV)):
         b_v = desc_v.load([i_t * BT, i_v * BV])
         b_vb = (b_v * b_b[:, None]).to(b_v.dtype)
         b_u = tl.dot(b_A, b_vb, input_precision=DOT_PRECISION)
         desc_u.store([i_t * BT, i_v * BV], b_u.to(desc_u.dtype))
 
-    desc_w = make_tensor_descriptor(w + (bos * H + i_h) * K, [T, K], [H * K, 1], [BT, BK])
-    desc_k = make_tensor_descriptor(k + (bos * H + i_h) * K, [T, K], [H * K, 1], [BT, BK])
-    desc_gk = make_tensor_descriptor(gk + (bos * H + i_h) * K, [T, K], [H * K, 1], [BT, BK])
+    desc_w = make_tensor_descriptor(w + (bos_i64 * H + i_h) * K, [T, K], [H * K, 1], [BT, BK])
+    desc_k = make_tensor_descriptor(k + (bos_i64 * H + i_h) * K, [T, K], [H * K, 1], [BT, BK])
+    desc_gk = make_tensor_descriptor(gk + (bos_i64 * H + i_h) * K, [T, K], [H * K, 1], [BT, BK])
     for i_k in range(tl.cdiv(K, BK)):
         b_k = desc_k.load([i_t * BT, i_k * BK])
         b_kb = b_k * b_b[:, None]
@@ -125,8 +126,8 @@ def recompute_w_u_fwd_kernel(
         b_gk = desc_gk.load([i_t * BT, i_k * BK])
         b_kb *= exp2(b_gk)
         if STORE_QG:
-            desc_q = make_tensor_descriptor(q + (bos * H + i_h) * K, [T, K], [H * K, 1], [BT, BK])
-            desc_qg = make_tensor_descriptor(qg + (bos * H + i_h) * K, [T, K], [H * K, 1], [BT, BK])
+            desc_q = make_tensor_descriptor(q + (bos_i64 * H + i_h) * K, [T, K], [H * K, 1], [BT, BK])
+            desc_qg = make_tensor_descriptor(qg + (bos_i64 * H + i_h) * K, [T, K], [H * K, 1], [BT, BK])
             b_q = desc_q.load([i_t * BT, i_k * BK])
             b_qg = b_q * exp2(b_gk)
             desc_qg.store([i_t * BT, i_k * BK], b_qg.to(desc_qg.dtype))
@@ -136,11 +137,11 @@ def recompute_w_u_fwd_kernel(
             o_k = i_k * BK + tl.arange(0, BK)
             m_k = o_k < K
             b_gn = tl.load(
-                gk + ((bos + last_idx) * H + i_h) * K + o_k, mask=m_k, other=0.0
+                gk + ((bos_i64 + last_idx) * H + i_h) * K + o_k, mask=m_k, other=0.0
             )
             b_kg = b_k * exp2(b_gn - b_gk)
 
-            desc_kg = make_tensor_descriptor(kg + (bos * H + i_h) * K, [T, K], [H * K, 1], [BT, BK])
+            desc_kg = make_tensor_descriptor(kg + (bos_i64 * H + i_h) * K, [T, K], [H * K, 1], [BT, BK])
             desc_kg.store([i_t * BT, i_k * BK], b_kg.to(desc_kg.dtype))
 
         b_w = tl.dot(b_A, b_kb.to(b_k.dtype))
@@ -228,7 +229,7 @@ def chunk_gla_fwd_kernel_o(
     i_v, i_t, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
-        i_tg = i_t
+        i_tg_i64 = i_t.to(tl.int64)
         i_n, i_t = (
             tl.load(chunk_indices + i_t * 2).to(tl.int32),
             tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32),
@@ -239,17 +240,18 @@ def chunk_gla_fwd_kernel_o(
         )
         T = eos - bos
         NT = tl.cdiv(T, BT)
+        bos_i64 = bos.to(tl.int64)
     else:
         NT = tl.cdiv(T, BT)
-        i_tg = i_b * NT + i_t
-        bos, eos = i_b * T, i_b * T + T
+        i_tg_i64 = i_b.to(tl.int64) * NT + i_t
+        bos_i64 = i_b.to(tl.int64) * T
 
     m_s = tl.arange(0, BT)[:, None] >= tl.arange(0, BT)[None, :]
 
     b_o = tl.zeros([BT, BV], dtype=tl.float32)
-    desc_q = make_tensor_descriptor(q + (bos * H + i_h) * K, [T, K], [H * K, 1], [BT, BK])
-    desc_g = make_tensor_descriptor(g + (bos * H + i_h) * K, [T, K], [H * K, 1], [BT, BK])
-    desc_h = make_tensor_descriptor(h + (i_tg * H + i_h) * K * V, [V, K], [K, 1], [BV, BK])
+    desc_q = make_tensor_descriptor(q + (bos_i64 * H + i_h) * K, [T, K], [H * K, 1], [BT, BK])
+    desc_g = make_tensor_descriptor(g + (bos_i64 * H + i_h) * K, [T, K], [H * K, 1], [BT, BK])
+    desc_h = make_tensor_descriptor(h + (i_tg_i64 * H + i_h) * K * V, [V, K], [K, 1], [BV, BK])
     for i_k in range(tl.cdiv(K, BK)):
         # [BT, BK]
         b_q = desc_q.load([i_t * BT, i_k * BK])
@@ -263,9 +265,9 @@ def chunk_gla_fwd_kernel_o(
         # [BT, BV]
         if i_k >= 0:
             b_o += tl.dot(b_qg, tl.trans(b_h).to(b_qg.dtype))
-    desc_v = make_tensor_descriptor(v + (bos * H + i_h) * V, [T, V], [H * V, 1], [BT, BV])
-    desc_o = make_tensor_descriptor(o + (bos * H + i_h) * V, [T, V], [H * V, 1], [BT, BV])
-    desc_A = make_tensor_descriptor(A + (bos * H + i_h) * BT, [T, BT], [H * BT, 1], [BT, BT])
+    desc_v = make_tensor_descriptor(v + (bos_i64 * H + i_h) * V, [T, V], [H * V, 1], [BT, BV])
+    desc_o = make_tensor_descriptor(o + (bos_i64 * H + i_h) * V, [T, V], [H * V, 1], [BT, BV])
+    desc_A = make_tensor_descriptor(A + (bos_i64 * H + i_h) * BT, [T, BT], [H * BT, 1], [BT, BT])
     # [BT, BV]
     b_v = desc_v.load([i_t * BT, i_v * BV])
     # [BT, BT]
@@ -368,8 +370,9 @@ def kda_gate_chunk_cumsum_vector_kernel(
             tl.load(cu_seqlens + i_n + 1).to(tl.int32),
         )
         T = eos - bos
+        bos_i64 = bos.to(tl.int64)
     else:
-        bos = i_b * T
+        bos_i64 = i_b.to(tl.int64) * T
 
     if i_s == 0:
         o_beta_t = tl.arange(0, BT)
@@ -377,25 +380,25 @@ def kda_gate_chunk_cumsum_vector_kernel(
         if IS_VARLEN:
             p_beta = (
                 raw_beta
-                + (bos + i_t * BT + o_beta_t) * stride_beta_token
+                + (bos_i64 + i_t * BT + o_beta_t) * stride_beta_token
                 + i_h * stride_beta_head
             )
         else:
             p_beta = (
                 raw_beta
-                + i_b * stride_beta_batch
-                + (i_t * BT + o_beta_t) * stride_beta_token
+                + i_b.to(tl.int64) * stride_beta_batch
+                + (i_t.to(tl.int64) * BT + o_beta_t) * stride_beta_token
                 + i_h * stride_beta_head
             )
         b_beta = tl.load(p_beta, mask=m_beta, other=0.0).to(tl.float32)
-        p_beta_out = beta_out + (bos + i_t * BT + o_beta_t) * H + i_h
+        p_beta_out = beta_out + (bos_i64 + i_t * BT + o_beta_t) * H + i_h
         tl.store(p_beta_out, tl.sigmoid(b_beta), mask=m_beta)
         return
 
     i_s -= 1
 
-    desc_s = make_tensor_descriptor(s + (bos * H + i_h) * S, [T, S], [H * S, 1], [BT, BS])
-    desc_o = make_tensor_descriptor(o + (bos * H + i_h) * S, [T, S], [H * S, 1], [BT, BS])
+    desc_s = make_tensor_descriptor(s + (bos_i64 * H + i_h) * S, [T, S], [H * S, 1], [BT, BS])
+    desc_o = make_tensor_descriptor(o + (bos_i64 * H + i_h) * S, [T, S], [H * S, 1], [BT, BS])
 
     b_s = desc_s.load([i_t * BT, i_s * BS]).to(tl.float32)
     if HAS_BIAS:
