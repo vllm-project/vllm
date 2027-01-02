@@ -217,9 +217,9 @@ class RealtimeConnection:
         1. Creates sampling parameters from session config
         2. Passes the streaming input generator to engine.generate()
         3. Streams transcription.delta events as text is generated
-        4. Sends final transcription.done event with usage stats
-        5. Feeds generated token IDs back to input_stream for next iteration
-        6. Cleans up the audio queue
+        4. Feeds generated token IDs back to input_stream for the next iteration
+        5. Sends the final transcription with usage or reports an error
+        6. Cleans up the audio queue after the terminal send
         """
         request_id = f"rt-{self.connection_id}-{uuid4()}"
         self.request_id = request_id
@@ -249,23 +249,37 @@ class RealtimeConnection:
             )
 
             # Stream results back to client as they're generated
+            failure_reason = None
             async for output in result_gen:
-                if output.outputs and len(output.outputs) > 0:
+                if output.outputs:
+                    completion = output.outputs[0]
+                    if completion.finish_reason in ("abort", "error"):
+                        failure_reason = completion.finish_reason
+                        continue
+
                     if not prompt_token_ids_len and output.prompt_token_ids:
                         prompt_token_ids_len = len(output.prompt_token_ids)
 
-                    delta = output.outputs[0].text
+                    delta = completion.text
                     full_text += delta
 
                     # append output to input
-                    input_stream.put_nowait(list(output.outputs[0].token_ids))
+                    input_stream.put_nowait(list(completion.token_ids))
                     await self.send(TranscriptionDelta(delta=delta))
 
-                    completion_tokens_len += len(output.outputs[0].token_ids)
+                    completion_tokens_len += len(completion.token_ids)
 
                 if not self._is_connected:
                     # finish because websocket connection was killed
                     break
+
+            if not self._is_connected:
+                return
+            if failure_reason is not None:
+                await self.send_error(
+                    f"Transcription interrupted ({failure_reason}).", "processing_error"
+                )
+                return
 
             usage = UsageInfo(
                 prompt_tokens=prompt_token_ids_len,
@@ -276,15 +290,15 @@ class RealtimeConnection:
             # Send final completion event
             await self.send(TranscriptionDone(text=full_text, usage=usage))
 
-            # Clear queue for next utterance
-            while not self.audio_queue.empty():
-                self.audio_queue.get_nowait()
-
         except Exception as e:
             logger.exception("Error in generation: %s", e)
             # The socket may already be closed; nothing more we can do.
             with contextlib.suppress(Exception):
                 await self.send_error(sanitize_message(str(e)), "processing_error")
+        finally:
+            # Audio and the final marker can arrive while the terminal send waits.
+            while not self.audio_queue.empty():
+                self.audio_queue.get_nowait()
 
     async def send(
         self, event: SessionCreated | TranscriptionDelta | TranscriptionDone

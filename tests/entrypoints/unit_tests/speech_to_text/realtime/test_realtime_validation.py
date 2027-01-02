@@ -10,7 +10,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import websockets
-from fastapi import FastAPI
+from fastapi import FastAPI, WebSocket
+from fastapi.testclient import TestClient
 
 from vllm.entrypoints.launchers.launcher import create_server_socket, serve_http
 from vllm.entrypoints.speech_to_text.realtime.api_router import (
@@ -76,7 +77,8 @@ async def send_event(ws, event: dict) -> None:
 class _DrainingEngineClient:
     """Engine stand-in whose drain lasts until the test releases it."""
 
-    def __init__(self):
+    def __init__(self, finish_reason: str | None = None):
+        self.finish_reason = finish_reason
         self.vllm_config = SimpleNamespace(shutdown_timeout=30)
         self.errored = False
         self.is_running = True
@@ -97,6 +99,7 @@ class _DrainingEngineClient:
                     token_ids=[7],
                     cumulative_logprob=None,
                     logprobs=None,
+                    finish_reason=self.finish_reason,
                 )
                 yield RequestOutput(
                     request_id=request_id,
@@ -104,8 +107,10 @@ class _DrainingEngineClient:
                     prompt_token_ids=[1],
                     prompt_logprobs=None,
                     outputs=[completion],
-                    finished=False,
+                    finished=self.finish_reason is not None,
                 )
+                if self.finish_reason is not None:
+                    return
 
         return outputs()
 
@@ -128,6 +133,57 @@ class _RealtimeServing:
     ):
         async for chunk in audio_stream:
             yield chunk
+
+
+@pytest.mark.parametrize("reason", ["abort", "error"])
+@pytest.mark.parametrize("late_audio", [False, True], ids=["final", "audio-and-final"])
+def test_realtime_failed_generation_does_not_leak_input(reason, late_audio):
+    engine = _DrainingEngineClient(reason)
+    append = {"type": "input_audio_buffer.append", "audio": "AAA="}
+    final = {"type": "input_audio_buffer.commit", "final": True}
+
+    async def app(scope, receive, send):
+        async def delayed_send(message):
+            if message["type"] == "websocket.send":
+                event = json.loads(message["text"])
+                if event.get("code") == "processing_error":
+                    # The receive loop can still accept the tail of the failed
+                    # utterance while the terminal send is blocked.
+                    if late_audio:
+                        await connection.handle_event(append)
+                    await connection.handle_event(final)
+            await send(message)
+
+        ws = WebSocket(scope, receive, delayed_send)
+        connection = RealtimeConnection(ws, _RealtimeServing(engine))
+        await connection.handle_connection()
+
+    with TestClient(app).websocket_connect("/v1/realtime") as ws:
+        assert ws.receive_json()["type"] == "session.created"
+        ws.send_json({"type": "session.update", "model": MODEL_NAME})
+        ws.send_json({"type": "input_audio_buffer.commit"})
+        ws.send_json(append)
+        event = ws.receive_json()
+        while event["type"] == "transcription.delta":
+            event = ws.receive_json()
+        assert event["type"] == "error", event
+        assert event["code"] == "processing_error"
+        assert reason in event["error"]
+        ws.send_json({"type": "not.an.event"})
+        assert ws.receive_json()["code"] == "unknown_event"
+
+        # Two new chunks distinguish this utterance from the zero or one
+        # stale chunks preceding a late final marker.
+        engine.finish_reason = None
+        ws.send_json({"type": "input_audio_buffer.commit"})
+        ws.send_json(append)
+        ws.send_json(append)
+        ws.send_json(final)
+        assert ws.receive_json()["type"] == "transcription.delta"
+        assert ws.receive_json()["type"] == "transcription.delta"
+        done = ws.receive_json()
+        assert done["type"] == "transcription.done"
+        assert done["text"] == " lamb lamb"
 
 
 async def _wait_for(condition, timeout: float = 10.0) -> None:
