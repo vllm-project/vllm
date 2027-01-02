@@ -7,6 +7,7 @@ from enum import Enum
 import torch
 import torch.nn as nn
 
+from vllm import envs
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.fused_moe.fused_moe import try_get_optimal_moe_config
 from vllm.platforms import current_platform
@@ -119,7 +120,7 @@ def try_get_optimal_moe_lora_config(
         get_fused_moe_lora_two_kernel_config,
     )
 
-    if M <= FUSED_MOE_LORA_TWO_KERNEL_MAX_TOKENS:
+    if envs.VLLM_BATCH_INVARIANT or M <= FUSED_MOE_LORA_TWO_KERNEL_MAX_TOKENS:
         features = (hidden_size, moe_intermediate_size)
         if op_type.startswith("fused_moe_lora_w2"):
             features = features[::-1]

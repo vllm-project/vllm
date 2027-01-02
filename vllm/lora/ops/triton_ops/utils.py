@@ -346,9 +346,10 @@ def get_fused_moe_lora_two_kernel_config(
     max_shared_memory = 0
     if current_platform.is_cuda_alike():
         max_shared_memory = get_max_shared_memory_bytes(device)
+    batch_invariant = bool(envs.VLLM_BATCH_INVARIANT)
     return _fused_moe_lora_two_kernel_config(
         op_type,
-        num_tokens,
+        0 if batch_invariant else num_tokens,
         top_k,
         num_experts,
         max_loras,
@@ -358,6 +359,7 @@ def get_fused_moe_lora_two_kernel_config(
         rank,
         current_platform.num_compute_units(device),
         max_shared_memory,
+        batch_invariant,
     )
 
 
@@ -374,6 +376,7 @@ def _fused_moe_lora_two_kernel_config(
     rank: int,
     num_sms: int,
     max_shared_memory: int,
+    batch_invariant: bool = False,
 ) -> dict[str, int | None]:
     block_m = 16
     pairs = num_tokens * top_k
@@ -381,8 +384,11 @@ def _fused_moe_lora_two_kernel_config(
     num_stages = 2 if current_platform.is_rocm() else 3
     if op_type.endswith("shrink"):
         block_n = max(16, min(64, next_power_of_2(rank)))
-        programs = m_blocks * num_slices * cdiv(rank, block_n)
-        split_k = min(16, max(1, prev_power_of_2(2 * num_sms // programs)))
+        if batch_invariant:
+            split_k = 1
+        else:
+            programs = m_blocks * num_slices * cdiv(rank, block_n)
+            split_k = min(16, max(1, prev_power_of_2(2 * num_sms // programs)))
         block_k = max(64, min(256, prev_power_of_2(in_features // split_k)))
         while (
             block_k > 64
@@ -390,22 +396,26 @@ def _fused_moe_lora_two_kernel_config(
             and num_stages * (block_m + block_n) * block_k * 2 > max_shared_memory
         ):
             block_k //= 2
-        split_k = max(split_k, next_power_of_2(cdiv(in_features, 16 * block_k)))
-        split_k = min(split_k, 16, max(1, prev_power_of_2(in_features // block_k)))
+        if not batch_invariant:
+            split_k = max(split_k, next_power_of_2(cdiv(in_features, 16 * block_k)))
+            split_k = min(split_k, 16, max(1, prev_power_of_2(in_features // block_k)))
         return {
             "BLOCK_SIZE_M": block_m,
             "BLOCK_SIZE_N": block_n,
             "BLOCK_SIZE_K": block_k,
             "GROUP_SIZE_M": 1,
-            "SPLIT_K": 1 if is_batch_invariant else split_k,
+            "SPLIT_K": split_k,
             "num_warps": 4,
             "num_stages": num_stages,
         }
-    block_n = 256
-    while block_n > 64 and m_blocks * num_slices * cdiv(out_features, block_n) < (
-        num_sms
-    ):
-        block_n //= 2
+    if batch_invariant:
+        block_n = 64
+    else:
+        block_n = 256
+        while block_n > 64 and m_blocks * num_slices * cdiv(out_features, block_n) < (
+            num_sms
+        ):
+            block_n //= 2
     return {
         "BLOCK_SIZE_M": block_m,
         "BLOCK_SIZE_N": block_n,
