@@ -546,7 +546,9 @@ def _fwd_kernel_ep_gather(
         accumulator = tl.zeros([BLOCK_D], dtype=tl.float32)
         for topk_index in range(0, topk_num):
             expert_id = tl.load(
-                recv_topk_ids + cur_token * recv_topk_ids_stride0 + topk_index
+                recv_topk_ids
+                + cur_token * recv_topk_ids_stride0
+                + topk_index * recv_topk_ids_stride1
             )
 
             if HAS_EXPERT_MAP:
@@ -556,25 +558,27 @@ def _fwd_kernel_ep_gather(
                 source_token_index = cur_token
                 if HAS_INPUT_INDEX:
                     source_token_index = tl.load(
-                        input_index + cur_token * input_index_stride0 + topk_index
+                        input_index
+                        + cur_token * input_index_stride0
+                        + topk_index * input_index_stride1
                     )
                 source_token_index_i64 = tl.cast(source_token_index, tl.int64)
                 acc_weight = tl.load(
-                    recv_topk_weight + cur_token * recv_topk_weight_stride0 + topk_index
+                    recv_topk_weight
+                    + cur_token * recv_topk_weight_stride0
+                    + topk_index * recv_topk_weight_stride1
                 )
                 tmp = tl.load(
                     input_tensor
                     + source_token_index_i64 * input_tensor_stride0
-                    + cur_block * BLOCK_D
-                    + off_d
+                    + (cur_block * BLOCK_D + off_d) * input_tensor_stride1
                 )
                 accumulator += tmp.to(tl.float32) * acc_weight
 
         tl.store(
             output_tensor
             + tl.cast(cur_token, tl.int64) * output_tensor_stride0
-            + cur_block * BLOCK_D
-            + off_d,
+            + (cur_block * BLOCK_D + off_d) * output_tensor_stride1,
             accumulator.to(output_tensor.dtype.element_ty),
         )
 

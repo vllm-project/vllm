@@ -6,6 +6,7 @@ Compare DeepGEMM path against the Triton fallback inside vLLM's fused_experts.
 
 import importlib
 import math
+import os
 from contextlib import nullcontext
 
 import pytest
@@ -97,6 +98,86 @@ def test_ep_gather_uses_64_bit_output_row_offsets():
     )
 
     torch.testing.assert_close(output, torch.ones_like(output), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "strided",
+    [
+        None,
+        "input_tensor",
+        "recv_topk_ids",
+        "recv_topk_weight",
+        "input_index",
+        "output_tensor",
+    ],
+    ids=[
+        "contiguous",
+        "input_tensor",
+        "recv_topk_ids",
+        "recv_topk_weight",
+        "input_index",
+        "output_tensor",
+    ],
+)
+def test_ep_gather_honors_tensor_strides(strided):
+    if torch.cuda.is_available():
+        device = "cuda"
+    elif os.environ.get("TRITON_INTERPRET") == "1":
+        device = "cpu"
+    else:
+        pytest.skip("requires CUDA or TRITON_INTERPRET=1")
+
+    hidden_size = 128
+    num_source_rows = 4
+    num_tokens = 3
+    num_topk = 2
+    input_tensor_ref = torch.arange(
+        1, num_source_rows * hidden_size + 1, dtype=torch.float32
+    ).reshape(num_source_rows, hidden_size)
+    recv_topk_ids_ref = torch.tensor([[0, 1], [-1, 0], [1, -1]], dtype=torch.int64)
+    recv_topk_weight_ref = torch.tensor(
+        [[0.5, 0.25], [0.75, 0.125], [1.0, 0.5]], dtype=torch.float32
+    )
+    input_index_ref = torch.tensor([[0, 1], [2, 3], [0, 2]], dtype=torch.int32)
+
+    expected = torch.zeros((num_tokens, hidden_size), dtype=torch.float32)
+    for token in range(num_tokens):
+        for topk in range(num_topk):
+            if recv_topk_ids_ref[token, topk] >= 0:
+                src = input_index_ref[token, topk]
+                expected[token] += (
+                    input_tensor_ref[src] * recv_topk_weight_ref[token, topk]
+                )
+
+    def column_major(t):
+        return t.t().contiguous().t()
+
+    input_tensor = input_tensor_ref.to(device)
+    recv_topk_ids = recv_topk_ids_ref.to(device)
+    recv_topk_weight = recv_topk_weight_ref.to(device)
+    input_index = input_index_ref.to(device)
+    output = torch.full(
+        (num_tokens, hidden_size), -7.0, dtype=torch.float32, device=device
+    )
+    if strided == "input_tensor":
+        input_tensor = column_major(input_tensor)
+    elif strided == "recv_topk_ids":
+        recv_topk_ids = column_major(recv_topk_ids)
+    elif strided == "recv_topk_weight":
+        recv_topk_weight = column_major(recv_topk_weight)
+    elif strided == "input_index":
+        input_index = column_major(input_index)
+    elif strided == "output_tensor":
+        output = column_major(output)
+    ep_gather(
+        input_tensor=input_tensor,
+        recv_topk_ids=recv_topk_ids,
+        recv_topk_weight=recv_topk_weight,
+        input_index=input_index,
+        expert_map=None,
+        output_tensor=output,
+    )
+    torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
 
 
 def test_grouped_output_uses_64_bit_row_offsets():
