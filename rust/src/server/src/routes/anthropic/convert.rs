@@ -117,7 +117,7 @@ pub(super) fn prepare_chat_request(
     let tool_context = resolve_tool_context(&messages, tools, input.tool_choice)?;
     // A final turn that calls tools is closed history: continuing it cuts the
     // prompt after its text and drops the calls.
-    let continuation = matches!(messages.last(), Some(ChatMessage::Assistant { content })
+    let continuation = matches!(messages.last(), Some(ChatMessage::Assistant { content, .. })
         if content.iter().any(|b| matches!(b, AssistantContentBlock::Text { text, .. } if !text.is_empty()))
             && !content.has_tool_calls());
     Ok(ChatRequest {
@@ -196,7 +196,7 @@ fn apply_tool_additions(
     // A message without text is empty once its additions changed nothing or
     // moved to a later message.
     messages.retain(
-        |message| !matches!(message, ChatMessage::Developer { content } if content.is_empty()),
+        |message| !matches!(message, ChatMessage::Developer { content, .. } if content.is_empty()),
     );
     Ok(request_tools)
 }

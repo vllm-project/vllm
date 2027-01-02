@@ -288,7 +288,7 @@ pub(crate) fn normalize_generation_prompt_mode(
 /// Extract the text of the last message if it has the assistant role: its text
 /// blocks, joined by newlines like the content parts they were lowered from.
 fn extract_last_assistant_content(messages: &[VllmChatMessage]) -> Option<String> {
-    let VllmChatMessage::Assistant { content } = messages.last()? else {
+    let VllmChatMessage::Assistant { content, .. } = messages.last()? else {
         return None;
     };
     let text = content
@@ -328,7 +328,7 @@ pub(crate) fn convert_message(message: ChatMessage) -> Result<VllmChatMessage, A
         ChatMessage::System {
             content,
             tools,
-            name: _,
+            name,
         } => {
             let mut content = match content {
                 Some(content) => convert_content(content)?,
@@ -341,16 +341,18 @@ pub(crate) fn convert_message(message: ChatMessage) -> Result<VllmChatMessage, A
                     OperatorRole::System,
                     content,
                 ),
-                None => VllmChatMessage::system(content),
+                None => VllmChatMessage::system(content).with_name(name),
             })
         }
-        ChatMessage::User { content, .. } => Ok(VllmChatMessage::user(convert_content(content)?)),
+        ChatMessage::User { content, name } => {
+            Ok(VllmChatMessage::user(convert_content(content)?).with_name(name))
+        }
         ChatMessage::Assistant {
             content,
             refusal,
             tool_calls,
             reasoning,
-            name: _,
+            name,
         } => {
             let mut blocks = Vec::new();
             if let Some(reasoning) = reasoning {
@@ -363,19 +365,19 @@ pub(crate) fn convert_message(message: ChatMessage) -> Result<VllmChatMessage, A
                 blocks.extend(convert_assistant_tool_calls(tool_calls)?);
             }
 
-            Ok(VllmChatMessage::assistant_blocks(blocks))
+            Ok(VllmChatMessage::assistant_blocks(blocks).with_name(name))
         }
         ChatMessage::Tool {
             content,
             tool_call_id,
-        } => Ok(VllmChatMessage::tool_response(
-            convert_content(content)?,
-            tool_call_id,
-        )),
+            name,
+        } => Ok(
+            VllmChatMessage::tool_response(convert_content(content)?, tool_call_id).with_name(name),
+        ),
         ChatMessage::Developer {
             content,
             tools,
-            name: _,
+            name,
         } => {
             let content = convert_content(content)?;
             Ok(match convert_message_tools(tools)? {
@@ -384,12 +386,14 @@ pub(crate) fn convert_message(message: ChatMessage) -> Result<VllmChatMessage, A
                     OperatorRole::Developer,
                     content,
                 ),
-                None => VllmChatMessage::developer(content),
+                None => VllmChatMessage::developer(content).with_name(name),
             })
         }
-        ChatMessage::Custom { role, content } => {
-            Ok(VllmChatMessage::custom(role, convert_content(content)?))
-        }
+        ChatMessage::Custom {
+            role,
+            content,
+            name,
+        } => Ok(VllmChatMessage::custom(role, convert_content(content)?).with_name(name)),
     }
 }
 
@@ -1362,6 +1366,20 @@ mod tests {
     }
 
     #[test]
+    fn convert_message_keeps_the_name_of_every_role() {
+        for role in ["system", "user", "assistant", "tool", "developer", "root"] {
+            let message = |name: Value| {
+                let message = json!({
+                    "role": role, "content": "x", "tool_call_id": "call_1", "name": name
+                });
+                super::convert_message(serde_json::from_value(message).unwrap()).unwrap()
+            };
+            assert_eq!(message(json!("n")).name(), Some("n"), "{role}");
+            assert_eq!(message(Value::Null).name(), None, "{role}");
+        }
+    }
+
+    #[test]
     fn prepare_chat_request_accepts_custom_role_messages() {
         let request: ChatCompletionRequest = serde_json::from_value(json!({
             "messages": [
@@ -1930,6 +1948,7 @@ mod tests {
                 ChatMessage::Tool {
                     content: MessageContent::Text("Sunny".to_string()),
                     tool_call_id: "call_1".to_string(),
+                    name: None,
                 },
             ],
             tools: Some(vec![Tool {
@@ -2008,7 +2027,7 @@ mod tests {
                 ResolvedRequestContext::default(),
             )
             .expect("request is valid");
-            let [VllmChatMessage::Assistant { content }] =
+            let [VllmChatMessage::Assistant { content, .. }] =
                 prepared.chat_request.messages.as_slice()
             else {
                 panic!("expected one assistant message");

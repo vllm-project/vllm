@@ -293,7 +293,7 @@ pub(super) fn render_request_with_media_order(
                     write_updated_tool_schemas(&mut out, request, message_index)?;
                 }
             }
-            ChatMessage::Assistant { content } => {
+            ChatMessage::Assistant { content, .. } => {
                 // An assistant turn after another entry opens with the
                 // assistant token, as deepseek-recipe writes it, also after
                 // the synthetic tool system or another assistant turn (both
@@ -439,8 +439,8 @@ fn v4_messages(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]> {
     messages
         .iter()
         .filter_map(|message| match message {
-            ChatMessage::Developer { content } if content.is_empty() => None,
-            ChatMessage::Developer { content }
+            ChatMessage::Developer { content, .. } if content.is_empty() => None,
+            ChatMessage::Developer { content, .. }
             | ChatMessage::ToolDeclaration {
                 text:
                     Some(OperatorText {
@@ -448,9 +448,7 @@ fn v4_messages(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]> {
                         content,
                     }),
                 ..
-            } => Some(ChatMessage::User {
-                content: content.clone(),
-            }),
+            } => Some(ChatMessage::user(content.clone())),
             // System text stays a system message.
             ChatMessage::ToolDeclaration { text, .. } => text.clone().map(ChatMessage::from),
             message => Some(message.clone()),
@@ -710,7 +708,7 @@ fn render_user_content_block(
             out.control("\n\n");
         }
         match &messages[message_index] {
-            ChatMessage::User { content } => {
+            ChatMessage::User { content, .. } => {
                 write_chat_content(
                     out,
                     tool_context,

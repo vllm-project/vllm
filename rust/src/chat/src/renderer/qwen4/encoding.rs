@@ -215,8 +215,8 @@ pub(super) fn render_request_with_media_order(
     )?;
     for (normalized_index, item) in messages.iter().enumerate() {
         match item.message {
-            ChatMessage::System { content }
-            | ChatMessage::Developer { content }
+            ChatMessage::System { content, .. }
+            | ChatMessage::Developer { content, .. }
             | ChatMessage::ToolDeclaration {
                 text: Some(OperatorText { content, .. }),
                 ..
@@ -226,7 +226,7 @@ pub(super) fn render_request_with_media_order(
             ChatMessage::ToolDeclaration { text: None, .. } => {
                 unreachable!("`normalize_messages` skips it")
             }
-            ChatMessage::User { content } => {
+            ChatMessage::User { content, .. } => {
                 out.control(&format!("{IM_START}user\n"))?;
                 render_content(&mut out, tool_context, content, item.message_index)?;
                 out.control(&format!("{IM_END}\n"))?;
@@ -236,7 +236,7 @@ pub(super) fn render_request_with_media_order(
                 render_content(&mut out, tool_context, content, item.message_index)?;
                 out.control(&format!("\n{IM_END}\n"))?;
             }
-            ChatMessage::Assistant { content } => {
+            ChatMessage::Assistant { content, .. } => {
                 let preserve_reasoning = controls.preserve_thinking
                     || last_user.is_none_or(|last_user| normalized_index >= last_user);
                 render_assistant(&mut out, content, preserve_reasoning)?;
@@ -269,7 +269,7 @@ fn normalize_messages(request: &ChatRequest) -> Vec<IndexedMessage<'_>> {
             index += 1;
             continue;
         }
-        if let ChatMessage::Assistant { content } = message {
+        if let ChatMessage::Assistant { content, .. } = message {
             id_index = HashMap::new();
             for (position, call) in content.tool_calls().enumerate() {
                 id_index.entry(call.id.clone()).or_insert(position);
