@@ -19,7 +19,12 @@ if not current_platform.is_rocm():
 
 pytest.importorskip("triton")
 
-from vllm.platforms.rocm import on_gfx1x, on_gfx115x, on_gfx1151  # noqa: E402
+from vllm.platforms.rocm import (  # noqa: E402
+    on_gfx1x,
+    on_gfx115x,
+    on_gfx1151,
+    on_gfx1201,
+)
 
 device = "cuda"
 
@@ -269,8 +274,9 @@ def test_rdna_hybrid_w4a16_dense_dispatch(
     monkeypatch.setattr(hybrid_module, "triton_w4a16_skinny_fmt_gemm", fake("triton"))
     monkeypatch.setattr(hybrid_module, "rocm_unquantized_gemm_impl", fake("dense"))
     # gfx115x sends every small batch to HIP regardless of the LDS limit;
-    # pin it off so the past-LDS case is exercised on every target.
+    # pin it and gfx1201 off so the past-LDS case is exercised on every target.
     monkeypatch.setattr(hybrid_module, "_on_gfx115x", lambda: False)
+    monkeypatch.setattr(hybrid_module, "_on_gfx1201", lambda: False)
 
     hybrid_module._rdna_hybrid_w4a16_apply_impl(
         x_mk, w_q, scales, None, None, 40, G, w_dequant
@@ -1327,6 +1333,7 @@ def test_rdna_hybrid_w4a16_dispatch_boundaries(
     monkeypatch.setattr(hybrid_module, "triton_w4a16_skinny_fmt_gemm", fake_triton)
     monkeypatch.setattr(hybrid_module, "_on_gfx115x", lambda: gfx115x)
     monkeypatch.setattr(hybrid_module, "_on_gfx1151", lambda: gfx1151)
+    monkeypatch.setattr(hybrid_module, "_on_gfx1201", lambda: False)
 
     output = hybrid_module._rdna_hybrid_w4a16_apply_impl(
         x_mk, w_q, scales, None, None, 40, G
@@ -1334,6 +1341,40 @@ def test_rdna_hybrid_w4a16_dispatch_boundaries(
 
     assert output.shape == (M, N)
     assert called == [expected_path]
+
+
+@pytest.mark.skipif(not on_gfx1201(), reason="The gfx12 WMMA GEMM is gfx1201 only")
+@pytest.mark.parametrize(
+    "M,N,G,dtype,has_zp,expected",
+    [
+        (1, 64, 128, torch.bfloat16, False, True),
+        (16, 64, 128, torch.bfloat16, False, True),
+        (16, 32, 128, torch.bfloat16, False, True),
+        (32, 64, 128, torch.bfloat16, False, True),
+        (33, 64, 128, torch.bfloat16, False, False),
+        (16, 64, 64, torch.bfloat16, False, False),
+        (16, 64, 128, torch.float16, False, False),
+        (16, 64, 128, torch.bfloat16, True, False),
+    ],
+)
+def test_gfx1201_wmma_gemm_selection(M, N, G, dtype, has_zp, expected, monkeypatch):
+    """Symmetric group-128 bf16 decode batches (M <= 32) use the gfx12 WMMA GEMM."""
+    import vllm._custom_ops as ops
+
+    K = 1024
+    x, _, b_q, scales, _, zp_packed = _make_prefill_case(M, K, N, G, dtype, has_zp)
+    calls = []
+    wmma_gemm = ops.gemm_int4_wmma_gfx12
+
+    def record(*args):
+        calls.append(args)
+        return wmma_gemm(*args)
+
+    monkeypatch.setattr(ops, "gemm_int4_wmma_gfx12", record)
+    hybrid_module._rdna_hybrid_w4a16_apply_impl(
+        x, b_q.view(torch.int8), scales, zp_packed, None, 32, G
+    )
+    assert bool(calls) == expected
 
 
 @pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")

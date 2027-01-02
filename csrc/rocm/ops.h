@@ -33,6 +33,10 @@ torch::stable::Tensor wvSplitK_int8(
     const torch::stable::Tensor& in_scale,
     const std::optional<torch::stable::Tensor>& in_bias, const int64_t CuCount);
 
+torch::stable::Tensor gemm_int4_wmma_gfx12(const torch::stable::Tensor& a,
+                                           const torch::stable::Tensor& w,
+                                           const torch::stable::Tensor& scales);
+
 void fused_moe_wvSplitK_int4_gemm(
     const torch::stable::Tensor& a, const torch::stable::Tensor& w,
     const torch::stable::Tensor& scales, torch::stable::Tensor& c,

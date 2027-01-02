@@ -143,6 +143,13 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
       "Tensor? initial_state, Tensor cu_seqlens, Tensor! out, "
       "Tensor! final_state, float scale) -> ()");
 #endif
+
+#ifdef VLLM_ROCM_GFX120X
+  // Symmetric group-128 bf16 W4A16 WMMA GEMM for up to 32 rows on RDNA4:
+  // w is [N, K/2] int8 in the wvSplitK_int4_g ExLlama-shuffle layout.
+  rocm_ops.def(
+      "gemm_int4_wmma_gfx12(Tensor a, Tensor w, Tensor scales) -> Tensor");
+#endif
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CUDA, rocm_ops) {
@@ -174,6 +181,9 @@ STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CUDA, rocm_ops) {
 #endif
 #ifdef VLLM_ROCM_GFX115X
   rocm_ops.impl("rdna35_gdn_chunked", TORCH_BOX(&rdna35_gdn_chunked));
+#endif
+#ifdef VLLM_ROCM_GFX120X
+  rocm_ops.impl("gemm_int4_wmma_gfx12", TORCH_BOX(&gemm_int4_wmma_gfx12));
 #endif
 }
 
