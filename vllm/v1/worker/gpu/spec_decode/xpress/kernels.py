@@ -20,6 +20,7 @@ import torch
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
 
 
 @triton.jit
@@ -387,11 +388,21 @@ def _xpress_topc_argmax_to_blk_kernel(
     bias_ptr,
     cand_ptr,
     blk_ptr,
+    # Per-row and per-request sampling inputs, None to draft greedily.
+    pos_ptr,
+    idx_mapping_ptr,
+    temperature_ptr,
+    seeds_ptr,
     C,
     B: tl.constexpr,
     BLOCK_C: tl.constexpr,
+    USE_FP64: tl.constexpr,
 ):
     """Argmax over a slot's C candidates, written straight back as a token id.
+
+    With sampling inputs, the argmax is Gumbel-noised. The noise depends only on
+    the request, slot and token, so every pass draws the same noise and the passes
+    still converge.
 
     Grid: (N * (B - 1),), one program per draft slot. The candidate axis fits in one
     block at the C values this path uses, so unlike the full-vocab epilogue there is
@@ -404,9 +415,14 @@ def _xpress_topc_argmax_to_blk_kernel(
         cand_ptr (tl.tensor): [rows, C] int64 vocab ids of the candidates.
         blk_ptr (tl.tensor): [N, B] int64 block tokens; slot j of row n is written
             at j + 1.
+        pos_ptr (tl.tensor): [rows] int64 position the draw is keyed by.
+        idx_mapping_ptr (tl.tensor): [rows] request state index, -1 for padding.
+        temperature_ptr (tl.tensor): [max_num_reqs] draft temperature.
+        seeds_ptr (tl.tensor): [max_num_reqs] int64 request seed.
         C (int): candidates per slot.
         B: block size, to map a row back to its (block, slot).
         BLOCK_C: C rounded up to a power of two.
+        USE_FP64: whether to draw the noise in fp64.
 
     """
     row = tl.program_id(0).to(tl.int64)
@@ -419,15 +435,37 @@ def _xpress_topc_argmax_to_blk_kernel(
     # keeping fp32 precision here would break ties differently and change the draft.
     s = (a + b).to(base_ptr.dtype.element_ty).to(tl.float32)
     s = tl.where(mask, s, float("-inf"))
-    best = tl.argmax(s, axis=0)
-    tok = tl.load(cand_ptr + row * C + best)
     n = row // (B - 1)
     j = row % (B - 1)
+    if temperature_ptr is not None:
+        req_state_idx = tl.load(idx_mapping_ptr + row).to(tl.int64)
+        valid = req_state_idx >= 0
+        _, best = gumbel_noised_argmax(
+            s,
+            tl.load(cand_ptr + row * C + offs, mask=mask, other=0),
+            mask,
+            spec_step_seed(tl.load(seeds_ptr + req_state_idx, mask=valid, other=0), j),
+            tl.load(pos_ptr + row),
+            tl.load(temperature_ptr + req_state_idx, mask=valid, other=0.0),
+            IS_DRAFTING=True,
+            USE_FP64=USE_FP64,
+        )
+    else:
+        best = tl.argmax(s, axis=0)
+    tok = tl.load(cand_ptr + row * C + best)
     tl.store(blk_ptr + n * B + j + 1, tok)
 
 
 def fused_topc_argmax_to_blk(
-    base_c: torch.Tensor, bias_c: torch.Tensor, cand: torch.Tensor, blk: torch.Tensor
+    base_c: torch.Tensor,
+    bias_c: torch.Tensor,
+    cand: torch.Tensor,
+    blk: torch.Tensor,
+    pos: torch.Tensor | None = None,
+    idx_mapping: torch.Tensor | None = None,
+    temperature: torch.Tensor | None = None,
+    seeds: torch.Tensor | None = None,
+    use_fp64: bool = False,
 ) -> None:
     """Run `_xpress_topc_argmax_to_blk_kernel`; see it for shapes."""
     N, Bm1, C = base_c.shape
@@ -436,8 +474,13 @@ def fused_topc_argmax_to_blk(
         bias_c,
         cand,
         blk,
+        pos,
+        idx_mapping,
+        temperature,
+        seeds,
         C,
         B=Bm1 + 1,
         BLOCK_C=triton.next_power_of_2(C),
+        USE_FP64=use_fp64,
         num_warps=4,
     )

@@ -7,7 +7,9 @@ import torch
 
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.logger import init_logger
+from vllm.model_executor.models.qwen3_xpress import DraftSampling
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import cache_candidate_logits
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
 
 logger = init_logger(__name__)
@@ -35,6 +37,12 @@ class XPressSpeculator(DFlashSpeculator):
         self.sample_from_anchor = False
         self.num_query_per_req = 1 + self.num_speculative_steps
 
+        if self.draft_watermarker is not None:
+            raise ValueError(
+                "XPress does not support watermarking probabilistic drafts. Use "
+                "draft_sample_method='greedy'."
+            )
+
         self.num_jacobi_passes = int(getattr(hf, "xpress_num_passes", 6))
         logger.info(
             "XPress: %d Jacobi passes, top-C=%s",
@@ -47,6 +55,22 @@ class XPressSpeculator(DFlashSpeculator):
             torch.arange(self.max_num_reqs, dtype=torch.int64, device=device)
             * self.num_query_per_req
         )
+
+        self.topc = min(int(getattr(hf, "xpress_topc", 512)), self.vocab_size)
+        # The candidates each draft logits cache row holds.
+        self._cached_candidate_ids: torch.Tensor | None = None
+        if self.use_draft_logits and self.topc:
+            self._cached_candidate_ids = torch.zeros(
+                self.max_num_reqs,
+                self.num_speculative_steps,
+                self.topc,
+                dtype=torch.int64,
+                device=device,
+            )
+
+    def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
+        # -inf because only the top-C candidates are written.
+        return vllm_config.model_config.head_dtype, -float("inf") if self.topc else 0.0
 
     def load_draft_model(
         self,
@@ -88,21 +112,44 @@ class XPressSpeculator(DFlashSpeculator):
         # The anchor's own predecessor lives in the KV cache, not in any id buffer the
         # speculator can reach, so the anchor id stands in for it (see __init__).
         tok_am1 = anchor_ids
+        num_sample = num_reqs * self.num_speculative_steps
+        idx_mapping = self.sample_idx_mapping[:num_sample]
+        draft_step = self.sample_col[:num_sample]
+        sampling = None
+        if self.draft_logits is not None:
+            sampling = DraftSampling(
+                # Keyed by the position before the sampled token, as in DFlash.
+                pos=self.sample_pos[:num_sample] - 1,
+                idx_mapping=idx_mapping,
+                draft_step=draft_step,
+                temperature=self.temperature,
+                seeds=self.seeds,
+                use_fp64=self.use_fp64_gumbel,
+                logits_cache=self.draft_logits.values,
+                logits_cache_row_mapping=self.draft_logits.row_mapping,
+            )
         head = self.model.model.xpress_head
-        draft, logits = head.jacobi_refine_greedy(
+        draft, logits, candidate_ids = head.jacobi_refine(
             base_full,
             h_full,
             anchor_ids,
             tok_am1,
             self.num_jacobi_passes,
-            return_logits=self.acceptance_estimator is not None,
+            return_logits=self.acceptance_estimator is not None
+            or self._cached_candidate_ids is not None,
+            sampling=sampling,
         )
         self.draft_tokens[:num_reqs, : self.num_speculative_steps] = draft
+        if self._cached_candidate_ids is not None:
+            assert self.draft_logits is not None
+            cache_candidate_logits(
+                self.draft_logits,
+                self._cached_candidate_ids,
+                candidate_ids,
+                logits,
+                idx_mapping,
+                num_reqs,
+            )
         if logits is not None:
             # Rows are ordered (req, draft slot), like the sampling rows.
-            num_sample = num_reqs * self.num_speculative_steps
-            self._maybe_predict_acceptance(
-                logits,
-                self.sample_idx_mapping[:num_sample],
-                self.sample_col[:num_sample],
-            )
+            self._maybe_predict_acceptance(logits, idx_mapping, draft_step)

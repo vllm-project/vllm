@@ -2,14 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import copy
+import math
 
 import pytest
 import torch
 
-from vllm.model_executor.models.qwen3_xpress import XPressRefinerHead
+from vllm.model_executor.models.qwen3_xpress import DraftSampling, XPressRefinerHead
 from vllm.platforms import current_platform
 from vllm.utils.mem_utils import get_max_shared_memory_bytes
 from vllm.utils.torch_utils import set_random_seed
+from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import cache_candidate_logits
+from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import rejection_sample
 from vllm.v1.worker.gpu.spec_decode.xpress import kernels
 
 V, H, B, R = 61, 32, 8, 16
@@ -98,8 +102,8 @@ def test_jacobi_is_deterministic(topc: int):
     anchor = torch.randint(0, V, (2,), device=DEVICE)
     tok_am1 = torch.randint(0, V, (2,), device=DEVICE)
 
-    first, no_logits = head.jacobi_refine_greedy(base, h, anchor, tok_am1, 4)
-    second, logits = head.jacobi_refine_greedy(
+    first, no_logits, _ = head.jacobi_refine(base, h, anchor, tok_am1, 4)
+    second, logits, _ = head.jacobi_refine(
         base, h, anchor, tok_am1, 4, return_logits=True
     )
     assert first.shape == (2, B - 1)
@@ -109,6 +113,96 @@ def test_jacobi_is_deterministic(topc: int):
     if not topc:
         picked = logits.gather(1, first.reshape(-1, 1)).squeeze(1)
         torch.testing.assert_close(picked, logits.max(dim=-1).values)
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="needs CUDA, ROCm or XPU",
+)
+@pytest.mark.parametrize("use_block_verification", [False, True])
+@pytest.mark.parametrize("num_passes", [1, B])
+@pytest.mark.parametrize("topc", [0, 32])
+def test_sampled_drafts_preserve_target_distribution(
+    topc: int, num_passes: int, use_block_verification: bool
+):
+    """Verifying sampled drafts yields the target's tokens at every position,
+    also when too few passes ran for the block to converge."""
+    dtype, n, steps = torch.bfloat16, 1 << 16, B - 1
+    head = _head(device=DEVICE, dtype=dtype, max_num_reqs=n)
+    with torch.no_grad():
+        head.w2.weight.mul_(0.5)
+    head.fold_from_raw_(torch.randn(R, B, B, dtype=dtype, device=DEVICE) * 0.3)
+    head.process_weights_after_loading()
+    torch.manual_seed(13)
+    # Every request drafts the same block with its own seed.
+    base = 2 * torch.randn(1, B, V, dtype=dtype, device=DEVICE).expand(n, -1, -1)
+    h = torch.randn(1, B, H, dtype=dtype, device=DEVICE).expand(n, -1, -1)
+    anchor = torch.zeros(n, dtype=torch.int64, device=DEVICE)
+    # Close to the draft, so that later positions are reached.
+    head.topc = 0
+    _, target, _ = head.jacobi_refine(
+        base[:1], h[:1], anchor[:1], anchor[:1], B, return_logits=True
+    )
+    target = target.float() + 0.3 * torch.randn(steps, V, device=DEVICE)
+    target = torch.cat([target, target[:1]])
+    head.topc = topc
+
+    reqs = torch.arange(n, device=DEVICE)
+    temperature = torch.ones(n, device=DEVICE)
+    draft_logits = DraftLogitsCache(
+        n, steps, V, dtype=dtype, fill=-float("inf") if topc else 0.0, device=DEVICE
+    )
+    sampling = DraftSampling(
+        pos=torch.arange(steps, device=DEVICE).repeat(n),
+        idx_mapping=reqs.repeat_interleave(steps),
+        draft_step=torch.arange(steps, dtype=torch.int32, device=DEVICE).repeat(n),
+        temperature=temperature,
+        seeds=reqs,
+        use_fp64=False,
+        logits_cache=draft_logits.values,
+        logits_cache_row_mapping=None,
+    )
+    draft, logits, candidate_ids = head.jacobi_refine(
+        base,
+        h,
+        anchor,
+        anchor,
+        num_passes,
+        return_logits=bool(topc),
+        sampling=sampling,
+    )
+    if topc:
+        cached_ids = torch.zeros(n, steps, topc, dtype=torch.int64, device=DEVICE)
+        cache_candidate_logits(
+            draft_logits, cached_ids, candidate_ids, logits, sampling.idx_mapping, n
+        )
+
+    local_pos = torch.arange(B, dtype=torch.int32, device=DEVICE).repeat(n)
+    sampled, num_sampled = rejection_sample(
+        target.repeat(n, 1),
+        draft_logits,
+        torch.cat([anchor[:, None], draft], dim=1).flatten(),
+        torch.arange(n + 1, dtype=torch.int32, device=DEVICE) * B,
+        local_pos.long(),
+        reqs,
+        reqs.repeat_interleave(B),
+        local_pos,
+        temperature,
+        reqs,
+        steps,
+        use_block_verification=use_block_verification,
+    )
+
+    assert (num_sampled > 2).sum() > n // 20, "later positions must be reached"
+    for pos in range(B):
+        tokens = sampled[num_sampled > pos, pos]
+        if len(tokens) < 100 * V:
+            break
+        expected = target[pos].softmax(-1) * len(tokens)
+        observed = tokens.bincount(minlength=V)
+        chi2 = ((observed - expected) ** 2 / expected).sum().item()
+        # About 10 sigma above the mean of a chi-squared with V - 1 degrees.
+        assert chi2 < V - 1 + 10 * math.sqrt(2 * (V - 1)), f"position {pos}: {chi2}"
 
 
 # Every launch config of the latent pass must compute the same latent, at the
@@ -202,10 +296,16 @@ def _head(
     seed: int = 0,
     device: str | torch.device = "cpu",
     dtype: torch.dtype = torch.float64,
+    max_num_reqs: int = 256,
 ) -> XPressRefinerHead:
     torch.manual_seed(seed)
     head = XPressRefinerHead(
-        vocab_size=V, hidden_size=H, block_size=B, rank=R, mlp_hidden=2 * R
+        vocab_size=V,
+        hidden_size=H,
+        block_size=B,
+        rank=R,
+        mlp_hidden=2 * R,
+        max_num_reqs=max_num_reqs,
     ).to(device=device, dtype=dtype)
     with torch.no_grad():
         for w in (

@@ -16,14 +16,23 @@ from .utils import compute_acceptance_rate
 
 @pytest.mark.parametrize("rejection_sample_method", ["standard", "block"])
 @pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("draft_model", "num_speculative_tokens"),
+    [("z-lab/Qwen3-4B-DFlash-b16", 3), ("UIUC-SSAIL/Qwen3-4B-XPress-b16", 15)],
+    ids=["dflash", "xpress"],
+)
 @single_gpu_only
 def test_structured_output_preserves_sampling_distribution(
-    rejection_sample_method, async_scheduling, vllm_runner
+    draft_model,
+    num_speculative_tokens,
+    rejection_sample_method,
+    async_scheduling,
+    vllm_runner,
 ):
     spec_config = {
         "method": "dflash",
-        "model": "z-lab/Qwen3-4B-DFlash-b16",
-        "num_speculative_tokens": 3,
+        "model": draft_model,
+        "num_speculative_tokens": num_speculative_tokens,
         "draft_sample_method": "probabilistic",
         "rejection_sample_method": rejection_sample_method,
     }
