@@ -20,6 +20,7 @@ from vllm.model_executor.kernels.linear import (
     MarlinMxFp4LinearKernel,
     MxFp4LinearKernel,
     MxFp4LinearLayerConfig,
+    Rdna3MxFp4LinearKernel,
     Rdna3W4A8MxFp4LinearKernel,
     Rdna4Mxfp4EmulationLinearKernel,
     Rdna4Mxfp4LinearKernel,
@@ -55,7 +56,7 @@ _TRUE_W4A4_KERNELS = [
 
 # Weight-only (A16) kernels: they never quantize activations. They still accept
 # MXFP4 activation keys as an intentional compatibility fallback.
-_WEIGHT_ONLY_KERNELS = [MarlinMxFp4LinearKernel]
+_WEIGHT_ONLY_KERNELS = [MarlinMxFp4LinearKernel, Rdna3MxFp4LinearKernel]
 
 
 def _make_emulation_layer():
@@ -145,6 +146,9 @@ def test_quark_w4a8_rdna4_activation_override(monkeypatch, mode):
         ),
         patch.object(
             Rdna3W4A8MxFp4LinearKernel, "is_supported", return_value=(False, None)
+        ),
+        patch.object(
+            Rdna3MxFp4LinearKernel, "is_supported", return_value=(False, None)
         ),
         patch.object(
             AiterMxfp4LinearKernel, "is_supported", return_value=(False, None)

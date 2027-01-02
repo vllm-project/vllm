@@ -91,6 +91,21 @@ torch::stable::Tensor gptq_gemm_rdna3_wmma(torch::stable::Tensor a,
                                            torch::stable::Tensor b_scales,
                                            bool use_v2_format);
 
+torch::stable::Tensor mxfp4_gemm_rdna3(torch::stable::Tensor a,
+                                       torch::stable::Tensor b_q_weight,
+                                       torch::stable::Tensor b_scales_e8m0);
+
+void moe_mxfp4_gemm_rdna3(torch::stable::Tensor a, torch::stable::Tensor c,
+                          torch::stable::Tensor b_q_weight,
+                          torch::stable::Tensor b_scales_e8m0,
+                          torch::stable::Tensor topk_weights,
+                          torch::stable::Tensor sorted_token_ids,
+                          torch::stable::Tensor expert_ids,
+                          torch::stable::Tensor num_tokens_post_padded,
+                          int64_t top_k, int64_t block_size_m,
+                          bool mul_topk_weight, int64_t output_topk,
+                          const std::optional<torch::stable::Tensor>& bias);
+
 void moe_gptq_gemm_rdna3(
     torch::stable::Tensor a, torch::stable::Tensor c,
     torch::stable::Tensor b_q_weight, torch::stable::Tensor b_scales,
