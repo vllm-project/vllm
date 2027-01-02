@@ -94,7 +94,12 @@ def _make_runner(
     return SimpleNamespace(
         num_speculative_steps=num_spec_steps,
         speculative_config=(
-            SimpleNamespace(max_num_new_slots_for_drafting=0)
+            SimpleNamespace(
+                max_num_new_slots_for_drafting=0,
+                speculator_config=SimpleNamespace(
+                    max_num_draft_seqs=lambda max_num_batched_tokens: None
+                ),
+            )
             if num_spec_steps
             else None
         ),

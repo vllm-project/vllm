@@ -320,6 +320,17 @@ def run_mixed_prefill_decode_warmup(
             cdiv(num_tokens - decode_scheduled_tokens, max_prefill_len),
             max_prefill_reqs,
         )
+        if num_spec_steps and model_runner.speculative_config is not None:
+            draft_seq_cap = (
+                model_runner.speculative_config.speculator_config.max_num_draft_seqs(
+                    model_runner.max_num_tokens
+                )
+            )
+            if draft_seq_cap is not None:
+                num_prefill_reqs = min(
+                    num_prefill_reqs,
+                    draft_seq_cap - num_decode_reqs,
+                )
     num_warmup_reqs = num_decode_reqs + num_prefill_reqs
     num_tokens = min(
         num_tokens, decode_scheduled_tokens + num_prefill_reqs * max_prefill_len
