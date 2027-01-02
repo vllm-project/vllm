@@ -386,7 +386,9 @@ class InternLM2ForCausalLM(nn.Module, SupportsPP, SupportsLoRA, SupportsQuant):
         return loader.load_weights(weights)
 
 
-@default_pooling_type(tok_pooling_type="ALL")
+@default_pooling_type(
+    tok_pooling_type="ALL", supported_pooling_tasks=("token_classify",)
+)
 class InternLM2ForRewardModel(InternLM2ForCausalLM):
     is_pooling_model = True
 
