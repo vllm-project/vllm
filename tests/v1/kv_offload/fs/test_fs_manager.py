@@ -356,7 +356,7 @@ def test_all_ranks_lookup_answers_each_key_alone(tmp_path):
     only_r1, only_r0, both = _key(1), _key(2), _key(3)
     for mapper, key in [(r1, only_r1), (r0, only_r0), (r0, both), (r1, both)]:
         _write_file(mapper, key)
-    lookup = FsAsyncLookupManager(r0, tier_type="fs", all_ranks=True)
+    lookup = FsAsyncLookupManager(r0, tier_type="fs", ranks=tuple(r0.ranks))
     try:
         keys = [only_r1, only_r0, both]
         assert list(lookup.batch_lookup(keys)) == [False, False, True]

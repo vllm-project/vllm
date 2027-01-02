@@ -119,3 +119,6 @@ FSWorkerFactory.register_backend(
 FSWorkerFactory.register_backend(
     "hipfile", "vllm.v1.kv_offload.fs.hipfile.worker", "HipFileOffloadingWorker"
 )
+FSWorkerFactory.register_backend(
+    "posix", "vllm.v1.kv_offload.fs.posix_worker", "PosixFSOffloadingWorker"
+)

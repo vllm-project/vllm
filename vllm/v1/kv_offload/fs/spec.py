@@ -31,8 +31,8 @@ from vllm.v1.kv_offload.fs.manager import DEFAULT_INDEX_SIZE, FSOffloadingManage
 
 
 class FSOffloadingSpec(OffloadingSpec):
-    """Offloads KV directly between device memory and files, with the worker
-    backend picked by the fs_backend key (see FSWorkerFactory)."""
+    """Offloads KV between device memory and files without the CPU primary
+    tier, with the worker backend picked by fs_backend (see FSWorkerFactory)."""
 
     STORE_TRIGGERS_ALLOWED = (
         StoreTrigger.ON_COMPUTE,
@@ -41,6 +41,7 @@ class FSOffloadingSpec(OffloadingSpec):
     extra_config_keys = OffloadingSpec.extra_config_keys | {
         "root_dir",
         "fs_index_size",
+        "fs_local_per_rank",
         "enable_kv_events",
         "locality",
     }
@@ -90,6 +91,9 @@ class FSOffloadingSpec(OffloadingSpec):
         self.enable_kv_events = get_bool_option(
             self.extra_config, "enable_kv_events", False
         )
+        self.local_per_rank = get_bool_option(
+            self.extra_config, "fs_local_per_rank", False
+        )
         # Same naming as the FS secondary tier, so direct FS can read its files
         # (with one rank, or KV replicated across ranks).
         self.file_mapper = FileMapper.from_offloading_spec(
@@ -109,6 +113,11 @@ class FSOffloadingSpec(OffloadingSpec):
         self, offloading_parent: OffloadingParent | None
     ) -> OffloadingManager:
         if self._manager is None:
+            lookup_ranks = (
+                (self.file_mapper.rank,)
+                if self.local_per_rank
+                else tuple(self.file_mapper.ranks)
+            )
             self._manager = FSOffloadingManager(
                 file_mapper=self.file_mapper,
                 index_size=self.index_size,
@@ -118,6 +127,7 @@ class FSOffloadingSpec(OffloadingSpec):
                     "FSOffloadingSpec",
                 ),
                 locality=self.locality,
+                lookup_ranks=lookup_ranks,
             )
         return self._manager
 

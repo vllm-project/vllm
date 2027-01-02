@@ -48,7 +48,7 @@ DEFAULT_DIRECT_IO_THREADS = 32
 
 
 def get_max_io_threads(extra_config: Mapping[str, Any], key: str) -> int:
-    """Read a direct-I/O backend's thread pool size, a positive integer."""
+    """Read an FS backend's thread pool size, a positive integer."""
     max_io_threads = extra_config.get(key, DEFAULT_DIRECT_IO_THREADS)
     # bool is an int subclass, so compare the exact type.
     if type(max_io_threads) is not int:
@@ -316,7 +316,7 @@ class FSOffloadingWorker(OffloadingWorker):
 class ThreadPoolFSWorker(FSOffloadingWorker):
     """FSOffloadingWorker that dispatches per-file I/O to a thread pool.
 
-    Subclasses implement write_block / read_block for the actual I/O. Files
+    Subclasses implement _write_file / read_block for the actual I/O. Files
     must follow the FileOp sizes and offsets: after a failed read, a file that
     ends before the last byte its ops need is removed.
     """
@@ -345,12 +345,41 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
         self._pool = ThreadPoolExecutor(max_workers=max_io_threads, initializer=_init)
 
     @abstractmethod
-    def write_block(self, file_path: str, ops: list[FileOp]) -> int:
-        """Return the bytes written, or zero if the file was skipped."""
+    def _write_file(self, tmp_path: str, ops: list[FileOp]) -> None:
+        """Create tmp_path exclusively and write ops to stable storage."""
 
     @abstractmethod
     def read_block(self, file_path: str, ops: list[FileOp]) -> None:
         """Read file data into device memory."""
+
+    def write_block(self, file_path: str, ops: list[FileOp]) -> int:
+        """Write to a temp file, then atomically rename it into place, so
+        readers never see a partially written file."""
+        # File names are content hashes: an existing file holds this block.
+        if os.path.exists(file_path):
+            return 0
+        os.makedirs(os.path.dirname(file_path), exist_ok=True)
+        tmp_path = f"{file_path}_{uuid.uuid4().hex}.tmp"
+        try:
+            self._write_file(tmp_path, ops)
+            try:
+                os.replace(tmp_path, file_path)
+            except FileExistsError:
+                # Some shared filesystems fail the rename with EEXIST instead
+                # of replacing; another writer already published this block.
+                with contextlib.suppress(OSError):
+                    os.remove(tmp_path)
+        except Exception:
+            try:
+                os.remove(tmp_path)
+            except FileNotFoundError:
+                pass
+            except OSError as cleanup_exc:
+                logger.warning(
+                    "Failed to remove temp file %s: %s", tmp_path, cleanup_exc
+                )
+            raise
+        return sum(op.size_bytes for op in ops)
 
     def _load_block(self, file_path: str, ops: list[FileOp]) -> int:
         try:
@@ -489,7 +518,7 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
         finally:
             os.close(fd)
 
-    def _write(self, path: str, ops: list[FileOp]) -> None:
+    def _write_file(self, path: str, ops: list[FileOp]) -> None:
         with self._open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY) as handle:
             for op in ops:
                 ret = self.write_op(handle, op)
@@ -515,7 +544,7 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
         path = os.path.join(root_dir, f".direct_io_probe_{uuid.uuid4().hex}.tmp")
         with torch.accelerator.device_index(device.index):
             try:
-                self._write(path, ops)
+                self._write_file(path, ops)
                 self.read_block(path, ops)
             except Exception as e:
                 raise RuntimeError(
@@ -527,35 +556,6 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
                 with contextlib.suppress(FileNotFoundError):
                     os.remove(path)
         logger.info("%s: direct path verified (compat disabled)", self.api_name)
-
-    def write_block(self, file_path: str, ops: list[FileOp]) -> int:
-        """Write to a temp file, then atomically rename it into place, so
-        readers never see a partially written file."""
-        # File names are content hashes: an existing file holds this block.
-        if os.path.exists(file_path):
-            return 0
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
-        tmp_path = f"{file_path}_{uuid.uuid4().hex}.tmp"
-        try:
-            self._write(tmp_path, ops)
-            try:
-                os.replace(tmp_path, file_path)
-            except FileExistsError:
-                # Some shared filesystems fail the rename with EEXIST instead
-                # of replacing; another writer already published this block.
-                with contextlib.suppress(OSError):
-                    os.remove(tmp_path)
-        except Exception:
-            try:
-                os.remove(tmp_path)
-            except FileNotFoundError:
-                pass
-            except OSError as cleanup_exc:
-                logger.warning(
-                    "Failed to remove temp file %s: %s", tmp_path, cleanup_exc
-                )
-            raise
-        return sum(op.size_bytes for op in ops)
 
     def read_block(self, file_path: str, ops: list[FileOp]) -> None:
         with self._open(file_path, os.O_RDONLY) as handle:

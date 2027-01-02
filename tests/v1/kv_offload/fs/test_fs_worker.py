@@ -225,15 +225,10 @@ class PosixFSWorker(ThreadPoolFSWorker):
         )
         self.before_read: Callable[[], None] = lambda: None
 
-    def write_block(self, file_path: str, ops: list[FileOp]) -> int:
-        try:
-            with open(file_path, "xb") as f:
-                return sum(
-                    os.pwrite(f.fileno(), bytes(op.size_bytes), op.file_offset)
-                    for op in ops
-                )
-        except FileExistsError:
-            return 0
+    def _write_file(self, tmp_path: str, ops: list[FileOp]) -> None:
+        with open(tmp_path, "xb") as f:
+            for op in ops:
+                os.pwrite(f.fileno(), bytes(op.size_bytes), op.file_offset)
 
     def read_block(self, file_path: str, ops: list[FileOp]) -> None:
         with open(file_path, "rb") as f:
@@ -342,6 +337,9 @@ def test_transfer_time_spans_overlapping_files(monkeypatch, is_store):
                 assert release_first.wait(timeout=10)
             else:
                 clock.perf_counter.return_value = 5.0
+
+        def _write_file(self, tmp_path, ops):
+            pass
 
         def write_block(self, file_path, ops):
             self.read_block(file_path, ops)
