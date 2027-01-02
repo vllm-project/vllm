@@ -258,6 +258,7 @@ class HummingLinearForward:
     hadamard_block_size: int
     quant_key: QuantKey | None
     scale_layout: ScaleLayout | None
+    output_size: int
 
     def input_quant_key(self) -> QuantKey | None:
         return self.quant_key
@@ -275,6 +276,12 @@ class HummingLinearForward:
         from vllm.utils.humming import InputQuantizationMode as Mode
         from vllm.utils.humming import dtypes as hd
 
+        # Humming stores outputs in vectors of 8 columns: also compute its zero
+        # padded output channels up to a multiple of 8. `__call__` drops them.
+        output_size = layer_config.shape_n - layer_config.pad_shape_n
+        if layer_config.pad_shape_n % 8:
+            pad_shape_n = layer_config.pad_shape_n // 8 * 8
+            layer_config = replace(layer_config, pad_shape_n=pad_shape_n)
         mode = layer_config.input_quant_mode
         tensors = {
             name: get_live_param(layer, name)
@@ -338,6 +345,7 @@ class HummingLinearForward:
             hadamard_block_size=hadamard_block_size,
             quant_key=quant_key,
             scale_layout=scale_layout,
+            output_size=output_size,
         )
         expose_input_quant_key(layer, fwd)
         # Read by maybe_humming_act_quant to quantize this layer's input early.
@@ -379,4 +387,6 @@ class HummingLinearForward:
             compute_config=self.compute_config,
             **self.tensors,
         )
-        return output.view(*orig_shape[:-1], output.size(-1))
+        if output.size(-1) != self.output_size:
+            output = output[:, : self.output_size].contiguous()
+        return output.view(*orig_shape[:-1], self.output_size)
