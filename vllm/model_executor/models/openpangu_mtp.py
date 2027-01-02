@@ -144,6 +144,9 @@ class OpenPanguMTP(nn.Module):
                 return layer_idx
         return None
 
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return self.get_spec_layer(name) is None
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         stacked_params_mapping = [
             ("gate_up_proj", "gate_proj", 0),

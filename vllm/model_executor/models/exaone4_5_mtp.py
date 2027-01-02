@@ -170,17 +170,14 @@ class Exaone4_5_MTP(ExaoneMoeMTP, SupportsMultiModal):
         return inputs_embeds
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        shared_weight_names = ["embed_tokens", "lm_head"]
-
         def remap_weight_names(weights):
             for name, weight in weights:
+                if self.is_unused_checkpoint_weight(name):
+                    continue
                 if name.startswith("mtp."):
                     name = name.replace("mtp.", "model.")
-                elif any(key in name for key in shared_weight_names):
-                    if "embed_tokens" in name:
-                        name = name.replace("language_model.", "")
-                else:
-                    continue
+                elif "embed_tokens" in name:
+                    name = name.replace("language_model.", "")
                 yield name, weight
 
         loader = AutoWeightsLoader(self)

@@ -194,6 +194,12 @@ class Step3p5MTP(nn.Module):
     ) -> torch.Tensor | None:
         return self.model.compute_logits(hidden_states, spec_step_idx)
 
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return (
+            get_spec_layer_idx_from_weight_name(self.config, name) is None
+            and "embed_tokens" not in name
+        )
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
@@ -214,9 +220,9 @@ class Step3p5MTP(nn.Module):
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
                 continue
-            spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
-            if "embed_tokens" not in name and spec_layer is None:
+            if self.is_unused_checkpoint_weight(name):
                 continue
+            spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
             name = self._rewrite_spec_layer_name(spec_layer, name)
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 # Skip non-stacked layers and experts (experts handled below).

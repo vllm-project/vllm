@@ -29,7 +29,7 @@ from vllm.model_executor.models.bailing_moe_linear import (
 )
 from vllm.sequence import IntermediateTensors
 
-from .utils import maybe_prefix
+from .utils import get_spec_layer_idx_from_weight_name, maybe_prefix
 
 
 def _get_draft_hf_config(vllm_config: VllmConfig) -> PreTrainedConfig:
@@ -244,6 +244,12 @@ class BailingMoeV25MTPModel(nn.Module):
             num_redundant_experts=0,
         )
 
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return (
+            name not in ("model.word_embeddings.weight", "lm_head.weight")
+            and get_spec_layer_idx_from_weight_name(self.config, name) is None
+        )
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         stacked_params_mapping = [
             (".fused_qkv_a_proj", ".q_a_proj", 0),
@@ -286,18 +292,6 @@ class BailingMoeV25MTPModel(nn.Module):
             loaded_params.add(name)
             return True
 
-        def get_spec_layer_idx(name: str) -> int | None:
-            if not name.startswith("model.layers."):
-                return None
-            try:
-                layer_idx = int(name.split("model.layers.", 1)[1].split(".", 1)[0])
-            except (IndexError, ValueError):
-                return None
-            mtp_idx = layer_idx - self.config.num_hidden_layers
-            if 0 <= mtp_idx < self.config.num_nextn_predict_layers:
-                return layer_idx
-            return None
-
         def normalize_name(name: str) -> str:
             name = name.replace(".attention.dense", ".self_attn.o_proj")
             name = name.replace(".attention.", ".self_attn.")
@@ -325,8 +319,7 @@ class BailingMoeV25MTPModel(nn.Module):
                 load_lm_head(loaded_weight)
                 continue
 
-            spec_layer = get_spec_layer_idx(name)
-            if spec_layer is None:
+            if get_spec_layer_idx_from_weight_name(self.config, name) is None:
                 continue
             name = normalize_name(name)
 
