@@ -19,6 +19,7 @@ from typing_extensions import runtime_checkable
 
 from vllm.config import CacheConfig, VllmConfig, get_layers_from_vllm_config
 from vllm.config.cache import _layout_from_name
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv
@@ -1145,6 +1146,13 @@ def create_fast_prefill_custom_backend(
     return attn_backend
 
 
+@functools.cache
+def causal_conv1d_block_ms() -> tuple[int, ...]:
+    """BLOCK_M values `causal_conv1d_fn` may launch with on this device."""
+    is_sm103 = current_platform.is_cuda() and current_platform.is_device_capability(103)
+    return (8, 32) if is_sm103 else (8,)
+
+
 def compute_causal_conv1d_metadata(
     query_start_loc_p_cpu: torch.Tensor, *, device: torch.device
 ) -> tuple[dict[int, dict[str, Any]], torch.Tensor, torch.Tensor]:
@@ -1152,9 +1160,7 @@ def compute_causal_conv1d_metadata(
     assert query_start_loc_p_cpu.device.type == "cpu"
     seqlens = query_start_loc_p_cpu.diff()
     nums_dict: dict[int, dict[str, Any]] = {}
-    batch_ptr = None
-    token_chunk_offset_ptr = None
-    for BLOCK_M in [8]:  # cover all BLOCK_M values
+    for BLOCK_M in causal_conv1d_block_ms():
         nums = -(-seqlens // BLOCK_M)
         nums_dict[BLOCK_M] = {}
         nums_dict[BLOCK_M]["nums"] = nums
@@ -1170,28 +1176,23 @@ def compute_causal_conv1d_metadata(
         offsetlist = torch.tensor(offsetlist, dtype=torch.int32, pin_memory=PIN_MEMORY)
         nums_dict[BLOCK_M]["offsetlist"] = offsetlist
 
-        if batch_ptr is None:
-            # Update default value after class definition
-            batch_ptr = torch.full(
-                (MAX_NUM_PROGRAMS,), PAD_SLOT_ID, dtype=torch.int32, device=device
-            )
-            token_chunk_offset_ptr = torch.full(
-                (MAX_NUM_PROGRAMS,), PAD_SLOT_ID, dtype=torch.int32, device=device
-            )
-        else:
-            if batch_ptr.nelement() < MAX_NUM_PROGRAMS:
-                batch_ptr.resize_(MAX_NUM_PROGRAMS).fill_(PAD_SLOT_ID)
-                assert token_chunk_offset_ptr is not None
-                token_chunk_offset_ptr.resize_(MAX_NUM_PROGRAMS).fill_(PAD_SLOT_ID)
+        # Per-BLOCK_M device buffers so BLOCK_M=32 does not overwrite BLOCK_M=8.
+        bm_batch_ptr = torch.full(
+            (MAX_NUM_PROGRAMS,), PAD_SLOT_ID, dtype=torch.int32, device=device
+        )
+        bm_token_chunk_offset_ptr = torch.full(
+            (MAX_NUM_PROGRAMS,), PAD_SLOT_ID, dtype=torch.int32, device=device
+        )
+        bm_batch_ptr[0:mlist_len].copy_(mlist, non_blocking=True)
+        bm_token_chunk_offset_ptr[0:mlist_len].copy_(offsetlist, non_blocking=True)
+        nums_dict[BLOCK_M]["batch_ptr"] = bm_batch_ptr
+        nums_dict[BLOCK_M]["token_chunk_offset_ptr"] = bm_token_chunk_offset_ptr
 
-        assert batch_ptr is not None
-        batch_ptr[0:mlist_len].copy_(mlist, non_blocking=True)
-        assert token_chunk_offset_ptr is not None
-        token_chunk_offset_ptr[0:mlist_len].copy_(offsetlist, non_blocking=True)
-        nums_dict[BLOCK_M]["batch_ptr"] = batch_ptr
-        nums_dict[BLOCK_M]["token_chunk_offset_ptr"] = token_chunk_offset_ptr
-
-    return nums_dict, batch_ptr, token_chunk_offset_ptr
+    return (
+        nums_dict,
+        nums_dict[8]["batch_ptr"],
+        nums_dict[8]["token_chunk_offset_ptr"],
+    )
 
 
 def get_dcp_local_seq_lens(
