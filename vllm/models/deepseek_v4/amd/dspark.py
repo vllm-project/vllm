@@ -472,6 +472,9 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
     def process_weights_after_loading(self) -> None:
         finalize_mega_moe_weights(self)
 
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return self._remap_dspark_name(name) is None
+
     def _remap_dspark_name(self, name: str) -> str | None:
         """Map a checkpoint `mtp.{i}.*` name to this model's parameter path.
 
