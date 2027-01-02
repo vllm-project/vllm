@@ -486,3 +486,16 @@ class MixtralForCausalLM(nn.Module, SupportsLoRA, SupportsPP, MixtureOfExperts):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights)
+
+    def get_runai_ep_weight_mapper(self) -> WeightsMapper | None:
+        """Map raw expert names as the nested model's weight loader does."""
+        quant = self.quant_config
+        # The default quantization mappers only affect auxiliary tensors.
+        if quant is not None and (
+            quant.get_checkpoint_weight_mapper
+            is not QuantizationConfig.get_checkpoint_weight_mapper
+            or quant.get_cache_scale_mapper
+            is not QuantizationConfig.get_cache_scale_mapper
+        ):
+            return None
+        return self.model.hf_to_vllm_mapper
