@@ -50,6 +50,8 @@ For two-tower vision encoders (e.g., DeepSeek-OCR's SAM + CLIP with dynamic tili
 | `MiniCPMV` | `MiniCPMV2.5` | ✅︎ | ❌︎ | ❌︎ |
 | `MiniCPMV` | `MiniCPMV2.6`, `MiniCPMV4.0` | ✅︎ | ✅︎ | ❌︎ |
 
+For Qwen3-VL, `--mm-encoder-attn-backend TORCH_SDPA` keeps image and video encoding eager even when encoder CUDA graphs are enabled.
+
 Audio encoders use the same manager and protocol:
 
 | Architecture | Models | Graph scope | Attention backends |

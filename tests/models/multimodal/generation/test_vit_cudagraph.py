@@ -370,6 +370,16 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
         needs_video_metadata=True,
         marks=[pytest.mark.core_model],
     ),
+    "qwen3_vl_sdpa": VitCudagraphTestConfig(
+        model="Qwen/Qwen3-VL-2B-Instruct",
+        modalities=["image"],
+        image_prompt=qwen_vl_chat_template(
+            "<|vision_start|><|image_pad|><|vision_end|>What is in this image?"
+        ),
+        max_tokens=8,
+        vllm_runner_kwargs={"mm_encoder_attn_backend": "TORCH_SDPA"},
+        marks=[pytest.mark.core_model],
+    ),
     "qwen3_5": VitCudagraphTestConfig(
         model="Qwen/Qwen3.5-0.8B",
         image_prompt=qwen_vl_chat_template(
