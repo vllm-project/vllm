@@ -1601,6 +1601,12 @@ def wait_for_engine_startup(
                 parallel_config.eplb_config.num_redundant_experts = (
                     num_redundant_experts
                 )
+                if (
+                    envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH
+                    and parallel_config.enable_elastic_ep
+                    and parallel_config.data_parallel_external_lb
+                ):
+                    parallel_config._external_elastic_ep_handshaked = True
             elastic_ep_max_dp_size = msg.get("elastic_ep_max_dp_size")
             if elastic_ep_max_dp_size is not None and local:
                 parallel_config.elastic_ep_max_dp_size = elastic_ep_max_dp_size
