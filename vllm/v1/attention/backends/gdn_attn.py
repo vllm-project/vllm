@@ -22,7 +22,10 @@ from vllm.model_executor.layers.mamba.checkpoint import (
 from vllm.model_executor.layers.mamba.kda_checkpoint import (
     FLASHINFER_KDA_CHECKPOINT_ALIGNMENT,
 )
-from vllm.model_executor.layers.mamba.ops.replayssm import ReplayDecodePlan
+from vllm.model_executor.layers.mamba.ops.replayssm import (
+    ReplayDecodePlan,
+    get_replayssm_align_block_size,
+)
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
@@ -188,6 +191,10 @@ class GDNAttentionMetadata:
     is_spec_prefix_contiguous: bool = False
 
     replay_decode_plan: ReplayDecodePlan | None = None
+    # ReplaySSM standard decode: the prefill rows that resume their own ring,
+    # and the ring rows each folds in (filled by the group's planner layer).
+    prefill_continues_ring: torch.Tensor | None = None
+    prefill_ring_len: torch.Tensor | None = None
 
     # Pre-computed FLA chunk metadata (avoids GPU->CPU sync in prepare_chunk_indices)
     chunk_indices: torch.Tensor | None = None
@@ -359,6 +366,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             self.decode_is_flush_d: torch.Tensor = torch.zeros(
                 (replayssm_max_bs,), dtype=torch.int8, device=device
             )
+        self.replayssm_folds_prefill_rings = (
+            self.use_replayssm and not vllm_config.use_replayssm_trackers
+        )
 
     @staticmethod
     def _check_chunk_metadata_override(
@@ -735,6 +745,31 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         else:
             has_initial_state = None
 
+        prefill_continues_ring = prefill_ring_len = None
+        if self.replayssm_folds_prefill_rings and num_prefills > 0:
+            # Exact for prefill rows: decide on the CPU, so that steps whose
+            # prefills resume no ring launch nothing.
+            assert m.seq_lens_cpu_upper_bound is not None
+            rows = slice(num_decodes, num_decodes + num_prefills)
+            num_computed = m.seq_lens_cpu_upper_bound[rows] - query_lens_cpu[rows]
+            continues_ring = num_computed > 0
+            cache_config = self.vllm_config.cache_config
+            if cache_config.enable_prefix_caching:
+                # The ring restarts at every alignment unit, where a prefix-cache
+                # hit lands: the checkpoint is exact, and the page's cursor may
+                # be another request's.
+                align = get_replayssm_align_block_size(
+                    cache_config, self.kv_cache_spec.block_size
+                )
+                continues_ring &= num_computed % align != 0
+            if continues_ring.any():
+                prefill_continues_ring = async_tensor_h2d(
+                    continues_ring, device=query_start_loc.device
+                )
+                prefill_ring_len = torch.empty_like(
+                    prefill_continues_ring, dtype=torch.int32
+                )
+
         checkpoint: MambaPrefillCheckpointMetadata | None = None
         aiter_checkpoint_chunk_indices: torch.Tensor | None = None
         if num_prefills > 0:
@@ -904,6 +939,8 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             uniform_spec_sequence_length=uniform_spec_sequence_length,
             is_spec_prefix_contiguous=is_spec_prefix_contiguous,
             replay_decode_plan=replay_decode_plan,
+            prefill_continues_ring=prefill_continues_ring,
+            prefill_ring_len=prefill_ring_len,
             nums_dict=nums_dict,
             non_spec_query_lens_cpu=non_spec_query_lens_host,
             batch_ptr=batch_ptr,

@@ -398,11 +398,13 @@ def _warm_replayssm_decode_kernel(
 ) -> None:
     """Compile the ReplaySSM decode kernel for every launch config the request
     count can select, with both `mixed_qkv` layouts serving passes: the packed
-    QKVZ view (pure decode) and the contiguous slice (mixed batches)."""
+    QKVZ view (pure decode) and the contiguous slice (mixed batches). Standard
+    decode also folds rings before resumed prefills."""
     from vllm.model_executor.layers.mamba.ops.replayssm_config import (
         get_replayssm_config,
     )
     from vllm.third_party.flash_linear_attention.ops import (
+        fold_gated_delta_rule_replayssm_ring,
         fused_recurrent_gated_delta_rule_replayssm,
     )
 
@@ -453,6 +455,11 @@ def _warm_replayssm_decode_kernel(
                 is_flush=torch.zeros(num_reqs, dtype=torch.int8, device=device),
                 use_qk_l2norm_in_kernel=True,
             )
+    if config.replayssm_verify is None:
+        # The fold broadcasts one token: one row and several differ in stride.
+        for num_rows in (1, 2):
+            empty = torch.zeros(num_rows, dtype=torch.int32, device=device)
+            fold_gated_delta_rule_replayssm_ring(*config.replayssm_cache, empty, empty)
 
 
 def _warm_gdn_replayssm_verify_kernel(

@@ -271,7 +271,7 @@ steps:
     - >-
       VLLM_TEST_REQUIRE_REPLAYSSM=1 VLLM_TEST_REPLAYSSM_NUM_GPUS=1
       pytest -v -s tests/v1/e2e/test_replayssm_decode.py
-      -k "matches_baseline and not prefix_cache and not tp2"
+      -k "(matches_baseline and not prefix_cache and not tp2) or streaming_input"
     - >-
       VLLM_TEST_REQUIRE_REPLAYSSM=1 VLLM_TEST_REPLAYSSM_NUM_GPUS=1 pytest -v
       tests/kernels/mamba/test_ssu_dispatch.py::test_replayssm_materializes_only_accepted_boundary_with_compacted_rows
@@ -297,7 +297,7 @@ steps:
       commands:
       - >-
         pytest -v -s tests/v1/e2e/test_replayssm_decode.py
-        -k "matches_baseline and not prefix_cache and not tp2"
+        -k "(matches_baseline and not prefix_cache and not tp2) or streaming_input"
 
 - label: ":nvidia: (H100) ReplaySSM E2E TP2"
   device: h100
@@ -401,7 +401,7 @@ steps:
       VLLM_TEST_REQUIRE_REPLAYSSM=1 VLLM_TEST_REPLAYSSM_NUM_GPUS=1
       pytest -v -s tests/v1/e2e/test_replayssm_decode.py
       -m "not distributed"
-      -k "not ((matches_baseline and not prefix_cache and not tp2) or decode_matches_baseline_tp2)"
+      -k "not ((matches_baseline and not prefix_cache and not tp2) or decode_matches_baseline_tp2 or streaming_input)"
   mirror:
     amd:
       automatic_shard: true
@@ -419,7 +419,7 @@ steps:
       - >-
         pytest -v -s tests/v1/e2e/test_replayssm_decode.py
         -m "not distributed"
-        -k "not ((matches_baseline and not prefix_cache and not tp2) or decode_matches_baseline_tp2)"
+        -k "not ((matches_baseline and not prefix_cache and not tp2) or decode_matches_baseline_tp2 or streaming_input)"
 
 - label: ":nvidia: (H100) [Nightly] ReplaySSM E2E Prefix Cache and MTP (TP2)"
   device: h100
