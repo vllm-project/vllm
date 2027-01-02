@@ -26,6 +26,9 @@ from vllm.v1.metrics.reader import Counter
 
 MODEL = "Qwen/Qwen2-VL-2B-Instruct"
 EC_CPU_BYTES = 500 << 20  # 500 MiB
+# Qwen2-VL uses 14 px patches and merges 2 x 2 patches per visual token.
+ENCODER_CACHE_SIZE = 2048
+PIXELS_PER_TOKEN = 28**2
 
 
 def _build_image_prompt(image):
@@ -60,6 +63,24 @@ def _wait_for_ec_ready(llm: LLM) -> None:
     llm.generate("hi", SamplingParams(max_tokens=1), use_tqdm=False)
 
 
+def _evict_from_gpu(llm: LLM, size: tuple[int, int]) -> None:
+    # reset_encoder_cache() invalidates both tiers. Two stop-sign-sized
+    # images exceed the GPU budget, so a different image evicts the first.
+    image = Image.new("RGB", size, "green")
+    llm.generate(
+        [_build_image_prompt(image)],
+        SamplingParams(max_tokens=1, temperature=0),
+        use_tqdm=False,
+    )
+    _wait_for_ec_ready(llm)
+
+
+def _load_bytes(llm: LLM) -> int:
+    [loaded] = [m for m in llm.get_metrics() if m.name == "vllm:ec_cpu_load_bytes"]
+    assert isinstance(loaded, Counter)
+    return loaded.value
+
+
 def _latency_test(llm: LLM) -> None:
     """Verify EC CPU cache hit is faster than cold encoder computation."""
     if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
@@ -89,14 +110,16 @@ def _latency_test(llm: LLM) -> None:
         # Ensure EC entry is marked ready.
         _wait_for_ec_ready(llm)
 
-        # Clear GPU encoder cache but keep EC CPU cache intact.
-        llm.llm_engine.reset_encoder_cache()
+        _evict_from_gpu(llm, image.size)
+        before = _load_bytes(llm)
 
         # EC hit: scheduler loads from CPU mmap instead of re-encoding.
         start_time = time.time()
         llm.generate([prompt], sampling_params, use_tqdm=False)
         ec_hit_time = time.time() - start_time
         total_ec_hit_time += ec_hit_time
+        _wait_for_ec_ready(llm)
+        assert _load_bytes(llm) > before
 
         if ec_hit_time < cold_time:
             num_times_ec_better_than_cold += 1
@@ -125,13 +148,15 @@ def _accuracy_test(llm: LLM) -> None:
     # Ensure EC entry is marked ready.
     _wait_for_ec_ready(llm)
 
-    # Clear GPU encoder cache so subsequent runs go through EC CPU path.
-    llm.llm_engine.reset_encoder_cache()
+    _evict_from_gpu(llm, image.size)
+    before = _load_bytes(llm)
 
     # Generate multiple times from EC cache and check correctness.
     test_count = 20
     results = llm.generate([prompt] * test_count, sampling_params, use_tqdm=False)
 
+    _wait_for_ec_ready(llm)
+    assert _load_bytes(llm) > before
     success_count = sum(1 for r in results if r.outputs[0].text == baseline_text)
     assert success_count >= 0.5 * test_count, (
         f"Only {success_count}/{test_count} outputs matched baseline "
@@ -154,6 +179,16 @@ def test_ec_cpu_offloading() -> None:
     llm = LLM(
         model=MODEL,
         max_model_len=2048,
+        enable_prefix_caching=False,
+        disable_log_stats=False,
+        limit_mm_per_prompt={"image": 1, "video": 0},
+        encoder_cache_size=ENCODER_CACHE_SIZE,
+        mm_processor_kwargs={
+            "size": {
+                "shortest_edge": 4 * PIXELS_PER_TOKEN,
+                "longest_edge": ENCODER_CACHE_SIZE * PIXELS_PER_TOKEN,
+            },
+        },
         gpu_memory_utilization=0.5,
         enforce_eager=True,
         ec_transfer_config=ec_transfer_config,
