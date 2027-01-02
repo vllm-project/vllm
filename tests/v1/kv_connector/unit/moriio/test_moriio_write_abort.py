@@ -32,6 +32,7 @@ from vllm.v1.request import RequestStatus
 
 from ..utils import create_model_runner_output, create_request, create_scheduler
 from .test_moriio_connector import _setup_kv_transfer_request, create_vllm_config
+from .test_moriio_unmap import _moriio_scheduler
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
 
@@ -294,6 +295,53 @@ def test_abort_before_alloc_uses_configured_peer_pods(allocated, missing_peer_fi
     assert manager.get_num_free_blocks() == free_before
     assert _acks(h) == []  # The one source ACK was consumed.
     assert h.worker.get_finished() == (set(), set())
+
+
+@pytest.mark.parametrize(
+    ("write", "decode_tp_size", "answered"),
+    [
+        (False, 2, True),
+        (True, 2, False),
+        # A write for another TP size has no submission gate to consult.
+        (True, 1, False),
+    ],
+)
+def test_decode_cancel_is_answered_unless_a_write_started(
+    write, decode_tp_size, answered, monkeypatch
+):
+    """The prefill engine has no request, as when it was cancelled earlier."""
+    scheduler = create_scheduler(create_vllm_config(role="kv_consumer"))
+    decode = _moriio_scheduler(scheduler)
+    sent, answers = [], []
+    paths = {
+        "tcp://127.0.0.2:7000": SimpleNamespace(send=lambda msg: None),
+        "tcp://127.0.0.2:7001": SimpleNamespace(send=sent.append),
+    }
+    vars(decode).update(tp_size=2, dp_rank=1, paths=paths)
+    request = create_request(num_tokens=32, do_remote_prefill=True)
+    _setup_kv_transfer_request(request, "127.0.0.2", 7000, "transfer")
+    assert request.kv_transfer_params is not None
+    request.kv_transfer_params["remote_tp_size"] = 2
+    scheduler.add_request(request)
+    scheduler.schedule()
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    assert request.request_id in scheduler.requests
+    allocation, cancel = sent
+
+    h = _setup()
+    h.worker.world_size, h.worker.tp_rank = 2, 1
+    h.wrapper.writer = h.writer
+    h.wrapper.done_remote_allocate_req_dict.clear()
+    h.wrapper.send_notify = lambda tid, host, port, message_type: answers.append(
+        (tid, host, port, message_type)
+    )
+    monkeypatch.setattr(moriio_engine, "get_role", lambda: ROLE.PRODUCER)
+    h.wrapper._handle_message(allocation)
+    if write:
+        _run(h, replace(h.task, remote_tp_size=decode_tp_size))
+    h.wrapper._handle_message(cancel)
+    port = int(decode.side_notify_port) + 3  # DP rank 1, TP rank 1 of 2
+    assert answers == [("transfer", decode.host_ip, port, "write_failed")] * answered
 
 
 def test_unallocated_abort_without_peer_can_finish_locally():
