@@ -153,6 +153,37 @@ Request ids can't serve as the key: the router may forward the caller's
 A request without a ``transfer_id`` skips the KV transfer: P frees its
 blocks right away while D prefills locally.
 
+## Profiling the writer
+
+Run the benchmark as a module from the repository root so that
+`benchmarks/kernels` does not shadow the Hugging Face `kernels` package.
+Use two local GPUs with NIXL installed, one for prefill and one for decode.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 python -m benchmarks.benchmark_nixl_push \
+    --model Qwen/Qwen3-0.6B --concurrency 1 4 8 16 \
+    --input-len 128 --output-len 8 --iters 10
+```
+
+Each concurrency level starts with one warmup batch followed by `--iters`
+measured batches. Each batch finishes before the next starts. Prefix caching
+is disabled. The benchmark reports producer-side p50 and p95 in microseconds.
+
+| Output | Interval |
+| --- | --- |
+| `queue` | Time from calling the inbox's `put` to the return of `get_nowait`. |
+| `dequeue to submit` | Time until `_xfer_blocks` starts, including the request check under the transfer lock and any wait for `PUSH_REG`, a handshake or the KV ready event. |
+| `submit` | Time in `_xfer_blocks` setting up descriptors, preparing and posting the WRITE. |
+| `return to first poll` | Time from the return of `_xfer_blocks` to the start of the first status check. |
+| `first poll to DONE` | Time from that check to observing `DONE`, including any waits between polls. |
+| `observed completion` | Sum of the two intervals for each WRITE, before computing percentiles. |
+| `NIXL post` | NIXL's own post time within `submit`, if telemetry is available. |
+
+The transfer may finish before the first poll. A long `observed completion`
+can therefore reflect a delay in polling, even on a fast link.
+The benchmark also reports the share of total `dequeue to submit` time spent
+submitting other WRITEs. Use `--no-profile` for a throughput-only run.
+
 ## Wire format
 
 A push registration is sent as a NIXL notification:
