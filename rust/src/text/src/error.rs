@@ -165,6 +165,9 @@ impl Error {
                     ErrorKind::invalid_param(parameter)
                 }
                 LlmError::Unsupported { field } => ErrorKind::invalid_param(field),
+                LlmError::UntrustedRemotePrefillCachedTokens => {
+                    ErrorKind::invalid_param("kv_transfer_params")
+                }
                 LlmError::MmEmbedsExceedEncoderCache { .. }
                 | LlmError::InvalidMultimodalInput { .. }
                 | LlmError::RemoteInvalidRequest { .. } => ErrorKind::invalid_request(),
