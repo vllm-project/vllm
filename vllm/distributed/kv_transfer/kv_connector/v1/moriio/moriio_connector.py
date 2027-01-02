@@ -4570,6 +4570,13 @@ class MoRIIOConnectorWorker:
             default=None,
         )
 
+    @property
+    def _model_has_mamba(self) -> bool:
+        """Whether the model transfers recurrent state. `_has_mamba` is
+        whether this pipeline stage holds Mamba layers; every stage has all
+        the model's KV cache groups, so this is the same on every stage."""
+        return self._num_mamba_transfer_groups > 0
+
     def _write_tp_mapping(
         self, remote_tp_size: int | None, layer_name: str | None = None
     ) -> MoRIIOWriteTPMapping:
@@ -4590,16 +4597,21 @@ class MoRIIOConnectorWorker:
             remote_tp_size or self.world_size,
             1 if is_mla else self._layer_total_num_kv_heads(layer_name),
             is_mla,
-            self._has_mamba,
+            # Not `_has_mamba`: every pipeline stage must name the same writers
+            # of a decode rank, including stages without Mamba layers.
+            self._model_has_mamba,
         )
 
     def _validate_write_fan_in(self, peer_tp_size: int) -> None:
         """The MLA mapping has one producer per decode rank write. A GQA
         layer with more heads than decode ranks holds different heads on
-        those producers, and the others' would be dropped."""
+        those producers, and the others' would be dropped. With recurrent
+        state every producer writes, on every pipeline stage, and the per-layer
+        mapping gathers each one's heads."""
         if (
             not (self.is_producer and self.mode == MoRIIOMode.WRITE)
             or peer_tp_size >= self.world_size
+            or self._model_has_mamba
         ):
             return
         name, num_heads = self._widest_gqa_layer_in_mla or ("", 0)

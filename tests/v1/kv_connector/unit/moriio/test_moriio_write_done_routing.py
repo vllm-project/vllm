@@ -393,6 +393,7 @@ def test_write_blocks_for_req_forwards_routing_to_schedule_write():
     worker.world_size = 1
     worker.use_mla = False
     worker._has_mamba = False
+    worker._num_mamba_transfer_groups = 0
     worker.model_config = SimpleNamespace(get_total_num_kv_heads=lambda: 8)
     captured: dict[str, Any] = {}
 
@@ -422,6 +423,7 @@ def test_write_blocks_for_req_falls_back_when_multi_pod_hosts_empty():
     worker.world_size = 1
     worker.use_mla = False
     worker._has_mamba = False
+    worker._num_mamba_transfer_groups = 0
     worker.model_config = SimpleNamespace(get_total_num_kv_heads=lambda: 8)
     captured: dict[str, Any] = {}
 
@@ -450,6 +452,7 @@ def test_write_blocks_for_req_schedules_mla_write_fanout():
     worker.world_size = 2
     worker.use_mla = True
     worker._has_mamba = False
+    worker._num_mamba_transfer_groups = 0
     captured: dict[str, Any] = {}
 
     def _capture_schedule_write_blocks(**kwargs: Any) -> None:
@@ -486,6 +489,7 @@ def _fanout_save_worker(remote_agents: set[str]) -> _FanoutSaveWorker:
     worker.pp_size = 1
     worker.use_mla = True
     worker._has_mamba = False
+    worker._num_mamba_transfer_groups = 0
     worker.layer_to_spec = {}
     worker._transfer_layer_names = {"layer0"}
     worker._remote_agents = {engine_id: {"agent"} for engine_id in remote_agents}
@@ -781,6 +785,7 @@ def test_write_rejects_unmappable_tp_before_scheduling_any_layer(
 
     worker = MoRIIOConnectorWorker.__new__(MoRIIOConnectorWorker)
     worker._has_mamba = True
+    worker._num_mamba_transfer_groups = 1
     worker.use_mla = False
     worker.tp_rank = 0
     worker.world_size = 2
@@ -957,6 +962,7 @@ def write_producer(monkeypatch, producer_role):
         pp_size=1,
         use_mla=False,
         _has_mamba=False,
+        _num_mamba_transfer_groups=0,
         model_config=SimpleNamespace(get_total_num_kv_heads=lambda: 8),
         moriio_wrapper=wrapper,
         moriio_config=SimpleNamespace(transfer_timeout=30.0, defer_timeout=60.0),

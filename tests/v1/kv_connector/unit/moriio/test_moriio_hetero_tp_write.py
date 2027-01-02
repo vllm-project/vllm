@@ -10,6 +10,7 @@ and recurrent-state slot, nothing else is touched, every prefill rank frees
 its blocks, and a decode rank completes only after all its writers did.
 """
 
+import itertools
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
@@ -26,6 +27,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     ROLE,
     MoRIIOAgentMetadata,
     MoRIIOError,
+    MoRIIOMode,
     RemoteAllocInfo,
     WriteTask,
 )
@@ -120,6 +122,17 @@ MODELS = {
         [
             Layer("model.layers.0.self_attn.attn", "mla", "full"),
             Layer("model.layers.1.self_attn.attn", "full", "full", heads=4, draft=True),
+        ],
+    ),
+    # The same with recurrent state: every producer rank writes into its
+    # decode rank, so fan-in keeps all drafter heads.
+    "mla_hybrid_gqa_draft": (
+        1,
+        [
+            Layer("model.layers.0.self_attn.attn", "mla", "full"),
+            Layer("model.layers.1.linear_attn", "mamba", "mamba"),
+            Layer("model.layers.2.self_attn.attn", "mla", "full"),
+            Layer("model.layers.3.self_attn.attn", "full", "full", 4, draft=True),
         ],
     ),
     "draft_from_zero": (
@@ -296,16 +309,21 @@ class Rank:
     tp_size: int
     caches: dict[str, torch.Tensor]  # registered tensor per layer
     regions: list[torch.Tensor]  # registered byte regions, in session order
+    layer_regions: dict[str, list[torch.Tensor]]  # the regions of each layer
     worker: MoRIIOConnectorWorker
     wrapper: Any = None
     sent: list = field(default_factory=list)
 
 
-def _build_rank(model, tp_rank, tp_size, layout, hma, state, is_producer) -> Rank:
+def _build_rank(
+    model, tp_rank, tp_size, layout, hma, state, is_producer, stage=None, pp=(0, 1)
+) -> Rank:
+    """A rank holding the model's layers, or those of one pipeline `stage`
+    (rank, size) `pp`. Every stage has all the model's KV cache groups."""
     heads, layers = MODELS[model]
     groups = _groups(model, hma)
-    caches, regions, specs, meta_counts = {}, [], {}, {}
-    for layer in layers:
+    caches, layer_regions, specs, meta_counts = {}, {}, {}, {}
+    for layer in layers if stage is None else stage:
         layer_heads = len(_rank_heads(tp_rank, tp_size, _layer_heads(layer, heads)))
         spec = _spec(layer, layer_heads, tp_size)
         specs[layer.name] = spec
@@ -318,7 +336,7 @@ def _build_rank(model, tp_rank, tp_size, layout, hma, state, is_producer) -> Ran
                     c, s = _mamba_shard(state[layer.name][slot], tp_rank, tp_size)
                     conv[slot].view(-1).copy_(c)
                     ssm[slot].view(-1).copy_(s)
-            regions += [
+            layer_regions[layer.name] = [
                 MoRIIOConnectorWorker._contiguous_byte_alias(conv),
                 MoRIIOConnectorWorker._contiguous_byte_alias(ssm),
             ]
@@ -339,18 +357,19 @@ def _build_rank(model, tp_rank, tp_size, layout, hma, state, is_producer) -> Ran
                     else _rank_heads(tp_rank, tp_size, _layer_heads(layer, heads))
                 )
                 cache.copy_(_shard(layer, state[layer.name], held))
-            regions.append(buffer)
+            layer_regions[layer.name] = [buffer]
             meta_counts[layer.name] = 1
         caches[layer.name] = cache
 
     worker = MoRIIOConnectorWorker.__new__(MoRIIOConnectorWorker)
     worker.tp_rank = tp_rank
-    worker.pp_rank, worker.pp_size = 0, 1
+    worker.pp_rank, worker.pp_size = pp
     worker.dcp_size, worker.cp_kv_cache_interleave_size = 1, 1
     worker.block_size = BLOCK_SIZE
     worker.world_size = tp_size
     worker.use_mla = layers[0].kind == "mla"
-    worker._has_mamba = any(layer.kind == "mamba" for layer in layers)
+    worker._has_mamba = any(isinstance(spec, MambaSpec) for spec in specs.values())
+    worker._num_mamba_transfer_groups = int("mamba" in groups)
     worker.model_config = _model_config(
         [layer for layer in layers if not layer.draft], heads
     )
@@ -372,10 +391,14 @@ def _build_rank(model, tp_rank, tp_size, layout, hma, state, is_producer) -> Ran
     worker.num_blocks = NUM_BLOCKS
     worker.layer_to_spec = specs
     worker.layer_to_group = {
-        layer.name: groups.index(layer.group if hma else "full") for layer in layers
+        layer.name: groups.index(layer.group if hma else "full")
+        for layer in layers
+        if layer.name in caches
     }
     worker._hybrid_payload_index_by_layer = {
-        layer.name: groups.index("mamba") for layer in layers if layer.kind == "mamba"
+        layer.name: groups.index("mamba")
+        for layer in layers
+        if layer.name in caches and layer.kind == "mamba"
     }
     worker._single_kv_cache_group = len(groups) == 1
     worker._conv_decomp = next(
@@ -391,13 +414,14 @@ def _build_rank(model, tp_rank, tp_size, layout, hma, state, is_producer) -> Ran
     worker._mamba_offset_templates = {}
     worker._region_session_index = None
     worker.layer_name_to_local_kv_cache_metadata = {
-        layer.name: [b""] * meta_counts[layer.name] for layer in layers
+        name: [b""] * count for name, count in meta_counts.items()
     }
     worker._record_slice_layouts(caches)
     # Built without __init__: there is no engine to shut down.
     # Keep this stub through __del__; a scoped patch would restore real cleanup.
     worker.shutdown = lambda: None  # type: ignore[method-assign]
-    return Rank(tp_rank, tp_size, caches, regions, worker)
+    regions = [region for group in layer_regions.values() for region in group]
+    return Rank(tp_rank, tp_size, caches, regions, layer_regions, worker)
 
 
 class _Session:
@@ -445,7 +469,8 @@ def _connect(
         remote = consumers[tp_rank]
         sessions = [
             _Session(src, dst)
-            for src, dst in zip(producer.regions, remote.regions, strict=True)
+            for name, regions in producer.layer_regions.items()
+            for src, dst in zip(regions, remote.layer_regions[name], strict=True)
         ]
         return sessions, metadata
 
@@ -676,6 +701,162 @@ def _check_write(monkeypatch, model, producer_tp, consumer_tp, hma, layouts):
                 f"{mismatched} of {received.numel()} bytes of {layer.name} wrong "
                 f"on decode rank {consumer.tp_rank}"
             )
+
+
+@pytest.mark.parametrize(("producer_tp", "consumer_tp"), [(4, 2), (2, 1), (4, 1)])
+@pytest.mark.parametrize(
+    ("model", "refused"), [("mla_gqa_draft", True), ("mla_hybrid_gqa_draft", False)]
+)
+def test_fan_in_refusal_depends_on_dropped_drafter_heads(
+    monkeypatch, model, refused, producer_tp, consumer_tp
+):
+    """Fan-in of an MLA model writes each decode rank from one producer rank,
+    which would drop the other ranks' heads of a GQA drafter: refused. With
+    recurrent state every producer rank writes, on every pipeline stage, even
+    one holding none of it: accepted, and the data lands byte-exact."""
+    monkeypatch.setattr(
+        ssm_conv_transfer_utils, "is_conv_state_dim_first", lambda: True
+    )
+    heads, layers = MODELS[model]
+    state = _global_state(layers, heads)
+    for stage in (layers, [layer for layer in layers if layer.kind != "mamba"]):
+        for p in range(producer_tp):
+            worker = _build_rank(
+                model, p, producer_tp, KVCacheLayout.LBNHC, True, state, True, stage
+            ).worker
+            worker.is_producer, worker.mode = True, MoRIIOMode.WRITE
+            worker._transfer_layer_names = {layer.name for layer in stage}
+            if refused:
+                with pytest.raises(ValueError, match="cannot fan in"):
+                    worker._validate_write_fan_in(consumer_tp)
+            else:
+                worker._validate_write_fan_in(consumer_tp)
+    if not refused:
+        layouts = (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
+        _check_write(monkeypatch, model, producer_tp, consumer_tp, True, layouts)
+
+
+# Pipeline stages of "mla_hybrid_gqa_draft", by layer index. The drafter
+# runs on the last stage.
+PP_STAGES = {
+    "no-state-last": [[0, 1], [2, 3]],
+    "no-state-first": [[0], [1, 2, 3]],
+    "drafter-only-last": [[0, 1, 2], [3]],
+    "pp3": [[0, 1], [2], [3]],
+}
+
+
+@pytest.mark.parametrize("stages", list(PP_STAGES.values()), ids=list(PP_STAGES))
+@pytest.mark.parametrize(("producer_tp", "consumer_tp"), [(2, 1), (4, 2)])
+def test_pipeline_stages_name_the_same_writers_of_a_decode_rank(
+    monkeypatch, stages, producer_tp, consumer_tp
+):
+    """PP x TP fan-in of a hybrid model with stages that hold no recurrent
+    state: every stage must announce the same writers of a decode rank, and
+    every producer rank that writes into it must report. The decode rank then
+    completes on the last report, in any arrival order, with all its bytes."""
+    monkeypatch.setattr(
+        ssm_conv_transfer_utils, "is_conv_state_dim_first", lambda: True
+    )
+    monkeypatch.setattr(moriio_engine, "get_role", lambda: ROLE.CONSUMER)
+    model = "mla_hybrid_gqa_draft"
+    heads, layers = MODELS[model]
+    state = _global_state(layers, heads)
+    groups = _groups(model, True)
+    layout = KVCacheLayout.LBNHC
+    consumers = [
+        _build_rank(model, d, consumer_tp, layout, True, state, False)
+        for d in range(consumer_tp)
+    ]
+    reports: list[list[dict]] = [[] for _ in consumers]
+    for consumer, received in zip(consumers, reports):
+        consumer.wrapper = SimpleNamespace(_handle_structured_message=received.append)
+    decode_rank = {
+        id(region): d
+        for d, consumer in enumerate(consumers)
+        for region in consumer.regions
+    }
+    wrote_into: list[set[tuple[int, int]]] = [set() for _ in consumers]
+
+    for pp_rank, stage in enumerate(stages):
+        stage_layers = [layers[i] for i in stage]
+        for p in range(producer_tp):
+            producer = _build_rank(
+                model,
+                p,
+                producer_tp,
+                layout,
+                True,
+                state,
+                True,
+                stage_layers,
+                (pp_rank, len(stages)),
+            )
+            _connect(producer, consumers, "decode", monkeypatch=monkeypatch)
+            write = producer.wrapper.write_remote_data
+
+            def recording_write(
+                sizes, local, remote, session, write=write, sender=(pp_rank, p)
+            ):
+                wrote_into[decode_rank[id(session.dst)]].add(sender)
+                return write(sizes, local, remote, session)
+
+            producer.wrapper.write_remote_data = recording_write
+            info = RemoteAllocInfo(block_ids=[DECODE_BLOCKS[g] for g in groups])
+            producer.wrapper.done_remote_allocate_req_dict["t"] = info
+            writer = make_moriio_writer(producer.worker)
+            mapping = producer.worker._write_tp_mapping(consumer_tp)
+            for layer in stage_layers:
+                writer._execute_write_task(
+                    WriteTask(
+                        request_id="req",
+                        transfer_id="t",
+                        dst_engine_id="decode",
+                        local_block_ids=[PREFILL_BLOCKS[g] for g in groups],
+                        remote_block_ids_hint=None,
+                        layer_name=layer.name,
+                        event=SimpleNamespace(synchronize=lambda: None),
+                        remote_notify_port=NOTIFY_PORT,
+                        remote_ip="decode",
+                        remote_tp_size=consumer_tp,
+                        tp_mapping=mapping,
+                    )
+                )
+            info.writes_expected = len(stage_layers)
+            writer._finalize_if_complete("t", info)
+            assert [ack.transfer_id for ack in producer.wrapper.done_req_ids] == ["t"]
+
+    for d, received in enumerate(reports):
+        senders = {tuple(report["sender"]) for report in received}
+        assert len(senders) == len(received)
+        assert wrote_into[d] <= senders, (d, wrote_into[d], senders)
+        assert {report["num_writers"] for report in received} == {len(received)}, (
+            d,
+            received,
+        )
+        for order in itertools.permutations(received):
+            wrapper = _consumer_wrapper()
+            for i, report in enumerate(order, 1):
+                wrapper._handle_structured_message(report)
+                done = wrapper.pop_finished_write_req_ids()
+                assert done == ({"t"} if i == len(order) else set()), (d, i, order)
+
+    for consumer in consumers:
+        for layer in layers:
+            cache = consumer.caches[layer.name]
+            received_bytes = (
+                cache.view(NUM_BLOCKS, -1) if layer.kind == "mamba" else cache
+            )
+            expected = _expected(
+                layer,
+                layer.group,
+                state,
+                heads,
+                consumer.tp_rank,
+                consumer_tp,
+                received_bytes,
+            )
+            assert torch.equal(received_bytes, expected), (layer.name, consumer.tp_rank)
 
 
 @pytest.mark.parametrize(

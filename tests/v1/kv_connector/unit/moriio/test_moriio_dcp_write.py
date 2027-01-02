@@ -180,6 +180,7 @@ def _worker(
     worker.block_size = BLOCK_SIZE
     worker.use_mla = True
     worker._has_mamba = False
+    worker._num_mamba_transfer_groups = 0
     worker.model_config = SimpleNamespace(
         get_total_num_kv_heads=lambda: 1,
         get_head_size=lambda: 576,
@@ -537,6 +538,7 @@ def _handshake_worker(is_producer: bool, handshake) -> MoRIIOConnectorWorker:
     worker.world_size = 1 if is_producer else 2
     worker.use_mla = True
     worker._has_mamba = False
+    worker._num_mamba_transfer_groups = 0
     worker._single_kv_cache_group = True
     worker.layer_to_spec = {f"mla{i}": SPECS["latent"] for i in range(4)}
     worker._transfer_layer_names = set(worker.layer_to_spec)
@@ -664,11 +666,10 @@ def test_refused_write_handshake_fails_the_request_on_every_decode_rank(
     assert not writer.is_unconnected("t")
 
 
-def test_fan_in_dropping_gqa_heads_is_refused_at_the_handshake(monkeypatch):
-    """Prefill TP4 -> decode TP2 of an MLA model whose drafter has 8 GQA KV
-    heads: one producer per decode rank writes, so half of the drafter's heads
-    would never arrive. The handshake refuses the decode, and the request's
-    first write tells it the transfer failed instead of the engine raising."""
+def _fan_in_handshake(monkeypatch, model_has_mamba: bool):
+    """Prefill rank 0 of TP4 -> decode TP2 of an MLA model whose drafter has
+    8 GQA KV heads, on a pipeline stage without Mamba layers. Saves every
+    layer of one request, which starts the handshake with the decode."""
     peer = MoRIIOAgentMetadata(
         engine_id="decode",
         agent_metadata=b"",
@@ -678,11 +679,13 @@ def test_fan_in_dropping_gqa_heads_is_refused_at_the_handshake(monkeypatch):
         attn_backend_name="test",
         tp_size=2,
     )
+    frames = iter(
+        [[b"", msgspec.msgpack.encode(peer)], [b"", msgspec.msgpack.encode({})]]
+    )
 
     @contextlib.contextmanager
     def handshake_socket(_socket_type, _path):
-        frame = [b"", msgspec.msgpack.encode(peer)]
-        yield SimpleNamespace(send=lambda _m: None, recv_multipart=lambda: frame)
+        yield SimpleNamespace(send=lambda _m: None, recv_multipart=lambda: next(frames))
 
     monkeypatch.setattr(moriio_connector, "zmq_ctx", handshake_socket)
     worker = _handshake_worker(True, None)
@@ -699,6 +702,7 @@ def test_fan_in_dropping_gqa_heads_is_refused_at_the_handshake(monkeypatch):
 
     worker._moriio_handshake = recording_handshake  # type: ignore[method-assign]
     worker.world_size = 4
+    worker._num_mamba_transfer_groups = int(model_has_mamba)
     worker.layer_to_spec["draft0"] = AttentionSpec(
         block_size=BLOCK_SIZE, num_kv_heads=2, head_size=8, dtype=torch.uint8
     )
@@ -707,7 +711,10 @@ def test_fan_in_dropping_gqa_heads_is_refused_at_the_handshake(monkeypatch):
     worker.dcp_size, worker.cp_kv_cache_interleave_size = 1, 1
     worker.block_size = BLOCK_SIZE
     worker.sliding_window_reaches = []
+    worker.local_kv_cache_metadata, worker.remote_kv_cache_metadata = [], []
+    worker.layer_name_to_remote_kv_cache_metadata = {}
     wrapper = _wrapper()
+    wrapper.register_remote_engine = lambda _metadata: "agent"  # type: ignore[method-assign]
     sent = []
 
     def send_notify(transfer_id, ip, port, message_type, message_fields=None):
@@ -731,11 +738,21 @@ def test_fan_in_dropping_gqa_heads_is_refused_at_the_handshake(monkeypatch):
     for layer in worker.layer_to_spec:
         worker.save_kv_layer(metadata, layer, kv_layer=None, attn_metadata=None)
     worker._handshake_initiation_executor.shutdown()
+    return worker, writer, tasks, refusals, sent
+
+
+def test_fan_in_dropping_gqa_heads_is_refused_at_the_handshake(monkeypatch):
+    """Without Mamba state, one producer per decode rank writes, so half of
+    the drafter's heads would never arrive. The handshake refuses the decode,
+    and the request's first write tells it the transfer failed instead of the
+    engine raising."""
+    worker, writer, tasks, refusals, sent = _fan_in_handshake(monkeypatch, False)
     (refusal,) = refusals
     assert isinstance(refusal, HandshakeRefusedError)
     assert "GQA layer draft0 of an MLA model has 8 KV heads" in str(refusal)
     assert writer.is_unconnected("t")
 
+    wrapper = worker.moriio_wrapper
     wrapper.done_remote_allocate_req_dict["t"] = RemoteAllocInfo(
         block_ids=[[7, 8]], decode_dp_rank=0
     )
@@ -745,9 +762,24 @@ def test_fan_in_dropping_gqa_heads_is_refused_at_the_handshake(monkeypatch):
     assert [ack.transfer_id for ack in wrapper.done_req_ids] == ["t"]
 
 
+def test_fan_in_of_a_model_with_mamba_state_is_accepted_at_the_handshake(
+    monkeypatch,
+):
+    """With Mamba state anywhere in the model every producer rank writes into
+    its decode rank, on every pipeline stage, and brings its own drafter heads
+    (see test_moriio_hetero_tp_write.py). The handshake accepts, here on a
+    stage without Mamba layers."""
+    worker, writer, tasks, refusals, sent = _fan_in_handshake(monkeypatch, True)
+    assert refusals == [] and not writer.is_unconnected("t")
+    assert list(worker.remote_moriio_metadata) == ["decode:0_dp0"]
+    assert {task.layer_name for task in tasks} == set(worker.layer_to_spec)
+    assert sent == []
+
+
 def test_unconnected_fan_in_writer_tells_the_owning_rank_how_many_write():
     worker = _handshake_worker(True, _refuse)
     worker.tp_rank, worker.world_size, worker._has_mamba = 1, 2, True
+    worker._num_mamba_transfer_groups = 1
     worker._is_mamba_layer = lambda layer_name: True  # type: ignore[method-assign]
     wrapper = _wrapper()
     sent = []
