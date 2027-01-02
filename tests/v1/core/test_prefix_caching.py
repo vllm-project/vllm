@@ -5266,6 +5266,55 @@ def test_emit_cached_block_events_zero_cached():
     assert pool.take_events() == []
 
 
+def test_block_pool_change_counter_tracks_lookup_mutations():
+    """A cached-prefix consumer can reuse lookups until the counter moves."""
+    block_size = 4
+    pool = BlockPool(
+        num_gpu_blocks=4,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    assert pool.change_counter == 0
+
+    req = make_request(
+        "req_change_counter",
+        prompt_token_ids=list(range(block_size * 2)),
+        block_size=block_size,
+        hash_fn=sha256,
+    )
+    blocks = pool.get_new_blocks(2)
+    assert pool.change_counter == 0
+
+    pool.cache_full_blocks(
+        request=req,
+        blocks=blocks,
+        num_cached_blocks=0,
+        num_full_blocks=2,
+        block_size=block_size,
+        kv_cache_group_id=0,
+    )
+    after_insert = pool.change_counter
+    assert after_insert > 0
+    hashes = req.block_hashes[:2]
+    assert all(pool.get_cached_block(h, [0]) is not None for h in hashes)
+
+    pool.free_blocks(blocks)
+    replacement = pool.get_new_blocks(3)
+    assert pool.change_counter > after_insert
+    assert all(pool.get_cached_block(h, [0]) is None for h in hashes)
+
+    pool.free_blocks(replacement)
+    after_eviction = pool.change_counter
+    assert pool.reset_prefix_cache()
+    assert pool.change_counter > after_eviction
+
+    held = pool.get_new_blocks(1)
+    after_reset = pool.change_counter
+    assert not pool.reset_prefix_cache()
+    assert pool.change_counter == after_reset
+    pool.free_blocks(held)
+
+
 @pytest.mark.parametrize(
     ("lookahead", "num_prompt_tokens", "expected_blocks"),
     [
