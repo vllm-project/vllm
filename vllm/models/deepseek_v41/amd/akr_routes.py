@@ -8,7 +8,8 @@ call site names its route and entry and runs the stock code where the route is
 off or the entry's blocker declines the call (logged once). The entries hold
 the row counts where each kernel beats the stock path; on top of that a route
 serves only decode-sized steps, up to `MAX_ROWS` rows (the captured CUDA graph
-sizes it was measured at). `amd_kernels` imports are lazy.
+sizes it was measured at), except `norm_dual` and `wq_b_rope`, which also win on
+prefill steps. `amd_kernels` imports are lazy.
 """
 
 from typing import Any
@@ -30,6 +31,7 @@ ROUTES = AmdKernelsRoutes(
         "kv_score",
         "dense_gemm",
         "wq_b",
+        "wq_b_rope",
         "indexer",
         "sparse_mla",
         "wo_a",
@@ -54,6 +56,8 @@ ROUTES = AmdKernelsRoutes(
         "mhc_ffn": ("mhc_seam", "shared_expert"),
         # wq_b reads the MXFP8 rows `norm_dual` writes
         "wq_b": ("norm_dual",),
+        # wq_b + q RoPE / fp8 + KV insert reads them with shuffled scales
+        "wq_b_rope": ("norm_dual",),
         # wo_b runs on wo_a's bf16 output
         "wo_b": ("wo_a",),
     },

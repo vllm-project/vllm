@@ -38,24 +38,26 @@ listed at the end.
 ## Routes
 
 A route serves a call when it is on, the call's token count `m` (the static,
-padded row count, so a captured CUDA graph takes one branch) is at most 1024,
-and the amd-kernels entry's blocker accepts the call; the entries hold the row
-counts where each kernel measured faster than the stock path (the column below,
-for the pinned `AMD_KERNELS_TAG`). `fused_ep8` decides on the maximum `m` over
-the DP group, so all EP ranks take the same branch. Where a route declines a
-call (rows, shape, cache layout, feature such as prefill context parallelism),
-the stock path runs and the reason is logged once. The route declarations are
-in `vllm/models/deepseek_v41/amd/akr_routes.py`; every call site names its
-route and amd-kernels entry.
+padded row count, so a captured CUDA graph takes one branch) is in the route's
+rows below (at most 1024 for most routes), and the amd-kernels entry's blocker
+accepts the call; the entries hold the row counts where each kernel measured
+faster than the stock path (the column below, for the pinned
+`AMD_KERNELS_TAG`). `fused_ep8` decides on the maximum `m` over the DP group,
+so all EP ranks take the same branch. Where a route declines a call (rows,
+shape, cache layout, feature such as prefill context parallelism), the stock
+path runs and the reason is logged once. The route declarations are in
+`vllm/models/deepseek_v41/amd/akr_routes.py`; every call site names its route
+and amd-kernels entry.
 
 | Route | Replaces | Rows `m` | Needs |
 | --- | --- | --- | --- |
 | `rope_insert` | q RoPE + fp8 cast, KV RoPE + fp8 sliding-window insert | 1-1024 | |
-| `norm_dual` | q and kv RMSNorm, q as MXFP8 for both `wq_b` linears | 1-1024 | |
+| `norm_dual` | q and kv RMSNorm, q as MXFP8 for both `wq_b` linears | all | |
 | `compressor` | compressor pool, norm, RoPE, cache insert, indexer key store | 1-1024 | |
 | `kv_score` | compressor `kv_score` + indexer `weights_proj` in one GEMM | 1-1024 | |
 | `dense_gemm` | fused `wq_a` + `wkv`, indexer `wq_b` (MXFP8) | 1-768 | |
 | `wq_b` | attention `wq_b` on `norm_dual`'s MXFP8 rows | 769-1024 | `norm_dual` |
+| `wq_b_rope` | attention `wq_b` + `rope_insert`: the GEMM writes the fp8 q (RoPE + fp8 cast in its epilogue), then the KV RoPE + fp8 insert; bitwise `wq_b` + `rope_insert` | 80-256, 288-32768 | `norm_dual` |
 | `indexer` | decode rows of the MXFP4 top-512 indexer | 1-768 | |
 | `sparse_mla` | decode rows of the AITER sparse MLA, MXFP8 epilogue | 1-768 | |
 | `wo_a` | grouped `wo_a` GEMM with an MXFP8 epilogue | 1-1024 | |
@@ -63,7 +65,7 @@ route and amd-kernels entry.
 | `router` | backbone router (384 experts, top 6) | 1-1024 | |
 | `shared_expert` | shared expert `gate_up` + clamped SiLU-mul for `mhc_ffn` | 1-192 | |
 | `fused_ep8` | MegaMoE's routed experts (backbone and DSpark draft layers): dispatch, both GEMMs, combine in one launch | 1-1024 per rank | |
-| `mhc_seam` | AITER mHC seam (post-mix, pre-mix, Sinkhorn, RMSNorm), MXFP8 output | 1-288, 513-720 | |
+| `mhc_seam` | AITER mHC seam (post-mix, pre-mix, Sinkhorn, RMSNorm), MXFP8 output | 1-384, 513-720 (1-4096 when it also emits DSpark's auxiliary state) | |
 | `mhc_tail` | last post-mix, collapse and final RMSNorm | 1-1024 | |
 | `mhc_wo_b` | `wo_b` with the attention post-mix as epilogue | 1-64 | `mhc_seam`, `wo_a` |
 | `mhc_ffn` | shared-expert down + routed add with the FFN post-mix as epilogue | 1-192 | `mhc_seam`, `shared_expert` |
@@ -71,6 +73,11 @@ route and amd-kernels entry.
 | `main_proj` | DSpark draft input projection (MXFP8) | 640-1024 | |
 | `draft_router` | DSpark draft router (128 experts, top 3) | 1-1024 | |
 | `markov` | DSpark's sequential Markov draft steps in one launch | 1-160 requests | |
+
+With `wq_b_rope` on, `wq_b` and `rope_insert` serve only the calls it declines,
+which by rows are 1-79 and 257-287. `wq_b`'s rows 769-1024 lie inside
+`wq_b_rope`'s, so `wq_b` runs only where `wq_b_rope` declines for another
+reason, such as a KV cache that is not plain fp8.
 
 `fused_ep8` needs EP size 8, the unfused shared expert and MXFP8 activations
 (it is off with `--quantization-config.moe.activation mxfp4`); above 1024 rows
