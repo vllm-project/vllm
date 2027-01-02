@@ -163,6 +163,11 @@ def merge_attn_states_kernel(
     p_lse = float("-inf") if p_lse == float("inf") else p_lse
     s_lse = float("-inf") if s_lse == float("inf") else s_lse
 
+    # Emptiness is tested per partition rather than on max_lse: tl.maximum
+    # defaults to propagate_nan=NONE, so a NaN LSE paired with an empty one
+    # would otherwise be reported as doubly empty, hiding the NaN.
+    both_empty = (p_lse == float("-inf")) & (s_lse == float("-inf"))
+
     max_lse = tl.maximum(p_lse, s_lse)
     p_lse = p_lse - max_lse
     s_lse = s_lse - max_lse
@@ -173,9 +178,9 @@ def merge_attn_states_kernel(
 
     if OUTPUT_LSE:
         out_lse = tl.log(out_se) + max_lse
-        # Both sides empty (max_lse == -inf) => undefined merge; keep -inf so
-        # downstream merges continue to treat the token as empty.
-        out_lse = tl.where(max_lse == float("-inf"), float("-inf"), out_lse)
+        # Both sides empty => undefined merge; keep -inf so downstream merges
+        # continue to treat the token as empty.
+        out_lse = tl.where(both_empty, float("-inf"), out_lse)
         tl.store(
             output_lse
             + head_idx * output_lse_head_stride
@@ -204,9 +209,9 @@ def merge_attn_states_kernel(
     p_scale = p_se / out_se
     s_scale = s_se / out_se
     out = p_out * p_scale + s_out * s_scale
-    # If both sides are empty (max_lse == -inf) the scales are 0/0 = NaN; emit
-    # zeros rather than NaN.
-    out = tl.where(max_lse == float("-inf"), 0.0, out)
+    # If both sides are empty the scales are 0/0 = NaN; emit zeros rather
+    # than NaN.
+    out = tl.where(both_empty, 0.0, out)
 
     if USE_FP8:
         out = out * (1.0 / tl.load(output_scale))

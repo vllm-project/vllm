@@ -11,6 +11,9 @@ from vllm._custom_ops import (
     scaled_fp8_quant,
 )
 from vllm.platforms import current_platform
+from vllm.v1.attention.ops.merge_attn_states import (
+    _merge_attn_states_torch as merge_attn_states_fallback,
+)
 from vllm.v1.attention.ops.triton_merge_attn_states import (
     merge_attn_states as merge_attn_states_triton,
 )
@@ -83,32 +86,87 @@ DTYPES = [torch.float32, torch.half, torch.bfloat16]
 all_case_info: list[tuple] = []
 
 
-@pytest.mark.parametrize(
-    "merge_fn", [merge_attn_states_native, merge_attn_states_triton]
-)
-@pytest.mark.parametrize("output_dtype", [torch.float32, torch.half, torch.bfloat16])
-def test_merge_attn_states_both_empty(merge_fn, output_dtype) -> None:
-    """When a token is empty on both sides (both LSE -inf), the 0/0 softmax
-    scales must not surface as NaN in the merged output."""
+MERGE_FNS = [
+    merge_attn_states_native,
+    merge_attn_states_triton,
+    merge_attn_states_fallback,
+]
+
+
+def _empty_partition_inputs(output_dtype, p_lse_value, s_lse_value):
+    """Build a batch whose tokens 2 and 3 carry the given LSE pair.
+
+    The partial outputs are non-zero so that an implementation copying a
+    partition's payload is distinguishable from one writing zeros.
+    """
     num_tokens, num_heads, head_size = 6, 8, 128
-    prefix_output = torch.zeros(
-        num_tokens, num_heads, head_size, device=DEVICE, dtype=output_dtype
+    prefix_output = torch.full(
+        (num_tokens, num_heads, head_size), 3.5, device=DEVICE, dtype=output_dtype
     )
+    suffix_output = torch.full_like(prefix_output, -1.5)
     prefix_lse = torch.randn(num_heads, num_tokens, device=DEVICE)
-    suffix_output = torch.zeros(
-        num_tokens, num_heads, head_size, device=DEVICE, dtype=output_dtype
-    )
     suffix_lse = torch.randn(num_heads, num_tokens, device=DEVICE)
 
-    # Tokens 2 and 3 are empty on both sides.
     empty = slice(2, 4)
-    prefix_lse[:, empty] = float("-inf")
-    suffix_lse[:, empty] = float("-inf")
+    prefix_lse[:, empty] = p_lse_value
+    suffix_lse[:, empty] = s_lse_value
+    return prefix_output, prefix_lse, suffix_output, suffix_lse, empty
 
+
+@pytest.mark.parametrize("merge_fn", MERGE_FNS)
+@pytest.mark.parametrize("output_dtype", [torch.float32, torch.half, torch.bfloat16])
+@pytest.mark.parametrize(
+    "lse_pair",
+    [(-float("inf"), -float("inf")), (float("inf"), -float("inf"))],
+)
+def test_merge_attn_states_both_empty(merge_fn, output_dtype, lse_pair) -> None:
+    """A token empty on both sides merges to zeros with an -inf LSE.
+
+    The 0/0 softmax scales must not surface as NaN, and the result must not
+    depend on either partition's payload. FA2 reports an empty partition as
+    +inf where FA3 reports -inf, so both spellings are empty.
+    """
+    prefix_output, prefix_lse, suffix_output, suffix_lse, empty = (
+        _empty_partition_inputs(output_dtype, *lse_pair)
+    )
     output = torch.empty_like(prefix_output)
-    merge_fn(output, prefix_output, prefix_lse, suffix_output, suffix_lse)
+    output_lse = torch.empty_like(prefix_lse)
+
+    merge_fn(output, prefix_output, prefix_lse, suffix_output, suffix_lse, output_lse)
 
     assert not output.isnan().any()
+    assert (output[empty] == 0).all()
+    assert (output_lse[:, empty] == -float("inf")).all()
+
+
+@pytest.mark.parametrize("merge_fn", MERGE_FNS)
+@pytest.mark.parametrize(
+    "lse_pair",
+    [
+        (float("nan"), -float("inf")),
+        (-float("inf"), float("nan")),
+        (float("nan"), float("inf")),
+        (float("nan"), float("nan")),
+        (float("nan"), 1.0),
+    ],
+)
+def test_merge_attn_states_nan_lse_propagates(merge_fn, lse_pair) -> None:
+    """A NaN LSE reaches the output instead of being read as an empty partition.
+
+    Only -inf on both sides means empty. Deriving that from max(p_lse, s_lse)
+    hides a NaN paired with an empty partition, because the CUDA and Triton
+    maxima return the non-NaN operand while torch.maximum propagates it.
+    """
+    prefix_output, prefix_lse, suffix_output, suffix_lse, empty = (
+        _empty_partition_inputs(torch.bfloat16, *lse_pair)
+    )
+    output = torch.empty_like(prefix_output)
+    output_lse = torch.empty_like(prefix_lse)
+
+    merge_fn(output, prefix_output, prefix_lse, suffix_output, suffix_lse, output_lse)
+
+    assert output[empty].isnan().all()
+    assert output_lse[:, empty].isnan().all()
 
 
 def generate_markdown_table():
