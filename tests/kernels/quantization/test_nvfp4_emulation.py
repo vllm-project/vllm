@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
+import math
+from dataclasses import replace
 from typing import cast
 
 import pytest
@@ -37,7 +39,11 @@ from vllm.model_executor.layers.fused_moe.fused_moe import (
     get_config_file_name,
     get_moe_configs,
 )
-from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
+from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
+    NvFp4MoeBackend,
+    make_nvfp4_moe_quant_config,
+    select_nvfp4_moe_backend,
+)
 from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptNvFp4Config,
     ModelOptNvFp4FusedMoE,
@@ -62,8 +68,11 @@ from vllm.triton_utils import triton
 from vllm.utils.torch_utils import set_random_seed
 
 if current_platform.is_rocm():
-    from vllm.platforms.rocm import on_gfx950
+    from vllm.platforms.rocm import on_gfx950, on_gfx1201
 else:
+
+    def on_gfx1201() -> bool:
+        return False
 
     def on_gfx950() -> bool:
         return False
@@ -912,6 +921,377 @@ def test_modelopt_per_token_nvfp4_backend(moe_backend: str) -> None:
             method = ModelOptNvFp4FusedMoE(config, moe)
             assert method.nvfp4_backend == NvFp4MoeBackend.EMULATION
             assert method.per_token_activation
+
+
+def _rdna4_config(
+    geometry: tuple[int, int, int, int], activation: MoEActivation
+) -> FusedMoEConfig:
+    h, i, e, top_k = geometry
+    return FusedMoEConfig(
+        num_experts=e,
+        experts_per_token=top_k,
+        hidden_dim=h,
+        intermediate_size=i,
+        num_local_experts=e,
+        num_logical_experts=e,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        activation=activation,
+        activation_situ_beta=7.0 if activation == MoEActivation.SITU else None,
+        activation_situ_linear_beta=7.0 if activation == MoEActivation.SITU else None,
+        in_dtype=torch.bfloat16,
+        device="cuda",
+        routing_method=RoutingMethodType.TopK,
+        moe_backend="flydsl",
+    )
+
+
+def test_rdna4_nvfp4_routing_specializations() -> None:
+    """Share scans only when the loop bounds and packed counter widths agree."""
+    from vllm.model_executor.layers.fused_moe.experts.nvfp4.rdna4.config import (
+        ExpertRoutingConfig,
+    )
+
+    retained = ExpertRoutingConfig(512, True, 264)
+    assert retained.scan_config(64, 128, 64, 16) == retained.scan_config(
+        256, 128, 64, 16
+    )
+    assert retained.scan_config(1024, 128, 64, 16) == (2, 0, 0)
+    packed = ExpertRoutingConfig(512, True, 488)
+    assert packed.scan_config(64, 128, 48, 48) == (1, 7, 7)
+    assert packed.scan_config(128, 128, 48, 48) == (1, 8, 8)
+    # The packed sum would exceed 31 bits. A large scan also rereads IDs.
+    assert packed.scan_config(32768, 128, 48, 32) == (0, 0, 0)
+
+
+def test_rdna4_nvfp4_projection_layouts() -> None:
+    """Every tuned projection must cover K and use a compatible output layout."""
+    from vllm.model_executor.layers.fused_moe.experts.nvfp4.rdna4.config import (
+        Grouped,
+        GroupedSplitKConfig,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.nvfp4.rdna4.schedules import (
+        SCHEDULES,
+    )
+
+    for (h, i, _, _), plans in SCHEDULES.items():
+        for plan in plans:
+            if not isinstance(plan, Grouped):
+                continue
+            for layout, k in ((plan.gate, h), (plan.down, i)):
+                if isinstance(layout, GroupedSplitKConfig):
+                    assert k % (64 * layout.split * layout.unroll) == 0
+                    continue
+                assert layout.bk in (64, 128, 256)
+                if k % layout.bk:
+                    assert k % (16 * layout.tail_scale_width) == 0
+                if layout.cache_scales:
+                    assert layout.bk * layout.unroll == 256
+                    assert k % 256 == 0
+                if layout.bank:
+                    assert not layout.stagger
+                if layout.slab_width:
+                    assert k % layout.slab_width == 0
+                    assert not layout.skip_padding
+                if layout.transpose_store:
+                    assert layout is plan.down and layout.masked
+                    assert layout.fetch and not layout.gather
+                    assert not (layout.sorted_rows or layout.stripe or layout.fold)
+
+
+def test_rdna4_nvfp4_fused_workspace() -> None:
+    """Only fused stages need completion counters in the captured workspace."""
+    from vllm.model_executor.layers.fused_moe.experts.nvfp4.rdna4.config import (
+        Grouped,
+        GroupedWmmaConfig,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.nvfp4.rdna4.schedules import (
+        SCHEDULES,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.nvfp4.rdna4.workspace import (
+        views,
+        workspace_size,
+    )
+
+    for geometry, plans in SCHEDULES.items():
+        for power, plan in enumerate(plans):
+            if not isinstance(plan, Grouped):
+                continue
+            tokens = 1 << power
+            size = workspace_size(tokens, geometry)
+            scratch = torch.empty(size, dtype=torch.bfloat16, device="meta")
+            buffers = views(scratch, tokens, geometry)
+            assert ("gate_done" in buffers) == (plan.encode is None)
+            assert ("down_done" in buffers) == (plan.reduce is None)
+            if plan.encode is None:
+                assert isinstance(plan.gate, GroupedWmmaConfig)
+            if plan.down.stripe:
+                assert plan.reduce is None
+                assert plan.down.stripe in (plan.down.bn, 2 * plan.down.bn)
+
+
+def test_rdna4_nvfp4_schedule_boundaries() -> None:
+    """Sharding preserves the nearest measured plan on both sides of each midpoint."""
+    from vllm.model_executor.layers.fused_moe.experts.nvfp4.rdna4.common import (
+        EP_SIZES,
+        MAX_TOKENS,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.nvfp4.rdna4.schedules import (
+        SCHEDULES,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.nvfp4.rdna4.selector import select
+
+    for (h, i, e, k), plans in SCHEDULES.items():
+        for shards in (1, *EP_SIZES):
+            geometry = (h, i, e // shards, k)
+            assert select(MAX_TOKENS, geometry) == plans[-1]
+            for power in range(MAX_TOKENS.bit_length() - 1):
+                last = int((1 << power) * math.sqrt(2))
+                assert select(last, geometry) == plans[power]
+                assert select(last + 1, geometry) == plans[power + 1]
+
+
+@pytest.mark.skipif(not on_gfx1201(), reason="RDNA 4 NVFP4 experts")
+def test_rdna4_nvfp4_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only an explicit request can change the activation precision on gfx1201."""
+    moe = _rdna4_config((2048, 768, 128, 8), MoEActivation.SILU)
+    with set_current_vllm_config(VllmConfig()):
+        modelopt = ModelOptNvFp4Config(is_checkpoint_nvfp4_serialized=True)
+        method = ModelOptNvFp4FusedMoE(modelopt, replace(moe, moe_backend="auto"))
+        assert method.nvfp4_backend == NvFp4MoeBackend.EMULATION
+        assert (
+            ModelOptNvFp4FusedMoE(modelopt, moe).nvfp4_backend == NvFp4MoeBackend.FLYDSL
+        )
+        parallel = replace(moe.moe_parallel_config, use_ep=True, ep_size=2)
+        sharded = replace(moe, num_local_experts=64, moe_parallel_config=parallel)
+        with pytest.raises(ValueError, match="evenly partitioned"):
+            ModelOptNvFp4FusedMoE(modelopt, replace(sharded, num_local_experts=63))
+        for invalid in (
+            replace(parallel, enable_eplb=True),
+            replace(parallel, dp_size=2, all2all_backend="deepep_high_throughput"),
+            replace(parallel, sp_size=2),
+            replace(parallel, all2all_backend="passthrough"),
+            replace(parallel, pcp_size=2),
+        ):
+            with pytest.raises(ValueError, match="parallel config"):
+                ModelOptNvFp4FusedMoE(
+                    modelopt, replace(sharded, moe_parallel_config=invalid)
+                )
+        with pytest.raises(ValueError, match="no RDNA 4 NVFP4 schedule"):
+            ModelOptNvFp4FusedMoE(modelopt, replace(moe, experts_per_token=4))
+        with pytest.raises(ValueError, match="requires BF16"):
+            ModelOptNvFp4FusedMoE(modelopt, replace(moe, in_dtype=torch.float16))
+        with pytest.raises(ValueError, match="per-token NVFP4"):
+            select_nvfp4_moe_backend(moe, kNvfp4Static, kNvfp4DynamicToken)
+        monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
+        with pytest.raises(ValueError, match="VLLM_STRICT_QUANT_SCHEME"):
+            ModelOptNvFp4FusedMoE(modelopt, moe)
+
+
+@pytest.mark.skipif(not on_gfx1201(), reason="RDNA 4 NVFP4 experts")
+@pytest.mark.parametrize(("dp", "ep"), [(2, 2), (2, 4), (4, 4)])
+def test_rdna4_nvfp4_dp_ep(dp: int, ep: int) -> None:
+    """Data parallel dispatch retains full intermediate width on each expert rank."""
+    moe = _rdna4_config((2048, 768, 128, 8), MoEActivation.SILU)
+    parallel = replace(moe.moe_parallel_config, use_ep=True, ep_size=ep, dp_size=dp)
+    moe = replace(moe, num_local_experts=128 // ep, moe_parallel_config=parallel)
+    with set_current_vllm_config(VllmConfig()):
+        backend, _ = select_nvfp4_moe_backend(moe, kNvfp4Static, kNvfp4Dynamic)
+    assert backend == NvFp4MoeBackend.FLYDSL
+
+
+@pytest.mark.skipif(not on_gfx1201(), reason="RDNA 4 NVFP4 experts")
+@torch.inference_mode()
+def test_rdna4_nvfp4_warmed_silu() -> None:
+    """Exercise a warmed dot and grouped panel at a BF16 rounding boundary."""
+    from vllm.model_executor.layers.fused_moe.experts.nvfp4.rdna4.launch import (
+        moe_nvfp4,
+        warmup,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.nvfp4.rdna4.workspace import (
+        workspace_size,
+    )
+
+    geometry = (2048, 768, 128, 8)
+    h, i, e, top = geometry
+    act = ("silu", 0.0, 0.0)
+    # Nine tokens use the eight-token panel with a larger routing capacity.
+    warmup.warmup(geometry, act, torch.accelerator.current_device_index(), 9)
+    x = torch.zeros(9, h, dtype=torch.bfloat16, device="cuda")
+    x[:, 0] = x[:, 16] = 1
+    w1 = x.new_zeros((e, 2 * i, h // 2), dtype=torch.uint8)
+    w2 = x.new_zeros((e, h, i // 2), dtype=torch.uint8)
+    s1 = x.new_ones((e, 2 * i, h // 16), dtype=torch.float8_e4m3fn)
+    s2 = x.new_ones((e, h, i // 16), dtype=torch.float8_e4m3fn)
+    g = x.new_ones((e,), dtype=torch.float32)
+    # E2M1 low nibbles +1, -1 with different K16 scales give 6 - 1/16.
+    w1[0, 0, 0], w1[0, 0, 8] = 0x02, 0x0A
+    s1[0, 0, 0], s1[0, 0, 1] = 6, 1 / 16
+    w1[0, i, 0] = w2[0, 0, 0] = 0x02
+    weights = x.new_ones((9, top), dtype=torch.float32)
+    ids = x.new_full((9, top), -1, dtype=torch.int32)
+    ids[:, 0] = 0
+    scratch = x.new_empty(workspace_size(9, geometry))
+    expected = torch.zeros_like(x)
+    expected[:, 0] = 5.9375 / (1 + math.exp(-5.9375))
+    for m in (1, 9):
+        out = torch.empty_like(x[:m])
+        moe_nvfp4(x[:m], w1, w2, s1, s2, g, g, weights[:m], ids[:m], out, scratch, act)
+        torch.testing.assert_close(out, expected[:m], atol=0, rtol=0)
+
+
+def _rdna4_reference(x, weights, ids, w1, w2, s1, s2, g1, g2, activation):
+    """Dequantize active experts and round both GEMM inputs to FP8 per row."""
+
+    def project(rows, packed, scales, alpha):
+        peak = rows.float().abs().amax(dim=-1, keepdim=True)
+        scale = torch.where(peak == 0, 1.0, peak / FLOAT8_E4M3_MAX)
+        codes = (rows.float() / scale).to(torch.float8_e4m3fn)
+        w = break_fp4_bytes(packed, torch.float32)
+        w = w * scales.float().repeat_interleave(16, dim=-1)
+        return (codes.float() @ w.T) * alpha * scale
+
+    parts = x.new_zeros((*ids.shape, x.shape[1]))
+    for expert in ids.unique().tolist():
+        if not 0 <= expert < len(w1):
+            continue
+        rows, slots = torch.where(ids == expert)
+        raw = project(x[rows], w1[expert], s1[expert], g1[expert])
+        gate, up = raw.bfloat16().chunk(2, dim=-1)
+        if activation == MoEActivation.SITU:
+            g, u = gate.float(), up.float()
+            mid = 7 * (g / 7).tanh() * g.sigmoid() * (7 * (u / 7).tanh())
+        elif activation == MoEActivation.GELU_TANH:
+            mid = (
+                torch.nn.functional.gelu(gate.float(), approximate="tanh").bfloat16()
+                * up
+            )
+        else:
+            mid = torch.nn.functional.silu(gate.float()).bfloat16() * up
+        out = project(mid.bfloat16(), w2[expert], s2[expert], g2[expert])
+        parts[rows, slots] = (out * weights[rows, slots, None]).bfloat16()
+    return parts.float().sum(dim=1).bfloat16()
+
+
+@pytest.mark.skipif(not on_gfx1201(), reason="RDNA 4 NVFP4 experts")
+@pytest.mark.parametrize(
+    ("geometry", "m", "activation"),
+    [
+        ((2048, 512, 256, 8), 1, MoEActivation.SILU),  # direct
+        ((2048, 512, 256, 8), 129, MoEActivation.SILU),  # multi-row encoding
+        ((2048, 768, 128, 8), 13, MoEActivation.SILU),  # grouped
+        ((2560, 640, 512, 10), 101, MoEActivation.SILU),  # split K, windowed down
+        ((2816, 704, 128, 8), 193, MoEActivation.GELU_TANH),
+        ((2304, 1152, 128, 8), 769, MoEActivation.SITU),  # fused requantization
+        ((2048, 768, 128, 8), 8193, MoEActivation.SILU),  # second chunk
+    ],
+)
+@pytest.mark.parametrize("ep_size", [1, 2, 4])
+@torch.inference_mode()
+def test_rdna4_nvfp4_moe_replay(
+    geometry: tuple[int, int, int, int], m: int, activation: MoEActivation, ep_size: int
+) -> None:
+    """Replay with changed, repeated and invalid slots over poisoned scratch."""
+    set_random_seed(123)
+    h, i, e, top_k = geometry
+    moe = _rdna4_config(geometry, activation)
+
+    local_e = e // ep_size
+    offset = e - local_e
+    expert_map = None
+    if ep_size > 1:
+        moe = replace(
+            moe,
+            num_local_experts=local_e,
+            moe_parallel_config=replace(
+                moe.moe_parallel_config,
+                ep_size=ep_size,
+                ep_rank=ep_size - 1,
+                use_ep=True,
+            ),
+        )
+        expert_map = torch.full((e,), -1, device="cuda", dtype=torch.int32)
+        expert_map[offset:] = torch.arange(local_e, device="cuda", dtype=torch.int32)
+
+    def bank(n, k):
+        w = torch.randint(256, (local_e, n, k // 2), device="cuda", dtype=torch.uint8)
+        s = torch.rand(local_e, n, k // 16, device="cuda").to(torch.float8_e4m3fn)
+        g = (0.25 + 0.125 * torch.rand(local_e, device="cuda")) / math.sqrt(k)
+        return w, s, g
+
+    w1, s1, g1 = bank(2 * i, h)
+    w2, s2, g2 = bank(h, i)
+    x = torch.randn(m, h, device="cuda", dtype=torch.bfloat16)
+    if m > 1:
+        x[0].zero_()
+    weights = torch.rand(m, top_k, device="cuda").softmax(-1)
+    ids = torch.randint(8, (m, top_k), dtype=torch.int32, device="cuda")
+    with set_current_vllm_config(VllmConfig()):
+        backend, cls = select_nvfp4_moe_backend(moe, kNvfp4Static, kNvfp4Dynamic)
+        one = torch.ones((), device="cuda")
+        quant = make_nvfp4_moe_quant_config(backend, s1, s2, g1, g2, one, one)
+        experts = cls(moe, quant)
+    assert isinstance(experts, mk.FusedMoEExpertsModular)
+    sizes = experts.workspace_shapes(m, 2 * i, h, top_k, e, local_e, None, activation)
+    ws13, ws2, out = (x.new_empty(shape) for shape in sizes)
+
+    def run():
+        experts.apply(
+            out,
+            x,
+            w1,
+            w2,
+            weights,
+            ids,
+            activation,
+            e,
+            expert_map=expert_map,
+            a1q_scale=None,
+            a2_scale=None,
+            workspace13=ws13,
+            workspace2=ws2,
+            expert_tokens_meta=None,
+            apply_router_weight_on_input=False,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        run()
+
+    def replay():
+        ws2.view(torch.uint8).fill_(255)
+        out.fill_(torch.nan)
+        graph.replay()
+
+    ids.fill_(-1)
+    replay()
+    assert torch.count_nonzero(out) == 0
+    if ep_size > 1:
+        ids.fill_(offset - 1)
+        replay()
+        assert torch.count_nonzero(out) == 0
+    ids.random_(e - 8, e)
+    ids[:, 0] = ids[:, 1]
+    ids[::2, 2] = e
+    if ep_size > 1:
+        ids[:, 3] = 0
+    original = ids.clone()
+    weights[:, 0].neg_()
+    replay()
+    assert torch.equal(ids, original)
+    reference_ids = ids - offset
+    ref = _rdna4_reference(
+        x, weights, reference_ids, w1, w2, s1, s2, g1, g2, activation
+    )
+    torch.testing.assert_close(out.float(), ref.float(), atol=0.008, rtol=0.018)
+    assert (out.float() - ref).norm() < 0.002 * ref.float().norm()
+    first = out.clone()
+    replay()
+    torch.testing.assert_close(out, first, atol=0, rtol=0)
 
 
 def _dense_nvfp4_reference(

@@ -563,7 +563,8 @@ class KernelConfig:
       (a8w4/a4w4, ROCm gfx1250; Kimi-K3). Opt-in only, never auto-selected.
     - "aiter_triton_mxfp8_mxfp8": Use the AITER Triton MXFP8 W8A8
       (moe_gemm_a8w8) MoE kernel (ROCm gfx942)
-    - "flydsl": Use AMD FlyDSL kernels (ROCm only)
+    - "flydsl": Use AMD FlyDSL kernels (ROCm only). On gfx1201, supported
+      NVFP4 experts use dynamic per-token FP8 activations (opt-in).
     - "rdna3": Use the fused RDNA3 W4A16 HIP kernel (ROCm gfx1100 only)
     - "rdna3_int4_int8": Int4 MoE decode with int8 activations per 32 values
       on RDNA3/RDNA3.5 (ROCm gfx11) for up to 64 tokens, Triton WNA16

@@ -1192,6 +1192,28 @@ steps:
         tests/kernels/quantization/test_nvfp4_emulation.py::test_nvfp4_per_token_quant_dequant
         tests/kernels/quantization/test_nvfp4_emulation.py::test_modelopt_per_token_nvfp4_backend
 
+- label: ":amd: (R9700) NVFP4 MoE"
+  key: amd-kernels-rdna4-nvfp4-moe
+  automatic_shard: true
+  dind: false
+  device: gfx1201
+  num_devices: 1
+  optional: true
+  timeout_in_minutes: 15
+  depends_on:
+  - image-build-amd
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - tests/kernels/quantization/test_nvfp4_emulation.py
+  - tests/kernels/quantization/nvfp4_utils.py
+  - vllm/model_executor/layers/fused_moe/experts/rdna4_nvfp4/
+  - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
+  - vllm/model_executor/layers/fused_moe/modular_kernel.py
+  - vllm/model_executor/layers/quantization/modelopt.py
+  - vllm/platforms/rocm.py
+  commands:
+  - pytest -v -s tests/kernels/quantization/test_nvfp4_emulation.py -k rdna4_nvfp4
+
 - label: ":nvidia: (DGX Spark) [Nightly] Kernels (sm_12x subset)"
   key: kernels-dgx-spark
   automatic_shard: true
