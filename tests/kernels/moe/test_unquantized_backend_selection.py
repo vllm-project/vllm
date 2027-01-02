@@ -409,7 +409,9 @@ def test_select_cuda_flashinfer_trtllm_modular_for_standard_all2all(
             current_platform, "is_device_capability_family", return_value=False
         ),
     ):
-        moe_config = make_dummy_moe_config(num_experts=4, num_local_experts=2)
+        moe_config = make_dummy_moe_config(
+            num_experts=4, num_local_experts=2, hidden_dim=128
+        )
         moe_config.moe_backend = "flashinfer_trtllm"
         moe_config.moe_parallel_config.use_ep = True
         moe_config.moe_parallel_config.dp_size = 2
@@ -442,7 +444,7 @@ def test_require_decomposed_backend_rejects_monolithic_kernels(
         FusedMoEActivationFormat,
     )
 
-    moe_config = make_dummy_moe_config()
+    moe_config = make_dummy_moe_config(hidden_dim=128)
     moe_config.routing_method = RoutingMethodType.Renormalize
     moe_config.require_decomposed_backend = require_decomposed_backend
 
@@ -479,7 +481,9 @@ def test_select_cuda_deepep_ht_falls_back_from_trtllm(
             current_platform, "is_device_capability_family", return_value=False
         ),
     ):
-        moe_config = make_dummy_moe_config(num_experts=4, num_local_experts=2)
+        moe_config = make_dummy_moe_config(
+            num_experts=4, num_local_experts=2, hidden_dim=128
+        )
         moe_config.moe_backend = "auto"
         moe_config.moe_parallel_config.use_ep = True
         moe_config.moe_parallel_config.dp_size = 2
@@ -521,7 +525,9 @@ def test_select_cuda_flashinfer_trtllm_ag_rs_uses_monolithic(
             current_platform, "is_device_capability_family", return_value=False
         ),
     ):
-        moe_config = make_dummy_moe_config(num_experts=4, num_local_experts=2)
+        moe_config = make_dummy_moe_config(
+            num_experts=4, num_local_experts=2, hidden_dim=128
+        )
         moe_config.moe_backend = moe_backend
         moe_config.routing_method = routing_method
         moe_config.moe_parallel_config.use_ep = True
@@ -536,6 +542,41 @@ def test_select_cuda_flashinfer_trtllm_ag_rs_uses_monolithic(
         assert selected_backend == UnquantizedMoeBackend.FLASHINFER_TRTLLM
         assert experts_cls is not None
         assert experts_cls.__name__ == "TrtLlmBf16ExpertsMonolithic"
+
+
+@patch(
+    "vllm.model_executor.layers.fused_moe.experts.trtllm_bf16_moe.TrtLlmBf16ExpertsBase._supports_current_device",
+    return_value=True,
+)
+@pytest.mark.parametrize("hidden_dim", [8, 96, 128, 2880])
+def test_select_cuda_auto_skips_trtllm_for_unaligned_hidden_dim(
+    mock_supports_current_device,
+    hidden_dim,
+):
+    """BF16 TRTLLM lays weights out in 64-element blocks along `hidden_dim`;
+    auto selection must fall back for other hidden sizes instead of crashing
+    during weight conversion."""
+    with (
+        patch.object(current_platform, "is_cuda", return_value=True),
+        patch.object(current_platform, "is_rocm", return_value=False),
+        patch.object(current_platform, "is_cpu", return_value=False),
+        patch.object(current_platform, "is_xpu", return_value=False),
+        patch.object(current_platform, "is_tpu", return_value=False),
+        patch.object(current_platform, "is_out_of_tree", return_value=False),
+        patch.object(
+            current_platform, "is_device_capability_family", return_value=False
+        ),
+    ):
+        moe_config = make_dummy_moe_config(
+            num_experts=4, hidden_dim=hidden_dim, intermediate_size=128
+        )
+        moe_config.routing_method = RoutingMethodType.Renormalize
+
+        selected_backend, _ = select_unquantized_moe_backend(moe_config=moe_config)
+
+        assert (selected_backend == UnquantizedMoeBackend.FLASHINFER_TRTLLM) == (
+            hidden_dim % 64 == 0
+        )
 
 
 @patch(
