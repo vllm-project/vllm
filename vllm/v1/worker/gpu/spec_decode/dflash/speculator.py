@@ -354,6 +354,12 @@ class DFlashSpeculator(DraftModelSpeculator):
         ]
         assert self.draft_kv_cache_group_ids, "No draft attention groups found."
         self.draft_kv_cache_group_id = self.draft_kv_cache_group_ids[0]
+        # A windowed draft cache only keeps the window before the final prompt
+        # token, so an unfinished chunk after a prefix hit can see null pages.
+        self._tail_backed = any(
+            kv_cache_config.kv_cache_groups[gid].sliding_window_reach > 0
+            for gid in self.draft_kv_cache_group_ids
+        )
 
         # Per-group context slot buffers for the precompute (one row per group).
         self._context_slot_mappings = make_slot_mappings(
@@ -702,6 +708,7 @@ class DFlashSpeculator(DraftModelSpeculator):
                 max_model_len=self.max_model_len,
                 sample_from_anchor=self.sample_from_anchor,
                 num_reqs_override=num_reqs,
+                tail_backed=self._tail_backed,
             )
             if not self.model_state.prepare_draft_inputs(shared, groups):
                 for group_args in groups:
@@ -933,6 +940,7 @@ def _prepare_dflash_inputs_kernel(
     cp_rank,
     num_reqs,
     SAMPLE_FROM_ANCHOR: tl.constexpr,
+    TAIL_BACKED: tl.constexpr,
     PAD_SLOT_ID: tl.constexpr,
     CP_SIZE: tl.constexpr,
     CP_INTERLEAVE: tl.constexpr,
@@ -1045,6 +1053,11 @@ def _prepare_dflash_inputs_kernel(
     # Neither is a position past the context limit: its clamped block lookup
     # would land on the slot of an earlier position.
     q_resident = is_query & (q_block_id != 0) & (query_pos < max_model_len)
+    # The queries of an unfinished prefill chunk are never sampled. With a
+    # windowed draft cache their window can hold null pages, so treat them as
+    # graph padding: keep the context writes, but no query writes or reads.
+    pad_query = (num_sampled == 0) & TAIL_BACKED
+    q_resident = q_resident & ~pad_query
     local_q_slot = cp_local_slot(
         query_pos,
         q_block_id,
@@ -1062,7 +1075,7 @@ def _prepare_dflash_inputs_kernel(
     )
 
     tl.store(out_input_ids_ptr + query_idx, input_id, mask=is_query)
-    tl.store(out_is_padding_ptr + query_idx, False, mask=is_query)
+    tl.store(out_is_padding_ptr + query_idx, pad_query, mask=is_query)
     clamped_query_pos = tl.minimum(query_pos, max_model_len - 1)
     tl.store(out_query_positions_ptr + query_idx, clamped_query_pos, mask=is_query)
     tl.store(out_query_slot_mapping_ptr + query_idx, q_slot, mask=is_query)
@@ -1076,19 +1089,21 @@ def _prepare_dflash_inputs_kernel(
     is_sample = is_query & (query_off >= sample_off)
     sample_idx = req_idx * num_speculative_steps + (query_off - sample_off)
     sample_pos = query_pos + 1 if SAMPLE_FROM_ANCHOR else query_pos
-    tl.store(out_sample_indices_ptr + sample_idx, query_idx, mask=is_sample)
+    # Padded rows follow _pad_dflash_inputs: never sampled into draft logits.
+    sample_query = tl.where(pad_query, 0, query_idx)
+    sample_pos = tl.where(pad_query, 0, sample_pos)
+    sample_req = tl.where(pad_query, -1, req_state_idx)
+    tl.store(out_sample_indices_ptr + sample_idx, sample_query, mask=is_sample)
     tl.store(out_sample_pos_ptr + sample_idx, sample_pos, mask=is_sample)
-    tl.store(out_sample_idx_mapping_ptr + sample_idx, req_state_idx, mask=is_sample)
+    tl.store(out_sample_idx_mapping_ptr + sample_idx, sample_req, mask=is_sample)
 
     if block_idx == 0:
         tl.store(out_query_start_loc_ptr + req_idx, query_base)
         # seq_lens is the absolute sequence length the draft attention
         # reads up to (context + query), not just the count of accepted
         # tokens this step.
-        tl.store(
-            out_seq_lens_ptr + req_idx,
-            tl.minimum(last_valid_pos + 1 + num_query_per_req, max_model_len),
-        )
+        seq_len = tl.minimum(last_valid_pos + 1 + num_query_per_req, max_model_len)
+        tl.store(out_seq_lens_ptr + req_idx, tl.where(pad_query, 0, seq_len))
         # Copy sampling state.
         draft_temp = tl.load(temperature_ptr + req_state_idx)
         tl.store(
@@ -1136,6 +1151,7 @@ def prepare_dflash_inputs(
     max_model_len: int,
     sample_from_anchor: bool = False,
     num_reqs_override: int | None = None,
+    tail_backed: bool = False,
 ) -> None:
     num_reqs = input_batch.num_reqs if num_reqs_override is None else num_reqs_override
     assert num_reqs <= input_batch.num_reqs
@@ -1182,6 +1198,7 @@ def prepare_dflash_inputs(
         cp_rank,
         num_reqs,
         SAMPLE_FROM_ANCHOR=sample_from_anchor,
+        TAIL_BACKED=tail_backed,
         PAD_SLOT_ID=PAD_SLOT_ID,
         CP_SIZE=cp_size,
         CP_INTERLEAVE=cp_interleave,
