@@ -974,11 +974,10 @@ def test_mooncake_consumer_starts_with_two_pcp_shards(vllm_runner, monkeypatch):
 )
 @multi_gpu_test(num_gpus=2)
 def test_kimi_image_pcp_matches_unpartitioned(vllm_runner, image_assets, architecture):
-    """Check chunked image prefill across PCP sizes and prefix reuse for Kimi-VL."""
+    """Check chunked image prefill and image prefix reuse across PCP sizes."""
     model = HF_EXAMPLE_MODELS.get_hf_info(architecture).default
-    use_apc = architecture == "KimiVLForConditionalGeneration"
-    # With Kimi-VL, 500 image tokens and shared text span the 512-token boundary.
-    image = image_assets[0].pil_image.resize((560, 700) if use_apc else (560, 560))
+    # 500 image tokens and shared text span the 512-token boundary.
+    image = image_assets[0].pil_image.resize((560, 700))
     mm_data: MultiModalDataDict
     model_kwargs = {}
     if architecture == "KimiK25ForConditionalGeneration":
@@ -998,9 +997,8 @@ def test_kimi_image_pcp_matches_unpartitioned(vllm_runner, image_assets, archite
     prefix = (
         "<|im_user|>user<|im_middle|>"
         f"{media_start}image<|media_content|><|media_pad|><|media_end|>"
+        "Look closely at the sign in the image. "
     )
-    if use_apc:
-        prefix += "Look closely at the sign in the image. "
 
     def make_prompt(question: str) -> TextPrompt:
         return TextPrompt(
@@ -1009,9 +1007,7 @@ def test_kimi_image_pcp_matches_unpartitioned(vllm_runner, image_assets, archite
         )
 
     prompt = make_prompt("What text is on the sign?")
-    sampling = SamplingParams(
-        temperature=0, max_tokens=8, logprobs=5, ignore_eos=use_apc
-    )
+    sampling = SamplingParams(temperature=0, max_tokens=8, logprobs=5, ignore_eos=True)
     max_num_batched_tokens = 128
     results: list[list[TokensTextLogprobs]] = []
     for pcp_size in (1, 2):
@@ -1023,17 +1019,15 @@ def test_kimi_image_pcp_matches_unpartitioned(vllm_runner, image_assets, archite
             distributed_executor_backend="mp",
             enforce_eager=True,
             enable_chunked_prefill=True,
-            enable_prefix_caching=use_apc,
+            enable_prefix_caching=True,
             max_num_batched_tokens=max_num_batched_tokens,
             max_num_seqs=1,
             **model_kwargs,
         ) as runner:
-            warmup = None
-            if use_apc:
-                warmup = runner.llm.generate(
-                    make_prompt("Which colors are visible?"),
-                    SamplingParams(temperature=0, max_tokens=1),
-                )[0]
+            warmup = runner.llm.generate(
+                make_prompt("Which colors are visible?"),
+                SamplingParams(temperature=0, max_tokens=1),
+            )[0]
             output = runner.llm.generate(prompt, sampling)[0]
             media_token_id = runner.llm.get_tokenizer().convert_tokens_to_ids(
                 "<|media_pad|>"
@@ -1044,16 +1038,12 @@ def test_kimi_image_pcp_matches_unpartitioned(vllm_runner, image_assets, archite
                 output.prompt_token_ids.count(media_token_id) > max_num_batched_tokens
             )
             completion = output.outputs[0]
-            assert completion.token_ids
+            assert len(completion.token_ids) == sampling.max_tokens
             result: TokensTextLogprobs = (
                 list(completion.token_ids),
                 completion.text,
                 completion.logprobs,
             )
-            pcp_results = [result]
-            results.append(pcp_results)
-            if warmup is None:
-                continue
 
             assert warmup.prompt_token_ids is not None
             cached = output.num_cached_tokens
@@ -1066,7 +1056,6 @@ def test_kimi_image_pcp_matches_unpartitioned(vllm_runner, image_assets, archite
             assert cold.num_cached_tokens == 0
             assert cold.prompt_token_ids == output.prompt_token_ids
             uncached = cold.outputs[0]
-            assert len(completion.token_ids) == sampling.max_tokens
             assert len(uncached.token_ids) == sampling.max_tokens
             cold_result: TokensTextLogprobs = (
                 list(uncached.token_ids),
@@ -1079,7 +1068,7 @@ def test_kimi_image_pcp_matches_unpartitioned(vllm_runner, image_assets, archite
                 name_0=f"PCP{pcp_size} cold",
                 name_1=f"PCP{pcp_size} warm",
             )
-            pcp_results.append(cold_result)
+            results.append([result, cold_result])
 
     check_logprobs_close(
         outputs_0_lst=results[0],
