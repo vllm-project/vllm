@@ -305,13 +305,15 @@ def nvfp4_swizzled_scale_to_cutedsl_mma_view(scale: torch.Tensor) -> torch.Tenso
 
     The returned tensor aliases `scale`'s storage, so in-place updates of the
     registered Parameter (weight reloads, EPLB rearrangement) are visible to
-    the kernel with no extra bookkeeping.
+    the kernel with no extra bookkeeping. It is a view of `scale.detach()`:
+    a view of the Parameter itself would keep it, and through its bound weight
+    loader the layer, alive in a cycle the garbage collector cannot see.
     """
     from flashinfer.cute_dsl.utils import convert_sf_to_mma_layout
 
     num_experts, m_padded, k_sf_padded = scale.shape
     mma_view = convert_sf_to_mma_layout(
-        scale.reshape(num_experts * m_padded, k_sf_padded),
+        scale.detach().reshape(num_experts * m_padded, k_sf_padded),
         m=m_padded,
         k=k_sf_padded * 16,
         num_groups=num_experts,
