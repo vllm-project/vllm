@@ -747,6 +747,55 @@ class ChatResponseTemplateParserTest(unittest.TestCase):
         self.assertIn("transform", msg)
         self.assertIn("name", msg)
 
+    def test_close_captures_available_in_transform(self):
+        spec = {
+            "start_anchor": "<|assistant|>",
+            "fields": {
+                "answer": {
+                    "open": "<a>",
+                    "close_pattern": r"</a>\[id=(?P<id>\d+)\]",
+                    "content": "text",
+                    "optional": False,
+                    "transform": {"text": "{content}", "id": "{id}"},
+                },
+            },
+        }
+        text = "<a>hello</a>[id=7]"
+        self.assertEqual(
+            parse_response(text, spec, prefix="<|assistant|>"),
+            {"answer": {"text": "hello", "id": "7"}},
+        )
+
+        parser = ResponseParser(spec, prefix="")
+        events = parser.feed(text)
+        message, final_events = parser.finalize()
+        all_events = events + final_events
+        self.assertNotIn("region_malformed", [event["type"] for event in all_events])
+        open_events = [event for event in all_events if event["type"] == "region_open"]
+        self.assertEqual(open_events[0]["captures"], {})
+        self.assertEqual(message["answer"], {"text": "hello", "id": "7"})
+
+        # Opener captures keep precedence when open_pattern and close_pattern share a group name,
+        # and the emitted region_open captures dict is not retroactively mutated.
+        overlap_spec = {
+            "start_anchor": "<|assistant|>",
+            "fields": {
+                "answer": {
+                    "open_pattern": r"<a id=(?P<id>\d+)>",
+                    "close_pattern": r"</a>\[id=(?P<id>\d+),tag=(?P<tag>\w+)\]",
+                    "content": "text",
+                    "optional": False,
+                    "transform": {"text": "{content}", "id": "{id}", "tag": "{tag}"},
+                },
+            },
+        }
+        overlap_parser = ResponseParser(overlap_spec, prefix="")
+        overlap_events = overlap_parser.feed("<a id=1>hello</a>[id=9,tag=ok]")
+        overlap_msg, overlap_final = overlap_parser.finalize()
+        overlap_open = [e for e in overlap_events + overlap_final if e["type"] == "region_open"]
+        self.assertEqual(overlap_open[0]["captures"], {"id": "1"})
+        self.assertEqual(overlap_msg["answer"], {"text": "hello", "id": "1", "tag": "ok"})
+
     def test_literal_list_open_and_close(self):
         """A list of literals matches any one of them, like an alternation."""
         template_spec = {
