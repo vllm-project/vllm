@@ -554,3 +554,52 @@ def _ready_chunk(chunk_id: int) -> ChunkStatus:
     chunk = ChunkStatus(chunk_id)
     chunk.ref_cnt = 0
     return chunk
+
+
+def test_lru_unprotected_eviction_with_sorted_entries_matches_reference():
+    """Unprotected eviction with non-empty sorted_entries pops directly without
+    iterating/merging the index and matches the heap reference for both
+    single-slot and multi-slot chunks."""
+    ref = _HeapLRUReference(64)
+    policy = LRUCachePolicy(64)
+
+    # Seed two concurrent requests so req2 finishes first (raising tail rank)
+    # and req1 lands in sorted_entries with lower provisional ranks.
+    ctx1 = ReqContext(req_id="req1")
+    ctx2 = ReqContext(req_id="req2")
+    k1 = [_key(i) for i in range(8)]
+    k2 = [_key(100 + i) for i in range(8)]
+    for p in (ref, policy):
+        for i, key in enumerate(k1):
+            p.insert(
+                key, ChunkStatus(i, num_slots=2 if i == 3 else 1), (i + 1) * 16, ctx1
+            )
+        for i, key in enumerate(k2):
+            p.insert(key, ChunkStatus(100 + i), (i + 1) * 16, ctx2)
+        for key in k2:
+            p.chunks[key].ref_cnt = 0
+        p.mark_evictable(k2)
+        p.on_request_finished(k2, set(), ctx2)
+        for key in k1:
+            p.chunks[key].ref_cnt = 0
+        p.mark_evictable(k1)
+
+    assert policy._indexes[False].sorted_ranks
+    assert policy._indexes[False].tail
+    _assert_index_invariant(policy)
+
+    # Evict across sorted_entries and into tail; note slot count > 1 on k1[3].
+    for n in (1, 3, 5, 4):
+        got = policy.evict(n, set())
+        assert got is not None
+        got_slots = sum(c.num_slots for _, c in got)
+        assert got_slots >= n
+        # Compare order against reference for single-slot eviction steps.
+        if all(c.num_slots == 1 for _, c in got):
+            exp = ref.evict(n, set())
+            assert _evicted(got) == _evicted(exp)
+        else:
+            # Drain the same keys from reference to keep state aligned.
+            exp = ref.evict(len(got), set())
+            assert _evicted(got) == _evicted(exp)
+        _assert_index_invariant(policy)

@@ -104,3 +104,116 @@ def test_eviction_index_fast_paths_and_add_sorted_match_incremental_add():
         idx_sorted.discard(k)
     assert not idx_sorted.tail
     assert [r for r, _ in idx_sorted] == [10, 15, 20, 30, 35, 45]
+
+
+def test_sorted_entries_add_sorted_and_pop_first_across_sublists():
+    entries: _SortedEntries[tuple[int, int]] = _SortedEntries()
+    expected: list[tuple[tuple[int, int], OffloadKey]] = []
+
+    # Seed from empty with a multi-sublist batch.
+    seed = [((10, i), _key(i)) for i in range(2 * _SUBLIST_LOAD + 7)]
+    entries.add_sorted(seed)
+    expected.extend(seed)
+    assert list(entries) == expected
+    assert len(entries) == len(expected)
+    assert len(entries._lists) >= 2
+
+    # Pop partway through lists[0], then insert into lists[0] (triggers front
+    # compaction), append past maxes[-1], insert into a middle gap, and insert
+    # an interleaved batch spanning multiple sublists.
+    popped = [entries.pop_first() for _ in range(17)]
+    assert popped == expected[:17]
+    expected = expected[17:]
+    assert list(entries) == expected
+
+    front_gap = [((5, i), _key(10_000 + i)) for i in range(64)]
+    entries.add_sorted(front_gap)
+    expected.extend(front_gap)
+
+    append_batch = [((20, i), _key(20_000 + i)) for i in range(128)]
+    entries.add_sorted(append_batch)
+    expected.extend(append_batch)
+
+    middle_gap = [((15, i), _key(30_000 + i)) for i in range(64)]
+    entries.add_sorted(middle_gap)
+    expected.extend(middle_gap)
+
+    interleaved = [((r, 500), _key(40_000 + r)) for r in (6, 11, 16, 21)]
+    entries.add_sorted(interleaved)
+    expected.extend(interleaved)
+
+    expected.sort()
+    assert list(entries) == expected
+    assert len(entries) == len(expected)
+
+    # Pop across sublist boundaries and verify remaining items match.
+    drained = [entries.pop_first() for _ in range(_SUBLIST_LOAD + 25)]
+    assert drained == expected[: _SUBLIST_LOAD + 25]
+    expected = expected[_SUBLIST_LOAD + 25 :]
+    assert list(entries) == expected
+    assert len(entries) == len(expected)
+
+    # Removing an item after front pops still raises ValueError on miss and
+    # updates maxes cleanly when removing the last item of lists[0].
+    with pytest.raises(ValueError):
+        entries.remove(drained[0])
+    last_in_first = entries._lists[0][-1]
+    entries.remove(last_in_first)
+    expected.remove(last_in_first)
+    assert list(entries) == expected
+    assert len(entries) == len(expected)
+
+
+def test_eviction_index_pop_first_matches_sorted_order():
+    idx: EvictionIndex[int] = EvictionIndex()
+    # Build interleaved sorted_entries and tail across multiple sublists.
+    idx.add(_key(5000), 5000)
+    idx.add_sorted([(i * 2, _key(i * 2)) for i in range(_SUBLIST_LOAD + 40)])
+    idx.add_sorted([(5000 + i * 2 + 1, _key(5000 + i * 2 + 1)) for i in range(20)])
+    idx.add_sorted([(5000 + i * 2, _key(5000 + i * 2)) for i in range(1, 20)])
+
+    expected_keys = [key for _, key in idx]
+    assert len(idx) == len(expected_keys)
+    popped = [idx.pop_first() for _ in range(len(expected_keys))]
+    assert popped == expected_keys
+    assert len(idx) == 0
+    assert list(idx) == []
+
+
+def test_eviction_index_discard_many_handles_contiguous_and_straddling_runs():
+    idx: EvictionIndex[tuple[int, int]] = EvictionIndex()
+    # Force provisional batches into sorted_entries by seeding tail above them.
+    idx.add(_key(999_999), (10_000, 0))
+    batches: list[list[tuple[tuple[int, int], OffloadKey]]] = []
+    next_id = 0
+    for req_rank in range(1, 30):
+        batch = [((req_rank, -pos), _key(next_id + pos)) for pos in range(64, 0, -1)]
+        next_id += 64
+        idx.add_sorted(batch)
+        batches.append(batch)
+
+    assert len(idx.sorted_entries._lists) >= 2
+    expected = dict(
+        [(key, rank) for batch in batches for rank, key in batch]
+        + [(_key(999_999), (10_000, 0))]
+    )
+
+    # Discard a front batch, a middle contiguous batch, a sublist-straddling
+    # batch, a tail key, duplicates, and unknown keys.
+    straddle_idx = len(idx.sorted_entries._lists[0]) // 64
+    to_remove = [
+        *(k for _, k in batches[0]),
+        *(k for _, k in batches[3]),
+        *(k for _, k in batches[straddle_idx]),
+        *(k for _, k in batches[0][:4]),  # duplicates
+        _key(999_999),  # tail key
+        _key(888_888),  # missing key
+    ]
+    idx.discard_many(to_remove)
+    for k in to_remove:
+        expected.pop(k, None)
+
+    expected_sorted = sorted((rank, key) for key, rank in expected.items())
+    assert list(idx) == expected_sorted
+    assert len(idx) == len(expected_sorted)
+    assert len(idx.sorted_entries) == len(idx.sorted_ranks)
