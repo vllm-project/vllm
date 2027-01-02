@@ -439,6 +439,12 @@ def _rocm_aiter_fused_moe_impl(
         # Explicit MXFP4/MXFP8 activation dtype; requires AITER >= 0.1.29.
         extra_kwargs["quant_dtype_a"] = q_dtype_a
 
+    if envs.VLLM_BATCH_INVARIANT and rocm_aiter_ops.fused_moe_is_batch_invariant(
+        quant_method
+    ):
+        # AITER raises NotImplementedError for what this mode does not cover.
+        extra_kwargs["deterministic"] = True
+
     return fused_moe(
         hidden_states,
         w1,
@@ -3366,6 +3372,42 @@ class rocm_aiter_ops:
     def are_rdna_gdn_triton_kernels_available(cls) -> bool:
         """RDNA analog of are_gdn_triton_kernels_available()."""
         return cls.is_rdna_aiter_enabled() and cls._gdn_triton_kernels_importable()
+
+    @classmethod
+    @if_aiter_supported
+    @functools.cache
+    def fused_moe_has_fp8_batch_invariant_mode(cls) -> bool:
+        """Probe whether AITER's fused MoE has a batch-invariant mode for FP8
+        weights.
+
+        Added in https://github.com/ROCm/aiter/pull/9944 (>=0.1.34). Older AITER
+        accepts `deterministic` for MXFP4 weights only and raises for FP8. AITER
+        has no public probe for this, so look for the mode's own check.
+        """
+        try:
+            import importlib
+
+            fused_moe_module = importlib.import_module("aiter.fused_moe")
+        except ImportError:
+            return False
+        return hasattr(fused_moe_module, "_check_deterministic_fp8_supported")
+
+    @classmethod
+    def fused_moe_is_batch_invariant(cls, quant_method: int) -> bool:
+        """Whether AITER's fused MoE is batch invariant, with `deterministic=True`,
+        for weights of this `aiter.QuantType` on this GPU.
+
+        gfx942 only: FP8 weights with one scale per 128x128 block or per output
+        channel.
+        """
+        from vllm.platforms.rocm import on_gfx942
+
+        # QuantType: per_Token, per_1x128, per_128x128.
+        return (
+            on_gfx942()
+            and int(quant_method) in (2, 4, 5)
+            and bool(cls.fused_moe_has_fp8_batch_invariant_mode())
+        )
 
     @classmethod
     @functools.cache

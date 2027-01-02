@@ -1961,7 +1961,10 @@ CLAMP_LIMIT = 10.0
 
 
 def _make_fp8_clamp_moe(
-    scale: str, swiglu_limit: float | None, layer_idx: int = 0
+    scale: str,
+    swiglu_limit: float | None,
+    layer_idx: int = 0,
+    params_dtype: torch.dtype = torch.bfloat16,
 ) -> Any:
     """A real MoE layer whose FP8 experts use `scale` weight scales."""
     from tests.quantization.utils import quant_config_args
@@ -1985,7 +1988,7 @@ def _make_fp8_clamp_moe(
         top_k=2,
         hidden_size=256,
         intermediate_size=384,
-        params_dtype=torch.bfloat16,
+        params_dtype=params_dtype,
         quant_config=quant_config,
         swiglu_limit=swiglu_limit,
         prefix=f"model.layers.{layer_idx}.mlp.experts",
@@ -2045,6 +2048,41 @@ def test_aiter_fp8_moe_selection_needs_swiglu_limit_support(
     else:
         with pytest.raises(ValueError, match=r"SwiGLU clamp.*AITER v0\.1\.30"):
             selected_backend(CLAMP_LIMIT)
+
+
+@pytest.mark.skipif(not on_gfx942(), reason="gfx942-only AITER mode")
+@pytest.mark.parametrize("aiter_has_mode", [False, True])
+@pytest.mark.parametrize("scale", ["block", "tensor", "channel"])
+@override_parallel_groups(SingleRankGroup())
+def test_aiter_fp8_moe_selection_under_batch_invariance(
+    scale: str,
+    aiter_has_mode: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    default_vllm_config,
+):
+    """Under `VLLM_BATCH_INVARIANT=1`, FP8 experts stay on AITER only where its
+    fused MoE is batch invariant: block or per-channel scales, bf16, and an
+    AITER that has the mode. Anything else is served by Triton."""
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
+
+    _enable_aiter_by_global_toggle(monkeypatch)
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    _reload_envs()
+    monkeypatch.setattr(
+        rocm_aiter_ops,
+        "fused_moe_has_fp8_batch_invariant_mode",
+        classmethod(lambda cls: aiter_has_mode),
+    )
+
+    def selected_backend(params_dtype: torch.dtype, layer_idx: int) -> Fp8MoeBackend:
+        moe = _make_fp8_clamp_moe(scale, None, layer_idx, params_dtype)
+        return moe.routed_experts.quant_method.fp8_backend
+
+    on_aiter = aiter_has_mode and scale != "tensor"
+    expected = Fp8MoeBackend.AITER if on_aiter else Fp8MoeBackend.TRITON
+    assert selected_backend(torch.bfloat16, 0) is expected
+    assert selected_backend(torch.float16, 1) is Fp8MoeBackend.TRITON
 
 
 @pytest.mark.parametrize("scale", ["block", "tensor"])
