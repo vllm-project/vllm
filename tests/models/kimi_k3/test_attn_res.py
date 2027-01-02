@@ -337,3 +337,21 @@ def test_fused_mtp_input(num_tokens: int):
     torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
     assert actual.shape == (num_tokens, 2 * HIDDEN_SIZE)
     assert actual.is_contiguous()
+
+
+def test_fused_mtp_input_respects_inner_strides():
+    device = current_platform.device_type
+    positions = torch.tensor([1, 9, 0, 9, 2], device=device)[::2]
+    values = torch.arange(3 * 105, device=device, dtype=torch.float32).view(3, 105)
+    embeds = values[:, 1:71:2]
+    prev = values[:, ::3]
+    ew = values[0, ::3]
+    hw = values[1, 1:71:2]
+
+    actual = fused_mtp_input(positions, embeds, prev, ew, hw, EPS)
+    masked = embeds.masked_fill(positions[:, None] == 0, 0)
+    expected = torch.cat(
+        (F.rms_norm(masked, (35,), ew, EPS), F.rms_norm(prev, (35,), hw, EPS)),
+        dim=1,
+    )
+    torch.testing.assert_close(actual, expected)
