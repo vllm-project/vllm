@@ -18,7 +18,12 @@ from tests.v1.attention.utils import (
     create_common_attn_metadata,
     create_vllm_config,
 )
-from vllm.config import AttentionConfig, VllmConfig, set_current_vllm_config
+from vllm.config import (
+    AttentionConfig,
+    SpeculativeConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
     is_strictly_contiguous,
@@ -270,9 +275,12 @@ def _create_nvfp4_hnd_kv_cache(
     return nvfp4_cache
 
 
-def _run_trtllm_integration(batch_spec, kv_cache_dtype="auto", model_name=MODEL):
+def _run_trtllm_integration(
+    batch_spec, kv_cache_dtype="auto", model_name=MODEL, varlen_draft_tokens=0
+):
     """Run TRTLLM attention through the full FlashInfer pipeline
-    and compare against an SDPA reference."""
+    and compare against an SDPA reference. With `varlen_draft_tokens`, requests
+    of up to that many draft tokens decode with `trtllm_varlen_decode`."""
     set_random_seed(42)
     device = torch.device(f"{DEVICE_TYPE}:0")
 
@@ -284,6 +292,11 @@ def _run_trtllm_integration(batch_spec, kv_cache_dtype="auto", model_name=MODEL)
     )
     vllm_config.attention_config.use_trtllm_attention = True
     vllm_config.cache_config.cache_dtype = kv_cache_dtype
+    if varlen_draft_tokens:
+        vllm_config.attention_config.trtllm_varlen_decode = True
+        vllm_config.speculative_config = SpeculativeConfig(
+            method="ngram", num_speculative_tokens=varlen_draft_tokens
+        )
 
     num_q_heads = vllm_config.model_config.get_num_attention_heads(
         vllm_config.parallel_config
@@ -417,8 +430,10 @@ def _run_trtllm_integration(batch_spec, kv_cache_dtype="auto", model_name=MODEL)
         )
 
         # Verify the correct TRTLLM metadata types were produced.
-        has_prefills = any(ql > 1 for ql in batch_spec.query_lens)
-        has_decodes = any(ql == 1 for ql in batch_spec.query_lens)
+        num_decodes = sum(ql <= 1 + varlen_draft_tokens for ql in batch_spec.query_lens)
+        has_prefills = num_decodes < batch_spec.batch_size
+        has_decodes = num_decodes > 0
+        assert attn_metadata.num_decodes == num_decodes
 
         if has_prefills:
             assert isinstance(attn_metadata.prefill, TRTLLMPrefill), (
@@ -502,6 +517,15 @@ def test_trtllm_gen_full_attention_integration(batch_spec_name: str):
     MetadataBuilder.build() -> FlashInferImpl.forward() pipeline,
     with real TRTLLM kernels on Blackwell."""
     _run_trtllm_integration(BATCH_SPECS[batch_spec_name])
+
+
+@torch.inference_mode()
+def test_trtllm_gen_varlen_decode_integration():
+    """Decodes of different query lengths share one decode call and match SDPA."""
+    _run_trtllm_integration(
+        BatchSpec(seq_lens=[128, 256, 512, 128], query_lens=[4, 2, 1, 16]),
+        varlen_draft_tokens=3,
+    )
 
 
 @torch.inference_mode()
