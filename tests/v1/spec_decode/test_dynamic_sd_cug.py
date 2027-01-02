@@ -451,3 +451,101 @@ def test_dynamic_sd_only_captures_scheduled_query_lengths(monkeypatch):
                 assert desc.num_tokens == num_tokens
                 assert desc.num_reqs is None
             assert desc.num_active_loras == 0
+
+
+@pytest.mark.parametrize(
+    "shapes,limits,expected",
+    [
+        ([(4, 4), (10, 2)], {4: 4, 2: 16}, [20]),
+        ([(4, 4), (9, 2), (11, 2)], {4: 4, 2: 16}, [18]),
+        ([(4, 4), (11, 2)], {4: 4, 2: 16}, []),
+        ([(4, 4), (2, 6), (7, 2), (9, 2)], {4: 4, 6: 2, 2: 16}, [18]),
+        ([(4, 4), (8, 3), (10, 2), (14, 2), (13, 2)], {4: 4, 3: 8, 2: 16}, [20, 26]),
+        ([(4, 4), (16, 4)], {4: 16}, []),
+    ],
+)
+def test_dynamic_sd_varlen_sizes(shapes, limits, expected):
+    assert (
+        gpu_cudagraph_utils._dynamic_sd_fallback_sizes(shapes, limits, 16) == expected
+    )
+
+
+@pytest.mark.parametrize("enable", [False, True])
+def test_dynamic_sd_varlen_dispatch(monkeypatch, enable):
+    cg = gpu_cudagraph_utils
+    monkeypatch.setattr(
+        cg,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(cg.current_platform, "get_global_graph_pool", lambda: None)
+    mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    config = _create_vllm_config_for_dsd(
+        16, 3, num_spec_per_batch_size=[(1, 4, 3), (5, 16, 1)]
+    )
+    manager = cg.CudaGraphManager(
+        config, torch.device("cpu"), mode, {4: 4, 2: 16}, varlen_fallback=enable
+    )
+    plan = manager.prepare_capture()
+    # A uniform graph still wins even when a token-keyed graph fits.
+    for n, q in [(4, 4), (5, 2), (10, 2)]:
+        assert (
+            plan.match(
+                n, n * q, q, effective_num_loras=0, max_query_len=q
+            ).uniform_token_count
+            == q
+        )
+    for n, t, q in [(5, 17, None), (4, 13, None), (5, 20, 4)]:
+        d = plan.match(n, t, q, effective_num_loras=0, max_query_len=4)
+        if enable:
+            assert d.cg_mode == CUDAGraphMode.FULL
+            assert (d.num_tokens, d.max_query_len, d.uniform_token_count) == (
+                20,
+                4,
+                None,
+            )
+        else:
+            assert d.cg_mode == CUDAGraphMode.PIECEWISE
+    # Ineligible prefill, excess width and excess tokens.
+    for t, bound in [(17, None), (17, 5), (21, 4)]:
+        assert (
+            plan.match(6, t, None, effective_num_loras=0, max_query_len=bound).cg_mode
+            == CUDAGraphMode.PIECEWISE
+        )
+
+
+def test_dynamic_sd_varlen_opt_in():
+    from vllm.config import SpeculativeConfig
+
+    spec = MagicMock(spec=SpeculativeConfig)
+    spec.uses_dynamic_speculative_decoding.return_value = True
+    spec.enable_adaptive_verification = False
+    spec.method = "mtp"
+    spec.enable_dynamic_sd_varlen = False
+    enabled = SpeculativeConfig.uses_dynamic_sd_varlen
+    assert not enabled(spec)
+    spec.enable_dynamic_sd_varlen = True
+    assert enabled(spec)
+    spec.uses_dynamic_speculative_decoding.return_value = False
+    assert not enabled(spec)
+    spec.uses_dynamic_speculative_decoding.return_value = True
+    spec.enable_adaptive_verification = True
+    assert not enabled(spec)
+    spec.enable_adaptive_verification = False
+    spec.method = "eagle"
+    assert not enabled(spec)
+
+
+def test_dynamic_sd_varlen_backend_gate(monkeypatch):
+    from vllm.v1.attention.backend import AttentionCGSupport as Support
+    from vllm.v1.worker.gpu import attn_utils
+
+    cfg = MagicMock(spec=VllmConfig)
+    enabled = attn_utils.can_capture_dynamic_sd_varlen
+    cfg.speculative_config.uses_dynamic_sd_varlen.return_value = True
+    assert enabled(cfg, [], 4, None, (Support.ALWAYS, None))
+    assert not enabled(cfg, [], 4, None, (Support.UNIFORM_BATCH, "extra"))
+    check = MagicMock(return_value=("limited", 3))
+    monkeypatch.setattr(attn_utils, "get_varlen_cudagraph_unsupported_backend", check)
+    assert not enabled(cfg, [], 4, {"target"}, (Support.ALWAYS, None))
+    check.assert_called_once_with([], cfg, 4, checked_layer_names={"target"})
