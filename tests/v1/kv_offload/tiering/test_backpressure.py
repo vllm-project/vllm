@@ -550,6 +550,34 @@ class TestBackpressure:
 
         assert bp.is_under_pressure() is pressured
 
+    @pytest.mark.parametrize("polls_while_running", [0, 1])
+    def test_unreported_finish_excludes_the_wait_for_the_poll(
+        self, setup, monkeypatch, polls_while_running
+    ):
+        """Without a finish time from the tier, a store counts as running only
+        from its submission until the last poll that did not return it."""
+        now = time.monotonic()
+        monkeypatch.setattr(time, "monotonic", lambda: now)
+        bp = _ema_detector(self.tier)
+        bp._completions = _BP_WARMUP
+        keys, trigger = to_keys([100]), StoreTrigger.ON_COMPUTE
+
+        self._start_request()
+        # Polls the tier before the store is submitted.
+        self.manager.prepare_store(keys, positions_for(keys), _CTX, trigger=trigger)
+        now += 1.0
+        self.manager.complete_store(keys, positions_for(keys), _CTX, trigger=trigger)
+        self._simulate_on_schedule_end()
+        for _ in range(polls_while_running):
+            now += 1.0
+            self._simulate_on_schedule_end()
+        now += 1.0
+        self.tier.release_jobs()
+        self._simulate_on_schedule_end()
+
+        s_per_mib = polls_while_running * bp._MIB / self.tier.block_size_bytes
+        assert bp.store_latency_ema == pytest.approx(_BP_EMA_ALPHA * s_per_mib)
+
     def test_pressure_clears_below_low_water(self, setup):
         bp = _ema_detector(self.tier)
         bp.store_latency_ema = _BP_HIGH_WATER_S * 2

@@ -172,7 +172,7 @@ class JobResult:
     # Transfer seconds the tier measured; None when not measured.
     transfer_time: float | None = None
     transfer_bytes: int | None = None
-    # `time.monotonic()` when the job finished; None means when it was polled.
+    # `time.monotonic()` when the job finished; None when the tier cannot tell.
     finished_at: float | None = None
     # Only applicable to failed promotion jobs. Set when the tier's I/O may
     # still write into the primary chunks of the failed keys: the manager fails

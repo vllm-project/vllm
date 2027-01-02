@@ -575,6 +575,7 @@ class TieringOffloadingManager(OffloadingManager):
         self._tier_index: dict[SecondaryTierManager, int] = {
             tier: i for i, tier in enumerate(self.secondary_tiers)
         }
+        self._last_poll_at = dict.fromkeys(self.secondary_tiers, 0.0)
 
         # Tiers that serve external requests, and so must also be serviced
         # between engine steps.
@@ -930,6 +931,7 @@ class TieringOffloadingManager(OffloadingManager):
             tiers = self.secondary_tiers
         for tier in tiers:
             i = self._tier_index[tier]
+            polled_at = time.monotonic()
             finished_jobs = list(tier.get_finished_jobs())
             tier.report_demand(self._tier_parents[tier])
             for completed_job in finished_jobs:
@@ -961,6 +963,7 @@ class TieringOffloadingManager(OffloadingManager):
                     )
                     if transfer_job.kind is JobKind.STORE:
                         self._update_backpressure(tier, job_metadata, completed_job)
+            self._last_poll_at[tier] = polled_at
             if self._deferred_releases:
                 self._complete_deferred_releases(i)
 
@@ -1024,7 +1027,9 @@ class TieringOffloadingManager(OffloadingManager):
             )
             finished_at = completed_job.finished_at
             if finished_at is None:
-                finished_at = time.monotonic()
+                # The store was unfinished at the previous poll. The time since
+                # then may only be polling delay, so do not count it.
+                finished_at = max(tj.submit_time, self._last_poll_at[tier])
             detector.update(finished_at - tj.submit_time, num_bytes)
         else:
             detector.on_store_failed()
