@@ -13,8 +13,11 @@ from vllm.exceptions import VLLMValidationError
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.renderers import ChatParams
 from vllm.renderers.chat_utils import AsyncMultiModalItemTracker
-from vllm.renderers.chat_utils.item_tracker import _get_embeds_data
-from vllm.renderers.hf import HfRenderer
+from vllm.renderers.chat_utils.item_tracker import (
+    _get_embeds_data,
+    _resolve_vision_chunk_items,
+)
+from vllm.renderers.hf import HfRenderer, rebuild_mm_uuids_from_mm_data
 from vllm.tokenizers import cached_tokenizer_from_config
 
 from ...models.utils import build_model_context
@@ -222,3 +225,181 @@ async def test_chat_requests_reuse_renderer_mm_processor(monkeypatch):
     assert prompt.get("multi_modal_uuids") == {"image": ["image-0"]}
     assert prompt_async.get("multi_modal_uuids") == {"image": ["image-0"]}
     create_processor.assert_not_called()
+
+
+class _Media:
+    def __init__(self, media: object):
+        self.media = media
+
+
+class _VideoChunkSplitter:
+    def __init__(self, chunks: list[dict[str, object]]):
+        self._chunks = chunks
+
+    def split_video_chunks(self, video_data: object) -> list[dict[str, object]]:
+        return self._chunks
+
+
+class _FailingVideoChunkSplitter:
+    def split_video_chunks(self, video_data: object) -> list[dict[str, object]]:
+        raise ValueError("split failed")
+
+
+def _video_chunks(count: int) -> list[dict[str, object]]:
+    return [
+        {"video_chunk": [f"frame-{i}"], "prompt": f"prompt-{i}"} for i in range(count)
+    ]
+
+
+def _assert_chunk_uuids(
+    processed_chunks: list[object],
+    uuids: list[str | None],
+    expected_uuids: list[str | None],
+) -> None:
+    assert uuids == expected_uuids
+    assert len(processed_chunks) == len(expected_uuids)
+    for chunk, expected_uuid in zip(processed_chunks, expected_uuids):
+        if isinstance(chunk, dict):
+            assert chunk.get("uuid") == expected_uuid
+
+
+def test_resolve_vision_chunk_split_video_with_uuid():
+    """Split video chunks reuse f"{uuid}-{i}" in both outputs."""
+    video = object()
+    processed, uuids = _resolve_vision_chunk_items(
+        [(video, "video-1")],
+        _VideoChunkSplitter(_video_chunks(2)),
+        ["video"],
+    )
+
+    _assert_chunk_uuids(processed, uuids, ["video-1-0", "video-1-1"])
+    assert [chunk["type"] for chunk in processed] == ["video_chunk", "video_chunk"]
+    rebuilt = rebuild_mm_uuids_from_mm_data(
+        {"vision_chunk": uuids}, {"vision_chunk": processed}
+    )
+    assert rebuilt["vision_chunk"] == ["video-1-0", "video-1-1"]
+
+
+def test_resolve_vision_chunk_split_video_without_uuid():
+    """Anonymous split chunks keep None so they can be hashed by content."""
+    video = object()
+    processed, uuids = _resolve_vision_chunk_items(
+        [(video, None)],
+        _VideoChunkSplitter(_video_chunks(2)),
+        ["video"],
+    )
+
+    _assert_chunk_uuids(processed, uuids, [None, None])
+    rebuilt = rebuild_mm_uuids_from_mm_data(
+        {"vision_chunk": uuids}, {"vision_chunk": processed}
+    )
+    assert rebuilt["vision_chunk"] == [None, None]
+
+
+def test_resolve_vision_chunk_split_video_single_chunk_with_uuid():
+    """A splitter that returns one chunk still uses the f"{uuid}-0" identifier."""
+    video = object()
+    processed, uuids = _resolve_vision_chunk_items(
+        [(video, "video-1")],
+        _VideoChunkSplitter(_video_chunks(1)),
+        ["video"],
+    )
+
+    _assert_chunk_uuids(processed, uuids, ["video-1-0"])
+    rebuilt = rebuild_mm_uuids_from_mm_data(
+        {"vision_chunk": uuids}, {"vision_chunk": processed}
+    )
+    assert rebuilt["vision_chunk"] == ["video-1-0"]
+
+
+def test_resolve_vision_chunk_mixed_images_and_videos():
+    """Images keep original UUIDs while split videos expand in lockstep."""
+    image_a = _Media("image-a")
+    image_b = _Media("image-b")
+    video_a = object()
+    video_b = object()
+    processed, uuids = _resolve_vision_chunk_items(
+        [
+            (image_a, "image-1"),
+            (video_a, None),
+            (image_b, None),
+            (video_b, "video-2"),
+        ],
+        _VideoChunkSplitter(_video_chunks(2)),
+        ["image", "video", "image", "video"],
+    )
+
+    expected_uuids = ["image-1", None, None, None, "video-2-0", "video-2-1"]
+    _assert_chunk_uuids(processed, uuids, expected_uuids)
+    assert [chunk["type"] for chunk in processed] == [
+        "image",
+        "video_chunk",
+        "video_chunk",
+        "image",
+        "video_chunk",
+        "video_chunk",
+    ]
+    rebuilt = rebuild_mm_uuids_from_mm_data(
+        {"vision_chunk": uuids}, {"vision_chunk": processed}
+    )
+    assert rebuilt["vision_chunk"] == expected_uuids
+
+
+def test_resolve_vision_chunk_without_splitter():
+    """Unsplit videos keep the original UUID, including None."""
+    image = _Media("image-a")
+    video = object()
+    processed, uuids = _resolve_vision_chunk_items(
+        [(image, "image-1"), (video, None), (object(), "video-2")],
+        object(),
+        ["image", "video", "video"],
+    )
+
+    assert processed[1] is video
+    _assert_chunk_uuids(processed, uuids, ["image-1", None, "video-2"])
+
+
+def test_resolve_vision_chunk_splitter_failure():
+    """A failed split keeps the original video UUID aligned with fallback data."""
+    video = object()
+    processed, uuids = _resolve_vision_chunk_items(
+        [(video, "video-1")],
+        _FailingVideoChunkSplitter(),
+        ["video"],
+    )
+
+    assert processed == [video]
+    assert uuids == ["video-1"]
+
+
+def test_resolve_vision_chunk_splitter_failure_without_uuid():
+    """Fallback videos without a UUID keep None."""
+    video = object()
+    processed, uuids = _resolve_vision_chunk_items(
+        [(video, None)],
+        _FailingVideoChunkSplitter(),
+        ["video"],
+    )
+
+    assert processed == [video]
+    assert uuids == [None]
+
+
+def test_resolve_vision_chunk_splitter_failure_after_partial_emit():
+    """Chunks emitted before a split error stay aligned with returned UUIDs."""
+    video = object()
+    processed, uuids = _resolve_vision_chunk_items(
+        [(video, "video-1")],
+        _VideoChunkSplitter(
+            [
+                {"video_chunk": ["frame-0"], "prompt": "prompt-0"},
+                {"video_chunk": ["frame-1"]},
+            ]
+        ),
+        ["video"],
+    )
+
+    assert len(processed) == 2
+    assert processed[0]["uuid"] == "video-1-0"
+    assert processed[1] is video
+    assert uuids == ["video-1-0", "video-1"]
