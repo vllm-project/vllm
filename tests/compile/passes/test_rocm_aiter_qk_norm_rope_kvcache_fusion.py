@@ -50,7 +50,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
 from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
 from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
 from vllm.platforms import current_platform
-from vllm.utils.torch_utils import _USE_LAYERNAME, _encode_layer_name
+from vllm.utils.torch_utils import LayerName
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionType,
@@ -265,7 +265,7 @@ class QKNormRoPEKVCacheTestModel(torch.nn.Module):
         if self.v_norm is not None:
             v = self.v_norm(v)
         kv_cache_dummy_dep = torch.ops.vllm.unified_kv_cache_update(
-            k, v, _encode_layer_name(self.layer_name)
+            k, v, LayerName(self.layer_name)
         )
         return q, k, v, kv_cache_dummy_dep
 
@@ -299,7 +299,7 @@ class QKNormRoPEVNormKVCacheTestModel(QKNormRoPEKVCacheTestModel):
             k,
             v,
             output,
-            _encode_layer_name(self.layer_name),
+            LayerName(self.layer_name),
             kv_cache_dummy_dep=kv_cache_dummy_dep,
         )
         # The fused graph keeps un-normed V, so return the attention output
@@ -345,7 +345,7 @@ class QKNormMRoPEKVCacheTestModel(QKNormRoPEKVCacheTestModel):
             k,
             v,
             output,
-            _encode_layer_name(self.layer_name),
+            LayerName(self.layer_name),
             kv_cache_dummy_dep=kv_cache_dummy_dep,
         )
         # Production decoder attention consumes K from the cache rather than
@@ -390,9 +390,7 @@ class MuseQKNormRoPEKVCacheTestModel(QKNormRoPEKVCacheTestModel):
         q = q.view(-1, self.num_heads, self.head_size)
         k = k.view(-1, self.num_kv_heads, self.head_size)
         v = v.view(-1, self.num_kv_heads, self.head_size)
-        dummy = torch.ops.vllm.unified_kv_cache_update(
-            k, v, _encode_layer_name(self.layer_name)
-        )
+        dummy = torch.ops.vllm.unified_kv_cache_update(k, v, LayerName(self.layer_name))
         return q, k, v, dummy
 
 
@@ -1067,7 +1065,6 @@ def test_v_norm_fusion_rejects_uncached_v_consumers(
     )
 
 
-@pytest.mark.skipif(not _USE_LAYERNAME, reason="requires opaque LayerName")
 def test_v_norm_fusion_rejects_mixed_backends_in_shape(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -1266,7 +1263,6 @@ def test_mrope_fusion_rejects_unsupported_head_size(
     )
 
 
-@pytest.mark.skipif(not _USE_LAYERNAME, reason="requires opaque LayerName")
 def test_opaque_layer_name_patterns_register_once(monkeypatch: pytest.MonkeyPatch):
     device = os.environ.get("VLLM_TEST_CUDA_DEVICE", "cuda")
     vllm_config = VllmConfig(

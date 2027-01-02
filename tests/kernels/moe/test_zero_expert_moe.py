@@ -16,7 +16,7 @@ import torch
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
 from vllm.config import VllmConfig, set_current_vllm_config
-from vllm.forward_context import get_forward_context, set_forward_context
+from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.layer import FusedMoEFactory
 from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
     ZeroExpertRouter,
@@ -123,7 +123,6 @@ def test_zero_expert_moe_forward(zero_expert_moe, num_tokens):
                 param.normal_(0, 0.01)
 
     with set_current_vllm_config(vllm_config), set_forward_context(None, vllm_config):
-        get_forward_context().all_moe_layers = None
         output = layer.forward(hidden_states, router_logits)
 
     assert output.shape == hidden_states.shape, (
@@ -167,8 +166,6 @@ def test_zero_expert_moe_output_decomposition(zero_expert_moe, num_tokens):
                 param.normal_(0, 0.01)
 
     with set_current_vllm_config(vllm_config), set_forward_context(None, vllm_config):
-        get_forward_context().all_moe_layers = None
-
         # Create a plain FusedMoEFactory layer with the same config but no zero
         # experts. Use a separate prefix to avoid collision.
         plain_layer = FusedMoEFactory(
@@ -264,8 +261,6 @@ def test_zero_expert_moe_zero_expert_is_identity(zero_expert_moe, num_tokens):
                 param.normal_(0, 0.01)
 
     with set_current_vllm_config(vllm_config), set_forward_context(None, vllm_config):
-        get_forward_context().all_moe_layers = None
-
         # Run routing to get topk_weights/topk_ids before masking.
         from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
             fused_topk_bias,
@@ -334,7 +329,6 @@ def test_zero_expert_slot_keeps_expert_zero(moe_backend, zero_expert_moe, num_to
         experts.w2_weight.normal_(0, 0.1)
 
     with set_current_vllm_config(vllm_config), set_forward_context(None, vllm_config):
-        get_forward_context().all_moe_layers = None
         real_output = layer._quant_method.apply(
             layer=experts,
             x=hidden_states,

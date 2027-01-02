@@ -510,9 +510,7 @@ def test_single_dp_ep_capture_restores_tp_shards(tp_size, num_tokens, cg_mode):
             use_sequence_parallel_moe=False,
             is_moe_model=True,
         ),
-        compilation_config=SimpleNamespace(
-            fast_moe_cold_start=False, static_forward_context={}
-        ),
+        compilation_config=SimpleNamespace(static_forward_context={}),
     )
     tp_group = Mock()
     shard_n = (num_tokens + tp_size - 1) // tp_size

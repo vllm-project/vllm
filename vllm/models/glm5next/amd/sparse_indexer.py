@@ -34,8 +34,8 @@ from vllm.platforms.rocm import (
 )
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
+    LayerName,
     LayerNameType,
-    _encode_layer_name,
     _resolve_layer_name,
 )
 from vllm.v1.attention.backends.mla.indexer import (
@@ -758,7 +758,7 @@ class SparseAttnIndexerKpool(CustomOp):
         if index_kpool <= 1:
             return torch.ops.vllm.rocm_aiter_sparse_attn_indexer(
                 hidden_states,
-                _encode_layer_name(self.k_cache.prefix),
+                LayerName(self.k_cache.prefix),
                 self.k_cache.kv_cache,
                 q_quant,
                 k,

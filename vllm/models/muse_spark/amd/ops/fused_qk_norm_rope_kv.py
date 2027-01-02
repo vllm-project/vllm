@@ -8,8 +8,8 @@ from vllm.models.muse_spark.common.ops.fused_qk_norm_rope_kv import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
+    LayerName,
     LayerNameType,
-    _encode_layer_name,
     _resolve_layer_name,
     direct_register_custom_op,
 )
@@ -31,7 +31,7 @@ def rocm_fused_qk_norm_rope_kv_insert(
             qkv,
             positions,
             cos_sin_cache,
-            _encode_layer_name(layer_name),
+            LayerName(layer_name),
             num_heads,
             num_kv_heads,
             head_dim,

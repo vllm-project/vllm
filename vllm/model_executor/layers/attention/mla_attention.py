@@ -276,9 +276,8 @@ from vllm.utils.flashinfer import has_flashinfer
 from vllm.utils.math_utils import cdiv, round_down, round_up
 from vllm.utils.torch_utils import (
     PIN_MEMORY,
+    LayerName,
     LayerNameType,
-    _encode_layer_name,
-    _resolve_layer_name,
     async_tensor_h2d,
     direct_register_custom_op,
     get_dtype_size,
@@ -1146,7 +1145,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
             return output
         else:
-            encoded = _encode_layer_name(self.layer_name)
+            encoded = LayerName(self.layer_name)
             kv_cache_dummy_dep = None
             if self.writes_kv_cache and mqa_q_prepared is None:
                 kv_cache_dummy_dep = torch.ops.vllm.unified_mla_kv_cache_update(
@@ -1508,7 +1507,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             torch.ops.vllm.unified_mla_kv_cache_update(
                 kv_c_normed,
                 k_pe,
-                _encode_layer_name(self.layer_name),
+                LayerName(self.layer_name),
                 self.kv_cache_dtype,
                 self._k_scale,
             )
@@ -1984,7 +1983,6 @@ def unified_mla_kv_cache_update(
     """Returns a dummy that is passed to unified_attention to signal a side effect and
     the data dependency between them to ensure torch.compile preserves ordering.
     """
-    layer_name = _resolve_layer_name(layer_name)
     attn_metadata, attn_layer, kv_cache, layer_slot_mapping = get_attention_context(
         layer_name
     )
@@ -2041,7 +2039,6 @@ def unified_mla_attention_with_output(
     # that ensures torch.compile preserves ordering between KV cache update and
     # attention forward.
     del kv_cache_dummy_dep
-    layer_name = _resolve_layer_name(layer_name)
     attn_metadata, layer, kv_cache, _ = get_attention_context(layer_name)
     if not layer.writes_kv_cache:
         # Read-only KV-sharing layers skip unified_mla_kv_cache_update, which

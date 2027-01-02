@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 import torch
 import torch.nn.functional as F
@@ -15,11 +15,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
 )
 from vllm.distributed.eplb.eplb_state import EplbLayerState
-from vllm.forward_context import (
-    ForwardContext,
-    get_forward_context,
-    is_forward_context_available,
-)
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -59,7 +55,6 @@ from vllm.model_executor.layers.utils import dispatch_unquantized_gemm
 from vllm.model_executor.utils import refill_derived
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
-    _USE_LAYERNAME,
     LayerName,
     direct_register_custom_op,
 )
@@ -69,53 +64,26 @@ def register_layer_for_moe_forward_op(
     vllm_config: VllmConfig,
     layer: "MoERunner",
 ):
-    # For smuggling this layer into the fused moe custom op
     prefix = layer.layer_name
     compilation_config = vllm_config.compilation_config
     if prefix in compilation_config.static_forward_context:
         raise ValueError(f"Duplicate layer name: {prefix}")
     compilation_config.static_forward_context[prefix] = layer
-    compilation_config.static_all_moe_layers.append(prefix)
-
-
-def get_layer_from_name(layer_name: str) -> MoERunnerInterface:
-    forward_context: ForwardContext = get_forward_context()
-    if not _USE_LAYERNAME and layer_name == "from_forward_context":
-        all_moe_layers = forward_context.all_moe_layers
-        assert all_moe_layers is not None
-        moe_layer_index = forward_context.moe_layer_index
-        if moe_layer_index >= len(all_moe_layers):
-            raise AssertionError(
-                "We expected the number of MOE layers in `all_moe_layers` "
-                "to be equal to the number of "
-                "{vllm.moe_forward, vllm.moe_forward_shared} calls."
-            )
-        layer_name = all_moe_layers[moe_layer_index]
-        forward_context.moe_layer_index += 1
-    layer = forward_context.no_compile_layers[layer_name]
-    assert isinstance(layer, MoERunnerInterface)
-    return layer
-
-
-# On torch >= 2.11, layer_name is a hoisted LayerName opaque object;
-# on older versions it remains a plain str.
-if TYPE_CHECKING:
-    from typing import TypeAlias
-
-    _layer_name_type: TypeAlias = str | LayerName
-else:
-    _layer_name_type = LayerName if _USE_LAYERNAME else str
 
 
 @torch.compiler.assume_constant_result
-def _resolve_layer_name(layer_name: str | LayerName) -> str:
+def _resolve_layer_name(layer_name: LayerName) -> str:
     from torch._library.fake_class_registry import FakeScriptObject
 
-    if isinstance(layer_name, LayerName):
-        return layer_name.value
-    elif isinstance(layer_name, FakeScriptObject):
+    if isinstance(layer_name, FakeScriptObject):
         return layer_name.real_obj.value
-    return layer_name
+    return layer_name.value
+
+
+def get_layer_from_name(layer_name: LayerName) -> MoERunnerInterface:
+    layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
+    assert isinstance(layer, MoERunnerInterface)
+    return layer
 
 
 # Note: _moe_forward and _moe_forward_shared should not contain any
@@ -128,10 +96,10 @@ def _moe_forward(
     router_logits: torch.Tensor,
     shared_experts_input: torch.Tensor | None,
     input_ids: torch.Tensor | None,
-    layer_name: _layer_name_type,
+    layer_name: LayerName,
     hidden_dim_unpadded: int,
 ) -> torch.Tensor:
-    layer = get_layer_from_name(_resolve_layer_name(layer_name))
+    layer = get_layer_from_name(layer_name)
     return cast(
         torch.Tensor,
         layer._forward_impl(
@@ -148,7 +116,7 @@ def _moe_forward_fake(
     router_logits: torch.Tensor,
     shared_experts_input: torch.Tensor | None,
     input_ids: torch.Tensor | None,
-    layer_name: _layer_name_type,
+    layer_name: LayerName,
     hidden_dim_unpadded: int,
 ) -> torch.Tensor:
     # `hidden_dim_unpadded > 0` only on the TRT-LLM MXFP4 path, where the
@@ -165,10 +133,10 @@ def _moe_forward_shared(
     router_logits: torch.Tensor,
     shared_experts_input: torch.Tensor | None,
     input_ids: torch.Tensor | None,
-    layer_name: _layer_name_type,
+    layer_name: LayerName,
     hidden_dim_unpadded: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    layer = get_layer_from_name(_resolve_layer_name(layer_name))
+    layer = get_layer_from_name(layer_name)
     return cast(
         tuple[torch.Tensor, torch.Tensor],
         layer._forward_impl(
@@ -185,7 +153,7 @@ def _moe_forward_shared_fake(
     router_logits: torch.Tensor,
     shared_experts_input: torch.Tensor | None,
     input_ids: torch.Tensor | None,
-    layer_name: _layer_name_type,
+    layer_name: LayerName,
     hidden_dim_unpadded: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # `fused_out`: see `_moe_forward_fake` for hidden_dim_unpadded semantics.
@@ -306,7 +274,6 @@ class MoERunner(MoERunnerInterface):
 
         self._forward_entry = self._select_forward()
 
-        # For smuggling this layer into the fused moe custom op
         register_layer_for_moe_forward_op(get_current_vllm_config(), self)
 
     def load_weights(
@@ -539,17 +506,6 @@ class MoERunner(MoERunnerInterface):
             states = tensor_model_parallel_all_reduce(states)
 
         return states[..., :trunc_size] if trunc_size is not None else states
-
-    def _encode_layer_name(self) -> str | LayerName:
-        if _USE_LAYERNAME:
-            return LayerName(self.layer_name)
-        # Can be unavailable or None in unittests
-        if (
-            is_forward_context_available()
-            and get_forward_context().all_moe_layers is not None
-        ):
-            return "from_forward_context"
-        return self.layer_name
 
     def _maybe_pad_hidden_states(
         self,
@@ -791,7 +747,7 @@ class MoERunner(MoERunnerInterface):
             router_logits,
             shared_experts_input,
             input_ids,
-            self._encode_layer_name(),
+            LayerName(self.layer_name),
             self.moe_config.hidden_dim_unpadded
             if self._quant_method.has_unpadded_output
             else 0,

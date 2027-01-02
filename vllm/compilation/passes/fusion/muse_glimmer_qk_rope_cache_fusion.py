@@ -19,10 +19,7 @@ from vllm.model_executor.layers.attention.attention import (
     get_attention_context,
 )
 from vllm.utils.torch_utils import (
-    _USE_LAYERNAME,
-    LayerNameType,
-    _encode_layer_name,
-    _resolve_layer_name,
+    LayerName,
     direct_register_custom_op,
 )
 
@@ -48,7 +45,7 @@ def _fused_muse_qk_rope_cache_impl(
     cos_sin_cache: torch.Tensor,
     q_scale: float,
     eps: float,
-    layer_name: LayerNameType,
+    layer_name: LayerName,
     num_heads: int,
     num_kv_heads: int,
     head_dim: int,
@@ -57,7 +54,6 @@ def _fused_muse_qk_rope_cache_impl(
         fused_qkv_split_qk_norm_rope_cache,
     )
 
-    layer_name = _resolve_layer_name(layer_name)
     _, attn_layer, kv_cache, slot_mapping = get_attention_context(layer_name)
     if slot_mapping is None:
         q = qkv.new_zeros((qkv.shape[0], num_heads, head_dim))
@@ -95,7 +91,7 @@ def _fused_muse_qk_rope_cache_fake(
     cos_sin_cache: torch.Tensor,
     q_scale: float,
     eps: float,
-    layer_name: LayerNameType,
+    layer_name: LayerName,
     num_heads: int,
     num_kv_heads: int,
     head_dim: int,
@@ -141,7 +137,7 @@ class MuseGlimmerQkRopeCachePattern:
         qkv: torch.Tensor,
         positions: torch.Tensor,
         cos_sin_cache: torch.Tensor,
-        layer_name: LayerNameType | None = None,
+        layer_name: LayerName,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         q = self._norm(q.reshape(-1, self.head_dim))
@@ -154,10 +150,7 @@ class MuseGlimmerQkRopeCachePattern:
         q = q.view(-1, self.num_heads, self.head_dim)
         k = k.view(-1, self.num_kv_heads, self.head_dim)
         v = v.view(-1, self.num_kv_heads, self.head_dim)
-        encoded = _encode_layer_name(self.layer_name)
-        dummy = torch.ops.vllm.unified_kv_cache_update(
-            k, v, encoded if layer_name is None else layer_name
-        )
+        dummy = torch.ops.vllm.unified_kv_cache_update(k, v, layer_name)
         return dummy, q, k, v
 
     def replacement(
@@ -165,51 +158,34 @@ class MuseGlimmerQkRopeCachePattern:
         qkv: torch.Tensor,
         positions: torch.Tensor,
         cos_sin_cache: torch.Tensor,
-        layer_name: LayerNameType | None = None,
+        layer_name: LayerName,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        encoded = _encode_layer_name(self.layer_name)
         q, k, v, dummy = torch.ops.vllm.fused_muse_qk_rope_cache(
             qkv,
             positions,
             cos_sin_cache,
             self.q_scale,
             self.eps,
-            encoded if layer_name is None else layer_name,
+            layer_name,
             self.num_heads,
             self.num_kv_heads,
             self.head_dim,
         )
         return dummy, q, k, v
 
-    def _mk_pattern_with_layer_name_input(self):
+    def register(self, patterns: PatternMatcherPass) -> None:
         def pattern(qkv, positions, cos_sin_cache, layer_name):
             return self.pattern(qkv, positions, cos_sin_cache, layer_name)
 
         def replacement(qkv, positions, cos_sin_cache, layer_name):
             return self.replacement(qkv, positions, cos_sin_cache, layer_name)
 
-        return pattern, replacement
-
-    def _mk_pattern_with_layer_name_closure(self):
-        def pattern(qkv, positions, cos_sin_cache):
-            return self.pattern(qkv, positions, cos_sin_cache)
-
-        def replacement(qkv, positions, cos_sin_cache):
-            return self.replacement(qkv, positions, cos_sin_cache)
-
-        return pattern, replacement
-
-    def register(self, patterns: PatternMatcherPass) -> None:
         inputs = [
             empty_bf16(5, self.q_size + 2 * self.kv_size),
             empty_i64(5),
             empty_bf16(4096, self.head_dim),
+            LayerName(self.layer_name),
         ]
-        if _USE_LAYERNAME:
-            inputs.append(_encode_layer_name(self.layer_name))
-            pattern, replacement = self._mk_pattern_with_layer_name_input()
-        else:
-            pattern, replacement = self._mk_pattern_with_layer_name_closure()
 
         def trace_fn(fn, args, **kwargs):
             graph = pm.fwd_only(fn, args, **kwargs)
@@ -260,8 +236,7 @@ class MuseGlimmerQkRopeCacheFusionPass(VllmPatternMatcherPass):
                 text_config.rms_norm_eps,
                 text_config.qk_scale_factor,
             ).register(self.patterns)
-            if _USE_LAYERNAME:
-                break
+            break
 
         self.dump_patterns(config, self.patterns)
 

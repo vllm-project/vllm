@@ -69,8 +69,8 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import (
+    LayerName,
     LayerNameType,
-    _encode_layer_name,
     _resolve_layer_name,
     direct_register_custom_op,
 )
@@ -446,7 +446,7 @@ class SdsaAttention(nn.Module):
             self.topk_indices,
             self.valid_counts,
             self.prefill_topk_indices,
-            _encode_layer_name(self.layer_name),
+            LayerName(self.layer_name),
             hidden_states,
         )
         input_shape = query.shape

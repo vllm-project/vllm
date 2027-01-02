@@ -30,8 +30,8 @@ from vllm.models.deepseek_v4.cpu.cpu_utils import map_local_to_global_slots_cpu
 from vllm.models.deepseek_v4.sparse_mla import DeepseekV4FlashMLAMetadata
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
+    LayerName,
     LayerNameType,
-    _encode_layer_name,
     _resolve_layer_name,
     direct_register_custom_op,
 )
@@ -378,7 +378,7 @@ class DeepseekV4CPUAttention(DeepseekV4Attention):
             indexer_weights,
             positions,
             o_padded,
-            _encode_layer_name(self.prefix),
+            LayerName(self.prefix),
         )
 
     def _fused_qnorm_rope_kv_insert(

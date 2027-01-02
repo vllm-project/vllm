@@ -15,7 +15,6 @@ import numpy.typing as npt
 import torch
 from torch.library import Library, infer_schema
 
-import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_version import (  # noqa: F401
@@ -1017,9 +1016,6 @@ def get_accelerator_view_from_cpu_tensor(
 
 HAS_CUSTOM_CLASS = is_torch_equal_or_newer("2.14.0.dev")
 
-# Set VLLM_USE_LAYERNAME=0 to pass layer names as plain str.
-_USE_LAYERNAME = envs.VLLM_USE_LAYERNAME
-
 if HAS_CUSTOM_CLASS:
     from torch._custom_class_base import CustomClassBase
 else:
@@ -1057,24 +1053,20 @@ else:
 
     register_opaque_type(LayerName, typ="value", hoist=True)
 
-# With VLLM_USE_LAYERNAME enabled, custom op layer_name parameters use
-# LayerName; otherwise they remain plain str.
+
+# Direct Python callers can pass strings. The custom op schema always uses
+# LayerName so torch.compile can hoist it out of the graph.
 if TYPE_CHECKING:
     from typing import TypeAlias
 
     LayerNameType: TypeAlias = str | LayerName
 else:
-    LayerNameType = LayerName if _USE_LAYERNAME else str
+    LayerNameType = LayerName
 
 
 def _resolve_layer_name(layer_name: str | LayerName) -> str:
     """Unwrap a LayerName to str, or return str unchanged."""
     return layer_name.value if isinstance(layer_name, LayerName) else layer_name
-
-
-def _encode_layer_name(layer_name: str) -> str | LayerName:
-    """Wrap a str layer name as LayerName when enabled."""
-    return LayerName(layer_name) if _USE_LAYERNAME else layer_name
 
 
 # create a library to hold the custom op

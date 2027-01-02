@@ -34,8 +34,8 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
+    LayerName,
     LayerNameType,
-    _encode_layer_name,
     _resolve_layer_name,
     direct_register_custom_op,
 )
@@ -678,7 +678,7 @@ class Mistral5Indexer(nn.Module):
                 self.k_norm.bias,
                 float(self.k_norm.eps),
                 self.k_cache.kv_cache,
-                _encode_layer_name(self.k_cache.prefix),
+                LayerName(self.k_cache.prefix),
                 self.k_amax_floor,
             )
             return self.indexer_op(hidden_states, q_fp8, None, weights)

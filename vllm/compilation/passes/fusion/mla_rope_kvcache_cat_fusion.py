@@ -9,10 +9,7 @@ from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
 from vllm.utils.torch_utils import (
-    _USE_LAYERNAME,
-    LayerNameType,
-    _encode_layer_name,
-    _resolve_layer_name,
+    LayerName,
     direct_register_custom_op,
 )
 
@@ -29,9 +26,8 @@ def fused_rope_unified_mla_kv_cache_update_impl(
     is_neox: bool,
     kv_cache_dtype: str,
     kv_cache_scale: torch.Tensor,
-    layer_name: LayerNameType,
+    layer_name: LayerName,
 ) -> torch.Tensor:
-    layer_name = _resolve_layer_name(layer_name)
     attn_metadata, attn_layer, kv_cache, layer_slot_mapping = get_attention_context(
         layer_name
     )
@@ -69,7 +65,7 @@ def fused_rope_unified_mla_kv_cache_update_fake(
     is_neox: bool,
     kv_cache_dtype: str,
     kv_cache_scale: torch.Tensor,
-    layer_name: LayerNameType,
+    layer_name: LayerName,
 ) -> torch.Tensor:
     return torch.empty(0, dtype=kv_c.dtype, device=kv_c.device)
 
@@ -100,7 +96,6 @@ class MLARoPEKVCacheCatPattern(VllmPatternReplacement):
         self.qk_rope_head_dim = layer.qk_rope_head_dim
         self.is_neox = is_neox
         self.use_flashinfer = use_flashinfer
-        self._ln = _encode_layer_name(self.layer_name)
 
         self.rope_matcher: (
             MatcherDeepseekScalingRotaryEmbedding | MatcherRotaryEmbedding
@@ -122,7 +117,7 @@ class MLARoPEKVCacheCatPattern(VllmPatternReplacement):
                 use_flashinfer=self.use_flashinfer,
             )
 
-    def get_inputs(self) -> list[torch.Tensor]:
+    def get_inputs(self) -> list:
         T = 5
         L = 4096
         q_pe = self.empty_bf16(T, self.num_heads, self.qk_rope_head_dim)
@@ -131,44 +126,18 @@ class MLARoPEKVCacheCatPattern(VllmPatternReplacement):
         cos_sin_cache = self.empty_bf16(L, self.qk_rope_head_dim)
         positions = self.empty(T, dtype=torch.int64)
         k_scale = self.empty(0, dtype=torch.float32)
-        inputs = [
+        return [
             q_pe,
             k_pe,
             kv_c_normed,
             positions,
             cos_sin_cache,
             k_scale,
+            LayerName(self.layer_name),
         ]
-        if _USE_LAYERNAME:
-            inputs.append(self._ln)
-        return inputs
 
     @property
     def pattern(self):
-        _ln = self._ln
-
-        if _USE_LAYERNAME:
-
-            def _pattern_with_ln(
-                q_pe: torch.Tensor,
-                k_pe: torch.Tensor,
-                kv_c_normed: torch.Tensor,
-                positions: torch.Tensor,
-                cos_sin_cache: torch.Tensor,
-                k_scale: torch.Tensor,
-                layer_name: LayerNameType,
-            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-                k_pe_unsqueezed = k_pe.unsqueeze(1)
-                q_pe, k_pe = self.rope_matcher(
-                    positions, q_pe, k_pe_unsqueezed, cos_sin_cache
-                )
-                dummy = torch.ops.vllm.unified_mla_kv_cache_update(
-                    kv_c_normed, k_pe, layer_name, self.kv_cache_dtype, k_scale
-                )
-                return dummy, q_pe, k_pe
-
-            return _pattern_with_ln
-
         def _pattern(
             q_pe: torch.Tensor,
             k_pe: torch.Tensor,
@@ -176,13 +145,14 @@ class MLARoPEKVCacheCatPattern(VllmPatternReplacement):
             positions: torch.Tensor,
             cos_sin_cache: torch.Tensor,
             k_scale: torch.Tensor,
+            layer_name: LayerName,
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
             k_pe_unsqueezed = k_pe.unsqueeze(1)
             q_pe, k_pe = self.rope_matcher(
                 positions, q_pe, k_pe_unsqueezed, cos_sin_cache
             )
             dummy = torch.ops.vllm.unified_mla_kv_cache_update(
-                kv_c_normed, k_pe, _ln, self.kv_cache_dtype, k_scale
+                kv_c_normed, k_pe, layer_name, self.kv_cache_dtype, k_scale
             )
             return dummy, q_pe, k_pe
 
@@ -190,37 +160,6 @@ class MLARoPEKVCacheCatPattern(VllmPatternReplacement):
 
     @property
     def replacement(self):
-        _ln = self._ln
-
-        if _USE_LAYERNAME:
-
-            def _replacement_with_ln(
-                q_pe: torch.Tensor,
-                k_pe: torch.Tensor,
-                kv_c_normed: torch.Tensor,
-                positions: torch.Tensor,
-                cos_sin_cache: torch.Tensor,
-                k_scale: torch.Tensor,
-                layer_name: LayerNameType,
-            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-                at = auto_functionalized(
-                    self.FUSED_OP,
-                    positions=positions,
-                    q_pe=q_pe,
-                    k_pe=k_pe,
-                    kv_c=kv_c_normed,
-                    cos_sin_cache=cos_sin_cache,
-                    is_neox=self.is_neox,
-                    kv_cache_dtype=self.kv_cache_dtype,
-                    kv_cache_scale=k_scale,
-                    layer_name=layer_name,
-                )
-                dummy, q_pe, k_pe_squeezed = at
-                k_pe = k_pe_squeezed.unsqueeze(1)
-                return dummy, q_pe, k_pe
-
-            return _replacement_with_ln
-
         def _replacement(
             q_pe: torch.Tensor,
             k_pe: torch.Tensor,
@@ -228,6 +167,7 @@ class MLARoPEKVCacheCatPattern(VllmPatternReplacement):
             positions: torch.Tensor,
             cos_sin_cache: torch.Tensor,
             k_scale: torch.Tensor,
+            layer_name: LayerName,
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
             at = auto_functionalized(
                 self.FUSED_OP,
@@ -239,7 +179,7 @@ class MLARoPEKVCacheCatPattern(VllmPatternReplacement):
                 is_neox=self.is_neox,
                 kv_cache_dtype=self.kv_cache_dtype,
                 kv_cache_scale=k_scale,
-                layer_name=_ln,
+                layer_name=layer_name,
             )
             dummy, q_pe, k_pe_squeezed = at
             k_pe = k_pe_squeezed.unsqueeze(1)
@@ -280,7 +220,6 @@ class MLARoPEKVCacheCatFusionPass(VllmFusionPatternMatcherPass):
                             )
                         )
 
-            if _USE_LAYERNAME:
-                break
+            break
 
         self.dump_patterns(config, self.pm_pass)

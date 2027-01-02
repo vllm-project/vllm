@@ -66,7 +66,7 @@ from vllm.models.kimi_k3.nvidia.ops.dsa_indexer_mxfp4 import (
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
-from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, _encode_layer_name
+from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, LayerName
 from vllm.v1.attention.backends.mla import indexer as v32_indexer
 from vllm.v1.attention.backends.mla.index_group import (
     SparseMLAIndexGroupBuilder,
@@ -395,7 +395,7 @@ class KimiK3DSAIndexer(nn.Module):
         # is not allowed here).
         return torch.ops.vllm.sparse_attn_indexer(
             hidden_states,
-            _encode_layer_name(self.k_cache.prefix),
+            LayerName(self.k_cache.prefix),
             self.k_cache.kv_cache,
             q_quant,
             q_scale,  # None for fp8 Q: its scale is folded into the weights
@@ -411,7 +411,7 @@ class KimiK3DSAIndexer(nn.Module):
             self.use_fused_k_insert,  # skip_k_cache_insert
             self.use_pcp,
             self._parallel_config.pcp_shard_decode_requests,
-            _encode_layer_name(self.dense_mha_metadata_layer_name),
+            LayerName(self.dense_mha_metadata_layer_name),
             self.use_fp4_cache,
             self.dcp_rank,
             self.dcp_world_size,
@@ -852,6 +852,6 @@ class KimiK3DSAAttention(nn.Module):
             kv_c_normed,
             k_pe.unsqueeze(1),
             output,
-            _encode_layer_name(attn.layer_name),
+            LayerName(attn.layer_name),
         )
         return output

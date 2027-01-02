@@ -2313,9 +2313,6 @@ class VllmConfig:
             breakable_cudagraph_enabled=breakable_cudagraph_enabled
         )
 
-        # The hoisted OpaqueObject approach supersedes fast_moe_cold_start.
-        self.compilation_config.fast_moe_cold_start = False
-
         self._set_max_num_scheduled_tokens()
 
         if current_platform.support_static_graph_mode():

@@ -22,10 +22,7 @@ from vllm.model_executor.layers.attention.attention import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
-    _USE_LAYERNAME,
-    LayerNameType,
-    _encode_layer_name,
-    _resolve_layer_name,
+    LayerName,
     direct_register_custom_op,
 )
 
@@ -59,12 +56,11 @@ def fused_qk_norm_rope_and_unified_kv_cache_update_impl(
     rms_norm_eps: float,
     cos_sin_cache: torch.Tensor,
     is_neox: bool,
-    layer_name: LayerNameType,
+    layer_name: LayerName,
     q_out_fp8: torch.Tensor | None = None,
     q_scale: torch.Tensor | None = None,
     v_norm: bool = False,
 ) -> torch.Tensor:
-    layer_name = _resolve_layer_name(layer_name)
     _, attn_layer, kv_cache, layer_slot_mapping = get_attention_context(layer_name)
     if layer_slot_mapping is not None:
         attn_layer.impl.do_qk_norm_rope_kvcache_update(
@@ -104,7 +100,7 @@ def fused_qk_norm_rope_and_unified_kv_cache_update_fake(
     rms_norm_eps: float,
     cos_sin_cache: torch.Tensor,
     is_neox: bool,
-    layer_name: LayerNameType,
+    layer_name: LayerName,
     q_out_fp8: torch.Tensor | None = None,
     q_scale: torch.Tensor | None = None,
     v_norm: bool = False,
@@ -134,9 +130,8 @@ def fused_qk_norm_mrope_and_unified_kv_cache_update_impl(
     mrope_section_w: int,
     is_interleaved: bool,
     rotary_dim: int,
-    layer_name: LayerNameType,
+    layer_name: LayerName,
 ) -> torch.Tensor:
-    layer_name = _resolve_layer_name(layer_name)
     _, attn_layer, kv_cache, layer_slot_mapping = get_attention_context(layer_name)
     if layer_slot_mapping is not None:
         if positions.ndim == 1:
@@ -177,7 +172,7 @@ def fused_qk_norm_mrope_and_unified_kv_cache_update_fake(
     mrope_section_w: int,
     is_interleaved: bool,
     rotary_dim: int,
-    layer_name: LayerNameType,
+    layer_name: LayerName,
 ) -> torch.Tensor:
     return torch.empty(0, device=qkv.device, dtype=qkv.dtype)
 
@@ -226,7 +221,6 @@ class QkNormRopeKvCachePattern:
         quant_query: bool,
         v_norm: bool = False,
     ) -> None:
-        self.layer_name = layer.layer_name
         self.num_heads = layer.num_heads
         self.num_kv_heads = layer.num_kv_heads
         self.head_size = layer.head_size
@@ -235,7 +229,7 @@ class QkNormRopeKvCachePattern:
         self.is_neox = is_neox
         self.quant_query = quant_query
         self.v_norm = v_norm
-        self.encoded_layer_name = _encode_layer_name(self.layer_name)
+        self.layer_name = LayerName(layer.layer_name)
         self.query_quant_group_shape = (
             layer.query_quant.group_shape
             if layer.query_quant is not None
@@ -268,16 +262,12 @@ class QkNormRopeKvCachePattern:
         q_weight = empty_bf16(1, self.head_size)
         k_weight = empty_bf16(1, self.head_size)
         cos_sin_cache = empty_bf16(L, self.head_size)
-        inputs = [qkv, positions, q_weight, k_weight, cos_sin_cache]
+        inputs: list = [qkv, positions, q_weight, k_weight, cos_sin_cache]
         if self.quant_query:
             q_scale = empty_fp32(1)
             inputs += [q_scale]
-        if _USE_LAYERNAME:
-            inputs.append(self.encoded_layer_name)
+        inputs.append(self.layer_name)
         return inputs
-
-    def _get_layer_name(self, layer_name: LayerNameType | None) -> LayerNameType:
-        return self.encoded_layer_name if layer_name is None else layer_name
 
     def pattern_non_fp8_quant_query(
         self,
@@ -286,7 +276,7 @@ class QkNormRopeKvCachePattern:
         q_weight: torch.Tensor,
         k_weight: torch.Tensor,
         cos_sin_cache: torch.Tensor,
-        layer_name: LayerNameType | None = None,
+        layer_name: LayerName,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         q, k, v = qkv.split([self.q_size, self.k_size, self.v_size], dim=-1)
         q_by_head = q.view(-1, self.q_size // self.head_size, self.head_size)
@@ -304,9 +294,7 @@ class QkNormRopeKvCachePattern:
         v = v.view(-1, self.num_kv_heads, self.head_size_v)
         if self.v_norm:
             v = vllm.ir.ops.rms_norm(v, None, self.eps)
-        dummy = torch.ops.vllm.unified_kv_cache_update(
-            k_rope, v, self._get_layer_name(layer_name)
-        )
+        dummy = torch.ops.vllm.unified_kv_cache_update(k_rope, v, layer_name)
         return dummy, q_rope, k_rope, v
 
     def _unfused_v_view(self, qkv: torch.Tensor) -> torch.Tensor:
@@ -323,7 +311,7 @@ class QkNormRopeKvCachePattern:
         q_weight: torch.Tensor,
         k_weight: torch.Tensor,
         cos_sin_cache: torch.Tensor,
-        layer_name: LayerNameType | None = None,
+        layer_name: LayerName,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         q_out = torch.empty(
             qkv.shape[0],
@@ -351,7 +339,7 @@ class QkNormRopeKvCachePattern:
             rms_norm_eps=self.eps,
             cos_sin_cache=cos_sin_cache,
             is_neox=self.is_neox,
-            layer_name=self._get_layer_name(layer_name),
+            layer_name=layer_name,
             q_out_fp8=None,
             q_scale=None,
             v_norm=self.v_norm,
@@ -406,7 +394,7 @@ class QkNormRopeKvCachePattern:
         k_weight: torch.Tensor,
         cos_sin_cache: torch.Tensor,
         q_scale: torch.Tensor,
-        layer_name: LayerNameType | None = None,
+        layer_name: LayerName,
     ) -> tuple[torch.Tensor, ...]:
         q, k, v = qkv.split([self.q_size, self.k_size, self.v_size], dim=-1)
         q_by_head = q.view(-1, self.q_size // self.head_size, self.head_size)
@@ -424,9 +412,7 @@ class QkNormRopeKvCachePattern:
         v = v.view(-1, self.num_kv_heads, self.head_size_v)
         if self.v_norm:
             v = vllm.ir.ops.rms_norm(v, None, self.eps)
-        dummy = torch.ops.vllm.unified_kv_cache_update(
-            k_rope, v, self._get_layer_name(layer_name)
-        )
+        dummy = torch.ops.vllm.unified_kv_cache_update(k_rope, v, layer_name)
         if q_scale_out is None:
             return dummy, q_rope_fp8, k_rope, v
         return dummy, q_rope_fp8, k_rope, v, q_scale_out
@@ -439,7 +425,7 @@ class QkNormRopeKvCachePattern:
         k_weight: torch.Tensor,
         cos_sin_cache: torch.Tensor,
         q_scale: torch.Tensor,
-        layer_name: LayerNameType | None = None,
+        layer_name: LayerName,
     ) -> tuple[torch.Tensor, ...]:
         q_out = torch.empty(
             qkv.shape[0],
@@ -477,7 +463,7 @@ class QkNormRopeKvCachePattern:
             rms_norm_eps=self.eps,
             cos_sin_cache=cos_sin_cache,
             is_neox=self.is_neox,
-            layer_name=self._get_layer_name(layer_name),
+            layer_name=layer_name,
             q_out_fp8=q_out_fp8,
             q_scale=q_scale if self.fold_query_quant else None,
             v_norm=self.v_norm,
@@ -588,9 +574,17 @@ class QkNormRopeKvCachePattern:
     def register(self, pm_pass: PatternMatcherPass) -> None:
         # make_fx counts `self` in bound-method code params; wrap as plain fns.
         if self.quant_query:
-            if _USE_LAYERNAME:
 
-                def pattern_q_with_layer(
+            def pattern_q(
+                qkv,
+                positions,
+                q_weight,
+                k_weight,
+                cos_sin_cache,
+                q_scale,
+                layer_name,
+            ):
+                return self.pattern_fp8_quant_query(
                     qkv,
                     positions,
                     q_weight,
@@ -598,117 +592,65 @@ class QkNormRopeKvCachePattern:
                     cos_sin_cache,
                     q_scale,
                     layer_name,
-                ):
-                    return self.pattern_fp8_quant_query(
-                        qkv,
-                        positions,
-                        q_weight,
-                        k_weight,
-                        cos_sin_cache,
-                        q_scale,
-                        layer_name,
-                    )
-
-                def replacement_q_with_layer(
-                    qkv,
-                    positions,
-                    q_weight,
-                    k_weight,
-                    cos_sin_cache,
-                    q_scale,
-                    layer_name,
-                ):
-                    return self.replacement_fp8_quant_query(
-                        qkv,
-                        positions,
-                        q_weight,
-                        k_weight,
-                        cos_sin_cache,
-                        q_scale,
-                        layer_name,
-                    )
-
-                self._register(pattern_q_with_layer, replacement_q_with_layer, pm_pass)
-            else:
-
-                def pattern_q_without_layer(
-                    qkv, positions, q_weight, k_weight, cos_sin_cache, q_scale
-                ):
-                    return self.pattern_fp8_quant_query(
-                        qkv, positions, q_weight, k_weight, cos_sin_cache, q_scale
-                    )
-
-                def replacement_q_without_layer(
-                    qkv, positions, q_weight, k_weight, cos_sin_cache, q_scale
-                ):
-                    return self.replacement_fp8_quant_query(
-                        qkv, positions, q_weight, k_weight, cos_sin_cache, q_scale
-                    )
-
-                self._register(
-                    pattern_q_without_layer, replacement_q_without_layer, pm_pass
                 )
+
+            def replacement_q(
+                qkv,
+                positions,
+                q_weight,
+                k_weight,
+                cos_sin_cache,
+                q_scale,
+                layer_name,
+            ):
+                return self.replacement_fp8_quant_query(
+                    qkv,
+                    positions,
+                    q_weight,
+                    k_weight,
+                    cos_sin_cache,
+                    q_scale,
+                    layer_name,
+                )
+
+            self._register(pattern_q, replacement_q, pm_pass)
         else:
-            if _USE_LAYERNAME:
 
-                def pattern_noq_with_layer(
+            def pattern_noq(
+                qkv,
+                positions,
+                q_weight,
+                k_weight,
+                cos_sin_cache,
+                layer_name,
+            ):
+                return self.pattern_non_fp8_quant_query(
                     qkv,
                     positions,
                     q_weight,
                     k_weight,
                     cos_sin_cache,
                     layer_name,
-                ):
-                    return self.pattern_non_fp8_quant_query(
-                        qkv,
-                        positions,
-                        q_weight,
-                        k_weight,
-                        cos_sin_cache,
-                        layer_name,
-                    )
+                )
 
-                def replacement_noq_with_layer(
+            def replacement_noq(
+                qkv,
+                positions,
+                q_weight,
+                k_weight,
+                cos_sin_cache,
+                layer_name,
+            ):
+                return self.replacement_non_fp8_quant_query(
                     qkv,
                     positions,
                     q_weight,
                     k_weight,
                     cos_sin_cache,
                     layer_name,
-                ):
-                    return self.replacement_non_fp8_quant_query(
-                        qkv,
-                        positions,
-                        q_weight,
-                        k_weight,
-                        cos_sin_cache,
-                        layer_name,
-                    )
-
-                self._register(
-                    pattern_noq_with_layer, replacement_noq_with_layer, pm_pass
                 )
-            else:
 
-                def pattern_noq_without_layer(
-                    qkv, positions, q_weight, k_weight, cos_sin_cache
-                ):
-                    return self.pattern_non_fp8_quant_query(
-                        qkv, positions, q_weight, k_weight, cos_sin_cache
-                    )
-
-                def replacement_noq_without_layer(
-                    qkv, positions, q_weight, k_weight, cos_sin_cache
-                ):
-                    return self.replacement_non_fp8_quant_query(
-                        qkv, positions, q_weight, k_weight, cos_sin_cache
-                    )
-
-                self._register(
-                    pattern_noq_without_layer,
-                    replacement_noq_without_layer,
-                    pm_pass,
-                )
+            self._register(pattern_noq, replacement_noq, pm_pass)
 
 
 class QkNormMRopeKvCachePattern(QkNormRopeKvCachePattern):
@@ -743,7 +685,7 @@ class QkNormMRopeKvCachePattern(QkNormRopeKvCachePattern):
             mrope_interleaved=is_interleaved,
         )
 
-    def get_inputs(self) -> list[torch.Tensor]:
+    def get_inputs(self) -> list:
         T = 5
         L = 4096
         qkv = empty_bf16(T, self.q_size + self.k_size + self.v_size)
@@ -751,11 +693,10 @@ class QkNormMRopeKvCachePattern(QkNormRopeKvCachePattern):
         q_weight = empty_bf16(1, self.head_size)
         k_weight = empty_bf16(1, self.head_size)
         cos_sin_cache = empty_bf16(L, self.rotary_dim)
-        inputs = [qkv, positions, q_weight, k_weight, cos_sin_cache]
+        inputs: list = [qkv, positions, q_weight, k_weight, cos_sin_cache]
         if self.quant_query:
             inputs.append(empty_fp32(1))
-        if _USE_LAYERNAME:
-            inputs.append(self.encoded_layer_name)
+        inputs.append(self.layer_name)
         return inputs
 
     def _unfused_kv_views(self, qkv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -773,7 +714,7 @@ class QkNormMRopeKvCachePattern(QkNormRopeKvCachePattern):
         q_weight: torch.Tensor,
         k_weight: torch.Tensor,
         cos_sin_cache: torch.Tensor,
-        layer_name: LayerNameType | None,
+        layer_name: LayerName,
     ) -> tuple[torch.Tensor, ...]:
         q_out = torch.empty(
             qkv.shape[0],
@@ -797,7 +738,7 @@ class QkNormMRopeKvCachePattern(QkNormRopeKvCachePattern):
             mrope_section_w=self.mrope_section[2],
             is_interleaved=self.is_interleaved,
             rotary_dim=self.rotary_dim,
-            layer_name=self._get_layer_name(layer_name),
+            layer_name=layer_name,
         )
 
     def replacement_non_fp8_quant_query(
@@ -807,7 +748,7 @@ class QkNormMRopeKvCachePattern(QkNormRopeKvCachePattern):
         q_weight: torch.Tensor,
         k_weight: torch.Tensor,
         cos_sin_cache: torch.Tensor,
-        layer_name: LayerNameType | None = None,
+        layer_name: LayerName,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         k, v = self._unfused_kv_views(qkv)
         results = self._fused_results(
@@ -823,7 +764,7 @@ class QkNormMRopeKvCachePattern(QkNormRopeKvCachePattern):
         k_weight: torch.Tensor,
         cos_sin_cache: torch.Tensor,
         q_scale: torch.Tensor,
-        layer_name: LayerNameType | None = None,
+        layer_name: LayerName,
     ) -> tuple[torch.Tensor, ...]:
         k, v = self._unfused_kv_views(qkv)
         results = self._fused_results(
@@ -917,9 +858,8 @@ class QkNormRopeKvCacheFusionPass(VllmPatternMatcherPass):
     def __init__(self, config: VllmConfig) -> None:
         super().__init__(config)
 
-        # One pass per attention shape: the search patterns ignore ints (and
-        # the layer name under _USE_LAYERNAME), so different shapes would
-        # otherwise collide as duplicates. _extra_check pins the shape.
+        # Patterns ignore integers and layer names. Keep a pass per shape to
+        # avoid duplicate patterns and check the shape in _extra_check.
         self.patterns_by_shape: dict[tuple[int, int, int], PatternMatcherPass] = {}
 
         cc = config.compilation_config
@@ -980,10 +920,8 @@ class QkNormRopeKvCacheFusionPass(VllmPatternMatcherPass):
             # interleaved V cache, including layers whose patterns are not
             # registered separately below.
             layer.impl.set_interleaved_v_cache()
-            # Opaque LayerName is a pattern wildcard on torch >= 2.11, so one
-            # layer per shape registers all style variants for that shape.
             shape = (layer.num_heads, layer.num_kv_heads, layer.head_size)
-            if _USE_LAYERNAME and shape in self.patterns_by_shape:
+            if shape in self.patterns_by_shape:
                 continue
             patterns = self.patterns_by_shape.setdefault(
                 shape,

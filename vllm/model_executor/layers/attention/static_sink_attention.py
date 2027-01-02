@@ -10,8 +10,8 @@ from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.attention import Attention
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
+    LayerName,
     LayerNameType,
-    _encode_layer_name,
     _resolve_layer_name,
     direct_register_custom_op,
 )
@@ -169,7 +169,7 @@ class StaticSinkAttention(Attention, CustomOp):
         if not self.sink_populated:
             self_kv_cache = self.kv_cache
             torch.ops.vllm.maybe_populate_sink(
-                self_kv_cache, _encode_layer_name(self.layer_name)
+                self_kv_cache, LayerName(self.layer_name)
             )
 
         return super().forward(query, key, value, output_shape)

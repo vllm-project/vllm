@@ -474,14 +474,6 @@ class Glm5NextModelConfig(VerifyAndUpdateConfig):
         logger.info_once("Using fp8 KV cache for GLM-5.3-Flash")
 
 
-class Ernie4_5_VLMoeForConditionalGenerationConfig(VerifyAndUpdateConfig):
-    @staticmethod
-    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
-        # Ernie4.5-VL conditionally executes text/vision MoE branches, so
-        # fast_moe_cold_start can silently produce incorrect execution order.
-        vllm_config.compilation_config.fast_moe_cold_start = False
-
-
 class Gemma3TextModelConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -2505,9 +2497,6 @@ class ZayaForCausalLMConfig(VerifyAndUpdateConfig):
                 kernel.moe_backend = "flashinfer_trtllm"
             else:
                 kernel.moe_backend = "deep_gemm_mega_moe"
-        if kernel.moe_backend in ("deep_gemm_mega_moe", "flashinfer_trtllm"):
-            # Whether the FusedMoE layers run depends on the batch size.
-            compilation.fast_moe_cold_start = False
 
         if attention.backend is None and current_platform.is_rocm():
             # vLLM's ROCm default (ROCM_ATTN) decodes much slower here.
@@ -2565,7 +2554,6 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "EkaV1ForCausalLM": EkaV1ForCausalLMConfig,
     "EmbeddingGemma2Model": EmbeddingGemma2ModelConfig,
     "ErgoForCausalLM": ErgoForCausalLMConfig,
-    "Ernie4_5_VLMoeForConditionalGeneration": Ernie4_5_VLMoeForConditionalGenerationConfig,  # noqa: E501
     "Gemma3TextModel": Gemma3TextModelConfig,
     "Gemma4ForCausalLM": Gemma4Config,
     "Gemma4ForConditionalGeneration": Gemma4ForConditionalGenerationConfig,

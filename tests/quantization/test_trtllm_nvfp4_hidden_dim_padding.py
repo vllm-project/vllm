@@ -24,7 +24,7 @@ from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     align_fp4_moe_weights_for_fi,
 )
 from vllm.platforms import current_platform
-from vllm.utils.torch_utils import _USE_LAYERNAME, LayerName
+from vllm.utils.torch_utils import LayerName
 
 
 def test_shared_nvfp4_input_scales_have_writable_storage(monkeypatch):
@@ -185,7 +185,7 @@ def test_moe_forward_shared_gets_packed_shared_input_under_inductor():
 
     layer = Mock(spec=MoERunnerInterface)
     layer._forward_impl = forward_impl
-    layer_name = LayerName(name) if _USE_LAYERNAME else name
+    layer_name = LayerName(name)
 
     def moe_block(x, residual, norm_weight, gate_weight):
         x = x + residual

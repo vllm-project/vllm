@@ -20,7 +20,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
-from vllm.utils.torch_utils import _USE_LAYERNAME, _encode_layer_name
+from vllm.utils.torch_utils import LayerName
 
 from ..vllm_inductor_pass import VllmFusionPatternMatcherPass, VllmPatternReplacement
 from .matcher_utils import MatcherQuantFP8
@@ -67,43 +67,22 @@ class MLAAttnFp8StaticQuantPattern(
     def pattern(
         self,
     ) -> Callable[..., torch.Tensor | tuple[torch.Tensor, torch.Tensor]]:
-        _ln = _encode_layer_name(self._layer_name)
-
-        if _USE_LAYERNAME:
-
-            def _pattern_with_ln(  # type: ignore[misc]
-                q,
-                kv_c_normed,
-                k_pe,
-                output_attn,
-                scale,
-                kv_cache_dummy_dep,
-                layer_name,
-            ):
-                at1 = auto_functionalized(
-                    MLA_ATTN_OP,
-                    q=q,
-                    kv_c_normed=kv_c_normed,
-                    k_pe=k_pe,
-                    output=output_attn,
-                    layer_name=layer_name,
-                    output_scale=None,
-                    output_block_scale=None,
-                    kv_cache_dummy_dep=kv_cache_dummy_dep,
-                )
-                # MLA output is already 2D (T, N*V), no reshape needed
-                return self._quantize(at1[1], scale)
-
-            return _pattern_with_ln
-
-        def _pattern(q, kv_c_normed, k_pe, output_attn, scale, kv_cache_dummy_dep):
+        def _pattern(
+            q,
+            kv_c_normed,
+            k_pe,
+            output_attn,
+            scale,
+            kv_cache_dummy_dep,
+            layer_name,
+        ):
             at1 = auto_functionalized(
                 MLA_ATTN_OP,
                 q=q,
                 kv_c_normed=kv_c_normed,
                 k_pe=k_pe,
                 output=output_attn,
-                layer_name=_ln,
+                layer_name=layer_name,
                 output_scale=None,
                 output_block_scale=None,
                 kv_cache_dummy_dep=kv_cache_dummy_dep,
@@ -117,41 +96,15 @@ class MLAAttnFp8StaticQuantPattern(
     def replacement(
         self,
     ) -> Callable[..., torch.Tensor | tuple[torch.Tensor, torch.Tensor]]:
-        _ln = _encode_layer_name(self._layer_name)
-
-        if _USE_LAYERNAME:
-
-            def _replacement_with_ln(  # type: ignore[misc]
-                q,
-                kv_c_normed,
-                k_pe,
-                output_attn,
-                scale,
-                kv_cache_dummy_dep,
-                layer_name,
-            ):
-                # MLA output in quant_dtype
-                output_attn = torch.empty(
-                    [q.shape[0], self._output_dim],
-                    dtype=FP8_DTYPE,
-                    device=q.device,
-                )
-                at1 = auto_functionalized(
-                    MLA_ATTN_OP,
-                    q=q,
-                    kv_c_normed=kv_c_normed,
-                    k_pe=k_pe,
-                    output=output_attn,
-                    layer_name=layer_name,
-                    output_scale=scale,
-                    output_block_scale=None,
-                    kv_cache_dummy_dep=kv_cache_dummy_dep,
-                )
-                return self._output(at1[1], scale)
-
-            return _replacement_with_ln
-
-        def _replacement(q, kv_c_normed, k_pe, output_attn, scale, kv_cache_dummy_dep):
+        def _replacement(
+            q,
+            kv_c_normed,
+            k_pe,
+            output_attn,
+            scale,
+            kv_cache_dummy_dep,
+            layer_name,
+        ):
             # MLA output in quant_dtype
             output_attn = torch.empty(
                 [q.shape[0], self._output_dim],
@@ -164,7 +117,7 @@ class MLAAttnFp8StaticQuantPattern(
                 kv_c_normed=kv_c_normed,
                 k_pe=k_pe,
                 output=output_attn,
-                layer_name=_ln,
+                layer_name=layer_name,
                 output_scale=scale,
                 output_block_scale=None,
                 kv_cache_dummy_dep=kv_cache_dummy_dep,
@@ -173,18 +126,16 @@ class MLAAttnFp8StaticQuantPattern(
 
         return _replacement
 
-    def get_inputs(self) -> list[torch.Tensor]:
-        inputs: list = [
+    def get_inputs(self) -> list:
+        return [
             self.empty(5, self._num_heads, self._qk_head_dim, dtype=self._dtype),
             self.empty(5, self._kv_lora_rank, dtype=self._dtype),
             self.empty(5, 1, self._qk_rope_head_dim, dtype=self._dtype),
             self.empty(5, self._output_dim, dtype=self._dtype),
             self.empty_fp32(1, 1),
             self.empty(0, dtype=self._dtype),
+            LayerName(self._layer_name),
         ]
-        if _USE_LAYERNAME:
-            inputs.append(_encode_layer_name(self._layer_name))
-        return inputs
 
 
 class RocmMLAAttnFp8StaticQuantPattern(MLAAttnFp8StaticQuantPattern):
@@ -233,45 +184,6 @@ class MLAAttnNvfp4QuantPattern(
     def pattern(
         self,
     ) -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
-        _ln = _encode_layer_name(self._layer_name)
-
-        if _USE_LAYERNAME:
-
-            def _pattern_with_ln(  # type: ignore[misc]
-                q,
-                kv_c_normed,
-                k_pe,
-                output_attn,
-                output_quant,
-                output_scale,
-                input_scale,
-                kv_cache_dummy_dep,
-                layer_name,
-            ):
-                at1 = auto_functionalized(
-                    MLA_ATTN_OP,
-                    q=q,
-                    kv_c_normed=kv_c_normed,
-                    k_pe=k_pe,
-                    output=output_attn,
-                    layer_name=layer_name,
-                    output_scale=None,
-                    output_block_scale=None,
-                    kv_cache_dummy_dep=kv_cache_dummy_dep,
-                )
-                at2 = auto_functionalized(
-                    self._QUANT_OP,
-                    input=at1[1],
-                    input_scale=input_scale,
-                    is_sf_swizzled_layout=True,
-                    output=output_quant,
-                    output_scale=output_scale,
-                )
-                output_scale_view = torch.ops.aten.view.dtype(at2[2], FP8_DTYPE)
-                return at2[1], output_scale_view
-
-            return _pattern_with_ln
-
         def _pattern(
             q,
             kv_c_normed,
@@ -281,6 +193,7 @@ class MLAAttnNvfp4QuantPattern(
             output_scale,
             input_scale,
             kv_cache_dummy_dep,
+            layer_name,
         ):
             at1 = auto_functionalized(
                 MLA_ATTN_OP,
@@ -288,7 +201,7 @@ class MLAAttnNvfp4QuantPattern(
                 kv_c_normed=kv_c_normed,
                 k_pe=k_pe,
                 output=output_attn,
-                layer_name=_ln,
+                layer_name=layer_name,
                 output_scale=None,
                 output_block_scale=None,
                 kv_cache_dummy_dep=kv_cache_dummy_dep,
@@ -310,43 +223,6 @@ class MLAAttnNvfp4QuantPattern(
     def replacement(
         self,
     ) -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
-        _ln = _encode_layer_name(self._layer_name)
-
-        if _USE_LAYERNAME:
-
-            def _replacement_with_ln(  # type: ignore[misc]
-                q,
-                kv_c_normed,
-                k_pe,
-                output_attn,
-                _output_quant,
-                output_scale,
-                input_scale,
-                kv_cache_dummy_dep,
-                layer_name,
-            ):
-                # MLA output in quant_dtype (FP4 packed as uint8)
-                output_attn = torch.empty(
-                    [q.shape[0], self._output_dim // 2],
-                    dtype=FP4_DTYPE,
-                    device=q.device,
-                )
-                output_scale_view = torch.ops.aten.view.dtype(output_scale, FP8_DTYPE)
-                at2 = auto_functionalized(
-                    MLA_ATTN_OP,
-                    q=q,
-                    kv_c_normed=kv_c_normed,
-                    k_pe=k_pe,
-                    output=output_attn,
-                    layer_name=layer_name,
-                    output_scale=input_scale,
-                    output_block_scale=output_scale_view,
-                    kv_cache_dummy_dep=kv_cache_dummy_dep,
-                )
-                return at2[1], at2[2]
-
-            return _replacement_with_ln
-
         def _replacement(
             q,
             kv_c_normed,
@@ -356,6 +232,7 @@ class MLAAttnNvfp4QuantPattern(
             output_scale,
             input_scale,
             kv_cache_dummy_dep,
+            layer_name,
         ):
             # MLA output in quant_dtype (FP4 packed as uint8)
             output_attn = torch.empty(
@@ -370,7 +247,7 @@ class MLAAttnNvfp4QuantPattern(
                 kv_c_normed=kv_c_normed,
                 k_pe=k_pe,
                 output=output_attn,
-                layer_name=_ln,
+                layer_name=layer_name,
                 output_scale=input_scale,
                 output_block_scale=output_scale_view,
                 kv_cache_dummy_dep=kv_cache_dummy_dep,
@@ -379,8 +256,8 @@ class MLAAttnNvfp4QuantPattern(
 
         return _replacement
 
-    def get_inputs(self) -> list[torch.Tensor]:
-        inputs: list = [
+    def get_inputs(self) -> list:
+        return [
             self.empty(5, self._num_heads, self._qk_head_dim, dtype=self._dtype),
             self.empty(5, self._kv_lora_rank, dtype=self._dtype),
             self.empty(5, 1, self._qk_rope_head_dim, dtype=self._dtype),
@@ -389,10 +266,8 @@ class MLAAttnNvfp4QuantPattern(
             self.empty_i32(128, round_up(self._output_dim // 16, 4)),
             self.empty_fp32(1, 1),
             self.empty(0, dtype=self._dtype),
+            LayerName(self._layer_name),
         ]
-        if _USE_LAYERNAME:
-            inputs.append(_encode_layer_name(self._layer_name))
-        return inputs
 
 
 class MLAAttnFp8GroupQuantPattern(
@@ -437,67 +312,22 @@ class MLAAttnFp8GroupQuantPattern(
     def pattern(
         self,
     ) -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
-        _ln = _encode_layer_name(self._layer_name)
-
-        if _USE_LAYERNAME:
-
-            def _pattern_with_ln(  # type: ignore[misc]
-                q,
-                kv_c_normed,
-                k_pe,
-                output_attn,
-                kv_cache_dummy_dep,
-                scale,
-                layer_name,
-            ):
-                at1 = auto_functionalized(
-                    MLA_ATTN_OP,
-                    q=q,
-                    kv_c_normed=kv_c_normed,
-                    k_pe=k_pe,
-                    output=output_attn,
-                    layer_name=layer_name,
-                    output_scale=None,
-                    output_block_scale=None,
-                    kv_cache_dummy_dep=kv_cache_dummy_dep,
-                )
-                attn_out = at1[1]
-                result = torch.empty(
-                    attn_out.shape, device=attn_out.device, dtype=FP8_DTYPE
-                )
-                fp8_min, fp8_max = get_fp8_min_max()
-                _, result, scale = auto_functionalized(
-                    self._quant_matcher.QUANT_OP,
-                    input=attn_out,
-                    output_q=result,
-                    output_s=scale,
-                    group_size=self._group_size,
-                    eps=1e-10,
-                    fp8_min=fp8_min,
-                    fp8_max=fp8_max,
-                    scale_ue8m0=self._is_e8m0,
-                    dummy_is_scale_transposed=self._has_col_major_scales,
-                    dummy_is_tma_aligned=self._is_tma_aligned,
-                )
-                return result, scale
-
-            return _pattern_with_ln
-
         def _pattern(
-            q: torch.Tensor,
-            kv_c_normed: torch.Tensor,
-            k_pe: torch.Tensor,
-            output_attn: torch.Tensor,
-            kv_cache_dummy_dep: torch.Tensor,
-            scale: torch.Tensor,
-        ) -> tuple[torch.Tensor, torch.Tensor]:
+            q,
+            kv_c_normed,
+            k_pe,
+            output_attn,
+            kv_cache_dummy_dep,
+            scale,
+            layer_name,
+        ):
             at1 = auto_functionalized(
                 MLA_ATTN_OP,
                 q=q,
                 kv_c_normed=kv_c_normed,
                 k_pe=k_pe,
                 output=output_attn,
-                layer_name=_ln,
+                layer_name=layer_name,
                 output_scale=None,
                 output_block_scale=None,
                 kv_cache_dummy_dep=kv_cache_dummy_dep,
@@ -528,44 +358,15 @@ class MLAAttnFp8GroupQuantPattern(
     def replacement(
         self,
     ) -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
-        _ln = _encode_layer_name(self._layer_name)
-
-        if _USE_LAYERNAME:
-
-            def _replacement_with_ln(  # type: ignore[misc]
-                q,
-                kv_c_normed,
-                k_pe,
-                output_attn,
-                kv_cache_dummy_dep,
-                scale,
-                layer_name,
-            ):
-                output_attn = torch.empty(
-                    [q.shape[0], self._output_dim],
-                    dtype=FP8_DTYPE,
-                    device=q.device,
-                )
-                at1 = auto_functionalized(
-                    MLA_ATTN_OP,
-                    q=q,
-                    kv_c_normed=kv_c_normed,
-                    k_pe=k_pe,
-                    output=output_attn,
-                    layer_name=layer_name,
-                    output_scale=None,
-                    output_block_scale=scale,
-                    kv_cache_dummy_dep=kv_cache_dummy_dep,
-                    quant_group_size=self._group_size,
-                    quant_scale_ue8m0=self._is_e8m0,
-                    quant_col_major=self._has_col_major_scales,
-                    quant_tma_aligned=self._is_tma_aligned,
-                )
-                return at1[1], at1[2]
-
-            return _replacement_with_ln
-
-        def _replacement(q, kv_c_normed, k_pe, output_attn, kv_cache_dummy_dep, scale):
+        def _replacement(
+            q,
+            kv_c_normed,
+            k_pe,
+            output_attn,
+            kv_cache_dummy_dep,
+            scale,
+            layer_name,
+        ):
             output_attn = torch.empty(
                 [q.shape[0], self._output_dim],
                 dtype=FP8_DTYPE,
@@ -577,7 +378,7 @@ class MLAAttnFp8GroupQuantPattern(
                 kv_c_normed=kv_c_normed,
                 k_pe=k_pe,
                 output=output_attn,
-                layer_name=_ln,
+                layer_name=layer_name,
                 output_scale=None,
                 output_block_scale=scale,
                 kv_cache_dummy_dep=kv_cache_dummy_dep,
@@ -590,18 +391,16 @@ class MLAAttnFp8GroupQuantPattern(
 
         return _replacement
 
-    def get_inputs(self) -> list[torch.Tensor]:
-        inputs: list = [
+    def get_inputs(self) -> list:
+        return [
             self.empty(5, self._num_heads, self._qk_head_dim, dtype=self._dtype),
             self.empty(5, self._kv_lora_rank, dtype=self._dtype),
             self.empty(5, 1, self._qk_rope_head_dim, dtype=self._dtype),
             self.empty(5, self._output_dim, dtype=self._dtype),
             self.empty(0, dtype=self._dtype),
             self._quant_matcher.empty_f32(1, 1),
+            LayerName(self._layer_name),
         ]
-        if _USE_LAYERNAME:
-            inputs.append(_encode_layer_name(self._layer_name))
-        return inputs
 
 
 class RocmAiterMLAAttnFp8GroupQuantPattern(MLAAttnFp8GroupQuantPattern):
@@ -662,66 +461,37 @@ class RocmAiterMLAAttnFp8GroupQuantPattern(MLAAttnFp8GroupQuantPattern):
 
     @property
     def pattern(self) -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
-        if _USE_LAYERNAME:
-
-            def _pattern_with_ln(  # type: ignore[misc]
-                q, kv_c_normed, k_pe, output_attn, kv_cache_dummy_dep, layer_name
-            ):
-                return self._attn_quant(
-                    q, kv_c_normed, k_pe, output_attn, kv_cache_dummy_dep, layer_name
-                )
-
-            return _pattern_with_ln
-
-        _ln = _encode_layer_name(self._layer_name)
-
-        def _pattern(q, kv_c_normed, k_pe, output_attn, kv_cache_dummy_dep):
+        def _pattern(q, kv_c_normed, k_pe, output_attn, kv_cache_dummy_dep, layer_name):
             return self._attn_quant(
-                q, kv_c_normed, k_pe, output_attn, kv_cache_dummy_dep, _ln
+                q, kv_c_normed, k_pe, output_attn, kv_cache_dummy_dep, layer_name
             )
 
         return _pattern
 
     @property
     def replacement(self) -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
-        if _USE_LAYERNAME:
-
-            def _replacement_with_ln(  # type: ignore[misc]
-                q, kv_c_normed, k_pe, output_attn, kv_cache_dummy_dep, layer_name
-            ):
-                return self._fused_attn(
-                    q, kv_c_normed, k_pe, kv_cache_dummy_dep, layer_name
-                )
-
-            return _replacement_with_ln
-
-        _ln = _encode_layer_name(self._layer_name)
-
-        def _replacement(q, kv_c_normed, k_pe, output_attn, kv_cache_dummy_dep):
-            return self._fused_attn(q, kv_c_normed, k_pe, kv_cache_dummy_dep, _ln)
+        def _replacement(
+            q, kv_c_normed, k_pe, output_attn, kv_cache_dummy_dep, layer_name
+        ):
+            return self._fused_attn(
+                q, kv_c_normed, k_pe, kv_cache_dummy_dep, layer_name
+            )
 
         return _replacement
 
-    def get_inputs(self) -> list[torch.Tensor]:
-        inputs: list = [
+    def get_inputs(self) -> list:
+        return [
             self.empty(5, self._num_heads, self._qk_head_dim, dtype=self._dtype),
             self.empty(5, self._kv_lora_rank, dtype=self._dtype),
             self.empty(5, 1, self._qk_rope_head_dim, dtype=self._dtype),
             self.empty(5, self._output_dim, dtype=self._dtype),
             self.empty(0, dtype=self._dtype),
+            LayerName(self._layer_name),
         ]
-        if _USE_LAYERNAME:
-            inputs.append(_encode_layer_name(self._layer_name))
-        return inputs
 
 
 class MLAAttnQuantFusionPass(VllmFusionPatternMatcherPass):
-    """This pass fuses post-attention quantization onto MLA attention if supported.
-
-    It uses the pattern matcher and matches each MLA layer manually, as strings
-    cannot be wildcarded. This also lets us check support on attention layers
-    upon registration instead of during pattern matching.
-    """
+    """Fuse post-attention quantization into MLA attention when supported."""
 
     def __init__(self, config: VllmConfig) -> None:
         super().__init__(config, "mla_attn_quant_fusion")
@@ -737,22 +507,19 @@ class MLAAttnQuantFusionPass(VllmFusionPatternMatcherPass):
                 "so no fusion patterns were registered."
             )
 
-        # When _USE_LAYERNAME is enabled, layer_name is a wildcard so all
-        # layers produce the same pattern — register once then break.
+        # The layer name is a wildcard, so register each pattern once.
         for layer in layers:
             if layer.impl.fused_output_quant_supported(kFp8StaticTensorSym):
                 self.register(MLAAttnFp8StaticQuantPattern(layer, dtype))
                 if current_platform.is_rocm() and rocm_aiter_ops.is_enabled():
                     self.register(RocmMLAAttnFp8StaticQuantPattern(layer, dtype))
-                if _USE_LAYERNAME:
-                    break
+                break
 
         if current_platform.is_cuda() and hasattr(torch.ops._C, "scaled_fp4_quant"):
             for layer in layers:
                 if layer.impl.fused_output_quant_supported(kNvfp4Dynamic):
                     self.register(MLAAttnNvfp4QuantPattern(layer, dtype))
-                    if _USE_LAYERNAME:
-                        break
+                    break
 
         # Per-group FP8 (block quant) — register all flag combinations.
         if current_platform.is_cuda_alike():
@@ -772,14 +539,12 @@ class MLAAttnQuantFusionPass(VllmFusionPatternMatcherPass):
                                             tma_aligned,
                                         )
                                     )
-                                    if _USE_LAYERNAME:
-                                        break
+                                    break
 
         if current_platform.is_rocm() and rocm_aiter_ops.is_linear_fp8_enabled():
             for layer in layers:
                 if layer.impl.fused_output_quant_supported(kFp8Dynamic128Sym):
                     self.register(RocmAiterMLAAttnFp8GroupQuantPattern(layer, dtype))
-                    if _USE_LAYERNAME:
-                        break
+                    break
 
         self.dump_patterns(config, self.pm_pass)
