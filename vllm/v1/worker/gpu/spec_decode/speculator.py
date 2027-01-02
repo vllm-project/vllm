@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import contextlib
 import copy
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
@@ -16,6 +17,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.config.speculative import _DRAFT_VLLM_CONFIG_OVERRIDES
 from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.distributed.parallel_state import only_parallel_groups_of
+from vllm.forward_context import set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models import supports_multimodal_embeddings
@@ -463,6 +465,38 @@ class DraftModelSpeculator(BaseSpeculator):
                 num_unpadded_tokens,
             )
 
+    def _reset_capture_padding(self) -> None:
+        self.last_token_indices.zero_()
+        self.idx_mapping.fill_(-1)
+        self.input_buffers.is_padding.fill_(True)
+        if self.pcp_manager is not None:
+            self.pcp_manager.reset_draft_padding()
+
+    def _set_is_padding(
+        self,
+        num_unpadded_tokens: int,
+        num_padded_tokens: int,
+        *,
+        dummy_run: bool = False,
+        is_profile: bool = False,
+    ) -> None:
+        assert (
+            0
+            <= num_unpadded_tokens
+            <= num_padded_tokens
+            <= self.input_buffers.is_padding.shape[0]
+        )
+        is_padding = self.input_buffers.is_padding[:num_padded_tokens]
+        if dummy_run and not is_profile:
+            is_padding.fill_(True)
+        else:
+            if num_unpadded_tokens > 0:
+                is_padding[:num_unpadded_tokens].fill_(False)
+            if num_unpadded_tokens < num_padded_tokens:
+                is_padding[num_unpadded_tokens:].fill_(True)
+        if self.pcp_manager is not None:
+            self.pcp_manager.set_unpartitioned_draft_padding(is_padding)
+
     @property
     def attn_vllm_config(self) -> VllmConfig:
         """Config for the draft's attention metadata builders. Overridden by
@@ -735,18 +769,24 @@ class DraftModelSpeculator(BaseSpeculator):
         *,
         logits_as_input: bool = False,
     ) -> torch.Tensor:
-        if (
-            draft_logits is None
-            and not logits_as_input
-            and self.use_local_argmax_reduction
-        ):
-            return self.get_draft_top_tokens(hidden_states, spec_step_idx)
-
-        logits = (
-            hidden_states
-            if logits_as_input
-            else self.compute_draft_logits(hidden_states, spec_step_idx)
-        )
+        if logits_as_input:
+            logits = hidden_states
+        else:
+            req_is_padding = (
+                idx_mapping < 0
+                if self.vllm_config is not None
+                and idx_mapping.shape[0] == hidden_states.shape[0]
+                else None
+            )
+            logits_ctx = (
+                set_forward_context(None, self.vllm_config, is_padding=req_is_padding)
+                if req_is_padding is not None
+                else contextlib.nullcontext()
+            )
+            with logits_ctx:
+                if draft_logits is None and self.use_local_argmax_reduction:
+                    return self.get_draft_top_tokens(hidden_states, spec_step_idx)
+                logits = self.compute_draft_logits(hidden_states, spec_step_idx)
         if draft_logits is not None and self.draft_watermarker is not None:
             sampled = self.draft_watermarker.sample(
                 logits,

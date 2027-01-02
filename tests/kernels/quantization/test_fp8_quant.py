@@ -172,6 +172,76 @@ def test_quantfp8_per_tensor_ignores_padding_rows(default_vllm_config, backend) 
     assert unmasked_scale.item() == expected
 
 
+@pytest.mark.parametrize("backend", ["native", "cuda"])
+@torch.inference_mode()
+def test_quantfp8_per_tensor_pcp_rank_local_mask(
+    default_vllm_config, monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    """Rank-local layers slice PCP-gathered masks only when MoE gathers tokens."""
+    from vllm.config import set_current_vllm_config
+    from vllm.distributed import parallel_state
+    from vllm.forward_context import BatchDescriptor
+
+    monkeypatch.setattr(
+        parallel_state, "get_pcp_world_size_and_rank", lambda *_: (2, 1)
+    )
+    quant = QuantFP8(static=False, group_shape=GroupShape.PER_TENSOR)
+    forward = getattr(quant, f"forward_{backend}")
+
+    x = torch.ones(4, 1024, dtype=torch.bfloat16, device="cuda")
+    x[2:] = float("nan")
+    # Rank-major PCP-gathered mask: rank 0 active `[False]*4`, rank 1 `[F,F,T,T]`.
+    gathered_mask = torch.tensor(
+        [False, False, False, False, False, False, True, True], device="cuda"
+    )
+    batch_desc = BatchDescriptor(num_tokens=4)
+    expected = pytest.approx(1 / get_fp8_min_max()[1])
+
+    with (
+        set_current_vllm_config(default_vllm_config),
+        set_forward_context(
+            None,
+            default_vllm_config,
+            batch_descriptor=batch_desc,
+            is_padding=gathered_mask,
+        ),
+    ):
+        _, scale = forward(x)
+        # A 2-row sub-slice (`num_rows != batch_descriptor.num_tokens`) must not
+        # falsely slice a 4-row rank-local mask when pcp_size == 2.
+        assert scale.item() == expected
+
+    with (
+        set_current_vllm_config(default_vllm_config),
+        set_forward_context(
+            None,
+            default_vllm_config,
+            batch_descriptor=batch_desc,
+            is_padding=gathered_mask[4:],
+        ),
+    ):
+        _, sub_scale = forward(x[:2])
+        assert sub_scale.item() == expected
+
+    # Under enable_expert_parallel=True, ForwardContext.is_padding stays rank-local.
+    monkeypatch.setattr(
+        default_vllm_config.parallel_config, "enable_expert_parallel", True
+    )
+    x_clean = torch.ones(4, 1024, dtype=torch.bfloat16, device="cuda")
+    with (
+        set_current_vllm_config(default_vllm_config),
+        set_forward_context(
+            None,
+            default_vllm_config,
+            is_padding=torch.tensor(
+                [True, True, True, True, False, False, False, False], device="cuda"
+            ),
+        ),
+    ):
+        _, ep_scale = forward(x_clean)
+        assert ep_scale.item() == expected
+
+
 # Regression test for a case with large activations where an int32 index cannot
 # represent the number of elements.
 @torch.inference_mode()

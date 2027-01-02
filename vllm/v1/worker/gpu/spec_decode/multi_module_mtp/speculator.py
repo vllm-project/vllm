@@ -125,9 +125,7 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
 
     def capture(self) -> None:
         logger.info("Capturing model for multi-module MTP speculator...")
-        # Reset indices to zeros to prevent stale values from prior
-        # dummy runs to cause out-of-bounds indexing during capture.
-        self.last_token_indices.zero_()
+        self._reset_capture_padding()
         assert isinstance(self.cudagraph_manager, SpeculatorCudaGraphManager)
         if self.cudagraph_manager.use_breakable_cg:
             num_layers = self.speculative_config.num_mtp_modules()
@@ -261,6 +259,12 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
             attn_metadata = draft_attn_metadata
 
         self._prepare_eplb_forward(num_tokens)
+        self._set_is_padding(
+            num_tokens,
+            batch_desc.num_tokens,
+            dummy_run=dummy_run,
+            is_profile=is_profile,
+        )
 
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
             assert self.cudagraph_manager is not None
@@ -306,6 +310,7 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
             num_tokens_across_dp=num_tokens_across_dp,
             slot_mapping=slot_mappings,
             batch_descriptor=batch_descriptor,
+            is_padding=self.input_buffers.is_padding[:num_tokens],
         ):
             model_inputs = dict(
                 input_ids=self.input_buffers.input_ids[:num_tokens],
@@ -746,6 +751,18 @@ def _prepare_input_hidden_states_and_embeddings_kernel(
         hidden_state,
         mask=query_mask,
     )
+    trailing_start = num_reprefill_hidden_states + num_input_hidden_states
+    if trailing_start < query_len:
+        trailing_mask = ((trailing_start <= query_block) & (query_block < query_len))[
+            :, None
+        ] & dim_mask[None, :]
+        tl.store(
+            draft_input_hidden_states_ptr
+            + (query_start + query_block)[:, None] * draft_input_hidden_states_stride0
+            + dim_block[None, :],
+            0.0,
+            mask=trailing_mask,
+        )
 
     if query_block_idx == 0:
         # Fill the re-prefill gap with the cached hidden states and embeddings

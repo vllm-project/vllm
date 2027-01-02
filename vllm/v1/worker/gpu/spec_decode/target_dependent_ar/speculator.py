@@ -80,13 +80,6 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         )
         return self.target_input_buffers, attn_groups
 
-    def _mark_padding(self, is_padding: torch.Tensor) -> None:
-        """Mark the rows of a draft batch that is not partitioned. PCP passes the
-        mask to the draft MoE, and captured graphs read this buffer. The rows
-        after `is_padding` are graph or DP padding."""
-        self.input_buffers.is_padding.fill_(True)
-        self.input_buffers.is_padding[: is_padding.shape[0]] = is_padding
-
     def _prepare_decode_inputs(
         self,
         input_batch: InputBatch,
@@ -95,10 +88,6 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         skip_attn: bool,
         batch_desc: Any,
     ) -> None:
-        if self.pcp_manager is not None:
-            self._mark_padding(
-                input_batch.is_padding[self.last_token_indices[:num_reqs]]
-            )
         _prepare_decode_inputs_kernel[(num_reqs + 1,)](
             self.draft_tokens[:num_reqs, 0],
             self.draft_tokens.stride(0),
@@ -166,10 +155,13 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         # we can also reuse the attention metadata (e.g., query_start_loc,
         # seq_lens) of the target model.
         if getattr(self, "method", None) == "eagle3":
-            assert aux_hidden_states
-            hidden_states = self.model.combine_hidden_states(
-                torch.cat(aux_hidden_states, dim=-1)
-            )
+            if dummy_run and not is_profile:
+                hidden_states = None
+            else:
+                assert aux_hidden_states
+                hidden_states = self.model.combine_hidden_states(
+                    torch.cat([h[:num_tokens] for h in aux_hidden_states], dim=-1)
+                )
         else:
             hidden_states = last_hidden_states
         self._copy_request_inputs(
@@ -211,9 +203,10 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             if prefill is not None:
                 num_tokens = prefill.num_tokens
                 num_tokens_padded = prefill.num_tokens_after_padding
-            else:
-                self._mark_padding(input_batch.is_padding[:num_tokens_padded])
-        self.hidden_states[:num_tokens_padded].copy_(hidden_states)
+        if hidden_states is None:
+            self.hidden_states[:num_tokens].zero_()
+        else:
+            self.hidden_states[:num_tokens].copy_(hidden_states[:num_tokens])
 
         prefill_batch_desc, prefill_batch_sync = dispatch_cg_and_sync_dp(
             self.prefill_cudagraph_manager,
@@ -248,6 +241,12 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         )
 
         self._prepare_eplb_forward(num_tokens)
+        self._set_is_padding(
+            num_tokens,
+            prefill_batch_desc.num_tokens,
+            dummy_run=dummy_run,
+            is_profile=is_profile,
+        )
 
         if not skip_attn_for_dummy_run:
             attn_metadata, slot_mappings = self._build_drafter_attn_metadata(
@@ -305,6 +304,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             input_batch.seq_lens_cpu_upper_bound,
             is_profile,
             num_speculative_tokens,
+            dummy_run=dummy_run,
         )
 
         return self.draft_tokens[:num_reqs]
@@ -320,7 +320,6 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         input_buffers: InputBatch | InputBuffers = self.input_buffers
-        is_padding = None
         if self.pcp_manager is not None:
             input_buffers, is_padding = self.pcp_manager.get_draft_input_buffers(
                 # Graph replay reads the capture's buffers. Only the draft prefill
@@ -330,6 +329,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 else self.input_buffers,
                 num_tokens,
             )
+        else:
+            is_padding = self.input_buffers.is_padding[:num_tokens]
         batch_descriptor = BatchDescriptor(num_tokens=num_tokens)
         with set_forward_context(
             attn_metadata,

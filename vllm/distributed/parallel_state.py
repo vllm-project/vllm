@@ -1841,6 +1841,17 @@ def get_pcp_group(parallel_group: "ParallelGroup | None" = None) -> GroupCoordin
     return group
 
 
+def get_pcp_world_size_and_rank(
+    parallel_group: "ParallelGroup | None" = None,
+) -> tuple[int, int]:
+    """Return `(world_size, rank)` in the PCP group, or `(1, 0)` when
+    uninitialized."""
+    if _PCP is None:
+        return 1, 0
+    group = _PCP_BY_GROUP.get(parallel_group) or _PCP
+    return group.world_size, group.rank_in_group
+
+
 def _aiter_registers_graph_buffers(group: GroupCoordinator) -> bool:
     comm = getattr(group.device_communicator, "aiter_ar_comm", None)
     return comm is not None and comm.registers_graph_buffers

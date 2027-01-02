@@ -6,6 +6,8 @@ import torch.nn.functional as F
 
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.config import get_current_vllm_config_or_none
+from vllm.distributed import parallel_state
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -245,10 +247,30 @@ class QuantFP8(CustomOp):
         """
         if not self.group_shape.is_per_tensor() or not is_forward_context_available():
             return None
-        is_padding = get_forward_context().is_padding
-        if is_padding is None or is_padding.shape[0] != x.shape[0]:
+        ctx = get_forward_context()
+        is_padding = ctx.is_padding
+        if is_padding is None:
             return None
-        row_max = torch.linalg.vector_norm(x, float("inf"), dim=-1)
+        x_2d = x if x.ndim == 2 else x.reshape(-1, x.shape[-1])
+        num_rows = x_2d.shape[0]
+        if is_padding.shape[0] != num_rows:
+            vllm_cfg = get_current_vllm_config_or_none()
+            pcp_size, pcp_rank = parallel_state.get_pcp_world_size_and_rank()
+            if (
+                pcp_size <= 1
+                or (
+                    vllm_cfg is not None
+                    and vllm_cfg.parallel_config.enable_expert_parallel
+                )
+                or (
+                    ctx.batch_descriptor is not None
+                    and ctx.batch_descriptor.num_tokens != num_rows
+                )
+                or is_padding.shape[0] != pcp_size * num_rows
+            ):
+                return None
+            is_padding = is_padding.view(pcp_size, num_rows)[pcp_rank]
+        row_max = torch.linalg.vector_norm(x_2d, float("inf"), dim=-1)
         x_max = row_max.masked_fill(is_padding, 0.0).max().to(torch.float32)
         return (x_max / _FP8_MAX).clamp(min=_FP8_MIN_SCALING_FACTOR).view(1)
 

@@ -577,3 +577,36 @@ def test_gumbel_combine_preserves_first_nan_and_maximum(dtype):
 
     expected = token_ids.gather(1, maxima.argmax(-1, keepdim=True)).view(-1)
     assert torch.equal(sampled, expected)
+
+
+def test_gumbel_sample_skips_inactive_draft_padding_and_preserves_active_nan():
+    """Draft `idx_mapping < 0` rows stay `< vocab_size` without altering active NaNs."""
+    for vocab_size in (512, 2048):
+        logits = torch.zeros(3, vocab_size, device=DEVICE)
+        logits[0, 17] = 5.0
+        # Active row with a full all-NaN second block (`1024..2047`) must still
+        # select `nan_block == 1` in `_gumbel_combine_kernel`.
+        if vocab_size == 2048:
+            logits[1, 1024:] = float("nan")
+        logits[2].fill_(float("nan"))  # Inert draft padding (`idx_mapping == -1`).
+        idx_mapping = torch.tensor([0, 1, -1], dtype=torch.int32, device=DEVICE)
+        temp = torch.tensor([0.7, 0.7], dtype=torch.float32, device=DEVICE)
+        seeds = torch.tensor([42, 99], dtype=torch.int64, device=DEVICE)
+        pos = torch.tensor([0, 0, 0], dtype=torch.int64, device=DEVICE)
+
+        for greedy in (False, True):
+            t = torch.zeros_like(temp) if greedy else temp
+            sampled = gumbel_sample(
+                logits,
+                idx_mapping,
+                t,
+                seeds,
+                pos,
+                apply_temperature=True,
+                is_drafting=True,
+            )
+            assert (sampled >= 0).all() and (sampled < vocab_size).all()
+            assert int(sampled[0]) == (17 if greedy else int(sampled[0]))
+            if vocab_size == 2048:
+                assert int(sampled[1]) >= 1024
+            assert int(sampled[2]) == 0

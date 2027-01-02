@@ -144,10 +144,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
 
     def capture(self) -> None:
         logger.info("Capturing autoregressive speculator...")
-        self.last_token_indices.zero_()
-        # As in dummy runs, -1 keeps draft steps from writing KV through a
-        # request-state row's stale block ids.
-        self.idx_mapping.fill_(-1)
+        self._reset_capture_padding()
         self.current_draft_step.zero_()
 
         assert self.prefill_cudagraph_manager is not None
@@ -173,6 +170,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             return
 
         assert self.decode_cudagraph_manager is not None
+        self._reset_capture_padding()
         self.on_multi_step_decode_begin(self.max_num_reqs)
         decode_fn = (
             self._fused_multi_step_decode
@@ -210,6 +208,8 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         seq_lens_cpu_upper_bound: torch.Tensor,
         is_profile: bool,
         num_speculative_steps: int,
+        *,
+        dummy_run: bool = False,
     ) -> None:
         decode_batch_sync, num_batch_tokens = None, num_reqs
         if dp_sync_state is not None:
@@ -236,6 +236,12 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
 
         self._prepare_decode_inputs(
             input_batch, num_rejected, num_reqs, skip_attn, decode_batch_desc
+        )
+        self._set_is_padding(
+            num_reqs,
+            decode_batch_desc.num_tokens,
+            dummy_run=dummy_run,
+            is_profile=is_profile,
         )
 
         num_tokens_across_dp = (
