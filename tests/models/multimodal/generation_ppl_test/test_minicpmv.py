@@ -11,6 +11,15 @@ MODELS = [
     GenerateModelInfo("openbmb/MiniCPM-V-4_6", hf_ppl=135.6611328125),
     GenerateModelInfo("openbmb/MiniCPM-V-4.7-1B", hf_ppl=120.43061828613281),
     GenerateModelInfo("openbmb/MiniCPM-OCR-1.0", hf_ppl=51.22435760498047),
+    # hf_ppl comes from the FP32 HF remote-code model on the inputs vLLM processes.
+    GenerateModelInfo(
+        "openbmb/MiniCPM-V-4",
+        trust_remote_code=True,
+        image_token_id=0,
+        ignore_token_ids=[101, 102, 111, 112, 113, 114],
+        image_placeholder="(<image>./</image>)",
+        hf_ppl=14.363983154296875,
+    ),
 ]
 
 
