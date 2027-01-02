@@ -119,7 +119,6 @@ class RequestState:
     is_finished: bool = False
     request_level_tiers: set[int] | None = None
     skip_cascade_tiers: set[int] | None = None
-    pending_cascade_keys: list[OffloadKey] = field(default_factory=list)
     pending_cascade_positions: dict[OffloadKey, int] = field(default_factory=dict)
     # Committed plan's key -> source map, populated only by commit_hits().
     plan_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
@@ -300,6 +299,7 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         # Chunks of failed writes the writer may still be filling; their
         # release to the free pool is deferred until release_deferred_write().
         self._deferred_release_chunk_ids: set[int] = set()
+        self._cascade_pins: set[OffloadKey] = set()
 
         self._kv_memoryview = (
             mmap_region.create_kv_memoryview()
@@ -353,6 +353,19 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
             self._pin(key, chunk)
         return self._get_load_store_spec(keys, chunks)
 
+    def pin_for_cascades(self, keys: Iterable[OffloadKey]) -> None:
+        """Hold each readable key once until the deferred cascades take over."""
+        for key in keys:
+            chunk = self._get_hit_chunk(key)
+            if chunk is not None and chunk.is_ready and key not in self._cascade_pins:
+                self._pin(key, chunk)
+                self._cascade_pins.add(key)
+
+    def release_cascade_pins(self) -> None:
+        if self._cascade_pins:
+            self._drop_refs(self._cascade_pins)
+            self._cascade_pins.clear()
+
     def defer_write_release(self, keys: Collection[OffloadKey]) -> list[int]:
         """Fail pending writes like `complete_write(False)`, deferring the release.
 
@@ -402,6 +415,7 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         assert not self._deferred_release_chunk_ids, (
             "reset_cache with deferred-release chunks: a tier may still write to them"
         )
+        self._cascade_pins.clear()
         super().reset_cache(flushed_keys, reset_id=reset_id)
 
     def get_kv_memoryview(self) -> memoryview:
@@ -566,6 +580,8 @@ class TieringOffloadingManager(OffloadingManager):
         # Secondary tiers are finalized only after pending primary stores reach
         # complete_store(), since complete_store() can still submit cascades.
         self._req_state: dict[str, RequestState] = {}
+        # Union across requests, rebuilt as the flush re-parks unfinished writes.
+        self._pending_cascade_keys: set[OffloadKey] = set()
 
         # Cached ParentManager wrappers for each secondary tier.
         self._tier_parents: dict[SecondaryTierManager, _SecondaryTierFacingParent] = {
@@ -869,7 +885,7 @@ class TieringOffloadingManager(OffloadingManager):
                 transfer_job.req_context,
                 True,
             )
-            self._pin_for_plans(successful_keys)
+            self._pin_for_waiters(successful_keys)
         if not failed_keys:
             assert completed_job.deferred_release is None
         elif completed_job.deferred_release is not None:
@@ -1649,10 +1665,14 @@ class TieringOffloadingManager(OffloadingManager):
                     results[idx] = LookupResult.HIT_PENDING
         return results
 
-    def _pin_for_plans(self, keys: Collection[OffloadKey]) -> None:
-        """Pin newly readable chunks for every plan that committed them."""
+    def _pin_for_waiters(self, keys: Collection[OffloadKey]) -> None:
+        """Protect newly readable chunks until a load or cascade takes over."""
         for state, plan_keys in self._plans_containing(keys):
             self._pin_readable(state, plan_keys)
+        if self._pending_cascade_keys:
+            self.primary_tier.pin_for_cascades(
+                self._pending_cascade_keys.intersection(keys)
+            )
 
     def _locate(
         self,
@@ -1990,11 +2010,11 @@ class TieringOffloadingManager(OffloadingManager):
         ready_keys = []
         for key, result in zip(keys, self.primary_tier.lookup(keys, req_context)):
             if result is LookupResult.HIT:
-                ready_keys.append(key)
+                if key not in state.pending_cascade_positions:
+                    ready_keys.append(key)
             elif result is LookupResult.HIT_PENDING:
-                state.pending_cascade_keys.append(key)
-                if (position := positions.get(key)) is not None:
-                    state.pending_cascade_positions[key] = position
+                state.pending_cascade_positions[key] = positions[key]
+                self._pending_cascade_keys.add(key)
             else:
                 assert result is LookupResult.MISS, (
                     f"primary tier returned {result} for a cascade key"
@@ -2007,25 +2027,39 @@ class TieringOffloadingManager(OffloadingManager):
             if self._should_store_to_tier(tier, len(ready_keys)):
                 self._store_to_tier(tier_idx, ready_keys, positions, req_context)
 
-    def _flush_pending_cascades(self) -> None:
-        """Retry request-level cascades parked on an in-flight primary write.
+    def _discard_pending_cascades(
+        self, state: RequestState, keys: Collection[OffloadKey]
+    ) -> None:
+        """Withdraw this request's wait without dropping another request's pin."""
+        removed = state.pending_cascade_positions.keys() & keys
+        if not removed:
+            return
+        for key in removed:
+            del state.pending_cascade_positions[key]
+        for other in self._req_state.values():
+            if other.pending_cascade_positions:
+                removed.difference_update(other.pending_cascade_positions)
+                if not removed:
+                    return
+        self._pending_cascade_keys.difference_update(removed)
 
-        A parked key always resolves, to HIT or to MISS, so the set drains and
-        a request cannot be held from finalization forever.
-        """
+    def _flush_request_cascades(self, state: RequestState) -> None:
+        assert state.request_level_tiers
+        positions, state.pending_cascade_positions = state.pending_cascade_positions, {}
+        self._cascade_existing_chunks_to_request_level_tiers(
+            list(positions), positions, state.req_context, state.request_level_tiers
+        )
+
+    def _flush_pending_cascades(self) -> None:
+        """Retry parked cascades, keeping the shared pins through the last claim."""
+        if not self._pending_cascade_keys:
+            return
+        self._pending_cascade_keys.clear()
         for req_id, state in list(self._req_state.items()):
-            if not state.pending_cascade_keys:
-                continue
-            assert state.request_level_tiers
-            keys, state.pending_cascade_keys = state.pending_cascade_keys, []
-            positions, state.pending_cascade_positions = (
-                state.pending_cascade_positions,
-                {},
-            )
-            self._cascade_existing_chunks_to_request_level_tiers(
-                keys, positions, state.req_context, state.request_level_tiers
-            )
-            self._maybe_finalize_request(req_id)
+            if state.pending_cascade_positions:
+                self._flush_request_cascades(state)
+                self._maybe_finalize_request(req_id)
+        self.primary_tier.release_cascade_pins()
 
     def complete_store(
         self,
@@ -2063,9 +2097,6 @@ class TieringOffloadingManager(OffloadingManager):
         dropped_keys = self.primary_tier.complete_store(
             keys, positions, req_context, trigger=trigger, success=success
         )
-        if success:
-            self._pin_for_plans(keys)
-
         stored = keys
         if success and dropped_keys:
             # Invalidated keys were dropped instead of stored.
@@ -2074,13 +2105,9 @@ class TieringOffloadingManager(OffloadingManager):
         if success and stored:
             # A resumed ON_HIT offer can park this request's own pending
             # compute write. The cascade below already covers those keys.
-            if state.pending_cascade_keys:
-                completed = set(stored)
-                state.pending_cascade_keys = [
-                    key for key in state.pending_cascade_keys if key not in completed
-                ]
-                for key in completed:
-                    state.pending_cascade_positions.pop(key, None)
+            if state.pending_cascade_positions:
+                self._discard_pending_cascades(state, stored)
+            self._pin_for_waiters(stored)
             # Each participating tier gets its own pin for the async transfer.
             skip_tiers = state.skip_cascade_tiers
             position_of = None
@@ -2194,9 +2221,16 @@ class TieringOffloadingManager(OffloadingManager):
     ) -> RequestOffloadingContext:
         """Query each secondary tier for its offload policy preference.
 
-        Returns REQUEST_LEVEL if ANY secondary tier wants request-level.
-        Record request-level and cascade opt-out decisions separately.
+        Returns REQUEST_LEVEL if a writable target wants the whole request.
         """
+        previous = self._req_state.get(req_context.req_id)
+        if previous and previous.is_finished and previous.pending_cascade_positions:
+            # Finish the old destination before tiers bind this ID again.
+            self._flush_request_cascades(previous)
+            if remaining := previous.pending_cascade_positions:
+                self._discard_pending_cascades(previous, remaining)
+            self._maybe_finalize_request(req_context.req_id)
+
         state = RequestState(req_context=req_context)
         self._metrics.on_new_request(req_context)
         for tier_idx, tier in enumerate(self.secondary_tiers):
@@ -2207,7 +2241,10 @@ class TieringOffloadingManager(OffloadingManager):
                 if state.skip_cascade_tiers is None:
                     state.skip_cascade_tiers = set()
                 state.skip_cascade_tiers.add(tier_idx)
-            if tier_ctx.policy == OffloadPolicy.REQUEST_LEVEL:
+            elif (
+                tier.access_mode.can_write
+                and tier_ctx.policy == OffloadPolicy.REQUEST_LEVEL
+            ):
                 if state.request_level_tiers is None:
                     state.request_level_tiers = set()
                 state.request_level_tiers.add(tier_idx)
@@ -2287,7 +2324,7 @@ class TieringOffloadingManager(OffloadingManager):
             return
         if state.pending_primary_store_keys != 0:
             return
-        if state.pending_cascade_keys:
+        if state.pending_cascade_positions:
             return
 
         for tier_idx, tier in enumerate(self.secondary_tiers):
@@ -2370,10 +2407,6 @@ class TieringOffloadingManager(OffloadingManager):
             if (state := self._req_state.get(req_id)) is not None:
                 state.restart_promotion_attempts()
 
-        # Keys parked by this step's prepare_store cannot have completed yet, so
-        # they are simply re-parked here and retried on the next step. That is
-        # safe: _maybe_finalize_request() holds off while pending_cascade_keys is
-        # non-empty, so nothing finalizes early and the list still drains.
         self._flush_pending_cascades()
         self.primary_tier.on_schedule_end(context)
         for tier in self.secondary_tiers:
@@ -2394,6 +2427,8 @@ class TieringOffloadingManager(OffloadingManager):
         promotions, is excluded, so an engine that only serves peers can go
         idle.
         """
+        if self._pending_cascade_keys:
+            return True
         if self._polled_tiers:
             # Without a live thread, or with another tier a peer lookup can
             # promote from, only a step makes progress.
@@ -2401,13 +2436,10 @@ class TieringOffloadingManager(OffloadingManager):
             if thread is None or not thread.is_alive() or len(self.secondary_tiers) > 1:
                 return True
             # Promotions emit stored events; see StepResult.pending.
-            return any(
-                state.pending_cascade_keys for state in self._req_state.values()
-            ) or any(job.transfer_job.is_promotion for job in self._jobs.values())
+            return any(job.transfer_job.is_promotion for job in self._jobs.values())
         return (
             bool(self._jobs)
             or bool(self._deferred_releases)
-            or any(state.pending_cascade_keys for state in self._req_state.values())
             or any(tier.has_pending_work() for tier in self.secondary_tiers)
         )
 
@@ -2467,6 +2499,7 @@ class TieringOffloadingManager(OffloadingManager):
         # reset below invalidates; their submit_load() has not yet been
         # called so no tier I/O is touching that memory.
         self._pending_load_submissions.clear()
+        self._pending_cascade_keys.clear()
         self._ready_lookups.clear()
         self._issued_lookups.clear()
         for state in self._req_state.values():
@@ -2480,7 +2513,6 @@ class TieringOffloadingManager(OffloadingManager):
         finished_req_ids = []
         for req_id, state in self._req_state.items():
             state.pending_primary_store_keys = 0
-            state.pending_cascade_keys.clear()
             state.pending_cascade_positions.clear()
             if not state.is_finished:
                 continue
