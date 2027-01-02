@@ -19,6 +19,17 @@ Example: [examples/rl/batch_invariance/reproducibility_offline.py](../../example
     Even with the above settings, vLLM only provides reproducibility
     when it runs on the same hardware and the same vLLM version.
 
+## Deterministic compilation
+
+When using TorchInductor, set `TORCHINDUCTOR_DETERMINISTIC=1` before starting
+vLLM to avoid timing-based choices between reduction kernels that can change
+floating-point results. An explicit `inductor_compile_config["deterministic"]`
+setting takes precedence. Deterministic compilation can affect performance.
+
+When comparing ordinary and speculative decoding, also check the prefill CUDA
+graph capture sizes. Different padding can change the first token even with
+deterministic compilation.
+
 ## Setting the global seed
 
 The `seed` parameter in vLLM is used to control the random states for various random number generators.
