@@ -88,6 +88,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.utils import group_and_batch_mm_items
 from vllm.utils.torch_utils import set_default_torch_dtype
 
+from ...config_utils import create_test_vllm_config
 from ...conftest import HfRunner, VllmRunner
 from ...single_rank_group import SingleRankGroup, override_parallel_groups
 from ...utils import create_new_process_for_each_test, multi_gpu_test, prep_prompts
@@ -1017,6 +1018,20 @@ def test_attention_layer_index_falls_back_to_position():
         fuser = AttentionFuser.match(None, attention)
         assert fuser is not None
         assert fuser.layer_index(attention, f"model.layers.{i}.self_attn") == i
+
+
+@override_parallel_groups(SingleRankGroup())
+def test_encoder_sliding_window_counts_the_query_token():
+    """The module counts the query token in its window, the config does not."""
+    model = build_model("ultrabert", architectures=["UltrabertModel"])
+    config = create_test_vllm_config(
+        model.config,
+        model_config_kwargs={"model_impl": "transformers", "runner": "pooling"},
+    )
+    with set_current_vllm_config(config):
+        backend = Base(vllm_config=config)
+    attention = backend.model.layers[0].self_attn
+    assert attention.attn.sliding_window == model.config.sliding_window + 1
 
 
 def test_attention_dispatch_is_required():
