@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import get_current_vllm_config_or_none
@@ -537,6 +538,20 @@ def rocm_aiter_fused_experts(
     )
 
 
+def _batch_invariant_unsupported_reason(moe_config: FusedMoEConfig) -> str | None:
+    """What keeps AITER's batch-invariant fused MoE from running this layer."""
+    if moe_config.in_dtype != torch.bfloat16:
+        return "kernel supports batch invariance only with bf16"
+    if moe_config.activation != MoEActivation.SILU:
+        return (
+            "kernel does not support batch invariance with "
+            f"{moe_config.activation} activation"
+        )
+    if moe_config.moe_parallel_config.use_ep:
+        return "kernel does not support batch invariance with expert parallel"
+    return None
+
+
 class AiterExperts(mk.FusedMoEExpertsModular):
     consumes_expert_mask = True
 
@@ -597,6 +612,10 @@ class AiterExperts(mk.FusedMoEExpertsModular):
                 "kernel does not support the SwiGLU clamp for FP8 before AITER "
                 "v0.1.30 (ROCm/aiter#7019)"
             )
+        if envs.VLLM_BATCH_INVARIANT and cls._supports_batch_invariance():
+            reason = _batch_invariant_unsupported_reason(moe_config)
+            if reason is not None:
+                return False, reason
         is_supported, reason = super().is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
@@ -715,6 +734,10 @@ class AiterUnquantizedExperts(AiterExperts):
     _AITER_QUANT_TYPE = AiterQuantType.NO
 
     @staticmethod
+    def _supports_batch_invariance() -> bool:
+        return rocm_aiter_ops.fused_moe_is_batch_invariant(AiterQuantType.NO)
+
+    @staticmethod
     def is_supported_config(
         cls, moe_config, weight_key, activation_key, activation_format
     ):
@@ -752,6 +775,10 @@ class AiterFp8BlockExperts(AiterExperts):
     _SUPPORTS_ROUTER_WEIGHT_ON_INPUT = False
 
     @staticmethod
+    def _supports_batch_invariance() -> bool:
+        return rocm_aiter_ops.fused_moe_is_batch_invariant(AiterQuantType.BLOCK_128x128)
+
+    @staticmethod
     def _supports_quant_scheme(
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
@@ -783,6 +810,10 @@ class AiterFp8ChannelExperts(AiterExperts):
     activation scale."""
 
     _AITER_QUANT_TYPE = AiterQuantType.PER_TOKEN
+
+    @staticmethod
+    def _supports_batch_invariance() -> bool:
+        return rocm_aiter_ops.fused_moe_is_batch_invariant(AiterQuantType.PER_TOKEN)
 
     @staticmethod
     def _supports_quant_scheme(
@@ -830,6 +861,11 @@ class AiterFp8ChannelExperts(AiterExperts):
             )
 
         # tkw1 applies topk_weights to FC1's output instead of FC2's.
+        if envs.VLLM_BATCH_INVARIANT:
+            raise NotImplementedError(
+                "AITER's tkw1 MoE kernel (router weight on the input) has no "
+                "batch-invariant mode."
+            )
         assert (
             expert_tokens_meta is None or expert_tokens_meta.expert_num_tokens is None
         ), "AITER tkw1 kernel does not support `num_local_tokens`"
