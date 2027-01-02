@@ -154,6 +154,19 @@ python tests/v1/kv_connector/nixl_integration/toy_proxy_server.py \
   --decoder-ports 8200
 ```
 
+Endpoints can also be given as `host:port` pairs, which keeps each backend on
+one argument and supports IPv6 brackets:
+
+```bash
+python tests/v1/kv_connector/nixl_integration/toy_proxy_server.py \
+  --port 8192 \
+  --prefiller-instances 10.0.1.11:8100 10.0.1.12:8100 \
+  --decoder-instances 10.0.2.20:8200
+```
+
+`--prefiller-instances`/`--decoder-instances` replace, and cannot be mixed
+with, `--prefiller-hosts`/`--prefiller-ports`.
+
 ### Decode context parallelism
 
 NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require an MLA model. When `--cp-kv-cache-interleave-size` is omitted, vLLM resolves it from the global KV cache groups before profiling. Explicit values are preserved and must divide the cache block size without exceeding it. For a block size of 16, explicit values of 1 and 8 are valid; 3 and 32 are rejected under either connector name.
@@ -321,6 +334,15 @@ python examples/disaggregated/disaggregated_serving/disagg_proxy_multiturn.py \
   --host 0.0.0.0 --port 8000 \
   --prefiller-hosts <P_IP1> <P_IP2> --prefiller-ports 8100 8100 \
   --decoder-hosts <D_IP1> <D_IP2> --decoder-ports 8200 8200
+```
+
+Endpoints can also be given as `host:port` pairs:
+
+```bash
+python examples/disaggregated/disaggregated_serving/disagg_proxy_multiturn.py \
+  --host 0.0.0.0 --port 8000 \
+  --prefiller-instances <P_IP1>:8100 <P_IP2>:8100 \
+  --decoder-instances <D_IP1>:8200 <D_IP2>:8200
 ```
 
 ### Client usage

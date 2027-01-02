@@ -12,6 +12,8 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 
+from vllm.utils.network_utils import join_host_port, split_host_port
+
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
 
@@ -25,7 +27,7 @@ async def lifespan(app: FastAPI):
 
     # Create prefill clients
     for i, (host, port) in enumerate(global_args.prefiller_instances):
-        prefiller_base_url = f"http://{host}:{port}/v1"
+        prefiller_base_url = f"http://{join_host_port(host, port)}/v1"
         app.state.prefill_clients.append(
             {
                 "client": httpx.AsyncClient(
@@ -44,7 +46,7 @@ async def lifespan(app: FastAPI):
 
     # Create decode clients
     for i, (host, port) in enumerate(global_args.decoder_instances):
-        decoder_base_url = f"http://{host}:{port}/v1"
+        decoder_base_url = f"http://{join_host_port(host, port)}/v1"
         app.state.decode_clients.append(
             {
                 "client": httpx.AsyncClient(
@@ -84,6 +86,34 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 
 
+def _resolve_instances(
+    parser: argparse.ArgumentParser,
+    role: str,
+    instances: list[str] | None,
+    hosts: list[str] | None,
+    ports: list[int] | None,
+    default: tuple[str, int],
+) -> list[tuple[str, int]]:
+    """Resolve one role's endpoints from either flag form."""
+    if instances is not None:
+        if hosts is not None or ports is not None:
+            parser.error(
+                f"--{role}-instances cannot be combined with "
+                f"--{role}-hosts/--{role}-ports"
+            )
+        try:
+            return [split_host_port(instance) for instance in instances]
+        except (ValueError, IndexError) as exc:
+            parser.error(f"Invalid --{role}-instances value, expected HOST:PORT: {exc}")
+
+    # Legacy form: a half left out falls back to the role's default endpoint.
+    hosts = hosts if hosts is not None else [default[0]]
+    ports = ports if ports is not None else [default[1]]
+    if len(hosts) != len(ports):
+        parser.error(f"Number of {role} hosts must match number of {role} ports")
+    return list(zip(hosts, ports))
+
+
 def parse_args():
     parser = argparse.ArgumentParser()
 
@@ -97,34 +127,61 @@ def parse_args():
         "--prefiller-host",
         type=str,
         nargs="+",
-        default=["localhost"],
+        default=None,
     )
     parser.add_argument(
-        "--prefiller-ports", "--prefiller-port", type=int, nargs="+", default=[8100]
+        "--prefiller-ports", "--prefiller-port", type=int, nargs="+", default=None
+    )
+    parser.add_argument(
+        "--prefiller-instances",
+        "--prefiller-instance",
+        nargs="+",
+        metavar="HOST:PORT",
+        help=(
+            "Prefiller endpoints as host:port, e.g. 10.0.1.11:8100 or "
+            "[::1]:8100. Replaces --prefiller-hosts/--prefiller-ports, "
+            "which stay supported."
+        ),
     )
 
     # For decoder instances
     parser.add_argument(
-        "--decoder-hosts", "--decoder-host", type=str, nargs="+", default=["localhost"]
+        "--decoder-hosts", "--decoder-host", type=str, nargs="+", default=None
     )
     parser.add_argument(
-        "--decoder-ports", "--decoder-port", type=int, nargs="+", default=[8200]
+        "--decoder-ports", "--decoder-port", type=int, nargs="+", default=None
+    )
+    parser.add_argument(
+        "--decoder-instances",
+        "--decoder-instance",
+        nargs="+",
+        metavar="HOST:PORT",
+        help=(
+            "Decoder endpoints as host:port, e.g. 10.0.1.11:8200 or "
+            "[::1]:8200. Replaces --decoder-hosts/--decoder-ports, "
+            "which stay supported."
+        ),
     )
 
     args = parser.parse_args()
 
-    # Validate and pair hosts with ports
-    if len(args.prefiller_hosts) != len(args.prefiller_ports):
-        raise ValueError(
-            "Number of prefiller hosts must match number of prefiller ports"
-        )
-
-    if len(args.decoder_hosts) != len(args.decoder_ports):
-        raise ValueError("Number of decoder hosts must match number of decoder ports")
-
-    # Create tuples of (host, port) for each service type
-    args.prefiller_instances = list(zip(args.prefiller_hosts, args.prefiller_ports))
-    args.decoder_instances = list(zip(args.decoder_hosts, args.decoder_ports))
+    # Create (host, port) tuples for each service type
+    args.prefiller_instances = _resolve_instances(
+        parser,
+        "prefiller",
+        args.prefiller_instances,
+        args.prefiller_hosts,
+        args.prefiller_ports,
+        ("localhost", 8100),
+    )
+    args.decoder_instances = _resolve_instances(
+        parser,
+        "decoder",
+        args.decoder_instances,
+        args.decoder_hosts,
+        args.decoder_ports,
+        ("localhost", 8200),
+    )
 
     return args
 
