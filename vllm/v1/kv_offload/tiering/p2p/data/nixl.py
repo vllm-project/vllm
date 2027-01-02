@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import itertools
 import os
+import resource
 import threading
 from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -130,6 +131,30 @@ def _is_terminal_state_error(exc: Exception) -> bool:
     `_record_state_check_failure`), which bounds how long it stays.
     """
     return _peer_fault_status(exc) == "NIXL_ERR_REMOTE_DISCONNECT"
+
+
+# Capability bit that exempts a process from RLIMIT_MEMLOCK (capabilities(7)).
+_CAP_IPC_LOCK = 14
+
+
+def _memlock_limit() -> int | None:
+    """The RLIMIT_MEMLOCK soft limit, or None when it does not apply.
+
+    It does not apply when it is unlimited or the process has CAP_IPC_LOCK
+    (read from /proc, so Linux only).
+    """
+    soft, _ = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+    if soft == resource.RLIM_INFINITY:
+        return None
+    cap_eff = 0
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("CapEff:"):
+                    cap_eff = int(line.split(":", 1)[1], 16)
+    except (OSError, ValueError):
+        pass
+    return None if cap_eff & (1 << _CAP_IPC_LOCK) else soft
 
 
 class _Inflight(NamedTuple):
@@ -341,7 +366,29 @@ class NixlTransport(DataTransport):
 
         total_size = self._num_blocks * self._block_len
         reg_descs = [(self._base_addr, total_size, 0, "")]
-        self._reg = self._agent.register_memory(reg_descs, mem_type="DRAM")
+        try:
+            self._reg = self._agent.register_memory(reg_descs, mem_type="DRAM")
+        except Exception as e:
+            # The UCX-only agent pins the region (_UCX_ENGINE_CONFIG) unless
+            # the environment sets UCX_REG_NONBLOCK_MEM_TYPES. The limit is
+            # named only after a failure and not compared with the region:
+            # only RDMA devices pin, and each one charges the whole region.
+            pinned = (
+                not non_ucx_backends and "UCX_REG_NONBLOCK_MEM_TYPES" not in os.environ
+            )
+            limit = _memlock_limit() if pinned else None
+            if limit is None:
+                raise
+            raise RuntimeError(
+                f"NixlTransport {self._agent_name}: failed to register the "
+                f"{total_size // 1024} KiB host region. The locked-memory limit "
+                f"(ulimit -l) of {limit // 1024} KiB may be the cause: each RDMA "
+                "device pins the whole region, so a limit above the region size "
+                "can still be too low on a node with several NICs. Raise "
+                "ulimit -l or grant CAP_IPC_LOCK, or set "
+                "UCX_REG_NONBLOCK_MEM_TYPES=host to register the region with "
+                "on-demand paging instead."
+            ) from e
 
         block_tuples = [
             (self._base_addr + i * self._block_len, self._block_len, 0)
