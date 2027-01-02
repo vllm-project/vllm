@@ -455,6 +455,41 @@ def test_logprobs_bitwise_batch_invariance_ragged_chunked_prefill(backend):
             llm.llm_engine.engine_core.shutdown()
 
 
+@skip_if_not_cuda
+@pytest.mark.timeout(600)
+@pytest.mark.parametrize("prefix_caching", [True, False], ids=["apc", "batch"])
+def test_dory_logprobs_batch_invariance(vllm_runner, prefix_caching):
+    """Change the number of rows seen by justnorm via a cache hit or batching."""
+    rng = random.Random(47)
+    num_prompts, length = (1, 129) if prefix_caching else (8, 8)
+    prompts = [
+        TokensPrompt(prompt_token_ids=rng.sample(range(1000, 30000), length))
+        for _ in range(num_prompts)
+    ]
+    params = SamplingParams(temperature=0, max_tokens=4, ignore_eos=True, logprobs=5)
+    with vllm_runner(
+        "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16",
+        attention_config={"backend": "TRITON_ATTN"},
+        enforce_eager=True,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=prefix_caching,
+        max_model_len=256,
+        max_num_batched_tokens=256,
+        max_num_seqs=8,
+        gpu_memory_utilization=0.6,
+    ) as runner:
+        alone = [runner.llm.generate([p], params, use_tqdm=False)[0] for p in prompts]
+        outputs = runner.llm.generate(prompts, params, use_tqdm=False)
+        if prefix_caching:
+            assert alone[0].num_cached_tokens == 0
+            assert outputs[0].num_cached_tokens == 128
+        for baseline, output in zip(alone, outputs, strict=True):
+            expected, actual = baseline.outputs[0], output.outputs[0]
+            assert expected.logprobs is not None
+            assert expected.token_ids == actual.token_ids
+            assert expected.logprobs == actual.logprobs
+
+
 @skip_unsupported
 @pytest.mark.skipif(not IS_GDN_MODEL, reason="GDN prefill chunks and state hits")
 @pytest.mark.parametrize("enable_prefix_caching", [False, True], ids=["split", "hit"])
