@@ -362,6 +362,11 @@ class ModelRunnerOutput:
     # ``None`` when ``return_sampling_mask`` is off.
     sampling_masks: SamplingMaskLists | None = None
 
+    # float32 [num_reqs, num_sampled_token_ids_per_req, len(token_value_names)],
+    # row-aligned with sampled_token_ids; None when the model declares no
+    # token_value_names.
+    token_values: np.ndarray | None = None
+
     # Iterations whose GPU timing has completed; see IterationTimer.
     iteration_records: list[SchedulerIterationDetails] = field(default_factory=list)
 

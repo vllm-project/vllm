@@ -84,6 +84,10 @@ class CompletionOutput:
         aux_objects: With `AuxOutputConfig.object_key_prefix` set,
             `(key, start, end)`: positions `[start, end)` are the first rows of
             object `key`. Final output only.
+        token_values: For a model that declares `token_value_names`, float32
+            `[len(token_ids), len(token_value_names)]`: row `i` holds the
+            values the model's sampler reported for `token_ids[i]`. Integers
+            below `2**24` are exact. None when the model declares none.
 
     """
 
@@ -100,6 +104,7 @@ class CompletionOutput:
     spec_decode_metrics: RequestSpecDecodeMetrics | None = None
     weight_versions: list[WeightVersionSpan] | None = None
     aux_objects: list[tuple[str, int, int]] | None = None
+    token_values: np.ndarray | None = None
 
     def finished(self) -> bool:
         return self.finish_reason is not None
@@ -236,6 +241,11 @@ class RequestOutput:
                                 completion.sampling_mask = SamplingMask([])
                             completion.sampling_mask.token_ids.extend(
                                 next_completion.sampling_mask.token_ids
+                            )
+                        if next_completion.token_values is not None:
+                            assert completion.token_values is not None
+                            completion.token_values = np.concatenate(
+                                (completion.token_values, next_completion.token_values)
                             )
                         if next_completion.spec_decode_metrics is not None:
                             completion.spec_decode_metrics = (
