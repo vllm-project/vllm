@@ -166,6 +166,48 @@ DSpark speculative decoding (`"method": "dspark"`) works with the replay: its
 draft layers derive their window KV from the target's hidden states, so the
 recomputed window rebuilds the draft's cache too.
 
+## Monitor UMBP transfers
+
+The Python and Rust frontends expose these Prometheus counters at `/metrics`
+for both embedded and standalone deployments. Each series has `model_name`,
+`engine` and `operation` (`load` or `store`) labels. An operation first
+appears when the connector reports statistics for it.
+
+| Counter | What it counts |
+| --- | --- |
+| `vllm:umbp_transfer_submitted_total` | Objects submitted to the connector |
+| `vllm:umbp_transfer_completed_total` | Objects transferred successfully |
+| `vllm:umbp_transfer_failed_total` | Objects the connector reported as failed |
+| `vllm:umbp_transfer_bytes_total` | Bytes in successfully completed transfer ranges |
+
+A request can transfer multiple objects. In standalone mode, a load can
+remain pending past its deadline while it still owns its buffers. During
+that time, the connector can reject a new load before it reaches storage.
+The rejected objects count as submitted and failed. The earlier load can
+still succeed.
+
+With `MultiConnector`, the engine combines statistics from all
+`UMBPStoreConnector` children. The counters cannot identify which child
+reported a failure.
+
+To find engines with an increase in failed loads over five minutes, use
+this PromQL query in Prometheus or Grafana.
+
+```promql
+increase(vllm:umbp_transfer_failed_total{operation="load"}[5m]) > 0
+```
+
+An empty result can also mean there are fewer than two samples in the
+window. If the first sample already includes a failure and the counter
+stays flat, the query misses that failure. Inspect the raw counter to
+distinguish a missing series from a reported zero.
+
+To see rates and raw counters together, import the
+[UMBP transfers dashboard](https://github.com/vllm-project/vllm/blob/main/examples/observability/dashboards/grafana/umbp_transfers.json)
+in Grafana. If you set `PROMETHEUS_MULTIPROC_DIR` yourself, use a fresh
+directory for each independent server run. Reusing the directory can
+expose failures from a previous run before the first transfer.
+
 ## Limitations
 
 - Pipeline parallelism is supported in `standalone` mode when every stage
