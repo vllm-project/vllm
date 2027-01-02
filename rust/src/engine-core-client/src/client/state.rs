@@ -13,7 +13,9 @@ use crate::client::output_channel::output_channel;
 pub(crate) use crate::client::output_channel::{OutputReceiver, OutputSender};
 use crate::client::stream::EngineCoreStreamOutput;
 use crate::error::{Error, Result};
-use crate::protocol::output::{EngineCoreEventType, EngineCoreFinishReason, EngineCoreOutput};
+use crate::protocol::output::{
+    EngineCoreEventType, EngineCoreFinishReason, EngineCoreOutput, RequestError,
+};
 use crate::protocol::stats::SchedulerStats;
 use crate::protocol::utility::UtilityOutput;
 use crate::transport::ConnectedEngine;
@@ -374,14 +376,21 @@ impl RequestRegistry {
             .collect()
     }
 
-    /// Finalize client-initiated aborts: remove each request and push a
-    /// terminal output with `finish_reason = Abort` down its stream before the
-    /// sender drops. Returns the request ids that were still active.
+    /// Finalize aborts: remove each request and push a terminal output down
+    /// its stream before the sender drops. Without an `error`, the abort is
+    /// client-initiated and the output has `finish_reason = Abort`. With an
+    /// `error`, the output has `finish_reason = Error` and carries that error.
+    /// Returns the request ids that were still active.
     pub fn abort_many<'a>(
         &mut self,
         request_ids: impl IntoIterator<Item = &'a String>,
         timestamp: f64,
+        error: Option<&RequestError>,
     ) -> Vec<String> {
+        let finish_reason = match error {
+            Some(_) => EngineCoreFinishReason::Error,
+            None => EngineCoreFinishReason::Abort,
+        };
         let mut aborted = Vec::new();
         for request_id in request_ids {
             let Some((mut sender, engine_id)) = self.remove(request_id) else {
@@ -393,7 +402,8 @@ impl RequestRegistry {
                 weight_version: None,
                 output: EngineCoreOutput {
                     request_id: request_id.clone(),
-                    finish_reason: Some(EngineCoreFinishReason::Abort),
+                    finish_reason: Some(finish_reason),
+                    error: error.cloned().map(Box::new),
                     ..EngineCoreOutput::default()
                 },
             };
@@ -541,6 +551,7 @@ mod tests {
     use crate::mock_engine::default_ready_response;
     use crate::protocol::output::{
         EngineCoreEvent, EngineCoreEventType, EngineCoreFinishReason, EngineCoreOutput,
+        RequestError,
     };
     use crate::transport::ConnectedEngine;
 
@@ -653,7 +664,7 @@ mod tests {
         }));
         assert_eq!(take(), "output None, output Some(Length), dropped");
 
-        registry.abort_many([&"aborted".to_string()], 0.0);
+        registry.abort_many([&"aborted".to_string()], 0.0, None);
         assert_eq!(take(), "dropped");
 
         drop(registry.close());
@@ -703,7 +714,7 @@ mod tests {
         "#]]
         .assert_debug_eq(&ready_outputs(&mut receiver));
 
-        registry.abort_many(&["req-1".to_string()], 0.0);
+        registry.abort_many(&["req-1".to_string()], 0.0, None);
         expect_test::expect![[r#"
             [
                 (
@@ -727,6 +738,33 @@ mod tests {
             ]
         "#]]
         .assert_debug_eq(&ready_outputs(&mut receiver));
+    }
+
+    #[test]
+    fn registry_abort_with_error_ends_request_with_that_error() {
+        let mut registry = RequestRegistry::new(&[connected_engine(EngineId::from(b"engine-0"))]);
+        let (_, mut receiver) = registry
+            .register("req-1".to_string(), None, None, NonZeroU32::new(1).unwrap())
+            .unwrap();
+        let error = RequestError {
+            code: "engine_shutting_down".to_string(),
+            message: "Server is shutting down.".to_string(),
+            retryable: true,
+        };
+
+        let aborted = registry.abort_many(&["req-1".to_string()], 0.0, Some(&error));
+        assert_eq!(aborted, ["req-1".to_string()]);
+
+        let mut outputs = Vec::new();
+        while let Ok(delivery) = receiver.try_recv() {
+            for output in delivery.unwrap() {
+                outputs.push((output.output.finish_reason, output.output.error));
+            }
+        }
+        assert_eq!(
+            outputs,
+            [(Some(EngineCoreFinishReason::Error), Some(Box::new(error)))]
+        );
     }
 
     #[test]
@@ -862,7 +900,7 @@ mod tests {
         drop(registry.finish_many(&["req-lora-a".to_string()]));
         assert_eq!(registry.active_lora_requests(), 1);
 
-        drop(registry.abort_many(&["req-lora-b".to_string()], 0.0));
+        drop(registry.abort_many(&["req-lora-b".to_string()], 0.0, None));
         assert_eq!(registry.active_lora_requests(), 0);
         assert_eq!(
             registry.lora_adapter_states(),
@@ -1067,7 +1105,7 @@ mod tests {
                     },
                 );
             }
-            drop(registry.abort_many(&old_requests, 0.0));
+            drop(registry.abort_many(&old_requests, 0.0, None));
 
             let mut distribution = [0; 2];
             for index in 0..14 {

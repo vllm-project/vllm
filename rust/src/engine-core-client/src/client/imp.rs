@@ -237,7 +237,7 @@ impl ClientInner {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
-        self.request_reg.lock().abort_many(request_ids, timestamp)
+        self.request_reg.lock().abort_many(request_ids, timestamp, None)
     }
 
     /// Apply one scheduler stats update for the given engine to the local
