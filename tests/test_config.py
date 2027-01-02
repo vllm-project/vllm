@@ -2341,6 +2341,40 @@ def test_data_parallel_rpc_port_has_fixed_default():
     assert ParallelConfig().data_parallel_rpc_port == 29550
 
 
+def test_ray_dp_keeps_resolved_master_ip_with_single_dp(monkeypatch):
+    """The ray backend resolves the DP master IP from the host (or
+    --data-parallel-address) in EngineArgs. With the default
+    data_parallel_size=1, the offline SPMD env fallback must not replace
+    that address with the env default 127.0.0.1, which does not match the
+    ray master node's `node:<ip>` resource."""
+    monkeypatch.delenv("VLLM_DP_MASTER_IP", raising=False)
+    config = _parallel_config(
+        data_parallel_size=1,
+        data_parallel_size_local=1,
+        data_parallel_backend="ray",
+        data_parallel_master_ip="10.0.0.5",
+    )
+    assert config.data_parallel_master_ip == "10.0.0.5"
+
+
+def test_offline_spmd_dp_env_fallback_applies_to_mp_backend(monkeypatch):
+    """The env fallback for the offline SPMD case still applies to the mp
+    backend."""
+    monkeypatch.setenv("VLLM_DP_SIZE", "1")
+    monkeypatch.setenv("VLLM_DP_RANK", "0")
+    monkeypatch.setenv("VLLM_DP_RANK_LOCAL", "0")
+    monkeypatch.setenv("VLLM_DP_MASTER_IP", "10.0.0.9")
+    monkeypatch.setenv("VLLM_DP_MASTER_PORT", "29501")
+    config = _parallel_config(
+        data_parallel_size=1,
+        data_parallel_size_local=1,
+        data_parallel_backend="mp",
+        data_parallel_master_ip="10.0.0.5",
+    )
+    assert config.data_parallel_master_ip == "10.0.0.9"
+    assert config.data_parallel_master_port == 29501
+
+
 def test_all2all_backend_has_portable_default():
     assert ParallelConfig().all2all_backend == "allgather_reducescatter"
 
