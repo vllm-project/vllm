@@ -4428,6 +4428,13 @@ class Scheduler(SchedulerInterface):
                     self._refresh_queued_workload(request)
                     self.failed_recving_kv_req_ids.add(req_id)
                     request.has_failed_kv_load = True
+        if self.recompute_kv_load_failures and affected_req_ids:
+            logger.warning(
+                "Recovered from KV load failure: %d request(s) rescheduled. "
+                "Request IDs: %s",
+                len(affected_req_ids),
+                affected_req_ids,
+            )
         return set() if self.recompute_kv_load_failures else affected_req_ids
 
     def _handle_failed_sync_recving(self, failed_req_ids: set[str]) -> set[str]:
@@ -4594,8 +4601,8 @@ class Scheduler(SchedulerInterface):
         if sync_blocks_to_evict:
             self.kv_cache_manager.evict_blocks(sync_blocks_to_evict)
 
+        all_failed_req_ids = async_failed_req_ids | sync_failed_req_ids
         if should_fail:
-            all_failed_req_ids = async_failed_req_ids | sync_failed_req_ids
             logger.error(
                 "Failing %d request(s) due to KV load failure "
                 "(failure_policy=fail, %d tokens affected). Request IDs: %s",
@@ -4607,14 +4614,15 @@ class Scheduler(SchedulerInterface):
 
         logger.warning(
             "Recovered from KV load failure: "
-            "%d request(s) rescheduled (%d tokens affected).",
+            "%d request(s) rescheduled (%d tokens affected). Request IDs: %s",
             total_failed_requests,
             total_failed_tokens,
+            all_failed_req_ids,
         )
 
         # Mark async requests with KV load failures for retry once loading completes
         self.failed_recving_kv_req_ids |= async_failed_req_ids
-        for req_id in async_failed_req_ids | sync_failed_req_ids:
+        for req_id in all_failed_req_ids:
             self.requests[req_id].has_failed_kv_load = True
         self._restart_after_failed_sync_load(sync_failed_req_ids)
         # Return sync affected IDs to skip in update_from_output

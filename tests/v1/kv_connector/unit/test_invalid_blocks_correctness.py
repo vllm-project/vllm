@@ -262,6 +262,7 @@ def test_sync_fail_invalid_blocks_evicted(fail_scheduler: Scheduler):
 
 def test_async_recompute_blocks_not_cached_when_invalid(
     recompute_scheduler: Scheduler,
+    caplog_vllm,
 ):
     """Test async recompute case - invalid blocks not cached after transfer.
 
@@ -351,6 +352,10 @@ def test_async_recompute_blocks_not_cached_when_invalid(
     )
 
     # request should still be waiting (not finished with error due to recompute policy)
+    assert any(
+        "KV load failure" in message and request.request_id in message
+        for message in caplog_vllm.messages
+    )
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     assert request.request_id in recompute_scheduler.failed_recving_kv_req_ids
 
