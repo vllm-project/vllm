@@ -605,13 +605,17 @@ class Gemma3nForConditionalGeneration(
         self.vocab_size = config.text_config.vocab_size
 
         with self._mark_tower_model(vllm_config, "image"):
-            self.vision_tower = AutoModel.from_config(config=config.vision_config)
+            self.vision_tower = AutoModel.from_config(
+                config=config.vision_config, dtype=vllm_config.model_config.dtype
+            )
             self.embed_vision = Gemma3nMultimodalEmbedder(
                 config.vision_config, config.text_config
             )
 
         with self._mark_tower_model(vllm_config, "audio"):
-            self.audio_tower = AutoModel.from_config(config=config.audio_config)
+            self.audio_tower = AutoModel.from_config(
+                config=config.audio_config, dtype=vllm_config.model_config.dtype
+            )
             self.embed_audio = Gemma3nMultimodalEmbedder(
                 config.audio_config, config.text_config
             )
