@@ -260,7 +260,19 @@ def test_gemma_rms_norm_mixed_input_weight_dtype(default_vllm_config) -> None:
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
 
 
-@pytest.mark.parametrize("shape", [(0, 128), (3, 100), (2, 37, 1152), (256, 1024)])
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (0, 128),
+        (3, 100),
+        (2, 37, 1152),
+        (256, 1024),
+        (1025, 64),
+        (2048, 128),
+        (1025, 384),
+        (2048, 512),
+    ],
+)
 @pytest.mark.parametrize("add_scale", [False, True])
 @pytest.mark.parametrize("dtype", DTYPES)
 @torch.inference_mode()
