@@ -8,9 +8,16 @@ import pytest
 
 from vllm import LLM, TokensPrompt
 from vllm.exceptions import ProfilerAlreadyActiveError
-from vllm.sampling_params import SamplingParams, StructuredOutputsParams
+from vllm.outputs import RequestOutput
+from vllm.sampling_params import (
+    RequestOutputKind,
+    SamplingParams,
+    StructuredOutputsParams,
+)
 from vllm.v1.engine.llm_engine import LLMEngine
 from vllm.v1.metrics.reader import Counter, Gauge, Histogram, Metric, Vector
+
+from .utils import check_parallel_sampling_outputs
 
 if TYPE_CHECKING:
     from tests.conftest import VllmRunner
@@ -262,6 +269,32 @@ def test_parallel_sampling(vllm_model, example_prompts) -> None:
                 f"{len(completion_counts)} unique completions; expected"
                 f" {n}. Repeats: {repeats}"
             )
+
+
+@pytest.mark.parametrize("output_kind", list(RequestOutputKind))
+def test_parallel_sampling_output_kinds(vllm_runner, output_kind: RequestOutputKind):
+    """A single scheduler slot forces parallel samples to finish on separate steps."""
+    params = SamplingParams(
+        n=2, max_tokens=4, ignore_eos=True, seed=33, output_kind=output_kind
+    )
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        max_num_seqs=1,
+        max_model_len=128,
+        enforce_eager=True,
+        gpu_memory_utilization=0.4,
+    ) as model:
+        engine = model.llm.llm_engine
+        engine.add_request("parallel", "Hello", params)
+        outputs = []
+        while engine.has_unfinished_requests():
+            for out in engine.step():
+                assert isinstance(out, RequestOutput)
+                outputs.append(out)
+
+    if output_kind != RequestOutputKind.FINAL_ONLY:
+        assert any(c.finished() for out in outputs[:-1] for c in out.outputs)
+    check_parallel_sampling_outputs(outputs, params)
 
 
 def test_parallel_sampling_num_cached_tokens(vllm_runner) -> None:

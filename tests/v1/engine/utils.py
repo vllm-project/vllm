@@ -10,6 +10,8 @@ import torch
 from transformers import PythonBackend, TokenizersBackend
 
 from vllm.engine.arg_utils import EngineArgs
+from vllm.outputs import RequestOutput
+from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.v1.engine import EngineCoreOutput, FinishReason
 from vllm.v1.metrics.stats import PrefillStats
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors
@@ -32,6 +34,34 @@ STOP_STRINGS = ["I love working on", "company by far", "brother in"]
 PROMPT_LEN = 5
 
 random.seed(42)
+
+
+def check_parallel_sampling_outputs(
+    outputs: list[RequestOutput], params: SamplingParams
+) -> None:
+    """A child can finish before its siblings and be absent from later updates."""
+    tokens: list[list[int]] = [[] for _ in range(params.n)]
+    finished: set[int] = set()
+    assert outputs and outputs[-1].finished
+    if params.output_kind == RequestOutputKind.FINAL_ONLY:
+        assert len(outputs) == 1
+
+    for out in outputs:
+        assert out.request_id == "parallel"
+        for child in out.outputs:
+            i = child.index
+            assert 0 <= i < params.n and i not in finished
+            ids = list(child.token_ids)
+            if params.output_kind == RequestOutputKind.DELTA:
+                tokens[i].extend(ids)
+            else:
+                assert ids[: len(tokens[i])] == tokens[i]
+                tokens[i] = ids
+            if child.finished():
+                assert child.finish_reason == "length"
+                assert len(tokens[i]) == params.max_tokens
+                finished.add(i)
+        assert out.finished == (len(finished) == params.n)
 
 
 def _create_random_top_logprob_test_vector(

@@ -46,6 +46,8 @@ from vllm.v1.metrics.loggers import (
     PrometheusStatLogger,
 )
 
+from .utils import check_parallel_sampling_outputs
+
 if not (current_platform.is_cuda() or current_platform.is_xpu()):
     pytest.skip(
         reason="V1 currently only supported on CUDA/XPU.", allow_module_level=True
@@ -479,6 +481,31 @@ def test_frontend_profiler_ignores_worker_iteration_bounds(
     assert frontend_config.wait_iterations == 0
     assert frontend_config.warmup_iterations == 0
     assert engine.profiler is profiler.return_value
+
+
+@pytest.mark.parametrize("output_kind", list(RequestOutputKind))
+@pytest.mark.asyncio
+async def test_parallel_sampling_output_kinds(output_kind: RequestOutputKind):
+    """Retain every child even when the consumer receives coalesced updates."""
+    args = replace(
+        TEXT_ENGINE_ARGS,
+        model="Qwen/Qwen3-0.6B",
+        max_num_seqs=1,
+        max_model_len=128,
+        gpu_memory_utilization=0.4,
+    )
+    params = SamplingParams(
+        n=2, max_tokens=4, ignore_eos=True, seed=33, output_kind=output_kind
+    )
+    with set_default_torch_num_threads(1):
+        engine = AsyncLLM.from_engine_args(args)
+    try:
+        outputs = [
+            out async for out in engine.generate(TEXT_PROMPT, params, "parallel")
+        ]
+    finally:
+        engine.shutdown()
+    check_parallel_sampling_outputs(outputs, params)
 
 
 async def generate(
