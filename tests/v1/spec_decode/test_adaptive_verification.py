@@ -471,7 +471,9 @@ def test_profiled_batches_separate_kv_reads_from_token_cost(monkeypatch):
     brings its whole KV, a draft only one more query row. The fit recovers the
     token-count curve and the per-KV-token cost the timings were built from."""
     manager = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
-    manager.req_states = SimpleNamespace(max_num_batched_tokens=4096, max_num_reqs=64)
+    manager.req_states = SimpleNamespace(
+        max_num_batched_tokens=4096, max_num_reqs=200, max_model_len=2048
+    )
     manager.num_speculative_steps = 7
     manager.num_bonus_tokens = 1
     curves: dict[str, Any] = {}
@@ -502,13 +504,14 @@ def test_profiled_batches_separate_kv_reads_from_token_cost(monkeypatch):
         )
     manager.set_initial_cost_curves(timings)
 
-    # Each size runs on the fewest requests that carry it, at two contexts.
+    # Each size runs on the fewest requests that carry it, at two contexts: as
+    # verified drafts, or as prefill beyond the largest decode step.
     assert {(b["num_tokens"], b["num_reqs"]) for b in batches} == {
         (8, 1),
-        (1024, 64),
-        (1536, 64),
-        (2048, 64),
-        (4096, 64),
+        (1024, 128),
+        (1536, 192),
+        (2048, 1),
+        (4096, 2),
     }
     assert len({b["context_len"] for b in batches}) == 2
     # Tail beyond the last capture size: 1.5x then doubling to the max.
@@ -521,7 +524,7 @@ def test_profiled_batches_separate_kv_reads_from_token_cost(monkeypatch):
     # Eager batches must not contribute to the draft curve: keyed by request
     # count they would land inside the captured range and, once made monotonic,
     # smear that eager cost across every larger request count.
-    assert curves["draft"] == [(1, 1.0), (64, 1.0)]
+    assert curves["draft"] == [(1, 1.0), (128, 1.0)]
 
 
 def test_kv_reads_are_a_fixed_cost_that_drafts_amortize():

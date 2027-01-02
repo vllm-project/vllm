@@ -479,7 +479,11 @@ class AdaptiveVerificationManager:
         contexts = (long_context // _PROFILE_SHORT_CONTEXT_FRACTION, long_context)
         query_len = 1 + self.num_speculative_steps
         for num_tokens in capture_sizes + sorted(tail_sizes):
-            num_reqs = min(-(-num_tokens // query_len), self.req_states.max_num_reqs)
+            num_reqs = -(-num_tokens // query_len)
+            if num_reqs > self.req_states.max_num_reqs:
+                # Larger than any decode step, so mostly prefill: a decode-like
+                # shape would need far more memory than serving does.
+                num_reqs = -(-num_tokens // self.req_states.max_model_len)
             for context_len in contexts:
                 for _ in range(_PROFILE_REPLAYS):
                     yield {

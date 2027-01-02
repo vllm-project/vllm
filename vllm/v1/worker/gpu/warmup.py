@@ -644,6 +644,16 @@ def run_kv_cache_sizing_warmup(
         spread_prefills=True,
         mixed_step_context=_measure_sizing_step(model_runner),
     )
+    if model_runner.adaptive_verification is not None:
+        assert model_runner.cudagraph_manager is not None
+        sizes = model_runner.cudagraph_manager.captured_token_counts()
+        batches = model_runner.adaptive_verification.batches_to_profile(sizes)
+        # The profile reruns on the sized cache: measure each size it runs without
+        # a FULL graph once, at the longest context.
+        eager = {b["num_tokens"]: b for b in batches if b["num_tokens"] > sizes[-1]}
+        for batch in eager.values():
+            with _measure_sizing_step(model_runner):
+                model_runner._dummy_run(**batch, skip_eplb=True)
     if model_runner.model_config.use_mla:
         from vllm.model_executor.layers.attention.mla_attention import (
             MLACommonMetadataBuilder,
