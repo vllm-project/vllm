@@ -25,7 +25,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from tests.utils import use_capture_stream
 from vllm.model_executor.models.encoder_cudagraph_utils import (
     Qwen2VLEncoderCudaGraphMixin,
 )
@@ -749,7 +748,7 @@ def _make_video_mm_kwargs(
 
 @pytest.fixture(scope="class")
 def capture_stream():
-    with use_capture_stream():
+    with torch.Stream(device=torch.device(current_platform.device_type, 0)):
         yield
 
 

@@ -20,7 +20,7 @@ from vllm.config import (
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
 
-from ...utils import create_new_process_for_each_test, use_capture_stream
+from ...utils import create_new_process_for_each_test
 
 # This import automatically registers `torch.ops.silly.attention`
 from .. import silly_attention  # noqa: F401
@@ -147,7 +147,6 @@ class SimpleModelWithTwoGraphs(ParentModel):
 
 
 @torch.inference_mode
-@use_capture_stream()
 def run_model(
     vllm_config: VllmConfig,
     model: nn.Module,
@@ -251,7 +250,12 @@ def test_multi_graph_piecewise_compile(
         num_backend_compilations=num_piecewise_capturable_fx,
         num_cudagraph_captured=8,  # num_cudagraph_sizes * num_partitions
     ):
-        outputs.append(run_model(vllm_config, model, inputs, cudagraph_runtime_mode))
+        stream = torch.Stream()
+        stream.wait_stream(torch.accelerator.current_stream())
+        with stream:
+            outputs.append(
+                run_model(vllm_config, model, inputs, cudagraph_runtime_mode)
+            )
 
     # no compile or cudagraph
     vllm_config = VllmConfig(

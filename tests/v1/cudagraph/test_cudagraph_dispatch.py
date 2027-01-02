@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 
 from tests.config_utils import create_test_vllm_config
-from tests.utils import create_new_process_for_each_test, use_capture_stream
+from tests.utils import create_new_process_for_each_test
 from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.config import (
     CompilationConfig,
@@ -107,13 +107,15 @@ def test_capture_uses_caller_stream_on_each_device():
 
 @pytest.mark.skipif(not HAS_DEVICE_GRAPH, reason="Requires CUDA, ROCm or XPU graph")
 class TestCUDAGraphWrapper:
-    def setup_method(self):
-        self.vllm_config = _create_vllm_config(CompilationConfig())
-        self.model = SimpleMLP().to(DEVICE_TYPE)
-        self.persistent_input_buffer = torch.zeros(1, 10, device=DEVICE_TYPE)
-        self.input_tensor = torch.randn(1, 10, device=DEVICE_TYPE)
+    @pytest.fixture(autouse=True)
+    def _setup(self):
+        with torch.Stream():
+            self.vllm_config = _create_vllm_config(CompilationConfig())
+            self.model = SimpleMLP().to(DEVICE_TYPE)
+            self.persistent_input_buffer = torch.zeros(1, 10, device=DEVICE_TYPE)
+            self.input_tensor = torch.randn(1, 10, device=DEVICE_TYPE)
+            yield
 
-    @use_capture_stream()
     def test_capture_and_replay(self):
         wrapper = CUDAGraphWrapper(
             self.model, self.vllm_config, runtime_mode=CUDAGraphMode.FULL
@@ -254,7 +256,6 @@ def _run_and_monitor_call(
 
 @create_new_process_for_each_test("spawn")
 @pytest.mark.skipif(not HAS_DEVICE_GRAPH, reason="Requires CUDA, ROCm or XPU graph")
-@use_capture_stream()
 def test_capture_replay_bypass_logic():
     comp_config = CompilationConfig(
         mode=CompilationMode.VLLM_COMPILE,
@@ -262,61 +263,61 @@ def test_capture_replay_bypass_logic():
         cudagraph_capture_sizes=[1, 2],
     )
     vllm_config = _create_vllm_config(comp_config)
-    model = SimpleMLP().to(DEVICE_TYPE)
-    full_wrapper = CUDAGraphWrapper(model, vllm_config, CUDAGraphMode.FULL)
-    max_bs = 16
-    persistent_input_buffer = torch.zeros(max_bs, 10, device=DEVICE_TYPE)
-    input_1 = persistent_input_buffer[:1]
-    input_2 = persistent_input_buffer[:2]
-    input_3 = persistent_input_buffer[:3]
+    with torch.Stream():
+        model = SimpleMLP().to(DEVICE_TYPE)
+        full_wrapper = CUDAGraphWrapper(model, vllm_config, CUDAGraphMode.FULL)
+        max_bs = 16
+        persistent_input_buffer = torch.zeros(max_bs, 10, device=DEVICE_TYPE)
+        input_1 = persistent_input_buffer[:1]
+        input_2 = persistent_input_buffer[:2]
+        input_3 = persistent_input_buffer[:3]
 
-    desc_1 = BatchDescriptor(num_tokens=1)
-    desc_2 = BatchDescriptor(num_tokens=2)
-    desc_3_unseen = BatchDescriptor(num_tokens=3)
+        desc_1 = BatchDescriptor(num_tokens=1)
+        desc_2 = BatchDescriptor(num_tokens=2)
+        desc_3_unseen = BatchDescriptor(num_tokens=3)
 
-    # 0. global warmup
-    with set_forward_context(
-        attn_metadata=None,
-        vllm_config=vllm_config,
-        cudagraph_runtime_mode=CUDAGraphMode.NONE,
-        batch_descriptor=None,
-    ):
-        full_wrapper(input_1)
+        # 0. global warmup
+        with set_forward_context(
+            attn_metadata=None,
+            vllm_config=vllm_config,
+            cudagraph_runtime_mode=CUDAGraphMode.NONE,
+            batch_descriptor=None,
+        ):
+            full_wrapper(input_1)
 
-    # 1. Capture first shape
-    action = _run_and_monitor_call(
-        full_wrapper, input_1, CUDAGraphMode.FULL, desc_1, vllm_config
-    )
-    assert action == "capture_global"
+        # 1. Capture first shape
+        action = _run_and_monitor_call(
+            full_wrapper, input_1, CUDAGraphMode.FULL, desc_1, vllm_config
+        )
+        assert action == "capture_global"
 
-    # 2. Replay first shape
-    action = _run_and_monitor_call(
-        full_wrapper, input_1, CUDAGraphMode.FULL, desc_1, vllm_config
-    )
-    assert action == "replay"
+        # 2. Replay first shape
+        action = _run_and_monitor_call(
+            full_wrapper, input_1, CUDAGraphMode.FULL, desc_1, vllm_config
+        )
+        assert action == "replay"
 
-    # 3. Capture second shape
-    action = _run_and_monitor_call(
-        full_wrapper, input_2, CUDAGraphMode.FULL, desc_2, vllm_config
-    )
-    assert action == "capture_global"
+        # 3. Capture second shape
+        action = _run_and_monitor_call(
+            full_wrapper, input_2, CUDAGraphMode.FULL, desc_2, vllm_config
+        )
+        assert action == "capture_global"
 
-    # 4. Replay second shape
-    action = _run_and_monitor_call(
-        full_wrapper, input_2, CUDAGraphMode.FULL, desc_2, vllm_config
-    )
-    assert action == "replay"
+        # 4. Replay second shape
+        action = _run_and_monitor_call(
+            full_wrapper, input_2, CUDAGraphMode.FULL, desc_2, vllm_config
+        )
+        assert action == "replay"
 
-    # 5. Bypass when dispatched with no graph
-    action = _run_and_monitor_call(
-        full_wrapper, input_3, CUDAGraphMode.NONE, desc_3_unseen, vllm_config
-    )
-    assert action == "bypass"
+        # 5. Bypass when dispatched with no graph
+        action = _run_and_monitor_call(
+            full_wrapper, input_3, CUDAGraphMode.NONE, desc_3_unseen, vllm_config
+        )
+        assert action == "bypass"
 
 
 @create_new_process_for_each_test("spawn")
 @pytest.mark.skipif(not HAS_DEVICE_GRAPH, reason="Requires CUDA, ROCm or XPU graph")
-@use_capture_stream()
 def test_nested_wrappers():
     """Tests a scenario with a PIECEWISE wrapper inside a FULL one."""
     comp_config = CompilationConfig(
@@ -325,74 +326,75 @@ def test_nested_wrappers():
         cudagraph_capture_sizes=[1],
     )
     vllm_config = _create_vllm_config(comp_config)
-    model = SimpleMLP().to(DEVICE_TYPE)
-    full_wrapper = CUDAGraphWrapper(model, vllm_config, CUDAGraphMode.FULL)
-    input_1 = torch.randn(1, 10, device=DEVICE_TYPE)
+    with torch.Stream():
+        model = SimpleMLP().to(DEVICE_TYPE)
+        full_wrapper = CUDAGraphWrapper(model, vllm_config, CUDAGraphMode.FULL)
+        input_1 = torch.randn(1, 10, device=DEVICE_TYPE)
 
-    # Setup: Inner model is wrapped with PIECEWISE, outer with FULL
-    inner_model = SimpleMLP().to(DEVICE_TYPE)
-    piecewise_wrapper = CUDAGraphWrapper(
-        inner_model, vllm_config, CUDAGraphMode.PIECEWISE
-    )
-    inner_model.forward = MagicMock(wraps=inner_model.forward)
-    outer_model = SimpleMLP().to(DEVICE_TYPE)
-    # When outer model is called, it calls the piecewise_wrapper
-    outer_model.forward = MagicMock(
-        wraps=outer_model.forward, side_effect=piecewise_wrapper
-    )
-    full_wrapper = CUDAGraphWrapper(outer_model, vllm_config, CUDAGraphMode.FULL)
+        # Setup: Inner model is wrapped with PIECEWISE, outer with FULL
+        inner_model = SimpleMLP().to(DEVICE_TYPE)
+        piecewise_wrapper = CUDAGraphWrapper(
+            inner_model, vllm_config, CUDAGraphMode.PIECEWISE
+        )
+        inner_model.forward = MagicMock(wraps=inner_model.forward)
+        outer_model = SimpleMLP().to(DEVICE_TYPE)
+        # When outer model is called, it calls the piecewise_wrapper
+        outer_model.forward = MagicMock(
+            wraps=outer_model.forward, side_effect=piecewise_wrapper
+        )
+        full_wrapper = CUDAGraphWrapper(outer_model, vllm_config, CUDAGraphMode.FULL)
 
-    desc_1 = BatchDescriptor(num_tokens=1)
+        desc_1 = BatchDescriptor(num_tokens=1)
 
-    # 0. global warmup
-    with set_forward_context(
-        attn_metadata=None,
-        vllm_config=vllm_config,
-        cudagraph_runtime_mode=CUDAGraphMode.NONE,
-        batch_descriptor=None,
-    ):
-        full_wrapper(input_1)
+        # 0. global warmup
+        with set_forward_context(
+            attn_metadata=None,
+            vllm_config=vllm_config,
+            cudagraph_runtime_mode=CUDAGraphMode.NONE,
+            batch_descriptor=None,
+        ):
+            full_wrapper(input_1)
 
-    # --- Test runtime mode FULL---
-    # Run with FULL mode context. Expect outer wrapper to capture.
-    # The inner mock should be called once inside the graph capture.
-    outer_model.forward.reset_mock()
-    inner_model.forward.reset_mock()
-    action = _run_and_monitor_call(
-        full_wrapper, input_1, CUDAGraphMode.FULL, desc_1, vllm_config
-    )
-    assert action == "capture_global"
-    assert outer_model.forward.call_count == 1
-    assert inner_model.forward.call_count == 1
+        # --- Test runtime mode FULL---
+        # Run with FULL mode context. Expect outer wrapper to capture.
+        # The inner mock should be called once inside the graph capture.
+        outer_model.forward.reset_mock()
+        inner_model.forward.reset_mock()
+        action = _run_and_monitor_call(
+            full_wrapper, input_1, CUDAGraphMode.FULL, desc_1, vllm_config
+        )
+        assert action == "capture_global"
+        assert outer_model.forward.call_count == 1
+        assert inner_model.forward.call_count == 1
 
-    # Run again. Expect outer wrapper to replay.
-    # The outer model should NOT be called because the whole graph
-    # is replayed.
-    action = _run_and_monitor_call(
-        full_wrapper, input_1, CUDAGraphMode.FULL, desc_1, vllm_config
-    )
-    assert action == "replay"
-    assert outer_model.forward.call_count == 1  # No new call
-    assert inner_model.forward.call_count == 1
+        # Run again. Expect outer wrapper to replay.
+        # The outer model should NOT be called because the whole graph
+        # is replayed.
+        action = _run_and_monitor_call(
+            full_wrapper, input_1, CUDAGraphMode.FULL, desc_1, vllm_config
+        )
+        assert action == "replay"
+        assert outer_model.forward.call_count == 1  # No new call
+        assert inner_model.forward.call_count == 1
 
-    # --- Test runtime mode PIECEWISE ---
-    outer_model.forward.reset_mock()
-    inner_model.forward.reset_mock()
-    # Run with PIECEWISE mode context.
-    # Expect outer wrapper to bypass and call inner wrapper.
-    # Inner wrapper should capture.
-    action = _run_and_monitor_call(
-        full_wrapper, input_1, CUDAGraphMode.PIECEWISE, desc_1, vllm_config
-    )
-    assert action == "capture_global"
-    assert outer_model.forward.call_count == 1
-    assert inner_model.forward.call_count == 1
+        # --- Test runtime mode PIECEWISE ---
+        outer_model.forward.reset_mock()
+        inner_model.forward.reset_mock()
+        # Run with PIECEWISE mode context.
+        # Expect outer wrapper to bypass and call inner wrapper.
+        # Inner wrapper should capture.
+        action = _run_and_monitor_call(
+            full_wrapper, input_1, CUDAGraphMode.PIECEWISE, desc_1, vllm_config
+        )
+        assert action == "capture_global"
+        assert outer_model.forward.call_count == 1
+        assert inner_model.forward.call_count == 1
 
-    # Run again with PIECEWISE.
-    # Outer bypasses, inner replays.
-    action = _run_and_monitor_call(
-        full_wrapper, input_1, CUDAGraphMode.PIECEWISE, desc_1, vllm_config
-    )
-    assert action == "bypass"
-    assert outer_model.forward.call_count == 2
-    assert inner_model.forward.call_count == 1
+        # Run again with PIECEWISE.
+        # Outer bypasses, inner replays.
+        action = _run_and_monitor_call(
+            full_wrapper, input_1, CUDAGraphMode.PIECEWISE, desc_1, vllm_config
+        )
+        assert action == "bypass"
+        assert outer_model.forward.call_count == 2
+        assert inner_model.forward.call_count == 1

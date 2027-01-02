@@ -19,7 +19,7 @@ from vllm.config import (
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
 
-from ...utils import create_new_process_for_each_test, use_capture_stream
+from ...utils import create_new_process_for_each_test
 
 # This import automatically registers `torch.ops.silly.attention`
 from ..silly_attention import get_global_counter, reset_global_counter
@@ -76,7 +76,6 @@ class SillyModel(nn.Module):
 
 
 @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
-@use_capture_stream()
 def _run_simple_model(
     splitting_ops,
     use_inductor_graph_partition,
@@ -104,9 +103,8 @@ def _run_simple_model(
             intermediate_unbacked=intermediate_unbacked,
         )
 
-    input_buffer = torch.randn(100).cuda()
-
     with (
+        torch.Stream(),
         compilation_counter.expect(
             num_graphs_seen=1,  # one graph for the model
             num_piecewise_graphs_seen=expected_num_piecewise_graphs_seen,
@@ -116,6 +114,7 @@ def _run_simple_model(
         ),
         set_forward_context(None, vllm_config=vllm_config),
     ):  # background context
+        input_buffer = torch.randn(100).cuda()
         # warm up with background context
         model(input_buffer)
 
