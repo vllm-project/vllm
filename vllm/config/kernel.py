@@ -355,6 +355,33 @@ class AmdKernelsConfig:
     compress ratio; a layer whose bound exceeds the kernel's limit stays on the
     stock indexer."""
 
+    fused_ep8_fp8_return: bool = False
+    """DeepSeek-V4.1 `fused_ep8` route (experimental): the target model's calls
+    that the kernel sizes for 511 or more rows per rank on every rank (its
+    128-row tier and the top of its 64-row tier, amd-kernels `FP8_RETURN_FROM`)
+    return the routed experts' rows to their token's rank as MXFP8 (E4M3 with
+    an E8M0 scale per 32 values) instead of BF16: about half the bytes over
+    xGMI, at ~2-2.5% relative RMS error of the MoE output on DeepSeek-V4.1-Flash
+    weights. Off: BF16 returns."""
+
+    fused_ep8_fp4_dispatch: bool = False
+    """DeepSeek-V4.1 `fused_ep8` route (experimental): the target model's calls
+    whose DP-group maximum is above the kernel's bound (amd-kernels
+    `FP4_DISPATCH_HINT`, 160 rows per rank) send the routed experts' input rows
+    to the experts' ranks as MXFP4 (E2M1 with an E8M0 scale per 32 values,
+    quantized from the MXFP8 rows) instead of MXFP8, and the experts' first
+    GEMM runs FP4 x FP4: half the dispatch bytes and GEMM1 MFMA cycles. The
+    fused shared expert keeps the MXFP8 rows; the second GEMM's input stays
+    MXFP8 (`fused_ep8_fp4_gemm2`). Off: MXFP8 rows."""
+
+    fused_ep8_fp4_gemm2: bool = False
+    """DeepSeek-V4.1 `fused_ep8` route (experimental, with
+    `fused_ep8_fp4_dispatch`): the calls that send MXFP4 rows also quantize the
+    routed experts' activations (the first GEMM's clamped-SwiGLU output) to
+    MXFP4 on their rank (E2M1 with an E8M0 scale per 32 values) and run the
+    second GEMM as FP4 x FP4: half its MFMA cycles and activation LDS bytes.
+    The fused shared expert keeps MXFP8. Off: MXFP8 activations."""
+
     ergo_replicated_vocab_table: bool = False
     """Ergo `ergo_vocab_embed` route: keep the whole fp32 vocabulary table on
     every rank (+7.5 GiB per GPU at TP8) so that the embedding lookup and the

@@ -38,6 +38,7 @@ ROUTES = AmdKernelsRoutes(
         "draft_router",
         "shared_expert",
         "fused_ep8",
+        "fused_ep8_shared",
         "mhc_seam",
         "mhc_tail",
         "mhc_wo_b",
@@ -56,6 +57,8 @@ ROUTES = AmdKernelsRoutes(
         "wq_b": ("norm_dual",),
         # wo_b runs on wo_a's bf16 output
         "wo_b": ("wo_a",),
+        # the shared expert joins the fused EP8 launch
+        "fused_ep8_shared": ("fused_ep8",),
     },
     serving_transient_gib=20.0,
 )
@@ -63,6 +66,8 @@ ROUTES = AmdKernelsRoutes(
 # Rows of the largest step a route serves: the routes were measured on the
 # captured decode sizes; prefill-sized steps keep the stock kernels.
 MAX_ROWS = 1024
+# The SwiGLU clamp the amd_kernels MoE and shared-expert entries apply.
+SWIGLU_LIMIT = 10.0
 # The mHC seam variant that also emits the mean of the new streams (the DSpark
 # auxiliary hidden state) replaces two launches and wins at any row count.
 MHC_SEAM_AUX_MAX_ROWS = 4096

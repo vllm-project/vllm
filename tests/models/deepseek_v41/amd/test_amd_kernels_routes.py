@@ -151,6 +151,365 @@ def test_indexer_route_skip_decode_ends_with_its_call(monkeypatch):
     assert seen == [True] and not op.skip_decode
 
 
+class _Ep:
+    """A fused EP context with the shared expert: it runs it up to `bound`
+    DP-max rows and, like the kernel, takes no bf16 rows."""
+
+    def __init__(self, bound):
+        self.bound = bound
+        self.calls = []
+
+    def runs_shared_expert(self, w, m, rows_hint=None):
+        return w is not None and max(m, rows_hint or 0) <= self.bound
+
+    def __call__(self, x, x_scale, w, topk_weights, topk_ids, rows_hint=None):
+        if x_scale is None:
+            raise ValueError("bf16 rows")
+        self.calls.append(w)
+        return x
+
+
+def _fused_experts(bound=512, shared="shared"):
+    ep = _Ep(bound)
+    return types.SimpleNamespace(akr=akr_experts.FusedEp8(ep, "routed", shared)), ep
+
+
+def test_fused_ep8_shared_gate_follows_the_dp_max(monkeypatch):
+    """The shared expert joins the launch up to the kernel's bound on the DP
+    maximum; above it the launch runs the routed experts alone (the MoE block
+    then runs the stock shared expert)."""
+    dp_max = {"rows": 0}
+    monkeypatch.setattr(akr_experts, "dp_max_tokens", lambda m: max(m, dp_max["rows"]))
+    experts, ep = _fused_experts()
+    qx = types.SimpleNamespace(data=torch.zeros(3, 8), scale=torch.zeros(3, 1))
+    x = torch.zeros(3, 8)
+    assert akr_experts.runs_shared_expert(experts, 3, qx)
+    assert not akr_experts.runs_shared_expert(experts, 3, None)
+    akr_experts.forward(experts, x, None, None, qx)
+    dp_max["rows"] = 513
+    assert not akr_experts.runs_shared_expert(experts, 3, qx)
+    akr_experts.forward(experts, x, None, None, qx)
+    assert ep.calls == ["shared", "routed"]
+    dp_max["rows"] = 0
+    assert not akr_experts.runs_shared_expert(_fused_experts(shared=None)[0], 3, qx)
+
+
+def test_fused_ep8_shared_skips_the_shared_expert_chain(monkeypatch):
+    """Where the launch runs the shared expert, the MoE block runs no shared
+    expert: the `mhc_ffn` epilogue declines and the block returns the launch's
+    output."""
+    from vllm.models.deepseek_v41.amd.model import DeepseekV4MoE
+
+    runs = {"on": True}
+    monkeypatch.setattr(akr_experts, "runs_shared_expert", lambda e, m, q: runs["on"])
+
+    def no_shared(*args):
+        raise AssertionError("the shared expert ran")
+
+    shared = types.SimpleNamespace(akr=types.SimpleNamespace(activation=no_shared))
+    moe = types.SimpleNamespace(use_mega_moe=True, shared_experts=shared, experts=None)
+    x = torch.zeros(4, 8)
+    assert akr_moe.forward_parts(moe, x, None, object()) is None
+
+    block = DeepseekV4MoE.__new__(DeepseekV4MoE)
+    torch.nn.Module.__init__(block)
+    block.experts = None
+    block.shared_experts = no_shared
+    block._forward_mega_moe_routed = lambda h, ids, q: "routed + shared"
+    assert block._forward_mega_moe(x, None, object()) == "routed + shared"
+    runs["on"] = False
+    block.shared_experts = None
+    block._forward_mega_moe_routed = lambda h, ids, q: "routed"
+    assert block._forward_mega_moe(x, None, object()) == "routed"
+
+
+def _shared_moe(monkeypatch, limit=10.0, alpha=1.0, inter=64, hidden=128):
+    from vllm.model_executor.layers.activation import SiluAndMulWithClamp
+
+    stock = {
+        name: (
+            torch.zeros(n, k, dtype=torch.uint8),
+            torch.zeros(n // 32, k // 32),
+            None,
+        )
+        for name, (n, k) in (
+            ("gate_up_proj", (2 * inter, hidden)),
+            ("down_proj", (hidden, inter)),
+        )
+    }
+    act = SiluAndMulWithClamp.__new__(SiluAndMulWithClamp)
+    act.swiglu_limit, act.alpha, act.beta = limit, alpha, 0.0
+    mlp = types.SimpleNamespace(
+        act_fn=act,
+        _gateup_scale=None,
+        gate_up_proj="gate_up_proj",
+        down_proj="down_proj",
+    )
+    monkeypatch.setattr(akr_experts, "stock_mxfp8", lambda linear: stock[linear])
+    experts = types.SimpleNamespace(hidden_size=hidden, intermediate_size=inter)
+    return types.SimpleNamespace(shared_experts=mlp, experts=experts)
+
+
+def test_fused_ep8_shared_declines_other_shared_experts(monkeypatch):
+    assert akr_experts._shared_expert_blocker(_shared_moe(monkeypatch)) is None
+    for moe in (
+        _shared_moe(monkeypatch, limit=7.0),
+        _shared_moe(monkeypatch, alpha=1.702),
+    ):
+        assert "activation" in str(akr_experts._shared_expert_blocker(moe))
+    moe = _shared_moe(monkeypatch)
+    moe.experts.intermediate_size = 32
+    assert "want" in str(akr_experts._shared_expert_blocker(moe))
+    moe.shared_experts = None
+    assert akr_experts._shared_expert_blocker(moe) == "no shared expert"
+
+
+@pytest.mark.parametrize("in_place", [True, False])
+def test_fused_ep8_shared_takes_the_fp8_shared_expert_row_major(monkeypatch, in_place):
+    """The kernel takes the checkpoint's FP8 bytes row-major: a weight AITER
+    shuffled in place (by any linear kernel) is unshuffled, a kept row-major
+    weight is used as is."""
+    moe = _shared_moe(monkeypatch)
+    gen = torch.Generator().manual_seed(0)
+    fp8 = torch.float8_e4m3fn
+    stock, row_major = {}, {}
+    for name, (n, k) in akr_experts._shared_linears(moe):
+        w = torch.randint(0, 120, (n, k), dtype=torch.uint8, generator=gen)
+        scale = torch.randint(118, 124, (n // 32, k // 32), dtype=torch.uint8)
+        # AITER's (16, 16) shuffle
+        shuffled = (
+            w.view(n // 16, 16, k // 32, 2, 16).permute(0, 2, 3, 1, 4).reshape(n, k)
+        )
+        stock[name] = (
+            (shuffled.view(fp8), scale, shuffled.view(fp8))
+            if in_place
+            else (w.view(fp8), scale, shuffled.view(fp8))
+        )
+        row_major[name] = w
+    monkeypatch.setattr(akr_experts, "stock_mxfp8", lambda linear: stock[linear])
+    w13, s13, w2, s2 = akr_experts._shared_fp8(moe)
+    assert torch.equal(w13.view(torch.uint8), row_major["gate_up_proj"])
+    assert torch.equal(w2.view(torch.uint8), row_major["down_proj"])
+    assert torch.equal(s13, stock["gate_up_proj"][1])
+    assert torch.equal(s2, stock["down_proj"][1])
+
+
+def test_fused_ep8_shared_declines_bf16_moe_input(monkeypatch):
+    """A pool with the shared expert takes MXFP8 rows only: the route needs the
+    MoE input as codes on every call, also where the mHC overlap seam may run."""
+    from vllm.models.deepseek_v41.amd import akr_mhc
+
+    mhc_on = object()
+
+    def layer(seam, overlap=None, mhc=mhc_on):
+        return types.SimpleNamespace(
+            ffn_seam_mxfp8=seam, mhc_overlap=overlap, akr_mhc=mhc
+        )
+
+    blocker = akr_experts._moe_input_blocker
+    assert "not MXFP8" in str(blocker(layer(False)))
+    assert "not MXFP8" in str(blocker(layer(True, mhc=None)))
+    assert blocker(layer(True)) is None
+    monkeypatch.setattr(akr_experts.ROUTES, "on", lambda route: True)
+    monkeypatch.setattr(akr_mhc, "seam_rows_ok", lambda m: m <= 64)
+    assert "overlap" in str(blocker(layer(True, object())))
+    monkeypatch.setattr(akr_mhc, "seam_rows_ok", lambda m: True)
+    assert blocker(layer(True, object())) is None
+
+
+def test_fused_ep8_shared_attach_and_rerun_keep_addresses(monkeypatch):
+    """The first attach points the MegaMoE parameters and the runtimes bound to
+    them at the new weights; a rerun (weight update) writes the new values into
+    those same tensors."""
+    fields = akr_experts._FIELDS
+
+    def weights(value):
+        w = types.SimpleNamespace(
+            **{f: torch.full((8,), value, dtype=torch.uint8) for f in fields}
+        )
+        w.routed = lambda: w
+        return w
+
+    first = weights(1)
+    monkeypatch.setattr(akr_experts, "_shared_fp8", lambda moe: None)
+    monkeypatch.setattr(akr_experts, "_weights", lambda experts, shared: first)
+    old = [torch.zeros(8, dtype=torch.uint8) for _ in fields]
+    runtime = types.SimpleNamespace(
+        _s1_w1=old[0], _s1_w1_scale=old[1], w2=old[2], w2_scale=old[3]
+    )
+    params = [torch.nn.Parameter(t, requires_grad=False) for t in old]
+    experts = types.SimpleNamespace(
+        w13_weight=params[0],
+        w13_weight_scale=params[1],
+        w2_weight=params[2],
+        w2_weight_scale=params[3],
+        _runtimes=[(1024, runtime)],
+    )
+    assert akr_experts._attach_shared(experts, None) is first
+    bound = (runtime._s1_w1, runtime._s1_w1_scale, runtime.w2, runtime.w2_scale)
+    for param, rt, f in zip(params, bound, fields):
+        assert param.data.data_ptr() == rt.data_ptr() == getattr(first, f).data_ptr()
+    experts.akr = akr_experts.FusedEp8(None, first, first)
+    ptrs = [getattr(first, f).data_ptr() for f in fields]
+    monkeypatch.setattr(akr_experts, "_weights", lambda experts, shared: weights(2))
+    assert akr_experts._attach_shared(experts, None) is first
+    for f, ptr in zip(fields, ptrs):
+        assert getattr(first, f).data_ptr() == ptr
+        assert torch.all(getattr(first, f) == 2)
+
+
+class _EpContext:
+    def __init__(self, kw):
+        self.kw = kw
+        self.warmed = None
+
+    def warm_up(self, w):
+        self.warmed = w
+
+
+@pytest.fixture
+def ep_entry(monkeypatch):
+    """`moe.prepare_expert_parallel` as a stub that records its options and
+    declines the ones in `decline`; one EP rank of 8 and no shared expert (its
+    attach needs real MoE blocks)."""
+    import vllm.distributed
+
+    calls: list[dict] = []
+    decline: set[str] = set()
+
+    def prepare(rank, world, group, device, **kw):
+        calls.append(kw)
+        if any(kw.get(option) for option in decline):
+            return "expert_parallel: declined"
+        return _EpContext(kw)
+
+    moe = types.ModuleType("amd_kernels.moe")
+    vars(moe).update(prepare_expert_parallel=prepare)
+    monkeypatch.setitem(sys.modules, "amd_kernels", types.ModuleType("amd_kernels"))
+    monkeypatch.setitem(sys.modules, "amd_kernels.moe", moe)
+    monkeypatch.setattr(
+        vllm.distributed,
+        "get_ep_group",
+        lambda: types.SimpleNamespace(rank_in_group=0, world_size=8, cpu_group=None),
+    )
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(
+        akr_experts, "_weights", lambda experts, shared=None: experts.prefix
+    )
+    monkeypatch.setattr(amd_kernels_routes, "available", lambda: True)
+    akr_experts._contexts.clear()
+    yield calls, decline
+    akr_experts._contexts.clear()
+    ROUTES.reset()
+
+
+def _fused_ep8_load(draft=False, **options):
+    """`akr_experts.post_load` on two MegaMoE layers under these
+    `amd_kernels` options; returns the layers."""
+    from vllm.models.deepseek_v4.amd.mega_moe import DeepseekV4AiterMegaMoEExperts
+
+    layers = []
+    for i in range(2):
+        e = DeepseekV4AiterMegaMoEExperts.__new__(DeepseekV4AiterMegaMoEExperts)
+        torch.nn.Module.__init__(e)
+        for k, v in dict(
+            _capacities=[1024],
+            fuse_shared_expert=False,
+            swiglu_limit=akr_routes.SWIGLU_LIMIT,
+            quant="a8w4",
+            prefix=f"model.layers.{i}.ffn.experts",
+            hidden_size=H,
+            intermediate_size=2304,
+            top_k=6,
+            num_local_experts=49,
+            ep_size=8,
+        ).items():
+            object.__setattr__(e, k, v)
+        layers.append(e)
+    akr = AmdKernelsConfig(disabled_routes=["fused_ep8_shared"], **options)
+    ROUTES.reset()
+    with set_current_vllm_config(
+        VllmConfig(kernel_config=KernelConfig(amd_kernels=akr))
+    ):
+        ROUTES.routes()
+        akr_experts.post_load(torch.nn.ModuleList(layers), draft=draft)
+    return layers
+
+
+_OPTIONS = ("fp8_return", "fp4_dispatch", "fp4_gemm2")
+_ALL = dict(
+    fused_ep8_fp8_return=True, fused_ep8_fp4_dispatch=True, fused_ep8_fp4_gemm2=True
+)
+
+
+def _asked(call):
+    return tuple(o for o in _OPTIONS if call.get(o))
+
+
+def test_fused_ep8_options_reach_the_target_context(ep_entry, caplog_vllm):
+    calls, _ = ep_entry
+    layers = _fused_ep8_load()
+    assert [_asked(c) for c in calls] == [()]
+    assert layers[0].akr.ep.warmed == "model.layers.0.ffn.experts"
+    calls.clear()
+    akr_experts._contexts.clear()
+    layers = _fused_ep8_load(**_ALL)
+    assert [_asked(c) for c in calls] == [_OPTIONS]
+    assert all(e.akr.ep is layers[0].akr.ep for e in layers)
+    assert "MXFP8 return, MXFP4 dispatch, FP4 x FP4 GEMM2" in caplog_vllm.text
+
+
+def test_fused_ep8_options_skip_the_draft(ep_entry):
+    calls, _ = ep_entry
+    _fused_ep8_load(draft=True, **_ALL)
+    assert [_asked(c) for c in calls] == [()]
+
+
+def test_fused_ep8_fp4_gemm2_needs_fp4_dispatch(ep_entry, caplog_vllm):
+    calls, _ = ep_entry
+    _fused_ep8_load(fused_ep8_fp4_gemm2=True)
+    assert [_asked(c) for c in calls] == [()]
+    assert "needs fused_ep8_fp4_dispatch" in caplog_vllm.text
+
+
+def test_fused_ep8_declined_options_fall_back(ep_entry):
+    """A context the package declines is rebuilt without the option, and the
+    route stays on."""
+    calls, decline = ep_entry
+    decline.add("fp4_gemm2")
+    layers = _fused_ep8_load(**_ALL)
+    assert [_asked(c) for c in calls] == [_OPTIONS, ("fp8_return", "fp4_dispatch")]
+    assert _asked(layers[0].akr.ep.kw) == ("fp8_return", "fp4_dispatch")
+    calls.clear()
+    akr_experts._contexts.clear()
+    decline.add("fp4_dispatch")
+    layers = _fused_ep8_load(**_ALL)
+    assert [_asked(c) for c in calls] == [
+        _OPTIONS,
+        ("fp8_return", "fp4_dispatch"),
+        ("fp8_return",),
+    ]
+    assert _asked(layers[0].akr.ep.kw) == ("fp8_return",)
+    assert ROUTES.on("fused_ep8")
+
+
+def test_fused_ep8_options_in_the_cli_and_compile_factors():
+    import json
+
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    options = _ALL
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(["--kernel-config", json.dumps({"amd_kernels": options})])
+    kc = args.kernel_config
+    kc = KernelConfig(**kc) if isinstance(kc, dict) else kc
+    assert all(getattr(kc.amd_kernels, o) for o in options)
+    off = AmdKernelsConfig().compile_factors()
+    for o in options:
+        assert AmdKernelsConfig(**{o: True}).compile_factors() != off
+
+
 # ---------------------------------------------------------------- GPU
 
 
