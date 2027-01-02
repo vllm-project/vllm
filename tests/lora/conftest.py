@@ -100,6 +100,18 @@ def dummy_model(default_vllm_config) -> nn.Module:
 
 
 @pytest.fixture
+def dummy_model_variable_slice(default_vllm_config) -> nn.Module:
+    # A merged layer with 3 outputs and no packed mapping, like the Mamba2
+    # conv1d in Nemotron-H and Falcon-H1.
+    model = DummyLoRAModel(
+        OrderedDict([("conv1d", MergedColumnParallelLinear(16, [64, 16, 16]))])
+    )
+    model.config = MagicMock()
+    model.packed_modules_mapping = {}
+    return model
+
+
+@pytest.fixture
 def dummy_model_gate_up(default_vllm_config) -> nn.Module:
     model = DummyLoRAModel(
         OrderedDict(

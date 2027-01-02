@@ -19,6 +19,7 @@ from vllm.lora.layers import (
     FusedMoEWithLoRA,
     LoRAMapping,
     LoRAMappingType,
+    MergedColumnParallelLinearVariableSliceWithLoRA,
     TokenClassificationHeadWithLoRA,
 )
 from vllm.lora.lora_model import LoRAModel
@@ -393,11 +394,19 @@ class LoRAModelManager:
                 )
                 continue
 
-            module.set_lora(
-                index,
-                module_lora.lora_a,
-                module_lora.lora_b,
-            )
+            try:
+                module.set_lora(
+                    index,
+                    module_lora.lora_a,
+                    module_lora.lora_b,
+                )
+            except ValueError as e:
+                # It can never be activated, so don't keep it registered.
+                self.remove_adapter(lora_id)
+                raise ValueError(
+                    f"LoRA adapter {lora_model.id} does not fit module "
+                    f"{module_name!r}: {e}. Was it trained for another model?"
+                ) from e
             num_lora_weights_applied += 1
             logger.debug("Successfully loaded LoRA weights for module %s.", module_name)
         if num_lora_weights_applied == 0:
@@ -756,10 +765,16 @@ class LoRAModelManager:
                     )
                     model.loras[module_name + ".base_layer"] = lora
                 else:
+                    output_dim = module.lora_b_stacked[0].shape[-2]
+                    if isinstance(
+                        module, MergedColumnParallelLinearVariableSliceWithLoRA
+                    ):
+                        # set_lora splits one B into all slices by output_sizes.
+                        output_dim = sum(module.base_layer.output_sizes)
                     lora = LoRALayerWeights.create_dummy_lora_weights(
                         module_name,
                         module.lora_a_stacked[0].shape[-1],
-                        module.lora_b_stacked[0].shape[-2],
+                        output_dim,
                         rank,
                         module.lora_a_stacked[0].dtype,
                         "cpu",
