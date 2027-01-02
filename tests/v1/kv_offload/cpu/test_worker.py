@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import gc
 import logging
 import random
 import time
 import uuid
+import weakref
 from collections import deque
 from dataclasses import replace
 from unittest.mock import MagicMock
@@ -345,6 +347,77 @@ def test_handler_shutdown_keeps_transfers_when_it_cannot_quiesce() -> None:
     assert handler._job_transfers
     assert handler._stream_pool
     assert handler._buffer_pool
+
+
+def _wait_for_job(worker: CPUOffloadingWorker, job_id: int) -> None:
+    worker.wait({job_id})
+    finished = worker.get_finished()
+    assert len(finished) == 1
+    assert finished[0].job_id == job_id
+    assert finished[0].success
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="CPU offloading worker requires a CUDA-like or XPU runtime",
+)
+@torch.inference_mode()
+def test_store_handler_shutdown_keeps_cpu_rows_for_load(default_vllm_config) -> None:
+    """Store-handler shutdown must leave endpoint CPU rows usable by load."""
+    device = DEVICES[0]
+    page_size_bytes = 512
+    num_gpu_blocks = 8
+    num_cpu_chunks = 4
+    gpu_tensor = torch.zeros(
+        (num_gpu_blocks, page_size_bytes), dtype=torch.int8, device=device
+    )
+    kv_caches = CanonicalKVCaches(
+        tensors=[
+            CanonicalKVCacheTensor(tensor=gpu_tensor, page_size_bytes=page_size_bytes)
+        ],
+        group_data_refs=[
+            [CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page_size_bytes)]
+        ],
+    )
+    endpoint = LocalCPUEndpoint(
+        kv_caches=kv_caches,
+        blocks_per_chunk=1,
+        num_cpu_chunks=num_cpu_chunks,
+    )
+    worker = CPUOffloadingWorker(endpoint=endpoint)
+    cpu_rows = endpoint.cpu_rows
+    assert len(cpu_rows) == 1
+    cpu_base = cpu_rows[0].base
+    cpu_tensor_ref = weakref.ref(endpoint._cpu_tensors[0])
+    gpu_blocks = [1, 3, 5]
+    cpu_chunks = [0, 2, 3]
+    gpu_spec = GPULoadStoreSpec(
+        gpu_blocks, group_sizes=(len(gpu_blocks),), block_indices=(0,)
+    )
+    cpu_spec = CPULoadStoreSpec(cpu_chunks)
+    device_ptrs = resolve_device_pointers(gpu_spec, kv_caches)
+
+    gpu_tensor.random_()
+    expected = gpu_tensor[gpu_blocks].cpu().clone()
+    assert worker.submit_store(1, device_ptrs, cpu_spec)
+    _wait_for_job(worker, 1)
+
+    worker._store_handler.shutdown()
+
+    live_rows = endpoint.cpu_rows
+    assert len(live_rows) == 1
+    assert live_rows[0].base == cpu_base
+    assert cpu_tensor_ref() is not None
+
+    gpu_tensor.zero_()
+    assert worker.submit_load(2, cpu_spec, device_ptrs)
+    _wait_for_job(worker, 2)
+    torch.testing.assert_close(gpu_tensor[gpu_blocks].cpu(), expected)
+
+    worker.shutdown()
+    assert endpoint.cpu_rows == []
+    gc.collect()
+    assert cpu_tensor_ref() is None
 
 
 def _bare_handler(device_to_cpu: bool = True):

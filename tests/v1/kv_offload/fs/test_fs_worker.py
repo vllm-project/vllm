@@ -44,17 +44,28 @@ class _DoneCompletion:
         return None
 
 
-def _make_kv_caches(pages=(4,), refs=((0, 4),)) -> CanonicalKVCaches:
+def _make_kv_caches(
+    pages=(4,), refs=((0, 4),), first_group_refs=()
+) -> CanonicalKVCaches:
     return CanonicalKVCaches(
         tensors=[CanonicalKVCacheTensor(torch.empty(0), page) for page in pages],
-        group_data_refs=[[], [CanonicalKVCacheRef(*ref) for ref in refs]],
+        group_data_refs=[
+            [CanonicalKVCacheRef(*ref) for ref in group]
+            for group in (first_group_refs, refs)
+        ],
     )
 
 
 class RecordingFSWorker(FSOffloadingWorker):
     """Concrete FSOffloadingWorker that records I/O ops instead of doing I/O."""
 
-    def __init__(self, blocks_per_file: int, pages=(64,), refs=((0, 64),)):
+    def __init__(
+        self,
+        blocks_per_file: int,
+        pages=(64,),
+        refs=((0, 64),),
+        first_group_refs=(),
+    ):
         mapper = FileMapper(
             root_dir="/tmp/test",
             model_name="test",
@@ -68,7 +79,7 @@ class RecordingFSWorker(FSOffloadingWorker):
             dtype="float16",
             kv_cache_layout="LBNHC",
         )
-        kv_caches = _make_kv_caches(pages, refs)
+        kv_caches = _make_kv_caches(pages, refs, first_group_refs)
         super().__init__(
             file_mapper=mapper, blocks_per_file=blocks_per_file, kv_caches=kv_caches
         )
@@ -89,6 +100,36 @@ def test_store_preserves_layers_with_different_page_sizes(monkeypatch):
 
     [(_, ops)] = worker.recorded
     assert [op.file_offset for op in ops] == [8192, 16384, 0, 4096]
+
+
+def test_store_ops_match_device_pages_of_every_group(monkeypatch):
+    monkeypatch.setattr(torch, "Event", lambda: MagicMock(record=MagicMock()))
+    # Tensor 1 has 24-byte pages padded to 32.
+    worker = RecordingFSWorker(
+        2, pages=(64, 32, 16), refs=((1, 24), (2, 16)), first_group_refs=((0, 64),)
+    )
+    # The second group starts at the second block of a file.
+    device_ptrs = DevicePointers(
+        ptrs=np.array([100, 201, 202, 203, 301, 302, 303], dtype=np.uint64),
+        sizes=np.array([64, 24, 24, 24, 16, 16, 16], dtype=np.uint64),
+        group_block_counts=(1, 3),
+        group_data_ref_counts=(1, 2),
+        block_indices=(0, 1),
+    )
+    worker.submit_store(1, device_ptrs, FSLoadStoreSpec(_keys(3)))
+
+    assert [ops for _, ops in worker.recorded] == [
+        [FileOp(100, 64, 0)],
+        [FileOp(201, 24, 160), FileOp(301, 16, 208)],
+        [
+            FileOp(202, 24, 128),
+            FileOp(203, 24, 160),
+            FileOp(302, 16, 192),
+            FileOp(303, 16, 208),
+        ],
+    ]
+    [result] = worker.get_finished()
+    assert result.transfer_size == 184
 
 
 def _make_device_ptrs(

@@ -1649,8 +1649,11 @@ class TestTieringOffloadingManager:
         with patch.object(
             self.secondary_tier1, "lookup", wraps=self.secondary_tier1.lookup
         ) as lookup:
-            assert self.manager.commit_hits(keys, positions_for(keys), _CTX) is None
-            lookup.assert_not_called()
+            for _ in range(2):
+                assert self.manager.commit_hits(keys, positions_for(keys), _CTX) is None
+            # One batched lookup tells that the set needs a promotion, which
+            # counts the request.
+            lookup.assert_called_once()
         assert not self.manager._pending_load_submissions
         fitting = keys[:5] + keys[:1]
         assert (
@@ -1772,6 +1775,54 @@ class TestTieringOffloadingManager:
         assert self.manager.commit_hits(first, [16, 32, 48], _CTX) is not None
         assert self.manager.commit_hits(second, [16, 32, 48], other) is None
         assert self.manager.commit_hits(second[:2], [16, 32], other) is not None
+
+    def test_request_without_promotion_space_counts_once(self, manager_setup):
+        """A request whose promotions have no space counts once, however often it
+        asks and also if admitted ones lose their space later. One that only waits
+        on another request's promotions does not count."""
+        failed_requests = TieringOffloadingMetrics.PROMOTION_FAILED_REQUESTS
+
+        def take_counters() -> tuple[float, float]:
+            """Requests without space and admitted promotions that lost theirs."""
+            stats = self.manager.get_stats()
+            values = {} if stats is None else flatten_stats(stats)
+            return (
+                values.get(f"{failed_requests}:{('no_space',)}", 0),
+                values.get(TieringOffloadingMetrics.PROMOTION_ALLOCATION_FAILURES, 0),
+            )
+
+        resident, secondary = to_keys(range(3)), to_keys(range(3, 9))
+        absent = to_keys([20])
+        late, waiting = ReqContext(req_id="late"), ReqContext(req_id="waiting")
+        for ctx in (_CTX, late, waiting):
+            self._start_request(ctx)
+        self._write_primary(resident, waiting)
+        for key in secondary:
+            self.secondary_tier1.chunks[key] = True
+
+        # The primary has 5 slots, so six promotions never fit.
+        positions = positions_for(secondary)
+        assert self.manager.commit_hits(secondary, positions, _CTX) is None
+        assert self.manager.commit_hits(secondary, positions, _CTX) is None
+        assert self.manager.commit_hits(secondary[:3], positions[:3], _CTX) is not None
+        # The three queued promotions leave space for two more.
+        assert self.manager.commit_hits(secondary[3:], positions[3:], late) is None
+        # Neither a set that fits nor one that never does needs its own promotion,
+        # also if no tier has one of its keys.
+        for plan in (
+            secondary[:2] + resident,
+            secondary[:3] + resident,
+            secondary[:3] + resident + absent,
+        ):
+            assert self.manager.commit_hits(plan, positions_for(plan), waiting) is None
+        assert take_counters() == (2, 0)
+
+        # Writes take the slots that _CTX's promotions were admitted for.
+        writes = to_keys(range(9, 14))
+        assert self.primary_tier.prepare_write(writes, {}, waiting) is not None
+        self._simulate_on_schedule_end()
+        self._simulate_on_schedule_end()
+        assert take_counters() == (0, 1)
 
     def test_refused_recommit_drops_the_plans_queued_promotions(self, manager_setup):
         """A refused re-commit drops the promotions the plan queued, so their
@@ -5805,6 +5856,37 @@ def test_promotion_preserves_prefix_under_pressure():
     out = mgr.prepare_store(to_keys([3]), [16], new, trigger=StoreTrigger.ON_COMPUTE)
     assert out is not None
     assert out.evicted_keys == [tail]
+
+
+def test_tiering_lease_invalidate_keeps_the_storage_copy(
+    deferred_tiering_manager, manager_lock
+):
+    """`cpu.invalidate` drops a lease's chunks from the CPU tier only."""
+    create, primary, spec, _ = deferred_tiering_manager
+    secondary = ExampleSecondaryTierManager(
+        spec, _parent_ctx(primary.get_kv_memoryview(), manager_lock), "example"
+    )
+    manager = create(secondary)
+    keys = to_keys([1])
+
+    def request(req_id: str, action_type: str) -> ReqContext:
+        action = KvHintAction("a", action_type, "1.0", {"lease_id": "session"})
+        ctx = ReqContext(req_id, kv_hints=KvHintsEnvelope("0.1", req_id, [action]))
+        manager.on_new_request(ctx)
+        return ctx
+
+    turn = request("turn", "cpu.retain")
+    assert manager.prepare_store(keys, [16], turn, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(keys, [16], turn, trigger=StoreTrigger.ON_COMPUTE)
+    secondary.drain_jobs()
+    manager.on_schedule_end(ScheduleEndContext((), (), ()))
+    manager.on_request_finished(turn)
+    assert manager.primary_tier.lookup(keys, turn) == [LookupResult.HIT]
+
+    end = request("end", "cpu.invalidate")
+    assert manager.primary_tier.lookup(keys, end) == [LookupResult.MISS]
+    # A session that comes back can still be promoted from storage.
+    assert manager.lookup(keys, end) == [LookupResult.HIT_PENDING]
 
 
 def test_tiering_request_invalidate_keeps_promoted_keys():

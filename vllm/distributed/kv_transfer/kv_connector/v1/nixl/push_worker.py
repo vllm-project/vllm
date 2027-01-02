@@ -788,7 +788,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             # transfer() can raise after posting data, so retry only preparation.
             for retry in (False, True):
                 try:
-                    handle = self.nixl_wrapper.make_prepped_xfer(
+                    handle = self._make_prepped_xfer(
                         "WRITE",
                         stage.local_descs.handle,
                         local_block_descs_ids,

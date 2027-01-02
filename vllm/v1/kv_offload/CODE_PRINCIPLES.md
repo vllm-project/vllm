@@ -62,6 +62,9 @@ and boundaries are in [ARCHITECTURE.md](ARCHITECTURE.md).
   boolean mode flags or anonymous boolean returns.
 - Cross a boundary through public accessors only; never read another
   component's private fields. Per-deployment choice is config, not a new API.
+- Keep reuse ordering in the adapter. A compute-stream wait covers forward
+  writes. A peer that can write independently needs its source reads to
+  finish before any participating rank can publish a destination.
 - Do not bind core to a concrete implementation when a state or positional
   check expresses the same fix.
 

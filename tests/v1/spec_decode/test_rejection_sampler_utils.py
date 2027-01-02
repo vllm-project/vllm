@@ -22,7 +22,7 @@ from vllm.v1.worker.gpu.sample.watermark import philox_gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.fly import compute_fly_entropy
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
-    RejectionSampler,
+    ChainRejectionSampler,
     gather_draft_sampled,
     unconditional_to_conditional_rates,
 )
@@ -1410,7 +1410,7 @@ def test_verify_rejects_unproposed_drafts():
     for row in range(num_trials):
         sampling_states.add_request(row, SamplingParams(temperature=1.0, seed=row))
     sampling_states.apply_staged_writes()
-    rejection_sampler = object.__new__(RejectionSampler)
+    rejection_sampler = object.__new__(ChainRejectionSampler)
     rejection_sampler.sampler = SimpleNamespace(
         apply_sampling_params=lambda logits, *args: logits,
         sampling_states=sampling_states,
@@ -1517,7 +1517,7 @@ def test_greedy_drafts_are_verified_against_the_watermarked_sample(monkeypatch):
         prompt_len=SimpleNamespace(gpu=torch.full((num_reqs,), 2, device=device)),
         total_len=SimpleNamespace(gpu=torch.full((num_reqs,), 4, device=device)),
     )
-    rejection_sampler = object.__new__(RejectionSampler)
+    rejection_sampler = object.__new__(ChainRejectionSampler)
     rejection_sampler.sampler = sampler
     rejection_sampler.num_speculative_steps = K
     rejection_sampler.synthetic_conditional_rates = None

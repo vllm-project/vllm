@@ -269,10 +269,20 @@ class FSOffloadingWorker(OffloadingWorker):
     ) -> tuple[list[IOCompletion], int]:
         """Build per-file ops from device pointers and delegate to submit_io."""
         file_ops: list[tuple[str, list[FileOp]]] = []
-        total_bytes = 0
         key_idx = 0
+        # Indexing a list is much cheaper than reading numpy scalars one by one.
+        ptrs = device_ptrs.ptrs.tolist()
+        sizes = device_ptrs.sizes.tolist()
 
         for g in iter_pointer_groups(device_ptrs, self._blocks_per_file):
+            ref_layouts = [
+                (
+                    g.dev_ptr_offset + d * g.group_size,
+                    self._tensor_offsets[ref.tensor_idx],
+                    self._kv_caches.tensors[ref.tensor_idx].page_size_bytes,
+                )
+                for d, ref in enumerate(self._kv_caches.group_data_refs[g.group_idx])
+            ]
             dev_blk = 0
             for i in range(g.n_chunks):
                 key = keys[key_idx]
@@ -282,22 +292,15 @@ class FSOffloadingWorker(OffloadingWorker):
                 capacity = self._blocks_per_file - file_blk_start
                 n_blks = min(capacity, g.group_size - dev_blk)
 
-                ops: list[FileOp] = []
-                for d, ref in enumerate(self._kv_caches.group_data_refs[g.group_idx]):
-                    base = g.dev_ptr_offset + d * g.group_size + dev_blk
-                    tensor_offset = self._tensor_offsets[ref.tensor_idx]
-                    page_size = self._kv_caches.tensors[ref.tensor_idx].page_size_bytes
-                    for b in range(n_blks):
-                        idx = base + b
-                        ops.append(
-                            FileOp(
-                                device_ptr=int(device_ptrs.ptrs[idx]),
-                                size_bytes=int(device_ptrs.sizes[idx]),
-                                file_offset=tensor_offset
-                                + (file_blk_start + b) * page_size,
-                            )
-                        )
-                        total_bytes += int(device_ptrs.sizes[idx])
+                ops = [
+                    FileOp(
+                        ptrs[ref_start + dev_blk + b],
+                        sizes[ref_start + dev_blk + b],
+                        tensor_offset + (file_blk_start + b) * page_size,
+                    )
+                    for ref_start, tensor_offset, page_size in ref_layouts
+                    for b in range(n_blks)
+                ]
 
                 file_path = self._file_mapper.get_file_name(key)
                 file_ops.append((file_path, ops))
@@ -307,7 +310,7 @@ class FSOffloadingWorker(OffloadingWorker):
         ready_event = torch.Event()
         ready_event.record()
         completions = self.submit_io(file_ops, is_store, ready_event)
-        return completions, total_bytes
+        return completions, sum(sizes)
 
 
 class ThreadPoolFSWorker(FSOffloadingWorker):

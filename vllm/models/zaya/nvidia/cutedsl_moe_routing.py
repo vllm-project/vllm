@@ -21,7 +21,6 @@ Three specialized 1-token-per-thread PDL kernels:
 from __future__ import annotations
 
 import functools
-import os
 from typing import NamedTuple
 
 import cuda.bindings.driver as cuda
@@ -34,10 +33,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
 from cutlass.cutlass_dsl import dsl_user_op
 
-from vllm.logger import init_logger
 from vllm.platforms import current_platform
-
-logger = init_logger(__name__)
 
 NUM_EXPERTS = 16
 WARP_MAX_TOKENS = 32
@@ -581,103 +577,12 @@ def cutedsl_build_moe_routing_meta(
 
 @functools.cache
 def get_mxfp8_da_moe_op():
-    """Return a FlashInfer SM100 MoE op supporting MXFP8 DA `do_finalize=False`.
-
-    Needs flashinfer#10338 (see `flashinfer_mxfp8_da_patch`). If the
-    installed launcher source carries it (a release with the fix, or the image
-    build's in-place patch) and the op is JIT-built from that source, this is
-    FlashInfer's own op. Otherwise (stock 0.7.3 source, or a prebuilt
-    flashinfer-jit-cache op that ignores the source) it JIT-builds a patched
-    copy in the FlashInfer workspace without touching site-packages. Returns
-    `None`, falling back to stock MoE routing, if neither works.
-    """
+    """FlashInfer's SM100 MoE op, whose MXFP8 DA bodies accept `do_finalize=False`;
+    None off SM100 (stock MoE routing)."""
     if not (
         current_platform.is_cuda() and current_platform.is_device_capability_family(100)
     ):
         return None
-    try:
-        from flashinfer.fused_moe import core
-        from flashinfer.jit.fused_moe import gen_trtllm_gen_fused_moe_sm100_module
+    from flashinfer.fused_moe import core
 
-        from .flashinfer_mxfp8_da_patch import (
-            PATCHED,
-            STOCK,
-            UPSTREAM_PR,
-            installed_launcher_path,
-            patch_source,
-            patch_state,
-        )
-
-        orig_cu = installed_launcher_path()
-        if orig_cu is None:
-            logger.warning_once(
-                "ZAYA: FlashInfer launcher source not found; MXFP8 DA routing "
-                "off, using stock MoE routing."
-            )
-            return None
-        src = orig_cu.read_text()
-        state = patch_state(src)
-        spec = gen_trtllm_gen_fused_moe_sm100_module()
-        if state == PATCHED and not spec.is_aot:
-            op = core.get_trtllm_moe_sm100_module().moe_op
-            logger.info_once(
-                "ZAYA: MXFP8 DA routing on (installed FlashInfer has %s).",
-                UPSTREAM_PR,
-            )
-            return op
-        if state not in (STOCK, PATCHED):
-            logger.warning_once(
-                "ZAYA: FlashInfer launcher source matches neither stock 0.7.3 "
-                "nor %s; MXFP8 DA routing off, using stock MoE routing.",
-                UPSTREAM_PR,
-            )
-            return None
-
-        from flashinfer.jit.core import gen_jit_spec
-        from flashinfer.jit.cubin_loader import setup_cubin_loader
-        from flashinfer.jit.env import FLASHINFER_WORKSPACE_DIR
-
-        patch_dir = os.path.join(
-            str(FLASHINFER_WORKSPACE_DIR), "zaya_mxfp8_da_nofin_src"
-        )
-        os.makedirs(patch_dir, exist_ok=True)
-        patched_cu = os.path.join(patch_dir, "trtllm_fused_moe_kernel_launcher.cu")
-        patched_src = patch_source(src)
-        need_write = not os.path.exists(patched_cu)
-        if not need_write:
-            with open(patched_cu) as f:
-                need_write = f.read() != patched_src
-        if need_write:
-            tmp_cu = f"{patched_cu}.{os.getpid()}.tmp"
-            with open(tmp_cu, "w") as f:
-                f.write(patched_src)
-            os.replace(tmp_cu, patched_cu)
-
-        patched_sources = [
-            patched_cu if str(s).endswith("trtllm_fused_moe_kernel_launcher.cu") else s
-            for s in spec.sources
-        ]
-        patched_spec = gen_jit_spec(
-            "trtllm_gen_fused_moe_sm100_mxfp8_da_nofin_v2",
-            patched_sources,
-            extra_cflags=spec.extra_cflags,
-            extra_cuda_cflags=spec.extra_cuda_cflags,
-            extra_ldflags=spec.extra_ldflags,
-            extra_include_paths=spec.extra_include_dirs,
-            needs_device_linking=spec.needs_device_linking,
-        )
-        op = patched_spec.build_and_load()
-        setup_cubin_loader(str(patched_spec.get_library_path()))
-        logger.info_once(
-            "ZAYA: MXFP8 DA routing on (JIT-built patched FlashInfer copy, %s; "
-            "apply it at image build to skip this: %s).",
-            UPSTREAM_PR,
-            "python vllm/models/zaya/nvidia/flashinfer_mxfp8_da_patch.py",
-        )
-        return op
-    except Exception as exc:
-        logger.warning_once(
-            "ZAYA: MXFP8 DA routing off (%s); using stock MoE routing.",
-            exc,
-        )
-        return None
+    return core.get_trtllm_moe_sm100_module().moe_op
