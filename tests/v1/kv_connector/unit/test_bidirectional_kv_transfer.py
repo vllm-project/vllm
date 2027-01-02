@@ -194,7 +194,9 @@ def test_remote_decode_without_bidirectional_transfer_releases_blocks(kv_role):
     output = scheduler.schedule()
     assert request.status == RequestStatus.RUNNING
     assert output.num_scheduled_tokens[request.request_id] > 0
-    assert not output.kv_connector_metadata.reqs_to_recv
+    meta = output.kv_connector_metadata
+    assert isinstance(meta, NixlConnectorMetadata)
+    assert not meta.reqs_to_recv
 
     scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     scheduler.schedule()
