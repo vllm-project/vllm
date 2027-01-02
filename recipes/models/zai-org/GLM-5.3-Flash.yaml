@@ -4,7 +4,7 @@ meta:
   provider: "GLM (Z-AI)"
   description: "GLM-5.3-Flash is a 320B-total / 18B-active multimodal MoE with hybrid KDA and sparse MLA attention, native FP8 weights, MTP, and a 1M-token context window."
   date_added: 2026-08-27
-  date_updated: 2026-11-24
+  date_updated: 2026-12-30
   tasks:
     - text
     - multimodal
@@ -19,6 +19,9 @@ meta:
     # FP8 TP4 with MTP, stock and latency_specialized decode, validated 2026-10
     # on one 4×GB300 tray (vLLM #63102).
     gb300: verified
+    # FP8 TP8, with and without 5-token MTP, validated 2026-12-30 on 8×MI325X
+    # (vLLM 17d1fbeb2c).
+    mi325x: verified
     mi355x: verified
     # Channel FP8 W8A8 + 3-token MTP validated 2026-12-25 on one 8x Hygon
     # BW1100 node (144 GiB/HCU, DP8 + EP, DTK 26.10 / vLLM 0.28.1).
@@ -291,10 +294,10 @@ guide: |
   a maximum context length of 1,048,576 tokens and includes one MTP draft layer.
 
   The implementation supports NVIDIA Hopper and newer GPUs, AMD Instinct
-  gfx950 via ROCm, and Huawei Ascend 950PR (8 NPUs, one node) via vLLM
-  Ascend. On NVIDIA/AMD it can scale with tensor, pipeline, expert, or
-  data+expert parallelism. The Ascend path is validated as single-node TP=8
-  only.
+  gfx942 (MI325X) and gfx950 via ROCm, and Huawei Ascend 950PR (8 NPUs, one
+  node) via vLLM Ascend. On NVIDIA/AMD it can scale with tensor, pipeline,
+  expert, or data+expert parallelism. The Ascend path is validated as
+  single-node TP=8 only.
 
   ## Prerequisites
 
@@ -624,12 +627,14 @@ guide: |
 
   At TP=4 the FP8 checkpoint reports a 14.92M-token KV pool and ~113.81x max
   concurrency at 128K context; the BF16 checkpoint reports an 8.87M-token KV
-  pool at the same TP and context.
+  pool at the same TP and context. On 8×MI325X at TP=8 the FP8 checkpoint
+  reports a 16.50M-token KV pool and 15.74x max concurrency at the full 1M
+  context.
 
-  MTP speculative decoding is supported on MI355X by vLLM builds containing
-  [vLLM #55239](https://github.com/vllm-project/vllm/pull/55239), validated on 4×MI355X
-  with TP=4 and MTP5. Enable **Spec Decoding** and select **MTP** in the command builder
-  to add the required configuration.
+  MTP speculative decoding is supported on MI325X and MI355X by vLLM builds containing
+  [vLLM #55239](https://github.com/vllm-project/vllm/pull/55239), validated on 8×MI325X
+  with TP=8 and on 4×MI355X with TP=4, both with MTP5. Enable **Spec Decoding** and select
+  **MTP** in the command builder to add the required configuration.
 
   ### Long-context indexer top-k (gfx950)
 
