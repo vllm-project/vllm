@@ -2155,6 +2155,94 @@ def _fused_mla_dual_rms_norm_group_quant_fake(
     return q_out, q_scale, kv_normed
 
 
+# AITER addresses the rows of a launch and its fp32 split-K workspace (8 bytes
+# per output element) with 32 bits. One launch stays below this size.
+_OPUS_A16W16_MAX_LAUNCH_BYTES = 1 << 29
+
+
+@functools.cache
+def _opus_a16w16_has_deterministic_mode() -> bool:
+    """Whether AITER's `gemm_a16w16_opus` has a batch-invariant mode."""
+    import inspect
+
+    try:
+        from aiter.ops import opus
+    except ImportError:
+        return False
+    return hasattr(opus, "gemm_a16w16_opus_deterministic_supported") and (
+        "deterministic" in inspect.signature(opus.gemm_a16w16_opus).parameters
+    )
+
+
+def _opus_a16w16_launch_in_pieces(
+    launch: Callable[[torch.Tensor, torch.Tensor | None], torch.Tensor],
+    x2d: torch.Tensor,
+    n: int,
+) -> torch.Tensor:
+    """Run `launch(rows, out)` over the rows of `x2d`. Rows are independent, so
+    a batch beyond the size of one launch is launched in pieces."""
+    m, k = x2d.shape
+    step = max(
+        1,
+        min(
+            _OPUS_A16W16_MAX_LAUNCH_BYTES // (8 * n),
+            _OPUS_A16W16_MAX_LAUNCH_BYTES // (2 * k),
+        ),
+    )
+    if m <= step:
+        return launch(x2d, None)
+    out = torch.empty((m, n), dtype=x2d.dtype, device=x2d.device)
+    for start in range(0, m, step):
+        launch(x2d[start : start + step], out[start : start + step])
+    return out
+
+
+def _rocm_aiter_gemm_a16w16_batch_invariant_impl(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+) -> torch.Tensor | None:
+    """AITER's batch-invariant bf16 GEMM, or None if it does not take the layer.
+
+    Whether a layer is taken depends on the weight, never on the row count, so
+    every batch of a layer runs the same kernel family.
+    """
+    if (
+        x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or weight.dim() != 2
+        or not weight.is_contiguous()
+        or (bias is not None and bias.dtype != torch.bfloat16)
+    ):
+        return None
+    from aiter.ops import opus
+
+    n, k = weight.shape
+    x2d = x.reshape(-1, k)
+    if not x2d.is_contiguous():
+        x2d = x2d.contiguous()
+    out_shape = (*x.shape[:-1], n)
+    if x2d.shape[0] == 0:
+        return x.new_empty(out_shape)
+    if not _opus_a16w16_has_deterministic_mode():
+        return None
+    # Asked with one row: the answer must not depend on the batch.
+    if not opus.gemm_a16w16_opus_deterministic_supported(
+        x2d[:1], weight, None, torch.bfloat16
+    ):
+        return None
+
+    def launch(rows: torch.Tensor, out: torch.Tensor | None) -> torch.Tensor:
+        result = opus.gemm_a16w16_opus(
+            rows, weight, None, torch.bfloat16, deterministic=True
+        )
+        return result if out is None else out.copy_(result)
+
+    out = _opus_a16w16_launch_in_pieces(launch, x2d, n)
+    # AITER's batch-invariant launch takes no bias.
+    if bias is not None:
+        out += bias
+    return out.reshape(out_shape)
+
+
 def _rocm_aiter_gemm_a8wfp4_impl(
     x: torch.Tensor,
     w: torch.Tensor,
@@ -2998,6 +3086,34 @@ class rocm_aiter_ops:
         from vllm.platforms.rocm import on_gfx950
 
         return cls.is_linear_enabled() and on_gfx950()
+
+    @classmethod
+    @if_aiter_supported
+    @functools.cache
+    def gemm_a16w16_is_batch_invariant(cls) -> bool:
+        """Whether AITER's OPUS bf16 GEMM has a batch-invariant launch on this
+        GPU: gfx942, with the `deterministic` argument of `gemm_a16w16_opus`.
+        """
+        from vllm.platforms.rocm import on_gfx942
+
+        if not (
+            cls.is_linear_enabled()
+            and on_gfx942()
+            and _opus_a16w16_has_deterministic_mode()
+        ):
+            return False
+        logger.info("Batch-invariant bf16 GEMM: AITER OPUS a16w16 (deterministic mode)")
+        return True
+
+    @staticmethod
+    def gemm_a16w16_batch_invariant(
+        x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
+    ) -> torch.Tensor | None:
+        """AITER's batch-invariant bf16 GEMM, or None if it does not take the
+        layer."""
+        if not rocm_aiter_ops.gemm_a16w16_is_batch_invariant():
+            return None
+        return _rocm_aiter_gemm_a16w16_batch_invariant_impl(x, weight, bias)
 
     @staticmethod
     @functools.cache

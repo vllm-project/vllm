@@ -485,6 +485,16 @@ def lmhead_skinny_guard_permits(weight: torch.Tensor, n: int) -> bool:
     return False
 
 
+def aiter_batch_invariant_gemm_enabled() -> bool:
+    """Under VLLM_BATCH_INVARIANT on ROCm, whether unquantized linear layers
+    reach AITER's batch-invariant GEMM through `rocm_unquantized_gemm`."""
+    return bool(
+        envs.VLLM_BATCH_INVARIANT
+        and current_platform.is_rocm()
+        and rocm_aiter_ops.gemm_a16w16_is_batch_invariant()
+    )
+
+
 def rocm_unquantized_gemm_impl(
     x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
 ) -> torch.Tensor:
@@ -493,6 +503,9 @@ def rocm_unquantized_gemm_impl(
             linear_batch_invariant,
         )
 
+        out = rocm_aiter_ops.gemm_a16w16_batch_invariant(x, weight, bias)
+        if out is not None:
+            return out
         return linear_batch_invariant(x, weight, bias)
 
     from vllm.platforms.rocm import on_gfx1x, on_gfx9, on_gfx11, on_gfx950, on_rdna4

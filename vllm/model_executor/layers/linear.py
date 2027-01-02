@@ -32,6 +32,7 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 from vllm.model_executor.layers.utils import (
+    aiter_batch_invariant_gemm_enabled,
     cuda_unquantized_gemm,
     dispatch_unquantized_gemm,
     maybe_pad_weight_avoid_cache_aliasing,
@@ -178,6 +179,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
             config.kernel_config.linear_backend if config is not None else "auto"
         )
         self._gemm_impl = dispatch_unquantized_gemm(linear_backend)
+        self._aiter_batch_invariant_gemm = aiter_batch_invariant_gemm_enabled()
 
     def create_weights(
         self,
@@ -230,8 +232,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if envs.VLLM_BATCH_INVARIANT and (
-            current_platform.is_cuda_alike() or current_platform.is_xpu()
+        if (
+            envs.VLLM_BATCH_INVARIANT
+            and (current_platform.is_cuda_alike() or current_platform.is_xpu())
+            # AITER's batch-invariant GEMM is reached through the registered op.
+            and not (self._aiter_batch_invariant_gemm and x.is_cuda)
         ):
             return linear_batch_invariant(x, layer.weight, bias)
         return self._gemm_impl(layer, x, layer.weight, bias)

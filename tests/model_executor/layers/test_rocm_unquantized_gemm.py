@@ -435,3 +435,97 @@ def test_rocm_unquantized_gemm_gfx950_wvsplitkrc_fits_reported_cus(
     grids = [call.args[2] for call in wvsplitkrc_mock.call_args_list]
     assert grids == ([cu_count] if takes_wvsplitkrc else [])
     assert torch.equal(out, ref)
+
+
+@pytest.mark.parametrize("aiter_takes_layer", [True, False])
+def test_rocm_unquantized_gemm_batch_invariant_route(monkeypatch, aiter_takes_layer):
+    """Under VLLM_BATCH_INVARIANT a layer AITER takes runs AITER's batch-invariant
+    GEMM, and any other layer keeps the Triton matmul."""
+    from vllm.model_executor.determinism import batch_invariant
+
+    x = torch.randn(3, 64, dtype=torch.bfloat16)
+    weight = torch.randn(32, 64, dtype=torch.bfloat16)
+    aiter_out, triton_out = torch.empty(3, 32), torch.empty(3, 32)
+
+    monkeypatch.setattr(utils.envs, "VLLM_BATCH_INVARIANT", True)
+    monkeypatch.setattr(
+        utils.rocm_aiter_ops,
+        "gemm_a16w16_batch_invariant",
+        lambda x, weight, bias: aiter_out if aiter_takes_layer else None,
+    )
+    monkeypatch.setattr(
+        batch_invariant, "linear_batch_invariant", lambda x, weight, bias: triton_out
+    )
+
+    out = utils.rocm_unquantized_gemm_impl(x, weight, None)
+
+    assert out is (aiter_out if aiter_takes_layer else triton_out)
+
+
+def test_aiter_batch_invariant_gemm_launches_large_batches_in_pieces(monkeypatch):
+    """A batch beyond the size of one AITER launch is launched in pieces and
+    gives the same rows."""
+    from vllm import _aiter_ops
+
+    x = torch.randn(600, 64)
+    launched = []
+
+    def launch(rows, out):
+        launched.append(rows.shape[0])
+        result = rows[:, :32] + 1
+        return result if out is None else out.copy_(result)
+
+    whole = _aiter_ops._opus_a16w16_launch_in_pieces(launch, x, 32)
+    monkeypatch.setattr(_aiter_ops, "_OPUS_A16W16_MAX_LAUNCH_BYTES", 8 * 32 * 256)
+    in_pieces = _aiter_ops._opus_a16w16_launch_in_pieces(launch, x, 32)
+
+    assert launched == [600, 256, 256, 88]
+    assert torch.equal(in_pieces, whole)
+
+
+def _aiter_batch_invariant_gemm_available() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    return bool(utils.rocm_aiter_ops.gemm_a16w16_is_batch_invariant())
+
+
+@pytest.mark.skipif(
+    not _aiter_batch_invariant_gemm_available(),
+    reason="Requires gfx942 and an AITER with a batch-invariant bf16 GEMM",
+)
+@pytest.mark.parametrize("n_out,k_in", [(5120, 2048), (2048, 4096)])
+def test_rocm_unquantized_gemm_aiter_batch_invariant_real_kernel(
+    monkeypatch, n_out, k_in
+):
+    """A row has the same bits alone, in any batch and at any position."""
+    from vllm import _aiter_ops
+
+    def bits(t: torch.Tensor) -> torch.Tensor:
+        return t.contiguous().view(torch.int16)
+
+    torch.manual_seed(0)
+    weight = (torch.randn(n_out, k_in, device="cuda") * 0.02).to(torch.bfloat16)
+    x = torch.randn(600, k_in, device="cuda").to(torch.bfloat16)
+    monkeypatch.setattr(utils.envs, "VLLM_BATCH_INVARIANT", True)
+
+    out = utils.rocm_unquantized_gemm_impl(x, weight, None)
+
+    # The AITER kernel ran, not the Triton matmul.
+    aiter_out = utils.rocm_aiter_ops.gemm_a16w16_batch_invariant(x, weight)
+    assert aiter_out is not None
+    assert torch.equal(bits(out), bits(aiter_out))
+    # One bf16 unit of the largest output.
+    ref = x.float() @ weight.float().t()
+    assert (out.float() - ref).abs().max() <= 8e-3 * ref.abs().max()
+    for start, rows in [(0, 1), (7, 1), (599, 1), (0, 5), (40, 64), (3, 257)]:
+        part = utils.rocm_unquantized_gemm_impl(
+            x[start : start + rows].contiguous(), weight, None
+        )
+        assert torch.equal(bits(part), bits(out[start : start + rows]))
+    bias = (torch.randn(n_out, device="cuda") * 0.02).to(torch.bfloat16)
+    with_bias = utils.rocm_unquantized_gemm_impl(x, weight, bias)
+    assert torch.equal(bits(with_bias), bits(out + bias))
+    # In pieces of 256 rows, as for a batch beyond the size of one launch.
+    monkeypatch.setattr(_aiter_ops, "_OPUS_A16W16_MAX_LAUNCH_BYTES", 8 * n_out * 256)
+    in_pieces = utils.rocm_unquantized_gemm_impl(x, weight, None)
+    assert torch.equal(bits(in_pieces), bits(out))

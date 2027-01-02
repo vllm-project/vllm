@@ -29,6 +29,7 @@ from vllm.model_executor.layers.quantization.base_config import (
 )
 from vllm.model_executor.layers.quantization.utils.fp8_utils import is_fp8
 from vllm.model_executor.layers.utils import (
+    aiter_batch_invariant_gemm_enabled,
     dispatch_cpu_unquantized_gemm,
     dispatch_unquantized_gemm,
     maybe_use_skinny_gemm,
@@ -81,8 +82,11 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if envs.VLLM_BATCH_INVARIANT and (
-            current_platform.is_cuda_alike() or current_platform.is_xpu()
+        if (
+            envs.VLLM_BATCH_INVARIANT
+            and (current_platform.is_cuda_alike() or current_platform.is_xpu())
+            # AITER's batch-invariant GEMM is reached through the registered op.
+            and not (aiter_batch_invariant_gemm_enabled() and x.is_cuda)
         ):
             return linear_batch_invariant(x, layer.weight, bias)
         if current_platform.is_cpu() and getattr(layer, "cpu_linear", None) is None:
