@@ -542,30 +542,22 @@ def test_merge_keeps_aux_hidden_states_per_layer():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="DBO needs a GPU")
 @pytest.mark.parametrize("failed_ubatch", [0, 1])
 def test_ubatch_runner_names_the_microbatch_that_failed(failed_ubatch):
-    """A failing microbatch surfaces as a named error, not a downstream KeyError.
-
-    The first recorded failure is reported, not microbatch 0's later error from
-    registering a recv hook on the exited microbatch 1. A microbatch that fails
-    *while its sibling is parked at a yield* hangs the step instead -- the
-    shared handoff protocol in `ubatching.py` has no way to unwind a parked
-    microbatch. Fixing that requires changing `ubatching.py`.
-    """
+    """A failed worker must release its sibling and preserve the first error."""
     vllm_config = _make_dbo_config()
     device = torch.device("cuda:0")
     runner = _make_execution_runner(vllm_config)
-    failed_threads: list[threading.Thread] = []
+
+    def fail_cleanup():
+        raise RuntimeError("secondary cleanup error")
 
     class _FailingModel(torch.nn.Module):
         def forward(self, input_ids, positions, **kwargs):
             if dbo_current_ubatch_id() == failed_ubatch:
-                failed_threads.append(threading.current_thread())
+                dbo_register_recv_hook(fail_cleanup)
                 raise ValueError("boom")
-            if failed_ubatch == 0:
-                return input_ids.float().unsqueeze(-1)
             dbo_yield()
-            failed_threads[0].join(timeout=5.0)
-            assert not failed_threads[0].is_alive()
-            dbo_register_recv_hook(lambda: None)
+            dbo_yield()
+            return input_ids.float().unsqueeze(-1)
 
     model_inputs = _make_model_inputs(8, device)
     ubatch_state = _make_ubatch_state(
@@ -594,6 +586,10 @@ def test_ubatch_runner_names_the_microbatch_that_failed(failed_ubatch):
     assert isinstance(result["error"], RuntimeError)
     assert f"Microbatch {failed_ubatch}" in str(result["error"])
     assert isinstance(result["error"].__cause__, ValueError)
+    assert str(result["error"].__cause__) == "boom"
+
+    output = runner.run(_YieldingModel([]), model_inputs, ubatch_state)
+    assert torch.equal(output, model_inputs["input_ids"].float().unsqueeze(-1) * 3)
 
 
 # DCP x DBO: each microbatch recomputes DCP-local seq_lens from its own
