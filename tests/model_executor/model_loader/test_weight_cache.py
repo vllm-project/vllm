@@ -466,7 +466,10 @@ def generate(
         **case.llm_kwargs,
     ) as llm:
         sampling_params = SamplingParams(temperature=0, max_tokens=16, ignore_eos=True)
-        return llm.generate(case.prompts, sampling_params, images=case.images)
+        outputs = llm.generate(case.prompts, sampling_params, images=case.images)
+        blocks = llm.llm.llm_engine.vllm_config.cache_config.num_gpu_blocks
+        assert blocks is not None and blocks > 0
+        return outputs, blocks
 
 
 # Both hybrid-recurrent models need chunked prefill for their mamba-style
@@ -915,10 +918,10 @@ def test_ipc_cache_rejects_daemon_without_vision_tower(vllm_runner):
         QWEN_CASE,
         llm_kwargs={**QWEN_CASE.llm_kwargs, "language_model_only": True},
     )
-    baseline_outputs = generate(vllm_runner, case, None, fallback=True)
+    baseline_outputs, _ = generate(vllm_runner, case, None, fallback=True)
     with WeightVaultProcess() as vault:
         generate(vllm_runner, lm_only_case, vault.socket_dir, fallback=True)
-        outputs = generate(vllm_runner, case, vault.socket_dir, fallback=True)
+        outputs, _ = generate(vllm_runner, case, vault.socket_dir, fallback=True)
 
     assert outputs == baseline_outputs
 
@@ -937,6 +940,72 @@ def test_ipc_cache_cold_start_and_warm_restart_tp2_ep(vllm_runner, tmp_path):
 def test_ipc_cache_cold_start_and_warm_restart_pp2_mtp(vllm_runner, tmp_path):
     """Same as above at pp=2, with an MTP draft model."""
     run_cold_start_and_warm_restart(vllm_runner, QWEN_MTP_PP2_CASE, tmp_path)
+
+
+@create_new_process_for_each_test()
+@pytest.mark.distributed(num_gpus=2)
+def test_ipc_cache_warm_start_dp2_ep():
+    """Both DP ranks must reload their own expert shard without disk fallback."""
+    import asyncio
+
+    from tests.models.utils import check_logprobs_close
+    from vllm.engine.arg_utils import AsyncEngineArgs
+    from vllm.sampling_params import RequestOutputKind
+    from vllm.v1.engine.async_llm import AsyncLLM
+
+    prompts = ("The capital of France is", "Hello, my name is")
+    sampling = SamplingParams(
+        temperature=0,
+        max_tokens=16,
+        ignore_eos=True,
+        logprobs=5,
+        output_kind=RequestOutputKind.FINAL_ONLY,
+    )
+
+    async def run(socket_dir: str, *, fallback: bool):
+        args = AsyncEngineArgs(
+            model=DSV2_EP_CASE.model,
+            data_parallel_size=2,
+            data_parallel_backend="mp",
+            enable_expert_parallel=True,
+            dtype="bfloat16",
+            enforce_eager=True,
+            max_model_len=1024,
+            max_num_seqs=1,
+            load_format="ipc_cache",
+            model_loader_extra_config={"socket_dir": socket_dir, "fallback": fallback},
+        )
+        engine = AsyncLLM.from_engine_args(args)
+
+        async def generate_one(rank: int, prompt: str):
+            async for out in engine.generate(
+                prompt=prompt,
+                sampling_params=sampling,
+                request_id=str(rank),
+                data_parallel_rank=rank,
+            ):
+                completion = out.outputs[0]
+                ids = list(completion.token_ids)
+                assert len(ids) == sampling.max_tokens
+                assert completion.logprobs is not None
+                assert len(completion.logprobs) == len(ids)
+                return ids, completion.text, completion.logprobs
+            raise AssertionError(f"No output from DP rank {rank}")
+
+        try:
+            return await asyncio.gather(
+                *(generate_one(i, prompt) for i, prompt in enumerate(prompts))
+            )
+        finally:
+            engine.shutdown()
+
+    with WeightVaultProcess() as vault:
+        cold = asyncio.run(run(vault.socket_dir, fallback=True))
+        warm = asyncio.run(run(vault.socket_dir, fallback=False))
+    wait_for_gpu_memory_to_clear(devices=[0, 1], threshold_ratio=0.2)
+    check_logprobs_close(
+        outputs_0_lst=cold, outputs_1_lst=warm, name_0="cold", name_1="warm"
+    )
 
 
 def _cache_files(root: Path, pattern: str = "*") -> set[str]:
@@ -1049,7 +1118,7 @@ def test_mooncake_compile_cache_store_e2e_rocm(tmp_path, monkeypatch):
 
 def run_cold_start_and_warm_restart(vllm_runner, case: ModelCase, tmp_path, capfd=None):
     # Baseline: plain disk loading with the default loader.
-    baseline_outputs = generate(
+    baseline_outputs, _ = generate(
         vllm_runner,
         case,
         None,
@@ -1059,13 +1128,19 @@ def run_cold_start_and_warm_restart(vllm_runner, case: ModelCase, tmp_path, capf
 
     with WeightVaultProcess() as vault:
         # Cold start: vault is empty, so engine falls back to disk and deposits.
-        cold_outputs = generate(vllm_runner, case, vault.socket_dir, fallback=True)
+        cold_outputs, cold_blocks = generate(
+            vllm_runner, case, vault.socket_dir, fallback=True
+        )
         # Warm hit: maps weights zero-copy from WeightVault without disk fallback.
-        warm_outputs = generate(vllm_runner, case, vault.socket_dir, fallback=False)
+        warm_outputs, warm_blocks = generate(
+            vllm_runner, case, vault.socket_dir, fallback=False
+        )
         # Warm restart: a second engine lifetime against the same vault.
         if case.check_flashinfer_cache:
             capfd.readouterr()
-        restart_outputs = generate(vllm_runner, case, vault.socket_dir, fallback=False)
+        restart_outputs, restart_blocks = generate(
+            vllm_runner, case, vault.socket_dir, fallback=False
+        )
         if case.check_flashinfer_cache:
             out = capfd.readouterr()
             m = re.search(
@@ -1078,6 +1153,10 @@ def run_cold_start_and_warm_restart(vllm_runner, case: ModelCase, tmp_path, capf
     assert cold_outputs == baseline_outputs
     assert warm_outputs == baseline_outputs
     assert restart_outputs == baseline_outputs
+    # Compare with the same vault's disk deposit, not the first (JIT-cold)
+    # baseline. Charging mapped weights twice would shrink the warm KV cache.
+    for phase, blocks in (("warm", warm_blocks), ("restart", restart_blocks)):
+        assert 100 * blocks >= 99 * cold_blocks, (phase, blocks, cold_blocks)
 
 
 def test_daemon_keys_dense_dp_ranks_like_the_engine():
