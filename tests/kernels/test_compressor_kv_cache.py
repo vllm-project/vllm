@@ -656,16 +656,20 @@ def test_v41_fp8_gather_is_grid_width_invariant(gather_len, one_pass, monkeypatc
     quantize_and_insert_k_cache(k, cache, slot_mapping, block_size=block_size)
     cache_view = cache.view(num_blocks, block_size, 584)
 
-    seq_lens = torch.tensor([num_tokens], dtype=torch.int32, device=device)
+    # Uneven requests, each with the pages in another order.
+    seq_lens_host = [num_tokens, 70, 200]
+    gather_lens_host = [min(n, gather_len or n) for n in seq_lens_host]
+    seq_lens = torch.tensor(seq_lens_host, dtype=torch.int32, device=device)
     gls = (
         None
         if gather_len is None
-        else torch.tensor([gather_len], dtype=torch.int32, device=device)
+        else torch.tensor(gather_lens_host, dtype=torch.int32, device=device)
     )
-    block_table = torch.arange(num_blocks, dtype=torch.int32, device=device).view(1, -1)
+    pages = torch.arange(num_blocks, dtype=torch.int32, device=device)
+    block_table = torch.stack([pages.roll(i) for i in range(len(seq_lens_host))])
 
     def gather(bound):
-        out = torch.zeros(1, num_tokens, 512, dtype=torch.bfloat16, device=device)
+        out = torch.zeros(3, num_tokens, 512, dtype=torch.bfloat16, device=device)
         dequantize_and_gather_k_cache_triton(
             out,
             cache_view,
@@ -684,18 +688,20 @@ def test_v41_fp8_gather_is_grid_width_invariant(gather_len, one_pass, monkeypatc
     for bound in (8, num_tokens, 1 << 20):
         torch.testing.assert_close(gather(bound), baseline, rtol=0, atol=0)
 
-    n = num_tokens if gather_len is None else gather_len
-    start = num_tokens - n
-    for i in (0, 1, n // 2, n - 1):
-        values, scales = _ue8m0_reference(k[start + i, :448], 64, 448.0)
-        nope = (values.to(torch.float32).view(7, 64) * scales.view(7, 1)).reshape(448)
-        torch.testing.assert_close(
-            baseline[0, i, :448], nope.to(torch.bfloat16), rtol=4e-3, atol=1e-6
-        )
-        # The RoPE dims are stored verbatim, so they come back exactly.
-        torch.testing.assert_close(
-            baseline[0, i, 448:], k[start + i, 448:], rtol=0, atol=0
-        )
+    by_page = k.view(num_blocks, block_size, 512)
+    for rows, table, seq_len, n in zip(
+        baseline, block_table, seq_lens_host, gather_lens_host
+    ):
+        source = by_page[table].flatten(0, 1)[seq_len - n :]
+        for i in (0, 1, n // 2, n - 1):
+            values, scales = _ue8m0_reference(source[i, :448], 64, 448.0)
+            nope = (values.to(torch.float32).view(7, 64) * scales.view(7, 1)).flatten()
+            torch.testing.assert_close(
+                rows[i, :448], nope.to(torch.bfloat16), rtol=4e-3, atol=1e-6
+            )
+            # The RoPE dims are stored verbatim, so they come back exactly.
+            torch.testing.assert_close(rows[i, 448:], source[i, 448:], rtol=0, atol=0)
+        assert not rows[n:].any()
 
 
 @pytest.mark.skipif(
