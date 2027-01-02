@@ -43,9 +43,13 @@ class TorchCopyStream(CopyStream):
         enable_timing = engine.config.enable_timing
         self._start = torch.Event(enable_timing=enable_timing)
         self._end = torch.Event(enable_timing=enable_timing)
+        self._compute_ready = torch.Event(enable_timing=False)
 
     def wait_for_compute(self) -> None:
-        self._stream.wait_stream(torch.accelerator.current_stream())
+        # Reuse a persistent event instead of wait_stream(), which allocates
+        # and destroys a fresh event on every transfer.
+        self._compute_ready.record(torch.accelerator.current_stream())
+        self._stream.wait_event(self._compute_ready)
 
     def make_compute_wait(self) -> None:
         torch.accelerator.current_stream().wait_event(self._end)
@@ -102,11 +106,13 @@ class TorchCopyEngine(CopyEngine):
         return TorchCopyStream(self)
 
     def new_batch(self, num_ops: int) -> CopyBatch:
-        # All three descriptor tensors use the platform pointer dtype: the
-        # XPU DMA op requires uint64 sizes as well as uint64 addresses.
-        src = torch.empty(num_ops, dtype=self.ptr_dtype, pin_memory=PIN_MEMORY)
-        dst = torch.empty(num_ops, dtype=self.ptr_dtype, pin_memory=PIN_MEMORY)
-        sizes = torch.empty(num_ops, dtype=self.ptr_dtype, pin_memory=PIN_MEMORY)
+        # All three descriptor rows share one backing buffer so CUDA's Triton
+        # path can transfer them in a single H2D copy while each row remains
+        # a contiguous 1D view for the DMA ops and planner.
+        descriptors = torch.empty(
+            (3, num_ops), dtype=self.ptr_dtype, pin_memory=PIN_MEMORY
+        )
+        src, dst, sizes = descriptors[0], descriptors[1], descriptors[2]
         return CopyBatch(
             # uint64 and the tensors' int64 are bit-equivalent for addresses.
             src_ptrs=src.numpy().view(np.uint64),

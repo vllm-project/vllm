@@ -8,6 +8,7 @@ CUDA API surface that both implement, with NVIDIA defaults.
 
 import ctypes
 import functools
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 
 import torch
@@ -38,12 +39,18 @@ NUM_SMS = 12
 THRESHOLD_BYTES = 28 * 1024
 MIN_N = 16
 
+_MAX_CACHED_STREAMS = 64
+_MAX_PACKED_STRIDE_SLACK = 512
+# Per-(device, stream) device staging buffer holding packed (3, stride)
+# descriptors so each Triton launch reuses one device allocation and one H2D
+# copy.
+_descriptor_buffers: OrderedDict[tuple[torch.device, int], torch.Tensor] = OrderedDict()
+
 
 @triton.jit
 def _swap_blocks_kernel(
-    src_addrs,
-    dst_addrs,
-    sizes,
+    packed_meta,
+    stride_meta,
     n_jobs,  # type: ignore[name-defined]
     BYTES_PER_CHUNK: tl.constexpr,  # type: ignore[name-defined]
 ):
@@ -53,15 +60,109 @@ def _swap_blocks_kernel(
     offsets = tl.arange(0, WORDS_PER_CHUNK)
     job = pid
     while job < n_jobs:
-        src = tl.load(src_addrs + job).to(tl.pointer_type(tl.int64))
-        dst = tl.load(dst_addrs + job).to(tl.pointer_type(tl.int64))
-        words = tl.load(sizes + job) // 8
+        src = tl.load(packed_meta + job).to(tl.pointer_type(tl.int64))
+        dst = tl.load(packed_meta + stride_meta + job).to(tl.pointer_type(tl.int64))
+        words = tl.load(packed_meta + 2 * stride_meta + job) // 8
         for start in range(0, words, WORDS_PER_CHUNK):
             idx = start + offsets
             mask = idx < words
             data = tl.load(src + idx, mask=mask, other=0)
             tl.store(dst + idx, data, mask=mask)
         job += num_progs
+
+
+def _total_bytes(sizes: torch.Tensor) -> int:
+    if sizes.device.type == "cpu":
+        return int(sizes.numpy().sum())
+    return int(sizes.sum().item())
+
+
+def _packed_cpu_view(
+    src_addrs: torch.Tensor,
+    dst_addrs: torch.Tensor,
+    sizes: torch.Tensor,
+    n: int,
+) -> torch.Tensor | None:
+    """Return a contiguous `(3, row_stride)` view over the shared CPU backing
+    storage created by `TorchCopyEngine.new_batch`, or None when the three
+    inputs cannot be copied directly as one contiguous block."""
+    if not (
+        src_addrs.device.type == "cpu"
+        and dst_addrs.device.type == "cpu"
+        and sizes.device.type == "cpu"
+        and src_addrs.dtype == dst_addrs.dtype == sizes.dtype == torch.int64
+        and src_addrs.is_contiguous()
+        and dst_addrs.is_contiguous()
+        and sizes.is_contiguous()
+    ):
+        return None
+    storage = src_addrs.untyped_storage()
+    storage_ptr = storage.data_ptr()
+    if (
+        dst_addrs.untyped_storage().data_ptr() != storage_ptr
+        or sizes.untyped_storage().data_ptr() != storage_ptr
+    ):
+        return None
+    src_ptr = src_addrs.data_ptr()
+    dst_ptr = dst_addrs.data_ptr()
+    stride_bytes = dst_ptr - src_ptr
+    if (
+        stride_bytes < n * 8
+        or stride_bytes % 8 != 0
+        or sizes.data_ptr() - dst_ptr != stride_bytes
+    ):
+        return None
+    row_stride = stride_bytes // 8
+    # Avoid copying a mostly empty tail when a pooled batch grew much larger
+    # than the current transfer.
+    if row_stride > max(2 * n, _MAX_PACKED_STRIDE_SLACK):
+        return None
+    offset = src_addrs.storage_offset()
+    if (offset + 3 * row_stride) * 8 > storage.nbytes():
+        return None
+    return src_addrs.as_strided((3, row_stride), (row_stride, 1), offset)
+
+
+def _get_descriptor_buffer(cols: int, stream: torch.cuda.Stream) -> torch.Tensor:
+    key = (stream.device, stream.cuda_stream)
+    needed = 3 * cols
+    buf = _descriptor_buffers.get(key)
+    if buf is None or buf.numel() < needed:
+        cap = max(needed, 0 if buf is None else buf.numel() * 2)
+        buf = torch.empty(cap, dtype=torch.int64, device=stream.device)
+        _descriptor_buffers[key] = buf
+        if len(_descriptor_buffers) > 1:
+            _descriptor_buffers.move_to_end(key)
+        if len(_descriptor_buffers) > _MAX_CACHED_STREAMS:
+            _descriptor_buffers.popitem(last=False)
+    elif len(_descriptor_buffers) > 1:
+        _descriptor_buffers.move_to_end(key)
+    return buf[:needed].view(3, cols)
+
+
+def _stage_descriptors(
+    src_addrs: torch.Tensor,
+    dst_addrs: torch.Tensor,
+    sizes: torch.Tensor,
+    n: int,
+    stream: torch.cuda.Stream,
+) -> tuple[torch.Tensor, int]:
+    packed_cpu = _packed_cpu_view(src_addrs, dst_addrs, sizes, n)
+    if packed_cpu is not None:
+        row_stride = packed_cpu.shape[1]
+        packed_gpu = _get_descriptor_buffer(row_stride, stream)
+        # Going through copy_(non_blocking=True) lets PyTorch's
+        # CachingHostAllocator hold the pinned storage until the stream copy
+        # completes, even if the caller drops the input tensors right away.
+        packed_gpu.copy_(packed_cpu, non_blocking=True)
+        return packed_gpu, row_stride
+    packed_gpu = _get_descriptor_buffer(n, stream)
+    # Copy each row directly so pinned inputs keep async H2D transfers instead
+    # of staging through a pageable temporary.
+    packed_gpu[0].copy_(src_addrs, non_blocking=True)
+    packed_gpu[1].copy_(dst_addrs, non_blocking=True)
+    packed_gpu[2].copy_(sizes, non_blocking=True)
+    return packed_gpu, n
 
 
 def swap_blocks_batch(
@@ -79,7 +180,7 @@ def swap_blocks_batch(
     n = src_addrs.numel()
     # Too few descriptors to amortize Triton's launch cost, or coalesced runs
     # reached THRESHOLD_BYTES where the dedicated DMA copy engine wins.
-    if n < MIN_N or int(sizes.sum().item()) >= n * THRESHOLD_BYTES:
+    if n < MIN_N or _total_bytes(sizes) >= n * THRESHOLD_BYTES:
         ops.swap_blocks_batch(
             src_addrs,
             dst_addrs,
@@ -87,10 +188,11 @@ def swap_blocks_batch(
             is_src_access_order_any=is_src_access_order_any,
         )
         return
+    stream = torch.cuda.current_stream()
+    packed_gpu, row_stride = _stage_descriptors(src_addrs, dst_addrs, sizes, n, stream)
     _swap_blocks_kernel[(min(NUM_SMS, n),)](
-        src_addrs.to("cuda", non_blocking=True),
-        dst_addrs.to("cuda", non_blocking=True),
-        sizes.to("cuda", non_blocking=True),
+        packed_gpu,
+        row_stride,
         n,
         BYTES_PER_CHUNK=bytes_per_chunk,
     )

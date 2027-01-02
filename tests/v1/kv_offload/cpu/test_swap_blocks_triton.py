@@ -29,3 +29,42 @@ def test_triton_swap_copies_source_bytes():
 
     for s, t in zip(src, dst):
         assert torch.equal(t, s)  # kernel copied the source bytes verbatim
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="Triton swap fast path requires CUDA"
+)
+def test_triton_swap_packed_partial_batch_across_streams():
+    # Exercise the packed (3, capacity) descriptor layout used by TorchCopyEngine
+    # with a partial slice (n < capacity), 9 KiB MLA-sized pages, and two
+    # streams to verify per-stream staging buffer isolation.
+    sizes = [8, 4088, 8192, 9216, 16384, 18432] * 6
+    n = len(sizes)
+    cap = n + 16
+    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    pairs: list[tuple[list[torch.Tensor], list[torch.Tensor]]] = []
+
+    for stream in streams:
+        src = [
+            torch.randint(256, (s,), dtype=torch.uint8, pin_memory=True) for s in sizes
+        ]
+        packed = torch.empty((3, cap), dtype=torch.int64, pin_memory=True)
+        with torch.cuda.stream(stream):
+            dst = [torch.zeros(s, dtype=torch.uint8, device="cuda") for s in sizes]
+            for i, (s, d, sz) in enumerate(zip(src, dst, sizes)):
+                packed[0, i] = s.data_ptr()
+                packed[1, i] = d.data_ptr()
+                packed[2, i] = sz
+            swap_blocks_batch(
+                packed[0, :n], packed[1, :n], packed[2, :n], bytes_per_chunk=8192
+            )
+        # Drop and immediately allocate a same-sized pinned tensor before sync
+        # to verify the pinned allocator holds the previous block until copied.
+        del packed
+        torch.zeros((3, cap), dtype=torch.int64, pin_memory=True)
+        pairs.append((src, dst))
+
+    torch.accelerator.synchronize()
+    for src, dst in pairs:
+        for s, t in zip(src, dst):
+            assert torch.equal(t.cpu(), s)
