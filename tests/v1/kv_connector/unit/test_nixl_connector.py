@@ -2174,6 +2174,25 @@ def nixl_prom_metrics():
     return prom, registry
 
 
+@pytest.mark.cpu_test
+def test_nixl_prom_metrics_separate_host_staging(nixl_prom_metrics):
+    prom, registry = nixl_prom_metrics
+    stats = NixlKVConnectorStats()
+    stats.record_host_copy("d2h", 0.25)
+    batch = stats.clone_and_reset()
+    stats.record_host_copy("h2d", 0.125)
+    batch.aggregate(stats)
+    summary = batch.reduce()
+    assert summary["Avg D2H time (ms)"] == 250
+    assert summary["Avg H2D time (ms)"] == 125
+    prom.observe(batch.data)
+
+    labels = {"engine": "engine-0"}
+    assert registry.get_sample_value("vllm:nixl_d2h_time_seconds_sum", labels) == 0.25
+    assert registry.get_sample_value("vllm:nixl_h2d_time_seconds_sum", labels) == 0.125
+    assert registry.get_sample_value("vllm:nixl_xfer_time_seconds_count", labels) == 0
+
+
 def test_nixl_prepare_metrics_before_completion(nixl_prom_metrics):
     prom, registry = nixl_prom_metrics
     stats = NixlKVConnectorStats()

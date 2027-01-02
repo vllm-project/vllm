@@ -4,7 +4,7 @@
 
 import copy
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
@@ -36,6 +36,8 @@ class NixlKVConnectorStats(KVConnectorStats):
             "prepare_duration": [],
             "transfer_duration": [],
             "post_duration": [],
+            "d2h_duration": [],
+            "h2d_duration": [],
             "bytes_transferred": [],
             "num_descriptors": [],
             "num_failed_transfers": [],
@@ -57,6 +59,10 @@ class NixlKVConnectorStats(KVConnectorStats):
         self.data["post_duration"].append(res.postDuration / 1e6)
         self.data["bytes_transferred"].append(res.totalBytes)
         self.data["num_descriptors"].append(res.descCount)
+
+    def record_host_copy(self, direction: Literal["d2h", "h2d"], seconds: float):
+        """Record worker wall time separately from NIXL transport telemetry."""
+        self.data[f"{direction}_duration"].append(seconds)
 
     def record_failed_transfer(self):
         """Record a failed NIXL transfer operation."""
@@ -88,7 +94,7 @@ class NixlKVConnectorStats(KVConnectorStats):
         return old
 
     def is_empty(self) -> bool:
-        # Preparation, completion and failures can arrive in separate updates.
+        # Preparation, staging and failures can arrive without a completed transfer.
         return not any(self.data.values())
 
     def aggregate(self, other: KVConnectorStats) -> KVConnectorStats:
@@ -109,7 +115,7 @@ class NixlKVConnectorStats(KVConnectorStats):
         # issue. Notifications arriving after expiry are surfaced too, as the
         # reader may have consumed KV blocks that were already reused. Declined
         # expired reads are the consumer-side view of expiry.
-        failure_counts = {
+        interval_stats: dict[str, int | float] = {
             "Num failed transfers": len(self.data["num_failed_transfers"])
             + len(self.data["num_failed_handshakes"])
             + len(self.data["num_failed_notifications"]),
@@ -117,6 +123,11 @@ class NixlKVConnectorStats(KVConnectorStats):
             "Num notifs after expiry": len(self.data["num_notifications_after_expiry"]),
             "Num declined expired reads": len(self.data["num_declined_expired_reads"]),
         }
+        for direction in ("d2h", "h2d"):
+            if copies := self.data.get(f"{direction}_duration"):
+                interval_stats[f"Avg {direction.upper()} time (ms)"] = round(
+                    sum(copies) * 1e3 / len(copies), 3
+                )
         prepare_stats = {}
         if durations := self.data.get("prepare_duration"):
             prepare_ms = np.asarray(durations) * 1e3
@@ -135,7 +146,7 @@ class NixlKVConnectorStats(KVConnectorStats):
                 "Throughput (MB/s)": 0,
                 "Avg number of descriptors": 0,
                 **prepare_stats,
-                **failure_counts,
+                **interval_stats,
             }
 
         xfer_time = np.asarray(self.data["transfer_duration"])
@@ -162,7 +173,7 @@ class NixlKVConnectorStats(KVConnectorStats):
             "Throughput (MB/s)": round(throughput_mb_s.item(), 3),
             "Avg number of descriptors": round(descs.mean().item(), 1),
             **prepare_stats,
-            **failure_counts,
+            **interval_stats,
         }
 
     @property
@@ -214,6 +225,18 @@ class NixlPromMetrics(KVConnectorPromMetrics):
         self.nixl_histogram_post_time = create_metric_per_engine(
             nixl_histogram_post_time, self.per_engine_labelvalues
         )
+        self.host_copy_time = {}
+        for direction in ("d2h", "h2d"):
+            histogram = self._histogram_cls(
+                name=f"vllm:nixl_{direction}_time_seconds",
+                documentation=f"Worker wall time staging KV {direction.upper()} "
+                "through the NIXL host buffer per request per step.",
+                buckets=buckets,
+                labelnames=labelnames,
+            )
+            self.host_copy_time[direction] = create_metric_per_engine(
+                histogram, self.per_engine_labelvalues
+            )
         nixl_histogram_prepare_time = self._histogram_cls(
             name="vllm:nixl_prepare_time_seconds",
             documentation="Time spent in successful NIXL make_prepped_xfer calls "
@@ -335,6 +358,9 @@ class NixlPromMetrics(KVConnectorPromMetrics):
         )
 
     def observe(self, transfer_stats_data: dict[str, Any], engine_idx: int = 0):
+        for direction, metrics in self.host_copy_time.items():
+            for value in transfer_stats_data.get(f"{direction}_duration", ()):
+                metrics[engine_idx].observe(value)
         for duration in transfer_stats_data.get("prepare_duration", ()):
             self.nixl_histogram_prepare_time[engine_idx].observe(duration)
         for prom_obj, list_item_key in zip(
