@@ -305,10 +305,10 @@ mod tests {
 
     use super::*;
 
-    /// Request token-count histograms use Python's 1-2-5 buckets capped at
-    /// `max_model_len`, with no extra bound at `max_model_len` itself.
+    /// Request token-count histograms use Python's 1-2-5 buckets up to
+    /// `max_model_len`, plus a bound at `max_model_len` itself.
     #[test]
-    fn request_token_buckets_are_capped_at_max_model_len() {
+    fn request_token_buckets_end_at_max_model_len() {
         let mut registry = Registry::default();
         let metrics = RequestMetrics::register(&mut registry, &Arc::default());
         metrics.set_max_model_len(4096);
@@ -325,7 +325,7 @@ mod tests {
             .filter_map(|line| line.split_once("le=\"")?.1.split_once('"'))
             .map(|(bound, _)| bound)
             .join(" ");
-        expect!["1.0 2.0 5.0 10.0 20.0 50.0 100.0 200.0 500.0 1000.0 2000.0 +Inf"]
+        expect!["1.0 2.0 5.0 10.0 20.0 50.0 100.0 200.0 500.0 1000.0 2000.0 4096.0 +Inf"]
             .assert_eq(&bounds);
     }
 }
