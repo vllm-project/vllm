@@ -1430,6 +1430,7 @@ mod tests {
             code: "engine_paused".to_string(),
             message: "Generation is paused.".to_string(),
             retryable: true,
+            reasons: vec![],
         };
         let fin = finished(FinishReason::Error(Some(Box::new(error))));
         let status = to_finish_info(&fin, &[]).expect_err("retryable error");
@@ -1439,6 +1440,7 @@ mod tests {
             code: RequestError::VALIDATION_ERROR.to_string(),
             message: "Invalid structured outputs: Grammar error: bad".to_string(),
             retryable: false,
+            reasons: vec![],
         };
         let fin = finished(FinishReason::Error(Some(Box::new(error))));
         let status = to_finish_info(&fin, &[]).expect_err("invalid request");

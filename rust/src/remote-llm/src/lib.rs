@@ -185,6 +185,7 @@ impl Llm for GrpcLlm {
         let external_request_id = std::mem::take(&mut request.request_id);
         let data_parallel_rank = request.data_parallel_rank.take();
         let rpc_request_id = Uuid::new_v4();
+        let prompt_token_ids = request.prompt_token_ids.clone();
         let mut grpc_request =
             tonic::Request::new(convert::to_grpc_request(rpc_request_id, request)?);
         if let Some(rank) = data_parallel_rank {
@@ -195,7 +196,12 @@ impl Llm for GrpcLlm {
             .max_decoding_message_size(MAX_RESPONSE_MESSAGE_BYTES);
         let response = client.generate_stream(grpc_request).await.map_err(status_to_llm_error)?;
         Ok(vec![
-            generate_outputs_from_proto(external_request_id, response.into_inner()).boxed(),
+            generate_outputs_from_proto(
+                external_request_id,
+                prompt_token_ids,
+                response.into_inner(),
+            )
+            .boxed(),
         ])
     }
 
@@ -243,6 +249,7 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<()> {
 #[try_stream]
 async fn generate_outputs_from_proto(
     request_id: String,
+    prompt_token_ids: Vec<u32>,
     frames: impl Stream<Item = std::result::Result<pb::GenerateResponse, Status>> + Send,
     mut y: TryYielder<GenerateOutput, Error>,
 ) -> Result<()> {
@@ -254,16 +261,27 @@ async fn generate_outputs_from_proto(
             && frame.outputs.is_none();
         std::future::ready(!progress_only)
     });
-    futures::pin_mut!(frames);
-    let first = frames
-        .try_next()
-        .await
-        .map_err(status_to_llm_error)?
-        .ok_or_else(|| remote_error("missing prompt frame"))?;
-    let prompt = first.prompt_info.ok_or_else(|| remote_error("missing prompt info"))?;
-    if first.outputs.is_some() || prompt.token_ids.len() != prompt.num_prompt_tokens as usize {
-        return Err(remote_error("invalid prompt frame"));
-    }
+    let mut frames = std::pin::pin!(frames.peekable());
+    // A zero-token engine failure can precede the prompt. Keep the status
+    // for the normal finish path and recover the prompt from the request.
+    let prompt = if matches!(frames.as_mut().peek().await, Some(Err(_))) {
+        pb::PromptInfo {
+            token_ids: prompt_token_ids,
+            ..Default::default()
+        }
+    } else {
+        drop(prompt_token_ids);
+        let first = frames
+            .try_next()
+            .await
+            .map_err(status_to_llm_error)?
+            .ok_or_else(|| remote_error("missing prompt frame"))?;
+        let prompt = first.prompt_info.ok_or_else(|| remote_error("missing prompt info"))?;
+        if first.outputs.is_some() || prompt.token_ids.len() != prompt.num_prompt_tokens as usize {
+            return Err(remote_error("invalid prompt frame"));
+        }
+        prompt
+    };
     // Every output repeats the prompt frame's counts, which consumers merge by
     // keeping the largest, so one that stops reading early (e.g. on a
     // stop-string match) still gets them. Workers without these counts report
@@ -585,7 +603,7 @@ mod tests {
     #[tokio::test]
     async fn terminal_count_must_match_streamed_tokens() {
         let frames = futures::stream::iter(terminal_frames(2));
-        let mut decoded = generate_outputs_from_proto("test".into(), frames).boxed();
+        let mut decoded = generate_outputs_from_proto("test".into(), vec![], frames).boxed();
         assert_matches!(
             decoded.next().await,
             Some(Err(Error::Remote { message })) if message.contains("token count")
@@ -595,7 +613,7 @@ mod tests {
     #[test]
     fn dropping_unpolled_output_releases_worker_stream() {
         let (worker, frames) = futures::channel::mpsc::unbounded();
-        let output = generate_outputs_from_proto("test".into(), frames);
+        let output = generate_outputs_from_proto("test".into(), vec![], frames);
         assert!(!worker.is_closed());
         drop(output);
         assert!(worker.is_closed());
@@ -621,7 +639,7 @@ mod tests {
             })
         };
         let frames = futures::stream::iter([progress(8), prompt, progress(0), delta, terminal]);
-        let mut output = generate_outputs_from_proto("test".into(), frames).boxed();
+        let mut output = generate_outputs_from_proto("test".into(), vec![], frames).boxed();
         let first = output.try_next().await.unwrap().unwrap();
         assert!(first.prompt_info.is_some());
         let last = output.try_next().await.unwrap().unwrap();
@@ -647,7 +665,7 @@ mod tests {
             ..Default::default()
         });
         let frames = futures::stream::iter([Ok(prompt), delta]);
-        let mut output = generate_outputs_from_proto("test".into(), frames).boxed();
+        let mut output = generate_outputs_from_proto("test".into(), vec![], frames).boxed();
         let first = output.try_next().await.unwrap().unwrap();
         assert_eq!(
             first.prompt_cache_usage,
@@ -667,7 +685,9 @@ mod tests {
         let finish = terminal.outputs.as_mut().and_then(|out| out.finish_info.as_mut());
         finish.unwrap().num_cached_tokens = Some(3);
         let frames = futures::stream::iter([prompt, Ok(terminal)]);
-        let output = generate_outputs_from_proto("test".into(), frames).collect_output().await;
+        let output = generate_outputs_from_proto("test".into(), vec![], frames)
+            .collect_output()
+            .await;
         assert_eq!(
             output.unwrap().usage.prompt_cache_usage,
             PromptCacheUsage {
@@ -684,7 +704,7 @@ mod tests {
                 .into_iter()
                 .chain([Err(Status::unavailable("worker stopped"))]),
         );
-        let mut decoded = generate_outputs_from_proto("test".into(), frames).boxed();
+        let mut decoded = generate_outputs_from_proto("test".into(), vec![], frames).boxed();
         let error = decoded
             .next()
             .await

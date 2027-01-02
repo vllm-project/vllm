@@ -206,7 +206,7 @@ impl EncodeCollector {
         if let Some(request_metrics) = self.request_metrics.take()
             && let Some(finish_reason) = finish_reason
         {
-            request_metrics.record_finished(received_at, finish_reason);
+            request_metrics.record_finished(received_at, &finish_reason);
         }
     }
 
@@ -252,27 +252,17 @@ impl EncodeCollector {
                     });
                 }
 
-                // An engine error means the request was rejected before it
-                // ran, which leaves no request metrics, as in Python.
-                if output.error.is_some() {
-                    self.settle_metrics(received_at, None);
-                    return Err(Error::EngineRequestFailed {
-                        request_id,
-                        error: output.error,
-                    });
-                }
-                let Some(finish_reason) =
-                    finish_reason_from_engine(output.finish_reason, output.stop_reason, None)
-                else {
+                let Some(finish_reason) = finish_reason_from_engine(
+                    output.finish_reason,
+                    output.stop_reason,
+                    output.error,
+                ) else {
                     continue;
                 };
-                // An engine-internal failure, without details.
-                if let FinishReason::Error(_) = finish_reason {
-                    self.settle_metrics(received_at, Some(finish_reason));
-                    return Err(Error::EngineRequestFailed {
-                        request_id,
-                        error: None,
-                    });
+                if let FinishReason::Error(error) = finish_reason {
+                    // The metrics tracker distinguishes cache failures from rejections.
+                    self.settle_metrics(received_at, Some(FinishReason::Error(error.clone())));
+                    return Err(Error::EngineRequestFailed { request_id, error });
                 }
                 let decoded = match pooling_output.take() {
                     Some(tensor) => PoolingOutput::try_from(*tensor),

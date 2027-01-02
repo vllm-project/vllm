@@ -5601,6 +5601,7 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tonic-health",
+ "tonic-types",
  "tower",
  "tower-http",
  "tracing",

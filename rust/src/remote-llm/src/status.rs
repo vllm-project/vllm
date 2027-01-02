@@ -12,6 +12,7 @@
 //!   one.
 //! - `metadata`: `source` is `engine`, and `code` is the engine's error code,
 //!   such as `engine_paused`, absent when the engine gave no detail.
+//!   Cache failures carry a JSON array of `reasons` when available.
 
 use std::collections::HashMap;
 
@@ -27,6 +28,7 @@ const DOMAIN: &str = "vllm.ai";
 const SOURCE_KEY: &str = "source";
 const ENGINE_SOURCE: &str = "engine";
 const CODE_KEY: &str = "code";
+const REASONS_KEY: &str = "reasons";
 
 /// The status with which a worker ends a request that its engine failed.
 pub fn engine_error_to_status(error: Option<&RequestError>) -> Status {
@@ -38,6 +40,15 @@ pub fn engine_error_to_status(error: Option<&RequestError>) -> Status {
     };
     let mut metadata = HashMap::from([(SOURCE_KEY.to_owned(), ENGINE_SOURCE.to_owned())]);
     metadata.extend(error.map(|error| (CODE_KEY.to_owned(), error.code.clone())));
+    if let Some(error) = error
+        && error.code == RequestError::CACHE_LOAD_FAILED
+        && !error.reasons.is_empty()
+    {
+        metadata.insert(
+            REASONS_KEY.to_owned(),
+            serde_json::to_string(&error.reasons).unwrap(),
+        );
+    }
     let reason = error.map_or("engine_error", |error| &error.code).to_ascii_uppercase();
     let details = ErrorDetails::with_error_info(reason, DOMAIN, metadata);
     Status::with_error_details(grpc_code, message, details)
@@ -53,7 +64,16 @@ pub(crate) fn engine_error_from_status(status: &Status) -> Option<FinishReason> 
         return None;
     }
     let error = info.metadata.remove(CODE_KEY).map(|code| {
+        let reasons = if code == RequestError::CACHE_LOAD_FAILED {
+            info.metadata
+                .get(REASONS_KEY)
+                .and_then(|value| serde_json::from_str(value).ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         Box::new(RequestError {
+            reasons,
             code,
             message: status.message().to_owned(),
             retryable: status.code() == Code::Unavailable,
@@ -114,6 +134,7 @@ mod tests {
                 code: code.to_owned(),
                 message: "message".to_owned(),
                 retryable,
+                reasons: vec![],
             })
         };
         for error in [
@@ -136,6 +157,27 @@ mod tests {
             Status::unavailable("connection reset"),
         ] {
             assert_eq!(engine_error_from_status(&status), None);
+        }
+    }
+
+    #[test]
+    fn only_cache_failures_with_reasons_send_reasons() {
+        for (code, reasons) in [
+            (
+                RequestError::VALIDATION_ERROR,
+                vec!["KV_LOAD_FAILED".into()],
+            ),
+            (RequestError::CACHE_LOAD_FAILED, vec![]),
+        ] {
+            let error = RequestError {
+                code: code.into(),
+                message: "request failed".into(),
+                retryable: false,
+                reasons,
+            };
+            let status = engine_error_to_status(Some(&error));
+            let info = status.get_details_error_info().unwrap();
+            assert!(!info.metadata.contains_key(REASONS_KEY));
         }
     }
 

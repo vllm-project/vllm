@@ -114,6 +114,7 @@ class RequestError:
     code: str
     message: str
     retryable: bool = False
+    reasons: tuple[str, ...] = ()
 
 
 class EngineCoreOutput(
@@ -301,7 +302,12 @@ outputs = EngineCoreOutputs(
             request_id="req-1",
             new_token_ids=[7, 8],
             finish_reason=FinishReason.ERROR,
-            error=RequestError("engine_paused", "Generation is paused.", True),
+            error=RequestError(
+                "cache_load_failed",
+                "Cache dependencies unavailable.",
+                True,
+                ("EC_LOAD_FAILED", "KV_LOAD_FAILED"),
+            ),
             spec_decode_stats=(3, True, [(3, 1, 2)]),
             watermarking=True,
             aux_objects=[("job/@none/ab", 0, 16)],

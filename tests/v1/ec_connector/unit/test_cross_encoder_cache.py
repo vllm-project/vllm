@@ -1054,7 +1054,7 @@ def test_core_scheduler_loads_only_this_steps_images(monkeypatch):
         )
         scheduler.add_request(conflicting)
         blocked = scheduler.schedule()
-        assert conflicting.request_id in scheduler.encoder_cache_mismatch_reqs
+        assert conflicting.request_id in scheduler.pending_cache_error_reasons
         assert isinstance(blocked.ec_connector_metadata, ECMooncakeConnectorMetadata)
         assert not blocked.ec_connector_metadata.store_loads
         assert manager.get_cached_num_encoder_embeds(request, 0) is None

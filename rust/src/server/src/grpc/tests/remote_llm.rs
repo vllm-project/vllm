@@ -1236,6 +1236,7 @@ async fn remote_llm_engine_errors_match_local() {
             code: code.to_string(),
             message: format!("{code} message"),
             retryable,
+            reasons: vec![],
         })
     };
     let errors = [
@@ -1243,6 +1244,12 @@ async fn remote_llm_engine_errors_match_local() {
         error(RequestError::VALIDATION_ERROR, false),
         error("engine_paused", true),
         error("engine_bug", false),
+        Some(RequestError {
+            code: RequestError::CACHE_LOAD_FAILED.into(),
+            message: "Cache dependency failed: KV_LOAD_FAILED".into(),
+            retryable: true,
+            reasons: vec!["KV_LOAD_FAILED".into()],
+        }),
     ];
     let chat = |stream| json!({"model": "test-model", "messages": chat_messages(), "max_tokens": 8, "stream": stream});
     let requests = [
@@ -1304,6 +1311,10 @@ async fn remote_llm_engine_errors_match_local() {
           /v1/chat/completions: 500 {"message":"Internal server error","type":"InternalServerError","param":null,"code":500} total_tokens=null
           /v1/chat/completions: 200 {"message":"Internal server error","type":"InternalServerError","param":null,"code":500} total_tokens=null
           /v1/responses: 200 {"code":"server_error","message":"The model failed to generate a response."} total_tokens=5
+        cache_load_failed, after a token: false
+          /v1/chat/completions: 500 {"message":"Internal server error","type":"InternalServerError","param":null,"code":500} total_tokens=null
+          /v1/chat/completions: 200 {"message":"Internal server error","type":"InternalServerError","param":null,"code":500} total_tokens=null
+          /v1/responses: 200 {"code":"server_error","message":"The model failed to generate a response."} total_tokens=5
         none, after a token: true
           /v1/chat/completions: 500 {"message":"Internal server error","type":"InternalServerError","param":null,"code":500} total_tokens=null
           /v1/chat/completions: 200 {"message":"Internal server error","type":"InternalServerError","param":null,"code":500} total_tokens=null
@@ -1317,6 +1328,10 @@ async fn remote_llm_engine_errors_match_local() {
           /v1/chat/completions: 200 {"message":"engine_paused message","type":"ServiceUnavailableError","param":null,"code":503} total_tokens=null
           /v1/responses: 200 {"code":"server_error","message":"The model failed to generate a response."} total_tokens=6
         engine_bug, after a token: true
+          /v1/chat/completions: 500 {"message":"Internal server error","type":"InternalServerError","param":null,"code":500} total_tokens=null
+          /v1/chat/completions: 200 {"message":"Internal server error","type":"InternalServerError","param":null,"code":500} total_tokens=null
+          /v1/responses: 200 {"code":"server_error","message":"The model failed to generate a response."} total_tokens=6
+        cache_load_failed, after a token: true
           /v1/chat/completions: 500 {"message":"Internal server error","type":"InternalServerError","param":null,"code":500} total_tokens=null
           /v1/chat/completions: 200 {"message":"Internal server error","type":"InternalServerError","param":null,"code":500} total_tokens=null
           /v1/responses: 200 {"code":"server_error","message":"The model failed to generate a response."} total_tokens=6"#]].assert_eq(&lines.join("\n"));
