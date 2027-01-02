@@ -147,3 +147,18 @@ def test_store_matches_reference(dtype, head_dim, num_kv_heads, num_tokens):
             f"got:      {v_scale_bytes[ti].cpu().numpy().tolist()}\n"
             f"expected: {ref_v.scale_bytes[ti].cpu().numpy().tolist()}"
         )
+
+
+def test_store_strided_inputs():
+    device = torch.device("cuda")
+    qkv = torch.randn(64, 6, 128, device=device, dtype=torch.bfloat16)
+    key = qkv[:, 2:4, :]
+    value = torch.randn(64, 2, 256, device=device, dtype=key.dtype)[:, :, 1::2]
+    slots = torch.randperm(64, device=device)
+    slots[::7] = -1
+    cache = _make_cache(2, 32, 2, 128, device)
+    expected = cache.clone()
+
+    ultraquant_store(key.contiguous(), value.contiguous(), expected, slots)
+    ultraquant_store(key, value, cache, slots)
+    assert torch.equal(cache, expected)
