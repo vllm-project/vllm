@@ -1018,22 +1018,21 @@ class DelegatingParser(Parser):
     def _flush_engine_parsers(
         self, delta_message: DeltaMessage | None
     ) -> DeltaMessage | None:
-        """Flush buffered state from engine-based parsers at stream end."""
+        """Flush buffered state from parsers at stream end."""
         reasoning_ended = self._stream_state.reasoning_ended
         for parser in (self._reasoning_parser, self._tool_parser):
-            if not getattr(parser, "engine_based_streaming", False):
+            if parser is None:
                 continue
-            # When reasoning has ended and we transitioned to the tool
-            # phase, the reasoning parser's engine may still have buffered
-            # characters from tool-call markup it saw with
-            # skip_tool_parsing=True.  Flushing that would leak spurious
-            # content (e.g. a stray '"'), so skip it.
-            if (
-                parser is self._reasoning_parser
-                and reasoning_ended
-                and not self._reasoning_engine_streams_all
-            ):
-                continue
+            if parser is self._reasoning_parser:
+                if not getattr(parser, "engine_based_streaming", False):
+                    continue
+                # When reasoning has ended and we transitioned to the tool
+                # phase, the reasoning parser's engine may still have buffered
+                # characters from tool-call markup it saw with
+                # skip_tool_parsing=True.  Flushing that would leak spurious
+                # content (e.g. a stray '"'), so skip it.
+                if reasoning_ended and not self._reasoning_engine_streams_all:
+                    continue
             finish = getattr(parser, "finish_streaming", None)
             if finish is None:
                 continue
