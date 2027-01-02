@@ -1746,6 +1746,8 @@ class Qwen3VLForConditionalGeneration(
     SupportsEagle3,
     SupportsMultiModalPruning,
 ):
+    supports_linear_text_mrope = True
+
     packed_modules_mapping: dict[str, list[str]] = {
         "qkv_proj": [
             "q_proj",

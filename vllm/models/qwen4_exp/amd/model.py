@@ -737,6 +737,8 @@ class Qwen4ExpForCausalLM(
     IsHybrid,
     SupportsReplaySSM,
 ):
+    supports_linear_text_mrope = True
+
     # Maps PEFT lm_head LoRA targets onto vLLM embedding wrappers.
     embedding_modules = {
         "embed_tokens": "input_embeddings",

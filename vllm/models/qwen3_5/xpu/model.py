@@ -587,6 +587,8 @@ class Qwen3_5ForCausalLMBase(
     SupportsMRoPE,
     SupportsPP,
 ):
+    supports_linear_text_mrope = True
+
     def process_weights_after_loading(self) -> None:
         initialize_specialized_decode(self)
 

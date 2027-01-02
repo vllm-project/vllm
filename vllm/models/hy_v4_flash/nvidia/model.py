@@ -242,6 +242,7 @@ class HYV4FlashModel(HYV4FlashModelMixin, HYV4Model):
 
 
 class HYV4FlashForCausalLM(HYV4FlashForCausalLMMixin, HYV4ForCausalLM, SupportsMRoPE):
+    supports_linear_text_mrope = True
     model: HYV4FlashModel
     model_cls = HYV4FlashModel
     supports_lora = False  # type: ignore[assignment]

@@ -74,6 +74,7 @@ class HYV4VLForConditionalGeneration(
 
     supports_mm_device_do_normalize = True
     supports_encoder_tp_data = True
+    supports_linear_text_mrope = True
     language_model_architecture = "HYV4ForCausalLM"
 
     packed_modules_mapping = {

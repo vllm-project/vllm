@@ -558,6 +558,8 @@ class Qwen3_5ForCausalLMBase(
     SupportsPP,
     SupportsReplaySSM,
 ):
+    supports_linear_text_mrope = True
+
     packed_modules_mapping = {
         "qkv_proj": [
             "q_proj",
