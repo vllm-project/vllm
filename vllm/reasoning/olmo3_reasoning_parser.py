@@ -3,6 +3,7 @@
 
 import dataclasses as dt
 import enum
+import functools
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
@@ -10,7 +11,7 @@ import regex as re
 
 from vllm.entrypoints.generate.base.protocol import DeltaMessage
 from vllm.reasoning import ReasoningParser
-from vllm.v1.token_buffer import rfind_token_sequences
+from vllm.v1.token_buffer import rfind_tokens
 
 if TYPE_CHECKING:
     from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
@@ -21,6 +22,25 @@ if TYPE_CHECKING:
 class Olmo3ReasoningState(enum.Enum):
     REASONING = 1
     CONTENT = 2
+
+
+@functools.lru_cache(maxsize=8)
+def _think_end_token_ids(
+    tokenizer: "TokenizerLike",
+) -> tuple[int, frozenset[int], frozenset[int]]:
+    """Token ids that can make up </think>.
+
+    The pre-tokenizer splits </think> into "</", "think" and ">", but BPE merges
+    the outer pieces with their neighbours: "</" with what precedes it (".</",
+    "Ġ</") and ">" with what follows it (">ĊĊ", "><"). Returns the id of "think"
+    and the ids of every token ending in "</" and starting with ">".
+    """
+    vocab = tokenizer.get_vocab()
+    return (
+        vocab["think"],
+        frozenset(i for token, i in vocab.items() if token.endswith("</")),
+        frozenset(i for token, i in vocab.items() if token.startswith(">")),
+    )
 
 
 @dt.dataclass(frozen=True, slots=True)
@@ -216,10 +236,6 @@ class Olmo3ReasoningParser(ReasoningParser):
 
     think_start: str = r"<think>"
     think_end: str = r"</think>"
-    # </think> is split in 3 by the pre-tokenizer, first split can be tokenized
-    # with an optional leading space, so there are 2 possible tokenizations
-    think_end_first_split: list[str] = [r"Ġ</", r"</"]
-    think_end_rest_split: list[str] = [r"think", r">"]
     # notice that the first think is optional; this allows template to
     # work in cases when we hardcode a <think> at the beginning of the
     # reasoning template.
@@ -234,12 +250,9 @@ class Olmo3ReasoningParser(ReasoningParser):
         self.buffer = Olmo3ReasoningBuffer(
             think_start=self.think_start, think_end=self.think_end
         )
-        self.think_end_first_token_ids: list[int] = [
-            self.vocab[token] for token in self.think_end_first_split
-        ]
-        self.think_end_rest_token_ids: list[int] = [
-            self.vocab[token] for token in self.think_end_rest_split
-        ]
+        self.think_token_id, self.think_end_open_ids, self.think_end_close_ids = (
+            _think_end_token_ids(tokenizer)
+        )
 
     @property
     def reasoning_start_str(self) -> str:
@@ -250,9 +263,15 @@ class Olmo3ReasoningParser(ReasoningParser):
         return self.think_end
 
     def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
-        rest_ids = self.think_end_rest_token_ids
-        markers = [(first, *rest_ids) for first in self.think_end_first_token_ids]
-        return rfind_token_sequences(input_ids, markers)[0] >= 0
+        think, stop = {self.think_token_id}, len(input_ids) - 1
+        while (i := rfind_tokens(input_ids, think, 1, stop)) >= 0:
+            if (
+                input_ids[i - 1] in self.think_end_open_ids
+                and input_ids[i + 1] in self.think_end_close_ids
+            ):
+                return True
+            stop = i
+        return False
 
     def extract_content_ids(self, input_ids: list[int]) -> list[int]:
         # for Olmo 3 streaming reason parsing, the stream parse
