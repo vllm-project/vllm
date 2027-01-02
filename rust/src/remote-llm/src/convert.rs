@@ -7,9 +7,10 @@ use std::num::NonZeroU32;
 
 use serde_json::Value;
 use uuid::Uuid;
+use vllm_engine_core_client::protocol::multimodal::MmModality;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputConstraint;
 use vllm_llm::{
-    EncodedImage, Error as LlmError, GenerateRequest, Logprobs, MmInputs, PositionLogprobs,
+    EncodedMedia, Error as LlmError, GenerateRequest, Logprobs, MmInputs, PositionLogprobs,
     TokenLogprob,
 };
 use vllm_proto as pb;
@@ -40,7 +41,7 @@ pub(crate) fn to_grpc_request(
     let logprob_token_ids = sampling_params.logprob_token_ids.filter(|ids| !ids.is_empty());
     let media = match request.mm_inputs {
         None => Vec::new(),
-        Some(MmInputs::Images(images)) => images.into_iter().map(image_to_proto).collect(),
+        Some(MmInputs::Encoded(media)) => media.into_iter().map(media_to_proto).collect(),
         Some(MmInputs::Features(_)) => {
             return Err(LlmError::Unsupported {
                 field: "preprocessed multimodal features",
@@ -204,17 +205,22 @@ pub(crate) fn logprobs_from_proto(
     Ok(Some(Logprobs { positions }))
 }
 
-fn image_to_proto(image: EncodedImage) -> pb::MediaItem {
+fn media_to_proto(item: EncodedMedia) -> pb::MediaItem {
+    let modality = match item.modality {
+        MmModality::Image => pb::Modality::Image,
+        MmModality::Video => pb::Modality::Video,
+        MmModality::Audio => pb::Modality::Audio,
+    };
     // An empty wire uuid is no uuid.
-    let uuid = image.uuid.unwrap_or_default();
+    let uuid = item.uuid.unwrap_or_default();
     pb::MediaItem {
-        modality: pb::Modality::Image as i32,
+        modality: modality as i32,
         source: Some(pb::media_item::Source::Expanded(pb::ExpandedMedia {
-            source: Some(pb::expanded_media::Source::RawBytes(image.bytes.into())),
-            offset: image.offset as u64,
-            length: image.length as u64,
+            source: Some(pb::expanded_media::Source::RawBytes(item.bytes.into())),
+            offset: item.offset as u64,
+            length: item.length as u64,
             // The worker takes one key per item.
-            mm_hash: uuid.is_empty().then_some(image.mm_hash),
+            mm_hash: uuid.is_empty().then_some(item.mm_hash),
         })),
         uuid,
         ..Default::default()
@@ -403,10 +409,11 @@ mod tests {
     }
 
     #[test]
-    fn encoded_image_carries_one_key() {
-        let encode = |uuid: Option<&str>| {
+    fn encoded_media_carries_its_modality_and_one_key() {
+        let encode = |modality, uuid: Option<&str>| {
             let request = GenerateRequest {
-                mm_inputs: Some(MmInputs::Images(vec![EncodedImage {
+                mm_inputs: Some(MmInputs::Encoded(vec![EncodedMedia {
+                    modality,
                     bytes: vec![0xff, 0xd8].into(),
                     uuid: uuid.map(str::to_owned),
                     mm_hash: "content:abc123".to_owned(),
@@ -417,9 +424,9 @@ mod tests {
             };
             to_grpc_request(Uuid::nil(), request).expect("encode request").media
         };
-        let expected = |uuid: &str, mm_hash: Option<&str>| {
+        let expected = |modality: pb::Modality, uuid: &str, mm_hash: Option<&str>| {
             vec![pb::MediaItem {
-                modality: pb::Modality::Image as i32,
+                modality: modality as i32,
                 source: Some(pb::media_item::Source::Expanded(pb::ExpandedMedia {
                     source: Some(pb::expanded_media::Source::RawBytes(vec![0xff, 0xd8])),
                     offset: 2,
@@ -431,8 +438,18 @@ mod tests {
             }]
         };
 
-        assert_eq!(encode(None), expected("", Some("content:abc123")));
-        assert_eq!(encode(Some("")), expected("", Some("content:abc123")));
-        assert_eq!(encode(Some("caller-id")), expected("caller-id", None));
+        for (modality, on_wire) in [
+            (MmModality::Image, pb::Modality::Image),
+            (MmModality::Video, pb::Modality::Video),
+            (MmModality::Audio, pb::Modality::Audio),
+        ] {
+            let by_hash = expected(on_wire, "", Some("content:abc123"));
+            assert_eq!(encode(modality, None), by_hash);
+            assert_eq!(encode(modality, Some("")), by_hash);
+            assert_eq!(
+                encode(modality, Some("caller-id")),
+                expected(on_wire, "caller-id", None)
+            );
+        }
     }
 }

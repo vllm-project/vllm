@@ -5,7 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 asynk-strim-attr.workspace = true
+bytes.workspace = true
 chrono.workspace = true
 easy-ext.workspace = true
 fs-err.workspace = true
@@ -46,7 +48,6 @@ xgrammar-structural-tag.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
-bytes.workspace = true
 clap.workspace = true
 expect-test.workspace = true
 paste.workspace = true

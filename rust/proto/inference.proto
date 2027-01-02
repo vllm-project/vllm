@@ -391,7 +391,7 @@ enum Modality {
 }
 
 // Raw media whose prompt tokens the caller has already expanded: token_ids
-// [offset, offset + length) are this item's span. Image media only.
+// [offset, offset + length) are this item's span.
 // The worker preprocesses the media itself and rejects the request with
 // INVALID_ARGUMENT unless the span's length and prompt tokens match what it
 // would have expanded the item to. Which of the span's tokens receive a
@@ -415,9 +415,9 @@ message ExpandedMedia {
   // INVALID_ARGUMENT when the two differ. Not valid with `MediaItem.uuid`,
   // which keys the item instead of its bytes.
   //
-  // For the item's encoded image bytes B (`raw_bytes`, the decoded `data_uri`
+  // For the item's encoded bytes B (`raw_bytes`, the decoded `data_uri`
   // payload, or the body fetched from `url`), with hex() the lowercase hex
-  // string of a BLAKE3-256 digest:
+  // string of a BLAKE3-256 digest, the hash of an image is:
   //   base    = hex(BLAKE3(B))
   //   mm_hash = "content:" + hex(BLAKE3("smg.media.params.v1"
   //             || u64_le(len(base)) || base || policy))
@@ -426,6 +426,13 @@ message ExpandedMedia {
   // (Kimi-K3), whose policy "keep_alpha" leaves mm_hash = "content:" + base.
   // `llm_multimodal::hasher::hash_image_with_transparency(B, None, policy)`
   // computes the digest after "content:".
+  //
+  // The hash of an audio item is:
+  //   mm_hash = "content:" + hex(BLAKE3("smg.media.params.v1"
+  //             || u64_le(len(B)) || B || "audio"))
+  // The hash of a video also covers how the served model samples frames:
+  // `llm_multimodal::hasher::hash_video_with_sampling(B, sample_fps, None,
+  // sampling)` computes the digest after "content:".
   optional string mm_hash = 6;
 }
 

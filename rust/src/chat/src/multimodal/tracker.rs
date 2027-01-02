@@ -12,13 +12,15 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use llm_multimodal::{
     AudioSource, FetchSourceKind, FrameSampling, ImageDetail, ImageFetchConfig, ImageSource,
     MediaConnector, MediaConnectorError, MediaContentPart, MediaSource, Modality, MultiModalError,
     RawMedia, TransparencyPolicy, VideoFetchConfig, VideoSource,
 };
 
-use crate::error::{Result, bail_mm_uuid_reference};
+use super::{MmModality, media_part_limit_modality};
+use crate::error::{Result, bail_mm_uuid_reference, multimodal};
 
 // The MiniMax-M3 media extension bounds `llm-multimodal` enforces.
 /// Multiple of a requested image `max_long_side_pixel`.
@@ -43,6 +45,13 @@ pub(super) enum RawMediaInput<S, Cfg = ()> {
 }
 
 impl<S, Cfg> RawMediaInput<S, Cfg> {
+    fn into_fetched_bytes(self) -> Option<Bytes> {
+        match self {
+            Self::Fetched(raw, _) => Some(raw.bytes),
+            Self::Deferred { .. } => None,
+        }
+    }
+
     pub(super) async fn resolve_bytes<Fut>(
         self,
         modality: Modality,
@@ -157,6 +166,41 @@ impl AsyncMultiModalTracker {
             videos,
             audios,
         })
+    }
+
+    /// Fetch media as encoded bytes in request order, without deriving their
+    /// cache keys, for a caller that has no cache.
+    pub(super) async fn fetch_encoded(self, parts: Vec<MediaContentPart>) -> Result<Vec<Bytes>> {
+        let modalities: Vec<_> = parts.iter().filter_map(media_part_limit_modality).collect();
+        let (images, videos, audios) = self.plan_parts(parts, |_, _| false)?;
+        let (images, videos, audios) = tokio::try_join!(
+            fetch_plans(
+                images,
+                |s| self.connector.fetch_image_bytes(s),
+                |_, _| String::new()
+            ),
+            fetch_plans(
+                videos,
+                |s| self.connector.fetch_video_bytes(s),
+                |_, _| String::new()
+            ),
+            fetch_plans(
+                audios,
+                |s| self.connector.fetch_audio_bytes(s),
+                |_, _| String::new()
+            ),
+        )?;
+        let mut images = images.into_iter().map(|(input, _)| input.into_fetched_bytes());
+        let mut videos = videos.into_iter().map(|(input, _)| input.into_fetched_bytes());
+        let mut audios = audios.into_iter().map(|(input, _)| input.into_fetched_bytes());
+        let in_order = modalities.into_iter().map(|modality| match modality {
+            MmModality::Image => images.next(),
+            MmModality::Video => videos.next(),
+            MmModality::Audio => audios.next(),
+        });
+        in_order
+            .map(|bytes| bytes.flatten().ok_or_else(|| multimodal!("a media item was not fetched")))
+            .collect()
     }
 
     /// Fetch images without deriving their cache keys, for a caller that has

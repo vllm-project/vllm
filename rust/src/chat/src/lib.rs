@@ -86,9 +86,8 @@ use vllm_text::{Prompt, TextLlm, TextRequest, TextRequestProcessor};
 /// Chat request preparation shared by inference and render-only frontends.
 pub struct ChatRequestProcessor {
     backend: DynChatBackend,
-    /// The form media is prepared in. As [`MmInputFormat::Images`], a chat
-    /// request's images are left encoded for a remote worker, and other media
-    /// is rejected.
+    /// The form media is prepared in. As [`MmInputFormat::Encoded`], a chat
+    /// request's media is left encoded for a remote worker.
     mm_input_format: MmInputFormat,
     /// Effective runtime context length. Absent for render-only frontends
     /// without a configured `--max-model-len`.
@@ -203,7 +202,7 @@ impl ChatRequestProcessor {
         multimodal::finalize_rendered_prompt(
             request,
             rendered,
-            self.backend.multimodal_model_info(),
+            self.backend.mm_support(),
             self.mm_input_format,
             self.max_model_len,
             mm_cache,
@@ -221,12 +220,9 @@ impl ChatRequestProcessor {
         if media.is_empty() {
             return Ok(None);
         }
-        let info = self
-            .backend
-            .multimodal_model_info()
-            .ok_or(Error::UnsupportedMultimodalRenderer)?;
+        let support = self.backend.mm_support().ok_or(Error::UnsupportedMultimodalRenderer)?;
         let multimodal::MultimodalInput { preprocessed, raw } = media;
-        let mut features = info.prepare_preprocessed(preprocessed, token_ids.len())?;
+        let mut features = support.prepare_preprocessed(preprocessed, token_ids.len())?;
         if !raw.is_empty() {
             let MmInputFormat::Features { dtype } = self.mm_input_format else {
                 return Err(Error::UnsupportedMultimodalRenderer);
@@ -234,26 +230,28 @@ impl ChatRequestProcessor {
             let _permit = self.acquire_media_permit().await;
             match raw {
                 multimodal::RawMedia::Unexpanded(parts) => {
-                    info.append_multimodal(
-                        &mut features,
-                        parts,
-                        token_ids,
-                        dtype,
-                        self.max_model_len,
-                        mm_cache,
-                    )
-                    .await?;
+                    support
+                        .append_unexpanded(
+                            &mut features,
+                            parts,
+                            token_ids,
+                            dtype,
+                            self.max_model_len,
+                            mm_cache,
+                        )
+                        .await?;
                 }
                 multimodal::RawMedia::AtPlaceholders(items) => {
-                    info.append_raw_at_placeholders(
-                        &mut features,
-                        items,
-                        token_ids,
-                        dtype,
-                        self.max_model_len,
-                        mm_cache,
-                    )
-                    .await?;
+                    support
+                        .append_at_placeholders(
+                            &mut features,
+                            items,
+                            token_ids,
+                            dtype,
+                            self.max_model_len,
+                            mm_cache,
+                        )
+                        .await?;
                 }
             }
         }
@@ -350,15 +348,15 @@ impl ChatRequestProcessor {
     ///
     /// It bypasses the shm multimodal processor cache, whose handles only the
     /// engine's workers can consume, so the media features carry their tensors.
-    /// Encoded images are not returned, so a processor that leaves images
-    /// encoded rejects media before fetching it.
+    /// Encoded media is not returned, so a processor that leaves media encoded
+    /// rejects it before fetching it.
     pub async fn prepare_for_render(
         &self,
         request: ChatRequest,
         n: NonZeroU32,
         text_processor: &TextRequestProcessor,
     ) -> Result<PreparedChatRequest> {
-        if matches!(self.mm_input_format, MmInputFormat::Images) && request.has_multimodal() {
+        if matches!(self.mm_input_format, MmInputFormat::Encoded) && request.has_multimodal() {
             return Err(Error::UnsupportedMultimodalRenderer);
         }
         self.prepare(request, n, text_processor, None).await
@@ -561,7 +559,7 @@ impl ChatLlm {
 
     /// Whether the loaded backend has a registered multimodal processor.
     pub fn supports_multimodal(&self) -> bool {
-        self.processor.backend.multimodal_model_info().is_some()
+        self.processor.backend.mm_support().is_some()
     }
 
     /// Prepare media for an already-tokenized request.

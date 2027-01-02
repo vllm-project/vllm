@@ -10,7 +10,7 @@ use uuid::Uuid;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::kv_hints::KvHintsEnvelope;
 use vllm_engine_core_client::protocol::lora::LoraRequest;
-use vllm_engine_core_client::protocol::multimodal::MmFeatures;
+use vllm_engine_core_client::protocol::multimodal::{MmFeatures, MmModality};
 use vllm_engine_core_client::protocol::request::{EngineCoreRequest, ReasoningParserKwargs};
 use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
 
@@ -80,8 +80,8 @@ pub enum MmInputFormat {
     /// [`MmInputs::Features`], whose tensors are encoded in the engine's
     /// effective model dtype.
     Features { dtype: ModelDtype },
-    /// [`MmInputs::Images`].
-    Images,
+    /// [`MmInputs::Encoded`].
+    Encoded,
 }
 
 #[cfg(any(test, feature = "test-util"))]
@@ -100,16 +100,17 @@ impl MmInputFormat {
 pub enum MmInputs {
     /// Preprocessed features, for an engine this process talks to.
     Features(MmFeatures),
-    /// Encoded images, for a remote worker that preprocesses them itself.
-    Images(Vec<EncodedImage>),
+    /// Encoded media, for a remote worker that preprocesses them itself.
+    Encoded(Vec<EncodedMedia>),
 }
 
-/// An encoded image whose placeholder takes up `[offset, offset + length)` of
-/// the prompt.
+/// An encoded media item whose placeholder takes up `[offset, offset + length)`
+/// of the prompt.
 #[derive(Debug, Clone, PartialEq)]
-pub struct EncodedImage {
+pub struct EncodedMedia {
+    pub modality: MmModality,
     pub bytes: Bytes,
-    /// The caller's own key for the image, which replaces `mm_hash`.
+    /// The caller's own key for the item, which replaces `mm_hash`.
     pub uuid: Option<String>,
     /// The `content:` key the worker is to derive from `bytes`.
     pub mm_hash: String,
@@ -176,9 +177,9 @@ impl GenerateRequest {
         let mm_features = match mm_inputs {
             None => None,
             Some(MmInputs::Features(features)) => Some(features),
-            Some(MmInputs::Images(_)) => {
+            Some(MmInputs::Encoded(_)) => {
                 return Err(Error::Unsupported {
-                    field: "encoded images",
+                    field: "encoded media",
                 });
             }
         };
