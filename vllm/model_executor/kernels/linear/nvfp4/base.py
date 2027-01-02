@@ -36,6 +36,9 @@ class NvFp4LinearLayerConfig:
 
     act_dtype: torch.dtype | None = None
     activation_quant_key: QuantKey | None = kNvfp4Dynamic
+    partition_weight_shape: tuple[int, int] | None = None
+    """(in, out) features of this rank's weight shard, when the caller knows
+    them. Kernels with alignment requirements reject shapes they cannot run."""
 
 
 class NvFp4LinearKernel(LinearKernel[NvFp4LinearLayerConfig]):
