@@ -24,8 +24,36 @@ import vllm.envs as envs
 from tests.utils import multi_gpu_test
 from vllm import LLM, SamplingParams
 from vllm.inputs import TokensPrompt
+from vllm.model_executor.determinism.batch_invariant import mean_batch_invariant
 from vllm.platforms import current_platform
 from vllm.transformers_utils.config import get_config
+
+
+@skip_unsupported
+@pytest.mark.parametrize(
+    "values,dim,keepdim",
+    [
+        ([[1, 2], [3, 4]], None, False),
+        ([[1, 2], [3, 4]], None, True),
+        (3, [0], False),
+        (3, [-1], True),
+    ],
+)
+def test_batch_invariant_mean_dimensions(values, dim, keepdim):
+    x = torch.tensor(values, dtype=torch.bfloat16, device=current_platform.device_type)
+    expected = x.mean(dim=dim, keepdim=keepdim)
+    actual = mean_batch_invariant(x, dim, keepdim=keepdim)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@skip_unsupported
+@pytest.mark.parametrize(
+    "dim,error", [([2], IndexError), ([-3], IndexError), ([1, -1], RuntimeError)]
+)
+def test_batch_invariant_mean_invalid_dimensions(dim, error):
+    x = torch.ones(2, 3, device=current_platform.device_type)
+    with pytest.raises(error):
+        mean_batch_invariant(x, dim)
 
 
 @skip_unsupported
