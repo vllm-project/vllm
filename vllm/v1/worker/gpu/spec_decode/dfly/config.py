@@ -67,6 +67,8 @@ class DFlySpeculatorConfig(DraftModelSpeculatorConfig):
     def apply_options(cls, spec: "SpeculativeConfig") -> None:
         if spec.enable_adaptive_verification and not cls.supports_adaptive_verification:
             raise ValueError("DFly does not support adaptive verification")
+        if spec.rejection_sample_method is None:
+            spec.rejection_sample_method = "standard"
         if spec.rejection_sample_method not in ("standard", "synthetic"):
             raise ValueError("DFly requires standard or synthetic target verification")
 
