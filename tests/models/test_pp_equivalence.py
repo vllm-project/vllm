@@ -57,6 +57,7 @@ CASE_TIMEOUT_S = 900
 # architecture at PP=4, whose stages and cuts cover PP=2's.
 MINIMAL_PP_ARCH_LIST = [
     "Qwen3ForCausalLM",  # Dense
+    "Glm4MoeForCausalLM",  # Dense-only first stage
     "GptOssForCausalLM",  # MoE, sliding window, attention sinks
     "Gemma4ForCausalLM",  # Per-layer inputs, cross-layer KV sharing
     "Qwen3NextForCausalLM",  # Hybrid with linear attention
@@ -215,6 +216,9 @@ def _hf_overrides(hf_config, *, arch: str, info: _HfExamplesInfo, num_layers: in
         },
         num_hidden_layers=num_layers,
     )
+    if arch == "Glm4MoeForCausalLM":
+        # dummy_hf_overrides removes the dense prefix. Fill the first stage.
+        hf_config.first_k_dense_replace = 2
     if arch == "EkaV1ForCausalLM":
         # EKA-1 needs one hybrid_override_pattern slot per layer.
         pattern = hf_config.hybrid_override_pattern

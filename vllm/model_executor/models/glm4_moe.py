@@ -39,6 +39,7 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
 )
+from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import (
@@ -76,6 +77,8 @@ from .utils import (
     maybe_prefix,
     skip_spec_layers,
 )
+
+logger = init_logger(__name__)
 
 
 class Glm4MoeMLP(nn.Module):
@@ -509,7 +512,15 @@ class Glm4MixtureOfExperts(MixtureOfExperts):
 
     def extract_moe_parameters(self, example_moe: Glm4MoE | None) -> None:
         if example_moe is None:
-            raise RuntimeError("No Glm4MoE layer found in model.layers.")
+            self.num_moe_layers = 0
+            self.num_expert_groups = 0
+            self.num_logical_experts = 0
+            self.num_physical_experts = 0
+            self.num_local_physical_experts = 0
+            self.num_routed_experts = 0
+            self.num_shared_experts = 0
+            self.num_redundant_experts = 0
+            logger.warning("Glm4Moe: No Glm4MoE layer found in model.layers.")
         else:
             self.num_logical_experts = example_moe.n_logical_experts
             self.num_physical_experts = example_moe.n_physical_experts
