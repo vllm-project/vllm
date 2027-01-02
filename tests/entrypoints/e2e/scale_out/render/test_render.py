@@ -87,6 +87,56 @@ async def client(server):
         yield http_client
 
 
+@pytest.fixture(scope="module")
+def deepseek_policy_server(request):
+    args = ["--tokenizer-mode", request.param]
+    with RemoteLaunchRenderServer(MODEL_NAME, args) as remote_server:
+        yield remote_server
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deepseek_policy_server", "history"),
+    [
+        ("deepseek_v4", []),
+        (
+            "deepseek_v41",
+            [
+                {"role": "user", "content": "Say hello."},
+                {"role": "assistant", "content": "Hello!"},
+            ],
+        ),
+    ],
+    indirect=["deepseek_policy_server"],
+    ids=["v4-leading", "v41-mid-conversation"],
+)
+async def test_responses_render_keeps_developer_with_reasoning(
+    deepseek_policy_server, history
+):
+    """Thinking cleanup must preserve developer instructions before a user turn."""
+    token_ids = {}
+    async with httpx.AsyncClient(
+        base_url=deepseek_policy_server.url_for(""), timeout=30.0
+    ) as http_client:
+        for role in ("developer", "system"):
+            response = await http_client.post(
+                "/v1/responses/render",
+                json={
+                    "model": MODEL_NAME,
+                    "input": [
+                        *history,
+                        {"role": role, "content": "Answer with the code cobalt."},
+                        {"role": "user", "content": "OK."},
+                    ],
+                    "reasoning": {"effort": "high"},
+                },
+            )
+            assert response.status_code == 200, response.text
+            token_ids[role] = response.json()["token_ids"]
+
+    assert token_ids["developer"] == token_ids["system"]
+
+
 @pytest.mark.asyncio
 async def test_responses_render_basic(client):
     response = await client.post(
