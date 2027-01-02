@@ -28,6 +28,7 @@ from vllm.distributed.kv_transfer import (
     has_kv_transfer_group,
 )
 from vllm.logger import init_logger
+from vllm.model_executor.model_loader.reload.direct import reloads_directly
 from vllm.model_executor.model_loader.reload.layerwise import max_layer_reload_bytes
 from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
 from vllm.platforms import current_platform
@@ -746,14 +747,14 @@ def kv_cache_lent_for_weight_update(
     reclaimable: bool,
     fail_if_short: bool,
 ) -> Generator[None]:
-    """Make room for a layerwise weight update of model within the context.
+    """Make room for a weight update of model within the context.
 
     Only an extensible KV cache (kv_cache, None for a standard one) leaves
     the free memory short, since it keeps free just the transients warmup
     measured. When short, release the cache's physical memory for the
-    context if it holds nothing to keep (reclaimable); else fail before any
-    weight changes, when not even the largest layer fits and fail_if_short,
-    or warn. Torch's memory cap is lifted for the context.
+    context if it holds nothing to keep (reclaimable). Otherwise warn, or
+    fail before writing if fail_if_short and a layerwise reload cannot fit
+    its largest layer. Torch's memory cap is lifted for the context.
     """
     if kv_cache is None:
         yield
@@ -797,6 +798,10 @@ def _release_for_weight_update(
         + torch.accelerator.memory_reserved()
         - torch.accelerator.memory_allocated()
     )
+    direct = reloads_directly(model)
+    if direct:
+        # No staged layer, but post-load processing can still need scratch space.
+        needed -= layer_bytes
     if free >= needed:
         return False
     if reclaimable:
@@ -810,6 +815,13 @@ def _release_for_weight_update(
             get_kv_transfer_group().unregister_kv_caches()
         kv_cache.release_physical()
         return True
+    if direct:
+        logger.warning(
+            "Direct weight update has %s GiB free, about %s GiB may be needed.",
+            format_gib(free),
+            format_gib(needed),
+        )
+        return False
     message = (
         f"Updating weights layer by layer needs about {format_gib(needed)} GiB "
         f"of free device memory, at least {format_gib(layer_bytes)} GiB for the "
