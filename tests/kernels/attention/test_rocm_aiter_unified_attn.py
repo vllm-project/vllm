@@ -73,12 +73,9 @@ FP8_SEQ_LENS = [
 
 
 def _require_aiter() -> None:
-    from vllm._aiter_ops import (
-        is_aiter_found_and_supported,
-        is_aiter_found_and_supported_on_rdna,
-    )
+    from vllm._aiter_ops import is_aiter_found_and_supported
 
-    if not (is_aiter_found_and_supported() or is_aiter_found_and_supported_on_rdna()):
+    if not is_aiter_found_and_supported():
         pytest.skip("aiter is required on supported ROCm hardware for this test")
 
 
