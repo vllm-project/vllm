@@ -593,6 +593,7 @@ steps:
   source_file_dependencies:
   - vllm/models/deepseek_v32/nvidia/glm53_decode/
   - vllm/models/glm5next/
+  - vllm/third_party/flash_linear_attention/ops/
   - vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
   - vllm/model_executor/model_loader/reload/
   - tests/models/deepseek_v32/test_glm53_decode_kernels.py
@@ -613,7 +614,14 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
+      - vllm/models/glm5next/
+      - vllm/third_party/flash_linear_attention/ops/
+      - vllm/model_executor/model_loader/reload/
+      - vllm/model_executor/layers/mamba/checkpoint.py
       - vllm/platforms/rocm.py
+      - tests/models/glm5next/
+      commands:
+      - pytest -v -s tests/models/glm5next
 
 - label: ":nvidia: (H200) Qwen4 Exp"
   key: qwen4-exp-unit-tests

@@ -5153,6 +5153,9 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/models/glm5next/
+  - vllm/third_party/flash_linear_attention/ops/
+  - vllm/model_executor/model_loader/reload/
+  - vllm/model_executor/layers/mamba/checkpoint.py
   - tests/models/glm5next/
   - vllm/platforms/rocm.py
   commands:
