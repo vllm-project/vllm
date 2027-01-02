@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 import torch
 
+from vllm.triton_utils import HAS_TRITON, tl, triton
+
 
 @dataclass(slots=True)
 class UnfinalizedMoEOutput:
@@ -63,6 +65,29 @@ def route_major_moe_output(
     )
 
 
+@triton.jit
+def _mask_permuted_idx_kernel(
+    permuted_ptr,
+    topk_ids_ptr,
+    expert_map_ptr,
+    out_ptr,
+    n_elements,
+    HAS_EXPERT_MAP: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """`out = permuted`, with -1 where the route's expert id is negative
+    (padding) or maps to a negative slot in `expert_map` (another rank's)."""
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elements
+    eid = tl.load(topk_ids_ptr + offs, mask=mask, other=-1)
+    idx = tl.load(permuted_ptr + offs, mask=mask, other=-1)
+    valid = eid >= 0
+    if HAS_EXPERT_MAP:
+        local_eid = tl.load(expert_map_ptr + eid, mask=mask & valid, other=-1)
+        valid = valid & (local_eid >= 0)
+    tl.store(out_ptr + offs, tl.where(valid, idx, -1), mask=mask)
+
+
 def permuted_moe_output(
     rows: torch.Tensor,
     topk_weights: torch.Tensor,
@@ -72,12 +97,35 @@ def permuted_moe_output(
 ) -> UnfinalizedMoEOutput:
     """Wrap expert-sorted GEMM2 output, where `permuted_idx` holds the row of
     each route; remote and padding routes map to `-1`."""
+    idx = permuted_idx.view(topk_ids.shape)
+    n = idx.numel()
+    if (
+        HAS_TRITON
+        and n > 0
+        and idx.is_cuda
+        and idx.is_contiguous()
+        and topk_ids.is_contiguous()
+        and (expert_map is None or expert_map.is_contiguous())
+    ):
+        # One launch for what `masked_fill(_skipped_routes(...))` does in
+        # eight, which a decode step of a few rows pays in every MoE layer.
+        masked = torch.empty_like(idx)
+        _mask_permuted_idx_kernel[(triton.cdiv(n, 256),)](
+            idx,
+            topk_ids,
+            topk_ids if expert_map is None else expert_map,
+            masked,
+            n,
+            HAS_EXPERT_MAP=expert_map is not None,
+            BLOCK=256,
+            num_warps=4,
+        )
+    else:
+        masked = idx.masked_fill(_skipped_routes(topk_ids, expert_map), -1)
     return UnfinalizedMoEOutput(
         gemm2_permuted=rows,
         expert_weights=topk_weights,
-        expanded_idx_to_permuted_idx=permuted_idx.view(topk_ids.shape).masked_fill(
-            _skipped_routes(topk_ids, expert_map), -1
-        ),
+        expanded_idx_to_permuted_idx=masked,
         topk_ids=topk_ids,
     )
 
