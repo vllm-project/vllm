@@ -306,8 +306,8 @@ You can also use `TORCH_LOGS=output_code <command>` to print the Inductor output
 
 ### Editable TorchInductor code
 
-You can edit the TorchInductor code that gets run by setting `VLLM_COMPILE_CACHE_SAVE_FORMAT=unpacked`
-or passing `-cc.compile_cache_save_format=unpacked`. The default is `binary`, which means it is not editable.
+You can edit the TorchInductor code that gets run by passing `-cc.compile_cache_save_format=unpacked`
+(or setting `compile_cache_save_format="unpacked"` in `CompilationConfig`). The default is `binary`, which means it is not editable.
 
 This is a useful technique: you can put breakpoints (e.g. `torch.distributed.breakpoint()`)
 and print statements in the output code.

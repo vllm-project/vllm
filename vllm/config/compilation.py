@@ -19,6 +19,7 @@ from vllm.config.utils import (
     RuntimeDefault,
     config,
     get_compile_factors,
+    get_from_deprecated_env_if_set,
 )
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -38,6 +39,19 @@ def _inductor_supports_batch_invariant() -> bool:
     from torch._inductor import config as inductor_config
 
     return hasattr(inductor_config, "batch_invariant")
+
+
+def _default_compile_cache_save_format() -> Literal["binary", "unpacked"]:
+    if (
+        get_from_deprecated_env_if_set(
+            "VLLM_COMPILE_CACHE_SAVE_FORMAT",
+            removal_version="v0.38.0",
+            field_name="--compilation-config.compile_cache_save_format",
+        )
+        is not None
+    ):
+        return envs.VLLM_COMPILE_CACHE_SAVE_FORMAT
+    return "binary"
 
 
 class CompilationMode(enum.IntEnum):
@@ -566,13 +580,12 @@ class CompilationConfig:
     compilation. By default, it will use model-related information to generate
     a cache directory."""
     compile_cache_save_format: Literal["binary", "unpacked"] = field(
-        default_factory=lambda: envs.VLLM_COMPILE_CACHE_SAVE_FORMAT
+        default_factory=_default_compile_cache_save_format
     )
     """Format for saving torch compile cache:\n
     - "binary": saves as binary file (multiprocess safe)\n
     - "unpacked": saves as directory structure for inspection/debugging
-    (NOT multiprocess safe)\n
-    Defaults to `VLLM_COMPILE_CACHE_SAVE_FORMAT` if not specified.
+    (NOT multiprocess safe)
     """
     backend: str = ""
     """The backend for compilation. It needs to be a string:
