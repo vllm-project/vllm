@@ -577,6 +577,18 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     "Qwen2MoeForCausalLM": _HfExamplesInfo("Qwen/Qwen1.5-MoE-A2.7B-Chat"),
     "Qwen3ForCausalLM": _HfExamplesInfo("Qwen/Qwen3-8B"),
     "Qwen3MoeForCausalLM": _HfExamplesInfo("Qwen/Qwen3-30B-A3B"),
+    "Qwen35GDN2ForConditionalGeneration": _HfExamplesInfo(
+        # Use the upstream config for dummy initialization without community weights.
+        "Qwen/Qwen3.5-0.8B",
+        hf_overrides={
+            "model_type": "qwen3_5_gdn2",
+            "architectures": ["Qwen35GDN2ForConditionalGeneration"],
+        },
+        enforce_eager=True,
+        enable_prefix_caching=False,
+        max_num_seqs=1,
+        max_model_len=512,
+    ),
     "Qwen3_5ForCausalLM": _HfExamplesInfo("vllm/Qwen3.5-0.8B-text-only"),
     "Qwen3_5MoeForCausalLM": _HfExamplesInfo(
         "vllm/Qwen3.5-35B-A3B-text-only",

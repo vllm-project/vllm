@@ -141,7 +141,14 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
             parallel_config.use_sequence_parallel_moe and is_moe_layer
         )
 
-        if self.layer_type == "linear_attention":
+        if (
+            self.layer_type == "linear_attention"
+            and model_config.hf_config.model_type == "qwen3_5_gdn2"
+        ):
+            from vllm.model_executor.layers.mamba.gdn.qwen_gdn2 import QwenGDN2
+
+            self.linear_attn = QwenGDN2(config, vllm_config, f"{prefix}.linear_attn")
+        elif self.layer_type == "linear_attention":
             self.linear_attn = QwenGatedDeltaNetAttention(
                 config=config,
                 vllm_config=vllm_config,
@@ -219,12 +226,19 @@ class Qwen3_5Model(Qwen3NextModel):
     # Qwen3.5 ships the GDN in_proj checkpoints separately (qwen3-next
     # pre-fuses them); fuse them on top of the qwen3-next QKV/gate_up mapping.
     hf_to_vllm_mapper = Qwen3NextModel.hf_to_vllm_mapper | WeightsMapper(
+        # Keep the independent GDN2 projections out of full-attention QKV packing.
+        orig_to_new_substr={
+            ".linear_attn.inner.q_proj.": ".linear_attn.query.",
+            ".linear_attn.inner.k_proj.": ".linear_attn.key.",
+            ".linear_attn.inner.v_proj.": ".linear_attn.value.",
+            ".linear_attn.inner.": ".linear_attn.",
+        },
         orig_to_new_stacked={
             ".in_proj_qkv": (".in_proj_qkvz", (0, 1, 2)),
             ".in_proj_z": (".in_proj_qkvz", 3),
             ".in_proj_b": (".in_proj_ba", 0),
             ".in_proj_a": (".in_proj_ba", 1),
-        }
+        },
     )
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):

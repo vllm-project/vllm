@@ -1980,6 +1980,39 @@ class Qwen3_5ForCausalLMConfig(Qwen3_5ForConditionalGenerationConfig):
             rope_parameters.pop("mrope_interleaved", None)
 
 
+class Qwen35GDN2Config(Qwen3_5ForCausalLMConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.config.compilation import CompilationMode, CUDAGraphMode
+
+        # Size cache pages with the same dtypes as GatedDeltaNet2Attention.
+        cache = vllm_config.cache_config
+        model_dtype = str(vllm_config.model_config.dtype).removeprefix("torch.")
+        if cache.mamba_cache_dtype not in ("auto", model_dtype):
+            raise ValueError(
+                "Qwen3.5 GDN2 requires --mamba-cache-dtype to match the model dtype"
+            )
+        if cache.mamba_ssm_cache_dtype not in ("auto", "float32"):
+            raise ValueError("Qwen3.5 GDN2 requires --mamba-ssm-cache-dtype float32")
+        Qwen3_5ForCausalLMConfig.verify_and_update_config(vllm_config)
+        cache.mamba_ssm_cache_dtype = "float32"
+
+        if vllm_config.model_config.enforce_eager:
+            return
+        # Prefill dispatch depends on host sequence lengths. Only capture decode.
+        compilation = vllm_config.compilation_config
+        if compilation.mode:
+            raise ValueError("Qwen3.5 GDN2 requires compilation mode NONE")
+        compilation.mode = CompilationMode.NONE
+        if config_utils.is_runtime_default(compilation.cudagraph_mode):
+            compilation.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+        if compilation.cudagraph_mode not in (
+            CUDAGraphMode.NONE,
+            CUDAGraphMode.FULL_DECODE_ONLY,
+        ):
+            raise ValueError("Qwen3.5 GDN2 supports decode-only CUDA graphs")
+
+
 class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConfig):
     """Apply the Qwen3.5 hybrid-cache contract to Qwen4Exp.
 
@@ -2630,6 +2663,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Qwen3VLForSequenceClassification": Qwen3VLForSequenceClassificationConfig,
     "Qwen3VLNemotronEmbedModel": Qwen3VLNemotronEmbedModelConfig,
     "Qwen3_5ForCausalLM": Qwen3_5ForCausalLMConfig,
+    "Qwen35GDN2ForConditionalGeneration": Qwen35GDN2Config,
     "Qwen3_5ForConditionalGeneration": Qwen3_5ForConditionalGenerationConfig,
     "Qwen3_5ForSlotDecision": Qwen3_5ForSlotDecisionConfig,
     "Qwen3_5MoeForCausalLM": Qwen3_5ForCausalLMConfig,

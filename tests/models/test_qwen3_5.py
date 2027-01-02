@@ -101,3 +101,43 @@ def test_qwen3_5_text_only_mapper_accepts_vl_checkpoint(module: str):
         "model.embed_tokens.weight",
         "score.weight",
     ]
+
+
+@pytest.mark.parametrize(
+    "overrides, error",
+    [
+        ({}, None),
+        ({"mamba_ssm_cache_dtype": "float32", "mamba_cache_dtype": "bfloat16"}, None),
+        ({"mamba_ssm_cache_dtype": "bfloat16"}, "--mamba-ssm-cache-dtype"),
+        ({"mamba_cache_dtype": "float32"}, "--mamba-cache-dtype"),
+    ],
+)
+def test_qwen35_gdn2_cache_contract(tmp_path, overrides, error):
+    """The planner must match GDN-2's model-dtype convolution and FP32 state."""
+    import torch
+
+    from vllm.model_executor.models.qwen3_5 import Qwen3_5ForCausalLM
+    from vllm.transformers_utils.configs.qwen35_gdn2 import Qwen35GDN2Config
+
+    Qwen35GDN2Config(
+        architectures=["Qwen35GDN2ForConditionalGeneration"],
+        text_config={"mamba_ssm_dtype": "bfloat16"},
+    ).save_pretrained(tmp_path)
+    args = EngineArgs(
+        model=str(tmp_path),
+        dtype="bfloat16",
+        skip_tokenizer_init=True,
+        enable_prefix_caching=False,
+        enforce_eager=True,
+        **overrides,
+    )
+    if error:
+        with pytest.raises(ValueError, match=error):
+            args.create_engine_config()
+        return
+    config = args.create_engine_config()
+    assert config.model_config.multimodal_config is None
+    assert Qwen3_5ForCausalLM.get_mamba_state_dtype_from_config(config) == (
+        torch.bfloat16,
+        torch.float32,
+    )
