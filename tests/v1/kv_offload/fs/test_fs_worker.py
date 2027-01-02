@@ -77,6 +77,7 @@ class RecordingFSWorker(FSOffloadingWorker):
             dcp_size=1,
             rank=0,
             dtype="float16",
+            kv_identity="test",
             kv_cache_layout="LBNHC",
         )
         kv_caches = _make_kv_caches(pages, refs, first_group_refs)

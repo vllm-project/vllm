@@ -32,6 +32,7 @@ import numpy as np
 from typing_extensions import override
 
 from vllm.logger import init_logger
+from vllm.v1.kv_identity import is_known_kv_identity
 from vllm.v1.kv_offload.base import (
     CommittedHits,
     ConfigInfoMapping,
@@ -541,6 +542,9 @@ class TieringOffloadingManager(OffloadingManager):
         # Finished promotions whose failed chunks await release until the tier
         # sets their JobResult.deferred_release event.
         self._deferred_releases: dict[JobId, _DeferredRelease] = {}
+        # Cleared while the engine's KV identity is unknown; see
+        # set_kv_identity().
+        self._share_secondary_tiers = True
         primary_chunk_size = 0
         if self.secondary_tiers:
             primary_view = self.primary_tier.get_kv_memoryview()
@@ -981,6 +985,8 @@ class TieringOffloadingManager(OffloadingManager):
     def _should_store_to_tier(
         self, tier: SecondaryTierManager, num_blocks: int
     ) -> bool:
+        if not self._share_secondary_tiers:
+            return False
         # A read-only tier never accepts stores; skipping the job here (rather
         # than in the tier) avoids pinning primary chunks for a job that would
         # never complete.
@@ -1103,7 +1109,7 @@ class TieringOffloadingManager(OffloadingManager):
                 continue
             if key in self._inflight_promotion_keys:
                 results[idx] = LookupResult.HIT_PENDING
-            else:
+            elif self._share_secondary_tiers:
                 unresolved.append(idx)
 
         if unresolved:
@@ -1668,7 +1674,7 @@ class TieringOffloadingManager(OffloadingManager):
             return zip((), (), ())
         results = self._lookup_primary(keys, req_context)
         sources: list[int | None] = [None] * len(keys)
-        if promote and LookupResult.MISS in results:
+        if promote and self._share_secondary_tiers and LookupResult.MISS in results:
             misses = (
                 idx for idx, result in enumerate(results) if result is LookupResult.MISS
             )
@@ -2504,6 +2510,14 @@ class TieringOffloadingManager(OffloadingManager):
         self, fatal_keys: Collection[OffloadKey] = (), *, reset_id: int = 0
     ) -> None:
         self.primary_tier.on_reset_flushed(fatal_keys, reset_id=reset_id)
+
+    @override
+    def set_kv_identity(self, kv_identity: str) -> None:
+        # Secondary tiers may be shared with other engines, so none is read or
+        # written while the KV identity is unknown.
+        self._share_secondary_tiers = is_known_kv_identity(kv_identity)
+        for tier in self.secondary_tiers:
+            tier.set_kv_identity(kv_identity)
 
     def get_stats(self) -> OffloadingStats | None:
         stats = self.primary_tier.get_stats()

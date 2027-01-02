@@ -3200,6 +3200,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
         )
         return self._cached_block_ids(block_hash, group_ids)
 
+    def set_kv_identity(self, kv_identity: str) -> None:
+        with self._manager_locked():
+            self.manager.set_kv_identity(kv_identity)
+
     def reset_cache(self) -> None:
         """Reset the offloading manager cache, evicting all stored chunks."""
         # reset_cache cannot be called in the middle of a schedule step.
