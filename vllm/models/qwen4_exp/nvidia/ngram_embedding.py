@@ -455,9 +455,13 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 "UVA is unavailable; staging the CPU-offloaded PLE rows from host RAM."
             )
             embedding_cls = Qwen4ExpPLEHostMemoryEmbedding
+        gpu_resident = engram_config is not None and engram_config.gpu_resident_gib
+        if gpu_resident and embedding_cls is not Qwen4ExpPLEPinnedHostEmbedding:
+            raise RuntimeError("Engram gpu_resident_gib requires UVA support")
         # Disk-offload state is loader-owned, and processed-weight loading cannot
-        # materialize the ordinary attributes used by host staging.
-        if embedding_cls in (
+        # materialize the ordinary attributes used by host staging or the
+        # gpu_resident_gib table's split mapping.
+        if gpu_resident or embedding_cls in (
             Qwen4ExpPLEDiskOffloadEmbedding,
             Qwen4ExpPLEHostMemoryEmbedding,
         ):

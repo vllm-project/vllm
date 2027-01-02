@@ -1112,6 +1112,57 @@ def test_ple_pinned_embedding_loads_on_cpu_and_looks_up_through_uva(
     )
 
 
+def _backing_location(address: int) -> str:
+    """Name of the CUDA VMM location type backing `address`."""
+    from cuda.bindings import driver as cu
+
+    error, handle = cu.cuMemRetainAllocationHandle(address)
+    assert error == cu.CUresult.CUDA_SUCCESS, error
+    try:
+        error, prop = cu.cuMemGetAllocationPropertiesFromHandle(handle)
+        assert error == cu.CUresult.CUDA_SUCCESS, error
+        return prop.location.type.name
+    finally:
+        cu.cuMemRelease(handle)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA VMM is CUDA-only")
+def test_split_device_host_table_backs_leading_rows_on_gpu() -> None:
+    """One VMM range: rows in the leading `device_bytes` live in GPU memory and the
+    rest in host memory, and the table reads back like any device tensor."""
+    # 512-byte rows: 4 MiB (two 2 MiB granules) keeps 8192 rows on the GPU.
+    rows, dim, dtype = 3 * 4096, 256, torch.bfloat16
+    table = ngram_embedding_module._split_device_host_table(
+        rows, dim, dtype, device_bytes=4 << 20
+    )
+    assert table.is_cuda and table.shape == (rows, dim) and table.dtype == dtype
+    address, row_bytes = table.data_ptr(), dim * dtype.itemsize
+    assert _backing_location(address) == "CU_MEM_LOCATION_TYPE_DEVICE"
+    assert _backing_location(address + 8191 * row_bytes) == (
+        "CU_MEM_LOCATION_TYPE_DEVICE"
+    )
+    assert _backing_location(address + 8192 * row_bytes) == (
+        "CU_MEM_LOCATION_TYPE_HOST_NUMA"
+    )
+    expected = torch.randn(rows, dim, dtype=dtype)
+    table.copy_(expected)
+    assert torch.equal(table.cpu(), expected)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"cpu_offload": False},
+        {"disk_offload": True},
+        {"dp_shared_memory": True},
+        {"peer_group_size": 2, "peer_group_store": "/tmp/store"},
+    ],
+)
+def test_engram_gpu_resident_gib_requires_private_pinned_tables(options) -> None:
+    with pytest.raises(ValueError, match="gpu_resident_gib requires cpu_offload"):
+        EngramConfig(gpu_resident_gib=1.0, **options)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_pinned_embedding_start_prefetch_allocates_lazily(
     monkeypatch: pytest.MonkeyPatch,
