@@ -198,6 +198,69 @@ def test_xpu_qwen3_5_shared_expert_decode(tmp_path):
         cleanup_dist_env_and_memory()
 
 
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="Requires XPU execution")
+@torch.inference_mode()
+def test_xpu_experts_situ():
+    """XPUExperts applies SITU with the config's betas."""
+    from vllm.model_executor.layers.fused_moe.experts.xpu_moe import XPUExperts
+
+    m, n, k, e, topk = 16, 256, 128, 8, 2
+    beta, linear_beta = 1.5, 2.0
+    torch.manual_seed(7)
+    a = torch.randn((m, k), device=DEVICE_TYPE, dtype=torch.bfloat16) / 10
+    w1 = torch.randn((e, 2 * n, k), device=DEVICE_TYPE, dtype=torch.bfloat16) / 15
+    w2 = torch.randn((e, k, n), device=DEVICE_TYPE, dtype=torch.bfloat16) / 15
+    scores = torch.randn((m, e), device=DEVICE_TYPE).softmax(dim=-1)
+    topk_weights, topk_ids = torch.topk(scores, topk, dim=-1)
+    topk_ids = topk_ids.to(torch.int32)
+    moe_config = make_dummy_moe_config(
+        num_experts=e,
+        experts_per_token=topk,
+        hidden_dim=k,
+        intermediate_size=n,
+        activation=MoEActivation.SITU,
+    )
+    moe_config.activation_situ_beta = beta
+    moe_config.activation_situ_linear_beta = linear_beta
+    with set_current_vllm_config(vllm_config):
+        expected = torch_experts(
+            a,
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            activation=MoEActivation.SITU,
+            activation_situ_beta=beta,
+            activation_situ_linear_beta=linear_beta,
+        )
+        experts = XPUExperts(moe_config, FUSED_MOE_UNQUANTIZED_CONFIG)
+        assert experts._supports_activation(MoEActivation.SITU)
+        # Prepacking rewrites the bound weights in place.
+        w13, w2_packed = w1.clone(), w2.clone()
+        experts.initialize_weights(w13, w2_packed, topk, MoEActivation.SITU, None)
+        assert experts.fused_moe_impl is not None
+        experts.fused_moe_impl.prepack_weights()
+        output = torch.empty_like(a)
+        experts.apply(
+            output,
+            a,
+            w13,
+            w2_packed,
+            topk_weights,
+            topk_ids,
+            activation=MoEActivation.SITU,
+            global_num_experts=e,
+            expert_map=None,
+            a1q_scale=None,
+            a2_scale=None,
+            workspace13=torch.empty(0),
+            workspace2=torch.empty(0),
+            expert_tokens_meta=None,
+            apply_router_weight_on_input=False,
+        )
+    torch.testing.assert_close(output, expected, atol=3e-2, rtol=2e-2)
+
+
 def test_triton_moe_launcher_passes_scalar_scale_as_pointer(monkeypatch) -> None:
     captured: dict[str, torch.Tensor] = {}
 
