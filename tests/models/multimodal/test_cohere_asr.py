@@ -13,6 +13,10 @@ from vllm.model_executor.models.cohere_asr import (
     CohereASRModel,
     RelPositionMultiHeadAttention,
 )
+from vllm.transformers_utils.processors.cohere_asr import (
+    CohereASRFeatureExtractor,
+    FilterbankFeatures,
+)
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 
@@ -130,3 +134,85 @@ def test_load_weights_preserves_runtime_bias_dtype() -> None:
 
     assert output.dtype == torch.float16
     assert output.shape == (1, 3, 4)
+
+
+@pytest.mark.cpu_test
+def test_filterbank_dither_noise_prefix_invariance():
+    """Padding must not change noise, even across RNG and chunk boundaries."""
+    fb = FilterbankFeatures(dither=1e-5)
+
+    def noise(length):
+        return fb._dither_noise(length, dtype=torch.float32, device=torch.device("cpu"))
+
+    reference = noise(150000)
+    assert reference.shape == (1, 150000)
+    for length in (0, 17, 16000, 65536, 65537):
+        assert torch.equal(noise(length), reference[:, :length])
+
+
+def _check_dither_batches(extract, silent, pad_value):
+    generator = torch.Generator().manual_seed(42)
+    short = torch.zeros(16000) if silent else torch.randn(16000, generator=generator)
+    long = torch.randn(80000, generator=generator)
+    solo = [extract([clip]) for clip in (short, long)]
+    repeated, length = extract([short])
+    assert torch.equal(length, solo[0][1])
+    assert torch.equal(repeated, solo[0][0])
+
+    for order in ((0, 1), (1, 0)):
+        features, lengths = extract([(short, long)[i] for i in order])
+        for row, index in enumerate(order):
+            expected, expected_length = solo[index]
+            n = expected_length.item()
+            assert lengths[row] == n
+            torch.testing.assert_close(
+                features[row, :, :n], expected[0, :, :n], rtol=1e-5, atol=1e-5
+            )
+            assert torch.all(features[row, :, n:] == pad_value)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("preemph", [0.97, None])
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("silent", [False, True])
+def test_filterbank_dither_is_call_order_and_batch_invariant(preemph, compiled, silent):
+    """Both serving and compiled extraction must preserve inputs and valid frames."""
+    fb = FilterbankFeatures(dither=1e-5, pad_to=16, preemph=preemph)
+
+    def extract(clips):
+        x = nn.utils.rnn.pad_sequence(clips, batch_first=True)
+        original = x.clone()
+        lengths = torch.tensor([len(clip) for clip in clips])
+        if compiled:
+            result = fb(x, lengths)
+        else:
+            result = FilterbankFeatures.forward._torchdynamo_orig_callable(
+                fb, x, lengths
+            )
+        assert torch.equal(x, original)
+        return result
+
+    _check_dither_batches(extract, silent, fb.pad_value)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("dither", [0.0, 1e-5])
+def test_filterbank_dither_on_silence(dither):
+    """Silence has nonzero spectral energy only when dither is enabled."""
+    fb = FilterbankFeatures(dither=dither)
+    spectrum, _ = fb(torch.zeros(1, 16000), torch.tensor([16000]), linear_spec=True)
+    assert (torch.count_nonzero(spectrum) > 0).item() == (dither > 0)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("silent", [False, True])
+def test_cohere_asr_feature_extractor_deterministic_across_calls_and_batches(silent):
+    """Public NumPy extraction must be independent of other requests."""
+    extractor = CohereASRFeatureExtractor(dither=1e-5)
+
+    def extract(clips):
+        arrays = [clip.numpy() for clip in clips]
+        result = extractor(arrays[0] if len(arrays) == 1 else arrays)
+        return result["input_features"], result["length"]
+
+    _check_dither_batches(extract, silent, extractor.filterbank.pad_value)
