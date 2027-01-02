@@ -3,7 +3,6 @@
 import contextlib
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
-from functools import cache
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -375,22 +374,13 @@ def async_copy_to_np(x: torch.Tensor) -> np.ndarray:
     return x.to("cpu", non_blocking=True, copy=True).numpy()
 
 
-@cache
-def _use_cuda_d2h_event(device: torch.device) -> bool:
-    # torch.Event ignores blocking=True before PyTorch 2.16.
-    if device.type != "cuda" or is_torch_equal_or_newer("2.16.0"):
-        return False
-    if current_platform.is_cuda():
-        # Keep polling on Jetson Thor, where blocking waits delay TTFT (#70886).
-        props = torch.cuda.get_device_properties(device)
-        if props.major == 11 and props.is_integrated:
-            return False
-    return True
+# torch.Event ignores blocking=True before PyTorch 2.16.
+_TORCH_EVENT_SUPPORTS_BLOCKING = is_torch_equal_or_newer("2.16.0")
 
 
 def new_d2h_event(device: torch.device) -> torch.Event:
     """Let the host sleep instead of busy-polling the driver during D2H copies."""
-    if _use_cuda_d2h_event(device):
+    if device.type == "cuda" and not _TORCH_EVENT_SUPPORTS_BLOCKING:
         return torch.cuda.Event(blocking=True)
     return torch.Event(device=device, blocking=True)
 
