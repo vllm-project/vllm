@@ -1911,15 +1911,17 @@ def image_urls(request, local_asset_server) -> list[str]:
 
 @pytest.fixture
 def disable_deepgemm_ue8m0(monkeypatch):
-    from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
+    from vllm.utils.deep_gemm import DeepGemmQuantScaleFMT, is_deep_gemm_e8m0_used
 
     with monkeypatch.context() as monkeypatch_ctx:
         monkeypatch_ctx.setenv("VLLM_USE_DEEP_GEMM_E8M0", "0")
         is_deep_gemm_e8m0_used.cache_clear()
+        DeepGemmQuantScaleFMT._oracle_cache = None
         yield
         # Clear cache so the next time it is used it is processed with the
         # default VLLM_USE_DEEP_GEMM_E8M0  setting.
         is_deep_gemm_e8m0_used.cache_clear()
+        DeepGemmQuantScaleFMT._oracle_cache = None
 
 
 @pytest.fixture
