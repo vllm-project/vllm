@@ -15,7 +15,13 @@ FP32 A16W4 reference (`_reference.py`) on those weights, routed natively.
 - model: teacher-forced decode (trace replay) with full-vocabulary logprobs,
   --monokernel eager and under FULL graphs (with frequent epoch resets) vs
   native eager;
-- fail-stop: a late rank fault under FULL graphs returns no token."""
+- fail-stop: a late rank fault under FULL graphs returns no token.
+
+On gfx942 (MI300X) vLLM serves the experts from its Triton W4A16 kernel, which
+routes inside the kernel, and the shared expert from a separate module on BF16
+activations; the launch reads the copy the runtime makes at load. There the
+weights go through that load path again (`_load_gfx942`) and the reference
+replaces both the routed kernel and the shared module (`_reference_gfx942`)."""
 
 import tempfile
 import zlib
@@ -48,18 +54,30 @@ ENV = {
 }
 
 
-def _supported() -> bool:
+def _arch() -> str | None:
+    """gfx950, gfx942 (MI300X), or None where the launch does not run."""
     if not current_platform.is_rocm() or torch.accelerator.device_count() < 4:
-        return False
-    from vllm.platforms.rocm import on_gfx950
+        return None
+    from vllm.models.minimax_m3.amd.specialized_decode.runtime.guards import (
+        launch_arch,
+    )
 
-    return on_gfx950()
+    return launch_arch()
 
+
+ARCH = _arch()
+GFX942 = ARCH == "gfx942"
+if GFX942:
+    # vLLM's gfx942 MoE kernel does not run a fused shared expert, and its
+    # paged attention with the shuffled KV layout is gfx950's
+    ENV["VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS"] = "0"
+    del ENV["VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT"]
 
 pytestmark = [
     pytest.mark.distributed(num_gpus=4),
-    pytest.mark.skipif(not _supported(), reason="needs 4 gfx950 GPUs"),
+    pytest.mark.skipif(ARCH is None, reason="needs 4 gfx950 or MI300X GPUs"),
 ]
+gfx950_only = pytest.mark.skipif(GFX942, reason="not built or served on gfx942")
 
 
 @pytest.fixture(scope="module")
@@ -176,10 +194,15 @@ def _randomize(worker, reference=False):
             # e8m0 2^-9..2^-7: unit gate/up pre-activations, MoE outputs on the
             # residual's scale
             lo, hi = (118, 121) if "scale" in key else (0, 256)
-            shape = getattr(experts, key).shape
+            shape = _GFX942_SHAPES[key] if GFX942 else getattr(experts, key).shape
             codes[key] = torch.randint(
                 lo, hi, shape, dtype=torch.uint8, device="cuda", generator=g
             )
+        if GFX942:
+            _load_gfx942(layer, codes)
+            if reference:
+                _reference_gfx942(moe, codes)
+            continue
         converted = convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
             mxfp4_backend=Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
             layer=torch.nn.Module(),
@@ -200,6 +223,112 @@ def _randomize(worker, reference=False):
             kernel = experts.quant_method.moe_kernel.impl.fused_experts
             kernel.apply = partial(_reference_apply, worker._expert_codes)
     torch.accelerator.synchronize()
+
+
+def _checkpoint_shapes():
+    from vllm.models.minimax_m3.amd.specialized_decode.runtime.weights import (
+        EXPERTS,
+        HIDDEN,
+        INTER,
+    )
+
+    return {
+        "w13_weight": (EXPERTS, 2 * INTER, HIDDEN // 2),
+        "w2_weight": (EXPERTS, HIDDEN, INTER // 2),
+        "w13_weight_scale": (EXPERTS, 2 * INTER, HIDDEN // 32),
+        "w2_weight_scale": (EXPERTS, HIDDEN, INTER // 32),
+    }
+
+
+# the checkpoint's expert tensors of a rank, the shared expert as expert 128
+# (vLLM's post-load tensors have other shapes on gfx942)
+_GFX942_SHAPES = _checkpoint_shapes() if GFX942 else {}
+
+
+def _load_gfx942(layer, codes):
+    """gfx942: the checkpoint-format `codes` (routed experts 0-127, the shared
+    expert 128) through the load path again: the routed experts' and the
+    shared expert's post-load processing, which also makes the launch's copy
+    (in place after the first). An engine without --monokernel gets the
+    flag's load hook first."""
+    from vllm.model_executor.utils import replace_parameter
+    from vllm.models.minimax_m3.amd.specialized_decode.runtime.weights import (
+        capture_gfx942_copies,
+    )
+
+    moe = layer.block_sparse_moe
+    experts = moe.experts.routed_experts
+    shared = moe.shared_experts
+    if not hasattr(moe, "mono_gfx942"):
+        capture_gfx942_copies([layer], layer.layer_id, layer.layer_id)
+    for key, value in codes.items():
+        replace_parameter(experts, key, value[:-1].clone())
+    experts.quant_method.process_weights_after_loading(experts)
+    for linear, weight in ((shared.gate_up_proj, "w13"), (shared.down_proj, "w2")):
+        replace_parameter(linear, "weight", codes[f"{weight}_weight"][-1].clone())
+        replace_parameter(
+            linear, "weight_scale", codes[f"{weight}_weight_scale"][-1].clone()
+        )
+        linear.quant_method.process_weights_after_loading(linear)
+
+
+def _reference_gfx942(moe, codes):
+    """gfx942: the routed experts' kernel and the separate shared expert as
+    the FP32 A16W4 reference on `codes`, the routed ones under the kernel's
+    own AITER top-k."""
+    from aiter.ops.triton.moe.moe_routing.topk import topk
+
+    from tests.models.minimax_m3.amd_specialized_decode._reference import (
+        reference_experts,
+    )
+
+    raw = SimpleNamespace(
+        w13=codes["w13_weight"],
+        w2=codes["w2_weight"],
+        s13=codes["w13_weight_scale"],
+        s2=codes["w2_weight_scale"],
+    )
+    shared_id = raw.w13.shape[0] - 1
+
+    def routed(
+        hidden_states,
+        w1,
+        w2,
+        router_logits,
+        activation,
+        global_num_experts,
+        expert_map,
+        a1q_scale,
+        apply_router_weight_on_input,
+        e_score_correction_bias=None,
+        routed_scaling_factor=None,
+        **_,
+    ):
+        """`AiterW4A16ExpertsMonolithic.apply`, routed as it routes."""
+        assert expert_map is None and not apply_router_weight_on_input
+        weights, ids, _ = topk(
+            router_logits,
+            4,
+            apply_softmax=False,
+            score_mode="sigmoid",
+            bias=e_score_correction_bias.float(),
+            renorm=True,
+            routed_scaling_factor=(
+                1.0 if routed_scaling_factor is None else routed_scaling_factor
+            ),
+            HIST_BLOCK_M=32,
+        )
+        out = reference_experts(hidden_states, raw, ids, weights)
+        return out.to(hidden_states.dtype)
+
+    def shared(x):
+        """`MiniMaxM3MLP.forward` of the shared expert (unreduced)."""
+        ids = torch.full((x.shape[0], 1), shared_id, device=x.device)
+        return reference_experts(x, raw, ids, torch.ones_like(ids)).to(x.dtype)
+
+    kernel = moe.experts.routed_experts.quant_method.moe_kernel.impl.fused_experts
+    kernel.apply = routed
+    moe.shared_experts.forward = shared
 
 
 def _reference_apply(
@@ -357,6 +486,11 @@ def _replay(worker):
     return results, failed
 
 
+# gfx942: the shared expert's linears on BF16 activations, as the launch
+# computes them (--quantization-config.linear.activation null)
+_GFX942_ENGINE = {"quantization_config": {"linear": {"activation": None}}}
+
+
 def _engine(
     vllm_runner, model_dir, mono, graphs=False, enable_prefix_caching=False, **extra
 ):
@@ -381,7 +515,7 @@ def _engine(
         enable_trace_replay=True,
         max_logprobs=-1,
         gpu_memory_utilization=0.1,
-        **extra,
+        **{**(_GFX942_ENGINE if GFX942 else {}), **extra},
     )
 
 
@@ -487,6 +621,33 @@ def test_monokernel_accepts_only_canonical_kv_connectors(
             specialized_decode_config(config)
 
 
+@pytest.mark.skipif(not GFX942, reason="the settings --monokernel needs on gfx942")
+@pytest.mark.parametrize(
+    "setting, reason",
+    [
+        ("fused", "requires the separate shared expert"),
+        ("mxfp4_activations", "requires BF16 shared-expert activations"),
+    ],
+)
+def test_gfx942_refuses_other_shared_expert_settings(
+    vllm_runner, model_dir, monkeypatch, capfd, setting, reason
+):
+    """On MI300X --monokernel refuses at startup, with the reason, a fused
+    shared expert (vLLM's MoE kernel there does not run it) and a shared
+    expert on emulated MXFP4 activations (the launch computes BF16 ones)."""
+    extra = {}
+    if setting == "fused":
+        monkeypatch.setenv("VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "1")
+    else:
+        extra["quantization_config"] = None
+    with (
+        pytest.raises(RuntimeError, match="Engine core initialization failed"),
+        _engine(vllm_runner, model_dir, mono=True, **extra),
+    ):
+        pass
+    assert reason in "".join(capfd.readouterr())
+
+
 def _mono_coverage(worker):
     decode = worker.model_runner.model_state.backbone.specialized_decode
     return decode.mono_steps, decode.health().failed
@@ -514,6 +675,7 @@ def umbp_lookup_dir():
         yield directory
 
 
+@gfx950_only
 def test_m31_umbp_restore_keeps_whole_layer_decode(
     vllm_runner, monkeypatch, umbp_lookup_dir
 ):
@@ -766,6 +928,7 @@ def _spec_requests():
     ]
 
 
+@gfx950_only
 def test_eagle3_verify_steps_match_native(
     vllm_runner, model_dir, draft_dir, capfd, no_gpu_coredump
 ):

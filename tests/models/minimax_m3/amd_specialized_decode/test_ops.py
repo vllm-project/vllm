@@ -26,24 +26,34 @@ from vllm.platforms import current_platform
 if not current_platform.is_rocm():
     pytest.skip("ROCm only", allow_module_level=True)
 
-from vllm.platforms.rocm import on_gfx950  # noqa: E402
+from vllm.models.minimax_m3.amd.specialized_decode.runtime.guards import (  # noqa: E402
+    launch_arch,
+)
 
-if not on_gfx950():
-    pytest.skip("gfx950 only", allow_module_level=True)
+ARCH = launch_arch()
+if ARCH is None:
+    pytest.skip("gfx950, or gfx942 on MI300X, only", allow_module_level=True)
+GFX942 = ARCH == "gfx942"
 
 import flydsl.compiler as flyc  # noqa: E402
 import flydsl.expr as fx  # noqa: E402
+from aiter.ops.flydsl.kernels import buffer_ops as bo  # noqa: E402
+from flydsl.expr import range_constexpr  # noqa: E402
+from flydsl.expr.typing import T  # noqa: E402
 
 from tests.models.minimax_m3.amd_specialized_decode import (  # noqa: E402
     _xcd_stress as xs,
 )
 from tests.models.minimax_m3.amd_specialized_decode._reference import (  # noqa: E402
+    dequant_mxfp4,
     reference_experts,
 )
+from vllm.models.deepseek_v41.amd.mono.common.ops import rsrc  # noqa: E402
 from vllm.models.minimax_m3.amd.ops.gemma_rmsnorm import (  # noqa: E402
     gemma_fused_add_rmsnorm,
 )
 from vllm.models.minimax_m3.amd.specialized_decode.mono import (  # noqa: E402
+    a16w4,
     ffn,
     sync,
 )
@@ -95,14 +105,23 @@ def weights():
         s13=scales(E, 2 * INTER, H // 32),
         s2=scales(E, H, INTER // 32),
     )
-    w13, w2, s13, s2, _, _ = convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
-        mxfp4_backend=Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
-        layer=torch.nn.Module(),
-        w13_weight=param(raw.w13),
-        w2_weight=param(raw.w2),
-        w13_weight_scale=param(raw.s13),
-        w2_weight_scale=param(raw.s2),
-    )
+    if GFX942:
+        # the launch reads the copy the runtime makes of these raw tensors
+        from vllm.models.minimax_m3.amd.specialized_decode.runtime.weights import (
+            gfx942_expert_copy,
+        )
+
+        copy = gfx942_expert_copy(raw.w13, raw.s13, raw.w2, raw.s2)
+        w13, w2, s13, s2 = copy.w13, copy.w2, copy.s13, copy.s2
+    else:
+        w13, w2, s13, s2, _, _ = convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
+            mxfp4_backend=Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
+            layer=torch.nn.Module(),
+            w13_weight=param(raw.w13),
+            w2_weight=param(raw.w2),
+            w13_weight_scale=param(raw.s13),
+            w2_weight_scale=param(raw.s2),
+        )
     return SimpleNamespace(
         raw=raw,
         w13=w13,
@@ -451,7 +470,7 @@ def _disassemble(compiled):
     elf = Path(tempfile.mkdtemp()) / "kernel.elf"
     elf.write_bytes(code_object(compiled._keepalive._ir_text))
     isa = subprocess.run(
-        [OBJDUMP, "-d", "--mcpu=gfx950", str(elf)], capture_output=True, text=True
+        [OBJDUMP, "-d", f"--mcpu={ARCH}", str(elf)], capture_output=True, text=True
     ).stdout
     ops = [line.split("//")[0].split() for line in isa.splitlines() if "\t" in line]
     return [op for op in ops if op]
@@ -566,6 +585,137 @@ def test_isa_orders_handoff_data_around_av_none_fences():
     assert drained(max(data_stores) + 1, pair_store)
     assert drained(pair_load + 1, min(data_loads))
     assert not [op for op in ops if op[0] in ("buffer_wbl2", "buffer_inv")]
+
+
+gfx942_only = pytest.mark.skipif(not GFX942, reason="gfx942's FP4 conversion and copy")
+
+
+@gfx942_only
+def test_gfx942_copy_is_the_gfx950_layout(weights):
+    """The copy the gfx942 launch reads is gfx950's post-load layout of the
+    same raw tensors byte for byte, except that every -0 weight is +0."""
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        Mxfp4MoeBackend,
+        convert_gpt_oss_weight_to_mxfp4_moe_kernel_format,
+    )
+    from vllm.models.minimax_m3.amd.specialized_decode.runtime.weights import (
+        gfx942_expert_copy,
+    )
+
+    raw = weights.raw
+    before = [t.clone() for t in (raw.w13, raw.s13, raw.w2, raw.s2)]
+    copy = gfx942_expert_copy(raw.w13, raw.s13, raw.w2, raw.s2)
+    after = (raw.w13, raw.s13, raw.w2, raw.s2)
+    assert all(torch.equal(a, b) for a, b in zip(before, after))
+
+    def param(t):
+        return torch.nn.Parameter(t.clone(), requires_grad=False)
+
+    w13, w2, s13, s2, _, _ = convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
+        mxfp4_backend=Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
+        layer=torch.nn.Module(),
+        w13_weight=param(raw.w13),
+        w2_weight=param(raw.w2),
+        w13_weight_scale=param(raw.s13),
+        w2_weight_scale=param(raw.s2),
+    )
+    assert torch.equal(copy.s13, s13) and torch.equal(copy.s2, s2)
+    negative_zeros = 0
+    for got, want in ((copy.w13, w13), (copy.w2, w2)):
+        assert got.dtype == want.dtype and got.shape == want.shape
+        got, want = got.view(torch.uint8), want.view(torch.uint8)
+        low, high = (want & 0x0F) == 0x08, (want & 0xF0) == 0x80
+        negative_zeros += int(low.sum()) + int(high.sum())
+        want = torch.where(low, want & 0xF0, want)
+        want = torch.where(high, want & 0x0F, want)
+        assert torch.equal(got, want)
+    assert negative_zeros > 0, "the raw weights hold -0"
+    # the fixture's tensors are this copy
+    assert torch.equal(copy.w13.view(torch.uint8), weights.w13.view(torch.uint8))
+    assert torch.equal(copy.w2.view(torch.uint8), weights.w2.view(torch.uint8))
+
+
+@flyc.kernel(name="dequant_probe", known_block_size=[64, 1, 1])
+def _dequant_probe(words: fx.Int64, scales: fx.Int64, out: fx.Int64):
+    """Thread i: fp4x2 dword i through `a16w4.dequant`, once with each byte of
+    scale dword i (`a16w4.scale_f32`'s byte for an even / odd step and row
+    group) -> 16 dwords of bf16 pairs."""
+    i = fx.Int32(fx.block_idx.x) * 64 + fx.Int32(fx.thread_idx.x)
+    word = fx.Int32(bo.buffer_load(rsrc(words), i, vec_width=1, dtype=T.i32))
+    codes = fx.Int32(bo.buffer_load(rsrc(scales), i, vec_width=1, dtype=T.i32))
+    for st in range_constexpr(2):
+        for rg in range_constexpr(2):
+            v = a16w4.dequant(word, a16w4.scale_f32([codes], rg, st))
+            for q in range_constexpr(4):
+                at = (i * 4 + st * 2 + rg) * 4 + q
+                bo.buffer_store(fx.Int32(v[q]), rsrc(out), at)
+
+
+@flyc.jit
+def _launch_dequant_probe(
+    words: fx.Int64,
+    scales: fx.Int64,
+    out: fx.Int64,
+    blocks: fx.Int32,
+    stream: fx.Stream = _STREAM,
+):
+    _dequant_probe(words, scales, out).launch(
+        grid=(blocks,), block=(64,), stream=stream
+    )
+
+
+def test_dequant_matches_reference():
+    """`a16w4.dequant` on the GPU's architecture (gfx950's FP4 conversion
+    instruction, gfx942's FNUZ bytes): for every e2m1 code in every nibble
+    and every E8M0 code of `GFX942_SCALE_CODES` in every scale byte, bit for
+    bit the bf16 of the reference's FP32 value (`_reference.dequant_mxfp4`),
+    on weights without -0 as gfx942's copy holds them; against the raw
+    weights (with -0) every value is equal. So the two architectures give
+    the same values for these codes."""
+    from vllm.models.deepseek_v41.amd.mono.weights942 import (
+        fp4_drop_negative_zero_,
+    )
+
+    _writable_flydsl_cache()
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(0)
+    blocks = 256
+    n = blocks * 64
+    first, last = a16w4.GFX942_SCALE_CODES
+    raw = torch.randint(0, 256, (n, 4), dtype=torch.uint8, device=dev, generator=g)
+    for nibble in range(8):
+        for code in range(16):
+            row, byte, shift = nibble * 16 + code, nibble // 2, 4 * (nibble % 2)
+            raw[row, byte] = (raw[row, byte] & ~(0xF << shift)) | (code << shift)
+    scales = torch.randint(
+        first, last + 1, (n, 4), dtype=torch.uint8, device=dev, generator=g
+    )
+    every = torch.arange(first, last + 1, device=dev).repeat_interleave(4)
+    scales.view(-1)[: every.numel()] = every.to(torch.uint8)
+    assert all(scales[:, b].unique().numel() == last - first + 1 for b in range(4)), (
+        "every code in every scale byte"
+    )
+
+    words = raw.clone()
+    assert fp4_drop_negative_zero_(words) == int(
+        ((raw & 0x0F) == 0x08).sum() + ((raw & 0xF0) == 0x80).sum()
+    )
+    out = torch.zeros(n * 16, dtype=torch.int32, device=dev)
+    stream = torch.cuda.current_stream()
+    args = (words.data_ptr(), scales.data_ptr(), out.data_ptr(), blocks, stream)
+    flyc.compile(_launch_dequant_probe, *args)(*args)
+    torch.accelerator.synchronize()
+    got = out.view(n, 4, 4).view(torch.bfloat16).view(n, 4, 8)
+
+    def reference(codes, byte):
+        # a 32-value group of the dword repeated, under its one scale
+        values = dequant_mxfp4(codes.repeat(1, 4), scales[:, byte : byte + 1])
+        return values[:, :8].bfloat16()
+
+    for byte in range(4):
+        want = reference(words, byte)
+        assert torch.equal(got[:, byte].view(torch.int16), want.view(torch.int16))
+        assert (got[:, byte] == reference(raw, byte)).all()
 
 
 XCD_LAUNCHES = int(os.environ.get("MINIMAX_M3_XCD_STRESS_LAUNCHES", "200"))
