@@ -181,7 +181,7 @@ def _fold(mod, q, kv, bt, tot, k, rank, ws):
         return_lse=True,
         dcp_world_size=WORLD,
         dcp_rank=rank,
-        dcp_tot_seq_lens=ctx_tot,
+        dcp_tot_seq_lens=ctx_tot.clamp_min(0),
         table_cache=None,
     )
     return mod.dcp_causal_block_merge(
