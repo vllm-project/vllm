@@ -1780,3 +1780,71 @@ def test_spec_tree_check_fails_closed_on_target_backends_only():
             [[tree_group, group("CHAIN", False, ["target.1", "draft.0"])]],
             {"draft.0"},
         )
+
+
+@pytest.mark.parametrize("use_cpu", [False, True], ids=["gpu", "cpu"])
+def test_init_attn_backend_splits_attention_groups_by_sliding_window(
+    monkeypatch, use_cpu
+):
+    """Layers sharing one KV cache group with different sliding-window settings
+    (e.g. a full-attention target and a promoted windowed drafter) must get
+    separate AttentionGroups so each metadata builder sees one window."""
+    import vllm.v1.worker.cpu.attn_utils as cpu_attn_utils
+
+    mod = cpu_attn_utils if use_cpu else attn_utils
+
+    class Builder:
+        requires_block_table_width = False
+
+        def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+            self.layer_names = layer_names
+
+        def get_cudagraph_support(self, *_args):
+            return AttentionCGSupport.ALWAYS
+
+    backend = SimpleNamespace(
+        __name__="FakeAttn",
+        full_cls_name=lambda: ("fake", "FakeAttn"),
+        get_supported_kernel_block_sizes=lambda _spec=None: [MultipleOf(16)],
+        get_supported_kernel_block_sizes_for_layers=lambda *_: [MultipleOf(16)],
+        get_builder_cls=lambda: Builder,
+    )
+    layers = {
+        "target.0": SimpleNamespace(
+            get_attn_backend=lambda: backend, num_heads=32, sliding_window=None
+        ),
+        "target.1": SimpleNamespace(
+            get_attn_backend=lambda: backend, num_heads=32, sliding_window=None
+        ),
+        "draft.0": SimpleNamespace(
+            get_attn_backend=lambda: backend, num_heads=32, sliding_window=2048
+        ),
+    }
+    monkeypatch.setattr(
+        mod,
+        "get_layers_from_vllm_config",
+        lambda _config, _type, names=None: {n: layers[n] for n in names or layers},
+    )
+    monkeypatch.setattr(mod, "get_shared_kv_cache_layers", lambda _: {})
+
+    spec = new_kv_cache_spec(
+        block_size=16, num_kv_heads=8, head_size=128, dtype=torch.bfloat16
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[new_kv_cache_group(["target.0", "target.1", "draft.0"], spec)],
+    )
+    vllm_config: Any = SimpleNamespace(
+        cache_config=SimpleNamespace(kv_sharing_fast_prefill=False),
+        model_config=SimpleNamespace(max_model_len=8192),
+        scheduler_config=SimpleNamespace(max_num_seqs=2),
+        parallel_config=ParallelConfig(),
+    )
+
+    result = mod.init_attn_backend(kv_cache_config, vllm_config, torch.device("cpu"))
+    attn_groups = result[0]
+    assert [g.layer_names for g in attn_groups[0]] == [
+        ["target.0", "target.1"],
+        ["draft.0"],
+    ]
