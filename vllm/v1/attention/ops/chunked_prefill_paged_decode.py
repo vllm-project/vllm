@@ -37,6 +37,34 @@ def has_native_kv_cache_layout(
     )
 
 
+def has_kernel_compatible_kv_cache_layout(
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+) -> bool:
+    """Return whether the native ROCm paged-attention kernel can read the cache.
+
+    The kernel takes the block and head strides from ``key_cache`` and uses the
+    same strides for ``value_cache``; within one head of one block it expects
+    packed data. A padded block stride (several KV dtypes sharing one block
+    pool, or K and V stored in the same page) therefore still works, unlike
+    the fully packed layout that ``has_native_kv_cache_layout`` checks for the
+    native cache writer.
+    """
+    if key_cache.dim() != 5 or value_cache.dim() < 4:
+        return False
+    block_stride, head_stride = key_cache.stride(0), key_cache.stride(1)
+    if value_cache.stride(0) != block_stride or value_cache.stride(1) != head_stride:
+        return False
+    # The kernel receives both strides as 32-bit ints and loads 16 bytes at a time.
+    if block_stride >= 2**31 or head_stride >= 2**31:
+        return False
+    if (block_stride * key_cache.element_size()) % 16 or (
+        head_stride * key_cache.element_size()
+    ) % 16:
+        return False
+    return bool(key_cache[0, 0].is_contiguous() and value_cache[0, 0].is_contiguous())
+
+
 @triton.jit
 def cdiv_fn(x, y):
     return (x + y - 1) // y
@@ -419,12 +447,12 @@ def chunked_prefill_paged_decode(
         alibi_slopes,
         sinks,
     )
-    has_native_layout = has_native_kv_cache_layout(key_cache, value_cache)
-    # Force Triton for non-standard blocks like Qwen3's 544 and for
-    # stride-padded hybrid layouts. The latter use reshape_and_cache_flash
-    # during cache update, so keep decode on the matching stride-aware path.
+    # Force Triton for non-standard blocks like Qwen3's 544 and for cache
+    # layouts the native kernel cannot address. Padded or K/V-interleaved
+    # blocks (mixed KV dtypes, stride-padded hybrid pages) are fine: the kernel
+    # takes the block and head strides from the cache tensors.
     is_pow2 = block_size > 0 and (block_size & (block_size - 1) == 0)
-    if not is_pow2 or not has_native_layout:
+    if not is_pow2 or not has_kernel_compatible_kv_cache_layout(key_cache, value_cache):
         use_custom = False
 
     if use_custom:
