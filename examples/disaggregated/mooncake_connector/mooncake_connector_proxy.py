@@ -42,16 +42,16 @@ async def get_prefiller_info(prefill_clients: list, ready: asyncio.Event):
                 # Wait for prefill service to be ready
                 response = await prefill_client["client"].get("/health")
                 response.raise_for_status()
-            except Exception:
-                await asyncio.sleep(1)
-                continue
-
-            response = await prefill_client["client"].get(
-                prefill_client["bootstrap_addr"] + "/query"
-            )
-            response.raise_for_status()
-            data = response.json()
-            break
+                response = await prefill_client["client"].get(
+                    prefill_client["bootstrap_addr"] + "/query"
+                )
+                response.raise_for_status()
+                data = response.json()
+                if data:
+                    break
+            except (httpx.HTTPError, ValueError):
+                pass
+            await asyncio.sleep(1)
 
         for dp_rank, dp_entry in data.items():
             prefill_client["dp_engine_id"][int(dp_rank)] = dp_entry["engine_id"]
