@@ -147,6 +147,12 @@ def argmax(values: list[float]) -> int:
 
 def label_softmax(logprobs: list[float]) -> list[float]:
     """Softmax of the label logprobs."""
+    if (
+        not logprobs
+        or any(math.isnan(lp) or lp == math.inf for lp in logprobs)
+        or not any(math.isfinite(lp) for lp in logprobs)
+    ):
+        raise ValueError("no finite label logprob")
     top = max(logprobs)
     weights = [math.exp(lp - top) for lp in logprobs]
     total = sum(weights)

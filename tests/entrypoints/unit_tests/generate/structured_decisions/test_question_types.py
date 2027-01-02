@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import math
 from dataclasses import replace
 from typing import Any
 
@@ -12,6 +13,7 @@ from vllm.entrypoints.openai.decisions.question_types import (
     QuestionType,
     StructuredDecisionError,
     build_question,
+    label_softmax,
     register_question_type,
 )
 
@@ -196,3 +198,29 @@ def test_registered_type_plugs_in():
             register_question_type(BinaryQuestion)
     finally:
         del QUESTION_TYPES["test_binary"]
+
+
+def test_label_softmax_keeps_finite_mass_when_some_labels_are_impossible():
+    assert label_softmax([-math.inf, 0.0]) == [0.0, 1.0]
+    assert label_softmax([math.log(0.25), math.log(0.75)]) == pytest.approx(
+        [0.25, 0.75]
+    )
+
+
+@pytest.mark.parametrize(
+    "logprobs",
+    [
+        [],
+        [-math.inf, -math.inf],
+        [math.nan, math.nan],
+        [0.0, math.nan],
+        [math.nan, 0.0],
+        [math.inf],
+        [math.inf, 0.0],
+        [0.0, math.inf],
+        [math.inf, -math.inf],
+    ],
+)
+def test_label_softmax_rejects_unusable_logprobs(logprobs):
+    with pytest.raises(ValueError, match="no finite label logprob"):
+        label_softmax(logprobs)

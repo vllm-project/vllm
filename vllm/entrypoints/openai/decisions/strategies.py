@@ -90,6 +90,13 @@ logger = init_logger(__name__)
 MIN_WARM_PREFIX_TOKENS = 128
 
 
+def _label_probabilities(logprobs: list[float]) -> list[float]:
+    try:
+        return label_softmax(logprobs)
+    except ValueError as exc:
+        raise GenerationError("no finite label logprob") from exc
+
+
 def common_prefix_len(prompts: Sequence[Sequence[int]]) -> int:
     """The number of leading token ids that every prompt starts with."""
     shortest = min(prompts, key=len)
@@ -490,8 +497,13 @@ class NextTokenStrategy(ReadStrategy):
         """The answer at `position`. Only a read with `usage` counts tokens."""
         token_ids = result.outputs[0].token_ids
         remaining = iter(logprobs)
+        # A group's max can hide a NaN beside a finite logprob.
+        if any(math.isnan(lp) for lp in logprobs):
+            raise GenerationError("no finite label logprob")
         read = QuestionRead(
-            probs=label_softmax([max(next(remaining) for _ in g) for g in groups]),
+            probs=_label_probabilities(
+                [max(next(remaining) for _ in g) for g in groups]
+            ),
             label_mass=sum(math.exp(lp) for lp in logprobs),
             argmax_is_label=len(token_ids) > position
             and any(token_ids[position] in g for g in groups),
@@ -1517,7 +1529,7 @@ class D3Strategy(ReadStrategy):
         for q, ids, code_logits in zip(questions, prompt_ids, logits):
             texts, order = self._options(q)
             scaled = [v / self.temperature for v in code_logits[: len(texts)]]
-            probs = label_softmax(scaled)
+            probs = _label_probabilities(scaled)
             reads.append(
                 QuestionRead(
                     probs=[probs[i] for i in order],
@@ -2092,7 +2104,7 @@ class NemotronDecisionStrategy(ReadStrategy):
                 else:
                     logprobs = read.logprobs
                 temperature = self.prompt.temperature.get(asked[i].type, 1.0)
-                probs = label_softmax([lp / temperature for lp in logprobs])
+                probs = _label_probabilities([lp / temperature for lp in logprobs])
                 if questions[i].type.name == "noul":
                     # The prompt lists false before true; a noul answers yes, no.
                     probs.reverse()
@@ -2505,11 +2517,11 @@ class JevAudioStrategy(ReadStrategy):
             k = len(q.options)
             if q.type.name == "noul":
                 # The noul head is one logit for the proposition being true.
-                probs = label_softmax([row[self.noul_row], 0.0])
+                probs = _label_probabilities([row[self.noul_row], 0.0])
             elif q.type.name == "choice":
-                probs = label_softmax(row[:k])
+                probs = _label_probabilities(row[:k])
             else:
-                probs = label_softmax(row[self.score_row : self.score_row + k])
+                probs = _label_probabilities(row[self.score_row : self.score_row + k])
             reads.append(
                 QuestionRead(
                     probs=probs,
@@ -3161,7 +3173,7 @@ class KananaVDecideStrategy(ReadStrategy):
         for q, query, ids, texts in zip(questions, queries, prompt_ids, candidates):
             rows = [unique[t] for t in texts]
             cos = np.stack([docs[r] for r in rows]) @ query
-            probs = label_softmax((cos / self.temperature).tolist())
+            probs = _label_probabilities((cos / self.temperature).tolist())
             new = [r for r in dict.fromkeys(rows) if r not in counted]
             counted.update(new)
             reads.append(
@@ -3336,11 +3348,9 @@ class KnowLineStrategy(ReadStrategy):
     def _question_read(
         result: RequestOutput, ids: list[int], logprobs: list[float]
     ) -> QuestionRead:
-        if not any(math.isfinite(lp) for lp in logprobs):
-            raise GenerationError("no finite label logprob")
         token_ids = result.outputs[0].token_ids
         read = QuestionRead(
-            probs=label_softmax(logprobs),
+            probs=_label_probabilities(logprobs),
             label_mass=sum(math.exp(lp) for lp in logprobs),
             argmax_is_label=len(token_ids) > 0 and token_ids[0] in ids,
         )
