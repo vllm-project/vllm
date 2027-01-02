@@ -501,6 +501,40 @@ def test_extract_tool_calls_pre_v11_multiple_bot_tokens(
     ]
 
 
+_BOT_IN_ARGUMENT_CALL = (
+    '[{"name": "write_file", "arguments": {"path": "a.md", '
+    '"text": "start with [TOOL_CALLS] then more"}}]'
+)
+
+
+@pytest.mark.parametrize(
+    "model_output, expected_content",
+    [
+        (f"[TOOL_CALLS] {_BOT_IN_ARGUMENT_CALL}", None),
+        (f"Hello[TOOL_CALLS] {_BOT_IN_ARGUMENT_CALL}", "Hello"),
+        (f"[TOOL_CALLS] [TOOL_CALLS]  {_BOT_IN_ARGUMENT_CALL}", None),
+        (f"[TOOL_CALLS] {_BOT_IN_ARGUMENT_CALL}\nextra trailing data", None),
+        (f"[TOOL_CALLS] {_BOT_IN_ARGUMENT_CALL} [TOOL_CALLS] trailing", None),
+    ],
+    ids=["plain", "content", "repeated_markers", "trailing_text", "trailing_marker"],
+)
+def test_extract_tool_calls_pre_v11_bot_token_in_argument(
+    mistral_pre_v11_tool_parser, model_output, expected_content
+):
+    """A BOT token inside an argument string is part of the JSON, not a split."""
+    result = mistral_pre_v11_tool_parser.extract_tool_calls(
+        model_output, request=_DUMMY_REQUEST
+    )
+    assert result.tools_called
+    assert [(tc.function.name, tc.function.arguments) for tc in result.tool_calls] == [
+        (
+            "write_file",
+            json.dumps({"path": "a.md", "text": "start with [TOOL_CALLS] then more"}),
+        )
+    ]
+    assert result.content == expected_content
+
+
 def test_extract_tool_calls_pre_v11_regex_fallback(
     mistral_pre_v11_tool_parser,
 ):
