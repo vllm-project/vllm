@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from contextlib import nullcontext
+from pathlib import Path
 from typing import Literal
 from unittest.mock import patch
 
 import pytest
 import torch
+from transformers import Gemma3Config
 
+from tests.config_utils import create_test_vllm_config
 from vllm.config import (
     AttentionConfig,
     CacheConfig,
@@ -649,6 +653,25 @@ blackwell_only = pytest.mark.skipif(
     not current_platform.is_cuda(), reason="FA4 is CUDA-only"
 )
 
+flashinfer_mm_prefix_default = pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not current_platform.has_device_capability(80)
+    or current_platform.is_device_capability_family(100),
+    reason="FlashInfer is not the default for mm-prefix at head size 64",
+)
+
+
+@pytest.fixture
+def fake_cuda_bin_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Empty nvcc and ninja executables, which let FlashInfer serve mm-prefix."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in ("nvcc", "ninja"):
+        (bin_dir / tool).touch(mode=0o755)
+    monkeypatch.setenv("CUDA_HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", str(bin_dir), prepend=os.pathsep)
+    return bin_dir
+
 
 @pytest.fixture
 def blackwell_selection():
@@ -758,7 +781,7 @@ def test_hopper_mm_prefix_selects_triton_flash_attn(
 @pytest.mark.parametrize("kv_cache_dtype", [None, "fp8_e4m3"])
 @pytest.mark.parametrize("selected", [None, AttentionBackendEnum.FLASHINFER])
 def test_mm_prefix_selects_composite_without_changing_causal_default(
-    use_mm_prefix, kv_cache_dtype, selected, blackwell_selection
+    use_mm_prefix, kv_cache_dtype, selected, blackwell_selection, fake_cuda_bin_dir
 ):
     """The image-mask requirement must reach CUDA's automatic backend priority;
     selecting FLASHINFER serves it natively."""
@@ -777,11 +800,66 @@ def test_mm_prefix_selects_composite_without_changing_causal_default(
     assert backend.get_name() == ("TRITON_FLASHINFER" if composite else "FLASHINFER")
 
 
+@flashinfer_mm_prefix_default
+@pytest.mark.parametrize("missing", [None, "nvcc", "ninja"])
+@pytest.mark.parametrize("selected", [None, AttentionBackendEnum.FLASHINFER])
+def test_mm_prefix_selects_flashinfer_only_with_toolkit(
+    selected, missing, fake_cuda_bin_dir, monkeypatch
+):
+    """FlashInfer compiles its mm-prefix kernel when the first image arrives, so
+    selection must fall back, or reject an explicit FLASHINFER, when it will not
+    be able to."""
+    config = create_test_vllm_config(
+        Gemma3Config(architectures=["Gemma3ForConditionalGeneration"]),
+        attention_config=AttentionConfig(backend=selected),
+    )
+    if missing is not None:
+        (fake_cuda_bin_dir / missing).unlink()
+        monkeypatch.setenv("PATH", str(fake_cuda_bin_dir))
+    rejected = selected is not None and missing is not None
+    with (
+        set_current_vllm_config(config),
+        pytest.raises(ValueError, match="needs nvcc and ninja")
+        if rejected
+        else nullcontext(),
+    ):
+        backend = get_attn_backend(64, torch.bfloat16, None, use_mm_prefix=True)
+        assert backend.get_name() == ("TRITON_ATTN" if missing else "FLASHINFER")
+
+
+@flashinfer_mm_prefix_default
+def test_mm_prefix_serves_image_without_nvcc(
+    vllm_runner, image_assets, monkeypatch, tmp_path
+):
+    """The first image request must not kill the engine when nvcc is missing."""
+    monkeypatch.setenv("CUDA_HOME", str(tmp_path))
+    monkeypatch.setenv("FLASHINFER_WORKSPACE_BASE", str(tmp_path / "flashinfer"))
+    prompt = (
+        "<bos><start_of_turn>user\n"
+        "<start_of_image>What color is it?<end_of_turn>\n"
+        "<start_of_turn>model\n"
+    )
+    with vllm_runner(
+        "hf-internal-testing/tiny-random-Gemma3ForConditionalGeneration",
+        # FlashInfer does not support the checkpoint's head size of 32.
+        hf_overrides={"text_config": {"head_dim": 64}},
+        load_format="dummy",
+        dtype="bfloat16",
+        max_model_len=1024,
+        enforce_eager=True,
+        limit_mm_per_prompt={"image": 1},
+    ) as vllm_model:
+        outputs = vllm_model.generate_greedy_logprobs(
+            [prompt], max_tokens=1, num_logprobs=1, images=[image_assets[0].pil_image]
+        )
+    assert len(outputs[0][0]) == 1
+
+
 @blackwell_only
 @pytest.mark.parametrize("selected", [None, AttentionBackendEnum.FLASHINFER])
 @pytest.mark.parametrize("swizzled", [False, True])
 def test_mm_prefix_nvfp4_needs_swizzled_flashinfer(
-    selected, swizzled, blackwell_selection
+    selected, swizzled, blackwell_selection, fake_cuda_bin_dir
 ):
     """An NVFP4 cache serves mm-prefix only on an explicit FLASHINFER whose
     wrapper reads the swizzled V scales."""
