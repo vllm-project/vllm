@@ -34,8 +34,10 @@ from vllm.multimodal.processing.processor import (
     PromptIndexTargets,
     PromptInsertion,
     PromptReplacement,
+    PromptTargetMatch,
     _apply_matches,
     _apply_token_matches_with_placeholders,
+    _plan_prompt_updates_with,
     apply_token_matches,
     find_mm_placeholders,
     iter_token_matches,
@@ -1141,6 +1143,183 @@ def test_find_mm_placeholders_stops_at_missing_item(prompt):
     )
 
     assert result == {}
+
+
+def test_apply_matches_many_distinct_targets_preserve_order_and_scale():
+    """Distinct targets must resolve in prompt order regardless of item order
+    and avoid quadratic rescanning across queues.
+    """
+    num_items = 256
+    prompt = [42] * 4096
+    step = len(prompt) // (num_items + 1)
+    updates: list[Sequence] = []
+    expected_tokens: list[int] = []
+    prev_end = 0
+
+    for item_idx in range(num_items):
+        pos = (item_idx + 1) * step
+        target_tok = 100_000 + item_idx
+        prompt[pos] = target_tok
+
+    # Assign updates in reverse order so planning must reorder matches by
+    # prompt position rather than item priority.
+    repl_by_pos_idx: dict[int, list[int]] = {}
+    for list_idx, item_idx in enumerate(reversed(range(num_items))):
+        pos = (item_idx + 1) * step
+        target_tok = 100_000 + item_idx
+        repl = [200_000 + list_idx, 300_000 + list_idx]
+        repl_by_pos_idx[item_idx] = repl
+        updates.append(
+            [PromptReplacement("image", [target_tok], repl).resolve(list_idx)]
+        )
+
+    for item_idx in range(num_items):
+        pos = (item_idx + 1) * step
+        expected_tokens.extend(prompt[prev_end:pos])
+        expected_tokens.extend(repl_by_pos_idx[item_idx])
+        prev_end = pos + 1
+    expected_tokens.extend(prompt[prev_end:])
+
+    # Also include an absent target to ensure missing queues are ignored.
+    updates.append(
+        [PromptReplacement("image", [999_999], [888_888]).resolve(num_items)]
+    )
+    mm_prompt_updates = {"image": updates}
+
+    start = time.perf_counter()
+    new_tokens, match_result = apply_token_matches(prompt, mm_prompt_updates)
+    elapsed = time.perf_counter() - start
+
+    assert new_tokens == expected_tokens
+    assert match_result["image"][:-1] == [0] * num_items
+    assert match_result["image"][-1] is None
+    assert elapsed < 0.5, f"apply_token_matches took {elapsed:.2f}s, expected < 0.5s"
+
+
+def test_plan_prompt_updates_with_text_and_index_targets():
+    """Verify `_plan_prompt_updates_with` handles mixed REPLACE/INSERT modes
+    and `PromptIndexTargets` including `start()` rewinding `prev_end_idx`.
+    """
+    # 64 distinct text targets (above the multi-target indexing threshold)
+    prompt_text = "x" * 2000
+    items = []
+    for idx in range(64):
+        pos = (idx + 1) * 30
+        tag = f"<{idx:02d}>"
+        prompt_text = prompt_text[:pos] + tag + prompt_text[pos + len(tag) :]
+        items.append(
+            [PromptReplacement("image", [500 + idx], [900 + idx]).resolve(idx)]
+        )
+    tag_by_tok = {500 + i: f"<{i:02d}>" for i in range(64)}
+
+    def iter_text_matches(update, start_idx: int):
+        tag = tag_by_tok[update.target[0]]
+        pos = prompt_text.find(tag, start_idx)
+        while pos != -1:
+            yield PromptTargetMatch(pos, pos + len(tag))
+            pos = prompt_text.find(tag, pos + len(tag))
+
+    planned, result = _plan_prompt_updates_with({"image": items}, iter_text_matches)
+    assert result == {"image": [0] * 64}
+    assert [m.match.start_idx for m in planned] == [(i + 1) * 30 for i in range(64)]
+
+    # PromptIndexTargets.end() advances prev_end_idx, then start() rewinds to 0.
+    short_prompt = [1, 2, 3]
+    index_updates = {
+        "image": [
+            [PromptReplacement("image", [1], [10]).resolve(0)],
+            [PromptReplacement("image", PromptIndexTargets.end(), [20]).resolve(1)],
+            [PromptInsertion("image", PromptIndexTargets.start(), [30]).resolve(2)],
+            [PromptReplacement("image", [2], [40]).resolve(3)],
+        ]
+    }
+    new_tokens, match_result = apply_token_matches(short_prompt, index_updates)
+    # [1] -> [10] leaves [10, 2, 3]; end() appends [20] -> [10, 2, 3, 20];
+    # start() inserts [30] at 0 and rewinds prev_end_idx to 0; then [2] -> [40].
+    assert new_tokens == [10, 2, 3, 20, 30, 1, 40, 3]
+    assert match_result == {"image": [0, 0, 0, 0]}
+
+
+def test_find_mm_placeholders_interleaved_modalities_and_absent_modality():
+    """Interleaved modalities must match strictly left-to-right without
+    overlapping, and absent modalities must not degrade scanning performance.
+    """
+    prompt = [
+        10,
+        99,
+        10,
+        20,  # m0 matches [10, 20] at [2, 4), beating m1 at [2, 3)
+        10,
+        30,
+        30,  # m1 matches [10, 30, 30] at [4, 7)
+        20,
+        30,  # m0 item 1 matches [20, 30] at [7, 9)
+        10,  # m1 item 1 matches [10] at [9, 10)
+    ]
+    mm_prompt_updates = {
+        "m0": [
+            [PromptReplacement("m0", [0], [10, 20]).resolve(0)],
+            [PromptReplacement("m0", [0], [20, 30]).resolve(1)],
+        ],
+        "m1": [
+            [PromptReplacement("m1", [0], [10]).resolve(0)],
+            [PromptReplacement("m1", [0], [10, 30, 30]).resolve(1)],
+            [PromptReplacement("m1", [0], [10]).resolve(2)],
+        ],
+        "empty_modality": [],
+    }
+
+    placeholders = find_mm_placeholders(prompt, mm_prompt_updates)
+    assert [(p.item_idx, p.start_idx, p.tokens) for p in placeholders["m0"]] == [
+        (0, 2, [10, 20]),
+        (1, 7, [20, 30]),
+    ]
+    assert [(p.item_idx, p.start_idx, p.tokens) for p in placeholders["m1"]] == [
+        (0, 0, [10]),
+        (1, 4, [10, 30, 30]),
+        (2, 9, [10]),
+    ]
+    assert "empty_modality" not in placeholders
+
+    # Ensure a present modality with many items + an absent modality stays fast.
+    long_prompt = [1] * 30_000
+    video_updates = []
+    for idx in range(500):
+        pos = idx * 60 + 10
+        long_prompt[pos : pos + 3] = [50, 51, 52]
+        video_updates.append(
+            [PromptReplacement("video", [0], [50, 51, 52]).resolve(idx)]
+        )
+    mixed_updates = {
+        "video": video_updates,
+        "absent_audio": [
+            [PromptReplacement("absent_audio", [0], [999_999, 0]).resolve(0)]
+        ],
+    }
+
+    start = time.perf_counter()
+    found = find_mm_placeholders(long_prompt, mixed_updates)
+    elapsed = time.perf_counter() - start
+
+    assert len(found["video"]) == 500
+    assert "absent_audio" not in found
+    assert elapsed < 0.5, f"find_mm_placeholders took {elapsed:.2f}s, expected < 0.5s"
+
+
+@pytest.mark.parametrize(
+    ("token_ids", "match_ids", "start_idx", "expected"),
+    [
+        ([1, 2, 0, 1, 2, 3, 1, 2, 3], [1, 2, 3], 0, [(3, 6), (6, 9)]),
+        ([1, 2, 1, 2], [1, 2], 0, [(0, 2), (2, 4)]),
+        ([1, 1, 1], [1], 1, [(1, 2), (2, 3)]),
+        ([1, 2], [1, 2, 3], 0, []),
+    ],
+)
+def test_iter_token_matches_boundary_and_false_prefix_cases(
+    token_ids, match_ids, start_idx, expected
+):
+    matches = list(iter_token_matches(token_ids, match_ids, start_idx=start_idx))
+    assert [(m.start_idx, m.end_idx) for m in matches] == expected
 
 
 class _FakeTokenizer:
