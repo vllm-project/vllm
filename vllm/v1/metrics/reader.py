@@ -23,9 +23,9 @@ class Metric:
 
 @dataclass
 class Counter(Metric):
-    """A monotonically increasing integer counter."""
+    """A monotonically increasing counter, including fractional quantities."""
 
-    value: int
+    value: float
 
 
 # Counters labeled with 'position', collected as one `Vector` each.
@@ -121,7 +121,7 @@ def get_metrics_snapshot(*, registry: CollectorRegistry | None = None) -> list[M
             else:
                 for s in samples:
                     collected.append(
-                        Counter(name=metric.name, labels=s.labels, value=int(s.value))
+                        Counter(name=metric.name, labels=s.labels, value=s.value)
                     )
 
         elif metric.type == "histogram":
