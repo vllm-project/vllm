@@ -32,6 +32,7 @@ from vllm.v1.structured_output.backend_xgrammar import XgrammarBackend
 from vllm.v1.structured_output.request import get_structured_output_key
 
 TOKENIZER = "gpt2"
+THINK_START = "<"
 THINK_END = "\n"  # reasoning-end marker (single GPT-2 token)
 IMPLICIT_THINK_END = "z"  # accepted in strings, rejected at the object start
 EOS = "<|eos|>"  # resolved to tokenizer.eos_token_id
@@ -81,9 +82,18 @@ class MockEngineReasoner(ParserEngineReasoningAdapter):
     """Ends reasoning implicitly on `marker`, which is also content, and
     explicitly on `end_marker` when one is given."""
 
+    reasoning_start_str = THINK_START
+    reasoning_end_str = THINK_END
+
     def __init__(self, tokenizer, marker: int, end_marker: int | None = None):
+        self.vocab = {
+            text: _single_token(tokenizer, text) for text in (THINK_START, THINK_END)
+        }
         self.marker = marker
         self.end_marker = end_marker
+
+    def is_reasoning_end(self, input_ids):
+        return not self.reasoning_end_token_ids.isdisjoint(input_ids)
 
     @property
     def reasoning_end_token_ids(self):
@@ -778,6 +788,62 @@ def test_reasoning_rows_mask_grammar_invalid_implicit_end(
     )
     assert bitmask is not None
     assert _row_pattern(bitmask[: len(drafts) + 1], [marker]) == expected_row_pattern
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize(
+    ("prefix", "token", "stops", "ignore_eos", "masked"),
+    [
+        pytest.param(THINK_START, EOS, (), False, True, id="open_block"),
+        # Without an open block the reasoning end may never come.
+        pytest.param("", EOS, (), False, False, id="no_block"),
+        pytest.param(
+            THINK_START + " 1 2", EOS, (), False, False, id="block_of_an_earlier_turn"
+        ),
+        # Stopping at the reasoning end is the caller's choice.
+        pytest.param(
+            THINK_START, THINK_END, (THINK_END,), False, False, id="stop_at_end"
+        ),
+        # An ignored EOS does not end the request, unless it is also a stop token.
+        pytest.param(THINK_START, EOS, (), True, False, id="ignore_eos"),
+        pytest.param(THINK_START, EOS, (EOS,), True, True, id="ignore_eos_but_stop"),
+    ],
+)
+def test_reasoning_rows_mask_stop_tokens(
+    tokenizer,
+    backend: StructuredOutputsBackend,
+    prefix: str,
+    token: str,
+    stops: tuple[str, ...],
+    ignore_eos: bool,
+    masked: bool,
+):
+    marker, end = _to_token_ids(tokenizer, (IMPLICIT_THINK_END, THINK_END))
+    (token_id,) = _to_token_ids(tokenizer, (token,))
+    manager, request = _build_harness(
+        tokenizer,
+        backend,
+        prefix=prefix,
+        reasoning_ended=False,
+        reasoning_parser_kwargs={"marker": marker, "end_marker": end},
+        structured_outputs=StructuredOutputsParams(regex="[< 0-9]+"),
+    )
+    manager.reasoner_cls = MockEngineReasoner
+    request.sampling_params = SamplingParams(
+        stop_token_ids=_to_token_ids(tokenizer, stops), ignore_eos=ignore_eos
+    )
+    request.sampling_params.update_from_generation_config({}, tokenizer.eos_token_id)
+    drafts = _to_token_ids(tokenizer, (" ", token))
+
+    bitmask = manager.grammar_bitmask(
+        requests={request.request_id: request},
+        structured_output_request_ids=[request.request_id],
+        scheduled_spec_decode_tokens={request.request_id: drafts},
+    )
+    assert bitmask is not None
+    row = bitmask[1].view(np.uint32)
+    allowed = bool(row[token_id >> 5] >> np.uint32(token_id & 31) & 1)
+    assert allowed is not masked
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
