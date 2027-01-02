@@ -3,14 +3,17 @@
 """Utilities for model repo interaction."""
 
 import fnmatch
+import hashlib
 import json
 import os
+import tempfile
 import time
 from collections.abc import Callable
 from functools import cache
 from pathlib import Path
 from typing import Any, TypeVar
 
+import filelock
 import huggingface_hub
 from huggingface_hub import HfApi, try_to_load_from_cache
 from huggingface_hub.utils import (
@@ -27,7 +30,60 @@ from vllm.version import __version__ as VLLM_VERSION
 
 logger = init_logger(__name__)
 
+# Use system-level temp directory for file locks so multiple users can share
+# the same lock without permission errors, and lock files are cleaned on reboot.
+temp_dir = tempfile.gettempdir()
+
 _hf_api: HfApi | None = None
+
+
+def get_lock(model_name_or_path: str | Path, cache_dir: str | Path | None = None):
+    lock_dir = str(cache_dir) if cache_dir else temp_dir
+    model_name_or_path = str(model_name_or_path)
+    os.makedirs(lock_dir, exist_ok=True)
+    model_name = model_name_or_path.replace("/", "-")
+    hash_name = hashlib.sha256(model_name.encode()).hexdigest()
+    # add hash to avoid conflict with old users' lock files
+    lock_file_name = hash_name + model_name + ".lock"
+    # mode 0o666 is required for the filelock to be shared across users
+    return filelock.FileLock(os.path.join(lock_dir, lock_file_name), mode=0o666)
+
+
+def maybe_download_from_modelscope(
+    model: str | Path,
+    revision: str | None = None,
+    download_dir: str | Path | None = None,
+    ignore_patterns: str | list[str] | None = None,
+    allow_patterns: list[str] | str | None = None,
+    local_files_only: bool = False,
+) -> str | None:
+    """Download model from ModelScope hub if VLLM_USE_MODELSCOPE is True.
+
+    Returns the path to the downloaded model, or None if the model is not
+    downloaded from ModelScope."""
+    if not envs.VLLM_USE_MODELSCOPE:
+        return None
+
+    model_str = str(model)
+    if os.path.exists(model_str):
+        return model_str
+
+    # Lazy import so that modelscope is not required for normal use.
+    from modelscope.hub.snapshot_download import snapshot_download
+
+    # Use file lock to prevent multiple processes from downloading the same
+    # model files at the same time.
+    with get_lock(model_str, download_dir):
+        return snapshot_download(
+            model_id=model_str,
+            cache_dir=download_dir or None,
+            local_files_only=(
+                local_files_only or huggingface_hub.constants.HF_HUB_OFFLINE
+            ),
+            revision=revision,
+            ignore_file_pattern=ignore_patterns,
+            allow_patterns=allow_patterns,
+        )
 
 
 def hf_api() -> HfApi:
@@ -291,20 +347,20 @@ def get_model_path(model: str | Path, revision: str | None = None):
     if os.path.exists(model):
         return model
     assert huggingface_hub.constants.HF_HUB_OFFLINE
-    common_kwargs = dict(
-        local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
-        ignore_patterns="*",
-        revision=revision,
-    )
 
     if envs.VLLM_USE_MODELSCOPE:
-        from modelscope.hub.snapshot_download import snapshot_download
-
-        return snapshot_download(model_id=model, **common_kwargs)
+        return maybe_download_from_modelscope(
+            model,
+            revision=revision,
+            ignore_patterns="*",
+            local_files_only=True,
+        )
 
     return hf_api().snapshot_download(
         repo_id=model,
-        **common_kwargs,
+        local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+        ignore_patterns="*",
+        revision=revision,
     )
 
 
@@ -318,8 +374,6 @@ def get_subfolder_path(
     downloading only that subfolder from the Hub."""
     if os.path.isdir(model):
         return os.path.join(model, subfolder)
-    # Avoid circular import
-    from vllm.model_executor.model_loader.weight_utils import get_lock
 
     with get_lock(model, cache_dir):
         snapshot = hf_api().snapshot_download(
@@ -376,9 +430,6 @@ def _snapshot_non_weight_files(
     cache_dir: str | None,
     token: str | bool | None,
 ) -> str:
-    # Avoid circular import
-    from vllm.model_executor.model_loader.weight_utils import get_lock
-
     with get_lock(repo_id, cache_dir):
         return hf_api().snapshot_download(
             repo_id=repo_id,

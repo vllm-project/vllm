@@ -3,6 +3,9 @@
 import torch
 
 from vllm.model_executor.kernels.linear import init_mxfp8_linear_kernel
+from vllm.model_executor.layers.fusion.quant_activation import (
+    expose_input_quant_key,
+)
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
     MXFP8_SCALE_DTYPE,
@@ -81,8 +84,9 @@ class INCMxfp8LinearScheme(INCLinearScheme):
         if is_weights_pre_processed():
             if not self.supports_pre_processed_weights:
                 raise RuntimeError("INC MXFP8 backend cannot use pre-processed weights")
-            return
-        self.kernel.process_weights_after_loading(layer)
+        else:
+            self.kernel.process_weights_after_loading(layer)
+        expose_input_quant_key(layer, self.kernel)
 
     def apply_weights(
         self,

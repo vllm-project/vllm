@@ -86,6 +86,12 @@ if current_platform.is_cuda():
 logger = init_logger(__name__)
 
 
+def get_kda_head_dim(config: PreTrainedConfig) -> int:
+    # The native Transformers config keeps the KDA width in linear_head_dim and
+    # reuses head_dim for the MLA rotary width.
+    return getattr(config, "linear_head_dim", None) or config.head_dim
+
+
 def resolve_bailing_kda_prefill_backend(
     backend: str, head_dim: int, dtype: torch.dtype, lower_bound: float | None
 ) -> str:
@@ -173,7 +179,7 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
         self.hidden_size = config.hidden_size
-        self.head_dim = config.head_dim
+        self.head_dim = get_kda_head_dim(config)
         self.num_heads = config.num_attention_heads
         self.local_num_heads = self.num_heads // self.tp_size
         self.conv_size = config.short_conv_kernel_size

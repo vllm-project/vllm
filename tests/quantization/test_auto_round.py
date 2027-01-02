@@ -1610,6 +1610,9 @@ def test_inc_mxfp8_linear_scheme_delegates_to_kernel(monkeypatch) -> None:
             self.calls.append(("apply", layer, x, bias))
             return "applied"
 
+        def input_quant_key(self) -> None:
+            return None
+
     kernel = DummyKernel()
     monkeypatch.setattr(
         "vllm.model_executor.layers.quantization.inc.schemes.inc_mxfp8_linear.init_mxfp8_linear_kernel",

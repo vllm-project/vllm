@@ -66,6 +66,8 @@ class SpeculatorConfig:
     one_token_draft_decodes: ClassVar[bool] = False
 
     supports_watermarking: ClassVar[bool] = False
+    # Its speculator drafts trees (`BaseSpeculator.spec_tree_parents`).
+    drafts_trees: ClassVar[bool] = False
     # Prefill context parallelism.
     supports_pcp: ClassVar[bool] = False
     # Its context KV is projected from the target's hidden states, so it supports
@@ -262,6 +264,7 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
             code_revision=spec.code_revision,
             tokenizer_revision=target.tokenizer_revision,
             max_model_len=spec.max_model_len,  # type: ignore[arg-type]
+            allow_long_max_model_len=target.allow_long_max_model_len,
             spec_target_max_model_len=target.max_model_len,
             quantization=spec.quantization,
             quantization_config=cls.draft_quantization_config(spec),

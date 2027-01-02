@@ -16,6 +16,7 @@ from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.kernels.linear import (
     MPLinearLayerConfig,
     TorchInt4W4A16LinearKernel,
+    XPUW4A8IntLinearKernel,
     XPUwNa16LinearKernel,
     choose_mp_linear_kernel,
 )
@@ -463,3 +464,110 @@ def test_torch_int4_w4a16_process_weights_unpacked_int8_zp_ignores_packed_metada
     )
     assert layer.w_zp.shape == (K // group_size, N)
     assert torch.equal(layer.w_zp, zp_gn)
+
+
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU only")
+@pytest.mark.parametrize("act_type", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    ("weight_type", "zero_points"),
+    [(scalar_types.uint4b8, False), (scalar_types.uint4, True)],
+)
+def test_xpu_wna16_per_channel_numerics(act_type, weight_type, zero_points):
+    """Verify XPUwNa16LinearKernel handles per-channel (group_size=-1)."""
+    torch.manual_seed(0)
+    device = torch.device("xpu")
+    M, K, N = 8, 512, 256
+
+    w_u4 = torch.randint(0, 16, (N, K), dtype=torch.int32, device=device)
+    scales_n1 = torch.rand(N, 1, dtype=act_type, device=device) * 0.04 + 0.01
+    if zero_points:
+        zp_n1 = torch.randint(0, 16, (N, 1), dtype=torch.int32, device=device)
+    else:
+        zp_n1 = torch.full((N, 1), weight_type.bias, dtype=torch.int32, device=device)
+
+    x = torch.randn(M, K, dtype=act_type, device=device) * 0.5
+    ref = x.float() @ ((w_u4.float() - zp_n1.float()) * scales_n1.float()).t()
+
+    layer = torch.nn.Module()
+    layer.register_parameter(
+        "w_q", torch.nn.Parameter(_pack_u4_to_int32(w_u4), requires_grad=False)
+    )
+    layer.register_parameter(
+        "w_s", torch.nn.Parameter(scales_n1.contiguous(), requires_grad=False)
+    )
+    if zero_points:
+        zp_packed = _pack_u4_to_int32(zp_n1.t()).t().contiguous()
+        layer.register_parameter(
+            "w_zp", torch.nn.Parameter(zp_packed, requires_grad=False)
+        )
+
+    cfg = MPLinearLayerConfig(
+        full_weight_shape=(K, N),
+        partition_weight_shape=(K, N),
+        weight_type=weight_type,
+        act_type=act_type,
+        group_size=-1,
+        zero_points=zero_points,
+    )
+    kernel = XPUwNa16LinearKernel(
+        cfg,
+        w_q_param_name="w_q",
+        w_s_param_name="w_s",
+        w_zp_param_name="w_zp" if zero_points else None,
+    )
+    kernel.process_weights_after_loading(layer)
+    out = kernel.apply_weights(layer, x)
+
+    assert out.shape == (M, N)
+    assert out.dtype == act_type
+    cos = torch.nn.functional.cosine_similarity(
+        out.float().flatten(), ref.flatten(), dim=0
+    ).item()
+    assert cos > 0.9999
+
+
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU only")
+def test_xpu_w4a8_per_channel_numerics():
+    """Verify XPUW4A8IntLinearKernel handles per-channel (group_size=-1)."""
+    torch.manual_seed(0)
+    device = torch.device("xpu")
+    M, K, N = 8, 512, 256
+    act_type = torch.float16
+
+    w_s4 = torch.randint(-8, 8, (N, K), dtype=torch.int8, device=device)
+    scales_n1 = torch.rand(N, 1, dtype=act_type, device=device) * 0.04 + 0.01
+    x = torch.randn(M, K, dtype=act_type, device=device) * 0.5
+    ref = x.float() @ (w_s4.float() * scales_n1.float()).t()
+
+    layer = torch.nn.Module()
+    layer.register_parameter(
+        "weight_packed", torch.nn.Parameter(w_s4, requires_grad=False)
+    )
+    layer.register_parameter(
+        "weight_scale",
+        torch.nn.Parameter(scales_n1.contiguous(), requires_grad=False),
+    )
+
+    cfg = MPLinearLayerConfig(
+        full_weight_shape=(K, N),
+        partition_weight_shape=(K, N),
+        weight_type=scalar_types.int4,
+        act_type=act_type,
+        group_size=-1,
+        zero_points=False,
+    )
+    kernel = XPUW4A8IntLinearKernel(
+        cfg,
+        w_q_param_name="weight_packed",
+        w_s_param_name="weight_scale",
+        w_zp_param_name=None,
+    )
+    kernel.process_weights_after_loading(layer)
+    out = kernel.apply_weights(layer, x)
+
+    assert out.shape == (M, N)
+    assert out.dtype == act_type
+    cos = torch.nn.functional.cosine_similarity(
+        out.float().flatten(), ref.flatten(), dim=0
+    ).item()
+    assert cos > 0.999

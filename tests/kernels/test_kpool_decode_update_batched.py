@@ -496,6 +496,41 @@ def test_leading_invalid_tail_slot():
     _assert_eq(r_ref, r_kern)
 
 
+@pytest.mark.parametrize("ring", [4, 8])
+def test_prefill_completes_pools_across_chunks(ring):
+    """One token finishes request A's pool, then three finish request B's."""
+    torch.manual_seed(0)
+    pool = 4
+    kv, _ = _make_caches()
+    expected = torch.zeros_like(kv)
+    keys = torch.randn(2, pool, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+    scores = torch.randn_like(keys)
+    ape = torch.randn(pool, HEAD_DIM, device="cuda")
+    kpool_compress_and_write_cache(
+        expected, keys, scores, ape, torch.arange(2, device="cuda"), pool
+    )
+
+    # Use the last pool of each ring and pad the physical tail strides.
+    tail = torch.zeros(3, 2, ring + 1, HEAD_DIM, dtype=keys.dtype, device="cuda")[
+        :, :, :ring
+    ]
+    tail[1, :, -4:-1] = torch.stack((keys[0, :3], scores[0, :3]))
+    tail[2, :, -4] = torch.stack((keys[1, 0], scores[1, 0]))
+    kpool_compress_and_write_cache(
+        kv,
+        torch.cat((keys[0, 3:], keys[1, 1:])),
+        torch.cat((scores[0, 3:], scores[1, 1:])),
+        ape,
+        torch.tensor([0, -1, -1, 1], device="cuda"),
+        pool,
+        tail_kv_cache=tail,
+        tail_slot_mapping=torch.tensor(
+            [2 * ring - 1, 3 * ring - 3, 3 * ring - 2, 3 * ring - 1], device="cuda"
+        ),
+    )
+    assert torch.equal(kv, expected)
+
+
 def test_prefill_seed_honors_padded_tail_block_stride():
     """The tail shares a padded indexer allocation in production.
 

@@ -12,9 +12,13 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     make_kv_cache_group_from_specs,
 )
+from tests.v1.kv_offload.conftest import TEST_HASH_ALGO
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     TransferJob,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
+    _TransferMetricName,
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import get_dtype_size
@@ -193,7 +197,9 @@ def _offloading_config(rank: int = 0) -> OffloadingConfig:
         extra_config={},
         engine_id="test-engine",
         model=OffloadingModelConfig(name="test-model", dtype="float16"),
-        cache=OffloadingCacheConfig(tokens_per_hash=16, blocks_per_chunk=1),
+        cache=OffloadingCacheConfig(
+            tokens_per_hash=16, blocks_per_chunk=1, hash_algo=TEST_HASH_ALGO
+        ),
         parallel=OffloadingParallelConfig(
             rank=rank,
             world_size=2,
@@ -343,8 +349,30 @@ def test_load_completion(sync: bool):
     meta = worker.build_connector_worker_meta()
     assert meta is not None
     assert meta.completed_jobs == {11: 1}
-    assert meta.transfer_stats.load.bytes == 64
-    assert meta.transfer_stats.store.is_empty()
+    _, values = meta.transfer_stats.metric_sections()
+    assert values == {
+        _TransferMetricName.LOAD_BYTES: {(): 64},
+        _TransferMetricName.LOAD_TIME: {(): 0.5},
+        _TransferMetricName.LOAD_SIZE: {(): [64]},
+    }
+
+
+def test_zero_byte_store_is_an_observation():
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.prepare_store_kv(_store_metadata(11))
+    worker.start_kv_transfers(_empty_metadata())
+    worker.worker.get_finished.return_value = [
+        TransferResult(job_id=11, success=True, transfer_size=0, transfer_time=0.0)
+    ]
+    worker.get_finished(set())
+    meta = worker.build_connector_worker_meta()
+    assert meta is not None
+    _, values = meta.transfer_stats.metric_sections()
+    assert values == {
+        _TransferMetricName.STORE_BYTES: {(): 0},
+        _TransferMetricName.STORE_TIME: {(): 0.0},
+        _TransferMetricName.STORE_SIZE: {(): [0]},
+    }
 
 
 def _kv_cache_config(num_groups: int) -> KVCacheConfig:
@@ -359,7 +387,8 @@ def _failed(job_id: int) -> list[TransferResult]:
     return [TransferResult(job_id=job_id, success=False)]
 
 
-def test_failed_store_is_dropped_and_still_completes():
+@pytest.mark.parametrize("peer_wait", [False, True])
+def test_failed_store_is_dropped_and_still_completes(peer_wait):
     """A failed store is a future cache miss, not an error.
 
     It must still be marked completed, or the scheduler's per-job pending
@@ -367,7 +396,13 @@ def test_failed_store_is_dropped_and_still_completes():
     """
     worker, _ = _make_worker(_kv_cache_config(1))
     worker.prepare_store_kv(_store_metadata(11))
-    worker.start_kv_transfers(_empty_metadata())
+    if peer_wait:
+        metadata = _empty_metadata()
+        metadata.jobs_to_flush = metadata.jobs_to_wait = {11}
+        worker.worker.wait.side_effect = OSError("store failed")
+        worker.handle_preemptions(metadata)
+    else:
+        worker.start_kv_transfers(_empty_metadata())
     worker.worker.get_finished.return_value = _failed(11)
 
     finished_sending, finished_recving = worker.get_finished(set())
@@ -1052,6 +1087,32 @@ def test_a_flush_makes_compute_wait_on_the_device_and_not_the_host():
     assert worker.worker is not None
     worker.worker.make_compute_wait.assert_called_once_with({25})
     worker.worker.wait.assert_not_called()
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_peer_load_fences_all_tp_ranks_before_registration(monkeypatch, rank):
+    """A replica without a store can still publish another rank's destination."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading import worker
+
+    adapter, _ = _make_worker(_kv_cache_config(1), replicated_layout=True, rank=rank)
+    adapter.vllm_config.parallel_config.tensor_parallel_size = 2
+    assert adapter.worker is not None
+    tp = MagicMock()
+    monkeypatch.setattr(worker, "get_tp_group", lambda: tp)
+    events = []
+    tp.barrier.side_effect = lambda: events.append("barrier")
+    adapter.worker.submit_store.side_effect = lambda job, *_: events.append(job) or True
+    adapter.worker.wait.side_effect = lambda jobs: events.append(set(jobs))
+
+    adapter.prepare_store_kv(_store_metadata(10))
+    metadata = _store_metadata(11, jobs_to_flush={10, 11})
+    metadata.jobs_to_wait = {10}
+    adapter.handle_preemptions(metadata)
+
+    if rank == 0:
+        assert events == [10, 11, {10}, "barrier"]
+    else:
+        assert events == [{10}, "barrier"]
 
 
 def test_the_flush_copy_goes_out_before_the_background_ones():

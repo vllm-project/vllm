@@ -268,6 +268,11 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --no-deps \
         "https://github.com/intel/DeepSymm/releases/download/v${DEEPSYMM_VERSION}/deep_symm-${DEEPSYMM_VERSION}+${DEEPSYMM_COMMIT}-cp${PYV_NODOT}-cp${PYV_NODOT}-linux_x86_64.whl"
 
+ARG DEEPKLOX_VERSION=0.1.0
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install --no-deps \
+        "https://github.com/intel/DeepKLOX/releases/download/v${DEEPKLOX_VERSION}/deepklox-${DEEPKLOX_VERSION}-cp310-abi3-linux_x86_64.whl"
+
 # Keep source-dependent layers near the end so frequent code-only changes
 # don't invalidate heavy dependency and UCX/NIXL layers.
 COPY . .

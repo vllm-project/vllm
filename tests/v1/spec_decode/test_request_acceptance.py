@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for per-request speculative-decoding metrics accumulation.
 
-These cover the pure histogram/per-step math (no GPU / no model): the engine-core
+These cover the pure histogram/per-step math (no GPU / no model): the per-sequence
 accumulator `RequestSpecDecodeMetrics` and its `to_dict` payload surfaced in the
 response as `metrics.speculative_decoding`.
 """
@@ -12,6 +12,7 @@ import pytest
 
 from vllm.outputs import CompletionOutput
 from vllm.v1.engine import EngineCoreOutput
+from vllm.v1.metrics.spec_decode import SpecDecodeOutputStats
 from vllm.v1.metrics.stats import RequestSpecDecodeMetrics
 
 
@@ -113,25 +114,11 @@ def test_observe_records_proposed_and_accepted_independently():
     assert d["num_draft_tokens"] == 5  # proposed summed independently: 2 + 3
 
 
-def test_engine_core_output_round_trips_spec_decode_metrics():
-    # The accumulator rides EngineCoreOutput (msgspec, array_like) to the
-    # frontend; verify it serializes (incl. per-step arrays) and is omitted
-    # when absent. ``new_token_ids`` is EngineCoreOutput's required "tokens
-    # generated this step" field -- a dummy value here since we only exercise
-    # spec_decode_metrics.
-    metrics = _metrics([(3, 0), (3, 3), (3, 2)], detailed=True)
-    out = EngineCoreOutput(
-        request_id="r1", new_token_ids=[1, 2], spec_decode_metrics=metrics
-    )
+@pytest.mark.parametrize("stats", [None, SpecDecodeOutputStats(3, True, [(3, 1, 2)])])
+def test_engine_core_output_round_trips_spec_decode_stats(stats):
+    out = EngineCoreOutput(request_id="r", new_token_ids=[1], spec_decode_stats=stats)
     decoder = msgspec.msgpack.Decoder(EngineCoreOutput)
-    decoded = decoder.decode(msgspec.msgpack.encode(out))
-    assert decoded.spec_decode_metrics.histogram == [1, 0, 1, 1]
-    assert decoded.spec_decode_metrics.num_draft_tokens == 9
-    assert decoded.spec_decode_metrics.per_step_accepted == [0, 3, 2]
-
-    without = EngineCoreOutput(request_id="r2", new_token_ids=[1])
-    decoded_without = decoder.decode(msgspec.msgpack.encode(without))
-    assert decoded_without.spec_decode_metrics is None
+    assert decoder.decode(msgspec.msgpack.encode(out)).spec_decode_stats == stats
 
 
 def _completion_output(**kwargs):

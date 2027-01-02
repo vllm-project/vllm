@@ -142,6 +142,16 @@ class FusedQKernel:
         assert num_idx_heads % (4 * self.num_warps) == 0
         self.num_ctas_per_tok = num_heads // self.num_warps
         self.num_ctas_per_idx_tok = num_idx_heads // (4 * self.num_warps)
+        # Without NoPE each thread ropes 4 pairs (16 B) of one head, and the
+        # CTAs tile the flattened (token, head, chunk) range.
+        self.rope_chunks = rope_dim // 8
+
+    def _num_mqa_ctas(self, num_tokens):
+        if cutlass.const_expr(self.nope_dim == 0):
+            threads = self.num_warps * 32
+            work = num_tokens * (self.num_heads * self.rope_chunks)
+            return (work + (threads - 1)) // threads
+        return num_tokens * self.num_ctas_per_tok
 
     @cute.jit
     def __call__(
@@ -161,10 +171,12 @@ class FusedQKernel:
         stream: CUstream,
     ):
         num_tokens = positions.shape[0]
-        if cutlass.const_expr(self.idx_dim == 0):
+        if cutlass.const_expr(self.idx_dim == 0 and self.nope_dim != 0):
             grid = (num_tokens, self.num_ctas_per_tok, 1)
+        elif cutlass.const_expr(self.idx_dim == 0):
+            grid = (self._num_mqa_ctas(num_tokens), 1, 1)
         else:
-            num_mqa_ctas = num_tokens * self.num_ctas_per_tok
+            num_mqa_ctas = self._num_mqa_ctas(num_tokens)
             num_idx_ctas = num_tokens * self.num_ctas_per_idx_tok
             grid = (num_mqa_ctas + num_idx_ctas, 1, 1)
 
@@ -204,7 +216,10 @@ class FusedQKernel:
         idx_weights_out: cute.Tensor,
         weight_scale: Float32,
     ):
-        if cutlass.const_expr(self.idx_dim == 0):
+        if cutlass.const_expr(self.idx_dim == 0 and self.nope_dim == 0):
+            bid, _, _ = cute.arch.block_idx()
+            self.mqa_rope(positions, q_pe, q_pe_rope_cache, mqa_output, bid)
+        elif cutlass.const_expr(self.idx_dim == 0):
             token_id, group_id, _ = cute.arch.block_idx()
             self.mqa(
                 positions,
@@ -219,8 +234,24 @@ class FusedQKernel:
         else:
             # CTA-specialization
             bid, _, _ = cute.arch.block_idx()
-            num_mqa_ctas = positions.shape[0] * self.num_ctas_per_tok
-            if bid < num_mqa_ctas:
+            num_mqa_ctas = self._num_mqa_ctas(positions.shape[0])
+            if cutlass.const_expr(self.nope_dim == 0):
+                if bid < num_mqa_ctas:
+                    self.mqa_rope(positions, q_pe, q_pe_rope_cache, mqa_output, bid)
+                else:
+                    bid -= num_mqa_ctas
+                    self.indexer(
+                        positions,
+                        idx_q,
+                        idx_q_rope_cache,
+                        idx_weights,
+                        idx_q_fp8,
+                        idx_weights_out,
+                        weight_scale,
+                        bid // self.num_ctas_per_idx_tok,
+                        bid % self.num_ctas_per_idx_tok,
+                    )
+            elif bid < num_mqa_ctas:
                 self.mqa(
                     positions,
                     q_pe,
@@ -246,6 +277,49 @@ class FusedQKernel:
                 )
 
     @cute.jit
+    def mqa_rope(
+        self,
+        positions: cute.Tensor,
+        q_pe: cute.Tensor,
+        q_pe_rope_cache: cute.Tensor,
+        mqa_output: cute.Tensor,
+        bid,
+    ):
+        tid, _, _ = cute.arch.thread_idx()
+        per_token = self.num_heads * self.rope_chunks
+        work = bid * (self.num_warps * 32) + tid
+        token_id = work // per_token
+        head_id = (work % per_token) // self.rope_chunks
+        chunk = work % self.rope_chunks
+        half = self.rope_dim // 2
+
+        cute.arch.griddepcontrol_wait()
+        if token_id < positions.shape[0]:
+            pos = positions[token_id]
+            cp_16B = cute.make_copy_atom(
+                cute.nvgpu.CopyUniversalOp(), Uint32, num_bits_per_copy=128
+            )
+            rQ = cute.make_rmem_tensor(8, BFloat16)
+            cute.copy(
+                cp_16B,
+                cute.local_tile(q_pe[token_id, head_id, None], (8,), (chunk,)),
+                rQ,
+            )
+            rQ_u32 = cute.recast_tensor(rQ, Uint32)
+            rOut = cute.make_rmem_tensor(4, Uint32)
+            for i in cutlass.range_constexpr(4):
+                q0, q1 = cvt.bf16x2_to_fp32x2(rQ_u32[i])
+                cos = q_pe_rope_cache[pos, chunk * 4 + i].to(Float32)
+                sin = q_pe_rope_cache[pos, half + chunk * 4 + i].to(Float32)
+                rOut[i] = cvt.fp32x2_to_bf16x2(q0 * cos - q1 * sin, q1 * cos + q0 * sin)
+            cute.arch.griddepcontrol_launch_dependents()
+            cute.copy(
+                cp_16B,
+                cute.recast_tensor(rOut, BFloat16),
+                cute.local_tile(mqa_output[token_id, head_id, None], (8,), (chunk,)),
+            )
+
+    @cute.jit
     def mqa(
         self,
         positions: cute.Tensor,
@@ -265,17 +339,6 @@ class FusedQKernel:
         cute.arch.griddepcontrol_wait()
 
         pos = positions[token_id]
-        # no need to do Q calculation for MHA
-        if cutlass.const_expr(self.nope_dim == 0):
-            q0, q1 = cvt.bf16x2_to_fp32x2(
-                cute.recast_tensor(q_pe, Uint32)[token_id, head_id, lane_id]
-            )
-            cos = q_pe_rope_cache[pos, lane_id].to(Float32)
-            sin = q_pe_rope_cache[pos, 32 + lane_id].to(Float32)
-            result = cvt.fp32x2_to_bf16x2(q0 * cos - q1 * sin, q1 * cos + q0 * sin)
-            cute.arch.griddepcontrol_launch_dependents()
-            cute.recast_tensor(mqa_output, Uint32)[token_id, head_id, lane_id] = result
-            return
         inv_scale = 1.0 / q_scale[0]
 
         cp_op = cute.nvgpu.CopyUniversalOp()

@@ -26,6 +26,9 @@ from vllm.model_executor.kernels.linear import init_mxfp8_linear_kernel
 from vllm.model_executor.layers.fused_moe.oracle.mxfp8 import (
     select_mxfp8_moe_backend,
 )
+from vllm.model_executor.layers.fusion.quant_activation import (
+    expose_input_quant_key,
+)
 from vllm.model_executor.layers.quantization.online.fp8 import (
     OnlineLinearBase,
 )
@@ -92,6 +95,7 @@ class Mxfp8OnlineLinearMethod(OnlineLinearBase):
                     "Online MXFP8 backend cannot use pre-processed weights"
                 )
             layer.input_scale = None
+            expose_input_quant_key(layer, self.kernel)
             layer._already_called_process_weights_after_loading = True
             return
 
@@ -106,6 +110,7 @@ class Mxfp8OnlineLinearMethod(OnlineLinearBase):
         replace_parameter(layer, "weight_scale", weight_scale.data)
 
         self.kernel.process_weights_after_loading(layer)
+        expose_input_quant_key(layer, self.kernel)
         self.release_requantization_source_weights(layer)
 
         layer._already_called_process_weights_after_loading = True

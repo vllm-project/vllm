@@ -8,6 +8,7 @@ state machine: job submission, transfer completion polling, and lookup.
 """
 
 import ctypes
+import itertools
 import threading
 import time
 import uuid
@@ -20,7 +21,7 @@ import numpy as np
 import pytest
 import torch
 
-from tests.v1.kv_offload.conftest import make_offloading_config
+from tests.v1.kv_offload.conftest import TEST_HASH_ALGO, make_offloading_config
 from tests.v1.kv_offload.tiering.conftest import (
     make_gqa_offloading_spec,
     run_eviction_and_cross_tp_restart_promotion,
@@ -94,7 +95,9 @@ def _make_offloading_config(
         engine_id="test-engine",
         model=OffloadingModelConfig(name="test/model", dtype="float16"),
         cache=OffloadingCacheConfig(
-            tokens_per_hash=16, blocks_per_chunk=blocks_per_chunk
+            tokens_per_hash=16,
+            blocks_per_chunk=blocks_per_chunk,
+            hash_algo=TEST_HASH_ALGO,
         ),
         parallel=OffloadingParallelConfig(
             rank=rank,
@@ -646,6 +649,25 @@ class TestMockObjTierBasic:
         assert len(results) == 1
         assert results[0].success
 
+    def test_drain_jobs_keeps_waiting_after_the_slow_drain_warning(
+        self, monkeypatch, caplog_vllm
+    ):
+        # Every clock reading is 10 s after the previous one.
+        clock = itertools.count(step=10)
+        monkeypatch.setattr(
+            "vllm.v1.kv_offload.tiering.obj.manager.time",
+            SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda s: None),
+        )
+        finish = self.agent.check_xfer_state
+        states = iter(["PROC"] * 5)
+        self.agent.check_xfer_state = lambda h: next(states, None) or finish(h)
+        self.tier.submit_store(make_job(1, [key(1)], [0]))
+
+        self.tier.drain_jobs()
+
+        assert "still draining" in caplog_vllm.text
+        assert not self.tier._transfers
+
 
 class TestMockObjTierMultiBlock:
     def test_store_multiple_blocks(self, make_tier):
@@ -917,15 +939,40 @@ class TestMockObjTierFailures:
         assert agent.check_xfer_state.call_count == 2
         assert release_xfer.call_count == 2
 
+    def test_shutdown_keeps_primary_memory_until_transfers_finish(
+        self, monkeypatch, tiering_manager
+    ):
+        manager, obj_tier, agent = tiering_manager
+        monkeypatch.setattr(
+            "vllm.v1.kv_offload.tiering.obj.manager._SHUTDOWN_DRAIN_TIMEOUT_S", 0.0
+        )
+        finish = agent.check_xfer_state
+        agent.check_xfer_state = lambda h: "PROC"
+        release_xfer = MagicMock()
+        monkeypatch.setattr(agent, "release_xfer_handle", release_xfer)
+        obj_tier.submit_store(make_job(1, [key(1)], [0]))
+
+        manager.shutdown()
+        release_xfer.assert_not_called()
+        assert obj_tier._primary_reg is not None
+        assert manager.primary_tier.get_kv_memoryview().nbytes > 0
+
+        agent.check_xfer_state = finish
+        manager.shutdown()
+        release_xfer.assert_called_once()
+        with pytest.raises(ValueError, match="released"):
+            _ = manager.primary_tier.get_kv_memoryview().nbytes
+
 
 class TestMockObjTierShutdown:
-    def test_shutdown_clears_in_flight_transfers(self, make_tier):
+    def test_shutdown_waits_for_in_flight_transfers(self, make_tier):
         tier, agent = make_tier(num_blocks=4)
-        # Keep transfer in flight by never completing it
-        agent.check_xfer_state = lambda h: "PROC"
+        finish = agent.check_xfer_state
+        states = iter(["PROC", "PROC"])
+        agent.check_xfer_state = lambda h: next(states, None) or finish(h)
         tier.submit_store(make_job(1, [key(1)], [0]))
-        assert len(tier._transfers) == 1
         tier.shutdown()
+        assert len(agent._stored_obj_keys) == 1
         assert len(tier._transfers) == 0
         assert tier._dram_prepped_handle is None
         assert tier._primary_reg is None
@@ -1645,17 +1692,17 @@ def test_obj_tier_canonical_isolates_incompatible_kv_layouts(make_tier):
     assert lookup_and_wait(canon_hnd_reader, keys) == [LookupResult.MISS] * 2
 
 
-def test_obj_tier_eviction_and_cross_tp_restart_promotion(manager_lock):
+def test_obj_tier_eviction_and_cross_tp_restart_promotion(
+    manager_lock, cross_tp_restart
+):
     """Canonical blocks cascaded to object storage survive CPU eviction and a
     restart at another TP size, promoting exact bytes back into primary CPU."""
-    tp1_spec = _gqa_obj_spec(1, canonical=True)
-    tp2_spec = _gqa_obj_spec(2, canonical=True)
-    chunk_bytes = tp1_spec.kv_bytes_per_chunk
+    writer, reader, target_keys = cross_tp_restart
+    chunk_bytes = writer.kv_bytes_per_chunk
     shared_objects: dict[str, bytes] = {}
     expected = torch.arange(2 * chunk_bytes, dtype=torch.int64).reshape(2, -1)
     expected = ((expected % 229) + 9).to(torch.uint8)
 
-    target_keys = [key(70), key(71)]
     tiers: list[ObjectStoreSecondaryTierManager] = []
 
     def make_obj_tier(spec, view, lock):
@@ -1671,8 +1718,8 @@ def test_obj_tier_eviction_and_cross_tp_restart_promotion(manager_lock):
     run_eviction_and_cross_tp_restart_promotion(
         make_tier_fn=make_obj_tier,
         alloc_tensor_fn=lambda n, size: torch.zeros((n, size), dtype=torch.uint8),
-        tp1_spec=tp1_spec,
-        tp2_spec=tp2_spec,
+        writer_spec=writer,
+        reader_spec=reader,
         manager_lock=manager_lock,
         target_keys=target_keys,
         evict_keys=[key(72), key(73)],
@@ -1728,8 +1775,8 @@ def test_obj_tier_cross_dcp_restart_promotion_and_chunk_isolation(
     run_eviction_and_cross_tp_restart_promotion(
         make_tier_fn=make_obj_tier,
         alloc_tensor_fn=lambda n, size: torch.zeros((n, size), dtype=torch.uint8),
-        tp1_spec=dcp2_spec,
-        tp2_spec=dcp1_spec,
+        writer_spec=dcp2_spec,
+        reader_spec=dcp1_spec,
         manager_lock=manager_lock,
         target_keys=target_keys,
         evict_keys=[key(82), key(83)],

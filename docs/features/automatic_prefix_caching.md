@@ -70,7 +70,7 @@ FlashInfer ReplaySSM has these limits:
 
 - Prefix caching requires BF16 model inputs for its replay rings. The SSM state dtype is independent. The example uses FP16 state with stochastic rounding.
 - The logical replay buffer cannot exceed 16 tokens. For speculative decoding, it must contain at least `1 + num_speculative_tokens` tokens.
-- Pipeline parallelism, microbatching, and KV connectors are not supported.
+- Pipeline parallelism, microbatching, and KV connectors other than `SimpleCPUOffloadConnector` are not supported.
 
 With `--mamba-backend triton` (for example on ROCm), ReplaySSM also supports speculative decoding with or without prefix caching. It has the same speculative-decoding buffer requirement and parallelism limits, has no 16-token buffer cap, and does not support stochastic rounding.
 
@@ -112,6 +112,18 @@ vllm serve nvidia/Qwen3.5-122B-A10B-NVFP4 \
     --use-replayssm \
     --enable-prefix-caching
 ```
+
+To also offload the cache to CPU memory, use `SimpleCPUOffloadConnector`, the only KV connector that ReplaySSM supports:
+
+```bash
+vllm serve nvidia/Qwen3.5-122B-A10B-NVFP4 \
+    --mamba-backend triton \
+    --use-replayssm \
+    --enable-prefix-caching \
+    --kv-transfer-config '{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":68719476736}}'
+```
+
+`--kv-offloading-size` with the native backend selects this connector only when `VLLM_USE_SIMPLE_KV_OFFLOAD=1` is set.
 
 `--enable-mamba-cache-stochastic-rounding`, a `--replayssm-buffer-len` above 32, and more than 7 speculative tokens are not supported. With speculative decoding, each step verifies the whole draft window from the checkpoint and the cached rows instead of storing a state per draft token, and the rings hold `B + 1 + T` rows for `T` draft tokens. ReplaySSM pays off at serving batch sizes. On one GB300, Qwen3.5-122B-A10B-NVFP4 decodes 1.1–1.3x faster at 64–512 concurrent requests, and Qwen3.8-Flash-Next-NVFP4 1.1–1.2x faster at 256–512; with a single request both are 3–7% slower.
 
