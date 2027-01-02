@@ -85,6 +85,11 @@ if ROCM_AVAILABLE:
 
     if ROCM_AITER_AVAILABLE:
         from aiter.ops.triton.quant import dynamic_mxfp4_quant
+    else:
+        # Same packed FP4 / e8m0 layout, from vLLM's own Triton kernel.
+        from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
+            mxfp4_quantize as dynamic_mxfp4_quant,
+        )
 
 if TRTLLM_GEN_MXFP4_AVAILABLE:
     from flashinfer import (

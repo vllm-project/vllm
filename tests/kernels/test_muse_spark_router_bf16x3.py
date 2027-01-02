@@ -12,8 +12,18 @@ from vllm.models.muse_spark.amd.ops.router_bf16x3 import (
 )
 from vllm.platforms import current_platform
 
+
+def _has_tuned_configs() -> bool:
+    if not current_platform.is_rocm():
+        return False
+
+    from vllm.platforms.rocm import get_cdna_version
+
+    return get_cdna_version() in (3, 4)
+
+
 pytestmark = pytest.mark.skipif(
-    not current_platform.is_rocm(), reason="requires a ROCm GPU"
+    not _has_tuned_configs(), reason="tuned for CDNA3 and CDNA4 only"
 )
 
 
