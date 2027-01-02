@@ -49,6 +49,7 @@ from vllm.v1.worker.replayssm_utils import (
     assign_replayssm_decode_planners,
 )
 from vllm.v1.worker.utils import (
+    _block_copy_runs,
     allocate_kv_cache,
     bind_kv_cache,
     bind_kv_cache_to_layers,
@@ -691,6 +692,90 @@ def test_copy_kv_cache_blocks_inplace_cuda_unaligned_blocks():
     )
 
     torch.testing.assert_close(cache, expected)
+
+
+def test_block_copy_runs_merges_permuted_dims():
+    """Permuted contiguous views (e.g. [H, N, C] over LBNHC) merge into one run."""
+    nb, page = 16, 1087488
+    buf = torch.zeros(nb * page + 64, dtype=torch.uint8)
+    attn = buf.as_strided((nb, 59, 2, 64, 144), (page, 18432, 144, 288, 1))
+    gdn = buf.as_strided((nb, 1, 1, 1, 1073152), (page, 1073152, 1073152, 1073152, 1))
+    ids = np.array([[1, 2, 3], [10, 11, 12]], dtype=np.int64)
+
+    single_runs = _block_copy_runs(attn, ids[:, :1])
+    assert single_runs.shape == (3, 1)
+    assert int(single_runs[2, 0]) == page
+
+    total_runs = np.concatenate(
+        [_block_copy_runs(v, ids) for v in [gdn] * 10 + [attn] * 10], axis=1
+    )
+    assert total_runs.shape == (3, 60)
+
+    # Zero-sized dim yields no runs; zero-stride dim still merges inner runs.
+    empty_view = buf.as_strided((nb, 0, 8), (8, 1, 1))
+    assert _block_copy_runs(empty_view, ids[:, :1]).shape == (3, 0)
+    bcast_view = buf.as_strided((nb, 4, 8), (8, 0, 1))
+    bcast_runs = _block_copy_runs(bcast_view, ids[:, :1])
+    assert bcast_runs.shape == (3, 4)
+    assert (bcast_runs[2] == 8).all()
+
+    # Property check across random permuted/sliced/size-1 views: exact byte set.
+    rng = np.random.default_rng(0)
+    copy_ids = np.array([[1, 3], [5, 7]], dtype=np.int64)
+    for _ in range(100):
+        ndim = int(rng.integers(1, 5))
+        base_dims = [int(rng.integers(1, 5)) for _ in range(ndim)]
+        gap = int(rng.integers(0, 3))
+        strides_in_mem: list[int] = []
+        stride = 1
+        for d in reversed(base_dims):
+            strides_in_mem.append(stride)
+            stride = stride * d + (gap if rng.random() < 0.35 else 0)
+        strides_in_mem.reverse()
+        perm = rng.permutation(ndim).tolist()
+        shape = [base_dims[i] for i in perm]
+        strides = [strides_in_mem[i] for i in perm]
+        block_stride = stride + int(rng.integers(0, 4))
+        backing = torch.arange(8 * block_stride, dtype=torch.uint8)
+        view = backing.as_strided((8, *shape), (block_stride, *strides))
+
+        runs = _block_copy_runs(view, copy_ids)
+        base_ptr = view.data_ptr()
+        copied_pairs: set[tuple[int, int]] = set()
+        for src_p, dst_p, sz in runs.T.tolist():
+            s0, d0 = src_p - base_ptr, dst_p - base_ptr
+            for off in range(sz):
+                copied_pairs.add((s0 + off, d0 + off))
+
+        expected_pairs: set[tuple[int, int]] = set()
+        offsets = np.zeros(1, dtype=np.int64)
+        for sz, st in zip(shape, strides):
+            offsets = (offsets[:, None] + np.arange(sz) * st).ravel()
+        for sb, db in copy_ids.T.tolist():
+            for off in offsets.tolist():
+                expected_pairs.add((sb * block_stride + off, db * block_stride + off))
+        assert copied_pairs == expected_pairs
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_copy_kv_cache_blocks_inplace_cuda_permuted_lbnhc():
+    """CUDA copy-on-write copies LBNHC permuted attention + GDN views exactly."""
+    nb, page = 12, 59 * 2 * 64 * 144
+    # Extra slack bytes bypass the whole-storage shortcut so _block_copy_runs runs.
+    storage = torch.randint(0, 256, (nb * page + 64,), dtype=torch.uint8, device="cuda")
+    gdn = storage.as_strided(
+        (nb, 1, 1, 1, 1073152), (page, 1073152, 1073152, 1073152, 1)
+    )
+    attn = storage.as_strided((nb, 59, 2, 64, 144), (page, 18432, 144, 288, 1))
+
+    expected = storage.clone()
+    expected_attn = expected.as_strided((nb, 59, 2, 64, 144), (page, 18432, 144, 288, 1))
+    copies = [KVCacheBlockCopy(1, 7), KVCacheBlockCopy(2, 8), KVCacheBlockCopy(3, 9)]
+    for c in copies:
+        expected_attn[c.dst_block_id].copy_(expected_attn[c.src_block_id])
+
+    copy_kv_cache_blocks_inplace([gdn, attn], nb, copies)
+    assert torch.equal(storage, expected)
 
 
 @pytest.mark.parametrize("shared,rank", [(False, 0), (True, 0), (True, 1)])
