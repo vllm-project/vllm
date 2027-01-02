@@ -1157,6 +1157,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def _dummy_sampler_run(self, hidden_states: torch.Tensor) -> None:
         assert self.sampler is not None
         if self.model_state.dummy_sampler_run(self.sampler, hidden_states):
+            record_uva_pool_step_completion()
             return
         num_reqs = hidden_states.shape[0]
         logits = self.model.compute_logits(hidden_states)
@@ -1182,6 +1183,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.sampler.add_request(req_idx, warmup_params)
         self.sampler.apply_staged_writes()
         self.sampler(logits, dummy_input_batch)
+        record_uva_pool_step_completion()
 
     @torch.inference_mode()
     def _dummy_pooler_run(self, hidden_states: torch.Tensor) -> None:
