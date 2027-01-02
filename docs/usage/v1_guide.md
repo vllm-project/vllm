@@ -77,9 +77,10 @@ For each item, its support in vLLM V1 falls into one of the following states:
     and decode phases.
 
 The V1 scheduler supports multiple scheduling policies, including First-Come,
-First-Served (FCFS) and priority-based scheduling (where requests are processed
-based on assigned priority, with FCFS as a tie-breaker), configurable via the
-`--scheduling-policy` argument.
+First-Served (FCFS), priority-based scheduling (where requests are processed
+based on assigned priority, with FCFS as a tie-breaker) and shortest prefill
+first (where requests with fewer prompt tokens left to compute are processed
+first), configurable via the `--scheduling-policy` argument.
 
 ### Hardware
 
