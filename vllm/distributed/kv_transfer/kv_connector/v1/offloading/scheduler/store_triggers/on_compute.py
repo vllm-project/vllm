@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import sys
+from collections import OrderedDict
 from collections.abc import Collection, Mapping, Sequence
 from itertools import chain
 from typing import NamedTuple
@@ -33,7 +34,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_tri
 )
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_offload.base import OffloadPolicy, StoreTrigger
+from vllm.v1.kv_offload.base import OffloadKey, OffloadPolicy, StoreTrigger
 
 logger = init_logger(__name__)
 
@@ -41,6 +42,9 @@ logger = init_logger(__name__)
 # count. If nothing can free room, abandon the drain on that pass even
 # without a completion.
 _MAX_DRAIN_DECLINES = 64
+# The chunks past the offload limit that are remembered for a later hit. Older
+# ones are forgotten, and a hit then leaves them out of the chunk-level tiers.
+_MAX_UNOFFERED_KEYS = 65536
 
 
 class _OfferResult(NamedTuple):
@@ -82,6 +86,8 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         self._dropped_chunks: dict[ReqId, set[tuple[int, int]]] = {}
         # Per draining request, consecutive passes that made no store job.
         self._drain_declines: dict[ReqId, int] = {}
+        # Chunks that finished requests computed past their offload limit.
+        self._unoffered_keys: OrderedDict[OffloadKey, None] = OrderedDict()
 
     @override
     def on_request_admitted(
@@ -97,6 +103,15 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             num_hit_tokens // group_config.tokens_per_chunk
             for group_config in self._config.kv_group_configs
         ]
+        # A hit can end in chunks that no request offered. They are still new.
+        if self._unoffered_keys:
+            for i, group_state in enumerate(req_status.group_states):
+                keys = group_state.offload_keys
+                idx = min(next_idxs[i], len(keys))
+                while idx and keys[idx - 1] in self._unoffered_keys:
+                    idx -= 1
+                    del self._unoffered_keys[keys[idx]]
+                    next_idxs[i] = idx
         # A preempted request can hit chunks that it computed itself and that
         # were declined. They are still new.
         if (previous := self._next_stored_chunk_idxs.get(req_id)) is not None:
@@ -190,6 +205,8 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         finished_boundary_state_offloads = {}
         for req_id in scheduler_output.finished_req_ids or ():
             req_status = req_states.get(req_id)
+            if req_status is not None:
+                self._remember_unoffered(req_status)
             if req_status is not None and req_status.finished_boundary_state_offloads:
                 finished_boundary_state_offloads[req_id] = (
                     req_status.finished_boundary_state_offloads
@@ -203,6 +220,26 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 sink,
                 finished_source=True,
             )
+
+    def _remember_unoffered(self, req_status: RequestOffloadState) -> None:
+        """Remember the computed chunks past the request's offload limit.
+        With offload_prompt_only, these are the decode chunks of a turn. The
+        next turn hits them as prompt chunks."""
+        num_tokens = req_status.req.num_computed_tokens
+        num_offered_tokens = req_status.num_offloadable_tokens(num_tokens)
+        for group_config, group_state in zip(
+            self._config.kv_group_configs, req_status.group_states
+        ):
+            keys = group_state.offload_keys
+            for chunk_idx in range(
+                req_status.storable_chunks(
+                    group_config, group_state, num_offered_tokens
+                ),
+                req_status.storable_chunks(group_config, group_state, num_tokens),
+            ):
+                self._unoffered_keys[keys[chunk_idx]] = None
+        while len(self._unoffered_keys) > _MAX_UNOFFERED_KEYS:
+            self._unoffered_keys.popitem(last=False)
 
     def _build_chunk_jobs(
         self,

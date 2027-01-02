@@ -277,6 +277,30 @@ def test_resumed_request_offers_its_declined_chunks_as_computed(request_runner):
     assert stored == {_ON_HIT: [], _ON_COMPUTE: [0, 1, 2]}
 
 
+def test_hit_decode_chunks_are_offered_as_computed(request_runner):
+    """With offload_prompt_only, a turn does not offer its decode chunks. The
+    next turn hits them on the GPU. A tier that takes only computed chunks
+    still needs them."""
+    runner = _make_runner(
+        request_runner, None, extra_config_overrides={"offload_prompt_only": True}
+    )
+    offers: list[int] = []
+
+    def prepare_store(keys, positions, req_context, trigger, **_):
+        if trigger is _ON_COMPUTE:
+            offers.extend(position // 8 - 1 for position in positions)
+        return generate_store_output(keys)
+
+    runner.manager.prepare_store.side_effect = prepare_store
+    runner.new_request([1] * 16)
+    runner._run(decoded_tokens=[2] * 16 + [EOS_TOKEN_ID], complete_transfers=True)
+    assert offers == [0, 1]
+
+    runner.new_request([1] * 16 + [2] * 16 + [3] * 16)
+    _finish(runner)
+    assert offers == [0, 1, 2, 3, 4, 5]
+
+
 def test_preempted_hit_is_not_stored_from_freed_blocks(request_runner):
     """A preempted request's block ids belong to other requests. Aborting it
     must not store its declined chunks from them."""
