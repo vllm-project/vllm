@@ -67,8 +67,8 @@ from vllm.platforms.interface import DeviceCapability
         (
             B12xMxfp8LinearKernel,
             _POSSIBLE_MXFP8_KERNELS[PlatformEnum.CUDA],
-            "MarlinMxfp8LinearKernel",
-            "EmulationMxfp8LinearKernel",
+            "FlashInferCutedslMxfp8LinearKernel",
+            "FlashInferCutlassMxfp8LinearKernel",
             init_mxfp8_linear_kernel,
             {"weight_shape": (2048, 2048)},
         ),
