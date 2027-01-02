@@ -196,3 +196,14 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
   - pytest -v -s tests/v1/attention/test_attention_backends.py -k nvfp4_decode_correctness
+
+- label: ":nvidia: (B200) NVFP4 Single-Token Decode"
+  key: nvfp4-single-token-decode-b200
+  device: b200-k8s
+  timeout_in_minutes: 15
+  source_file_dependencies:
+    - vllm/v1/attention/backends/flashinfer.py
+    - tests/v1/attention/test_flashinfer_nvfp4_single_token_decode.py
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -v -s tests/v1/attention/test_flashinfer_nvfp4_single_token_decode.py

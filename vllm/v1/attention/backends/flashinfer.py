@@ -3354,6 +3354,25 @@ class FlashInferImpl(AttentionImpl):
                 else:
                     q_len_per_req = num_decode_tokens // attn_metadata.num_decodes
 
+                # trtllm-gen's single-token NVFP4 KV decode kernels only handle 16
+                # query heads per KV head: above that they return wrong values or
+                # reject the launch. The multi-token kernels handle up to 128, so
+                # send the query twice and keep the second (full-history) result.
+                pad_single_query = (
+                    self.is_kvcache_nvfp4
+                    and q_len_per_req == 1
+                    and decode_query.size(1) // self.num_kv_heads > 16
+                )
+                if pad_single_query:
+                    unpadded_out = out
+                    decode_query = decode_query.repeat_interleave(2, dim=0)
+                    out = torch.empty(
+                        decode_query.shape,
+                        dtype=unpadded_out.dtype,
+                        device=decode_query.device,
+                    )
+                    q_len_per_req = 2
+
                 lse = None
                 if use_dcp:
                     out = torch.empty(
@@ -3394,6 +3413,15 @@ class FlashInferImpl(AttentionImpl):
                     return_lse=self.need_to_return_lse_for_decode,
                     multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
                 )
+
+                if pad_single_query:
+                    if use_dcp:
+                        assert lse is not None
+                        out = out[1::2].contiguous()
+                        lse = lse[1::2].contiguous()
+                    else:
+                        unpadded_out.copy_(out[1::2])
+                        out = unpadded_out
 
                 if use_dcp:
                     assert isinstance(out, torch.Tensor)
