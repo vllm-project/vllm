@@ -163,6 +163,7 @@ def _get_backend_priorities(
                 AttentionBackendEnum.TRITON_ATTN,
                 AttentionBackendEnum.FLEX_ATTENTION,
                 AttentionBackendEnum.TURBOQUANT,
+                AttentionBackendEnum.MANIFOLD_KV,
             ]
         else:
             return [
@@ -176,6 +177,7 @@ def _get_backend_priorities(
                 AttentionBackendEnum.TRITON_ATTN,
                 AttentionBackendEnum.FLEX_ATTENTION,
                 AttentionBackendEnum.TURBOQUANT,
+                AttentionBackendEnum.MANIFOLD_KV,
             ]
 
 
@@ -465,6 +467,20 @@ class CudaPlatformBase(Platform):
     ) -> str:
         device_capability = cls.get_device_capability()
         assert device_capability is not None
+
+        kv_cache_dtype = attn_selector_config.kv_cache_dtype
+        if (
+            selected_backend == AttentionBackendEnum.TRITON_ATTN
+            and isinstance(kv_cache_dtype, str)
+            and kv_cache_dtype.startswith("manifold_")
+            and not attn_selector_config.use_mla
+        ):
+            logger.debug_once(
+                "Overriding forced TRITON_ATTN backend to MANIFOLD_KV for "
+                "kv_cache_dtype=%s.",
+                kv_cache_dtype,
+            )
+            selected_backend = AttentionBackendEnum.MANIFOLD_KV
 
         # First try checking just the selected backend, if there is one.
         if selected_backend is not None:

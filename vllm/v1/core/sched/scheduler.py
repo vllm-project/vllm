@@ -1931,6 +1931,9 @@ class Scheduler(SchedulerInterface):
                 # Recomputing a failed KV load can roll a request back below them.
                 strip_computed_prompt_embeds=self.connector is None
                 or not self.recompute_kv_load_failures,
+                tail_block_ids=self.kv_cache_manager.get_extra_block_ids(
+                    req.request_id
+                ),
             )
             for req in scheduled_new_reqs
         ]

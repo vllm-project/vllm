@@ -61,6 +61,8 @@ class NewRequestData:
     prompt_embeds_offset: int = 0
     # DeepSeek-V4.1 only: SWA bounded replay; see Request.replay_start.
     replay_start: int = 0
+    # Per-request BlockPool scratch/tail block IDs (extra_blocks_per_req > 0).
+    tail_block_ids: list[int] | None = None
 
     @classmethod
     def from_request(
@@ -71,6 +73,7 @@ class NewRequestData:
         uses_mrope: bool = False,
         strip_computed_prompt_embeds: bool = False,
         cached_encoder_input_ids: set[int] | None = None,
+        tail_block_ids: list[int] | None = None,
     ) -> "NewRequestData":
         prompt_embeds = request.prompt_embeds
         is_token_ids = request.prompt_is_token_ids
@@ -98,6 +101,7 @@ class NewRequestData:
             prompt_embeds_offset=offset,
             prefill_token_ids=prefill_token_ids,
             replay_start=request.replay_start,
+            tail_block_ids=tail_block_ids,
         )
 
     @property

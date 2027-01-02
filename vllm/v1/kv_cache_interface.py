@@ -74,6 +74,18 @@ class KVQuantMode(IntEnum):
     # False). Registered handlers return this when they own kernel selection
     # rather than reusing an upstream kernel path. See KVCacheDTypeHandler.
     CUSTOM = 15
+    # ManifoldKV v2-v5: Haar/RHT2-rotated gated FP16 block/anchor-page DC +
+    # Lloyd-Max / S4D-2b++ codes, packed K+V per sub-block slot.
+    MANIFOLD_2B2B = 16
+    MANIFOLD_S4D_2B2B = 17
+    MANIFOLD_3B2B = 18
+    MANIFOLD_3B3B = 19
+    MANIFOLD_4B2B = 20
+    MANIFOLD_4B_S4D2B = 21
+    MANIFOLD_4B3B = 22
+    MANIFOLD_4B4B = 23
+    MANIFOLD_5B4B_FP16 = 24
+    MANIFOLD_5B5B_FP16 = 25
 
     @property
     def is_per_token_head(self) -> bool:
@@ -113,6 +125,22 @@ class KVQuantMode(IntEnum):
         """True for the UltraQuant 4-bit KV-cache format."""
         return self == KVQuantMode.ULTRAQUANT_4BIT
 
+    @property
+    def is_manifold(self) -> bool:
+        """True for any ManifoldKV quantization mode."""
+        return self in (
+            KVQuantMode.MANIFOLD_2B2B,
+            KVQuantMode.MANIFOLD_S4D_2B2B,
+            KVQuantMode.MANIFOLD_3B2B,
+            KVQuantMode.MANIFOLD_3B3B,
+            KVQuantMode.MANIFOLD_4B2B,
+            KVQuantMode.MANIFOLD_4B_S4D2B,
+            KVQuantMode.MANIFOLD_4B3B,
+            KVQuantMode.MANIFOLD_4B4B,
+            KVQuantMode.MANIFOLD_5B4B_FP16,
+            KVQuantMode.MANIFOLD_5B5B_FP16,
+        )
+
 
 def get_kv_quant_mode(kv_cache_dtype: str) -> KVQuantMode:
     """Map a `kv_cache_dtype` string to a `KVQuantMode`."""
@@ -135,6 +163,8 @@ def get_kv_quant_mode(kv_cache_dtype: str) -> KVQuantMode:
     if kv_cache_dtype.startswith("nvfp4"):
         return KVQuantMode.NVFP4
     if isinstance(kv_cache_dtype, str) and kv_cache_dtype.startswith("turboquant_"):
+        return KVQuantMode[kv_cache_dtype.upper()]
+    if isinstance(kv_cache_dtype, str) and kv_cache_dtype.startswith("manifold_"):
         return KVQuantMode[kv_cache_dtype.upper()]
     if isinstance(kv_cache_dtype, str) and kv_cache_dtype.startswith("octave_"):
         return KVQuantMode[kv_cache_dtype.upper()]
@@ -622,6 +652,9 @@ class AttentionSpec(KVCacheSpec):
     topk_buffer_width: int | None = None
     """Width of the model's sparse top-k indices buffer, including padding."""
     is_index_group_leader: bool = False
+    extra_blocks_per_req: int = 0
+    """Extra BlockPool blocks checked out per active request (e.g., exact
+    recent-token tail buffers for sub-block quantized KV backends)."""
 
     def __post_init__(self):
         super().__post_init__()

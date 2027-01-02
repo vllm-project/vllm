@@ -241,3 +241,31 @@ if __name__ == "__main__":
 ```
 
 For more detailed and up-to-date examples, see the [`llm-compressor` official examples](https://github.com/vllm-project/llm-compressor/tree/main/examples/quantization_kv_cache).
+
+---
+
+## ManifoldKV (2–5 Bit Training-Free KV-Cache Compression)
+
+ManifoldKV provides training-free, zero-calibration 2-, 3-, 4-, and 5-bit paged KV-cache compression on CUDA (including `sm_89+` FP8-MMA Tensor Core decode and FULL CUDA graphs) and Intel XPU using Haar/RHT2 orthogonal rotations, gated FP16 sub-block and APC-safe `P=16, M=4` Causal Anchor-Page DC centering, FP64-reanchored Dual-Band DC, online Value-Coherence `c_b*` scaling, physical 2-plane `Manifold-Nested` auto-demotion (`K4V4 -> K4V2`), NoPE / high-gain erasure-zeroing guard, fused post-RoPE Cauchy-Schwarz preconditioning for QK-norm models, optional absorbed `R_v` (`MANIFOLD_KV_ABSORBED_RV=1`), and `BlockPool`-backed exact BF16 tails (`head_size` in `{64, 128, 256, 512}`).
+
+- `kv_cache_dtype="manifold_4b_s4d2b"`: ~4.74× KV compression (`D=128`), 4-bit Keys + `S4D-2b++` 16-shape SWAR sign-XOR 2-bit Values (recommended default for long-context / multi-turn agentic workloads)
+- `kv_cache_dtype="manifold_4b4b"`: ~3.66× KV compression (`D=128`), lossless 4-bit K/V quality
+- `kv_cache_dtype="manifold_s4d_2b2b"`: ~6.74× KV compression (`D=128`), `S4D-2b++` Signed-4D 16-shape 2-bit vector quantization
+- `kv_cache_dtype="manifold_2b2b"`: ~6.74× KV compression (`D=128`), scalar 2-bit maximum concurrency
+- `kv_cache_dtype="manifold_4b2b"` / `"manifold_4b3b"` / `"manifold_3b3b"` / `"manifold_3b2b"`: asymmetric and 3-bit trade-offs
+- `kv_cache_dtype="manifold_5b4b_fp16"` / `"manifold_5b5b_fp16"`: near-exact 5-bit quality
+
+```bash
+vllm serve Qwen/Qwen3-4B-Instruct-2507 \
+  --kv-cache-dtype manifold_4b_s4d2b
+```
+
+Key environment knobs:
+- `VLLM_MANIFOLD_ANCHOR_PAGE_16=1`: APC-safe `P=16, M=4` Causal Anchor-Pages with fused Triton `P=16` store
+- `VLLM_MANIFOLD_DUAL_BAND_DC=1`: FP64-reanchored Dual-Band DC for fast-RoPE pairs
+- `VLLM_MANIFOLD_VALUE_COHERENCE=1`: online Value-Coherence `c_b*` scaling
+- `VLLM_MANIFOLD_AUTO_DEMOTE=1`: physical 2-plane `Manifold-Nested` auto-demotion (`K4V4 -> K4V2` default cap, FULL CUDA graphs supported)
+- `MANIFOLD_KV_ABSORBED_RV=1`: absorb orthogonal `R_v` into `W_V`/`W_O` at model load
+- `VLLM_MANIFOLD_LOCAL_TAIL=auto`: scale local tail / sink buffers to actual active KV budget
+- `VLLM_MANIFOLD_USE_SCRATCH_PREFILL=1` (default): single shared bounded `<=16 MiB` (`<=32 MiB` ceiling, pre-reserved during `profile_run()`) chunk-and-merge FlashAttention-2 prefill (`=0` selects zero-scratch direct Triton prefill)
+- `VLLM_MANIFOLD_VALUE_SCALE=auto`: automatically selects finite-D projection scaling for hybrid models (overridable with `ols` or `proj_exact`)

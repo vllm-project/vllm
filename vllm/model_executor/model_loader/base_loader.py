@@ -178,6 +178,71 @@ class BaseModelLoader(ABC):
 
                 process_weights_after_loading(model, model_config, target_device)
                 log_online_quantization_time(vllm_config)
+
+                cache_dtype = getattr(vllm_config.cache_config, "cache_dtype", "")
+                if isinstance(cache_dtype, str) and cache_dtype.startswith("manifold_"):
+                    from vllm.v1.attention.ops.triton_manifold import (
+                        _detect_hybrid_attention_model,
+                        absorb_value_rotation_into_model,
+                        attach_manifold_dual_band_carriers,
+                        attach_manifold_qk_norm_weights,
+                        is_absorbed_rv_enabled,
+                        should_skip_layer0_keys,
+                    )
+
+                    blk_sz = int(
+                        getattr(vllm_config.cache_config, "block_size", 64) or 64
+                    )
+                    n_qk = attach_manifold_qk_norm_weights(model)
+                    n_db = attach_manifold_dual_band_carriers(model, block_size=blk_sz)
+                    n_rv = (
+                        absorb_value_rotation_into_model(model)
+                        if is_absorbed_rv_enabled()
+                        else 0
+                    )
+                    is_hybrid = _detect_hybrid_attention_model(model)
+                    sep_grp = bool(
+                        getattr(
+                            vllm_config.cache_config,
+                            "enable_separate_page_groups",
+                            False,
+                        )
+                    )
+                    model_absorbed_rv = bool(
+                        getattr(model, "absorbed_manifold_rv", False)
+                    )
+                    for mod_name, mod in model.named_modules():
+                        attn = getattr(mod, "attn", None)
+                        if attn is not None:
+                            if model_absorbed_rv or getattr(
+                                mod, "_mkv_absorbed_rv", False
+                            ):
+                                attn._mkv_absorbed_rv = True
+                            if should_skip_layer0_keys(
+                                layer_name=mod_name,
+                                is_hybrid=is_hybrid,
+                                attn_block_size=blk_sz,
+                                has_separate_page_groups=sep_grp,
+                            ):
+                                attn._mkv_skip_l0_keys = True
+                    if n_qk > 0:
+                        logger.info_once(
+                            "ManifoldKV attached post-RoPE Cauchy-Schwarz "
+                            "preconditioning to %d QK-norm attention layers.",
+                            n_qk,
+                        )
+                    if n_db > 0:
+                        logger.info_once(
+                            "ManifoldKV attached Dual-Band DC k_proj.bias carriers "
+                            "to %d attention layers.",
+                            n_db,
+                        )
+                    if n_rv > 0:
+                        logger.info_once(
+                            "ManifoldKV absorbed orthogonal R_v into %d attention "
+                            "layers (MANIFOLD_KV_ABSORBED_RV=1).",
+                            n_rv,
+                        )
             except Exception:
                 # The model runner logs the backends of a loaded model. A
                 # failed load never reaches it, but its selections were made.
