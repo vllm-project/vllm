@@ -1132,7 +1132,7 @@ def test_nvfp4_per_token_activation_allows_marlin_w4a16(
     monkeypatch, moe_backend, expected
 ):
     """Marlin consumes A16 activations and ignores the per-token activation key,
-    so both explicit ``--moe-backend marlin`` and Hopper ``auto`` selection
+    so both explicit `--moe-backend marlin` and Hopper `auto` selection
     (where W4A4 per-token backends are unavailable) should select Marlin."""
     kernels = {
         NvFp4MoeBackend.MARLIN: MarlinExperts,

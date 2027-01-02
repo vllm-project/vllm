@@ -72,7 +72,7 @@ PER_TOKEN_NVFP4_MOE_BACKENDS = frozenset(
 )
 
 # Backends that consume A16 activations and ignore the activation key, so a
-# per-token key is compatible with them. ``make_nvfp4_moe_kernel`` drops
+# per-token key is compatible with them. `make_nvfp4_moe_kernel` drops
 # per-token activation metadata for them.
 A16_NVFP4_MOE_BACKENDS = frozenset({NvFp4MoeBackend.MARLIN})
 
