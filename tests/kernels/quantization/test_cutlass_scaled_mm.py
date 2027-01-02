@@ -6,6 +6,9 @@ Run `pytest tests/kernels/quantization/test_cutlass_scaled_mm.py`.
 """
 
 import random
+import subprocess
+import sys
+import textwrap
 
 import pytest
 import torch
@@ -55,6 +58,50 @@ UNALIGNED_MNK_FACTORS = [
 CUDA_DEVICES = [
     f"cuda:{i}" for i in range(1 if torch.accelerator.device_count() == 1 else 2)
 ]
+
+EMPTY_BATCH_SCRIPT = textwrap.dedent(
+    """
+    import sys
+
+    import torch
+
+    from vllm import _custom_ops as ops
+
+    out_dtype = torch.bfloat16
+    fp32 = {"device": "cuda", "dtype": torch.float32}
+    for case in sys.argv[1:]:
+        dtype = torch.float8_e4m3fn if case == "fp8" else torch.int8
+        a = torch.empty((0, 128), device="cuda", dtype=dtype)
+        b = torch.empty((128, 128), device="cuda", dtype=dtype).t()
+        scale = torch.ones((1, 1), **fp32)
+        if case in ("fp8", "int8"):
+            out = ops.cutlass_scaled_mm(a, b, scale, scale, out_dtype)
+        else:
+            per_tensor = case == "int8_azp_per_tensor"
+            azp = (
+                None
+                if per_tensor
+                else torch.empty((0, 1), device="cuda", dtype=torch.int32)
+            )
+            bias = (
+                torch.zeros((128,), device="cuda", dtype=out_dtype)
+                if per_tensor
+                else None
+            )
+            out = ops.cutlass_scaled_mm_azp(
+                a,
+                b,
+                scale if per_tensor else scale[:0],
+                torch.ones((1, 128), **fp32),
+                out_dtype,
+                torch.ones((1, 128), device="cuda", dtype=torch.int32),
+                azp,
+                bias,
+            )
+        assert out.shape == (0, 128), (case, out.shape)
+        assert out.dtype == out_dtype, (case, out.dtype)
+    """
+)
 
 # -1 means full extent in that dimension
 TENSORWISE_GROUP_SHAPE = (-1, -1)
@@ -145,6 +192,22 @@ def cutlass_int8_gemm_helper(
     torch.testing.assert_close(out, baseline, rtol=1e-1, atol=1e0)
 
     opcheck(torch.ops._C.cutlass_scaled_mm, (out, a, b, scale_a, scale_b, bias))
+
+
+def test_cutlass_scaled_mm_empty_batch():
+    cases = ["int8", "int8_azp_per_tensor", "int8_azp_per_token"]
+    if current_platform.has_device_capability(89):
+        cases.insert(0, "fp8")
+    result = subprocess.run(
+        [sys.executable, "-c", EMPTY_BATCH_SCRIPT, *cases],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert result.returncode == 0, (
+        f"empty batch exited with {result.returncode}\n"
+        f"stdout:\n{result.stdout[-2000:]}\nstderr:\n{result.stderr[-2000:]}"
+    )
 
 
 @pytest.mark.parametrize("m,n,k", MNK_FACTORS)
