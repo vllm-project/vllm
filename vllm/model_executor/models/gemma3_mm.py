@@ -698,12 +698,18 @@ class Gemma3ForConditionalGeneration(
     def get_encoder_cudagraph_config(self):
         from vllm.v1.worker.encoder_cudagraph_defs import (
             EncoderCudaGraphConfig,
+            EncoderCudaGraphPathConfig,
         )
 
         return EncoderCudaGraphConfig(
             modalities=["image"],
             buffer_keys=["pixel_values"],
             out_hidden_size=self.config.text_config.hidden_size,
+            paths={
+                "default": EncoderCudaGraphPathConfig(
+                    min_token_budget=self.config.mm_tokens_per_image,
+                )
+            },
         )
 
     def get_encoder_cudagraph_budget_range(

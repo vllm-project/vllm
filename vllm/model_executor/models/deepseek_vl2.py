@@ -641,12 +641,17 @@ class DeepseekVLV2ForCausalLM(
         return h, w
 
     def get_encoder_cudagraph_config(self):
-        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphConfig,
+            EncoderCudaGraphPathConfig,
+        )
 
+        h, w = self._proj_hw
         return EncoderCudaGraphConfig(
             modalities=["image"],
             buffer_keys=["pixel_values"],
             out_hidden_size=self.projector_config.n_embed,
+            paths={"default": EncoderCudaGraphPathConfig(min_token_budget=h * w)},
         )
 
     def get_encoder_cudagraph_budget_range(
@@ -654,7 +659,7 @@ class DeepseekVLV2ForCausalLM(
     ) -> tuple[int, int]:
         h, w = self._proj_hw
         # Smallest valid image: 1 global + 1×1 local tile → 2 tiles total.
-        min_budget = h * (w + 1) * 2 + 1
+        min_budget = 2 * h * w
         max_budget = min(
             vllm_config.scheduler_config.max_num_batched_tokens,
             self.model_config.max_model_len,
@@ -673,7 +678,11 @@ class DeepseekVLV2ForCausalLM(
             n_tiles = 1 + tw * th
             output_tokens = h * (w + 1) + th * h * (tw * w + 1) + 1
             specs.append(
-                EncoderItemSpec(input_size=n_tiles, output_tokens=output_tokens)
+                EncoderItemSpec(
+                    input_size=n_tiles,
+                    output_tokens=output_tokens,
+                    path_output_tokens={"default": n_tiles * h * w},
+                )
             )
         return specs
 
