@@ -166,6 +166,9 @@ class InputBatch:
             num_reqs = min(num_reqs, num_tokens // uniform_token_count)
             assert num_reqs > 0
             num_tokens = num_reqs * uniform_token_count
+        elif max_query_len is not None:
+            # Tokens past the per-request bound are padding too.
+            num_tokens = min(num_tokens, num_reqs * max_query_len)
 
         req_ids = [f"req_{i}_{random_uuid()}" for i in range(num_reqs)]
         idx_mapping_np = np.arange(num_reqs, dtype=np.intp)

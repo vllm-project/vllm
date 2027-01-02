@@ -90,7 +90,13 @@ class _StopAfterDummyBatch(Exception):
 
 
 def _build_dummy_batch(
-    monkeypatch, batch_desc, tokens_per_req, max_model_len, max_num_reqs, **kwargs
+    monkeypatch,
+    batch_desc,
+    tokens_per_req,
+    max_model_len,
+    max_num_reqs,
+    max_dummy_reqs=None,
+    **kwargs,
 ):
     runner = Mock(
         lora_config=None,
@@ -107,6 +113,7 @@ def _build_dummy_batch(
     runner.gather_batch_req_state = partial(
         GPUModelRunner.gather_batch_req_state, runner
     )
+    runner._max_num_dummy_reqs.return_value = max_dummy_reqs or max_num_reqs
     dummy_batches = []
 
     def stop(input_batch, *args):
@@ -186,6 +193,49 @@ def test_dummy_batch_covers_full_graph_rows(monkeypatch, tokens_per_req):
     padding = [0] * (num_tokens - len(tokens_per_req))
     assert batch.num_reqs == len(tokens_per_req)
     assert batch.seq_lens.tolist() == tokens_per_req + padding
+
+
+@pytest.mark.parametrize(
+    "num_tokens,num_dummy_reqs,expected_num_reqs",
+    [
+        (226, None, 226),
+        (227, None, 227),
+        (228, None, 227),
+        (256, None, 227),
+        (256, 100, 100),
+        (256, 256, 227),
+        # 2048 tokens need 228 requests of at most 9 tokens.
+        (2048, None, 227),
+        (2048, 100, 227),
+    ],
+)
+def test_dummy_batch_fits_drafter(
+    monkeypatch, num_tokens, num_dummy_reqs, expected_num_reqs
+):
+    """A drafter with 9 query tokens per request fits 227 requests in a
+    2048-token budget; the graph's other rows are padding."""
+    graph_rows = min(num_tokens, 256)
+    graph_desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=num_tokens,
+        num_reqs=graph_rows,
+        max_query_len=9,
+    )
+    batch = _build_dummy_batch(
+        monkeypatch,
+        graph_desc,
+        [1],
+        max_model_len=1024,
+        max_num_reqs=256,
+        max_dummy_reqs=2048 // 9,
+        num_dummy_reqs=num_dummy_reqs,
+    )
+    assert batch.num_reqs == expected_num_reqs
+    assert batch.num_reqs_after_padding == graph_rows
+    assert batch.num_tokens_after_padding == num_tokens
+    assert batch.seq_lens.max() <= 9
+    assert batch.seq_lens[expected_num_reqs:].eq(0).all()
+    assert batch.query_start_loc.diff().equal(batch.seq_lens)
 
 
 def test_non_last_pp_rank_uses_global_batch_for_sample_feedback(monkeypatch):
