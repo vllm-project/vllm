@@ -626,6 +626,7 @@ def get_ergo_structural_tag(
             trigger_tokens=["<ctrl3>"],
             tags=[call_tag(tool) for tool in tools],
             at_least_one=tool_choice != "auto",
+            stop_after_first=tool_choice == "forced",
         )
     )
 
@@ -913,13 +914,16 @@ def _k3_response_prefix() -> list[Any]:
     ]
 
 
-def _k3_tools_channel(tools: list[FunctionToolParam]) -> TagFormat:
+def _k3_tools_channel(
+    tools: list[FunctionToolParam], *, stop_after_first: bool = False
+) -> TagFormat:
     return TagFormat(
         begin=_K3_TOOLS_OPEN,
         content=TagsWithSeparatorFormat(
             tags=[_k3_call_tag(tool) for tool in tools],
             separator="",
             at_least_one=True,
+            stop_after_first=stop_after_first,
         ),
         end=_K3_TOOLS_CLOSE,
     )
@@ -945,9 +949,7 @@ def get_kimi_k3_structural_tag(
     if tool_choice == "auto":
         tools_part: Any = OptionalFormat(content=_k3_tools_channel(tools))
     elif tool_choice == "forced":
-        # K3 rejects named tool choice upstream; treat defensively as a single
-        # mandatory call of the first tool.
-        tools_part = _k3_tools_channel(tools[:1])
+        tools_part = _k3_tools_channel(tools[:1], stop_after_first=True)
     else:  # required
         tools_part = _k3_tools_channel(tools)
 
