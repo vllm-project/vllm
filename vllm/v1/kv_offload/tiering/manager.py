@@ -425,15 +425,18 @@ class _SecondaryTierFacingParent(ParentManager):
     """Wrapper that implements ParentManager by delegating to the
     TieringOffloadingManager with exclude_tier_idx set to the origin tier."""
 
-    __slots__ = ("_m", "_origin_idx")
+    __slots__ = ("_m", "_origin_idx", "_record_sync")
 
     def __init__(
         self,
         manager: "TieringOffloadingManager",
         tier_idx: int,
+        *,
+        record_sync: bool = True,
     ):
         self._m = manager
         self._origin_idx = tier_idx
+        self._record_sync = record_sync
 
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
         return self._m.on_new_request(req_context, exclude_tier_idx=self._origin_idx)
@@ -443,7 +446,12 @@ class _SecondaryTierFacingParent(ParentManager):
         keys: Sequence[OffloadKey],
         req_context: ReqContext,
     ) -> Sequence[LookupResult]:
-        return self._m.lookup(keys, req_context, exclude_tier_idx=self._origin_idx)
+        return self._m.lookup(
+            keys,
+            req_context,
+            exclude_tier_idx=self._origin_idx,
+            record_sync=self._record_sync,
+        )
 
     def claim_hits(
         self,
@@ -576,11 +584,12 @@ class TieringOffloadingManager(OffloadingManager):
             tier: i for i, tier in enumerate(self.secondary_tiers)
         }
 
-        # Tiers that serve external requests, and so must also be serviced
-        # between engine steps.
-        self._polled_tiers: list[SecondaryTierManager] = [
-            tier for tier in self.secondary_tiers if tier.tolerates_off_thread_polling
-        ]
+        # Peer lookups served between steps do not run on the scheduler.
+        self._polled_tiers = {
+            tier: _SecondaryTierFacingParent(self, i, record_sync=False)
+            for i, tier in enumerate(self.secondary_tiers)
+            if tier.tolerates_off_thread_polling
+        }
         # A refresh walks every readable tier; run it off-thread only when
         # they all tolerate that.
         self._refresh_off_thread = all(
@@ -753,8 +762,8 @@ class TieringOffloadingManager(OffloadingManager):
         self._processed_jobs_this_step = True
         try:
             self._process_finished_jobs(self._polled_tiers)
-            for tier in self._polled_tiers:
-                tier.serve_external_requests(self._tier_parents[tier])
+            for tier, parent in self._polled_tiers.items():
+                tier.serve_external_requests(parent)
             if self._refresh_off_thread:
                 self._process_ready_lookups(self._polled_tiers)
         finally:
@@ -908,7 +917,7 @@ class TieringOffloadingManager(OffloadingManager):
 
     def _process_finished_jobs(
         self,
-        tiers: Sequence[SecondaryTierManager] | None = None,
+        tiers: Collection[SecondaryTierManager] | None = None,
     ):
         """Unconditionally poll secondary tiers for completed jobs.
 
@@ -1066,7 +1075,7 @@ class TieringOffloadingManager(OffloadingManager):
             req_context: Per-request context.
             exclude_tier_idx: Skip this tier index during the lookup.
             record_sync: Record blocking lookup time and queried keys. False
-                for an off-step refresh.
+                for off-step refreshes and background peer lookups.
 
         Returns:
             One result per key, in order:
