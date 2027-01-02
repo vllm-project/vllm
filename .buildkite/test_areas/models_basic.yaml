@@ -1002,6 +1002,7 @@ steps:
   - cmake/external_projects/flashmla.cmake
   - vllm/v1/attention/ops/flashmla.py
   - vllm/models/deepseek_v41/nvidia/
+  - vllm/model_executor/kernels/linear/mxfp8/humming.py
   - vllm/models/deepseek_v41/attention.py
   - vllm/models/deepseek_v41/common/
   - vllm/models/deepseek_v41/quant_config.py
@@ -1012,6 +1013,7 @@ steps:
     pytest -v -s
     tests/models/deepseek_v41/nvidia/test_sm90_flashmla.py
     tests/models/deepseek_v41/nvidia/test_mhc_dispatch.py
+    tests/models/deepseek_v41/nvidia/test_index_projection.py
 
 - label: ":nvidia: (B200) Mistral Large 4"
   key: mistral-large-4-unit-tests-b200
