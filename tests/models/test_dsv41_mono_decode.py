@@ -1021,6 +1021,36 @@ def test_gfx942_decode_steps_of_up_to_42_rows(run, rows, runs):
     assert (out == ("mono outputs",)) == runs and len(calls) == int(runs)
 
 
+@pytest.mark.parametrize("ffn_only", [False, True])
+def test_serving_builds_no_kernels_of_a_new_width(monkeypatch, run, ffn_only):
+    """Once graphs are captured and serving has started, an eager step of a width
+    that no startup step ran takes vLLM's path: its kernels would be traced while
+    every request waits. Without graphs every width builds at its first step."""
+    mono = md.MonoDecodeLayer(ffn_only)
+    metadata = {"comp": SimpleNamespace(block_size=128, block_table=None)}
+
+    def runs(rows):
+        metadata["swa"] = _swa(num_decode_tokens=rows)
+        _, calls = run(
+            CUDAGraphMode.NONE,
+            metadata=metadata,
+            ffn_only=ffn_only,
+            mono=mono,
+            **_inputs(rows),
+        )
+        return bool(calls)
+
+    assert runs(6)
+    with monkeypatch.context() as m:
+        m.setattr(md.jit_monitor, "is_active", lambda: True)
+        assert runs(7)  # no graphs
+    with monkeypatch.context() as m:
+        m.setattr(md.torch.cuda, "is_current_stream_capturing", lambda: True)
+        assert runs(12)
+    monkeypatch.setattr(md.jit_monitor, "is_active", lambda: True)
+    assert [runs(rows) for rows in (6, 7, 12)] == [True, False, True]
+
+
 def _kind(mono):
     if mono is None:
         return None
