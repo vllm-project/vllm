@@ -7,7 +7,7 @@ import math
 from collections.abc import Iterable
 from dataclasses import dataclass
 from itertools import islice
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 from torch import nn
@@ -1987,6 +1987,7 @@ class MuseSparkModel(LlamaModel):
 
 
 class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
+    is_3d_moe_weight: ClassVar[bool] = True
     model_cls = MuseSparkModel
     decoder_layer_cls = MuseSparkDecoderLayer
     supported_quantization_configs: tuple[type[QuantizationConfig], ...] = (
@@ -2009,12 +2010,7 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
     def _configure_lora_targets(lora_config: LoRAConfig) -> None:
         if lora_config.target_modules is None:
             lora_config.target_modules = ["qkv_proj", "o_proj"]
-            logger.warning_once(
-                "Muse Spark does not support routed expert LoRA. "
-                "Defaulting --lora-target-modules to qkv_proj o_proj."
-            )
-        elif any("experts" in name.split(".") for name in lora_config.target_modules):
-            raise ValueError("Muse Spark does not support routed expert LoRA.")
+            logger.warning_once("Defaulting --lora-target-modules to qkv_proj o_proj.")
 
     def __init__(
         self,
@@ -2023,6 +2019,18 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
         prefix: str = "",
         layer_type: type[MuseSparkDecoderLayer] | None = None,
     ):
+        lora = vllm_config.lora_config
+        if (
+            lora is not None
+            and lora.lora_dtype == torch.float32
+            and current_platform.is_device_capability_family(90)
+            and set(lora.target_modules or ()) != {"experts"}
+        ):
+            raise ValueError(
+                "Muse Spark on Hopper supports FP32 LoRA factors only with "
+                "lora_target_modules=['experts']. For attention projections, "
+                "use the model activation dtype for LoRA."
+            )
         config = vllm_config.model_config.hf_text_config
         gated_delta_net = getattr(config, "gated_delta_net", None)
         if gated_delta_net is not None and getattr(gated_delta_net, "enable", False):

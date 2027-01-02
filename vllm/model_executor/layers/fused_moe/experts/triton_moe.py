@@ -421,10 +421,13 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         intermediate_cache3 = _resize_cache(workspace2, (num_tokens, top_k_num, K))
         hooked = self._uses_post_gemm2_hook(num_tokens)
         defer = (hooked or self.defer_finalize) and num_tokens > 0
-        if defer and (apply_router_weight_on_input or self._lora_context is not None):
+        if defer and (
+            apply_router_weight_on_input
+            or (not hooked and self._lora_context is not None)
+        ):
             raise NotImplementedError(
-                "Deferred finalize needs unweighted GEMM2 rows; it supports neither "
-                "router weights on the input nor LoRA."
+                "Deferred finalize needs unweighted GEMM2 rows; LoRA requires "
+                "a post-GEMM2 hook."
             )
 
         # Under EP, drop the top-k slots routed to remote experts at alignment
@@ -624,6 +627,9 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             self.activation(
                 activation, intermediate_cache2, intermediate_cache1.view(-1, N)
             )
+            if hooked and lora is not None:
+                # The post-GEMM2 hook applies the router weights after normalization.
+                lora.topk_weights = torch.ones_like(topk_weights)
             self.fork_w2_lora(lora, intermediate_cache2)
 
             # Row-local schemes quantize per row, but a per-tensor dynamic
