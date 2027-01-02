@@ -9,6 +9,9 @@ The fused kernels keep the same accumulation dtype and rounding points, so
 outputs differ from the reference only by reduction order — a few bf16 ulps.
 """
 
+import subprocess
+import sys
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -125,6 +128,58 @@ def test_dmel_embed_sum_norm(num_frames: int, with_norm: bool) -> None:
         ref = _ref_rms_norm(ref, norm_w, 1e-6)
 
     got = dmel_embed_sum_norm(idx, table, norm_w if with_norm else None, 1e-6)
+    _assert_close_ulps(got, ref)
+
+
+_INVALID_DMEL_PROBE = """
+import sys
+import torch
+from vllm.models.inkling.nvidia.ops.mm_towers import dmel_embed_sum_norm
+
+idx = torch.zeros((int(sys.argv[2]), 80), device="cuda", dtype=torch.int32)
+idx[0, 0] = int(sys.argv[1])
+table = torch.zeros((80 * 16, 6144), device="cuda", dtype=torch.bfloat16)
+out = dmel_embed_sum_norm(idx, table, None, 0.0)
+torch.cuda.synchronize()
+print("UNEXPECTED_SUCCESS", out.shape)
+"""
+
+
+@pytest.mark.parametrize(
+    "invalid_idx, num_frames", [(-1, 2), (16, 2), (30000, 2), (30000, 2049)]
+)
+def test_dmel_embed_sum_norm_rejects_out_of_range_index(
+    invalid_idx: int, num_frames: int
+) -> None:
+    # A failed device assertion poisons the CUDA context, so isolate it.
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _INVALID_DMEL_PROBE,
+            str(invalid_idx),
+            str(num_frames),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode != 0
+    assert "dmel_idx values must satisfy 0 <= idx < 16" in result.stderr
+    assert "UNEXPECTED_SUCCESS" not in result.stdout
+
+
+def test_dmel_embed_sum_norm_accepts_valid_range_endpoints() -> None:
+    n_bins, vocab, dim = 80, 16, 6144
+    idx = torch.zeros((2, n_bins), device="cuda", dtype=torch.int32)
+    idx[1].fill_(vocab - 1)
+    table = torch.randn(n_bins * vocab, dim, device="cuda", dtype=DTYPE)
+
+    got = dmel_embed_sum_norm(idx, table, None, 0.0)
+    flat = (torch.arange(n_bins, device="cuda", dtype=torch.int32) * vocab).unsqueeze(
+        0
+    ) + idx
+    ref = F.embedding(flat.reshape(-1).long(), table).reshape(2, n_bins, dim).sum(dim=1)
     _assert_close_ulps(got, ref)
 
 
