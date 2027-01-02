@@ -897,8 +897,8 @@ def test_qwen4_exp_hopper_plans_are_valid() -> None:
 def test_qwen4_exp_ada_plans_are_valid() -> None:
     plans = qwen4_exp_gemm.QWEN4_EXP_SM89_GEMM_PLANS
 
-    assert len(plans) == 7
-    assert sum(map(len, plans.values())) == 50
+    assert len(plans) == 14
+    assert sum(map(len, plans.values())) == 94
     assert (64, 2048) in plans
     assert (1024, 2048) not in plans
     for (n, k), shape_plans in plans.items():
