@@ -1389,7 +1389,7 @@ class KimiLinearForCausalLM(
         self.model_config = vllm_config.model_config
         self.vllm_config = vllm_config
         self.config = self.model_config.hf_config
-        if vllm_config.cache_config.use_kda_recoverssm and not (
+        if vllm_config.cache_config.use_replayssm and not (
             self.config.linear_attn_config or {}
         ).get("use_full_rank_gate", False):
             raise ValueError(

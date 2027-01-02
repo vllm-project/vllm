@@ -259,6 +259,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             )
         self._recoverssm_activation_dtype = vllm_config.model_config.dtype
         self.recoverssm_records: KDARecoverSSMRecords | None = None
+        self.recoverssm_gate_weights: tuple[torch.Tensor, torch.Tensor] | None = None
         if self.use_recoverssm:
             records_device = get_runtime_scratch_device() or self.conv1d.weight.device
             self.recoverssm_records = KDARecoverSSMRecords.allocate(
@@ -337,7 +338,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def process_weights_after_loading(self) -> None:
         if self.decode_conv1d_weight is not None:
             self.decode_conv1d_weight.copy_(
@@ -347,6 +348,10 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             )
         if self.decode_norm_weight is not None:
             self.decode_norm_weight.copy_(self.o_norm.weight)
+        if self.recoverssm_gate_weights is not None:
+            a_log, dt_bias = self.recoverssm_gate_weights
+            a_log.copy_(self.A_log)
+            dt_bias.copy_(self.dt_bias.view_as(dt_bias))
         if self.use_recoverssm and self.recoverssm_records is not None:
             self._warmup_recoverssm_verify()
 
@@ -685,6 +690,13 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             spec_out = core_attn_out[:, : q_spec.shape[1]] if spec_only else None
             if self.use_recoverssm:
                 assert self.recoverssm_records is not None
+                if spec_only and (
+                    core_attn_out.shape[1] > q_spec.shape[1]
+                    or torch.cuda.is_current_stream_capturing()
+                ):
+                    # FULL replay may have fewer live tokens than at capture.
+                    # Verify only writes the live positions.
+                    core_attn_out.zero_()
                 core_attn_out_spec = kda_recoverssm_verify(
                     q=q_spec,
                     k=k_spec,
@@ -701,9 +713,6 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                     spec_query_len=spec_max_query_len,
                     out=spec_out,
                 )
-                if spec_only and core_attn_out.shape[1] > q_spec.shape[1]:
-                    # Keep padded graph tokens finite for the trailing norm/proj.
-                    core_attn_out[:, q_spec.shape[1] :].zero_()
             else:
                 core_attn_out_spec, _ = fused_recurrent_kda(
                     q=q_spec,

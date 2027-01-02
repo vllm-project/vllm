@@ -613,7 +613,7 @@ def test_amd_recoverssm_verify_and_commit_match_reference(state_dtype):
 
     torch.testing.assert_close(out.double(), ref_out, atol=2e-3, rtol=2e-2)
     mask = valid[:, None, :, None]
-    err = (records.correction.double() - ref_corr).abs() * mask
+    err = (records.correction.double() - ref_corr).abs().masked_fill(~mask, 0)
     assert err.max().item() < 1e-5
 
     accepted = torch.tensor(accepted_lens, dtype=torch.int32, device=GPU_DEVICE)
@@ -783,3 +783,128 @@ def test_amd_recoverssm_commit_align_mode_copies_boundary_and_final():
     torch.testing.assert_close(after[1, :, :history], before[1, :, 2 : 2 + history])
     torch.testing.assert_close(after[3, :, :history], before[3, :, 1 : 1 + history])
     torch.testing.assert_close(after[4, :, :history], before[3, :, 3 : 3 + history])
+
+
+@pytest.mark.parametrize("use_recoverssm", [False, True])
+def test_low_rank_gate_rejects_replayssm(use_recoverssm):
+    from tests.config_utils import create_test_vllm_config
+    from vllm.models.kimi_k3.amd.linear import KimiLinearForCausalLM
+
+    config = create_test_vllm_config()
+    config.model_config.hf_config.linear_attn_config = {"use_full_rank_gate": False}
+    config.cache_config.use_replayssm = True
+    config.cache_config.use_kda_recoverssm = use_recoverssm
+    with pytest.raises(ValueError, match="full-rank gate"):
+        KimiLinearForCausalLM(vllm_config=config)  # ty: ignore[abstract-class-instantiation]
+
+
+@pytest.fixture
+def recoverssm_layer(dist_init):
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config import SpeculativeConfig, set_current_vllm_config
+    from vllm.models.kimi_k3.amd.kda import KimiK3DeltaAttention
+    from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
+
+    torch.manual_seed(0)
+    config = create_test_vllm_config(model_config_kwargs={"dtype": "bfloat16"})
+    config.speculative_config = SpeculativeConfig(
+        method="ngram", num_speculative_tokens=2
+    )
+    config.cache_config.enable_prefix_caching = False
+    config.cache_config.use_replayssm = config.cache_config.use_kda_recoverssm = True
+    config.cache_config.mamba_block_size = BLOCK_SIZE
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    kda_config = KimiLinearConfig(
+        hidden_size=256,
+        linear_attn_config={
+            "kda_layers": [1],
+            "full_attn_layers": [],
+            "head_dim": 128,
+            "num_heads": 2,
+            "short_conv_kernel_size": 4,
+            "use_full_rank_gate": True,
+            "gate_lower_bound": -5.0,
+        },
+    )
+    with set_current_vllm_config(config), torch.no_grad():
+        with torch.device(GPU_DEVICE):
+            layer = KimiK3DeltaAttention(
+                kda_config, config, prefix="model.layers.0.attn"
+            )
+            for param in layer.parameters():
+                param.normal_(std=0.1)
+            layer.kv_cache = _padded_pages(8, 2, 3, is_conv_state_dim_first())
+        builder = KimiK3ROCmKDAMetadataBuilder(
+            layer.get_kv_cache_spec(config), [layer.prefix], config, GPU_DEVICE
+        )
+        yield config, layer, builder
+
+
+def _graph_batch(lens):
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[8 + n if n else 0 for n in lens], query_lens=lens),
+        BLOCK_SIZE,
+        GPU_DEVICE,
+    )
+    return common.replace(
+        is_prefilling=torch.zeros(len(lens), dtype=torch.bool),
+        block_table_tensor=torch.arange(
+            1, len(lens) + 1, device=GPU_DEVICE, dtype=torch.int32
+        )[:, None],
+        num_actual_tokens=12,
+    )
+
+
+@requires_gpu
+def test_recoverssm_refreshes_gates_on_reload(recoverssm_layer):
+    from vllm.model_executor.model_loader.reload.inplace import reload_weights
+
+    config, layer, builder = recoverssm_layer
+    with torch.inference_mode():
+        meta = builder.build_for_cudagraph_capture(_graph_batch([3] * 4))
+    ctx = meta.recoverssm_context
+    weights = [(name, torch.randn_like(p)) for name, p in layer.named_parameters()]
+    reload_weights(
+        config, layer, weights, weights_path=None, is_checkpoint_format=False
+    )
+    torch.testing.assert_close(ctx.A_log[0], layer.A_log, atol=0, rtol=0)
+    torch.testing.assert_close(ctx.dt_bias[0].flatten(), layer.dt_bias, atol=0, rtol=0)
+
+
+@requires_gpu
+def test_recoverssm_graph_replay_clears_padding(recoverssm_layer):
+    from vllm.forward_context import set_forward_context
+
+    config, layer, builder = recoverssm_layer
+    meta = builder.build_for_cudagraph_capture(_graph_batch([3] * 4))
+    with torch.device(GPU_DEVICE):
+        qkv = torch.randn(12, 768, dtype=torch.bfloat16)
+        g = torch.randn(1, 12, 2, 128, dtype=torch.bfloat16)
+        beta = torch.randn(1, 12, 2, dtype=torch.bfloat16)
+        out = torch.empty_like(g)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with set_forward_context({layer.prefix: meta}, config), torch.cuda.stream(stream):
+        layer._forward(qkv, g, g[0], beta, out)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            layer._forward(qkv, g, g[0], beta, out)
+    torch.cuda.current_stream().wait_stream(stream)
+    replay_meta = builder.build(
+        0,
+        _graph_batch([3, 3, 0, 0]),
+        num_accepted_tokens=torch.ones(4, device=GPU_DEVICE, dtype=torch.int32),
+        num_decode_draft_tokens_cpu=torch.tensor([2, 2, -1, -1], dtype=torch.int32),
+    )
+    conv_state = layer.kv_cache[0]
+    before = conv_state.clone()
+    out.fill_(float("nan"))
+    graph.replay()
+    assert out[:, 6:].count_nonzero() == 0
+
+    conv_state.copy_(before)
+    eager = torch.empty_like(out)
+    with set_forward_context({layer.prefix: replay_meta}, config):
+        layer._forward(qkv, g, g[0], beta, eager)
+    torch.testing.assert_close(out[:, :6], eager[:, :6])

@@ -1016,10 +1016,41 @@ def test_recoverssm_commits_accepted_window_after_v2_sampling() -> None:
     metadata.commit_recoverssm_state.assert_called_once_with(num_sampled)
 
 
+@pytest.mark.parametrize("sampled", [0, 1])
+def test_recoverssm_commits_one_token_prompt_extension(monkeypatch, sampled):
+    state = _mamba_hybrid_state(num_speculative_tokens=2)
+    state.recoverssm = RecoverSSMState()
+    batch = _input_batch([3, 1], [2, 0], [False, True])
+    batch.prefill_runs_as_decode_np = np.array([False, True])
+    metadata = Mock(spec=RecoverSSMMetadata)
+    metadata.commit_recoverssm_state.return_value = None
+    monkeypatch.setattr(
+        mamba_hybrid, "build_attn_metadata", Mock(return_value={"layer": metadata})
+    )
+    state.prepare_attn(
+        batch,
+        CUDAGraphMode.NONE,
+        (),
+        torch.empty(0),
+        _recoverssm_attn_groups("layer"),
+        Mock(),
+    )
+    # The prompt extension samples zero mid-prompt and one at the tail.
+    counts = torch.tensor([2, sampled], dtype=torch.int32)
+    state.recoverssm.commit_step(
+        counts,
+        batch.idx_mapping,
+        state_indices=None,
+        num_accepted_tokens=state.num_accepted_tokens_gpu,
+    )
+    assert metadata.commit_recoverssm_state.call_args.args[0].tolist() == [2, 1]
+    assert counts.tolist() == [2, sampled]
+
+
 @pytest.mark.skipif(not HAS_GPU, reason="Requires CUDA or XPU")
 @pytest.mark.parametrize(
     ("computed", "sampled", "expected_column"),
-    [(4, 3, 0), (4, 4, 0), (4, 5, 1), (8, 8, 1), (8, 9, 2)],
+    [(4, 3, 0), (4, 4, 0), (4, 5, 1), (8, 8, 1), (8, 9, 2), (8, 0, 1)],
 )
 def test_recoverssm_align_tracks_mixed_batch_state_and_neutralizes_copy_bias(
     computed: int, sampled: int, expected_column: int
@@ -1049,7 +1080,12 @@ def test_recoverssm_align_tracks_mixed_batch_state_and_neutralizes_copy_bias(
     idx_mapping = torch.tensor([3, 1], dtype=torch.int32, device=GPU_DEVICE)
     attn_groups = _recoverssm_attn_groups("layer")
 
-    state.recoverssm.record_step({"layer": metadata}, attn_groups, for_capture=False)
+    state.recoverssm.record_step(
+        {"layer": metadata},
+        attn_groups,
+        for_capture=False,
+        has_prefill_as_decode=sampled == 0,
+    )
 
     state.postprocess_state(idx_mapping, num_sampled)
 

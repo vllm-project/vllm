@@ -244,6 +244,9 @@ class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
             max_num_reqs=self.vllm_config.scheduler_config.max_num_seqs,
             backend="triton",
         )
+        # Keep the stacked gate weights current on in-place layer reloads.
+        for i, layer in enumerate(layers):
+            layer.recoverssm_gate_weights = (context.A_log[i], context.dt_bias[i])
         self.recoverssm_context = context
         return context
 
