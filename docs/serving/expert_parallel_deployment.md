@@ -379,6 +379,22 @@ A plan fitted on your own traffic usually balances better. To make one:
 
 3. Serve with `"initial_placement": "/abs/path/my_plan.npz"`.
 
+The planner takes the EP size with `--ranks` (default 8). The prefill instances of
+a disaggregated prefill/decode deployment run every step with prefill tokens, so
+plan them with `--mode all` on counts recorded on a prefill instance; no redundant
+experts are needed (`--slots` = number of experts / EP size). For DeepSeek-V4.1-Flash
+prefill instances on DEP4 and DEP2, vLLM ships `expert_plan_EP4_prefill.npz` and
+`expert_plan_EP2_prefill.npz`, planned this way from the prefill instances of an
+agentic coding workload:
+
+```bash
+# prefill instance, DEP4
+vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
+    --data-parallel-size 4 --enable-expert-parallel --moe-backend aiter_mega_moe \
+    --enable-eplb \
+    --eplb-config '{"initial_placement":"expert_plan_EP4_prefill.npz","rebalance":false}'
+```
+
 A plan file is an `.npz` (no pickled objects) with `phys2log [L, EP size * S]`,
 the logical expert of every physical slot (slot `p` on EP rank `p // S`),
 `layer_ids [L]`, and `world_size`. Other arrays are ignored; the planner also
