@@ -3829,8 +3829,6 @@ fn media_settings_fail_startup_unless_rust_matches_them() {
         ["--media-url-allow-redirects", "1"],
         ["--video-loader-backend", "opencv"],
         ["--media-connector", "http"],
-        ["--max-media-preprocessing-bytes", "0"],
-        ["--max-media-preprocessing-bytes", "-1"],
         ["--media-cache", ""],
         ["--media-cache", "/tmp/media"],
     ] {
@@ -3845,6 +3843,8 @@ fn media_settings_fail_startup_unless_rust_matches_them() {
         ["--max-audio-decode-bytes", "0"],
         ["--video-loader-backend", "opencv_dynamic"],
         ["--media-connector", "custom"],
+        ["--max-media-preprocessing-bytes", "0"],
+        ["--max-media-preprocessing-bytes", "-1"],
         ["--max-media-preprocessing-bytes", "715827880"],
     ] {
         let error = serve(&flags).unwrap_err();
@@ -3871,6 +3871,8 @@ fn media_settings_fail_startup_unless_rust_matches_them() {
         .assert_eq(&json(serde_json::json!({ "video_loader_backend": "identity" })).unwrap_err());
     expect!["VLLM_MAX_IMAGE_PIXELS: argument is not implemented in Rust frontend yet"]
         .assert_eq(&json(serde_json::json!({ "max_image_pixels": 1 })).unwrap_err());
+    expect!["VLLM_MAX_MEDIA_PREPROCESSING_BYTES: argument is not implemented in Rust frontend yet"]
+        .assert_eq(&json(serde_json::json!({ "max_media_preprocessing_bytes": 0 })).unwrap_err());
 
     // The render server fetches media too, and reads the same variables.
     let render = |flags: &[&str]| {
@@ -3879,7 +3881,11 @@ fn media_settings_fail_startup_unless_rust_matches_them() {
             .map_err(|error| error.to_string())
     };
     render(&["--media-connector", "http", "--media-cache", "/tmp/media"]).unwrap();
-    for flags in [["--media-connector", "custom"], ["--max-image-pixels", "1"]] {
+    for flags in [
+        ["--media-connector", "custom"],
+        ["--max-image-pixels", "1"],
+        ["--max-media-preprocessing-bytes", "0"],
+    ] {
         let error = render(&flags).unwrap_err();
         assert!(error.contains(flags[0]), "{flags:?}: {error}");
     }

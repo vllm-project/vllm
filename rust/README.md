@@ -170,8 +170,9 @@ missing multimodal embeddings (then also with `--language-model-only`), and
 render returns a 400 if a modality has no such field; `kwargs_refs` is not
 supported. Pass `--language-model-only` to skip multimodal processing, and set
 `--limit-mm-per-prompt` to the engine's limits so that render enforces the same
-item counts. The `VLLM_MAX_MEDIA_PREPROCESSING_BYTES` setting applies to
-supported Python processors.
+item counts. Leave `VLLM_MAX_MEDIA_PREPROCESSING_BYTES` unset. Rust rejects
+explicit values, including zero. Inkling 2 has a fixed limit of 715,827,880
+bytes per prompt for padded image patches.
 
 Pass `--lora-modules name=path ...` to accept LoRA adapter names as the request
 `model`; rendering does not load the adapter weights, and the adapter name is

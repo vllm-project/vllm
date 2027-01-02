@@ -21,7 +21,9 @@ from PIL import Image
 from transformers.feature_extraction_utils import BatchFeature
 from transformers.image_transforms import to_pil_image
 
+from vllm import envs
 from vllm.config.multimodal import MultiModalDummyOptions
+from vllm.exceptions import VLLMValidationError
 from vllm.inputs import MultiModalDataDict
 from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
 from vllm.multimodal.media import MediaWithBytes
@@ -39,6 +41,7 @@ from vllm.multimodal.processing import (
     PromptUpdate,
     PromptUpdateDetails,
 )
+from vllm.multimodal.processing.context import is_profiling_media
 
 # <|content_image|>: block marker emitted by the renderer, kept verbatim.
 IMAGE_MARKER_ID = 200005
@@ -109,18 +112,37 @@ class Inkling2ImageProcessor:
 
     def preprocess(self, images: Sequence[ImageInput]) -> dict[str, torch.Tensor]:
         decoded = [torch.from_numpy(decode_image(image)) for image in images]
-        grids = [self.get_grid(pixels.shape[1], pixels.shape[0]) for pixels in decoded]
-        out = torch.empty(
-            (sum(rows * cols for rows, cols in grids), PATCH_SIZE, PATCH_SIZE, 3),
-            dtype=torch.bfloat16,
-        )
+        grids = []
+        total_patches = scratch_patches = 0
+        for pixels in decoded:
+            height, width, _ = pixels.shape
+            rows, cols = self.get_grid(width, height)
+            grids.append((rows, cols))
+            total_patches += rows * cols
+            if (height, width) != (rows * PATCH_SIZE, cols * PATCH_SIZE):
+                scratch_patches = max(scratch_patches, rows * cols)
+
+        patch_shape = (PATCH_SIZE, PATCH_SIZE, 3)
+        patch_bytes = math.prod(patch_shape) * torch.bfloat16.itemsize
+        required_bytes = (total_patches + scratch_patches) * patch_bytes
+        limit = envs.VLLM_MAX_MEDIA_PREPROCESSING_BYTES
+        if limit > 0 and required_bytes > limit and not is_profiling_media():
+            raise VLLMValidationError(
+                "Image preprocessing exceeds "
+                f"VLLM_MAX_MEDIA_PREPROCESSING_BYTES={limit}.",
+                parameter="image",
+            )
+
+        out = torch.empty((total_patches, *patch_shape), dtype=torch.bfloat16)
+        scratch = out.new_empty((scratch_patches, *patch_shape))
         start = 0
         for pixels, (rows, cols) in zip(decoded, grids):
             height, width, _ = pixels.shape
             if (height, width) != (rows * PATCH_SIZE, cols * PATCH_SIZE):
-                padded = pixels.new_full(
-                    (rows * PATCH_SIZE, cols * PATCH_SIZE, 3), -1, dtype=torch.bfloat16
+                padded = scratch[: rows * cols].view(
+                    rows * PATCH_SIZE, cols * PATCH_SIZE, 3
                 )
+                padded.fill_(-1)
                 padded[:height, :width] = pixels
                 pixels = padded
             cells = pixels.view(rows, PATCH_SIZE, cols, PATCH_SIZE, 3)

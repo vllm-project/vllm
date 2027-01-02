@@ -140,6 +140,8 @@ lookup.
   `uint8` images staged for upload when resizing on the device.
 - DeepSeek-VL2 and Molmo2 account for image tiles and temporary tensors before
   materializing them.
+- Inkling 2 counts the full batch of padded image patches and one reusable
+  padding buffer sized for the largest image that needs padding.
 - DeepSeek-OCR and Unlimited-OCR account for all global views and local tiles
   in the document plus temporary buffers for one view. Size the limit for the
   page count and crop settings when serving long multi-page scans.
@@ -157,6 +159,11 @@ lookup.
   clip is processed and account for the concatenated output while the
   individual tensors are live. EmbeddingGemma2 counts the frames the processor
   will keep when processor-side sampling is enabled.
+
+The Rust frontend limits Inkling 2's float32 image patches to 715,827,880
+bytes per prompt. It writes padding directly into the output. Leave
+`VLLM_MAX_MEDIA_PREPROCESSING_BYTES` unset for Rust. It rejects explicit
+values at startup for all models, including zero and negative values.
 
 ## Security and Firewalls: Protecting Exposed vLLM Systems
 

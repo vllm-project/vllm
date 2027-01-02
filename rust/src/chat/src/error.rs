@@ -124,6 +124,8 @@ pub enum Error {
     #[error(transparent)]
     MultimodalTransform(#[from] llm_multimodal::TransformError),
     #[error(transparent)]
+    ImageTransform(llm_multimodal::TransformError),
+    #[error(transparent)]
     MultimodalSpec(#[from] llm_multimodal::registry::ModelRegistryError),
     #[error("{kind} parsing is not available for model `{model_id}`")]
     ParserUnavailableForModel {
@@ -263,7 +265,12 @@ impl Error {
                 _ => ErrorKind::Internal,
             },
             Self::Media(error) => media_error_kind(error),
-            Self::MultimodalTransform(error) => transform_error_kind(error),
+            Self::ImageTransform(llm_multimodal::TransformError::CpuBudgetExhausted(_)) => {
+                ErrorKind::invalid_param("image")
+            }
+            Self::ImageTransform(error) | Self::MultimodalTransform(error) => {
+                transform_error_kind(error)
+            }
             Self::MultimodalSpec(error) => spec_error_kind(error),
             Self::MissingChatTemplate
             | Self::ChatTemplate(_)

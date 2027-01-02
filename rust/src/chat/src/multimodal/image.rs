@@ -131,7 +131,9 @@ impl MultimodalModelInfo {
                 .iter()
                 .map(|frame| frame.image())
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            Ok(processor.preprocess_with_context(&images, &preprocessing_context)?)
+            processor
+                .preprocess_with_context(&images, &preprocessing_context)
+                .map_err(Error::ImageTransform)
         })
         .await
         .map_err(|error| multimodal!("image preprocessing task failed: {error}"))?
