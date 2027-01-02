@@ -81,6 +81,7 @@ def test_multimodal_budget_sorts_modality_order_deterministically(
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(
             max_model_len=8192,
+            is_encoder_decoder=False,
             get_multimodal_config=lambda: None,
         ),
         scheduler_config=SchedulerConfig(
@@ -98,3 +99,56 @@ def test_multimodal_budget_sorts_modality_order_deterministically(
     assert list(budget.mm_max_toks_per_item.keys()) == expected_order
     assert list(budget.mm_max_items_per_prompt.keys()) == expected_order
     assert list(budget.mm_max_items_per_batch.keys()) == expected_order
+
+
+def test_item_budget_is_capped_at_max_model_len():
+    ctx = build_model_context(
+        MODEL,
+        model_config_kwargs={"max_model_len": 4096},
+        limit_mm_per_prompt={"image": 1, "video": 0},
+    )
+    vllm_config = VllmConfig(
+        model_config=ctx.model_config,
+        scheduler_config=SchedulerConfig(
+            max_num_batched_tokens=2048,
+            max_num_seqs=256,
+            max_model_len=4096,
+            is_encoder_decoder=False,
+        ),
+        device_config=DeviceConfig(device="cpu"),
+    )
+    budget = MultiModalBudget(vllm_config, MULTIMODAL_REGISTRY, enable_cache=False)
+
+    assert budget.mm_max_toks_per_item["image"] == 4096
+    assert budget.encoder_cache_size == 4096
+
+
+def test_item_budget_is_not_capped_for_encoder_decoder():
+    ctx = build_model_context(
+        "openai/whisper-large-v3",
+        limit_mm_per_prompt={"audio": 1},
+    )
+    model_config = ctx.model_config
+    vllm_config = VllmConfig(
+        model_config=model_config,
+        scheduler_config=SchedulerConfig(
+            max_num_batched_tokens=2048,
+            max_num_seqs=8,
+            max_model_len=model_config.max_model_len,
+            is_encoder_decoder=True,
+        ),
+        device_config=DeviceConfig(device="cpu"),
+    )
+    budget = MultiModalBudget(vllm_config, MULTIMODAL_REGISTRY, enable_cache=False)
+
+    assert budget.mm_max_toks_per_item["audio"] > model_config.max_model_len
+
+
+@pytest.mark.parametrize("larger", ["audio", "image"])
+def test_capped_modalities_are_ranked_by_uncapped_size(larger):
+    budget = MultiModalBudget.__new__(MultiModalBudget)
+    budget.mm_max_toks_per_item = {"audio": 4096, "image": 4096}
+    budget._uncapped_mm_max_toks_per_item = {"audio": 5000, "image": 5000}
+    budget._uncapped_mm_max_toks_per_item[larger] = 9000
+
+    assert budget.get_modality_with_max_tokens() == larger

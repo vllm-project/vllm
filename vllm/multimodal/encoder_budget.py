@@ -103,6 +103,17 @@ class MultiModalBudget:
                 tuple(sorted_embed_only_modalities),
             )
 
+        # In a decoder-only model, a placeholder item longer than the context
+        # window can never be served, so do not size the encoder cache or profile
+        # the encoder for it. Encoder-decoder models (e.g., Whisper) are skipped
+        # because max_model_len only limits their decoder.
+        uncapped_mm_max_toks_per_item = all_mm_max_toks_per_item
+        if not model_config.is_encoder_decoder:
+            all_mm_max_toks_per_item = {
+                modality: min(num_tokens, self.max_model_len)
+                for modality, num_tokens in all_mm_max_toks_per_item.items()
+            }
+
         # Some models (e.g., Qwen3Omni with use_audio_in_video=True) share
         # placeholders between modalities, so not all active modalities will
         # have their own entry in the returned dict. We filter to only include
@@ -140,6 +151,7 @@ class MultiModalBudget:
             ) = self._get_max_items(modality, max_toks_per_item)
 
         self.mm_max_toks_per_item = tower_mm_max_toks_per_item
+        self._uncapped_mm_max_toks_per_item = uncapped_mm_max_toks_per_item
         self.mm_max_items_per_prompt: Mapping[str, int] = mm_max_items_per_prompt
         self.mm_max_items_per_batch: Mapping[str, int] = mm_max_items_per_batch
 
@@ -187,7 +199,13 @@ class MultiModalBudget:
 
     def get_modality_with_max_tokens(self) -> str:
         mm_max_toks_per_item = self.mm_max_toks_per_item
-        modality, _ = max(mm_max_toks_per_item.items(), key=lambda x: (x[1], x[0]))
+        uncapped = self._uncapped_mm_max_toks_per_item
+        # Modalities capped to the same size are told apart by their real size,
+        # so that the encoder is still profiled with the largest one.
+        modality, _ = max(
+            mm_max_toks_per_item.items(),
+            key=lambda x: (x[1], uncapped[x[0]], x[0]),
+        )
 
         return modality
 
