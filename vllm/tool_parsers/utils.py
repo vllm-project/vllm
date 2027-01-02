@@ -12,6 +12,7 @@ from json import JSONDecodeError, JSONDecoder
 from typing import Any, TypeAlias
 
 import partial_json_parser
+import regex as re
 from openai.types.responses import (
     CustomTool,
     FunctionTool,
@@ -687,6 +688,12 @@ def handle_single_tool(call: ast.Call) -> ToolCall:
     )
 
 
+_CTRL_CHAR_ESCAPES = {"\n": "\\n", "\r": "\\r", "\x00": "\\x00"}
+# The only chars that change the scan state or need escaping.
+_CTRL_SCAN_STOPS = re.compile(r"[\"'\\#\r\n\x00]")
+_LINE_END = re.compile(r"[\r\n]")
+
+
 def escape_ctrl_chars_in_strings(text: str) -> str:
     """Escape literal control chars inside string literals of pythonic text.
 
@@ -695,41 +702,54 @@ def escape_ctrl_chars_in_strings(text: str) -> str:
     line break). That is invalid Python — `ast.parse` fails with "unterminated
     string literal" — so the call would be dropped even though the intent is
     unambiguous. A NUL byte is worse: `ast.parse` rejects it anywhere in the
-    source with `ValueError`. Escaping `\\n`/`\\r`/`\\t`/`\\x00` only
-    *inside* string literals makes the text parseable while preserving the
-    argument value exactly (the escape sequences evaluate back to the original
-    control chars).
+    source. Escaping `\\n`/`\\r` inside non-triple-quoted strings and `\\x00`
+    inside any string makes the text parseable, and in a non-raw string the
+    escapes evaluate back to the original control chars.
 
-    Text outside string literals is returned unchanged.
+    Text outside string literals, comments, and chars that are already valid
+    where they appear (tabs, line breaks in triple-quoted strings) are left
+    unchanged, so valid tool-call text is returned as is.
     """
+    if not any(char in text for char in _CTRL_CHAR_ESCAPES):
+        return text
     out: list[str] = []
     quote: str | None = None
     index, length = 0, len(text)
-    while index < length:
+    while (match := _CTRL_SCAN_STOPS.search(text, index)) is not None:
+        out.append(text[index : match.start()])
+        index = match.start()
         char = text[index]
         if quote is None:
-            if char in {"'", '"'}:
-                quote = char
+            if char in "'\"":
+                quote = char * 3 if text.startswith(char * 3, index) else char
+                out.append(quote)
+                index += len(quote)
+                continue
+            if char == "#":
+                # Quotes in a comment open no string.
+                line_end = _LINE_END.search(text, index)
+                end = length if line_end is None else line_end.start()
+                out.append(text[index:end])
+                index = end
+                continue
             out.append(char)
         elif char == "\\" and index + 1 < length:
-            out.append(char)
-            out.append(text[index + 1])
-            index += 2
+            # A backslash before CRLF is one line continuation.
+            end = index + (3 if text.startswith("\r\n", index + 1) else 2)
+            out.append(text[index:end])
+            index = end
             continue
-        elif char == quote:
+        elif text.startswith(quote, index):
+            out.append(quote)
+            index += len(quote)
             quote = None
-            out.append(char)
-        elif char == "\n":
-            out.append("\\n")
-        elif char == "\r":
-            out.append("\\r")
-        elif char == "\t":
-            out.append("\\t")
-        elif char == "\x00":
-            out.append("\\x00")
+            continue
+        elif char == "\x00" or (len(quote) == 1 and char in "\r\n"):
+            out.append(_CTRL_CHAR_ESCAPES[char])
         else:
             out.append(char)
         index += 1
+    out.append(text[index:])
     return "".join(out)
 
 
