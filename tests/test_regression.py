@@ -76,3 +76,23 @@ def test_model_from_modelscope(monkeypatch: pytest.MonkeyPatch):
 
         outputs = llm.generate(prompts, sampling_params)
         assert len(outputs) == 4
+
+
+def test_image_processor_config_from_modelscope(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    # model: https://www.modelscope.ai/models/Qwen/Qwen4-35B-A3B-FP8
+    with monkeypatch.context() as m:
+        m.setenv("VLLM_USE_MODELSCOPE", "True")
+        m.setenv("MODELSCOPE_DOMAIN", "www.modelscope.ai")
+        m.setenv("HF_TOKEN", "")
+        from vllm.transformers_utils.config import get_hf_image_processor_config
+
+        config = get_hf_image_processor_config(
+            "Qwen/Qwen4-35B-A3B-FP8", cache_dir=tmp_path
+        )
+        assert config["image_mean"] == [0.5, 0.5, 0.5]
+        assert config["image_std"] == [0.5, 0.5, 0.5]
+
+        local_dir = next(tmp_path.rglob("preprocessor_config.json")).parent
+        assert get_hf_image_processor_config(local_dir) == config

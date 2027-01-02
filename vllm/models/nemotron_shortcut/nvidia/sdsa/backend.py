@@ -46,6 +46,7 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.sdsa_cache import (
     sdsa_core_cache_dtypes,
 )
 from vllm.platforms.interface import DeviceCapability
+from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import (
     async_tensor_h2d,
@@ -102,8 +103,38 @@ def _compact_nvfp4(kv, scales, *args, **kwargs) -> None:
 SDSA_KV_CACHE_LAYOUTS = (KVCacheLayout.BLHNC,)
 
 
+@triton.jit(do_not_specialize=["num_reqs", "rows"])
+def _uniform_slots_kernel(
+    seq_lens,
+    query_starts,
+    block_table,
+    table_stride,
+    slots,
+    capacity,
+    num_reqs,
+    rows,
+    PAGE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Map uniform queries to kernel pages and clear unused slots for graph replay."""
+    token = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    request = token // rows
+    # Replay may have fewer requests than capture. Padded rows own no tokens.
+    valid = (request < num_reqs) & (token < tl.load(query_starts + num_reqs))
+    length = tl.load(seq_lens + request, valid, other=0)
+    position = length - rows + token % rows
+    keep = valid & (position >= 0)
+    page = tl.load(
+        block_table + request.to(tl.int64) * table_stride + position // PAGE,
+        keep,
+        other=0,
+    )
+    slot = tl.where(keep, page.to(tl.int64) * PAGE + position % PAGE, -1)
+    tl.store(slots + token, slot, token < capacity)
+
+
 class SdsaIndexerBackend(AttentionBackend):
-    """The indexer's key cache: packed NVFP4 keys and their scales."""
+    """The indexer's key cache: BF16, FP8, or packed NVFP4 keys and scales."""
 
     @staticmethod
     def get_name() -> str:
@@ -140,16 +171,21 @@ class SdsaPagesMetadata(AttentionMetadata):
     caches' kernel pages have different ids: vLLM maps each cache's table to
     its own kernel pages, its builder derives the slots from that table
     (`kernel_page_slots`), and the core maps the indexer's selected keys to
-    its slots with its own pages."""
+    its slots with its own pages. `common` is the batch it was built for:
+    draft decode steps advance its lengths in place
+    (`update_draft_decode_metadata`)."""
 
     num_actual_tokens: int
+    max_query_len: int
     block_table: torch.Tensor
     slot_mapping: torch.Tensor
+    common: CommonAttentionMetadata
 
 
 class SdsaPagesMetadataBuilder(AttentionMetadataBuilder[SdsaPagesMetadata]):
     # CUDA graphs for pure-decode steps, speculative ones included.
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
+    supports_draft_decode_metadata_update = True
 
     # AttentionMetadataBuilder declares __init__ abstract.
     def __init__(
@@ -183,6 +219,35 @@ class SdsaPagesMetadataBuilder(AttentionMetadataBuilder[SdsaPagesMetadata]):
         a token without a position (a padded request's), whose slot would be
         another page's; under DCP, also for the positions other ranks hold."""
         num_tokens = len(common.slot_mapping)
+        rows = common.max_query_len
+        total = common.num_reqs * rows
+        # A batch reaches this upper bound only when all queries are the same
+        # length. Adaptive verification determines query boundaries on the GPU.
+        if (
+            self.dcp_world == 1
+            and 0 < total <= common.num_actual_tokens
+            and common.query_start_loc_cpu[common.num_reqs].item() == total
+            and not getattr(
+                self.vllm_config.speculative_config,
+                "enable_adaptive_verification",
+                False,
+            )
+        ):
+            table = common.block_table_tensor
+            block = 128
+            _uniform_slots_kernel[(triton.cdiv(len(self.slots), block),)](
+                common.seq_lens,
+                common.query_start_loc,
+                table,
+                table.stride(0),
+                self.slots,
+                len(self.slots),
+                common.num_reqs,
+                rows,
+                self.kv_cache_spec.block_size,
+                block,
+            )
+            return self.slots[:num_tokens]
         written = self.written[:num_tokens]
         if not common.num_reqs:
             written.fill_(-1)
@@ -219,9 +284,15 @@ class SdsaPagesMetadataBuilder(AttentionMetadataBuilder[SdsaPagesMetadata]):
     ) -> SdsaPagesMetadata:
         return SdsaPagesMetadata(
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
+            max_query_len=common_attn_metadata.max_query_len,
             block_table=common_attn_metadata.block_table_tensor,
             slot_mapping=self.kernel_page_slots(common_attn_metadata),
+            common=common_attn_metadata,
         )
+
+    def update_draft_decode_metadata(self, metadata: SdsaPagesMetadata) -> None:
+        # Its slots are a view of self.slots, which this rewrites.
+        self.kernel_page_slots(metadata.common)
 
 
 @dataclass
@@ -302,6 +373,11 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
         # this builder's layers, hold it.
         context = config.compilation_config.static_forward_context
         self.sdsa_config = context[self.layer_names[0]].sdsa_config
+        # Not under DCP, nor with the fused decode selector, whose builds draw
+        # new sample offsets on the host.
+        self.supports_draft_decode_metadata_update = (
+            self.dcp_world == 1 and self.sdsa_config.fused("decode") is False
+        )
         # The step's prefill core serves every SDSA layer, an MTP head's too:
         # if any core is NVFP4, the token core, the one NVFP4 takes.
         core_dtypes = sdsa_core_cache_dtypes(config)
@@ -426,8 +502,10 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             )
         return SdsaIndexerMetadata(
             num_actual_tokens=common.num_actual_tokens,
+            max_query_len=common.max_query_len,
             block_table=common.block_table_tensor[table_rows],
             slot_mapping=self.kernel_page_slots(common),
+            common=common,
             num_decodes=num_decodes,
             decode_rows=rows,
             table_rows=table_rows,
@@ -443,6 +521,26 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             sample_offsets=self.sample_offsets,
             prefill=prefill,
         )
+
+    def update_draft_decode_metadata(self, metadata: SdsaPagesMetadata) -> None:
+        """Redo build()'s device writes for the batch's advanced lengths: with
+        no request on the fused selector, `dense_lens` are the lengths."""
+        assert isinstance(metadata, SdsaIndexerMetadata)
+        # The speculator calls this only when supported, on its uniform draft
+        # decode steps.
+        assert (
+            self.supports_draft_decode_metadata_update
+            and metadata.prefill is None
+            and isinstance(metadata.table_rows, slice)
+        ), (
+            "SDSA updates draft decode metadata in place only for decodes of "
+            "equal lengths on the dense selector"
+        )
+        super().update_draft_decode_metadata(metadata)
+        assert metadata.dense_lens is not None
+        metadata.dense_lens.copy_(metadata.common.seq_lens[: metadata.num_decodes])
+        tokens = metadata.token_requests
+        torch.arange(len(tokens), out=tokens).floor_divide_(metadata.decode_rows)
 
     def _dcp_row_lengths(self, lengths: torch.Tensor, rows: int) -> torch.Tensor:
         """Rows of `rows`-token requests of `lengths` keys: each row's local
@@ -567,8 +665,10 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
                 )
         return SdsaIndexerMetadata(
             num_actual_tokens=common.num_actual_tokens,
+            max_query_len=common.max_query_len,
             block_table=common.block_table_tensor[:num_reqs],
             slot_mapping=self.kernel_page_slots(common),
+            common=common,
             table_rows=slice(None, num_reqs),
             num_decodes=groups,
             decode_rows=rows,
@@ -600,7 +700,7 @@ class SdsaAttentionBackend(AttentionBackend):
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
-        spec = SdsaCoreSpec.from_spec(spec)
+        spec = replace(SdsaCoreSpec.from_spec(spec), max_tp_shards=1)
         # NVFP4: 2 x 144 B per token; the core reads each kernel page as the K
         # of its tokens, then their V, each its values, then their block scales.
         if spec.state_content_bytes is not None or not spec.kv_quant_mode.is_nvfp4:
@@ -668,13 +768,11 @@ _NVFP4_UNION_MIN_DECODES = 16
 # Most row groups (requests, or parts of a long prefill) per compaction launch;
 # sizes its key bitmap (a bit per key of max_model_len per group).
 _NVFP4_MAX_GROUPS = 256
-# Rows per trtllm-gen launch over the converted K/V. trtllm-gen picks its
-# kernel (split-KV or not, hence the summation order) by the launch's rows.
-# Prefill takes 256-row launches, those of the earlier per-row conversion, so
-# its outputs are bit-identical to it. A decode conversion launch's rows attend
-# in one launch, in trtllm-gen's own configuration for that many rows (one CTA
-# per row once they fill the GPU, no KV split).
-_NVFP4_PREFILL_FMHA_ROWS = 256
+# Rows per trtllm-gen launch over the converted K/V (0: one launch). Prefill,
+# like decode, attends to all of a conversion launch's rows in one launch.
+# trtllm-gen picks its kernel (split-KV or not, hence the summation order) by
+# the launch's rows, so outputs can differ in rounding from smaller launches.
+_NVFP4_PREFILL_FMHA_ROWS = 0
 # Conversion launch tuning (tokens per program, warps); no numerical effect.
 _NVFP4_CONVERT_TOKENS = 16
 _NVFP4_CONVERT_WARPS = 4

@@ -32,6 +32,8 @@ from vllm.lora.layers import (
     MergedQKVParallelLinearWithShardedLoRA,
     MLAKVBProjWithLoRA,
     MLAKVBProjWithShardedLoRA,
+    MuseSparkQKVOGateWithLoRA,
+    MuseSparkQKVOGateWithShardedLoRA,
     QKVParallelLinearWithLoRA,
     QKVParallelLinearWithShardedLoRA,
     ReplicatedLinearWithLoRA,
@@ -92,6 +94,8 @@ _all_lora_classes: tuple[type[BaseLayerWithLoRA], ...] = (
     Glm5NextIndexerWkWeightsWithLoRA,
     MLAKVBProjWithLoRA,
     MLAKVBProjWithShardedLoRA,
+    MuseSparkQKVOGateWithLoRA,
+    MuseSparkQKVOGateWithShardedLoRA,
     VocabParallelEmbeddingWithLoRA,
     ColumnParallelLinearWithLoRA,
     MergedColumnParallelLinearWithLoRA,
@@ -348,7 +352,19 @@ def is_in_target_modules(
     )
 
 
-def get_adapter_absolute_path(lora_path: str) -> str:
+# The files that LoRAModel.from_local_checkpoint and PEFTHelper.from_local_dir read.
+# The repo may also hold merged weights, GGUF files, or training checkpoints.
+LORA_ADAPTER_FILES = [
+    "adapter_config.json",
+    "adapter_model.safetensors",
+    "adapter_model.bin",
+    "adapter_model.pt",
+]
+
+
+def get_adapter_absolute_path(
+    lora_path: str, allow_patterns: list[str] | None = None
+) -> str:
     """Resolves the given lora_path to an absolute local path.
 
     If the lora_path is identified as a Hugging Face model identifier,
@@ -359,6 +375,8 @@ def get_adapter_absolute_path(lora_path: str) -> str:
     Args:
         lora_path (str): The path to the lora model, which can be an absolute
             path, a relative path, or a Hugging Face model identifier.
+        allow_patterns (list[str], optional): The files to download. All files
+            of the repo if not set.
 
     Returns:
         str: The resolved absolute local path to the lora model.
@@ -382,13 +400,17 @@ def get_adapter_absolute_path(lora_path: str) -> str:
         from modelscope.hub.snapshot_download import InvalidParameter, snapshot_download
         from requests import HTTPError
 
-        download_fn = lambda: snapshot_download(model_id=lora_path)
+        download_fn = lambda: snapshot_download(
+            model_id=lora_path,
+            allow_patterns=allow_patterns,
+        )
         download_exceptions = (HTTPError, InvalidParameter)
         error_log = "Error downloading the ModelScope model"
     else:
         # Otherwise, we assume the path is a Hugging Face Hub repo.
         download_fn = lambda: hf_api().snapshot_download(
             repo_id=lora_path,
+            allow_patterns=allow_patterns,
         )
         download_exceptions = (HfHubHTTPError, HFValidationError)
         error_log = "Error downloading the HuggingFace model"

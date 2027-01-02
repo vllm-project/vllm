@@ -232,6 +232,32 @@ def triton_mrope(
     return q, k
 
 
+def build_glm_mrope_axis_map(mrope_section: list[int]) -> list[int]:
+    """Select one T/H/W axis per frequency pair using GLM's lane order.
+
+    Each lane starts at `lane % 3` and advances past exhausted sections.
+    The returned map covers one half of the cos/sin cache.
+    """
+    if (
+        len(mrope_section) != 3
+        or any(section < 0 for section in mrope_section)
+        or sum(mrope_section) == 0
+    ):
+        raise ValueError(
+            "GLM MRoPE requires three nonnegative T/H/W sections with a positive sum."
+        )
+
+    remaining = list(mrope_section)
+    axes = []
+    for lane in range(sum(mrope_section)):
+        axis = lane % 3
+        while remaining[axis] == 0:
+            axis = (axis + 1) % 3
+        axes.append(axis)
+        remaining[axis] -= 1
+    return axes
+
+
 def apply_interleaved_rope(x: torch.Tensor, mrope_section: list[int]) -> torch.Tensor:
     """Apply interleaved MRoPE to 3D rotary embeddings.
     Reorganizes frequency layout from chunked [TTT...HHH...WWW] to
@@ -548,7 +574,26 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
         key: torch.Tensor | None = None,
         offsets: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        return self.forward_cuda(positions, query, key, offsets)
+        if positions.ndim == 2:
+            assert key is not None
+            assert self.mrope_section is not None
+            import vllm._xpu_ops  # noqa: F401
+
+            cos_sin_cache = self._match_cos_sin_cache_dtype(query)
+            torch.ops.vllm.xpu_multimodal_rotary_embedding(
+                positions,
+                query,
+                key,
+                self.head_size,
+                cos_sin_cache,
+                self.is_neox_style,
+                self.mrope_section,
+                self.mrope_interleaved,
+            )
+            return query, key
+        assert positions.ndim == 1
+        assert key is not None
+        return self._forward_text_rope(positions, query, key)
 
     @staticmethod
     def get_next_input_positions(

@@ -23,6 +23,33 @@ flowchart LR
     CPU <--> SN["..."]
 ```
 
+## Loading a prefix from CPU and another connector
+
+`OffloadingConnector` can share a load with another range-capable connector
+when it covers all full-attention KV cache groups (at least one exact
+`FullAttentionManager`) and every other offloaded group uses the exact
+`SlidingWindowManager` or `MambaManager` class (subclasses are rejected). This
+includes both `CPUOffloadingSpec` and `TieringOffloadingSpec`, as well as hybrid
+models whose sliding-window groups are replayed rather than offloaded. On hybrid
+models, `MultiConnector` assigns full-attention token ranges across connectors
+and delegates each sliding-window or Mamba group at the prefix end to one
+connector that holds it. Enable
+[piecewise prefix loading](disagg_prefill.md#piecewise-prefix-loading-with-multiconnector)
+by setting `"load_policy": "range_aware"` in the parent `MultiConnector`'s
+`kv_connector_extra_config`. List `OffloadingConnector` first to prefer the CPU
+cache.
+
+For example, suppose the GPU already holds blocks 0–1, the CPU cache covers
+blocks 0–7, and the next connector can supply blocks 0–9. The CPU restores
+blocks 2–7 and the next connector loads blocks 8–9. Both transfers use the
+same GPU block table. With asynchronous loads, decoding waits for both.
+
+Both connectors must support range loading and agree on synchronous or
+asynchronous loading. Leave `sync_load_budget_bytes` at its default of `0`
+when pairing CPU offload with an asynchronous source. If the two sources
+cannot share the load, `range_aware` selects the longest single-source hit.
+Without `load_policy`, the first connector with a hit serves the load.
+
 ## Per-request load control
 
 Individual requests can cap how many tokens are loaded from offloaded storage
@@ -56,6 +83,15 @@ does not query any secondary tier.
 
 The unit of operation is a **chunk** — a fixed-size piece of KV data covering a group of tokens. By default, a chunk maps to a single accelerator block. A configurable `blocks_per_chunk` parameter allows larger chunks, yielding larger I/Os to the host and secondary tiers.
 
+For a CPU-only tier with mixed TP-replicated and split groups on one node using
+`mp`, slots hold the largest single group copy, including alignment padding.
+A replicated key uses one shared slot. Rank slices of a split key pack into
+each slot when they fit; larger slices use one slot per rank.
+All groups share the byte budget and eviction policy. Each key releases all its
+slots together. A small group can still leave padding inside a slot.
+The CPU tier metrics count these physical slots, so a key of a split group can
+count as several.
+
 ## Hybrid attention and recurrent models
 
 With prefix caching enabled, the CPU tier can
@@ -67,6 +103,17 @@ block, and the hash unit must be divisible by the DCP size.
 
 Partial-tail reuse follows the hit alignment and the EAGLE/MTP hash lookahead
 resolved by the core prefix cache.
+
+For hybrid full-attention and sliding-window models, a request can reach
+its first reusable block boundary during generation. With
+`offload_prompt_only: false`, `store_trigger: on_compute`, one block per
+chunk and `prefix_cache_retention_interval=0`, the connector also checks
+the last aligned decode boundary on a normal stop, length limit,
+repetition stop or abort. This includes stop strings detected by the
+output processor. The connector checks regular and sparse sliding windows
+even after a preemption and restart. It skips resumable streaming requests
+and DFlash windows. The connector does not pin GPU pages. It skips a
+window if any page is missing or has been reassigned.
 
 ## Single-Tier Setup (CPU Only)
 
@@ -81,6 +128,8 @@ vllm serve <model> \
     }
   }'
 ```
+
+With tensor parallelism on one node and the `mp` backend, the CPU tier stores KV cache groups that are the same on every rank (for example, attention with a single KV head) once in host memory. Groups split across ranks keep one slice per rank. This applies to layer-outer and block-outer GPU caches, including several recurrent states packed into one block. Multi-tier setups use this layout only when every group is replicated.
 
 ## Multi-Tier Setup
 
@@ -131,9 +180,11 @@ remaining tiers. Configurations that include KVCR or a custom tier without
 `allows_deferred_primary` use synchronous setup.
 
 During shutdown, a P2P or object storage tier waits up to 5 seconds for an
-active memory registration to finish. If registration is still running,
-shutdown raises `TimeoutError` and keeps the CPU memory mapped. Shutdown can
-be retried after registration finishes.
+active memory registration to finish, then up to 3 seconds for in-flight
+transfers. If a registration or an object storage transfer is still running, the
+engine logs the error and keeps the CPU memory mapped. A P2P tier releases its
+remaining transfers instead. `vllm serve` can kill the engine process before these
+waits end.
 
 `async_init_pin_pace` controls the pause between background pin calls (default
 `2.0`, as a multiple of each call's duration). Preparing memory later does not
@@ -167,13 +218,21 @@ vllm serve <model> \
 
 Files are named by block content hash, so blocks written by an earlier run or by another instance with the same model and parallel configuration are found by an asynchronous on-disk lookup. Set `access_mode` to `read` for an instance that only loads files written elsewhere and never writes; the default, `readwrite`, also stores the blocks it computes. Keys found on disk are remembered in an in-memory LRU index of `fs_index_size` entries so later requests skip the disk lookup; dropping a key from the index does not delete its file.
 
+For direct storage, `llm.reset_prefix_cache(reset_connector=True)` clears the in-memory index and ignores results from file lookups started before the reset, even for requests that continue afterward. Files remain on disk and can be found again.
+
+Use a separate `root_dir` for each weight version or give each version a distinct request `cache_salt`. Changing the salt for new requests does not update requests retained with `mode="keep"`. If you rely on the salt for isolation, finish or abort those requests before switching weights and submit any retries with the new salt.
+
+`FSOffloadingSpec` can publish `BlockStored` KV events (medium `STORAGE`) for blocks it successfully stores. Set `enable_kv_events: true` to opt in. Events are published only when KV cache events are also enabled globally via `--kv-events-config`. Set the optional `locality` key to `LOCAL` or `REMOTE` to describe `root_dir` relative to the publishing vLLM instance. It publishes no `BlockRemoved` events.
+
 ## `kv_connector_extra_config` Reference
 
 | Key | Required | Default | Scope | Notes |
 | --- | --- | --- | --- | --- |
 | `spec_name` | no | `CPUOffloadingSpec` | both | Set to `TieringOffloadingSpec` for multi-tier, or `FSOffloadingSpec` for direct storage. |
-| `cpu_bytes_to_use` | yes | — | both | Total bytes of host memory reserved for the CPU tier across all workers (not per-worker). Not used by `FSOffloadingSpec`. |
+| `cpu_bytes_to_use` | yes | — | both | Total bytes of host memory reserved for the CPU tier across all workers (not per-worker). Not used by `FSOffloadingSpec`. When set, it must fit at least one aligned chunk (one per host with a replicated layout). |
 | `fs_index_size` | no | `100000` | direct storage | Number of known file keys `FSOffloadingSpec` remembers in memory. |
+| `enable_kv_events` | no | `false` | direct storage | Publish `BlockStored` KV events (medium `STORAGE`) for successfully stored blocks. Requires KV cache events to be enabled globally. |
+| `locality` | no | unspecified | direct storage | `LOCAL` or `REMOTE` relative to the publishing vLLM instance. Included in the KV events only when explicitly configured. |
 | `root_dir` | yes | — | direct storage | Directory holding the block files for `FSOffloadingSpec`. |
 | `fs_backend` | no | `gds` | direct storage | Worker backend for `FSOffloadingSpec`: `gds` (NVIDIA cuFile) or `hipfile` (AMD hipFile). |
 | `fs_backend_module_path` | no | — | direct storage | Python import path for a custom `FSOffloadingWorker` class named by `fs_backend`. Required only when `fs_backend` is not built-in (advanced). |
@@ -183,19 +242,45 @@ Files are named by block content hash, so blocks written by an earlier run or by
 | `blocks_per_chunk` | no | `1` | both | Offloaded chunk size in GPU blocks; must be > 0. Alternative to `block_size` for models whose KV cache groups have different block sizes. |
 | `eviction_policy` | no | `lru` | both | Primary tier policy: built-in `lru`/`arc`, or a custom `CachePolicy` name (see [Custom Eviction Policies](#custom-eviction-policies)). |
 | `cache_policy_module_path` | no | — | both | Python import path for a custom `CachePolicy` not in the built-in registry. Required only when `eviction_policy` is not built-in and wasn't pre-registered via `CachePolicyFactory` (advanced). |
+| `default_retention_ttl_s` | no | `300` | both | Lease TTL in seconds of a `cpu.retain` hint without `ttl_s`. Must be > 0 and at most `3600`. See [CPU hint retention](#cpu-hint-retention). |
 | `store_threshold` | no | `0` | single-tier | Min lookups before a block is offloaded. Values ≥ 2 are rejected by `TieringOffloadingSpec`. |
-| `max_tracker_size` | no | `64000` | single-tier | Max entries in the lookup tracker. |
+| `max_tracker_size` | no | `max(64000, 4 x CPU chunks)` | single-tier | Max entries in the lookup tracker. |
 | `async_init` | no | `false` | both | Prepare the CPU tier in the background; with Tiering, register P2P and object storage memory after every worker is ready. See [Background initialization](#background-initialization). CUDA and XPU only. |
 | `async_init_pin_pace` | no | `2.0` | both | Pause after each background pin call, as a multiple of its duration. |
 | `secondary_tiers` | no | `[]` | multi-tier | List of secondary tier configs (see below). |
 | `tier_poll_interval_s` | no | `0.001` | multi-tier | Pause between tier-poll rounds for tiers that must be serviced between engine steps (currently `p2p`). See [Threading model](#threading-model). Set to `0` to disable the thread and service those tiers once per engine step instead. |
 | `offload_prompt_only` | no | `true` | both | If `true`, only prompt (prefill) blocks are offloaded; decode blocks are skipped. Does not apply to `store_trigger="on_preemption"` (and cannot be set explicitly with `on_preemption`). |
-| `store_trigger` | no | `on_compute` | single-tier | When to store KV blocks: `on_compute` (eager, default) or `on_preemption` (spill all committed KV blocks only when a request is preempted; matching prefixes remain reusable by any subsequent request). `on_preemption` ignores `offload_prompt_only` (which cannot be set explicitly with `on_preemption`), is supported by `CPUOffloadingSpec` only, and is not supported for models with Mamba prefix-caching KV cache groups. |
+| `store_trigger` | no | `on_compute` | all | When to store KV blocks: `on_compute` (eager, default) or `on_preemption` (spill all committed KV blocks only when a request is preempted; matching prefixes remain reusable by any subsequent request). `on_preemption` ignores `offload_prompt_only` (which cannot be set explicitly with `on_preemption`) and is supported by `CPUOffloadingSpec`, `TieringOffloadingSpec` (rejecting writable `p2p` secondary tiers while allowing read-only `p2p` and other built-in secondary tiers such as `fs`, `obj`, and `kvcr`), and `FSOffloadingSpec`. With `FSOffloadingSpec`, reusing GPU blocks from an in-flight spill waits for the conflicting file writes before compute, blocking the step on file I/O. For models with Mamba prefix-caching KV cache groups, `on_preemption` requires `prefix_cache_retention_interval=0` and `blocks_per_chunk=1`. Such a model spills up to its last aligned decode state, and spills nothing if a request is preempted before it has one. It stores no prompt-boundary or finished-request recurrent states. |
 | `access_mode` | no | `readwrite` | all | Direction(s) in which this connector's managers may transfer data: `read` serves loads but never accepts stores, `write` accepts stores but never serves loads, `readwrite` does both. Applies to every built-in spec, including `FSOffloadingSpec`. Secondary tiers take their own `access_mode` field. |
-| `sync_load_budget_bytes` | no | `0` | both | Per-step budget of KV bytes (per GPU) loaded within the same step, so those requests run immediately instead of waiting a step for an async load. Hits that don't fit the remaining budget, or would leave nothing to compute, stay async. `0` disables. Treated as `0` for models with Mamba layers (e.g. Qwen3.5). |
-| `self_describing_kv_events` | no | `false` | both | Opt-in. When `true` *and* KV cache events are enabled (`--kv-events-config` with `enable_kv_cache_events`), the connector emits self-describing block-granular `BlockStored`/`BlockRemoved` payloads (constituent block hashes, whole-chunk `token_ids`, per-block `block_size`, parent hash, LoRA + group/cache-spec metadata) instead of the placeholder fallback, so external KV-event consumers can index offloaded blocks. Inert unless events are enabled. With `TieringOffloadingSpec`, a CPU promotion is self-describing when a local request observes its primary-tier `HIT` before event translation; otherwise its stored event may retain the placeholder, while a later `HIT` can backfill metadata for removal. Pending-removal/re-promotion races and externally initiated promotions may also produce placeholders, and consumers must ignore removals for unknown hashes. Recurrent (Mamba / linear-attention) state groups announce state checkpoints, with `kv_cache_spec_kind` `mamba`: an offloaded chunk or partial tail holds one recurrent state, valid at its last hash, so its `BlockStored` carries that single hash, its parent hash and an empty `token_ids`. Consumers align it by hash with the attention group's blocks; a hybrid prefix is reusable only up to a boundary where every group has a residency. Sliding-window and chunked-local attention chunks keep the placeholder fallback. In chunk mode (`block_size` > GPU block size, or `blocks_per_chunk` > 1), overlapping chunks re-announce shared per-block hashes, so consumers must reference-count (deduplicate) repeated store/remove announcements. |
+| `sync_load_budget_bytes` | no | `0` | both | Per-step budget of KV bytes (per GPU) loaded within the same step, so those requests run immediately instead of waiting a step for an async load. Hits that don't fit the remaining budget, or would leave nothing to compute, stay async. `0` disables. `FSOffloadingSpec` rejects a nonzero value at startup, because a failed file read in the same step would stop the engine. Other specs treat it as `0` for models with Mamba layers (e.g. Qwen3.5). |
+| `self_describing_kv_events` | no | `false` | both | Opt-in. When `true` *and* KV cache events are enabled (`--kv-events-config` with `enable_kv_cache_events`), the connector emits self-describing block-granular `BlockStored`/`BlockRemoved` payloads (constituent block hashes, whole-chunk `token_ids`, per-block `block_size`, parent hash, LoRA + group/cache-spec metadata) instead of the placeholder fallback, so external KV-event consumers can index offloaded blocks. The chunks of a store that follow each other share one `BlockStored`, as GPU blocks do, except for the state checkpoints below. Inert unless events are enabled. With `TieringOffloadingSpec`, a CPU promotion is self-describing when a local request observes its primary-tier `HIT` before event translation; otherwise its stored event may retain the placeholder, while a later `HIT` can backfill metadata for removal. Pending-removal/re-promotion races and externally initiated promotions may also produce placeholders, and consumers must ignore removals for unknown hashes. Recurrent (Mamba / linear-attention) state groups announce state checkpoints, with `kv_cache_spec_kind` `mamba`: an offloaded chunk or partial tail holds one recurrent state, valid at its last hash, so its `BlockStored` carries that single hash, its parent hash and an empty `token_ids`. Consumers align it by hash with the attention group's blocks; a hybrid prefix is reusable only up to a boundary where every group has a residency. A sliding-window or chunked-local attention chunk lists the hashes of the blocks after its last null page (a block that was behind the window when the chunk was stored), with the per-block `block_size` and an empty `token_ids`. A promoted chunk stays self-describing while the metadata captured at its store is kept; a chunk with no captured store keeps the placeholder fallback. In chunk mode (`block_size` > GPU block size, or `blocks_per_chunk` > 1), overlapping chunks re-announce shared per-block hashes, so consumers must reference-count (deduplicate) repeated store/remove announcements. |
 | `spec_module_path` | no | — | both | Python import path for a custom `OffloadingSpec` not in the built-in registry. Required only when `spec_name` is not built-in (advanced). |
-| `canonical_layout` | no | `false` | multi-tier | Store each offloaded block in a common canonical representation instead of each worker's local GPU page (enables sharing across TP sizes and single-copy storage of replicated KV). Specs that don't support it fail at startup; among the built-in specs, only `TieringOffloadingSpec` does. See [Canonical Layout](#canonical-layout). |
+| `canonical_layout` | no | `false` | multi-tier | Store each offloaded block in a common canonical representation instead of each worker's local GPU page (enables sharing across TP and DCP sizes and single-copy storage of replicated KV). Specs that don't support it fail at startup; among the built-in specs, only `TieringOffloadingSpec` does. See [Canonical Layout](#canonical-layout). |
+
+With `store_trigger="on_compute"`, the connector also offers cached attention
+chunks to the CPU tier when a request starts or resumes. For example, if the
+GPU supplies the first two chunks and the CPU supplies the third, the CPU
+tier can refresh all three and restore any missing GPU-served chunks.
+Request-level tiers such as P2P can receive these hits. The filesystem tier
+only receives newly computed chunks. This behavior is automatic and requires
+no additional setting.
+
+## Extra keys in self-describing KV events
+
+`BlockStored.extra_keys` contains one entry per announced hash,
+using the GPU event format for LoRA names, multimodal identifiers and relative
+offsets, the cache salt on the first block, and prompt-embedding digests.
+With lookahead hashing enabled, multimodal offsets and prompt-embedding
+digests cover the same lookahead window as GPU events. These fields remain
+available when an asynchronous store completes after its request is released.
+Recurrent checkpoints carry only the final block's extra keys and lookahead
+tokens. If the checkpoint omits the first block, it also drops the cache salt.
+Sliding-window and chunked-local stores report extra keys only for
+the blocks after the last null page. If the connector did not capture the
+windowed store, it emits a placeholder. Placeholder events carry no tokens,
+parent hash, or namespace metadata.
+For salted namespaces, enable `self_describing_kv_events` in the vLLM deployment.
+Event consumers must ignore placeholder stores when matching salted prefixes.
 
 ## Canonical Layout
 
@@ -205,7 +290,7 @@ With `"canonical_layout": true`, workers instead convert their local pages into 
 
 Having a single, well-defined representation enables several things:
 
-- **Sharing across tensor-parallel sizes.** Engines with different TP sizes, such as a TP=2 prefiller and a TP=4 decoder, read and write the same canonical pages, so secondary tiers (FS, object store, P2P) store them under one shared namespace.
+- **Sharing across tensor-parallel and decode-context-parallel sizes.** Engines with different TP or DCP sizes that use the same logical offloaded block size (`block_size * dcp_size`), such as a TP=2 prefiller (`block_size=32`) and a TP=4, DCP=2 decoder (`block_size=16`), read and write the same canonical pages, so secondary tiers (FS, object store, P2P) store them under one shared namespace.
 - **One copy of replicated KV.** For models where ranks hold identical KV bytes (for example MLA, or GQA with fewer KV heads than TP ranks), the ranks take turns storing each block, so the CPU tier holds one copy instead of one per rank.
 - **A well-defined storage format.** The byte layout of an offloaded block is fixed by a format version rather than by the writer's runtime configuration.
 
@@ -228,13 +313,123 @@ Enable it on **every** instance that shares a secondary tier. The canonical form
 
 Requirements and limitations:
 
-- Supported layers: full and sliding-window attention whose KV heads divide evenly across TP ranks, and MLA attention. Per-token-head KV-cache quantization isn't supported.
-- Tensor parallelism only: pipeline parallelism, prefill context parallelism (PCP), and decode context parallelism (DCP) are not supported, and the offload workers must be exactly the TP group.
-- Packed and cross-layer KV cache layouts are not supported.
+- Supported layers: full and sliding-window attention whose KV heads divide evenly across TP ranks, and MLA attention. Per-token-head KV-cache quantization isn't supported; sparse-attention indexer caches (e.g., DeepSeek-V3.2 DSA) are portable across TP sizes at `DCP=1` only.
+- Tensor parallelism and decode context parallelism (DCP) only: pipeline parallelism and prefill context parallelism (PCP) are not supported, and the offload workers must be exactly the TP group. Under DCP, each offloaded block covers `block_size * dcp_size` tokens, `cp_kv_cache_interleave_size` must divide the per-worker GPU `block_size`, and `dcp_size` must divide the KV replication factor across TP (`max(1, tp_size // total_num_kv_heads) % dcp_size == 0` for GQA/MQA, i.e., `tp_size` must be a multiple of `total_num_kv_heads` when `dcp_size > 1`; `tp_size % dcp_size == 0` for MLA).
+- Format version upgrades: DCP portability bumped the canonical format from `v2` to `v3` (`v3-nhd` / `v3-hnd`). Because the format version is hashed into the storage namespace, existing `v2` canonical secondary-tier caches are isolated and start cold once after upgrading (direct-layout caches are unaffected).
+- Packed cross-layer KV cache layouts are supported when each layer occupies one contiguous byte span per block (such as `BLHNC` and `BLNHC`); layouts that split a layer across multiple spans (such as multi-head `BHLNC` or `LHBNC`) are rejected at startup. Non-MLA single-head `BHLNC` falls back to opaque storage, so it is rejected only for parallelism-agnostic namespaces (while non-certifiable sibling setups store it opaque, and single-head MLA passes). Packed layouts use their own canonical format identity (`v3-blhnc` / `v3-blnhc`), separate from `LBNHC` / `LBHNC`.
 - Among the built-in specs, only `TieringOffloadingSpec` supports it. Others, including `CPUOffloadingSpec` and `FSOffloadingSpec`, fail at startup; for direct storage, use `TieringOffloadingSpec` with an `fs` secondary tier instead.
 - If `FSOffloadingSpec` wrote blocks with `canonical_layout: true` before it was rejected, give the `fs` tier a fresh `root_dir`. Those files hold a single worker's KV under canonical names, and the `fs` tier skips storing blocks whose files already exist.
 - If a layer can't be mapped to the canonical layout, the engine fails at startup with an error that says to remove `canonical_layout`, rather than silently storing non-portable bytes.
 - Every load and store goes through a scatter/gather copy instead of a straight page copy, which adds some transfer overhead. Leave it off if you need none of the capabilities above.
+
+## CPU hint retention
+
+A request can ask the CPU tier to keep KV resident across requests, or to drop it, with `cpu.*` actions in its KV hints envelope: the `kv_hints` argument of `AsyncLLM.generate`, or the `kv_hints` field of a gRPC `GenerateRequest` to the Rust frontend. Retention is best-effort. The built-in `lru` and `arc` policies evict retained chunks last, only when not enough unretained chunks can be evicted, so stores still succeed when the whole tier is retained. Retention is optional for a custom policy, which can read `chunk.retained` or implement `on_retention_changed`.
+
+```python
+from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
+
+kv_hints = KvHintsEnvelope(
+    protocol_version="0.1",
+    message_id="turn-3",
+    actions=[
+        KvHintAction(
+            action_id="retain-1",
+            action_type="cpu.retain",
+            action_version="1.0",
+            payload={"lease_id": "session-42", "ttl_s": 600},
+        )
+    ],
+)
+```
+
+| Action | Payload | Effect |
+| --- | --- | --- |
+| `cpu.retain` | `lease_id`, optional `ttl_s` | When the request finishes, all its complete chunks join the lease, which expires `ttl_s` seconds later. A chunk that the CPU tier does not hold at that time is retained when it is stored. With a request-scoped `cpu.invalidate` in the same envelope, only the chunks that the tier already held join. A retain on a live lease adds the request's chunks and can extend the expiry, never shorten it. |
+| `cpu.release` | `lease_id` | Ends the lease when the request arrives, and cancels the retains of that lease that other unfinished requests carry. |
+| `cpu.invalidate` | `lease_id`, or `scope: "request"` | With `lease_id`, ends the lease like `cpu.release` and drops its chunks from the CPU tier. With `scope: "request"`, drops the chunks the request stores when it finishes. Either way a chunk that another live lease retains stays, and a chunk in use is dropped once its transfers finish. |
+
+- `lease_id` is a string of 1 to 256 characters. Without one, `cpu.retain` and `cpu.release` use the request's `session_id`, and are skipped when the request has none; `cpu.invalidate` needs it or `scope`.
+- A request can carry several `cpu.retain` actions, each with its own `lease_id`. An agent that starts sub-agents from its context can retain the shared prefix once for each of them: the chunks stay retained until the last of these leases ends.
+- `ttl_s` is a positive number of seconds, capped at 3600. When it is omitted or `null`, the lease gets `default_retention_ttl_s` from `kv_connector_extra_config` (300 by default).
+- `cpu.retain` never makes the tier store a chunk. With a `store_threshold` of 2 or more, the tier does not store a chunk the first time a request brings it, so the new chunks of a session's first turn are retained only from the next turn on, if it comes before the lease ends.
+- A lease ends when its TTL passes, on `cpu.release` or `cpu.invalidate`, when the CPU cache is reset, or when a refresh prunes its evicted keys and leaves it with no chunks to track. The tier tracks up to 64,000 leases; a `cpu.retain` that would start another one is dropped. A retain adds missing chunks only while all leases together track fewer of them than the tier has room for, so it can cover just the start of a prompt.
+- An envelope whose `protocol_version` is not `0.1` is skipped, and so is a `cpu.*` action of another type, or one whose `action_version` major is not `1`, whose `action_id` repeats an earlier one in the envelope, or whose `lease_id`, `scope` or `ttl_s` is invalid. `vllm:kv_offload_hint_actions` counts each action by outcome (see [KV hint action metrics](#kv-hint-action-metrics)).
+
+`vllm:kv_offload_cpu_cache_retained_perc` reports the share of the tier that live leases hold (see [CPU cache occupancy metrics](#cpu-cache-occupancy-metrics)).
+
+### When to send the hints
+
+A `cpu.retain` on every request gains little over sending no hints, and a large tier can even lose hits, unless a `cpu.invalidate` or `cpu.release` ends the leases of finished sessions. Retained chunks are evicted after all others, and in the usual order among themselves. A chunk joins its lease only when its request finishes, so a tier full of leased chunks evicts the new chunks of running requests first. Most of the gain comes from telling the tier which sessions are over:
+
+- Send `cpu.retain` with every turn of a session, under the session's `lease_id`.
+- Send `cpu.invalidate` with that `lease_id` once the session has ended or has compacted its context. You often know that only from its last response, so any later request can carry it. With data parallelism, it has to be a request to the engine that served the session, because each engine has its own leases.
+- Put the `cpu.invalidate` first in the envelope. It cancels an earlier `cpu.retain` of the same lease, which matters for the first request after a compaction.
+- The tier applies a `cpu.invalidate` when its request arrives, before it looks up the prompt of that request. A prefix that both sessions share is dropped too, unless another live lease retains it.
+- Only the CPU copies are dropped. Copies in secondary tiers are kept, so a session that comes back after all can be loaded from there. They are best effort: a store to a secondary tier can fail or be skipped. If there is no secondary tier and the session may come back, send `cpu.release`, and its chunks stay until a store needs the space.
+- If you cannot tell when a session ends, send `cpu.retain` only with follow-up turns. The gain is smaller, and there is none once the tier is large.
+- Set `ttl_s` longer than the wait for the next turn.
+
+### Retaining a session across a tool call
+
+Send `cpu.retain` with the request that precedes the tool call. If you wait until you submit the tool result, nothing protects the prefix during the call.
+
+This script simulates a weather lookup between two turns of the session `trip`. Without a `lease_id`, each `cpu.retain` uses the `session_id` of its request. The first request of the next session, `recipe`, carries the `cpu.invalidate` that ends the lease of `trip` and drops its chunks from the CPU tier.
+
+Run it on a supported accelerator with 1 GiB of host memory available for KV.
+
+```python
+import asyncio
+
+from vllm import AsyncEngineArgs, SamplingParams
+from vllm.renderers import ChatParams
+from vllm.v1.engine.async_llm import AsyncLLM
+from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
+
+
+async def turn(engine, session, request_id, messages, *, ended=None):
+    actions = [KvHintAction("retain", "cpu.retain", "1.0", {})]
+    if ended is not None:
+        end = KvHintAction("end", "cpu.invalidate", "1.0", {"lease_id": ended})
+        actions.insert(0, end)
+    hints = KvHintsEnvelope("0.1", request_id, actions)
+    params = SamplingParams(temperature=0, max_tokens=32)
+    chat = ChatParams(chat_template_kwargs={"add_generation_prompt": True})
+    _, (prompt,) = await engine.renderer.render_chat_async([messages], chat)
+    text = ""
+    async for output in engine.generate(
+        prompt, params, request_id, session_id=session, kv_hints=hints
+    ):
+        text = output.outputs[0].text
+    print(request_id, text)
+    return text
+
+
+async def main():
+    args = AsyncEngineArgs(
+        model="Qwen/Qwen2.5-0.5B-Instruct", block_size=16, kv_offloading_size=1
+    )
+    engine = AsyncLLM.from_engine_args(args)
+    try:
+        question = "Name one outdoor activity in Seattle in five words."
+        trip = [{"role": "user", "content": question}]
+        idea = await turn(engine, "trip", "trip-1", trip)
+        # The sleep stands in for the tool call.
+        weather = await asyncio.sleep(2, result="Heavy rain")
+        trip.append({"role": "assistant", "content": idea})
+        update = f"Forecast: {weather}. Name one indoor alternative in five words."
+        trip.append({"role": "user", "content": update})
+        await turn(engine, "trip", "trip-2", trip)
+
+        recipe = [{"role": "user", "content": "List the ingredients for sourdough."}]
+        await turn(engine, "recipe", "recipe-1", recipe, ended="trip")
+    finally:
+        engine.shutdown()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
 
 ## CPU cache occupancy metrics
 
@@ -262,14 +457,89 @@ All five divide by `cpu_num_chunks`, the chunk slot count from `vllm:kv_offload_
 
 ## KV hint key metrics
 
-`vllm:kv_offload_hint_keys` counts the keys of applied `cpu.retain` and `cpu.invalidate` actions, labeled by `action_type` and `outcome`. Each retain lease counts every key the request accessed in the CPU cache once; a lease invalidate counts the keys the lease held, and a request-scoped invalidate counts the keys the request stored.
+`vllm:kv_offload_hint_keys` counts the keys of applied `cpu.retain` and `cpu.invalidate` actions, labeled by `action_type` and `outcome`. Each retain lease counts every key of the request once, cached or not, except the ones the request itself invalidates; a lease invalidate counts the keys the lease held, and a request-scoped invalidate counts the keys the request stored.
 
 | Outcome | Meaning |
 | --- | --- |
-| `applied` | The action covered the key: a retain's lease holds it, or an invalidate drops it now or once its transfers finish. |
-| `not_cached` | The key is not in the CPU cache or is already invalidated. |
+| `applied` | The action covered the key: a retain's lease retains its chunk, or an invalidate drops it now or once its transfers finish. |
+| `not_cached` | The chunk is absent or already invalidated. An absent chunk that a retain's lease has room for is retained when it is stored. A request-scoped invalidate also counts a replaced chunk here and leaves its replacement intact. |
 | `lease_limit` | A new `cpu.retain` lease hit the active lease limit. |
 | `retained` | A `cpu.invalidate` left the key cached because another live lease still retains it. |
+
+## Transfer and lookup metrics
+
+The connector publishes these series with every spec. A load copies KV from the offload medium to GPU memory, and a store copies it the other way. The medium is the CPU tier, or files with `FSOffloadingSpec`.
+
+| Prometheus metric | Type | What it measures |
+| --- | --- | --- |
+| `vllm:kv_offload_load_bytes_total`, `vllm:kv_offload_store_bytes_total` | Counter | Bytes loaded, bytes stored. |
+| `vllm:kv_offload_load_time_total`, `vllm:kv_offload_store_time_total` | Counter | Seconds spent in loads, in stores. |
+| `vllm:kv_offload_load_size`, `vllm:kv_offload_store_size` | Histogram | Bytes of each load, of each store. |
+| `vllm:kv_offload_lookup_sync_delay_seconds` | Histogram | Time one lookup for a request blocks the scheduler. |
+| `vllm:kv_offload_lookup_async_delay_seconds` | Histogram | Time from a request's first deferred lookup until a later lookup resolves or the request finishes. |
+| `vllm:kv_offload_allocation_failure_total` | Counter | Times a store found too little room in the offload medium. |
+| `vllm:kv_offload_dropped_chunks_total` | Counter | Chunks never stored because a GPU block they come from was reused first. |
+
+A lookup is deferred while its answer is pending, or while a chunk it found cannot be read yet, such as during a promotion from a secondary tier. `vllm:kv_offload_lookup_async_delay_seconds` therefore includes promotion time.
+
+Each worker adds the bytes and seconds of its own transfers, and a failed transfer adds none. Bytes divided by seconds is therefore the average bandwidth of a single transfer on one worker, not of the engine:
+
+```promql
+sum(rate(vllm:kv_offload_load_bytes_total[5m]))
+  / sum(rate(vllm:kv_offload_load_time_total[5m]))
+```
+
+`vllm:kv_offload_total_bytes_total`, `vllm:kv_offload_total_time_total` and `vllm:kv_offload_size` are the older transfer series, labeled by `transfer_type` (`CPU_to_GPU` or `GPU_to_CPU`). Use the `load` and `store` series instead.
+
+The CPU tier adds two series about stores. `vllm:kv_offload_cpu_allocation_size` is a histogram of how many physical slots each store or promotion needs room for. `vllm:kv_offload_stores_skipped_total` counts chunks not stored because they had fewer lookups than `store_threshold`. It exists only if `store_threshold` is 2 or more.
+
+## Tiering metrics
+
+`TieringOffloadingSpec` publishes these series. A promotion copies chunks from a secondary tier to the CPU tier, and a cascade copies them from the CPU tier to a secondary tier. The `tier` label has the values of the [info metric](#info-metric-labels), such as `1:fs`. The first four counters also cover the CPU tier, as `0:primary`.
+
+Chunks that a `p2p` or `kvcr` tier serves to its peers count in the cascade series too. An engine that only serves peers therefore shows `vllm:kv_offload_tiering_active_cascade_jobs` and `vllm:kv_offload_tiering_write_bytes_total` rising with no cascade running.
+
+| Prometheus metric | Type | What it measures |
+| --- | --- | --- |
+| `vllm:kv_offload_tiering_chunk_queries_total` | Counter | Chunk lookups the tier answered with a hit or a miss. A request counts each chunk once per tier. |
+| `vllm:kv_offload_tiering_chunk_hits_total` | Counter | The hits among these lookups. |
+| `vllm:kv_offload_tiering_lookup_sync_time_seconds_total` | Counter | Time the tier's lookup calls blocked the scheduler, whatever they returned. |
+| `vllm:kv_offload_tiering_lookup_keys_queried_total` | Counter | Keys these calls looked up. |
+| `vllm:kv_offload_tiering_lookup_async_delay_seconds` | Histogram | Time from the tier's first undecided answer for a chunk until its hit or miss. |
+| `vllm:kv_offload_tiering_read_bytes_total`, `vllm:kv_offload_tiering_write_bytes_total` | Counter | Bytes promoted from the tier, bytes cascaded to it. |
+| `vllm:kv_offload_tiering_read_time_total`, `vllm:kv_offload_tiering_write_time_total` | Counter | Seconds of these transfers. Only the built-in `fs` and `obj` tiers measure them, and a tier that reports no time has no series. |
+| `vllm:kv_offload_tiering_promotion_latency_seconds` | Histogram | Time from the creation of a promotion job until it completes, including the wait in the tier's queue. Also labeled by `result` (`success` or `failure`). |
+| `vllm:kv_offload_tiering_promotion_job_failures_total`, `vllm:kv_offload_tiering_cascade_job_failures_total` | Counter | Failed promotion jobs, failed cascade jobs. |
+| `vllm:kv_offload_tiering_promotion_failed_requests_total` | Counter | Requests with a failed promotion. Labeled by `reason` instead of `tier`: `no_space` if the CPU tier had no space for it, at once or after it was admitted, or `transfer_error` if its transfer failed. A request counts once per reason, and so does each fetch of a `p2p` peer. |
+| `vllm:kv_offload_tiering_active_promotion_jobs`, `vllm:kv_offload_tiering_active_cascade_jobs` | Gauge | Promotion jobs in flight, cascade jobs in flight. |
+| `vllm:kv_offload_tiering_primary_write_usage_perc`, `vllm:kv_offload_tiering_primary_read_usage_perc` | Gauge | Share of the CPU tier's chunks that promotions are writing, that cascades are reading. |
+| `vllm:kv_offload_tiering_deferred_release_chunks` | Gauge | CPU chunks of failed promotions, held until the tier can no longer write to them. |
+| `vllm:kv_offload_tiering_deferred_release_hold_seconds` | Histogram | How long such chunks were held, observed at their release. |
+| `vllm:kv_offload_tiering_backpressure_store_latency_ema` | Gauge | Moving average of the tier's store latency, in seconds per MiB. Only for tiers with a `backpressure` config. |
+| `vllm:kv_offload_tiering_backpressure_stores_dropped_total`, `vllm:kv_offload_tiering_backpressure_blocks_dropped_total` | Counter | Stores skipped under back-pressure, chunks in those stores. |
+
+`vllm:kv_offload_tiering_tier_ready` is described under [Readiness Metrics](#readiness-metrics). `vllm:kv_offload_tiering_lookup_sync_delay_seconds` and `vllm:kv_offload_tiering_promotion_allocation_failures_total` are [deprecated](../usage/metrics.md#deprecation-policy).
+
+A chunk is looked up in the CPU tier first and then in the secondary tiers in order, and the first hit ends the search. The hit rate of a tier therefore covers only the chunks that reached it:
+
+```promql
+sum by (tier) (rate(vllm:kv_offload_tiering_chunk_hits_total[5m]))
+  / sum by (tier) (rate(vllm:kv_offload_tiering_chunk_queries_total[5m]))
+```
+
+Reads that run in parallel each add their own seconds, so this query gives the average bandwidth of a single read, not of the tier:
+
+```promql
+sum by (tier) (rate(vllm:kv_offload_tiering_read_bytes_total[5m]))
+  / sum by (tier) (rate(vllm:kv_offload_tiering_read_time_total[5m]))
+```
+
+## Secondary tier metrics
+
+The tiering manager adds a `tier` label to each metric a secondary tier reports.
+For example, two KVCR tiers report separate `vllm:kvcr_state` series with
+`tier="1:kvcr"` and `tier="2:kvcr"` for the same resource.
+Custom tiers must leave `tier` out of their metric definitions and values.
 
 ## Info Metric Labels
 
@@ -293,6 +563,14 @@ The spec declares the label names in the API server process, and the manager fil
 
 A manager adds a label with `config_info_keys()` of its spec and `config_info()` of its own class. A name that a manager fills and the spec does not declare is dropped, and the engine log then holds one warning line.
 
+## Readiness Metrics
+
+`vllm:kv_offload_ready` reads 1 once the connector looks up and stores KV, else 0. Under `async_init` it reads 0 until every worker has finished its setup. Without `async_init` it reads 1 from the first payload.
+
+`vllm:kv_offload_tiering_tier_ready` holds one series for each secondary tier of `TieringOffloadingSpec`, labeled by `tier` as in the table above, and reads 1 once that tier takes lookups and stores. A P2P or object storage tier under `async_init` reads 0 until its background memory registration succeeds. A tier set up in its constructor reads 1 from the first payload. A secondary tier moves its data through the primary tier, so it serves requests only while `vllm:kv_offload_ready` reads 1.
+
+Both gauges are set on every stats payload, so a stale value that reaches an API server late is replaced by the next payload. Within a process a series only goes from 0 to 1. Like the info metric, the series appear from the first scheduler step of the engine, so a missing series means not ready.
+
 ## CPU chunk eviction metrics
 
 A chunk residency runs from the completion of a store or promotion to the capacity eviction or invalidation of the chunk. Storing the key again starts a new residency.
@@ -301,7 +579,7 @@ A demand is a consumer asking for the chunk: a scheduled CPU-to-GPU load, a peer
 
 | Prometheus metric | Observed | What it measures |
 | --- | --- | --- |
-| `vllm:kv_offload_cpu_chunk_evictions_total` | Capacity eviction | Evicted chunks, split by `ever_used`: whether the residency was demanded at least once. |
+| `vllm:kv_offload_cpu_chunk_evictions_total` | Capacity eviction | Physical slots freed by eviction, split by `ever_used`: whether the owning key was demanded at least once. |
 | `vllm:kv_offload_cpu_chunk_lifetime_seconds` | Capacity eviction or invalidation | Seconds the residency lasted, split by `reason`: `eviction` or `invalidation`. |
 | `vllm:kv_offload_cpu_chunk_idle_before_evict_seconds` | Capacity eviction of a used chunk | Seconds since the last demand. For an unused chunk this equals the lifetime, so it is not observed. |
 | `vllm:kv_offload_cpu_chunk_time_to_first_demand_seconds` | First demand of a residency | Seconds from readiness to the first demand. |
@@ -324,14 +602,19 @@ Implement `CachePolicy` (`vllm/v1/kv_offload/cpu/policies/base.py`) in your own 
 }
 ```
 
-Custom policies must implement `insert(self, key, chunk, req_context)`. The request
-context provides each key's token position through `get_offload_key_position(key)`
-so a policy can establish prefix ordering during insertion. Policies that do not
-use request-specific insertion ordering can accept and ignore `req_context`.
+Custom policies must implement `insert(self, key, chunk, position, req_context)`.
+`position` is the key's end-token position in the storing request, or `None` when
+the store has none (for example, a promotion for another instance), so a policy can
+establish prefix ordering during insertion. Policies that do not use
+request-specific insertion ordering can accept and ignore `position` and
+`req_context`.
+
+Policies that override `on_request_access(self, keys, positions, req_context)`
+receive a mapping from each key with a known position to its end token.
 
 Custom policies must also implement `on_request_finished`, which receives the
-request's keys per KV cache group in head-to-tail order and applies the request's
-cache access once, when it finishes. `CachePolicy` no longer has a `touch` method;
+request's keys in head-to-tail order across KV cache groups and applies the
+request's cache access once, when it finishes. `CachePolicy` no longer has a `touch` method;
 recency updates belong in this hook.
 
 `eviction_policy` is checked against the built-in registry first; if it isn't a registered name, vLLM imports `cache_policy_module_path` and looks up `eviction_policy` as a class name in that module — the same fallback `spec_module_path` provides for a custom `OffloadingSpec`. No import or registration call needs to run before the server starts.
@@ -415,7 +698,7 @@ Inside that subdirectory, blocks are sharded across hash-prefix subdirectories t
 
 #### Cross-Process Sharing
 
-KV cache sharing between multiple vLLM instances using the same `root_dir` (e.g., via a shared PVC) works by default: `NONE_HASH` (the chain-hash seed for block content hashes) is derived from a fixed default seed, so identical token content produces identical block filenames across instances. To use a custom shared seed instead, set the `PYTHONHASHSEED` environment variable to the same value on every instance.
+KV cache sharing between multiple vLLM instances using the same `root_dir` (e.g., via a shared PVC) works by default: `NONE_HASH` (the chain-hash seed for block content hashes) is derived from a fixed default seed, so identical token content produces identical block filenames across instances that use the same `--prefix-caching-hash-algo`. To use a custom shared seed instead, set the `PYTHONHASHSEED` environment variable to the same value on every instance.
 
 The exception is the non-cryptographic `xxhash` and `xxhash_cbor` values of `--prefix-caching-hash-algo`, which seed `NONE_HASH` randomly per process so the seed stays unpredictable. Sharing a cache across instances with those algorithms requires setting the same `PYTHONHASHSEED` on every instance.
 
@@ -514,15 +797,15 @@ These tuning parameters can also be set via a TOML config file or environment va
 
 The P2P tier (`type: "p2p"`) shares completed KV blocks between vLLM instances over RDMA via NIXL. Each instance binds a control socket on `host:port` and exchanges blocks directly with peers — no shared filesystem required.
 
-Block content hashes must match across instances for peers to exchange blocks (see [Cross-Process Sharing](#cross-process-sharing)). This works by default via the deterministic `NONE_HASH` seed, so setting `PYTHONHASHSEED` is optional. If you do set it, it must be the same value on all nodes. Each peer's effective seed is verified during the connect handshake — a peer advertising a different seed is rejected. With the `xxhash`/`xxhash_cbor` algorithms the seed is random per process, so `PYTHONHASHSEED` must be set on every peer or the handshake rejects them.
+Block content hashes must match across instances for peers to exchange blocks (see [Cross-Process Sharing](#cross-process-sharing)). This works by default via the deterministic `NONE_HASH` seed, so setting `PYTHONHASHSEED` is optional. If you do set it, it must be the same value on all nodes. During the connect handshake, each peer advertises its seed and the hash of a fixed reference block, which depends on `--prefix-caching-hash-algo`. A peer that advertises a different value is rejected. A peer on an older version that does not send this hash is accepted with a warning if its seed matches. With the `xxhash`/`xxhash_cbor` algorithms the seed is random per process, so `PYTHONHASHSEED` must be set on every peer or the handshake rejects them.
 
 | Key | Required | Default | Notes |
 | --- | --- | --- | --- |
 | `type` | yes | — | Must be `p2p`. |
 | `host` | no | `$VLLM_P2P_SIDE_CHANNEL_HOST` (`localhost`) | Address the control socket binds to, used verbatim as the identity peers dial back. When omitted, resolves from the env var below. The `localhost` default binds loopback only — for cross-host P2P you **must** set it to the node's routable IP (see below). |
-| `port` | no | `$VLLM_P2P_SIDE_CHANNEL_PORT` (`5710`) | Base port for the control socket. Must be reachable from peers. The bound port is `base + data_parallel_index` (one socket per DP replica). When omitted, the base resolves from the env var below. |
+| `port` | no | `$VLLM_P2P_SIDE_CHANNEL_PORT` (`5710`) | Base port for the control socket. Must be reachable from peers. The bound port is `base + data_parallel_index` (one socket per DP replica). When omitted, the base resolves from the env var below. The port must be an integer in `1-65535` both before and after the offset. |
 | `backends` | no | `["UCX"]` | NIXL transport backends. See [NixlConnector Usage Guide](nixl_connector_usage.md#selecting-a-nixl-transport-backend-plugin) for available backends and selection guidance. |
-| `num_threads` | no | `4` | NIXL agent worker threads. Only used when `backends` is UCX-only; ignored when any non-UCX backend is requested. |
+| `num_threads` | no | `4` | NIXL agent worker threads. Must be a positive integer. Only used when `backends` is UCX-only. |
 | `ucx_backend_params` | no | `{}` | Extra init params for the UCX backend, mirroring [`NixlConnector`'s `ucx_backend_params`](nixl_connector_usage.md) (e.g. `{"ucx_error_handling_mode": "none"}`). Rejected when `backends` contains a non-UCX entry. The transport-owned keys `engine_config`, `num_threads` and `num_workers` are rejected. |
 | `unbound_store_timeout_s` | no | `60` | Seconds a producer holds stored blocks for a consumer that has not fetched them yet. Raise it for deployments whose prefills outlast the default; the blocks keep primary-tier CPU slots pinned for the whole window. Once it expires a late fetch is rejected in a single round trip, so the consumer falls back to local prefill immediately. |
 | `access_mode` | no | `readwrite` | `read`, `write`, or `readwrite`. `read` fetches blocks from peers but never stages local blocks for them; `write` stages blocks for peers but never fetches (see [Secondary Tiers](#secondary-tiers)). |
@@ -619,7 +902,7 @@ kv_transfer_params = {
 Runtime handshake for a P2P (or P/D) pull, once the orchestrator has set the keys above:
 
 1. Both peers already have listener threads on their control sockets (see [Environment Variables](#environment-variables)).
-2. **Lookup.** The consumer's tiering manager does per-block lookups; in P2P mode the tier returns `None` and registers the key. At `on_schedule_end` the consumer sends one **`LookupMsg`** (`kv_request_id` + block hashes) to the peer, per request, per step.
+2. **Lookup.** The consumer's tiering manager does one batched lookup per lookup slice; in P2P mode an unresolved key returns `RETRY` and registers the key. At `on_schedule_end` the consumer sends one **`LookupMsg`** (`kv_request_id` + block hashes) to the peer, per request, per step.
 3. The producer matches those hashes against its local CPU cache and replies with a **`LookupRespMsg`** carrying the hit block hashes.
 4. **Resolve.** Retried lookups now return hit / miss / in-flight. The consumer calls `submit_load` for hits only, allocating CPU slots only for hits.
 5. The consumer sends a **`FetchMsg`** (`kv_request_id`, block hashes, destination block indexes).
@@ -652,10 +935,14 @@ Implement `SecondaryTierManager` (`vllm/v1/kv_offload/tiering/base.py`) in your 
 
 `type` is checked against the built-in registry first; if it isn't a registered name, vLLM imports `module_path` and looks up `type` as a class name in that module.
 
-A `submit_load()` implementation receives its `TransferJob` un-materialized: promotion jobs allocate their primary-tier CPU slots lazily, so the tier must call `job_metadata.materialize()` before reading `keys` or `chunk_ids`, which raise `ValueError` until then. A `False` return means the primary tier could not fit the promotion. In that case, complete the job without transferring (the manager marks those chunks for recomputation). `job_metadata.materialize()` must be called under the `manager_lock`. It is safe to call `job_metadata.materialize()` inside `submit_load()`, without explicit lock acquisition, as `submit_load()` is called with the lock held. If materializing from a tier worker thread,
+Subclasses of `FileSystemTierManager` and `ObjectStoreSecondaryTierManager` inherit the `fs` and `obj` backpressure profiles, respectively. The factory passes the tier's `backpressure_profile` to the detector's `default_config()`, falling back to the configured `type` when no profile is set. Explicit backpressure settings still take precedence.
+
+A `submit_load()` implementation receives its `TransferJob` un-materialized: promotion jobs allocate their primary-tier CPU slots lazily, so the tier must call `job_metadata.materialize()` before reading `keys` or `chunk_ids`, which raise `ValueError` until then. A `False` return means the primary tier could not fit the promotion. In that case, complete the job without transferring. The manager lets the request promote once more, then leaves those chunks to recomputation. The extra promotion comes back once a later promotion gets its slots, when the request is preempted, and on a cache reset. `job_metadata.materialize()` must be called under the `manager_lock`. It is safe to call `job_metadata.materialize()` inside `submit_load()`, without explicit lock acquisition, as `submit_load()` is called with the lock held. If materializing from a tier worker thread,
 
 - The lock must be explicitly acquired and protected against deadlocks (see the FS tier's `_materialize_under_lock`).
 - `materialize()` can raise for fatal errors. This exception must be propagated to the Scheduler thread so the engine crashes loudly. (see the FS tier's `_job_errors`)
+
+A tier's `lookup()` receives an ordered batch of keys and returns one `LookupResult` per key, in order. The call is total: it does not stop at a miss or search for a sliding window — those scan rules stay in the connector. A batch may probe past the point where the caller's scan stops, so a tier can be asked about keys that will not be loaded.
 
 ## Tuning Tips
 
@@ -663,7 +950,7 @@ A `submit_load()` implementation receives its `TransferJob` un-materialized: pro
 - For single-tier (CPU-only) setups, set `cpu_bytes_to_use` larger than the aggregate GPU KV cache. Because offloading is immediate, a smaller CPU tier just mirrors what the GPU already holds and adds no hit rate.
 - `block_size` / `blocks_per_chunk`: larger offloaded chunks reduce per-block bookkeeping overhead but increase the granularity of lookups.
 - FS thread counts: tune `n_read_threads` and `n_write_threads` to the parallelism your storage can sustain. Reads are latency-sensitive on the prefill path, so prefer more read threads when prefill hit rates are high.
-- Sharing `root_dir` across runs: runs with the same model, `block_size`, parallelism layout, dtype, and KV cache layout share files under the same `<digest>` subdirectory. Changing any of these produces a new subdirectory. Namespaces created before the KV cache layout was recorded are no longer reused and can be deleted to reclaim storage; namespaces written with the canonical host byte format (`canonical_layout`) keep their previous identity. During a rolling upgrade, `p2p` peers without `canonical_layout` reject only peers on the other side of the upgrade. To share files between instances with different TP sizes, see [`canonical_layout`](#canonical-layout).
+- Sharing `root_dir` across runs: runs with the same model, `block_size`, parallelism layout (with pipeline parallelism, also the layers of each stage), dtype, and KV cache layout share files under the same `<digest>` subdirectory. Changing any of these produces a new subdirectory. Namespaces created before the KV cache layout or, with pipeline parallelism, the layers of each stage were recorded are no longer reused and can be deleted to reclaim storage; namespaces written with the canonical host byte format (`canonical_layout`) keep their previous identity. During a rolling upgrade, `p2p` peers without `canonical_layout` reject only peers on the other side of the upgrade. To share files between instances with different TP sizes, see [`canonical_layout`](#canonical-layout).
 
 ## Per-Request Selective Offload
 
@@ -754,6 +1041,19 @@ directions. The claim covers only the default `cpu` backend; with
 `kv_offload_backend="disk"` the key has no effect. Inside a `MultiConnector`,
 every child must make the claim for the engine to qualify. The default is
 `false`.
+
+## Finish-time checkpoints with `SimpleCPUOffloadConnector`
+
+In eager mode (`lazy_offload: false`), a normal request finish publishes
+retained checkpoint keys before connector completion, and the finish flush
+stores retained checkpoints and published partial-prefix keys that the ordinary
+eager scan missed. This includes Mamba/GDN states and partial attention
+blocks. A continuation can reuse these checkpoints from CPU after GPU
+prefix-cache eviction, subject to available CPU cache capacity.
+
+This does not change the cache managers' checkpoint boundaries or add new
+decode checkpoint stores for aborted or failed requests. Lazy mode discovers
+cached blocks near GPU eviction and does not use this finish-time flush.
 
 ## Chunked-local attention with `SimpleCPUOffloadConnector`
 

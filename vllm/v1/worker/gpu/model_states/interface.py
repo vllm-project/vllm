@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
 from typing import Any, ClassVar, cast
 
 import torch
@@ -8,6 +9,7 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed.ec_transfer import get_ec_transfer, has_ec_transfer
 from vllm.model_executor.models.interfaces import (
     SupportsEncoderCudaGraph,
     supports_encoder_cudagraph,
@@ -47,6 +49,9 @@ class ModelState(ABC):
     """Whether the positions this state prepares depend on encoder outputs.
     Only the first PP stage runs the encoder, so later stages take the
     positions from it."""
+
+    postprocess_writes_kv: bool = False
+    """Whether `postprocess_state` writes to KV cache pages."""
 
     def __init__(
         self,
@@ -143,6 +148,9 @@ class ModelState(ABC):
         """Hook run after the KV cache tensors are allocated and bound."""
         return None
 
+    def release_inner_cudagraphs(self) -> None:
+        return None
+
     def capture_inner_cudagraphs(
         self,
         input_buffers: InputBuffers,
@@ -216,8 +224,13 @@ class ModelState(ABC):
             scheduled_encoder_inputs
         )
         if mm_kwargs:
-            with self.encoder_runner.timed_encoder_operation(
-                scheduled_encoder_inputs.keys()
+            with (
+                self.encoder_runner.timed_encoder_operation(
+                    scheduled_encoder_inputs.keys()
+                ),
+                get_ec_transfer().time_encoder_forward()
+                if has_ec_transfer()
+                else nullcontext(),
             ):
                 encoder_outputs = self.encoder_runner.execute_mm_encoder(mm_kwargs)
             self.encoder_cache.encoder_outputs.update(zip(mm_hashes, encoder_outputs))
@@ -280,6 +293,16 @@ class ModelState(ABC):
         the DFlash draft's KV cache. False, with nothing done, to leave it to
         the speculator."""
         return False
+
+    def draft_context_rows(self) -> torch.Tensor | None:
+        """Rows of the last target forward that a draft model's context K/V
+        needs, as row indices of the batch, or None for every row.
+
+        A model that runs its last layers on a subset of the rows (DeepSeek-V4.1's
+        decoder SWA bounded replay) leaves the other rows' hidden states
+        uncomputed, and a sliding-window drafter whose window fits that subset
+        reads no context K/V of the other rows."""
+        return None
 
     def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
         """Wrap or replace the default sampler.

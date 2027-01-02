@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 import torch
 
+from tests.config_utils import create_test_model_config
 from tests.quantization.utils import (
     is_quant_method_supported,
     load_model_without_vllm_runner,
@@ -43,6 +44,7 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     process_fp8_input_tensor_strategy_moe,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.models.mistral3 import Mistral3ForConditionalGeneration
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
 
@@ -153,11 +155,9 @@ def test_humming_fp8_matches_checkpoint_forward(
 @pytest.mark.skip_global_cleanup
 @override_parallel_groups(SingleRankGroup())
 def test_deepseek_v41_mxfp8_scale_loading(
-    default_vllm_config, monkeypatch, tmp_path, tp_rank, scale_dtype
+    default_vllm_config, monkeypatch, tp_rank, scale_dtype
 ):
     """Expand linear scales before TP slicing, including padded shared experts."""
-    from transformers import LlamaConfig
-
     from vllm.model_executor.layers import linear as linear_module
     from vllm.model_executor.layers.linear import (
         ColumnParallelLinear,
@@ -167,10 +167,7 @@ def test_deepseek_v41_mxfp8_scale_loading(
     from vllm.models.deepseek_v41 import quant_config as quant_module
     from vllm.models.deepseek_v41.nvidia import model as model_module
 
-    LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
-    default_vllm_config.model_config = ModelConfig(
-        model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
-    )
+    default_vllm_config.model_config = create_test_model_config(dtype=torch.bfloat16)
     quant_config = quant_module.DeepseekV4FP8Config(
         is_checkpoint_fp8_serialized=True, weight_block_size=[32, 32]
     )
@@ -498,6 +495,30 @@ def test_deepseek_v41_nvfp4_export_keeps_ignored_experts_mxfp4(
     assert config.get_quant_method(layer, prefix) == expected
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA E4M3 conversion")
+def test_ue8m0_requantization_preserves_rounding_before_quantization():
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        requant_weight_ue8m0_inplace,
+    )
+
+    # Block 0 changes only an E4M3 code; block 1 also crosses a scale boundary.
+    source = torch.zeros((128, 256), device="cuda")
+    source[0, ::128] = 1
+    source[0, 1::128] = 448
+    source = source.to(torch.float8_e4m3fn)
+    scales = torch.tensor([[1.063, 1.0001]], device="cuda", dtype=torch.float32)
+    w_fp32, s_fp32 = source.clone(), scales.clone()
+    w_bf16, s_bf16 = source.clone(), scales.clone()
+    requant_weight_ue8m0_inplace(w_fp32, s_fp32)
+    requant_weight_ue8m0_inplace(w_bf16, s_bf16, requant_input_dtype=torch.bfloat16)
+
+    columns = [0, 1, 128, 129]
+    assert w_fp32.view(torch.uint8)[0, columns].tolist() == [49, 119, 48, 118]
+    assert w_bf16.view(torch.uint8)[0, columns].tolist() == [48, 119, 56, 126]
+    assert s_fp32.tolist() == [[2.0, 2.0]]
+    assert s_bf16.tolist() == [[2.0, 1.0]]
+
+
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="DeepGEMM requires CUDA")
 @pytest.mark.parametrize("scale_dtype", [torch.uint8, torch.float8_e8m0fnu])
 @pytest.mark.parametrize(
@@ -588,7 +609,7 @@ def test_mxfp8_bmm_loads_and_projects_grouped_weights(
     ):
         pytest.skip("DeepGEMM MXFP8 BMM requires Blackwell")
 
-    default_vllm_config.model_config = SimpleNamespace(dtype=torch.bfloat16)
+    default_vllm_config.model_config = create_test_model_config(dtype=torch.bfloat16)
     deepseek_config = DeepseekV4FP8Config(
         is_checkpoint_fp8_serialized=True, weight_block_size=[32, 32]
     )
@@ -1152,3 +1173,65 @@ def test_kv_cache_dtype_recipe(
     assert sliding_layer.kv_cache_dtype == sliding_window_dtype
     assert full_layer.sliding_window is None
     assert full_layer.kv_cache_dtype == full_attention_dtype
+
+
+# HF FP8 exports of Ministral-3 and Devstral-Small-2 keep the vision tower and
+# projector in BF16 and list them by module name in `modules_to_not_convert`.
+MINISTRAL3_IGNORE = ["model.vision_tower", "model.multi_modal_projector", "lm_head"]
+
+
+def _ignore_config(ignored_layers: list[str]) -> Fp8Config:
+    config = Fp8Config(
+        is_checkpoint_fp8_serialized=True,
+        activation_scheme="static",
+        ignored_layers=ignored_layers,
+    )
+    config.packed_modules_mapping = {
+        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "gate_up_proj": ["gate_proj", "up_proj"],
+    }
+    return config
+
+
+def test_ignored_module_names_map_through_trailing_dot_prefix_rules():
+    config = _ignore_config(MINISTRAL3_IGNORE)
+    config.apply_vllm_mapper(Mistral3ForConditionalGeneration.hf_to_vllm_mapper)
+    assert {"vision_tower", "multi_modal_projector", "language_model.lm_head"} <= set(
+        config.ignored_layers
+    )
+
+
+@pytest.mark.parametrize(
+    "prefix,expected",
+    [
+        ("vision_tower.transformer.layers.0.attention.qkv_proj", True),
+        ("vision_tower.transformer.layers.0.feed_forward.down_proj", True),
+        ("multi_modal_projector.linear_1", True),
+        ("multi_modal_projector.patch_merger.merging_layer", True),
+        ("language_model.lm_head", True),
+        ("language_model.model.layers.0.self_attn.qkv_proj", False),
+        ("language_model.model.layers.0.mlp.gate_up_proj", False),
+        # A name that only shares a prefix with an ignored module.
+        ("vision_tower_extra.linear", False),
+    ],
+)
+def test_layers_inside_ignored_modules_stay_unquantized(prefix, expected):
+    config = _ignore_config(MINISTRAL3_IGNORE)
+    config.apply_vllm_mapper(Mistral3ForConditionalGeneration.hf_to_vllm_mapper)
+    assert config.is_ignored(prefix) is expected
+
+
+def test_ignored_full_layer_names_still_match():
+    """Entries naming single layers, and fused shards, behave as before."""
+    config = _ignore_config(
+        [
+            "model.layers.0.self_attn.q_proj",
+            "model.layers.0.self_attn.k_proj",
+            "model.layers.0.self_attn.v_proj",
+            "model.layers.1.mlp.down_proj",
+        ]
+    )
+    assert config.is_ignored("model.layers.0.self_attn.qkv_proj")
+    assert config.is_ignored("model.layers.1.mlp.down_proj")
+    assert not config.is_ignored("model.layers.1.mlp.gate_up_proj")
+    assert not config.is_ignored("model.layers.10.mlp.down_proj")

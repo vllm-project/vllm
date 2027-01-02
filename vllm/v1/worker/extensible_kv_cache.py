@@ -398,10 +398,9 @@ class ExtensibleKVCache:
         total = torch.accelerator.get_memory_info(self.buffer.device)[1]
         fraction = 1.0 if num_bytes is None else min(num_bytes / total, 1.0)
         # torch.accelerator has no per-process memory fraction.
-        if current_platform.is_xpu():
-            torch.xpu.set_per_process_memory_fraction(fraction, self.buffer.device)
-        else:
-            torch.cuda.set_per_process_memory_fraction(fraction, self.buffer.device)
+        torch.get_device_module(self.buffer.device).set_per_process_memory_fraction(
+            fraction, self.buffer.device
+        )
         if current_platform.is_rocm():
             self._set_expandable_segments(num_bytes is not None)
 
@@ -551,14 +550,6 @@ def extend_kv_cache(
             "The KV connector allocates the KV cache from its own memory pool, "
             "which the extensible KV cache cannot use. Disable it with "
             "--no-enable-extensible-kv-cache."
-        )
-    if num_blocks < kv_cache.num_committed_blocks:
-        # Warmup committed more than the measured budget fits (its transient
-        # peak exceeded the reserve); the contents are warmup garbage.
-        logger.info(
-            "Remapping the KV cache from %d to %d blocks to fit the measured budget.",
-            kv_cache.num_committed_blocks,
-            num_blocks,
         )
     kv_cache.commit(
         num_blocks,

@@ -36,6 +36,11 @@ from vllm.distributed.aux_output_connector.params import prepare_object_request
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
 )
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    measure_mrope_position_limit,
+    validate_transferred_mrope_position_delta,
+)
+from vllm.distributed.weight_transfer.state import WeightVersionState
 from vllm.envs import enable_envs_cache
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import configure_logging, init_logger
@@ -131,6 +136,12 @@ logger = init_logger(__name__)
 
 HANDSHAKE_TIMEOUT_MINS = 5
 
+ENGINE_SHUTTING_DOWN_ERROR = RequestError(
+    code="engine_shutting_down",
+    message="Server is shutting down. Please retry on another instance.",
+    retryable=True,
+)
+
 _R = TypeVar("_R")  # Return type for collective_rpc
 
 
@@ -167,7 +178,7 @@ class EngineCore:
 
         self.collect_stats = collect_stats
         # Opaque weight version supplied by the caller.
-        self._weight_version = "default"
+        self._weight_version = WeightVersionState()
 
         # Setup Model.
         self.model_executor = executor_class(vllm_config)
@@ -262,6 +273,7 @@ class EngineCore:
                 hash_block_size,
                 caching_hash_fn,
                 vllm_config.num_hash_lookahead_tokens,
+                kv_cache_utils.num_prompt_embeds_hash_threads(vllm_config),
             )
             self.prefix_hash_config = PrefixHashConfig(
                 hash_algo=vllm_config.cache_config.prefix_caching_hash_algo,
@@ -414,6 +426,7 @@ class EngineCore:
             kv_transfer_config is not None
             and kv_transfer_config.is_kv_transfer_instance
         ):
+            measure_mrope_position_limit(vllm_config, self.collective_rpc)
             self.collective_rpc("notify_kv_cache_ready")
 
         elapsed = time.time() - start
@@ -566,17 +579,6 @@ class EngineCore:
                 f"request_id must be a string, got {type(request.request_id)}"
             )
 
-        if pooling_params := request.pooling_params:
-            supported_pooling_tasks = [
-                task for task in self.get_supported_tasks() if task in POOLING_TASKS
-            ]
-
-            if pooling_params.task not in supported_pooling_tasks:
-                raise ValueError(
-                    f"Unsupported task: {pooling_params.task!r} "
-                    f"Supported tasks: {supported_pooling_tasks}"
-                )
-
         if request.kv_transfer_params is not None and (
             not self.scheduler.get_kv_connector()
         ):
@@ -695,7 +697,7 @@ class EngineCore:
     def _attach_weight_version(self, outputs: dict[int, EngineCoreOutputs]) -> None:
         # Weight versions change only while generation is paused.
         for eco in outputs.values():
-            eco.weight_version = self._weight_version
+            eco.weight_version = self._weight_version.current
 
     def _should_throttle_prefills(self) -> bool:
         """Whether to defer prefills this step, to run them every Nth step.
@@ -1081,7 +1083,7 @@ class EngineCore:
             self.scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
 
         pause_state = PauseState.PAUSED_ALL if mode == "keep" else PauseState.PAUSED_NEW
-        self.scheduler.set_pause_state(pause_state)
+        self.scheduler.set_pause_state(pause_state, drain_kv_loads=clear_cache)
         if clear_cache and not reset_connector:
             # Pending connector stores still read the KV cache that a sleep
             # discards. Step until they finish, as EngineCoreProc does before
@@ -1102,6 +1104,10 @@ class EngineCore:
                 f"Cannot resume scheduling while the checkpoint state is "
                 f"{self._checkpoint_state}"
             )
+        if self.model_executor.is_sleeping:
+            # Memory is partly asleep; wake_up resumes once it is all resident.
+            logger.debug("Resume deferred until wake_up: the engine is asleep.")
+            return
         self._set_kv_cache_reclaimable(False)
         self.scheduler.set_pause_state(PauseState.UNPAUSED)
         if self._checkpoint_state == CheckpointState.RESTORING:
@@ -1249,8 +1255,8 @@ class EngineCore:
     def execute_dummy_batch(self):
         self.model_executor.execute_dummy_batch()
 
-    def compute_weight_checksums(self) -> list[dict[str, str]]:
-        return self.collective_rpc("compute_weight_checksums")
+    def compute_weight_checksums(self, model: str = "target") -> list[dict[str, str]]:
+        return self.collective_rpc("compute_weight_checksums", args=(model,))
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
         return self.model_executor.add_lora(lora_request)
@@ -1283,12 +1289,20 @@ class EngineCore:
     ) -> list[_R]:
         return self.model_executor.collective_rpc(method, timeout, args, kwargs)
 
-    def set_weight_version(self, weight_version: str) -> None:
-        self._weight_version = weight_version
+    def set_weight_version(
+        self, weight_version: str, from_finish: bool = False
+    ) -> None:
+        self._weight_version.set(weight_version, from_finish=from_finish)
+
+    def finish_weight_update(self, weight_version: str | None = None) -> None:
+        self._weight_version.finish(weight_version, self.collective_rpc)
 
     def get_weight_version(self) -> str:
         """Return the latest committed weight version."""
-        return self._weight_version
+        return self._weight_version.current
+
+    def get_weight_info(self) -> tuple[str, str]:
+        return self._weight_version.get_info(self.collective_rpc)
 
     def preprocess_add_request(self, request: EngineCoreRequest) -> tuple[Request, int]:
         """Preprocess the request.
@@ -1305,6 +1319,20 @@ class EngineCore:
             )
 
         # The sender cache has already been updated, even for rejected requests.
+        if (pooling_params := request.pooling_params) is not None:
+            supported_pooling_tasks = [
+                task for task in self.get_supported_tasks() if task in POOLING_TASKS
+            ]
+            if pooling_params.task not in supported_pooling_tasks:
+                raise VLLMValidationError(
+                    f"Unsupported task: {pooling_params.task!r} "
+                    f"Supported tasks: {supported_pooling_tasks}",
+                    parameter="task",
+                )
+            # Frontends without input processing (the Rust frontend) send the
+            # request's own values; resolving them again is a no-op.
+            pooling_params.verify(self.vllm_config.model_config)
+
         lora_config = self.vllm_config.lora_config
         params = request.sampling_params
         if lora_config is not None and params is not None:
@@ -1324,12 +1352,13 @@ class EngineCore:
                 warn_watermarking_override()
             params.watermarking = True
 
-        if self.vllm_config.aux_output_config.object_key_prefix is not None:
-            prepare_object_request(self.vllm_config, request)
+        prepare_object_request(self.vllm_config, request)
         frontend_hashes = frontend_block_hashes(request, self.prefix_hash_config)
         req = Request.from_engine_core_request(
             request, self.request_block_hasher, frontend_hashes
         )
+        if req.kv_transfer_params:
+            validate_transferred_mrope_position_delta(self.vllm_config, req)
         if req.use_structured_output:
             # Note on thread safety: no race condition.
             # `grammar_init` is only invoked in input processing thread. For
@@ -1404,6 +1433,8 @@ class EngineCoreProc(EngineCore):
         identity = self.engine_index.to_bytes(length=2, byteorder="little")
         self.engines_running = False
         self.shutdown_state = EngineShutdownState.RUNNING
+        # Monotonic time at which shutdown aborts the remaining requests.
+        self._shutdown_deadline = float("inf")
         self.reject_new_requests = False
         # Restores suffix this id, which already has the DP rank.
         kv_transfer_config = vllm_config.kv_transfer_config
@@ -1466,6 +1497,10 @@ class EngineCoreProc(EngineCore):
                     engine=self,
                     parallel_config=vllm_config.parallel_config,
                 )
+
+            # Cache the tasks for the ready response: the handshake below must not
+            # wait on a worker RPC.
+            self.get_supported_tasks()
 
             # Background Threads and Queues for IO. These enable us to
             # overlap ZMQ socket IO with GPU since they release the GIL,
@@ -1760,7 +1795,10 @@ class EngineCoreProc(EngineCore):
                     "[shutdown] EngineCore: trigger received signal=%s",
                     signal_name,
                 )
-                if signum == signal.SIGTERM:
+                if (
+                    signum == signal.SIGTERM
+                    and vllm_config.watchdog_config.dump_on_termination
+                ):
                     get_watch_dog().handle_failure(signal_name)
                 # Record the request first so it survives the construction window.
                 shutdown_requested = True
@@ -1810,7 +1848,6 @@ class EngineCoreProc(EngineCore):
                 and engine_core is not None
                 and engine_core.shutdown_state == EngineShutdownState.SHUTTING_DOWN
                 and not engine_core.has_work()
-                and engine_core.vllm_config.shutdown_timeout == 0
             )
             raise
         except Exception as e:
@@ -1828,13 +1865,10 @@ class EngineCoreProc(EngineCore):
             if engine_core is not None:
                 engine_core.shutdown()
             if clean_shutdown:
-                from vllm.platforms import current_platform
-
-                if current_platform.is_rocm():
-                    # Cleanup above already unfreezes and collects the heap.
-                    # Freeze the surviving graph to skip another slow cyclic-GC
-                    # scan during finalization; process exit reclaims it.
-                    gc.freeze()
+                # Cleanup above already unfreezes and collects the heap.
+                # Freeze the surviving graph to skip another slow cyclic-GC
+                # scan during finalization; process exit reclaims it.
+                gc.freeze()
 
     def _init_data_parallel(self, vllm_config: VllmConfig):
         pass
@@ -1987,35 +2021,37 @@ class EngineCoreProc(EngineCore):
             mode = "abort" if shutdown_timeout == 0 else "drain"
 
             logger.info(
-                "[shutdown] EngineCore: start mode=%s timeout=%ds",
+                "[shutdown] EngineCore: start mode=%s timeout=%ds "
+                "in-flight requests count=%d",
                 mode,
                 shutdown_timeout,
+                self.scheduler.get_num_unfinished_requests(),
             )
 
-            if shutdown_timeout == 0:
-                num_requests = self.scheduler.get_num_unfinished_requests()
-                if num_requests > 0:
-                    logger.info(
-                        "[shutdown] EngineCore: aborting in-flight requests count=%d",
-                        num_requests,
-                    )
-                aborted_reqs = self.scheduler.finish_requests(
-                    None, RequestStatus.FINISHED_ABORTED
-                )
-                self._send_abort_outputs(aborted_reqs)
-            else:
-                num_requests = self.scheduler.get_num_unfinished_requests()
-                if num_requests > 0:
-                    logger.info(
-                        "[shutdown] EngineCore: draining in-flight requests "
-                        "count=%d timeout=%ds",
-                        num_requests,
-                        shutdown_timeout,
-                    )
-
+            # A repeated signal must not extend the deadline.
+            self._shutdown_deadline = min(
+                self._shutdown_deadline, time.monotonic() + shutdown_timeout
+            )
             self.shutdown_state = EngineShutdownState.SHUTTING_DOWN
             if (ec_connector := self.scheduler.get_ec_connector()) is not None:
                 ec_connector.request_shutdown()
+
+        if time.monotonic() >= self._shutdown_deadline:
+            aborted_reqs = self.scheduler.finish_requests(
+                None, RequestStatus.FINISHED_ABORTED
+            )
+            if aborted_reqs:
+                logger.info(
+                    "[shutdown] EngineCore: aborting in-flight requests count=%d",
+                    len(aborted_reqs),
+                )
+                for request in aborted_reqs:
+                    self._send_finish_outputs_to_client(
+                        [request.request_id],
+                        request.client_index,
+                        FinishReason.ERROR,
+                        ENGINE_SHUTTING_DOWN_ERROR,
+                    )
 
         # Exit when no work remaining
         if not self.has_work():
@@ -2070,7 +2106,7 @@ class EngineCoreProc(EngineCore):
             return
         elif request_type == EngineCoreRequestType.ADD:
             req, request_wave = request
-            if self._reject_add_in_shutdown(req) or self._reject_add_while_paused(req):
+            if self._reject_add(req):
                 return
             self.add_request(req, request_wave)
         elif request_type == EngineCoreRequestType.ABORT:
@@ -2104,29 +2140,27 @@ class EngineCoreProc(EngineCore):
                 "Unrecognized input request type encountered: %s", request_type
             )
 
-    def _reject_add_in_shutdown(self, request: Request) -> bool:
-        if self.shutdown_state == EngineShutdownState.RUNNING:
+    def _reject_add(self, request: Request) -> bool:
+        """Reject new requests with a retryable error while the engine is
+        shutting down or paused."""
+        if self.shutdown_state != EngineShutdownState.RUNNING:
+            error = ENGINE_SHUTTING_DOWN_ERROR
+        elif self.reject_new_requests:
+            error = RequestError(
+                code="engine_paused",
+                message="Generation is paused. Please retry after it resumes.",
+                retryable=True,
+            )
+        else:
+            return False
+        # KV cleanup markers and inputs to open streaming sessions are not new work.
+        if request.abort_immediately or self.scheduler.has_request(request.request_id):
             return False
 
         logger.debug(
-            "[shutdown] EngineCore: rejecting new request request_id=%s",
+            "EngineCore: rejecting new request request_id=%s code=%s",
             request.request_id,
-        )
-        self._send_abort_outputs_to_client([request.request_id], request.client_index)
-        return True
-
-    def _reject_add_while_paused(self, request: Request) -> bool:
-        # KV cleanup markers and inputs to open streaming sessions are not new work.
-        if (
-            not self.reject_new_requests
-            or request.abort_immediately
-            or self.scheduler.has_request(request.request_id)
-        ):
-            return False
-        error = RequestError(
-            code="engine_paused",
-            message="Generation is paused. Please retry after it resumes.",
-            retryable=True,
+            error.code,
         )
         self._send_finish_outputs_to_client(
             [request.request_id], request.client_index, FinishReason.ERROR, error
@@ -2215,6 +2249,7 @@ class EngineCoreProc(EngineCore):
         parallel_config = self.vllm_config.parallel_config
         scheduler_config = self.vllm_config.scheduler_config
         mm_config = self.vllm_config.model_config.multimodal_config
+        supported_tasks = self.get_supported_tasks()
         return EngineCoreReadyResponse(
             max_model_len=self.vllm_config.model_config.max_model_len,
             num_gpu_blocks=self.vllm_config.cache_config.num_gpu_blocks or 0,
@@ -2240,6 +2275,10 @@ class EngineCoreProc(EngineCore):
             max_num_batched_tokens=scheduler_config.max_num_batched_tokens,
             instance_id=self.vllm_config.instance_id,
             supports_lora=self.vllm_config.lora_config is not None,
+            supported_tasks=supported_tasks,
+            pooling_task=self.vllm_config.model_config.get_pooling_task(
+                supported_tasks
+            ),
             max_loras=(
                 self.vllm_config.lora_config.max_loras
                 if self.vllm_config.lora_config is not None
@@ -2569,7 +2608,7 @@ class EngineCoreProc(EngineCore):
         - `wait`: Set PAUSED_NEW (queue adds, keep stepping); when drained,
           optionally clear caches, then complete the returned Future.
         - `keep`: Set PAUSED_ALL; return a Future that completes when the
-          output queue is empty.
+          output queue is empty and, if clearing caches, KV loads finish.
         """
         if mode not in get_args(PauseMode):
             raise ValueError(f"Invalid pause mode: {mode}")
@@ -2589,7 +2628,7 @@ class EngineCoreProc(EngineCore):
             self._send_abort_outputs(aborted_reqs)
 
         pause_state = PauseState.PAUSED_ALL if mode == "keep" else PauseState.PAUSED_NEW
-        self.scheduler.set_pause_state(pause_state)
+        self.scheduler.set_pause_state(pause_state, drain_kv_loads=clear_cache)
 
         if self._pause_complete():
             self._finish_pause(clear_cache, reset_connector, reset_mm_cache)
@@ -2828,6 +2867,7 @@ class DPEngineCoreProc(EngineCoreProc):
                 self.current_wave = request_wave
             if (
                 not self.engines_running
+                and not request.abort_immediately  # needs no model execution
                 and self.scheduler.pause_state == PauseState.UNPAUSED
             ):
                 # Engines alone start waves: have the coordinator wake the others.
@@ -2843,6 +2883,10 @@ class DPEngineCoreProc(EngineCoreProc):
                 "flight. Wait for the pause future to resolve before "
                 "resuming."
             )
+        if self.model_executor.is_sleeping:
+            # Keep the wave state for the resume that wake_up makes.
+            logger.debug("Resume deferred until wake_up: the engine is asleep.")
+            return
         # Set at pause consensus, so all ranks take the same branch.
         if not self.ignore_start_dp_wave:
             logger.debug("Resume called while engines are not paused, ignoring.")
@@ -3248,6 +3292,7 @@ class EngineCoreActorMixin:
                 ),
             )
             vllm_config.parallel_config.assigned_physical_gpu_ids = physical_gpu_ids
+            vllm_config.parallel_config.assigned_visible_device_ids = None
         except IndexError as e:
             raise Exception(
                 f"Error computing assigned_physical_gpu_ids: "

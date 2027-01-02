@@ -110,38 +110,50 @@ class EngineCoreSentinel:
     def handle_command(self, client_idx: int, call_id: int, ft_args: dict):
         """Dispatch an FT command by instruction name."""
         ft_request = FaultToleranceRequest(**ft_args)
+        context = (
+            f"[FT] request_id={ft_request.request_id} "
+            f"instruction={ft_request.instruction}"
+        )
+        start_time = time.monotonic()
+        logger.info("%s started", context)
+        logged_exc = False
         if ft_request.instruction not in ALLOWED_FT_INSTRUCTIONS:
-            reason = (
-                f"[FT] Rejecting unknown instruction "
-                f"'{ft_request.instruction}' on engine {self.engine_index}"
-            )
-            logger.warning(reason)
             result = FaultToleranceResult(
                 request_id=ft_request.request_id,
                 success=False,
-                reason=reason,
+                reason=f"Rejecting unknown instruction '{ft_request.instruction}' "
+                f"on engine {self.engine_index}",
             )
         elif ft_request.instruction == "pause":
             result = self.pause(ft_request)
         elif self.status_type != EngineStatusType.UNHEALTHY:
-            reason = (
-                f"[FT] Rejecting {ft_request.instruction} on engine "
-                f"{self.engine_index}: status is {self.status_type.name}"
-            )
-            logger.warning(reason)
             result = FaultToleranceResult(
                 request_id=ft_request.request_id,
                 success=False,
-                reason=reason,
+                reason=f"Rejecting {ft_request.instruction} on engine "
+                f"{self.engine_index}: status is {self.status_type.name}",
             )
         else:
             try:
                 result = run_method(self, ft_request.instruction, (ft_request,), {})
             except Exception as e:
-                logger.exception("[FT] Instruction '%s' failed", ft_request.instruction)
+                logger.exception("%s failed", context)
+                logged_exc = True
                 result = FaultToleranceResult(
                     request_id=ft_request.request_id, success=False, reason=str(e)
                 )
+
+        if result.success:
+            if ft_request.instruction == "pause":
+                logger.info("%s accepted", context)
+            else:
+                logger.info(
+                    "%s completed; elapsed=%.3fs",
+                    context,
+                    time.monotonic() - start_time,
+                )
+        elif not logged_exc:
+            logger.warning("%s failed: %s", context, result.reason)
 
         uo = UtilityOutput(call_id)
         uo.result = UtilityResult(msgspec.structs.asdict(result))
@@ -152,9 +164,10 @@ class EngineCoreSentinel:
     def on_fault(self, exc: Exception):
         """Called by the wrapper when the busy loop raises an exception."""
         self.resumed.clear()
-        logger.warning(
-            "[FT] Busy loop raised %s. Waiting for recovery.", type(exc).__name__
-        )
+        if isinstance(exc, FaultTolerancePause):
+            logger.info("[FT] Busy loop paused; waiting for recovery")
+        else:
+            logger.warning("[FT] Busy loop failed; waiting for recovery", exc_info=exc)
 
         engine = self.engine
         scheduler = cast(Scheduler, engine.scheduler)
@@ -192,7 +205,7 @@ class EngineCoreSentinel:
             try:
                 mask = self._query_mask()
             except Exception:
-                logger.warning("[FT] Failed to query mask for status push")
+                logger.warning("[FT] Failed to query EP mask", exc_info=True)
                 mask = None
         with self._status_lock:
             # on_executor_failed may have set DEAD concurrently.
@@ -201,10 +214,9 @@ class EngineCoreSentinel:
             self.pause_requested = False
             self.fault_info = f"{type(exc).__name__}"
             logger.info(
-                "[FT] Engine %d status -> %s:",
-                self.engine_index,
+                "[FT] status -> %s; EP mask=%s",
                 self.status_type.name,
-                exc_info=exc,
+                mask,
             )
             self._push_status(mask)
 
@@ -403,9 +415,8 @@ class EngineCoreSentinel:
         if not engine.ignore_start_dp_wave:
             engine.engines_running = True
         logger.info(
-            "[FT] Engine %d scale_down complete: removed %s, "
-            "cumulative dead_dp_ranks=%s",
-            self.engine_index,
+            "[FT] request_id=%s scale_down removed %s, cumulative dead_dp_ranks=%s",
+            ft_request.request_id,
             sorted(newly_dead),
             sorted(new_dead),
         )
@@ -541,7 +552,14 @@ class EngineCoreSentinel:
                     op=dist.ReduceOp.MIN,
                     group=cast("DPEngineCoreProc", engine).dp_group,
                 )
-            except Exception:
+            except Exception as exc:
+                logger.error(
+                    "[FT] request_id=%s recovery vote collective failed: %s",
+                    ft_request.request_id,
+                    exc,
+                )
+                if local_error is None:
+                    local_error = exc
                 success.zero_()
         if success.item():
             return
@@ -550,15 +568,32 @@ class EngineCoreSentinel:
             with self._status_lock:
                 self.status_type = EngineStatusType.DEAD
                 self.fault_info = "Recovery failed; full restart required"
+                logger.error(
+                    "[FT] request_id=%s status -> DEAD; "
+                    "scale_down recovery failed; full restart required",
+                    ft_request.request_id,
+                )
                 self._push_status()
         if local_error is not None:
             raise local_error
-        raise RuntimeError("[FT] Recovery vote failed")
+        raise RuntimeError(
+            "Recovery rejected by another engine; check peer engine logs for the cause"
+        )
 
     def _mark_healthy(self, ft_request: FaultToleranceRequest) -> FaultToleranceResult:
         with self._status_lock:
+            if self.status_type == EngineStatusType.DEAD or getattr(
+                self.engine.model_executor, "is_failed", False
+            ):
+                self.status_type = EngineStatusType.DEAD
+                self._push_status()
+                raise RuntimeError("Executor failed before recovery could complete")
             self.status_type = EngineStatusType.HEALTHY
-            logger.info("[FT] Engine %d status -> HEALTHY", self.engine_index)
+            logger.info(
+                "[FT] request_id=%s instruction=%s status -> HEALTHY",
+                ft_request.request_id,
+                ft_request.instruction,
+            )
             self.resumed.set()
             self._push_status()
         return FaultToleranceResult(request_id=ft_request.request_id, success=True)

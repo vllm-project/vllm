@@ -31,6 +31,7 @@ import ssl
 import time
 import uuid
 import warnings
+from collections import Counter
 from collections.abc import AsyncGenerator, Iterable, Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -43,6 +44,7 @@ import numpy as np
 from tqdm.asyncio import tqdm
 
 from vllm.benchmarks.datasets import SampleRequest, add_dataset_parser, get_samples
+from vllm.benchmarks.datasets.datasets import CHAT_TEMPLATE_BACKENDS
 from vllm.benchmarks.lib.endpoint_request_func import (
     ASYNC_REQUEST_FUNCS,
     OPENAI_COMPATIBLE_BACKENDS,
@@ -53,8 +55,10 @@ from vllm.benchmarks.lib.endpoint_request_func import (
 )
 from vllm.benchmarks.lib.ready_checker import wait_for_endpoint
 from vllm.benchmarks.lib.utils import (
+    compute_tpot,
     convert_to_pytorch_benchmark_format,
     redact_sensitive_namespace,
+    summarize_latencies_ms,
     write_to_json,
 )
 from vllm.tokenizers import TokenizerLike, get_tokenizer
@@ -64,6 +68,42 @@ from vllm.utils.network_utils import join_host_port
 
 MILLISECONDS_TO_SECONDS_CONVERSION = 1000
 _SENSITIVE_ARG_FIELDS = ("header",)
+
+# Chat backends whose server renders the chat template and reads
+# `chat_template_kwargs` from the request body. `get_samples` skips the
+# client-side render for every chat backend, so for these the kwargs must
+# travel with each request instead.
+SERVER_CHAT_TEMPLATE_KWARGS_BACKENDS = (
+    "openai-chat",
+    "openai-responses",
+    "vllm-systemone",
+)
+
+
+def _add_chat_template_kwargs(
+    extra_body: dict, backend: str, chat_template_kwargs: dict | None
+) -> dict:
+    """Send `--chat-template-kwargs` to a server that renders the template.
+
+    Keys also set in `--extra-body`'s `chat_template_kwargs` take precedence.
+    """
+    if not chat_template_kwargs:
+        return extra_body
+    if backend not in SERVER_CHAT_TEMPLATE_KWARGS_BACKENDS:
+        if backend in CHAT_TEMPLATE_BACKENDS:
+            warnings.warn(
+                f"--chat-template-kwargs is not applied with --backend {backend}: "
+                "the client does not render the chat template for chat backends.",
+                stacklevel=2,
+            )
+        return extra_body
+    return {
+        **extra_body,
+        "chat_template_kwargs": {
+            **chat_template_kwargs,
+            **(extra_body.get("chat_template_kwargs") or {}),
+        },
+    }
 
 
 def _merge_overrides(base: dict | None, override: dict | None) -> dict | None:
@@ -613,6 +653,7 @@ def calculate_metrics_for_embeddings(
             "on the benchmark arguments.",
             stacklevel=2,
         )
+    e2el = summarize_latencies_ms(e2els, selected_percentiles)
     metrics = EmbedBenchmarkMetrics(
         completed=completed,
         failed=failed,
@@ -621,12 +662,10 @@ def calculate_metrics_for_embeddings(
         request_throughput=completed / dur_s,
         input_sequence_throughput=total_input_sequences / dur_s,
         total_token_throughput=total_input / dur_s,
-        mean_e2el_ms=np.mean(e2els or 0) * 1000,
-        std_e2el_ms=np.std(e2els or 0) * 1000,
-        median_e2el_ms=np.median(e2els or 0) * 1000,
-        percentiles_e2el_ms=[
-            (p, np.percentile(e2els or 0, p) * 1000) for p in selected_percentiles
-        ],
+        mean_e2el_ms=e2el.mean,
+        std_e2el_ms=e2el.std,
+        median_e2el_ms=e2el.median,
+        percentiles_e2el_ms=e2el.percentiles,
     )
     return metrics
 
@@ -683,13 +722,11 @@ def calculate_metrics(
                     )
             actual_output_lens.append(output_len)
             total_input += outputs[i].prompt_len
-            tpot = 0.0
-            if output_len > 1:
-                latency_minus_ttft = outputs[i].latency - outputs[i].ttft
-                tpot = latency_minus_ttft / (output_len - 1)
+            tpot = compute_tpot(outputs[i].latency, outputs[i].ttft, output_len)
+            if tpot is not None:
                 tpots.append(tpot)
             # Note: if output_len <= 1, we regard tpot as 0 for goodput
-            all_tpots.append(tpot)
+            all_tpots.append(0.0 if tpot is None else tpot)
             itls += outputs[i].itl
             ttfts.append(outputs[i].ttft)
             e2els.append(outputs[i].latency)
@@ -809,6 +846,11 @@ def calculate_metrics(
         else:
             print("tip: install termplotlib and gnuplot to plot the metrics")
 
+    # ttfts is empty if streaming is not supported by the endpoint
+    ttft = summarize_latencies_ms(ttfts, selected_percentiles)
+    tpot_stats = summarize_latencies_ms(tpots, selected_percentiles)
+    itl = summarize_latencies_ms(itls, selected_percentiles)
+    e2el = summarize_latencies_ms(e2els, selected_percentiles)
     metrics = BenchmarkMetrics(
         completed=completed,
         failed=len(failed_outputs),
@@ -818,31 +860,22 @@ def calculate_metrics(
         request_goodput=good_completed / dur_s,
         output_throughput=sum(actual_output_lens) / dur_s,
         total_token_throughput=(total_input + sum(actual_output_lens)) / dur_s,
-        mean_ttft_ms=np.mean(ttfts or 0)
-        * 1000,  # ttfts is empty if streaming is not supported by the endpoint
-        std_ttft_ms=np.std(ttfts or 0) * 1000,
-        median_ttft_ms=np.median(ttfts or 0) * 1000,
-        percentiles_ttft_ms=[
-            (p, np.percentile(ttfts or 0, p) * 1000) for p in selected_percentiles
-        ],
-        mean_tpot_ms=np.mean(tpots or 0) * 1000,
-        std_tpot_ms=np.std(tpots or 0) * 1000,
-        median_tpot_ms=np.median(tpots or 0) * 1000,
-        percentiles_tpot_ms=[
-            (p, np.percentile(tpots or 0, p) * 1000) for p in selected_percentiles
-        ],
-        mean_itl_ms=np.mean(itls or 0) * 1000,
-        std_itl_ms=np.std(itls or 0) * 1000,
-        median_itl_ms=np.median(itls or 0) * 1000,
-        percentiles_itl_ms=[
-            (p, np.percentile(itls or 0, p) * 1000) for p in selected_percentiles
-        ],
-        mean_e2el_ms=np.mean(e2els or 0) * 1000,
-        std_e2el_ms=np.std(e2els or 0) * 1000,
-        median_e2el_ms=np.median(e2els or 0) * 1000,
-        percentiles_e2el_ms=[
-            (p, np.percentile(e2els or 0, p) * 1000) for p in selected_percentiles
-        ],
+        mean_ttft_ms=ttft.mean,
+        std_ttft_ms=ttft.std,
+        median_ttft_ms=ttft.median,
+        percentiles_ttft_ms=ttft.percentiles,
+        mean_tpot_ms=tpot_stats.mean,
+        std_tpot_ms=tpot_stats.std,
+        median_tpot_ms=tpot_stats.median,
+        percentiles_tpot_ms=tpot_stats.percentiles,
+        mean_itl_ms=itl.mean,
+        std_itl_ms=itl.std,
+        median_itl_ms=itl.median,
+        percentiles_itl_ms=itl.percentiles,
+        mean_e2el_ms=e2el.mean,
+        std_e2el_ms=e2el.std,
+        median_e2el_ms=e2el.median,
+        percentiles_e2el_ms=e2el.percentiles,
         max_output_tokens_per_s=max_output_tokens_per_s,
         max_concurrent_requests=max_concurrent_requests,
         rtfx=input_audio_duration / dur_s,
@@ -1044,6 +1077,7 @@ async def benchmark(
                 [random.choice(lora_modules_list) for _ in range(len(input_requests))]
             )
 
+    should_stop_profile = False
     if profile:
         print("Starting profiler...")
         profile_output = await async_request_profile(
@@ -1051,6 +1085,8 @@ async def benchmark(
             session,
             extra_headers=extra_headers,
         )
+        # A 409 means another session is active. A 502 can mean a partial start.
+        should_stop_profile = profile_output.status_code != 409
         if profile_output.success:
             print("Profiler started")
 
@@ -1306,6 +1342,16 @@ async def benchmark(
     print("{s:{c}^{n}}".format(s=" Serving Benchmark Result ", n=50, c="="))
     print("{:<40} {:<10}".format("Successful requests:", metrics.completed))
     print("{:<40} {:<10}".format("Failed requests:", metrics.failed))
+    failed_by_status: dict[str, int] = {}
+    if metrics.failed:
+        counts = Counter(
+            str(output.status_code) if output.status_code is not None else "unknown"
+            for output in outputs
+            if not output.success
+        )
+        failed_by_status = dict(sorted(counts.items()))
+        summary = ", ".join(f"{code}={n}" for code, n in failed_by_status.items())
+        print("{:<40} {}".format("Failures by HTTP status:", summary))
     if max_concurrency is not None:
         print("{:<40} {:<10}".format("Maximum request concurrency:", max_concurrency))
     if request_rate != float("inf"):
@@ -1441,6 +1487,8 @@ async def benchmark(
         }
 
     result.update(_get_server_metrics_results(outputs))
+    if failed_by_status:
+        result["failed_by_status"] = failed_by_status
 
     queue_times: list[float] | None = None
     e2els_including_queue: list[float] | None = None
@@ -1503,12 +1551,9 @@ async def benchmark(
             std = getattr(metrics, f"std_{metric_attribute_name}_ms")
             percentiles = getattr(metrics, f"percentiles_{metric_attribute_name}_ms")
         else:
-            mean = np.mean(values or 0) * 1000
-            median = np.median(values or 0) * 1000
-            std = np.std(values or 0) * 1000
-            percentiles = [
-                (p, np.percentile(values or 0, p) * 1000) for p in selected_percentiles
-            ]
+            stats = summarize_latencies_ms(values, selected_percentiles)
+            mean, median, std = stats.mean, stats.median, stats.std
+            percentiles = stats.percentiles
         print("{s:{c}^{n}}".format(s=metric_header, n=50, c="-"))
         print("{:<40} {:<10.2f}".format(f"Mean {metric_name} (ms):", mean))
         print("{:<40} {:<10.2f}".format(f"Median {metric_name} (ms):", median))
@@ -1520,10 +1565,19 @@ async def benchmark(
             print("{:<40} {:<10.2f}".format(f"P{p_word} {metric_name} (ms):", value))
             result[f"p{p_word}_{metric_attribute_name}_ms"] = value
 
-    if task_type == TaskType.GENERATION and tokenizer:
-        process_one_metric("ttft", "TTFT", "Time to First Token")
-        process_one_metric("tpot", "TPOT", "Time per Output Token (excl. 1st token)")
-        process_one_metric("itl", "ITL", "Inter-token Latency")
+    if isinstance(metrics, BenchmarkMetrics):
+        # TTFT and ITL come from the stream. TPOT also needs token counts.
+        if tokenizer or any(o.success and o.ttft > 0 for o in outputs):
+            process_one_metric("ttft", "TTFT", "Time to First Token")
+        if tokenizer or (
+            metrics.total_output > metrics.completed
+            and all(o.output_tokens for o in outputs if o.success)
+        ):
+            process_one_metric(
+                "tpot", "TPOT", "Time per Output Token (excl. 1st token)"
+            )
+        if tokenizer or any(o.success and o.itl for o in outputs):
+            process_one_metric("itl", "ITL", "Inter-token Latency")
     process_one_metric("e2el", "E2EL", "End-to-end Latency")
     if queue_times is not None:
         process_one_metric(
@@ -1591,7 +1645,7 @@ async def benchmark(
 
     print("=" * 50)
 
-    if profile:
+    if should_stop_profile:
         print("Stopping profiler...")
         profile_output = await async_request_profile(
             base_url + "/stop_profile",
@@ -1703,7 +1757,12 @@ def compute_result_filename(
         The computed filename path or None if no result saving is requested
 
     """
-    if not (args.plot_timeline or args.save_result or args.append_result):
+    if not (
+        args.plot_timeline
+        or args.plot_dataset_stats
+        or args.save_result
+        or args.append_result
+    ):
         return None
 
     base_model_id = model_id.split("/")[-1]
@@ -1956,9 +2015,9 @@ def add_cli_args(parser: FlexibleArgumentParser):
         "--metric-percentiles",
         type=str,
         default="99",
-        help="Comma-separated list of percentiles for selected metrics. "
+        help="Comma-separated list of percentiles from 0 to 100 inclusive. "
         'To report 25-th, 50-th, and 75-th percentiles, use "25,50,75". '
-        'Default value is "99".'
+        'Default value is "99". '
         'Use "--percentile-metrics" to select metrics.',
     )
     parser.add_argument(
@@ -2097,9 +2156,12 @@ def add_cli_args(parser: FlexibleArgumentParser):
         "--chat-template-kwargs",
         type=json.loads,
         default=None,
-        help="A JSON string of kwargs forwarded to the tokenizer's "
-        "apply_chat_template when a dataset renders prompts client-side "
-        "(e.g. custom / speed_bench). "
+        help="A JSON string of kwargs for the chat template. With a completion "
+        "backend they are forwarded to the tokenizer's apply_chat_template when a "
+        "dataset renders prompts client-side (e.g. custom / speed_bench). With "
+        "--backend openai-chat, openai-responses or vllm-systemone, the server "
+        "renders the template, so they are sent as `chat_template_kwargs` in "
+        "each request. "
         "Example: '{\"thinking\": true}' to enable reasoning models.",
     )
     parser.add_argument(
@@ -2156,6 +2218,17 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
     print(redact_sensitive_namespace(args, _SENSITIVE_ARG_FIELDS))
     if args.max_concurrency is not None and args.max_concurrency <= 0:
         raise ValueError("--max-concurrency must be greater than 0")
+
+    try:
+        selected_percentiles = [float(p) for p in args.metric_percentiles.split(",")]
+    except ValueError as exc:
+        raise ValueError(
+            "--metric-percentiles expects comma-separated numbers"
+        ) from exc
+    if not all(0 <= p <= 100 for p in selected_percentiles):
+        raise ValueError(
+            "--metric-percentiles values must be between 0 and 100 inclusive"
+        )
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -2359,6 +2432,9 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
 
     extra_body = args.extra_body or {}
     extra_body = {**sampling_params, **extra_body}
+    extra_body = _add_chat_template_kwargs(
+        extra_body, args.backend, args.chat_template_kwargs
+    )
 
     percentile_metrics: str = args.percentile_metrics or default_percentile_metrics
 
@@ -2381,7 +2457,7 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         num_warmups=args.num_warmups,
         profile=args.profile,
         selected_percentile_metrics=percentile_metrics.split(","),
-        selected_percentiles=[float(p) for p in args.metric_percentiles.split(",")],
+        selected_percentiles=selected_percentiles,
         ignore_eos=args.ignore_eos,
         goodput_config_dict=goodput_config_dict,
         max_concurrency=args.max_concurrency,

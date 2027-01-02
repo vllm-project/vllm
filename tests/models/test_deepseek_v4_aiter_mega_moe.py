@@ -7,7 +7,12 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
-from vllm.config.quantization import QuantizationConfigArgs
+from vllm.compilation.backends import set_model_tag
+from vllm.config.quantization import (
+    QuantizationConfigArgs,
+    QuantSpec,
+    layer_target_spec_scope,
+)
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
@@ -20,6 +25,8 @@ from vllm.models.deepseek_v4.amd.mega_moe import (
     DeepseekV4AiterMegaMoEExperts,
 )
 from vllm.models.deepseek_v4.amd.model import DeepseekV4MoE
+from vllm.models.deepseek_v41.amd import akr_experts
+from vllm.models.deepseek_v41.amd.akr_routes import ROUTES
 from vllm.models.deepseek_v41.quant_config import DeepseekV4FP8Config
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import aux_stream
@@ -39,6 +46,7 @@ def _make_experts(
     swiglu_limit=None,
     fuse_shared_expert=False,
     num_logical_experts=None,
+    top_k=2,
 ):
     monkeypatch.setattr(
         mega_moe_module,
@@ -53,7 +61,7 @@ def _make_experts(
     return DeepseekV4AiterMegaMoEExperts(
         vllm_config,
         num_experts=num_experts,
-        top_k=2,
+        top_k=top_k,
         hidden_size=HIDDEN,
         intermediate_size=intermediate_size,
         swiglu_limit=swiglu_limit,
@@ -277,20 +285,19 @@ def test_forward_selects_layer_slot_and_passes_hint(monkeypatch):
     assert runtime.forward_max_tokens == 256
 
 
-def _finalize_on_cpu(monkeypatch, experts):
-    """Run finalize_weights() on CPU: stub the AITER weight shuffles and the
-    fixed-slot config it imports, so only the capacity/runtime bookkeeping
-    under test runs."""
+def _finalize_on_cpu(monkeypatch, experts, shuffle=lambda data, *a, **k: data):
+    """Run finalize_weights() on CPU: stub the AITER weight shuffles (with
+    `shuffle`) and the fixed-slot config it imports."""
     monkeypatch.setattr(
         mega_moe_module.rocm_aiter_ops,
         "shuffle_weight_a16w4",
-        lambda data, *a, **k: data,
+        shuffle,
         raising=False,
     )
     monkeypatch.setattr(
         mega_moe_module.rocm_aiter_ops,
         "shuffle_scale_a16w4",
-        lambda data, *a, **k: data,
+        shuffle,
         raising=False,
     )
     monkeypatch.setattr(
@@ -310,6 +317,56 @@ def _finalize_on_cpu(monkeypatch, experts):
         sys.modules, "aiter.ops.flydsl.kernels.mega_moe.mega_moe_config", cfg
     )
     experts.finalize_weights()
+
+
+@pytest.mark.cpu_test
+def test_finalize_weights_shuffles_every_update_in_place(monkeypatch):
+    """A weight update writes checkpoint-layout bytes back into the parameters,
+    so each finalize_weights() must shuffle them, at the cold-start addresses
+    that captured CUDA graphs read."""
+    experts = _make_experts(monkeypatch)
+    params = dict(experts.named_parameters())
+    shapes = {name: p.shape for name, p in params.items()}
+    addresses = {name: p.data_ptr() for name, p in params.items()}
+    for _ in range(2):
+        expected = {}
+        for name, p in params.items():
+            p.data = p.data.view(shapes[name]).random_(256)
+            expected[name] = p.data.flip(-1).flatten()
+        _finalize_on_cpu(monkeypatch, experts, lambda data, *a, **k: data.flip(-1))
+        for name, p in experts.named_parameters():
+            assert torch.equal(p.data.flatten(), expected[name]), name
+            assert p.data_ptr() == addresses[name], name
+
+
+@pytest.mark.cpu_test
+def test_map_global_expert_id_follows_live_eplb_rebalance(monkeypatch):
+    """After EPLB rearranges physical experts, reload must target the live
+    eplb_state placement rather than the frozen cold-start phys2log."""
+    experts = _make_experts(monkeypatch)
+    # Attach a rebalanced EPLB map that swaps logical expert 0 and 1 on rank 0.
+    num_logical = experts.num_logical_experts
+    l2p = torch.full((1, num_logical, 2), -1, dtype=torch.int32)
+    counts = torch.ones((1, num_logical), dtype=torch.int32)
+    for e in range(num_logical):
+        l2p[0, e, 0] = e
+    l2p[0, 0, 0] = 1
+    l2p[0, 1, 0] = 0
+    experts.set_eplb_state(
+        moe_layer_idx=0,
+        expert_load_view=torch.zeros((1, num_logical), dtype=torch.int64),
+        logical_to_physical_map=l2p,
+        logical_replica_count=counts,
+    )
+    assert experts._map_global_expert_id(0) == [1]
+    assert experts._map_global_expert_id(1) == [0]
+
+    # finalize_weights() clears the cached map so a subsequent rebalance is seen.
+    _finalize_on_cpu(monkeypatch, experts)
+    l2p[0, 0, 0] = 0
+    l2p[0, 1, 0] = 1
+    assert experts._map_global_expert_id(0) == [0]
+    assert experts._map_global_expert_id(1) == [1]
 
 
 @pytest.mark.cpu_test
@@ -359,12 +416,10 @@ def test_runtime_built_lazily_accounts_for_later_layers(monkeypatch):
     assert len(recorded_slot_counts) == 1
 
 
-@pytest.mark.cpu_test
-def test_get_runtime_passes_routed_and_slots(monkeypatch):
-    """get_runtime() must construct MegaMoEV2 with routed=True (else the fused
-    routes are never built) and large_m_state_slots sized from the shared-layer
-    count."""
-    calls = []
+def _record_mega_moe_v2(monkeypatch) -> list[dict]:
+    """Stand in AITER's `MegaMoEV2` and return the kwargs of every instance
+    `get_runtime()` builds."""
+    calls: list[dict] = []
 
     class FakeMegaMoEV2:
         def __init__(self, **kwargs):
@@ -384,8 +439,16 @@ def test_get_runtime_passes_routed_and_slots(monkeypatch):
     monkeypatch.setattr(
         torch.accelerator, "current_device_index", lambda: 0, raising=False
     )
-
     monkeypatch.setattr(DeepseekV4AiterMegaMoEExperts, "_layer_slot_counts", {})
+    return calls
+
+
+@pytest.mark.cpu_test
+def test_get_runtime_passes_routed_and_slots(monkeypatch):
+    """get_runtime() must construct MegaMoEV2 with routed=True (else the fused
+    routes are never built) and large_m_state_slots sized from the shared-layer
+    count."""
+    calls = _record_mega_moe_v2(monkeypatch)
     # Two layers share the runtime shape, so large_m_state_slots must be 2.
     a = _make_experts(monkeypatch, max_num_batched_tokens=128)
     b = _make_experts(monkeypatch, max_num_batched_tokens=128)
@@ -400,6 +463,98 @@ def test_get_runtime_passes_routed_and_slots(monkeypatch):
     assert calls[0]["routed"] is True
     assert calls[0]["large_m_state_slots"] == 2
     assert "small_m_mtprs" not in calls[0]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "activation, quant", [("default", "a8w4"), ("mxfp8", "a8w4"), ("mxfp4", "a4w4")]
+)
+def test_moe_activation_selects_mega_moe_quant(monkeypatch, activation, quant):
+    """`quantization_config.moe.activation` picks MegaMoEV2's quant; unset
+    keeps the MXFP8 (a8w4) default."""
+    calls = _record_mega_moe_v2(monkeypatch)
+    spec = None if activation == "default" else QuantSpec(activation=activation)
+    with layer_target_spec_scope(spec):
+        experts = _make_experts(monkeypatch, max_num_batched_tokens=128)
+    experts.get_runtime(128)
+    assert calls[0]["quant"] == quant
+
+
+@pytest.mark.cpu_test
+def test_draft_keeps_a8w4_under_mxfp4_activation(monkeypatch):
+    """A speculative draft's MegaMoE layers (built under its speculator's model
+    tag) keep the MXFP8 activations they ship with when the target runs A4W4,
+    and get their own runtime."""
+    calls = _record_mega_moe_v2(monkeypatch)
+    with layer_target_spec_scope(QuantSpec(activation="mxfp4")):
+        target = _make_experts(monkeypatch, max_num_batched_tokens=128)
+        with set_model_tag("dspark_head"):
+            draft = _make_experts(monkeypatch, max_num_batched_tokens=128)
+    assert (target.quant, draft.quant) == ("a4w4", "a8w4")
+    target.get_runtime(128)
+    draft.get_runtime(128)
+    assert [c["quant"] for c in calls] == ["a4w4", "a8w4"]
+
+
+@pytest.mark.cpu_test
+def test_cli_moe_activation_reaches_target_but_not_draft(monkeypatch):
+    """`--quantization-config.moe.activation mxfp4` reaches MegaMoE through the
+    global `quantization_config.moe` (no per-layer `targets` spec): under that
+    config the target builds A4W4 layers, and a draft, built with the same
+    config under its speculator's model tag, keeps A8W4."""
+    from vllm.config import set_current_vllm_config
+    from vllm.config.quantization import resolve_quantization_config
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(["--quantization-config.moe.activation", "mxfp4"])
+    # What `EngineArgs.__post_init__` stores as `ModelConfig.quantization_config`.
+    quantization_config = resolve_quantization_config(
+        args.quantization, args.quantization_config
+    )
+    assert isinstance(quantization_config, QuantizationConfigArgs)
+
+    calls = _record_mega_moe_v2(monkeypatch)
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(quantization_config=quantization_config)
+    )
+    with set_current_vllm_config(vllm_config):
+        target = _make_experts(monkeypatch, max_num_batched_tokens=128)
+        with set_model_tag("dspark_head"):
+            draft = _make_experts(monkeypatch, max_num_batched_tokens=128)
+    assert (target.quant, draft.quant) == ("a4w4", "a8w4")
+    target.get_runtime(128)
+    draft.get_runtime(128)
+    assert [c["quant"] for c in calls] == ["a4w4", "a8w4"]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("activation", [None, "fp8_per_token"])
+def test_unsupported_moe_activation_rejected(monkeypatch, activation):
+    """MegaMoE runs MXFP8 or MXFP4 activations only; BF16 (`null`) and other
+    keys fail at construction instead of being ignored."""
+    with (
+        layer_target_spec_scope(QuantSpec(activation=activation)),
+        pytest.raises(ValueError, match="moe.activation"),
+    ):
+        _make_experts(monkeypatch)
+
+
+@pytest.mark.cpu_test
+def test_a4w4_experts_keep_fused_ep8_off(monkeypatch):
+    """amd_kernels `fused_ep8` runs MXFP8 activations, so A4W4 layers must not
+    take it: their decode-sized steps would silently run a8w4."""
+    with layer_target_spec_scope(QuantSpec(activation="mxfp4")):
+        experts = _make_experts(monkeypatch)
+    _finalize_on_cpu(monkeypatch, experts)
+    ROUTES.reset()
+    try:
+        akr_experts.post_load(experts, draft=False)
+        assert "fused_ep8" in ROUTES.failed()
+        assert experts.akr is None
+    finally:
+        ROUTES.reset()
 
 
 @pytest.mark.cpu_test
@@ -468,9 +623,14 @@ def _eplb_reference(ids, l2p, replica_count, num_unpadded, record, num_physical)
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="Requires ROCm")
+# top_k 3 and 6 pad the [BLOCK_M, TOPK_P2] tile like the DSpark draft and target
+# layers of DeepSeek-V4.1-Flash.
+@pytest.mark.parametrize("top_k", [2, 3, 6])
 @pytest.mark.parametrize("fuse_shared_expert", [False, True])
 @pytest.mark.parametrize("record", [False, True])
-def test_eplb_place_experts_matches_reference(monkeypatch, fuse_shared_expert, record):
+def test_eplb_place_experts_matches_reference(
+    monkeypatch, fuse_shared_expert, record, top_k
+):
     # 384 logical + 16 redundant experts over 8 ranks: 50 routed slots a rank.
     num_logical, num_physical, ep_size, ep_rank = 384, 400, 8, 3
     experts = _make_experts(
@@ -480,6 +640,7 @@ def test_eplb_place_experts_matches_reference(monkeypatch, fuse_shared_expert, r
         num_experts=num_physical,
         num_logical_experts=num_logical,
         fuse_shared_expert=fuse_shared_expert,
+        top_k=top_k,
     )
     # Logical 0..15 have a second replica in the redundant slots 384..399.
     replica_count = torch.ones(num_logical, dtype=torch.int64, device="cuda")
@@ -488,16 +649,32 @@ def test_eplb_place_experts_matches_reference(monkeypatch, fuse_shared_expert, r
     l2p[:, 0] = torch.arange(num_logical, device="cuda")
     l2p[:16, 1] = torch.arange(384, 400, device="cuda")
     load = torch.zeros(num_physical, dtype=torch.int32, device="cuda")
+    assert experts.router_eplb_args() is None
     experts.set_eplb_state(0, load[None], l2p[None], replica_count[None])
     num_tokens, num_unpadded = 37, 30
-    experts.eplb_state.should_record_tensor = torch.tensor(record, device="cuda")
-    experts.eplb_state.num_unpadded_tokens_tensors = [
+    state = experts.eplb_state
+    state.should_record_tensor = torch.tensor(record, device="cuda")
+    state.num_unpadded_tokens_tensors = [
         torch.tensor(num_unpadded, dtype=torch.int32, device="cuda")
     ]
+    # The router may place the routes only where `place_experts` would do
+    # nothing but the mapping, with the current ubatch's unpadded count.
+    args = experts.router_eplb_args()
+    if fuse_shared_expert:
+        assert args is None
+    else:
+        expected_args = (
+            state.logical_to_physical_map,
+            state.logical_replica_count,
+            state.expert_load_view,
+            state.should_record_tensor,
+            state.num_unpadded_tokens_tensors[0],
+        )
+        assert all(a is b for a, b in zip(args, expected_args, strict=True))
 
-    ids = torch.randint(0, 16, (num_tokens, 2), device="cuda", dtype=torch.int32)
+    ids = torch.randint(0, 16, (num_tokens, top_k), device="cuda", dtype=torch.int32)
     ids[::5, 1] = -1
-    weights = torch.rand(num_tokens, 2, device="cuda")
+    weights = torch.rand(num_tokens, top_k, device="cuda")
     out_weights, out_ids = experts.place_experts(weights, ids)
 
     physical, expected_load = _eplb_reference(
@@ -518,6 +695,21 @@ def test_eplb_place_experts_matches_reference(monkeypatch, fuse_shared_expert, r
     torch.testing.assert_close(
         out_weights, torch.cat([weights, torch.ones(num_tokens, 1, device="cuda")], 1)
     )
+
+
+@pytest.mark.cpu_test
+def test_router_eplb_args_none_when_counting_experts(monkeypatch):
+    """Expert counting reads the logical ids `place_experts` receives, so the
+    router must not place the routes then."""
+    monkeypatch.setenv("VLLM_DSV41_EXPERT_COUNTS", "1")
+    experts = _make_experts(monkeypatch, num_experts=4, num_logical_experts=4)
+    experts.set_eplb_state(
+        0,
+        torch.zeros(1, 4, dtype=torch.int32),
+        torch.arange(4)[None, :, None],
+        torch.ones(1, 4, dtype=torch.int64),
+    )
+    assert experts.router_eplb_args() is None
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="Requires ROCm")
@@ -556,7 +748,8 @@ def test_mega_moe_routing_matches_reference(
 
     captured = {}
 
-    def experts(x, topk_weights, topk_ids):
+    def experts(x, topk_weights, topk_ids, placed):
+        assert not placed
         captured["weights"], captured["ids"] = topk_weights, topk_ids
         return 2 * x
 

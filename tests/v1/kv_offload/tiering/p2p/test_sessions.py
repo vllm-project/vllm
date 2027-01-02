@@ -30,7 +30,7 @@ from vllm.v1.kv_offload.base import (
     RequestOffloadingContext,
 )
 from vllm.v1.kv_offload.tiering.base import ClaimResult
-from vllm.v1.kv_offload.tiering.manager import TieringTransferJob
+from vllm.v1.kv_offload.tiering.manager import JobKind, TieringTransferJob
 from vllm.v1.kv_offload.tiering.p2p.data.base import ConnectCompatField
 from vllm.v1.kv_offload.tiering.p2p.data.nixl import UCX_ERROR_HANDLING_MODE_KEY
 from vllm.v1.kv_offload.tiering.p2p.session import (
@@ -74,6 +74,7 @@ from vllm.v1.kv_offload.tiering.p2p.session.session import (
 # Shared PYTHONHASHSEED used by the session under test and the fake peer's
 # ConnectMsg so the handshake succeeds unless a test overrides one side.
 _DEFAULT_HASH_SEED = "0"
+_DEFAULT_REFERENCE_HASH = b"reference"
 
 
 class FakeDataTransport:
@@ -305,8 +306,6 @@ class FakeParent:
         self.retry: set[OffloadKey] = set(retry or ())
         # Keys the primary refuses to take when claimed.
         self.rejected: set[OffloadKey] = set(rejected or ())
-        # Pending keys whose promotion stopped landing (a failed transfer).
-        self.not_landing: set[OffloadKey] = set()
         self._next_job_id: int = 1000
         self.calls: list[tuple] = []
         self.demands: list[list[OffloadKey]] = []
@@ -315,15 +314,19 @@ class FakeParent:
         self.calls.append(("on_new_request", ctx.req_id))
         return RequestOffloadingContext()
 
-    def lookup(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
-        self.calls.append(("lookup", key, ctx.req_id))
-        if key in self.pending:
-            return LookupResult.HIT_PENDING
-        if key in self.retry:
-            return LookupResult.RETRY
-        if key in self.stored:
-            return LookupResult.HIT
-        return LookupResult.MISS
+    def lookup(self, keys: Sequence[OffloadKey], ctx: ReqContext) -> list[LookupResult]:
+        results: list[LookupResult] = []
+        for key in keys:
+            self.calls.append(("lookup", key, ctx.req_id))
+            if key in self.pending:
+                results.append(LookupResult.HIT_PENDING)
+            elif key in self.retry:
+                results.append(LookupResult.RETRY)
+            elif key in self.stored:
+                results.append(LookupResult.HIT)
+            else:
+                results.append(LookupResult.MISS)
+        return results
 
     def claim_hits(
         self,
@@ -351,13 +354,10 @@ class FakeParent:
                 job_id=job_id,
                 keys=claimed,
                 chunk_ids=chunk_ids,
-                is_promotion=False,
+                kind=JobKind.SERVE,
                 req_context=ctx,
             )
         return ClaimResult(job, pending, missing, rejected)
-
-    def is_landing(self, key: OffloadKey, ctx: ReqContext) -> bool:
-        return key in self.pending and key not in self.not_landing
 
     def on_request_finished(self, ctx: ReqContext) -> None:
         self.calls.append(("on_request_finished", ctx.req_id))
@@ -377,6 +377,7 @@ def _make_session(
     peer_id: str = "peer:8000",
     local_id: str = "local:9000",
     local_hash_seed: str = _DEFAULT_HASH_SEED,
+    local_reference_hash: bytes = _DEFAULT_REFERENCE_HASH,
 ) -> tuple[P2PSession, FakeConnection, FakeDataTransport]:
     if conn is None:
         conn = FakeConnection(peer_id=peer_id)
@@ -388,6 +389,7 @@ def _make_session(
         transport=transport,
         local_block_len=transport.block_len,
         local_hash_seed=local_hash_seed,
+        local_reference_hash=local_reference_hash,
         conn=conn,
     )
     return session, conn, transport
@@ -593,6 +595,7 @@ class TestConnectHandshake:
         session.poll()
         assert "peer:8000" not in transport._remote_peers
         assert not session.alive
+        assert conn._sent[-1][TYPE_KEY] == DisconnectMsg.TYPE
 
     def test_config_fingerprint_mismatch_marks_dead(self):
         """Mismatched config fingerprint rejects peer."""
@@ -642,6 +645,48 @@ class TestConnectHandshake:
         """Session advertises its own PYTHONHASHSEED in the ConnectMsg."""
         _, conn, _ = _make_session(local_hash_seed="777")
         assert conn._sent[0][ConnectMsg.HASH_SEED] == "777"
+
+    def test_reference_hash_mismatch_marks_dead(self):
+        """Peers that hash one block differently never find each other's blocks.
+
+        The seeds differ too: the error must still name the algorithm option.
+        """
+        _, peer_conn, _ = _make_session(
+            local_hash_seed="other", local_reference_hash=b"other"
+        )
+        session, conn, transport = _make_session()
+        conn.enqueue(peer_conn._sent[0])
+        session.poll()
+        assert "peer:8000" not in transport._remote_peers
+        assert "--prefix-caching-hash-algo" in (session.death_reason or "")
+
+    def test_seed_mismatch_rejected_when_reference_hash_matches(self):
+        """The reference hash does not cover the seed."""
+        _, peer_conn, _ = _make_session(local_hash_seed="other")
+        session, conn, transport = _make_session()
+        conn.enqueue(peer_conn._sent[0])
+        session.poll()
+        assert "peer:8000" not in transport._remote_peers
+        assert "PYTHONHASHSEED" in (session.death_reason or "")
+
+    def test_reference_hash_match_succeeds(self, caplog):
+        """Matching reference hashes register the peer without a warning."""
+        _, peer_conn, _ = _make_session()
+        session, conn, transport = _make_session()
+        conn.enqueue(peer_conn._sent[0])
+        with caplog.at_level(logging.WARNING):
+            session.poll()
+        assert "peer:8000" in transport._remote_peers
+        assert "--prefix-caching-hash-algo" not in caplog.text
+
+    def test_missing_reference_hash_allowed_with_warning(self, caplog):
+        """A peer that predates the field connects, and the log says so."""
+        session, conn, transport = _make_session()
+        conn.enqueue(_peer_connect_msg())  # no reference hash
+        with caplog.at_level(logging.WARNING):
+            session.poll()
+        assert "peer:8000" in transport._remote_peers
+        assert "--prefix-caching-hash-algo" in caplog.text
 
     def test_ucx_mode_advertised_in_connect_msg(self):
         """Session advertises the transport's UCX error handling mode."""
@@ -1402,7 +1447,7 @@ class TestLookupFlow:
         closed = session.close()
         assert closed.failed_req_ids == ["stalled"]
         assert closed.failed_jobs == []
-        assert closed.failed_stores == []
+        assert closed.stores == []
 
     @pytest.mark.parametrize("action", ["resolve", "finish", "fetch"])
     def test_lookup_deadline_cleared_before_next_batch(self, lookup_clock, action):
@@ -1929,11 +1974,13 @@ class TestLookupFlow:
 # ---------------------------------------------------------------------------
 
 
-def _send_lookup(conn: FakeConnection, kv_request_id: str, keys: list[bytes]):
+def _send_lookup(
+    conn: FakeConnection, kv_request_id: str, keys: list[bytes], round_seq: int = 0
+):
     conn.enqueue(
         {
             TYPE_KEY: LookupMsg.TYPE,
-            LookupMsg.ROUND_SEQ: 0,
+            LookupMsg.ROUND_SEQ: round_seq,
             LookupMsg.KV_REQUEST_ID: kv_request_id,
             LookupMsg.KEYS: list(keys),
         }
@@ -1945,14 +1992,12 @@ def _lookup_resps(conn: FakeConnection, since: int = 0) -> list[dict]:
 
 
 class TestServerLookupHandling:
-    def test_immediate_hits_create_one_store_job(self):
-        """All-HIT batch: one claim_hits call with all keys, one
-        LookupRespMsg with hits=[True]*N, on_request_finished fires at the
-        end of serve, and `available` is populated for the eventual fetch."""
+    @pytest.mark.parametrize("completion", ["later", "immediate", "close"])
+    def test_only_fetched_hits_are_claimed(self, completion):
         cb = FakeParent(
             stored={OffloadKey(b"hA"): 1, OffloadKey(b"hB"): 2, OffloadKey(b"hC"): 3}
         )
-        session, conn, _ = _make_session()
+        session, conn, transport = _make_session()
         _activate(session, conn)
 
         sent_before = len(conn._sent)
@@ -1965,18 +2010,56 @@ class TestServerLookupHandling:
         assert resps[0][LookupRespMsg.KEYS] == [b"hA", b"hB", b"hC"]
         assert resps[0][LookupRespMsg.HITS] == [True, True, True]
 
-        kinds = [c[0] for c in cb.calls]
-        assert kinds.count("claim_hits") == 1
-        cs = next(c for c in cb.calls if c[0] == "claim_hits")
-        assert cs[1] == (b"hA", b"hB", b"hC")
+        assert all(c[0] != "claim_hits" for c in cb.calls)
         assert cb.calls[-1][0] == "on_request_finished"
 
-        # Hits are pinned in outbound state for the upcoming FetchMsg match.
-        assert set(_srv_outbound(session, "req-1").available) == {
-            b"hA",
-            b"hB",
-            b"hC",
-        }
+        _fetch(conn, "req-1", [b"hC", b"hA"], [10, 11])
+        session.poll()
+        if completion != "later":
+            transport._poll_done.append(0)
+        _serve(session, cb)
+        assert [c[1] for c in cb.calls if c[0] == "claim_hits"] == [(b"hC", b"hA")]
+        ((_, local, remote),) = transport._transfers.values()
+        assert (local, remote) == ([3, 1], [10, 11])
+        assert session.has_pending_work
+        if completion == "later":
+            transport._poll_done.append(0)
+        else:
+            assert conn._sent[-1][TransferDoneMsg.SUCCESS] is True
+        if completion == "close":
+            assert session.close().stores == [StoreResult(1000, True)]
+            return
+        assert session.poll().stores == [StoreResult(1000, True)]
+        assert not session.has_pending_work
+        assert not session.poll().stores
+
+    def test_completed_fetch_replies_before_next_write(self):
+        class ImmediateTransport(FakeDataTransport):
+            def write_blocks(self, peer_id, local_idxs, remote_idxs):
+                if self._transfers:
+                    assert conn._sent[-1][TYPE_KEY] == TransferDoneMsg.TYPE
+                    assert conn._sent[-1][TransferDoneMsg.KV_REQUEST_ID] == "first"
+                tid = super().write_blocks(peer_id, local_idxs, remote_idxs)
+                assert tid is not None
+                self._poll_done.append(tid)
+                return tid
+
+        cb = FakeParent(stored={OffloadKey(b"hA"): 1})
+        session, conn, _ = _make_session(transport=ImmediateTransport())
+        _activate(session, conn)
+        for req_id in ("first", "second"):
+            _send_lookup(conn, req_id, [b"hA"])
+        session.poll()
+        _serve(session, cb)
+        for req_id in ("first", "second"):
+            _fetch(conn, req_id, [b"hA"], [10])
+        session.poll()
+        _serve(session, cb)
+        assert conn._sent[-1][TransferDoneMsg.KV_REQUEST_ID] == "second"
+        assert session.poll().stores == [
+            StoreResult(1000, True),
+            StoreResult(1001, True),
+        ]
 
     def test_all_misses_no_store_job_finish_fires(self):
         """All-MISS batch: no claim_hits call; one LookupRespMsg
@@ -1996,11 +2079,7 @@ class TestServerLookupHandling:
         assert all(c[0] != "claim_hits" for c in cb.calls)
         assert cb.calls[-1][0] == "on_request_finished"
 
-    def test_mixed_hit_miss_pending_defers_response_until_aggregate(self):
-        """HIT/MISS resolutions do not go out on first sight when any
-        key is still HIT_PENDING / RETRY. The lookup parks until every
-        key has settled (or the deadline fires), then one
-        LookupRespMsg carries all keys in wire order."""
+    def test_only_retry_defers_the_lookup_response(self):
         cb = FakeParent(
             stored={OffloadKey(b"hA"): 1},
             pending={OffloadKey(b"hB")},
@@ -2008,275 +2087,458 @@ class TestServerLookupHandling:
         )
         session, conn, _ = _make_session()
         _activate(session, conn)
-
-        sent_before = len(conn._sent)
-        _send_lookup(conn, "req-1", [b"hA", b"hB", b"hC", b"hD"])
+        keys = [b"hA", b"hB", b"hC", b"hD"]
+        _send_lookup(conn, "req-1", keys)
         session.poll()
         _serve(session, cb)
+        assert not _lookup_resps(conn)
 
-        # No LookupRespMsg yet — hB and hD are still pending.
-        assert _lookup_resps(conn, sent_before) == []
-        # HIT is pinned immediately so the eventual FetchMsg matches, and the
-        # pending key is claimed in the same call so its promotion starts.
-        cs_calls = [c for c in cb.calls if c[0] == "claim_hits"]
-        assert len(cs_calls) == 1
-        assert cs_calls[0][1] == (b"hA", b"hB")
-        # Lookup is parked; on_request_finished not yet called.
-        assert all(c[0] != "on_request_finished" for c in cb.calls)
-        assert len(_srv_lookups(session)) == 1
+        cb.retry.clear()
+        cb.pending.add(OffloadKey(b"hD"))
+        _serve(session, cb)
+        (resp,) = _lookup_resps(conn)
+        assert resp[LookupRespMsg.KEYS] == keys
+        assert resp[LookupRespMsg.HITS] == [True, True, False, True]
+        assert all(c[0] != "claim_hits" for c in cb.calls)
+        assert sum(c[0] == "on_request_finished" for c in cb.calls) == 1
 
-    def test_pending_resolves_then_aggregate_response_fires(self):
-        """A HIT_PENDING key that becomes HIT on a later poll releases
-        the deferred aggregate response: one LookupRespMsg carrying
-        both keys in wire order. The first claim covers hA and the
-        then-pending hB; the second pins hB once it is readable, not when
-        the response goes out."""
-        cb = FakeParent(stored={OffloadKey(b"hA"): 1}, pending={OffloadKey(b"hB")})
+    def test_retry_timeout_replies_miss(self, lookup_clock):
+        cb = FakeParent(retry={OffloadKey(b"hA")})
         session, conn, _ = _make_session()
         _activate(session, conn)
-
-        sent_before = len(conn._sent)
-        _send_lookup(conn, "req-1", [b"hA", b"hB"])
-        session.poll()
-        _serve(session, cb)
-        # No response yet — hB still pending.
-        assert _lookup_resps(conn, sent_before) == []
-
-        # Promote hB.
-        cb.pending.discard(OffloadKey(b"hB"))
-        cb.stored[OffloadKey(b"hB")] = 2
-
-        # Drive resolver via a second serve_external_requests.
-        _serve(session, cb)
-
-        resps = _lookup_resps(conn, sent_before)
-        assert len(resps) == 1
-        assert resps[0][LookupRespMsg.KEYS] == [b"hA", b"hB"]
-        assert resps[0][LookupRespMsg.HITS] == [True, True]
-
-        cs_calls = [c for c in cb.calls if c[0] == "claim_hits"]
-        assert len(cs_calls) == 2
-        assert cs_calls[0][1] == (b"hA", b"hB")
-        assert cs_calls[1][1] == (b"hB",)
-        # on_request_finished fires once after the aggregate resolve.
-        assert sum(1 for c in cb.calls if c[0] == "on_request_finished") == 1
-        assert b"hA" in _srv_outbound(session, "req-1").available
-        assert b"hB" in _srv_outbound(session, "req-1").available
-
-    def test_hit_rejected_by_the_claim_resolves_miss(self):
-        """A key that looked up HIT but that the claim rejects (evicted, and no
-        room to promote it back) is answered MISS, not HIT."""
-        key = OffloadKey(b"hA")
-
-        class RejectedAtClaim(FakeParent):
-            def lookup(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
-                return LookupResult.HIT
-
-        cb = RejectedAtClaim(rejected={key})
-        session, conn, _ = _make_session()
-        _activate(session, conn)
-
-        sent_before = len(conn._sent)
         _send_lookup(conn, "req-1", [b"hA"])
         session.poll()
         _serve(session, cb)
+        assert not _lookup_resps(conn)
 
-        resps = _lookup_resps(conn, sent_before)
-        assert [r[LookupRespMsg.HITS] for r in resps] == [[False]]
-
-    @pytest.mark.parametrize("readable_again", [True, False])
-    def test_hit_evicted_before_the_claim_is_not_answered(self, readable_again):
-        """A key that looked up HIT but that the claim reports pending (it was
-        evicted in between) is not answered HIT with nothing pinned. The next
-        serve claims it again: HIT and pinned once readable, MISS if gone."""
-        key = OffloadKey(b"hA")
-
-        class EvictedAfterLookup(FakeParent):
-            def lookup(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
-                return LookupResult.HIT
-
-        cb = EvictedAfterLookup(pending={key})
-        session, conn, _ = _make_session()
-        _activate(session, conn)
-
-        sent_before = len(conn._sent)
-        _send_lookup(conn, "req-1", [b"hA"])
-        session.poll()
+        lookup_clock.now += 6
         _serve(session, cb)
+        assert _lookup_resps(conn)[0][LookupRespMsg.HITS] == [False]
+        assert cb.calls[-1][0] == "on_request_finished"
 
-        assert _lookup_resps(conn, sent_before) == []
+    @staticmethod
+    def _done_pairs(conn: FakeConnection) -> list[tuple[int, bool]]:
+        return [
+            (m[TransferDoneMsg.ROUND_SEQ], m[TransferDoneMsg.SUCCESS])
+            for m in conn._sent
+            if m[TYPE_KEY] == TransferDoneMsg.TYPE
+        ]
 
-        cb.pending.discard(key)
-        if readable_again:
-            cb.stored[key] = 7
-        _serve(session, cb)
+    @staticmethod
+    def _claim_calls(cb: FakeParent) -> list[tuple]:
+        return [c[1] for c in cb.calls if c[0] == "claim_hits"]
 
-        resps = _lookup_resps(conn, sent_before)
-        assert [r[LookupRespMsg.HITS] for r in resps] == [[readable_again]]
-        outbound = _srv_outbound(session, "req-1")
-        pinned = outbound is not None and b"hA" in outbound.available
-        assert pinned is readable_again
+    @staticmethod
+    def _finish_count(cb: FakeParent) -> int:
+        return sum(c[0] == "on_request_finished" for c in cb.calls)
 
-    def test_partial_claim_serves_one_fetch_from_two_claim_jobs(self):
-        """Both keys look up HIT but the first claim pins only hA (hB was
-        evicted in between); the next serve claims hB. The peer gets one
-        `[True, True]` answer, one fetch reads both pinned chunks, and the
-        transfer releases both claim jobs."""
-        h_a, h_b = OffloadKey(b"hA"), OffloadKey(b"hB")
-
-        class EvictedAfterLookup(FakeParent):
-            def lookup(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
-                return LookupResult.HIT
-
-        cb = EvictedAfterLookup(stored={h_a: 7}, pending={h_b})
-        session, conn, transport = _make_session()
-        _activate(session, conn)
-
-        sent_before = len(conn._sent)
-        _send_lookup(conn, "req-1", [b"hA", b"hB"])
-        session.poll()
-        _serve(session, cb)
-        assert _lookup_resps(conn, sent_before) == []
-
-        cb.pending.discard(h_b)
-        cb.stored[h_b] = 8
-        _serve(session, cb)
-        resps = _lookup_resps(conn, sent_before)
-        assert [r[LookupRespMsg.HITS] for r in resps] == [[True, True]]
-
+    @staticmethod
+    def _abort(conn: FakeConnection, req_id: str = "req-1", round_seq: int = 0) -> None:
         conn.enqueue(
             {
-                TYPE_KEY: FetchMsg.TYPE,
-                FetchMsg.ROUND_SEQ: 0,
-                FetchMsg.KV_REQUEST_ID: "req-1",
-                FetchMsg.KEYS: [b"hA", b"hB"],
-                FetchMsg.BLOCK_INDEXES: [20, 21],
+                TYPE_KEY: AbortFetchMsg.TYPE,
+                AbortFetchMsg.KV_REQUEST_ID: req_id,
+                AbortFetchMsg.ROUND_SEQ: round_seq,
             }
         )
+
+    @staticmethod
+    def _start_streaming_fetch(
+        stored: dict[OffloadKey, int],
+        pending: set[OffloadKey],
+        keys: Sequence[OffloadKey],
+        idxs: Sequence[int] | None = None,
+        *,
+        serve_fetch: bool = True,
+    ) -> tuple[P2PSession, FakeConnection, FakeDataTransport, FakeParent]:
+        cb = FakeParent(stored=stored, pending=pending)
+        session, conn, transport = _make_session()
+        _activate(session, conn)
+        _send_lookup(conn, "req-1", list(keys))
         session.poll()
-        assert len(transport._transfers) == 1
-        _, (_peer, local, remote) = next(iter(transport._transfers.items()))
-        assert (local, remote) == ([7, 8], [20, 21])
+        _serve(session, cb)
+        if serve_fetch:
+            _fetch(
+                conn,
+                "req-1",
+                list(keys),
+                list(range(20, 20 + len(keys))) if idxs is None else list(idxs),
+            )
+            session.poll()
+            _serve(session, cb)
+        return session, conn, transport, cb
+
+    def test_partial_claim_serves_one_fetch_from_two_claim_jobs(self):
+        a, b, c = OffloadKey(b"hA"), OffloadKey(b"hB"), OffloadKey(b"hC")
+        session, conn, transport, cb = self._start_streaming_fetch(
+            {a: 7, c: 9}, {b}, [a, b, c], [30, 10, 20]
+        )
+        assert _lookup_resps(conn)[0][LookupRespMsg.HITS] == [True, True, True]
+        _serve(session, cb)
+        assert self._claim_calls(cb) == [(a, b, c), (b,)]
+        assert transport._transfers == {0: ("peer:8000", [7, 9], [30, 20])}
+
+        # Batch 1 settles early without emitting TransferDoneMsg.
+        transport._poll_done.append(0)
+        assert session.poll().stores == [StoreResult(1000, True)]
+        session.report_demand(cb)
+        assert cb.demands == [[a, c]]
+        assert not self._done_pairs(conn)
+
+        cb.pending.clear()
+        cb.stored[b] = 8
+        _serve(session, cb)
+        assert self._claim_calls(cb) == [(a, b, c), (b,), (b,)]
+        assert transport._transfers[1] == ("peer:8000", [8], [10])
+        assert self._finish_count(cb) == 2
+
+        transport._poll_done.append(1)
+        assert session.poll().stores == [StoreResult(1001, True)]
+        session.report_demand(cb)
+        assert cb.demands == [[a, c], [b]]
+        assert self._done_pairs(conn) == [(0, True)]
+
+    @pytest.mark.parametrize(
+        "failure", ["evicted", "rejected", "timeout", "abort", "close", "reset"]
+    )
+    def test_failed_fetch_releases_partial_claim(self, failure, lookup_clock):
+        a, b = OffloadKey(b"hA"), OffloadKey(b"hB")
+        session, conn, transport, cb = self._start_streaming_fetch(
+            {a: 7}, {b}, [a, b], serve_fetch=False
+        )
+        if failure == "evicted":
+            cb.pending.clear()
+        elif failure == "rejected":
+            cb.rejected.add(b)
+        _fetch(conn, "req-1", [a, b], [20, 21])
+        session.poll()
+        _serve(session, cb)
+        if failure in ("evicted", "rejected"):
+            assert not transport._transfers
+            assert session.poll().stores == [StoreResult(1000, False)]
+            assert self._finish_count(cb) == 2
+            assert self._done_pairs(conn) == [(0, False)]
+            return
+
+        assert transport._transfers == {0: ("peer:8000", [7], [20])}
+        if failure == "close":
+            result = session.close()
+            assert result.stores == [StoreResult(1000, False)]
+            assert len(result.failed_serves) == 1
+            return
+        if failure == "abort":
+            self._abort(conn)
+            assert session.poll().stores == [StoreResult(1000, False)]
+            _serve(session, cb)
+            assert not transport._transfers
+            assert self._finish_count(cb) == 2
+            assert conn._sent[-1][TYPE_KEY] == AbortAckMsg.TYPE
+            return
+
+        if failure == "reset":
+            assert session.drain_stores().stores == []
+        else:
+            assert failure == "timeout"
+            lookup_clock.now += 6
+            _serve(session, cb)
+            assert session.poll().stores == []
+
+        _serve(session, cb)
+        assert self._finish_count(cb) == 2
+        assert not self._done_pairs(conn)
+        transport._poll_done.append(0)
+        assert session.poll().stores == [StoreResult(1000, True)]
+        assert self._done_pairs(conn) == [(0, False)]
+
+    def test_streaming_fetch_out_of_order_completion(self):
+        """Two inflight batches completing out of order emit one Done(True)."""
+        a, b = OffloadKey(b"hA"), OffloadKey(b"hB")
+        session, conn, transport, cb = self._start_streaming_fetch({a: 7}, {b}, [a, b])
+        assert list(transport._transfers) == [0]
+
+        cb.pending.clear()
+        cb.stored[b] = 8
+        _serve(session, cb)
+        assert list(transport._transfers) == [0, 1]
+
+        transport._poll_done.append(1)
+        assert session.poll().stores == [StoreResult(1001, True)]
+        assert not self._done_pairs(conn)
 
         transport._poll_done.append(0)
-        result = session.poll()
-        # FakeParent numbers jobs from 1000: hA's claim, then hB's.
-        assert sorted(s.job_id for s in result.stores if s.success) == [1000, 1001]
+        assert session.poll().stores == [StoreResult(1000, True)]
+        assert self._done_pairs(conn) == [(0, True)]
+        assert not session.has_pending_work
 
-    def test_pending_timeout_replies_miss_no_store_job(self):
-        """A HIT_PENDING key that stays pending past the batch
-        `deadline` is force-MISS and never pinned; the deferred
-        aggregate response fires with hits=[False]."""
-        cb = FakeParent(pending={OffloadKey(b"hA")})
-        session, conn, _ = _make_session()
+    @pytest.mark.parametrize("failure", ["missing", "rejected"])
+    def test_streaming_fetch_late_claim_failure_drains_inflight(self, failure):
+        """Late claim failure fails its unwritten job and waits for inflight."""
+        a, b, c = OffloadKey(b"hA"), OffloadKey(b"hB"), OffloadKey(b"hC")
+        session, conn, transport, cb = self._start_streaming_fetch(
+            {a: 7}, {b, c}, [a, b, c]
+        )
+        assert list(transport._transfers) == [0]
+
+        cb.pending.clear()
+        cb.stored[c] = 9
+        if failure == "rejected":
+            cb.rejected.add(b)
+        _serve(session, cb)
+        assert list(transport._transfers) == [0]
+        assert self._finish_count(cb) == 2
+        assert session.poll().stores == [StoreResult(1001, False)]
+        assert not self._done_pairs(conn)
+
+        transport._poll_done.append(0)
+        assert session.poll().stores == [StoreResult(1000, True)]
+        session.report_demand(cb)
+        assert cb.demands == [[a]]
+        assert self._done_pairs(conn) == [(0, False)]
+        assert not session.has_pending_work
+
+    def test_streaming_fetch_second_write_submit_failure_drains_first(self):
+        """A failed later write_blocks stops claiming and drains batch 1."""
+        a, b, c = OffloadKey(b"hA"), OffloadKey(b"hB"), OffloadKey(b"hC")
+        session, conn, transport, cb = self._start_streaming_fetch(
+            {a: 7}, {b, c}, [a, b, c]
+        )
+        assert list(transport._transfers) == [0]
+
+        transport.remove_remote_peer("peer:8000")
+        cb.pending.discard(b)
+        cb.stored[b] = 8
+        _serve(session, cb)
+        assert session.poll().stores == [StoreResult(1001, False)]
+        assert self._finish_count(cb) == 2
+        assert not self._done_pairs(conn)
+
+        cb.pending.clear()
+        cb.stored[c] = 9
+        _serve(session, cb)
+        assert self._claim_calls(cb) == [(a, b, c), (b, c)]
+
+        transport._poll_done.append(0)
+        assert session.poll().stores == [StoreResult(1000, True)]
+        assert self._done_pairs(conn) == [(0, False)]
+
+    def test_streaming_fetch_async_write_failure_stops_claiming_and_holds_sibling(
+        self,
+    ):
+        """Async batch-1 failure stops claiming batch 3 and holds batch 2."""
+        a, b, c = OffloadKey(b"hA"), OffloadKey(b"hB"), OffloadKey(b"hC")
+        session, conn, transport, cb = self._start_streaming_fetch(
+            {a: 7}, {b, c}, [a, b, c]
+        )
+        cb.pending.discard(b)
+        cb.stored[b] = 8
+        _serve(session, cb)
+        assert list(transport._transfers) == [0, 1]
+
+        transport._cancel_still_inflight.add(1)
+        transport._poll_failed.append(0)
+        assert session.poll().stores == [StoreResult(1000, False)]
+        assert session.poll().stores == []
+        assert not self._done_pairs(conn)
+
+        cb.pending.clear()
+        cb.stored[c] = 9
+        _serve(session, cb)
+        assert self._finish_count(cb) == 2
+        assert self._claim_calls(cb) == [(a, b, c), (b, c)]
+        assert session.poll().stores == []
+        assert not self._done_pairs(conn)
+
+        transport._poll_done.append(1)
+        assert session.poll().stores == [StoreResult(1001, False)]
+        assert self._done_pairs(conn) == [(0, False)]
+
+    def test_streaming_fetch_abort_unconfirmed_cancel_holds_pin_and_stops_claiming(
+        self, lookup_clock
+    ):
+        """Unconfirmed abort holds the WRITE pin, withholds ack, stops claims."""
+        a, b = OffloadKey(b"hA"), OffloadKey(b"hB")
+        session, conn, transport, cb = self._start_streaming_fetch({a: 7}, {b}, [a, b])
+        assert list(transport._transfers) == [0]
+
+        transport._cancel_still_inflight.add(0)
+        self._abort(conn)
+        assert session.poll().stores == []
+        assert all(
+            m[TYPE_KEY] not in (AbortAckMsg.TYPE, TransferDoneMsg.TYPE)
+            for m in conn._sent
+        )
+
+        cb.pending.clear()
+        cb.stored[b] = 8
+        _serve(session, cb)
+        assert self._finish_count(cb) == 2
+        assert self._claim_calls(cb) == [(a, b)]
+
+        transport._cancel_still_inflight.clear()
+        lookup_clock.now += 0.2
+        assert session.poll().stores == [StoreResult(1000, False)]
+        assert conn._sent[-1][TYPE_KEY] == AbortAckMsg.TYPE
+        assert not self._done_pairs(conn)
+
+    def test_streaming_fetch_interleaved_rounds_isolated(self):
+        """Two rounds for the same kv_request_id stream and finish independently."""
+        a0, b0, a1 = OffloadKey(b"a0"), OffloadKey(b"b0"), OffloadKey(b"a1")
+        cb = FakeParent(stored={a0: 1, a1: 3}, pending={b0})
+        session, conn, transport = _make_session()
         _activate(session, conn)
-
-        sent_before = len(conn._sent)
-        _send_lookup(conn, "req-1", [b"hA"])
+        for round_seq, keys in ((0, [a0, b0]), (1, [a1])):
+            _send_lookup(conn, "req-1", keys, round_seq=round_seq)
         session.poll()
         _serve(session, cb)
-        # Initial serve: nothing immediate, lookup parked, no LookupRespMsg.
-        assert _lookup_resps(conn, sent_before) == []
-
-        # Forge the deadline into the past to trigger the timeout branch.
-        lookup = _srv_lookups(session)[0]
-        lookup.deadline = time.monotonic() - 0.1
-
+        for round_seq, keys, idxs in ((0, [a0, b0], [10, 11]), (1, [a1], [20])):
+            _fetch(conn, "req-1", keys, idxs, round_seq=round_seq)
+        session.poll()
         _serve(session, cb)
+        assert transport._transfers == {
+            0: ("peer:8000", [1], [10]),
+            1: ("peer:8000", [3], [20]),
+        }
 
-        resps = _lookup_resps(conn, sent_before)
-        assert len(resps) == 1
-        assert resps[0][LookupRespMsg.KEYS] == [b"hA"]
-        assert resps[0][LookupRespMsg.HITS] == [False]
-        # The pending key is claimed once; while its promotion is landing it is
-        # not claimed again. Nothing is pinned, so no store job.
-        cs_calls = [c for c in cb.calls if c[0] == "claim_hits"]
-        assert [c[1] for c in cs_calls] == [(b"hA",)]
-        assert _srv_outbound(session, "req-1") is None
-        assert sum(1 for c in cb.calls if c[0] == "on_request_finished") == 1
+        transport._poll_done.append(1)
+        assert session.poll().stores == [StoreResult(1001, True)]
+        assert self._done_pairs(conn) == [(1, True)]
 
-    def test_pending_key_is_claimed_again_once_it_stops_landing(self):
-        """A pending key whose promotion stopped landing (its transfer failed,
-        the copy is still on the tier) is claimed again on the next serve."""
+        cb.pending.clear()
+        cb.stored[b0] = 2
+        _serve(session, cb)
+        transport._poll_done.extend([0, 2])
+        assert sorted(session.poll().stores) == [
+            StoreResult(1000, True),
+            StoreResult(1002, True),
+        ]
+        assert self._done_pairs(conn) == [(1, True), (0, True)]
+
+    @pytest.mark.parametrize("all_pending", [False, True])
+    def test_streaming_fetch_keeps_single_write_for_uniform_readiness(
+        self, all_pending
+    ):
+        """All-resident and all-pending-landing-together fetches submit one WRITE."""
+        a, b = OffloadKey(b"hA"), OffloadKey(b"hB")
+        session, conn, transport, cb = self._start_streaming_fetch(
+            {} if all_pending else {a: 7, b: 8},
+            {a, b} if all_pending else set(),
+            [a, b],
+        )
+        if all_pending:
+            assert not transport._transfers
+            cb.pending.clear()
+            cb.stored.update({a: 7, b: 8})
+            _serve(session, cb)
+        assert transport._transfers == {0: ("peer:8000", [7, 8], [20, 21])}
+        transport._poll_done.append(0)
+        assert session.poll().stores == [StoreResult(1000, True)]
+        assert self._done_pairs(conn) == [(0, True)]
+
+    def test_partial_streaming_claim_skips_eager_poll(self):
+        """Partial streaming claims skip eager poll; final idle claim still polls."""
+        a, b = OffloadKey(b"hA"), OffloadKey(b"hB")
+        session, conn, transport, cb = self._start_streaming_fetch(
+            {a: 7}, {b}, [a, b], serve_fetch=False
+        )
+        _fetch(conn, "req-1", [a, b], [20, 21])
+        session.poll()
+        transport._poll_done.append(0)
+        _serve(session, cb)
+        assert transport._poll_done == [0]
+        assert session.poll().stores == [StoreResult(1000, True)]
+
+        cb.pending.clear()
+        cb.stored[b] = 8
+        transport._poll_done.append(1)
+        _serve(session, cb)
+        assert transport._poll_done == []
+        assert self._done_pairs(conn) == [(0, True)]
+        assert session.poll().stores == [StoreResult(1001, True)]
+
+    def test_partial_claim_does_not_block_sibling_eager_poll(self):
+        """A partial fetch does not suppress eager poll for a full sibling."""
+        a, b, c = OffloadKey(b"hA"), OffloadKey(b"hB"), OffloadKey(b"hC")
+        cb = FakeParent(stored={a: 7, c: 8}, pending={b})
+        session, conn, transport = _make_session()
+        _activate(session, conn)
+        _send_lookup(conn, "req-a", [a, b])
+        _send_lookup(conn, "req-b", [c])
+        session.poll()
+        _serve(session, cb)
+        _fetch(conn, "req-a", [a, b], [20, 21])
+        _fetch(conn, "req-b", [c], [30])
+        session.poll()
+
+        transport._poll_done.append(1)
+        _serve(session, cb)
+        assert transport._poll_done == []
+        dones = [
+            (m[TransferDoneMsg.KV_REQUEST_ID], m[TransferDoneMsg.SUCCESS])
+            for m in conn._sent
+            if m[TYPE_KEY] == TransferDoneMsg.TYPE
+        ]
+        assert dones == [("req-b", True)]
+        assert session.poll().stores == [StoreResult(1001, True)]
+
+    @pytest.mark.parametrize("trigger", ["empty_fetch", "local_finish"])
+    def test_streaming_fetch_finish_drains_inflight_and_releases_ctx(self, trigger):
+        """Mid-stream empty FetchMsg or local finish releases ctx and drains WRITE."""
+        a, b = OffloadKey(b"hA"), OffloadKey(b"hB")
+        session, conn, transport, cb = self._start_streaming_fetch({a: 7}, {b}, [a, b])
+        assert transport._transfers == {0: ("peer:8000", [7], [20])}
+
+        if trigger == "empty_fetch":
+            _fetch(conn, "req-1", [], [], round_seq=1)
+        else:
+            session.finish_request("req-1")
+        assert session.poll().stores == []
+        assert not self._done_pairs(conn)
+
+        cb.pending.clear()
+        cb.stored[b] = 8
+        _serve(session, cb)
+        assert self._finish_count(cb) == 2
+        assert self._claim_calls(cb) == [(a, b)]
+        assert session.poll().stores == []
+
+        transport._poll_done.append(0)
+        assert session.poll().stores == [StoreResult(1000, True)]
+        assert self._done_pairs(conn) == [(0, False)]
+        assert not session.has_pending_work
+
+    def test_streaming_fetch_close_retains_unconfirmed_inflight_write(self):
+        """Mid-stream close retains unconfirmed WRITE pins and surfaces ctx."""
+        a, b = OffloadKey(b"hA"), OffloadKey(b"hB")
+        session, _, transport, _ = self._start_streaming_fetch({a: 7}, {b}, [a, b])
+        assert transport._transfers == {0: ("peer:8000", [7], [20])}
+
+        transport._cancel_still_inflight.add(0)
+        result = session.close()
+        assert result.retained == {0: frozenset({1000})}
+        assert result.stores == []
+        assert len(result.failed_serves) == 1
+        assert ":req-1:" in result.failed_serves[0].req_id
+
+    def test_pending_key_is_claimed_each_round_until_ready(self):
         key = OffloadKey(b"hA")
         cb = FakeParent(pending={key})
-        session, conn, _ = _make_session()
+        session, conn, transport = _make_session()
         _activate(session, conn)
-
-        _send_lookup(conn, "req-1", [b"hA"])
+        _send_lookup(conn, "req-1", [key])
+        session.poll()
+        _serve(session, cb)
+        _fetch(conn, "req-1", [key], [20])
         session.poll()
         _serve(session, cb)
         _serve(session, cb)
-        assert [c[1] for c in cb.calls if c[0] == "claim_hits"] == [(b"hA",)]
+        assert self._claim_calls(cb) == [(key,), (key,)]
+        assert not transport._transfers
 
-        cb.not_landing.add(key)
+        cb.pending.clear()
+        cb.stored[key] = 7
         _serve(session, cb)
-
-        cs_calls = [c for c in cb.calls if c[0] == "claim_hits"]
-        assert [c[1] for c in cs_calls] == [(b"hA",), (b"hA",)]
-
-    def test_pending_key_pinned_by_the_claim_is_answered(self):
-        """A key pending at lookup but readable by claim time is pinned by the
-        claim and answered at once, not claimed again on every serve."""
-        key = OffloadKey(b"hA")
-
-        class ReadyAtClaim(FakeParent):
-            def lookup(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
-                return LookupResult.HIT_PENDING
-
-        cb = ReadyAtClaim(stored={key: 3})
-        session, conn, _ = _make_session()
-        _activate(session, conn)
-
-        sent_before = len(conn._sent)
-        _send_lookup(conn, "req-1", [b"hA"])
-        session.poll()
-        _serve(session, cb)
-        _serve(session, cb)
-
-        resps = _lookup_resps(conn, sent_before)
-        assert [r[LookupRespMsg.HITS] for r in resps] == [[True]]
-        assert sum(call[0] == "claim_hits" for call in cb.calls) == 1
-        assert b"hA" in _srv_outbound(session, "req-1").available
-
-    def test_rejected_claim_resolves_miss_immediately(self):
-        """A pending key the producer's primary cannot take resolves MISS at
-        once, instead of parking the consumer until the lookup deadline."""
-        key = OffloadKey(b"hA")
-        cb = FakeParent(pending={key}, rejected={key})
-        session, conn, _ = _make_session()
-        _activate(session, conn)
-
-        sent_before = len(conn._sent)
-        _send_lookup(conn, "req-1", [b"hA"])
-        session.poll()
-        _serve(session, cb)
-
-        resps = _lookup_resps(conn, sent_before)
-        assert len(resps) == 1
-        assert resps[0][LookupRespMsg.KEYS] == [b"hA"]
-        assert resps[0][LookupRespMsg.HITS] == [False]
-
-    def test_retry_then_pending_claims_the_key(self):
-        """A key that starts as RETRY and converges to a secondary copy is
-        claimed even though it was already parked as pending."""
-        key = OffloadKey(b"hA")
-        cb = FakeParent(retry={key})
-        session, conn, _ = _make_session()
-        _activate(session, conn)
-
-        _send_lookup(conn, "req-1", [b"hA"])
-        session.poll()
-        _serve(session, cb)
-        assert all(c[0] != "claim_hits" for c in cb.calls)
-
-        # The probe converges: the copy is present, not readable.
-        cb.retry.discard(key)
-        cb.pending.add(key)
-        _serve(session, cb)
-
-        cs_calls = [c for c in cb.calls if c[0] == "claim_hits"]
-        assert [c[1] for c in cs_calls] == [(b"hA",)]
+        assert self._claim_calls(cb) == [(key,), (key,), (key,)]
+        assert transport._transfers == {0: ("peer:8000", [7], [20])}
 
     def test_finish_request_called_per_lookup_msg_not_per_kv_request_id(self):
         """Two LookupMsgs for the same kv_request_id get distinct ctxs
@@ -2305,7 +2567,7 @@ class TestServerLookupHandling:
         synthetic ctx as a failed serve (no parent handle at teardown) so
         the manager can release the TieringManager's state on its next
         serve."""
-        cb = FakeParent(pending={OffloadKey(b"hA")})
+        cb = FakeParent(retry={OffloadKey(b"hA")})
         session, conn, _ = _make_session()
         _activate(session, conn)
 
@@ -2326,7 +2588,7 @@ class TestServerLookupHandling:
         """`ServerRole.finish(kv_request_id)` drops every parked batch
         whose kv_request_id matches and queues its ctx for the next
         serve's on_request_finished."""
-        cb = FakeParent(pending={OffloadKey(b"hA"), OffloadKey(b"hB")})
+        cb = FakeParent(retry={OffloadKey(b"hA"), OffloadKey(b"hB")})
         session, conn, _ = _make_session()
         _activate(session, conn)
 
@@ -2357,7 +2619,7 @@ class TestServerLookupHandling:
         """A peer FetchMsg terminates the lookup phase for its id: parked
         lookups with matching kv_request_id are dropped and their
         ctx queued for on_request_finished; other kv_request_ids untouched."""
-        cb = FakeParent(pending={OffloadKey(b"hA"), OffloadKey(b"hB")})
+        cb = FakeParent(retry={OffloadKey(b"hA"), OffloadKey(b"hB")})
         session, conn, _ = _make_session()
         _activate(session, conn)
 
@@ -2394,48 +2656,6 @@ class TestServerLookupHandling:
         finish_calls = [c for c in cb.calls if c[0] == "on_request_finished"]
         assert len(finish_calls) == 1
         assert ":req-1:" in finish_calls[0][1]
-
-    def test_lookup_then_fetch_round_trip_emits_store_result(self):
-        """End-to-end: lookup pins primary slots → fetch matches them →
-        NIXL transfer completes → StoreResult surfaces with the
-        claim_hits's job_id (the engine releases the pin)."""
-        cb = FakeParent(stored={OffloadKey(b"hA"): 7, OffloadKey(b"hB"): 8})
-        session, conn, transport = _make_session()
-        _activate(session, conn)
-
-        _send_lookup(conn, "req-1", [b"hA", b"hB"])
-        session.poll()
-        _serve(session, cb)
-        cs = next(c for c in cb.calls if c[0] == "claim_hits")
-        # FakeParent issues monotonic job_ids starting at 1000.
-        expected_job_id = 1000
-
-        # Consumer issues FetchMsg on the resolved hits.
-        conn.enqueue(
-            {
-                TYPE_KEY: FetchMsg.TYPE,
-                FetchMsg.ROUND_SEQ: 0,
-                FetchMsg.KV_REQUEST_ID: "req-1",
-                FetchMsg.KEYS: [b"hA", b"hB"],
-                FetchMsg.BLOCK_INDEXES: [20, 21],
-            }
-        )
-        session.poll()
-
-        # NIXL write_blocks called with our pinned local block_ids.
-        assert len(transport._transfers) == 1
-        _, (_peer, local, remote) = next(iter(transport._transfers.items()))
-        assert local == [7, 8]
-        assert remote == [20, 21]
-
-        # Drive the transport completion.
-        transport._poll_done.append(0)
-        result = session.poll()
-
-        store_results = [s for s in result.stores if s.success]
-        assert any(s.job_id == expected_job_id for s in store_results)
-        # Sanity: kv mention in synthetic ctx.
-        assert cs[2].startswith("p2p:")
 
 
 # ---------------------------------------------------------------------------
@@ -3058,6 +3278,89 @@ class TestServerFlows:
         assert not any(m[TYPE_KEY] == TransferDoneMsg.TYPE for m in conn._sent)
         assert session.poll().stores == []
 
+    def _start_partial_abort(
+        self,
+        monkeypatch,
+        *,
+        retry_interval: float = 0.0,
+        add_unwritten: bool = False,
+    ):
+        """Set up an aborted round with tid1 stopped and tid2 still inflight."""
+        monkeypatch.setattr(server_mod, "_CANCEL_RETRY_INTERVAL_S", retry_interval)
+        session, conn, transport = _make_session()
+        _activate(session, conn)
+        _fetch(conn, "req-1", [OffloadKey(b"k1"), OffloadKey(b"k2")], [0, 1])
+        session.poll()
+        if add_unwritten:
+            session.add_stored_blocks("req-1", [OffloadKey(b"k3")], [9], job_id=10)
+        session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [10], job_id=11)
+        session.add_stored_blocks("req-1", [OffloadKey(b"k2")], [11], job_id=12)
+        tid1, tid2 = list(session._server._inflight)
+        transport._cancel_still_inflight.add(tid2)
+        conn.enqueue(
+            {
+                TYPE_KEY: AbortFetchMsg.TYPE,
+                AbortFetchMsg.KV_REQUEST_ID: "req-1",
+                AbortFetchMsg.ROUND_SEQ: 0,
+            }
+        )
+        return session, conn, transport, tid1, tid2
+
+    def test_abort_releases_pins_for_stopped_transfers_while_others_drain(
+        self, monkeypatch
+    ):
+        """Wait-cancel settles stopped transfers immediately while others drain."""
+        session, conn, transport, tid1, tid2 = self._start_partial_abort(
+            monkeypatch, add_unwritten=True
+        )
+        assert session.poll().stores == [
+            StoreResult(job_id=10, success=False),
+            StoreResult(job_id=11, success=False),
+        ]
+        assert {10, 11}.isdisjoint(session._server._store_jobs)
+        assert 12 in session._server._store_jobs
+        assert tid1 not in session._server._inflight
+        assert tid2 in session._server._inflight
+        assert not any(m[TYPE_KEY] == AbortAckMsg.TYPE for m in conn._sent)
+
+        transport._cancel_still_inflight.clear()
+        assert session.poll().stores == [StoreResult(job_id=12, success=False)]
+        assert 12 not in session._server._store_jobs
+        assert sum(m[TYPE_KEY] == AbortAckMsg.TYPE for m in conn._sent) == 1
+        assert not any(m[TYPE_KEY] == TransferDoneMsg.TYPE for m in conn._sent)
+        assert session.poll().stores == []
+
+    def test_abort_partial_stop_then_late_poll_completion_settles_remaining_job(
+        self, monkeypatch
+    ):
+        """Late transport.poll() completion settles only the remaining job."""
+        session, conn, transport, _, tid2 = self._start_partial_abort(
+            monkeypatch, retry_interval=1.0
+        )
+        assert session.poll().stores == [StoreResult(job_id=11, success=False)]
+        assert session.poll().stores == []
+        assert not any(m[TYPE_KEY] == AbortAckMsg.TYPE for m in conn._sent)
+
+        transport._poll_done.append(tid2)
+        assert session.poll().stores == [StoreResult(job_id=12, success=False)]
+        assert 12 not in session._server._store_jobs
+        assert sum(m[TYPE_KEY] == AbortAckMsg.TYPE for m in conn._sent) == 1
+        assert not any(m[TYPE_KEY] == TransferDoneMsg.TYPE for m in conn._sent)
+        assert session.poll().stores == []
+
+    def test_abort_partial_stop_then_close_retains_only_remaining_transfer(
+        self, monkeypatch
+    ):
+        """close() retains only the still-inflight transfer after partial stop."""
+        session, _, _, _, tid2 = self._start_partial_abort(
+            monkeypatch, retry_interval=1.0
+        )
+        assert session.poll().stores == [StoreResult(job_id=11, success=False)]
+
+        close_result = session.close()
+        assert close_result.retained == {tid2: frozenset({12})}
+        assert close_result.stores == []
+
     @pytest.mark.parametrize("success", [True, False])
     def test_abort_acks_after_late_terminal_without_transfer_done(
         self, success, monkeypatch
@@ -3087,35 +3390,29 @@ class TestServerFlows:
         assert session.poll().stores == []
         assert sum(m[TYPE_KEY] == AbortAckMsg.TYPE for m in conn._sent) == 1
 
-    def test_fetch_after_symmetric_supply_timed_out_reads_nothing(self):
-        """A lookup pin whose store job timed out has been reported failed,
-        so the engine unpinned the primary slot. A late FetchMsg must not
-        read that slot: the round fails fast instead."""
-        parent = FakeParent(stored={OffloadKey(b"hA"): 7})
+    def test_duplicate_fetch_keys_disconnect_peer(self):
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        _send_lookup(conn, "req-1", [b"hA"])
+        session.poll()
+        _serve(session, FakeParent(stored={OffloadKey(b"hA"): 7}))
+        _fetch(conn, "req-1", [b"hA", b"hA"], [20, 21])
+        session.poll()
+        assert not session.alive
+        assert any(m[TYPE_KEY] == DisconnectMsg.TYPE for m in conn._sent)
+
+    def test_fetch_cannot_claim_a_key_outside_the_lookup(self):
+        parent = FakeParent(stored={OffloadKey(b"hA"): 7, OffloadKey(b"hB"): 8})
         session, conn, transport = _make_session()
         _activate(session, conn)
         _send_lookup(conn, "req-1", [b"hA"])
         session.poll()
         _serve(session, parent)
-        (job_id,) = session._server._store_jobs
-
-        session._server._store_jobs[job_id] = time.monotonic() - 60.0
-        assert StoreResult(job_id=job_id, success=False) in session.poll().stores
-
-        conn.enqueue(
-            {
-                TYPE_KEY: FetchMsg.TYPE,
-                FetchMsg.ROUND_SEQ: 0,
-                FetchMsg.KV_REQUEST_ID: "req-1",
-                FetchMsg.KEYS: [b"hA"],
-                FetchMsg.BLOCK_INDEXES: [20],
-            }
-        )
+        _fetch(conn, "req-1", [b"hB"], [20])
         session.poll()
-
-        assert transport._transfers == {}
-        dones = [m for m in conn._sent if m[TYPE_KEY] == TransferDoneMsg.TYPE]
-        assert dones and dones[-1][TransferDoneMsg.SUCCESS] is False
+        _serve(session, parent)
+        assert not transport._transfers
+        assert conn._sent[-1][TransferDoneMsg.SUCCESS] is False
 
 
 # ---------------------------------------------------------------------------
@@ -3664,6 +3961,7 @@ class TestPendingSession:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=None,
         )
         session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [0], job_id=1)
@@ -3684,6 +3982,7 @@ class TestPendingSession:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=None,
         )
         conn = FakeConnection(peer_id="peer:8000")
@@ -3706,6 +4005,7 @@ class TestPendingSession:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=None,
         )
         session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [0], job_id=1)
@@ -3713,7 +4013,10 @@ class TestPendingSession:
         result = session.close()
         assert result.failed_jobs == []
         assert result.failed_req_ids == []
-        assert set(result.failed_stores) == {1, 2}
+        assert result.stores == [
+            StoreResult(job_id=1, success=False),
+            StoreResult(job_id=2, success=False),
+        ]
         assert result.failed_serves == []
 
 
@@ -3836,7 +4139,9 @@ class TestDisconnect:
         session, conn, _ = _make_session()
         _activate(session, conn)
         session.request_blocks(7, "req-7", [OffloadKey(b"old")], [0])
-        session._client.on_transfer_done("req-7", success=False, round_seq=0)
+        session._client.on_transfer_done(
+            "req-7", success=False, round_seq=0, successful_prefix_len=0
+        )
         session.finish_request("req-7")
         session.request_blocks(8, "req-7", [OffloadKey(b"new")], [1])
         loads = session.poll().loads
@@ -3935,7 +4240,7 @@ class TestDisconnect:
         result = session.close()
         assert set(result.failed_jobs) == {1, 2}
         assert set(result.failed_req_ids) == {"req-1", "req-2"}
-        assert set(result.failed_stores) == {10}
+        assert result.stores == [StoreResult(job_id=10, success=False)]
         assert result.failed_serves == []
 
     def test_close_retains_running_transfer(self):
@@ -3959,7 +4264,7 @@ class TestDisconnect:
         assert data._cancel_calls == [([tid], "wait")]
         assert tid in data._transfers
         assert result.retained == {tid: frozenset({1})}
-        assert result.failed_stores == [2]
+        assert result.stores == [StoreResult(job_id=2, success=False)]
 
     def test_close_releases_stopped_transfer(self):
         """A transfer that has already stopped is released, not retained."""
@@ -3973,7 +4278,83 @@ class TestDisconnect:
 
         assert data._transfers == {}
         assert result.retained == {}
-        assert result.failed_stores == [1]
+        assert result.stores == [StoreResult(job_id=1, success=False)]
+
+    def test_close_flushes_pending_store_results(self):
+        """close() must return uncollected entries in `_pending_store_results`."""
+        session, conn, transport = _make_session()
+        _activate(session, conn)
+        transport._peer_faults["peer:8000"] = "NIXL_ERR_REMOTE_DISCONNECT"
+        _fetch(conn, "req-1", [b"k1"], [5])
+        session.poll()
+        # peer_fault already faulted the session; replaying a store finalizes
+        # it into _pending_store_results instead of keeping it in _store_jobs.
+        session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [0], job_id=7)
+
+        result = session.close()
+
+        assert result.stores == [StoreResult(job_id=7, success=False)]
+
+    def test_close_preserves_pending_store_success(self):
+        """close() must preserve success=True for uncollected results."""
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [0], job_id=1)
+        # Terminal empty fetch outside collect_results() finalizes job 1 into
+        # _pending_store_results with success=True before the next poll drains it.
+        session._server.on_fetch("req-1", [], [])
+        session.add_stored_blocks("req-2", [OffloadKey(b"k2")], [1], job_id=2)
+
+        result = session.close()
+
+        assert result.stores == [
+            StoreResult(job_id=1, success=True),
+            StoreResult(job_id=2, success=False),
+        ]
+
+    def test_poll_without_conn_drains_pending_store_results(self):
+        """P2PSession.poll() with _conn is None must still drain queued results."""
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [0], job_id=1)
+        session._server.on_fetch("req-1", [], [])
+        # Simulate transport/conn already dropped before close() while a
+        # deferred StoreResult sits in _pending_store_results.
+        session._conn = None
+
+        poll_result = session.poll()
+
+        assert poll_result.stores == [StoreResult(job_id=1, success=True)]
+        assert session._server._pending_store_results == []
+
+    def test_drain_pending_aborts_returns_pending_store_results(self):
+        """drain_pending_aborts() must return StoreResults finalized during drain."""
+        session, conn, transport = _make_session()
+        _activate(session, conn)
+        session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [0], job_id=1)
+        _fetch(conn, "req-1", [b"k1"], [5])
+        session.poll()
+        (tid,) = transport._transfers
+        transport._cancel_still_inflight.add(tid)
+
+        conn.enqueue(
+            {
+                TYPE_KEY: AbortFetchMsg.TYPE,
+                AbortFetchMsg.ROUND_SEQ: 0,
+                AbortFetchMsg.KV_REQUEST_ID: "req-1",
+            }
+        )
+        session.poll()
+
+        transport._cancel_still_inflight.discard(tid)
+        rnd = _srv_outbound(session, "req-1")
+        assert rnd is not None
+        rnd.last_cancel_at = None
+
+        stores = session._server.drain_pending_aborts()
+
+        assert stores == [StoreResult(job_id=1, success=False)]
+        assert session._server.drain_pending_aborts() == []
 
     def test_send_failure_marks_connection_dead(self):
         """A raising send must mark the connection dead, not silently drop
@@ -4128,6 +4509,44 @@ class TestDispatchErrorHandling:
         assert session.poll().loads == []
         assert not session.alive
         assert session.close().failed_jobs == [7]
+
+    @pytest.mark.parametrize(
+        ("success", "length"),
+        [(True, 1), (True, 0), (False, -1), (False, 2), (False, 3)],
+    )
+    def test_invalid_fetch_prefix_fails_the_load(self, success, length):
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        session.request_blocks(7, "req-7", [OffloadKey(b"a"), OffloadKey(b"b")], [0, 1])
+        conn.enqueue(
+            {
+                TYPE_KEY: TransferDoneMsg.TYPE,
+                TransferDoneMsg.KV_REQUEST_ID: "req-7",
+                TransferDoneMsg.ROUND_SEQ: 0,
+                TransferDoneMsg.SUCCESS: success,
+                TransferDoneMsg.SUCCESSFUL_PREFIX_LEN: length,
+            }
+        )
+        assert session.poll().loads == []
+        assert not session.alive
+        assert session.close().failed_jobs == [7]
+
+    def test_zero_fetch_prefix_is_a_full_failure(self):
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        session.request_blocks(7, "req-7", [OffloadKey(b"a"), OffloadKey(b"b")], [0, 1])
+        conn.enqueue(
+            {
+                TYPE_KEY: TransferDoneMsg.TYPE,
+                TransferDoneMsg.KV_REQUEST_ID: "req-7",
+                TransferDoneMsg.ROUND_SEQ: 0,
+                TransferDoneMsg.SUCCESS: False,
+                TransferDoneMsg.SUCCESSFUL_PREFIX_LEN: 0,
+            }
+        )
+        (load,) = session.poll().loads
+        assert (load.job_id, load.success, load.successful_keys) == (7, False, None)
+        assert session.alive
 
     def test_internal_error_does_not_disconnect_once(self, monkeypatch):
         """A non-ValueError raised by a handler is treated as an internal
@@ -4389,6 +4808,12 @@ class TestConnectMsgValidation:
         with pytest.raises(ValueError, match="hash_seed"):
             ConnectMsg.validate(msg)
 
+    def test_reference_hash_wrong_type(self):
+        msg = self._valid_msg()
+        msg[ConnectMsg.REFERENCE_HASH] = "not bytes"
+        with pytest.raises(ValueError, match="reference_hash"):
+            ConnectMsg.validate(msg)
+
 
 class TestFetchMsgValidation:
     def _valid_msg(self) -> dict:
@@ -4460,6 +4885,7 @@ class TestHandshakeDeadline:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=conn,
         )
 
@@ -4471,6 +4897,7 @@ class TestHandshakeDeadline:
 
         session.poll()
         assert not session.alive
+        assert conn._sent[-1][TYPE_KEY] == DisconnectMsg.TYPE
 
     def test_no_timeout_when_ready(self, monkeypatch):
         monkeypatch.setenv("VLLM_P2P_HANDSHAKE_TIMEOUT_S", "1")
@@ -4486,6 +4913,7 @@ class TestHandshakeDeadline:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=conn,
         )
 
@@ -4526,6 +4954,7 @@ class TestHandshakeDeadline:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=conn,
         )
         session._connected_at = time.monotonic() - 5
@@ -4555,6 +4984,7 @@ class TestHandshakeDeadline:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_reference_hash=_DEFAULT_REFERENCE_HASH,
             conn=conn,
         )
         before = session._last_activity_at
@@ -4580,11 +5010,13 @@ class TestHandshakeDeadline:
 # ---------------------------------------------------------------------------
 
 
-def _fetch(conn: FakeConnection, kv_request_id: str, keys, idxs) -> None:
+def _fetch(
+    conn: FakeConnection, kv_request_id: str, keys, idxs, round_seq: int = 0
+) -> None:
     conn.enqueue(
         {
             TYPE_KEY: FetchMsg.TYPE,
-            FetchMsg.ROUND_SEQ: 0,
+            FetchMsg.ROUND_SEQ: round_seq,
             FetchMsg.KV_REQUEST_ID: kv_request_id,
             FetchMsg.KEYS: keys,
             FetchMsg.BLOCK_INDEXES: idxs,
@@ -4701,7 +5133,7 @@ class TestPeerFaultEscalation:
 
         result = session.close()
         assert result.retained == {tid: frozenset({1})}
-        assert 1 not in result.failed_stores
+        assert 1 not in {sr.job_id for sr in result.stores}
         assert tid in transport._transfers
         assert all(mode == "wait" for _, mode in transport._cancel_calls)
 
@@ -4819,9 +5251,10 @@ def test_drain_rejects_unfetched_lookup_round_without_timeout():
         }
     )
     session.poll()
+    _serve(session, parent)
     (tid,) = transport._transfers
     transport._poll_done.append(tid)
-    assert session.poll().stores == [StoreResult(1001, True)]
+    assert session.poll().stores == [StoreResult(1000, True)]
     assert conn._sent[-1][TransferDoneMsg.SUCCESS] is True
 
 

@@ -21,6 +21,8 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
+    LinearBase,
     QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
@@ -145,6 +147,46 @@ def _get_dflash_fc_input_size(vllm_config: VllmConfig) -> int:
         getattr(config, "target_hidden_size", None) or config.hidden_size
     )
     return target_hidden_size * num_features_to_use
+
+
+def dflash_context_fc(
+    input_size: int,
+    output_size: int,
+    quant_config: QuantizationConfig | None,
+    prefix: str,
+    params_dtype: torch.dtype | None = None,
+) -> LinearBase:
+    """The context projection `fc` (concatenated target aux states -> draft
+    hidden). Every TP rank holds the same rows, so on ROCm with TP > 1 an
+    unquantized fc is column-parallel: each rank loads and computes its slice of
+    the output features, which are all-gathered. A quantized fc stays
+    replicated, as its weight blocks need not align with the TP slices."""
+    tp_size = get_tensor_model_parallel_world_size()
+    if (
+        current_platform.is_rocm()
+        and quant_config is None
+        and tp_size > 1
+        and output_size % tp_size == 0
+    ):
+        return ColumnParallelLinear(
+            input_size,
+            output_size,
+            bias=False,
+            gather_output=True,
+            params_dtype=params_dtype,
+            quant_config=quant_config,
+            prefix=prefix,
+            return_bias=False,
+        )
+    return ReplicatedLinear(
+        input_size,
+        output_size,
+        bias=False,
+        params_dtype=params_dtype,
+        quant_config=quant_config,
+        prefix=prefix,
+        return_bias=False,
+    )
 
 
 def _resolve_layer_attention(
@@ -294,11 +336,12 @@ class DFlashQwen3Attention(nn.Module):
         prefix: str = "",
         attn_type: str = AttentionType.DECODER,
         query_pre_quantized: bool = False,
+        disable_tp: bool = False,
     ) -> None:
         super().__init__()
         self.layer_name = prefix
         self.hidden_size = hidden_size
-        tp_size = get_tensor_model_parallel_world_size()
+        tp_size = 1 if disable_tp else get_tensor_model_parallel_world_size()
         self.total_num_heads = num_heads
         assert self.total_num_heads % tp_size == 0
         self.num_heads = self.total_num_heads // tp_size
@@ -322,6 +365,7 @@ class DFlashQwen3Attention(nn.Module):
             bias=attention_bias,
             quant_config=quant_config,
             prefix=f"{prefix}.qkv_proj",
+            disable_tp=disable_tp,
         )
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
@@ -329,6 +373,7 @@ class DFlashQwen3Attention(nn.Module):
             bias=attention_bias,  # DFlash has o_proj bias when using attention bias
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
+            disable_tp=disable_tp,
         )
 
         self.rotary_emb = get_rope(
@@ -479,6 +524,8 @@ class DFlashQwen3DecoderLayer(nn.Module):
         # acceptance collapses and nothing errors -- so a checkpoint that was
         # distilled the other way has to say so here.
         is_neox_style = getattr(config, "is_neox_style", True)
+        # draft_tensor_parallel_size=1 under a TP target: replicate the layer.
+        disable_tp = vllm_config.parallel_config.tensor_parallel_size == 1
 
         self.self_attn = DFlashQwen3Attention(
             hidden_size=self.hidden_size,
@@ -498,6 +545,7 @@ class DFlashQwen3DecoderLayer(nn.Module):
             rope_parameters=config.rope_parameters,
             prefix=f"{prefix}.self_attn",
             attn_type=attn_type,
+            disable_tp=disable_tp,
         )
         self.mlp = Qwen3MLP(
             hidden_size=self.hidden_size,
@@ -505,6 +553,7 @@ class DFlashQwen3DecoderLayer(nn.Module):
             hidden_act=config.hidden_act,
             quant_config=quant_config,
             prefix=f"{prefix}.mlp",
+            disable_tp=disable_tp,
         )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
@@ -635,16 +684,12 @@ class DFlashQwen3Model(nn.Module):
             ]
         )
         if self.use_aux_hidden_state:
-            self.fc = ReplicatedLinear(
-                input_size=_get_dflash_fc_input_size(
-                    vllm_config,
-                ),
-                output_size=self.config.hidden_size,
-                bias=False,
+            self.fc = dflash_context_fc(
+                _get_dflash_fc_input_size(vllm_config),
+                self.config.hidden_size,
+                self.quant_config,
+                maybe_prefix(prefix, "fc"),
                 params_dtype=vllm_config.model_config.dtype,
-                quant_config=self.quant_config,
-                prefix=maybe_prefix(prefix, "fc"),
-                return_bias=False,
             )
         self.hidden_norm = RMSNorm(
             self.config.hidden_size,

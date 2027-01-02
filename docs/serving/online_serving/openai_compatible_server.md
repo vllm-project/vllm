@@ -92,6 +92,9 @@ To call the server, in your preferred text editor, create a script that uses an 
 
     To disable this behavior, please pass `--generation-config vllm` when launching the server.
 
+!!! note
+    To limit the output of requests that do not set `max_tokens`, pass `--override-generation-config '{"default_max_new_tokens": N}'`. To cap every request, use `max_new_tokens` instead, or set both. The Completions API always defaults to 16.
+
 ## Extra Parameters
 
 vLLM supports a set of parameters that are not part of the OpenAI API.
@@ -139,11 +142,11 @@ The `X-Request-Id` HTTP request header can be enabled with
     print(completion._request_id)
     ```
 
-The Completions, Chat Completions, and Responses APIs also support the
-`X-Vllm-Priority` request header. Its value must be an integer and overrides
-the `priority` value in the JSON request body. The header and the body
-`priority` share the range `[-2**31, 2**31 - 1]`, and a header value or body
-`priority` outside it is rejected.
+The Completions, Chat Completions, Responses, Transcriptions, and Translations
+APIs also support the `X-Vllm-Priority` request header. Its value must be an
+integer and overrides the `priority` value in the request body. The header and
+the body `priority` share the range `[-2**31, 2**31 - 1]`, and a header value or
+body `priority` outside it is rejected.
 Non-zero priorities require the server to use priority scheduling.
 
 ```python
