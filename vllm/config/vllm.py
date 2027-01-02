@@ -308,11 +308,35 @@ def enable_rope_kvcache_fusion(cfg: "VllmConfig") -> bool:
 
 
 def enable_rope_kvcache_mla_fusion(cfg: "VllmConfig") -> bool:
-    """Enable if use_inductor_graph_partition is enabled."""
-    return (
-        cfg.compilation_config.use_inductor_graph_partition
-        or not cfg.compilation_config.splitting_ops_contain_kv_cache_update()
-    )
+    """Enable when inductor graph partition is on, kv-cache update is not split,
+    or LayerName hoisting allows keeping unified_mla_kv_cache_update in-graph."""
+    if not current_platform.is_cuda_alike():
+        return False
+    if (
+        cfg.parallel_config is not None
+        and cfg.parallel_config.prefill_context_parallel_size > 1
+    ):
+        return False
+    if (
+        cfg.attention_config is not None
+        and cfg.attention_config.hisparse_config is not None
+    ):
+        return False
+    comp = cfg.compilation_config
+    if (
+        comp.use_inductor_graph_partition
+        or not comp.splitting_ops_contain_kv_cache_update()
+    ):
+        return True
+    if (
+        comp.splitting_ops is None
+        and cfg.model_config is not None
+        and cfg.model_config.use_mla
+    ):
+        from vllm.utils import torch_utils
+
+        return bool(torch_utils._USE_LAYERNAME)
+    return False
 
 
 def enable_norm_pad_fusion(cfg: "VllmConfig") -> bool:

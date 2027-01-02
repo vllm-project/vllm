@@ -1754,3 +1754,79 @@ def test_batch_invariant_pins_inductor_kernel_configs(
     assert config.inductor_compile_config.get("batch_invariant") is batch_invariant
     assert config.inductor_compile_config["combo_kernels"] is True
     assert config.inductor_compile_config["benchmark_combo_kernel"] is benchmark_combo
+
+
+@pytest.mark.parametrize(
+    (
+        "use_mla",
+        "layername",
+        "cuda_alike",
+        "pcp_size",
+        "hisparse",
+        "preset_flag",
+        "expect_enabled",
+        "expect_mla_split",
+    ),
+    [
+        (True, True, True, 1, False, None, True, False),
+        (False, True, True, 1, False, None, False, True),
+        (True, False, True, 1, False, None, False, True),
+        (True, True, False, 1, False, None, False, True),
+        (True, True, True, 2, False, None, False, True),
+        (True, True, True, 1, True, None, False, True),
+        (None, True, True, 1, False, None, False, True),
+        (True, False, True, 1, False, True, False, True),
+        (True, True, True, 1, False, True, True, False),
+    ],
+)
+def test_mla_rope_kvcache_fusion_o2_splitting(
+    monkeypatch,
+    use_mla,
+    layername,
+    cuda_alike,
+    pcp_size,
+    hisparse,
+    preset_flag,
+    expect_enabled,
+    expect_mla_split,
+):
+    from types import SimpleNamespace
+
+    from vllm.config.vllm import enable_rope_kvcache_mla_fusion
+
+    monkeypatch.setattr("vllm.utils.torch_utils._USE_LAYERNAME", layername)
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: cuda_alike)
+
+    vllm_config = VllmConfig()
+    vllm_config.parallel_config.prefill_context_parallel_size = pcp_size
+    vllm_config.attention_config.hisparse_config = (
+        SimpleNamespace() if hisparse else None
+    )
+    comp = vllm_config.compilation_config
+    comp.mode = CompilationMode.VLLM_COMPILE
+    comp.use_inductor_graph_partition = False
+    comp.splitting_ops = None
+    comp.pass_config.fuse_attn_quant = False
+    comp.pass_config.fuse_rope_kvcache_cat_mla = None
+    comp.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    vllm_config.model_config = (
+        None if use_mla is None else SimpleNamespace(use_mla=use_mla)
+    )
+
+    if preset_flag is None:
+        vllm_config._set_config_default(
+            comp.pass_config,
+            "fuse_rope_kvcache_cat_mla",
+            enable_rope_kvcache_mla_fusion,
+        )
+    else:
+        comp.pass_config.fuse_rope_kvcache_cat_mla = preset_flag
+
+    comp.set_splitting_ops_for_v1("allgather_reducescatter")
+
+    assert comp.pass_config.fuse_rope_kvcache_cat_mla is expect_enabled
+    assert comp.splitting_ops is not None
+    assert ("vllm::unified_mla_kv_cache_update" in comp.splitting_ops) is (
+        expect_mla_split
+    )
+    assert "vllm::unified_kv_cache_update" in comp.splitting_ops
