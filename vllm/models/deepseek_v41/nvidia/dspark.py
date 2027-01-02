@@ -56,6 +56,7 @@ from vllm.models.deepseek_v4.common.spec_decode import (
     context_wkv_quant_config,
     duplicate_context_wkv_weights,
 )
+from vllm.platforms import current_platform
 
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
 from .model import (
@@ -184,6 +185,9 @@ class DSparkDeepseekV4Model(nn.Module):
             )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        repl = getattr(self.embed_tokens, "_ampere_replicated_embedding", None)
+        if repl is not None and repl.accepts(input_ids):
+            return repl.lookup(input_ids)
         return self.embed_tokens(input_ids)
 
     def combine_hidden_states(self, aux_hidden_states: torch.Tensor) -> torch.Tensor:
@@ -234,8 +238,17 @@ class DSparkDeepseekV4Model(nn.Module):
         inputs_embeds: torch.Tensor | None = None,
         decode_step: "DecodeStep | None" = None,
     ) -> torch.Tensor:
+        repl = (
+            getattr(self.embed_tokens, "_ampere_replicated_embedding", None)
+            if inputs_embeds is None and not self.use_sequence_parallel
+            else None
+        )
+        replicated_streams: torch.Tensor | None = None
         if inputs_embeds is None:
-            inputs_embeds = self.embed_input_ids(input_ids)
+            if repl is not None and repl.accepts(input_ids):
+                inputs_embeds, replicated_streams = repl(input_ids)
+            else:
+                inputs_embeds = self.embed_input_ids(input_ids)
         full_num_tokens = positions.shape[0]
         if self.use_sequence_parallel:
             if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
@@ -255,7 +268,11 @@ class DSparkDeepseekV4Model(nn.Module):
                 else None,
             )
         # Expand to hc_mult copies for hyper-connections ([T, H] -> [T, hc, H]).
-        hidden_states = inputs_embeds.unsqueeze(-2).repeat(1, self.hc_mult, 1)
+        hidden_states = (
+            replicated_streams
+            if replicated_streams is not None
+            else inputs_embeds.unsqueeze(-2).repeat(1, self.hc_mult, 1)
+        )
         if decode_step is not None:
             hidden_states = decode_step.run(hidden_states, positions, input_ids)
             assert isinstance(hidden_states, torch.Tensor)
@@ -355,11 +372,23 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         # specialized decode, replaces the speculator's loop when it would
         # sample a full draft-logits cache with plain Gumbel noise.
         spec_config = vllm_config.speculative_config
-        extra = vllm_config.additional_config
+        extra = (
+            vllm_config.additional_config
+            if isinstance(vllm_config.additional_config, dict)
+            else {}
+        )
+        enable_ampere_sharded_markov = bool(
+            current_platform.is_device_capability(80)
+            and not specialized_decode_requested
+            and not vllm_config.model_config.enable_sleep_mode
+            and vllm_config.weight_transfer_config is None
+            and extra.get("dspark_sharded_markov", True)
+        )
         if (
             (
                 specialized_decode_requested
-                or (isinstance(extra, dict) and extra.get("dspark_fused_markov", False))
+                or enable_ampere_sharded_markov
+                or extra.get("dspark_fused_markov", False)
             )
             and spec_config.draft_sample_method == "probabilistic"
             # Under adaptive verification, validated for the specialized decode only.
@@ -378,12 +407,27 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
                 self.config.dspark_markov_rank,
                 self.draft_model_config.dtype,
             )
-            # The sharded chain's settings, for build_specialized_decode.
+            # The sharded chain's settings, for build_specialized_decode (SM100)
+            # and process_weights_after_loading (SM80).
             self.markov_cache_dtype = vllm_config.model_config.head_dtype
             self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
             self.num_speculative_steps = spec_config.num_speculative_tokens
+            self._enable_ampere_sharded_markov = enable_ampere_sharded_markov
 
         self.set_moe_parameters()
+
+    def process_weights_after_loading(self) -> None:
+        """Install vocabulary-sharded Markov sampling on SM80 once Markov head
+        weights are loaded (and before CUDA graph capture). Collective over TP."""
+        fused = getattr(self, "sample_sequential", None)
+        if getattr(self, "_enable_ampere_sharded_markov", False) and isinstance(
+            fused, FusedMarkovSampler
+        ):
+            from .specialized_decode.sampling.sharded_markov import (
+                build_sharded_markov_sampling,
+            )
+
+            self.sample_sequential = build_sharded_markov_sampling(self, fused)
 
     def set_moe_parameters(self) -> None:
         collect_moe_layers(

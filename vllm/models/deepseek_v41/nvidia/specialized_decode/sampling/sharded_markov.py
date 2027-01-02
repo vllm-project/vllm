@@ -164,8 +164,8 @@ def unsupported_reason(
     depends on configuration only, so every rank reaches the same answer."""
     if world not in (1, 2, 4, MAX_RANKS):
         return f"a tensor-parallel size of {world}"
-    if torch.cuda.get_device_capability(embed_weight.device) < (10, 0):
-        return "a GPU older than SM100"
+    if torch.cuda.get_device_capability(embed_weight.device) < (8, 0):
+        return "a GPU older than SM80"
     if not 1 <= num_steps <= MAX_STEPS:
         return f"{num_steps} draft positions"
     if vocab_size > MAX_VOCAB or vocab_size % (16 * world) != 0:
