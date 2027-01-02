@@ -1136,7 +1136,7 @@ def test_start_load_kv_skips_liveness_for_unconnected_engine(
 class TestPushWriterNotifs:
     @staticmethod
     def _step(w):
-        # Leases are reaped in start_load_kv(), before this step's results.
+        # Leases are reaped in get_transfer_results(), after the notifications.
         w._cleanup_remote_engines()
         return w.get_transfer_results()
 
