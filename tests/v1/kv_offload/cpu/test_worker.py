@@ -212,9 +212,60 @@ def test_torch_stream_times_transfers_only_when_enabled(
     )
     stream = TorchCopyEngine(config, device_to_cpu=True).new_stream()
 
-    assert created == [{"enable_timing": enable_timing}] * 2
+    assert created == [
+        {"enable_timing": enable_timing},
+        {"enable_timing": enable_timing},
+        {"enable_timing": False},
+    ]
     expected = pytest.approx(0.004) if enable_timing else None
     assert stream.elapsed_seconds() == expected
+
+
+def test_torch_stream_wait_for_compute_reuses_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """wait_for_compute() reuses a persistent non-timing Event instead of
+    calling wait_stream() (which allocates a fresh event per transfer)."""
+    events: list[object] = []
+    recorded: list[tuple[object, object]] = []
+    waited: list[object] = []
+
+    class FakeEvent:
+        def __init__(self, **kwargs) -> None:
+            self.kwargs = kwargs
+            events.append(self)
+
+        def record(self, stream) -> None:
+            recorded.append((self, stream))
+
+    class FakeStream:
+        def wait_event(self, event) -> None:
+            waited.append(event)
+
+        def wait_stream(self, stream) -> None:
+            raise AssertionError("wait_stream allocates a fresh Event per call")
+
+    compute_stream = object()
+    device_module = MagicMock()
+    device_module.Stream.return_value = FakeStream()
+    monkeypatch.setattr(torch, "Event", FakeEvent)
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: compute_stream)
+
+    config = TorchEngineConfig(device_module=device_module, copy_fn=MagicMock())
+    stream = TorchCopyEngine(config, device_to_cpu=False).new_stream()
+    assert len(events) == 3
+
+    stream.wait_for_compute()
+    stream.wait_for_compute()
+
+    # No new events allocated; the same _compute_ready event is recorded twice.
+    assert len(events) == 3
+    compute_event = events[2]
+    assert recorded == [
+        (compute_event, compute_stream),
+        (compute_event, compute_stream),
+    ]
+    assert waited == [compute_event, compute_event]
 
 
 def test_worker_shutdown_stops_setup_and_runs_both_handlers() -> None:
@@ -1598,6 +1649,108 @@ def test_cuda_swap_blocks_batch_routes_large_coalesced_runs_to_dma(
     cuda_module.swap_blocks_batch(addrs, addrs, large_sizes, bytes_per_chunk=4096)
     assert dma_calls == [n]
     assert triton_calls == []
+
+
+def test_cuda_swap_blocks_batch_packs_descriptors_and_reuses_stream_buffer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Packed (3, cap) descriptors from TorchCopyEngine use a single
+    cudaMemcpy2DAsync into a per-stream staging buffer, while separate tensors
+    fall back to a single stacked copy and distinct streams stay isolated."""
+    monkeypatch.setattr("vllm.v1.kv_offload.cpu.engines.torch.PIN_MEMORY", False)
+    monkeypatch.setattr(cuda_module, "_descriptor_buffers", cuda_module.OrderedDict())
+
+    memcpy_calls: list[tuple[int, int, int, int, int, int, int, int]] = []
+    launches: list[tuple[tuple[int, ...], torch.Tensor, int, int, dict]] = []
+
+    def fake_memcpy_2d(dst, dpitch, src, spitch, width, height, kind, stream_ptr):
+        memcpy_calls.append(
+            (
+                dst.value,
+                dpitch,
+                src.value,
+                spitch,
+                width,
+                height,
+                kind,
+                stream_ptr.value,
+            )
+        )
+        return 0
+
+    class FakeStream:
+        def __init__(self, handle: int) -> None:
+            self.device = torch.device("cpu")
+            self.device_index = 0
+            self.cuda_stream = handle
+
+    class FakeKernel:
+        def __getitem__(self, grid):
+            def launch(packed_gpu, stride_meta, n_jobs, **kwargs):
+                launches.append((grid, packed_gpu, stride_meta, n_jobs, kwargs))
+
+            return launch
+
+    active_stream = FakeStream(101)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: active_stream)
+    monkeypatch.setattr(
+        cuda_module, "_get_cuda_memcpy_2d_async", lambda: fake_memcpy_2d
+    )
+    monkeypatch.setattr(cuda_module, "_swap_blocks_kernel", FakeKernel())
+
+    engine = TorchCopyEngine(
+        TorchEngineConfig(device_module=MagicMock(), copy_fn=MagicMock()),
+        device_to_cpu=False,
+    )
+    cap = 64
+    n = 32
+    batch = engine.new_batch(cap)
+    src, dst, sizes = batch.payload
+    src[:n].copy_(torch.arange(100, 100 + n, dtype=torch.int64))
+    dst[:n].copy_(torch.arange(200, 200 + n, dtype=torch.int64))
+    sizes[:n].fill_(4096)
+
+    # 1. Partial packed batch uses single cudaMemcpy2DAsync with cap*8 source pitch.
+    cuda_module.swap_blocks_batch(src[:n], dst[:n], sizes[:n], bytes_per_chunk=4096)
+    assert len(memcpy_calls) == 1
+    dst_ptr, dpitch, src_ptr, spitch, width, height, kind, stream_ptr = memcpy_calls[0]
+    assert (dpitch, src_ptr, spitch, width, height, kind, stream_ptr) == (
+        n * 8,
+        src.data_ptr(),
+        cap * 8,
+        n * 8,
+        3,
+        cuda_module._CUDA_MEMCPY_HOST_TO_DEVICE,
+        101,
+    )
+    assert launches[-1][0] == (cuda_module.NUM_SMS,)
+    assert launches[-1][1].data_ptr() == dst_ptr
+    assert launches[-1][2:4] == (n, n)
+    assert launches[-1][4] == {
+        "BYTES_PER_CHUNK": 4096,
+        "num_warps": cuda_module.NUM_WARPS,
+    }
+
+    # 2. Second call on same stream with n <= cap reuses the exact same device buffer.
+    cuda_module.swap_blocks_batch(src[:n], dst[:n], sizes[:n], bytes_per_chunk=4096)
+    assert memcpy_calls[1][0] == dst_ptr
+
+    # 3. Different stream gets its own isolated staging buffer.
+    active_stream = FakeStream(202)
+    cuda_module.swap_blocks_batch(src[:n], dst[:n], sizes[:n], bytes_per_chunk=4096)
+    assert memcpy_calls[2][0] != dst_ptr
+    assert memcpy_calls[2][7] == 202
+
+    # 4. Separate (unpacked) tensors fall back to a stacked copy.
+    sep_src = src[:n].clone()
+    sep_dst = dst[:n].clone()
+    sep_sizes = sizes[:n].clone()
+    cuda_module.swap_blocks_batch(sep_src, sep_dst, sep_sizes, bytes_per_chunk=4096)
+    assert len(memcpy_calls) == 3
+    staged = launches[-1][1]
+    assert torch.equal(staged[0], sep_src)
+    assert torch.equal(staged[1], sep_dst)
+    assert torch.equal(staged[2], sep_sizes)
 
 
 def test_async_init_load_splits_across_deferred_registrations(
