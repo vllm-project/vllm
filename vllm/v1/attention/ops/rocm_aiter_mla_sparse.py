@@ -13,7 +13,12 @@ import torch.nn.functional as F
 
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import CUDAGraphMode, ParallelGroup, get_current_vllm_config
+from vllm.config import (
+    CUDAGraphMode,
+    ParallelGroup,
+    VllmConfig,
+    get_current_vllm_config,
+)
 from vllm.distributed.parallel_state import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
@@ -1469,6 +1474,19 @@ class Gfx942FlyDslDecodeTopKKernel(
 
 
 _GFX942_FLYDSL_DECODE_TOP_K_KERNEL = Gfx942FlyDslDecodeTopKKernel()
+
+
+def indexer_only_shardq_enabled(vllm_config: VllmConfig) -> bool:
+    """Whether an indexer can score ShardQ token slices for attention that stays
+    head-sharded, which takes `exchange_shardq_topk`'s all-gather (PyNCCL)."""
+    parallel = vllm_config.parallel_config
+    cudagraph_mode = vllm_config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
+    return (
+        parallel.use_attention_pcp
+        and parallel.decode_context_parallel_size == 1
+        and not envs.VLLM_DISABLE_PYNCCL
+        and cudagraph_mode.mixed_mode() != CUDAGraphMode.FULL
+    )
 
 
 def _gathers_shardq_topk(k_cache_prefix: str) -> bool:

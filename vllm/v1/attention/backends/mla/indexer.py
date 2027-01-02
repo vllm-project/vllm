@@ -1068,6 +1068,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         layers = [context.get(name) for name in self.layer_names]
         use_shardq, self.use_q_proj_pcp = get_shardq_settings(layers)
         self.use_shardq = self.dcp_world_size == 1 and use_shardq
+        self.shardq_min_avg_context = max(
+            (getattr(layer, "shardq_min_avg_context", 0) for layer in layers),
+            default=0,
+        )
         # KV compression (DeepseekV4). Default to 1 for no compression.
         self.compress_ratio = 1
         if isinstance(self.kv_cache_spec, MLAAttentionSpec):
@@ -1620,7 +1624,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
         split = (
             build_shardq_split(
-                common_attn_metadata, self.vllm_config, self.use_q_proj_pcp
+                common_attn_metadata,
+                self.vllm_config,
+                self.use_q_proj_pcp,
+                self.shardq_min_avg_context,
             )
             if self.use_shardq
             else None

@@ -33,10 +33,15 @@ from vllm.utils.torch_utils import aux_stream
 from vllm.v1.attention.backends.mla.index_group import (
     SparseMLAIndexGroupBuilder,
 )
+from vllm.v1.attention.ops.rocm_aiter_mla_sparse import indexer_only_shardq_enabled
 
 
 class _MistralMLA(MLAAttention):
     supports_pcp_dcp: ClassVar[bool] = True
+
+
+# Below this mean context the top-k exchange costs more than the split saves.
+_INDEXER_SHARDQ_MIN_AVG_CONTEXT = 13312
 
 
 class MistralMLAAttention(nn.Module):
@@ -170,6 +175,15 @@ class MistralMLAAttention(nn.Module):
             sliding_window=sliding_window,
             shardq_eligible=not non_causal,
         )
+        if (
+            self.indexer is not None
+            and not self.attn.use_shardq
+            and indexer_only_shardq_enabled(vllm_config)
+        ):
+            # Attention stays head-sharded: only the indexer takes the ShardQ split.
+            k_cache = self.indexer.k_cache
+            k_cache.use_shardq = k_cache.gather_shardq_topk = True
+            k_cache.shardq_min_avg_context = _INDEXER_SHARDQ_MIN_AVG_CONTEXT
 
     def _project_qkv(
         self,
