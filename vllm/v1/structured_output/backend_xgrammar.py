@@ -313,6 +313,60 @@ class XgrammarGrammar(StructuredOutputGrammar):
         self.num_processed_tokens = 0
         self._is_terminated = False
 
+    def supports_jump_forward(self) -> bool:
+        return hasattr(self.matcher, "find_jump_forward_tokens") or (
+            hasattr(self.matcher, "find_jump_forward_string")
+            and hasattr(self.matcher, "fork")
+        )
+
+    def find_jump_forward_tokens(self, tokenizer: "TokenizerLike") -> list[int]:
+        if self._is_terminated or self.matcher.is_terminated():
+            return []
+        native_jump = getattr(self.matcher, "find_jump_forward_tokens", None)
+        if callable(native_jump):
+            try:
+                tokens = list(native_jump())
+            except Exception:
+                return []
+            if not tokens:
+                return []
+            for token in tokens:
+                if (
+                    isinstance(token, bool)
+                    or not isinstance(token, int)
+                    or token < 0
+                    or token >= self.vocab_size
+                ):
+                    return []
+            return tokens
+        if not hasattr(self.matcher, "find_jump_forward_string") or not hasattr(
+            self.matcher, "fork"
+        ):
+            return []
+        try:
+            jump = self.matcher.find_jump_forward_string()
+            if not jump:
+                return []
+            tokens = list(tokenizer.encode(jump, add_special_tokens=False))
+            if not tokens:
+                return []
+            decoded = tokenizer.decode(tokens, skip_special_tokens=False)
+            if decoded != jump:
+                return []
+            probe = self.matcher.fork()
+            for token in tokens:
+                if (
+                    isinstance(token, bool)
+                    or not isinstance(token, int)
+                    or token < 0
+                    or token >= self.vocab_size
+                    or not probe.accept_token(token)
+                ):
+                    return []
+        except Exception:
+            return []
+        return tokens
+
 
 # cf https://github.com/mlc-ai/xgrammar/blob/a32ac892676d2eedc0327416105b9b06edfb94b2/cpp/json_schema_converter.cc
 STRING_SUPPORTED_FORMATS = {

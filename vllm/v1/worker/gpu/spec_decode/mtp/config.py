@@ -23,6 +23,7 @@ class MTPSpeculatorConfig(EagleSpeculatorConfig):
         "index_share_for_mtp_iteration"
     }
     supports_pcp = True
+    supports_grammar_drafter = True
 
     @classmethod
     def matches(cls, spec: "SpeculativeConfig") -> bool:
