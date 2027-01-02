@@ -6,11 +6,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 from torch import nn
+from transformers import LlamaConfig
 
-from vllm.config import SpeechToTextConfig
+from tests.config_utils import create_test_vllm_config
+from vllm.config import SchedulerConfig, SpeechToTextConfig
 from vllm.model_executor.models.cohere_asr import (
     CohereAsrForConditionalGeneration,
     CohereASRModel,
+    ConformerEncoder,
     RelPositionMultiHeadAttention,
 )
 from vllm.utils.torch_utils import set_default_torch_dtype
@@ -130,3 +133,56 @@ def test_load_weights_preserves_runtime_bias_dtype() -> None:
 
     assert output.dtype == torch.float16
     assert output.shape == (1, 3, 4)
+
+
+@pytest.mark.cpu_test
+def test_pre_encode_sub_batches_keep_last_frames() -> None:
+    """Splitting a batch must not cut a clip that ties on output length with a
+    shorter one: 1001 and 1004 mel frames both subsample to 251."""
+    vllm_config = create_test_vllm_config(
+        LlamaConfig(
+            hidden_size=16,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            max_audio_clip_s=10.04,
+            preprocessor={"window_stride": 0.01, "sample_rate": 16000},
+            encoder={
+                "feat_in": 16,
+                "n_layers": 0,
+                "d_model": 16,
+                "n_heads": 2,
+                "feat_out": -1,
+                "causal_downsampling": False,
+                "subsampling": "dw_striding",
+                "subsampling_factor": 4,
+                "subsampling_conv_channels": 4,
+                "self_attention_model": "rel_pos",
+                "att_context_size": None,
+                "xscaling": False,
+                "pos_emb_max_len": 256,
+                "ff_expansion_factor": 4,
+                "untie_biases": False,
+                "conv_kernel_size": 9,
+                "conv_norm_type": "batch_norm",
+                "conv_context_size": None,
+            },
+        ),
+        scheduler_config=SchedulerConfig(
+            max_model_len=512,
+            is_encoder_decoder=False,
+            max_num_batched_tokens=512,
+            max_num_seqs=4,
+        ),
+    )
+    torch.manual_seed(0)
+    encoder = ConformerEncoder(vllm_config=vllm_config).eval()
+    lengths = torch.tensor([1001, 1004, 500])
+    features = torch.randn(3, 1004, 16)
+    with torch.inference_mode():
+        # The cap holds the two 251-frame clips but not all three.
+        assert encoder.encoder_frame_cap == 2 * 251
+        actual, actual_lengths = encoder._pre_encode_bounded(features, lengths, lengths)
+        expected, expected_lengths = encoder.pre_encode(features, lengths, lengths)
+
+    assert actual_lengths.tolist() == expected_lengths.tolist() == [251, 251, 125]
+    torch.testing.assert_close(actual, expected)
