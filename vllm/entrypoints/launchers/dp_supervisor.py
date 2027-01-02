@@ -133,6 +133,22 @@ def validate_multi_port_external_lb_args(args: argparse.Namespace) -> None:
             f"overlaps with child rank ports {child_port_min}-{child_port_max}"
         )
 
+    for attr in ("kv_events_config", "ec_events_config"):
+        events_config = getattr(args, attr, None)
+        if events_config is not None:
+            if isinstance(events_config, dict):
+                from vllm.config.ec_events import ECEventsConfig
+                from vllm.config.kv_events import KVEventsConfig
+
+                config_cls = (
+                    KVEventsConfig if attr == "kv_events_config" else ECEventsConfig
+                )
+                events_config = config_cls(**events_config)
+            events_config.verify_with_dp_ports(
+                data_parallel_size=args.data_parallel_size,
+                data_parallel_size_local=local_size,
+            )
+
 
 def _build_vllm_dp_server_args(
     args: argparse.Namespace, local_rank: int

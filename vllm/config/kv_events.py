@@ -2,9 +2,44 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
-from typing import Literal
+import ipaddress
+from typing import TYPE_CHECKING, Any, Literal
 
 from vllm.config.utils import config
+from vllm.utils.network_utils import split_zmq_path
+
+if TYPE_CHECKING:
+    from vllm.config.parallel import ParallelConfig
+else:
+    ParallelConfig = Any
+
+
+def _canonicalize_bind_host(host: str) -> tuple[str, int | None]:
+    """Return (canonical_host, ip_version_or_None), unwrapping IPv4-mapped IPv6."""
+    if host == "*":
+        return "*", None
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return host.lower(), None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return str(addr), addr.version
+
+
+def _bind_hosts_overlap(host_a: str, host_b: str) -> bool:
+    """Whether two TCP bind hosts can collide on the same local port."""
+    norm_a, ver_a = _canonicalize_bind_host(host_a)
+    norm_b, ver_b = _canonicalize_bind_host(host_b)
+    if norm_a == norm_b:
+        return True
+    if norm_a in ("*", "::") or norm_b in ("*", "::"):
+        return True
+    if norm_a == "0.0.0.0":
+        return ver_b != 6
+    if norm_b == "0.0.0.0":
+        return ver_a != 6
+    return False
 
 
 @config
@@ -56,6 +91,99 @@ class PublisherConfig:
     def __post_init__(self):
         if self.publisher is None:
             self.publisher = "zmq" if self.enable_events else "null"
+
+    def verify_with_parallel_config(self, parallel_config: ParallelConfig) -> None:
+        """Reject event endpoints that collide or overflow across local DP ranks."""
+        local_rank = max(parallel_config.data_parallel_rank_local or 0, 0)
+        local_size = max(parallel_config.data_parallel_size_local, local_rank + 1)
+        self.verify_with_dp_ports(
+            data_parallel_size=parallel_config.data_parallel_size,
+            data_parallel_size_local=local_size,
+            data_parallel_rank=parallel_config.data_parallel_rank,
+        )
+
+    def verify_with_dp_ports(
+        self,
+        *,
+        data_parallel_size: int,
+        data_parallel_size_local: int,
+        data_parallel_rank: int = 0,
+    ) -> None:
+        """Reject ZMQ event endpoints that overflow or collide across local DP ranks."""
+        if not self.enable_events or self.publisher != "zmq":
+            return
+
+        max_dp_rank = max(data_parallel_size - 1, data_parallel_rank, 0)
+        parsed_tcp: dict[str, tuple[str, int]] = {}
+        for field_name, ep in (
+            ("endpoint", self.endpoint),
+            ("replay_endpoint", self.replay_endpoint),
+        ):
+            if ep is None:
+                continue
+            if ep.startswith("ipc://") and max_dp_rank > 0:
+                raise ValueError(
+                    f"Event publisher {field_name} ({ep!r}) does not support "
+                    "ipc:// with data_parallel_size > 1; use tcp:// or inproc://."
+                )
+            if ep.startswith("tcp://"):
+                _, host, port_str = split_zmq_path(ep)
+                port = int(port_str)
+                if port != 0 and port + max_dp_rank > 65535:
+                    raise ValueError(
+                        f"Event publisher {field_name} ({ep!r}) port {port} "
+                        f"overflows TCP port 65535 for DP rank {max_dp_rank} "
+                        f"({port + max_dp_rank} > 65535)."
+                    )
+                parsed_tcp[field_name] = (host, port)
+
+        if self.replay_endpoint is None:
+            return
+
+        # Mirror ZmqEventPublisher._is_bind_endpoint: only bind-mode pub
+        # endpoints can collide locally with the bound replay socket.
+        if not (
+            "*" in self.endpoint
+            or "::" in self.endpoint
+            or self.endpoint.startswith(("ipc://", "inproc://"))
+        ):
+            return
+
+        if self.endpoint.startswith(("inproc://", "ipc://")):
+            if self.endpoint == self.replay_endpoint:
+                raise ValueError(
+                    f"Event publisher endpoint ({self.endpoint!r}) and "
+                    f"replay_endpoint ({self.replay_endpoint!r}) must be "
+                    "distinct."
+                )
+            return
+
+        if "endpoint" not in parsed_tcp or "replay_endpoint" not in parsed_tcp:
+            return
+
+        local_dp_size = max(data_parallel_size_local, 1)
+        pub_host, pub_port = parsed_tcp["endpoint"]
+        replay_host, replay_port = parsed_tcp["replay_endpoint"]
+        if pub_port == 0 or replay_port == 0:
+            return
+
+        if not _bind_hosts_overlap(pub_host, replay_host):
+            return
+
+        if abs(replay_port - pub_port) < local_dp_size:
+            min_replay_port = pub_port + local_dp_size
+            suggestion = (
+                f" (for example, replay_endpoint port >= {min_replay_port})"
+                if min_replay_port + max_dp_rank <= 65535
+                else ""
+            )
+            raise ValueError(
+                f"Event publisher endpoint ({self.endpoint!r}) and "
+                f"replay_endpoint ({self.replay_endpoint!r}) ports collide "
+                f"across {local_dp_size} local DP rank(s): each rank offsets "
+                "both ports by its DP rank, so the ports must be at least "
+                f"{local_dp_size} apart{suggestion}."
+            )
 
 
 @config
