@@ -1097,12 +1097,22 @@ class EngineCore:
 
         return None
 
+    def _has_pending_pause(self) -> bool:
+        """Return whether an asynchronous pause or sleep is still in flight."""
+        return bool(getattr(self, "_idle_state_callbacks", None))
+
     def resume_scheduler(self) -> None:
         """Resume the scheduler and flush any requests queued while paused."""
         if not self._checkpoint_state.is_restored:
             raise RuntimeError(
                 f"Cannot resume scheduling while the checkpoint state is "
                 f"{self._checkpoint_state}"
+            )
+        if self._has_pending_pause():
+            raise RuntimeError(
+                "resume_scheduler called while pause is still in "
+                "flight. Wait for the pause future to resolve before "
+                "resuming."
             )
         if self.model_executor.is_sleeping:
             # Memory is partly asleep; wake_up resumes once it is all resident.
@@ -1194,6 +1204,11 @@ class EngineCore:
         if not self._checkpoint_state.is_restored:
             raise RuntimeError(
                 f"Cannot wake up while the checkpoint state is {self._checkpoint_state}"
+            )
+        if self._has_pending_pause():
+            raise RuntimeError(
+                "wake_up called while pause is still in flight. "
+                "Wait for the pause/sleep future to resolve before waking up."
             )
         if tags is not None and "scheduling" in tags:
             # Remove "scheduling" from tags if there are other tags to process.
@@ -2876,8 +2891,15 @@ class DPEngineCoreProc(EngineCoreProc):
                     (-1, EngineCoreOutputs(start_wave=self.current_wave))
                 )
 
+    def _has_pending_pause(self) -> bool:
+        return (
+            super()._has_pending_pause()
+            or self.pending_pause
+            or (self.engines_running and self.ignore_start_dp_wave)
+        )
+
     def resume_scheduler(self):
-        if self.pending_pause or (self.engines_running and self.ignore_start_dp_wave):
+        if self._has_pending_pause():
             raise RuntimeError(
                 "resume_scheduler called while pause is still in "
                 "flight. Wait for the pause future to resolve before "

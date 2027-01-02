@@ -1474,3 +1474,92 @@ def test_clearing_pause_keeps_mm_cache_only_for_keep(mode: str):
         assert resets == ["reset_encoder_cache"]
     else:
         assert resets == ["reset_mm_cache", "reset_encoder_cache"]
+
+
+@pytest.mark.parametrize("tags", [None, ["weights"], ["scheduling"]])
+def test_wake_up_rejected_while_sleep_pause_in_flight(tags):
+    """Calling wake_up() while a deferred sleep(mode='wait') is still draining
+    must fail instead of unpausing the scheduler while pause_complete remains
+    armed (which would later put the engine to sleep while unpaused)."""
+    core, scheduler = _pausable_engine_core_proc()
+    core.model_executor.is_sleeping = False
+    core.engines_running = True
+
+    sleep_future = core.sleep(level=1, mode="wait")
+    assert isinstance(sleep_future, Future)
+    assert not sleep_future.done()
+    scheduler.set_pause_state.assert_called_with(PauseState.PAUSED_NEW)
+    scheduler.set_pause_state.reset_mock()
+
+    with pytest.raises(RuntimeError, match="still in flight"):
+        core.wake_up(tags=tags)
+
+    core.model_executor.wake_up.assert_not_called()
+    assert call(PauseState.UNPAUSED) not in scheduler.set_pause_state.call_args_list
+
+    # Once in-flight work finishes, the pending sleep completes cleanly.
+    def _do_sleep(level: int) -> None:
+        core.model_executor.is_sleeping = True
+
+    def _do_wake(wake_tags=None) -> None:
+        core.model_executor.is_sleeping = False
+
+    core.model_executor.sleep.side_effect = _do_sleep
+    core.model_executor.wake_up.side_effect = _do_wake
+
+    core.engines_running = False
+    core._notify_idle_state_callbacks()
+    sleep_future.result(timeout=0)
+    core.model_executor.sleep.assert_called_once_with(1)
+    assert core.model_executor.is_sleeping
+
+    # After sleep completes, wake_up succeeds and resumes the scheduler.
+    assert core.wake_up(tags=None) is True
+    core.model_executor.wake_up.assert_called_once_with(None)
+    scheduler.set_pause_state.assert_called_with(PauseState.UNPAUSED)
+
+
+def test_resume_scheduler_rejected_while_pause_in_flight():
+    """resume_scheduler() must refuse to unpause while a wait/keep pause
+    callback is still pending, keeping reject_new_requests intact."""
+    core, scheduler = _pausable_engine_core_proc()
+    core.model_executor.is_sleeping = False
+    core.reject_new_requests = False
+    core.engines_running = True
+
+    pause_future = core.pause_generation(mode="wait", clear_cache=False)
+    assert isinstance(pause_future, Future)
+    assert core.reject_new_requests is True
+    scheduler.set_pause_state.reset_mock()
+
+    with pytest.raises(RuntimeError, match="still in flight"):
+        core.resume_scheduler()
+
+    assert core.reject_new_requests is True
+    assert call(PauseState.UNPAUSED) not in scheduler.set_pause_state.call_args_list
+
+    core.engines_running = False
+    core._notify_idle_state_callbacks()
+    pause_future.result(timeout=0)
+
+    core.resume_scheduler()
+    assert core.reject_new_requests is False
+    scheduler.set_pause_state.assert_called_with(PauseState.UNPAUSED)
+
+
+def test_dp_wake_up_rejected_while_pending_pause():
+    """DPEngineCoreProc.wake_up() must also reject calls while a DP pause is
+    still in flight before touching model_executor.wake_up()."""
+    core = object.__new__(DPEngineCoreProc)
+    core._checkpoint_state = CheckpointState.RUNNING
+    core.model_executor = MagicMock()
+    core.model_executor.is_sleeping = False
+    core._idle_state_callbacks = []
+    core.pending_pause = True
+    core.engines_running = True
+    core.ignore_start_dp_wave = False
+
+    with pytest.raises(RuntimeError, match="still in flight"):
+        core.wake_up()
+
+    core.model_executor.wake_up.assert_not_called()
