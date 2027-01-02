@@ -620,6 +620,7 @@ class MiniCPMWhisperEncoder(WhisperEncoder):
         self,
         input_features: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
+        feature_lens: torch.Tensor | None = None,
     ) -> BaseModelOutputWithPast:
         # Ignore copy
         input_features = input_features.to(
@@ -627,6 +628,12 @@ class MiniCPMWhisperEncoder(WhisperEncoder):
         )
 
         inputs_embeds = nn.functional.gelu(self.conv1(input_features))
+        if feature_lens is not None:
+            # For odd lengths, conv2 reads one conv1 output past the clip.
+            # Restore the zero boundary the clip would have on its own.
+            frames = torch.arange(inputs_embeds.shape[-1], device=inputs_embeds.device)
+            padding = frames >= feature_lens.to(frames.device)[:, None]
+            inputs_embeds.masked_fill_(padding[:, None, :], 0)
         inputs_embeds = nn.functional.gelu(self.conv2(inputs_embeds))
 
         inputs_embeds = inputs_embeds.permute(0, 2, 1)
@@ -766,6 +773,10 @@ class MiniCPMOAudioMixin:
             audio_feature_lens_raw = audio_feature_lens_raw.unbind(0)
 
         audio_feature_lens = torch.hstack(audio_feature_lens_raw)
+        # Whisper attention operates on the stride-2 convolution output.
+        encoder_lens, num_audio_tokens = self._get_feat_extract_output_lengths(
+            audio_feature_lens
+        )
         batch_size, _, max_mel_seq_len = wavforms.shape
         max_seq_len = (max_mel_seq_len - 1) // 2 + 1
 
@@ -780,7 +791,7 @@ class MiniCPMOAudioMixin:
             .unsqueeze(0)
             .expand(batch_size, max_seq_len)
         )
-        lengths_expand = audio_feature_lens.unsqueeze(1).expand(batch_size, max_seq_len)
+        lengths_expand = encoder_lens.unsqueeze(1).expand(batch_size, max_seq_len)
         # Create mask
         padding_mask = seq_range >= lengths_expand  # 1 for padded values
 
@@ -805,19 +816,15 @@ class MiniCPMOAudioMixin:
 
         audio_attention_mask[audio_attention_mask_] = float("-inf")
         audio_states = self.apm(
-            wavforms, attention_mask=audio_attention_mask
+            wavforms,
+            attention_mask=audio_attention_mask,
+            feature_lens=audio_feature_lens,
         ).hidden_states[self.audio_encoder_layer]
         audio_embeds = self.audio_projection_layer(audio_states)
 
         audio_embeds = audio_embeds.transpose(1, 2)
         audio_embeds = self.audio_avg_pooler(audio_embeds)
         audio_embeds = audio_embeds.transpose(1, 2)
-
-        _, feature_lens_after_pooling = self._get_feat_extract_output_lengths(
-            audio_feature_lens
-        )
-
-        num_audio_tokens = feature_lens_after_pooling
 
         final_audio_embeds = list[torch.Tensor]()
         idx = 0

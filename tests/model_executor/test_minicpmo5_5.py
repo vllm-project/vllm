@@ -65,6 +65,48 @@ def test_minicpmo_audio_prompt(model_id):
     )
 
 
+@pytest.mark.parametrize("frames", [39, 40])
+def test_minicpmo_audio_padding(frames):
+    """Batching a short clip with a longer one must not change its embeddings."""
+    import torch
+    from transformers import PreTrainedConfig, WhisperConfig
+
+    from tests.config_utils import create_test_vllm_config
+    from vllm.model_executor.models.minicpmo import (
+        MiniCPMOAudioFeatureInputs,
+        MiniCPMOAudioMixin,
+    )
+
+    audio = MiniCPMOAudioMixin()
+    audio.config = PreTrainedConfig(
+        audio_chunk_length=1,
+        audio_pool_step=5,
+        audio_config=WhisperConfig(
+            d_model=16,
+            encoder_ffn_dim=64,
+            encoder_attention_heads=2,
+            encoder_layers=1,
+            max_source_positions=50,
+        ),
+    )
+    audio.embed_dim = 16
+    audio.apm = audio.init_audio_module(vllm_config=create_test_vllm_config()).eval()
+
+    def encode(*clips):
+        return audio.get_audio_hidden_states(
+            MiniCPMOAudioFeatureInputs(
+                type="audio_features",
+                audio_features=list(clips),
+                audio_feature_lens=torch.tensor([[clip.shape[-1]] for clip in clips]),
+            )
+        )[0]
+
+    short = torch.randn(80, frames)
+    long = torch.randn(80, 90)
+    with torch.inference_mode():
+        torch.testing.assert_close(encode(short), encode(short, long))
+
+
 def test_minicpmo5_5_chat_video():
     """Render video inline without passing a video part to the HF template."""
     from vllm.config import DeviceConfig, ModelConfig, VllmConfig
