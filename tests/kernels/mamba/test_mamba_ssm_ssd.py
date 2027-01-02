@@ -211,6 +211,19 @@ def generate_continuous_batched_examples(
         )
 
 
+def test_chunk_cumsum_preserves_small_time_steps():
+    # In FP32, 1 + exp(-18) rounds to 1 even though softplus(-18) is positive.
+    dt = torch.tensor([-20.0, -18.0, -16.0, -12.0], device=DEVICE)
+    _, steps = ssd_chunk_state._chunk_cumsum_fwd(
+        dt[None, :],
+        -torch.ones_like(dt),
+        chunk_size=16,
+        cu_chunk_seqlens=torch.tensor([0, 1], device=DEVICE, dtype=torch.int32),
+        dt_softplus=True,
+    )
+    torch.testing.assert_close(steps[:, 0, 0], F.softplus(dt), rtol=2e-6, atol=0)
+
+
 @pytest.mark.parametrize("itype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("n_heads", [4, 16, 32])
 @pytest.mark.parametrize("d_head", [5, 8, 32, 128])

@@ -24,7 +24,7 @@ from vllm.model_executor.warmup.triton_autotune import (
     tuned_configs_enabled,
 )
 from vllm.platforms import current_platform
-from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.triton_utils import HAS_TRITON, tl, tldevice, triton
 from vllm.utils.platform_utils import get_device_name_as_file_name
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
@@ -281,7 +281,7 @@ if TRITON3:
 
     @triton.jit
     def softplus(dt):
-        dt = tl.where(dt <= 20.0, tl.math.log(tl.math.exp(dt) + 1), dt)
+        dt = tl.where(dt <= 20.0, tldevice.log1p(tl.exp(dt)), dt)
         return dt
 else:
 
