@@ -1523,10 +1523,16 @@ def test_hetero_ppl_pull_without_remote_num_tokens_fails():
 
 
 @pytest.mark.cpu_test
-def test_mla_hybrid_peer_with_other_cache_groups_is_refused():
-    """A hybrid layer in another cache group on P would be read at the wrong
-    group's blocks, and region-mapped reads cannot serve SSM state, so the
-    handshake refuses the peer before any transfer."""
+@pytest.mark.cpu_test
+def test_peer_holding_a_local_groups_layers_in_two_groups_reads_each_from_its_own():
+    """A peer that keeps one layer of a local cache group in another of its
+    groups (e.g. a prefiller packing its groups differently) has the local
+    group link to both: each layer reads the blocks its own peer group lists
+    for the request, into the local group's blocks."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        NixlConnectorMetadata,
+    )
+
     fixture = _make_mla_hybrid_worker(
         local_block_size=16,
         kernel_block_size=16,
@@ -1537,7 +1543,9 @@ def test_mla_hybrid_peer_with_other_cache_groups_is_refused():
     layer_groups = dict(worker.kv_cache_config.transfer_group_index_by_layer)
     remote_groups = list(worker.region_group_ids)
     # The KDA-only region holds kda_a.2 alone, in group 1; P puts it in 2.
-    remote_groups[remote_groups.index(1)] = 2
+    moved_region = worker.region_members.index(["kda_a.2"])
+    assert remote_groups[moved_region] == 1
+    remote_groups[moved_region] = 2
     layer_groups["kda_a.2"] = 2
     meta_r = _make_remote_meta(
         worker,
@@ -1547,9 +1555,55 @@ def test_mla_hybrid_peer_with_other_cache_groups_is_refused():
         region_group_ids=remote_groups,
         layer_group_ids=layer_groups,
     )
+    _register_remote_agents(worker, meta_r, 1)
+    assert worker._links("remote-engine") == [(0, 0), (1, 1), (1, 2), (2, 2)]
 
-    with pytest.raises(NotImplementedError, match="cache groups"):
-        _register_remote_agents(worker, meta_r, 1)
+    metadata = NixlConnectorMetadata()
+    metadata.add_new_req_to_recv(
+        request_id="req",
+        local_block_ids=([2], [1], [3]),
+        kv_transfer_params={
+            "remote_block_ids": [[1], [0], [3]],
+            "remote_engine_id": "remote-engine",
+            "remote_request_id": "prefill-req",
+            "remote_host": "remote-host",
+            "remote_port": 1234,
+            "tp_size": 1,
+            "remote_num_tokens": 16,
+        },
+    )
+    meta = metadata.reqs_to_recv["req"]
+    meta.local_physical_block_ids = worker._logical_to_kernel_block_ids(
+        meta.local_block_ids, worker._physical_blocks_per_group
+    )
+    worker._recving_metadata["req"] = meta
+    assert isinstance(worker, NixlPullConnectorWorker)
+    worker._read_blocks_for_req("req", meta)
+
+    base = worker.kv_caches_base_addr[worker.engine_id][0][moved_region]
+    tensor = next(
+        i
+        for i, t in enumerate(fixture.tensors)
+        if t.data_ptr() <= base < t.data_ptr() + t.numel()
+    )
+    local_base = fixture.tensors[tensor].data_ptr()
+    remote_base = meta_r.kv_caches_base_addr[moved_region]
+    remote_block_len = meta_r.block_lens[moved_region]
+    nixl = worker.nixl_wrapper
+    read = set()
+    for _op, local_handle, local_ids, remote_handle, remote_ids in nixl.xfers:
+        for i, j in zip(local_ids, remote_ids):
+            remote_addr = int(nixl.dlists[remote_handle][int(j)][0])
+            if remote_base <= remote_addr < remote_base + 0x10_000_000:
+                local_addr = int(nixl.dlists[local_handle][int(i)][0])
+                read.add(
+                    (
+                        (local_addr - local_base) // fixture.unified_page,
+                        (remote_addr - remote_base) // remote_block_len,
+                    )
+                )
+    # kda_a.2 lands in group 1's block 1, from P's group 2 block 3.
+    assert read == {(1, 3)}
 
 
 def _resolve(
@@ -1788,6 +1842,62 @@ def test_hetero_non_divisible_block_sizes(local_block, remote_block, num_tokens)
 
 
 @pytest.mark.cpu_test
+def test_peer_groups_split_into_units_every_paired_local_group_holds():
+    """Each peer cache group splits into the largest units that every local
+    group pairing with it holds whole numbers of: one 12-token peer group
+    pairs with local 4- and 6-token groups in 2-token units, while the
+    state group moves whole."""
+    worker = object.__new__(NixlPullConnectorWorker)
+    worker.kv_cache_config = SimpleNamespace(
+        transfer_groups=[SimpleNamespace(block_size=n) for n in (4, 6, 16)],
+        transfer_group_index_by_layer={"mla": 0, "idx": 1, "kda": 2},
+    )
+    worker._physical_blocks_per_group = [1, 1, 1]
+    worker._group_spec_types = (MLAAttentionSpec, MLAAttentionSpec, MambaSpec)
+    worker._remote_block_splits = {}
+    worker._block_units = {}
+    page_tokens = {0: 2, 1: 1, 2: 1}
+    worker._group_page_tokens = page_tokens.__getitem__
+    meta = NixlAgentMetadata(
+        engine_id="P",
+        agent_metadata=b"",
+        kv_caches_base_addr=[0, 0, 0],
+        device_id=0,
+        num_blocks=10,
+        block_lens=[120, 48, 100],
+        block_strides=[268, 268, 268],
+        kv_cache_layout="BLHNC",
+        block_size=12,
+        attn_backend_name="",
+        physical_blocks_per_group=[1, 1],
+        group_block_tokens=[12, 16],
+        region_members=[["mla"], ["idx"], ["kda"]],
+        layer_group_ids={"mla": 0, "idx": 0, "kda": 1},
+        layer_meta_tensors={
+            "mla": {"": (0, (10, 1, 12, 10), (268, 120, 10, 1))},
+            "idx": {"": (0, (10, 1, 12, 4), (268, 48, 4, 1))},
+        },
+    )
+
+    links = [(0, 0), (1, 0), (2, 1)]
+    pairs = [(0, 0, 0), (1, 1, 1), (2, 2, 2)]
+    worker._pair_block_units(meta, links, pairs, split=True)
+
+    assert worker._remote_block_splits["P"] == {0: 6}
+    assert worker._block_units["P"] == [(2, 2), (3, 2), (1, 1)]
+    assert meta.physical_blocks_per_group == [6, 1]
+    assert meta.block_size == 2
+    assert meta.layer_meta_tensors["mla"] == {"": (0, (10, 1, 2, 10), (20, 120, 10, 1))}
+    assert meta.layer_meta_tensors["idx"] == {"": (0, (10, 1, 2, 4), (8, 48, 4, 1))}
+    with pytest.raises(NotImplementedError, match="whole numbers"):
+        worker._pair_block_units(meta, links, pairs, split=False)
+    # A unit must not cut a kernel page, whose bytes may not follow its tokens.
+    page_tokens[1] = 4
+    with pytest.raises(NotImplementedError, match="kernel pages"):
+        worker._pair_block_units(meta, links, pairs, split=True)
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize(
     "worker_cls,local_block,remote_block",
     [(NixlPullConnectorWorker, 257, 256), (NixlPushConnectorWorker, 36, 20)],
@@ -1808,7 +1918,7 @@ def test_hetero_block_split_is_declined(worker_cls, local_block, remote_block):
         remote_kernel_block_size=remote_block,
         remote_num_logical=8,
     )
-    with pytest.raises(AssertionError, match="not divisible"):
+    with pytest.raises(NotImplementedError):
         _register_remote_agents(worker, meta_r, tp_size=2)
     assert meta_r.block_size == remote_block
 
