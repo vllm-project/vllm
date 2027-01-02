@@ -175,6 +175,7 @@ fn server_config(model_dir: &Path, socket: &Path) -> ServerConfig {
         shutdown_timeout: Duration::from_secs(5),
         keep_alive_on_engine_death: false,
         keep_alive_timeout: Duration::from_secs(5),
+        observability: Default::default(),
     }
 }
 

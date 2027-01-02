@@ -182,6 +182,10 @@ def outside_rollout_scope(args: argparse.Namespace, facts: ModelFacts) -> str | 
 
     if (args.api_server_count or 0) > 1:
         return "api-server-count"
+    # The Rust exporter is bootstrapped here but request spans are not emitted
+    # yet, so keep tracing on the Python frontend under `auto`.
+    if args.otlp_traces_endpoint or args.collect_detailed_traces:
+        return "otlp-traces-endpoint"
     if hooks := _overridden_platform_hooks():
         return f"platform-hook: {', '.join(hooks)}"
     plugins = _third_party_plugins(DEFAULT_PLUGINS_GROUP)

@@ -87,6 +87,19 @@ ndarray = { version = "0.17", features = ["serde"] }
 notify = "9"
 openssl = "0.10"
 openssl-sys = "0.9"
+opentelemetry = "0.32.0"
+# TLS is feature-gated separately from the transport: `tls-ring` provides the
+# rustls crypto provider and `tls-roots` loads the system trust store for
+# `https://` endpoints (including operator-installed private CAs).
+# `default-features = false` drops both, so they must be explicit.
+opentelemetry-otlp = { version = "0.32.0", default-features = false, features = [
+    "grpc-tonic",
+    "trace",
+    "tls-ring",
+    "tls-roots",
+] }
+opentelemetry-proto = { version = "0.32.0", default-features = false, features = ["gen-tonic", "trace"] }
+opentelemetry_sdk = "0.32.1"
 parking_lot = "0.12.5"
 parquet = { version = "59.2.0", default-features = false, features = ["json", "snap", "zstd", "flate2", "flate2-rust_backend", "lz4", "brotli"] }
 paste = "1.0.15"

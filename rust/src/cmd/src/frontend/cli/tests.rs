@@ -532,6 +532,8 @@ fn serve_args_forward_python_flags_with_separator() {
                                 enable_ssl_refresh: false,
                             },
                             root_path: None,
+                            otlp_traces_endpoint: None,
+                            collect_detailed_traces: None,
                         },
                         engine_core: EngineCoreArgs {
                             engine_ready_timeout_secs: None,
@@ -572,8 +574,6 @@ fn serve_args_forward_python_flags_with_separator() {
                                 mm_tensor_ipc: None,
                                 mm_processor_device: None,
                                 mm_ipc_gpu_memory_gb: None,
-                                otlp_traces_endpoint: None,
-                                collect_detailed_traces: None,
                                 aggregate_engine_logging: None,
                             },
                             server: ServerUnsupportedArgs {
@@ -4675,6 +4675,8 @@ fn serve_args_accept_handshake_aliases() {
                                 enable_ssl_refresh: false,
                             },
                             root_path: None,
+                            otlp_traces_endpoint: None,
+                            collect_detailed_traces: None,
                         },
                         engine_core: EngineCoreArgs {
                             engine_ready_timeout_secs: None,
@@ -4715,8 +4717,6 @@ fn serve_args_accept_handshake_aliases() {
                                 mm_tensor_ipc: None,
                                 mm_processor_device: None,
                                 mm_ipc_gpu_memory_gb: None,
-                                otlp_traces_endpoint: None,
-                                collect_detailed_traces: None,
                                 aggregate_engine_logging: None,
                             },
                             server: ServerUnsupportedArgs {
@@ -5117,6 +5117,10 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                 shutdown_timeout: 0ns,
                 keep_alive_on_engine_death: false,
                 keep_alive_timeout: 5s,
+                observability: ObservabilityConfig {
+                    otlp_traces_endpoint: None,
+                    collect_detailed_traces: None,
+                },
             },
             engine_core: EngineCoreConfig {
                 transport_mode: HandshakeOwner {
@@ -5285,6 +5289,10 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 shutdown_timeout: 0ns,
                 keep_alive_on_engine_death: false,
                 keep_alive_timeout: 5s,
+                observability: ObservabilityConfig {
+                    otlp_traces_endpoint: None,
+                    collect_detailed_traces: None,
+                },
             },
             engine_core: EngineCoreConfig {
                 transport_mode: HandshakeOwner {
@@ -5559,6 +5567,10 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 shutdown_timeout: 0ns,
                 keep_alive_on_engine_death: false,
                 keep_alive_timeout: 5s,
+                observability: ObservabilityConfig {
+                    otlp_traces_endpoint: None,
+                    collect_detailed_traces: None,
+                },
             },
             engine_core: EngineCoreConfig {
                 transport_mode: Bootstrapped {
@@ -5860,4 +5872,140 @@ fn mm_processor_kwargs_reach_frontend_engine_and_render() {
         panic!("expected render args")
     };
     assert_eq!(args.into_config().mm_processor_kwargs, expected);
+}
+
+#[test]
+fn serve_args_accept_otlp_flags_into_config() {
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "serve",
+        "Qwen/Qwen3-0.6B",
+        "--otlp-traces-endpoint",
+        "localhost:4317",
+        "--collect-detailed-traces",
+        "all",
+    ])
+    .unwrap();
+
+    let Command::Serve(args) = cli.command else {
+        panic!("expected serve args");
+    };
+    let config = args.to_server_config();
+    assert_eq!(
+        config.observability.otlp_traces_endpoint.as_deref(),
+        Some("localhost:4317")
+    );
+    assert_eq!(
+        config.observability.collect_detailed_traces.as_deref(),
+        Some(&["all".to_string()][..])
+    );
+}
+
+#[test]
+fn serve_args_accept_multiple_detailed_trace_modules() {
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "serve",
+        "Qwen/Qwen3-0.6B",
+        "--otlp-traces-endpoint",
+        "localhost:4317",
+        "--collect-detailed-traces",
+        "model",
+        "worker",
+    ])
+    .unwrap();
+
+    let Command::Serve(args) = cli.command else {
+        panic!("expected serve args");
+    };
+    let config = args.to_server_config();
+    assert_eq!(
+        config.observability.collect_detailed_traces.as_deref(),
+        Some(&["model".to_string(), "worker".to_string()][..])
+    );
+}
+
+#[test]
+fn frontend_args_json_accepts_graduated_otlp_endpoint() {
+    // Previously rejected as an unsupported field; now a real config knob.
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "frontend",
+        "--listen-fd",
+        "3",
+        "--input-listener-fd",
+        "999999",
+        "--output-listener-fd",
+        "999998",
+        "--args-json",
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","otlp_traces_endpoint":"localhost:4317","collect_detailed_traces":["all"]}"#,
+    ])
+    .unwrap();
+
+    let Command::Frontend(args) = cli.command else {
+        panic!("expected frontend args");
+    };
+    let config = args.into_config().unwrap();
+    assert_eq!(
+        config.server.observability.otlp_traces_endpoint.as_deref(),
+        Some("localhost:4317")
+    );
+    assert_eq!(
+        config.server.observability.collect_detailed_traces.as_deref(),
+        Some(&["all".to_string()][..])
+    );
+}
+
+#[test]
+fn serve_args_reject_detailed_traces_without_endpoint() {
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "serve",
+        "Qwen/Qwen3-0.6B",
+        "--collect-detailed-traces",
+        "all",
+    ])
+    .unwrap();
+
+    let Command::Serve(args) = cli.command else {
+        panic!("expected serve args");
+    };
+    let config = args.to_server_config();
+    assert_eq!(
+        config.observability.validate().unwrap_err().to_string(),
+        "--collect-detailed-traces requires --otlp-traces-endpoint to be set"
+    );
+    let err = config.validate(&model_registry()).unwrap_err().to_string();
+    assert!(err.contains("--collect-detailed-traces requires"), "{err}");
+}
+
+#[test]
+fn serve_args_forward_otlp_flags_to_managed_engine() {
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "serve",
+        "Qwen/Qwen3-0.6B",
+        "--otlp-traces-endpoint",
+        "localhost:4317",
+        "--collect-detailed-traces",
+        "all",
+    ])
+    .unwrap();
+
+    let Command::Serve(args) = cli.command else {
+        panic!("expected serve args");
+    };
+    let config =
+        args.to_managed_engine_config(5555, &topology(&args), None, None, &model_registry());
+    expect![[r#"
+        [
+            "--otlp-traces-endpoint",
+            "localhost:4317",
+            "--collect-detailed-traces",
+            "all",
+            "--reasoning-parser",
+            "qwen3",
+        ]
+    "#]]
+    .assert_debug_eq(&config.python_args);
 }

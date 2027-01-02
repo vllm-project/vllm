@@ -319,6 +319,32 @@ impl TlsConfig {
     }
 }
 
+/// OpenTelemetry / observability settings, mirroring Python's
+/// `ObservabilityConfig`. A `None` endpoint disables tracing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct ObservabilityConfig {
+    /// Target endpoint for the OTLP trace exporter. When `None`, no trace
+    /// provider is initialized.
+    pub otlp_traces_endpoint: Option<String>,
+    /// Opaque `--collect-detailed-traces` values, forwarded verbatim to the
+    /// engine (the frontend does not interpret them). Requires an endpoint.
+    pub collect_detailed_traces: Option<Vec<String>>,
+}
+
+impl ObservabilityConfig {
+    /// Validate the tracing configuration, failing closed.
+    pub fn validate(&self) -> Result<()> {
+        if self.collect_detailed_traces.is_some() && self.otlp_traces_endpoint.is_none() {
+            bail!("--collect-detailed-traces requires --otlp-traces-endpoint to be set");
+        }
+        if let Some(endpoint) = self.otlp_traces_endpoint.as_deref() {
+            crate::otel::validate_endpoint(endpoint)?;
+            crate::otel::validate_protocol_env()?;
+        }
+        Ok(())
+    }
+}
+
 /// One LoRA adapter to load before the server accepts traffic.
 ///
 /// Mirrors `LoRAModulePath` in vllm/entrypoints/openai/models/protocol.py,
@@ -470,6 +496,8 @@ pub struct ServerConfig {
     /// Maximum idle time on a keep-alive HTTP connection before the server
     /// closes it (`VLLM_HTTP_TIMEOUT_KEEP_ALIVE`, default 5s).
     pub keep_alive_timeout: Duration,
+    /// OpenTelemetry / observability settings (OTLP trace export).
+    pub observability: ObservabilityConfig,
 }
 
 /// How the server connects to engine-core and drives it through an
@@ -555,6 +583,7 @@ impl ServerConfig {
         if let Some(tls) = &self.tls {
             tls.validate()?;
         }
+        self.observability.validate()?;
         if let Some(max_logprobs) = self.max_logprobs
             && max_logprobs < -1
         {
@@ -691,5 +720,34 @@ mod lora_module_path_tests {
         "org/a".parse::<LoraModulePath>().unwrap_err();
         r#"{"name": "a"}"#.parse::<LoraModulePath>().unwrap_err();
         r#"[{"name": "a", "path": "org/a"}]"#.parse::<LoraModulePath>().unwrap_err();
+    }
+}
+
+#[cfg(test)]
+mod observability_config_tests {
+    use super::ObservabilityConfig;
+
+    #[test]
+    fn disabled_by_default() {
+        ObservabilityConfig::default().validate().unwrap();
+    }
+
+    #[test]
+    fn endpoint_alone_is_valid() {
+        let config = ObservabilityConfig {
+            otlp_traces_endpoint: Some("localhost:4317".to_string()),
+            collect_detailed_traces: None,
+        };
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn detailed_traces_require_endpoint() {
+        let config = ObservabilityConfig {
+            otlp_traces_endpoint: None,
+            collect_detailed_traces: Some(vec!["all".to_string()]),
+        };
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("--collect-detailed-traces requires"), "{err}");
     }
 }

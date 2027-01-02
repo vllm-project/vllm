@@ -12,6 +12,7 @@ mod lora;
 mod middleware;
 mod mm_wire;
 mod model_names;
+mod otel;
 mod render;
 mod routes;
 mod runtime;
@@ -35,7 +36,8 @@ pub use config::{
     AccessLogConfig, ApiServerOptions, CoordinatorMode, CorsConfig, DEFAULT_KEEP_ALIVE_TIMEOUT,
     DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_COMPLETION_PROMPTS, DEFAULT_MAX_N_SEQUENCES,
     DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy, DefaultMmLoras, EngineCoreConfig,
-    HttpListenerMode, LoraModulePath, OutputLogConfig, OutputLogging, ServerConfig, TlsConfig,
+    HttpListenerMode, LoraModulePath, ObservabilityConfig, OutputLogConfig, OutputLogging,
+    ServerConfig, TlsConfig,
 };
 pub use fingerprint::FingerprintMode;
 use hyper::body::Incoming;
@@ -527,6 +529,9 @@ async fn serve(
         None
     };
 
+    // Init after all fallible setup, so an early return has no provider to leak.
+    let tracer_provider = otel::init_tracer_provider(&config.observability)?;
+
     let http_tls = server_tls.as_ref().map(|tls| tls.http.clone());
     let scheme = if http_tls.is_some() { "https" } else { "http" };
     let model = model.as_str();
@@ -642,13 +647,21 @@ async fn serve(
     };
 
     let (http_res, grpc_res, health_res) = tokio::join!(http_fut, grpc_fut, health_fut);
-    http_res.and(grpc_res)?;
+    let serve_result = http_res.and(grpc_res);
 
     let shutdown_deadline = shutdown_deadline
         .get()
         .copied()
         .unwrap_or_else(|| Instant::now() + config.shutdown_timeout);
     let shutdown_result = state.shutdown(shutdown_deadline).await;
+
+    // Flush on every exit path (clean or error); `shutdown_provider` bounds the
+    // budget by the shutdown deadline.
+    if let Some(provider) = tracer_provider {
+        otel::shutdown_provider(provider, shutdown_deadline).await;
+    }
+
+    serve_result?;
     health_res?;
     shutdown_result
 }

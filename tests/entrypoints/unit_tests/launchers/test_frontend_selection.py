@@ -162,6 +162,27 @@ def stub(monkeypatch):
         ),
         (
             "auto",
+            ["--otlp-traces-endpoint", "localhost:4317"],
+            TEXT,
+            "unreached",
+            FrontendDecision("python", "auto", "otlp-traces-endpoint"),
+        ),
+        (
+            "auto",
+            ["--otlp-traces-endpoint", "localhost:4317", "--collect-detailed-traces", "all"],
+            TEXT,
+            "unreached",
+            FrontendDecision("python", "auto", "otlp-traces-endpoint"),
+        ),
+        (
+            "1",
+            ["--otlp-traces-endpoint", "localhost:4317"],
+            TEXT,
+            "unreached",
+            FrontendDecision("rust", "forced"),
+        ),
+        (
+            "auto",
             ["--api-server-count", "1"],
             TEXT,
             SUPPORTED,

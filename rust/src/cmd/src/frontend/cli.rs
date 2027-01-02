@@ -50,8 +50,8 @@ use vllm_server::{
     CorsConfig, DEFAULT_KEEP_ALIVE_TIMEOUT, DEFAULT_MAX_COMPLETION_PROMPTS,
     DEFAULT_MAX_N_SEQUENCES, DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy,
     EngineCoreConfig, FingerprintMode, HttpListenerMode, LlmSource, LoraModulePath,
-    OutputLogConfig, OutputLogging, ParserSelection, ReasoningEffort, RenderConfig,
-    RendererSelection, Server, ServerConfig,
+    ObservabilityConfig, OutputLogConfig, OutputLogging, ParserSelection, ReasoningEffort,
+    RenderConfig, RendererSelection, Server, ServerConfig,
 };
 use vllm_text::backend::hf::{HfOverrides, ModelFileSources};
 use vllm_tracing::{LogFormatter, LogLevel, LogStream};
@@ -847,6 +847,18 @@ pub struct ServerArgs {
     #[arg(long)]
     #[serde(default)]
     pub root_path: Option<String>,
+
+    /// Target URL to which OpenTelemetry traces will be sent. Enables the Rust
+    /// frontend trace exporter; also forwarded to the managed Python engine.
+    #[arg(long)]
+    #[serde(default)]
+    pub otlp_traces_endpoint: Option<String>,
+
+    /// Modules to collect detailed traces for, forwarded verbatim to the engine.
+    /// Requires `--otlp-traces-endpoint`.
+    #[arg(long, num_args = 1..)]
+    #[serde(default)]
+    pub collect_detailed_traces: Option<Vec<String>>,
 }
 
 /// Runtime arguments shared by both paths of the Rust frontend:
@@ -910,6 +922,15 @@ impl ServerArgs {
     fn keep_alive_timeout(&self) -> Duration {
         self.http_timeout_keep_alive
             .map_or(DEFAULT_KEEP_ALIVE_TIMEOUT, Duration::from_secs)
+    }
+
+    /// Build the observability config, which the managed `serve` path validates
+    /// before spawning the Python engine.
+    pub(crate) fn observability_config(&self) -> ObservabilityConfig {
+        ObservabilityConfig {
+            otlp_traces_endpoint: self.otlp_traces_endpoint.clone(),
+            collect_detailed_traces: self.collect_detailed_traces.clone(),
+        }
     }
 
     /// Return the backend that compiles every structured-output constraint.
@@ -1009,6 +1030,7 @@ impl ServerArgs {
             shutdown_timeout: self.shutdown_timeout(),
             keep_alive_on_engine_death: self.keep_alive_on_engine_death,
             keep_alive_timeout: self.keep_alive_timeout(),
+            observability: self.observability_config(),
         }
     }
 
@@ -1529,6 +1551,8 @@ impl ServeArgs {
             self.runtime.server.model.id.clone(),
             self.runtime.server.max_logprobs,
             profiler_config,
+            self.runtime.server.otlp_traces_endpoint.clone(),
+            self.runtime.server.collect_detailed_traces.clone(),
             reasoning_parser.as_deref(),
             self.runtime.server.language_model_only,
             self.runtime.engine_core.disable_log_stats,

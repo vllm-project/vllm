@@ -83,6 +83,11 @@ async fn run_frontend(args: FrontendArgs) -> Result<()> {
 /// Launch the managed Python engine, unless generation runs elsewhere, and
 /// serve the frontend over it.
 async fn run_serve(args: ServeArgs) -> Result<()> {
+    args.runtime
+        .server
+        .observability_config()
+        .validate()
+        .context("invalid observability configuration")?;
     args.check_mm_shm_cache_support().map_err(anyhow::Error::msg)?;
     let registry = model_registry();
     let server_config = args.to_server_config();
