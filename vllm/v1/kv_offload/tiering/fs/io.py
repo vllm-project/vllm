@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import contextlib
+import errno
 import logging
 import mmap
 import os
@@ -24,6 +25,70 @@ logger = logging.getLogger(__name__)
 
 # O_DIRECT is Linux-specific and not available on macOS
 O_DIRECT = getattr(os, "O_DIRECT", 0)
+
+# Upper bound on retries for transient interrupted read/write syscalls per
+# block. Keep in sync with kMaxIoRetries in csrc/fs_io.cpp.
+_MAX_IO_RETRIES = 10
+
+# Errnos that indicate transient host, network, access, alignment/config, or
+# path errors rather than corrupt on-disk block data. Keep in sync with
+# should_delete() in csrc/fs_io.cpp.
+_NON_DELETABLE_ERRNOS = frozenset(
+    err
+    for err in (
+        errno.EACCES,
+        errno.EAGAIN,
+        errno.EBADF,
+        errno.EBUSY,
+        errno.ECONNABORTED,
+        errno.ECONNREFUSED,
+        errno.ECONNRESET,
+        errno.EFAULT,
+        getattr(errno, "EHOSTDOWN", None),
+        errno.EHOSTUNREACH,
+        errno.EINTR,
+        errno.EINVAL,
+        errno.EISDIR,
+        getattr(errno, "EKEYEXPIRED", None),
+        errno.ELOOP,
+        errno.EMFILE,
+        errno.ENAMETOOLONG,
+        errno.ENETDOWN,
+        errno.ENETUNREACH,
+        errno.ENFILE,
+        errno.ENOBUFS,
+        errno.ENODEV,
+        errno.ENOENT,
+        errno.ENOLCK,
+        errno.ENOMEM,
+        errno.ENOTCONN,
+        errno.ENOTDIR,
+        errno.ENXIO,
+        errno.EOPNOTSUPP,
+        errno.EPERM,
+        errno.EROFS,
+        errno.ESTALE,
+        errno.ETIMEDOUT,
+        getattr(errno, "EWOULDBLOCK", None),
+    )
+    if err is not None
+)
+
+
+def should_delete(err: int | None) -> bool:
+    """Return whether a failed read with *err* should delete the block file.
+
+    Deletion is the default (for example EIO from checksum-validating
+    filesystems or premature EOF with no errno); only known transient,
+    resource, access, configuration, and path errors are escaped.
+    """
+    return err not in _NON_DELETABLE_ERRNOS
+
+
+def should_retry(err: int | None, retries: int) -> bool:
+    """Return whether a failed read/write syscall should be retried."""
+    return retries < _MAX_IO_RETRIES and err == errno.EINTR
+
 
 # Thread-local storage for unique temporary file suffixes
 _thread_local = threading.local()
@@ -87,6 +152,115 @@ def _validate_offsets(view: memoryview, offsets: list[int], block_size: int) -> 
             )
 
 
+def _write_with_retry(
+    fd: int,
+    view_slice: memoryview,
+    dest_path: str,
+    use_o_direct: bool,
+) -> None:
+    """Write *view_slice* to *fd*, retrying EINTR and partial writes.
+
+    Under O_DIRECT, advancing into the buffer on an unaligned short write would
+    fail with EINVAL, so seek back to offset 0 and retry the whole block.
+    """
+    short_write_msg = (
+        f"Encountered short-write error when writing {dest_path}. "
+        "This could be a hardware error or the filesystem may be "
+        "full (ENOSPC)"
+    )
+    if use_o_direct:
+        retries = 0
+        while True:
+            try:
+                written = os.write(fd, view_slice)
+            except OSError as exc:
+                # PEP 475 retries EINTR inside os.write; kept for symmetry
+                # with csrc/fs_io.cpp and monkeypatched tests.
+                if should_retry(exc.errno, retries):
+                    retries += 1
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    continue
+                raise
+            if written == len(view_slice):
+                return
+            if written == 0 or retries >= _MAX_IO_RETRIES:
+                raise OSError(short_write_msg)
+            retries += 1
+            os.lseek(fd, 0, os.SEEK_SET)
+
+    remaining = view_slice
+    retries = 0
+    while remaining:
+        try:
+            written = os.write(fd, remaining)
+        except OSError as exc:
+            # PEP 475 retries EINTR inside os.write; kept for symmetry
+            # with csrc/fs_io.cpp and monkeypatched tests.
+            if should_retry(exc.errno, retries):
+                retries += 1
+                continue
+            raise
+        if written == 0:
+            # write(2) sets no errno on a zero-byte write, so name the
+            # likely cause. Keep in sync with the message in csrc/fs_io.cpp.
+            raise OSError(short_write_msg)
+        remaining = remaining[written:]
+
+
+def _read_with_retry(
+    fd: int,
+    view_slice: memoryview,
+    block_size: int,
+    use_o_direct: bool,
+) -> None:
+    """Read *block_size* bytes from *fd* into *view_slice*, retrying EINTR and
+    partial reads.
+
+    Under O_DIRECT, advancing into the buffer on an unaligned short read would
+    fail with EINVAL, so seek back to offset 0 and retry the whole block.
+    """
+    if use_o_direct:
+        retries = 0
+        while True:
+            try:
+                bytes_read = os.readv(fd, [view_slice])
+            except OSError as exc:
+                # PEP 475 retries EINTR inside os.readv; kept for symmetry
+                # with csrc/fs_io.cpp and monkeypatched tests.
+                if should_retry(exc.errno, retries):
+                    retries += 1
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    continue
+                raise
+            if bytes_read == block_size:
+                return
+            if bytes_read == 0 or retries >= _MAX_IO_RETRIES:
+                raise OSError(
+                    f"Short read: expected {block_size} bytes, read {bytes_read}"
+                )
+            retries += 1
+            os.lseek(fd, 0, os.SEEK_SET)
+
+    remaining = view_slice
+    total_read = 0
+    retries = 0
+    while remaining:
+        try:
+            bytes_read = os.readv(fd, [remaining])
+        except OSError as exc:
+            # PEP 475 retries EINTR inside os.readv; kept for symmetry
+            # with csrc/fs_io.cpp and monkeypatched tests.
+            if should_retry(exc.errno, retries):
+                retries += 1
+                continue
+            raise
+        if bytes_read == 0:
+            # Provable premature EOF: the block is genuinely truncated.
+            raise OSError(f"Short read: expected {block_size} bytes, read {total_read}")
+        total_read += bytes_read
+        remaining = remaining[bytes_read:]
+
+
 def _store_block(
     dest_path: str,
     buffer: memoryview,
@@ -120,15 +294,7 @@ def _store_block(
     )
     try:
         try:
-            written = os.write(fd, view_slice)
-            if written < len(view_slice):
-                # write(2) sets no errno on a short write, so name the likely
-                # cause. Keep in sync with the message in csrc/fs_io.cpp.
-                raise OSError(
-                    f"Encountered short-write error when writing {dest_path}. "
-                    "This could be a hardware error or the filesystem may be "
-                    "full (ENOSPC)"
-                )
+            _write_with_retry(fd, view_slice, dest_path, use_o_direct)
         finally:
             os.close(fd)
         try:
@@ -156,30 +322,38 @@ def _load_block(
     block_size: int,
     use_o_direct: bool = True,
 ) -> None:
-    """Read one KV block from disk; remove the file only on a provable short
-    read (a too-short file is genuine corruption) and leave it untouched on any
-    other error."""
-    fd: int | None = None
+    """Read one KV block from disk.
+
+    Open failures return the errno without unlinking. Read failures delete the
+    file by default (e.g. premature EOF or EIO from checksum-validating
+    filesystems), escaping errnos for which `should_delete` returns False.
+    """
     view_slice = view.cast("B")[offset : offset + block_size]
     o_direct = O_DIRECT if use_o_direct else 0
+    delete_file = False
 
+    # Open failures reflect host, mount, or path state rather than corrupt
+    # block contents, so return the errno without unlinking.
+    fd = os.open(source_path, os.O_RDONLY | o_direct)
     try:
-        fd = os.open(source_path, os.O_RDONLY | o_direct)
-        bytes_read = os.readv(fd, [view_slice])
-        if bytes_read < block_size:
-            # A failure to remove must not mask the short-read error below.
+        try:
+            _read_with_retry(fd, view_slice, block_size, use_o_direct)
+        except OSError as exc:
+            if should_delete(exc.errno):
+                delete_file = True
+            raise
+    finally:
+        os.close(fd)
+        if delete_file:
+            # A failure to remove must not mask the load error above.
             try:
                 os.remove(source_path)
             except OSError as cleanup_exc:
                 logger.warning(
-                    "Failed to remove short-read file %s: %s",
+                    "Failed to remove corrupt block file %s: %s",
                     source_path,
                     cleanup_exc,
                 )
-            raise OSError(f"Short read: expected {block_size} bytes, read {bytes_read}")
-    finally:
-        if fd is not None:
-            os.close(fd)
 
 
 def batch_store_block(
@@ -223,7 +397,8 @@ def batch_load_block(
     """Load a batch of KV blocks from disk into a shared buffer in one call.
 
     Block i is read from source_paths[i] into view[offsets[i] : offsets[i]+block_size].
-    Raises on first error (see _load_block for the delete-on-short-read policy).
+    Raises on first error (see _load_block and should_delete for the
+    delete-on-failed-load policy).
     On failure the raised OSError carries `num_succeeded` = the number of
     blocks loaded before the failing one, so the tier can keep them.
     """
