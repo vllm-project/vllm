@@ -456,15 +456,16 @@ def test_profile_partition_shards_prefill_chunks_per_rank(monkeypatch, pcp_rank)
     assert state is None
 
     # PCP=2 gives each 4-token request two 1-token chunks per rank: rank 0
-    # owns chunks 0 and 3, rank 1 owns chunks 1 and 2.
-    expected = ([0, 3, 4, 7], [1, 2, 5, 6])[pcp_rank]
+    # owns chunks 0 and 3, rank 1 owns chunks 1 and 2. Rank 0's chunks 0 have
+    # no context, so they come before its chunks 3.
+    expected = ([0, 4, 3, 7], [1, 2, 5, 6])[pcp_rank]
     assert batch.num_tokens == 4
     assert batch.input_ids.tolist() == expected
-    expected_pos = ([0, 3, 0, 3], [1, 2, 1, 2])[pcp_rank]
+    expected_pos = ([0, 0, 3, 3], [1, 2, 1, 2])[pcp_rank]
     assert batch.positions.tolist() == expected_pos
     assert (
         batch.seq_lens[: batch.num_reqs].tolist()
-        == ([1, 4, 1, 4], [2, 3, 2, 3])[pcp_rank]
+        == ([1, 1, 4, 4], [2, 3, 2, 3])[pcp_rank]
     )
 
 
@@ -758,6 +759,81 @@ def test_replicated_draft_cache_inputs_keep_unexpanded_slot_mapping(monkeypatch)
 
     assert torch.equal(cache_kv, kv[:2])
     assert torch.equal(cache_slot_mapping, slot_mapping)
+
+
+def _pcp_only_context_lens(
+    pcp_rank: int,
+    pcp_world_size: int,
+    num_scheduled_tokens: list[int],
+    num_computed_tokens: list[int],
+    is_prefilling: list[bool] | None = None,
+) -> list[int]:
+    """Context length of each of one rank's rows, in row order, without DCP."""
+    scheduled = np.array(num_scheduled_tokens, dtype=np.int32)
+    computed = np.array(num_computed_tokens, dtype=np.int32)
+    prefilling = np.array(
+        is_prefilling if is_prefilling is not None else [True] * len(scheduled)
+    )
+    manager = PCPManager(
+        pcp_world_size=pcp_world_size,
+        pcp_rank=pcp_rank,
+        device=torch.device("cpu"),
+        shard_decode_requests=False,
+        dcp_world_size=1,
+    )
+    segments = manager._partition_queries(scheduled, prefilling, computed)[pcp_rank]
+    return [
+        int(computed[segment.request_index] + segment.offset)
+        for segment in segments
+        if prefilling[segment.request_index]
+    ]
+
+
+@pytest.mark.parametrize("pcp_world_size", [2, 4, 8])
+@pytest.mark.parametrize(
+    ("num_scheduled_tokens", "num_computed_tokens"),
+    [
+        ([64, 64, 64, 64], [0, 0, 0, 0]),
+        ([1000, 960, 1024], [0, 0, 0]),
+        ([64, 64, 64], [0, 128, 0]),  # a continued prefill between fresh ones
+    ],
+)
+def test_pcp_rows_with_context_are_contiguous_on_every_rank(
+    pcp_world_size, num_scheduled_tokens, num_computed_tokens
+):
+    """The MLA context planner packs only consecutive rows that have context,
+    and rank 0 holds the first and the last chunk of every fresh prefill."""
+    for rank in range(pcp_world_size):
+        context_lens = _pcp_only_context_lens(
+            rank, pcp_world_size, num_scheduled_tokens, num_computed_tokens
+        )
+        has_context = [length > 0 for length in context_lens]
+        assert has_context == sorted(has_context), (
+            f"rank {rank} context lengths {context_lens}"
+        )
+
+
+def test_pcp_context_grouping_keeps_decodes_first_and_covers_every_token():
+    scheduled = np.array([64, 1, 64], dtype=np.int32)
+    computed = np.array([0, 20, 0], dtype=np.int32)
+    is_prefilling = np.array([True, False, True])
+    query_start_loc_np = np.concatenate([[0], np.cumsum(scheduled)]).astype(np.int32)
+    manager = PCPManager(
+        pcp_world_size=2,
+        pcp_rank=0,
+        device=torch.device("cpu"),
+        shard_decode_requests=False,
+        dcp_world_size=1,
+    )
+    covered = []
+    segments_by_rank = manager._partition_queries(scheduled, is_prefilling, computed)
+    for segments in segments_by_rank:
+        assert segments[0].request_index == 1
+        for segment in segments:
+            if is_prefilling[segment.request_index]:
+                start = int(query_start_loc_np[segment.request_index]) + segment.offset
+                covered.extend(range(start, start + segment.length))
+    assert sorted(covered) == [*range(0, 64), *range(65, 129)]
 
 
 def _rank_rows(

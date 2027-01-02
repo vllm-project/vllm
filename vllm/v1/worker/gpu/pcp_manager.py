@@ -238,9 +238,16 @@ class PCPManager:
         return replicated
 
     def _partition_queries(
-        self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
+        self,
+        num_scheduled_tokens: np.ndarray,
+        is_prefilling: np.ndarray,
+        num_computed_tokens: np.ndarray | None = None,
     ) -> list[list[QuerySegment]]:
         """Split the batch over the PCP ranks: decodes first, then prefills.
+
+        With `num_computed_tokens`, a rank's prefill rows without context (no
+        token precedes them in their request) come before the rows with
+        context, so the MLA context planner packs the rest into one chunk.
 
         Returns segments indexed by `[rank][segment]`.
         """
@@ -259,6 +266,22 @@ class PCPManager:
                 num_scheduled_tokens, is_prefilling
             ),
         )
+        # Rank 0 holds the first chunk (no context) and the last chunk (most
+        # of the context) of each fresh prefill, so in batch order its rows
+        # alternate. Under PCP + DCP the indexer plan needs a request's rows
+        # adjacent, so rows are grouped by context only without DCP. The sort
+        # is stable: batch order is kept inside each group.
+        if num_computed_tokens is not None and self.dcp_world_size == 1:
+            computed = num_computed_tokens
+            prefills_by_rank = [
+                sorted(
+                    prefills,
+                    key=lambda segment: (
+                        int(computed[segment.request_index]) + segment.offset > 0
+                    ),
+                )
+                for prefills in prefills_by_rank
+            ]
         # KV and hidden states are gathered back to every PCP rank, so decode
         # ownership does not need to persist across steps.
         num_owners = self.pcp_world_size if self.shard_decode_requests else 1
@@ -275,7 +298,9 @@ class PCPManager:
         query_start_loc_np: np.ndarray,
         padded_num_tokens: int | None = None,
     ) -> tuple[list[list[QuerySegment]], list[int]]:
-        segments_by_rank = self._partition_queries(num_scheduled_tokens, is_prefilling)
+        segments_by_rank = self._partition_queries(
+            num_scheduled_tokens, is_prefilling, num_computed_tokens
+        )
         per_rank_num_tokens = [
             sum(segment.length for segment in segments) for segments in segments_by_rank
         ]
