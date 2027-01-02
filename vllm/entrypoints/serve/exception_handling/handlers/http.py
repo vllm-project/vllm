@@ -1,14 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from http import HTTPStatus
-
 from fastapi import HTTPException, Request
 from starlette.responses import JSONResponse
 
 from vllm.entrypoints.serve.engine.protocol import ErrorInfo, ErrorResponse
 from vllm.logger import init_logger
 
-from ..utils import sanitize_message
+from ..utils import sanitize_message, status_phrase
 
 logger = init_logger(__name__)
 
@@ -24,7 +22,7 @@ async def http_exception_handler(req: Request, exc: HTTPException):
     err = ErrorResponse(
         error=ErrorInfo(
             message=sanitize_message(exc.detail),
-            type=HTTPStatus(exc.status_code).phrase,
+            type=status_phrase(exc.status_code),
             code=exc.status_code,
         )
     )

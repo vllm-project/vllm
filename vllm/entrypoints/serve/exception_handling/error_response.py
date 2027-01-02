@@ -6,7 +6,7 @@ from vllm.exceptions import GenerationError, RetryableRequestError
 from vllm.logger import init_logger
 
 from ..engine.protocol import ErrorInfo, ErrorResponse
-from .utils import sanitize_message
+from .utils import sanitize_message, status_phrase
 
 logger = init_logger(__name__)
 
@@ -14,7 +14,7 @@ logger = init_logger(__name__)
 def create_error_response(
     message: str | Exception,
     err_type: str = "BadRequestError",
-    status_code: HTTPStatus = HTTPStatus.BAD_REQUEST,
+    status_code: HTTPStatus | int = HTTPStatus.BAD_REQUEST,
     param: str | None = None,
 ) -> ErrorResponse:
     exc: Exception | None = None
@@ -37,7 +37,7 @@ def create_error_response(
         from vllm.v1.engine.exceptions import EngineDeadError
 
         if isinstance(exc, GracefulHTTPError):
-            err_type = HTTPStatus(exc.http_status).phrase
+            err_type = status_phrase(exc.http_status)
             status_code = exc.http_status
             param = None
         elif isinstance(exc, VLLMValidationError):
@@ -99,7 +99,7 @@ def create_error_response(
         error=ErrorInfo(
             message=sanitize_message(message),
             type=err_type,
-            code=status_code.value,
+            code=int(status_code),
             param=param,
         )
     )
