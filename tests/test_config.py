@@ -7151,6 +7151,20 @@ def test_revision_resolved_for_model(mock_resolve):
     mock_resolve.assert_any_call(model, None, config.hf_token)
 
 
+@pytest.mark.parametrize(
+    ("tokenizer", "expected_revision"),
+    [(None, REVISION), ("Qwen/Qwen3-0.6B", REVISION), ("Qwen/Qwen3-1.7B", None)],
+)
+@patch("vllm.config.model.resolve_revision", side_effect=lambda repo, rev, token: rev)
+def test_tokenizer_revision_defaults_to_model_revision_only_for_same_repo(
+    mock_resolve, tokenizer, expected_revision
+):
+    """`revision` names a commit of the model repo, which a tokenizer from
+    another repo does not have, so that tokenizer keeps its default revision."""
+    config = ModelConfig("Qwen/Qwen3-0.6B", revision=REVISION, tokenizer=tokenizer)
+    assert config.tokenizer_revision == expected_revision
+
+
 @patch("vllm.config.model.resolve_revision", return_value=ResolvedRevision(REVISION))
 def test_hf_token_is_excluded_from_serialization(mock_resolve):
     config = ModelConfig("Qwen/Qwen3-0.6B")

@@ -715,9 +715,11 @@ class ModelConfig:
         # The tokenizer is consistent with the model by default.
         if self.tokenizer is None:
             self.tokenizer = self.model
-        if self.tokenizer_revision is None:
-            self.tokenizer_revision = self.revision
         self.tokenizer = maybe_model_redirect(self.tokenizer)
+        # A revision only exists in the repo it was given for, so a tokenizer
+        # from another repo uses its own default revision unless one is set.
+        if self.tokenizer_revision is None and self.tokenizer == self.model:
+            self.tokenizer_revision = self.revision
 
         if isinstance(self.hf_config_path, str):
             self.hf_config_path = maybe_model_redirect(self.hf_config_path)
