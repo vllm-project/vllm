@@ -129,11 +129,11 @@ class HYV3ToolParser(ToolParser):
 
     @staticmethod
     def _get_types(arg_schema: dict) -> set[str]:
-        """Extract normalized, non-null type set from a property schema."""
+        """Extract normalized type set from a property schema."""
         schemas = HYV3ToolParser._get_schema_options(arg_schema)
         return {
             HYV3ToolParser._normalize_type(s.get("type", "string")) for s in schemas
-        } - {"null"}
+        }
 
     @staticmethod
     def _is_only_string_type(
@@ -141,15 +141,15 @@ class HYV3ToolParser(ToolParser):
         arg_key: str,
         tools: list[ChatCompletionToolsParam] | None,
     ) -> bool:
-        """Return True if the parameter's type set is exactly {"string"}.
+        """Return True if the parameter's non-null type set is exactly {"string"}.
 
-        Only pure string types get partial value streaming; compound types
+        Only string types get partial value streaming; compound types
         like anyOf(string | array) do not, since the partial value might
         end up being a JSON array or object.
         """
         arg_schema = HYV3ToolParser._get_arg_schema(function_name, arg_key, tools)
         types = HYV3ToolParser._get_types(arg_schema)
-        return types == {"string"}
+        return types - {"null"} == {"string"}
 
     @staticmethod
     def _try_parse_bool(value: str) -> bool | None:
@@ -216,12 +216,14 @@ class HYV3ToolParser(ToolParser):
         """Unified argument value parser with anyOf/oneOf support.
 
         Fallthrough chain:
-            bool → int → number(wildcard_number)
+            null → bool → int → number(wildcard_number)
             → json.loads for array/object
             → string → _deserialize
         """
         arg_schema = HYV3ToolParser._get_arg_schema(function_name, arg_key, tools)
         types = HYV3ToolParser._get_types(arg_schema)
+        if value == "null" and "null" in types:
+            return None
 
         # 1. Try bool
         if "boolean" in types:
@@ -242,7 +244,7 @@ class HYV3ToolParser(ToolParser):
                 return result_number
 
         # 4. Try json.loads (covers array/object and other unlisted types)
-        if types - {"string", "boolean", "integer", "number"}:
+        if types - {"string", "boolean", "integer", "number", "null"}:
             try:
                 return json.loads(value)
             except (json.JSONDecodeError, ValueError):
@@ -598,8 +600,10 @@ class HYV3ToolParser(ToolParser):
                 av_start = tail.find(self.arg_value_start_token, ak_end)
                 if av_start != -1:
                     val_content_start = av_start + len(self.arg_value_start_token)
-                    if self._current_arg_is_string:
-                        partial_value = tail[val_content_start:]
+                    value = tail[val_content_start:]
+                    # Hold back a value that may still turn out to be null.
+                    if self._current_arg_is_string and not "null".startswith(value):
+                        partial_value = value
             else:
                 # key not yet closed
                 self._current_arg_key = None
