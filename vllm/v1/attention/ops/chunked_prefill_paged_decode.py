@@ -18,6 +18,10 @@ from .prefix_prefill import context_attention_fwd
 
 logger = init_logger(__name__)
 
+# Inputs that already logged why the ROCm custom paged attention kernel was not
+# used (one warning per distinct reason set instead of one per process).
+_logged_fallbacks: set[tuple] = set()
+
 float8_info = torch.finfo(current_platform.fp8_dtype())
 
 
@@ -405,6 +409,7 @@ def chunked_prefill_paged_decode(
     from vllm.platforms.rocm import (
         on_gfx115x,
         on_rdna,
+        rocm_custom_paged_attention_skip_reasons,
         use_rocm_custom_paged_attention,
     )
 
@@ -469,10 +474,42 @@ def chunked_prefill_paged_decode(
             use_interleaved_v_cache=use_interleaved_v_cache,
         )
     else:
-        logger.warning_once(
-            "Cannot use ROCm custom paged attention kernel,"
-            " falling back to Triton implementation."
+        fallback_key = (
+            query.dtype,
+            head_size,
+            block_size,
+            num_queries_per_kv,
+            max_seq_len > 128 * 1024,
+            sliding_window,
+            kv_cache_dtype,
+            alibi_slopes is not None,
+            sinks is not None,
+            has_native_layout,
         )
+        if fallback_key not in _logged_fallbacks:
+            _logged_fallbacks.add(fallback_key)
+            reasons = rocm_custom_paged_attention_skip_reasons(
+                query.dtype,
+                head_size,
+                block_size,
+                num_queries_per_kv,
+                max_seq_len,
+                sliding_window,
+                kv_cache_dtype,
+                alibi_slopes,
+                sinks,
+            )
+            if not is_pow2:
+                reasons.append(f"block size {block_size} is not a power of 2")
+            if not has_native_layout:
+                reasons.append(
+                    "KV cache blocks are not packed (padded or K/V interleaved)"
+                )
+            logger.warning(
+                "Cannot use ROCm custom paged attention kernel (%s),"
+                " falling back to Triton implementation.",
+                "; ".join(reasons) or "unknown reason",
+            )
         real_block_size = value_cache.shape[3]
         # The standard model directly uses the original block_size.
         # Non-standard 544 uses 32 to accommodate integer division logic.
