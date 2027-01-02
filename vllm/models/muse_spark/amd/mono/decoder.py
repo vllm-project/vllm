@@ -47,7 +47,7 @@ FP8_DENSE_DTYPE = torch.float8_e4m3fn
 # Other builds and layer 1 run vLLM's attention op.
 FUSED_ATTENTION = {8: ("swa", "full"), 16: ("swa", "full"), 32: ("swa", "full")}
 SLIDING_WINDOW = (2047, 0)
-# Other launches' health checks (the DSpark drafter's), run by poll_health.
+# Other launches' health checks (the draft kernels'), run by poll_health.
 _HEALTH_CHECKS: dict[int, Callable[[bool], None]] = {}
 
 

@@ -127,6 +127,7 @@ steps:
   - tests/models/test_muse_spark_fp32_rope.py
   - tests/kernels/models/amd/test_muse_spark_fused_markov.py
   - tests/models/test_muse_spark_rocm_drafter.py
+  - tests/models/test_muse_spark_rocm_dflash2.py
   - tests/models/hy_v4/test_dfly_config.py
   - tests/models/hy_v4/test_hy_v4_mrope.py
   - tests/models/hy_v4_flash/
@@ -160,6 +161,7 @@ steps:
       tests/models/test_muse_spark_fp32_rope.py
       tests/kernels/models/amd/test_muse_spark_fused_markov.py
       tests/models/test_muse_spark_rocm_drafter.py
+      tests/models/test_muse_spark_rocm_dflash2.py
       tests/models/hy_v4/test_dfly_config.py
       tests/models/hy_v4/test_hy_v4_mrope.py
       tests/models/hy_v4_flash/test_sm120_sink.py
@@ -240,6 +242,7 @@ steps:
       - tests/models/test_muse_spark_fp32_rope.py
       - tests/kernels/models/amd/test_muse_spark_fused_markov.py
       - tests/models/test_muse_spark_rocm_drafter.py
+      - tests/models/test_muse_spark_rocm_dflash2.py
       - tests/models/test_muse_spark_rocm_ulysses_sp.py
       - tests/models/test_muse_spark_rocm_fp8_dense.py
       - tests/models/test_muse_spark_rocm_draft_fp8.py
@@ -278,6 +281,7 @@ steps:
         tests/models/test_muse_spark_fp32_rope.py
         tests/kernels/models/amd/test_muse_spark_fused_markov.py
         tests/models/test_muse_spark_rocm_drafter.py
+        tests/models/test_muse_spark_rocm_dflash2.py
         tests/models/test_muse_spark_rocm_ulysses_sp.py
         tests/models/test_muse_spark_rocm_fp8_dense.py
         tests/models/test_muse_spark_rocm_draft_fp8.py

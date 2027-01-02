@@ -444,8 +444,9 @@ class DSparkDrafter:
         return out
 
     def _slot_table(self, ptrs: list[int]) -> torch.Tensor:
-        """The layers' slot_mapping pointers as a device table (int64 [layers]),
-        keyed by its contents and written once (as _FusedAttention.table)."""
+        """The layers' slot_mapping pointers as a device table (int64 [layers]). Outside
+        of a graph capture it is keyed by its contents and written once; a captured
+        graph that finds none records the write of its own."""
         key = tuple(ptrs)
         table = self._slot_tables.get(key)
         if table is None:
@@ -455,11 +456,11 @@ class DSparkDrafter:
                 # no pinned allocation while a stream captures
                 pinned = self._pinned.pop()
                 pinned.copy_(host)
-                self._keep.append(pinned)
                 table.copy_(pinned, non_blocking=True)
+                self._keep += [pinned, table]
             else:
                 table.copy_(host)
-            self._slot_tables[key] = table
+                self._slot_tables[key] = table
         return table
 
     def close(self) -> None:

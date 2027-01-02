@@ -332,6 +332,24 @@ DIAG_WORDS = 8
 TIMEOUT_TICKS = 2 * 100_000_000  # 2 s at 100 MHz
 
 
+def store_timeout(health, region_id, index, tag, seen):
+    """The CTA's record of a timed-out wait (words 8 + 8 bid ..) and the sticky FAILED
+    word 0 of `health`, as `HealthWords` reads them."""
+    bid = fx.block_idx.x
+    at = fx.Int32(memrealtime() & 0x7FFFFFFF)
+    record = [1, region_id, index, tag, seen, bid, at, 0]
+    for h in range(2):
+        bo.buffer_store(
+            fx.Vector.from_elements(
+                [fx.Int32(w) for w in record[4 * h : 4 * h + 4]], fx.Int32
+            ),
+            rsrc(health),
+            DIAG_WORDS + bid * DIAG_WORDS + 4 * h,
+            cache_modifier=CM_DEV,
+        )
+    bo.buffer_store(fx.Int32(1), rsrc(health), 0, cache_modifier=CM_DEV)
+
+
 @traced
 def _spin_bounded(load_all, pending, health, region_id, index, tag, v0=None):
     """Re-load until `pending` clears or TIMEOUT_TICKS pass; on a timeout the
@@ -347,19 +365,7 @@ def _spin_bounded(load_all, pending, health, region_id, index, tag, v0=None):
         v = load_all()
         late = (memrealtime() - t0 > TIMEOUT_TICKS).select(fx.Int32(1), fx.Int32(0))
     if late != 0:
-        bid = fx.block_idx.x
-        at = fx.Int32(memrealtime() & 0x7FFFFFFF)
-        record = [1, region_id, index, tag, v[1], bid, at, 0]
-        for h in range_constexpr(2):
-            bo.buffer_store(
-                fx.Vector.from_elements(
-                    [fx.Int32(w) for w in record[4 * h : 4 * h + 4]], fx.Int32
-                ),
-                rsrc(health),
-                DIAG_WORDS + bid * DIAG_WORDS + 4 * h,
-                cache_modifier=CM_DEV,
-            )
-        bo.buffer_store(fx.Int32(1), rsrc(health), 0, cache_modifier=CM_DEV)
+        store_timeout(health, region_id, index, tag, v[1])
     return v
 
 
