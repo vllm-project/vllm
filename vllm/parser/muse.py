@@ -26,6 +26,7 @@ from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING
 
 import regex as re
+from jsonschema import Draft202012Validator, SchemaError, ValidationError
 
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionToolsParam
 from vllm.parser.engine.events import EventType, SemanticEvent
@@ -80,6 +81,39 @@ def _decode_value(raw: str) -> object:
         return json.loads(raw)
     except ValueError:
         return raw
+
+
+def _unique_json_members(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON member")
+        result[key] = value
+    return result
+
+
+def _simple_member_schema(schema: dict, properties: dict) -> bool:
+    # Only allow flat schemas with inexpensive constraints. Never evaluate
+    # request-supplied patterns, references or arithmetic during recovery.
+    common = {"type", "title", "description", "default"}
+    if schema.keys() - common - {"properties", "required", "additionalProperties"}:
+        return False
+    if not isinstance(schema.get("additionalProperties", True), bool):
+        return False
+    for field in properties.values():
+        if not isinstance(field, dict):
+            return False
+        if field.get("type") == "array":
+            if field.keys() - common - {"items", "minItems", "maxItems"}:
+                return False
+            field = field.get("items")
+            if not isinstance(field, dict):
+                return False
+        if field.get("type") not in ("string", "number", "integer", "boolean", "null"):
+            return False
+        if field.keys() - common - {"minLength", "maxLength"}:
+            return False
+    return True
 
 
 @functools.cache
@@ -343,11 +377,60 @@ class MuseParser(ParserEngine):
         match = _INVOKE_RE.match(raw_args)
         if match is None:
             return "{}"
+        name = self._registered_name(match.group(1))
         properties, extra = self._parameter_types.for_tools(self._tools).get(
-            self._registered_name(match.group(1)), ({}, None)
+            name, ({}, None)
         )
+        parameters = _PARAMETER_RE.findall(match.group(2))
         arguments = {
             key: convert_value(raw, properties.get(key, extra), _decode_value)
-            for key, raw in _PARAMETER_RE.findall(match.group(2))
+            for key, raw in parameters
         }
+        if len(parameters) == 1 and isinstance(arguments[parameters[0][0]], str):
+            recovered = self._recover_json_members(name, *parameters[0])
+            if recovered is not None:
+                arguments = recovered
         return json.dumps(arguments, ensure_ascii=False)
+
+    def _recover_json_members(self, name: str, key: str, raw: str) -> dict | None:
+        """Accept complete JSON members inside a single array parameter tag."""
+        if not raw.lstrip().startswith("["):
+            return None
+        functions = [
+            tool.function if isinstance(tool, ChatCompletionToolsParam) else tool
+            for tool in get_function_tools(self._tools or [])
+        ]
+        schemas = [tool.parameters for tool in functions if tool.name == name]
+        if len(schemas) != 1 or not isinstance(schemas[0], dict):
+            return None
+        schema = schemas[0]
+        properties = schema.get("properties", {})
+        if schema.get("type") != "object" or not isinstance(properties, dict):
+            return None
+        parameter = properties.get(key)
+        if not isinstance(parameter, dict) or parameter.get("type") != "array":
+            return None
+        try:
+            decoder = json.JSONDecoder(object_pairs_hook=_unique_json_members)
+            members = "{" + json.dumps(key) + ":" + raw
+            try:
+                recovered = decoder.decode(members + "}")
+            except json.JSONDecodeError:
+                recovered = decoder.decode(members)
+            if len(recovered) < 2 or not recovered.keys() <= properties.keys():
+                return None
+            json.dumps(recovered, allow_nan=False)
+            if not _simple_member_schema(schema, properties):
+                return None
+            Draft202012Validator.check_schema(schema)
+            Draft202012Validator(schema).validate(recovered)
+            return recovered
+        except (
+            ArithmeticError,
+            ValueError,
+            TypeError,
+            RecursionError,
+            SchemaError,
+            ValidationError,
+        ):
+            return None
