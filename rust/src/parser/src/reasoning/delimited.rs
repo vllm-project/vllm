@@ -10,7 +10,8 @@ use xgrammar_structural_tag::format::Format;
 
 use super::{ReasoningDelta, ReasoningError, Result};
 use crate::utils::{
-    Attributed, Marker, MarkerToken, attributed_with_markers, peek_markers, safe_text_len_mul,
+    Attributed, Marker, MarkerToken, attributed_with_markers, partial_prefix_len, peek_markers,
+    safe_text_len_mul,
 };
 
 /// Build a delimited reasoning parser with fixed text at each boundary.
@@ -103,6 +104,12 @@ impl DelimitedReasoningParserBuilder {
         let preserve_special_tokens = self.tokenizer.is_special_id(start_token_id)
             || self.tokenizer.is_special_id(end_token_id);
 
+        let implicit_end_token_ids: Box<[u32]> = self
+            .implicit_ends
+            .iter()
+            .flat_map(Marker::guard_token_ids)
+            .collect();
+
         Ok(DelimitedReasoningParser {
             tokenizer: self.tokenizer,
             start,
@@ -116,6 +123,7 @@ impl DelimitedReasoningParserBuilder {
             after_end: self.after_end,
             preserve_special_tokens,
             implicit_ends: self.implicit_ends,
+            implicit_end_token_ids,
             current_in_reasoning: false,
             prompt_closed_reasoning: false,
             buffer: DecodedText::default(),
@@ -157,6 +165,8 @@ pub(crate) struct DelimitedReasoningParser {
     /// Markers that end reasoning in place of the end marker; see
     /// [`DelimitedReasoningParserBuilder::with_implicit_ends`].
     implicit_ends: Vec<Marker>,
+    /// Guard token ids of [`Self::implicit_ends`], for the body fast path.
+    implicit_end_token_ids: Box<[u32]>,
 
     // Mutable state.
     current_in_reasoning: bool,
@@ -267,12 +277,82 @@ impl DelimitedReasoningParser {
     /// Parse one decoded text delta and return its reasoning/content split.
     pub(crate) fn push(&mut self, delta: DecodedText) -> ReasoningDelta {
         self.buffer.append(delta);
+        // Delimiters are token-guarded: when no active delimiter token is in the
+        // buffer, no after-marker framing is pending, and the buffer cannot be a
+        // partial before-* frame, the whole buffer is body text. Skip winnow for
+        // that common streaming case.
+        if self.can_emit_buffer_as_body() {
+            let body = self.buffer.take();
+            if body.is_empty() {
+                return ReasoningDelta::default();
+            }
+            let mut delta = ReasoningDelta::default();
+            self.push_body(&mut delta, body);
+            return delta;
+        }
         self.parse_buffer(false)
     }
 
     /// Flush partial framing and delimiters as body text at end of stream.
     pub(crate) fn finish(&mut self) -> ReasoningDelta {
         self.parse_buffer(true)
+    }
+
+    /// Whether the buffered text can be emitted as body without running the
+    /// delimiter parser.
+    fn can_emit_buffer_as_body(&self) -> bool {
+        if !self.pending_after.is_empty() || self.buffer_has_active_delimiter_token() {
+            return false;
+        }
+        // Hold back a trailing copy or proper prefix of before_start / before_end
+        // so a later delimiter token can still form the framed marker.
+        // `partial_prefix_len` alone misses an exact framing suffix, which is
+        // still waiting for its guard token.
+        let framing = if self.current_in_reasoning {
+            self.framed_end.text_before_first_guard()
+        } else {
+            self.framed_start.text_before_first_guard()
+        };
+        if !framing.is_empty()
+            && (self.buffer.text.ends_with(framing)
+                || partial_prefix_len(&self.buffer.text, framing) > 0)
+        {
+            return false;
+        }
+        // Implicit ends that begin with ordinary text (DeepSeek V4) are not
+        // covered by the token-id check alone; hold their spellings back.
+        if self.current_in_reasoning {
+            for marker in &self.implicit_ends {
+                if marker.text_before_first_guard().is_empty()
+                    && marker.guard_token_ids().next().is_some()
+                {
+                    continue;
+                }
+                let text = marker.as_str();
+                if text.is_empty() {
+                    continue;
+                }
+                if self.buffer.text.contains(text)
+                    || partial_prefix_len(&self.buffer.text, text) > 0
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// True when the buffer carries a token that can open or close reasoning
+    /// in the current state (including implicit end markers).
+    fn buffer_has_active_delimiter_token(&self) -> bool {
+        self.buffer.attributions.iter().any(|attribution| {
+            if self.current_in_reasoning {
+                attribution.token_id == self.end_token_id
+                    || self.implicit_end_token_ids.contains(&attribution.token_id)
+            } else {
+                attribution.token_id == self.start_token_id
+            }
+        })
     }
 
     /// Reasoning and content pieces keep the attributions of the tokens that
