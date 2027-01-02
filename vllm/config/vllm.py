@@ -733,8 +733,6 @@ class VllmConfig:
             and self.model_config is not None
             and self.model_config.supports_request_local_replay_ring
             and not self.scheduler_config.disable_hybrid_kv_cache_manager
-            and self.parallel_config.pipeline_parallel_size == 1
-            and self.parallel_config.max_dcp_size == 1
         )
 
     @property

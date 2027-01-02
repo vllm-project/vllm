@@ -374,7 +374,9 @@ def test_flashinfer_prefill_correctness(
     assert torch.equal(ssm[~in_batch], ssm_state[~in_batch])
 
 
-def _qwen35_config(moe=True, multimodal=False, prefix=False, drafts=0, window=16):
+def _qwen35_config(
+    moe=True, multimodal=False, prefix=False, drafts=0, window=16, **parallel_kwargs
+):
     from tests.config_utils import create_test_model_config
     from vllm.config import CacheConfig, ParallelConfig, SpeculativeConfig, VllmConfig
 
@@ -387,6 +389,7 @@ def _qwen35_config(moe=True, multimodal=False, prefix=False, drafts=0, window=16
     text = dict(
         model_type=model_type + "_text",
         hidden_size=128,
+        num_key_value_heads=1,
         linear_num_key_heads=2,
         linear_num_value_heads=4,
         linear_key_head_dim=128,
@@ -396,7 +399,7 @@ def _qwen35_config(moe=True, multimodal=False, prefix=False, drafts=0, window=16
     model = create_test_model_config(
         dict(hf, architectures=[arch]), dtype="bfloat16", max_model_len=2048
     )
-    parallel = ParallelConfig()
+    parallel = ParallelConfig(**parallel_kwargs)
     spec = (
         SpeculativeConfig(
             method="mtp",
@@ -428,6 +431,21 @@ def _check_qwen35_spec(cfg, layer):
     assert spec.shapes == cls.get_mamba_state_shape_from_config(cfg)
     assert spec.dtypes == cls.get_mamba_state_dtype_from_config(cfg)
     return spec
+
+
+@pytest.mark.parametrize(("pp", "dcp"), [(2, 1), (1, 2)])
+def test_qwen35_moe_parallel_decode_keeps_rings_out_of_mamba_pages(pp, dcp):
+    from vllm.models.qwen3_5 import Qwen3_5MoeForCausalLM
+
+    cfg = _qwen35_config(
+        pipeline_parallel_size=pp,
+        tensor_parallel_size=dcp,
+        decode_context_parallel_size=dcp,
+        distributed_executor_backend="mp",
+    )
+    shapes = Qwen3_5MoeForCausalLM.get_mamba_state_shape_from_config(cfg)
+    dtypes = Qwen3_5MoeForCausalLM.get_mamba_state_dtype_from_config(cfg)
+    assert len(shapes) == len(dtypes) == 2  # Conv and recurrent state only.
 
 
 @torch.inference_mode()
