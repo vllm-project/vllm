@@ -803,6 +803,43 @@ def _resolve_capture_sizes(
     return compilation_config
 
 
+@pytest.mark.parametrize(
+    ("user_sizes", "capped"),
+    [
+        ({}, True),
+        ({"max_decode_cudagraph_capture_requests": 8}, True),
+        ({"max_prefill_cudagraph_capture_tokens": 512}, False),
+        ({"max_cudagraph_capture_size": 512}, False),
+    ],
+)
+def test_ergo_caps_rocm_prefill_graphs(monkeypatch, user_sizes, capped):
+    """On ROCm, Ergo caps its prefill graphs as a user-set cap would, unless
+    the user sized them."""
+    from vllm.model_executor.models.config import ErgoForCausalLMConfig
+
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    _select_capture_defaults_platform(monkeypatch, sm100=False)
+
+    def resolve(hook: bool, **kwargs) -> CompilationConfig:
+        compilation_config = CompilationConfig(
+            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE, **kwargs
+        )
+        config = _mock_config_for_cudagraph_sizes(
+            max_num_seqs=16,
+            num_speculative_tokens=6,
+            max_num_batched_tokens=16384,
+            compilation_config=compilation_config,
+        )
+        if hook:
+            ErgoForCausalLMConfig.verify_and_update_config(config)
+        VllmConfig._set_cudagraph_sizes(config)
+        return compilation_config
+
+    cap = ErgoForCausalLMConfig.ROCM_MAX_PREFILL_GRAPH_TOKENS
+    expected = {"max_prefill_cudagraph_capture_tokens": cap} if capped else {}
+    assert resolve(True, **user_sizes) == resolve(False, **user_sizes, **expected)
+
+
 @pytest.fixture
 def off_sm100(monkeypatch):
     """The default sizes these tests pin are the ones kept off SM100; model

@@ -151,3 +151,58 @@ def test_mono_decode_matches_the_model(vllm_runner, monkeypatch, tmp_path):
         check_logprobs_close(
             outputs_0_lst=a, outputs_1_lst=b, name_0="stock", name_1="mono"
         )
+
+
+@pytest.mark.skipif(not M.on_gfx950(), reason="the attention routes target gfx950")
+def test_breakable_graph_replays_mixed_steps(vllm_runner, monkeypatch, tmp_path):
+    """With 8 tokens a step and 8 sequences, the breakable graph of 8 tokens is
+    captured on one-token decode rows. A 40-token prompt chunked next to a
+    decoding one replays it with extend rows, which need their new K/V."""
+    if torch.accelerator.device_count() < TP:
+        pytest.skip(f"needs {TP} GPUs")
+    from vllm import SamplingParams
+    from vllm.inputs import TokensPrompt
+
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    (tmp_path / "config.json").write_text(json.dumps(M.CONFIG))
+    g = torch.Generator().manual_seed(0)
+    vocab = M.CONFIG["vocab_size"]
+    prompts = [
+        TokensPrompt(
+            prompt_token_ids=torch.randint(3, vocab, (n,), generator=g).tolist()
+        )
+        for n in (3, 40)
+    ]
+    params = SamplingParams(
+        temperature=0.0, max_tokens=4, logprobs=NUM_LOGPROBS, detokenize=False
+    )
+    outs = []
+    for eager in (True, False):
+        with vllm_runner(
+            str(tmp_path),
+            tensor_parallel_size=TP,
+            enable_expert_parallel=True,
+            load_format=LOAD_FORMAT,
+            skip_tokenizer_init=True,
+            worker_extension_cls=f"{__name__}.MonoProbe",
+            moe_backend="aiter",
+            attention_backend="ROCM_AITER_FA",
+            kv_cache_dtype="fp8",
+            kv_cache_dtype_skip_layers=["sliding_window"],
+            block_size=M.KV_BLOCK,
+            max_model_len=128,
+            max_num_seqs=8,
+            max_num_batched_tokens=8,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=False,
+            enforce_eager=eager,
+            compilation_config={"use_breakable_cudagraph": not eager},
+            gpu_memory_utilization=0.5,
+        ) as runner:
+            got = runner.llm.generate(prompts, params)
+        outs.append(
+            [(list(o.outputs[0].token_ids), "", o.outputs[0].logprobs) for o in got]
+        )
+    check_logprobs_close(
+        outputs_0_lst=outs[0], outputs_1_lst=outs[1], name_0="eager", name_1="breakable"
+    )
