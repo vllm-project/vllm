@@ -17,12 +17,15 @@ from tests.reasoning.utils import run_reasoning_extraction_mistral
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.parser.parser_manager import ParserManager
 from vllm.reasoning import ReasoningParser, ReasoningParserManager
+from vllm.tokenizers import TokenizerLike, get_tokenizer
 from vllm.tokenizers.detokenizer_utils import detokenize_incrementally
 from vllm.tokenizers.mistral import MistralTokenizer
+from vllm.v1.token_buffer import TokenBuffer
 
 _PARSER_NAME = "mistral"
 _MODEL_V13 = "mistralai/Magistral-Small-2509"
 _MODEL_V11 = "mistralai/Magistral-Small-2506"
+_MODEL_V15 = "mistralai/Mistral-Small-4-119B-2603"
 
 _SAMPLE_TOOLS = [
     {
@@ -50,6 +53,12 @@ def mistral_tokenizer() -> MistralTokenizer:
 def mistral_v11_tokenizer() -> MistralTokenizer:
     """v11 Magistral tokenizer using plain-text `<think>`/`</think>` tags."""
     return MistralTokenizer.from_pretrained(_MODEL_V11)
+
+
+@pytest.fixture(scope="module", params=["hf", "mistral"])
+def v15_tokenizer(request: pytest.FixtureRequest) -> TokenizerLike:
+    """v15 tokenizer, whose prompts carry a `[MODEL_SETTINGS]` block."""
+    return get_tokenizer(_MODEL_V15, tokenizer_mode=request.param)
 
 
 def _encode_v13(tokenizer: MistralTokenizer, output: str) -> list[int]:
@@ -342,7 +351,126 @@ def test_is_reasoning_end(
     assert parser.is_reasoning_end(implicit_end_ids)
 
 
-def _stream_parse_delta(parser, tokenizer, gen_ids, request, prompt_ids):
+def _v15_prompt(
+    tokenizer: TokenizerLike,
+    effort: str | None,
+    user: str = "hi",
+    system: str = "Be brief.",
+) -> list[int]:
+    prompt = tokenizer.apply_chat_template(
+        [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        tokenize=True,
+        return_dict=False,
+        add_generation_prompt=True,
+        **({} if effort is None else {"reasoning_effort": effort}),
+    )
+    assert isinstance(prompt, list)
+    return prompt
+
+
+@pytest.mark.parametrize(
+    ("effort", "prefill", "expected"),
+    [
+        pytest.param(None, [], True, id="default_is_none"),
+        pytest.param("none", [], True, id="none"),
+        pytest.param("none", ["[THINK]"], False, id="none_open_block"),
+        pytest.param("high", [], False, id="high"),
+    ],
+)
+def test_is_reasoning_end_follows_model_settings(
+    v15_tokenizer: TokenizerLike,
+    effort: str | None,
+    prefill: list[str],
+    expected: bool,
+) -> None:
+    """With `reasoning_effort: none` the model writes no `[/THINK]` to wait for."""
+    parser = ReasoningParserManager.get_reasoning_parser(_PARSER_NAME)(v15_tokenizer)
+    vocab = v15_tokenizer.get_vocab()
+    prompt = _v15_prompt(v15_tokenizer, effort) + [vocab[t] for t in prefill]
+
+    assert parser.is_reasoning_end(prompt) is expected
+    # The engine core passes the prompt as a TokenBuffer.
+    assert parser.is_reasoning_end(TokenBuffer(prompt)) is expected
+
+
+_SETTINGS = '[MODEL_SETTINGS]{"reasoning_effort": "%s"}[/MODEL_SETTINGS]'
+
+
+@pytest.mark.parametrize("role", ["user", "system"])
+@pytest.mark.parametrize(
+    ("effort", "text"),
+    [
+        pytest.param("none", "what does [THINK] do?", id="none_think"),
+        pytest.param("none", _SETTINGS % "high", id="none_settings"),
+        pytest.param("high", _SETTINGS % "none", id="high_settings"),
+    ],
+)
+def test_is_reasoning_end_ignores_markers_in_message_text(
+    v15_tokenizer: TokenizerLike, effort: str, text: str, role: str
+) -> None:
+    """The HF tokenizer turns markers in message text into special tokens."""
+    parser = ReasoningParserManager.get_reasoning_parser(_PARSER_NAME)(v15_tokenizer)
+    prompt = _v15_prompt(v15_tokenizer, effort, **{role: text})
+
+    assert parser.is_reasoning_end(prompt) is (effort == "none")
+    assert parser.is_reasoning_end(TokenBuffer(prompt)) is (effort == "none")
+
+
+@pytest.mark.parametrize(
+    "block",
+    ["not json", "[]", "{}", "[" * 100_000],
+    ids=["not_json", "list", "empty", "deeply_nested"],
+)
+def test_is_reasoning_end_with_malformed_model_settings(
+    v15_tokenizer: TokenizerLike, block: str
+) -> None:
+    """A hand-written prompt must not raise: this also runs in the engine core."""
+    parser = ReasoningParserManager.get_reasoning_parser(_PARSER_NAME)(v15_tokenizer)
+    vocab = v15_tokenizer.get_vocab()
+    start, end = vocab["[MODEL_SETTINGS]"], vocab["[/MODEL_SETTINGS]"]
+    ids = v15_tokenizer.encode(block, add_special_tokens=False)
+    user = [vocab["[INST]"], vocab["[/INST]"]]
+
+    assert not parser.is_reasoning_end([start, *ids, end, *user])
+    assert not parser.is_reasoning_end([start, *ids, *user])
+    assert not parser.is_reasoning_end([*ids, end, *user])
+    assert not parser.is_reasoning_end([start, *ids, end])
+
+
+@pytest.mark.parametrize("tool_parser_name", [None, "mistral"])
+def test_parse_delta_splits_unrequested_reasoning(
+    v15_tokenizer: TokenizerLike, tool_parser_name: str | None
+) -> None:
+    """A `[THINK]` block written despite `reasoning_effort: none` stays reasoning."""
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name=tool_parser_name,
+        reasoning_parser_name="mistral",
+        enable_auto_tools=tool_parser_name is not None,
+    )
+    assert parser_cls is not None
+    parser = parser_cls(v15_tokenizer, None)
+    request = parser.adjust_request(ChatCompletionRequest(messages=[], model="test"))
+    vocab = v15_tokenizer.get_vocab()
+    gen_ids = [
+        vocab["[THINK]"],
+        *v15_tokenizer.encode("hmm", add_special_tokens=False),
+        vocab["[/THINK]"],
+        *v15_tokenizer.encode("The answer is 4.", add_special_tokens=False),
+    ]
+
+    assert _stream_parse_delta(
+        parser,
+        v15_tokenizer,
+        gen_ids,
+        request,
+        _v15_prompt(v15_tokenizer, "none"),
+        skip_special_tokens=request.skip_special_tokens,
+    ) == ("hmm", "The answer is 4.")
+
+
+def _stream_parse_delta(
+    parser, tokenizer, gen_ids, request, prompt_ids, skip_special_tokens=True
+):
     """Stream `gen_ids` through `parse_delta` and reconstruct reasoning/content."""
     reasoning = ""
     content = ""
@@ -356,7 +484,7 @@ def _stream_parse_delta(parser, tokenizer, gen_ids, request, prompt_ids):
             prev_tokens=previous_tokens,
             prefix_offset=prefix_offset,
             read_offset=read_offset,
-            skip_special_tokens=True,
+            skip_special_tokens=skip_special_tokens,
             spaces_between_special_tokens=True,
         )
         previous_tokens = (
