@@ -93,11 +93,14 @@ steps:
     - vllm/v1/attention/backends/mla/flashinfer_mla_sparse.py
     - vllm/model_executor/layers/attention/sparse_mla_attention.py
     - vllm/models/kimi_k3/nvidia/dsa.py
+    - vllm/models/kimi_k3/common/dsa_cache.py
+    - vllm/models/kimi_k3/nvidia/model.py
     - tests/v1/attention/test_dcp_shardq.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/v1/attention/test_shardq.py -k builder_selects
     - pytest -v -s tests/v1/attention/test_dcp_shardq.py::test_dsa_layer_runs_dcp_prefill_as_shardq -k trtllm
+    - pytest -v -s tests/v1/attention/test_dcp_shardq.py::test_dsa_layer_keeps_full_cp_output_local
   mirror:
     amd:
       label: ":amd: (MI355) ShardQ Metadata"

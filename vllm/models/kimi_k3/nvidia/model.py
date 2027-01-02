@@ -9,7 +9,7 @@ import torch
 from torch import nn
 
 import vllm.envs as envs
-from vllm.config import ParallelConfig, VllmConfig
+from vllm.config import ParallelConfig, ParallelGroup, VllmConfig
 from vllm.distributed import (
     get_ep_group,
     get_pp_group,
@@ -802,6 +802,8 @@ class KimiMoE(nn.Module):
 
 
 class KimiDecoderLayer(nn.Module):
+    attn_on_sp_shards = False
+
     def __init__(
         self,
         config: KimiLinearConfig,
@@ -874,6 +876,7 @@ class KimiDecoderLayer(nn.Module):
                     topk_indices_buffer=topk_indices_buffer,
                     aux_stream=aux_stream,
                 )
+                self.attn_on_sp_shards = self.self_attn.local_dsa_output
             # q_lora_rank may be None (Kimi-Linear): the MLA layer then uses an
             # uncompressed q_proj instead of the fused q-LoRA front-end.
             else:
@@ -1042,7 +1045,7 @@ class KimiDecoderLayer(nn.Module):
         assert hidden_states is not None
 
         M = None
-        if self.use_sequence_parallel:
+        if self.use_sequence_parallel and not self.attn_on_sp_shards:
             hidden_states = sp_all_gather(hidden_states)
             # Remove SP padding before attention.
             hidden_states = hidden_states[: positions.shape[0]]
@@ -1052,7 +1055,7 @@ class KimiDecoderLayer(nn.Module):
         hidden_states = self._run_self_attn(positions, hidden_states)
 
         # GEMM-RS returns the local sequence shard; standard O-proj preserves M.
-        if self.use_sequence_parallel and hidden_states.shape[0] == M:
+        if M is not None and hidden_states.shape[0] == M:
             # Add SP padding if needed, and then perform reduce scatter.
             hidden_states = sp_reduce_scatter(hidden_states)
 
@@ -1101,6 +1104,28 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
         self.use_attn_res = self.attn_res_block_size is not None
         parallel_config = vllm_config.parallel_config
         self.use_sequence_parallel = use_kimi_k3_sequence_parallel(vllm_config)
+        groups = parallel_config.prefill_context_parallel_group_sizes
+        if groups.get(ParallelGroup.Q_PROJ, 1) > 1:
+            if (
+                parallel_config.use_ubatching
+                or vllm_config.speculative_config is not None
+            ):
+                raise ValueError(
+                    "Kimi -pcp.q_proj does not support DBO or speculative decoding"
+                )
+            if not self.use_sequence_parallel:
+                raise ValueError(
+                    "Kimi -pcp.q_proj requires model-level sequence parallelism "
+                    "(enable EP and deep_gemm_mega_moe for PP)."
+                )
+            cc = vllm_config.compilation_config
+            if (
+                not vllm_config.model_config.enforce_eager
+                and not cc.use_breakable_cudagraph
+            ):
+                raise ValueError(
+                    "Kimi -pcp.q_proj requires breakable CUDA graphs or eager"
+                )
         if self.use_sequence_parallel:
             logger.info_once(
                 "Kimi K3 model-level sequence parallelism is enabled.",

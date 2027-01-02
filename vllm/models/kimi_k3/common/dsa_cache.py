@@ -109,11 +109,9 @@ class KimiK3IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
             dcp_world_size=self.dcp_world_size,
             cp_interleave=self.cp_kv_cache_interleave_size,
         )
-        metadata = super().build(
-            common_prefix_len,
-            replace(common_attn_metadata, slot_mapping=slot_mapping),
-            fast_build,
-        )
+        # Both query split planners must see the same model-input padding.
+        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        metadata.slot_mapping = slot_mapping
         if self.indexer_uses_fp4 and current_platform.is_rocm() and metadata.prefill:
             from vllm.models.kimi_k3.amd.ops.fp4_indexer_prefill import (
                 prepare_prefill_metadata,

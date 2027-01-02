@@ -36,6 +36,7 @@ from vllm.v1.attention.ops.pcp import (
     zigzag_partition,
 )
 from vllm.v1.attention.ops.shardq import (
+    ShardQLayout,
     allocate_shardq_buffers,
     build_shardq_split,
     can_use_q_proj_pcp,
@@ -108,7 +109,11 @@ def _round_trip_config(model_path, world):
 
 def _sp_projection_round_trip(rank, world, rendezvous, model_path):
     from vllm.model_executor.layers.linear import ColumnParallelLinear
-    from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
+    from vllm.models.common.ops.sequence_parallel import (
+        sp_all_gather,
+        sp_all_gather_packed,
+        sp_shard,
+    )
 
     torch.accelerator.set_device_index(rank)
     device = torch.device("cuda", rank)
@@ -138,7 +143,7 @@ def _sp_projection_round_trip(rank, world, rendezvous, model_path):
                 batch = build_shardq_split(
                     _single_request(tokens, tokens, device),
                     config,
-                    q_proj_pcp=True,
+                    layout=ShardQLayout.LOCAL_Q,
                 )
                 assert batch is not None
                 assert batch.q_proj_pcp
@@ -154,7 +159,8 @@ def _sp_projection_round_trip(rank, world, rendezvous, model_path):
                 cache_inputs = (
                     cache_inputs.reshape(tokens, 704).remainder(127).bfloat16()
                 )
-                gathered = sp_all_gather(sp_shard(cache_inputs))[:tokens]
+                shards = sp_shard(cache_inputs).split([512, 64, 128], dim=-1)
+                gathered = torch.cat(sp_all_gather_packed(list(shards), tokens), dim=-1)
                 torch.testing.assert_close(
                     gathered, cache_inputs, rtol=0, atol=0, check_stride=True
                 )
@@ -166,7 +172,7 @@ def _sp_projection_round_trip(rank, world, rendezvous, model_path):
                 batch = build_shardq_split(
                     _single_request(tokens, padded_tokens, device),
                     config,
-                    q_proj_pcp=True,
+                    layout=ShardQLayout.LOCAL_Q,
                 )
                 assert batch is not None
                 # Unique, exactly representable rows expose lost or mislabeled Q.
@@ -356,7 +362,8 @@ def test_attention_pcp_batch_token_ids(monkeypatch, rank, q_proj_pcp, tokens):
     its contiguous share of the step when the query projection splits it."""
     vllm_config = _pcp_config(monkeypatch, 2, rank, 1, 64)
     step = create_common_attn_metadata(_STEP, 16, torch.device("cpu"))
-    batch = build_shardq_split(step, vllm_config, q_proj_pcp)
+    layout = ShardQLayout.LOCAL_Q if q_proj_pcp else ShardQLayout.HEAD_SHARDED
+    batch = build_shardq_split(step, vllm_config, layout)
     assert batch is not None
     assert batch.q_proj_pcp == q_proj_pcp
     assert batch.num_decode_tokens == (0 if q_proj_pcp else 2)
@@ -364,6 +371,25 @@ def test_attention_pcp_batch_token_ids(monkeypatch, rank, q_proj_pcp, tokens):
     assert batch.local_token_ids.tolist() == tokens
     assert batch.local_token_ids_cpu.tolist() == tokens
     assert sorted(batch.token_ids.tolist()) == list(range(2 * len(tokens)))
+
+
+def test_local_output_shardq_layout(monkeypatch):
+    """Local output requires pure prefill and matching SP shard boundaries."""
+    config = _pcp_config(monkeypatch, 2, 1, 1, 64)
+    layout = ShardQLayout.LOCAL_Q_AND_OUTPUT
+    mixed = _cpu_step([1, 3000])
+    padded = _single_request(2001, 2002, torch.device("cpu"))
+    assert build_shardq_split(mixed, config, layout) is None
+    assert build_shardq_split(padded, config, layout) is None
+    assert build_shardq_split(_cpu_step([3000]), config, layout) is not None
+
+    config.compilation_config.use_breakable_cudagraph = True
+    assert build_shardq_split(mixed, config, layout) is None
+    padded = _single_request(3073, 4096, torch.device("cpu"))
+    split = build_shardq_split(padded, config, layout)
+    assert split is not None
+    assert split.num_tokens_per_rank == [2048, 1025]
+    assert split.local_token_ids_cpu.tolist() == list(range(2048, 3073))
 
 
 def _round_trip(

@@ -11,7 +11,7 @@ runs over the replicated KV cache, and a second all-to-all restores
 [T, H / tp, D_v]. Tokens split zigzag: each request cuts into `2 * pcp` chunks
 and rank `r` owns chunks `r` and `2 * pcp - 1 - r`, which balances the causal
 work. With `-pcp.q_proj`, Q is already projected on contiguous token shards and
-only the output moves.
+only the output moves. With a replicated output projection both stay local.
 
 Both exchanges push tokens straight into peers' symmetric-memory buffers with
 one Triton kernel, or fall back to NCCL when that group has no symmetric
@@ -19,6 +19,7 @@ memory.
 """
 
 from dataclasses import dataclass, field
+from enum import Enum, auto
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -73,11 +74,24 @@ class ShardQMetadata:
     gathered_context: "DcpShardQContext | None" = None
 
 
-def get_shardq_settings(layers: list[object]) -> tuple[bool, bool]:
-    """Any layer can enable ShardQ, but all must agree on local Q projection."""
+class ShardQLayout(Enum):
+    HEAD_SHARDED = auto()
+    LOCAL_Q = auto()
+    LOCAL_Q_AND_OUTPUT = auto()
+
+
+def get_shardq_settings(layers: list[object]) -> tuple[bool, ShardQLayout]:
+    """Return whether to split queries and which projections are token-local."""
+    local_output = [getattr(layer, "local_dsa_output", False) for layer in layers]
+    if any(local_output):
+        if not all(local_output):
+            raise ValueError("Layers sharing DSA metadata must agree on output layout")
+        return True, ShardQLayout.LOCAL_Q_AND_OUTPUT
     use_shardq = any(getattr(layer, "use_shardq", False) for layer in layers)
     use_q_proj_pcp = all(getattr(layer, "use_q_proj_pcp", False) for layer in layers)
-    return use_shardq, use_q_proj_pcp
+    return use_shardq, (
+        ShardQLayout.LOCAL_Q if use_q_proj_pcp else ShardQLayout.HEAD_SHARDED
+    )
 
 
 def can_use_q_proj_pcp(
@@ -111,7 +125,7 @@ def can_use_q_proj_pcp(
 def build_shardq_split(
     common_attn_metadata: CommonAttentionMetadata,
     vllm_config: "VllmConfig",
-    q_proj_pcp: bool = False,
+    layout: ShardQLayout = ShardQLayout.HEAD_SHARDED,
 ) -> ShardQMetadata | None:
     """This step's split over the attention PCP ranks of the tokens after the
     decodes (requests of at most `max_decode_query_len` tokens). None when
@@ -158,12 +172,25 @@ def build_shardq_split(
             return None
     group = get_pcp_group(ParallelGroup.ATTENTION)
     world, rank = group.world_size, group.rank_in_group
-    q_proj_pcp = can_use_q_proj_pcp(
-        q_proj_pcp,
-        common_attn_metadata,
-        vllm_config.compilation_config,
-        world,
-    )
+    compilation = vllm_config.compilation_config
+    input_tokens = common_attn_metadata.num_actual_tokens
+    if layout is ShardQLayout.LOCAL_Q_AND_OUTPUT:
+        # Replicated O cannot fall back to a head exchange. A graph break
+        # resolves the actual rows within each padded shard on replay.
+        if num_decodes:
+            return None
+        padded = common_attn_metadata.slot_mapping.numel()
+        if compilation.use_breakable_cudagraph:
+            input_tokens = padded
+        elif padded != input_tokens or not can_use_q_proj_pcp(
+            True, common_attn_metadata, compilation, world
+        ):
+            return None
+        q_proj_pcp = True
+    else:
+        q_proj_pcp = can_use_q_proj_pcp(
+            layout is ShardQLayout.LOCAL_Q, common_attn_metadata, compilation, world
+        )
     if q_proj_pcp:
         # Match sp_shard's contiguous, equally padded input shards. Include
         # decode rows so the local projections never need remote hidden states.
@@ -171,7 +198,7 @@ def build_shardq_split(
         if num_tokens != common_attn_metadata.num_actual_tokens:
             return None
         num_decode_tokens = 0
-        chunk = -(-num_tokens // world)
+        chunk = -(-input_tokens // world)
         rank_token_ids = np.split(np.arange(num_tokens), chunk * np.arange(1, world))
     else:
         starts = np.cumsum(prefill_lens) - prefill_lens

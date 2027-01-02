@@ -2467,6 +2467,38 @@ def test_unsupported_q_proj_pcp_fails(sizes):
         create_test_vllm_config(parallel_config=_group_config(**sizes))
 
 
+def test_kimi_dsa_q_proj_pcp_with_pipeline_parallelism():
+    from vllm.transformers_utils.configs.kimi_k3 import KimiK3Config
+
+    kimi = KimiK3Config(
+        architectures=["KimiK31ForConditionalGeneration"],
+        text_config={"dsa_config": {"dsa_layers": [1]}},
+    )
+
+    def config(model, enabled=True):
+        return create_test_vllm_config(
+            model,
+            parallel_config=_parallel_config(
+                tensor_parallel_size=4,
+                pipeline_parallel_size=2,
+                prefill_context_parallel_group_sizes={"q_proj": 4},
+            ),
+            attention_config=AttentionConfig(sparse_mla_shard_q=enabled),
+        )
+
+    with pytest.raises(ValueError, match="-pcp.q_proj requires"):
+        config(None)
+    with pytest.raises(ValueError, match="conflicts with sparse_mla_shard_q"):
+        config(kimi, enabled=False)
+    if current_platform.is_cuda():
+        pc = config(kimi).parallel_config
+        assert pc.prefill_context_parallel_size == 1
+        assert pc.for_group(ParallelGroup.ATTENTION) == GroupParallelConfig(1, 4, 1)
+    else:
+        with pytest.raises(ValueError, match="-pcp.q_proj requires CUDA"):
+            config(kimi)
+
+
 @pytest.mark.parametrize(
     "sizes, group, expected",
     [

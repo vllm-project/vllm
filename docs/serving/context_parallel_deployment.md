@@ -167,6 +167,21 @@ Support for group overrides depends on the model and attention backend. Startup 
 | `-tp 8 -tp.attention 2 -pcp.attention 4` | Run attention as TP 2 × PCP 4 on the model's eight TP ranks. |
 | `-tp 4 -pcp.q_proj 4` | Split prefill tokens across four ranks starting at the query projection. |
 
+### Kimi K3.1 DSA on NVIDIA GPUs
+
+For long prefills, opt in to token sharding through the output projection with
+`-tp 8 -pcp.q_proj 8 --enable-expert-parallel --moe-backend deep_gemm_mega_moe`.
+Leave model-level PCP and DCP at 1. The query projection group must span all TP
+ranks in the pipeline stage. This supports one or two pipeline stages.
+
+This mode requires model-level sequence parallelism, BF16 on SM10x,
+`FLASHINFER_MLA_SPARSE`, and breakable CUDA graphs or eager execution.
+It is incompatible with LoRA, HiSparse, dual batch overlap and speculative decoding.
+
+Each rank holds complete Q-B, KV-B, gate and output projection weights. This
+uses more GPU memory and can slow down decode. When a batch cannot use ShardQ,
+including mixed prefill and decode batches, each rank runs replicated attention.
+
 ## CLI options
 
 The flags below control context-parallel sizing, KV interleaving, and DCP communication:
