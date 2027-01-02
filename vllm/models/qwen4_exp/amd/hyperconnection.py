@@ -33,7 +33,6 @@ from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
 )
-from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
 from vllm.model_executor.models.utils import maybe_prefix
 
 from ..common.hyperconnection import (
@@ -49,42 +48,6 @@ from .ops.hc import (
 )
 
 logger = init_logger(__name__)
-
-
-def _hc_two_stage_combine_and_mix(
-    residual: torch.Tensor,
-    block_output: torch.Tensor,
-    injection: torch.Tensor,
-    norm_weight: torch.Tensor,
-    w_down_inject: torch.Tensor,
-    w_down_inject_folded: torch.Tensor,
-    w_up: torch.Tensor,
-    eps: float,
-    hc_count: int,
-    hc_lowrank: int,
-    max_tokens: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    if 1 <= residual.shape[0] <= max_tokens:
-        return rocm_aiter_ops.hc_two_stage_combine_and_mix(
-            residual=residual,
-            block_output=block_output,
-            injection=injection,
-            norm_weight=norm_weight,
-            w_down_inject_folded=w_down_inject_folded,
-            w_up=w_up,
-            hc_count=hc_count,
-            hc_lowrank=hc_lowrank,
-            eps=eps,
-        )
-
-    out, xn = hc_combine_norm(
-        residual, block_output, injection, norm_weight, eps, hc_count
-    )
-    down = rocm_unquantized_gemm_impl(xn, w_down_inject)
-    lowrank = hc_silu(down[:, :hc_lowrank], hc_count)
-    gate = rocm_unquantized_gemm_impl(lowrank, w_up)
-    block_input = hc_gate_mix(xn, gate, hc_count)
-    return out, block_input, down[:, hc_lowrank : hc_lowrank + hc_count]
 
 
 # ---------------------------------------------------------------------------
@@ -260,7 +223,7 @@ class GatedResidual(nn.Module):
         module's input RMSNorm.
         """
         if (
-            self.hc_two_stage_max_tokens
+            1 <= hidden_states.shape[0] <= self.hc_two_stage_max_tokens
             # LoRA wraps the projections after __init__, and the op reads their
             # weights directly, which would skip the adapter's delta.
             and isinstance(self.input_mix_weight_up, ReplicatedLinear)
@@ -268,18 +231,16 @@ class GatedResidual(nn.Module):
                 self.input_mix_weight_down_block_inject, MergedColumnParallelLinear
             )
         ):
-            return _hc_two_stage_combine_and_mix(
-                hidden_states,
-                prev_block_output,
-                prev_injection,
-                self.hc_norm.weight,
-                self.input_mix_weight_down_block_inject.weight,
-                self.w_down_inject_folded,
-                self.input_mix_weight_up.weight,
-                self.config.rms_norm_eps,
-                self.hc_count,
-                self.hc_lowrank,
-                self.hc_two_stage_max_tokens,
+            return rocm_aiter_ops.hc_two_stage_combine_and_mix(
+                residual=hidden_states,
+                block_output=prev_block_output,
+                injection=prev_injection,
+                norm_weight=self.hc_norm.weight,
+                w_down_inject_folded=self.w_down_inject_folded,
+                w_up=self.input_mix_weight_up.weight,
+                hc_count=self.hc_count,
+                hc_lowrank=self.hc_lowrank,
+                eps=self.config.rms_norm_eps,
             )
 
         hidden_states, xn = hc_combine_norm(
