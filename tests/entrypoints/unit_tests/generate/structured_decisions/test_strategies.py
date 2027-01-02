@@ -3318,6 +3318,36 @@ async def test_nemotron_packed_reads_fit_a_step_and_the_scored_rows(nemotron, tm
     (short,) = await reads_of(a=noul, b=other)
     assert 0 < short.extra_args["segment_lengths"][0] < 16
 
+    # The checkpoint caps the sum of options in each packed read.
+    path = tmp_path / "decision.json"
+    config = json.loads(path.read_text())
+    config["max_candidates_per_read"] = 4
+    path.write_text(json.dumps(config))
+
+    async def candidates_per_read(**questions):
+        counts = []
+        for p in await reads_of(**questions):
+            # Earlier questions are scored at prompt rows, padded with -1.
+            scored = p.prompt_logprob_token_ids
+            earlier = 0 if scored is None else int((scored >= 0).sum())
+            counts.append(earlier + len(p.logprob_token_ids))
+        return counts
+
+    assert await candidates_per_read(a=noul, b=other) == [4]
+    assert await candidates_per_read(a=noul, b=other, c=noul) == [4, 2]
+    team = NEMOTRON_QUESTIONS["team"]
+    assert await candidates_per_read(a=team, b=other, c=noul) == [3, 4]
+
+    # A single field cannot be split without losing its answer space.
+    response = await systemone().create_decision(
+        StructuredDecisionRequest(
+            model="Qwen/Qwen3-0.6B", state="", questions={"a": many}
+        )
+    )
+    assert isinstance(response, ErrorResponse) and response.error.code == 400
+    assert "at most 4 options" in response.error.message
+    assert not engine.generate.called
+
 
 NEMOTRON_STATE_END_ONCE = (
     "The state-end token has to close the state once in every prompt, so "
