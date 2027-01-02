@@ -472,26 +472,31 @@ class HiSparseCoordinator:
         for request_id, page_idx in self._gpu_copy_readers.pop(block.block_id, ()):
             self._unmap_evicted_page(request_id, page_idx)
 
-    def _discard_gpu_copy_reader(self, block_id: int, reader: tuple[str, int]) -> None:
+    def _discard_gpu_copy_reader(self, block_id: int, reader: tuple[str, int]) -> bool:
         readers = self._gpu_copy_readers.get(block_id)
         if readers is None or reader not in readers:
-            return
+            return False
         remaining = tuple(r for r in readers if r != reader)
         if remaining:
             self._gpu_copy_readers[block_id] = remaining
-        else:
-            del self._gpu_copy_readers[block_id]
+            return False
+        del self._gpu_copy_readers[block_id]
+        return True
 
     def _unmap_evicted_page(self, request_id: str, page_idx: int) -> None:
         self._on_device_requests.discard(request_id)
         state = self.request_states.get(request_id)
         if state is None:
             return
+        orphans: list[KVCacheBlock] = []
         for manager in self.device_managers:
             block = manager.drop_device_page(request_id, page_idx)
             if block is None:
                 continue
-            self._discard_gpu_copy_reader(block.block_id, (request_id, page_idx))
+            if self._discard_gpu_copy_reader(block.block_id, (request_id, page_idx)):
+                orphans.append(block)
+        if orphans:
+            self.gpu_pool.deprioritize_blocks(orphans)
         state.released_pages.discard(page_idx)
         if page_idx < state.synced_pages:
             state.stale_pages.add(page_idx)
