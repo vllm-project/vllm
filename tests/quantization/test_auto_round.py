@@ -592,6 +592,45 @@ def test_inc_config_parser_block_name_to_quantize_marks_unquantized() -> None:
     assert layer_config.quantized is False
 
 
+@pytest.mark.parametrize(
+    "key,blocks,expected",
+    [
+        ("block_name_to_quantize", ["model.layers.1"], [1]),
+        ("block_name_to_quantize", "model.layers.1.", [1]),
+        ("block_name_to_quantize", "", []),
+        ("to_quant_block_names", "model.layers.0,model.layers.1", [0, 1]),
+        ("to_quant_block_names", ["model.layers.1"], [1]),
+        ("to_quant_block_names", [["model.layers.0"], ["model.layers.1"]], [0, 1]),
+    ],
+)
+def test_inc_config_parser_block_boundaries(key, blocks, expected) -> None:
+    """Block 1 includes its descendants but excludes blocks 10 through 19."""
+    config = INCConfig.from_config({"bits": 4, "group_size": 128, key: blocks})
+    layer = DummyLayer()
+
+    for suffix in ("", ".self_attn.o_proj"):
+        selected = [
+            i
+            for i in range(21)
+            if config.get_layer_config(layer, f"model.layers.{i}{suffix}")[0] == 4
+        ]
+        assert selected == expected
+
+
+def test_inc_config_parser_block_overrides() -> None:
+    """Explicit layer settings take precedence over block selection."""
+    config = make_config(
+        block_name_to_quantize="model.layers.1",
+        extra_config={
+            "model.layers.1.q_proj": {"bits": 16},
+            "model.layers.10.q_proj": {"bits": 8},
+        },
+    )
+    layer = DummyLayer()
+    assert config.get_layer_config(layer, "model.layers.1.q_proj")[0] == 16
+    assert config.get_layer_config(layer, "model.layers.10.q_proj")[0] == 8
+
+
 def test_inc_config_parser_parallel_lm_head_defaults_to_unquantized() -> None:
     layer = object.__new__(ParallelLMHead)
     config = make_config()

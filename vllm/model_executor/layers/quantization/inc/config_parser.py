@@ -137,8 +137,9 @@ class INCConfigParser:
         quantized = not isinstance(layer, ParallelLMHead)
         if self._config.block_name_to_quantize:
             quantized = any(
-                layer_name.startswith(name)
-                for name in self._config.block_name_to_quantize
+                layer_name == name or layer_name.startswith(f"{name}.")
+                for block in self._config.block_name_to_quantize
+                if (name := block.rstrip("."))
             )
 
         if self._config.extra_config and "fusedmoe" in layer.__class__.__name__.lower():

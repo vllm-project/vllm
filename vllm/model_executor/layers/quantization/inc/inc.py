@@ -19,6 +19,7 @@ from vllm.model_executor.layers.quantization import (
     QuantizationConfig,
     QuantizationMethods,
 )
+from vllm.model_executor.layers.quantization.utils.gptq_utils import flatten_list
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
 from .config_parser import INCConfigParser
@@ -74,7 +75,7 @@ class INCConfig(QuantizationConfig):
         group_size: int | tuple[int, int],
         sym: bool = True,
         packing_format: str = DEFAULT_INT_PACKING_FORMAT,
-        block_name_to_quantize: str | list[str] | None = None,
+        block_name_to_quantize: str | list[str] | list[list[str]] | None = None,
         extra_config: dict[str, Any] | None = None,
         data_type: str = "int",
         backend: str = "auto",
@@ -113,11 +114,11 @@ class INCConfig(QuantizationConfig):
         self.group_size = group_size
         self.sym = sym
         self.packing_format = packing_format
-        self.block_name_to_quantize = (
-            block_name_to_quantize.split(",")
-            if isinstance(block_name_to_quantize, str)
-            else block_name_to_quantize
-        )
+        self.block_name_to_quantize: list[str] | None = None
+        if isinstance(block_name_to_quantize, str):
+            self.block_name_to_quantize = block_name_to_quantize.split(",")
+        elif block_name_to_quantize is not None:
+            self.block_name_to_quantize = flatten_list(block_name_to_quantize)
         self.extra_config = extra_config
         self.data_type = data_type
         self.backend = backend
