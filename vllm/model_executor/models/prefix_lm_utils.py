@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """PrefixLM model state shared by the slot-decision models."""
 
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
@@ -22,6 +22,10 @@ from vllm.v1.worker.utils import AttentionGroup
 
 class PrefixLMMixin(DefaultModelState):
     """Place before hybrid states so they build the non-full-attention groups."""
+
+    ranges_with_media: ClassVar[bool] = False
+    """Whether a request with media gets its ranges. Such a request must be
+    prefilled in one step."""
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -44,7 +48,7 @@ class PrefixLMMixin(DefaultModelState):
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
-        if new_req_data.mm_features:
+        if new_req_data.mm_features and not self.ranges_with_media:
             # The encoder budget can end a step inside the prompt.
             return
         ids = new_req_data.prompt_token_ids
