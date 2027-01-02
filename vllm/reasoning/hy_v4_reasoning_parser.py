@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from functools import lru_cache
 from typing import TYPE_CHECKING, TypedDict
 
 import regex as re
@@ -32,6 +33,7 @@ class ReasoningDelta(TypedDict):
 
 # NOTE: mirrored in ``vllm.tool_parsers.hy_v4_tool_parser`` (same pattern as
 # ``gemma4_utils``) so neither package depends on the other.
+@lru_cache
 def detect_token_suffix(tokenizer: TokenizerLike) -> str:
     """Detect the per-checkpoint suffix used by Hunyuan structural tokens.
 
