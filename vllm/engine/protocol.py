@@ -23,6 +23,7 @@ from vllm.tasks import SupportedTask
 from vllm.v1.engine import (
     CheckpointState,
     EngineCoreRequest,
+    ExpertReshufflePolicy,
     KVCacheGroupMetadata,
 )
 from vllm.v1.engine.input_processor import InputProcessor
@@ -290,7 +291,11 @@ class EngineClient(ABC):
         ...
 
     async def scale_elastic_ep(
-        self, new_data_parallel_size: int, drain_timeout: int = 300
+        self,
+        new_data_parallel_size: int,
+        drain_timeout: int = 300,
+        *,
+        expert_reshuffle_policy: ExpertReshufflePolicy = "rebalance",
     ) -> None:
         """Scale the engine."""
         raise NotImplementedError

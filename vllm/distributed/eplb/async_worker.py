@@ -17,6 +17,7 @@ from .migration_scheduler import schedule_migration_batches_for_layers
 from .policy import PhasedEplbStats
 from .policy_process import EplbPolicyProcess, EplbPolicyProcessError
 from .rebalance_execute import AsyncEplbLayerResult, transfer_layer
+from .restore_capacity import restore_capacity
 
 if TYPE_CHECKING:
     from .eplb_state import EplbModelState, EplbState
@@ -71,6 +72,13 @@ def run_rebalance_experts(
 ) -> torch.Tensor:
     assert model_state.eplb_stats is not None
     eplb_stats = model_state.eplb_stats
+
+    if model_state.restore_capacity:
+        return restore_capacity(
+            physical_to_logical_map_cpu,
+            eplb_stats.num_gpus,
+            model_state.model.num_logical_experts,
+        )
 
     # Move the global expert load window to CPU for computation.
     with device_stream(stream):

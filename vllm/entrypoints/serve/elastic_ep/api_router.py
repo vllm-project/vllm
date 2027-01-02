@@ -4,6 +4,7 @@
 
 import json
 from http import HTTPStatus
+from typing import get_args
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -14,6 +15,7 @@ from vllm.entrypoints.serve.elastic_ep.middleware import get_scaling_elastic_ep
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.utils.api_utils import validate_json_request
 from vllm.logger import init_logger
+from vllm.v1.engine import ExpertReshufflePolicy
 
 logger = init_logger(__name__)
 
@@ -60,9 +62,18 @@ async def scale_elastic_ep(raw_request: Request):
             status_code=400, detail="drain_timeout must be a positive integer"
         )
 
+    policy = body.get("expert_reshuffle_policy", "rebalance")
+    if policy not in get_args(ExpertReshufflePolicy):
+        raise HTTPException(
+            status_code=400,
+            detail="expert_reshuffle_policy must be 'rebalance' or 'restore'",
+        )
+
     client = engine_client(raw_request)
     try:
-        await client.scale_elastic_ep(new_data_parallel_size, drain_timeout)
+        await client.scale_elastic_ep(
+            new_data_parallel_size, drain_timeout, expert_reshuffle_policy=policy
+        )
         return JSONResponse(
             {
                 "message": f"Scaled to {new_data_parallel_size} data parallel engines",

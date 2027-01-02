@@ -32,9 +32,11 @@ ACCURACY_TOL = 0.08
 DEFAULT_ALL2ALL_BACKEND = "allgather_reducescatter"
 
 
-def _send_scale_command(server: RemoteOpenAIServer, new_dp_size: int) -> bool:
+def _send_scale_command(
+    server: RemoteOpenAIServer, new_dp_size: int, **options: str
+) -> bool:
     url = server.url_for("scale_elastic_ep")
-    payload = {"new_data_parallel_size": new_dp_size}
+    payload = {"new_data_parallel_size": new_dp_size, **options}
     headers = {"Content-Type": "application/json"}
 
     try:
@@ -288,6 +290,27 @@ def test_elastic_ep_scaling(
             f"Scale down accuracy {scale_down_accuracy:.3f} dropped more than "
             f"{ACCURACY_TOL} below initial accuracy {initial_accuracy:.3f}"
         )
+
+        if traffic_mode == "none":
+            # The same service can opt into restore on a later scale-up.
+            for size, policy in [
+                (target_dp_size, "unknown"),
+                (initial_dp_size, "restore"),
+            ]:
+                invalid = requests.post(
+                    server.url_for("scale_elastic_ep"),
+                    json={
+                        "new_data_parallel_size": size,
+                        "expert_reshuffle_policy": policy,
+                    },
+                    timeout=300,
+                )
+                assert invalid.status_code == 400, invalid.text
+            assert _send_scale_command(
+                server, target_dp_size, expert_reshuffle_policy="restore"
+            )
+            restored_accuracy = _run_gsm8k_eval(server, "After restore")
+            assert restored_accuracy >= initial_accuracy - ACCURACY_TOL
 
         print("\nAccuracy Summary:")
         print(f"  Initial:    {initial_accuracy:.3f}")

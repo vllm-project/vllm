@@ -17,6 +17,7 @@ from vllm.logger import init_logger
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.engine import (
     EEPNotificationType,
+    ExpertReshufflePolicy,
     ReconfigureDistributedRequest,
     ReconfigureRankType,
 )
@@ -412,6 +413,7 @@ class ExternalElasticEPScaleCoordinator:
         store: Any,
         cur_data_parallel_size: int,
         new_data_parallel_size: int,
+        expert_reshuffle_policy: ExpertReshufflePolicy = "rebalance",
     ) -> tuple[str, ReconfigureDistributedRequest]:
         from vllm.utils.network_utils import get_open_ports_list
 
@@ -437,6 +439,7 @@ class ExternalElasticEPScaleCoordinator:
             new_data_parallel_master_port=master_ports.pop(),
             new_data_parallel_master_port_list=master_ports,
             coord_store_port=coord_store_port,
+            expert_reshuffle_policy=expert_reshuffle_policy,
         )
 
         bootstrap_key = self.key(epoch, "bootstrap")
@@ -655,14 +658,18 @@ class ExternalElasticEPScaleCoordinator:
             backoff_step = await self._sleep_with_backoff(backoff_step)
 
     async def prepare(
-        self, cur_data_parallel_size: int, new_data_parallel_size: int
+        self,
+        cur_data_parallel_size: int,
+        new_data_parallel_size: int,
+        expert_reshuffle_policy: ExpertReshufflePolicy = "rebalance",
     ) -> None:
         from vllm.distributed.utils import get_cached_tcp_store_client
 
         if self.prepared_scale is not None:
+            prepared = self.prepared_scale.bootstrap
             if (
-                self.prepared_scale.bootstrap.new_data_parallel_size
-                == new_data_parallel_size
+                prepared.new_data_parallel_size == new_data_parallel_size
+                and prepared.expert_reshuffle_policy == expert_reshuffle_policy
             ):
                 return
             raise RuntimeError("External Elastic EP scaling is already prepared.")
@@ -701,6 +708,7 @@ class ExternalElasticEPScaleCoordinator:
                     control_store,
                     cur_data_parallel_size,
                     new_data_parallel_size,
+                    expert_reshuffle_policy,
                 )
                 control_store.set(
                     self.key(epoch, "num_redundant_experts"),
@@ -718,6 +726,10 @@ class ExternalElasticEPScaleCoordinator:
                 epoch, bootstrap = await self._wait_for_bootstrap(
                     control_store, new_data_parallel_size
                 )
+                if bootstrap.expert_reshuffle_policy != expert_reshuffle_policy:
+                    raise ValueError(
+                        "All DP ranks must use the same expert_reshuffle_policy"
+                    )
                 num_redundant_experts = int(
                     control_store.get(self.key(epoch, "num_redundant_experts")).decode()
                 )

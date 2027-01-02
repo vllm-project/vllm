@@ -42,6 +42,7 @@ from vllm.distributed.eplb.policy_process import (
     EplbPolicyProcessError,
 )
 from vllm.distributed.eplb.rebalance_execute import AsyncEplbLayerResult, transfer_layer
+from vllm.distributed.eplb.restore_capacity import restore_capacity
 from vllm.distributed.parallel_state import get_ep_group, get_eplb_group
 from vllm.platforms import current_platform
 from vllm.platforms.interface import Platform, PlatformEnum
@@ -273,6 +274,50 @@ def _make_model_state(cpu_group, mapping):
 @pytest.fixture
 def model_state(cpu_group):
     return _make_model_state(cpu_group, torch.arange(4).reshape(1, 4))
+
+
+@pytest.mark.parametrize("joining", [[0], [2], [0, 2]])
+def test_restore_capacity_only_fills_vacant_ranks(joining):
+    live = sorted(set(range(4)).difference(joining))
+    old = torch.full((2, 4, 2), -1)
+    old[:, live] = torch.tensor([[[0, 1], [2, 3], [0, 2]], [[2, 0], [1, 3], [2, 1]]])[
+        :, : len(live)
+    ]
+    snapshot = old.clone()
+    new = restore_capacity(old.flatten(1), 4, 4).view_as(old)
+    assert torch.equal(old, snapshot)
+    assert torch.equal(new[:, live], old[:, live])
+    for layer in new:
+        assert layer.flatten().bincount().tolist() == [2, 2, 2, 2]
+
+
+@pytest.mark.parametrize("slots", [[0, 1, 0, -1], [0, 0, -1, -1], [0, -1, -1, -1]])
+def test_restore_capacity_rejects_invalid_placement(slots):
+    with pytest.raises(ValueError):
+        restore_capacity(torch.tensor([slots]), 2, 2)
+
+
+@pytest.mark.parametrize("restore", [False, True])
+def test_restore_only_overrides_one_async_cycle(model_state, restore):
+    class ReversePolicy(DefaultEplbPolicy):
+        def rebalance_experts(self, stats, old_global_expert_indices=None):
+            return old_global_expert_indices.flip(-1)
+
+    state = _State(ReversePolicy())
+    state.is_async = True
+    state.model_states["test"] = model_state
+    placement = model_state.physical_to_logical_map
+    state.rearrange(use_last_expert_load=True, restore_capacity=restore)
+    state.rearrange_event.wait_on_device(None)
+    expected = placement if restore else placement.flip(-1)
+    assert torch.equal(
+        run_rebalance_experts(model_state, state, placement, None), expected
+    )
+
+    state.rearrange()
+    assert torch.equal(
+        run_rebalance_experts(model_state, state, placement, None), placement.flip(-1)
+    )
 
 
 @pytest.mark.parametrize("use_async", [False, True])

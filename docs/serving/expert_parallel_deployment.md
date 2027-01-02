@@ -299,6 +299,14 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `initial_placement` | Expert placement plan (`.npz`) the MoE layers load their experts in and start from; a bare file name that is not an existing file finds the plans vLLM ships. The plan is checked at startup and sets `num_redundant_experts` when it is unset. Only models that load their weights in a given placement accept it (today: DeepSeek-V4.1 with `--moe-backend aiter_mega_moe` on ROCm). See [Static expert placement](#static-expert-placement) | `null` |
 | `rebalance` | Rearrange experts from the recorded load every `step_interval` steps. `false` keeps the initial placement for the whole run: no load recording, no migration, no transfer buffer or EPLB process group | `true` |
 
+The `POST /scale_elastic_ep` request accepts an optional `expert_reshuffle_policy`. The default, `"rebalance"`, uses the configured EPLB policy and saved expert load. To fill only the new ranks during an Async EPLB scale-up (for example, from two to four DP ranks), send:
+
+```json
+{"new_data_parallel_size": 4, "expert_reshuffle_policy": "restore"}
+```
+
+`"restore"` keeps existing replicas in place and fills vacant slots with the least replicated experts first. This can reduce migration traffic but may leave load skew until the next periodic rebalance. It applies only to this request and requires `use_async` and `rebalance` to be enabled. With external load balancing, send the same policy to every existing DP rank.
+
 Async EPLB (`"use_async": true`, the default) runs policy computation in one persistent CPU subprocess per worker to isolate it from the inference worker's Python GIL. The policy and its CPU inputs must be serializable. Load collection, device-to-host copies, and expert migration retain their existing execution paths. The child limits native CPU thread pools to one thread; CPU core contention still depends on the deployment's CPU allocation. A failed or timed-out child reports an async worker error. Policy state is copied at startup and subsequently owned by the child; synchronous EPLB (`"use_async": false`) and profiling calls continue using the original policy instance in the inference worker. The 60-second IPC timeout covers the handshake or a planning request from sending through the complete response. Engine shutdown explicitly stops and reaps the planner. Custom policies holding locks or other process-local resources need [serialization support](../design/plugin_system.md); existing plugins may require adaptation to this default. There is no separate planner-process switch or automatic thread fallback.
 
 For example:
