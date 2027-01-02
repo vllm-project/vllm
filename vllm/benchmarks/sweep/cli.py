@@ -5,6 +5,8 @@ import argparse
 from vllm.entrypoints.common.startup import VLLM_SUBCMD_PARSER_EPILOG
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
+from .compare import SweepCompareArgs
+from .compare import main as compare_main
 from .plot import SweepPlotArgs
 from .plot import main as plot_main
 from .plot_pareto import SweepPlotParetoArgs
@@ -22,6 +24,7 @@ SUBCOMMANDS = (
     (SweepStartupArgs, startup_main),
     (SweepPlotArgs, plot_main),
     (SweepPlotParetoArgs, plot_pareto_main),
+    (SweepCompareArgs, compare_main),
 )
 
 

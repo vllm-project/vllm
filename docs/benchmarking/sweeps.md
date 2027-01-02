@@ -207,6 +207,26 @@ vllm bench sweep startup \
     By default, unsupported parameters in `--serve-params` or `--startup-params` are ignored with a warning.
     Use `--strict-params` to fail fast on unknown keys.
 
+## Compare Against a Baseline
+
+`vllm bench sweep compare` reports how much each setting of one `--serve-params` parameter changes the results of a sweep, relative to a baseline setting. Use it to quantify the overhead of an optional feature, for example [KV cache events](../features/kv_events.md#measure-the-overhead).
+
+1. Run `vllm bench sweep serve` with `--serve-params` entries that differ only in the parameter to compare. `--bench-params` can add workloads; runs are compared within each `--bench-params` combination.
+2. Pass the parameter to `--compare-by` and its baseline value to `--baseline`. Use `None` for runs that do not set the parameter.
+
+Example command:
+
+```bash
+vllm bench sweep compare benchmarks/results/demo \
+    --compare-by kv_events_config.enable_kv_cache_events \
+    --baseline false \
+    --max-overhead-pct 5
+```
+
+For each metric in `--metrics`, the command averages the measured runs and reports the baseline, the value, `delta_pct`, `overhead_pct` and `baseline_std_pct`. `overhead_pct` is positive when the setting is worse than the baseline: lower throughput or higher latency (metrics ending in `_ms`). `baseline_std_pct` is the run-to-run standard deviation of the baseline, as a percentage of its mean. The table is saved as `compare.csv` in the experiment directory.
+
+With `--max-overhead-pct`, the command exits with an error when any metric is worse than the baseline by more than that percentage, when a metric cannot be compared (e.g. a baseline of 0), or when a `--bench-params` combination lacks baseline or non-baseline runs. Set the threshold above `baseline_std_pct`, and raise `--num-runs` (3 by default) when you use the result as a gate. `baseline_std_pct` only covers runs against one server; results can differ more between server starts, so repeat the sweep before you pick a threshold.
+
 ## Visualization
 
 ### Basic

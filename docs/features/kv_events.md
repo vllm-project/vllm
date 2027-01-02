@@ -147,3 +147,46 @@ recorder compares them once a store states them.
 - Use incremental KV event reporting. Per-request `full` reporting re-announces
   existing blocks as new stores, and reference counts cannot tell the two
   apart.
+
+## Measure the overhead
+
+Publishing KV cache events adds work to the engine loop. To measure it on your
+workload, run the same sweep with events off and on, then compare the two.
+Create `kv_events_params.json`:
+
+```json
+{
+    "kv_events_off": {"kv_events_config.enable_kv_cache_events": false},
+    "kv_events_on": {
+        "kv_events_config.enable_kv_cache_events": true,
+        "kv_events_config.endpoint": "ipc:///tmp/vllm-kv-events"
+    }
+}
+```
+
+```bash
+vllm bench sweep serve \
+    --serve-cmd 'vllm serve Qwen/Qwen3-0.6B' \
+    --bench-cmd 'vllm bench serve --model Qwen/Qwen3-0.6B --dataset-name random --num-prompts 200' \
+    --serve-params kv_events_params.json \
+    --warmup-num-prompts 20 \
+    -o benchmarks/results -e kv_events
+
+vllm bench sweep compare benchmarks/results/kv_events \
+    --compare-by kv_events_config.enable_kv_cache_events --baseline false
+```
+
+The `ipc://` endpoint keeps the publisher local to the host. A `tcp://`
+endpoint binds only with a wildcard host such as `tcp://*:5557`; with a
+specific host the publisher connects to it instead.
+
+The comparison reports throughput, TTFT, TPOT, ITL and end-to-end latency
+with events on relative to events off; see
+[Compare Against a Baseline](../benchmarking/sweeps.md#compare-against-a-baseline).
+Without a subscriber, the measurement covers the engine side only: event
+creation, serialization and the send. To include a consumer, add
+`"kv_events_config.topic": "kv-events"` and
+`"kv_events_config.snapshot_endpoint": "ipc:///tmp/vllm-kv-snapshot"` to the
+events-on entry, and run the snapshot subscriber from above during the sweep
+with `--endpoint ipc:///tmp/vllm-kv-events --snapshot-endpoint ipc:///tmp/vllm-kv-snapshot`.
+This also measures the cost of snapshots.

@@ -162,6 +162,7 @@ bench_forward = auto_mock("vllm.benchmarks.forward", "main")
 bench_latency = auto_mock("vllm.benchmarks", "latency")
 bench_serve = auto_mock("vllm.benchmarks", "serve")
 bench_startup = auto_mock("vllm.benchmarks", "startup")
+bench_sweep_compare = auto_mock("vllm.benchmarks.sweep.compare", "SweepCompareArgs")
 bench_sweep_plot = auto_mock("vllm.benchmarks.sweep.plot", "SweepPlotArgs")
 bench_sweep_plot_pareto = auto_mock(
     "vllm.benchmarks.sweep.plot_pareto", "SweepPlotParetoArgs"
@@ -363,6 +364,10 @@ pages = {
     "cli/bench/serve.md": (create_parser(bench_serve.add_cli_args), True),
     "cli/bench/startup.md": (create_parser(bench_startup.add_cli_args), True),
     "cli/bench/throughput.md": (create_parser(bench_throughput.add_cli_args), True),
+    "cli/bench/sweep/compare.md": (
+        create_parser(bench_sweep_compare.add_cli_args),
+        True,
+    ),
     "cli/bench/sweep/plot.md": (create_parser(bench_sweep_plot.add_cli_args), True),
     "cli/bench/sweep/plot_pareto.md": (
         create_parser(bench_sweep_plot_pareto.add_cli_args),
