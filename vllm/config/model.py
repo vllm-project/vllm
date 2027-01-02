@@ -1733,6 +1733,12 @@ class ModelConfig:
             online_args = resolve_quantization_config(
                 self.quantization, self.quantization_config
             )
+            if self.quantization == "online" and online_args is None:
+                raise ValueError(
+                    "`quantization='online'` needs a `quantization_config` that "
+                    "says what to quantize, or use an online shorthand such as "
+                    "`fp8_per_tensor` instead."
+                )
             # Activation-only overrides do not replace checkpoint weights.
             has_online_weights = _quantizes_weights(online_args)
             quant_cls = me_quant.get_quantization_config(self.quantization)
