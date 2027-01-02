@@ -22,10 +22,13 @@ from pydantic import (
 import vllm.envs as envs
 from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import (
+    CACHE_SALT_DESCRIPTION,
     PRIORITY_MAX,
     PRIORITY_MIN,
     AnyResponseFormat,
     BadWordsParam,
+    CacheSalt,
+    CacheSaltWithFieldBounds,
     DeltaMessage,
     FunctionCall,
     FunctionDefinition,
@@ -537,18 +540,9 @@ class ChatCompletionRequest(OpenAIBaseModel):
         ),
     )
 
-    cache_salt: str | None = Field(
+    cache_salt: CacheSaltWithFieldBounds | None = Field(
         default=None,
-        min_length=1,
-        max_length=1024,
-        description=(
-            "If specified, the prefix cache will be salted with the provided "
-            "string to prevent an attacker to guess prompts in multi-user "
-            "environments. The salt should be random, protected from "
-            "access by 3rd parties, and long enough to be "
-            "unpredictable (e.g., 43 characters base64-encoded, corresponding "
-            "to 256 bit)."
-        ),
+        description=CACHE_SALT_DESCRIPTION,
     )
 
     kv_transfer_params: dict[str, Any] | None = Field(
@@ -1205,7 +1199,10 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
     media_io_kwargs: dict[str, dict[str, Any]] | None = None
     mm_processor_kwargs: dict[str, Any] | None = None
     priority: int = Field(default=0, ge=_INT64_MIN, le=_INT64_MAX)
-    cache_salt: str | None = None
+    cache_salt: CacheSalt | None = Field(
+        default=None,
+        description=CACHE_SALT_DESCRIPTION,
+    )
     include_stop_str_in_output: bool = False
     guided_decoding_backend: str | None = None
     echo: bool = False
@@ -1221,6 +1218,7 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
             data = data.model_dump(exclude_unset=True)
         if not isinstance(data, dict):
             return data
+        validate_cache_salt(data.get("cache_salt"))
         if data.get("use_beam_search"):
             raise VLLMValidationError(
                 "Batch chat completions do not support beam search. "

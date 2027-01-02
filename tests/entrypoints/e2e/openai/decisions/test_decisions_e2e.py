@@ -3,6 +3,7 @@
 import json
 
 import pytest
+import regex as re
 import requests
 
 from tests.utils import RemoteOpenAIServer
@@ -38,6 +39,36 @@ def run_benchmark(server, *argv):
     add_cli_args(parser)
     common = ["--model", MODEL_NAME, "--base-url", server.url_root]
     return benchmark(parser.parse_args([*common, *argv]))
+
+
+@pytest.mark.skip_rust_frontend(
+    "The Rust frontend does not serve FastAPI OpenAPI schemas"
+)
+@pytest.mark.parametrize("typed", [True, False])
+def test_decision_cache_salt_contract(server, typed):
+    response = requests.get(server.url_for("openapi.json"))
+    response.raise_for_status()
+    schema = response.json()["components"]["schemas"]
+    name = "DecisionRequest" if typed else "StructuredDecisionRequest"
+    variants = schema[name]["properties"]["cache_salt"]["anyOf"]
+    field = next(item for item in variants if item["type"] == "string")
+    question = {"instructions": "Did the package arrive?"}
+    text = "The package has arrived."
+    if typed:
+        url = server.url_for("v1/decisions")
+        body = {"input": text, "questions": [{"type": "predicate", **question}]}
+    else:
+        url = server.url_for("v1/systemone")
+        body = {"state": text, "questions": {"0": {"type": "noul", **question}}}
+
+    for salt, expected in [("a" * 128, 200), ("a" * 129, 400), ("a/b", 400)]:
+        payload = {"model": MODEL_NAME, "cache_salt": salt, **body}
+        result = requests.post(url, json=payload)
+        assert result.status_code == expected, result.text
+        accepted = field["minLength"] <= len(salt) <= field["maxLength"] and (
+            re.fullmatch(field["pattern"], salt) is not None
+        )
+        assert accepted == (expected == 200)
 
 
 def test_openai_decisions_text_questions(server):

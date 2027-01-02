@@ -11,16 +11,22 @@ request models whose before-validators were missing the same guard.
 """
 
 import pytest
+from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
+from vllm.entrypoints.anthropic.protocol import AnthropicMessagesRequest
 from vllm.entrypoints.generate.generative_scoring.serving import (
     GenerativeScoringRequest,
 )
 from vllm.entrypoints.generate.structured_decisions.protocol import (
     StructuredDecisionRequest,
 )
-from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    BatchChatCompletionRequest,
+    ChatCompletionRequest,
+)
 from vllm.entrypoints.openai.completion.protocol import CompletionRequest
+from vllm.entrypoints.openai.decisions.protocol import DecisionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.entrypoints.pooling.classify.protocol import ClassificationChatRequest
 from vllm.entrypoints.pooling.embed.protocol import EmbeddingChatRequest
@@ -82,6 +88,27 @@ def test_tokenize_chat_request_still_validates_dict_bodies():
 
 CACHE_SALT_MODELS = [
     (
+        AnthropicMessagesRequest,
+        {
+            "model": "qwen",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 16,
+        },
+    ),
+    (
+        BatchChatCompletionRequest,
+        {"messages": [[{"role": "user", "content": "hello"}]]},
+    ),
+    (
+        DecisionRequest,
+        {
+            "model": "qwen",
+            "input": "hello",
+            "questions": [{"type": "predicate", "instructions": "Is this English?"}],
+        },
+    ),
+    (EmbeddingChatRequest, {"messages": [{"role": "user", "content": "hello"}]}),
+    (
         GenerativeScoringRequest,
         {
             "query": "Is this city the capital of France?",
@@ -116,6 +143,24 @@ CACHE_SALT_MODELS = [
 def test_request_models_reject_forbidden_cache_salt(request_model, payload):
     with pytest.raises(VLLMValidationError, match="cache_salt"):
         request_model.model_validate({**payload, "cache_salt": "/"})
+
+
+@pytest.mark.parametrize(
+    ("request_model", "payload"),
+    CACHE_SALT_MODELS,
+    ids=[m.__name__ for m, _ in CACHE_SALT_MODELS],
+)
+def test_cache_salt_schema_matches_validation(request_model, payload):
+    schema = request_model.model_json_schema()["properties"]["cache_salt"]
+    validator = Draft202012Validator(schema)
+    for value in (None, "x", "a" * 128, "a_-b"):
+        request = request_model.model_validate({**payload, "cache_salt": value})
+        assert request.cache_salt == value
+        validator.validate(value)
+    for value in ("a" * 129, "", "a@b", "a/b", r"a\b", "a\x00b"):
+        with pytest.raises(VLLMValidationError, match="cache_salt"):
+            request_model.model_validate({**payload, "cache_salt": value})
+        assert not validator.is_valid(value)
 
 
 def test_request_models_reject_overlong_cache_salt():

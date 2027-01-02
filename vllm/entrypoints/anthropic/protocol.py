@@ -10,8 +10,11 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 import vllm.envs as envs
 from vllm.entrypoints.generate.base.protocol import (
+    CACHE_SALT_DESCRIPTION,
+    CacheSaltWithFieldBounds,
     MMPayload,
     resolve_return_mm_kwargs_alias,
+    validate_cache_salt,
 )
 
 _INT64_MAX = 2**63 - 1
@@ -342,18 +345,9 @@ class AnthropicMessagesRequest(_AnthropicChatTemplateRequest):
             "Ignored when `mm_payload` is set."
         ),
     )
-    cache_salt: str | None = Field(
+    cache_salt: CacheSaltWithFieldBounds | None = Field(
         default=None,
-        min_length=1,
-        max_length=1024,
-        description=(
-            "If specified, the prefix cache will be salted with the provided "
-            "string to prevent an attacker to guess prompts in multi-user "
-            "environments. The salt should be random, protected from "
-            "access by 3rd parties, and long enough to be "
-            "unpredictable (e.g., 43 characters base64-encoded, corresponding "
-            "to 256 bit)."
-        ),
+        description=CACHE_SALT_DESCRIPTION,
     )
     watermarking: bool | None = Field(
         default=None,
@@ -416,6 +410,13 @@ class AnthropicMessagesRequest(_AnthropicChatTemplateRequest):
     @classmethod
     def apply_return_mm_kwargs_alias(cls, data: Any) -> Any:
         return resolve_return_mm_kwargs_alias(data)
+
+    @model_validator(mode="before")
+    @classmethod
+    def check_cache_salt_support(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            validate_cache_salt(data.get("cache_salt"))
+        return data
 
     @model_validator(mode="after")
     def validate_thinking_budget(self) -> "AnthropicMessagesRequest":

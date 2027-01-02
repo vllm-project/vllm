@@ -64,6 +64,7 @@ from vllm.entrypoints.serve.exception_handling.error_response import (
 from vllm.entrypoints.serve.exception_handling.handlers.validation import (
     validation_exception_handler,
 )
+from vllm.entrypoints.serve.exception_handling.register import init_exception_handler
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers import BaseRenderer
 from vllm.renderers.types import ChatTemplateConfig
@@ -1836,7 +1837,7 @@ class TestCacheSalt:
         app = FastAPI()
         attach_router(app)
         app.state.args = Namespace(log_error_stack=False)
-        app.exception_handler(RequestValidationError)(validation_exception_handler)
+        init_exception_handler(app)
 
         handler = MagicMock(spec=AnthropicServingMessages)
         handler.create_messages.side_effect = AssertionError(
@@ -1856,7 +1857,8 @@ class TestCacheSalt:
 
         assert string_schema["minLength"] == 1
 
-    def test_empty_cache_salt_returns_bad_request(self):
+    @pytest.mark.parametrize("cache_salt", ["", "a/b", "a" * 129])
+    def test_invalid_cache_salt_returns_bad_request(self, cache_salt):
         app, handler = self._make_api_app()
         with TestClient(app, raise_server_exceptions=False) as client:
             response = client.post(
@@ -1865,11 +1867,15 @@ class TestCacheSalt:
                     "model": "test-model",
                     "max_tokens": 1,
                     "messages": [{"role": "user", "content": "Hello"}],
-                    "cache_salt": "",
+                    "cache_salt": cache_salt,
                 },
             )
 
         assert response.status_code == HTTPStatus.BAD_REQUEST
+        body = response.json()
+        assert body["type"] == "error"
+        assert body["error"]["type"] == "invalid_request_error"
+        assert "cache_salt" in body["error"]["message"]
         handler.create_messages.assert_not_awaited()
 
 

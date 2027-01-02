@@ -20,8 +20,10 @@ from pydantic import (
 
 from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import (
+    CACHE_SALT_DESCRIPTION,
     PRIORITY_MAX,
     PRIORITY_MIN,
+    CacheSaltWithFieldBounds,
     DeltaMessage,
     PerRequestMetrics,
     StreamOptions,
@@ -432,18 +434,9 @@ class GenerateRequest(BaseModel):
 
     stream: bool | None = False
     stream_options: StreamOptions | None = None
-    cache_salt: str | None = Field(
+    cache_salt: CacheSaltWithFieldBounds | None = Field(
         default=None,
-        min_length=1,
-        max_length=1024,
-        description=(
-            "If specified, the prefix cache will be salted with the provided "
-            "string to prevent an attacker to guess prompts in multi-user "
-            "environments. The salt should be random, protected from "
-            "access by 3rd parties, and long enough to be "
-            "unpredictable (e.g., 43 characters base64-encoded, corresponding "
-            "to 256 bit)."
-        ),
+        description=CACHE_SALT_DESCRIPTION,
     )
     priority: int = Field(
         default=0,

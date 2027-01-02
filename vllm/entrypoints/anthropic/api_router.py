@@ -6,6 +6,7 @@ from http import HTTPStatus
 
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.routing import APIRoute
 
 from vllm.entrypoints.anthropic.protocol import (
     AnthropicCountTokensRequest,
@@ -26,11 +27,28 @@ from vllm.entrypoints.serve.utils.api_utils import (
     validate_json_request,
     with_cancellation,
 )
+from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-router = APIRouter()
+
+class _AnthropicRoute(APIRoute):
+    """Translate request validation errors raised before the endpoint runs."""
+
+    def get_route_handler(self):  # unref: ignore[unused-method]
+        handler = super().get_route_handler()
+
+        async def handle(request: Request):
+            try:
+                return await handler(request)
+            except VLLMValidationError as exc:
+                return translate_error_response(create_error_response(exc))
+
+        return handle
+
+
+router = APIRouter(route_class=_AnthropicRoute)
 
 
 def messages(request: Request) -> AnthropicServingMessages:

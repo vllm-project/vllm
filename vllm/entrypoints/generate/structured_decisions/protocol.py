@@ -7,7 +7,11 @@ from typing import Any, Literal
 
 from pydantic import ConfigDict, Field, StrictBool, model_validator
 
-from vllm.entrypoints.generate.base.protocol import validate_cache_salt
+from vllm.entrypoints.generate.base.protocol import (
+    CACHE_SALT_DESCRIPTION,
+    CacheSalt,
+    validate_cache_salt,
+)
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
 from vllm.utils import random_uuid
 
@@ -46,16 +50,9 @@ class StructuredDecisionRequest(OpenAIBaseModel):
         default=False,
         description="Answer the questions jointly; diffusion models only.",
     )
-    cache_salt: str | None = Field(
+    cache_salt: CacheSalt | None = Field(
         default=None,
-        description=(
-            "If specified, the prefix cache will be salted with the provided "
-            "string to prevent an attacker to guess prompts in multi-user "
-            "environments. The salt should be random, protected from "
-            "access by 3rd parties, and long enough to be "
-            "unpredictable (e.g., 43 characters base64-encoded, corresponding "
-            "to 256 bit)."
-        ),
+        description=CACHE_SALT_DESCRIPTION,
     )
     priority: int = Field(default=0, ge=-(2**63), le=2**63 - 1)
     request_id: str = Field(default_factory=random_uuid)

@@ -7,7 +7,11 @@ from pydantic import Field, model_validator
 
 from vllm import envs
 from vllm.config import ModelConfig
-from vllm.entrypoints.generate.base.protocol import validate_cache_salt
+from vllm.entrypoints.generate.base.protocol import (
+    CACHE_SALT_DESCRIPTION,
+    CacheSaltWithFieldBounds,
+    validate_cache_salt,
+)
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers import RawChatParams, TokenizeParams, merge_kwargs
@@ -21,18 +25,9 @@ class MultimodalRequestMixin(OpenAIBaseModel):
     """Request fields for controlling multimodal inputs and prefix caching."""
 
     # --8<-- [start:multimodal-extra-params]
-    cache_salt: str | None = Field(
+    cache_salt: CacheSaltWithFieldBounds | None = Field(
         default=None,
-        min_length=1,
-        max_length=1024,
-        description=(
-            "If specified, the prefix cache will be salted with the provided "
-            "string to prevent an attacker to guess prompts in multi-user "
-            "environments. The salt should be random, protected from "
-            "access by 3rd parties, and long enough to be "
-            "unpredictable (e.g., 43 characters base64-encoded, corresponding "
-            "to 256 bit)."
-        ),
+        description=CACHE_SALT_DESCRIPTION,
     )
     media_io_kwargs: dict[str, dict[str, Any]] | None = Field(
         default=None,
