@@ -768,6 +768,8 @@ def test_sample_tokens_saves_kv_after_postprocess_kv_writes(
         speculator=None,
         aux_output_connector=None,
         num_speculative_steps=0,
+        persistent_state=False,
+        _is_input_driven=False,
     )
     runner.sample.return_value = (Mock(), Mock(), None)
     runner._get_num_drafted_and_verified.return_value = (None, None)

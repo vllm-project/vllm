@@ -12,8 +12,9 @@ if TYPE_CHECKING:
     from vllm.config.kv_events import KVEventsConfig
     from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorBase
     from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorBase_V1
+    from vllm.outputs import RequestError
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-    from vllm.v1.engine import EngineCoreOutputs
+    from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequest
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.metrics.stats import SchedulerStats
     from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
@@ -36,6 +37,12 @@ class PauseState(enum.IntEnum):
 
 
 class SchedulerInterface(ABC):
+    # Persistent state: the default describes an ordinary model, for which the
+    # engine core calls none of the state-stream members below.
+    has_unrecomputable_state: bool = False
+    ended_state_streams: "list[tuple[Request, RequestError | None]]"
+    refused_requests: "list[tuple[Request, RequestError]]"
+
     @abstractmethod
     def __init__(
         self,
@@ -150,6 +157,54 @@ class SchedulerInterface(ABC):
     def has_request(self, request_id: str) -> bool:
         """Returns True if the scheduler holds the request, including an open
         streaming-input session waiting for its next input."""
+        raise NotImplementedError
+
+    def admit_stream(self, request: "Request") -> str | None:
+        """Admit a persistent-state stream before any input, holding it
+        parked, or return the refusal reason having changed nothing."""
+        raise NotImplementedError
+
+    def stream_admission_refusal(
+        self, *, request: "Request | EngineCoreRequest | None" = None
+    ) -> str | None:
+        """Why a new persistent-state stream `request` cannot be admitted now,
+        or None."""
+        raise NotImplementedError
+
+    def open_stream(self, request: "Request") -> str | None:
+        """Admit a persistent-state stream opened by an input instead of
+        `admit_stream`, with that input as its first, or return the refusal
+        reason having changed nothing."""
+        raise NotImplementedError
+
+    def changes_structured_outputs(self, request: "Request") -> bool:
+        """Whether a continuation of a held persistent-state stream carries
+        other structured outputs than the stream opened with."""
+        raise NotImplementedError
+
+    def queue_stream_end(
+        self,
+        request_id: str,
+        status: "RequestStatus",
+        error: "RequestError | None" = None,
+        mm_cache_miss_hashes: list[str] | None = None,
+    ) -> None:
+        """End a held input-driven stream with an input that the engine core
+        rejected: behind its accepted inputs, or at once into
+        `ended_state_streams`."""
+        raise NotImplementedError
+
+    def holds_stream(self, request_id: str) -> bool:
+        """Whether `request_id` names a held persistent-state stream."""
+        raise NotImplementedError
+
+    def held_state_requests(self) -> Iterable[str]:
+        """Ids of the persistent-state requests held."""
+        raise NotImplementedError
+
+    def held_state_streams(self) -> Iterable[str]:
+        """Ids of the persistent-state streams held: admitted, running or
+        parked."""
         raise NotImplementedError
 
     @abstractmethod

@@ -22,6 +22,9 @@ class SamplerOutput:
     num_sampled: torch.Tensor
     num_rejected: torch.Tensor
     sampling_mask_tensors: SamplingMaskTensors | None = None
+    # [num_reqs] bool, set by the sampler of an input-driven model for each row whose
+    # model state failed.
+    failed: torch.Tensor | None = None
 
 
 @triton.jit

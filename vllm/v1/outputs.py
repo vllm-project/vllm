@@ -365,6 +365,13 @@ class ModelRunnerOutput:
     # Iterations whose GPU timing has completed; see IterationTimer.
     iteration_records: list[SchedulerIterationDetails] = field(default_factory=list)
 
+    # Requests whose state the model could not advance in this step.
+    failed_req_ids: set[str] | None = None
+
+    # Rows of an input-driven model whose sampled count was invalid (below 0 or
+    # above the row bound); a row here is not also in `failed_req_ids`.
+    row_bound_exceeded_req_ids: set[str] | None = None
+
     @staticmethod
     def with_kv_conn_output_only(
         kv_connector_output: KVConnectorOutput | None,

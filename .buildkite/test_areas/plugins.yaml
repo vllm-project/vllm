@@ -16,6 +16,8 @@ steps:
   - vllm/entrypoints/launchers/launcher.py
   - vllm/entrypoints/launchers/utils/server_utils.py
   - tests/utils.py
+  - tests/plugins_tests/
+  - vllm/model_executor/models/registry.py
   commands:
   # These plugins act only when a test names them (io_processor and endpoint)
   # or add new model names (dummy_model), so they can all be installed at once.
@@ -26,6 +28,7 @@ steps:
   - pytest -v -s tests/plugins_tests/test_colbert_query_io_processor_plugins.py
   - pytest -v -s tests/plugins_tests/test_endpoint_plugins.py
   - pytest -v -s tests/plugins_tests/test_scheduler_plugins.py
+  - pytest -v -s tests/plugins_tests/test_persistent_state_stub_model.py
   - pytest -v -s tests/distributed/test_distributed_oot.py
   - pytest -v -s tests/plugins_tests/test_oot_registration_online.py # it needs a clean process
   - pytest -v -s tests/plugins_tests/test_oot_registration_offline.py # it needs a clean process
@@ -46,6 +49,8 @@ steps:
       - vllm/entrypoints/launchers/launcher.py
       - vllm/entrypoints/launchers/utils/server_utils.py
       - tests/utils.py
+      - tests/plugins_tests/
+      - vllm/model_executor/models/registry.py
       - vllm/platforms/rocm.py
 
 # The platform and stat logger plugins act on every vLLM process while
