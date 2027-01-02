@@ -137,6 +137,44 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
       "()");
 #endif
 
+#ifdef VLLM_ROCM_MUSE_SPARK
+  // Muse Spark TP all-reduces fused with the MoE finalize and the attention
+  // boundary (gfx950); see csrc/muse_spark/fused_allreduce_rocm.cuh.
+  rocm_ops.def(
+      "muse_fused_allreduce_finalize(Tensor routes, Tensor weight, "
+      "Tensor topk_weights, Tensor topk_ids, Tensor expert_map, "
+      "Tensor!? out, Tensor!? q, Tensor!? q_scale, float eps, float gain, "
+      "int[] inboxes, Tensor! state, int rank, int max_rows, int mode, "
+      "bool read_all, Tensor? prefetch_weight, int[] prefetch) -> ()");
+  rocm_ops.def(
+      "muse_fused_allreduce_boundary(Tensor partial, Tensor stream, "
+      "Tensor alpha, Tensor beta, Tensor post_weight, Tensor pre_weight, "
+      "Tensor! new_stream, Tensor!? out, Tensor! q, Tensor! q_scale, "
+      "float post_eps, float pre_eps, float post_gain, float pre_gain, "
+      "bool post_input_scale, bool pre_input_scale, int[] inboxes, "
+      "Tensor! state, int rank, int max_rows, int mode, "
+      "Tensor? prefetch_weight, int[] prefetch) -> ()");
+  rocm_ops.def(
+      "muse_fused_allreduce_fill(int ptr, int nbytes, int pattern, int device) "
+      "-> ()");
+
+  // Muse Spark qkv GEMM with the QK-norm / RoPE / KV insert epilogue (gfx950);
+  // see csrc/muse_spark/qkvg_gemm_rocm.cuh.
+  rocm_ops.def("muse_xcc_ids(Tensor! out) -> ()");
+  rocm_ops.def(
+      "muse_qkvg_gemm(Tensor! out, Tensor x, Tensor x_scale, Tensor w, "
+      "Tensor w_scale, Tensor! workspace, Tensor positions, "
+      "Tensor? cos_sin_cache, Tensor slot_mapping, Tensor! kv_cache, "
+      "Tensor k_scale, Tensor v_scale, int num_heads, int num_kv_heads, "
+      "float eps, int[] config) -> ()");
+
+  // Muse Spark skinny FP8 GEMM (gfx950); see
+  // csrc/muse_spark/skinny_fp8_gemm_rocm.cuh.
+  rocm_ops.def(
+      "muse_skinny_gemm(Tensor! out, Tensor x, Tensor x_scale, Tensor w, "
+      "Tensor w_scale, Tensor! workspace, int[] config) -> ()");
+#endif  // VLLM_ROCM_MUSE_SPARK
+
 #ifdef VLLM_ROCM_GFX115X
   rocm_ops.def(
       "rdna35_gdn_chunked(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, "
@@ -172,6 +210,15 @@ STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CUDA, rocm_ops) {
   rocm_ops.impl("rdna_decode_attn", TORCH_BOX(&rdna_decode_attn));
   rocm_ops.impl("rdna_prefill_attn", TORCH_BOX(&rdna_prefill_attn));
 #endif
+#ifdef VLLM_ROCM_MUSE_SPARK
+  rocm_ops.impl("muse_fused_allreduce_finalize",
+                TORCH_BOX(&muse_fused_allreduce_finalize));
+  rocm_ops.impl("muse_fused_allreduce_boundary",
+                TORCH_BOX(&muse_fused_allreduce_boundary));
+  rocm_ops.impl("muse_xcc_ids", TORCH_BOX(&muse_xcc_ids));
+  rocm_ops.impl("muse_qkvg_gemm", TORCH_BOX(&muse_qkvg_gemm));
+  rocm_ops.impl("muse_skinny_gemm", TORCH_BOX(&muse_skinny_gemm));
+#endif
 #ifdef VLLM_ROCM_GFX115X
   rocm_ops.impl("rdna35_gdn_chunked", TORCH_BOX(&rdna35_gdn_chunked));
 #endif
@@ -186,5 +233,13 @@ STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CompositeExplicitAutograd, rocm_ops) {
   rocm_ops.impl("rdna_prefill_configs", TORCH_BOX(&rdna_prefill_configs));
   rocm_ops.impl("rdna_prefill_batch_configs",
                 TORCH_BOX(&rdna_prefill_batch_configs));
+}
+#endif
+
+#ifdef VLLM_ROCM_MUSE_SPARK
+// Takes a pointer and no tensors, so there is no device to dispatch on.
+STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CompositeExplicitAutograd, rocm_ops) {
+  rocm_ops.impl("muse_fused_allreduce_fill",
+                TORCH_BOX(&muse_fused_allreduce_fill));
 }
 #endif

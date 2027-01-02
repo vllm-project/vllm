@@ -15,13 +15,28 @@ cover run vLLM's stock path.
   no PP / DP / DCP / PCP, Quark OCP-MXFP4 W4A4 experts on `AITER_MXFP4_MXFP4`
   (shuffled weights and scales), the fused QK-norm / RoPE / KV insert,
   `ROCM_AITER_FA` with a bf16 or fp8 (`--kv-cache-dtype fp8` / `fp8_e4m3`)
-  KV cache in the LBHNC layout (block size 16),
-  DSpark with 7 draft tokens, no LoRA, sleep mode or weight transfer, no KV
-  connector or offloading.
+  KV cache in the LBHNC layout (block size 16: the default under
+  `--monokernel`; another `--block-size` raises), DSpark with 7 draft tokens,
+  no LoRA, sleep mode or weight transfer. KV connectors only without per-layer
+  hooks: `OffloadingConnector` (`--kv-offloading-size`),
+  `SimpleCPUOffloadConnector`, `UMBPStoreConnector`, or a `MultiConnector` of
+  them. The kernels read KV only through the block table and below each
+  request's length, so blocks a connector loads are read like any other.
 - Steps (checked every forward; anything else runs stock): uniform decode
   verify batches of 1-16 requests x 8 tokens, FULL CUDA graph or eager.
   8 / 16 rows run K3 (S = 8 / 16); 24-128 rows run HA + HM + HB with the rows
   padded up to S = 32 / 64 / 96 / 128 (`nrows` = the real rows).
+  `--additional-config '{"monokernel_requests": [1, 2]}'` limits the kernels
+  to steps of those request counts (and their builds); the others run stock.
+  `--additional-config '{"monokernel_ep_ring1": true}'`: at load every rank
+  receives a copy of rank r + 1's routed experts (w13, w2 and their scales,
+  about 48 GiB a rank, so the KV cache shrinks by as much). Each K3 launch then
+  computes one placement from the step's routing, identical on every rank:
+  rank r runs the highest-indexed used experts of rank r + 1 that minimize the
+  largest per-rank expert count. A weight refresh re-sends the copies. With
+  `--expert-replica-config '{"placement": "ring1"}'` the regular path already
+  holds those copies: the kernels view them (no extra memory) and the option
+  defaults to on.
 
 ## Launches (layer i, 1 <= i <= 60)
 
@@ -72,8 +87,14 @@ op. 40-128 rows keep vLLM's op.
   `_k_scale` / `_v_scale` (fp32, one element) by address.
 - Fused attention: one descriptor table a build and step shape (12 words a
   layer: q, KV cache and block stride, block table and row stride, seq_lens,
-  output, scratch, request count, scale, K / V scale pointers). Tables are keyed by their contents
+  output, scratch, request count, scale, K / V scale pointers, the next SWA layer of the KV cache
+  group). Tables are keyed by their contents
   and written once (a pinned-buffer copy when first seen during graph capture).
+- Geometry records (K3): an SWA launch leaves seq_len and the page ids behind the descriptor rows
+  for the attention split of the group's next SWA layer (`kernels/attn_frag.py`).
+- 8-row SWA launches hand the attention split's partials to the merge as 16 B units that carry
+  the launch's tag. A 16 B load must then see an aligned 16 B store whole: gfx950 does, as far as
+  we have observed, but its ISA does not promise it.
 - q leaves without the QK scale: vLLM's attention applies
   `0.125 * qk_scale_factor` as its softmax scale.
 - Peers: one `cudaMalloc` buffer a rank and build, opened by every rank through

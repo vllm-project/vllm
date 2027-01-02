@@ -39,7 +39,12 @@ from vllm.config.offload import (
     PrefetchOffloadConfig,
     UVAOffloadConfig,
 )
-from vllm.config.parallel import EPLBConfig, ParallelConfig, ParallelGroup
+from vllm.config.parallel import (
+    EPLBConfig,
+    ExpertReplicaConfig,
+    ParallelConfig,
+    ParallelGroup,
+)
 from vllm.config.pooler import PoolerConfig
 from vllm.config.profiler import ProfilerConfig
 from vllm.config.reasoning import ReasoningConfig
@@ -128,6 +133,7 @@ __all__ = [
     "UVAOffloadConfig",
     # From vllm.config.parallel
     "EPLBConfig",
+    "ExpertReplicaConfig",
     "ParallelConfig",
     "ParallelGroup",
     # From vllm.config.pooler
