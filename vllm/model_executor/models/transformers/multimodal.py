@@ -22,6 +22,7 @@ import math
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -62,6 +63,7 @@ from vllm.multimodal.processing.processor import (
     PlaceholderFeaturesInfo,
 )
 from vllm.multimodal.utils import get_load_audio_from_video
+from vllm.platforms import current_platform
 from vllm.renderers.hf import resolve_chat_template
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d, token_ids_to_tensor
@@ -76,6 +78,12 @@ if TYPE_CHECKING:
 
     from vllm.config import VllmConfig
     from vllm.config.multimodal import MultiModalDummyOptions
+    from vllm.v1.core.sched.output import NewRequestData
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+elif current_platform.uses_standalone_cpu_model_runner():
+    from vllm.v1.worker.cpu.model_states.default import DefaultModelState
+else:
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 logger = init_logger(__name__)
 
@@ -1269,10 +1277,35 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         )
 
 
+class PrefixLMModelState(DefaultModelState):
+    def get_mm_prefix_ranges(
+        self, new_req_data: "NewRequestData"
+    ) -> list[tuple[int, int]]:
+        """Cover every token the HF processor types as image or video, which can be
+        more than those holding embeddings."""
+        info = MULTIMODAL_REGISTRY.get_processing_info(self.model_config)
+        processor = info.get_hf_processor()
+        vision = [_MODALITY_TO_TOKEN_TYPE_ID[m] for m in ("image", "video")]
+        mm_features = []
+        for feature in new_req_data.mm_features:
+            pos = feature.mm_position
+            ids = new_req_data.prefill_token_ids[pos.offset : pos.offset + pos.length]
+            types = torch.tensor(processor.create_mm_token_type_ids([ids])[0])
+            pos = replace(pos, is_embed=torch.isin(types, torch.tensor(vision)))
+            mm_features.append(replace(feature, mm_position=pos))
+        return super().get_mm_prefix_ranges(
+            replace(new_req_data, mm_features=mm_features)
+        )
+
+
 class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
     def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
         # Skip SupportsMRoPE.__init__ and call the next class in MRO
         super(SupportsMRoPE, self).__init__(vllm_config=vllm_config, prefix=prefix)
+        # Encoder-only attention has its own model state
+        is_causal = getattr(self.text_config, "is_causal", True) is not False
+        if self.model_config.is_mm_prefix_lm and is_causal:
+            self.get_model_state_cls = lambda: PrefixLMModelState
         self._init_deepstack(vllm_config)
         self._init_per_layer_inputs(vllm_config)
 
