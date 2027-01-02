@@ -176,6 +176,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS: bool = False
     VLLM_ROCM_USE_AITER_TRITON_GEMM: bool = True
     VLLM_ROCM_USE_SKINNY_GEMM: bool = True
+    VLLM_ROCM_PREFILL_BF16_PERSISTENT: bool = False
     VLLM_ROCM_FP8_PADDING: bool = True
     VLLM_ROCM_MOE_PADDING: bool = True
     VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT: bool = False
@@ -1558,6 +1559,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_USE_SKINNY_GEMM": lambda: (
         os.getenv("VLLM_ROCM_USE_SKINNY_GEMM", "True").lower() in ("true", "1")
     ),
+    # Run the BF16 GEMMs of long prefill chunks on the persistent-grid kernel of
+    # model_executor/kernels/linear/flydsl/persistent_gemm.py (gfx950). Read when the
+    # GEMM op is registered.
+    "VLLM_ROCM_PREFILL_BF16_PERSISTENT": lambda: (
+        os.getenv("VLLM_ROCM_PREFILL_BF16_PERSISTENT", "False").lower()
+        in ("true", "1")
+    ),
     # Pad the fp8 weights to 256 bytes for ROCm
     "VLLM_ROCM_FP8_PADDING": lambda: bool(int(os.getenv("VLLM_ROCM_FP8_PADDING", "1"))),
     # Pad the weights for the moe kernel
@@ -2771,6 +2779,8 @@ def compile_factors() -> dict[str, object]:
         "VLLM_REQUEST_BODY_LOG_LEVEL",
         # Where Engram host tables live; the GPU views and graphs are the same.
         "VLLM_ROCM_ENGRAM_HIP_VMM",
+        # Pick a kernel inside the GEMM op, which a compiled graph calls opaquely.
+        "VLLM_ROCM_PREFILL_BF16_PERSISTENT",
     }
 
     from vllm.config.utils import normalize_value
