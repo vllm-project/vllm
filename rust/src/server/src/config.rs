@@ -298,7 +298,7 @@ impl TlsConfig {
         if self.cert_file.is_none() {
             bail!(
                 "--ssl-certfile is required to enable TLS; \
-                 --ssl-keyfile/--ssl-ca-certs/--ssl-cert-reqs/--ssl-ciphers \
+                 --ssl-keyfile/--ssl-ca-certs/--ssl-cert-reqs/--ssl-ciphers/--enable-ssl-refresh \
                  cannot be used without it"
             );
         }
