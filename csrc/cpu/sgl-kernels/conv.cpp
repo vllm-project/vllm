@@ -710,7 +710,8 @@ at::Tensor causal_conv1d_fwd_cpu(
   const bool is_var_seqlen = query_start_loc.has_value();
   const int64_t input_ndim = is_var_seqlen ? 2 : 3;
   TORCH_CHECK(x.dim() == input_ndim, "causal_conv1d_fwd_cpu: expect x to be ", input_ndim, "D tensor.");
-  TORCH_CHECK(x.stride(-2) == 1 && x.stride(-1) == x.size(-2), "causal_conv1d_fwd_cpu: expect x to be transposed.");
+  // not a comparison of strides: with one token, `x.stride(-1)` can have any value
+  TORCH_CHECK(x.transpose(-2, -1).is_contiguous(), "causal_conv1d_fwd_cpu: expect x to be transposed.");
 
   const int64_t batch = is_var_seqlen ? query_start_loc.value().size(0) - 1 : x.size(0);
   const int64_t dim = x.size(-2);
