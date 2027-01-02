@@ -381,6 +381,7 @@ def test_toy_llama(
     else:
         kwargs = {"num_eager_compiles": 1, "num_inductor_compiles": 0}
 
+    torch.accelerator.set_stream(torch.Stream())
     with compilation_counter.expect(
         num_graphs_seen=1,  # one graph for the model
         num_piecewise_graphs_seen=1,

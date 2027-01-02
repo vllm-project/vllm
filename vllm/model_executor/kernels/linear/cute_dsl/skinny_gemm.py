@@ -106,7 +106,7 @@ class ShapeDynamicSkinnyGemm:
 
         from vllm.utils.torch_utils import current_stream
 
-        return CUstream(current_stream().cuda_stream)
+        return CUstream(current_stream().native_handle)
 
     @staticmethod
     def _use_pdl() -> bool:

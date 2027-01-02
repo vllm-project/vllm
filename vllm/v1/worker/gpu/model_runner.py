@@ -104,10 +104,7 @@ from vllm.v1.outputs import (
 )
 from vllm.v1.watermarking import create_watermarker
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
-from vllm.v1.watermarking.spec_decode import (
-    create_sampler_watermarker,
-    speculative_target_watermark_key,
-)
+from vllm.v1.watermarking.spec_decode import create_sampler_watermarker
 from vllm.v1.worker.extensible_kv_cache import (
     ExtensibleKVCache,
     kv_cache_export_handle_types,
@@ -592,22 +589,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     **sampler_kwargs,
                 )
             custom = self.model_state.custom_sampler(self.sampler)
-
+            if self.speculator is not None:
+                self.rejection_sampler = self.speculator.build_rejection_sampler(
+                    self.sampler, bool(custom or custom_logits_processors)
+                )
             if custom:
                 assert draft_logits is None or draft_logits.row_mapping is None, (
                     "A custom rejection sampler cannot read batch-sharded draft logits"
                 )
                 self.vllm_config._check_supports_watermarking(custom_sampler=True)
                 self.sampler, self.rejection_sampler = custom
-            elif self.speculative_config is not None:
-                self.rejection_sampler = RejectionSampler(
-                    self.sampler,
-                    self.speculative_config,
-                    self.device,
-                    watermark_key=speculative_target_watermark_key(
-                        self.vllm_config.watermark_config
-                    ),
-                )
             self.prompt_logprobs_worker = PromptLogprobsWorker(
                 self.max_num_reqs,
                 self.device,
@@ -722,7 +713,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.reset_mm_cache()
 
     @functools.cached_property
-    def main_stream(self) -> torch.cuda.Stream:
+    def main_stream(self) -> torch.Stream:
         return current_stream()
 
     def get_encoder_timing_stats(self) -> dict[str, dict[str, float | int]]:
@@ -1316,6 +1307,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         use_aux_hidden_state_outputs=self.use_aux_hidden_state_outputs,
                         lora_capture_hook=create_lora_capture_hook(
                             self.lora_config, self
+                        ),
+                        update_input_batch_hook=None
+                        if self.speculator is None
+                        else functools.partial(
+                            self.speculator.update_input_batch, dummy=True
                         ),
                         pp_handler=self.pp_handler,
                     )
@@ -2192,6 +2188,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         input_block_tables=block_tables,
                     )
 
+        if self.speculator is not None:
+            self.speculator.update_input_batch(input_batch, dummy_run)
+
         if self.dcp_size > 1 and not (dummy_run and skip_attn_for_dummy_run):
             input_buffers = self.input_buffers
             if self.pcp_manager is not None:
@@ -2582,6 +2581,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             mm_inputs = self.model_state.gather_mm_embeddings(
                 input_batch, draft_lookahead=1
             )
+
+        if self.speculator is not None:
+            self.speculator.commit_spec_tree(input_batch, num_sampled)
 
         # Postprocess results and update request states.
         # NOTE: This is intentionally done after creating the AsyncOutput,

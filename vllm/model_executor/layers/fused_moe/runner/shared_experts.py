@@ -11,11 +11,8 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
 )
-from vllm.platforms import current_platform
-from vllm.utils.torch_utils import (
-    aux_stream,
-    current_stream,
-)
+from vllm.utils.multi_stream_utils import run_on_aux_stream
+from vllm.utils.torch_utils import aux_stream
 from vllm.v1.worker.ubatching import (
     dbo_current_ubatch_id,
 )
@@ -152,24 +149,18 @@ class SharedExperts(torch.nn.Module):
         assert self._stream is not None
         idx = self._output_idx
         assert self._output[idx] is None
-        self._input_ready_event[idx].record(current_stream())
-        # torch.cuda.stream goes through torch.cuda.set_stream, which keeps
-        # vllm's current_stream() in step; a bare `with stream:` does not, and
-        # a set_stream inside the block would then leave it on the aux stream.
-        with (
-            torch.cuda.stream(self._stream)
-            if current_platform.is_cuda_alike()
-            else self._stream
-        ):
-            self._input_ready_event[idx].wait(self._stream)
-            self._output[idx] = self._layer(shared_experts_input)
-            self._output_ready_event[idx].record(self._stream)
+        self._output[idx] = run_on_aux_stream(
+            lambda: self._layer(shared_experts_input),
+            self._input_ready_event[idx],
+            self._output_ready_event[idx],
+            self._stream,
+        )
         return True
 
     def wait(self) -> None:
         """Block the main stream until `maybe_forward_async` output is ready."""
         assert self._stream is not None
-        self._output_ready_event[self._output_idx].wait(current_stream())
+        self._output_ready_event[self._output_idx].wait()
 
     @property
     def _output_idx(self) -> int:
