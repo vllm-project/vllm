@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from itertools import chain
 from operator import itemgetter
+from typing import TYPE_CHECKING
 
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
@@ -29,6 +30,9 @@ from vllm.v1.kv_cache_interface import (
     prefix_lookup_groups,
 )
 from vllm.v1.request import Request
+
+if TYPE_CHECKING:
+    from vllm.v1.core.snapshot_cache import SnapshotCache
 
 
 def _validate_prefix_cache_retention_interval(
@@ -97,7 +101,12 @@ def replay_boundaries(
 class KVCacheCoordinator(ABC):
     """Coordinate the KV cache of different KV cache groups."""
 
+    block_pool_cls: type[BlockPool] = BlockPool
     enable_partial_hash_hits = False
+    snapshot_cache: "SnapshotCache | None" = None
+    # The connector can supply the recurrent state again on the next turn.
+    cache_kv_only_after_remote_prefill = False
+    holds_decode_states = False
 
     def __init__(
         self,
@@ -129,7 +138,7 @@ class KVCacheCoordinator(ABC):
             self.retention_interval, self.scheduler_block_size, kv_cache_config
         )
 
-        self.block_pool = BlockPool(
+        self.block_pool = self.block_pool_cls(
             num_gpu_blocks=kv_cache_config.num_blocks,
             enable_caching=enable_caching,
             hash_block_size=hash_block_size,
@@ -373,7 +382,10 @@ class KVCacheCoordinator(ABC):
             )
 
     def emit_cached_block_events(
-        self, request: Request, computed_blocks: tuple[list[KVCacheBlock], ...]
+        self,
+        request: Request,
+        computed_blocks: tuple[list[KVCacheBlock], ...],
+        num_computed_tokens: int,
     ) -> None:
         for group_idx, group_blocks in enumerate(computed_blocks):
             if group_blocks:
@@ -980,7 +992,16 @@ def get_kv_cache_coordinator(
     metrics_collector: KVCacheMetricsCollector | None = None,
     num_hash_lookahead_tokens: int = 0,
     allow_partial_hash_hits: bool = True,
+    enable_snapshot_cache: bool = False,
 ) -> KVCacheCoordinator:
+    unitary_cls, hybrid_cls = UnitaryKVCacheCoordinator, HybridKVCacheCoordinator
+    if enable_snapshot_cache and prefix_lookup_groups(kv_cache_config.kv_cache_groups):
+        from vllm.v1.core.snapshot_coordinator import (
+            HybridSnapshotCoordinator,
+            UnitarySnapshotCoordinator,
+        )
+
+        unitary_cls, hybrid_cls = UnitarySnapshotCoordinator, HybridSnapshotCoordinator
     if not enable_caching:
         return KVCacheCoordinatorNoPrefixCache(
             kv_cache_config,
@@ -994,7 +1015,7 @@ def get_kv_cache_coordinator(
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
     if len(kv_cache_config.kv_cache_groups) == 1:
-        return UnitaryKVCacheCoordinator(
+        return unitary_cls(
             kv_cache_config,
             max_model_len,
             max_in_flight_tokens,
@@ -1006,7 +1027,7 @@ def get_kv_cache_coordinator(
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
-    return HybridKVCacheCoordinator(
+    return hybrid_cls(
         kv_cache_config,
         max_model_len,
         max_in_flight_tokens,

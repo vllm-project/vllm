@@ -330,6 +330,9 @@ class SimpleCPUOffloadScheduler:
         """Bind GPU KV cache manager so that we can inspect and pin blocks during
         transfers. Called by Scheduler after kv_cache_manager is ready."""
         self._kv_cache_manager = kv_cache_manager
+        if not self._lazy_mode:
+            # Decode states are stored only when the request finishes.
+            kv_cache_manager.keep_decode_states()
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
@@ -627,21 +630,27 @@ class SimpleCPUOffloadScheduler:
 
         cpu_pool = self.cpu_block_pool
         num_cpu_free = cpu_pool.get_num_free_blocks()
+        # Steps draining transfers during reset must not pin more blocks.
+        if kv_cache_manager.evicts_whole_prefixes and (
+            self._abandoned_store_event_to_blocks or self._abandoned_reqs_to_load
+        ):
+            return [], [], [], None
 
         gpu_ids: list[int] = []
 
-        for info in kv_cache_manager.iter_free_block_hashes(self._target_free):
+        for info in kv_cache_manager.iter_eviction_candidates(self._target_free):
             if len(gpu_ids) >= num_cpu_free:
                 break
 
             bhash = info.block_hash
 
-            if (
-                bhash is not None
-                and info.block_id != NULL_BLOCK_ID
-                and cpu_pool.cached_block_hash_to_block.get_one_block(bhash) is None
-            ):
+            if bhash is None or info.block_id == NULL_BLOCK_ID:
+                continue
+            cached = cpu_pool.cached_block_hash_to_block.get_one_block(bhash)
+            if cached is None:
                 gpu_ids.append(info.block_id)
+            elif kv_cache_manager.evicts_whole_prefixes:
+                cpu_pool.free_block_queue.move_to_end(cached)
 
         # Batch-allocate CPU blocks.
         if gpu_ids:

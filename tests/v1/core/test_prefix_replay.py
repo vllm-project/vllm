@@ -40,10 +40,12 @@ def _replay_scheduler(
     long_prefill_token_threshold: int = 0,
     use_kv_connector: MockKVConfig | str | None = None,
     rebuilt_state_window: int | None = None,
+    window_only: bool = False,
 ) -> Scheduler:
     """A hybrid layout: one prefix-cacheable full-attention group and one
     replayed sliding-window group, plus optionally a state group the replay
-    rebuilds (as DeepSeek-V4's compressor states)."""
+    rebuilds (as DeepSeek-V4's compressor states).
+    `window_only` drops the full-attention group."""
     base = create_scheduler(
         block_size=BLOCK_SIZE,
         enable_prefix_caching=True,
@@ -97,6 +99,8 @@ def _replay_scheduler(
                 ),
             )
         )
+    if window_only:
+        del kv_cache_config.kv_cache_groups[FULL]
     scheduler = Scheduler(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
@@ -181,6 +185,23 @@ def test_hit_replays_window_without_reallocating():
 
     scheduler.update_from_output(out, _step_output(out, [first, second]))
     assert second.num_computed_tokens == NUM_PROMPT_TOKENS
+
+
+def test_no_hit_if_no_group_is_cacheable():
+    """A truncated DeepSeek-V4.1 can have only the replayed window group."""
+    scheduler = _replay_scheduler(window_only=True)
+    first, second = create_requests(
+        num_requests=2,
+        num_tokens=NUM_PROMPT_TOKENS,
+        same_prompt=True,
+        block_size=BLOCK_SIZE,
+    )
+    _prefill(scheduler, first)
+    for _ in range(BLOCK_SIZE):
+        out = scheduler.schedule()
+        scheduler.update_from_output(out, _step_output(out, [first]))
+    scheduler.finish_requests(first.request_id, RequestStatus.FINISHED_ABORTED)
+    _prefill(scheduler, second)
 
 
 @pytest.mark.parametrize("via_connector", [False, True])

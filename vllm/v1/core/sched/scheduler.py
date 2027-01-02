@@ -393,6 +393,11 @@ class Scheduler(SchedulerInterface):
             hash_block_size = block_size
         self.hash_block_size = hash_block_size
         self.kv_cache_manager = KVCacheManager(
+            enable_snapshot_cache=self.cache_config.enable_snapshot_cache,
+            cache_kv_only_after_remote_prefill=(
+                self.connector is not None
+                and self.connector.supports_divergent_local_hybrid_hits
+            ),
             kv_cache_config=kv_cache_config,
             max_model_len=self.max_model_len,
             max_in_flight_tokens=vllm_config.max_in_flight_tokens,
@@ -4099,10 +4104,11 @@ class Scheduler(SchedulerInterface):
 
         # Free any out-of-window prefix blocks before we hand the block table to
         # the connector, on the processed-token basis (see `allocate_slots`).
+        # A P/D decode may recompute the last token, so keep its window, too.
         self.kv_cache_manager.remove_skipped_blocks(
             request_id=request.request_id,
             processed_computed_tokens=max(
-                0, request.num_computed_tokens - request.num_in_flight_tokens
+                0, request.num_computed_tokens - request.num_in_flight_tokens - 1
             ),
             num_prompt_tokens=request.num_prompt_tokens,
         )
