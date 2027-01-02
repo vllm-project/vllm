@@ -40,6 +40,7 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 vllm-metrics.workspace = true
+xxhash-rust.workspace = true
 zeromq.workspace = true
 
 [dev-dependencies]
