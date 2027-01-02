@@ -158,6 +158,8 @@ def fused_topk_bias(
     routed_scaling_factor: float = 1.0,
     bias_vl: torch.Tensor | None = None,
     image_sentinel_lo: int = 0,
+    bias_alt: torch.Tensor | None = None,
+    alt_token_id: int = -1,
 ):
     if (
         input_tokens is not None
@@ -194,6 +196,17 @@ def fused_topk_bias(
             input_ids=input_tokens,
             bias_vl=bias_vl,
             image_sentinel_lo=image_sentinel_lo,
+            bias_alt=bias_alt,
+            alt_token_id=alt_token_id,
+        )
+
+    if bias_alt is not None:
+        # The per-row alternate bias exists only in the dsv4_topk kernel. Any
+        # other path would route the guarded layers without it.
+        raise RuntimeError(
+            "bias_alt routing requires the dsv4_topk kernel "
+            "(sqrtsoftplus, top-k 6, renormalize, 256/384 experts); got "
+            f"scoring_func={scoring_func} topk={topk} renormalize={renormalize}"
         )
 
     if scoring_func == "sigmoid" and can_use_muse_spark_routing(
