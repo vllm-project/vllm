@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import errno
+import fcntl
+import logging
 import mimetypes
 import os
 import shutil
@@ -678,6 +681,33 @@ def _make_cached_connector(cache_dir, *, max_mb=10, ttl_hours=24):
     return connector
 
 
+def test_cache_disabled_when_lock_unavailable(tmp_path, monkeypatch, caplog):
+    """A filesystem that cannot lock the cache directory must disable caching."""
+    monkeypatch.setenv("VLLM_MEDIA_CACHE", str(tmp_path))
+    monkeypatch.setenv("VLLM_MEDIA_CACHE_MAX_SIZE_MB", "1")
+    monkeypatch.setenv("VLLM_MEDIA_CACHE_TTL_HOURS", "1")
+    monkeypatch.setattr(logging.getLogger("vllm"), "propagate", True)
+    url = "https://example.com/image.png"
+    working = MediaConnector()
+    working._put_cached_bytes(url, b"existing")
+    existing = working._media_cache_path(url)
+    assert working._get_cached_bytes(url) == b"existing"
+
+    def unavailable(*args):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(fcntl, "flock", unavailable)
+    connector = MediaConnector()
+
+    assert connector._media_cache_dir is None
+    assert "media caching disabled" in caplog.text
+    assert "No locks available" in caplog.text
+    assert connector._get_cached_bytes(url) is None
+    connector._put_cached_bytes("https://example.com/new.png", b"new")
+    assert list(tmp_path.iterdir()) == [existing]
+    assert existing.read_bytes() == b"existing"
+
+
 def test_cache_put_and_get():
     """Basic round-trip: put bytes, get them back."""
     with TemporaryDirectory() as cache_dir:
@@ -771,6 +801,68 @@ def test_get_cached_bytes_file_deleted_before_read():
         connector._media_cache_path(url).unlink()
 
         assert connector._get_cached_bytes(url) is None
+
+
+@pytest.mark.parametrize("operation", ["read", "scan", "lru"])
+def test_cache_eviction_preserves_updated_entry(tmp_path, monkeypatch, operation):
+    """A stale eviction decision must not remove replacement or refreshed bytes."""
+    monkeypatch.setenv("VLLM_MEDIA_CACHE", str(tmp_path))
+    monkeypatch.setenv("VLLM_MEDIA_CACHE_MAX_SIZE_MB", "1")
+    monkeypatch.setenv("VLLM_MEDIA_CACHE_TTL_HOURS", "1")
+    reader, writer = MediaConnector(), MediaConnector()
+    url = "https://example.com/a.png"
+    path = reader._media_cache_path(url)
+    reader._put_cached_bytes(url, b"old")
+    old = time.time() - (60 if operation == "lru" else 7200)
+    os.utime(path, (old, old))
+    original_stat = os.stat
+    updated = False
+
+    def stat_then_update(name, *args, **kwargs):
+        nonlocal updated
+        result = original_stat(name, *args, **kwargs)
+        if name == path and not updated:
+            updated = True
+            if operation == "lru":
+                assert writer._get_cached_bytes(url) == b"old"
+            else:
+                writer._put_cached_bytes(url, b"fresh")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "stat", stat_then_update)
+        if operation == "read":
+            reader._get_cached_bytes(url)
+        else:
+            size = MiB_bytes if operation == "lru" else 1
+            reader._put_cached_bytes("https://example.com/b.png", b"x" * size)
+
+    assert updated
+    expected = b"old" if operation == "lru" else b"fresh"
+    assert reader._get_cached_bytes(url) == expected
+
+
+def test_cache_eviction_preserves_pending_write(tmp_path, monkeypatch):
+    """Fill the budget after the first write closes its file but before rename."""
+    monkeypatch.setenv("VLLM_MEDIA_CACHE", str(tmp_path))
+    monkeypatch.setenv("VLLM_MEDIA_CACHE_MAX_SIZE_MB", "1")
+    first, second = MediaConnector(), MediaConnector()
+    url = "https://example.com/a.png"
+    other = "https://example.com/b.png"
+
+    @contextmanager
+    def stage_file(*args, **kwargs):
+        with NamedTemporaryFile(*args, **kwargs) as tmp:
+            yield tmp
+        with monkeypatch.context() as patch:
+            patch.setattr("tempfile.NamedTemporaryFile", NamedTemporaryFile)
+            second._put_cached_bytes(other, b"x" * MiB_bytes)
+            assert second._media_cache_path(other).is_file()
+
+    monkeypatch.setattr("tempfile.NamedTemporaryFile", stage_file)
+    first._put_cached_bytes(url, b"a")
+    assert first._get_cached_bytes(url) == b"a"
+    assert not second._media_cache_path(other).exists()
 
 
 @pytest.fixture
