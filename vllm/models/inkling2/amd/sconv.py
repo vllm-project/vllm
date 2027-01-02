@@ -24,7 +24,7 @@ from vllm.models.inkling.amd.sconv_swa_attn import (
     InklingSconvMetadata,
 )
 
-from .ops.linear import linear_k_groups
+from .ops.linear import bf16_linear, linear_k_groups
 from .ops.sconv import short_conv
 
 K_STREAM, V_STREAM, ATTN_STREAM, MLP_STREAM = range(4)
@@ -104,18 +104,27 @@ class Inkling2ShortConv(nn.Module):
         """Static `(dim, W)` taps, or `(W, dim)` static part of dynamic taps."""
         return self.static_w if self.dynamic else self.weight.squeeze(1)
 
+    @property
+    def dense_taps(self) -> bool:
+        """Whether `dynamic_taps` is a plain GEMM.
+
+        The wide-N taps follow the reference ``linear``'s ordered fp32 K
+        groups instead, which no dense kernel reproduces; only the plain-GEMM
+        ones can be folded into another projection.
+        """
+        return self.dynamic and not (
+            self.weight_proj.shape[1] >= 2560
+            and self.weight_proj.shape[0] not in (1, 2, 4)
+        )
+
     def dynamic_taps(self, x: torch.Tensor) -> torch.Tensor | None:
         """Per-token tap deltas `(T, num_heads * W)` projected from `x`."""
         if not self.dynamic:
             return None
-        # Same dispatch as the reference ``linear``: fp32 1024-wide K groups.
-        if self.weight_proj.shape[1] >= 2560 and self.weight_proj.shape[0] not in (
-            1,
-            2,
-            4,
-        ):
+        if not self.dense_taps:
+            # Same dispatch as the reference ``linear``: fp32 1024-wide K groups.
             return linear_k_groups(x.contiguous(), self.weight_proj, x.dtype)
-        return nn.functional.linear(x, self.weight_proj)
+        return bf16_linear(x, self.weight_proj)
 
     def forward(
         self,

@@ -1,11 +1,43 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""bf16 linears as the reference `linear`: fp32 accumulation in ordered
-1024-wide K groups."""
+"""bf16 linears for Inkling2 on ROCm.
+
+`bf16_linear` is the plain projection, routed through vLLM's ROCm GEMM
+dispatch. `linear_k_groups` reproduces the reference `linear`: fp32
+accumulation in ordered 1024-wide K groups.
+"""
 
 import torch
 
+from vllm.model_executor.layers.utils import (
+    default_unquantized_gemm,
+    rocm_unquantized_gemm_impl,
+)
 from vllm.triton_utils import tl, triton
+from vllm.utils.torch_utils import eager_bypass_custom_op
+
+# The dispatch's skinny kernels (wvSplitK, wvSplitKrc, LLMM1) and AITER's
+# tgemm beat hipBLASLt on the decode-shaped projections; see
+# `rocm_unquantized_gemm_impl`. The custom-op registration exists to give
+# Dynamo a graph boundary, which Inkling2 never needs (it runs eager under
+# breakable cudagraphs, not torch.compile), so eager calls go straight to the
+# implementation, as vLLM does elsewhere for per-linear GEMM calls.
+_rocm_unquantized_gemm = eager_bypass_custom_op(
+    "rocm_unquantized_gemm", rocm_unquantized_gemm_impl
+)
+
+
+def bf16_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """`x @ weight.T` for bf16 `x` `[T, K]` and `weight` `[N, K]`.
+
+    `weight` may be a row slice of a larger contiguous weight: a row slice
+    stays contiguous, which is what the skinny kernels require.
+    """
+    if not x.is_cuda:
+        # Unit tests build layers without moving them to the GPU; the custom
+        # op is registered for the CUDA/HIP dispatch key only.
+        return default_unquantized_gemm(None, x, weight, None)
+    return _rocm_unquantized_gemm(x, weight, None)
 
 
 @triton.jit

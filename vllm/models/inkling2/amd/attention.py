@@ -53,6 +53,7 @@ from .ops.attention import (
     plan_decode_attention,
     rel_decode_attention,
 )
+from .ops.linear import bf16_linear
 from .ops.sconv import attention_prologue, shift_rel_proj
 from .sconv import K_STREAM, V_STREAM, Inkling2ShortConv, conv_metadata
 
@@ -204,14 +205,20 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             kv_size,
             kv_size,
         ]
-        # Full layers project the query side alone; rounding its N up to 8
-        # keeps the output rows 16-byte aligned for hipBLASLt (the extra
-        # columns, from the K rows, are discarded).
-        q_side = sum(self.split_sizes[:4])
-        self.q_side_splits = [*self.split_sizes[:4], -q_side % 8]
         pad_size = -sum(self.split_sizes) % 8
         if pad_size:
             self.split_sizes.append(pad_size)
+        # Full layers project the query side alone. Rounding its N up to 16
+        # keeps the output rows 16-byte aligned for hipBLASLt and makes the
+        # shape eligible for the ROCm dispatch's wvSplitKrc at 10-16 tokens,
+        # the pure-decode batch range at concurrency 16. The extra columns
+        # come from the K rows and are discarded; borrow them only when the
+        # weight actually has that many rows left.
+        q_side = sum(self.split_sizes[:4])
+        q_pad = -q_side % 16
+        if q_side + q_pad > sum(self.split_sizes):
+            q_pad = -q_side % 8
+        self.q_side_splits = [*self.split_sizes[:4], q_pad]
         self.qkvr = MergedColumnParallelLinear(
             config.hidden_size,
             [size * tp_size for size in self.split_sizes],
@@ -267,6 +274,14 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             )
             for stream in (K_STREAM, V_STREAM)
         )
+        # Full layers project K/V and the K/V dynamic taps from the same
+        # inputs, so the taps can ride along in the K/V GEMMs: two launches
+        # fewer per layer, and the n=4 tap shape (which no skinny kernel
+        # takes) becomes a 16-row-aligned one that wvSplitK/wvSplitKrc do.
+        self.fuse_taps = self.k_sconv.dense_taps and self.v_sconv.dense_taps
+        self.tap_rows = self.k_sconv.weight_proj.shape[0] if self.fuse_taps else 0
+        # Zero-padded to 16 rows, wvSplitKrc's N granularity.
+        self.fused_kv_rows = -(-(kv_size + self.tap_rows) // 16) * 16
 
         vllm_config = get_current_vllm_config()
         supported = ("auto", "bfloat16")
@@ -288,7 +303,30 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {prefix}")
         forward_context[prefix] = self
 
+    def _fuse_kv_taps(self) -> None:
+        """Build the K and V projections with their dynamic taps appended.
+
+        Row `i < kv_size` is the K (or V) projection, the next `tap_rows` are
+        the short conv's per-token tap deltas, and the rest is zero padding
+        to 16 rows. Refilled in place on a weight reload: cudagraphs capture
+        these addresses.
+        """
+        weight = self.qkvr.weight
+        kv_size = self.split_sizes[4]
+        start = sum(self.split_sizes[:4])
+        streams = (("k_proj_taps", self.k_sconv), ("v_proj_taps", self.v_sconv))
+        for name, sconv in streams:
+            fused = getattr(self, name, None)
+            if fused is None:
+                fused = weight.new_zeros((self.fused_kv_rows, weight.shape[1]))
+                setattr(self, name, fused)
+            fused[:kv_size].copy_(weight[start : start + kv_size])
+            fused[kv_size : kv_size + self.tap_rows].copy_(sconv.weight_proj)
+            start += kv_size
+
     def process_weights_after_loading(self) -> None:
+        if self.fuse_taps:
+            self._fuse_kv_taps()
         shifted = shift_rel_proj(self.rel_logits_proj, self.is_local)
         if getattr(self, "rel_proj_shifted", None) is None:
             self.rel_proj_shifted = shifted
@@ -317,17 +355,38 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
 
     def _project(
         self, x_q: torch.Tensor, x_k: torch.Tensor, x_v: torch.Tensor
-    ) -> list[torch.Tensor]:
+    ) -> tuple[torch.Tensor, ...]:
+        """Project q, r, gate, sinks, k, v and the K/V dynamic tap deltas.
+
+        Local layers take all six from one GEMM; full layers project the
+        query side alone and K and V from their own inputs, with the taps
+        folded into the K/V GEMMs where `fuse_taps` allows it.
+        """
         weight = self.qkvr.weight
+        kv_size = self.split_sizes[4]
+        if self.fuse_taps:
+            projected = bf16_linear(x_q, weight[: sum(self.q_side_splits)])
+            k_taps = bf16_linear(x_k, self.k_proj_taps)
+            v_taps = bf16_linear(x_v, self.v_proj_taps)
+            taps = kv_size + self.tap_rows
+            return (
+                *projected.split(self.q_side_splits, dim=-1)[:4],
+                k_taps[:, :kv_size],
+                v_taps[:, :kv_size],
+                k_taps[:, kv_size:taps],
+                v_taps[:, kv_size:taps],
+            )
         if x_k is x_q and x_v is x_q:
-            projected = nn.functional.linear(x_q, weight)
-            return list(projected.split(self.split_sizes, dim=-1)[:6])
-        q_side, kv_size = sum(self.split_sizes[:4]), self.split_sizes[4]
-        k_end = q_side + kv_size
-        projected = nn.functional.linear(x_q, weight[: sum(self.q_side_splits)])
-        k = nn.functional.linear(x_k, weight[q_side:k_end])
-        v = nn.functional.linear(x_v, weight[k_end : k_end + kv_size])
-        return [*projected.split(self.q_side_splits, dim=-1)[:4], k, v]
+            projected = bf16_linear(x_q, weight)
+            out = projected.split(self.split_sizes, dim=-1)[:6]
+        else:
+            q_side = sum(self.split_sizes[:4])
+            k_end = q_side + kv_size
+            projected = bf16_linear(x_q, weight[: sum(self.q_side_splits)])
+            k = bf16_linear(x_k, weight[q_side:k_end])
+            v = bf16_linear(x_v, weight[k_end : k_end + kv_size])
+            out = (*projected.split(self.q_side_splits, dim=-1)[:4], k, v)
+        return (*out, self.k_sconv.dynamic_taps(x_k), self.v_sconv.dynamic_taps(x_v))
 
     def _split_kv_cache(
         self, kv_cache: torch.Tensor
@@ -357,7 +416,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         if self.is_local and x_k is None:
             x_k = x_v = x_q
         assert x_k is not None and x_v is not None
-        q, r, gate, sinks, k, v = self._project(x_q, x_k, x_v)
+        q, r, gate, sinks, k, v, k_dynamic, v_dynamic = self._project(x_q, x_k, x_v)
         output = torch.empty(gate.shape, dtype=q.dtype, device=q.device)
         self._attention(
             positions,
@@ -367,13 +426,13 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             sinks,
             k,
             v,
-            self.k_sconv.dynamic_taps(x_k),
-            self.v_sconv.dynamic_taps(x_v),
+            k_dynamic,
+            v_dynamic,
             tau,
             output,
             pass_idx,
         )
-        return nn.functional.linear(output, self.wo_ud.weight)
+        return bf16_linear(output, self.wo_ud.weight)
 
     @eager_break_during_capture
     def _attention(
