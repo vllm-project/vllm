@@ -12,11 +12,14 @@ import pytest
 import websockets
 from fastapi import FastAPI
 
+from vllm.engine.protocol import StreamingInput
 from vllm.entrypoints.launchers.launcher import create_server_socket, serve_http
 from vllm.entrypoints.speech_to_text.realtime.api_router import (
     router as realtime_router,
 )
 from vllm.entrypoints.speech_to_text.realtime.connection import RealtimeConnection
+from vllm.entrypoints.speech_to_text.realtime.protocol import TranscriptionDone
+from vllm.inputs import TokensPrompt
 from vllm.outputs import CompletionOutput, RequestOutput
 
 MODEL_NAME = "mistralai/Voxtral-Mini-4B-Realtime-2602"
@@ -60,6 +63,73 @@ def test_realtime_generation_preserves_watermarking(monkeypatch):
 
     assert len(transcription_outputs) == 1
     assert transcription_outputs[0].is_watermarked is None
+
+
+def test_realtime_usage_counts_every_input_chunk(monkeypatch):
+    """`prompt_tokens` sums the prompts of all input chunks of an utterance,
+    not just the first one, and leaves out earlier output tokens that the
+    session prompt reports again."""
+    chunks = [[1, 2, 3], [7, 8], [11]]
+    outputs = [[4, 5], [9, 10], [12]]
+
+    class EngineClient:
+        def generate(self, prompt, **kwargs):
+            async def results():
+                session_prompt: list[int] = []
+                turns = iter(outputs)
+                async for streaming_input in prompt:
+                    token_ids = next(turns)
+                    # As in the engine: the session prompt holds every chunk
+                    # and all but the last output token of earlier chunks.
+                    session_prompt += streaming_input.prompt["prompt_token_ids"]
+                    yield RequestOutput(
+                        request_id="rt",
+                        prompt=None,
+                        prompt_token_ids=list(session_prompt),
+                        prompt_logprobs=None,
+                        outputs=[
+                            CompletionOutput(
+                                index=0,
+                                text="a",
+                                token_ids=token_ids,
+                                cumulative_logprob=None,
+                                logprobs=None,
+                            )
+                        ],
+                        finished=False,
+                    )
+                    session_prompt += token_ids[:-1]
+
+            return results()
+
+    async def streaming_input():
+        for token_ids in chunks:
+            yield StreamingInput(prompt=TokensPrompt(prompt_token_ids=token_ids))
+
+    sent = []
+
+    async def send(event):
+        sent.append(event)
+
+    connection = object.__new__(RealtimeConnection)
+    connection.connection_id = "test"
+    connection.serving = SimpleNamespace(
+        model_cls=SimpleNamespace(realtime_max_tokens=8),
+        model_config=SimpleNamespace(is_encoder_decoder=False),
+        engine_client=EngineClient(),
+    )
+    connection.audio_queue = asyncio.Queue()
+    connection._is_connected = True
+    monkeypatch.setattr(connection, "send", send)
+
+    asyncio.run(connection._run_generation(streaming_input(), asyncio.Queue()))
+
+    done = sent[-1]
+    assert isinstance(done, TranscriptionDone)
+    assert done.usage is not None
+    assert done.usage.prompt_tokens == 6
+    assert done.usage.completion_tokens == 5
+    assert done.usage.total_tokens == 11
 
 
 async def receive_event(ws, timeout: float = 60.0) -> dict:
@@ -119,6 +189,7 @@ class _RealtimeServing:
         self.model_cls = SimpleNamespace(
             realtime_max_tokens=1, validate_language=lambda language: language
         )
+        self.model_config = SimpleNamespace(is_encoder_decoder=False)
 
     def _is_model_supported(self, model):
         return model == MODEL_NAME
@@ -126,8 +197,8 @@ class _RealtimeServing:
     async def transcribe_realtime(
         self, audio_stream, input_stream, language=None, request_prompt=""
     ):
-        async for chunk in audio_stream:
-            yield chunk
+        async for _ in audio_stream:
+            yield StreamingInput(prompt=TokensPrompt(prompt_token_ids=[1]))
 
 
 async def _wait_for(condition, timeout: float = 10.0) -> None:
