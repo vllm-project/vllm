@@ -97,6 +97,20 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
         self._cached_arange: torch.Tensor | None = None
         self._cached_inv_perm_buf: torch.Tensor | None = None
 
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        # Create the HIP decode path's tensors outside CUDA graph capture.
+        device = self.moe_config.device
+        topk = self.moe_config.experts_per_token
+        num_experts = self.moe_config.num_experts
+        num_slots = max(
+            self._num_slots(m, topk, num_experts)
+            for m in range(1, self.MAX_SKINNY_BATCH_SIZE + 1)
+        )
+        self._cached_arange = torch.arange(num_slots, dtype=torch.int32, device=device)
+        self._cached_inv_perm_buf = torch.empty(
+            self.MAX_SKINNY_BATCH_SIZE * topk + 1, dtype=torch.int32, device=device
+        )
+
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
         return mk.FusedMoEActivationFormat.Standard
@@ -143,6 +157,11 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
             return 4 if avg >= 4 else 2 if avg >= 2 else 1
         return 1
 
+    @classmethod
+    def _num_slots(cls, num_tokens: int, topk: int, E: int) -> int:
+        block_size_m = cls._select_block_size_m(num_tokens, topk, E)
+        return round_up(num_tokens * topk + E * (block_size_m - 1), block_size_m)
+
     def workspace_shapes(
         self,
         M: int,
@@ -156,9 +175,7 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
         activation_out_dim = self.adjust_N_for_activation(N, activation)
         block_size_m = self._select_block_size_m(M, topk, global_num_experts)
-        num_slots = round_up(
-            M * topk + global_num_experts * (block_size_m - 1), block_size_m
-        )
+        num_slots = self._num_slots(M, topk, global_num_experts)
         workspace2_rows = num_slots
         if block_size_m > 1 and M <= self.MAX_SKINNY_BATCH_SIZE:
             # Pre-permuted HIP decode gathers GEMM2's output back into slot
@@ -199,9 +216,8 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
             "num_stages": 1,
         }
 
-    def _arange(self, n: int, device: torch.device) -> torch.Tensor:
-        if self._cached_arange is None or self._cached_arange.size(0) < n:
-            self._cached_arange = torch.arange(n, dtype=torch.int32, device=device)
+    def _arange(self, n: int) -> torch.Tensor:
+        assert self._cached_arange is not None
         return self._cached_arange[:n]
 
     def apply(
@@ -237,13 +253,12 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
         P = num_tokens * top_k
         use_triton = num_tokens > self.MAX_SKINNY_BATCH_SIZE
         scattered = block_size_m == 1
-        device = hidden_states.device
 
         num_tokens_post_padded: torch.Tensor | None = None
         if scattered and expert_map is None:
             # Decode: one slot per (token, expert), no alignment needed.
             expert_ids = topk_ids.view(-1).to(torch.int32)
-            sorted_token_ids = self._arange(P, device)
+            sorted_token_ids = self._arange(P)
             num_slots = P
             gemm1_in = hidden_states
         else:
@@ -351,18 +366,12 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
             expert_out = gemm2_out[:P]
         else:
             # Pre-permuted blocks: invert sorted_token_ids, then gather.
-            if (
-                self._cached_inv_perm_buf is None
-                or self._cached_inv_perm_buf.size(0) < P + 1
-            ):
-                self._cached_inv_perm_buf = torch.empty(
-                    P + 1, dtype=torch.int32, device=device
-                )
+            assert self._cached_inv_perm_buf is not None
             inv_perm_buf = self._cached_inv_perm_buf[: P + 1]
             inv_perm_buf.scatter_(
                 0,
                 sorted_token_ids.clamp(max=P).long(),
-                self._arange(num_slots, device),
+                self._arange(num_slots),
             )
             # Not workspace13: the output may alias it.
             expert_out = _resize_cache(workspace2, (num_slots + P, K))[num_slots:]
