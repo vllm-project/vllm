@@ -1448,6 +1448,48 @@ _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS: dict[
             ),
         ),
     },
+    "gfx942": {
+        # AMD Instinct MI300X. Keys are the (N, K) pairs that reach
+        # matmul_persistent for Cohere2MoeForCausalLM at TP=1, with the fused
+        # projections vLLM builds. block_k stays at the default 64, so every
+        # entry gives the default config's bits at every M.
+        #
+        # torch.compile stays on for ROCm, so a compiled call site resolves its
+        # tile once, at trace time. Each compiled shape therefore has one tile
+        # for the whole M range. lm_head runs outside the compiled region and
+        # keeps per-M buckets.
+        (5120, 2048): _MatmulShapeConfig(  # qkv_proj
+            block_k=64,
+            m_buckets=((16384, _MatmulMConfig(128, 128, 8, 2)),),
+        ),
+        (2048, 4096): _MatmulShapeConfig(  # o_proj
+            block_k=64,
+            m_buckets=((16384, _MatmulMConfig(128, 64, 8, 3)),),
+        ),
+        (128, 2048): _MatmulShapeConfig(  # MoE router gate
+            block_k=64,
+            m_buckets=((16384, _MatmulMConfig(64, 16, 4, 4)),),
+        ),
+        (6144, 2048): _MatmulShapeConfig(  # dense MLP gate_up_proj
+            block_k=64,
+            m_buckets=((16384, _MatmulMConfig(128, 128, 8, 2)),),
+        ),
+        (2048, 3072): _MatmulShapeConfig(  # dense MLP down_proj
+            block_k=64,
+            m_buckets=((16384, _MatmulMConfig(128, 64, 4, 2)),),
+        ),
+        (262144, 2048): _MatmulShapeConfig(  # lm_head
+            block_k=64,
+            m_buckets=(
+                (8, _MatmulMConfig(16, 128, 8, 2)),
+                (32, _MatmulMConfig(32, 128, 4, 2)),
+                (64, _MatmulMConfig(64, 128, 8, 2)),
+                (128, _MatmulMConfig(128, 128, 8, 3)),
+                (256, _MatmulMConfig(128, 256, 4, 2)),
+                (16384, _MatmulMConfig(128, 256, 8, 2)),
+            ),
+        ),
+    },
 }
 
 _TUNED_MATMUL_CONFIGS_FOR_DEVICE: dict[tuple[int, int], _MatmulShapeConfig] | None = (
@@ -1532,6 +1574,18 @@ def _get_tuned_matmul_arch_family(capability: DeviceCapability | None) -> str | 
     return None
 
 
+def _get_current_tuned_matmul_arch_family() -> str | None:
+    # CUDA first: is_rocm() stays true on ROCm hardware when a test
+    # monkeypatches is_cuda() to exercise the capability mapping.
+    if current_platform.is_cuda():
+        return _get_tuned_matmul_arch_family(current_platform.get_device_capability())
+    if current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx942
+
+        return "gfx942" if on_gfx942() else None
+    return None
+
+
 def resolve_tuned_matmul_configs() -> None:
     global _TUNED_MATMUL_CONFIGS_FOR_DEVICE
     global _TUNED_MATMUL_ARCH_FAMILY
@@ -1541,10 +1595,7 @@ def resolve_tuned_matmul_configs() -> None:
         return
 
     # Normal vLLM initialization resolves this before torch.compile tracing.
-    capability = (
-        current_platform.get_device_capability() if current_platform.is_cuda() else None
-    )
-    arch_family = _get_tuned_matmul_arch_family(capability)
+    arch_family = _get_current_tuned_matmul_arch_family()
     _TUNED_MATMUL_ARCH_FAMILY = arch_family
     if arch_family is None:
         _TUNED_MATMUL_CONFIGS_FOR_DEVICE = None

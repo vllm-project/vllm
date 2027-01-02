@@ -20,12 +20,15 @@ from vllm.model_executor.determinism.batch_invariant import (
 )
 from vllm.model_executor.determinism.batch_invariant_configs import (
     _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS,
+    _get_current_tuned_matmul_arch_family,
     _get_tuned_matmul_arch_family,
 )
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 
 DEVICE_TYPE = current_platform.device_type
+
+_GFX942_TUNED_SHAPES = sorted(_BATCH_INVARIANT_MATMUL_TUNED_CONFIGS["gfx942"])
 
 
 @skip_unsupported
@@ -401,3 +404,36 @@ def test_tuned_split_k_shapes_batch_invariance(monkeypatch, family, n, k):
     assert table is not None
     monkeypatch.setitem(table, (n, k), table[(n, k)]._replace(split_k=1))
     assert not torch.equal(bi.linear_batch_invariant(x[:16], w, bias), full[:16])
+
+
+@skip_unsupported
+@pytest.mark.skipif(
+    not (
+        current_platform.is_rocm()
+        and _get_current_tuned_matmul_arch_family() == "gfx942"
+    ),
+    reason="gfx942 tuned persistent matmul configs only",
+)
+@pytest.mark.parametrize("n,k", _GFX942_TUNED_SHAPES)
+@pytest.mark.parametrize("transpose_b", [False, True], ids=["contiguous", "transposed"])
+def test_gfx942_tuned_configs_bitwise_equal_default(n, k, transpose_b, monkeypatch):
+    """Every gfx942 entry keeps the default BLOCK_K, so it must give the default
+    config's bits at every M, up to a full prefill chunk for the compiled shapes."""
+    device = torch.device(DEVICE_TYPE)
+    torch.manual_seed(0)
+    # lm_head only sees the rows that are sampled, so it stops at 1024.
+    max_m = 1024 if n > 16384 else 16384
+    ms = [m for m in (*range(1, 258), 384, 512, 1024, 4096, 16384) if m <= max_m]
+    a = torch.randn((max_m, k), dtype=torch.bfloat16, device=device)
+    if transpose_b:
+        b = torch.randn((n, k), dtype=torch.bfloat16, device=device).t()
+    else:
+        b = torch.randn((k, n), dtype=torch.bfloat16, device=device)
+
+    assert bi._get_matmul_config(1, n, k, torch.bfloat16, {}) != {}
+    tuned = [matmul_persistent(a[:m], b) for m in ms]
+    monkeypatch.setattr(
+        bi, "_get_matmul_config", lambda M, N, K, dtype, default: default
+    )
+    for m, out in zip(ms, tuned):
+        assert torch.equal(out, matmul_persistent(a[:m], b)), (n, k, m)
