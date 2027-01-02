@@ -15,7 +15,7 @@ import functools
 from typing import TYPE_CHECKING
 
 from vllm.parser.engine.parser_engine_config import ParserEngineConfig, ParserState
-from vllm.parser.qwen3 import Qwen3Parser, qwen3_config
+from vllm.parser.qwen3 import Qwen3Parser, _compile_param_re, qwen3_config
 
 if TYPE_CHECKING:
     from vllm.entrypoints.openai.chat_completion.protocol import (
@@ -41,6 +41,9 @@ def qwen4_config(thinking: bool) -> ParserEngineConfig:
 
 class Qwen4Parser(Qwen3Parser):
     CONFIG_NAME = "qwen4"
+    # Recover a missing closing tag only at a line boundary. An inline
+    # <parameter=...> inside a Qwen4 string is ordinary text.
+    PARAM_RE = _compile_param_re(r"(?<=\n)<\s*parameter\s*=")
 
     def __init__(
         self,
