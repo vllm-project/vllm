@@ -12,6 +12,7 @@ from functools import wraps
 from multiprocessing.process import BaseProcess
 from typing import Any, cast
 
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.cuda_process_checkpoint import CudaProcessCheckpoint
@@ -101,6 +102,11 @@ class CUDACheckpointExecutor(MultiprocExecutor):
         if not vllm_config.model_config.enable_sleep_mode:
             raise ValueError("CUDA checkpoint requires enable_sleep_mode=True")
         if parallel.tensor_parallel_size > 1:
+            # Off by default, so unlike the switches below it may stay unset.
+            if envs.VLLM_ALLREDUCE_USE_PINNED_HOST:
+                raise ValueError(
+                    "CUDA checkpoint does not support VLLM_ALLREDUCE_USE_PINNED_HOST=1"
+                )
             required = {
                 "NCCL_P2P_DISABLE": "1",
                 "NCCL_SHM_DISABLE": "1",
