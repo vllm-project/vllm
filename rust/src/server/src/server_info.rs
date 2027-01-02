@@ -64,6 +64,19 @@ impl ServerInfoSnapshot {
     }
 }
 
+/// Iterate over the EC consumers advertised by the engine core clients.
+pub(crate) fn ec_mooncake_consumers(
+    client: &EngineCoreClient,
+) -> impl Iterator<Item = (&str, u32, &str)> {
+    client.ready_responses().into_iter().filter_map(|ready| {
+        Some((
+            ready.ec_mooncake_control_addr.as_deref()?,
+            ready.data_parallel_rank,
+            ready.ec_mooncake_instance_id.as_deref()?,
+        ))
+    })
+}
+
 /// Both halves of the Rust frontend's configuration, reported as one object.
 #[derive(Serialize)]
 struct FrontendConfig<'a> {

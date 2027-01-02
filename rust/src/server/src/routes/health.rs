@@ -23,6 +23,23 @@ pub async fn health(State(state): State<Arc<AppState>>) -> StatusCode {
     }
 }
 
+/// Publish the control endpoint and identity of every reachable EC replica.
+pub async fn ec_mooncake_consumers(State(state): State<Arc<AppState>>) -> Response {
+    if !health(State(state.clone())).await.is_success() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let consumers: Vec<_> = crate::server_info::ec_mooncake_consumers(state.engine_core_client())
+        .map(|(control_address, data_parallel_rank, instance_id)| {
+            serde_json::json!({
+                "control_address": control_address,
+                "data_parallel_rank": data_parallel_rank,
+                "instance_id": instance_id,
+            })
+        })
+        .collect();
+    axum::Json(serde_json::json!({"ec_mooncake_consumers": consumers})).into_response()
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct HealthGenerateParams {
     /// How long to wait for the engines before reporting `probe_timeout`.

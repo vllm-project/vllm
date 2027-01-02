@@ -17,6 +17,7 @@ from inspect import isclass, signature
 from logging import DEBUG
 from multiprocessing.queues import Queue
 from typing import Any, TypeVar, cast, get_args
+from uuid import uuid4
 
 import msgspec
 import pydantic
@@ -2246,11 +2247,18 @@ class EngineCoreProc(EngineCore):
             return None
 
     def _make_ready_response(self) -> EngineCoreReadyResponse:
+        from vllm.distributed.ec_transfer.ec_connector.mooncake.config import (
+            consumer_control_address,
+        )
+
         parallel_config = self.vllm_config.parallel_config
         scheduler_config = self.vllm_config.scheduler_config
         mm_config = self.vllm_config.model_config.multimodal_config
         supported_tasks = self.get_supported_tasks()
+        ec_mooncake_control_addr = consumer_control_address(self.vllm_config)
         return EngineCoreReadyResponse(
+            ec_mooncake_control_addr=ec_mooncake_control_addr,
+            ec_mooncake_instance_id=uuid4().hex if ec_mooncake_control_addr else None,
             max_model_len=self.vllm_config.model_config.max_model_len,
             num_gpu_blocks=self.vllm_config.cache_config.num_gpu_blocks or 0,
             block_size=self.vllm_config.cache_config.block_size,

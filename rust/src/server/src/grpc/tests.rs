@@ -3376,6 +3376,8 @@ async fn control_abort_resolves_external_id_and_empty_is_noop() {
 #[serial]
 async fn control_reports_server_and_model_info() {
     let mut ready = default_ready_response();
+    ready.ec_mooncake_control_addr = Some("tcp://127.0.0.1:28620".to_string());
+    ready.ec_mooncake_instance_id = Some("consumer-instance".to_string());
     ready.effective_attention_block_size = Some(64);
     ready.prefix_hash_config = Some(PrefixHashConfig {
         hash_algo: "sha256".to_string(),
@@ -3409,6 +3411,11 @@ async fn control_reports_server_and_model_info() {
     assert_eq!(server.engine_version, "test-vllm-version");
     assert_eq!(server.effective_attention_block_size, Some(64));
     assert_eq!(server.num_hash_lookahead_tokens, Some(1));
+    assert_eq!(server.ec_mooncake_consumers.len(), 1);
+    let consumer = &server.ec_mooncake_consumers[0];
+    assert_eq!(consumer.control_address, "tcp://127.0.0.1:28620");
+    assert_eq!(consumer.data_parallel_rank, 0);
+    assert_eq!(consumer.instance_id, "consumer-instance");
     assert_eq!(server.api_version, "vllm");
     assert_eq!(server.proto_version, pb::VERSION);
     assert_eq!(server.instance_id, "test-instance");

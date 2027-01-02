@@ -61,6 +61,18 @@ def _non_negative_float(name: str, value: object) -> float:
     return result
 
 
+def consumer_control_address(vllm_config: VllmConfig) -> str | None:
+    """Return the first EC control shard bound by this engine's DP replica."""
+    ec_config = vllm_config.ec_transfer_config
+    if (
+        ec_config is None
+        or ec_config.ec_connector != "ECMooncakeConnector"
+        or not ec_config.is_ec_consumer
+    ):
+        return None
+    return MooncakeECConfig.from_vllm_config(vllm_config).control_addr
+
+
 @dataclass(frozen=True, slots=True)
 class MooncakeECConfig:
     """Validated settings shared by the Scheduler and Worker roles.

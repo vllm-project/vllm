@@ -536,6 +536,15 @@ For KV transfer between P and D, see [MooncakeConnector](mooncake_connector_usag
     dynamic registration API instead of the static CLI flag. See
     `examples/disaggregated/disaggregated_encoder/README.md`.
 
+### Consumer discovery
+
+An external router can read the active Mooncake EC consumers from
+`GET /v1/ec_mooncake_consumers` or the gRPC `Control.GetServerInfo` response.
+Each entry identifies the consumer's control address, data-parallel rank, and
+engine instance. The instance ID changes when the consumer engine restarts.
+In E + P + D deployments, query the prefill worker. Keep discovery endpoints
+on the worker network used by the router.
+
 ### Mooncake prerequisites
 
 Install Mooncake Transfer Engine:

@@ -85,6 +85,8 @@ pub fn default_ready_response() -> EngineCoreReadyResponse {
         enable_expert_parallel: false,
         supports_prompt_logprobs: true,
         allow_missing_mm_embeddings: false,
+        ec_mooncake_control_addr: None,
+        ec_mooncake_instance_id: None,
         is_kv_consumer: false,
         writes_aux_objects: false,
         max_mm_embeds_per_request: None,
