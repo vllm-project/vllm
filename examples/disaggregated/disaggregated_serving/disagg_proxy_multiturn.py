@@ -272,7 +272,7 @@ async def _stream_from_decode(
             for choice in chunk.get("choices", []):
                 collected_text += choice.get("text", "")
                 delta = choice.get("delta", {})
-                collected_text += delta.get("content", "")
+                collected_text += delta.get("content") or ""
                 if choice.get("finish_reason"):
                     finish_reason = choice["finish_reason"]
 
