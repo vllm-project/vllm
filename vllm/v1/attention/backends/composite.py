@@ -182,6 +182,8 @@ def create_composite_attention_backend(
                     f"does not accept the attention arguments required by "
                     f"the general backend {general_backend.get_name()}: {e}"
                 ) from e
+            for variant, impl in enumerate(self.get_impl_variants()):
+                impl.handles_mm_prefix = routing_policy.variant_uses_mm_prefix(variant)
             for name in (
                 "num_heads",
                 "num_kv_heads",
