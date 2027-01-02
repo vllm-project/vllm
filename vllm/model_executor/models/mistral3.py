@@ -471,13 +471,6 @@ class Mistral3ForConditionalGeneration(
             # and produce names like `base_model.model.model.layers.*`.
             "model.": "language_model.model.",
         },
-        orig_to_new_suffix={
-            # FP8 quantized HF checkpoints use "activation_scale" and
-            # "weight_scale_inv" but vLLM's FP8 linear layers register
-            # them as "input_scale" and "weight_scale"
-            ".activation_scale": ".input_scale",
-            ".weight_scale_inv": ".weight_scale",
-        },
     )
 
     @classmethod
