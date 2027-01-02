@@ -571,6 +571,8 @@ fn parse_gemma4_scalar(value: &str) -> Value {
         }
     } else if let Ok(parsed) = value.parse::<i64>() {
         return Value::Number(Number::from(parsed));
+    } else if let Ok(parsed) = value.parse::<u64>() {
+        return Value::Number(Number::from(parsed));
     }
 
     Value::String(value.to_string())
@@ -1395,5 +1397,28 @@ mod tests {
         assert_eq!(output.reasoning_text(), "reason");
         assert_eq!(output.normal_text(), "answer");
         assert_eq!(first_call(&output).name.as_deref(), Some("get_weather"));
+    }
+
+    #[test]
+    fn gemma4_preserves_unsigned_integer_arguments() {
+        let output = collect_stream(&[
+            "<|tool_call>call:set{max_i64:9223372036854775807,id:9223372036854775808,",
+            "ids:[18446744073709551615],overflow:18446744073709551616,",
+            "min_i64:-9223372036854775808,underflow:-9223372036854775809,",
+            r#"text:<|"|>9223372036854775808<|"|>}<tool_call|>"#,
+        ]);
+
+        assert_eq!(
+            serde_json::from_str::<Value>(&first_call(&output).arguments).unwrap(),
+            json!({
+                "max_i64": i64::MAX,
+                "id": 1_u64 << 63,
+                "ids": [u64::MAX],
+                "overflow": "18446744073709551616",
+                "min_i64": i64::MIN,
+                "underflow": "-9223372036854775809",
+                "text": "9223372036854775808",
+            })
+        );
     }
 }
