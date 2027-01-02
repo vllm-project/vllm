@@ -1448,6 +1448,83 @@ _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS: dict[
             ),
         ),
     },
+    "ampere": {
+        (24576, 4096): _MatmulShapeConfig(  # Qwen3-8B gate_up_proj
+            block_k=64,
+            m_buckets=(
+                (1, _MatmulMConfig(16, 256, 8, 4)),
+                (4, _MatmulMConfig(16, 256, 8, 4)),
+                (8, _MatmulMConfig(16, 256, 4, 4)),
+                (16, _MatmulMConfig(16, 256, 4, 4)),
+                (32, _MatmulMConfig(32, 256, 4, 5)),
+                (64, _MatmulMConfig(64, 256, 4, 3)),
+                (256, _MatmulMConfig(128, 256, 8, 4)),
+                (512, _MatmulMConfig(128, 256, 8, 3)),
+                (1024, _MatmulMConfig(128, 128, 4, 3)),
+                (2048, _MatmulMConfig(128, 256, 8, 4)),
+            ),
+        ),
+        (4096, 12288): _MatmulShapeConfig(  # Qwen3-8B down_proj
+            block_k=128,
+            m_buckets=(
+                (1, _MatmulMConfig(16, 128, 4, 5)),
+                (4, _MatmulMConfig(16, 128, 4, 5)),
+                (8, _MatmulMConfig(16, 64, 4, 4)),
+                (16, _MatmulMConfig(16, 64, 4, 4)),
+                (32, _MatmulMConfig(32, 64, 8, 5)),
+                (64, _MatmulMConfig(64, 64, 4, 5)),
+                (256, _MatmulMConfig(128, 128, 4, 3)),
+                (512, _MatmulMConfig(128, 64, 4, 4)),
+                (1024, _MatmulMConfig(64, 128, 4, 4)),
+                (2048, _MatmulMConfig(128, 128, 4, 3)),
+            ),
+        ),
+        (6144, 4096): _MatmulShapeConfig(  # Qwen3-8B/Llama-3.1-8B qkv_proj
+            block_k=64,
+            m_buckets=(
+                (1, _MatmulMConfig(16, 64, 8, 5)),
+                (4, _MatmulMConfig(16, 64, 8, 5)),
+                (8, _MatmulMConfig(16, 64, 8, 5)),
+                (16, _MatmulMConfig(16, 64, 4, 5)),
+                (32, _MatmulMConfig(32, 64, 4, 5)),
+                (64, _MatmulMConfig(64, 64, 4, 5)),
+                (256, _MatmulMConfig(128, 128, 4, 3)),
+                (512, _MatmulMConfig(128, 256, 8, 4)),
+                (1024, _MatmulMConfig(128, 256, 8, 3)),
+                (2048, _MatmulMConfig(128, 256, 8, 4)),
+            ),
+        ),
+        (4096, 4096): _MatmulShapeConfig(  # Qwen3-8B/Llama-3.1-8B o_proj
+            block_k=128,
+            m_buckets=(
+                (1, _MatmulMConfig(16, 128, 4, 4)),
+                (4, _MatmulMConfig(16, 128, 4, 4)),
+                (8, _MatmulMConfig(16, 128, 4, 4)),
+                (16, _MatmulMConfig(16, 128, 4, 4)),
+                (32, _MatmulMConfig(32, 64, 4, 4)),
+                (64, _MatmulMConfig(64, 64, 4, 5)),
+                (256, _MatmulMConfig(128, 128, 4, 3)),
+                (512, _MatmulMConfig(128, 64, 4, 4)),
+                (1024, _MatmulMConfig(128, 64, 4, 4)),
+                (2048, _MatmulMConfig(128, 128, 4, 3)),
+            ),
+        ),
+        (151936, 4096): _MatmulShapeConfig(  # Qwen3-8B lm_head
+            block_k=64,
+            m_buckets=(
+                (1, _MatmulMConfig(16, 256, 4, 4)),
+                (4, _MatmulMConfig(16, 256, 4, 5)),
+                (8, _MatmulMConfig(16, 128, 4, 5)),
+                (16, _MatmulMConfig(16, 128, 4, 5)),
+                (32, _MatmulMConfig(32, 128, 4, 5)),
+                (64, _MatmulMConfig(64, 128, 4, 5)),
+                (256, _MatmulMConfig(128, 256, 8, 4)),
+                (512, _MatmulMConfig(128, 256, 8, 4)),
+                (1024, _MatmulMConfig(128, 256, 8, 4)),
+                (2048, _MatmulMConfig(128, 256, 8, 3)),
+            ),
+        ),
+    },
 }
 
 _TUNED_MATMUL_CONFIGS_FOR_DEVICE: dict[tuple[int, int], _MatmulShapeConfig] | None = (
@@ -1529,6 +1606,8 @@ def _get_tuned_matmul_arch_family(capability: DeviceCapability | None) -> str | 
         return "hopper"
     if capability.major == 8 and capability.minor == 9:
         return "ada"
+    if capability.major == 8 and capability.minor == 0:
+        return "ampere"
     return None
 
 

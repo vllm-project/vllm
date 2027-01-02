@@ -115,7 +115,9 @@ def test_matmul_batch_invariance(dtype):
 @skip_unsupported
 @pytest.mark.parametrize("m", [8, 32, 256, 2048])
 @pytest.mark.parametrize("transpose_b", [False, True], ids=["contiguous", "transposed"])
-@pytest.mark.parametrize("n,k", [(2048, 2048), (3840, 4096), (8192, 3840)])
+@pytest.mark.parametrize(
+    "n,k", [(2048, 2048), (3840, 4096), (4096, 4096), (8192, 3840)]
+)
 def test_matmul_batch_invariance_across_tuned_m_buckets(m, transpose_b, n, k):
     # Tuned M buckets must preserve each row's K-reduction order.
     capability = (
@@ -401,3 +403,44 @@ def test_tuned_split_k_shapes_batch_invariance(monkeypatch, family, n, k):
     assert table is not None
     monkeypatch.setitem(table, (n, k), table[(n, k)]._replace(split_k=1))
     assert not torch.equal(bi.linear_batch_invariant(x[:16], w, bias), full[:16])
+
+
+def test_ampere_qwen3_8b_matmul_configs(monkeypatch):
+    """SM80 resolves tuned Qwen3-8B BF16 shapes and keeps default fallback."""
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        current_platform, "get_device_capability", lambda: DeviceCapability(8, 0)
+    )
+    monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_RESOLVED", False)
+    monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_FOR_DEVICE", None)
+    monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_ARCH_FAMILY", None)
+
+    default = {
+        "BLOCK_SIZE_M": 128,
+        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_K": 64,
+        "GROUP_SIZE_M": 8,
+        "num_warps": 8,
+        "num_stages": 3,
+    }
+    ampere_table = _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS["ampere"]
+    expected_shapes = {
+        (24576, 4096),
+        (4096, 12288),
+        (6144, 4096),
+        (4096, 4096),
+        (151936, 4096),
+    }
+    assert expected_shapes.issubset(ampere_table.keys())
+
+    for n, k in expected_shapes:
+        expected_bk = ampere_table[(n, k)].block_k
+        for m in (1, 16, 64, 256, 2048, 4096):
+            cfg = bi_configs._get_matmul_config(m, n, k, torch.bfloat16, default)
+            assert cfg["BLOCK_SIZE_K"] == expected_bk
+        assert bi_configs._get_matmul_config(1, n, k, torch.float16, default) is default
+
+    assert (
+        bi_configs._get_matmul_config(1, 12345, 6789, torch.bfloat16, default)
+        is default
+    )
