@@ -171,7 +171,7 @@ def _fused_embed_eh_norm_kernel(
     RMSNorm(prev_hidden) with hnorm, written side-by-side into `out` ([N, 2H])
     ready for the eh_proj GEMM. Replaces embedding lookup + where + 2x RMSNorm +
     cat. Requires the full table on-rank (replicated embedding)."""
-    tok = tl.program_id(0)
+    tok = tl.program_id(0).to(tl.int64)
     off = tl.arange(0, BLOCK)
     mask = off < H
 
