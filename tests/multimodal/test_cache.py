@@ -1301,6 +1301,40 @@ def mm_cache_renderer():
         renderer.shutdown()
 
 
+@pytest.mark.parametrize(
+    ("keys", "payloads"),
+    [
+        (["a", "b"], [False, True]),
+        (["a", "a"], [False, False]),
+        (["b", "c"], [True, True]),
+        (["b", "b"], [True, False]),
+    ],
+    ids=["hit-and-miss", "all-hits", "all-misses", "repeated-miss"],
+)
+def test_rejected_mm_request_resends_only_misses(mm_cache_renderer, keys, payloads):
+    from vllm import SamplingParams
+    from vllm.exceptions import VLLMValidationError
+    from vllm.v1.engine.input_processor import InputProcessor
+
+    renderer, prompt = mm_cache_renderer
+    processor = InputProcessor(renderer.config, renderer=renderer)
+    image = prompt["multi_modal_data"]["image"]
+    renderer.render_cmpl([{**prompt, "multi_modal_uuids": {"image": ["a"]}}])
+    pair = {
+        "prompt": prompt["prompt"] * 2,
+        "multi_modal_data": {"image": [image, image]},
+        "multi_modal_uuids": {"image": keys},
+    }
+    (rendered,) = renderer.render_cmpl([pair])
+    with pytest.raises(VLLMValidationError, match="logprobs"):
+        processor.process_inputs(
+            "rejected", rendered, SamplingParams(logprobs=50), ("generate",)
+        )
+
+    (retry,) = renderer.render_cmpl([pair])
+    assert [item is not None for item in retry["mm_kwargs"]["image"]] == payloads
+
+
 @pytest.mark.asyncio
 async def test_cache_drift_invalidation_waits_for_render_without_delaying_outputs(
     monkeypatch,
