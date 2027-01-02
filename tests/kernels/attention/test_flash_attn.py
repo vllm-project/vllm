@@ -12,6 +12,7 @@ try:
     from vllm.vllm_flash_attn import (
         fa_version_unsupported_reason,
         flash_attn_varlen_func,
+        get_scheduler_metadata,
         is_fa_version_supported,
     )
 except ImportError:
@@ -294,3 +295,95 @@ def test_fa4_hd256_varlen_with_paged_kv(
         soft_cap=soft_cap,
     )
     torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("sm_margin", [0, 32])
+@pytest.mark.parametrize("use_scheduler_metadata", [False, True])
+@torch.inference_mode()
+def test_fa3_sm_margin(sm_margin: int, use_scheduler_metadata: bool) -> None:
+    """sm_margin only changes how FA3 schedules its work, never the result."""
+    if not is_fa_version_supported(3):
+        pytest.skip(
+            "Flash attention version 3 not supported due "
+            f'to: "{fa_version_unsupported_reason(3)}"'
+        )
+    torch.set_default_device("cuda")
+    set_random_seed(0)
+    num_query_heads, num_kv_heads, head_size, block_size = 8, 2, 128, 16
+    query_lens, kv_lens = [1, 1, 300, 1], [1328, 18, 463, 4096]
+    num_seqs = len(query_lens)
+    dtype = torch.bfloat16
+    num_blocks = 2048
+    query = torch.randn(sum(query_lens), num_query_heads, head_size, dtype=dtype)
+    key_cache = torch.randn(
+        num_blocks, block_size, num_kv_heads, head_size, dtype=dtype
+    )
+    value_cache = torch.randn_like(key_cache)
+    cu_query_lens = torch.tensor([0] + query_lens, dtype=torch.int32).cumsum(
+        dim=0, dtype=torch.int32
+    )
+    seqused_k = torch.tensor(kv_lens, dtype=torch.int32)
+    max_query_len, max_kv_len = max(query_lens), max(kv_lens)
+    max_num_blocks_per_seq = (max_kv_len + block_size - 1) // block_size
+    block_tables = torch.randint(
+        0, num_blocks, (num_seqs, max_num_blocks_per_seq), dtype=torch.int32
+    )
+    scheduler_metadata = None
+    if use_scheduler_metadata:
+        scheduler_metadata = get_scheduler_metadata(
+            batch_size=num_seqs,
+            max_seqlen_q=max_query_len,
+            max_seqlen_k=max_kv_len,
+            num_heads_q=num_query_heads,
+            num_heads_kv=num_kv_heads,
+            headdim=head_size,
+            cache_seqlens=seqused_k,
+            qkv_dtype=dtype,
+            cu_seqlens_q=cu_query_lens,
+            page_size=block_size,
+            causal=True,
+            sm_margin=sm_margin,
+        )
+
+    output = flash_attn_varlen_func(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        cu_seqlens_q=cu_query_lens,
+        seqused_k=seqused_k,
+        max_seqlen_q=max_query_len,
+        max_seqlen_k=max_kv_len,
+        softmax_scale=head_size**-0.5,
+        causal=True,
+        block_table=block_tables,
+        scheduler_metadata=scheduler_metadata,
+        fa_version=3,
+        sm_margin=sm_margin,
+    )
+    ref_output = ref_paged_attn(
+        query=query,
+        key_cache=key_cache,
+        value_cache=value_cache,
+        query_lens=query_lens,
+        kv_lens=kv_lens,
+        block_tables=block_tables,
+        scale=head_size**-0.5,
+    )
+    torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
+
+
+def test_sm_margin_rejected_outside_fa3() -> None:
+    q = torch.empty(1, 1, 64)
+    cu_seqlens = torch.tensor([0, 1], dtype=torch.int32)
+    with pytest.raises(NotImplementedError, match="only supported by FA3"):
+        flash_attn_varlen_func(
+            q,
+            q,
+            q,
+            max_seqlen_q=1,
+            cu_seqlens_q=cu_seqlens,
+            max_seqlen_k=1,
+            cu_seqlens_k=cu_seqlens,
+            fa_version=2,
+            sm_margin=8,
+        )
