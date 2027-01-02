@@ -288,6 +288,33 @@ def test_cpu_mixed_groups_size_slots_for_one_copy(
     assert _capacity_tokens(spec) == spec.num_chunks * 4096 // slots_per_request
 
 
+@pytest.mark.parametrize("slices_per_slot,min_slots", [(1, 4), (2, 2)])
+def test_cpu_mixed_groups_minimum_budget(monkeypatch, slices_per_slot, min_slots):
+    _install_runtime(monkeypatch, shared_region=True)
+    slot_bytes = CPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT
+    split_bytes = slot_bytes // slices_per_slot
+    kwargs = dict(
+        worker_kv_bytes_per_block=slot_bytes,
+        world_size=4,
+        groups=(
+            OffloadingGroupConfig(
+                16, ("repl",), 0, kv_bytes_per_block=slot_bytes, replicated_layout=True
+            ),
+            OffloadingGroupConfig(16, ("split",), 1, kv_bytes_per_block=split_bytes),
+        ),
+    )
+    min_bytes = min_slots * slot_bytes
+    with pytest.raises(
+        ValueError,
+        match=rf"cpu_bytes_to_use .*\({min_bytes} bytes\), got {min_bytes - 1}",
+    ):
+        _create_spec(cpu_bytes_to_use=min_bytes - 1, **kwargs)
+
+    spec = _create_spec(cpu_bytes_to_use=min_bytes, **kwargs)
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.num_chunks == min_slots
+
+
 def test_cpu_mixed_groups_pack_split_slices_into_aligned_slots(monkeypatch):
     _install_runtime(monkeypatch, shared_region=True)
     monkeypatch.setattr(CPUOffloadingSpec, "BLOCK_SIZE_ALIGNMENT", 8192)

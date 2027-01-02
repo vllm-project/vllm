@@ -306,12 +306,6 @@ class CPUOffloadingSpec(OffloadingSpec):
             if not cpu_bytes_to_use:
                 assert config.default_num_blocks is not None
                 self.num_chunks = cdiv(config.default_num_blocks, self.blocks_per_chunk)
-            elif self.num_chunks == 0:
-                raise ValueError(
-                    "cpu_bytes_to_use must fit at least one chunk "
-                    f"({aligned_kv_bytes_per_chunk * region_copies} bytes), "
-                    f"got {cpu_bytes!r}"
-                )
             if self.num_chunks < shared_row_chunks and config.parallel.rank == 0:
                 logger.info(
                     "Per-rank CPU offload regions page-align each rank's slot: "
@@ -341,6 +335,20 @@ class CPUOffloadingSpec(OffloadingSpec):
             if self.replicated_layout and not config.replicated_layout
             else {}
         )
+        if cpu_bytes_to_use and self.kv_bytes_per_chunk:
+            min_slots = max(
+                (layout.num_slots for layout in self._group_slot_layouts.values()),
+                default=1,
+            )
+            if self.num_chunks < min_slots:
+                min_bytes = min_slots * self.kv_bytes_per_chunk * region_copies
+                requirement = "at least one chunk"
+                if min_slots > 1:
+                    requirement += " for the group requiring the most slots"
+                raise ValueError(
+                    f"cpu_bytes_to_use must fit {requirement} "
+                    f"({min_bytes} bytes), got {cpu_bytes!r}"
+                )
         self.cpu_info = CPUOffloadingInfo.from_config(
             config,
             self.num_chunks,
