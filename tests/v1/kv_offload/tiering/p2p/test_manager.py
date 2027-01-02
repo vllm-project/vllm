@@ -2505,11 +2505,16 @@ class TestBidirectionalManager:
 
 
 class _RecordingConn:
-    """Inbound connection stub that records close()/peer_id only."""
+    """Inbound connection stub that records sends and close()."""
 
     def __init__(self, peer_id: str) -> None:
         self.peer_id = peer_id
         self.close_calls: int = 0
+        self.sent: list[dict] = []
+        self.send_failed = False
+
+    def send(self, msg: dict) -> None:
+        self.sent.append(msg)
 
     def close(self) -> None:
         self.close_calls += 1
@@ -3320,10 +3325,35 @@ class TestSessionCapLimit:
         vllm.envs.__dict__.pop("VLLM_P2P_MAX_PEERS", None)
 
         mgr, _ = self._make_with_control()
+        existing = _FakeSession(peer_id="existing:1")
+        mgr._sessions["existing:1"] = existing
+
+        conns = [_RecordingConn("new-peer:2"), _RecordingConn("new-peer:3")]
+        mgr._accept_new_peers(conns)  # type: ignore[arg-type]
+        for conn in conns:
+            assert conn.sent == [{TYPE_KEY: DisconnectMsg.TYPE}]
+            assert conn.close_calls == 1
+            assert conn.peer_id not in mgr._sessions
+        assert mgr._sessions["existing:1"] is existing
+
+    def test_inbound_rejected_at_capacity_closes_when_send_fails(self, monkeypatch):
+        monkeypatch.setenv("VLLM_P2P_MAX_PEERS", "1")
+        import vllm.envs
+
+        vllm.envs.__dict__.pop("VLLM_P2P_MAX_PEERS", None)
+
+        mgr, _ = self._make_with_control()
         mgr._sessions["existing:1"] = _FakeSession(peer_id="existing:1")
 
         conn = _RecordingConn("new-peer:2")
+
+        def fail_send(msg: dict) -> None:
+            conn.send_failed = True
+            raise ConnectionError("send failed")
+
+        monkeypatch.setattr(conn, "send", fail_send)
         mgr._accept_new_peers([conn])
+        assert conn.send_failed
         assert conn.close_calls == 1
         assert "new-peer:2" not in mgr._sessions
 
@@ -3638,15 +3668,7 @@ class TestRetainedTransfers:
     def test_inbound_is_told_to_disconnect_while_retained(self):
         mgr, data = self._reap({7: frozenset({1})})
 
-        class Conn(_RecordingConn):
-            def __init__(self, peer_id: str) -> None:
-                super().__init__(peer_id)
-                self.sent: list[dict] = []
-
-            def send(self, msg: dict) -> None:
-                self.sent.append(msg)
-
-        conn = Conn(self.PEER)
+        conn = _RecordingConn(self.PEER)
         mgr._accept_new_peers([conn])
         assert conn.sent == [{TYPE_KEY: DisconnectMsg.TYPE}]
         assert conn.close_calls == 1
@@ -3876,15 +3898,7 @@ class TestReconnectBackoff:
         self._reap(mgr, "fault")
         self._reap(mgr, "fault")
 
-        class Conn(_RecordingConn):
-            def __init__(self, peer_id: str) -> None:
-                super().__init__(peer_id)
-                self.sent: list[dict] = []
-
-            def send(self, msg: dict) -> None:
-                self.sent.append(msg)
-
-        conn = Conn(self.PEER)
+        conn = _RecordingConn(self.PEER)
         mgr._accept_new_peers([conn])  # type: ignore[list-item]
         assert conn.sent == [{TYPE_KEY: DisconnectMsg.TYPE}]
         assert conn.close_calls == 1

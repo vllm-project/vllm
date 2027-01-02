@@ -1001,6 +1001,13 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         self._sessions[peer_id] = session
         return session
 
+    @staticmethod
+    def _reject_connection(conn: ControlConnection) -> None:
+        """Tell the peer it was rejected so it retires its connection, then close."""
+        with contextlib.suppress(Exception):
+            conn.send({TYPE_KEY: DisconnectMsg.TYPE})
+        conn.close()
+
     def _accept_new_peers(self, new_connections: Sequence[ControlConnection]) -> None:
         max_peers = envs.VLLM_P2P_MAX_PEERS
         for conn in new_connections:
@@ -1018,7 +1025,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                     len(self._sessions),
                     max_peers,
                 )
-                conn.close()
+                self._reject_connection(conn)
                 continue
             wait = self._reconnect_wait(conn.peer_id)
             if wait > 0:
@@ -1029,11 +1036,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                     conn.peer_id,
                     wait,
                 )
-                # Tell the peer, so its lookups fall back now rather than
-                # at the handshake deadline.
-                with contextlib.suppress(Exception):
-                    conn.send({TYPE_KEY: DisconnectMsg.TYPE})
-                conn.close()
+                self._reject_connection(conn)
                 continue
             if self._retained_peer(conn.peer_id):
                 logger.info(
@@ -1042,9 +1045,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                     self._local_id,
                     conn.peer_id,
                 )
-                with contextlib.suppress(Exception):
-                    conn.send({TYPE_KEY: DisconnectMsg.TYPE})
-                conn.close()
+                self._reject_connection(conn)
                 continue
             try:
                 existing = self._sessions.get(conn.peer_id)
