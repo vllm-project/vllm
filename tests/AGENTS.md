@@ -63,3 +63,16 @@
   (including `--ignore` / `--deselect`), write it as a `>-` block with
   `pytest -v -s` on the first line and one path per line, so concurrent PRs
   adding tests do not conflict on the same line.
+- **A specialized decode belongs in the shared suite.** An AMD
+  `specialized_decode/` or `mono/` package under `vllm/models/` replaces a
+  whole decoder layer, so a tolerance its own test picks proves little.
+  Subclass `DecodeNumerics` and name the package in the subclass body: the
+  suite then derives the float64 reference and the error bound from the
+  arithmetic the model declares. A package with no such test fails the
+  `Decode Numerics Coverage` step;
+  `docs/contributing/model/specialized_decode_numerics.md` is the how-to.
+  `.buildkite/decode_numerics_allowlist.txt` holds the pre-existing gaps, not
+  new ones: adding a line there, or a package's name to `KNOWN_GAPS` in
+  `tests/tools/test_check_decode_numerics.py`, to turn a red step green
+  instead of writing the adapter is exactly what "Never buy a green CI"
+  above forbids. Both lists only ever shrink.
