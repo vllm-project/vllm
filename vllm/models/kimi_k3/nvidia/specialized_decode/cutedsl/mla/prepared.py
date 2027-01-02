@@ -186,6 +186,13 @@ class PreparedMla:
         # DCP "proj" partials: every gathered head's W_UV (collective).
         self.uv_gathered = dcp.value_weights(attention.W_UV) if dcp else None
 
+    @torch.no_grad()
+    def process_weights_after_loading(self, attention):
+        """After a weight reload: refill the gathered "proj" W_UV in place
+        (collective, as at build)."""
+        if self.dcp is not None and self.uv_gathered is not None:
+            self.uv_gathered[0].copy_(self.dcp.gather_heads(attention.W_UV))
+
     def prepare_cache(self, kv):
         specs = tuple(layout(w) for w in (*self.weights, kv.view(torch.uint8)))
         for batch, q in self.cores:

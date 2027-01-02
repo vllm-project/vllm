@@ -255,7 +255,8 @@ class DcpBox:
         """The gathered W_UV (gather_heads) a layer's "proj" batches read, with its
         CuTe view, or None when the policy never exchanges "proj" rows. A copy of
         every rank's W_UV per layer: DCP x the local one (BF16 DCP * H * 512 * 128:
-        12 MiB per Kimi K3 / K3.1 attention layer of 96 heads), taken once.
+        12 MiB per Kimi K3 / K3.1 attention layer of 96 heads), refilled in place
+        after a weight reload (the MLA / DSA cores' process_weights_after_loading).
         Collective: the layer providers call it from their constructors, which
         build_providers runs on every rank over the same layers in the same order,
         after the weights are loaded and before the KV cache is profiled."""
