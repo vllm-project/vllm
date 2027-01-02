@@ -130,19 +130,43 @@ vllm serve <qwen4exp-checkpoint> --engram-config '{"disk_offload": true}'
 It applies only to Qwen4Exp on CUDA or XPU and takes precedence over
 `cpu_offload`.
 
-Rows are read with `preadv` and copied to fixed device buffers before the
-forward, so CUDA graphs replay unchanged. They stay in the checkpoint format
-(BF16, FP8 or NVFP4) and are decoded on the GPU, so an unquantized table must
-match `--dtype`. Rows that were read recently are served from the OS page
-cache, which is shared by co-located ranks, not counted in the worker's RSS,
-and reclaimed by the kernel under memory pressure.
+Each step's rows are copied to fixed device buffers before the forward, so
+CUDA graphs replay unchanged. They stay in the checkpoint format (BF16, FP8 or
+NVFP4) and are decoded on the GPU, so an unquantized table must match
+`--dtype`.
+
+`disk_offload_reader` selects how the rows are read on CUDA. XPU always reads
+them as `buffered` does and ignores the reader settings:
+
+- `buffered` (default): one `preadv` per row through the OS page cache. Rows that
+  were read recently are served from memory. The page cache is shared by
+  co-located ranks, not counted in the worker's RSS, and reclaimed by the kernel
+  under memory pressure.
+- `io_uring`: batched `O_DIRECT` reads on `disk_offload_threads` threads, each
+  keeping `disk_offload_queue_depth` reads in flight. Containers need a seccomp
+  profile that allows `io_uring_setup`, `io_uring_enter` and
+  `io_uring_register`; Docker's default profile does not.
+- `pread`: the same batched `O_DIRECT` reads with `pread` on the reader threads.
+  It keeps the table out of the page cache without io_uring, but can be slower
+  than `buffered`.
+- `auto`: `io_uring`, or `buffered` when io_uring is blocked or the shard files
+  cannot be opened with `O_DIRECT` (for example on tmpfs or overlayfs).
+
+An explicit `io_uring` or `pread` fails at load time when it is unavailable.
+The `O_DIRECT` readers bypass the page cache, so they do not fill host memory
+with the table, and every step reads its rows from the disk.
+
+`io_uring` helps most when free host memory cannot hold the rows in use, or when
+that memory is needed for something else. When the rows stay in the page cache,
+which reader is faster depends on the CPU and the drive, so measure both.
 
 Costs and limits:
 
 - The read needs the step's token ids, so it waits for the previous step on
   the GPU, and every TP rank reads all of its rows.
-- A row that is not in the page cache is read from disk. For a fast first
-  request, read the PLE shard files once after the server has started.
+- With `buffered`, a row that is not in the page cache is read from disk. For
+  a fast first request, read the PLE shard files once after the server has
+  started.
 - The checkpoint files must not change while the server runs. Truncation stops
   the engine with an error naming the file; deleting or renaming is safe.
 - Weight reload and elastic EP are unsupported. Loading fails when tensors are
