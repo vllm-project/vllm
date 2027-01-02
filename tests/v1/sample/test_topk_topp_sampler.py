@@ -870,6 +870,8 @@ class TestTritonTopkTopp:
             ("huge", 4, 131072, 1000, None),
             ("huge", 4, 131072, None, 0.5),
             ("huge", 4, 131072, 1000, 0.95),
+            ("two_hot", 65, 151936, None, 0.49),
+            ("two_hot", 65, 151936, None, 0.5001),
             ("bias", 8, 131072, 1000, None),
             ("bias", 8, 131072, 1000, 0.95),
             ("grammar", 8, 151936, 300, None),
@@ -1155,6 +1157,10 @@ def _make_logits(kind: str, batch: int, vocab: int, gen: Generator) -> torch.Ten
         return base[torch.rand(batch, vocab, generator=gen).argsort(dim=-1)]
     if kind == "zeros":
         return torch.zeros(batch, vocab)
+    if kind == "two_hot":
+        logits = torch.full((batch, vocab), -100.0)
+        logits[:, [10000, 20000]] = 0.0
+        return logits
     logits = torch.randn(batch, vocab, generator=gen)
     if kind == "tail":  # top-p 0.9995 cuts 16.7 nats below the max, past the 16
         logits[:, :4] = 18.0
