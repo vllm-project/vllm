@@ -39,6 +39,8 @@ class Hermes2ProToolParser(ToolParser):
         r"<tool_call>(.*?)</tool_call>|<tool_call>(.*)", re.DOTALL
     )
     scratch_pad_regex = re.compile(r"<scratch_pad>(.*?)</scratch_pad>", re.DOTALL)
+    tool_name_regex = re.compile(r'"name"\s*:\s*"([^"]+)"')
+    tool_args_regex = re.compile(r'"arguments"\s*:\s*')
 
     def __init__(self, tokenizer: TokenizerLike, tools: list[Tool] | None = None):
         super().__init__(tokenizer, tools)
@@ -165,21 +167,19 @@ class Hermes2ProToolParser(ToolParser):
                 break
         return results
 
-    @staticmethod
-    def _extract_tool_name(tc_json: str) -> str | None:
+    def _extract_tool_name(self, tc_json: str) -> str | None:
         """Extract tool name, or None if the name isn't complete yet."""
-        match = re.search(r'"name"\s*:\s*"([^"]+)"', tc_json)
+        match = self.tool_name_regex.search(tc_json)
         return match.group(1) if match else None
 
-    @staticmethod
-    def _extract_tool_args(tc_json: str, is_complete: bool) -> str | None:
+    def _extract_tool_args(self, tc_json: str, is_complete: bool) -> str | None:
         """Extract tool arguments from the tool call JSON.
 
         Given {"name": "f", "arguments": {"x": 1}}, returns '{"x": 1}'.
         When is_complete, strips the trailing '}' that closes the outer
         object (not the arguments). For partial JSON, returns as-is.
         """
-        match = re.search(r'"arguments"\s*:\s*', tc_json)
+        match = self.tool_args_regex.search(tc_json)
         if not match:
             return None
         raw = tc_json[match.end() :]
