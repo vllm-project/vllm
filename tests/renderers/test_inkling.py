@@ -230,6 +230,30 @@ class TestRenderingSemantics:
             "<|content_model_end_sampling|>"
         )
 
+    @pytest.mark.parametrize("content", [None, "", []])
+    def test_assistant_refusal_without_content(self, inkling_tokenizer, content):
+        # OpenAI history may carry the response only in `refusal`; it must
+        # render exactly like the same text in `content`.
+        message = {"role": "assistant", "content": content, "refusal": "No."}
+        if content is None:
+            del message["content"]
+        assert render_text(
+            inkling_tokenizer, [message], add_generation_prompt=False
+        ) == (
+            "<|message_model|><|content_text|>No.<|end_message|>"
+            "<|content_model_end_sampling|>"
+        )
+
+    def test_assistant_content_wins_over_refusal(self, inkling_tokenizer):
+        assert render_text(
+            inkling_tokenizer,
+            [{"role": "assistant", "content": "Yes.", "refusal": "No."}],
+            add_generation_prompt=False,
+        ) == (
+            "<|message_model|><|content_text|>Yes.<|end_message|>"
+            "<|content_model_end_sampling|>"
+        )
+
     def test_reasoning_field(self, inkling_tokenizer):
         messages = [
             {
@@ -937,6 +961,55 @@ class TestInkling2Rendering:
             "<|message_model|><|content_text|><|end_message|>"
             "<|content_model_end_sampling|>"
             "<|message_user|><|content_text|><|end_message|>"
+        )
+
+    @pytest.mark.parametrize("content", [None, "", []])
+    def test_assistant_refusal_without_content(self, content):
+        message = {"role": "assistant", "content": content, "refusal": "No."}
+        if content is None:
+            del message["content"]
+        assert render_inkling2_text([message]) == (
+            _EFFORT_09 + "<|end_message|>"
+            "<|message_model|><|content_text|>No.<|end_message|>"
+            "<|content_model_end_sampling|>"
+        )
+
+    def test_assistant_refusal_with_reasoning_and_tool_call(self):
+        assert render_inkling2_text(
+            [
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "refusal": "No.",
+                    "reasoning_content": "think",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "function": {"name": "search", "arguments": "{}"},
+                        }
+                    ],
+                }
+            ]
+        ) == (
+            _EFFORT_09 + "<|end_message|>"
+            "<|message_model|><|content_thinking|>think<|end_message|>"
+            "<|message_model|><|content_text|>No.<|end_message|>"
+            "<|message_model|>search<|content_invoke_tool_json|>"
+            '{"name":"search","args":{}}<|end_message|>'
+            "<|content_model_end_sampling|>"
+        )
+
+    def test_assistant_refusal_not_continued(self):
+        # A refusal is a closed turn even under continue_final_message.
+        assert render_inkling2_text(
+            [
+                {"role": "user", "content": "Q"},
+                {"role": "assistant", "refusal": "No."},
+            ],
+            continue_final_message=True,
+        ).endswith(
+            "<|message_model|><|content_text|>No.<|end_message|>"
+            "<|content_model_end_sampling|>"
         )
 
     def test_image_marker_and_typed_parts(self):
