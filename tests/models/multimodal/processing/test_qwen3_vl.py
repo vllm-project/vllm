@@ -7,7 +7,7 @@ import json
 from copy import deepcopy
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
@@ -692,7 +692,9 @@ def test_processor_per_video_hashes_survive_partitioning(
             cache=cache,
         )
 
-    response = SimpleNamespace(status=200, read=AsyncMock(return_value=b"{}"))
+    response = SimpleNamespace(
+        status=200, read=AsyncMock(return_value=b"{}"), release=Mock()
+    )
     post = AsyncMock(return_value=response)
     monkeypatch.setattr(disagg_epd_proxy, "encode_session", SimpleNamespace(post=post))
     monkeypatch.setattr(disagg_epd_proxy, "NO_REWRITE", False)
@@ -843,7 +845,9 @@ def test_processor_image_hash_survives_video_partitioning(
             item["uuid"] = modality
             uuids[modality] = [modality]
         items.append(item)
-    response = SimpleNamespace(status=200, read=AsyncMock(return_value=b"{}"))
+    response = SimpleNamespace(
+        status=200, read=AsyncMock(return_value=b"{}"), release=Mock()
+    )
     post = AsyncMock(return_value=response)
     monkeypatch.setattr(disagg_epd_proxy, "encode_session", SimpleNamespace(post=post))
     monkeypatch.setattr(disagg_epd_proxy, "NO_REWRITE", not use_uuid)

@@ -811,120 +811,135 @@ async def fanout_encoder_primer(
             )
         )
 
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    post_tasks = [asyncio.create_task(task) for task in tasks]
+    try:
+        results = await asyncio.gather(*post_tasks, return_exceptions=True)
 
-    # Fail fast if any sub-request failed
-    for (_, indices), r in zip(groups, results):
-        idx = indices[0]
-        if isinstance(r, Exception):
-            logger.error(
-                "[%s] Encoder request #%d raised exception: %s",
-                req_id,
-                idx,
-                r,
-                exc_info=r,
-            )
-            raise HTTPException(
-                status_code=502, detail=f"Encoder request failed: {str(r)}"
-            )
-        if r.status != 200:
-            try:
-                detail = await r.text()
-            except Exception:
-                detail = "<unable to read body>"
-            logger.error(
-                "[%s] Encoder request #%d returned status %s: %s",
-                req_id,
-                idx,
-                r.status,
-                detail,
-            )
-            raise HTTPException(
-                status_code=r.status,
-                detail=f"Encoder request failed: {detail}",
-            )
-
-        # Each processed feature has its own hash, position and metadata.
-        try:
-            params = msgspec.json.decode(await r.read()).get("ec_transfer_params") or {}
-        except Exception:
-            logger.warning("[%s] Could not read encoder metadata #%d", req_id, idx)
-            params = {}
-        if params:
-            by_index = {}
-            for mm_hash, reported in params.items():
-                if len(indices) == 1:
-                    break
-                for local_index in reported.get("item_indices", []):
-                    if type(local_index) is not int or not 0 <= local_index < len(
-                        indices
-                    ):
-                        raise HTTPException(502, "Invalid encoder item index")
-                    if local_index in by_index:
-                        raise HTTPException(502, "Duplicate encoder item index")
-                    by_index[local_index] = (mm_hash, reported)
-            for local_index, idx in enumerate(indices):
-                audio_in_video = (
-                    len(item_transfer_ids[idx]) == 2
-                    and len(params) == 2
-                    and {entry.get("modality") for entry in params.values()}
-                    == {
-                        "video",
-                        "audio",
-                    }
+        # Fail fast if any sub-request failed
+        for (_, indices), r in zip(groups, results):
+            idx = indices[0]
+            if isinstance(r, Exception):
+                logger.error(
+                    "[%s] Encoder request #%d raised exception: %s",
+                    req_id,
+                    idx,
+                    r,
+                    exc_info=r,
                 )
-                if audio_in_video:
-                    features = sorted(
-                        params.items(), key=lambda pair: pair[1]["modality"] != "video"
+                raise HTTPException(
+                    status_code=502, detail=f"Encoder request failed: {str(r)}"
+                )
+            if r.status != 200:
+                try:
+                    detail = await r.text()
+                except Exception:
+                    detail = "<unable to read body>"
+                logger.error(
+                    "[%s] Encoder request #%d returned status %s: %s",
+                    req_id,
+                    idx,
+                    r.status,
+                    detail,
+                )
+                raise HTTPException(
+                    status_code=r.status,
+                    detail=f"Encoder request failed: {detail}",
+                )
+
+            # Each processed feature has its own hash, position and metadata.
+            try:
+                params = (
+                    msgspec.json.decode(await r.read()).get("ec_transfer_params") or {}
+                )
+            except Exception:
+                logger.warning("[%s] Could not read encoder metadata #%d", req_id, idx)
+                params = {}
+            if params:
+                by_index = {}
+                for mm_hash, reported in params.items():
+                    if len(indices) == 1:
+                        break
+                    for local_index in reported.get("item_indices", []):
+                        if type(local_index) is not int or not 0 <= local_index < len(
+                            indices
+                        ):
+                            raise HTTPException(502, "Invalid encoder item index")
+                        if local_index in by_index:
+                            raise HTTPException(502, "Duplicate encoder item index")
+                        by_index[local_index] = (mm_hash, reported)
+                for local_index, idx in enumerate(indices):
+                    audio_in_video = (
+                        len(item_transfer_ids[idx]) == 2
+                        and len(params) == 2
+                        and {entry.get("modality") for entry in params.values()}
+                        == {
+                            "video",
+                            "audio",
+                        }
                     )
-                    positions = [entry.get("item_indices") for _, entry in features]
-                    if positions not in ([[0], [1]], [[1], [0]]):
-                        raise HTTPException(502, "Invalid encoder audio/video indices")
-                else:
-                    matched = by_index.get(local_index)
-                    if matched is None:
-                        # Compatibility with encoders without position metadata.
-                        mm_hash = item_uuids.get(idx)
-                        if mm_hash in params:
-                            matched = (mm_hash, params[mm_hash])
-                        elif len(indices) == 1 and len(params) == 1:
-                            matched = next(iter(params.items()))
-                        else:
+                    if audio_in_video:
+                        features = sorted(
+                            params.items(),
+                            key=lambda pair: pair[1]["modality"] != "video",
+                        )
+                        positions = [entry.get("item_indices") for _, entry in features]
+                        if positions not in ([[0], [1]], [[1], [0]]):
                             raise HTTPException(
-                                502, "Encoder metadata cannot be matched"
+                                502, "Invalid encoder audio/video indices"
                             )
-                    features = [matched]
-                item_meta[idx] = []
-                for mm_hash, reported in features:
-                    feature_index = reported["item_indices"][0] if audio_in_video else 0
-                    # Push IDs are per occurrence; reports may be grouped by hash.
-                    transfer_id = item_transfer_ids[idx][feature_index]
-                    if consumer_zmq is None:
-                        transfer_id = reported.get("transfer_id") or transfer_id
-                    item_meta[idx].append(
-                        {
-                            "metadata": reported.get("metadata") or {},
-                            "modality": reported.get("modality")
-                            or EMBEDS_TYPES[mm_items[idx]["type"]].removesuffix(
-                                "_embeds"
-                            ),
-                            "mm_hash": mm_hash,
-                            "transfer_id": transfer_id,
-                        }
-                    )
-                # Whatever the encoder reported alongside `metadata` is the
-                # connector's own handle on the published embedding (for NIXL,
-                # peer_host/peer_port/size_bytes). The decoder's connector
-                # looks it up by mm_hash on the request, so carry it through.
-                ec_params.update(features)
-                if NO_REWRITE and consumer_zmq is not None:
-                    transfer_items[idx] = [
-                        {
-                            "mm_hash": feature["mm_hash"],
-                            "transfer_id": feature["transfer_id"],
-                        }
-                        for feature in item_meta[idx]
-                    ]
+                    else:
+                        matched = by_index.get(local_index)
+                        if matched is None:
+                            # Compatibility with encoders without position metadata.
+                            mm_hash = item_uuids.get(idx)
+                            if mm_hash in params:
+                                matched = (mm_hash, params[mm_hash])
+                            elif len(indices) == 1 and len(params) == 1:
+                                matched = next(iter(params.items()))
+                            else:
+                                raise HTTPException(
+                                    502, "Encoder metadata cannot be matched"
+                                )
+                        features = [matched]
+                    item_meta[idx] = []
+                    for mm_hash, reported in features:
+                        feature_index = (
+                            reported["item_indices"][0] if audio_in_video else 0
+                        )
+                        # Push IDs are per occurrence; reports may be grouped by hash.
+                        transfer_id = item_transfer_ids[idx][feature_index]
+                        if consumer_zmq is None:
+                            transfer_id = reported.get("transfer_id") or transfer_id
+                        item_meta[idx].append(
+                            {
+                                "metadata": reported.get("metadata") or {},
+                                "modality": reported.get("modality")
+                                or EMBEDS_TYPES[mm_items[idx]["type"]].removesuffix(
+                                    "_embeds"
+                                ),
+                                "mm_hash": mm_hash,
+                                "transfer_id": transfer_id,
+                            }
+                        )
+                    # Whatever the encoder reported alongside `metadata` is the
+                    # connector's own handle on the published embedding (for NIXL,
+                    # peer_host/peer_port/size_bytes). The decoder's connector
+                    # looks it up by mm_hash on the request, so carry it through.
+                    ec_params.update(features)
+                    if NO_REWRITE and consumer_zmq is not None:
+                        transfer_items[idx] = [
+                            {
+                                "mm_hash": feature["mm_hash"],
+                                "transfer_id": feature["transfer_id"],
+                            }
+                            for feature in item_meta[idx]
+                        ]
+
+    finally:
+        # A failed or cancelled fan-out can leave sibling response bodies unread.
+        for task in post_tasks:
+            if task.done() and not task.cancelled() and task.exception() is None:
+                task.result().release()
 
     if transfer_items:
         ec_params["ec_items"] = [
