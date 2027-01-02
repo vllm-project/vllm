@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import random
-from unittest.mock import Mock
+from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 import ray
@@ -558,6 +559,119 @@ def test_local_multicast_support_rejects_non_cuda(monkeypatch):
     monkeypatch.setattr(car.current_platform, "is_cuda", lambda: False)
 
     assert not car._has_local_multicast_support(torch.device("cuda:0"))
+
+
+class _FakeSymmHandle:
+    def __init__(self, buffer, multicast_ptr):
+        self._buffer = buffer
+        self.multicast_ptr = multicast_ptr
+
+    def get_buffer(self, peer, shape, dtype, storage_offset=0):
+        return self._buffer
+
+
+def _make_mnnvl_buffer_communicator():
+    communicator = car.CustomAllreduce.__new__(car.CustomAllreduce)
+    communicator.disabled = False
+    communicator.device = torch.device("cpu")
+    communicator.group = object()
+    communicator.symm_mem_group = SimpleNamespace(group_name="symm_mem")
+    communicator.world_size = 2
+    communicator.rank = 0
+    communicator._ptr = 0
+    communicator.mnnvl_buffer = None
+    communicator.mnnvl_multicast_ptr = 0
+    return communicator
+
+
+def _patch_mnnvl_buffer_init(
+    monkeypatch, multicast_ptr=0x1000, register_error=None, consensus=None
+):
+    buffer = torch.empty(1024 * 6, dtype=torch.uint8)
+    rendezvous = Mock(
+        return_value=_FakeSymmHandle(buffer, multicast_ptr),
+    )
+    monkeypatch.setattr(
+        car,
+        "torch_symm_mem",
+        SimpleNamespace(empty=Mock(return_value=buffer), rendezvous=rendezvous),
+    )
+    monkeypatch.setattr(car.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(car.ops, "register_buffer", Mock(side_effect=register_error))
+    monkeypatch.setattr(car, "_all_ranks_true", consensus or Mock(return_value=True))
+    monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+    barrier = Mock()
+    monkeypatch.setattr(car.dist, "barrier", barrier)
+    return buffer, rendezvous, barrier
+
+
+def test_init_mnnvl_buffer_skips_rendezvous_when_peer_allocation_fails(monkeypatch):
+    communicator = _make_mnnvl_buffer_communicator()
+    consensus = Mock(return_value=False)
+    _, rendezvous, barrier = _patch_mnnvl_buffer_init(monkeypatch, consensus=consensus)
+
+    communicator._init_mnnvl_buffer(1024)
+
+    consensus.assert_called_once_with(communicator.group, True)
+    rendezvous.assert_not_called()
+    barrier.assert_not_called()
+    assert communicator.mnnvl_buffer is None
+
+
+def test_init_mnnvl_buffer_does_not_barrier_when_rank_init_fails(monkeypatch):
+    communicator = _make_mnnvl_buffer_communicator()
+    consensus = Mock(side_effect=[True, False])
+    _, _, barrier = _patch_mnnvl_buffer_init(
+        monkeypatch,
+        register_error=RuntimeError("simulated OOM"),
+        consensus=consensus,
+    )
+
+    communicator._init_mnnvl_buffer(1024)
+
+    assert consensus.call_args_list == [
+        call(communicator.group, True),
+        call(communicator.group, False),
+    ]
+    barrier.assert_not_called()
+    assert communicator.mnnvl_buffer is None
+
+
+def test_init_mnnvl_buffer_does_not_barrier_without_multicast(monkeypatch):
+    communicator = _make_mnnvl_buffer_communicator()
+    consensus = Mock(side_effect=[True, False])
+    _, _, barrier = _patch_mnnvl_buffer_init(
+        monkeypatch, multicast_ptr=0, consensus=consensus
+    )
+
+    communicator._init_mnnvl_buffer(1024)
+
+    barrier.assert_not_called()
+    assert communicator.mnnvl_buffer is None
+
+
+def test_init_mnnvl_buffer_sets_state_when_all_ranks_succeed(monkeypatch):
+    communicator = _make_mnnvl_buffer_communicator()
+    multicast_ptr = 0x10000
+    consensus = Mock(return_value=True)
+    buffer, _, barrier = _patch_mnnvl_buffer_init(
+        monkeypatch, multicast_ptr=multicast_ptr, consensus=consensus
+    )
+
+    communicator._init_mnnvl_buffer(1024)
+
+    assert consensus.call_args_list == [
+        call(communicator.group, True),
+        call(communicator.group, True),
+    ]
+    barrier.assert_called_once_with(group=communicator.group)
+    assert communicator.mnnvl_buffer is buffer
+    assert communicator.mnnvl_multicast_ptr == multicast_ptr
+    assert communicator.mnnvl_buffer_size == 1024
+    assert communicator.mnnvl_lamport_ag_local_ptr == buffer.data_ptr()
+    assert communicator.mnnvl_lamport_rs_local_ptr == buffer.data_ptr() + 1024 * 3
+    assert communicator.mnnvl_lamport_ag_multicast_ptr == multicast_ptr
+    assert communicator.mnnvl_lamport_epochs is not None
 
 
 @pytest.mark.parametrize(
