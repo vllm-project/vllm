@@ -443,9 +443,6 @@ class CommittedLoadPlan(NamedTuple):
 class RequestGroupState:
     offload_keys: Sequence[OffloadKey]
     block_ids: list[int] = field(default_factory=list)
-    # End (exclusive) of the chunks that the current complete-chunk lookup
-    # confirmed as ready hits.
-    lookup_hit_end_chunk_idx: int = 0
 
 
 def _parse_tier_filter(raw: Any) -> TierFilter:

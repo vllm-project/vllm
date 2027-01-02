@@ -3280,6 +3280,186 @@ def test_partial_lookup_defers_only_for_viable_pending_boundary(
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "num_tokens,defer_anchor", [(14, False), (18, False), (18, True)]
+)
+@pytest.mark.parametrize(
+    "reply,expected", [(LookupResult.HIT, 12), (LookupResult.MISS, 8)]
+)
+def test_partial_lookup_retries_longer_tail_before_using_shorter_hit(
+    num_tokens, defer_anchor, reply, expected
+):
+    """A shorter resident tail must not end an outstanding longer lookup."""
+    scheduler = _make_partial_tail_scheduler()
+    request = create_request(num_tokens=num_tokens, block_size=4)
+    scheduler.on_new_request(request)
+    longer = LookupResult.RETRY
+
+    def lookup(key, req_context):
+        end = _end_token(scheduler, request, key)
+        # With a complete attention chunk both tails lie below the anchor.
+        if end == 16 and get_offload_group_idx(key) == 0:
+            return LookupResult.HIT
+        if end == 12:
+            return longer if get_offload_group_idx(key) == 0 else LookupResult.HIT
+        return LookupResult.HIT if end == 8 else LookupResult.MISS
+
+    manager_lookup = _as_mock(scheduler.manager.lookup)
+    if defer_anchor:
+        # The complete chunk can resolve before the tail.
+        manager_lookup.side_effect = _lookup_all(LookupResult.RETRY)
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+    manager_lookup.side_effect = _as_batched(lookup)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+    scheduler.refresh_request(request.request_id)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+    _as_mock(scheduler.manager.commit_hits).assert_not_called()
+    longer = reply
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (expected, True)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "reply,expected", [(LookupResult.HIT, 20), (LookupResult.MISS, 12)]
+)
+def test_partial_lookup_queues_shorter_tail_while_longer_retries(reply, expected):
+    scheduler = _make_partial_tail_scheduler()
+    request = create_request(num_tokens=22, block_size=4)
+    scheduler.on_new_request(request)
+    queued = set()
+    ready = {}
+
+    def lookup(key, req_context):
+        end = _end_token(scheduler, request, key)
+        if end == 16 and get_offload_group_idx(key) == 0:
+            return LookupResult.HIT
+        if end in (20, 12):
+            queued.add(key)
+            return ready.get(key, LookupResult.RETRY)
+        # A resident fallback would end the search on the first pass.
+        return LookupResult.HIT if end == 8 else LookupResult.MISS
+
+    _as_mock(scheduler.manager.lookup).side_effect = _as_batched(lookup)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+    # Only probes queued before the first step ended can return a result.
+    for key in queued:
+        end = _end_token(scheduler, request, key)
+        ready[key] = reply if end == 20 else LookupResult.HIT
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (expected, True)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("local,retrying,fallback", [(0, 20, 16), (8, 16, 12)])
+@pytest.mark.parametrize("reply", [LookupResult.HIT, LookupResult.MISS])
+def test_partial_lookup_waits_for_tail_or_bridge(local, retrying, fallback, reply):
+    # With 8 local tokens, the tail at 20 also needs the chunk ending at 16.
+    scheduler = _make_partial_tail_scheduler()
+    request = create_request(num_tokens=22, block_size=4)
+    scheduler.on_new_request(request)
+    result = LookupResult.RETRY
+
+    def lookup(key, req_context):
+        end = _end_token(scheduler, request, key)
+        return result if end == retrying else LookupResult.HIT
+
+    _as_mock(scheduler.manager.lookup).side_effect = _as_batched(lookup)
+    poll = scheduler.get_num_new_matched_tokens
+    assert poll(request, local) == (None, False)
+    assert poll(request, local, 20 - local) == (None, False)
+    result = reply
+    expected = 20 if reply is LookupResult.HIT else fallback
+    assert poll(request, local) == (expected - local, True)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("local,cap", [(8, 12), (0, 20)])
+@pytest.mark.parametrize("commit_fallback", [False, True])
+def test_partial_tail_retry_after_replan(local, cap, commit_fallback):
+    """Only a retry within the current search range can defer the request."""
+    scheduler = _make_partial_tail_scheduler()
+    request = create_request(num_tokens=22, block_size=4)
+    scheduler.on_new_request(request)
+    retry_at = 12
+
+    def lookup(key, ctx):
+        end = _end_token(scheduler, request, key)
+        if end == 16 and get_offload_group_idx(key) == 1:
+            return LookupResult.MISS
+        return LookupResult.RETRY if end == retry_at else LookupResult.HIT
+
+    _as_mock(scheduler.manager.lookup).side_effect = _as_batched(lookup)
+    poll = scheduler.get_num_new_matched_tokens
+    assert poll(request, 0, 12) == (None, False)
+    if commit_fallback:
+        # The first lookup resolved, but its promotion is still pending.
+        retry_at = 0
+        readable = False
+
+        def commit(keys, positions, ctx):
+            return CommittedHits(dict.fromkeys(keys, CacheHitSource.HOST), readable)
+
+        _as_mock(scheduler.manager.commit_hits).side_effect = commit
+        assert poll(request, 0, 12) == (None, False)
+        readable = True
+
+    retry_at = 20
+    assert poll(request, local, cap) == (None, False)
+    assert poll(request, local, cap) == (None, False)
+    retry_at = 0
+    assert poll(request, local, cap) == (20 - local, True)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("local,cap", [(0, 20), (8, 12)])
+def test_partial_tail_retry_honors_current_limit(local, cap):
+    """A smaller budget rules out the pending candidate immediately."""
+    scheduler = _make_partial_tail_scheduler()
+    request = create_request(num_tokens=22, block_size=4)
+    scheduler.on_new_request(request)
+
+    def lookup(key, ctx):
+        end = _end_token(scheduler, request, key)
+        if end == 16 and get_offload_group_idx(key) == 1:
+            return LookupResult.MISS
+        return LookupResult.RETRY if end == 20 else LookupResult.HIT
+
+    _as_mock(scheduler.manager.lookup).side_effect = _as_batched(lookup)
+    poll = scheduler.get_num_new_matched_tokens
+    assert poll(request, local, cap) == (None, False)
+    assert poll(request, 0, 12) == (12, True)
+    assert poll(request, local, cap) == (None, False)
+    assert poll(request, 0, 12) == (12, True)
+
+
+@pytest.mark.cpu_test
+def test_partial_tail_retry_ruled_out_by_miss():
+    """A retry in one group cannot delay a fallback after another group misses."""
+    scheduler = _make_partial_tail_scheduler()
+    request = create_request(num_tokens=22, block_size=4)
+    scheduler.on_new_request(request)
+
+    required = LookupResult.HIT
+
+    def lookup(key, ctx):
+        if ctx.load_tier_filter is not TierFilter.ALL:
+            return LookupResult.MISS
+        end = _end_token(scheduler, request, key)
+        if end == 16 and get_offload_group_idx(key) == 1:
+            return LookupResult.MISS
+        if end == 20:
+            return LookupResult.RETRY if get_offload_group_idx(key) == 0 else required
+        return LookupResult.HIT
+
+    _as_mock(scheduler.manager.lookup).side_effect = _as_batched(lookup)
+    poll = scheduler.get_num_new_matched_tokens
+    assert poll(request, 0) == (None, False)
+    required = LookupResult.MISS
+    with patch.object(scheduler.manager, "commit_hits", return_value=None):
+        assert poll(request, 0) == (0, False)
+    assert poll(request, 0) == (12, True)
+
+
+@pytest.mark.cpu_test
 def test_deferred_load_keeps_its_plan_live():
     """An accepted async load whose callback the core defers keeps its plan
     live, so the end-of-step hook does not release the pins it will rely on."""
