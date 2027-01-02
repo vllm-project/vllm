@@ -169,6 +169,7 @@ _FINISH_REASON_MAP: dict[str | None, CohereFinishReason] = {
     "length": "MAX_TOKENS",
     "tool_calls": "TOOL_CALL",
     "stop_sequence": "STOP_SEQUENCE",
+    "abort": "ERROR",
     "error": "ERROR",
     None: "COMPLETE",
 }

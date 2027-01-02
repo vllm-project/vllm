@@ -195,6 +195,7 @@ class TestMapFinishReason:
             ("length", "MAX_TOKENS"),
             ("tool_calls", "TOOL_CALL"),
             ("stop_sequence", "STOP_SEQUENCE"),
+            ("abort", "ERROR"),
             ("error", "ERROR"),
             (None, "COMPLETE"),
         ],
@@ -217,6 +218,7 @@ class TestMapFinishReason:
             "length",
             "tool_calls",
             "stop_sequence",
+            "abort",
             "error",
             None,
         }
