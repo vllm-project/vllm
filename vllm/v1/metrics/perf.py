@@ -71,6 +71,70 @@ _QUANT_WEIGHT_BYTE_SIZE: dict[str, float] = {
 }
 
 
+_QUARK_DTYPE_BYTE_SIZE: dict[str, float] = {
+    "fp8_e4m3": 1,
+    "fp8_e5m2": 1,
+    "int8": 1,
+    "uint8": 1,
+    "int4": 0.5,
+    "uint4": 0.5,
+    "fp4": 0.5,
+}
+
+
+def _warn_weight_size_fallback(method: str) -> None:
+    logger.warning_once(
+        "Could not determine every quantized weight width from the %s config; "
+        "MFU memory metrics may be inaccurate.",
+        method,
+    )
+
+
+def _container_weight_byte_size(cfg: Any, hints: tuple[str, ...]) -> float | None:
+    """Weight byte size for compressed-tensors and Quark checkpoints.
+
+    Both are container formats (INT4, FP8, INT8, ...), so the method name does
+    not determine the size. `hints` are substrings of compressed-tensors target
+    names that belong to the component being measured. Returns None if the
+    config does not say.
+    """
+    method = cfg.get_name()
+    if method == "compressed-tensors":
+        schemes = getattr(cfg, "target_scheme_map", {})
+        widths = {
+            target.lower(): scheme["weights"].num_bits
+            for target, scheme in schemes.items()
+            if scheme.get("weights")
+        }
+        # Targets naming this component win over generic ones such as "Linear".
+        own = [b for t, b in widths.items() if any(h in t for h in hints)]
+        generic = [b for t, b in widths.items() if t == "linear"]
+        # Patterns matching neither fall back to the widest scheme.
+        bits = own or generic or list(widths.values())
+        if not bits:
+            _warn_weight_size_fallback(method)
+            return None
+        if not (own or generic) and len(set(bits)) > 1:
+            _warn_weight_size_fallback(method)
+        return max(bits) / 8
+    if method == "quark":
+        quant_config = getattr(cfg, "quant_config", {})
+        global_config = quant_config.get("global_quant_config")
+        weight = (global_config or {}).get("weight") or []
+        # Two-level schemes list several dtypes; the narrowest is the stored one.
+        entries = weight if isinstance(weight, list) else [weight]
+        sizes = [
+            _QUARK_DTYPE_BYTE_SIZE[entry["dtype"]]
+            for entry in entries
+            if entry.get("dtype") in _QUARK_DTYPE_BYTE_SIZE
+        ]
+        # Per-layer overrides (`layer_quant_config`) are not read.
+        if not sizes or quant_config.get("layer_quant_config"):
+            _warn_weight_size_fallback(method)
+        return min(sizes) if sizes else None
+    return None
+
+
 #### Basic Data Types ####
 
 
@@ -466,7 +530,10 @@ class AttentionQuantizationConfigParser(Parser):
 
         quant_method = cfg.get_name()
         if quant_method in _QUANT_WEIGHT_BYTE_SIZE:
-            args.weight_byte_size = _QUANT_WEIGHT_BYTE_SIZE[quant_method]
+            args.weight_byte_size = (
+                _container_weight_byte_size(cfg, ("attn", "attention"))
+                or _QUANT_WEIGHT_BYTE_SIZE[quant_method]
+            )
         else:
             raise InvalidComponent(
                 f"Unsupported quantization method for attention metrics: {quant_method}"
@@ -1123,7 +1190,10 @@ class FfnQuantizationConfigParser(Parser):
 
         quant_method = cfg.get_name()
         if quant_method in _QUANT_WEIGHT_BYTE_SIZE:
-            args.weight_byte_size = _QUANT_WEIGHT_BYTE_SIZE[quant_method]
+            args.weight_byte_size = (
+                _container_weight_byte_size(cfg, ("mlp", "ffn", "expert"))
+                or _QUANT_WEIGHT_BYTE_SIZE[quant_method]
+            )
         else:
             raise InvalidComponent(
                 f"Unsupported quantization method for FFN metrics: {quant_method}"
