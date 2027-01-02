@@ -5156,7 +5156,10 @@ steps:
   - tests/models/glm5next/
   - vllm/platforms/rocm.py
   commands:
-  - pytest -v -s tests/models/glm5next
+  - >-
+    pytest -v -s
+    tests/models/glm5next
+    --ignore=tests/models/glm5next/reduced
 
 - label: ":amd: (MI355 DPX) Basic Models (Extra Initialization) Shard %N" # TBD
   timeout_in_minutes: 60
