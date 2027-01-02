@@ -5,7 +5,6 @@ import json
 from collections.abc import Sequence
 from typing import Any
 
-import regex as re
 from transformers import PreTrainedTokenizerBase
 
 from vllm.entrypoints.generate.base.protocol import (
@@ -57,21 +56,22 @@ class Phi4MiniJsonToolParser(ToolParser):
         """Extract the tool calls from a complete model response."""
         logger.debug("Model output: %s", model_output)
 
-        pattern = r"functools\[(.*?)\]"
-        matches = re.search(pattern, model_output, re.DOTALL)
+        start = model_output.find(f"{self.bot_token}[")
 
-        if not matches:
+        if start == -1:
             logger.debug("No function calls found")
             return ExtractedToolCallInformation(
                 tools_called=False, tool_calls=[], content=model_output
             )
 
         try:
-            function_call_arr: list[dict[str, Any]] = []
+            function_call_arr: list[dict[str, Any]]
             try:
-                json_content = "[" + matches.group(1) + "]"
-
-                function_call_arr = json.loads(json_content)
+                # Decode instead of searching for the closing bracket, since the
+                # arguments can contain arrays and strings with brackets.
+                function_call_arr, _ = json.JSONDecoder().raw_decode(
+                    model_output, start + len(self.bot_token)
+                )
                 logger.debug(
                     "Successfully extracted %d function calls", len(function_call_arr)
                 )
@@ -79,6 +79,9 @@ class Phi4MiniJsonToolParser(ToolParser):
                 logger.error(
                     "Failed to parse function calls from model output. Error: %s",
                     str(e),
+                )
+                return ExtractedToolCallInformation(
+                    tools_called=False, tool_calls=[], content=model_output
                 )
 
             tool_calls: list[ToolCall] = [

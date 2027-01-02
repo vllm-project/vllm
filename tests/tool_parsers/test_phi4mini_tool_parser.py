@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -9,6 +11,7 @@ from tests.tool_parsers.common_tests import (
     ToolParserTestConfig,
     ToolParserTests,
 )
+from tests.tool_parsers.utils import run_tool_extraction
 from vllm.tokenizers import TokenizerLike
 
 
@@ -100,13 +103,44 @@ Would you like to know more?""",
                 "test_streaming_reconstruction": "Phi4 Mini streaming not implemented",
             },
             xfail_nonstreaming={
-                "test_various_data_types": (
-                    "Phi4MiniJsonToolParser regex has nesting limitations "
-                    "with nested objects"
-                ),
                 "test_malformed_input": (
                     "Phi4MiniJsonToolParser incorrectly sets "
                     "tools_called=True on empty array"
                 ),
             },
         )
+
+    @pytest.mark.parametrize(
+        "arguments",
+        [
+            {"tags": ["a", "b"]},
+            {"matrix": [[1, 2], [3, 4]]},
+            {"items": [{"ids": [1]}, {"ids": []}]},
+            {"text": "a ] and [ in a string"},
+        ],
+    )
+    def test_brackets_in_arguments(self, tool_parser: Any, arguments: dict) -> None:
+        calls = [
+            {"name": "first", "arguments": arguments},
+            {"name": "second", "arguments": {"x": 1}},
+        ]
+        output = f"functools are ready.\nfunctools{json.dumps(calls)}\nDone [1]."
+
+        _, tool_calls = run_tool_extraction(tool_parser, output)
+
+        assert [call.function.name for call in tool_calls] == ["first", "second"]
+        assert json.loads(tool_calls[0].function.arguments) == arguments
+        assert json.loads(tool_calls[1].function.arguments) == {"x": 1}
+
+    @pytest.mark.parametrize(
+        "output",
+        [
+            'functools[{"name": "f", "arguments": {"tags": ["a", "b"',
+            'functools[{"name": "f", "arguments": {"tags": ["a"]}',
+        ],
+    )
+    def test_truncated_call_keeps_output(self, tool_parser: Any, output: str) -> None:
+        content, tool_calls = run_tool_extraction(tool_parser, output)
+
+        assert tool_calls == []
+        assert content == output
