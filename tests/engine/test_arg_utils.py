@@ -1297,3 +1297,36 @@ def test_get_batch_defaults_gb10_stays_on_small_tier(
     tokens, seqs = EngineArgs.get_batch_defaults(1)
     assert tokens[UsageContext.OPENAI_API_SERVER] == expected_api_tokens
     assert seqs[UsageContext.OPENAI_API_SERVER] == expected_api_seqs
+
+
+@pytest.mark.parametrize(
+    "qualname",
+    [
+        "vllm.utils.import_utils.resolve_obj_by_qualname",
+        "vllm.compilation.passes.inductor_pass.CallableInductorPass",
+    ],
+)
+def test_inductor_passes_resolves_qualified_name(qualname: str):
+    """Multi-dot qualnames must resolve from the leaf module, not the top-level
+    package returned by __import__ without fromlist."""
+    for compilation_config in (
+        CompilationConfig(inductor_passes={"my_pass": qualname}),
+        EngineArgs(
+            compilation_config={"inductor_passes": {"my_pass": qualname}}
+        ).compilation_config,
+    ):
+        assert "my_pass" in compilation_config.inductor_compile_config
+        assert compilation_config.inductor_compile_config["my_pass"].uuid()
+
+
+@pytest.mark.parametrize(
+    "qualname",
+    [
+        "vllm.utils.import_utils.does_not_exist",
+        "vllm.no_such_module.MyPass",
+        "MyPass",
+    ],
+)
+def test_inductor_passes_rejects_invalid_qualified_name(qualname: str):
+    with pytest.raises(ValueError, match="Cannot resolve inductor pass"):
+        CompilationConfig(inductor_passes={"my_pass": qualname})

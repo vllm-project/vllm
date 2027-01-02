@@ -1134,10 +1134,10 @@ class CompilationConfig:
                 continue
 
             # resolve function from qualified name
-            names = v.split(".")
-            module = ".".join(names[:-1])
-            func_name = names[-1]
-            func = __import__(module).__dict__[func_name]
+            try:
+                func = resolve_obj_by_qualname(v)
+            except (ImportError, AttributeError, ValueError) as e:
+                raise ValueError(f"Cannot resolve inductor pass {v!r}") from e
             self.inductor_compile_config[k] = (
                 func if isinstance(func, InductorPass) else CallableInductorPass(func)
             )
