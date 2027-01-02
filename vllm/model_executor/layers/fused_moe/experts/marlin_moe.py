@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import torch
 
 import vllm._custom_ops as ops
+import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
@@ -317,6 +318,8 @@ def fused_marlin_moe(
     for block_size_m in [8, 16, 32, 48, 64]:
         if M * topk / E / block_size_m < 0.9:
             break
+    if envs.VLLM_BATCH_INVARIANT:
+        block_size_m = 64  # token alignment must not depend on M
 
     sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
         topk_ids,
@@ -470,6 +473,8 @@ def batched_fused_marlin_moe(
         if BATCH_TOKENS_MAX / b_m < 0.9:
             block_size_m = b_m
             break
+    if envs.VLLM_BATCH_INVARIANT:
+        block_size_m = 64  # token alignment must not depend on M
 
     sorted_token_ids, expert_ids, num_tokens_post_padded = batched_moe_align_block_size(
         max_tokens_per_batch=BATCH_TOKENS_MAX,
@@ -579,6 +584,10 @@ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
     def _supports_current_device() -> bool:
         p = current_platform
         return p.is_cuda() and p.has_device_capability((7, 5))
+
+    @staticmethod
+    def _supports_batch_invariance() -> bool:
+        return True
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
