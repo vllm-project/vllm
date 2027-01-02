@@ -19,12 +19,7 @@ if not current_platform.is_rocm():
 
 pytest.importorskip("triton")
 
-from vllm.platforms.rocm import (  # noqa: E402
-    on_gfx1x,
-    on_gfx12x,
-    on_gfx115x,
-    on_gfx1151,
-)
+from vllm.platforms.rocm import on_gfx1x, on_gfx12x, on_gfx115x, on_gfx1151  # noqa:E402
 
 device = "cuda"
 

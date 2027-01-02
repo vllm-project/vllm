@@ -1149,9 +1149,7 @@ def _rdna_hybrid_w4a16_apply_impl(
         and K % 16 == 0
         and _on_gfx12x()
     ):
-        with _profile_scope(
-            f"hybrid_fp8_w4a16 {M}x{N}x{K} g={group_size} {symmetry}"
-        ):
+        with _profile_scope(f"hybrid_fp8_w4a16 {M}x{N}x{K} g={group_size} {symmetry}"):
             return rdna4_w4a16_fp8_prefill_gemm(
                 x_2d=x_2d,
                 w_q_i32=w_q.view(torch.int32),
@@ -1374,9 +1372,7 @@ class RDNAHybridW4A16LinearKernel(MPLinearKernel):
                     c.group_size,
                     zp_bias=zp_bias,
                 )
-                layer.register_buffer(
-                    self.FP8_SCALE_NAME, row_scale, persistent=False
-                )
+                layer.register_buffer(self.FP8_SCALE_NAME, row_scale, persistent=False)
                 layer.register_buffer(
                     self.FP8_INV_SCALE_NAME, inv_row_scale, persistent=False
                 )
