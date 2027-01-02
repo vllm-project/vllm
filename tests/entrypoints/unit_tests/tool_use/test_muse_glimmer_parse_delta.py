@@ -185,3 +185,89 @@ if __name__ == "__main__":
     import sys
 
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_forced_atem(tok, parser_cls, named):
+    """Bind channel and invoke to the same allowed name even after thinking."""
+    import xgrammar as xgr
+
+    from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+
+    tools = [
+        {"type": "function", "function": {"name": name}}
+        for name in ("lookup", "lookup_all")
+    ]
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "Just answer."}],
+        tools=tools,
+        tool_choice=tools[0] if named else "required",
+    )
+    parser = parser_cls(tok, request.tools)
+    parser.adjust_request(request)
+    assert request.structured_outputs is not None
+    assert request.resolve_reasoning_ended(parser, tok.encode(PROMPT)) is True
+    compiler = xgr.GrammarCompiler(xgr.TokenizerInfo.from_huggingface(tok))
+    grammar = compiler.compile_structural_tag(request.structured_outputs.structural_tag)
+
+    def accepts(text):
+        matcher = xgr.GrammarMatcher(grammar)
+        ids = tok.encode(text, add_special_tokens=False)
+        return all(matcher.accept_token(i) for i in ids + [tok.eos_token_id])
+
+    def call(name):
+        return (
+            f" to={name}<|message|><atem:function_calls>\n"
+            f'<atem:invoke name="{name}">\n</atem:invoke>\n</atem:function_calls>'
+        )
+
+    think = " to=self<|message|>checking<|eom|><|start|>assistant"
+    assert accepts(call("lookup"))
+    assert accepts(think + call("lookup"))
+    assert accepts(call("lookup_all")) == (not named)
+    assert not accepts(think + " to=user<|message|>done")
+    assert not accepts(call("lookup").replace('name="lookup"', 'name="lookup_all"'))
+    assert not accepts(call("absent"))
+    assert not accepts(think)
+
+
+def test_glimmer_forced_arguments(tok, parser_cls):
+    import xgrammar as xgr
+
+    from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+
+    params = {
+        "type": "object",
+        "properties": {"city": {"type": "string"}, "unit": {"type": "string"}},
+        "required": ["city"],
+    }
+    fn = {"name": "weather", "parameters": params}
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "Weather?"}],
+        tools=[{"type": "function", "function": fn}],
+        tool_choice="required",
+    )
+    parser = parser_cls(tok, request.tools)
+    parser.adjust_request(request)
+    compiler = xgr.GrammarCompiler(xgr.TokenizerInfo.from_huggingface(tok))
+    grammar = compiler.compile_structural_tag(request.structured_outputs.structural_tag)
+
+    def accepts(fields):
+        text = (
+            " to=weather<|message|><atem:function_calls>\n"
+            '<atem:invoke name="weather">\n'
+            + fields
+            + "</atem:invoke>\n</atem:function_calls>"
+        )
+        matcher = xgr.GrammarMatcher(grammar)
+        ids = tok.encode(text, add_special_tokens=False)
+        return all(matcher.accept_token(i) for i in ids + [tok.eos_token_id])
+
+    city = '<atem:parameter name="city">Oslo</atem:parameter>\n'
+    unit = '<atem:parameter name="unit">C</atem:parameter>\n'
+    assert accepts(city)
+    assert accepts(city + unit)
+    assert not accepts(unit)
+    assert not accepts(city + city)
+    assert not accepts(city.replace("Oslo", "<|eom|>"))
+    assert not accepts(city.replace("Oslo", '<atem:invoke name="other">'))
