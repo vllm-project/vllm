@@ -33,6 +33,7 @@ def generate_timeline_plot(
 
     Args:
         results: List of per-request result dictionaries containing:
+            - request_id: Optional request label
             - start_time: Request start time (seconds)
             - ttft: Time to first token (seconds)
             - itl: List of inter-token latencies (seconds)
@@ -160,6 +161,7 @@ def construct_timeline_data(
 
     for i, request in enumerate(requests_data):
         start_time = request.get("start_time")
+        request_id = request.get("request_id", f"Req {i}")
         ttft = request.get("ttft")
         itl = request.get("itl", [])
         latency = request.get("latency")
@@ -180,7 +182,7 @@ def construct_timeline_data(
 
         timeline_data.append(
             {
-                "request_id": f"Req {i}",
+                "request_id": request_id,
                 "start": start_time_str,
                 "end": ttft_end_str,
                 "type": "TTFT",
@@ -204,7 +206,7 @@ def construct_timeline_data(
 
             timeline_data.append(
                 {
-                    "request_id": f"Req {i}",
+                    "request_id": request_id,
                     "start": prev_time_str,
                     "end": itl_end_str,
                     "type": itl_type(itl_value),
