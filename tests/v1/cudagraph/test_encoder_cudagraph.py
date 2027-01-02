@@ -3159,3 +3159,211 @@ class TestPaddleOCRVLEncoderCudaGraph:
         out_big = torch.cat(mgr.execute(mm_big), dim=0)
         torch.testing.assert_close(out_big, eager_big, atol=1e-4, rtol=1e-4)
         assert mgr.graph_misses == len(_PADDLEOCR_BATCH_FULL)
+
+
+# ---------------------------------------------------------------------------
+# MiMo-V2-Omni vision encoder
+# ---------------------------------------------------------------------------
+
+_MIMO_PATCH_SIZE = 16
+_MIMO_TEMPORAL_PATCH_SIZE = 2
+_MIMO_MERGE_SIZE = 2
+_MIMO_MAX_BATCH_SIZE = 4
+
+_MIMO_BATCH_SMALL = [(1, 2, 2), (1, 4, 2)]
+_MIMO_BATCH_MIXED = [(1, 4, 6), (1, 6, 4), (1, 2, 2)]
+_MIMO_BATCH_FULL = [(1, 8, 6), (1, 4, 4), (1, 2, 6), (1, 2, 2)]
+
+
+def _make_mimo_v2_omni_model(
+    device: torch.device,
+    dtype: torch.dtype,
+    attn_backend=None,
+):
+    from vllm.config import MultiModalConfig, get_current_vllm_config
+    from vllm.model_executor.models.mimo_v2_omni import (
+        MiMoV2OmniForCausalLM,
+        MiMoVisionTransformer,
+    )
+    from vllm.transformers_utils.configs.mimo_v2_omni import Mimo_VLVisionConfig
+
+    vision_cfg = Mimo_VLVisionConfig(
+        depth=3,
+        hidden_size=64,
+        intermediate_size=128,
+        num_heads=4,
+        num_key_value_heads=2,
+        qk_channels=16,
+        kv_channels=16,
+        in_channels=3,
+        patch_size=_MIMO_PATCH_SIZE,
+        spatial_merge_size=_MIMO_MERGE_SIZE,
+        temporal_patch_size=_MIMO_TEMPORAL_PATCH_SIZE,
+        out_hidden_size=32,
+        fullatt_block_indexes=[2],
+        vit_window_attn_types=[0, 1, -1],
+        visual_token_window_size=8,
+        use_sink=True,
+    )
+    vllm_config = get_current_vllm_config()
+    old_model_config = vllm_config.model_config
+    if attn_backend is not None:
+        vllm_config.model_config = cast(
+            Any,
+            SimpleNamespace(
+                multimodal_config=MultiModalConfig(mm_encoder_attn_backend=attn_backend)
+            ),
+        )
+    old_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(dtype)
+    try:
+        with torch.device(device):
+            model = object.__new__(MiMoV2OmniForCausalLM)
+            torch.nn.Module.__init__(model)
+            model.visual = MiMoVisionTransformer(vision_cfg)
+    finally:
+        torch.set_default_dtype(old_dtype)
+        vllm_config.model_config = old_model_config
+
+    if attn_backend is not None:
+        assert model.visual.attn_backend == attn_backend
+
+    torch.manual_seed(0)
+    for param in model.parameters():
+        torch.nn.init.normal_(param, std=0.05)
+    return model.eval()
+
+
+def _make_mimo_mm_kwargs(
+    grids: list[tuple[int, int, int]],
+    device: torch.device,
+    dtype: torch.dtype,
+) -> dict[str, torch.Tensor]:
+    num_patches = sum(t * h * w for t, h, w in grids)
+    patch_dim = 3 * _MIMO_TEMPORAL_PATCH_SIZE * _MIMO_PATCH_SIZE * _MIMO_PATCH_SIZE
+    return {
+        "pixel_values": torch.randn(num_patches, patch_dim, device=device, dtype=dtype),
+        "image_grid_thw": torch.tensor(grids, dtype=torch.long),
+    }
+
+
+def _mimo_test_dtype() -> torch.dtype:
+    return (
+        torch.bfloat16 if current_platform.is_device_capability(80) else torch.float16
+    )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="MiMo-V2-Omni window attention and CUDA graphs require CUDA or ROCm.",
+)
+class TestMiMoV2OmniEncoderCudaGraph:
+    """Encoder CUDA graph parity, guard, and replay tests for MiMo-V2-Omni."""
+
+    @pytest.mark.parametrize(
+        "grids",
+        [_MIMO_BATCH_SMALL, _MIMO_BATCH_MIXED, _MIMO_BATCH_FULL],
+    )
+    @torch.inference_mode()
+    def test_cudagraph_forward_matches_eager(self, dist_init, grids):
+        """Graph forward matches eager across row-SWA, col-SWA, and full attn."""
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        device = torch.device("cuda")
+        dtype = _mimo_test_dtype()
+        model = _make_mimo_v2_omni_model(
+            device, dtype, AttentionBackendEnum.TRITON_ATTN
+        )
+        torch.manual_seed(1)
+        mm_kwargs = _make_mimo_mm_kwargs(grids, device, dtype)
+
+        eager = model.encoder_eager_forward(mm_kwargs)
+        replay = model.prepare_encoder_cudagraph_replay_buffers(
+            mm_kwargs, _MIMO_MAX_BATCH_SIZE, _MIMO_MAX_BATCH_SIZE
+        ).values
+        assert replay["max_seqlen"].device.type == "cpu"
+        assert replay["cu_seqlens"].shape == (_MIMO_MAX_BATCH_SIZE + 1,)
+        win_idx = replay["window_index_1d_col"]
+        rev_idx = replay["reverse_window_index_1d_col"]
+        assert torch.equal(
+            win_idx[rev_idx], torch.arange(win_idx.numel(), device=device)
+        )
+
+        graph = model.encoder_cudagraph_forward(dict(replay))
+
+        num_tokens = sum(
+            t * (h // _MIMO_MERGE_SIZE) * (w // _MIMO_MERGE_SIZE) for t, h, w in grids
+        )
+        assert eager.shape == (num_tokens, model.visual.out_hidden_size)
+        torch.testing.assert_close(graph, eager, atol=1e-3, rtol=1e-3)
+
+    @torch.inference_mode()
+    def test_manager_capture_replay_and_overflow_fallback(self, dist_init):
+        """Captured graphs replay with parity and fall back on overflow."""
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        device = torch.device("cuda")
+        dtype = _mimo_test_dtype()
+        model = _make_mimo_v2_omni_model(
+            device, dtype, AttentionBackendEnum.TRITON_ATTN
+        )
+        mock_cfg = _MockVllmConfig(
+            token_budgets=[16],
+            max_mm_items=_MIMO_MAX_BATCH_SIZE,
+            max_token_budget=16,
+        )
+        mgr = EncoderCudaGraphManager(cast(Any, mock_cfg), device, dtype, model)
+        capture_stream = torch.cuda.Stream()
+        with torch.cuda.stream(capture_stream):
+            mgr.capture(current_platform.graph_pool_handle())
+        capture_stream.synchronize()
+        assert mgr.is_captured()
+
+        for seed, grids in ((10, _MIMO_BATCH_SMALL), (11, _MIMO_BATCH_MIXED)):
+            torch.manual_seed(seed)
+            mm_kwargs = _make_mimo_mm_kwargs(grids, device, dtype)
+            eager = model.encoder_eager_forward(mm_kwargs)
+            out = torch.cat(mgr.execute(mm_kwargs), dim=0)
+            torch.testing.assert_close(out, eager, atol=1e-3, rtol=1e-3)
+        assert mgr.graph_hits == len(_MIMO_BATCH_SMALL) + len(_MIMO_BATCH_MIXED)
+        assert mgr.graph_misses == 0
+
+        # Batch exceeding budget [16] (20 tokens) falls back cleanly to eager.
+        torch.manual_seed(12)
+        mm_big = _make_mimo_mm_kwargs(_MIMO_BATCH_FULL, device, dtype)
+        eager_big = model.encoder_eager_forward(mm_big)
+        out_big = torch.cat(mgr.execute(mm_big), dim=0)
+        torch.testing.assert_close(out_big, eager_big, atol=1e-3, rtol=1e-3)
+        assert mgr.graph_misses == len(_MIMO_BATCH_FULL)
+
+    def test_guards_disable_graph_for_unsafe_configs(self, dist_init, monkeypatch):
+        """Unsafe backends, dynamic FP8, CPU weights, and PP missing stage disable."""
+        from vllm.model_executor.models.utils import StageMissingLayer
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        device = torch.device("cuda")
+        dtype = _mimo_test_dtype()
+
+        model_sdpa = _make_mimo_v2_omni_model(
+            device, dtype, AttentionBackendEnum.TORCH_SDPA
+        )
+        assert model_sdpa.get_encoder_cudagraph_config().modalities == []
+
+        model = _make_mimo_v2_omni_model(
+            device, dtype, AttentionBackendEnum.TRITON_ATTN
+        )
+        assert model.get_encoder_cudagraph_config().modalities == ["image"]
+
+        monkeypatch.setattr(
+            model.visual.blocks[2].attn.attn, "_fp8_dynamic_scale", True
+        )
+        assert model.get_encoder_cudagraph_config().modalities == []
+        monkeypatch.setattr(
+            model.visual.blocks[2].attn.attn, "_fp8_dynamic_scale", False
+        )
+
+        model.visual.to("cpu")
+        assert model.get_encoder_cudagraph_config().modalities == []
+
+        model.visual = cast(Any, StageMissingLayer("visual", model.visual))
+        assert model.get_encoder_cudagraph_config().modalities == []

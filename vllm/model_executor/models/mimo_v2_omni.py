@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from functools import partial
 from typing import Any
 
@@ -53,7 +53,14 @@ from vllm.transformers_utils.processors.mimo_v2_omni import (
     VideoAudioInput,
     _format_timestamp,
 )
+from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.worker.encoder_cudagraph_defs import (
+    EncoderCudaGraphCaptureInputs,
+    EncoderCudaGraphConfig,
+)
 
+from .encoder_cudagraph_utils import Qwen2VLEncoderCudaGraphMixin
 from .interfaces import (
     MultiModalEmbeddings,
     SupportsEagle3,
@@ -77,7 +84,24 @@ from .qwen2_vl import (
     Qwen2VLMultiModalDataParser,
     _create_qwen2vl_field_factory,
 )
-from .utils import AutoWeightsLoader, IntermediateTensors, WeightsMapper, maybe_prefix
+from .utils import (
+    AutoWeightsLoader,
+    IntermediateTensors,
+    StageMissingLayer,
+    WeightsMapper,
+    maybe_prefix,
+)
+
+# Backends whose varlen attention kernels read cu_seqlens on device without
+# host-side .tolist() syncs or FlashInfer-specific cu_seqlens rescaling
+# (which is incompatible with the raw token offsets used by window attention).
+_MIMO_CUDAGRAPH_ATTN_BACKENDS = frozenset(
+    {
+        AttentionBackendEnum.FLASH_ATTN,
+        AttentionBackendEnum.TRITON_ATTN,
+        AttentionBackendEnum.ROCM_AITER_FA,
+    }
+)
 
 
 class MiMoV2OmniAudioInputs(TypedDict):
@@ -259,6 +283,11 @@ class MiMoVisionAttention(nn.Module):
             if self.sinks is not None
             else None
         )
+        max_input_len = (
+            int(max_seqlen.item())
+            if isinstance(max_seqlen, torch.Tensor)
+            else int(max_seqlen)
+        )
         context_attention_fwd(
             q,
             k,
@@ -266,7 +295,7 @@ class MiMoVisionAttention(nn.Module):
             output,
             b_start_loc=cu_seqlens[:-1],
             b_seq_len=cu_seqlens[1:] - cu_seqlens[:-1],
-            max_input_len=max_seqlen,
+            max_input_len=max_input_len,
             is_causal=False,
             softmax_scale=self.scale,
             sliding_window_q=w,
@@ -443,6 +472,7 @@ class MiMoVisionTransformer(nn.Module):
         self.vit_window_attn_types = vision_cfg.vit_window_attn_types
         self.visual_token_window_size = vision_cfg.visual_token_window_size
         self.hidden_size = vision_cfg.hidden_size
+        self.out_hidden_size = vision_cfg.out_hidden_size
         self.num_heads = vision_cfg.num_heads
         self.num_kv_heads = vision_cfg.num_key_value_heads
         self.qk_channels = vision_cfg.qk_channels
@@ -510,6 +540,10 @@ class MiMoVisionTransformer(nn.Module):
     @property
     def device(self) -> torch.device:
         return self.patch_embed.proj.weight.device
+
+    @property
+    def attn_backend(self) -> AttentionBackendEnum:
+        return self.blocks[0].attn.attn.attn_backend
 
     def apply_index(self, tensor: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
         """Reindex tensor at the spatial_merge_unit granularity."""
@@ -586,47 +620,115 @@ class MiMoVisionTransformer(nn.Module):
 
         return torch.cat(cos_list, dim=0), torch.cat(sin_list, dim=0)
 
-    def forward(self, x: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
+    def prepare_encoder_metadata(
+        self,
+        grid_thw: torch.Tensor | Sequence[Sequence[int]],
+        *,
+        max_batch_size: int | None = None,
+        max_frames_per_batch: int | None = None,
+        max_seqlen_override: int | None = None,
+        device: torch.device | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Compute encoder metadata outside the CUDA graph.
+
+        Splits rotary embeddings, cumulative sequence lengths, and column-SWA
+        permutation indices out of `forward` so they can be precomputed on the
+        host side and fed into a captured graph through fixed buffers. Shared
+        by eager execution, CUDA graph capture, and CUDA graph replay.
+        """
+        if device is None:
+            device = self.device
+        if not isinstance(grid_thw, torch.Tensor):
+            grid_thw_cpu = torch.tensor(grid_thw, dtype=torch.long)
+        elif grid_thw.device.type != "cpu":
+            grid_thw_cpu = grid_thw.to(device="cpu", dtype=torch.long)
+        else:
+            grid_thw_cpu = grid_thw.to(dtype=torch.long)
+
+        rotary_cos, rotary_sin = self.rot_pos_emb(grid_thw_cpu)
+        rotary_cos = rotary_cos.to(device=device, non_blocking=True)
+        rotary_sin = rotary_sin.to(device=device, non_blocking=True)
+
+        seqlens = torch.repeat_interleave(
+            grid_thw_cpu[:, 1] * grid_thw_cpu[:, 2], grid_thw_cpu[:, 0]
+        )
+        cu_seqlens = torch.cat(
+            [
+                torch.zeros(1, dtype=torch.int32),
+                seqlens.cumsum(dim=0, dtype=torch.int32),
+            ]
+        )
+
+        pad_to = (
+            max_frames_per_batch if max_frames_per_batch is not None else max_batch_size
+        )
+        if pad_to is not None:
+            num_seqs = cu_seqlens.numel() - 1
+            if num_seqs < pad_to:
+                cu_seqlens = torch.cat(
+                    [
+                        cu_seqlens,
+                        cu_seqlens.new_full((pad_to - num_seqs,), cu_seqlens[-1]),
+                    ]
+                )
+
+        # Keep max_seqlen as a CPU scalar so attention wrappers and Triton grid
+        # calculation read it without triggering a GPU-to-CPU sync.
+        max_seqlen_val = (
+            max_seqlen_override
+            if max_seqlen_override is not None
+            else int(seqlens.max().item())
+        )
+        max_seqlen = torch.tensor(max_seqlen_val, dtype=torch.int32)
+
+        window_index_1d_col_cpu = self.get_window_index_1d(grid_thw_cpu, col=True)
+        reverse_window_index_1d_col_cpu = torch.argsort(window_index_1d_col_cpu)
+
+        return {
+            "rotary_pos_emb_cos": rotary_cos,
+            "rotary_pos_emb_sin": rotary_sin,
+            "window_index_1d_col": async_tensor_h2d(window_index_1d_col_cpu, device),
+            "reverse_window_index_1d_col": async_tensor_h2d(
+                reverse_window_index_1d_col_cpu, device
+            ),
+            "cu_seqlens": async_tensor_h2d(cu_seqlens, device),
+            "max_seqlen": max_seqlen,
+        }
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        grid_thw: torch.Tensor | Sequence[Sequence[int]] | None = None,
+        *,
+        encoder_metadata: dict[str, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         """Args:
             x: [total_tokens, C] pre-flattened patches
-            grid_thw: [num_images, 3] tensor of (t, h, w) for each image/video
+            grid_thw: [num_images, 3] tensor or list of (t, h, w) for each
+                image/video. Optional when `encoder_metadata` is provided.
+            encoder_metadata: Precomputed metadata dict from
+                `prepare_encoder_metadata` for CUDA graph capture/replay.
+
         Returns:
             [merged_tokens, out_hidden_size]
 
         """
-        # Ensure grid_thw is a tensor
-        if not isinstance(grid_thw, torch.Tensor):
-            grid_thw = torch.tensor(grid_thw, dtype=torch.long)
-
         # Move to visual model device/dtype
         x = x.to(device=self.device, dtype=self.dtype)
 
         # Patch embedding: [total_tokens, hidden_size]
         x = self.patch_embed(x)
 
-        # Compute 2D rotary positional embeddings
-        # cos, sin: [total_tokens, qk_channels // 2]
-        rotary_cos, rotary_sin = self.rot_pos_emb(grid_thw)
-        rotary_cos = rotary_cos.to(device=x.device)
-        rotary_sin = rotary_sin.to(device=x.device)
+        if encoder_metadata is None:
+            assert grid_thw is not None
+            encoder_metadata = self.prepare_encoder_metadata(grid_thw, device=x.device)
 
-        # Compute cu_seqlens for flash_attn (per-image/video sequence lengths)
-        seqlens = torch.repeat_interleave(
-            grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0]
-        )
-        cu_seqlens = torch.cat(
-            [
-                torch.tensor([0], device=x.device, dtype=torch.int32),
-                seqlens.cumsum(dim=0).to(device=x.device, dtype=torch.int32),
-            ]
-        )
-        max_seqlen = seqlens.max()
-
-        # Precompute col-based window index for type=1 (col SWA) layers
-        window_index_1d_col = self.get_window_index_1d(grid_thw, col=True).to(
-            device=x.device
-        )
-        reverse_window_index_1d_col = torch.argsort(window_index_1d_col)
+        rotary_cos = encoder_metadata["rotary_pos_emb_cos"]
+        rotary_sin = encoder_metadata["rotary_pos_emb_sin"]
+        cu_seqlens = encoder_metadata["cu_seqlens"]
+        max_seqlen = encoder_metadata["max_seqlen"]
+        window_index_1d_col = encoder_metadata["window_index_1d_col"]
+        reverse_window_index_1d_col = encoder_metadata["reverse_window_index_1d_col"]
 
         # Col-based rotary embeddings (reordered at spatial_merge_unit granularity).
         # apply_index reorders groups of spatial_merge_unit tokens, just like x.
@@ -1264,7 +1366,12 @@ class MiMoV2OmniDummyInputsBuilder(BaseDummyInputsBuilder[MiMoV2OmniProcessingIn
     dummy_inputs=MiMoV2OmniDummyInputsBuilder,
 )
 class MiMoV2OmniForCausalLM(
-    nn.Module, SupportsMultiModal, SupportsPP, SupportsQuant, SupportsEagle3
+    nn.Module,
+    SupportsMultiModal,
+    SupportsPP,
+    SupportsQuant,
+    SupportsEagle3,
+    Qwen2VLEncoderCudaGraphMixin,
 ):
     supports_encoder_tp_data = True
 
@@ -1570,6 +1677,85 @@ class MiMoV2OmniForCausalLM(
                 assert audio_input is not None
                 multimodal_embeddings.extend(self._process_audio_input(audio_input))
         return tuple(multimodal_embeddings)
+
+    # -- SupportsEncoderCudaGraph protocol methods --
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        if isinstance(self.visual, StageMissingLayer):
+            return EncoderCudaGraphConfig(
+                modalities=[], buffer_keys=[], out_hidden_size=0
+            )
+
+        attn_backend = self.visual.attn_backend
+        has_dynamic_fp8 = any(
+            bool(getattr(blk.attn.attn, "_fp8_dynamic_scale", False))
+            for blk in self.visual.blocks
+        )
+        weights_on_accelerator = all(
+            p.device.type != "cpu" for p in self.visual.parameters()
+        )
+        # Video stays eager because embed_multimodal() interleaves
+        # va_audio_features into video frame embeddings when paired audio is
+        # present, which the encoder CUDA graph path bypasses.
+        graph_safe = (
+            weights_on_accelerator
+            and attn_backend in _MIMO_CUDAGRAPH_ATTN_BACKENDS
+            and not has_dynamic_fp8
+        )
+        return EncoderCudaGraphConfig(
+            modalities=["image"] if graph_safe else [],
+            buffer_keys=[
+                "pixel_values",
+                "rotary_pos_emb_cos",
+                "rotary_pos_emb_sin",
+                "window_index_1d_col",
+                "reverse_window_index_1d_col",
+                "cu_seqlens",
+                "max_seqlen",
+            ],
+            out_hidden_size=self.visual.out_hidden_size,
+            max_frames_per_video=1,
+        )
+
+    def get_max_frames_per_video(self) -> int:
+        return 1
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> EncoderCudaGraphCaptureInputs:
+        # Overridden because MiMoVisionTransformer takes pre-normalized float
+        # patches without an input_norm module and captures image-only batches.
+        del max_frames_per_batch, path, axis_keys
+        m = self.visual.spatial_merge_size
+        per_item_output = (token_budget + max_batch_size - 1) // max_batch_size
+        grid_config = [[1, m, per_item_output * m] for _ in range(max_batch_size)]
+
+        patch_embed = self.visual.patch_embed
+        dummy_pixel_values = torch.zeros(
+            sum(t * h * w for t, h, w in grid_config),
+            patch_embed.proj.in_channels
+            * patch_embed.temporal_patch_size
+            * patch_embed.patch_size
+            * patch_embed.patch_size,
+            device=device,
+            dtype=dtype,
+        )
+        metadata = self.visual.prepare_encoder_metadata(
+            grid_config,
+            max_batch_size=max_batch_size,
+            max_seqlen_override=token_budget * m**2,
+            device=device,
+        )
+        return EncoderCudaGraphCaptureInputs(
+            values=metadata | {"pixel_values": dummy_pixel_values}
+        )
 
     def forward(
         self,
