@@ -25,7 +25,6 @@ from vllm.config.utils import (
     CompileFactors,
     config,
     get_compile_factors,
-    get_from_deprecated_env_if_set,
 )
 from vllm.logger import init_logger
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -38,15 +37,6 @@ def _generate_shm_name() -> str:
     # Fit macOS's 30-character limit without truncating the UUID.
     encoded_uuid = pybase64.urlsafe_b64encode(uuid.uuid4().bytes).decode("ascii")
     return "vllm_mm_" + encoded_uuid.rstrip("=")
-
-
-def _get_default_shm_name() -> str:
-    name = get_from_deprecated_env_if_set(
-        "VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME",
-        "v0.36.0",
-        "mm_shm_cache_buffer_name",
-    )
-    return name if name is not None else _generate_shm_name()
 
 
 _T = TypeVar("_T")
@@ -409,7 +399,7 @@ class MultiModalConfig:
     """Size limit (in MiB) for each object stored in the multi-modal processor
     shared memory cache. Only effective when `mm_processor_cache_type` is
     `"shm"`."""
-    mm_shm_cache_buffer_name: str = Field(default_factory=_get_default_shm_name)
+    mm_shm_cache_buffer_name: str = Field(default_factory=_generate_shm_name)
     """Name of the shared memory buffer used by the multi-modal processor cache.
     Only effective when `mm_processor_cache_type` is `"shm"`."""
     mm_encoder_only: bool = False
