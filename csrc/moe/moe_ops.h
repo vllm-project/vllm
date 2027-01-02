@@ -20,7 +20,26 @@ void topk_sigmoid(torch::stable::Tensor& topk_weights,
                   double routed_scaling_factor,
                   std::optional<torch::stable::Tensor> is_padding);
 
+#ifdef VLLM_ENABLE_EPLB_SYMM_SPLIT
+bool eplb_symm_split_check_peers();
+void eplb_symm_split_dispatch(torch::stable::Tensor ids,
+                              torch::stable::Tensor is_padding,
+                              torch::stable::Tensor cfg,
+                              torch::stable::Tensor out_ids,
+                              torch::stable::Tensor peers,
+                              torch::stable::Tensor seq,
+                              torch::stable::Tensor scratch, int64_t ep_rank);
+#endif
+
 #ifdef USE_CUDA
+void eplb_local_split_dispatch(
+    torch::stable::Tensor ids, torch::stable::Tensor map,
+    torch::stable::Tensor should_record,
+    torch::stable::Tensor num_unpadded_tokens, int64_t ep_rank,
+    torch::stable::Tensor expert_load_pass, torch::stable::Tensor local_counts,
+    torch::stable::Tensor chunks, torch::stable::Tensor q0,
+    torch::stable::Tensor out_ids);
+
 void muse_spark_routing(torch::stable::Tensor& topk_weights,
                         torch::stable::Tensor& topk_ids,
                         const torch::stable::Tensor& logits,

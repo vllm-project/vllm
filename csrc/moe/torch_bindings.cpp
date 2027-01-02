@@ -22,7 +22,19 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_moe_C, m) {
       "bias, Tensor? input_ids, Tensor? tid2eid, Tensor? is_padding, "
       "Tensor? bias_vl=None, int image_sentinel_lo=0) -> ()");
 
+#ifdef VLLM_ENABLE_EPLB_SYMM_SPLIT
+  m.def("eplb_symm_split_check_peers() -> bool");
+  m.def(
+      "eplb_symm_split_dispatch(Tensor ids, Tensor is_padding, Tensor cfg, "
+      "Tensor(a!) out_ids, Tensor peers, Tensor(b!) seq, Tensor(c!) scratch, "
+      "int ep_rank) -> ()");
+#endif
 #ifdef USE_CUDA
+  m.def(
+      "eplb_local_split_dispatch(Tensor ids, Tensor map, Tensor should_record, "
+      "Tensor num_unpadded_tokens, int ep_rank, Tensor(a!) expert_load_pass, "
+      "Tensor(b!) local_counts, Tensor(c!) chunks, Tensor(d!) q0, "
+      "Tensor(e!) out_ids) -> ()");
   m.def(
       "muse_spark_routing(Tensor! topk_weights, Tensor! topk_ids, "
       "Tensor logits, Tensor bias, float multiplier, float route_scale, "
@@ -166,7 +178,11 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_moe_C, m) {
 STABLE_TORCH_LIBRARY_IMPL(_moe_C, CUDA, m) {
   m.impl("topk_softmax", TORCH_BOX(&topk_softmax));
   m.impl("topk_sigmoid", TORCH_BOX(&topk_sigmoid));
+#ifdef VLLM_ENABLE_EPLB_SYMM_SPLIT
+  m.impl("eplb_symm_split_dispatch", TORCH_BOX(&eplb_symm_split_dispatch));
+#endif
 #ifdef USE_CUDA
+  m.impl("eplb_local_split_dispatch", TORCH_BOX(&eplb_local_split_dispatch));
   m.impl("muse_spark_routing", TORCH_BOX(&muse_spark_routing));
 #endif
   m.impl("topk_softplus_sqrt", TORCH_BOX(&topk_softplus_sqrt));
@@ -192,6 +208,10 @@ STABLE_TORCH_LIBRARY_IMPL(_moe_C, CUDA, m) {
 #ifndef USE_ROCM
 // Primitive-only ops have no tensor to dispatch on.
 STABLE_TORCH_LIBRARY_IMPL(_moe_C, CompositeExplicitAutograd, m) {
+  #ifdef VLLM_ENABLE_EPLB_SYMM_SPLIT
+  m.impl("eplb_symm_split_check_peers",
+         TORCH_BOX(&eplb_symm_split_check_peers));
+  #endif
   m.impl("moe_permute_unpermute_supported",
          TORCH_BOX(&moe_permute_unpermute_supported));
   m.impl("moe_permute_sort_workspace_size",

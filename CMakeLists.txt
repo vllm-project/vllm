@@ -435,6 +435,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     list(APPEND VLLM_STABLE_EXT_SRC
       "csrc/moe/moe_wna16.cu"
       "csrc/moe/grouped_topk_kernels.cu"
+      "csrc/moe/eplb_local_split_dispatch.cu"
       "csrc/moe/fused_globalize_align_block_size.cu"
       "csrc/moe/permute_unpermute_kernels/moe_permute_unpermute_kernel.cu"
       "csrc/moe/moe_permute_unpermute_op.cu"
@@ -498,6 +499,12 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       ARCHS ${SM90_PLUS_ARCHS}
       SRCS "csrc/attention/dsa/topk/cooperative_topk.cu"
       DEFINES VLLM_ENABLE_COOPERATIVE_TOPK=1
+    )
+
+    optional_cuda_sources(eplb_symm_split_dispatch
+      ARCHS 10.0a
+      SRCS "csrc/moe/eplb_symm_split_dispatch.cu"
+      DEFINES VLLM_ENABLE_EPLB_SYMM_SPLIT=1
     )
 
     # Prefer native FP32 warp-max on the SM100 family.

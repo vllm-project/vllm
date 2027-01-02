@@ -230,6 +230,7 @@ class TorchDistGlooStagedEplbCommunicator(EplbCommunicator):
         if not self._ops:
             return
 
+        on_cpu = self._ops[0][1].is_cpu
         p2p_ops: list[P2POp] = []
         recv_staging: list[tuple[torch.Tensor, torch.Tensor]] = []
 
@@ -270,7 +271,7 @@ class TorchDistGlooStagedEplbCommunicator(EplbCommunicator):
         with gpu_sync_allowed():
             if self._stream is not None:
                 self._stream.synchronize()
-            else:
+            elif not on_cpu:
                 torch.accelerator.current_stream().synchronize()
 
         reqs = batch_isend_irecv(p2p_ops)
@@ -893,6 +894,18 @@ class SymmMemEplbCommunicator(EplbCommunicator):
     ) -> None:
         # No-op: senders push into this rank's buffer in execute().
         pass
+
+    def execute_packed(
+        self,
+        sends: Sequence[tuple[int, int, int, int]],
+        expert_weights: Sequence[Sequence[torch.Tensor]],
+    ) -> None:
+        with device_stream(self._stream):
+            self._barrier()  # Every peer's buffer rows are free to overwrite.
+            for layer, src, peer, row in sends:
+                for weight, dst in zip(expert_weights[layer], self._peer_buffers[peer]):
+                    dst[row].copy_(weight[src], non_blocking=True)
+            self._barrier()  # Every push has landed in its receiver's buffer.
 
     def execute(self) -> None:
         with device_stream(self._stream):

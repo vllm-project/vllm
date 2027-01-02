@@ -294,7 +294,7 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `num_redundant_experts` | Additional experts needed to make the total divisible by EP size; computed when unset | `auto` |
 | `draft_num_redundant_experts` | Redundant expert count for a speculative MoE draft; inherits a valid target count for matching routed expert counts, otherwise computed when unset. Invalid explicit values fail validation with a suggested minimum when possible. Ignored without a speculative MoE draft. | `auto` |
 | `use_async` | Use non-blocking EPLB with policy computation in a persistent CPU subprocess per worker | `true` |
-| `policy` | The policy type for expert parallel load balancing: `"default"` or `"lpt_2d"` (see [Decode and prefill aware incremental policy](#decode-and-prefill-aware-incremental-policy)) | `"default"` |
+| `policy` | Choose `"default"`, [`"lpt_2d"`](#decode-and-prefill-aware-incremental-policy) or [`"resident"`](#resident-replicas) | `"default"` |
 | `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
 | `initial_placement` | Expert placement plan (`.npz`) the MoE layers load their experts in and start from; a bare file name that is not an existing file finds the plans vLLM ships. The plan is checked at startup and sets `num_redundant_experts` when it is unset. Only models that load their weights in a given placement accept it (today: DeepSeek-V4.1 with `--moe-backend aiter_mega_moe` on ROCm). See [Static expert placement](#static-expert-placement) | `null` |
 | `rebalance` | Rearrange experts from the recorded load every `step_interval` steps. `false` keeps the initial placement for the whole run: no load recording, no migration, no transfer buffer or EPLB process group | `true` |
@@ -330,6 +330,35 @@ vllm serve <target-moe-model> \
   --speculative-config '{"method":"draft_model","model":"<draft-moe-model>","num_speculative_tokens":5}'
 ```
 
+### Resident replicas
+
+For DeepSeek-V4.1 prefill on NVIDIA MegaMoE, `resident` reuses spare weights
+and scales to activate a second host for hot experts outside decoder replay
+layers. At DP8, choose 8 or 16 spares for 392 or 400 physical slots (E392 or E400).
+
+```bash
+VLLM_MOE_SKIP_PADDING=1 vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
+  --data-parallel-size 8 --enable-expert-parallel --enable-eplb \
+  --moe-backend deep_gemm_mega_moe --max-num-batched-tokens 8192 \
+  --eplb-config '{"policy":"resident","num_redundant_experts":16,"communicator":"symm_mem","step_interval":64,"window_size":256}'
+```
+
+Use single-node async EPLB with 2–8 DP ranks, linear placement and
+`symm_mem` or `torch_gloo` (default). Keep TP, PP and PCP at one. Slots must
+divide evenly across ranks with at most one spare per expert. Disable initial
+placement plans, speculation, elastic EP, fault tolerance, microbatching and
+migration batching. Loading all primaries disables EP filtering and can increase I/O.
+
+During decode, the planner excludes steps with fewer than eight global
+requests per EP rank using the existing window reduction. Any prefill or
+unknown count keeps the step. If no load remains, the current placement
+and active replicas stay in place.
+
+Current-batch dynamic split routing requires E400 on eight 148-SM B200s with
+native peer atomics, the vLLM split operator, padding skipping and masked
+8192-token launches with 240-row tiles. Splitting must save at least one tile
+on the busiest rank. Other configurations use the active replica map.
+
 ### Decode and prefill aware incremental policy
 
 `"policy": "lpt_2d"` balances, per MoE layer, the expert load of decode steps and that of steps that schedule prefill tokens as two objectives: the two kinds of steps route tokens to different experts, and each step waits for its busiest rank. A layer far from balance (as at startup) is placed from scratch; afterwards each rearrangement moves at most a few replicas per layer, and a new placement is kept only if the imbalance of the decode and the prefill load, counted apart, drops by at least 1%. Use it with redundant experts and a short `step_interval`, since every rearrangement moves little:
@@ -339,6 +368,32 @@ vllm serve <moe-model> \
   --enable-eplb \
   --eplb-config '{"policy":"lpt_2d","num_redundant_experts":8,"window_size":1000,"step_interval":1000}'
 ```
+
+### Inkling FP8 prefill on TP8
+
+Inkling verifies that TP ranks load identical gates. Each rank sees the same
+tokens and can split routes between active copies in 128-token tiles without
+a dispatch collective. DeepGEMM reuses the local counts. Load aggregation and
+weight migration still communicate across ranks.
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 VLLM_MOE_SKIP_PADDING=1 \
+  vllm serve /path/to/Inkling-FP8-block \
+  --tensor-parallel-size 8 --enable-expert-parallel --enable-eplb \
+  --all2all-backend allgather_reducescatter --language-model-only \
+  --dtype bfloat16 --max-num-batched-tokens 8192 --compilation-config '{"mode":0}' \
+  --eplb-config '{"policy":"resident","num_redundant_experts":16,"communicator":"symm_mem","step_interval":64,"window_size":256}'
+```
+
+Use one NVLink domain, FP8 DeepGEMM E8M0, 256 experts, top-6 and hidden size
+6144. Keep DP, PP, PCP and DCP at one. Use linear placement and async
+rebalancing without LoRA, speculation, initial placement plans, elastic EP,
+fault tolerance, microbatching or migration batching.
+
+Choose 0, 8 or 16 spare slots for 32, 33 or 34 slots per GPU. With zero
+spares, local dispatch applies the live permutation without splitting.
+Compatible non-resident EPLB targets with zero spares also reuse local counts,
+including during native MTP. Draft models keep their usual router.
 
 ### Static expert placement
 
