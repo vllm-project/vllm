@@ -226,14 +226,39 @@ def get_lora_op_configs(
 
     # default config
     default = {}
+    # Max LoRA rank <= 16 (the default) has its own tiles. Measured on
+    # SM90 / SM100 / SM103 only; other GPUs keep the generic tiles.
+    small_rank = (
+        rank <= 16
+        and current_platform.is_cuda()
+        and (
+            current_platform.is_device_capability(90)
+            or current_platform.is_device_capability_family(100)
+        )
+    )
     if op_type == "shrink":
-        split_k = 64 if batch < 128 else 8
+        # Generic tiles above 240: the default CUDA graph capture sizes (248,
+        # 256, ...) compile them for both M % 16 cases, so prefill does not
+        # compile at serving time. Small-rank tiles also lose from batch
+        # 1024-2048 with 2-3 slices (H100).
+        small = small_rank and batch <= 240
+        if small:
+            # One K block per program: the launcher caps split-K at cdiv(K, block_k).
+            block_k = 256 if hidden_size >= 8192 else (128 if num_slices == 1 else 64)
+            split_k = 32 if num_slices > 1 and batch >= 16 else 128
+        else:
+            block_k = 256 if batch < 128 else 32
+            split_k = 64 if batch < 128 else 8
         if is_batch_invariant:
             split_k = 1
+        # The grid has cdiv(batch, block_m) row blocks per adapter: 16-row blocks
+        # up to batch 16, or up to 32 while the adapters average 4 rows or more
+        # (max_loras counts slots).
+        rows_16 = batch <= 16 or (batch <= 32 and batch >= 4 * max_loras)
         default = {
-            "block_m": 32,
+            "block_m": 16 if small and rows_16 else 32,
             "block_n": 16,
-            "block_k": 256 if batch < 128 else 32,
+            "block_k": block_k,
             "split_k": split_k,
             "num_warps": 4,
             "num_ctas": 1,
@@ -269,10 +294,18 @@ def get_lora_op_configs(
             "split_k": 1,
         }
     else:
+        if not small_rank:
+            block_m = 64
+        elif batch <= 32:
+            block_m = 16
+        else:
+            block_m = 32 if num_slices == 1 or batch <= 128 else 64
         default = {
-            "block_m": 64,
-            "block_n": 64 if num_slices > 1 else 128,
-            "block_k": 32,
+            "block_m": block_m,
+            "block_n": 128 if small_rank or num_slices == 1 else 64,
+            # One K block for rank <= 16. Larger ranks keep the generic tiles:
+            # small-rank block_m / block_n are up to 42 % slower at rank 64 (H100).
+            "block_k": 16 if small_rank else 32,
             "num_warps": 4,
             "num_ctas": 1,
             "num_stages": 2,
