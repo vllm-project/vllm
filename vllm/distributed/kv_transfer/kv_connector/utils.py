@@ -5,7 +5,7 @@
 import math
 import time
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Container, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -790,6 +790,7 @@ def pair_shards(
     other_tp_size: int,
     *,
     receiving: bool,
+    prefer: Container[int] = (),
 ) -> dict[int, list[tuple[torch.Tensor, torch.Tensor]]]:
     """Pair a TP rank's `KVCacheSpec.slice_for_tp_transfer` views with those of
     the ranks of another TP size: other rank -> `(shard, other shard)` pairs.
@@ -804,7 +805,8 @@ def pair_shards(
     A receiving shard takes the sending shard at the same position. A side
     with more shards holds copies (heads replicated across ranks, Mamba2
     groups or a state every rank holds whole), one shard to a rank: a receiver
-    takes one copy, and a sender gives to every copy.
+    takes one copy, from a rank in `prefer` if one holds it, and a sender
+    gives to every copy.
     """
     pairs: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] = defaultdict(list)
     for name, view in views.items():
@@ -834,6 +836,11 @@ def pair_shards(
         # Count the receiver's shards the way the sender counts its own.
         if receiving:
             ours = ours * other_num_shards // num_shards
+            num_copies = other_num_shards // num_shards
+            ours[tp_rank] = [
+                next((c for c in range(s, s + num_copies) if c in prefer), s)
+                for s in ours[tp_rank]
+            ]
         else:
             theirs = theirs * num_shards // other_num_shards
         for other_rank in range(other_tp_size):
