@@ -89,21 +89,33 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
         from vllm._aiter_ops import rocm_aiter_ops
         from vllm.platforms.rocm import get_cdna_version
 
-        # Only DeepSeek-V4, V4.1 and the V3.2-style DSA models (GLM-5.x, MTP
-        # drafts included) are wired to the ROCm MXFP4 cache; other DSA models
-        # would silently keep their FP8 one.
-        # TODO: allow Kimi-K3.1 once AITER's row-group FP4 MQA logits kernel
-        # accepts physical page strides; its decode scorer reads the merged
-        # index cache in place.
+        # Only DeepSeek-V4, V4.1, the V3.2-style DSA models (GLM-5.x, MTP drafts
+        # included) and Kimi-K3.1 are wired to the ROCm MXFP4 cache; other DSA
+        # models would silently keep their FP8 one.
         model_config = vllm_config.model_config
-        if model_config is None or not (
-            model_config.hf_config.model_type in ("deepseek_v4", "deepseek_v41")
-            or set(model_config.architectures) & _ROCM_MXFP4_V32_ARCHS
+        text_config = getattr(model_config, "hf_text_config", None)
+        text_model_type = getattr(text_config, "model_type", None)
+        kimi_k31 = (
+            text_model_type in ("kimi_linear", "kimi_k3", "kimi_k31")
+            and getattr(text_config, "dsa_config", None) is not None
+        )
+        if not kimi_k31 and (
+            model_config is None
+            or not (
+                model_config.hf_config.model_type in ("deepseek_v4", "deepseek_v41")
+                or set(model_config.architectures) & _ROCM_MXFP4_V32_ARCHS
+            )
         ):
             raise ValueError(
                 "indexer_kv_dtype='mxfp4' on ROCm is only supported for "
-                "DeepSeek-V4, DeepSeek-V4.1 and the DeepSeek-V3.2 / GLM-5 DSA "
-                "models."
+                "DeepSeek-V4, DeepSeek-V4.1, the DeepSeek-V3.2 / GLM-5 DSA models "
+                "and Kimi-K3.1."
+            )
+        if kimi_k31 and vllm_config.parallel_config.decode_context_parallel_size > 1:
+            raise ValueError(
+                "indexer_kv_dtype='mxfp4' on ROCm supports Kimi-K3.1 only at "
+                "decode context parallel size 1: its DCP prefill scorer needs "
+                "global key ranges the indexer metadata does not provide."
             )
         if get_cdna_version() != 4:
             raise ValueError(
