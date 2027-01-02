@@ -114,7 +114,9 @@ def _chunk_cumsum_fwd_kernel(
         mask=(offs_h[:, None] < nheads) & (offs_c[None, :] < chunk_size),
     )
     A = tl.load(A_ptrs, mask=offs_h < nheads, other=0.0).to(tl.float32)
-    dA = dt * A[:, None]
+    # exp(-110) is 0 in FP32: the bound changes no decay factor, and keeps large
+    # steps from swamping the small ones in the prefix sum.
+    dA = tl.maximum(dt * A[:, None], -110.0)
     dA_cs = tl.cumsum(dA, axis=1)
     tl.store(
         dA_cs_ptrs,
