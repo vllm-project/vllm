@@ -1994,11 +1994,10 @@ def add_cli_args(parser: FlexibleArgumentParser):
         "--self-timed",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Use timing information from the traces instead of the configuration. "
-        "This is useful when replaying traces faithfully based on their timestamps. "
-        "When unset, defaults to False, except for --dataset-name=timed_trace where "
-        "it defaults to True. Use --no-self-timed to force off. When off, user "
-        "defined generation rates are used and in trace timing info is ignored.",
+        help="Schedule requests by trace timestamps. Only supported with "
+        "--dataset-name=timed_trace, where it is enabled by default. "
+        "Pass --no-self-timed to use a non-default --request-rate or "
+        "--burstiness, or to set --ramp-up-strategy.",
     )
     parser.add_argument(
         "--percentile-metrics",
@@ -2266,6 +2265,24 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         if args.ramp_up_strategy == "exponential" and args.ramp_up_start_rps == 0:
             raise ValueError("For exponential ramp-up, the start RPS cannot be 0.")
 
+    if args.self_timed is None:
+        args.self_timed = args.dataset_name == "timed_trace"
+    elif args.dataset_name != "timed_trace":
+        raise ValueError(
+            "--self-timed/--no-self-timed is only supported with "
+            "--dataset-name=timed_trace"
+        )
+
+    if args.self_timed and (
+        args.request_rate != float("inf")
+        or args.burstiness != 1.0
+        or args.ramp_up_strategy is not None
+    ):
+        raise ValueError(
+            "timed_trace uses trace timestamps by default. Pass --no-self-timed "
+            "to use --request-rate, --burstiness or --ramp-up-strategy."
+        )
+
     label = args.label
 
     if args.base_url is not None:
@@ -2365,22 +2382,8 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
                 "timed_trace dataset passes pre-tokenized prompts (list[int])"
                 " and requires a completions backend ('vllm' or 'openai')."
             )
-        # timed_trace carries per-request timestamps;
-        # ignore EOS so generation runs to the trace's specified output length,
-        # and default to using those timestamps for scheduling unless the user
-        # opted out.
+        # Generate the output length specified by the trace.
         args.ignore_eos = True
-        if args.self_timed is None:
-            args.self_timed = True
-    else:
-        # if this is set for anything else, it is an error
-        if args.self_timed is not None:
-            raise ValueError(
-                "--self-timed/--no-self-timed is only supported with "
-                "--dataset-name=timed_trace"
-            )
-        # for any non self-timed trace, this is False
-        args.self_timed = False
 
     # Load the dataset.
     input_requests = get_samples(args, tokenizer)

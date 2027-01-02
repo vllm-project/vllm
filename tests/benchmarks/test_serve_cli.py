@@ -62,6 +62,31 @@ def test_invalid_percentiles_rejected_before_loading_dataset(tmp_path, percentil
         BenchmarkServingSubcommand.cmd(args)
 
 
+@pytest.mark.parametrize(
+    "schedule",
+    [
+        ["--request-rate=10"],
+        ["--self-timed", "--burstiness=0.5"],
+        ["--ramp-up-strategy=linear", "--ramp-up-start-rps=1", "--ramp-up-end-rps=2"],
+    ],
+)
+def test_self_timed_rejects_synthetic_schedule(reserve_ports, schedule):
+    """Conflicting timing options must fail before model discovery."""
+    parser = FlexibleArgumentParser()
+    BenchmarkServingSubcommand.add_cli_args(parser)
+    (port,) = reserve_ports(1)
+    args = parser.parse_args(
+        [
+            "--dataset-name=timed_trace",
+            "--dataset-path=trace.jsonl",
+            f"--port={port}",
+            *schedule,
+        ]
+    )
+    with pytest.raises(ValueError, match="--no-self-timed"):
+        BenchmarkServingSubcommand.cmd(args)
+
+
 def generate_self_signed_cert(cert_dir: Path) -> tuple[Path, Path]:
     """Generate a self-signed certificate for testing."""
     cert_file = cert_dir / "cert.pem"
