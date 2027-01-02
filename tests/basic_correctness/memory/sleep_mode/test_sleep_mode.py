@@ -4,6 +4,7 @@
 import asyncio
 import math
 import os
+import time
 
 import pytest
 import torch
@@ -38,6 +39,18 @@ from ....utils import (
 def test_end_to_end(model: str):
     free, total = torch.accelerator.get_memory_info()
     used_bytes_baseline = total - free  # in case other process is running
+
+    # XPU memory stats can lag behind VMM unmapping even after device sync.
+    def assert_memory_below(limit_bytes: int) -> None:
+        deadline = time.monotonic() + (1.0 if current_platform.is_xpu() else 0.0)
+        while True:
+            free, total = torch.accelerator.get_memory_info()
+            used_bytes = total - free - used_bytes_baseline
+            if used_bytes < limit_bytes or time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
+        assert used_bytes < limit_bytes
+
     llm = LLM(model, enable_sleep_mode=True)
     prompt = "How are you?"
     sampling_params = SamplingParams(temperature=0, max_tokens=10)
@@ -48,8 +61,6 @@ def test_end_to_end(model: str):
     # test sleep level 1 here.
     llm.sleep(level=1)
 
-    free_gpu_bytes_after_sleep, total = torch.accelerator.get_memory_info()
-    used_bytes = total - free_gpu_bytes_after_sleep - used_bytes_baseline
     # now the memory usage is mostly cudagraph memory pool,
     # and it should be less than the model weights (1B model, 2GiB weights)
 
@@ -58,7 +69,7 @@ def test_end_to_end(model: str):
     # therefore high memory usage after `llm.sleep` is called is expected.
     # FIXME(youkaichao & ywang96): Fix memory buffer issue with sleep mode
     # in V1.
-    assert used_bytes < 7 * GiB_bytes
+    assert_memory_below(7 * GiB_bytes)
 
     llm.wake_up()
     output2 = llm.generate(prompt, sampling_params)
@@ -68,11 +79,8 @@ def test_end_to_end(model: str):
     llm.sleep(level=1)
     llm.wake_up(tags=["weights"])
 
-    free_gpu_bytes_wake_up_w, total = torch.accelerator.get_memory_info()
-    used_bytes = total - free_gpu_bytes_wake_up_w - used_bytes_baseline
-
     # should just reallocate memory for weights (1B model, ~2GiB weights)
-    assert used_bytes < 10 * GiB_bytes
+    assert_memory_below(10 * GiB_bytes)
 
     # A resume between partial wakes (e.g. from send_weights) waits for wake_up.
     engine_core = llm.llm_engine.engine_core
