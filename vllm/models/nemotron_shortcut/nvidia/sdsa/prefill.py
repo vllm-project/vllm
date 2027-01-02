@@ -174,7 +174,11 @@ def get_mtp_indexer_cache_dtype(
 
 
 def get_sdsa_config(
-    text_config: Any, kv_cache_dtype: str, k_proj: LinearBase
+    text_config: Any,
+    kv_cache_dtype: str,
+    k_proj: LinearBase,
+    *,
+    is_hopper: bool = False,
 ) -> SdsaConfig:
     """The one place that builds an SDSA layer's config, from the model's text
     config: K is `index_topk`, and the `sdsa_*` fields set the others, each
@@ -209,6 +213,25 @@ def get_sdsa_config(
             SdsaConfig.mtp_include_draft_tokens,
         ),
     )
+    if is_hopper:
+        if kv_cache_dtype not in ("auto", "bfloat16") or indexer_dtype != "bf16":
+            raise ValueError("Hopper SDSA requires BF16 K/V and BF16 indexer keys")
+        if sdsa_config.decode_core not in ("auto", "fa4"):
+            raise ValueError("Hopper SDSA requires FA4 for decode")
+        if sdsa_config.prefill_core not in ("auto", "fa4"):
+            raise ValueError("Hopper SDSA requires FA4 for prefill")
+        if sdsa_config.decode_fused not in (
+            "auto",
+            False,
+        ) or sdsa_config.prefill_fused not in ("auto", False):
+            raise ValueError("Hopper SDSA requires dense selection")
+        sdsa_config = dataclasses.replace(
+            sdsa_config,
+            decode_core="fa4",
+            prefill_core="fa4",
+            decode_fused=False,
+            prefill_fused=False,
+        )
     logger.info_once("SDSA: %s", sdsa_config, scope="global")
     return sdsa_config
 
@@ -468,6 +491,17 @@ def write_index_qk(
         )
 
 
+def validate_dense_prefill_budget(max_model_len: int) -> None:
+    """Require room for one dense prefill tile at the configured context limit."""
+    required_mb = cdiv(128 * 4 * round_up(max_model_len, 4), 1 << 20)
+    budget_mb = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB
+    if required_mb > budget_mb:
+        raise ValueError(
+            f"Hopper SDSA with max_model_len={max_model_len} needs "
+            f"VLLM_SPARSE_INDEXER_MAX_LOGITS_MB >= {required_mb} (got {budget_mb})"
+        )
+
+
 def _dense_tiles(width: int) -> int:
     """Tiles of a dense prefill panel of `width`-key rows: within the indexer's
     logits budget, at least one."""
@@ -487,18 +521,19 @@ def _arena_layout(
     SdsaTiles.gather_sample), then a panel's scratch, every buffer `panel_rows`
     rows, and, if `dense`, dense prefill's scores."""
     samples = num_requests * sample_capacity
+    fused_rows = panel_rows if sample_capacity else 0
     rank, capacity = RANK_AND_CAPACITY[config.top_k]
     _, key_bytes, scale_bytes = INDEXER_FORMATS[config.indexer_dtype]
     budget = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB << 18
     return [
         ((samples, key_bytes // 8), torch.int64),
         ((samples, scale_bytes // 8), torch.int64),
-        ((panel_rows, sample_capacity), torch.float32),  # sample scores
-        ((panel_rows, rank), torch.int32),  # their Top-RANK positions
-        ((panel_rows,), torch.float32),  # thresholds
-        ((panel_rows, 2), torch.int32),  # counters: candidates, ties
-        ((panel_rows, 2), torch.int32),  # Top-K slot ranges, read as [2, rows]
-        ((panel_rows, config.top_k + capacity, 2), torch.int32),  # candidates
+        ((fused_rows, sample_capacity), torch.float32),  # sample scores
+        ((fused_rows, rank), torch.int32),  # their Top-RANK positions
+        ((fused_rows,), torch.float32),  # thresholds
+        ((fused_rows, 2), torch.int32),  # counters: candidates, ties
+        ((fused_rows, 2), torch.int32),  # Top-K slot ranges, read as [2, rows]
+        ((fused_rows, config.top_k + capacity, 2), torch.int32),  # candidates
         ((panel_rows, config.top_k), torch.int32),  # Top-K positions
         ((budget if dense else 0,), torch.float32),  # dense scores
     ]
@@ -675,14 +710,17 @@ def reserve(
     panel_rows = min(PANEL_ROWS, 128 * (max_tokens // 128 + max_requests))
     # The sample arena holds one panel's requests at a time: a panel is at most
     # PANEL_ROWS // 128 tiles of one request each (gather_sample).
+    fused = config.fused("decode") is not False or config.fused("prefill") is not False
     layout = _arena_layout(
         min(max_requests, PANEL_ROWS // 128),
-        _sample_capacity(max_context),
+        _sample_capacity(max_context) if fused else 0,
         panel_rows,
         config,
         config.fused("prefill") is not True,
     )
     sample_scores, sample_top = manager.get_simultaneous(*layout)[2:4]
+    if not fused:
+        return
     _arrivals()
     for width in range(128, sample_scores.shape[1] + 1, 128):
         for rows in range(128, panel_rows + 1, 128):

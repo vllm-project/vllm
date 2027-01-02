@@ -27,6 +27,7 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import SdsaAttentionImpl
 from vllm.models.nemotron_shortcut.nvidia.sdsa.flashinfer_ops import (
     has_nvfp4_kv_conversion,
 )
+from vllm.platforms import current_platform
 
 pytestmark = multi_gpu_marks(num_gpus=2)
 
@@ -304,6 +305,9 @@ DCP_DECODE_BOUNDS = {"auto": (0.1, 0.02, 2), "nvfp4": (0.1, 0.02, 2)}
     ids=["bf16", "nvfp4"],
 )
 @pytest.mark.parametrize("padding", list(SHAPE_PADDING))
+@pytest.mark.skipif(
+    current_platform.is_device_capability(90), reason="Hopper SDSA does not support DCP"
+)
 def test_sdsa_engine_dcp(tmp_path, monkeypatch, kv_cache_dtype, padding) -> None:
     """Two DCP ranks against tensor parallelism alone, bounded by two runs
     without DCP (the floor). The dense prefill selector and the union prefill
