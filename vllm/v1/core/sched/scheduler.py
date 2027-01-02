@@ -3901,6 +3901,9 @@ class Scheduler(SchedulerInterface):
         preempted and moved to the waiting queue.
         Otherwise, this method will only reset the KV prefix cache when there
         is no running requests taking KV cache.
+
+        In-flight KV transfers may still hold blocks after preemption, in which
+        case this method returns False and the caller may retry.
         """
         if reset_running_requests:
             if not all(self._connector_allows_preemption(r) for r in self.running):
@@ -3929,12 +3932,7 @@ class Scheduler(SchedulerInterface):
             deferred_blocks=deferred_blocks
         )
         if reset_running_requests and not reset_successful:
-            raise RuntimeError(
-                "Failed to reset KV cache even when all the running requests are "
-                "preempted and moved to the waiting queue. This is likely due to "
-                "the presence of running requests waiting for remote KV transfer, "
-                "which is not supported yet."
-            )
+            return False
 
         if reset_connector:
             reset_successful = self.reset_connector_cache() and reset_successful
