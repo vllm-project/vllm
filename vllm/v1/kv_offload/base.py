@@ -123,6 +123,14 @@ class ReqContext:
     num_prompt_tokens: int | None = None
     # Number of prompt and output tokens, excluding speculative tokens.
     num_tokens: int | None = None
+    # Upper bound on total prefix tokens this lookup can reach (e.g. narrowed
+    # after a geometric sample miss in OffloadingConnectorScheduler).
+    max_hit_tokens: int | None = field(default=None, kw_only=True)
+    # Contiguous primary-tier prefix tokens already resolved before this lookup.
+    primary_hit_tokens: int = field(default=0, kw_only=True)
+    # Total primary-tier tokens already resolved (including hits past an eviction
+    # gap), used to estimate how many tokens a secondary tier would actually load.
+    primary_total_hit_tokens: int = field(default=0, kw_only=True)
 
 
 class LookupResult(Enum):
@@ -430,6 +438,13 @@ class OffloadingManager(ABC):
         since a real lock need not be reentrant.
         """
         return nullcontext()
+
+    @property
+    def has_secondary_lookup_gate(self) -> bool:
+        """Whether secondary lookups are gated by remaining uncached tokens,
+        so resolving the contiguous primary prefix first can avoid probing
+        secondary tiers altogether."""
+        return False
 
     @abstractmethod
     def lookup(

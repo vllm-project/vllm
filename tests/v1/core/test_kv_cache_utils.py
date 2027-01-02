@@ -1128,6 +1128,117 @@ def test_block_pool_free_and_deprioritize_blocks_ordering():
     assert d1.block_hash is not None
 
 
+def test_free_kv_cache_block_queue_probationary_and_protected_cap():
+    """Verify [uncached, deprioritized, probationary, protected] order and
+    O(1) demotion when protected blocks exceed the 75% cap."""
+    blocks = [KVCacheBlock(block_id=i) for i in range(8)]
+    queue = FreeKVCacheBlockQueue(blocks)
+    # Cap is (8 * 3) // 4 == 6. Drain and reinsert across all four zones.
+    queue.popleft_n(8)
+
+    queue.append_n([blocks[6], blocks[7]], protected=True)
+    queue.insert_probationary_n([blocks[4], blocks[5]])
+    queue.insert_before_cached([blocks[2], blocks[3]])
+    queue.prepend_n([blocks[0], blocks[1]])
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+    ]
+
+    # Pop all and append 7 protected blocks; the oldest (0) must demote to
+    # probationary so the protected tier stays bounded at 6.
+    queue.popleft_n(8)
+    queue.append_n(blocks[:7], protected=True)
+    assert queue._num_protected_blocks == 6
+    assert not blocks[0].in_protected_tier
+    assert all(b.in_protected_tier for b in blocks[1:7])
+    assert queue._prob_head is blocks[0]
+    assert queue._cached_head is blocks[1]
+
+    # A newly inserted probationary block lands after demoted 0 and before
+    # protected head 1.
+    queue.insert_probationary_n([blocks[7]])
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [
+        0,
+        7,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+    ]
+
+
+def test_block_pool_scan_resistant_slru_eviction():
+    """Opt-in SLRU protects reused prefixes from 1-shot cold scans while
+    default LRU preserves standard FIFO eviction order."""
+    from vllm.v1.core.block_pool import BlockPool
+
+    # Default policy is standard LRU: freeing hot blocks then a 7-block cold
+    # scan evicts the older hot blocks first.
+    lru_pool = BlockPool(num_gpu_blocks=10, enable_caching=True, hash_block_size=16)
+    assert lru_pool.eviction_policy == "lru"
+    lru_hot = lru_pool.get_new_blocks(2)
+    for i, blk in enumerate(lru_hot):
+        blk.set_block_hash(
+            make_block_hash_with_group_id(BlockHash(f"lhot{i}".encode()), 0)
+        )
+    lru_pool.free_blocks(lru_hot)
+    lru_pool.touch(lru_hot)
+    lru_pool.free_blocks(lru_hot)
+    lru_cold = lru_pool.get_new_blocks(7)
+    for i, blk in enumerate(lru_cold):
+        blk.set_block_hash(
+            make_block_hash_with_group_id(BlockHash(f"lcold{i}".encode()), 0)
+        )
+    lru_pool.free_blocks(lru_cold)
+    lru_evicted = lru_pool.get_new_blocks(2)
+    assert [b.block_id for b in lru_evicted] == [b.block_id for b in lru_hot]
+
+    # Opt-in SLRU: 10 blocks total (block 0 is null, 9 usable blocks).
+    pool = BlockPool(
+        num_gpu_blocks=10,
+        enable_caching=True,
+        hash_block_size=16,
+        eviction_policy="slru",
+    )
+
+    hot = pool.get_new_blocks(2)
+    for i, blk in enumerate(hot):
+        blk.set_block_hash(
+            make_block_hash_with_group_id(BlockHash(f"hot{i}".encode()), 0)
+        )
+    pool.free_blocks(hot)
+
+    # Touch hot blocks once to mark them as reused (hit_count == 1).
+    pool.touch(hot)
+    pool.free_blocks(hot)
+    assert all(b.hit_count == 1 for b in hot)
+
+    # Cold scan allocates remaining 7 blocks, caches them once (hit_count == 0),
+    # and frees them.
+    cold = pool.get_new_blocks(7)
+    for i, blk in enumerate(cold):
+        blk.set_block_hash(
+            make_block_hash_with_group_id(BlockHash(f"cold{i}".encode()), 0)
+        )
+    pool.free_blocks(cold)
+
+    # Evicting 7 blocks must recycle the 1-shot cold blocks first and preserve
+    # both reused hot blocks.
+    evicted = pool.get_new_blocks(7)
+    assert {b.block_id for b in evicted} == {b.block_id for b in cold}
+    remaining = [b.block_id for b in pool.free_block_queue.get_all_free_blocks()]
+    assert remaining == [hot[0].block_id, hot[1].block_id]
+
+
 def test_generate_block_hash_extra_keys():
     request = make_request(
         request_id="0",

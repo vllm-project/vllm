@@ -581,6 +581,9 @@ def get_kv_cache_config_from_groups(
         prefix_cache_retention_interval=(
             vllm_config.cache_config.prefix_cache_retention_interval
         ),
+        prefix_caching_eviction_policy=(
+            vllm_config.cache_config.prefix_caching_eviction_policy
+        ),
     )
 
 
@@ -1423,6 +1426,9 @@ def plan_kv_cache(
     for config in (scheduler_config, *stage_configs):
         config.prefix_cache_retention_interval = (
             cache_config.prefix_cache_retention_interval
+        )
+        config.prefix_caching_eviction_policy = (
+            cache_config.prefix_caching_eviction_policy
         )
         config.kv_cache_layout = cache_config.kv_cache_layout
         config.kv_tp_replicas = kv_tp_replicas

@@ -4,7 +4,7 @@ import weakref
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from operator import attrgetter
-from typing import Any
+from typing import Any, Literal
 
 from vllm.distributed.kv_events import (
     MEDIUM_GPU,
@@ -197,6 +197,7 @@ class BlockPool:
         metrics_collector: Optional metrics collector for tracking block residency.
         num_hash_lookahead_tokens: Tokens after each block covered by its hash.
         medium: Storage medium reported in KV cache events.
+        eviction_policy: Prefix-cache eviction policy ("lru" or "slru").
 
     """
 
@@ -209,11 +210,14 @@ class BlockPool:
         metrics_collector: KVCacheMetricsCollector | None = None,
         num_hash_lookahead_tokens: int = 0,
         medium: str = MEDIUM_GPU,
+        eviction_policy: Literal["lru", "slru"] = "lru",
     ):
         assert isinstance(num_gpu_blocks, int) and num_gpu_blocks > 0
         self.num_gpu_blocks = num_gpu_blocks
         self.medium = medium
         self.enable_caching = enable_caching
+        self.eviction_policy: Literal["lru", "slru"] = eviction_policy
+        self._use_slru = eviction_policy == "slru"
         self.hash_block_size = hash_block_size
         self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
         self._weak_self = weakref.ref(self)
@@ -683,6 +687,8 @@ class BlockPool:
         moved: list[KVCacheBlock] = []
         for block in blocks:
             if block.ref_cnt == 0 and block.prev_free_block is not None:
+                if self._use_slru:
+                    block.hit_count = 0
                 self.free_block_queue.remove(block)
                 moved.append(block)
         self.free_block_queue.insert_before_cached(moved)
@@ -726,6 +732,8 @@ class BlockPool:
             # candidate), so remove it.
             if block.ref_cnt == 0:
                 self.free_block_queue.remove(block)
+            if self._use_slru and block.block_hash is not None:
+                block.hit_count += 1
             block.ref_cnt += 1
             if self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block.block_id)
@@ -743,8 +751,10 @@ class BlockPool:
                 priority.
 
         """
-        # Identify blocks with hash (LRU cache) and without it (never match APC)
+        # Identify blocks with hash (LRU or opt-in 2-tier SLRU) and without it.
+        use_slru = self._use_slru
         blocks_to_evict_last = []
+        blocks_probationary = []
         blocks_to_evict_first = []
         other_pools: dict[BlockPool, list[KVCacheBlock]] = {}
         for block in ordered_blocks:
@@ -760,14 +770,23 @@ class BlockPool:
                 if block.block_hash is None or not self.enable_caching:
                     # LIFO reuse of non-cached blocks for better GPU locality.
                     blocks_to_evict_first.append(block)
-                else:
-                    # FIFO reuse of cached blocks for LRU eviction behavior.
+                elif not use_slru or block.hit_count > 0:
+                    # Standard LRU (or reused protected block under SLRU).
                     blocks_to_evict_last.append(block)
+                else:
+                    # Single-use cached block: LRU within probationary tier.
+                    blocks_probationary.append(block)
 
         # Blocks to reuse first are prepended to the front of the free queue.
         self.free_block_queue.prepend_n(blocks_to_evict_first)
-        # Blocks to reuse last are appended to the end of the free queue.
-        self.free_block_queue.append_n(blocks_to_evict_last)
+        if use_slru:
+            # Single-use cached blocks sit ahead of the protected tail.
+            self.free_block_queue.insert_probationary_n(blocks_probationary)
+            # Reused blocks sit in the bounded protected LRU tail.
+            self.free_block_queue.append_n(blocks_to_evict_last, protected=True)
+        else:
+            # Blocks to reuse last are appended to the end of the free queue.
+            self.free_block_queue.append_n(blocks_to_evict_last)
         for pool, blocks in other_pools.items():
             pool.free_blocks(blocks)
 

@@ -136,6 +136,7 @@ class KVCacheCoordinator(ABC):
             enable_kv_cache_events=enable_kv_cache_events,
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+            eviction_policy=kv_cache_config.prefix_caching_eviction_policy,
         )
 
         self.single_type_managers = tuple(

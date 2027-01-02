@@ -100,6 +100,13 @@ from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
 
+# Maximum Mamba-alignment skips per scheduling step to bound queue scan work.
+_MAX_MAMBA_ALIGN_SKIPS_PER_STEP = 16
+# Maximum cumulative steps a waiting request may be bypassed due to Mamba
+# block-alignment clipping before breaking out of the waiting loop so running
+# requests drain and admit it.
+_MAX_MAMBA_ALIGN_DEFER_STEPS = 4
+
 
 class Scheduler(SchedulerInterface):
     _encoder_cache_epoch: int = 0
@@ -270,6 +277,9 @@ class Scheduler(SchedulerInterface):
         # Waiting requests that are deferred, i.e. were skipped by the scheduling
         # scan or enqueued in a blocked status.
         self.deferred_waiting: set[Request] = set()
+        # Cumulative steps each waiting request has been bypassed due to Mamba
+        # block-alignment clipping (bounds head-of-line starvation across steps).
+        self._mamba_align_defer_counts: dict[str, int] = {}
         self.running: list[Request] = []
 
         # The request IDs that are finished in between the previous and the
@@ -1195,9 +1205,14 @@ class Scheduler(SchedulerInterface):
             # Async loads started this step: newer than any block-holder.
             step_started_kv_loads: list[Request] = []
 
-            def skip_request(from_queue: RequestQueue) -> None:
+            def skip_request(
+                from_queue: RequestQueue, *, deferred: bool = True
+            ) -> None:
                 request_to_skip = from_queue.pop_request()
-                self.deferred_waiting.add(request_to_skip)
+                if deferred:
+                    self.deferred_waiting.add(request_to_skip)
+                else:
+                    self.deferred_waiting.discard(request_to_skip)
                 holds_blocks = self._holds_kv_blocks(request_to_skip)
                 if holds_blocks and from_queue is not self.kv_holding_waiting:
                     step_started_kv_loads.append(request_to_skip)
@@ -1214,6 +1229,11 @@ class Scheduler(SchedulerInterface):
             )
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
+            # Bound Mamba alignment skips per step to avoid scanning huge queues.
+            mamba_align_skips = 0
+            # Track Mamba-skipped requests actually bypassed by a later admission.
+            mamba_skipped_req_ids: list[str] = []
+            mamba_bypassed_prefix_len = 0
             while True:
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
@@ -1568,6 +1588,30 @@ class Scheduler(SchedulerInterface):
                             num_external_computed_tokens,
                         )
                         if num_new_tokens == 0:
+                            defer_steps = self._mamba_align_defer_counts.get(
+                                request_id, 0
+                            )
+                            if (
+                                num_external_computed_tokens == 0
+                                and mamba_align_skips < _MAX_MAMBA_ALIGN_SKIPS_PER_STEP
+                                and defer_steps < _MAX_MAMBA_ALIGN_DEFER_STEPS
+                            ):
+                                # Defer this request instead of aborting the
+                                # waiting loop so shorter or cached-prefix
+                                # requests behind it can use the remaining
+                                # token budget in this step.
+                                mamba_align_skips += 1
+                                mamba_skipped_req_ids.append(request_id)
+                                # Capacity-blocked (out of token budget), not
+                                # deferred on an external wait: keep it out of
+                                # deferred_waiting so prefill_capacity_bound
+                                # stays accurate.
+                                skip_request(request_queue, deferred=False)
+                                continue
+                            # Defer cap reached (or cannot be skipped): clear
+                            # deferred state so the request counts as
+                            # capacity-blocked and break to let running drain.
+                            self.deferred_waiting.discard(request)
                             break
                         if (
                             pad_spec_decode
@@ -1796,6 +1840,9 @@ class Scheduler(SchedulerInterface):
 
                 request = request_queue.pop_request()
                 self.deferred_waiting.discard(request)
+                self._mamba_align_defer_counts.pop(request_id, None)
+                if mamba_skipped_req_ids:
+                    mamba_bypassed_prefix_len = len(mamba_skipped_req_ids)
                 self.running.append(request)
                 if num_external_computed_tokens > 0:
                     # load_kv_async is False here
@@ -1866,6 +1913,11 @@ class Scheduler(SchedulerInterface):
                         duplicate_encoder_inputs,
                         evictions,
                     )
+
+            for bypassed_req_id in mamba_skipped_req_ids[:mamba_bypassed_prefix_len]:
+                self._mamba_align_defer_counts[bypassed_req_id] = (
+                    self._mamba_align_defer_counts.get(bypassed_req_id, 0) + 1
+                )
 
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_kv_holding:
@@ -3082,6 +3134,8 @@ class Scheduler(SchedulerInterface):
             self.kv_holding_waiting.remove_requests(stopped_preempted_reqs)
             self.async_kv_waiting.remove_requests(stopped_preempted_reqs)
             self.deferred_waiting.difference_update(stopped_preempted_reqs)
+            for req in stopped_preempted_reqs:
+                self._mamba_align_defer_counts.pop(req.request_id, None)
         for request in continuing_reqs:
             self._enqueue_waiting_request(request)
 
@@ -3670,6 +3724,8 @@ class Scheduler(SchedulerInterface):
             self.kv_holding_waiting.remove_requests(waiting_requests_to_remove)
             self.async_kv_waiting.remove_requests(waiting_requests_to_remove)
             self.deferred_waiting.difference_update(waiting_requests_to_remove)
+            for req in waiting_requests_to_remove:
+                self._mamba_align_defer_counts.pop(req.request_id, None)
 
         # Second pass: set status and free requests
         for request in valid_requests:

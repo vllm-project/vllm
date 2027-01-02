@@ -3186,6 +3186,7 @@ class HiSparseHostManager(FullAttentionManager):
                 else None
             ),
             medium=MEDIUM_CPU,
+            eviction_policy=device_pool.eviction_policy,
             event_owner=device_pool,
         )
         self._null_block = self.block_pool.null_block
