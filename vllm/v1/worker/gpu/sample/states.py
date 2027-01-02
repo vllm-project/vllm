@@ -168,5 +168,8 @@ class SamplingStates:
     def any_explicit_seed(self, idx_mapping_np: np.ndarray) -> bool:
         return bool(np.any(self.seeds_set[idx_mapping_np]))
 
+    def max_top_k(self, idx_mapping_np: np.ndarray) -> int:
+        return int(np.max(self.top_k.np[idx_mapping_np]))
+
     def max_num_logprobs(self, idx_mapping_np: np.ndarray) -> int:
         return int(np.max(self.num_logprobs[idx_mapping_np]))
