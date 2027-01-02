@@ -254,6 +254,7 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
                 num_reqs=num_reqs,
                 batch_desc=batch_desc,
                 query_start_loc_np=input_batch.query_start_loc_np,
+                max_query_len=int(max_query_len),
                 seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
                 step=0,
             )

@@ -574,6 +574,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             num_reqs=batch,
             batch_desc=desc,
             query_start_loc_np=self.arange_np[: batch + 1] * self.num_query_per_req,
+            max_query_len=self.num_query_per_req,
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
             step=self.num_query_per_req,
             causal=True,

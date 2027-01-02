@@ -607,6 +607,7 @@ class DraftModelSpeculator(BaseSpeculator):
         num_reqs: int,
         batch_desc: BatchExecutionDescriptor,
         query_start_loc_np: np.ndarray,
+        max_query_len: int,
         seq_lens_cpu_upper_bound: torch.Tensor,
         step: int,
         causal: bool | Mapping[int, bool] = True,
@@ -629,7 +630,6 @@ class DraftModelSpeculator(BaseSpeculator):
             query_start_loc_np[: num_reqs + 1]
         )
         query_start_loc_cpu[num_reqs:] = query_start_loc_cpu[num_reqs]
-        max_query_len = int((query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]).max())
         block_tables = [
             x[:num_reqs_padded] for x in self.block_tables.input_block_tables
         ]
@@ -663,7 +663,9 @@ class DraftModelSpeculator(BaseSpeculator):
                 : num_reqs_padded + 1
             ],
             query_start_loc_cpu=query_start_loc_cpu,
-            max_query_len=max_query_len,
+            # Adaptive verification balances the CPU offsets but redistributes
+            # drafts on the GPU. Use the graph bound or the caller's upper bound.
+            max_query_len=batch_desc.max_query_len or max_query_len,
             seq_lens=self.input_buffers.seq_lens[:num_reqs_padded],
             dcp_local_seq_lens=(
                 None
@@ -910,6 +912,7 @@ class DraftModelSpeculator(BaseSpeculator):
             num_reqs=num_reqs,
             batch_desc=batch_desc,
             query_start_loc_np=query_start_loc_np,
+            max_query_len=num_query_per_req,
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
             step=step,
             causal=causal,
