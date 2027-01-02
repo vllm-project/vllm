@@ -29,8 +29,8 @@ from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
 from vllm.model_executor.models.qwen3_vl import mrope_positions_factor
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
+    LayerName,
     LayerNameType,
-    _encode_layer_name,
     _resolve_layer_name,
     direct_register_custom_op,
     kv_cache_dtype_str_to_dtype,
@@ -551,7 +551,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         key = k.view(num_tokens, self.num_kv_heads, self.head_dim)
         value = v.view(num_tokens, self.num_kv_heads, self.head_dim)
         attn_output = torch.empty_like(query)
-        encoded_layer_name = _encode_layer_name(self.layer_name)
+        encoded_layer_name = LayerName(self.layer_name)
         if current_platform.opaque_attention_op():
             torch.ops.vllm.qwen4_exp_cpu_qsa_with_output(
                 index_qk,

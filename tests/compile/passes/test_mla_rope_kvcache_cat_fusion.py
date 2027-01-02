@@ -33,7 +33,7 @@ from vllm.model_executor.layers.rotary_embedding import (
     RotaryEmbedding,
 )
 from vllm.platforms import current_platform
-from vllm.utils.torch_utils import _encode_layer_name
+from vllm.utils.torch_utils import LayerName
 from vllm.v1.attention.backend import (
     AttentionBackend,
     CommonAttentionMetadata,
@@ -203,7 +203,7 @@ class MLARoPEKVCacheCatTestModel(torch.nn.Module):
         dummy = torch.ops.vllm.unified_mla_kv_cache_update(
             kv_c,
             k_pe,
-            _encode_layer_name(self.layer_name),
+            LayerName(self.layer_name),
             self.kv_cache_dtype_str,
             self.mla_attn._k_scale,
         )

@@ -44,8 +44,8 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkForCausalLM
 from vllm.utils.torch_utils import (
+    LayerName,
     LayerNameType,
-    _encode_layer_name,
     _resolve_layer_name,
     direct_register_custom_op,
 )
@@ -565,7 +565,7 @@ class DraftAttentionCall:
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
     ) -> torch.Tensor:
         attn = self.attn
-        name = _encode_layer_name(attn.layer_name)
+        name = LayerName(attn.layer_name)
         dep = torch.ops.vllm.unified_kv_cache_update(
             k.view(-1, attn.num_kv_heads, attn.head_size),
             v.view(-1, attn.num_kv_heads, attn.head_size_v),

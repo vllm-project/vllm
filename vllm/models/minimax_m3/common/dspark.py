@@ -41,9 +41,8 @@ from vllm.models.minimax_m3.common.ops.dspark_context_kv import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
+    LayerName,
     LayerNameType,
-    _encode_layer_name,
-    _resolve_layer_name,
     direct_register_custom_op,
 )
 
@@ -97,9 +96,7 @@ def dspark_qknorm_rope_kv_insert(
     A custom op so the slot mapping is read when it runs: read in the compiled
     forward, it is fixed at trace time, when the draft layers have none.
     """
-    _, layer, kv_cache, slot_mapping = get_attention_context(
-        _resolve_layer_name(layer_name)
-    )
+    _, layer, kv_cache, slot_mapping = get_attention_context(layer_name)
     insert = slot_mapping is not None
     ops.fused_minimax_m3_qknorm_rope_kv_insert(
         qkv,
@@ -222,7 +219,7 @@ class MiniMaxM3DSparkAttention(DFlashQwen3Attention):
             self.rotary_emb.rotary_dim,
             self.q_norm.variance_epsilon,
             q_fp8,
-            _encode_layer_name(self.attn.layer_name),
+            LayerName(self.attn.layer_name),
         )
         q = qkv[:, : self.q_size] if q_fp8 is None else q_fp8
         # output_dtype must be stated: it otherwise follows the query, which

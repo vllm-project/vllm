@@ -1121,7 +1121,7 @@ def make_fused_moe_layer(
         tp_size=tp_size,
         dp_size=dp_size,
         pcp_size=pcp_size,
-        prefix="from_forward_context",
+        prefix="experts",
         custom_routing_function=custom_routing_function,
         scoring_func=scoring_func,
         routed_scaling_factor=routed_scaling_factor,
@@ -1363,11 +1363,7 @@ def _test_body_eplb(
         output_before = sp_wrapper(moe_layer)(hidden_states, router_logits)
 
     # Create a fresh MoERunner layer with enable_eplb=True
-    # Delete the original layer's registration so the constructor can
-    # re-use the same "from_forward_context" prefix
-    cc = vllm_config.compilation_config
-    del cc.static_forward_context["from_forward_context"]
-    cc.static_all_moe_layers.remove("from_forward_context")
+    del vllm_config.compilation_config.static_forward_context[moe_layer.layer_name]
 
     # Determine hidden size for MoE layer
     # When using routed_input_transform, experts operate in latent space
@@ -1807,10 +1803,7 @@ def _parallel_worker(
         override_normalize_e4m3fn_to_e4m3fnuz()
 
     for test_config in test_configs:
-        cc = vllm_config.compilation_config
-        if "from_forward_context" in cc.static_forward_context:
-            del cc.static_forward_context["from_forward_context"]
-            cc.static_all_moe_layers.remove("from_forward_context")
+        vllm_config.compilation_config.static_forward_context.pop("experts", None)
 
         tp_rank = pgi.rank % test_config.tp_size
 

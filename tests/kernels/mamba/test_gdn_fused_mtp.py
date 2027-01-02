@@ -53,7 +53,7 @@ from vllm.third_party.flash_linear_attention.ops.fused_gdn_prefill_post_conv imp
 from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (  # noqa: E402
     rmsnorm_fn,
 )
-from vllm.utils.torch_utils import _encode_layer_name  # noqa: E402
+from vllm.utils.torch_utils import LayerName  # noqa: E402
 from vllm.v1.attention.backends.gdn_attn import (  # noqa: E402
     GDNAttentionMetadata,
     GDNAttentionMetadataBuilder,
@@ -244,7 +244,7 @@ def test_fused_forward_uses_packed_entrypoint() -> None:
     ) -> None:
         assert actual_qkvz is mixed_qkvz
         assert actual_ba is ba
-        assert layer_name == _encode_layer_name(PREFIX)
+        assert layer_name == LayerName(PREFIX)
         output.fill_(1)
 
     with (
@@ -443,7 +443,7 @@ def test_fused_model_path_matches_reference(
             mixed_qkvz.clone(),
             ba,
             fused_out,
-            layer_name=_encode_layer_name(PREFIX),
+            layer_name=LayerName(PREFIX),
         )
 
     assert fused_mock.call_count == expected_fused_calls

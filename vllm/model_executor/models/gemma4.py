@@ -80,7 +80,7 @@ from vllm.models.gemma4.nvidia.sequence_parallel import (
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import tl, triton
-from vllm.utils.torch_utils import _encode_layer_name
+from vllm.utils.torch_utils import LayerName
 from vllm.v1.attention.backend import AttentionLayer, AttentionMetadata
 from vllm.v1.attention.backends.utils import KVSharingFastPrefillMetadata
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
@@ -658,9 +658,7 @@ class Gemma4Attention(nn.Module):
         v = v.view(-1, attn.num_kv_heads, attn.head_size_v)
         if attn.use_direct_call:
             return unified_kv_cache_update(k, v, attn.layer_name)
-        return torch.ops.vllm.unified_kv_cache_update(
-            k, v, _encode_layer_name(attn.layer_name)
-        )
+        return torch.ops.vllm.unified_kv_cache_update(k, v, LayerName(attn.layer_name))
 
     def forward(
         self,

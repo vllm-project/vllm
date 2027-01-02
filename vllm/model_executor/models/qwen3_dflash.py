@@ -50,8 +50,8 @@ from vllm.platforms import current_platform
 from vllm.transformers_utils.config import set_default_rope_theta
 from vllm.transformers_utils.repo_utils import get_hf_file_bytes
 from vllm.utils.torch_utils import (
+    LayerName,
     LayerNameType,
-    _encode_layer_name,
     _resolve_layer_name,
     direct_register_custom_op,
 )
@@ -466,7 +466,7 @@ class DFlashQwen3Attention(nn.Module):
                 positions,
                 self.q_size,
                 self.q_norm.variance_epsilon,
-                _encode_layer_name(self.attn.layer_name),
+                LayerName(self.attn.layer_name),
             )
             output, _ = self.o_proj(self.attn(q, None, None))
             return output

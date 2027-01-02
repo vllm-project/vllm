@@ -44,8 +44,8 @@ from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmb
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import (
+    LayerName,
     LayerNameType,
-    _encode_layer_name,
     _resolve_layer_name,
     direct_register_custom_op,
 )
@@ -573,7 +573,7 @@ class Cohere2MoeDecoderLayer(nn.Module):
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
 
         if self.dual_stream is not None:
-            layer_name = _encode_layer_name(self.layer_name)
+            layer_name = LayerName(self.layer_name)
             hidden_states_mlp = torch.ops.vllm.cohere2_mlp_fork(
                 hidden_states, layer_name
             )

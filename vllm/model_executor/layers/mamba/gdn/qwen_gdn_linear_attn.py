@@ -108,8 +108,8 @@ from vllm.third_party.flash_linear_attention.ops.utils import (
 from vllm.utils.math_utils import cdiv
 from vllm.utils.multi_stream_utils import execute_in_parallel
 from vllm.utils.torch_utils import (
+    LayerName,
     LayerNameType,
-    _encode_layer_name,
     _resolve_layer_name,
     aux_stream,
     direct_register_custom_op,
@@ -1709,7 +1709,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     projected_states_qkvz,
                     projected_states_ba,
                     core_attn_out,
-                    layer_name=_encode_layer_name(self.prefix),
+                    layer_name=LayerName(self.prefix),
                 )
                 output, _ = self.out_proj(core_attn_out.flatten(-2))
                 return output
@@ -1724,7 +1724,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 projected_states_ba,
                 z_out,
                 core_attn_out,
-                layer_name=_encode_layer_name(self.prefix),
+                layer_name=LayerName(self.prefix),
                 use_aiter=True,
             )
 
@@ -1797,7 +1797,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 mixed_qkvz,
                 ba,
                 core_attn_out,
-                layer_name=_encode_layer_name(self.prefix),
+                layer_name=LayerName(self.prefix),
             )
             if output_projection is not None:
                 return output_projection(core_attn_out.flatten(-2))
@@ -1843,7 +1843,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             b,
             a,
             core_attn_out,
-            layer_name=_encode_layer_name(self.prefix),
+            layer_name=LayerName(self.prefix),
         )
 
         if (
@@ -1912,7 +1912,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 b.contiguous(),
                 a.contiguous(),
                 core_attn_out,
-                layer_name=_encode_layer_name(self.prefix),
+                layer_name=LayerName(self.prefix),
             )
         else:
             z = torch.empty_like(core_attn_out)
@@ -1967,7 +1967,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             b,
             a,
             core_attn_out,
-            _encode_layer_name(self.prefix),
+            LayerName(self.prefix),
         )
 
         return self._output_projection(core_attn_out, z)

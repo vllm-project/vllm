@@ -17,7 +17,7 @@ from vllm.config import (
     VllmConfig,
     set_current_vllm_config,
 )
-from vllm.forward_context import get_forward_context, set_forward_context
+from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.experts.trtllm_bf16_moe import (
     TrtLlmBf16ExpertsMonolithic,
 )
@@ -282,7 +282,6 @@ def test_loads_quantized_mone_and_preserves_logical_outputs(
     expected = expected[:, None].expand_as(hidden)
     scores = logits.cuda()
     with set_current_vllm_config(config), set_forward_context(None, config):
-        get_forward_context().all_moe_layers = None
         torch.testing.assert_close(layer(hidden, scores), expected, atol=0, rtol=0)
         # An entire all-novice batch must also work with no retained MLP work.
         torch.testing.assert_close(

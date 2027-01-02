@@ -18,7 +18,7 @@ from typing import Any
 
 import torch
 
-from vllm.utils.torch_utils import _encode_layer_name
+from vllm.utils.torch_utils import LayerName
 
 from .index import DIM, fp4_query_views, is_fp4_cache
 
@@ -29,7 +29,7 @@ class IndexerStage:
 
     def __init__(self, indexer, rows=0):
         self.indexer = indexer
-        self.k_cache_name = _encode_layer_name(indexer.k_cache.prefix)
+        self.k_cache_name = LayerName(indexer.k_cache.prefix)
         self.max_model_len = indexer.max_model_len
         self.max_total = indexer.max_total_seq_len
         self.topk = indexer.topk_tokens
@@ -84,7 +84,7 @@ class IndexerStage:
             True,  # the key is inserted by DsaIndex
             False,
             False,
-            _encode_layer_name(""),
+            LayerName(""),
             self.fp4,
             indexer.dcp_rank,
             indexer.dcp_world_size,

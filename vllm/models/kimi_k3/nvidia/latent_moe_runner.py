@@ -23,7 +23,7 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.platforms import current_platform
 from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
-from vllm.utils.torch_utils import aux_stream
+from vllm.utils.torch_utils import LayerName, aux_stream
 
 logger = init_logger(__name__)
 
@@ -372,7 +372,7 @@ class LatentMoERunner(MoERunner):
             router_logits,
             shared_experts_input,
             input_ids,
-            self._encode_layer_name(),
+            LayerName(self.layer_name),
             self.moe_config.hidden_dim_unpadded
             if self._quant_method.has_unpadded_output
             else 0,

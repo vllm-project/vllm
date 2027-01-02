@@ -461,7 +461,6 @@ def cold_state(monkeypatch):
     cfg.parallel_config.enable_expert_parallel = False
     cfg.parallel_config.prefill_context_parallel_size = 1
     cfg.aux_output_config.enable_return_routed_experts = False
-    cfg.compilation_config.fast_moe_cold_start = False
     cfg.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
     cfg.kernel_config.enable_jit_warmup = True
     cfg.model_config.hf_config.hc_mult = 4

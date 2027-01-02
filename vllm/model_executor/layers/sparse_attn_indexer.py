@@ -73,8 +73,8 @@ from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import (
     STR_DTYPE_TO_TORCH_DTYPE,
+    LayerName,
     LayerNameType,
-    _encode_layer_name,
     _resolve_layer_name,
     direct_register_custom_op,
 )
@@ -1656,7 +1656,7 @@ class SparseAttnIndexer(CustomOp):
             q_values, q_scale = q_quant, None
         return torch.ops.vllm.sparse_attn_indexer(
             hidden_states,
-            _encode_layer_name(self.k_cache.prefix),
+            LayerName(self.k_cache.prefix),
             self.k_cache.kv_cache,
             q_values,
             q_scale,
@@ -1672,7 +1672,7 @@ class SparseAttnIndexer(CustomOp):
             self.skip_k_cache_insert,
             self.use_pcp,
             self.pcp_shard_decode_requests,
-            _encode_layer_name(self.dense_mha_metadata_layer_name),
+            LayerName(self.dense_mha_metadata_layer_name),
             self.use_fp4_cache,
             self.dcp_rank,
             self.dcp_world_size,
@@ -1718,7 +1718,7 @@ class SparseAttnIndexer(CustomOp):
         ):
             return torch.ops.vllm.rocm_aiter_sparse_attn_indexer(
                 hidden_states,
-                _encode_layer_name(self.k_cache.prefix),
+                LayerName(self.k_cache.prefix),
                 self.k_cache.kv_cache,
                 q_quant,
                 k,

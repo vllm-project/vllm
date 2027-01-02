@@ -38,7 +38,7 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention import attention as attention_module
 from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
 from vllm.platforms import current_platform
-from vllm.utils.torch_utils import _encode_layer_name
+from vllm.utils.torch_utils import LayerName
 from vllm.v1.attention.backend import (
     AttentionBackend,
     CommonAttentionMetadata,
@@ -227,7 +227,7 @@ class QKRoPEKVCacheTestModel(torch.nn.Module):
         k = k.view(-1, self.num_kv_heads, self.head_size)
         v = v.view(-1, self.num_kv_heads, self.head_size)
         kv_cache_dummy_dep = torch.ops.vllm.unified_kv_cache_update(
-            k, v, _encode_layer_name(self.layer_name)
+            k, v, LayerName(self.layer_name)
         )
         return q, k, v, kv_cache_dummy_dep
 
@@ -265,7 +265,7 @@ class QKRoPEStaticQKVCacheTestModel(QKRoPEKVCacheTestModel):
         k = k.view(-1, self.num_kv_heads, self.head_size)
         v = v.view(-1, self.num_kv_heads, self.head_size)
         kv_cache_dummy_dep = torch.ops.vllm.unified_kv_cache_update(
-            k, v, _encode_layer_name(self.layer_name)
+            k, v, LayerName(self.layer_name)
         )
         return q, k, v, kv_cache_dummy_dep
 

@@ -903,30 +903,6 @@ class CompilationConfig:
     local_cache_dir: str = field(default=None, init=False)
     """local cache dir for each rank"""
 
-    fast_moe_cold_start: bool | None = None
-    """Optimization for fast MOE cold start.
-
-    This is a bit of a hack that assumes that:
-    1. the only decoder forward pass being run is the current model
-    2. the decoder forward pass runs all of the MOEs in the order in which they
-       are initialized
-
-    When the above two conditions hold, this option greatly decreases cold start
-    time for MOE models.
-
-    The options are:
-    - True: optimization is always on
-    - False: optimization is always off
-    - None: optimization is on usually but off for speculative decoding
-
-    If conditions 1&2 don't hold then this option will lead to silent
-    incorrectness.
-    The only condition in which this doesn't hold is speculative
-    decoding, where there is a draft model that may have MOEs in them.
-
-    NB: We're working on a longer-term solution that doesn't need these assumptions.
-    """
-
     # keep track of enabled and disabled custom ops
     enabled_custom_ops: Counter[str] = field(default_factory=Counter, init=False)
     """custom ops that are enabled"""
@@ -943,10 +919,6 @@ class CompilationConfig:
     """Per-model forward context
     Map from layer name to layer objects that need to be accessed outside
     model code, e.g., Attention, FusedMOE when dp_size>1."""
-
-    static_all_moe_layers: list[str] = field(default_factory=list, init=False)
-    """The names of all the MOE layers in the model
-    """
 
     # Attention ops; used for piecewise cudagraphs
     # Use PyTorch operator format: "namespace::name"

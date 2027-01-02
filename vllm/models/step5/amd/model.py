@@ -52,7 +52,7 @@ from vllm.platforms.rocm import get_cdna_version, on_gfx1250
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.step5 import Step5Config
 from vllm.utils.math_utils import cdiv, round_up
-from vllm.utils.torch_utils import _encode_layer_name, kv_cache_dtype_str_to_dtype
+from vllm.utils.torch_utils import LayerName, kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backends.rocm_aiter_unified_attn import (
     RocmAiterUnifiedAttentionBackend,
 )
@@ -504,8 +504,8 @@ class Step5Attention(nn.Module):
         k = k.view(-1, self.num_kv_heads, self.head_dim)
         v = v.view(-1, self.num_kv_heads, self.head_dim)
         out = torch.empty_like(query)
-        attn_name = _encode_layer_name(self.attn.layer_name)
-        csa_name = _encode_layer_name(self.csa_layer_name)
+        attn_name = LayerName(self.attn.layer_name)
+        csa_name = LayerName(self.csa_layer_name)
         if current_platform.opaque_attention_op():
             kv_dep = torch.ops.vllm.unified_kv_cache_update(k, v, attn_name)
             torch.ops.vllm.step5_csa_attention(

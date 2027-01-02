@@ -20,7 +20,7 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.config.kernel import MoEBackend
-from vllm.forward_context import get_forward_context, set_forward_context
+from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, RoutedScaleMode
 from vllm.model_executor.layers.fused_moe.expert_substitution import (
     ConstantExpertSubstitution,
@@ -291,7 +291,6 @@ def test_fused_moe_combines_compact_experts_and_substitution(
             substitution.weight_loader(substitution.novices, novices)
         layer._quant_method.process_weights_after_loading(layer.routed_experts)
 
-        get_forward_context().all_moe_layers = None
         actual = layer(inputs.cuda(), logits.cuda())
         torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
 
@@ -329,7 +328,6 @@ def _tp_substitution_worker(
             substitution.weight_loader(substitution.novices, novices)
         layer._quant_method.process_weights_after_loading(layer.routed_experts)
 
-        get_forward_context().all_moe_layers = None
         actual = layer(inputs.to(process_group.device), logits.to(process_group.device))
         torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
 
