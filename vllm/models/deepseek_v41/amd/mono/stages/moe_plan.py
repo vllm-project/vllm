@@ -65,3 +65,15 @@ def down_y(tp, tokens, experts):
     if experts > 128:
         return tp < 4 or tokens <= (24 if tp == 4 else 12)
     return (tp < 8 and tokens <= 20) or (tp == 8 and tokens == 10)
+
+
+def down_passes(tasks, blocks):
+    """The down stage's passes of its `tasks` on a grid of `blocks` CTAs: 1
+    when one round holds them (a task a CTA, the first to arrive a second one
+    from the down count), else passes of two tasks a CTA, `blocks` apart, the
+    tasks a whole number of passes (`moe.run_moe`)."""
+    assert blocks < tasks, (tasks, blocks)
+    if tasks <= 2 * blocks:
+        return 1
+    assert tasks % (2 * blocks) == 0, (tasks, blocks)
+    return tasks // (2 * blocks)

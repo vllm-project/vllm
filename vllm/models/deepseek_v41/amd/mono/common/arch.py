@@ -15,7 +15,7 @@ import os
 
 from flydsl.runtime.device import get_rocm_arch
 
-from .plan import BLOCKS, FAST_CTAS, one_cta_a_cu
+from .plan import FAST_CTAS, one_cta_a_cu
 
 
 def target_arch() -> str:
@@ -28,7 +28,10 @@ GFX942 = target_arch().startswith("gfx942")
 
 
 def k2_ctas(tp: int) -> int:
-    """K2's CTAs of a build for this GPU: BLOCKS, or one a CU
+    """K2's CTAs of a build for this GPU: `grid.BLOCKS`, or one a CU
     (`plan.FAST_CTAS`: the fast build, `plan.one_cta_a_cu`,
     `layer.MonoBuild.fast`)."""
+    # the grid needs the bound device: this module stays importable without one
+    from .grid import BLOCKS
+
     return FAST_CTAS if GFX942 and one_cta_a_cu(tp) else BLOCKS
