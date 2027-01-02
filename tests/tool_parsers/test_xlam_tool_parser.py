@@ -538,6 +538,33 @@ def test_extract_tool_calls_streaming_incremental(
     assert parsed_args == expected_args
 
 
+def test_extract_tool_calls_streaming_braces_in_argument_strings(
+    xlam_tool_parser, xlam_tokenizer
+):
+    """Braces inside string values and nested objects must not truncate the
+    streamed arguments."""
+    model_output = (
+        '[{"name": "lookup", "arguments": '
+        '{"query": "a}b", "filter": {"nested": {"k": "}v{"}}, "limit": 5}}]'
+    )
+    request = ChatCompletionRequest(model=MODEL, messages=[])
+    arg_chunks: list[str] = []
+    for delta in stream_delta_message_generator(
+        xlam_tool_parser, xlam_tokenizer, model_output, request
+    ):
+        if not delta.tool_calls:
+            continue
+        arguments = get_function_delta(delta.tool_calls[0]).arguments
+        if arguments:
+            arg_chunks.append(arguments)
+
+    assert json.loads("".join(arg_chunks)) == {
+        "query": "a}b",
+        "filter": {"nested": {"k": "}v{"}},
+        "limit": 5,
+    }
+
+
 @pytest.mark.parametrize("streaming", [False, True])
 def test_extract_tool_calls_non_ascii(xlam_tool_parser, xlam_tokenizer, streaming):
     # Use parallel tool calls so the streaming path re-serializes arguments

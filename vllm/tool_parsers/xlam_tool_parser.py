@@ -29,6 +29,43 @@ from vllm.utils import random_uuid
 
 logger = init_logger(__name__)
 
+_ARGS_START_PATTERN = re.compile(
+    r'"name"\s*:\s*"[^"]+"\s*,\s*"arguments"\s*:\s*(?=\{)'
+)
+
+
+def _extract_argument_objects(text: str) -> list[str]:
+    """Return each complete arguments object that follows a tool name, in order.
+
+    A JSON-aware brace scan keeps braces inside string literals and nested
+    objects from ending the object early; incomplete objects are skipped.
+    """
+    arguments = []
+    for match in _ARGS_START_PATTERN.finditer(text):
+        start = match.end()
+        depth = 0
+        in_string = False
+        escaped = False
+        for pos in range(start, len(text)):
+            ch = text[pos]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+            elif ch == '"':
+                in_string = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    arguments.append(text[start : pos + 1])
+                    break
+    return arguments
+
 
 class xLAMToolParser(ToolParser):
     def __init__(self, tokenizer: TokenizerLike, tools: list[Tool] | None = None):
@@ -450,12 +487,11 @@ class xLAMToolParser(ToolParser):
 
                                 return delta
 
-                # Extract arguments for current tool using regex for non-empty arguments
-                args_pattern = r'"name"\s*:\s*"[^"]+"\s*,\s*"arguments"\s*:\s*(\{(?:[^{}]|(?:\{[^{}]*\}))*\})'
-                args_matches = list(re.finditer(args_pattern, search_text))
+                # Extract arguments for current tool as balanced JSON objects
+                args_matches = _extract_argument_objects(search_text)
 
                 if current_idx < len(args_matches):
-                    args_text = args_matches[current_idx].group(1)
+                    args_text = args_matches[current_idx]
 
                     # Handle transition between tools
                     is_last_tool = current_idx == tool_count - 1
