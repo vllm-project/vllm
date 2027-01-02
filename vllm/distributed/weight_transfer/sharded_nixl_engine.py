@@ -48,6 +48,10 @@ NIXL_MIN_VERSION = "1.5.0"
 _POLL_SYNC_S = 200e-6
 _POLL_IDLE_S = 10e-3
 
+# Arenas, with their agent and reads, that a read may still write into. NIXL
+# cannot stop a read, so they are never freed.
+_stuck: list[tuple[Any, torch.Tensor, list[Any]]] = []
+
 
 def blob_to_text(blob: bytes) -> str:
     """A NIXL blob as text, for a payload that must survive JSON."""
@@ -288,6 +292,9 @@ class NIXLConsumerAPI(ConsumerAPI):
         self._producers: list[str] = []
         self._consumer_id = -1
         self._pinned: Any = None
+        self._arena: torch.Tensor | None = None
+        # started and not done yet; kept here so a failed `get` loses none
+        self._reads: list[Any] = []
         self._answers: list[tuple[str, str, bytes]] = []
         # pulls in flight by (source, bucket, sync), filled in by their answers
         self._pulls: dict[tuple[str, int, int], _Pull] = {}
@@ -330,19 +337,37 @@ class NIXLConsumerAPI(ConsumerAPI):
         return len(init_info.trainer_blobs)
 
     def close(self) -> None:
+        self._settle_reads()  # only this agent can poll them
         if self._agent is not None:
             self._agent.close()
             self._agent = None
-        self._producers, self._pinned = [], None
+        self._producers, self._pinned, self._arena = [], None, None
 
     def pin(self, arena: torch.Tensor) -> None:
         assert self._agent is not None
         self._pinned = self._agent.pin(arena)
+        self._arena = arena
 
     def unpin(self, arena: torch.Tensor) -> None:
+        self._settle_reads()
         if self._agent is not None and self._pinned is not None:
             self._agent.unpin(self._pinned)
-        self._pinned = None
+        self._pinned = self._arena = None
+
+    def _settle_reads(self) -> None:
+        """Wait for unfinished reads before their arena or agent goes away. If
+        they do not end, keep the arena allocated and registered for good."""
+        if self._finish_reads(self._stall_s):
+            return
+        assert self._arena is not None
+        logger.error(
+            "Sharded NIXL: %d read(s) are still not done; keeping the "
+            "%d B receive arena allocated",
+            len(self._reads),
+            self._arena.numel(),
+        )
+        _stuck.append((self._agent, self._arena, self._reads))
+        self._reads, self._pinned, self._arena = [], None, None
 
     def register(self, per_producer: list[list[WireBucket]]) -> None:
         agent = self._agent
@@ -372,6 +397,11 @@ class NIXLConsumerAPI(ConsumerAPI):
     def issue(self, bucket: _Bucket, sync_idx: int, target: torch.Tensor) -> Any:
         agent = self._agent
         assert agent is not None
+        if not self._finish_reads(0.0):
+            raise RuntimeError(
+                f"Sharded NIXL: {len(self._reads)} read(s) of a failed sync are "
+                "still writing into the receive arena"
+            )
         pull = _Pull(self._producers[bucket.producer], bucket.seq, sync_idx)
         for key in [k for k in self._pulls if k[2] != sync_idx]:
             del self._pulls[key]  # left by a sync that failed
@@ -407,7 +437,6 @@ class NIXLConsumerAPI(ConsumerAPI):
     def get(self, handles: list[Any], targets: list[torch.Tensor]) -> None:
         agent = self._agent
         assert agent is not None
-        reads = []
         for pull, target in zip(handles, targets, strict=True):
             address, nbytes, device_index, offset = pull.place
             if nbytes != target.numel():
@@ -417,20 +446,57 @@ class NIXLConsumerAPI(ConsumerAPI):
                 )
             # the source frees the bucket's block when this read is done
             release = encode("release", offset, pull.sync_idx)
-            reads.append(agent.read(pull.peer, target, address, device_index, release))
+            self._reads.append(
+                agent.read(pull.peer, target, address, device_index, release)
+            )
         deadline = time.monotonic() + self._stall_s
-        while reads:
-            reads = [read for read in reads if not agent.read_done(read)]
-            if reads and time.monotonic() >= deadline:
+        while self._reads:
+            self._poll_reads()
+            if self._reads and time.monotonic() >= deadline:
                 raise RuntimeError(
-                    f"Sharded NIXL stall: {len(reads)} read(s) of sync "
+                    f"Sharded NIXL stall: {len(self._reads)} read(s) of sync "
                     f"{handles[0].sync_idx} were not done for "
                     f"{self._stall_s:.0f}s; their source most likely died"
                 )
-            if reads:
+            if self._reads:
                 time.sleep(_POLL_SYNC_S)
         for pull in handles:
             self._pulls.pop((pull.peer, pull.seq, pull.sync_idx), None)
+
+    def _poll_reads(self) -> None:
+        """Drop the reads that are done.
+
+        Raises:
+            Exception: a read failed, as reported by `read_done` or by NIXL's
+                own errors; it is dropped too.
+
+        """
+        agent = self._agent
+        assert agent is not None
+        for read in list(self._reads):
+            try:
+                done = agent.read_done(read)
+            except Exception:
+                self._reads.remove(read)
+                raise
+            if done:
+                self._reads.remove(read)
+
+    def _finish_reads(self, timeout_s: float) -> bool:
+        """Wait up to `timeout_s` for the reads of a failed `get`; return
+        whether none is left."""
+        deadline = time.monotonic() + timeout_s
+        while self._reads:
+            try:
+                self._poll_reads()
+            except Exception:
+                logger.exception("Sharded NIXL: a read of a failed sync")
+                continue
+            if self._reads:
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(_POLL_SYNC_S)
+        return True
 
 
 class ShardedNIXLWeightTransferEngine(
