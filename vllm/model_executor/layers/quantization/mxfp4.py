@@ -542,7 +542,9 @@ def _use_k3_situ_aiter(moe: FusedMoEConfig) -> bool:
 class Mxfp4MoEMethod(FusedMoEMethodBase):
     """MXFP4 MoE quantization method."""
 
-    supports_pre_processed_weights = True
+    @property
+    def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
+        return self.mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8
 
     def __init__(self, moe: FusedMoEConfig, activation_key: QuantKey | None = None):
         super().__init__(moe)
@@ -905,7 +907,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             return
 
         if is_weights_pre_processed():
-            if self.mxfp4_backend != Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8:
+            if not self.supports_pre_processed_weights:
                 raise RuntimeError(
                     "pre-processed weights require FLASHINFER_TRTLLM_MXFP4_MXFP8 "
                     f"moe backend, got {self.mxfp4_backend}"
@@ -1021,8 +1023,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 class PackedMxfp4MoEMethod(Mxfp4MoEMethod):
     """MXFP4 MoE checkpoints using `weight_packed` parameter names."""
 
-    # Processed weights no longer match the registered checkpoint names.
-    supports_pre_processed_weights = False
+    @property
+    def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
+        # Processed weights no longer match the registered checkpoint names.
+        return False
 
     @property
     def supports_expert_substitution(self) -> bool:

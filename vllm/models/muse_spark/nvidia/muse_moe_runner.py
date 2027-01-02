@@ -594,6 +594,11 @@ class MuseSparkModelOptNvFp4FusedMoE(ModelOptNvFp4FusedMoE):
 
     muse_post_expert_finalize: MusePostExpertFinalize
 
+    @property
+    def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
+        # process_weights_after_loading always repacks weights in-place.
+        return False
+
     def __init__(
         self,
         quant_config: ModelOptNvFp4Config,
@@ -796,13 +801,8 @@ class MuseSparkUnquantizedFusedMoE(UnquantizedFusedMoEMethod):
             TrtLlmBf16ExpertsModular if modular else TrtLlmBf16ExpertsMonolithic
         )
 
-    def _setup_kernel(
-        self,
-        layer: "MuseSparkRoutedExperts",
-        w13: torch.Tensor,
-        w2: torch.Tensor,
-    ) -> None:
-        super()._setup_kernel(layer, w13, w2)
+    def _init_moe_kernel(self, layer: "MuseSparkRoutedExperts") -> None:
+        super()._init_moe_kernel(layer)
         _attach_post_expert_finalize(self)
 
 

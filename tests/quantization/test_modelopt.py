@@ -2646,3 +2646,131 @@ def test_modelopt_w8a16_fp8_keeps_fused_shard_scales(
     else:
         assert requantized == [[2, 4]]
         assert layer.weight_scale.item() == 2.0
+
+
+@pytest.mark.skipif(
+    not (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability_family(100)
+    ),
+    reason="NVFP4 MoE backend selection requires Blackwell (SM10x)",
+)
+@pytest.mark.parametrize(
+    "moe_backend, expected_supported",
+    [
+        ("cutlass", True),
+        ("flashinfer_trtllm", True),
+        ("flashinfer_cutedsl", False),
+        ("marlin", False),
+    ],
+)
+def test_modelopt_nvfp4_moe_supports_pre_processed_weights_by_backend(
+    moe_backend: str, expected_supported: bool
+):
+    """ModelOptNvFp4FusedMoE reports pre-processed support per selected backend."""
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config import KernelConfig, set_current_vllm_config
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+    )
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptNvFp4Config,
+        ModelOptNvFp4FusedMoE,
+    )
+    from vllm.preload.protocol import (
+        UnsupportedQuantForIPCError,
+        check_ipc_quant_support,
+    )
+
+    vllm_cfg = create_test_vllm_config(
+        kernel_config=KernelConfig(moe_backend=moe_backend)
+    )
+    moe_cfg = FusedMoEConfig(
+        num_experts=8,
+        experts_per_token=2,
+        hidden_dim=256,
+        intermediate_size=256,
+        intermediate_size_per_partition=256,
+        num_local_experts=8,
+        num_logical_experts=8,
+        activation=MoEActivation.SILU,
+        device=torch.device("cuda:0"),
+        routing_method=RoutingMethodType.Renormalize,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        in_dtype=torch.bfloat16,
+        moe_backend=moe_backend,
+    )
+    quant_cfg = ModelOptNvFp4Config(
+        is_checkpoint_nvfp4_serialized=True,
+        kv_cache_quant_algo=None,
+        exclude_modules=[],
+    )
+    with set_current_vllm_config(vllm_cfg):
+        method = ModelOptNvFp4FusedMoE(quant_cfg, moe_cfg)
+
+    assert method.supports_pre_processed_weights is expected_supported
+    layer = torch.nn.Module()
+    layer.quant_method = method
+    if expected_supported:
+        check_ipc_quant_support(layer)
+    else:
+        with pytest.raises(UnsupportedQuantForIPCError):
+            check_ipc_quant_support(layer)
+
+
+@pytest.mark.skipif(
+    not (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability_family(100)
+    ),
+    reason="MXFP4 MoE backend selection requires Blackwell (SM10x)",
+)
+@pytest.mark.parametrize("moe_backend", ["auto", "flashinfer_trtllm", "marlin"])
+def test_mxfp4_moe_supports_pre_processed_weights_by_backend(moe_backend: str):
+    """Mxfp4MoEMethod reports pre-processed support only for TRTLLM MXFP4+MXFP8."""
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config import KernelConfig, set_current_vllm_config
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+    from vllm.model_executor.layers.quantization.mxfp4 import (
+        Mxfp4MoEMethod,
+        PackedMxfp4MoEMethod,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+
+    vllm_cfg = create_test_vllm_config(
+        kernel_config=KernelConfig(moe_backend=moe_backend)
+    )
+    moe_cfg = FusedMoEConfig(
+        num_experts=8,
+        experts_per_token=2,
+        hidden_dim=256,
+        intermediate_size=256,
+        intermediate_size_per_partition=256,
+        num_local_experts=8,
+        num_logical_experts=8,
+        activation=MoEActivation.SILU,
+        device=torch.device("cuda:0"),
+        routing_method=RoutingMethodType.Renormalize,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        in_dtype=torch.bfloat16,
+        moe_backend=moe_backend,
+    )
+    with set_current_vllm_config(vllm_cfg):
+        method = Mxfp4MoEMethod(moe_cfg, activation_key=kMxfp8Dynamic)
+        packed = PackedMxfp4MoEMethod(moe_cfg, activation_key=kMxfp8Dynamic)
+
+    assert method.supports_pre_processed_weights is (
+        method.mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8
+    )
+    assert packed.supports_pre_processed_weights is False

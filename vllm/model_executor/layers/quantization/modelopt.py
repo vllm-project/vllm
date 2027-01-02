@@ -965,8 +965,14 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
 
     """
 
-    supports_pre_processed_weights = True
     accepts_quantized_input = True
+
+    @property
+    def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
+        return self.nvfp4_backend in (
+            NvFp4MoeBackend.FLASHINFER_TRTLLM,
+            NvFp4MoeBackend.VLLM_CUTLASS,
+        )
 
     def __init__(
         self,
@@ -1152,10 +1158,7 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         """Convert NVFP4 MoE weights into kernel format and setup the kernel."""
         if is_weights_pre_processed():
-            if self.nvfp4_backend not in (
-                NvFp4MoeBackend.FLASHINFER_TRTLLM,
-                NvFp4MoeBackend.VLLM_CUTLASS,
-            ):
+            if not self.supports_pre_processed_weights:
                 raise RuntimeError(
                     "pre-processed weights require FLASHINFER_TRTLLM or "
                     f"VLLM_CUTLASS MoE backend, got {self.nvfp4_backend}"
