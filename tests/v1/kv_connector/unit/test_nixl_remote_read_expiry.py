@@ -491,3 +491,44 @@ def test_decode_scheduler_ships_the_lease_with_heartbeats():
     scheduler._stop_heartbeat(req.request_id)
     assert info.req_ids == {"prefill-2"}
     assert info.leases == {}
+
+
+@_FAKE_WRAPPER
+@pytest.mark.parametrize(
+    "stalled, start, stall, deadline, read_at",
+    [
+        # The lease runs out while another peer's send stalls.
+        ("slow-agent", 100.0, 8.0, 107.0, 108.0),
+        # The lease runs out while the peer's own send stalls.
+        ("remote_agent", 100.0, 8.0, 107.0, 108.0),
+        # The heartbeat goes out in time, but P may have ignored it because the
+        # lease was not installed yet: the stall must not lengthen the credit.
+        ("slow-agent", 115.0, 3.0, 130.0, 131.0),
+    ],
+)
+def test_stalled_send_does_not_extend_the_lease(
+    dist_init, monkeypatch, stalled, start, stall, deadline, read_at
+):
+    now = {"t": start}
+    monkeypatch.setattr(time, "perf_counter", lambda: now["t"])
+    connector, worker = _make_connector()
+    worker._remote_agents["slow"] = {(0, 0): "slow-agent"}
+    sent = []
+
+    def send_notif(agent_name, notif_msg):
+        sent.append(agent_name)
+        if agent_name == stalled:
+            now["t"] += stall
+
+    monkeypatch.setattr(worker.nixl_wrapper, "send_notif", send_notif)
+    meta = _hb_meta(_REMOTE_REQ, leases={_REMOTE_REQ: (deadline, _EXTENSION)})
+    if stalled == "slow-agent":
+        slow = _hb_meta("other-req", engine_id="slow").heartbeat_by_engine
+        meta.heartbeat_by_engine = slow | meta.heartbeat_by_engine
+    worker._send_heartbeats(meta)
+
+    assert now["t"] == start + stall
+    assert sent[-1] == "remote_agent"
+    now["t"] = read_at
+    result = _load(connector, _recv_meta(deadline - read_at))
+    _assert_declined(worker, result, True)
