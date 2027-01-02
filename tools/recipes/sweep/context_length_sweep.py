@@ -181,6 +181,8 @@ def run(args: argparse.Namespace) -> int:
                         timeout=args.bench_timeout,
                     )
             data = json.loads(result_path.read_text(encoding="utf-8"))
+            if failed := data.get("failed"):
+                raise ValueError(f"Benchmark reported {failed} failed request(s)")
             p99_ttft = metric(data, "p99_ttft_ms")
             p99_tpot = metric(data, "p99_tpot_ms")
             if p99_ttft is None or p99_tpot is None:
