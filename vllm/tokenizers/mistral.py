@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import copy
+import hashlib
+import threading
+from array import array
 from collections.abc import Sequence
 from functools import cached_property
 from pathlib import Path
@@ -44,6 +48,7 @@ from vllm.tokenizers.detokenizer_utils import (
     decode_utf8_with_offsets,
 )
 from vllm.tokenizers.protocol import SupportsPromptOffsets, TokenizerLike
+from vllm.utils.cache import LRUCache
 
 if TYPE_CHECKING:
     import llguidance
@@ -227,6 +232,10 @@ def tekken_convert_tokens_to_string(
 # mistral-common request fields, so don't forward them to `from_openai`.
 _TEMPLATE_ONLY_KWARGS = ("cohere_format", "enable_thinking")
 
+# Shorter texts encode in microseconds, and a cache entry would cost more than
+# its ids.
+_MIN_CACHED_CHARS = 256
+
 
 class MistralTokenizer(TokenizerLike, SupportsPromptOffsets):
     IS_MISTRAL_TOKENIZER = True  # used by vllm.utils.mistral
@@ -302,6 +311,36 @@ class MistralTokenizer(TokenizerLike, SupportsPromptOffsets):
             self.tokenizer.decode([i], special_token_policy=SpecialTokenPolicy.KEEP)
             for i in all_special_ids
         ]
+
+    def cache_chat_tokens(self, max_tokens: int) -> None:
+        """Keep up to `max_tokens` ids of chat texts for the next turn.
+
+        Every turn sends the whole chat again. mistral-common encodes it text by
+        text (a message, a tool result, the tool list), so the ids of a text do
+        not depend on what surrounds it.
+        """
+        encode = self.tokenizer.encode
+        cache: LRUCache[bytes, array[int]] = LRUCache(max_tokens, getsizeof=len)
+        lock = threading.Lock()
+
+        def encode_once(s: str, bos: bool, eos: bool) -> list[int]:
+            if bos or eos or len(s) < _MIN_CACHED_CHARS:
+                return encode(s, bos=bos, eos=eos)
+            # Client JSON can hold lone surrogates.
+            text = s.encode("utf-8", "surrogatepass")
+            key = hashlib.blake2b(text, digest_size=16).digest()
+            with lock:
+                ids = cache.get(key)
+            if ids is None:
+                ids = array("i", encode(s, bos=False, eos=False))
+                if len(ids) <= max_tokens:
+                    with lock:
+                        cache[key] = ids
+            return ids.tolist()
+
+        # A copy, so that `self.tokenizer` stays as it is.
+        self.instruct.tokenizer = copy.copy(self.tokenizer)
+        self.instruct.tokenizer.encode = encode_once  # type: ignore[method-assign]
 
     def num_special_tokens_to_add(self) -> int:
         return len(self.encode(""))

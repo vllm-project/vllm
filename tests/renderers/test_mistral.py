@@ -53,6 +53,7 @@ class MockModelConfig:
     supports_multimodal_inputs: bool = False
     multimodal_config: Any = None
     renderer_num_workers: int = 1
+    renderer_prefix_token_cache_tokens: int = 0
 
 
 @dataclass(slots=True)
@@ -340,6 +341,49 @@ def test_explicit_truncation_side_keeps_bos(truncation_side):
     # `.get`, as the result is typed as any `TokPrompt` and not every member of
     # that union has this key.
     assert result.get("prompt_token_ids") == expected["input_ids"]
+
+
+def test_growing_chat_encodes_each_text_once(monkeypatch: pytest.MonkeyPatch):
+    """Every turn sends the whole chat again. Its ids equal those without the
+    cache, and the texts of earlier turns are not encoded again."""
+    model_id = "mistralai/Mistral-Small-3.1-24B-Instruct-2503"
+
+    def renderer(tokenizer: MistralTokenizer, max_tokens: int) -> MistralRenderer:
+        model_config = ModelConfig(
+            model_id,
+            tokenizer_mode="mistral",
+            renderer_prefix_token_cache_tokens=max_tokens,
+        )
+        config = VllmConfig(
+            model_config=model_config, device_config=DeviceConfig("cpu")
+        )
+        return MistralRenderer(config, tokenizer)
+
+    encoded: list[str] = []
+    tokenizer = MistralTokenizer.from_pretrained(model_id)
+    encode = tokenizer.tokenizer.encode
+
+    def recording_encode(s: str, bos: bool, eos: bool) -> list[int]:
+        encoded.append(s)
+        return encode(s, bos=bos, eos=eos)
+
+    monkeypatch.setattr(tokenizer.tokenizer, "encode", recording_encode)
+    cached = renderer(tokenizer, max_tokens=4096)
+    plain = renderer(MistralTokenizer.from_pretrained(model_id), max_tokens=0)
+
+    messages: list[Any] = []
+    for turn in range(4):
+        question = f"turn {turn}: 🙂 \ud800 " + "def f(x):\n\treturn x\n" * 40
+        messages.append({"role": "user", "content": question})
+        prompts = [
+            r.render_messages(messages, ChatParams())[1].get("prompt_token_ids")
+            for r in (cached, plain)
+        ]
+        assert prompts[0] == prompts[1]
+        messages.append({"role": "assistant", "content": f"ok {turn}"})
+
+    long_texts = [text for text in encoded if len(text) > 256]
+    assert len(long_texts) == len(set(long_texts)) == 4
 
 
 @pytest.mark.asyncio
