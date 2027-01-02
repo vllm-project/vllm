@@ -314,6 +314,7 @@ class ChainRejectionSampler(RejectionSampler):
         expanded_idx_mapping: torch.Tensor,
         expanded_local_pos: torch.Tensor,
         seq_lens_upper_bound_np: np.ndarray,
+        in_place: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         processed_logits = self.sampler.apply_sampling_params(
             logits,
@@ -324,6 +325,7 @@ class ChainRejectionSampler(RejectionSampler):
             draft_sampled,
             expanded_local_pos,
             seq_lens_upper_bound_np,
+            in_place=in_place,
         )
         temperature = self.sampler.sampling_states.temperature.gpu
         restore_logits: Callable[[], None] | None = None
@@ -421,7 +423,9 @@ class ChainRejectionSampler(RejectionSampler):
             lo = int(cu_num_logits_np[start])
             hi = int(cu_num_logits_np[end])
             chunk_cu_num_logits_np = cu_num_logits_np[start : end + 1] - lo
-            chunk_cu_num_logits = input_batch.cu_num_logits[start : end + 1] - lo
+            chunk_cu_num_logits = input_batch.cu_num_logits[start : end + 1]
+            if lo:
+                chunk_cu_num_logits = chunk_cu_num_logits - lo
             # draft_logits uses persistent request-state indices, not batch rows.
             processed_logits, sampled, num_sampled = self._verify(
                 logits[lo:hi],
@@ -434,6 +438,8 @@ class ChainRejectionSampler(RejectionSampler):
                 input_batch.expanded_idx_mapping[lo:hi],
                 input_batch.expanded_local_pos[lo:hi],
                 input_batch.seq_lens_cpu_upper_bound.numpy()[start:end],
+                # Logprobs read the logits again.
+                in_place=logprobs_dims is None,
             )
             chunk_logprobs = self._get_logprobs_tensors(
                 sampled,
