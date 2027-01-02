@@ -156,6 +156,7 @@ def _inkling_rel_attention_kernel(
 
     q_start = tl.load(cu_seqlens_q + pid_b)
     q_len = tl.load(cu_seqlens_q + pid_b + 1) - q_start
+    q_start = q_start.to(tl.int64)
     q_block = pid_q * BLOCK_Q
     if q_block >= q_len:
         return
@@ -165,7 +166,7 @@ def _inkling_rel_attention_kernel(
     q_head_start = pid_kh * gqa_group_size
     bt_row = block_table_ptr + pid_b * stride_bt_b
 
-    o0 = q_block + tl.arange(0, BLOCK_Q)
+    o0 = (q_block + tl.arange(0, BLOCK_Q)).to(tl.int64)
     o1 = tl.arange(0, BLOCK_H)
     o2 = tl.arange(0, BLOCK_D)
     m_q = (

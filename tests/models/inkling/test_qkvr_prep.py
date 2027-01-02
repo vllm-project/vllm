@@ -393,3 +393,87 @@ def test_rel_projection_schedule_crossover(
 ):
     assert not qkvr_prep.use_rel_proj_throughput(last_latency_rows, rel_extent)
     assert qkvr_prep.use_rel_proj_throughput(first_throughput_rows, rel_extent)
+
+
+@pytest.mark.skipif(
+    _cap is None,
+    reason="Inkling QKVR prep kernels require CUDA or ROCm",
+)
+@pytest.mark.parametrize(
+    ("op", "tokens", "kv_heads"), [("rel", 32769, 8), ("q", 262145, 16)]
+)
+@torch.inference_mode()
+def test_qkvr_prep_offsets_past_int32(op, tokens, kv_heads):
+    """With 64 q heads per rank (DEP), rel_out store offsets pass 2**31 at 32,769
+    tokens (rel_extent 1024); _q_kernel's qkvr input passes it at 161,321 tokens
+    (local layer) and q_out at 262,145. The tail rows must match running them
+    alone."""
+    if torch.accelerator.get_memory_info()[0] < 12 * 1024**3:
+        pytest.skip("Requires at least 12 GiB of free device memory")
+    torch.manual_seed(0)
+    heads, head_dim, rel_extent = 64, 128, 1024
+    width = heads * head_dim + 2 * kv_heads * head_dim + heads * 16
+    qkvr = torch.randn((tokens, width), dtype=torch.bfloat16, device="cuda")
+    shape = (16, rel_extent) if op == "rel" else (head_dim,)
+    weight = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+
+    def run(x):
+        if op == "rel":
+            out = x.new_empty((x.shape[0], heads, rel_extent))
+            qkvr_prep.qkvr_rel_proj(
+                x,
+                weight,
+                out,
+                None,
+                num_q_heads=heads,
+                num_kv_heads=kv_heads,
+                head_dim=head_dim,
+                d_rel=16,
+            )
+        else:
+            out = x.new_empty((x.shape[0], heads * head_dim))
+            positions = torch.zeros(x.shape[0], dtype=torch.int64, device=x.device)
+            qkvr_prep._run_tiled_q(
+                x,
+                weight,
+                out,
+                positions,
+                eps=1e-6,
+                num_q_heads=heads,
+                head_dim=head_dim,
+                log_scaling=None,
+            )
+        return out
+
+    assert torch.equal(run(qkvr)[-128:], run(qkvr[-128:]))
+
+
+@pytest.mark.skipif(
+    _cap is None,
+    reason="Inkling sconv kernels require CUDA or ROCm",
+)
+@torch.inference_mode()
+def test_fused_sconv_offsets_past_int32():
+    """Row offset (tokens - 1) x 6144 passes 2**31 at 349,527 tokens. With every slot
+    padded the output is the residual alone, so it must equal the input."""
+    if torch.accelerator.get_memory_info()[0] < 12 * 1024**3:
+        pytest.skip("Requires at least 12 GiB of free device memory")
+    tokens, heads, ws = 349527, 8, 768
+    x = torch.randn((tokens, heads * ws), dtype=torch.bfloat16, device="cuda")
+    cache = torch.zeros((1, heads, 4, 2048), dtype=torch.bfloat16, device="cuda")
+    weight = torch.randn((heads * ws, 4), dtype=torch.bfloat16, device="cuda")
+    zeros = torch.zeros(tokens, dtype=torch.int32, device="cuda")
+    out = sconv.fused_sconv(
+        x,
+        weight,
+        cache,
+        zeros.long(),
+        torch.zeros((1, 1), dtype=torch.int32, device="cuda"),
+        zeros,
+        torch.full((tokens,), -1, dtype=torch.int64, device="cuda"),
+        zeros,
+        256,
+        ws,
+        4,
+    )
+    assert torch.equal(out, x)

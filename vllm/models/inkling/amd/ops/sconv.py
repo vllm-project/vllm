@@ -69,7 +69,7 @@ def _fused_sconv_kernel(
     # next_power_of_2(WS) lane waste.
     pid_t = tl.program_id(0)
     pid_c = tl.program_id(1)
-    toff = pid_t * BT + tl.arange(0, BT)  # [BT] token rows
+    toff = pid_t.to(tl.int64) * BT + tl.arange(0, BT)  # [BT] token rows
     coff = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)  # [BLOCK_C] flat channels
     C = H * WS
     t_mask = toff < T
