@@ -6,7 +6,7 @@ meta:
   provider: "GLM (Z-AI)"
   description: "GLM-5.4: a GLM-5 series MoE with a looped middle block (26 prelude, 28 looped twice, 24 coda layers), DSA sparse attention, a vision encoder and an MTP head; MXFP8 weights by default."
   date_added: 2026-12-22
-  date_updated: 2026-12-24
+  date_updated: 2026-12-29
   tasks:
     - multimodal
   related_recipes:
@@ -14,6 +14,7 @@ meta:
   default_hardware: gb300
   # Hopper has no native MXFP8 kernels; serve the block-FP8 checkpoint there.
   default_variant:
+    h20_3e: default
     hopper: fp8
     m890: mxfp4
     810e: int8
@@ -21,6 +22,7 @@ meta:
     gb300: verified
     gb200: verified
     h200: verified
+    h20_3e: verified
     mi350x: verified
     m890: supported
     810e: supported
@@ -125,6 +127,7 @@ variants:
       - gb200
       - b300
       - h200
+      - h20_3e
       - mi350x
       - mi355x
     # 780 GB of MXFP8 weights (1x32 blocks, UE8M0 scales) x 1.2.
@@ -297,6 +300,28 @@ strategy_overrides:
 # (no EP), a DEP decode the stock decode. Prefill instances are one tray each,
 # TP1 x PCP4 x DCP4 + EP, with SWA off on both sides.
 presets:
+  h20_3e_tp8:
+    label: "TP8, text only"
+    hardware: h20_3e
+    strategy: single_node_tp
+    variants: [default]
+    tp: 8
+    default: true
+    description: "8K context with Humming W8A16 kernels."
+    select:
+      features: { tool_calling: false, text_only: true }
+    args:
+      - "--revision"
+      - "e123c583d8cea643b7fec941d9b4b925a4ca4c2b"
+      - "--max-model-len"
+      - "8192"
+      - "--max-num-seqs"
+      - "64"
+      - "--max-num-batched-tokens"
+      - "8192"
+    env:
+      VLLM_ENGINE_READY_TIMEOUT_S: "3600"
+      OMP_NUM_THREADS: "8"
   mi350x_dep8: &amd_dep8
     label: "DEP8"
     hardware: mi350x
@@ -629,6 +654,25 @@ guide: |
   trade-off. Use FP8 KV for long contexts, many concurrent long requests, or
   latency-bound low-concurrency decode. Keep BF16 KV for prefill-heavy or
   high-throughput serving.
+
+  ## NVIDIA H20-3e
+
+  GSM8K 5-shot (1,319 questions): **96.13%** (`strict-match`) and
+  **95.98%** (`flexible-extract`).
+
+  ### Accuracy Benchmarking
+
+  ```bash
+  MODEL=zai-org/GLM-5.4
+  lm_eval --model local-completions \
+    --model_args model=$MODEL,base_url=http://127.0.0.1:8000/v1/completions,num_concurrent=64,max_retries=3,max_gen_toks=512,tokenized_requests=False \
+    --batch_size auto \
+    --tasks gsm8k \
+    --num_fewshot 5 \
+    --gen_kwargs temperature=0,do_sample=False \
+    --seed 42 \
+    --output_path gsm8k-results
+  ```
 
   ## Zhenwu PPUs
 
