@@ -307,6 +307,18 @@ class _BlockLoadLayout(NamedTuple):
     offsets: list[int]
     num_blocks: int
     num_bytes: int
+    size_array: np.ndarray
+    offset_array: np.ndarray
+
+
+class _LoadRows(NamedTuple):
+    """All keys share one row of sizes and offsets, since a KV cache group's
+    blocks have one layout. Only the pointers differ per key."""
+
+    keys: list[str]
+    pointers: np.ndarray
+    sizes: np.ndarray
+    offsets: np.ndarray
 
 
 def _coalesce_load_layout(
@@ -345,6 +357,17 @@ def _coalesce_load_layout(
     return out_bases, out_strides, out_sizes, out_offsets
 
 
+def _takes_range_arrays(client: _MoriClient) -> bool:
+    """Older MORI builds only take nested sequences, so they refuse a row of
+    sizes and offsets that all keys share."""
+    row = np.zeros(1, dtype=np.uint64)
+    try:
+        client.batch_get_ranges_into_ptr([], np.empty((0, 1), np.uint64), row, row)
+    except TypeError:
+        return False
+    return True
+
+
 _LoadArgs = tuple[list[str], list[list[int]], list[list[int]], list[list[int]]]
 _StoreArgs = tuple[
     list[str], list[int], list[list[int]], list[list[int]], list[list[int]]
@@ -381,6 +404,7 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
         self._timeout_s = timeout_s
         self._layout = layout
         self._load_layouts: dict[int, _BlockLoadLayout] = {}
+        self._load_by_rows = False
 
     def _create_executor(self, max_workers: int) -> Executor:
         return ThreadPoolExecutor(
@@ -479,7 +503,10 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
                     offsets,
                     min(counts),
                     num_bytes,
+                    np.asarray(sizes, dtype=np.uint64),
+                    np.asarray(offsets, dtype=np.uint64),
                 )
+        self._load_by_rows = _takes_range_arrays(self.client)
 
     def _bulk_load_args(
         self, plans: Sequence[BlockTransferPlan]
@@ -521,9 +548,40 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
             tuple(plan_bytes),
         )
 
+    def _bulk_load_rows(
+        self, plans: BlockLoadBatch
+    ) -> tuple[list[_LoadRows], tuple[int, ...]] | None:
+        try:
+            group_ids = np.fromiter(plans.group_ids, dtype=np.int64, count=len(plans))
+            block_ids = np.fromiter(plans.block_ids, dtype=np.int64, count=len(plans))
+        except (TypeError, ValueError):
+            return None
+        plan_bytes = np.empty(len(plans), dtype=np.int64)
+        rows: list[_LoadRows] = []
+        for group_id in np.unique(group_ids).tolist():
+            layout = self._load_layouts.get(group_id)
+            index = np.flatnonzero(group_ids == group_id)
+            ids = block_ids[index]
+            if layout is None or ids.min() < 0 or ids.max() >= layout.num_blocks:
+                return None
+            pointers = (
+                layout.bases[None, :]
+                + ids.astype(np.uint64)[:, None] * layout.strides[None, :]
+            )
+            keys = [plans.keys[i] for i in index.tolist()]
+            rows.append(
+                _LoadRows(keys, pointers, layout.size_array, layout.offset_array)
+            )
+            plan_bytes[index] = layout.num_bytes
+        return rows, tuple(plan_bytes.tolist())
+
     def load_blocks(
         self, plans: Sequence[BlockTransferPlan]
     ) -> TransferJobState | None:
+        if self._load_by_rows and isinstance(plans, BlockLoadBatch):
+            prepared_rows = self._bulk_load_rows(plans)
+            if prepared_rows is not None:
+                return self._submit_load(plans, *prepared_rows)
         prepared = self._bulk_load_args(plans)
         if prepared is None:
             return None
@@ -568,7 +626,7 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
     def _submit_load(
         self,
         plans: tuple[BlockTransferPlan, ...] | BlockLoadBatch,
-        range_args: _LoadArgs | None = None,
+        range_args: _LoadArgs | list[_LoadRows] | None = None,
         plan_bytes: tuple[int, ...] | None = None,
     ) -> TransferJobState:
         job = TransferJobState(plans, plan_bytes=plan_bytes)
@@ -578,26 +636,53 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
             self._futures[id(job)] = future
         return job
 
+    def _load_rows_sync(
+        self, job: TransferJobState, request_id: str | None, rows: list[_LoadRows]
+    ) -> TransferJobState:
+        completed: list[str] = []
+        failed: list[str] = []
+        started_at = time.monotonic()
+        for row in rows:
+            results = self.client.batch_get_ranges_into_ptr(
+                row.keys, row.pointers, row.sizes, row.offsets
+            )
+            for key, ok in zip(row.keys, results, strict=True):
+                (completed if ok else failed).append(key)
+        logger.debug(
+            "MORI UMBP array load returned request=%s plans=%d ranges=%d elapsed=%.3fs",
+            request_id,
+            len(completed) + len(failed),
+            sum(row.pointers.size for row in rows),
+            time.monotonic() - started_at,
+        )
+        if completed:
+            job.complete(completed)
+        if failed:
+            job.fail(failed, "MORI UMBP range load failed")
+        return job
+
     def _load_sync(
         self,
         job: TransferJobState,
         plans: tuple[BlockTransferPlan, ...] | BlockLoadBatch,
-        range_args: _LoadArgs | None = None,
+        range_args: _LoadArgs | list[_LoadRows] | None = None,
     ) -> TransferJobState:
         with self._job_lock:
             self._load_deadlines[id(job)] = time.monotonic() + self._timeout_s
         if not plans:
             job.complete()
             return job
-        if range_args is None:
-            keys, _, pointers, sizes, offsets = self._range_args(plans, for_store=False)
-        else:
-            keys, pointers, sizes, offsets = range_args
         request_id = (
             plans.request_id
             if isinstance(plans, BlockLoadBatch)
             else plans[0].request_id
         )
+        if isinstance(range_args, list):
+            return self._load_rows_sync(job, request_id, range_args)
+        if range_args is None:
+            keys, _, pointers, sizes, offsets = self._range_args(plans, for_store=False)
+        else:
+            keys, pointers, sizes, offsets = range_args
         started_at = time.monotonic()
         logger.debug(
             "MORI UMBP range load started request=%s plans=%d ranges=%d bytes=%d",

@@ -8,6 +8,7 @@ import threading
 from dataclasses import replace
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -106,14 +107,30 @@ def test_mori_range_arguments_preserve_sparse_offsets_and_empty_objects(for_stor
     )
 
 
+def _as_lists(keys, pointers, sizes, offsets, takes_arrays):
+    """The nested lists that MORI builds from arrays. Older MORI refuses arrays."""
+    if not isinstance(pointers, np.ndarray):
+        return pointers, sizes, offsets
+    if not takes_arrays:
+        raise TypeError("incompatible function arguments")
+    for array in (pointers, sizes, offsets):
+        assert array.dtype == np.uint64 and array.flags.c_contiguous
+    assert pointers.shape == (len(keys), *sizes.shape) == (len(keys), *offsets.shape)
+    rows = len(keys)
+    return pointers.tolist(), [sizes.tolist()] * rows, [offsets.tolist()] * rows
+
+
 @pytest.fixture
-def bulk_worker(monkeypatch, socket_dir):
+def bulk_worker(monkeypatch, socket_dir, request):
+    takes_arrays = getattr(request, "param", False)
     calls: list[
         tuple[list[str], list[int], list[list[int]], list[list[int]], list[list[int]]]
     ] = []
 
-    def get(keys, pointers, sizes, offsets):
-        calls.append((keys, [], pointers, sizes, offsets))
+    def get(keys, *ranges):
+        ranges = _as_lists(keys, *ranges, takes_arrays)
+        if keys:
+            calls.append((keys, [], *ranges))
         return [key != "missing" for key in keys]
 
     def put(keys, object_sizes, pointers, sizes, offsets):
@@ -159,10 +176,10 @@ def bulk_worker(monkeypatch, socket_dir):
     handle.close()
 
 
-@pytest.mark.parametrize("bulk", [True, False], ids=["bulk", "ranges"])
+@pytest.mark.parametrize("path", ["rows", "bulk", "ranges"])
 @pytest.mark.parametrize("layout", list(KVCacheLayout), ids=lambda x: x.name)
 def test_every_kv_cache_layout_restores_blocks_exactly(
-    monkeypatch, socket_dir, layout, bulk
+    monkeypatch, socket_dir, layout, path
 ):
     """Restoring a stored block equals copying each layer's block, whatever the
     layout interleaves with it (LHBNC and BHLNC split pages per head)."""
@@ -196,8 +213,12 @@ def test_every_kv_cache_layout_restores_blocks_exactly(
             objects[key] = bytes(value)
         return [True] * len(keys)
 
-    def get(keys, pointers, sizes, offsets):
-        for key, *ranges in zip(keys, pointers, sizes, offsets):
+    row_calls: list[list[str]] = []
+
+    def get(keys, *args):
+        if keys and isinstance(args[0], np.ndarray):
+            row_calls.append(keys)
+        for key, *ranges in zip(keys, *_as_lists(keys, *args, path == "rows")):
             for pointer, length, offset in zip(*ranges):
                 ctypes.memmove(pointer, objects[key][offset : offset + length], length)
         return [True] * len(keys)
@@ -240,26 +261,35 @@ def test_every_kv_cache_layout_restores_blocks_exactly(
 
         def transfer(store, block_id):
             plans = [BlockTransferPlan(f"g{g}", block_id, group_id=g) for g in (0, 1)]
-            if bulk:
-                job = (handle.store_blocks if store else handle.load_blocks)(plans)
-                assert job is not None
-            else:
+            if path == "ranges":
                 plans = [planner.materialize(plan) for plan in plans]
                 job = (handle.store if store else handle.load)(plans)
+            else:
+                if path == "rows" and not store:
+                    plans = BlockLoadBatch(["g0", "g1"], [block_id] * 2, [0, 1], "r")
+                job = (handle.store_blocks if store else handle.load_blocks)(plans)
+                assert job is not None
             assert handle.wait(job).status is TransferJobStatus.COMPLETED
 
         transfer(True, 1)
         transfer(False, 3)
         assert torch.equal(raw, expected)
+        assert row_calls == ([["g0"], ["g1"]] if path == "rows" else [])
     finally:
         handle.close()
 
 
-@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize(
+    ("bulk_worker", "batched"),
+    [(False, False), (False, True), (True, True)],
+    ids=["plans", "batch", "rows"],
+    indirect=["bulk_worker"],
+)
 def test_bulk_load_preserves_group_order_failures_and_new_buffers(
     bulk_worker, batched, monkeypatch
 ):
     worker, buffers, calls = bulk_worker
+    rows = worker.runtime._load_by_rows
     plans = [
         BlockTransferPlan("group1", 3, group_id=1, request_id="r"),
         BlockTransferPlan("missing", 4, group_id=0, request_id="r"),
@@ -292,13 +322,20 @@ def test_bulk_load_preserves_group_order_failures_and_new_buffers(
         job = worker.runtime.load_blocks(supplied)
         assert job is not None
         result = worker.runtime.wait(job)
-        assert calls[-1] == expected
+        if rows:
+            by_key = [
+                {k: v for c in found for k, *v in zip(c[0], *c[2:], strict=True)}
+                for found in (calls[-2:], [expected])
+            ]
+            assert by_key[0] == by_key[1]
+        else:
+            assert calls[-1] == expected
         assert result.plans is supplied if batched else result.plans == tuple(plans)
         assert result.failed_block_ids == {4}
         assert result.completed_keys == {"group0", "group1"}
         assert result.completed_bytes == 112
-    assert len(calls) == 2
-    assert calls[0][2] != calls[1][2]
+    assert len(calls) == (4 if rows else 2)
+    assert calls[0][2] != calls[len(calls) // 2][2]
 
 
 def test_bulk_store_matches_materialized_ranges(bulk_worker, monkeypatch):
