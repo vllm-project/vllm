@@ -31,6 +31,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
 from ..common.hyperconnection import GroupedGemmaRMSNorm
 from ..common.ops.ple import ple_conv, ple_gate
 from .ngram_embedding import Qwen4ExpNGramEmbedding
+from .ops.sequence_parallel import is_hc_sp_sharded
 
 
 class Qwen4ExpPLELayer(nn.Module, MambaBase):
@@ -388,10 +389,8 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         ngram_context: torch.Tensor,
     ) -> torch.Tensor:
         input_ids = input_ids.reshape(-1)
-        if (
-            not self.use_sequence_parallel
-            and input_ids.shape[0] != hidden_states.shape[0]
-        ):
+        sp_active = self.use_sequence_parallel and is_hc_sp_sharded()
+        if not sp_active and input_ids.shape[0] != hidden_states.shape[0]:
             raise ValueError(
                 "PLE expects input_ids and hidden_states to have the same "
                 f"token length, got {input_ids.shape[0]} and "
@@ -416,7 +415,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             self.norm_conv.weight,
             self.norm_key.variance_epsilon,
         )
-        if self.use_sequence_parallel:
+        if sp_active:
             # Only convolution needs full tokens. Add residuals on local shards.
             conv_input = sp_all_gather(conv_input)[: input_ids.shape[0]]
             # Metadata may omit padding tokens or all tokens during profiling.
