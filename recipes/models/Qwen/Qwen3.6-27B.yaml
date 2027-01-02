@@ -19,6 +19,7 @@ meta:
     arc_pro_b60: verified
     arc_pro_b70: verified
     mi300x: verified
+    l40s: verified
 
 model:
   model_id: "Qwen/Qwen3.6-27B"
@@ -128,6 +129,13 @@ variants:
       rtx_pro_6000:
         extra_env:
           VLLM_USE_DEEP_GEMM: "0"
+      # At 131072 tokens the L40S has 258 Mamba cache blocks, fewer than 512 sequences.
+      l40s:
+        extra_args:
+          - "--max-model-len"
+          - "131072"
+          - "--max-num-seqs"
+          - "256"
   nvfp4:
     model_id: "nvidia/Qwen3.6-27B-NVFP4"
     precision: nvfp4
