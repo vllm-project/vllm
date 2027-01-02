@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import ctypes
+from dataclasses import replace
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -19,13 +20,20 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping i
     certify_canonical_layer,
     derive_canonical_mappings,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+    OffloadingConnectorWorker,
+)
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheConfig,
+    KVCacheLayout,
     KVCacheSpec,
+    KVCacheTensor,
     KVQuantMode,
+    MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
 )
@@ -39,8 +47,9 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.rows import TensorRows
-from vllm.v1.kv_offload.cpu.worker import CopyPlanner
+from vllm.v1.kv_offload.cpu.worker import CopyPlanner, _build_copy_plan
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
+from vllm.v1.worker.utils import allocate_kv_cache
 
 NUM_BLOCKS = 3
 
@@ -151,6 +160,124 @@ def _triples(runs: tuple[CopyRun, ...]) -> list[tuple[int, int, int]]:
                 )
             )
     return out
+
+
+@pytest.mark.parametrize("form", CACHE_BUILDERS)
+@pytest.mark.parametrize("tp,total", [(1, 2), (4, 8), (4, 2)])
+def test_kernel_blocks_preserve_canonical_bytes(form, tp, total):
+    """Kernel splitting must preserve the manager page's portable byte format."""
+    spec = _full_spec(num_kv_heads=max(1, total // tp))
+    build = CACHE_BUILDERS[form]
+    full = build(spec)
+    full.copy_(torch.arange(full.numel()).reshape(full.shape).remainder(251))
+    kernel = build(replace(spec, block_size=2))
+    split = torch.empty_strided(
+        (NUM_BLOCKS * 2, *kernel.shape[1:]), kernel.stride(), dtype=kernel.dtype
+    )
+    for block in range(NUM_BLOCKS):
+        for part in range(2):
+            split[2 * block + part].copy_(full[block].narrow(1, 2 * part, 2))
+
+    def store(cache, mapping):
+        page = cache.as_strided((spec.page_size_bytes,), (1,))
+        canonical = torch.zeros(mapping.canonical_page_size_bytes, dtype=cache.dtype)
+        for src, dst, size in _triples(mapping.runs):
+            canonical[dst : dst + size] = page[src : src + size]
+        return canonical
+
+    mappings = []
+    for rank in range(tp):
+        ctx = _ctx(rank, tp=tp, total=total)
+        expected = _mapping(spec, full, ctx)
+        actual = _mapping(spec, split, ctx)
+        assert actual.parallelism_agnostic == expected.parallelism_agnostic
+        assert torch.equal(store(full, expected), store(split, actual))
+        mappings.append(actual)
+    _verify_tiling("attention", mappings)
+
+
+@pytest.mark.parametrize("layout_name", ["LBNHC", "LBHNC"])
+@pytest.mark.parametrize("tp", [1, 2])
+@pytest.mark.parametrize("ratio", [2, 4])
+def test_padded_kernel_pages_preserve_payload(layout_name, tp, ratio):
+    from tests.v1.attention.utils import dense_kv_cache_views
+
+    spec = _full_spec()
+    padded = replace(spec, page_size_padded=spec.page_size_bytes + 128)
+    raw = torch.full((NUM_BLOCKS * padded.page_size_bytes,), -73, dtype=spec.dtype)
+    (cache,) = dense_kv_cache_views(
+        raw,
+        padded,
+        NUM_BLOCKS,
+        1,
+        KVCacheLayout[layout_name],
+        kernel_block_size=spec.block_size // ratio,
+    )
+    full = CACHE_BUILDERS["packed_nhd" if layout_name == "LBNHC" else "packed_hnd"](
+        spec
+    )
+    full.copy_(torch.arange(full.numel()).reshape(full.shape).remainder(127))
+    for block in range(NUM_BLOCKS):
+        for part in range(ratio):
+            kernel_bs = spec.block_size // ratio
+            cache[ratio * block + part].copy_(
+                full[block].narrow(1, kernel_bs * part, kernel_bs)
+            )
+    payload = spec.page_size_bytes // ratio
+    stride = cache.stride(0) * cache.element_size()
+    assert stride > payload
+    mappings = []
+    for rank in range(tp):
+        ctx = _ctx(rank, tp=tp)
+        mapping = _mapping(padded, cache, ctx)
+        expected = _mapping(spec, full, ctx)
+        mappings.append(mapping)
+        ref = CanonicalKVCacheRef(0, spec.page_size_bytes, mapping)
+        store = _build_copy_plan(ref, True)
+        load = _build_copy_plan(ref, False)
+        restored = torch.full_like(raw, -91)
+        for block in range(NUM_BLOCKS):
+            canonical = torch.zeros(mapping.canonical_page_size_bytes, dtype=raw.dtype)
+            reference = torch.zeros_like(canonical)
+            for src, dst, size in _triples(expected.runs):
+                reference[dst : dst + size] = full.as_strided(
+                    (spec.page_size_bytes,), (1,), block * spec.page_size_bytes
+                )[src : src + size]
+            for src, dst, size in zip(*(a.tolist() for a in store[:3])):
+                canonical[dst : dst + size] = raw[
+                    block * padded.page_size_bytes + src : block
+                    * padded.page_size_bytes
+                    + src
+                    + size
+                ]
+            assert torch.equal(canonical, reference)
+            for src, dst, size in zip(*(a.tolist() for a in load[:3])):
+                restored[
+                    block * padded.page_size_bytes + dst : block
+                    * padded.page_size_bytes
+                    + dst
+                    + size
+                ] = canonical[src : src + size]
+        for page in range(NUM_BLOCKS * ratio):
+            assert torch.equal(
+                restored[page * stride : page * stride + payload],
+                raw[page * stride : page * stride + payload],
+            )
+            assert (
+                restored[page * stride + payload : (page + 1) * stride] == -91
+            ).all()
+            assert (raw[page * stride + payload : (page + 1) * stride] == -73).all()
+    _verify_tiling("padded_attention", mappings, (ratio, stride))
+
+
+def test_padded_opaque_tiling_rejects_crossing_padding():
+    pages = (2, 64)
+    mappings = [_opaque_fallback_mapping(96, 2, r, pages) for r in range(2)]
+    _verify_tiling("opaque", mappings, pages)
+    # Same byte count, but a contiguous copy includes 16 bytes of padding.
+    mappings[1] = _opaque_fallback_mapping(96, 2, 1)
+    with pytest.raises(AssertionError, match="local page"):
+        _verify_tiling("opaque", mappings, pages)
 
 
 # ---------------------------------------------------------------------------
@@ -766,9 +893,9 @@ def test_fail_closed_cases():
         )
         is None
     )
-    # Split kernel blocks cannot represent a single GQA page.
+    # A split-capable backend may still use a full manager block.
     kernel_split_spec = _full_spec(block_stride_alignment=MultipleOf(2))
-    assert _try_mapping(kernel_split_spec, nhd, _ctx(0, tp=4)) is None
+    assert _try_mapping(kernel_split_spec, nhd, _ctx(0, tp=4)) is not None
     unsplit_spec = _full_spec(block_stride_alignment=MultipleOf(8))
     assert _try_mapping(unsplit_spec, nhd, _ctx(0, tp=4)) is not None
     # Unrecognized physical layouts
@@ -870,6 +997,60 @@ def _kv_cache_config(groups):
     config.kv_cache_groups = groups
     config.num_blocks = NUM_BLOCKS
     return config
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+@pytest.mark.parametrize("layout", [KVCacheLayout.LBHNC, KVCacheLayout.LBNHC])
+def test_register_split_kernel_pages(layout, hybrid):
+    """One token and one local head give both layouts identical strides."""
+    spec = _full_spec(num_kv_heads=1, block_stride_alignment=MultipleOf(1))
+    page = spec.page_size_bytes
+    groups = [make_kv_cache_group(["attn"], spec)]
+    if hybrid:
+        groups.append(
+            make_kv_cache_group(
+                ["mamba"],
+                MambaSpec(
+                    block_size=4,
+                    shapes=((page,),),
+                    dtypes=(torch.int8,),
+                ),
+            )
+        )
+    config = KVCacheConfig(
+        num_blocks=NUM_BLOCKS,
+        kv_cache_groups=groups,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=page * NUM_BLOCKS,
+                layers=group.layer_names,
+                layer_stride=page * NUM_BLOCKS,
+                block_stride=page,
+            )
+            for group in groups
+        ],
+    )
+    caches = allocate_kv_cache(config, torch.device("cpu"), layout, [1])
+    vllm_config = _vllm_config(tp=2)
+    vllm_config.cache_config.kv_cache_layout = layout.name
+    offload = MagicMock()
+    offload.config.canonical_layout = True
+    offload.config.parallel.is_parallelism_agnostic = not hybrid
+    worker = OffloadingConnectorWorker(offload, vllm_config, config)
+    worker.register_kv_caches(caches)
+    refs = offload.get_worker.call_args.args[0].group_data_refs
+    mapping = refs[0][0].mapping
+    if hybrid:
+        assert mapping == refs[1][0].mapping == _opaque_fallback_mapping(page, 2, 0)
+    else:
+        assert mapping.parallelism_agnostic
+        row = page // spec.block_size
+        rows = [
+            (dst + i) // row
+            for _, dst, size in _triples(mapping.runs)
+            for i in range(0, size, row)
+        ]
+        assert rows == ([0, 1, 2, 3] if layout == KVCacheLayout.LBHNC else [0, 2, 4, 6])
 
 
 def test_derive_mixed_model_with_dcp():

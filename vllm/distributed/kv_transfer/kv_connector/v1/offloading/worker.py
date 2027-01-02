@@ -141,7 +141,12 @@ class OffloadingConnectorWorker:
         memory = kv_caches.memory
         selected_group_ids = get_offloading_group_ids(kv_cache_config)
         mappings = derive_canonical_mappings(
-            self.vllm_config, kv_cache_config, kv_caches
+            self.vllm_config,
+            kv_cache_config,
+            kv_caches,
+            allow_kernel_block_splitting=(
+                self.spec.config.parallel.is_parallelism_agnostic
+            ),
         )
 
         # layer_name -> each span of its page, as a (num_blocks, bytes) tensor
@@ -156,15 +161,23 @@ class OffloadingConnectorWorker:
                 if not isinstance(spec, (AttentionSpec, MambaSpec)):
                     raise NotImplementedError
                 unpadded = spec.unpadded_page_size_bytes
-                # A padded page split into kernel blocks spreads its padding
-                # over them, but offloading copies the payload from page start.
-                if split and spec.page_size_bytes > unpadded:
+                spans = memory.layer_spans[layer_name]
+                # Only canonical copies skip the padding between kernel pages.
+                if (
+                    split
+                    and spec.page_size_bytes > unpadded
+                    and (
+                        not self.spec.config.canonical_layout
+                        or not isinstance(spec, AttentionSpec)
+                        or len(spans) != 1
+                        or layer_name not in mappings
+                    )
+                ):
                     raise NotImplementedError(
                         "KV offloading does not support padded KV pages split "
                         f"into kernel blocks (layer {layer_name}). Use an "
                         "attention backend that takes the full block size."
                     )
-                spans = memory.layer_spans[layer_name]
                 tensors_per_block[layer_name] = tuple(
                     memory.span_view(span, kv_cache_config.pool_num_blocks(span.pool))
                     for span in spans

@@ -1814,9 +1814,9 @@ def test_canonical_dcp_certification_gates():
             [replace(attn_1h, state_content_bytes=512)], tp=2, dcp=dcp
         )
         assert not _certifies([replace(attn_1h, head_size_v=64)], tp=2, dcp=dcp)
-        assert not _certifies(
+        assert _certifies(
             [replace(attn_1h, block_stride_alignment=MultipleOf(4))], tp=2, dcp=dcp
-        )
+        ) == (dcp == 1)
         assert _certifies(
             [replace(attn_1h, block_stride_alignment=MultipleOf(16))], tp=2, dcp=dcp
         )

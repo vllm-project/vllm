@@ -36,6 +36,7 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
+    CopyRun,
     GPULoadStoreSpec,
     LoadStoreSpec,
     OffloadingManager,
@@ -807,10 +808,11 @@ def test_register_packed_kv_caches_skips_scratch_group():
     assert canonical.group_data_refs == [[CanonicalKVCacheRef(0, 2 * page)]]
 
 
-def test_register_split_padded_pages_raises():
-    """Offloading reads each page's payload from its start, which a padded page
-    split into kernel blocks does not keep: its padding sits after every
-    kernel block."""
+@pytest.mark.parametrize(
+    "canonical_layout,world_size", [(False, 1), (True, 1), (True, 2)]
+)
+def test_register_split_padded_pages(canonical_layout, world_size):
+    """Split padded pages require a canonical mapping that skips padding."""
     from vllm.v1.worker.utils import allocate_kv_cache
 
     unpadded = AttentionSpec(
@@ -844,9 +846,24 @@ def test_register_split_padded_pages_raises():
         KVCacheLayout.LBNHC,
         [BLOCK_SIZE],
     )
-    worker, _ = _make_worker(kv_cache_config)
-    with pytest.raises(NotImplementedError, match="split into kernel blocks"):
-        worker.register_kv_caches(kv_caches)
+    worker, offload_spec = _make_worker(
+        kv_cache_config, canonical_layout=canonical_layout
+    )
+    # With TP = PCP = 1, a second worker prevents mapping derivation.
+    worker.vllm_config.parallel_config.world_size = world_size
+    offload_spec.config.parallel.is_parallelism_agnostic = False
+    if not canonical_layout or world_size != 1:
+        with pytest.raises(NotImplementedError, match="split into kernel blocks"):
+            worker.register_kv_caches(kv_caches)
+        return
+    worker.register_kv_caches(kv_caches)
+    caches = offload_spec.get_worker.call_args[0][0]
+    mapping = caches.group_data_refs[0][0].mapping
+    assert mapping is not None and not mapping.parallelism_agnostic
+    payload = unpadded // 4
+    assert mapping.runs == (
+        CopyRun(0, 0, payload, 4, spec.page_size_bytes // 4, payload),
+    )
 
 
 def _assert_registers_whole_blocks(
@@ -1792,9 +1809,7 @@ def test_canonical_lbnhc_disjoint_groups_keep_consecutive_offsets(tmp_path):
 
 
 def test_register_packed_canonical_layout_boundaries():
-    """Multi-head BHLNC fails certification; non-MLA single-head BHLNC and
-    split non-MLA pages fall back to opaque storage; single-head BHLNC MLA and
-    kernel-block-split unpadded MLA certify portable."""
+    """BHLNC requires single-head MLA; split LBNHC supports attention and MLA."""
     layers = ["layer0", "layer1"]
     spec = AttentionSpec(block_size=4, num_kv_heads=2, head_size=16, dtype=torch.int8)
     mla = MLAAttentionSpec(block_size=4, num_kv_heads=1, head_size=64, dtype=torch.int8)
@@ -1822,11 +1837,7 @@ def test_register_packed_canonical_layout_boundaries():
     assert _validate_tiering_canonical(register(KVCacheLayout.BHLNC, mla, 1)) is True
 
     split_attn = register(KVCacheLayout.LBNHC, spec, 2, [2])
-    assert (
-        _validate_tiering_canonical(split_attn, is_parallelism_agnostic=False) is False
-    )
-    with pytest.raises(RuntimeError, match="parallelism-agnostic"):
-        _validate_tiering_canonical(split_attn, is_parallelism_agnostic=True)
+    assert _validate_tiering_canonical(split_attn) is True
 
     assert (
         _validate_tiering_canonical(register(KVCacheLayout.LBNHC, mla, 1, [2])) is True
