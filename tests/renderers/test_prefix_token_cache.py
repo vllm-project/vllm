@@ -3,6 +3,8 @@
 """The prefix token cache: ids equal to a whole encode, reuse across turns."""
 
 import asyncio
+import json
+import random
 
 import pytest
 from tokenizers import AddedToken, Tokenizer, models, normalizers, pre_tokenizers
@@ -195,6 +197,69 @@ CHAT_TEMPLATE = (
     "<|im_end|>{% endfor %}{% if add_generation_prompt %}"
     "<|im_start|>assistant\n<think>{% endif %}"
 )
+
+
+def _cuttable_tokenizer(patterns=ptc._CUTTABLE_PATTERNS[0], **overrides):
+    """A byte-level BPE whose ids of a letter run depend on where it is cut."""
+    merges = [("a", "b"), ("ab", "a"), ("b", "b"), ("(", "a"), ("Ġ", "a"), (".", "Ċ")]
+    chars = sorted(pre_tokenizers.ByteLevel.alphabet())
+    vocab = {c: i for i, c in enumerate([*chars, *("".join(m) for m in merges)])}
+    bpe = Tokenizer(models.BPE(vocab=vocab, merges=merges))
+    bpe.add_special_tokens([AddedToken(s, normalized=False) for s in SPECIALS])
+    split = {"type": "Split", "behavior": "Isolated", "invert": False}
+    byte_level = {"type": "ByteLevel", "add_prefix_space": False}
+    byte_level |= {"trim_offsets": True, "use_regex": False}
+    steps = [*({**split, "pattern": {"Regex": p}} for p in patterns), byte_level]
+    spec = json.loads(bpe.to_str()) | {"normalizer": {"type": "NFC"}}
+    spec["pre_tokenizer"] = {"type": "Sequence", "pretokenizers": steps}
+    backend = Tokenizer.from_str(json.dumps(spec | overrides))
+    return TokenizersBackend(tokenizer_object=backend)
+
+
+@pytest.mark.parametrize("patterns", ptc._CUTTABLE_PATTERNS)
+@pytest.mark.parametrize("max_chars", [1, 7])
+def test_cut_pieces_keep_ids(monkeypatch, patterns, max_chars):
+    monkeypatch.setattr(ptc, "MAX_PIECE_CHARS", max_chars)
+    monkeypatch.setattr(ptc, "VERIFY_FIRST", 0)  # it would hide a mismatch
+    tok = _cuttable_tokenizer(patterns)
+    cache = ptc.PrefixTokenCache.maybe_create(tok, CAP)
+    assert cache is not None and cache._cut_pieces
+    rng = random.Random(0)
+    alphabet = [*"aabb(. \n1_-'é你あ🙂\u0301", *SPECIALS]
+    for _ in range(300):
+        text = "".join(rng.choices(alphabet, k=60))
+        assert cache.encode(text) == tok.encode(text, add_special_tokens=False)
+
+
+def test_only_long_pieces_are_cut(monkeypatch):
+    monkeypatch.setattr(ptc, "MAX_PIECE_CHARS", 100)
+    cache = ptc.PrefixTokenCache.maybe_create(_cuttable_tokenizer(), CAP)
+    assert cache is not None
+    sizes = []
+    real = cache._backend.encode_batch_fast
+
+    def recording(pieces, **kw):
+        sizes.append([len(p) for p in pieces])
+        return real(pieces, **kw)
+
+    cache._backend.encode_batch_fast = recording
+    for text in ("ab " * 33, "ab " * 100, "a" * 300):
+        cache.encode(text)
+    # text with nowhere safe to cut stays whole
+    assert sizes == [[99], [101, 102, 97], [300]]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"pre_tokenizer": None},
+        {"pre_tokenizer": {"type": "Whitespace"}},
+        {"normalizer": {"type": "NFKC"}},
+    ],
+)
+def test_pieces_are_not_cut_with_other_tokenizers(overrides):
+    cache = ptc.PrefixTokenCache.maybe_create(_cuttable_tokenizer(**overrides), CAP)
+    assert cache is not None and not cache._cut_pieces
 
 
 def _conversations(n: int) -> list[list[ConversationMessage]]:

@@ -9,7 +9,9 @@ before it normalizes and pre-tokenizes the pieces between them, so the ids of a
 text equal the ids of its pieces cut right after any added token, concatenated.
 This cache keeps, for each recent long prompt, its ids and a rolling digest of the
 text at every such cut; a new prompt reuses the ids up to its deepest cut that a
-cached prompt shares and encodes only the rest, piece by piece.
+cached prompt shares and encodes only the rest, piece by piece. With a pre-tokenizer
+that allows it, a long piece (one long message) is cut further, so that it is also
+encoded in parallel.
 
 Measured on 600 InferenceX AgentX requests (MiniMax-M3.1, prompts p50 479K
 characters / 157K tokens): encode p50 152 -> 9 ms, p90 525 -> 103 ms, ids equal on
@@ -40,6 +42,47 @@ logger = init_logger(__name__)
 MIN_CHARS = 16384  # shorter prompts encode in a few ms
 VERIFY_FIRST = 8
 SUPERSEDE_FRACTION = 0.9  # see `encode`: a hit entry reused this much is dropped
+MAX_PIECE_CHARS = 16384  # longer pieces are cut where `_CUT_RE` allows
+
+# With the `Split` patterns below, a run of letters always ends its pre-token before
+# an ASCII character that is not a letter, and nothing looks behind, so cutting there
+# keeps the ids.
+_CUT_RE = re.compile(r"[A-Za-z](?=[\x00-@\[-`{-\x7f])")
+_CONTRACTIONS = "(?i:'s|'t|'re|'ve|'m|'ll|'d)"
+_SPACES = r"\s*[\r\n]+|\s+(?!\S)|\s+"
+_CUTTABLE_PATTERNS = (
+    # Qwen2, Qwen3
+    [
+        (
+            rf"{_CONTRACTIONS}|[^\r\n\p{{L}}\p{{N}}]?\p{{L}}+|\p{{N}}"
+            rf"| ?[^\s\p{{L}}\p{{N}}]+[\r\n]*|{_SPACES}"
+        )
+    ],
+    # Qwen3.5 and later
+    [
+        (
+            rf"{_CONTRACTIONS}|[^\r\n\p{{L}}\p{{N}}]?[\p{{L}}\p{{M}}]+|\p{{N}}"
+            rf"| ?[^\s\p{{L}}\p{{M}}\p{{N}}]+[\r\n]*|{_SPACES}"
+        )
+    ],
+    # GLM, Llama 3
+    [
+        (
+            rf"{_CONTRACTIONS}|[^\r\n\p{{L}}\p{{N}}]?\p{{L}}+|\p{{N}}{{1,3}}"
+            rf"| ?[^\s\p{{L}}\p{{N}}]+[\r\n]*|{_SPACES}"
+        )
+    ],
+    # DeepSeek-V3 and later
+    [
+        r"\p{N}{1,3}",
+        "[一-龥\u3040-ゟ゠-ヿ]+",
+        (
+            r"""[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+"""
+            "|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*"
+            "|\\s*[\r\n]+|\\s+(?!\\S)|\\s+"
+        ),
+    ],
+)
 
 
 def _is_identity(normalizer: dict | None) -> bool:
@@ -63,6 +106,37 @@ def _prepends_to_first_split(pre_tokenizer: dict | None) -> bool:
     )
 
 
+def _can_cut_pieces(spec: dict) -> bool:
+    """Whether cutting a text at `_CUT_RE` keeps its ids under this tokenizer.json."""
+    steps = (spec.get("pre_tokenizer") or {}).get("pretokenizers") or [{}]
+    *splits, last = steps
+    return (
+        # NFC never composes across two ASCII characters.
+        (_is_identity(spec["normalizer"]) or spec["normalizer"] == {"type": "NFC"})
+        and spec["model"]["type"] == "BPE"
+        and not spec["model"].get("dropout")
+        and [s.get("pattern") for s in splits]
+        in [[{"Regex": p} for p in patterns] for patterns in _CUTTABLE_PATTERNS]
+        and all(s["behavior"] == "Isolated" and not s["invert"] for s in splits)
+        and last["type"] == "ByteLevel"
+        and not last["add_prefix_space"]
+        and not last["use_regex"]
+    )
+
+
+def _piece_ends(text: str, start: int, end: int) -> list[int]:
+    """Where to cut `text[start:end]` so that no piece is much longer than
+    `MAX_PIECE_CHARS`; a stretch with no safe place to cut stays whole."""
+    ends = []
+    while end - start > MAX_PIECE_CHARS:
+        m = _CUT_RE.search(text, start + MAX_PIECE_CHARS - 1, end)
+        if m is None:
+            break
+        start = m.end()
+        ends.append(start)
+    return ends
+
+
 def _may_overlap(contents: list[str]) -> bool:
     """Whether two different added tokens can overlap in a text: one inside
     the other, or a proper suffix of one a proper prefix of the other."""
@@ -83,8 +157,15 @@ def _may_overlap(contents: list[str]) -> bool:
 
 
 class PrefixTokenCache:
-    def __init__(self, backend, pattern: re.Pattern, max_tokens: int) -> None:
+    def __init__(
+        self,
+        backend,
+        pattern: re.Pattern,
+        max_tokens: int,
+        cut_pieces: bool = False,
+    ) -> None:
         self._backend = backend  # a private tokenizers.Tokenizer, no truncation
+        self._cut_pieces = cut_pieces
         self._pattern = pattern
         self._max_tokens = max_tokens  # cached ids, 4 bytes each
         self._lock = threading.Lock()
@@ -138,14 +219,15 @@ class PrefixTokenCache:
             len(contents),
             max_tokens,
         )
-        return cls(own, pattern, max_tokens)
+        return cls(own, pattern, max_tokens, _can_cut_pieces(spec_dict))
 
     def applies(self, text: str) -> bool:
         return self.enabled and len(text) >= MIN_CHARS
 
     def encode(self, text: str) -> list[int]:
         """The ids of `text` encoded without special tokens."""
-        cuts = [m.end() for m in self._pattern.finditer(text)]
+        spans = [m.span() for m in self._pattern.finditer(text)]
+        cuts = [end for _, end in spans]
         h = hashlib.blake2b(digest_size=16)
         digests, prev = [], 0
         for c in cuts:
@@ -166,7 +248,12 @@ class PrefixTokenCache:
         ids = head if head is not None else array.array("i")
         start = cuts[best] if best >= 0 else 0
         pieces, ends, p = [], [], start
-        for c in cuts[best + 1 :] + [len(text)]:
+        for token, c in spans[best + 1 :] + [(len(text), len(text))]:
+            # Never cut inside the added token that ends the piece.
+            for end in _piece_ends(text, p, token) if self._cut_pieces else ():
+                pieces.append(text[p:end])
+                ends.append(end)
+                p = end
             if c > p:
                 pieces.append(text[p:c])
                 ends.append(c)
