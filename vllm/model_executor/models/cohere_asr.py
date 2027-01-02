@@ -2007,6 +2007,7 @@ class PackedFrames:
 _ROPE_MHA_BACKENDS = (
     AttentionBackendEnum.FLASH_ATTN,
     AttentionBackendEnum.ROCM_AITER_FA,
+    AttentionBackendEnum.ROCM_RDNA_ATTN,
     AttentionBackendEnum.TRITON_ATTN,
     AttentionBackendEnum.TORCH_SDPA,
 )
