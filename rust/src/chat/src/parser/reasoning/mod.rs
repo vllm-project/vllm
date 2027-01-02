@@ -111,7 +111,15 @@ pub(crate) fn register_builtin(registry: &mut ReasoningParserRegistry) {
         .auto_by_model_id("mm-m2", names::MINIMAX_M2)
         .auto_by_model_id("cohere", names::COHERE_CMD)
         .auto_by_model_id("command", names::COHERE_CMD)
-        .auto_by_model_id("nemotron", names::NEMOTRON_V3);
+        // Earlier Nemotron generations (Nano v2, Nemotron-H, Llama-Nemotron) have
+        // no `<think>` token, so `nemotron` alone must not select this parser.
+        // `nemotron-3` would match sizes, as in `OpenReasoning-Nemotron-32B`.
+        .auto_by_model_id("nemotron-3-", names::NEMOTRON_V3)
+        .auto_by_model_id("nemotron-3.5-", names::NEMOTRON_V3)
+        .auto_by_model_id("nemotron-cascade", names::NEMOTRON_V3)
+        .auto_by_model_id("nemotron-labs-3", names::NEMOTRON_V3)
+        .auto_by_model_id("nemotron-labs-cascade", names::NEMOTRON_V3)
+        .auto_by_model_id("nemotron-labs-dory", names::NEMOTRON_V3);
 }
 
 impl ReasoningParserRegistry {

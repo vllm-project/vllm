@@ -116,6 +116,12 @@ fn factory_routes_nemotron_v3_only_for_nemotron_models() {
         "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16",
         "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16",
         "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16",
+        "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
+        "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16",
+        "nvidia/Nemotron-Cascade-2-30B-A3B",
+        "nvidia/Nemotron-Labs-Cascade-3-30B-A3B",
+        "nvidia/NVIDIA-Nemotron-Labs-3-Puzzle-75B-A9B-BF16",
+        "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16",
     ] {
         assert_eq!(
             factory.resolve_auto(None, model),
@@ -123,9 +129,19 @@ fn factory_routes_nemotron_v3_only_for_nemotron_models() {
             "{model}"
         );
     }
-    // An automatic match that cannot build refuses startup, so `nano` alone
-    // must not select a parser for unrelated models.
-    assert_eq!(factory.resolve_auto(None, "nanonets/Nanonets-OCR-s"), None);
+    // An automatic match that cannot build refuses startup, so neither `nano`
+    // nor `nemotron` alone may select a parser: these have no `<think>` token.
+    for model in [
+        "nanonets/Nanonets-OCR-s",
+        "nvidia/NVIDIA-Nemotron-Nano-9B-v2",
+        "nvidia/NVIDIA-Nemotron-Nano-12B-v2-VL-BF16",
+        "nvidia/Nemotron-H-8B-Reasoning-128K",
+        "nvidia/Nemotron-Mini-4B-Instruct",
+        "nvidia/Llama-3_3-Nemotron-Super-49B-v1_5",
+        "nvidia/OpenReasoning-Nemotron-32B",
+    ] {
+        assert_eq!(factory.resolve_auto(None, model), None, "{model}");
+    }
 }
 
 #[test]
