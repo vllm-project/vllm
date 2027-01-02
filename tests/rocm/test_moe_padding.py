@@ -753,3 +753,29 @@ def test_triton_moe_padding_survives_direct_reload(
         f"graph replay after a direct reload diverged from the reference "
         f"(cosine similarity {cos_sim:.4f})"
     )
+
+
+def test_triton_moe_direct_reload_keeps_allocator_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    default_vllm_config,
+    workspace_init,
+) -> None:
+    """Post-load processing on a direct reload runs once per layer: emptying the
+    allocator cache there frees every layer's temporaries to the driver, and the
+    KV cache's wake-up right after the reload then waits for that memory."""
+    assert default_vllm_config is not None
+    assert workspace_init is None
+    _set_padding_env_with_triton(monkeypatch, True)
+
+    with torch.device(DEVICE):
+        layer = _make_routed_experts(HIDDEN_SIZE, INTERMEDIATE_SIZE)
+        layer.load_weights(_expert_weight_iterator(1, HIDDEN_SIZE, INTERMEDIATE_SIZE))
+        record_checkpoint_layout(layer)
+        layer.quant_method.process_weights_after_loading(layer)
+        begin_direct_reload(layer)
+        torch.empty(2**26, dtype=torch.uint8)  # freed at once: a cached segment
+        reserved = torch.accelerator.memory_reserved()
+        layer.quant_method.process_weights_after_loading(layer)
+
+    _assert_weight_row_strides(layer, padding=True)
+    assert torch.accelerator.memory_reserved() >= reserved

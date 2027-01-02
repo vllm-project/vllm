@@ -56,8 +56,8 @@ def _repad_in_own_storage(weight: torch.Tensor, num_pad: int) -> torch.Tensor:
     padded = F.pad(weight, (0, num_pad), "constant", 0)[..., :-num_pad]
     view = storage_view(storage, 0, tuple(padded.shape), padded.stride(), weight.dtype)
     view.copy_(padded)
-    del padded
-    torch.accelerator.empty_cache()
+    # No `empty_cache()`: the next layer reuses the temporary, and memory freed
+    # to the driver here delays the KV cache's wake-up after the reload.
     return view
 
 
