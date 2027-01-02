@@ -10,10 +10,12 @@ import torch
 from vllm import LLM, SamplingParams
 from vllm.config import CompilationConfig, CompilationMode, KVTransferConfig
 from vllm.distributed import cleanup_dist_env_and_memory
-from vllm.model_executor.models.gemma4 import Gemma4SelfDecoderLayers
+from vllm.model_executor.models.gemma4 import Gemma4Model, Gemma4SelfDecoderLayers
 from vllm.platforms import current_platform
 
+from ....models.utils import check_logprobs_close
 from ....utils import check_answers, fork_new_process_for_each_test, prep_prompts
+from ..spec_decode.utils import compute_acceptance_len
 
 # global seed
 SEED = 42
@@ -289,3 +291,70 @@ def test_gemma4_split_layer_restores_external_prefix(
     assert resident.num_cached_tokens == restored.num_cached_tokens == 32
     assert resident.outputs[0].logprobs is not None
     assert resident.outputs[0].logprobs == restored.outputs[0].logprobs
+
+
+@use_fork_for_test
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA-only NVFP4 draft")
+def test_bolt_dflash_kv_sharing_fast_prefill(
+    monkeypatch: pytest.MonkeyPatch, vllm_runner
+):
+    """Keep full prompt features through DFlash's last tap, then skip rows."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    model = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16"
+    # The shorter prompt starts decoding while the longer one is still prefilling.
+    prompts = ["one two three " * 12, "red green blue " * 64]
+
+    def run(fast_prefill: bool):
+        first_prefill: list[torch.Tensor] = []
+        final_rows: list[int] = []
+
+        def save_features(module, args, output):
+            if not first_prefill:
+                _, aux = output
+                first_prefill.extend(h.clone() for h in aux)
+
+        def observe(target: torch.nn.Module) -> None:
+            target.register_forward_hook(save_features)
+            decoder = next(m for m in target.modules() if isinstance(m, Gemma4Model))
+            decoder.layers[-1].register_forward_pre_hook(
+                lambda _, args: final_rows.append(args[0].shape[0])
+            )
+
+        with vllm_runner(
+            model,
+            language_model_only=True,
+            enforce_eager=True,
+            disable_log_stats=False,
+            enable_chunked_prefill=True,
+            max_model_len=1024,
+            max_num_batched_tokens=128,
+            max_num_seqs=len(prompts),
+            attention_backend="TRITON_ATTN",
+            kv_sharing_fast_prefill=fast_prefill,
+            speculative_config={
+                "method": "dflash",
+                "model": f"{model}-DFlash-NVFP4",
+                "num_speculative_tokens": 7,
+                "attention_backend": "FLASH_ATTN",
+            },
+        ) as runner:
+            runner.llm.apply_model(observe)
+            outputs = runner.generate_greedy_logprobs(
+                prompts, max_tokens=32, num_logprobs=5
+            )
+            assert compute_acceptance_len(runner.llm.get_metrics()) > 1
+            return outputs, [h.cpu() for h in first_prefill], final_rows[0]
+
+    reference, features, full_rows = run(False)
+    actual, fast_features, reduced_rows = run(True)
+    assert 0 < reduced_rows < full_rows
+    assert len(features) == len(fast_features) == 5
+    for expected, observed in zip(features, fast_features, strict=True):
+        assert expected.shape[0] == full_rows
+        torch.testing.assert_close(observed, expected, rtol=0, atol=0)
+    check_logprobs_close(
+        outputs_0_lst=reference,
+        outputs_1_lst=actual,
+        name_0="DFlash",
+        name_1="DFlash with KV-sharing fast prefill",
+    )
