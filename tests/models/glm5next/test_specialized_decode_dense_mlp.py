@@ -103,3 +103,58 @@ def test_dense_mlp_fp32_scales(tokens):
     out, args = _run(tokens, ue8m0=False)
     ref = _reference(*args)
     torch.testing.assert_close(out.double(), ref, atol=5e-3 * ref.abs().max(), rtol=0)
+
+
+def test_dense_mlp_slice_reduction():
+    """Catch duplicated gate/up slices and errors hidden by the peak output."""
+    from vllm.models.glm5next.nvidia.specialized_decode.dense_mlp import DenseMlp
+
+    # One unit product per 128 columns. Each 512-column slice sums four
+    # powers of two in units of 1/256, giving (1, 3, ..., 15)/64 in total.
+    powers = torch.tensor(
+        [
+            [0, 0, 0, 0],
+            [1, 1, 2, 2],
+            [1, 1, 3, 3],
+            [1, 1, 3, 4],
+            [1, 1, 4, 4],
+            [1, 1, 3, 5],
+            [1, 1, 4, 5],
+            [2, 3, 4, 5],
+        ],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    e13 = (127 - 8 + powers.flatten()).repeat(2 * INTER // 128, 1)
+    e2 = torch.full(
+        (HIDDEN // 128, INTER // 128), 127, device="cuda", dtype=torch.int32
+    )
+    x = torch.zeros(8, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    w13 = x.new_zeros((2 * INTER, HIDDEN))
+    w2 = x.new_zeros((HIDDEN, INTER))
+    slot = torch.arange(8, device=x.device)
+    cols = slot[:, None] + 128 * torch.arange(HIDDEN // 128, device=x.device)
+    x[slot[:, None], cols] = 1
+    for offset in (0, INTER):
+        w13[offset + 128 * slot[:, None], cols] = 1
+
+    # gate = up = 1. BF16 SiLU(1) is 187/256. Scale its second copy by
+    # 2^-10 so even doubling it stays below 0.005 times the larger value.
+    expected = torch.zeros_like(x)
+    for side in (0, 1):
+        row = 2 * slot + side
+        w2[128 * row, 128 * slot] = 1
+        e2[row, slot] = 127 - 10 * side
+        expected[slot, 128 * row] = (187 / 256) * 2.0 ** (-10 * side)
+
+    dense = DenseMlp(
+        w13.to(torch.float8_e4m3fn),
+        _packed(e13, 2 * INTER),
+        w2.to(torch.float8_e4m3fn),
+        _packed(e2, HIDDEN),
+        LIMIT,
+        False,
+    )
+    for tokens in (1, 8):
+        assert dense.supports(tokens)
+        torch.testing.assert_close(dense(x[:tokens]), expected[:tokens], atol=0, rtol=0)
