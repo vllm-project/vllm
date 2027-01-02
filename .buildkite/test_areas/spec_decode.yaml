@@ -18,6 +18,7 @@ steps:
     - vllm/models/hy_v4/nvidia/dfly_speculator.py
     - vllm/models/hy_v4/common/
     - vllm/models/hy_v4_flash/
+    - vllm/models/muse_spark/nvidia/dspark.py
     - vllm/models/qwen4_exp/
     - vllm/platforms/
     - vllm/sampling_params.py
@@ -45,6 +46,7 @@ steps:
       - vllm/models/hy_v4/amd/attention.py
       - vllm/models/hy_v4/amd/dfly.py
       - vllm/models/hy_v4/amd/dfly_speculator.py
+      - vllm/models/muse_spark/amd/dspark.py
       commands:
       - export VLLM_WORKER_MULTIPROC_METHOD=spawn
       - pytest -v -s -m 'not slow_test' tests/v1/spec_decode
