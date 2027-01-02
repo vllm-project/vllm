@@ -8,6 +8,7 @@ See also `tests/kernels/moe/test_ocp_mx_moe.py`.
 """
 
 import importlib.metadata
+import re
 from dataclasses import dataclass, replace
 from importlib.util import find_spec
 from types import SimpleNamespace
@@ -3010,6 +3011,79 @@ class TestQuarkInt4Format:
         assert not should_ignore_layer(
             "language_model.model.layers.0.mlp.gate", ignore=exclude_layers
         )
+
+    def test_quark_apply_mapper_matches_trailing_dot_rules(self):
+        """Module-path entries match weight-oriented trailing-dot mapper rules."""
+        quant_config = QuarkConfig.from_config(
+            {
+                **_quark_int4_config(),
+                "exclude": [
+                    "lm_head",
+                    "model.visual",
+                    "model.language_model",
+                    "model.layers.45.self_attn",
+                    "model.visual.blocks.0.attn.proj",
+                    "model.language_model.layers.0.legacy_attn",
+                    "model.layers.0.legacy_attn",
+                    "model.audio_tower.blocks.0.proj",
+                    "re:^lm_head$",
+                    "model.language_model.layers.0.self_attn.q_proj",
+                ],
+                "layer_quant_config": {
+                    "lm_head": {"weight": {"dtype": "float16"}},
+                    "model.layers.45.self_attn": {"weight": {"dtype": "float16"}},
+                },
+            }
+        )
+        quant_config.input_rotation_sizes = {"lm_head": 128}
+        mapper = WeightsMapper(
+            orig_to_new_prefix={
+                "lm_head.": "language_model.lm_head.",
+                "model.language_model.": "language_model.model.",
+                "model.visual.": "visual.",
+                "model.audio_tower.": None,
+            },
+            orig_to_new_substr={".attn.proj.": ".attn.o_proj."},
+            orig_to_new_regex={
+                re.compile(r"^model\.layers\.(\d+)\.self_attn\."): (
+                    r"language_model.model.layers.\1.self_attn."
+                )
+            },
+            orig_to_new_suffix={".legacy_attn": ".attention"},
+        )
+
+        quant_config.apply_vllm_mapper(mapper)
+
+        assert quant_config.quant_config["exclude"] == [
+            "language_model.lm_head",
+            "visual",
+            "language_model.model",
+            "language_model.model.layers.45.self_attn",
+            "visual.blocks.0.attn.o_proj",
+            "language_model.model.layers.0.attention",
+            "model.layers.0.attention",
+            "re:^lm_head$",
+            "language_model.model.layers.0.self_attn.q_proj",
+        ]
+        assert set(quant_config.quant_config["layer_quant_config"]) == {
+            "language_model.lm_head",
+            "language_model.model.layers.45.self_attn",
+        }
+        assert quant_config.input_rotation_sizes == {"language_model.lm_head": 128}
+
+    def test_quark_exclude_trailing_dot_prefix_keeps_layer_unquantized(self):
+        fp8_spec = {"dtype": "fp8_e4m3", "qscheme": "per_tensor", "is_dynamic": False}
+        quant_config = _make_qtensor_config(fp8_spec, fp8_spec, exclude=["lm_head"])
+        quant_config.apply_vllm_mapper(
+            WeightsMapper(orig_to_new_prefix={"lm_head.": "language_model.lm_head."})
+        )
+
+        assert quant_config.get_quant_method_target(
+            "language_model.lm_head", LinearBase
+        ) == (None, None, UnquantizedLinearMethod)
+        assert quant_config.get_quant_method_target(
+            "language_model.model.layers.0.mlp.gate", LinearBase
+        ) == (kFp8StaticTensorSym, kFp8StaticTensorSym, QuarkLinearMethod)
 
 
 @pytest.mark.parametrize("symmetric", [False, True])
