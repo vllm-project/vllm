@@ -331,7 +331,8 @@ vllm bench serve \
 
 ##### Interactive Timeline
 
-The generated timeline is an interactive visualization in the form of an HTML file that can be rendered in most browsers. To customize the ITL color thresholds, one can use `--timeline-itl-thresholds` flag (default: 25ms, 50ms)
+The generated timeline is an interactive visualization in the form of an HTML file that can be rendered in most browsers. To customize the ITL color thresholds, one can use `--timeline-itl-thresholds` flag (default: 25ms, 50ms).
+For example, `--timeline-itl-thresholds 2.6,3.4` labels the orange interval `2.6ms ≤ ITL < 3.4ms`.
 
 Example output:
 
