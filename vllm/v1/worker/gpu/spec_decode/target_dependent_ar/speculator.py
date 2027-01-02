@@ -41,6 +41,9 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         self.inputs_embeds: torch.Tensor | None = None
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+        if self.replicated_pcp_draft:
+            # Replicated drafts under PCP run eagerly in Phase 1.
+            cudagraph_mode = CUDAGraphMode.NONE
         prefill_mode = cudagraph_mode
         if self.vllm_config.parallel_config.prefill_context_parallel_size > 1:
             # A FULL graph would hold the unpartitioned batch.
@@ -203,7 +206,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             max_query_len,
             input_batch.decode_graph_eligible,
         )
-        if self.pcp_manager is not None:
+        partitioned_pcp = self.pcp_manager is not None and not self.replicated_pcp_draft
+        if partitioned_pcp:
             self.pcp_manager.prepare_draft_prefill(
                 input_batch, self.input_buffers.input_ids[:num_tokens_padded]
             )
@@ -229,10 +233,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             dp_sync_state=dp_sync_state,
             parallel_config=self.vllm_config.parallel_config,
         )
-        if (
-            self.pcp_manager is not None
-            and prefill_batch_desc.num_tokens != num_tokens_padded
-        ):
+        if partitioned_pcp and prefill_batch_desc.num_tokens != num_tokens_padded:
             # The gathered slot mappings have the target's padded size per PCP
             # rank, and no PIECEWISE graph has that size.
             prefill_batch_desc = replace(
@@ -250,6 +251,25 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         self._prepare_eplb_forward(num_tokens)
 
         if not skip_attn_for_dummy_run:
+            if self.pcp_manager is not None and self.replicated_pcp_draft:
+                if dummy_run:
+                    self.block_tables.get_dummy_block_tables(
+                        input_batch.num_reqs_after_padding
+                    )
+                    self.block_tables.get_dummy_slot_mappings(
+                        input_batch.num_tokens_after_padding
+                    )
+                else:
+                    self.block_tables.gather_block_tables(
+                        input_batch.idx_mapping,
+                        num_reqs_padded=input_batch.num_reqs_after_padding,
+                    )
+                    self.block_tables.compute_slot_mappings(
+                        input_batch.idx_mapping,
+                        input_batch.query_start_loc,
+                        input_batch.positions,
+                        num_tokens_padded=input_batch.num_tokens_after_padding,
+                    )
             attn_metadata, slot_mappings = self._build_drafter_attn_metadata(
                 input_batch,
                 attn_metadata,
@@ -285,7 +305,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 self.draft_tokens[:num_reqs].fill_(-1)
             return self.draft_tokens[:num_reqs]
 
-        if self.pcp_manager is not None and not skip_attn_for_dummy_run:
+        if partitioned_pcp and not skip_attn_for_dummy_run:
             # The later steps are replicated and read the global block tables. The
             # target ran on its rank-local ones, so these still hold an older step,
             # maybe with blocks that are no longer mapped.
@@ -321,7 +341,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         input_buffers: InputBatch | InputBuffers = self.input_buffers
         is_padding = None
-        if self.pcp_manager is not None:
+        if self.pcp_manager is not None and not self.replicated_pcp_draft:
             input_buffers, is_padding = self.pcp_manager.get_draft_input_buffers(
                 # Graph replay reads the capture's buffers. Only the draft prefill
                 # is PIECEWISE, and its inputs are partitioned.
@@ -408,7 +428,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             cudagraph_runtime_mode=cudagraph_runtime_mode,
             mm_inputs=mm_inputs,
         )
-        if self.pcp_manager is not None:
+        if self.pcp_manager is not None and not self.replicated_pcp_draft:
             last_hidden_states, hidden_states = self.pcp_manager.restore_draft_prefill(
                 last_hidden_states, hidden_states
             )
