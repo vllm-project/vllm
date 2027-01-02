@@ -18,10 +18,12 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
     tensor_model_parallel_reduce_scatter,
 )
+from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
@@ -180,6 +182,28 @@ class TokenShard:
 
     def gather(self, x: torch.Tensor) -> torch.Tensor:
         return tensor_model_parallel_all_gather(x.contiguous(), 0)[: self.num_tokens]
+
+    def gather_ranges(
+        self, x: torch.Tensor, ranges: list[tuple[int, int]]
+    ) -> torch.Tensor:
+        """`gather` whose rows outside the ascending `ranges` may be undefined."""
+        num_rows = sum(end - start for start, end in ranges)
+        # Of p ranks, each moves 2 (p - 1) / p of the rows in an all-reduce and
+        # (p - 1) / p in an all-gather. The all-reduce takes any split of the
+        # ranges over the ranks without padding.
+        if 2 * num_rows > self.num_tokens:
+            return self.gather(x)
+        out = x.new_empty((self.num_tokens, *x.shape[1:]))
+        for start, end in ranges:
+            # One rank owns each row, so its sum with zeros is exact. Reduced in
+            # place on the process group: the TP group's all_reduce may quantize,
+            # and its copy would exceed the memory the gather was profiled with.
+            rows = out[start:end].zero_()
+            lo, hi = max(start, self.start), min(end, self.start + self.rows)
+            if lo < hi:
+                out[lo:hi] = x[lo - self.start : hi - self.start]
+            torch.distributed.all_reduce(rows, group=get_tp_group().device_group)
+        return out
 
     def reduce_scatter(self, x: torch.Tensor) -> torch.Tensor:
         pad = self.rows * self.world - x.shape[0]
@@ -1473,6 +1497,19 @@ class MuseSparkModel(LlamaModel):
         hidden_states = self.embed_tokens(input_ids)
         return self.tok_embeddings_norm(hidden_states, out_dtype=self.residual_dtype)
 
+    def _gather_aux_hidden_states(
+        self, states: list[torch.Tensor], shard: TokenShard
+    ) -> list[torch.Tensor]:
+        """Gather a token-sharded step's aux hidden states, or what the draft
+        reads of them."""
+        reads = self.aux_hidden_state_reads
+        query_start_loc = get_forward_context().query_start_loc_cpu
+        if reads is None or query_start_loc is None:
+            return [shard.gather(state) for state in states]
+        rows = torch.cat([state.to(reads.dtype) for state in states], dim=-1)
+        rows = shard.gather_ranges(rows, reads.rows(query_start_loc.tolist()))
+        return list(rows.split(states[0].shape[-1], dim=-1))
+
     def forward(  # type: ignore[override]
         self,
         input_ids: torch.Tensor | None,
@@ -1509,6 +1546,7 @@ class MuseSparkModel(LlamaModel):
         ):
             shard = (UlyssesShard if self.ulysses_prefill else TokenShard)(num_tokens)
             x = shard.local(x)
+            aux_hidden_states = [shard.local(h) for h in aux_hidden_states]
         for idx, layer in enumerate(
             self.layers[self.start_layer : self.end_layer] if mono_out is None else [],
             start=self.start_layer,
@@ -1522,8 +1560,6 @@ class MuseSparkModel(LlamaModel):
                     if isinstance(x, MuseSparkResidualStream)
                     else x
                 )
-                if shard is not None:
-                    state = shard.gather(state)
                 aux_hidden_states.append(state)
         if mono_out is not None:
             x = mono_out
@@ -1545,6 +1581,10 @@ class MuseSparkModel(LlamaModel):
             )
         if shard is not None:
             output = shard.gather(output)
+            if aux_hidden_states:
+                aux_hidden_states = self._gather_aux_hidden_states(
+                    aux_hidden_states, shard
+                )
         if aux_hidden_states:
             return output, aux_hidden_states
         return output
