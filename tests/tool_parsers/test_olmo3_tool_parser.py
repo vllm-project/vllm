@@ -261,3 +261,171 @@ def test_regex_timeout_handling(streaming: bool, default_tokenizer: TokenizerLik
         assert content == fake_problematic_input
         assert len(tool_calls) == 0
         mock_regex.match.assert_called_once()
+
+
+SPECIAL_NAME_TEST_CASES = [
+    pytest.param(
+        "<function_calls>get-weather(city='Paris')</function_calls>",
+        [FunctionCall(name="get-weather", arguments='{"city": "Paris"}')],
+        id="hyphenated_tool_name",
+    ),
+    pytest.param(
+        "<function_calls>get-weather()</function_calls>",
+        [FunctionCall(name="get-weather", arguments="{}")],
+        id="hyphenated_parameterless",
+    ),
+    pytest.param(
+        "<function_calls>web_search(query='vLLM release notes', "
+        "max-results=5)</function_calls>",
+        [
+            FunctionCall(
+                name="web_search",
+                arguments='{"query": "vLLM release notes", "max-results": 5}',
+            )
+        ],
+        id="hyphenated_param_name",
+    ),
+    pytest.param(
+        "<function_calls>3d-render(scene='cube', 2d-size=5)</function_calls>",
+        [FunctionCall(name="3d-render", arguments='{"scene": "cube", "2d-size": 5}')],
+        id="hyphenated_digit_leading_names",
+    ),
+    pytest.param(
+        "<function_calls>my-org-get-weather(city='New-York', "
+        "query=\"foo-bar=1\", start-date='2026-01-01', "
+        "offset=-5, vllmname0='vllmname0')</function_calls>",
+        [
+            FunctionCall(
+                name="my-org-get-weather",
+                arguments=(
+                    '{"city": "New-York", "query": "foo-bar=1", '
+                    '"start-date": "2026-01-01", "offset": -5, '
+                    '"vllmname0": "vllmname0"}'
+                ),
+            )
+        ],
+        id="hyphenated_strings_negative_and_collision",
+    ),
+    pytest.param(
+        "<function_calls>get-weather(city='Paris')\n"
+        "list-items(max-results=5)</function_calls>",
+        [
+            FunctionCall(name="get-weather", arguments='{"city": "Paris"}'),
+            FunctionCall(name="list-items", arguments='{"max-results": 5}'),
+        ],
+        id="hyphenated_parallel_newline_calls",
+    ),
+    pytest.param(
+        "<function_calls>get-weather(city='Paris'), "
+        "list-items(max-results=5)</function_calls>",
+        [
+            FunctionCall(name="get-weather", arguments='{"city": "Paris"}'),
+            FunctionCall(name="list-items", arguments='{"max-results": 5}'),
+        ],
+        id="hyphenated_parallel_comma_calls",
+    ),
+    pytest.param(
+        "<function_calls>weather.forecast_api(q='example.com', days=5)\n"
+        "weather.forecast_api(q='Madrid', days=5)</function_calls>",
+        [
+            FunctionCall(
+                name="weather.forecast_api",
+                arguments='{"q": "example.com", "days": 5}',
+            ),
+            FunctionCall(
+                name="weather.forecast_api",
+                arguments='{"q": "Madrid", "days": 5}',
+            ),
+        ],
+        id="dotted_parallel_calls",
+    ),
+    pytest.param(
+        "<function_calls>my-server.get-forecast(max-days=5)</function_calls>",
+        [FunctionCall(name="my-server.get-forecast", arguments='{"max-days": 5}')],
+        id="dotted_and_hyphenated_name",
+    ),
+]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("model_output, expected_tool_calls", SPECIAL_NAME_TEST_CASES)
+def test_hyphenated_and_dotted_names(
+    streaming: bool,
+    model_output: str,
+    expected_tool_calls: list[FunctionCall],
+    default_tokenizer: TokenizerLike,
+):
+    tool_parser: ToolParser = ToolParserManager.get_tool_parser("olmo3")(
+        default_tokenizer
+    )
+
+    content, tool_calls = run_tool_extraction(
+        tool_parser, model_output, streaming=streaming
+    )
+
+    assert content is None
+    assert [tc.function for tc in tool_calls] == expected_tool_calls
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2])
+def test_hyphenated_streaming_split_chunks(
+    chunk_size: int, default_tokenizer: TokenizerLike
+):
+    tool_parser: ToolParser = ToolParserManager.get_tool_parser("olmo3")(
+        default_tokenizer
+    )
+    model_output = (
+        "<function_calls>my-org-get-weather(city='New-York', "
+        "max-results=5, offset=-5)\n"
+        "list-items(query=\"foo-bar=1\", start-date='2026-01-01')"
+        "</function_calls>"
+    )
+    deltas = [
+        model_output[i : i + chunk_size]
+        for i in range(0, len(model_output), chunk_size)
+    ]
+
+    reconstructor = run_tool_extraction_streaming(tool_parser, deltas)
+
+    assert reconstructor.other_content == ""
+    assert [tc.function for tc in reconstructor.tool_calls] == [
+        FunctionCall(
+            name="my-org-get-weather",
+            arguments='{"city": "New-York", "max-results": 5, "offset": -5}',
+        ),
+        FunctionCall(
+            name="list-items",
+            arguments='{"query": "foo-bar=1", "start-date": "2026-01-01"}',
+        ),
+    ]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("model_output", ["total-discount()", "df.head()"])
+def test_untagged_expression_is_content(
+    streaming: bool, model_output: str, default_tokenizer: TokenizerLike
+):
+    tool_parser: ToolParser = ToolParserManager.get_tool_parser("olmo3")(
+        default_tokenizer
+    )
+
+    content, tool_calls = run_tool_extraction(
+        tool_parser, model_output, streaming=streaming
+    )
+
+    assert content == model_output
+    assert tool_calls == []
+
+
+def test_hyphenated_arithmetic_value_not_corrupted(default_tokenizer: TokenizerLike):
+    tool_parser: ToolParser = ToolParserManager.get_tool_parser("olmo3")(
+        default_tokenizer
+    )
+    model_output = "<function_calls>get-weather(limit=10-2)</function_calls>"
+
+    content, tool_calls = run_tool_extraction(
+        tool_parser, model_output, streaming=False
+    )
+
+    assert content == model_output
+    assert tool_calls == []

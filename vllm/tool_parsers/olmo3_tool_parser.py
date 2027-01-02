@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import ast
+import json
 from collections.abc import Sequence
 
 import regex as re
@@ -11,6 +12,7 @@ import vllm.envs as envs
 from vllm.entrypoints.generate.base.protocol import (
     DeltaMessage,
     ExtractedToolCallInformation,
+    ToolCall,
 )
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
@@ -28,6 +30,55 @@ from vllm.tool_parsers.utils import (
 )
 
 logger = init_logger(__name__)
+
+
+# String literals (possibly unterminated while streaming), which are skipped, or a
+# name in call (`name(`) or keyword-argument (`name=`) position.
+_STRING_OR_NAME_REGEX = re.compile(
+    r"""
+    (?:"{3}(?:[^"\\]|\\.|"(?!""))*+(?:"{3}|\Z)
+      |'{3}(?:[^'\\]|\\.|'(?!''))*+(?:'{3}|\Z)
+      |"[^"\\]*+(?:\\.[^"\\]*+)*+(?:"|\Z)
+      |'[^'\\]*+(?:\\.[^'\\]*+)*+(?:'|\Z))
+    |(?<![\w.-])(?P<name>\w[\w.-]*+)(?=\s*(?:\(|=(?!=)))
+    """,
+    re.DOTALL | re.VERBOSE,
+)
+
+
+def _rewrite_special_names(text: str) -> tuple[str, dict[str, str]]:
+    """Replace hyphenated or dotted tool and keyword-arg names with identifiers.
+
+    Returns:
+        A tuple of `(rewritten_text, placeholder_to_original_name)`.
+
+    """
+    prefix = "vllmname"
+    while prefix in text:
+        prefix += "x"
+    placeholders: dict[str, str] = {}
+
+    def rewrite(match: re.Match[str]) -> str:
+        name = match["name"]
+        if name is None or ("-" not in name and "." not in name):
+            return match[0]
+        return placeholders.setdefault(name, f"{prefix}{len(placeholders)}")
+
+    text = _STRING_OR_NAME_REGEX.sub(rewrite, text)
+    return text, {placeholder: name for name, placeholder in placeholders.items()}
+
+
+def _restore_tool_call(tool_call: ToolCall, name_map: dict[str, str]) -> ToolCall:
+    if not name_map:
+        return tool_call
+    tool_call.function.name = name_map.get(
+        tool_call.function.name, tool_call.function.name
+    )
+    arguments = json.loads(tool_call.function.arguments)
+    if isinstance(arguments, dict) and any(k in name_map for k in arguments):
+        restored = {name_map.get(k, k): v for k, v in arguments.items()}
+        tool_call.function.arguments = json.dumps(restored, ensure_ascii=False)
+    return tool_call
 
 
 class Olmo3PythonicToolParser(ToolParser):
@@ -72,12 +123,14 @@ class Olmo3PythonicToolParser(ToolParser):
     ) -> ExtractedToolCallInformation:
         """Extract the tool calls from a complete model response."""
         original_model_output = model_output
+        name_map: dict[str, str] = {}
         # Remove xml tags.
         match = re.search(
             r"<function_calls>(.*?)</function_calls>", model_output, re.DOTALL
         )
         if match:
-            model_output = match.group(1).strip()
+            # Untagged text may be a plain expression such as `a-b()`.
+            model_output, name_map = _rewrite_special_names(match.group(1).strip())
         # Make the newline separated function calls into a list.
         model_output = ", ".join(
             [line.strip() for line in model_output.splitlines() if line.strip()]
@@ -111,7 +164,10 @@ class Olmo3PythonicToolParser(ToolParser):
             ):
                 return ExtractedToolCallInformation(
                     tools_called=True,
-                    tool_calls=[handle_single_tool(e) for e in parsed.elts],
+                    tool_calls=[
+                        _restore_tool_call(handle_single_tool(e), name_map)
+                        for e in parsed.elts
+                    ],
                     content=None,
                 )
             else:
@@ -151,6 +207,8 @@ class Olmo3PythonicToolParser(ToolParser):
             if current_text.endswith("</function_calls>"):
                 current_text = current_text[: -len("</function_calls>")]
 
+            current_text, name_map = _rewrite_special_names(current_text)
+
             valid_and_added_text = make_valid_python(current_text)
             if valid_and_added_text is None:
                 return None
@@ -169,7 +227,9 @@ class Olmo3PythonicToolParser(ToolParser):
                 raise UnexpectedAstError(
                     "Tool output must be a sequence of newline-separated calls"
                 )
-            tool_calls = [handle_single_tool(e) for e in parsed.elts]
+            tool_calls = [
+                _restore_tool_call(handle_single_tool(e), name_map) for e in parsed.elts
+            ]
 
             tool_deltas = []
             for index, new_call in enumerate(tool_calls):
