@@ -109,7 +109,7 @@ Every route checks its amd-kernels entry's blocker and runs the stock path
 | `attn_wo_skinny` | `wo` GEMM where the skinny kernel measured faster | 1-768 (1-288 with `ergo_attn_proj_dual_weights`) | |
 | `attn_verify_fp8kv` | verify attention of the global (FP8 KV) layers | causal | |
 | `attn_swa_verify` | verify attention of the sliding-window (BF16 KV) layers | causal | |
-| `attn_prefill_fp8kv` | global-layer prefill / extend attention | <= 4096 new tokens per sequence | |
+| `attn_prefill_fp8kv` | global-layer prefill / extend attention | <= 8192 new tokens per sequence (`ergo_prefill_fp8kv_max_query_len`) | |
 | `moe_experts` | AITER ReLU² MXFP4 stages + per-expert norm + weighted top-k sum | all | |
 | `moe_router` | gate GEMM, sigmoid top-8 and MXFP8 rows in one launch (no expert sort: the experts sort) | 1-448 | `moe_experts` |
 | `shared_ffn` / `dense_ffn` | shared expert / layer-0 dense ReLU² MLP | 1-72 | `ergo_ffn_packed_weights` |
