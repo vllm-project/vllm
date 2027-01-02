@@ -6,6 +6,8 @@ are rebound at execution, and the side stream joins before the tail."""
 
 import torch
 
+import vllm.envs as envs
+
 from ..common.policy import batch_table
 from .experts_runtime import scratch as expert_scratch
 from .shared import scratch as shared_scratch
@@ -49,6 +51,14 @@ class MoEScratch:
 
 # TP8 B16: the experts start beside the split gate/up half (+1% E2E).
 JOIN = {8: "9-16:0", 16: ""}
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE=1: TP8 verify batches of 17-32 rows (four to
+# six requests at k = 4) also launch the routed experts beside the split gate/up half,
+# so the claimed experts' release at the routing kernel's entry
+# (experts_runtime.CLAIM_EARLY) is not held behind the shared expert's gate/up kernel.
+# Only the launch dependency changes: the tail still joins the side stream, and every
+# kernel reads and writes the same data. Opt-in; default off.
+if envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE:
+    JOIN[8] += ",17-32:0"
 
 
 class PreparedMoE:
