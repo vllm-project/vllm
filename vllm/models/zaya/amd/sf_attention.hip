@@ -257,7 +257,7 @@ __device__ __forceinline__ const kv_t *resolve_row(const Geometry &geo, int kpos
 // 1 = parity-1 waves run softmax+PV of the previous tile before this tile's
 // QK, so the two waves of a SIMD pair MFMA phases with VALU phases.
 __device__ __forceinline__ void dma16(const kv_t *src, unsigned int lds_base) {
-    asm volatile("s_mov_b32 m0, %1\n\tglobal_load_lds_dwordx4 %0, off"
+    asm volatile("s_mov_b32 m0, %1\n\ts_nop 0\n\tglobal_load_lds_dwordx4 %0, off"
                  :
                  : "v"(src), "s"(lds_base)
                  : "memory", "m0");
