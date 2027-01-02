@@ -280,6 +280,43 @@ def startup_omp_num_threads(num_local_procs: int) -> int:
     return max(1, available_cpu_count() // max(1, num_local_procs))
 
 
+DEFAULT_MM_PROCESSOR_NUM_THREADS = 4
+
+
+def mm_processor_omp_num_threads(
+    num_local_procs: int = 1, num_mm_workers: int = 1
+) -> int:
+    """Thread count for online frontend multimodal preprocessing.
+
+    Online multimodal preprocessing runs on `_mm_executor` outside the engine
+    step hot loop and is CPU-bound (image resize/normalize, audio feature
+    extraction). Splits half the available CPUs across API processes and MM workers
+    (at least one thread per worker, capped at
+    `DEFAULT_MM_PROCESSOR_NUM_THREADS`) to leave room for other tasks. Respects an
+    externally-set `OMP_NUM_THREADS` (ignoring values set internally by vLLM
+    for worker startup).
+    """
+    if (
+        omp_num_threads := os.environ.get("OMP_NUM_THREADS")
+    ) is not None and os.environ.get(OMP_NUM_THREADS_SET_BY_VLLM) != "1":
+        try:
+            return max(1, int(omp_num_threads))
+        except ValueError:
+            logger.warning_once(
+                "OMP_NUM_THREADS is invalid; falling back to automatic "
+                "multimodal preprocessing thread budget."
+            )
+
+    return max(
+        1,
+        min(
+            available_cpu_count()
+            // (2 * max(1, num_local_procs) * max(1, num_mm_workers)),
+            DEFAULT_MM_PROCESSOR_NUM_THREADS,
+        ),
+    )
+
+
 def set_torch_threads_for_runtime() -> None:
     """Set torch intra-op threads to 1 for steady-state serving.
 

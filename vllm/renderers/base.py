@@ -9,7 +9,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
-from functools import cached_property
+from functools import cached_property, partial
 from threading import Condition, Lock
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, cast, overload
 
@@ -55,7 +55,10 @@ from vllm.tokenizers.hf import HfTokenizer, get_encoding_offsets, maybe_make_thr
 from vllm.utils.async_utils import make_async
 from vllm.utils.counter import AtomicCounter
 from vllm.utils.mistral import is_mistral_tokenizer
-from vllm.utils.torch_utils import set_default_torch_num_threads
+from vllm.utils.torch_utils import (
+    mm_processor_omp_num_threads,
+    set_default_torch_num_threads,
+)
 from vllm.v1.metrics.stats import MultiModalCacheStats
 
 from .embed_utils import safe_load_prompt_embeds
@@ -339,7 +342,15 @@ class BaseRenderer(ABC, Generic[_T]):
             self.clear_mm_cache, executor=self._mm_executor
         )
         self._process_multimodal_async = make_async(
-            self._process_multimodal, executor=self._mm_executor
+            partial(
+                self._process_multimodal,
+                num_threads=mm_processor_omp_num_threads(
+                    config.parallel_config._api_process_count, mm_pool_workers
+                )
+                if self.mm_processor is not None
+                else None,
+            ),
+            executor=self._mm_executor,
         )
 
         # HF fast tokenizers apply per-call truncation and padding by
@@ -1339,6 +1350,7 @@ class BaseRenderer(ABC, Generic[_T]):
         media_io_kwargs: Mapping[str, Mapping[str, object]] | None = None,
         *,
         skip_mm_cache: bool = False,
+        num_threads: int | None = None,
     ) -> "MultiModalInput":
         with self._mm_gate.read():
             self._drain_mm_cache_invalidations()
@@ -1369,7 +1381,7 @@ class BaseRenderer(ABC, Generic[_T]):
             )
             mm_timing_ctx = self._mm_timing_registry.get(mm_req_id)
 
-            with set_default_torch_num_threads():
+            with set_default_torch_num_threads(num_threads):
                 mm_inputs = mm_processor.apply(mm_processor_inputs, mm_timing_ctx)
 
             if skip_mm_cache:
