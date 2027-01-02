@@ -1119,15 +1119,25 @@ def _weight_update_worker(
 
 
 @pytest.mark.parametrize(
-    ("free_gib", "reclaimable", "expected"),
+    ("direct", "free_gib", "reclaimable", "expected"),
     [
-        pytest.param(4, False, ["reload"], id="room"),
-        pytest.param(1, True, ["release", "reload", "recommit"], id="borrows"),
-        pytest.param(2, False, ["reload"], id="short-warns"),
+        pytest.param(False, 4, False, ["reload"], id="room"),
+        pytest.param(False, 1, True, ["release", "reload", "recommit"], id="borrows"),
+        pytest.param(False, 2, False, ["reload"], id="short-warns"),
+        pytest.param(True, 0, False, ["reload"], id="direct-no-staging"),
+        pytest.param(True, 2, True, ["reload"], id="direct-room-for-processing"),
+        pytest.param(
+            True, 1, True, ["release", "reload", "recommit"], id="direct-borrows"
+        ),
     ],
 )
 def test_weight_reload_makes_room_from_an_emptied_kv_cache(
-    monkeypatch: pytest.MonkeyPatch, free_gib, reclaimable, expected
+    monkeypatch: pytest.MonkeyPatch,
+    caplog_vllm,
+    direct,
+    free_gib,
+    reclaimable,
+    expected,
 ):
     """A reload that may not fit borrows the extensible KV cache's memory when
     a pause emptied it, and backs the cache again afterwards."""
@@ -1139,9 +1149,22 @@ def test_weight_reload_makes_room_from_an_emptied_kv_cache(
         reclaimable=reclaimable,
         log=log,
     )
+    if direct:
+        from vllm.model_executor.model_loader.reload.direct import (
+            record_checkpoint_layout,
+        )
+
+        model = torch.nn.Linear(2, 2)
+        record_checkpoint_layout(model)
+        worker.model_runner.get_model = lambda: model
     with patch.object(gpu_worker, "set_current_vllm_config", nullcontext):
         worker.reload_weights()
     assert log == expected
+    if direct and not reclaimable:
+        assert any(
+            r.levelname == "WARNING" and "Direct weight update" in r.message
+            for r in caplog_vllm.records
+        )
 
 
 def test_weight_reload_lifts_the_torch_memory_cap(monkeypatch: pytest.MonkeyPatch):
