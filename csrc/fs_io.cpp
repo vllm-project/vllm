@@ -7,7 +7,10 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <cstring>
+#include <exception>
 #include <filesystem>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -133,41 +136,118 @@ inline void _batch_lookup(const std::vector<const char*>& paths,
   }
 }
 
-// Helper: extract a list[str] of length n into a vector<const char*>.
-// Returns false and sets a Python exception on error.
-inline bool extract_str_list(PyObject* list, Py_ssize_t n,
-                             std::vector<const char*>& out) {
-  for (Py_ssize_t i = 0; i < n; i++) {
-    out[i] = PyUnicode_AsUTF8AndSize(PyList_GetItem(list, i), nullptr);
-    if (out[i] == nullptr) {
-      return false;
+// Releases the GIL for the scope and restores it on every exit path.
+class ScopedAllowThreads {
+ public:
+  ScopedAllowThreads() : save_(PyEval_SaveThread()) {}
+  ScopedAllowThreads(const ScopedAllowThreads&) = delete;
+  ScopedAllowThreads& operator=(const ScopedAllowThreads&) = delete;
+
+  ~ScopedAllowThreads() { PyEval_RestoreThread(save_); }
+
+ private:
+  PyThreadState* save_;
+};
+
+// Pins strong references to extracted PyUnicodeObject items for the call's
+// lifetime (across buffer callbacks, GIL release, and error formatting) and
+// rejects embedded NUL bytes.
+class PinnedStrList {
+ public:
+  PinnedStrList() = default;
+  PinnedStrList(const PinnedStrList&) = delete;
+  PinnedStrList& operator=(const PinnedStrList&) = delete;
+
+  ~PinnedStrList() {
+    for (PyObject* obj : refs_) {
+      Py_DECREF(obj);
     }
   }
-  return true;
-}
 
-// Helper: extract a Py_buffer per element of a list[bytes-like] of length n.
-// On success, `out` holds n acquired buffers (caller must PyBuffer_Release
-// each). On failure, any buffers already acquired are released before
-// returning false, and a Python exception is set.
-inline bool extract_buffer_list(PyObject* list, Py_ssize_t n, int flags,
-                                std::vector<Py_buffer>& out) {
-  for (Py_ssize_t i = 0; i < n; i++) {
-    if (PyObject_GetBuffer(PyList_GetItem(list, i), &out[i], flags) != 0) {
-      for (Py_ssize_t j = 0; j < i; j++) {
-        PyBuffer_Release(&out[j]);
+  bool extract(PyObject* list, Py_ssize_t n) {
+    ptrs_.reserve(static_cast<size_t>(n));
+    refs_.reserve(static_cast<size_t>(n));
+    for (Py_ssize_t i = 0; i < n; i++) {
+      PyObject* item = PyList_GetItem(list, i);
+      if (item == nullptr) {
+        return false;
       }
-      return false;
+      if (!PyUnicode_Check(item)) {
+        PyErr_SetString(PyExc_TypeError, "expected str");
+        return false;
+      }
+      Py_ssize_t len = 0;
+      const char* s = PyUnicode_AsUTF8AndSize(item, &len);
+      if (s == nullptr) {
+        return false;
+      }
+      if (std::memchr(s, '\0', static_cast<size_t>(len)) != nullptr) {
+        PyErr_SetString(PyExc_ValueError, "embedded null character in path");
+        return false;
+      }
+      Py_INCREF(item);
+      refs_.push_back(item);
+      ptrs_.push_back(s);
+    }
+    return true;
+  }
+
+  const std::vector<const char*>& ptrs() const { return ptrs_; }
+  const char* operator[](Py_ssize_t i) const {
+    return ptrs_[static_cast<size_t>(i)];
+  }
+
+ private:
+  std::vector<PyObject*> refs_;
+  std::vector<const char*> ptrs_;
+};
+
+// Acquires a Py_buffer per element of a list[bytes-like] of length n and
+// releases all acquired buffers on error, explicit release(), or destruction.
+class ScopedBufferList {
+ public:
+  ScopedBufferList() = default;
+  ScopedBufferList(const ScopedBufferList&) = delete;
+  ScopedBufferList& operator=(const ScopedBufferList&) = delete;
+
+  ~ScopedBufferList() { release(); }
+
+  bool extract(PyObject* list, Py_ssize_t n, int flags) {
+    buffers_.reserve(static_cast<size_t>(n));
+    for (Py_ssize_t i = 0; i < n; i++) {
+      PyObject* item = PyList_GetItem(list, i);
+      if (item == nullptr) {
+        release();
+        return false;
+      }
+      Py_INCREF(item);
+      Py_buffer buf{};
+      const int rc = PyObject_GetBuffer(item, &buf, flags);
+      Py_DECREF(item);
+      if (rc != 0) {
+        release();
+        return false;
+      }
+      buffers_.push_back(buf);
+    }
+    return true;
+  }
+
+  void release() {
+    std::vector<Py_buffer> to_release;
+    to_release.swap(buffers_);
+    for (auto& buf : to_release) {
+      PyBuffer_Release(&buf);
     }
   }
-  return true;
-}
 
-inline void release_buffer_list(std::vector<Py_buffer>& buffers) {
-  for (auto& buf : buffers) {
-    PyBuffer_Release(&buf);
+  const Py_buffer& operator[](Py_ssize_t i) const {
+    return buffers_[static_cast<size_t>(i)];
   }
-}
+
+ private:
+  std::vector<Py_buffer> buffers_;
+};
 
 }  // namespace
 
@@ -176,34 +256,37 @@ inline void release_buffer_list(std::vector<Py_buffer>& buffers) {
 /// @return list[bool] – True if the corresponding path exists, False otherwise.
 /// @note Releases the GIL for the entire batch. File existence via access(2).
 static PyObject* batch_lookup(PyObject* /*self*/, PyObject* args) {
-  PyObject* path_list;
-  if (!PyArg_ParseTuple(args, "O!", &PyList_Type, &path_list)) {
-    return nullptr;
-  }
-
-  const Py_ssize_t n = PyList_Size(path_list);
-  std::vector<const char*> paths(n);
-  for (Py_ssize_t i = 0; i < n; i++) {
-    paths[i] = PyUnicode_AsUTF8AndSize(PyList_GetItem(path_list, i), nullptr);
-    if (paths[i] == nullptr) {
+  try {
+    PyObject* path_list;
+    if (!PyArg_ParseTuple(args, "O!", &PyList_Type, &path_list)) {
       return nullptr;
     }
-  }
 
-  std::vector<int> exists_flags(n);
-  {
-    Py_BEGIN_ALLOW_THREADS _batch_lookup(paths, exists_flags);
-    Py_END_ALLOW_THREADS
-  }
+    const Py_ssize_t n = PyList_Size(path_list);
+    PinnedStrList paths;
+    if (!paths.extract(path_list, n)) return nullptr;
 
-  PyObject* result = PyList_New(n);
-  if (result == nullptr) {
+    std::vector<int> exists_flags(n);
+    {
+      ScopedAllowThreads allow_threads;
+      _batch_lookup(paths.ptrs(), exists_flags);
+    }
+
+    PyObject* result = PyList_New(n);
+    if (result == nullptr) {
+      return nullptr;
+    }
+    for (Py_ssize_t i = 0; i < n; i++) {
+      PyList_SetItem(result, i, PyBool_FromLong(exists_flags[i]));
+    }
+    return result;
+  } catch (const std::bad_alloc&) {
+    PyErr_NoMemory();
+    return nullptr;
+  } catch (const std::exception& e) {
+    PyErr_SetString(PyExc_RuntimeError, e.what());
     return nullptr;
   }
-  for (Py_ssize_t i = 0; i < n; i++) {
-    PyList_SetItem(result, i, PyBool_FromLong(exists_flags[i]));
-  }
-  return result;
 }
 
 /// @brief Store a batch of blocks, each from its own buffer, to disk.
@@ -217,77 +300,85 @@ static PyObject* batch_lookup(PyObject* /*self*/, PyObject* args) {
 ///                pre-check are skipped.
 /// @note Releases the GIL for the entire batch. Raises on first error.
 static PyObject* batch_store_block(PyObject* /*self*/, PyObject* args) {
-  PyObject* tmp_paths_obj = nullptr;
-  PyObject* dest_paths_obj = nullptr;
-  PyObject* buffers_obj = nullptr;
-  int use_o_direct = 1;
+  try {
+    PyObject* tmp_paths_obj = nullptr;
+    PyObject* dest_paths_obj = nullptr;
+    PyObject* buffers_obj = nullptr;
+    int use_o_direct = 1;
 
-  if (!PyArg_ParseTuple(args, "O!O!O!|p", &PyList_Type, &tmp_paths_obj,
-                        &PyList_Type, &dest_paths_obj, &PyList_Type,
-                        &buffers_obj, &use_o_direct)) {
-    return nullptr;
-  }
-
-  const Py_ssize_t n = PyList_Size(tmp_paths_obj);
-  if (PyList_Size(dest_paths_obj) != n || PyList_Size(buffers_obj) != n) {
-    PyErr_SetString(
-        PyExc_ValueError,
-        "tmp_paths, dest_paths and buffers must have the same length");
-    return nullptr;
-  }
-
-  std::vector<const char*> tmp_paths(n);
-  std::vector<const char*> dest_paths(n);
-
-  if (!extract_str_list(tmp_paths_obj, n, tmp_paths)) return nullptr;
-  if (!extract_str_list(dest_paths_obj, n, dest_paths)) return nullptr;
-
-  std::vector<Py_buffer> buffers(n);
-  if (!extract_buffer_list(buffers_obj, n, PyBUF_SIMPLE, buffers)) {
-    return nullptr;
-  }
-
-  Py_ssize_t failed_index = -1;
-  int failure_errno = 0;
-  Py_ssize_t num_written = 0;
-
-  {
-    Py_BEGIN_ALLOW_THREADS for (Py_ssize_t i = 0; i < n; i++) {
-      const char* buf = static_cast<const char*>(buffers[i].buf);
-      const int err =
-          _store_block(tmp_paths[i], dest_paths[i], buf,
-                       static_cast<size_t>(buffers[i].len), use_o_direct);
-      if (err == kAlreadyPresent) {
-        continue;
-      }
-      if (err != 0) {
-        failed_index = i;
-        failure_errno = err;
-        break;
-      }
-      num_written++;
+    if (!PyArg_ParseTuple(args, "O!O!O!|p", &PyList_Type, &tmp_paths_obj,
+                          &PyList_Type, &dest_paths_obj, &PyList_Type,
+                          &buffers_obj, &use_o_direct)) {
+      return nullptr;
     }
-    Py_END_ALLOW_THREADS
-  }
 
-  release_buffer_list(buffers);
+    const Py_ssize_t n = PyList_Size(tmp_paths_obj);
+    if (PyList_Size(dest_paths_obj) != n || PyList_Size(buffers_obj) != n) {
+      PyErr_SetString(
+          PyExc_ValueError,
+          "tmp_paths, dest_paths and buffers must have the same length");
+      return nullptr;
+    }
 
-  if (failure_errno == kShortWrite) {
-    // Keep in sync with the message in fs/io.py.
-    return PyErr_Format(PyExc_OSError,
-                        "Encountered short-write error when writing %s. This "
-                        "could be a hardware error or the filesystem may be "
-                        "full (ENOSPC)",
-                        dest_paths[failed_index]);
-  }
-  if (failed_index >= 0) {
-    // PyErr_SetFromErrnoWithFilename() reads the errno to format exception.
-    errno = failure_errno;
-    return PyErr_SetFromErrnoWithFilename(PyExc_OSError,
-                                          dest_paths[failed_index]);
-  }
+    PinnedStrList tmp_paths;
+    PinnedStrList dest_paths;
 
-  return PyLong_FromSsize_t(num_written);
+    if (!tmp_paths.extract(tmp_paths_obj, n)) return nullptr;
+    if (!dest_paths.extract(dest_paths_obj, n)) return nullptr;
+
+    ScopedBufferList buffers;
+    if (!buffers.extract(buffers_obj, n, PyBUF_SIMPLE)) {
+      return nullptr;
+    }
+
+    Py_ssize_t failed_index = -1;
+    int failure_errno = 0;
+    Py_ssize_t num_written = 0;
+
+    {
+      ScopedAllowThreads allow_threads;
+      for (Py_ssize_t i = 0; i < n; i++) {
+        const char* buf = static_cast<const char*>(buffers[i].buf);
+        const int err =
+            _store_block(tmp_paths[i], dest_paths[i], buf,
+                         static_cast<size_t>(buffers[i].len), use_o_direct);
+        if (err == kAlreadyPresent) {
+          continue;
+        }
+        if (err != 0) {
+          failed_index = i;
+          failure_errno = err;
+          break;
+        }
+        num_written++;
+      }
+    }
+
+    buffers.release();
+
+    if (failure_errno == kShortWrite) {
+      // Keep in sync with the message in fs/io.py.
+      return PyErr_Format(PyExc_OSError,
+                          "Encountered short-write error when writing %s. This "
+                          "could be a hardware error or the filesystem may be "
+                          "full (ENOSPC)",
+                          dest_paths[failed_index]);
+    }
+    if (failed_index >= 0) {
+      // PyErr_SetFromErrnoWithFilename() reads the errno to format exception.
+      errno = failure_errno;
+      return PyErr_SetFromErrnoWithFilename(PyExc_OSError,
+                                            dest_paths[failed_index]);
+    }
+
+    return PyLong_FromSsize_t(num_written);
+  } catch (const std::bad_alloc&) {
+    PyErr_NoMemory();
+    return nullptr;
+  } catch (const std::exception& e) {
+    PyErr_SetString(PyExc_RuntimeError, e.what());
+    return nullptr;
+  }
 }
 
 /// @brief Load a batch of blocks from disk, each into its own buffer.
@@ -299,71 +390,80 @@ static PyObject* batch_store_block(PyObject* /*self*/, PyObject* args) {
 ///                     by the platform.
 /// @note Releases the GIL for the entire batch. Raises on first error.
 static PyObject* batch_load_block(PyObject* /*self*/, PyObject* args) {
-  PyObject* source_paths_obj = nullptr;
-  PyObject* buffers_obj = nullptr;
-  int use_o_direct = 1;
+  try {
+    PyObject* source_paths_obj = nullptr;
+    PyObject* buffers_obj = nullptr;
+    int use_o_direct = 1;
 
-  if (!PyArg_ParseTuple(args, "O!O!|p", &PyList_Type, &source_paths_obj,
-                        &PyList_Type, &buffers_obj, &use_o_direct)) {
-    return nullptr;
-  }
+    if (!PyArg_ParseTuple(args, "O!O!|p", &PyList_Type, &source_paths_obj,
+                          &PyList_Type, &buffers_obj, &use_o_direct)) {
+      return nullptr;
+    }
 
-  const Py_ssize_t n = PyList_Size(source_paths_obj);
-  if (PyList_Size(buffers_obj) != n) {
-    PyErr_SetString(PyExc_ValueError,
-                    "source_paths and buffers must have the same length");
-    return nullptr;
-  }
+    const Py_ssize_t n = PyList_Size(source_paths_obj);
+    if (PyList_Size(buffers_obj) != n) {
+      PyErr_SetString(PyExc_ValueError,
+                      "source_paths and buffers must have the same length");
+      return nullptr;
+    }
 
-  std::vector<const char*> source_paths(n);
-  if (!extract_str_list(source_paths_obj, n, source_paths)) return nullptr;
+    PinnedStrList source_paths;
+    if (!source_paths.extract(source_paths_obj, n)) return nullptr;
 
-  std::vector<Py_buffer> buffers(n);
-  if (!extract_buffer_list(buffers_obj, n, PyBUF_WRITABLE, buffers)) {
-    return nullptr;
-  }
+    ScopedBufferList buffers;
+    if (!buffers.extract(buffers_obj, n, PyBUF_WRITABLE)) {
+      return nullptr;
+    }
 
-  Py_ssize_t failed_index = -1;
-  int failure_errno = 0;
+    Py_ssize_t failed_index = -1;
+    int failure_errno = 0;
 
-  {
-    Py_BEGIN_ALLOW_THREADS for (Py_ssize_t i = 0; i < n; i++) {
-      char* buf = static_cast<char*>(buffers[i].buf);
-      const int err =
-          _load_block(source_paths[i], buf, static_cast<size_t>(buffers[i].len),
-                      use_o_direct);
-      if (err != 0) {
-        failed_index = i;
-        failure_errno = err;
-        break;
+    {
+      ScopedAllowThreads allow_threads;
+      for (Py_ssize_t i = 0; i < n; i++) {
+        char* buf = static_cast<char*>(buffers[i].buf);
+        const int err =
+            _load_block(source_paths[i], buf,
+                        static_cast<size_t>(buffers[i].len), use_o_direct);
+        if (err != 0) {
+          failed_index = i;
+          failure_errno = err;
+          break;
+        }
       }
     }
-    Py_END_ALLOW_THREADS
-  }
 
-  release_buffer_list(buffers);
+    buffers.release();
 
-  if (failed_index >= 0) {
-    // PyErr_SetFromErrnoWithFilename() reads the errno to format exception.
-    errno = failure_errno;
-    PyErr_SetFromErrnoWithFilename(PyExc_OSError, source_paths[failed_index]);
-    // Attach the number of blocks that loaded before the failure so the tier
-    // can keep them (partial success). failed_index == count of blocks read OK.
-    PyObject *etype, *evalue, *etb;
-    PyErr_Fetch(&etype, &evalue, &etb);
-    PyErr_NormalizeException(&etype, &evalue, &etb);
-    if (evalue != nullptr) {
-      PyObject* num = PyLong_FromSsize_t(failed_index);
-      if (num != nullptr) {
-        PyObject_SetAttrString(evalue, "num_succeeded", num);
-        Py_DECREF(num);
+    if (failed_index >= 0) {
+      // PyErr_SetFromErrnoWithFilename() reads the errno to format exception.
+      errno = failure_errno;
+      PyErr_SetFromErrnoWithFilename(PyExc_OSError, source_paths[failed_index]);
+      // Attach the number of blocks that loaded before the failure so the tier
+      // can keep them (partial success). failed_index == count of blocks read
+      // OK.
+      PyObject *etype, *evalue, *etb;
+      PyErr_Fetch(&etype, &evalue, &etb);
+      PyErr_NormalizeException(&etype, &evalue, &etb);
+      if (evalue != nullptr) {
+        PyObject* num = PyLong_FromSsize_t(failed_index);
+        if (num != nullptr) {
+          PyObject_SetAttrString(evalue, "num_succeeded", num);
+          Py_DECREF(num);
+        }
       }
+      PyErr_Restore(etype, evalue, etb);
+      return nullptr;
     }
-    PyErr_Restore(etype, evalue, etb);
+
+    Py_RETURN_NONE;
+  } catch (const std::bad_alloc&) {
+    PyErr_NoMemory();
+    return nullptr;
+  } catch (const std::exception& e) {
+    PyErr_SetString(PyExc_RuntimeError, e.what());
     return nullptr;
   }
-
-  Py_RETURN_NONE;
 }
 
 static PyMethodDef fs_io_C_methods[] = {
