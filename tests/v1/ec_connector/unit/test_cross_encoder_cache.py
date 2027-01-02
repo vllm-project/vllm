@@ -33,9 +33,14 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.store import (
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake.store import store_client
 from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import (
+    StoreLoadSpec,
     TensorSpec,
     build_embedding_namespace,
     make_embedding_key,
+)
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.loading import (
+    StoreLoadScheduler,
+    StoreLoadWorker,
 )
 from vllm.multimodal.inputs import PlaceholderRange
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -1075,6 +1080,35 @@ def test_core_scheduler_loads_only_this_steps_images(monkeypatch):
         scheduler.shutdown()
 
 
+def test_store_load_first_fit():
+    """Dispatch uses the earliest fitting gap and stops at the first blocked read."""
+    from tests.v1.core.utils import create_requests
+
+    medium = TensorSpec((7, 2), SPEC.dtype, 56)
+    large = TensorSpec((12, 2), SPEC.dtype, 96)
+    outputs = [SPEC, SPEC, large, SPEC, medium, SPEC, medium, SPEC]
+    scheduler = StoreLoadScheduler(240, lambda request, i: outputs[i], set)
+    indices = list(range(len(outputs)))
+    (request,) = create_requests(
+        num_requests=1,
+        mm_hashes_list=[list("abcdefgh")],
+        mm_positions=[[PlaceholderRange(i, 1) for i in indices]],
+    )
+    scheduler.prepare(request, indices, reserve=lambda request, ids: {})
+
+    def dispatch(expected):
+        loads = scheduler.metadata()
+        assert [(s.identifier, s.offset) for s in loads.values()] == expected
+        return loads
+
+    a, _, c, _ = dispatch([("a", 0), ("b", 40), ("c", 80), ("d", 200)])
+    scheduler.complete({a: True, c: True})
+    e, _ = dispatch([("e", 80), ("f", 0)])
+    scheduler.complete({e: True})
+    dispatch([("g", 80), ("h", 160)])
+    dispatch([])
+
+
 @pytest.mark.parametrize(
     "outcome",
     ["miss", "shared-cancel", "unsafe", "mixed-size"],
@@ -1084,9 +1118,6 @@ def test_demand_read_preserves_reservations_until_completion(
 ):
     """Pending GET holds capacity; completion copies bytes or safely refunds."""
     from tests.v1.core.utils import create_requests
-    from vllm.distributed.ec_transfer.ec_connector.mooncake.store.loading import (  # noqa: E501
-        StoreLoadWorker,
-    )
     from vllm.multimodal.inputs import PlaceholderRange
     from vllm.v1.outputs import ECConnectorOutput
 
@@ -1139,6 +1170,8 @@ def test_demand_read_preserves_reservations_until_completion(
         for load_id, spec in loads.items():
             loader.submit(load_id, spec, "cpu")
         assert entered.wait(5)
+        with pytest.raises(ValueError, match="Overlapping"):
+            loader.submit("overlap", StoreLoadSpec("overlap", SPEC, 39), "cpu")
         cache = {}
         assert loader.progress(cache, lambda *args: None) == ({}, set())
         assert not cache
@@ -1158,8 +1191,13 @@ def test_demand_read_preserves_reservations_until_completion(
                 time.sleep(0.001)
 
         if outcome == "unsafe":
-            with pytest.raises(store_client.EmbeddingStoreError, match="unconfirmed"):
+            with pytest.raises(
+                store_client.EmbeddingStoreError, match="unconfirmed"
+            ) as failure:
                 progress()
+            with pytest.raises(store_client.EmbeddingStoreError) as resubmission:
+                loader.submit("next", StoreLoadSpec("next", SPEC, 40), "cpu")
+            assert resubmission.value is failure.value
             assert manager.num_freeable_slots == 14
             assert native.registered and client._poisoned
             return
