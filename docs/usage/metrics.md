@@ -81,6 +81,35 @@ Caveats to keep in mind when interpreting them:
 
 --8<-- "gen:metrics-simple-kv-offload"
 
+## UMBP Store Connector Metrics
+
+These metrics are exposed when the `UMBPStoreConnector` KV connector is
+configured. The transfer counters are reported by each worker once per engine
+step and summed over an engine's tensor-parallel ranks.
+
+The `vllm:umbp_kv_event_*` metrics are reported by the scheduler process
+instead, once per engine step, and are per engine: they do not scale with
+tensor-parallel size. They are only exposed when KV cache events are enabled.
+Caveats to keep in mind when interpreting them:
+
+- `kv_event_tracked_objects` and `kv_event_pending_objects` are event
+  bookkeeping, not storage: an object is tracked until its `BlockStored` event
+  is published and then while it is watched for eviction, so the gauges do not
+  measure how many objects the store holds.
+- A store succeeding and its event being published are separate outcomes.
+  `kv_event_pending_objects` counts objects whose store completed but whose
+  event is still awaiting a residency check or its confirmation, so a sustained
+  value means publication lags behind stores. It does not mean stores failed.
+- `kv_event_publications_suppressed_total` counts notifications dropped because
+  tracking was at its `kv_event_max_objects` capacity. Those stores succeeded;
+  only the notification was lost. It is not a store-failure count. A rising
+  value means consumers of the event stream are missing blocks that are
+  present, and `kv_event_max_objects` should be raised.
+- The gauges are not reported in the periodic `KV Transfer metrics` log line,
+  which sums over a logging interval.
+
+--8<-- "gen:metrics-umbp"
+
 ## Offloading Connector Metrics
 
 The `OffloadingConnector` metrics (`vllm:kv_offload_*`) are described in the KV

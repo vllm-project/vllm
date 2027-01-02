@@ -4,9 +4,12 @@
 import importlib.util
 from concurrent.futures import Future
 from contextlib import suppress
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import regex as re
+from prometheus_client import REGISTRY, Counter, Gauge, Histogram
 
 from tests.v1.kv_connector.umbp_test_utils import (
     _kv_cache_config,
@@ -19,6 +22,7 @@ from tests.v1.kv_connector.umbp_test_utils import (
     make_scheduler_output,
 )
 from vllm.distributed.kv_events import BlockRemoved, BlockStored
+from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.connector import (
     UMBPStoreConnector,
     UMBPStoreKVEvents,
@@ -36,7 +40,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.scheduler import (
     UMBPStoreConnectorScheduler,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.stats import (
+    KV_EVENT_OPERATION,
     UMBPStoreConnectorStats,
+    UMBPStorePromMetrics,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.worker import (
     UMBPStoreConnectorWorker,
@@ -44,6 +50,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.worker import (
 from vllm.platforms import current_platform
 from vllm.v1.core.kv_cache_utils import (
     maybe_convert_block_hash,
+)
+from vllm.v1.metrics.prometheus import unregister_vllm_metrics
+from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
+
+TEST_MODEL = "test-model"
+RUST_EXPORTER = (
+    Path(__file__).resolve().parents[4]
+    / "rust/src/metrics/src/scheduler/kv_connector/umbp.rs"
 )
 
 mori_available = importlib.util.find_spec("mori") is not None
@@ -513,3 +527,326 @@ def test_umbp_stats_aggregate_and_reduce():
     }
     assert first.data["load"]["completed"] == 1
     assert second.data["load"] == {"completed": 1, "num_bytes": 32, "unknown": 7}
+
+
+# Scheduler-side KV event tracking metrics. The event behaviour each state
+# reaches is covered above; these pin the telemetry read off those states.
+
+
+def _event_payload(scheduler):
+    """The reserved key of one scheduler collection, or None when quiet."""
+    stats = scheduler.get_kv_connector_stats()
+    if stats is None:
+        return None
+    assert not stats.is_empty()
+    return stats.to_dict()[KV_EVENT_OPERATION]
+
+
+def _sizes(scheduler):
+    """(tracked, pending) of one collection, or None when quiet."""
+    payload = _event_payload(scheduler)
+    return None if payload is None else (payload["tracked"], payload["pending"])
+
+
+def _publish_one(scheduler, handle, block_hash=b"a"):
+    """Store and publish one object, leaving it tracked and published."""
+    metadata = _schedule_store(scheduler, block_hash)
+    handle.hits[scheduler.codec.key(block_hash)] = True
+    complete_store(scheduler, metadata.store_event)
+    return metadata
+
+
+def test_event_stats_separate_tracked_from_awaiting_publication():
+    """A stored object is tracked and pending until its residency check
+    confirms it; publication clears pending but keeps it tracked for
+    eviction. A store completing is not an event being published."""
+    scheduler, handle = _event_scheduler()
+    try:
+        assert _sizes(scheduler) is None
+        _publish_one(scheduler, handle)
+
+        assert _sizes(scheduler) == (1, 1)
+
+        _finish_event_checks(scheduler)
+
+        assert _sizes(scheduler) == (1, 0)
+    finally:
+        scheduler.close()
+
+
+def test_an_unreachable_rank_keeps_the_object_tracked_and_pending():
+    """A residency answer of None is not an eviction, so the object stays
+    counted and keeps waiting rather than being dropped unpublished."""
+    scheduler, handle = _event_scheduler()
+    try:
+        metadata = _schedule_store(scheduler)
+        handle.hits[scheduler.codec.key(b"a")] = None
+        complete_store(scheduler, metadata.store_event)
+
+        # One residency round only: the object stays pending, so the
+        # scheduler keeps submitting checks and draining them never ends.
+        scheduler._event_lookup.future.result(timeout=5)
+
+        assert scheduler.take_events() == []
+        assert _sizes(scheduler) == (1, 1)
+    finally:
+        scheduler.close()
+
+
+def test_event_stats_report_zero_once_then_go_quiet_when_tracking_drains():
+    """The gauges must not keep their last non-zero value after tracking
+    empties, and an idle scheduler must not ship a payload every step."""
+    scheduler, handle = _event_scheduler()
+    try:
+        _publish_one(scheduler, handle)
+        _finish_event_checks(scheduler)
+        assert _sizes(scheduler) == (1, 0)
+
+        # An authoritative miss drops the published object from tracking.
+        handle.hits[scheduler.codec.key(b"a")] = False
+        scheduler._next_event_reconcile = 0
+        scheduler.take_events()
+        _finish_event_checks(scheduler)
+        assert scheduler._event_objects == {}
+
+        assert _sizes(scheduler) == (0, 0)
+        assert _sizes(scheduler) is None
+    finally:
+        scheduler.close()
+
+
+@pytest.mark.parametrize("clear", ["invalidate", "reset"])
+def test_event_stats_zero_after_invalidation_and_reset(clear):
+    scheduler, handle = _event_scheduler()
+    try:
+        _publish_one(scheduler, handle)
+        _finish_event_checks(scheduler)
+        assert _sizes(scheduler) == (1, 0)
+
+        if clear == "invalidate":
+            scheduler.invalidate_kv_events(
+                [
+                    BlockRemoved(
+                        block_hashes=[maybe_convert_block_hash(b"a")],
+                        medium="CPU",
+                        group_idx=0,
+                        locality="LOCAL",
+                    )
+                ]
+            )
+        else:
+            assert scheduler.reset_store()
+
+        assert _sizes(scheduler) == (0, 0)
+    finally:
+        scheduler.close()
+
+
+def test_events_disabled_reports_nothing_without_touching_tracking():
+    """The fast path stays as it was: no payload, no residency queries."""
+    scheduler, handle = _event_scheduler(enabled=False)
+    try:
+        _publish_one(scheduler, handle)
+
+        assert scheduler.get_kv_connector_stats() is None
+        assert handle.queries == []
+    finally:
+        scheduler.close()
+
+
+def test_suppressed_publications_are_reported_as_an_interval_delta():
+    """Prometheus increments by the payload, so repeated collection of a
+    cumulative suppression count would make the counter drift upward."""
+    scheduler, handle = _event_scheduler(limit=2)
+    try:
+        for index in range(10):
+            block_hash = bytes([index + 1])
+            metadata = _schedule_store(scheduler, block_hash)
+            handle.hits[scheduler.codec.key(block_hash)] = True
+            complete_store(scheduler, metadata.store_event)
+            _finish_event_checks(scheduler)
+        assert scheduler._event_publications_suppressed == 8
+
+        first = _event_payload(scheduler)
+        second = _event_payload(scheduler)
+
+        assert first["suppressed"] == 8
+        assert second["suppressed"] == 0
+        assert second["tracked"] == first["tracked"] == 2
+    finally:
+        scheduler.close()
+
+
+def test_suppression_does_not_count_as_a_failed_store():
+    """A suppressed notification means the store succeeded and only the event
+    was dropped, so it must not reach any transfer failure counter."""
+    scheduler, handle = _event_scheduler(limit=1)
+    try:
+        for block_hash in (b"a", b"b"):
+            metadata = _schedule_store(scheduler, block_hash)
+            handle.hits[scheduler.codec.key(block_hash)] = True
+            complete_store(scheduler, metadata.store_event)
+            _finish_event_checks(scheduler)
+
+        payload = scheduler.get_kv_connector_stats().to_dict()
+
+        assert payload[KV_EVENT_OPERATION]["suppressed"] == 1
+        assert set(payload) == {KV_EVENT_OPERATION}
+        assert payload[KV_EVENT_OPERATION].get("failed", 0) == 0
+    finally:
+        scheduler.close()
+
+
+def test_failed_objects_are_never_tracked_or_reported():
+    scheduler, handle = _event_scheduler()
+    try:
+        metadata = _schedule_store(scheduler)
+        handle.hits[scheduler.codec.key(b"a")] = True
+        complete_store(scheduler, metadata.store_event, failed={(0, b"a")})
+
+        assert scheduler._event_objects == {}
+        assert _sizes(scheduler) is None
+    finally:
+        scheduler.close()
+
+
+@pytest.mark.parametrize("ranks", [1, 2, 4])
+def test_scheduler_event_stats_do_not_scale_with_tensor_parallel_size(ranks):
+    """The executor sums each rank's payload, so a scheduler count merged in
+    before that sum would be multiplied by the rank count. It is merged after,
+    exactly once, and no worker path reports the reserved key."""
+    aggregator = KVOutputAggregator(expected_finished_count=ranks)
+    worker = UMBPStoreConnectorStats()
+    worker.record("store", submitted=1, completed=1)
+    merged = aggregator.aggregate(
+        [
+            ModelRunnerOutput(
+                req_ids=[],
+                kv_connector_output=KVConnectorOutput(
+                    kv_connector_stats=UMBPStoreConnectorStats(
+                        data={k: dict(v) for k, v in worker.data.items()}
+                    )
+                ),
+            )
+            for _ in range(ranks)
+        ]
+    ).kv_connector_output.kv_connector_stats
+
+    scheduler_stats = UMBPStoreConnectorStats()
+    scheduler_stats.record(KV_EVENT_OPERATION, tracked=3, pending=2, suppressed=1)
+    combined = merged.aggregate(scheduler_stats).data
+
+    assert combined[KV_EVENT_OPERATION]["tracked"] == 3
+    assert combined[KV_EVENT_OPERATION]["pending"] == 2
+    assert combined[KV_EVENT_OPERATION]["suppressed"] == 1
+    assert combined["store"]["submitted"] == ranks
+
+
+def test_event_fields_stay_off_the_periodic_log_line():
+    """reduce() sums over a logging interval, which a live gauge must not
+    enter, and the suppression count already has the scheduler's warning. The
+    reserved key carries nothing else, so the log line keeps its old shape."""
+    stats = UMBPStoreConnectorStats()
+    stats.record(KV_EVENT_OPERATION, tracked=3, pending=2, suppressed=1)
+    stats.record("store", submitted=1)
+
+    assert stats.reduce() == {
+        "store_submitted": 1,
+        "store_completed": 0,
+        "store_failed": 0,
+        "store_num_bytes": 0,
+    }
+
+
+# Prometheus export.
+
+
+@pytest.fixture
+def clean_registry():
+    """VLLM metrics share the process-wide registry, so drop them per test."""
+    unregister_vllm_metrics()
+    yield
+    unregister_vllm_metrics()
+
+
+def _prom_metrics(engines: int = 1) -> UMBPStorePromMetrics:
+    metrics = UMBPStoreConnector.build_prom_metrics(
+        vllm_config=SimpleNamespace(kv_transfer_config=SimpleNamespace()),
+        metric_types={Gauge: Gauge, Counter: Counter, Histogram: Histogram},
+        labelnames=["model_name", "engine"],
+        per_engine_labelvalues={i: [TEST_MODEL, str(i)] for i in range(engines)},
+    )
+    assert isinstance(metrics, UMBPStorePromMetrics)
+    return metrics
+
+
+def _event_stats_payload(tracked: int, pending: int, suppressed: int):
+    """Drive the real container, so the keys observed are the ones the
+    scheduler produces rather than keys restated here."""
+    stats = UMBPStoreConnectorStats()
+    stats.record(
+        KV_EVENT_OPERATION, tracked=tracked, pending=pending, suppressed=suppressed
+    )
+    return stats.to_dict()
+
+
+def _sample(series: str, engine_idx: int = 0):
+    return REGISTRY.get_sample_value(
+        series, {"model_name": TEST_MODEL, "engine": str(engine_idx)}
+    )
+
+
+def test_event_gauges_are_replaced_and_suppression_accumulates(clean_registry):
+    """Repeated collection must not drift: the gauges take each payload's
+    value, while the suppression deltas add up."""
+    metrics = _prom_metrics()
+
+    metrics.observe(_event_stats_payload(5, 3, 1))
+    metrics.observe(_event_stats_payload(2, 0, 2))
+
+    assert _sample("vllm:umbp_kv_event_tracked_objects") == 2
+    assert _sample("vllm:umbp_kv_event_pending_objects") == 0
+    assert _sample("vllm:umbp_kv_event_publications_suppressed_total") == 3
+
+
+def test_event_metrics_are_isolated_per_engine(clean_registry):
+    metrics = _prom_metrics(engines=2)
+
+    metrics.observe(_event_stats_payload(4, 1, 1), engine_idx=1)
+
+    assert _sample("vllm:umbp_kv_event_tracked_objects", engine_idx=1) == 4
+    assert _sample("vllm:umbp_kv_event_tracked_objects", engine_idx=0) is None
+
+
+def test_transfer_payloads_leave_the_event_metrics_unreported(clean_registry):
+    """A worker payload carries no reserved key, so a connector with KV events
+    disabled exposes no event series at all."""
+    metrics = _prom_metrics()
+    stats = UMBPStoreConnectorStats()
+    stats.record("store", submitted=1, completed=1)
+
+    metrics.observe(stats.to_dict())
+
+    assert _sample("vllm:umbp_kv_event_tracked_objects") is None
+    assert _sample("vllm:umbp_kv_event_publications_suppressed_total") is None
+
+
+def test_the_rust_exporter_covers_the_same_event_metrics_and_fields(clean_registry):
+    """The Rust frontend decodes the same payload and serves the same series,
+    so both sides must move together."""
+    _prom_metrics().observe(_event_stats_payload(1, 1, 1))
+    exported = {
+        metric.name
+        for metric in REGISTRY.collect()
+        if metric.name.startswith("vllm:umbp_kv_event")
+    }
+    source = RUST_EXPORTER.read_text()
+    registered = set(re.findall(r'registry\.register\(\s*"([^"]+)"', source))
+    counts = source[source.index("pub struct UmbpOperationCounts") :]
+    fields = set(re.findall(r"pub (\w+): u64", counts[: counts.index("\n}")]))
+
+    assert exported, "the event series are not exported at all"
+    assert exported <= registered, (
+        f"missing from {RUST_EXPORTER.name}: {exported - registered}"
+    )
+    assert set(_event_stats_payload(1, 1, 1)[KV_EVENT_OPERATION]) == fields
