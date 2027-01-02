@@ -90,3 +90,46 @@ class MyEngine(WeightTransferEngine[MyInitInfo, MyUpdateInfo]):
   CPU-side scheduling runs at the same time.
 - **Bound bandwidth.** Staging traffic shares disk, NIC and PCIe with serving
   traffic (EP all-to-all, KV transfer).
+
+## CUDA Graph Capture
+
+CUDA graph capture runs on the worker thread during startup (both during CUDA
+graph memory profiling and model capture) and again during elastic EP
+reconfiguration when graphs are recaptured. Under PyTorch's default global
+capture error mode, concurrent CUDA calls on background threads can fail with
+`cudaErrorStreamCaptureUnsupported` and invalidate capture with
+`cudaErrorStreamCaptureInvalidated`:
+
+- **Unsafe during capture:** blocking pageable host-to-device copies, fresh
+  device allocations, `tensor.to("cuda")`, and device-wide synchronizations
+  (`torch.cuda.synchronize()`).
+- **Did not invalidate capture in the tests on #76112:** preallocated pinned
+  host-to-device copies on a side stream (`non_blocking=True`) and in-place
+  kernels on preallocated GPU tensors.
+
+A worker extension (`--worker-extension-cls`) that runs a background CUDA
+thread can pause and resume it around capture by implementing optional
+`before_cuda_graph_capture(self)` and `after_cuda_graph_capture(self)` hooks:
+
+```python
+import threading
+
+
+class MyWorkerExtension:
+    def init_worker_extension(self) -> None:
+        self._cuda_lock = threading.Lock()
+        self._allow_cuda = threading.Event()
+        self._allow_cuda.set()
+
+    def before_cuda_graph_capture(self) -> None:
+        self._allow_cuda.clear()
+        self._cuda_lock.acquire()
+
+    def after_cuda_graph_capture(self) -> None:
+        self._cuda_lock.release()
+        self._allow_cuda.set()
+```
+
+For `stage_weights`, in-flight staging work is automatically awaited before
+elastic EP recaptures CUDA graphs. Staging implementations should still follow
+the rules above and avoid device-wide synchronizations.

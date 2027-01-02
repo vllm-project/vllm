@@ -546,9 +546,11 @@ class ParallelConfig:
     class is dynamically inherited by the worker class. This is used to inject
     new attributes and methods to the worker class for use in collective_rpc
     calls. It may also define `init_worker_extension(self)`, called after
-    device and distributed initialization but before model loading, and
+    device and distributed initialization but before model loading,
     `destroy_worker_extension(self)`, called (best-effort) before the worker
-    shuts down."""
+    shuts down, and `before_cuda_graph_capture(self)` /
+    `after_cuda_graph_capture(self)`, called around CUDA graph capture phases
+    (including memory profiling and elastic EP recapture)."""
     master_addr: str = "127.0.0.1"
     """distributed master address for multi-node distributed 
     inference when distributed_executor_backend is mp."""

@@ -7,7 +7,7 @@ import gc
 import os
 import time
 from collections.abc import Iterable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from datetime import timedelta
 from fnmatch import filter as fnmatch_filter
@@ -153,7 +153,11 @@ from vllm.v1.worker.weight_checker import (
     reset_worker_weights,
     weight_checker_conflict,
 )
-from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
+from vllm.v1.worker.worker_base import (
+    CompilationTimes,
+    WorkerBase,
+    cuda_graph_capture_hooks,
+)
 from vllm.v1.worker.workspace import current_workspace_manager, init_workspace_manager
 
 from ...model_executor.model_loader import TensorizerLoader
@@ -911,7 +915,8 @@ class Worker(WorkerBase):
             current_platform.is_cuda_alike() or current_platform.is_xpu()
         )
         if may_capture_graphs and envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS:
-            cudagraph_memory_estimate = self.model_runner.profile_cudagraph_memory()
+            with cuda_graph_capture_hooks(self):
+                cudagraph_memory_estimate = self.model_runner.profile_cudagraph_memory()
 
         init_free_memory = self.init_snapshot.free_memory
         free_gpu_memory = profile_result.after_profile.free_memory
@@ -1275,7 +1280,9 @@ class Worker(WorkerBase):
 
         cuda_graph_memory_bytes = 0
         if not self.model_config.enforce_eager:
+            Worker._wait_for_staging(self)
             with (
+                cuda_graph_capture_hooks(self),
                 startup_timing.phase("CUDA graph capture"),
                 self._get_cudagraph_capture_context(),
             ):
@@ -1918,6 +1925,11 @@ class Worker(WorkerBase):
             return False, None
         error = future.exception()
         return True, None if error is None else repr(error)
+
+    def _wait_for_staging(self) -> None:
+        """Wait for any in-flight `stage_weights` without dropping its status."""
+        if (future := getattr(self, "_staging_future", None)) is not None:
+            wait((future,))
 
     def _drop_staging(self) -> None:
         """Wait for staging in flight and drop it.

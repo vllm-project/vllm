@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 import torch
@@ -43,6 +44,30 @@ else:
 logger = init_logger(__name__)
 
 _R = TypeVar("_R")
+
+
+@contextmanager
+def cuda_graph_capture_hooks(worker: Any) -> Generator[None]:
+    """Run optional worker extension hooks around CUDA graph capture.
+
+    Invokes `before_cuda_graph_capture(worker)` on entry and
+    `after_cuda_graph_capture(worker)` on exit (including on exception,
+    provided the enter hook completed).
+    """
+    ext_cls = getattr(worker, "_worker_extension_cls", None)
+    if ext_cls is None:
+        yield
+        return
+
+    before = getattr(ext_cls, "before_cuda_graph_capture", None)
+    if callable(before):
+        before(worker)
+    try:
+        yield
+    finally:
+        after = getattr(ext_cls, "after_cuda_graph_capture", None)
+        if callable(after):
+            after(worker)
 
 
 class CompilationTimes(NamedTuple):
@@ -104,6 +129,7 @@ class WorkerBase:
         # Device and model state
         self.device: torch.device | None = None
         self.model_runner: nn.Module | None = None
+        self._worker_extension_cls: type | None = None
 
         # IR op priority and torch-wrap state are constant for the worker's
         # lifetime.
@@ -417,6 +443,7 @@ class WorkerWrapperBase:
             # To make vLLM config available during worker initialization
             self.worker = worker_class(**kwargs)
             self._worker_extension_cls = worker_extension_cls
+            self.worker._worker_extension_cls = worker_extension_cls
 
     def initialize_from_config(self, kv_cache_configs: list[Any]) -> None:
         kv_cache_config = kv_cache_configs[self.global_rank]
