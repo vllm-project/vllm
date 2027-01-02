@@ -31,7 +31,8 @@ def maybe_transfer_kv_layer(func: Callable) -> Callable:
         layer_name_index = param_names.index("layer_name")
     except ValueError as e:
         raise TypeError(
-            f"Function {func.__name__} must have a 'layer_name' parameter"
+            f"Function {getattr(func, '__name__', func)} "
+            "must have a 'layer_name' parameter"
         ) from e
 
     @wraps(func)

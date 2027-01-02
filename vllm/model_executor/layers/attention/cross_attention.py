@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import functools
 from copy import copy
+from typing import Protocol
 
 import numpy as np
 import torch
@@ -23,6 +24,12 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     get_kv_quant_mode,
 )
+
+
+class CrossAttentionMetadata(Protocol):
+    """Backend metadata with the slot mapping set by CrossAttentionBuilder."""
+
+    slot_mapping: torch.Tensor
 
 
 def _get_cross_slot_mapping(
@@ -136,7 +143,7 @@ def create_cross_attention_backend(
             key: torch.Tensor,
             value: torch.Tensor,
             kv_cache: torch.Tensor,
-            attn_metadata: AttentionMetadata,
+            attn_metadata: CrossAttentionMetadata,
             output: torch.Tensor,
             output_scale: torch.Tensor | None = None,
             output_block_scale: torch.Tensor | None = None,
@@ -153,7 +160,7 @@ def create_cross_attention_backend(
                     key,
                     value,
                     kv_cache,
-                    attn_metadata.slot_mapping,  # type: ignore[attr-defined]
+                    attn_metadata.slot_mapping,
                 )
 
             return super().forward(
