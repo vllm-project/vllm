@@ -23,6 +23,7 @@ import vllm.model_executor.parameter as parameter_module
 import vllm.models.qwen4_exp.common.ngram_embedding as ngram_embedding_module
 import vllm.models.qwen4_exp.nvidia.ngram_embedding as nvidia_ngram_embedding_module
 import vllm.utils.gpu_sync_debug as gpu_sync_debug
+import vllm.v1.attention.backends.short_conv_attn as short_conv_attn
 from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
 from vllm.config import (
     EngramConfig,
@@ -84,6 +85,7 @@ from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import with_gpu_sync_check
 from vllm.utils.torch_utils import weak_ref_tensor
 from vllm.utils.vmm_driver import imex_channel_available
+from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionMetadata,
     PleShortConvAttentionMetadataBuilder,
@@ -209,6 +211,181 @@ def test_ple_metadata_preserves_request_and_token_order(
     assert metadata.nums_dict is None
     assert metadata.batch_ptr is None
     assert metadata.token_chunk_offset_ptr is None
+
+
+def test_ple_mixed_full_cudagraph_capability(monkeypatch: pytest.MonkeyPatch) -> None:
+    supported = SimpleNamespace(dtypes=(torch.bfloat16,))
+    monkeypatch.setattr(
+        short_conv_attn,
+        "current_platform",
+        SimpleNamespace(is_cuda=lambda: True),
+    )
+    assert (
+        PleShortConvAttentionMetadataBuilder.get_cudagraph_support(None, supported)
+        == AttentionCGSupport.ALWAYS
+    )
+    unsupported = SimpleNamespace(dtypes=(torch.uint8,))
+    assert (
+        PleShortConvAttentionMetadataBuilder.get_cudagraph_support(None, unsupported)
+        == AttentionCGSupport.UNIFORM_BATCH
+    )
+
+    monkeypatch.setattr(
+        short_conv_attn,
+        "current_platform",
+        SimpleNamespace(is_cuda=lambda: False),
+    )
+    assert (
+        PleShortConvAttentionMetadataBuilder.get_cudagraph_support(None, supported)
+        == AttentionCGSupport.UNIFORM_BATCH
+    )
+
+
+def test_ple_mixed_full_cudagraph_metadata_reuses_persistent_buffers() -> None:
+    config = VllmConfig()
+    config.cache_config.enable_prefix_caching = False
+    config.speculative_config = SpeculativeConfig(
+        method="ngram", num_speculative_tokens=3
+    )
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
+    config.compilation_config.max_cudagraph_capture_size = 32
+    device = torch.device("cpu")
+    builder = PleShortConvAttentionMetadataBuilder(
+        MambaSpec(block_size=16, shapes=((16, 64),), dtypes=(torch.float32,)),
+        ["ple"],
+        config,
+        device,
+    )
+
+    def make_common(query_lens: list[int]) -> object:
+        common = create_common_attn_metadata(
+            BatchSpec(
+                seq_lens=[20, 10, 12, 8],
+                query_lens=query_lens,
+            ),
+            16,
+            device,
+            arange_block_indices=True,
+        )
+        common.is_mixed_full_cudagraph = True
+        common.max_query_len = 8
+        common.num_actual_tokens = 8
+        return common
+
+    capture_common = make_common([2, 2, 2, 2])
+    capture = builder.build_for_cudagraph_capture(capture_common)
+    assert capture.use_mixed_cudagraph
+    pointers = {
+        "qsl": capture.query_start_loc.data_ptr(),
+        "state": capture.state_indices_tensor.data_ptr(),
+        "initial": capture.has_initial_states_d.data_ptr(),
+        "mask": capture.spec_sequence_masks.data_ptr(),
+        "accepted": capture.num_accepted_tokens.data_ptr(),
+        "checkpoint_offsets": capture.checkpoint.checkpoint_offsets.data_ptr(),
+        "checkpoint_states": capture.checkpoint.state_indices.data_ptr(),
+    }
+
+    runtime_common = make_common([3, 1, 2, 0])
+    runtime_common.mamba_prefill_checkpoints = {2: (0, 70), 3: (0, 71)}
+    runtime = builder.build(
+        0,
+        runtime_common,
+        num_accepted_tokens=torch.tensor([2, 1, 1, 1], dtype=torch.int32),
+        num_decode_draft_tokens_cpu=torch.tensor([2, -1, -1, -1]),
+    )
+
+    assert runtime.use_mixed_cudagraph
+    assert runtime.num_actual_tokens == 8
+    assert runtime.query_start_loc[-1].item() == 6
+    assert runtime.num_spec_decodes == 1
+    assert runtime.num_decodes == 1
+    assert runtime.num_prefills == 1
+    assert runtime.query_start_loc.data_ptr() == pointers["qsl"]
+    assert runtime.state_indices_tensor.data_ptr() == pointers["state"]
+    assert runtime.has_initial_states_d.data_ptr() == pointers["initial"]
+    assert runtime.spec_sequence_masks.data_ptr() == pointers["mask"]
+    assert runtime.num_accepted_tokens.data_ptr() == pointers["accepted"]
+    assert (
+        runtime.checkpoint.checkpoint_offsets.data_ptr()
+        == pointers["checkpoint_offsets"]
+    )
+    assert runtime.checkpoint.state_indices.data_ptr() == pointers["checkpoint_states"]
+
+    torch.testing.assert_close(
+        runtime.query_start_loc, torch.tensor([0, 3, 4, 6, 6], dtype=torch.int32)
+    )
+    torch.testing.assert_close(
+        runtime.state_indices_tensor,
+        torch.tensor(
+            [
+                runtime_common.block_table_tensor[0, 0],
+                runtime_common.block_table_tensor[1, 0],
+                runtime_common.block_table_tensor[2, 0],
+                NULL_BLOCK_ID,
+            ],
+            dtype=torch.int32,
+        ),
+    )
+    torch.testing.assert_close(
+        runtime.spec_sequence_masks,
+        torch.tensor([True, False, False, False]),
+    )
+    torch.testing.assert_close(
+        runtime.has_initial_states_d,
+        torch.tensor([True, True, True, False]),
+    )
+    torch.testing.assert_close(
+        runtime.num_accepted_tokens, torch.tensor([2, 1, 1, 1], dtype=torch.int32)
+    )
+    torch.testing.assert_close(
+        runtime.checkpoint.checkpoint_offsets,
+        torch.zeros(4, dtype=torch.int32),
+    )
+    torch.testing.assert_close(
+        runtime.checkpoint.state_indices,
+        torch.tensor(
+            [NULL_BLOCK_ID, NULL_BLOCK_ID, 70, NULL_BLOCK_ID],
+            dtype=torch.int32,
+        ),
+    )
+
+    replay_common = make_common([1, 4, 1, 0])
+    replay = builder.build(
+        0,
+        replay_common,
+        num_accepted_tokens=torch.tensor([1, 1, 1, 1], dtype=torch.int32),
+        num_decode_draft_tokens_cpu=torch.tensor([0, -1, -1, -1]),
+    )
+    assert replay.query_start_loc.data_ptr() == pointers["qsl"]
+    assert replay.state_indices_tensor.data_ptr() == pointers["state"]
+    torch.testing.assert_close(
+        replay.query_start_loc, torch.tensor([0, 1, 5, 6, 6], dtype=torch.int32)
+    )
+    torch.testing.assert_close(
+        replay.spec_sequence_masks,
+        torch.tensor([True, False, False, False]),
+    )
+    torch.testing.assert_close(
+        replay.checkpoint.checkpoint_offsets, torch.zeros(4, dtype=torch.int32)
+    )
+    assert replay.state_indices_tensor[-1].item() == NULL_BLOCK_ID
+    assert not replay.has_initial_states_d[-1].item()
+
+    all_padding_common = make_common([0, 0, 0, 0])
+    all_padding = builder.build(
+        0,
+        all_padding_common,
+        num_accepted_tokens=torch.ones(4, dtype=torch.int32),
+        num_decode_draft_tokens_cpu=torch.full((4,), -1, dtype=torch.int32),
+    )
+    torch.testing.assert_close(
+        all_padding.query_start_loc, torch.zeros(5, dtype=torch.int32)
+    )
+    assert (all_padding.state_indices_tensor == NULL_BLOCK_ID).all()
+    assert not all_padding.has_initial_states_d.any()
+    assert not all_padding.spec_sequence_masks.any()
+    assert (all_padding.checkpoint.state_indices == NULL_BLOCK_ID).all()
+    assert all_padding.num_prefills == all_padding.num_decodes == 0
 
 
 def _mock_etp_group(
@@ -2715,6 +2892,226 @@ def test_fused_conv_correctness(
             residual_kernel[num_real_tokens:],
             residual_reference[num_real_tokens:],
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="fused conv needs CUDA")
+def test_fused_conv_mixed_cudagraph_kernel_matches_split() -> None:
+    """A padded request and tail tokens leave state and tail output untouched."""
+    device = torch.device("cuda")
+    case = _ConvBatchCase(
+        spec_query_lens=(3, 4),
+        num_accepted=(2, 4),
+        num_decodes=1,
+        prefill_query_lens=(5,),
+        channels=640,
+        spec_query_len=4,
+    )
+    metadata, num_real_tokens = _make_conv_metadata(case, device)
+    module = object.__new__(Qwen4ExpPLELayer)
+    nn.Module.__init__(module)
+    module.conv_state_len = (case.kernel_size - 1) * case.dilation
+    module.short_conv_dilation = case.dilation
+
+    rng, _, conv_state, weights = _make_conv_case(
+        device,
+        seed=num_real_tokens,
+        channels=case.channels,
+        kernel_size=case.kernel_size,
+        dilation=case.dilation,
+        state_layout="DS",
+        spec_query_len=case.spec_query_len,
+    )
+    inputs = torch.randn(
+        num_real_tokens,
+        case.channels,
+        device=device,
+        dtype=torch.bfloat16,
+        generator=rng,
+    )
+    outer_residual = torch.randn_like(inputs)
+    reference_state = conv_state.clone()
+    reference = torch.zeros_like(inputs)
+    module._short_conv_dilated_dispatch(
+        inputs=inputs,
+        residual=reference,
+        outer_residual=None,
+        metadata=metadata,
+        conv_state=reference_state,
+        conv_weights=weights,
+    )
+    reference.add_(outer_residual)
+
+    num_tail_tokens = 4
+    num_padded_tokens = num_real_tokens + num_tail_tokens
+    mixed_state = conv_state.clone()
+    mixed_inputs = torch.randn(
+        num_padded_tokens,
+        case.channels,
+        device=device,
+        dtype=torch.bfloat16,
+        generator=rng,
+    )
+    mixed_inputs[:num_real_tokens].copy_(inputs)
+    mixed = torch.zeros_like(mixed_inputs)
+    mixed_outer = torch.full_like(mixed_inputs, float("nan"))
+    mixed_outer[:num_real_tokens].copy_(outer_residual)
+    tail_residual = torch.randn(
+        num_tail_tokens,
+        case.channels,
+        device=device,
+        dtype=torch.bfloat16,
+        generator=rng,
+    )
+    mixed[num_real_tokens:].copy_(tail_residual)
+
+    # Request order is spec0, decode, prefill, spec1, then a zero-length
+    # request-padding row. Four additional graph tokens are not owned by any
+    # request.
+    spec_state = metadata.spec_state_indices_tensor
+    non_spec_state = metadata.state_indices_tensor
+    state_indices = torch.stack(
+        (
+            spec_state[0],
+            non_spec_state[0],
+            non_spec_state[1],
+            spec_state[1],
+            torch.tensor(NULL_BLOCK_ID, dtype=torch.int32, device=device),
+        )
+    )
+    spec_masks = torch.tensor([True, False, False, True, False], device=device)
+    has_initial_states = torch.tensor(
+        [
+            True,
+            metadata.has_initial_states_d[0],
+            metadata.has_initial_states_p[0],
+            True,
+            False,
+        ],
+        device=device,
+    )
+    num_accepted = torch.tensor([2, 1, 1, 4, 1], dtype=torch.int32, device=device)
+    ple_conv(
+        mixed_inputs,
+        mixed,
+        mixed_state,
+        weights,
+        state_indices,
+        mixed_outer,
+        mode="mixed",
+        dilation=case.dilation,
+        query_start_loc=torch.tensor(
+            [0, 3, 4, 9, 13, 13], dtype=torch.int32, device=device
+        ),
+        num_accepted_tokens=num_accepted,
+        spec_sequence_masks=spec_masks,
+        has_initial_states=has_initial_states,
+        spec_query_len=case.spec_query_len,
+    )
+
+    assert torch.equal(mixed[:num_real_tokens], reference)
+    assert torch.equal(mixed[num_real_tokens:], tail_residual)
+    assert torch.equal(mixed_state, reference_state)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="fused conv needs CUDA")
+def test_fused_conv_mixed_cudagraph_checkpoint_and_token_padding() -> None:
+    """A dilated checkpoint reads the pre-offset window, not tail padding."""
+    device = torch.device("cuda")
+    channels, kernel_size, dilation = 640, 4, 3
+    state_len = (kernel_size - 1) * dilation
+    query_len, tail_tokens = 70, 5
+    total_tokens = query_len + tail_tokens
+    module = object.__new__(Qwen4ExpPLELayer)
+    nn.Module.__init__(module)
+    module.conv_state_len = state_len
+    module.short_conv_dilation = dilation
+    module._checkpoint_exporter = MambaPrefillCheckpointExporter(state_len=state_len)
+
+    rng, _, conv_state, weights = _make_conv_case(
+        device,
+        seed=query_len,
+        channels=channels,
+        kernel_size=kernel_size,
+        dilation=dilation,
+        state_layout="DS",
+        spec_query_len=4,
+    )
+    inputs = torch.randn(
+        total_tokens,
+        channels,
+        device=device,
+        dtype=torch.bfloat16,
+        generator=rng,
+    )
+    residual = torch.zeros_like(inputs)
+    tail_residual = torch.randn(
+        tail_tokens,
+        channels,
+        device=device,
+        dtype=torch.bfloat16,
+        generator=rng,
+    )
+    residual[query_len:].copy_(tail_residual)
+    outer_residual = torch.full_like(inputs, float("nan"))
+    outer_residual[:query_len].zero_()
+
+    checkpoint_slot = 50
+    null_slot_before = conv_state[NULL_BLOCK_ID].clone()
+    checkpoint_before = conv_state[checkpoint_slot].clone()
+    checkpoint_offsets = torch.tensor([64, 0], dtype=torch.int32, device=device)
+    checkpoint_states = torch.tensor(
+        [checkpoint_slot, NULL_BLOCK_ID], dtype=torch.int32, device=device
+    )
+    metadata = SimpleNamespace(
+        use_mixed_cudagraph=True,
+        num_actual_tokens=total_tokens,
+        state_indices_tensor=torch.tensor(
+            [1, NULL_BLOCK_ID], dtype=torch.int32, device=device
+        ),
+        query_start_loc=torch.tensor(
+            [0, query_len, query_len], dtype=torch.int32, device=device
+        ),
+        num_accepted_tokens=torch.ones(2, dtype=torch.int32, device=device),
+        spec_sequence_masks=torch.zeros(2, dtype=torch.bool, device=device),
+        has_initial_states_d=torch.zeros(2, dtype=torch.bool, device=device),
+        spec_query_len=1,
+        checkpoint=MambaPrefillCheckpointMetadata(
+            checkpoint_offsets,
+            checkpoint_states,
+            offsets=[64, 0],
+            query_lens=[query_len, 0],
+        ),
+    )
+
+    module._short_conv_dilated_dispatch(
+        inputs=inputs,
+        residual=residual,
+        outer_residual=outer_residual,
+        metadata=metadata,
+        conv_state=conv_state,
+        conv_weights=weights,
+    )
+
+    torch.testing.assert_close(
+        conv_state[checkpoint_slot, :, :state_len],
+        inputs[64 - state_len : 64].transpose(0, 1),
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(
+        conv_state[checkpoint_slot, :, state_len:],
+        checkpoint_before[:, state_len:],
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(
+        conv_state[1, :, :state_len],
+        inputs[query_len - state_len : query_len].transpose(0, 1),
+        rtol=0,
+        atol=0,
+    )
+    assert torch.equal(conv_state[NULL_BLOCK_ID], null_slot_before)
+    assert torch.equal(residual[query_len:], tail_residual)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="fused conv needs CUDA")

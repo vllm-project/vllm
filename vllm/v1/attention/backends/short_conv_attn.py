@@ -10,6 +10,7 @@ from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointBuilder,
     MambaPrefillCheckpointMetadata,
 )
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -140,6 +141,11 @@ class PleShortConvAttentionMetadata(ShortConvAttentionMetadata):
     non_spec_token_indx: torch.Tensor | None = None
     num_decode_draft_tokens_cpu: torch.Tensor | None = None
 
+    # Token-keyed FULL graphs replay a mixed batch through one variable-length
+    # kernel. The metadata below is staged into persistent buffers so capture
+    # and every replay use the same addresses.
+    use_mixed_cudagraph: bool = False
+
 
 class PleShortConvAttentionBackend(ShortConvAttentionBackend):
     @staticmethod
@@ -158,12 +164,29 @@ class PleShortConvAttentionBackend(ShortConvAttentionBackend):
 
 class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):
     metadata_cls = PleShortConvAttentionMetadata
-    # Spec-decode requires a uniform (multi-token) decode batch for full
-    # CUDA graph capture, matching the GDN backend.
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
     reorder_batch_threshold: int = 1
     supports_update_block_table = False
     needs_causal_conv1d_metadata = False
+
+    @classmethod
+    def get_cudagraph_support(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_spec: Any,
+    ) -> AttentionCGSupport:
+        del vllm_config
+        dtypes = getattr(kv_cache_spec, "dtypes", ())
+        if (
+            current_platform.is_cuda()
+            and bool(dtypes)
+            and all(
+                dtype in (torch.float16, torch.bfloat16, torch.float32)
+                for dtype in dtypes
+            )
+        ):
+            return AttentionCGSupport.ALWAYS
+        return cls._cudagraph_support
 
     def __init__(
         self,
@@ -206,10 +229,133 @@ class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):
         self.has_initial_states_d = torch.empty(
             (self.decode_cudagraph_max_bs,), dtype=torch.bool, device=device
         )
+        self.mixed_state_indices_tensor = torch.empty(
+            (self.decode_cudagraph_max_bs,), dtype=torch.int32, device=device
+        )
+        self.mixed_query_start_loc = torch.empty(
+            (self.decode_cudagraph_max_bs + 1,), dtype=torch.int32, device=device
+        )
+        # Always launch the checkpoint exporter from a mixed graph. Rows
+        # without a checkpoint carry offset 0 and the null state slot.
+        self.mixed_checkpoint_offsets = torch.empty(
+            (self.decode_cudagraph_max_bs,), dtype=torch.int32, device=device
+        )
+        self.mixed_checkpoint_state_indices = torch.empty(
+            (self.decode_cudagraph_max_bs,), dtype=torch.int32, device=device
+        )
 
     def _checkpoint_rows(self, num_reqs: int, num_prefills: int) -> list[int]:
         # The PLE conv exports over all non-spec rows (decodes, then prefills).
         return list(range(num_reqs))
+
+    def _build_mixed_cudagraph_metadata(
+        self,
+        m: CommonAttentionMetadata,
+        spec_sequence_masks_cpu: torch.Tensor | None,
+        num_accepted_tokens: torch.Tensor | None,
+    ) -> PleShortConvAttentionMetadata:
+        """Stage a variable-length mixed batch for a token-keyed FULL graph."""
+        num_reqs = m.num_reqs
+        assert num_reqs <= self.decode_cudagraph_max_bs
+        assert m.query_start_loc.shape == (num_reqs + 1,)
+        query_lens_cpu = torch.diff(m.query_start_loc_cpu)[:num_reqs]
+        padding_mask = query_lens_cpu == 0
+
+        query_start_loc = self.mixed_query_start_loc[: num_reqs + 1]
+        query_start_loc.copy_(m.query_start_loc, non_blocking=True)
+
+        block_table = mamba_get_block_table_tensor(
+            m.block_table_tensor,
+            m.seq_lens,
+            self.kv_cache_spec,
+            self.vllm_config.cache_config.enable_prefix_caching,
+            self.num_speculative_blocks,
+        )
+        state_indices = self.mixed_state_indices_tensor[:num_reqs]
+        state_indices.copy_(block_table[:num_reqs, 0], non_blocking=True)
+        state_indices.masked_fill_(padding_mask.to(state_indices.device), NULL_BLOCK_ID)
+
+        has_initial_states = self.has_initial_states_d[:num_reqs]
+        has_initial_states.copy_(
+            m.compute_num_computed_tokens()[:num_reqs] > 0, non_blocking=True
+        )
+        has_initial_states.logical_and_(~padding_mask.to(has_initial_states.device))
+
+        spec_sequence_masks = self.spec_sequence_masks[:num_reqs]
+        if spec_sequence_masks_cpu is None:
+            spec_sequence_masks.fill_(False)
+        else:
+            spec_sequence_masks.copy_(
+                spec_sequence_masks_cpu[:num_reqs], non_blocking=True
+            )
+        spec_sequence_masks.logical_and_(~padding_mask.to(spec_sequence_masks.device))
+
+        staged_accepted = self.num_accepted_tokens[:num_reqs]
+        if num_accepted_tokens is None:
+            staged_accepted.fill_(1)
+        else:
+            staged_accepted.copy_(num_accepted_tokens[:num_reqs], non_blocking=True)
+
+        checkpoint_offsets = self.mixed_checkpoint_offsets[:num_reqs]
+        checkpoint_state_indices = self.mixed_checkpoint_state_indices[:num_reqs]
+        checkpoint_offsets.zero_()
+        checkpoint_state_indices.fill_(NULL_BLOCK_ID)
+        offsets = [0] * num_reqs
+        if m.mamba_prefill_checkpoints:
+            for row, (offset, state_index) in m.mamba_prefill_checkpoints.items():
+                if row < num_reqs and query_lens_cpu[row] > 0:
+                    offsets[row] = offset
+                    checkpoint_offsets[row] = offset
+                    checkpoint_state_indices[row] = state_index
+        query_lens = query_lens_cpu.tolist()
+        checkpoint = MambaPrefillCheckpointMetadata(
+            checkpoint_offsets,
+            checkpoint_state_indices,
+            offsets=offsets,
+            query_lens=query_lens,
+        )
+
+        if spec_sequence_masks_cpu is None:
+            spec_mask = torch.zeros(num_reqs, dtype=torch.bool)
+        else:
+            spec_mask = spec_sequence_masks_cpu[:num_reqs] & ~padding_mask
+        decode_mask = ~spec_mask & (query_lens_cpu == 1)
+        prefill_mask = ~spec_mask & (query_lens_cpu > 1)
+        num_spec_decodes = int(spec_mask.sum().item())
+        num_spec_decode_tokens = int(query_lens_cpu[spec_mask].sum().item())
+        num_decodes = int(decode_mask.sum().item())
+        num_prefills = int(prefill_mask.sum().item())
+        max_prefill_query_len = (
+            int(query_lens_cpu[prefill_mask].max().item()) if num_prefills > 0 else 0
+        )
+
+        return PleShortConvAttentionMetadata(
+            num_prefills=num_prefills,
+            num_prefill_tokens=int(query_lens_cpu[prefill_mask].sum().item()),
+            num_decodes=num_decodes,
+            num_decode_tokens=num_decodes,
+            num_reqs=num_reqs,
+            num_spec_decodes=num_spec_decodes,
+            num_spec_decode_tokens=num_spec_decode_tokens,
+            num_actual_tokens=m.num_actual_tokens,
+            spec_query_len=self.num_spec + 1,
+            max_prefill_query_len=max_prefill_query_len,
+            query_start_loc=query_start_loc,
+            state_indices_tensor=state_indices,
+            has_initial_states_p=has_initial_states,
+            query_start_loc_p=None,
+            state_indices_tensor_p=None,
+            state_indices_tensor_d=None,
+            query_start_loc_d=None,
+            has_initial_states_d=has_initial_states,
+            non_spec_query_start_loc=query_start_loc,
+            spec_sequence_masks=spec_sequence_masks,
+            num_accepted_tokens=staged_accepted,
+            num_decode_draft_tokens_cpu=None,
+            seq_lens=m.seq_lens,
+            checkpoint=checkpoint,
+            use_mixed_cudagraph=True,
+        )
 
     def _build_non_spec_metadata(
         self,
@@ -313,6 +459,11 @@ class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):
             candidate_mask = num_decode_draft_tokens_cpu[: m.num_reqs] >= 0
             if bool(candidate_mask.any().item()):
                 spec_sequence_masks_cpu = candidate_mask
+
+        if m.is_mixed_full_cudagraph:
+            return self._build_mixed_cudagraph_metadata(
+                m, spec_sequence_masks_cpu, num_accepted_tokens
+            )
 
         if spec_sequence_masks_cpu is None:
             return self._build_non_spec_metadata(
@@ -550,19 +701,22 @@ class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):
     ) -> PleShortConvAttentionMetadata:
         """Build metadata for full CUDA graph capture.
 
-        Currently, only decode is supported for full CUDA graphs with
-        short-conv.
+        Token-keyed mixed graphs capture the variable-length kernel; uniform
+        decode graphs retain the specialized path.
         """
         m = common_attn_metadata
+        if m.is_mixed_full_cudagraph:
+            assert m.num_reqs <= self.decode_cudagraph_max_bs
+            return self._build_mixed_cudagraph_metadata(m, None, None)
+
         assert (
             m.num_reqs <= self.decode_cudagraph_max_bs
             and m.num_actual_tokens <= self.decode_cudagraph_max_tokens
         ), (
-            "ShortConv only supports decode-only full CUDAGraph capture. "
-            f"Make sure batch size ({m.num_reqs}) <= "
-            f"cudagraph capture size ({self.decode_cudagraph_max_bs}) and "
-            f"number of tokens ({m.num_actual_tokens}) <= "
-            f"token capture size ({self.decode_cudagraph_max_tokens})."
+            "Uniform ShortConv decode graph exceeds its capture capacity: "
+            f"batch size ({m.num_reqs}) <= "
+            f"{self.decode_cudagraph_max_bs}, tokens ({m.num_actual_tokens}) "
+            f"<= {self.decode_cudagraph_max_tokens}."
         )
 
         if self.use_spec_decode:

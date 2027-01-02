@@ -188,6 +188,28 @@ def test_dummy_batch_covers_full_graph_rows(monkeypatch, tokens_per_req):
     assert batch.seq_lens.tolist() == tokens_per_req + padding
 
 
+def test_dummy_batch_preserves_mixed_full_graph_contract(monkeypatch):
+    """Dummy replays must use the graph's query bound and mixed routine."""
+    graph_desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=8,
+        num_reqs=4,
+    )
+    batch = _build_dummy_batch(
+        monkeypatch,
+        graph_desc,
+        [2, 3],
+        max_model_len=1024,
+        max_num_reqs=8,
+        num_dummy_reqs=2,
+    )
+
+    assert batch.max_query_len == 8
+    assert batch.is_mixed_full_cudagraph
+    assert batch.num_tokens_after_padding == 8
+    assert batch.num_reqs_after_padding == 4
+
+
 def test_non_last_pp_rank_uses_global_batch_for_sample_feedback(monkeypatch):
     runner = GPUModelRunner.__new__(GPUModelRunner)
     runner.is_last_pp_rank = False

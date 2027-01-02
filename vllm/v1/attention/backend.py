@@ -448,6 +448,10 @@ class CommonAttentionMetadata:
 
     causal: bool | torch.Tensor = True
 
+    is_mixed_full_cudagraph: bool = False
+    """Whether a token-keyed FULL graph replays this batch through its mixed
+    prefill/decode routine."""
+
     pcp_partitioned: bool = False
     """Whether this forward's query tokens are partitioned across PCP ranks.
     If True, slot_mapping covers the PCP-gathered rows in rank-major order and
