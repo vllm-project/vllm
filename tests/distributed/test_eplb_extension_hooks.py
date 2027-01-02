@@ -769,3 +769,127 @@ def test_fault_tolerance_reset_keeps_the_error_that_ended_the_async_eplb_worker(
         with pytest.raises(RuntimeError) as exc_info:
             state.step()
         assert isinstance(exc_info.value.__cause__, EplbPolicyProcessError)
+
+
+def _run_ft_coordination_scenario(rank: int, store_path: str, scenario: str) -> None:
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    from vllm.distributed.eplb import async_worker
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{store_path}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        group = SimpleNamespace(
+            cpu_group=dist.group.WORLD, device_group=dist.group.WORLD
+        )
+        num_layers = 2 if scenario == "transfer_failure" else 1
+        model_state = SimpleNamespace(
+            model_name="test",
+            model=SimpleNamespace(
+                num_moe_layers=num_layers,
+                expert_weights=[[torch.zeros(1, 2)] for _ in range(num_layers)],
+            ),
+            communicator=SimpleNamespace(set_stream=lambda _s: None),
+            physical_to_logical_map=torch.tensor([[0, 1]] * num_layers),
+            expert_buffer=[torch.zeros(1, 2)],
+            rebalanced=True,
+            pending_result=None,
+            eplb_stats=EplbStats(torch.ones(num_layers, 2), 2, 1, 1, 2),
+        )
+        state = SimpleNamespace(
+            is_async=True,
+            ft_reset_epoch=0,
+            async_worker_stop=threading.Event(),
+            parallel_config=SimpleNamespace(
+                enable_fault_tolerance=True,
+                eplb_config=SimpleNamespace(migration_batching_enabled=False),
+            ),
+            model_states={"test": model_state},
+        )
+        target = model_state.physical_to_logical_map.flip(1)
+
+        def rebalance(*_args):
+            if scenario == "planning_error" and rank == 0:
+                raise RuntimeError("local planner failure")
+            if scenario == "stale_policy_error_vs_reset":
+                if rank == 0:
+                    raise EplbPolicyProcessError("stale planner crash")
+                state.ft_reset_epoch += 1
+                model_state.rebalanced = False
+            return target.clone()
+
+        class _Ack:
+            def wait(self, stream=None, timeout=None):
+                if rank == 1:
+                    state.ft_reset_epoch += 1
+                    model_state.rebalanced = False
+                model_state.pending_result = None
+                return True
+
+            def record(self):
+                pass
+
+        transfer_calls = 0
+
+        def fake_transfer(**kwargs):
+            nonlocal transfer_calls
+            transfer_calls += 1
+            if (
+                scenario == "transfer_failure"
+                and rank == 0
+                and kwargs["layer_idx"] == 0
+            ):
+                raise RuntimeError("layer 0 transfer failed")
+            return object()
+
+        with (
+            patch.object(async_worker, "get_eplb_group", return_value=group),
+            patch.object(async_worker, "run_rebalance_experts", rebalance),
+            patch.object(async_worker, "transfer_layer", fake_transfer),
+            patch.object(async_worker, "CpuGpuEvent", _Ack),
+        ):
+            if scenario == "planning_error":
+                with pytest.raises(
+                    RuntimeError, match="planning failed on at least one rank"
+                ):
+                    _transfer_cycle(state, None, False, 0, group.cpu_group)
+                assert transfer_calls == 0
+            elif scenario == "stale_policy_error_vs_reset":
+                _transfer_cycle(state, None, False, 0, group.cpu_group)
+                assert transfer_calls == 0
+                assert not model_state.rebalanced
+            else:
+                if rank == 0:
+                    with pytest.raises(RuntimeError, match="layer 0 transfer failed"):
+                        _transfer_cycle(state, None, False, 0, group.cpu_group)
+                else:
+                    _transfer_cycle(state, None, False, 0, group.cpu_group)
+                assert transfer_calls == 1
+                assert not model_state.rebalanced
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["planning_error", "stale_policy_error_vs_reset", "transfer_failure"],
+)
+def test_async_worker_ft_error_and_cancellation_coordination(tmp_path, scenario):
+    """Coordinate planning errors, reset precedence, and transfer failures."""
+    if not torch.distributed.is_gloo_available():
+        pytest.skip("requires CPU Gloo")
+    torch.multiprocessing.start_processes(
+        _run_ft_coordination_scenario,
+        args=(str(tmp_path / "store"), scenario),
+        nprocs=2,
+        start_method="spawn",
+    )
