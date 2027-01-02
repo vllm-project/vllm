@@ -20,7 +20,7 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     PlaceholderRange,
 )
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import (
     get_request_block_hasher,
@@ -36,6 +36,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import DraftTokenIds, LogprobsLists, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.structured_output.request import StructuredOutputRequest
 
 STOP_TOKEN = 128001
 
@@ -856,3 +857,45 @@ def test_overflow_update_is_dropped_and_session_resumes():
     assert dropped_output.finish_reason == FinishReason.LENGTH
     assert resumed_output.new_token_ids == [13]
     assert list(session.all_token_ids)[-4:] == [40, 41, 42, 13]
+
+
+@pytest.mark.parametrize("queued_before_stop", [False, True])
+@pytest.mark.parametrize(
+    "first, second", [(None, "b"), ("a", "b"), ("a", "a"), ("a", None)]
+)
+def test_each_chunk_uses_its_own_structured_output(first, second, queued_before_stop):
+    def chunk(choice, prompt_token_ids):
+        request = DummyRequest("session", prompt_token_ids=prompt_token_ids)
+        if choice is not None:
+            request.structured_output_request = StructuredOutputRequest(
+                StructuredOutputsParams(choice=[choice])
+            )
+            request.structured_output_request.grammar = MagicMock()
+        return request
+
+    scheduler = create_scheduler()
+    session = chunk(first, [1, 2, 3])
+    scheduler.add_request(session)
+    output = scheduler.schedule()
+    continuation = chunk(second, [4, 5])
+    if queued_before_stop:
+        scheduler.add_request(continuation)
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=["session"],
+            sampled_token_ids=[[STOP_TOKEN]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    if not queued_before_stop:
+        scheduler.add_request(continuation)
+
+    assert session.structured_output_request is continuation.structured_output_request
+    assert session.status == (
+        RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+        if second
+        else RequestStatus.WAITING
+    )
