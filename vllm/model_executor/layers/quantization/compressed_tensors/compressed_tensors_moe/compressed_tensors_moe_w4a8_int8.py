@@ -11,6 +11,7 @@ from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
     SharedExperts,
 )
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEQuantConfig,
@@ -192,15 +193,30 @@ class CompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
 
     # post-load packing to dyn-4bit KleidiAI kernel's format
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        w13_weight = layer.w13_weight
+        w13_weight_scale = layer.w13_weight_scale
+        w13_bias = layer.w13_bias if self.has_bias else None
+        if layer.activation == MoEActivation.SWIGLUOAI:
+            # SWIGLUOAI checkpoints (gpt-oss) interleave gate/up rows in w13
+            # ([g0, u0, g1, u1, ...]), but the CPU int4 kernel splits w13 into
+            # [all gates; all ups] halves. Un-interleave before packing.
+            def _uninterleave(t: torch.Tensor) -> torch.Tensor:
+                return torch.cat([t[:, 0::2], t[:, 1::2]], dim=1).contiguous()
+
+            w13_weight = _uninterleave(w13_weight)
+            w13_weight_scale = _uninterleave(w13_weight_scale)
+            if w13_bias is not None:
+                w13_bias = _uninterleave(w13_bias)
+
         # Use oracle to pack weights.
         w13_packed, w2_packed, w13_weight_scale, w2_weight_scale, w13_bias, w2_bias = (
             convert_to_w4a8_int8_moe_format(
-                w13_weight=layer.w13_weight,
+                w13_weight=w13_weight,
                 w2_weight=layer.w2_weight,
-                w13_weight_scale=layer.w13_weight_scale,
+                w13_weight_scale=w13_weight_scale,
                 w2_weight_scale=layer.w2_weight_scale,
                 group_size=self.group_size,
-                w13_bias=layer.w13_bias if self.has_bias else None,
+                w13_bias=w13_bias,
                 w2_bias=layer.w2_bias if self.has_bias else None,
             )
         )
