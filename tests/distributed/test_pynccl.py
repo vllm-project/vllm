@@ -723,64 +723,148 @@ def test_pynccl_suspend_noop_without_symbol():
     assert comm._suspended is False
 
 
-def _asymmetric_nccl_load_worker(
-    rank: int, port: int, use_stateless: bool, failing_rank: int, q
+class _FakeNcclLibrary:
+    """Minimal NCCLLibrary stub that lets PyNcclCommunicator.__init__ proceed
+    through version query, unique-id broadcast, and ncclCommInitRank on CPU."""
+
+    UNIQUE_ID_SEED = 42
+
+    def __init__(self):
+        self.init_rank_calls: list[tuple[int, list[int], int]] = []
+
+    def ncclGetRawVersion(self) -> int:
+        return 22105
+
+    def ncclGetVersion(self) -> str:
+        return "2.21.5"
+
+    def ncclGetUniqueId(self):
+        from vllm.distributed.device_communicators.pynccl_wrapper import (
+            ncclUniqueId,
+        )
+
+        uid = ncclUniqueId()
+        for i in range(len(uid.internal)):
+            uid.internal[i] = (self.UNIQUE_ID_SEED + i) % 127
+        return uid
+
+    def ncclCommInitRank(self, world_size: int, unique_id, rank: int):
+        self.init_rank_calls.append((world_size, list(unique_id.internal), rank))
+        return f"fake_comm_{rank}"
+
+
+def _pynccl_init_consensus_worker(
+    rank: int,
+    world_size: int,
+    port: int,
+    group_mode: str,
+    failing_rank: int | None,
+    drop_pg_on_rank0: bool,
+    delay_rank1_last_recv: bool,
+    q,
 ):
+    import contextlib
+    import gc
+    import time
     from datetime import timedelta
     from unittest.mock import patch
 
     from vllm.distributed.utils import StatelessProcessGroup
 
+    fake_nccl = _FakeNcclLibrary()
+
     def fake_nccl_ctor(library_path=None):
         if library_path is not None:
             raise OSError(f"cannot open shared object file: {library_path}")
-        return object()
-
-    if use_stateless:
-        pg = StatelessProcessGroup.create(
-            host="127.0.0.1",
-            port=port,
-            rank=rank,
-            world_size=2,
-            store_timeout=3,
-        )
-    else:
-        os.environ["GLOO_SOCKET_IFNAME"] = "lo"
-        torch.distributed.init_process_group(
-            "gloo",
-            init_method=f"tcp://127.0.0.1:{port}",
-            rank=rank,
-            world_size=2,
-            timeout=timedelta(seconds=3),
-        )
-        pg = torch.distributed.new_group(
-            [0, 1], backend="gloo", timeout=timedelta(seconds=3)
-        )
+        return fake_nccl
 
     lib_path = "/nonexistent/libnccl.so.missing" if rank == failing_rank else None
     try:
-        with patch(
-            "vllm.distributed.device_communicators.pynccl.NCCLLibrary",
-            side_effect=fake_nccl_ctor,
-        ):
+        if group_mode == "stateless":
+            pg = StatelessProcessGroup.create(
+                host="127.0.0.1",
+                port=port,
+                rank=rank,
+                world_size=world_size,
+                store_timeout=3,
+            )
+        else:
+            os.environ["GLOO_SOCKET_IFNAME"] = "lo"
+            torch.distributed.init_process_group(
+                "gloo",
+                init_method=f"tcp://127.0.0.1:{port}",
+                rank=rank,
+                world_size=world_size,
+                timeout=timedelta(seconds=3),
+            )
+            if group_mode == "gloo_default":
+                pg = None
+            else:
+                pg = torch.distributed.new_group(
+                    list(range(world_size)),
+                    backend="gloo",
+                    timeout=timedelta(seconds=3),
+                )
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                patch(
+                    "vllm.distributed.device_communicators.pynccl.NCCLLibrary",
+                    side_effect=fake_nccl_ctor,
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "vllm.distributed.device_communicators.pynccl._warmup_deferred",
+                    return_value=True,
+                )
+            )
+            if group_mode == "stateless" and delay_rank1_last_recv and rank == 1:
+                orig_broadcast_obj = StatelessProcessGroup.broadcast_obj
+
+                def delayed_broadcast_obj(self_pg, obj, src):
+                    if src == world_size - 1:
+                        time.sleep(0.2)
+                    return orig_broadcast_obj(self_pg, obj, src)
+
+                stack.enter_context(
+                    patch.object(
+                        StatelessProcessGroup,
+                        "broadcast_obj",
+                        delayed_broadcast_obj,
+                    )
+                )
+
             comm = PyNcclCommunicator(
                 pg, device=torch.device("cpu"), library_path=lib_path
             )
-            q.put((rank, "OK", comm.available, comm.disabled))
+            available = comm.available
+            disabled = comm.disabled
+            comm_handle = getattr(comm, "comm", None)
+            init_rank_calls = list(fake_nccl.init_rank_calls)
+            if drop_pg_on_rank0 and rank == 0:
+                # Simulate caller immediately unwinding on failure (e.g.
+                # stateless_init_process_group raising RuntimeError), which
+                # tears down rank 0's TCPStore server.
+                del comm
+                del pg
+                gc.collect()
+            q.put((rank, "OK", available, disabled, comm_handle, init_rank_calls))
     except Exception as exc:
-        q.put((rank, f"ERR:{type(exc).__name__}:{exc}", None, None))
+        q.put((rank, f"ERR:{type(exc).__name__}:{exc}", None, None, None, []))
     finally:
-        if not use_stateless and torch.distributed.is_initialized():
+        if group_mode != "stateless" and torch.distributed.is_initialized():
             torch.distributed.destroy_process_group()
 
 
-@pytest.mark.parametrize("use_stateless", [False, True])
-@pytest.mark.parametrize("failing_rank", [0, 1])
-def test_pynccl_init_asymmetric_nccl_load_failure_no_deadlock(
-    use_stateless: bool, failing_rank: int
-):
-    """All ranks must coordinate and disable PyNcclCommunicator when any rank
-    fails to load NCCLLibrary, instead of deadlocking in broadcast or init."""
+def _run_pynccl_consensus_workers(
+    world_size: int,
+    group_mode: str,
+    failing_rank: int | None,
+    drop_pg_on_rank0: bool = False,
+    delay_rank1_last_recv: bool = False,
+    deadline_s: float = 60.0,
+) -> dict[int, tuple]:
     import multiprocessing
     import time
 
@@ -791,17 +875,26 @@ def test_pynccl_init_asymmetric_nccl_load_failure_no_deadlock(
     port = get_open_port()
     procs = [
         ctx.Process(
-            target=_asymmetric_nccl_load_worker,
-            args=(r, port, use_stateless, failing_rank, q),
+            target=_pynccl_init_consensus_worker,
+            args=(
+                r,
+                world_size,
+                port,
+                group_mode,
+                failing_rank,
+                drop_pg_on_rank0,
+                delay_rank1_last_recv,
+                q,
+            ),
         )
-        for r in (0, 1)
+        for r in range(world_size)
     ]
     for p in procs:
         p.start()
 
     results = {}
-    deadline = time.monotonic() + 10.0
-    while len(results) < 2 and time.monotonic() < deadline:
+    deadline = time.monotonic() + deadline_s
+    while len(results) < world_size and time.monotonic() < deadline:
         try:
             item = q.get(timeout=0.5)
             results[item[0]] = item[1:]
@@ -814,9 +907,67 @@ def test_pynccl_init_asymmetric_nccl_load_failure_no_deadlock(
             p.terminate()
             p.join()
 
-    assert set(results.keys()) == {0, 1}, f"Missing rank results: {results}"
+    assert set(results.keys()) == set(range(world_size)), (
+        f"Missing rank results: {results}"
+    )
+    return results
+
+
+@pytest.mark.parametrize("group_mode", ["gloo", "gloo_default", "stateless"])
+@pytest.mark.parametrize("failing_rank", [0, 1])
+def test_pynccl_init_asymmetric_nccl_load_failure_no_deadlock(
+    group_mode: str, failing_rank: int
+):
+    """All ranks must coordinate and disable PyNcclCommunicator when any rank
+    fails to load NCCLLibrary, instead of deadlocking in broadcast or init."""
+    results = _run_pynccl_consensus_workers(
+        world_size=2,
+        group_mode=group_mode,
+        failing_rank=failing_rank,
+    )
     for r in (0, 1):
-        status, available, disabled = results[r]
+        status, available, disabled, comm_handle, init_rank_calls = results[r]
         assert status == "OK", f"rank {r} failed: {status}"
         assert available is False
         assert disabled is True
+        assert comm_handle is None
+        assert init_rank_calls == []
+
+
+def test_pynccl_init_stateless_world_size_3_teardown_no_error():
+    """On StatelessProcessGroup with world_size >= 3, rank 0 must synchronize
+    via barrier before returning on NCCL load failure so tearing down TCPStore
+    does not fail intermediate ranks still reading all_gather_obj."""
+    results = _run_pynccl_consensus_workers(
+        world_size=3,
+        group_mode="stateless",
+        failing_rank=2,
+        drop_pg_on_rank0=True,
+        delay_rank1_last_recv=True,
+    )
+    for r in (0, 1, 2):
+        status, available, disabled, comm_handle, init_rank_calls = results[r]
+        assert status == "OK", f"rank {r} failed: {status}"
+        assert available is False
+        assert disabled is True
+        assert comm_handle is None
+        assert init_rank_calls == []
+
+
+@pytest.mark.parametrize("group_mode", ["gloo", "gloo_default", "stateless"])
+def test_pynccl_init_consensus_all_ok_reaches_comm_init(group_mode: str):
+    """When all ranks load NCCLLibrary, consensus succeeds and every rank
+    receives rank 0's unique_id and enters ncclCommInitRank."""
+    results = _run_pynccl_consensus_workers(
+        world_size=2,
+        group_mode=group_mode,
+        failing_rank=None,
+    )
+    expected_uid = [(_FakeNcclLibrary.UNIQUE_ID_SEED + i) % 127 for i in range(128)]
+    for r in (0, 1):
+        status, available, disabled, comm_handle, init_rank_calls = results[r]
+        assert status == "OK", f"rank {r} failed: {status}"
+        assert available is True
+        assert disabled is False
+        assert comm_handle == f"fake_comm_{r}"
+        assert init_rank_calls == [(2, expected_uid, r)]

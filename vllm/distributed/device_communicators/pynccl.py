@@ -138,7 +138,14 @@ class PyNcclCommunicator:
 
         local_ok = nccl is not None
         if not isinstance(group, StatelessProcessGroup):
-            all_ok = all_reduce_int(group, int(local_ok), ReduceOp.MIN) == 1
+            all_ok = (
+                all_reduce_int(
+                    group if group is not None else dist.group.WORLD,
+                    int(local_ok),
+                    ReduceOp.MIN,
+                )
+                == 1
+            )
         else:
             all_ok = all(group.all_gather_obj(local_ok))
 
@@ -151,6 +158,11 @@ class PyNcclCommunicator:
                 )
             self.available = False
             self.disabled = True
+            if isinstance(group, StatelessProcessGroup):
+                # Rank 0 hosts the TCPStore server; wait for all ranks to finish
+                # reading all_gather_obj before rank 0 returns and potentially
+                # tears down the store.
+                group.barrier()
             return
 
         assert nccl is not None
