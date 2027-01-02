@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import contextlib
 import struct
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 import numpy as np
 import pybase64
 import torch
-from PIL import Image, TiffImagePlugin, WebPImagePlugin
+from PIL import Image, ImageFile, TiffImagePlugin, WebPImagePlugin
 
 import vllm.envs as envs
 from vllm.logger import init_logger
@@ -23,12 +24,23 @@ from ..image import (
     decode_image_torchcodec,
     normalize_image,
     open_image,
+    png_chunks_after_pixels,
 )
 from .base import MediaDecodedBudget, MediaIO, MediaWithBytes
 
 logger = init_logger(__name__)
 
 MAGIC_NUMPY_PREFIX = b"\x93NUMPY"  # https://numpy.org/devdocs/reference/generated/numpy.lib.format.html#format-version-1-0
+
+# Pillow can raise SyntaxError for corrupt chunks and RuntimeError
+# for decoder failures.
+_DECODE_ERRORS = (
+    OSError,
+    Image.UnidentifiedImageError,
+    SyntaxError,
+    RuntimeError,
+    Image.DecompressionBombError,
+)
 
 # Image decoding backends selectable via
 # `--media-io-kwargs '{"image": {"image_backend": ...}}'`.
@@ -95,6 +107,26 @@ def _decode_size(image: Image.Image, data: bytes) -> tuple[int, int]:
     return size
 
 
+def is_undecoded_image(item: object) -> TypeGuard[MediaWithBytes[Image.Image]]:
+    """Whether `item` is an image whose pixels have yet to be decoded."""
+    return (
+        isinstance(item, MediaWithBytes)
+        and isinstance(item.media, ImageFile.ImageFile)
+        and bool(item.media.tile)
+    )
+
+
+def decode_image(image: Image.Image) -> None:
+    """Decode the pixels of `image` in place, if that was deferred."""
+    # Like `normalize_image`, tolerate damage that Pillow can partially decode.
+    with contextlib.suppress(Exception):
+        image.load()
+    try:
+        image.load()
+    except _DECODE_ERRORS as e:
+        raise ValueError(f"Failed to load image: {e}") from e
+
+
 class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
     """Configuration values can be user-provided either by --media-io-kwargs or
     by the runtime API field "media_io_kwargs". Ensure proper validation and
@@ -107,9 +139,14 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
         *,
         decoded_budget: MediaDecodedBudget | None = None,
         max_filesize_mb: int | float | None = 256,
+        defer_decode: bool = False,
         **kwargs,
     ) -> None:
         super().__init__(max_filesize_mb=max_filesize_mb)
+
+        # Return images that need no conversion before their pixels are
+        # decoded. The caller is responsible for calling `decode_image`.
+        self.defer_decode = defer_decode
 
         # Target mode for loaded images; `None` keeps the original mode
         # (i.e. no conversion, alpha channel is preserved as-is).
@@ -169,6 +206,25 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
             return image
         return convert_image_mode(image, self.image_mode, self.rgba_background_color)
 
+    def _is_loaded_as_is(self, image: ImageFile.ImageFile, data: bytes) -> bool:
+        """Whether the header shows that `load_bytes` only has to decode."""
+        if not image.tile:
+            return False
+        if image.format != "JPEG" and not (
+            image.format == "PNG" and png_chunks_after_pixels(data) <= {b"IEND"}
+        ):
+            return False
+        if self.image_mode is not None and (
+            image.mode != self.image_mode or "transparency" in image.info
+        ):
+            return False
+        try:
+            # `PngImageFile.getexif` would decode the image.
+            exif = Image.Image.getexif(image)
+        except Exception:
+            return False
+        return exif.get(Image.ExifTags.Base.Orientation, 1) == 1
+
     def _io_config(self, mode_converted: bool) -> dict[str, Any] | None:
         if not mode_converted:
             return None
@@ -210,18 +266,12 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
             ):
                 io_config = self._io_config(image.mode != self.image_mode)
                 return MediaWithBytes(tensor, data, io_config)
+            if self.defer_decode and self._is_loaded_as_is(image, data):
+                return MediaWithBytes(image, data)
             image = normalize_image(image)
             image.load()
             converted = self._convert_image_mode(image)
-        # Pillow can raise SyntaxError for corrupt chunks and RuntimeError
-        # for decoder failures.
-        except (
-            OSError,
-            Image.UnidentifiedImageError,
-            SyntaxError,
-            RuntimeError,
-            Image.DecompressionBombError,
-        ) as e:
+        except _DECODE_ERRORS as e:
             raise ValueError(f"Failed to load image: {e}") from e
 
         return MediaWithBytes(converted, data, self._io_config(converted is not image))
