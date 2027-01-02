@@ -6,20 +6,33 @@
 - test_ptrs_to_int64        : pointers >= 2**63 survive the int64 storage
 """
 
+import atexit
+import json
 import os
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 import torch
 
+from tests.config_utils import create_test_vllm_config
+from vllm.config import CacheConfig, KVTransferConfig
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs import hf3fs_connector
 from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.hf3fs_connector import (
+    HF3FSKVConnector,
     HF3FSKVConnectorStats,
     _ptrs_to_int64,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.hf3fs_metadata_server import (
+    Hf3fsGlobalMetadataClient,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.utils.hf3fs_mock_client import (
     Hf3fsClient as MockHf3fsClient,
 )
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -501,3 +514,149 @@ def test_batched_scatter_large_cache_offset():
         layer.stride(),
     )
     assert torch.equal(layer[-1], source[0])
+
+
+# ===========================================================================
+# TestHF3FSKVConnectorMetadataServerUrl
+# ===========================================================================
+
+
+@pytest.fixture
+def metadata_server_stub():
+    """Start an ephemeral HTTP server simulating the external metadata service."""
+    recorded: list[tuple[str, dict]] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(length) if length > 0 else b"{}"
+            payload = json.loads(raw_body.decode("utf-8"))
+            recorded.append((self.path, payload))
+            resp = b'{"message": "ok"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    assert server.server_port != 18000
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", recorded
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def _make_hf3fs_vllm_config(extra_config: dict | None = None):
+    return create_test_vllm_config(
+        cache_config=CacheConfig(block_size=16, gpu_memory_utilization=0.9),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="HF3FSKVConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config=extra_config or {},
+        ),
+    )
+
+
+def _make_kv_cache_config() -> KVCacheConfig:
+    return KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[])
+
+
+class TestHF3FSKVConnectorMetadataServerUrl:
+    """Verify HF3FSKVConnector passes hf3fs_metadata_server_url to its clients."""
+
+    def test_scheduler_uses_configured_metadata_server_url(self, metadata_server_stub):
+        url, recorded = metadata_server_stub
+        vllm_config = _make_hf3fs_vllm_config({"hf3fs_metadata_server_url": url})
+        connector = HF3FSKVConnector(
+            vllm_config, KVConnectorRole.SCHEDULER, _make_kv_cache_config()
+        )
+        try:
+            assert connector._metadata_client.base_url == url
+            assert recorded == [
+                ("/rank/0/initialize", {"num_pages": 0, "role": "scheduler"})
+            ]
+        finally:
+            atexit.unregister(connector.close)
+            connector.close()
+
+    def test_worker_uses_configured_metadata_server_url(
+        self, tmp_path, monkeypatch, dist_init, metadata_server_stub
+    ):
+        url, recorded = metadata_server_stub
+        monkeypatch.setattr(hf3fs_connector, "Hf3fsClient", MockHf3fsClient)
+
+        vllm_config = _make_hf3fs_vllm_config(
+            {
+                "hf3fs_metadata_server_url": url,
+                "hf3fs_storage_path": str(tmp_path),
+                "hf3fs_file_size": 2048,
+                "hf3fs_client_numjobs": 1,
+                "hf3fs_max_device_buffer_count": 8,
+            }
+        )
+        connector = HF3FSKVConnector(
+            vllm_config, KVConnectorRole.WORKER, _make_kv_cache_config()
+        )
+        device = "cuda" if torch.accelerator.is_available() else "cpu"
+        kv_cache = torch.zeros((2, 2, 16, 4), dtype=torch.float16, device=device)
+        try:
+            connector.register_kv_caches({"layer.0": kv_cache})
+            assert connector._metadata_client.base_url == url
+            assert recorded == [
+                ("/rank/0/initialize", {"num_pages": 8, "role": "worker"})
+            ]
+        finally:
+            atexit.unregister(connector.close)
+            connector.close()
+
+    def test_default_metadata_server_url(self, tmp_path, monkeypatch, dist_init):
+        init_calls: list[tuple[str, int, int, str]] = []
+
+        def fake_initialize(
+            self: Hf3fsGlobalMetadataClient,
+            rank: int,
+            num_pages: int = 0,
+            role: str = "worker",
+        ) -> None:
+            init_calls.append((self.base_url, rank, num_pages, role))
+
+        monkeypatch.setattr(Hf3fsGlobalMetadataClient, "initialize", fake_initialize)
+        monkeypatch.setattr(hf3fs_connector, "Hf3fsClient", MockHf3fsClient)
+
+        vllm_config = _make_hf3fs_vllm_config(
+            {
+                "hf3fs_storage_path": str(tmp_path),
+                "hf3fs_file_size": 2048,
+                "hf3fs_client_numjobs": 1,
+                "hf3fs_max_device_buffer_count": 8,
+            }
+        )
+        scheduler = HF3FSKVConnector(
+            vllm_config, KVConnectorRole.SCHEDULER, _make_kv_cache_config()
+        )
+        worker = HF3FSKVConnector(
+            vllm_config, KVConnectorRole.WORKER, _make_kv_cache_config()
+        )
+        device = "cuda" if torch.accelerator.is_available() else "cpu"
+        kv_cache = torch.zeros((2, 2, 16, 4), dtype=torch.float16, device=device)
+        try:
+            worker.register_kv_caches({"layer.0": kv_cache})
+            assert scheduler._metadata_client.base_url == "http://localhost:18000"
+            assert worker._metadata_client.base_url == "http://localhost:18000"
+            assert init_calls == [
+                ("http://localhost:18000", 0, 0, "scheduler"),
+                ("http://localhost:18000", 0, 8, "worker"),
+            ]
+        finally:
+            atexit.unregister(scheduler.close)
+            atexit.unregister(worker.close)
+            scheduler.close()
+            worker.close()
