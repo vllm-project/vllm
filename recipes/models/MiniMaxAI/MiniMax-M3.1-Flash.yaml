@@ -4,7 +4,7 @@ meta:
   provider: "MiniMax"
   description: "MiniMax M3.1-Flash vision-language MoE (~428B total / 23B active) with MSA sparse attention throughout and a built-in DSpark draft; quantization-aware trained, MXFP8 dense layers and NVFP4 experts. Served TP4 on NVIDIA Blackwell or AMD MI355X, prefill/decode disaggregated as TP4 + TP4 on MI355X or DEP2 + DEP4 on GB200/GB300, and TP8 on NVIDIA Hopper."
   date_added: 2026-10-23
-  date_updated: 2026-12-09
+  date_updated: 2026-12-31
   tasks:
     - text
     - multimodal
@@ -1997,6 +1997,401 @@ presets:
       | 64 | 8 | 42,447 | 356.5 | 2.77 s |
       | 72 | 10 | 45,345 | 327.4 | 2.79 s |
       | 80 | 10 | 50,212 | 319.2 | 3.26 s |
+
+  # MI355X AgentX PD with a MoRI-IO WRITE hand-off and a UMBP host-DRAM pool behind the
+  # prefill: 1P1D, 1P2D and 1P3D layouts of TP4 engines.
+  mi355x_agentx_pd_umbp:
+    label: "AgentX PD (MoRI-IO + UMBP)"
+    hardware: mi355x
+    strategy: pd_cluster
+    variants: [mxfp4]
+    workload: "Agentic (InferenceX AgentX)"
+    description: "One TP4 prefill engine with a UMBP host-DRAM pool feeds one to three TP4 decode engines over MoRI-IO RDMA WRITE, behind vllm-router with consistent-hash routing. The pool can span the hosts of the prefill and the decodes. Seven-token DSpark, NVFP4 KV and indexer K caches, breakable CUDA graphs, and DBO on the prefill."
+    source: { label: "InferenceX #6089", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/6089", key: "minimaxm31flash-fp4-mi355x-vllm-agentic-dspark-disagg-moriio", revision: "8149094c074c4049c5e2d0f7955d79b4e9cff504" }
+    image: "embeddedllminfo/vllm-rocm:minimax-m31-agentx@sha256:90afa843195552ec6c4eafb02b5791adb319771fe6cbfc956aa531192371dc54"
+    select:
+      pd_connector: moriio
+      features: { text_only: true, spec_decoding: true }
+    # The drafter's KV is kept only for its window, which needs the hybrid manager.
+    remove_args: ["--disable-hybrid-kv-cache-manager"]
+    args:
+      - "--no-disable-hybrid-kv-cache-manager"
+      - "--prefix-cache-retention-interval"
+      - "0"
+      - "--enable-prefix-caching"
+      - "--max-model-len"
+      - "1048576"
+      - "--enable-batch-sharded-sampling"
+      - "--renderer-num-workers"
+      - "8"
+      - "--enable-prompt-tokens-details"
+      - "--disable-uvicorn-access-log"
+    env:
+      VLLM_USE_V2_MODEL_RUNNER: "1"
+      VLLM_USE_BREAKABLE_CUDAGRAPH: "1"
+      VLLM_KV_CACHE_LAYOUT: "BLHNC"
+      DEBUG_HIP_DYNAMIC_QUEUES: "0"
+      DEBUG_HIP_IGNORE_STREAM_PRIORITY: "0"
+      HIP_FORCE_DEV_KERNARG: "1"
+      NCCL_DMABUF_ENABLE: "0"
+      HSA_ENABLE_IPC_MODE_LEGACY: "1"
+      # Copies of pageable memory go through staging buffers instead of pinning it.
+      HSA_USERPTR_FOR_PAGED_MEM: "0"
+      # Prefill and decode hash prefix blocks alike.
+      PYTHONHASHSEED: "0"
+      VLLM_ENGINE_READY_TIMEOUT_S: "7200"
+      VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "1200"
+      # Outlasts the router's pooled-connection idle gaps.
+      VLLM_HTTP_TIMEOUT_KEEP_ALIVE: "3600"
+      # Hand over on the network cards, also between engines of one host.
+      MORI_DISABLE_AUTO_XGMI: "1"
+      # Devices, RoCE v2 GID index and traffic class of the measured fabric; see the runbook.
+      MORI_RDMA_DEVICES: "ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7"
+      MORI_IB_GID_INDEX: "1"
+      MORI_RDMA_TC: "104"
+      MORI_IO_QP_TIMEOUT: "20"
+    json_args:
+      "--speculative-config": { num_speculative_tokens: 7, rejection_sample_method: block }
+    # The points select GPUs with ROCR_VISIBLE_DEVICES, as the pool server does, so both
+    # number them alike.
+    roles:
+      prefill:
+        remove_env: [CUDA_VISIBLE_DEVICES]
+        args:
+          - "--gpu-memory-utilization"
+          - "0.7"
+          - "--max-num-batched-tokens"
+          - "32768"
+          - "--max-num-seqs"
+          - "160"
+          - "--long-prefill-token-threshold"
+          - "4096"
+          - "--max-num-inflight-kv-loads"
+          - "32"
+          - "--enable-dbo"
+          - "--dbo-prefill-token-threshold"
+          - "16384"
+          - "--dbo-decode-token-threshold"
+          - "32768"
+          - "--compilation-config"
+          - '{"max_cudagraph_capture_size":2048}'
+          - "--kv-transfer-config"
+          - '{"kv_connector":"MultiConnector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"connectors":[{"kv_connector":"MoRIIOConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"rdma","num_workers":4,"qp_per_transfer":4,"read_mode":false,"proxy_ip":"$ROUTER_HOST","proxy_ping_port":"36367","http_port":"{port}","handshake_port":"6301","notify_port":"61005"}},{"kv_connector":"UMBPStoreConnector","kv_role":"kv_both","kv_connector_extra_config":{"mode":"standalone","endpoint":"unix:///dev/shm/umbp/standalone.grpc.sock","share_replicated_regions":true,"load_async":true,"lookup_async":false,"num_workers":8}}]}}'
+        env:
+          MORI_IO_QP_MAX_SEND_WR: "256"
+        json_args:
+          "--attention-config": { indexer_decode_cp: true }
+      decode:
+        remove_env: [CUDA_VISIBLE_DEVICES]
+        args:
+          - "--kv-transfer-config"
+          - '{"kv_connector":"MoRIIOConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"rdma","num_workers":4,"qp_per_transfer":4,"read_mode":false,"proxy_ip":"$ROUTER_HOST","proxy_ping_port":"36367","http_port":"{port}","handshake_port":"7301","notify_port":"62005"}}'
+        env:
+          # Each index page on one TP rank instead of all four.
+          VLLM_M31_INDEX_RANK_OWNED: "1"
+          # Receive on the network card with the same number as the prefill's.
+          MORI_IO_RAIL_AFFINITY: "1"
+    points:
+      c40:
+        label: "40 (1P3D)"
+        concurrency: 40
+        roles:
+          prefill:
+            env: { ROCR_VISIBLE_DEVICES: "0,1,2,3" }
+          decode:
+            args:
+              - "--max-num-seqs"
+              - "4"
+              - "--gpu-memory-utilization"
+              - "0.85"
+              - "--max-num-batched-tokens"
+              - "8192"
+              - "--max-num-active-seqs"
+              - "2"
+              - "--compilation-config"
+              - '{"cudagraph_capture_sizes":[8,16,24,32],"max_cudagraph_capture_size":32}'
+            env: { ROCR_VISIBLE_DEVICES: "0,1,2,3", VLLM_M31_INDEX_RANK_OWNED: "0" }
+      c64:
+        label: "64 (1P3D)"
+        concurrency: 64
+        roles:
+          prefill:
+            env: { ROCR_VISIBLE_DEVICES: "0,1,2,3" }
+          decode:
+            args:
+              - "--max-num-seqs"
+              - "4"
+              - "--gpu-memory-utilization"
+              - "0.85"
+              - "--max-num-batched-tokens"
+              - "8192"
+              - "--compilation-config"
+              - '{"cudagraph_capture_sizes":[8,16,24,32],"max_cudagraph_capture_size":32}'
+            env: { ROCR_VISIBLE_DEVICES: "0,1,2,3", VLLM_M31_INDEX_RANK_OWNED: "0" }
+      c128:
+        label: "128 (1P2D)"
+        concurrency: 128
+        roles:
+          prefill:
+            env: { ROCR_VISIBLE_DEVICES: "0,1,2,3" }
+          decode:
+            args:
+              - "--max-num-seqs"
+              - "16"
+              - "--gpu-memory-utilization"
+              - "0.85"
+              - "--max-num-batched-tokens"
+              - "8192"
+              - "--compilation-config"
+              - '{"cudagraph_capture_sizes":[8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128],"max_cudagraph_capture_size":128}'
+            env: { ROCR_VISIBLE_DEVICES: "0,1,2,3" }
+      c144:
+        label: "144 (1P2D)"
+        concurrency: 144
+        roles:
+          prefill:
+            env: { ROCR_VISIBLE_DEVICES: "0,1,2,3" }
+          decode:
+            args:
+              - "--max-num-seqs"
+              - "28"
+              - "--gpu-memory-utilization"
+              - "0.85"
+              - "--max-num-batched-tokens"
+              - "8192"
+              - "--compilation-config"
+              - '{"cudagraph_capture_sizes":[8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224],"max_cudagraph_capture_size":224}'
+            env: { ROCR_VISIBLE_DEVICES: "0,1,2,3" }
+      c192:
+        label: "192 (1P2D)"
+        concurrency: 192
+        roles:
+          prefill:
+            env: { ROCR_VISIBLE_DEVICES: "0,1,2,3" }
+          decode:
+            args:
+              - "--max-num-seqs"
+              - "28"
+              - "--gpu-memory-utilization"
+              - "0.85"
+              - "--max-num-batched-tokens"
+              - "8192"
+              - "--compilation-config"
+              - '{"cudagraph_capture_sizes":[8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224],"max_cudagraph_capture_size":224}'
+            env: { ROCR_VISIBLE_DEVICES: "0,1,2,3" }
+      c240:
+        label: "240 (1P2D)"
+        concurrency: 240
+        default: true
+        roles:
+          prefill:
+            env: { ROCR_VISIBLE_DEVICES: "0,1,2,3" }
+          decode:
+            args:
+              - "--max-num-seqs"
+              - "28"
+              - "--gpu-memory-utilization"
+              - "0.85"
+              - "--max-num-batched-tokens"
+              - "8192"
+              - "--compilation-config"
+              - '{"cudagraph_capture_sizes":[8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224],"max_cudagraph_capture_size":224}'
+            env: { ROCR_VISIBLE_DEVICES: "0,1,2,3" }
+      c192_1p1d:
+        label: "192 (1P1D, one host)"
+        concurrency: 192
+        roles:
+          prefill:
+            env: { ROCR_VISIBLE_DEVICES: "0,1,2,3", MORI_IO_RAIL_AFFINITY: "1" }
+          decode:
+            args:
+              - "--max-num-seqs"
+              - "160"
+              - "--kv-cache-memory-bytes"
+              - "217368294850"
+              - "--max-num-batched-tokens"
+              - "2048"
+              - "--compilation-config"
+              - '{"cudagraph_capture_sizes":[16,32,48,64,80,96,112,128,144,160,176,192,208,224,240,256,272,288,304,320,336,352,368,384,400,416,432,448,464,480,496,512,528,544,560,576,592,608,624,640,656,672,688,704,720,736,752,768,832,896,960,1024,1088,1152,1216,1280],"max_cudagraph_capture_size":1280}'
+            env: { ROCR_VISIBLE_DEVICES: "4,5,6,7" }
+      c224_1p1d:
+        label: "224 (1P1D)"
+        concurrency: 224
+        roles:
+          prefill:
+            env: { ROCR_VISIBLE_DEVICES: "0,1,2,3" }
+          decode:
+            args:
+              - "--max-num-seqs"
+              - "160"
+              - "--kv-cache-memory-bytes"
+              - "217368294850"
+              - "--max-num-batched-tokens"
+              - "2048"
+              - "--compilation-config"
+              - '{"cudagraph_capture_sizes":[16,32,48,64,80,96,112,128,144,160,176,192,208,224,240,256,272,288,304,320,336,352,368,384,400,416,432,448,464,480,496,512,528,544,560,576,592,608,624,640,656,672,688,704,720,736,752,768,832,896,960,1024,1088,1152,1216,1280],"max_cudagraph_capture_size":1280}'
+            env: { ROCR_VISIBLE_DEVICES: "0,1,2,3" }
+      c256_1p1d:
+        label: "256 (1P1D)"
+        concurrency: 256
+        roles:
+          prefill:
+            env: { ROCR_VISIBLE_DEVICES: "0,1,2,3" }
+          decode:
+            args:
+              - "--max-num-seqs"
+              - "160"
+              - "--kv-cache-memory-bytes"
+              - "217368294850"
+              - "--max-num-batched-tokens"
+              - "2048"
+              - "--compilation-config"
+              - '{"cudagraph_capture_sizes":[16,32,48,64,80,96,112,128,144,160,176,192,208,224,240,256,272,288,304,320,336,352,368,384,400,416,432,448,464,480,496,512,528,544,560,576,592,608,624,640,656,672,688,704,720,736,752,768,832,896,960,1024,1088,1152,1216,1280],"max_cudagraph_capture_size":1280}'
+            env: { ROCR_VISIBLE_DEVICES: "0,1,2,3" }
+    runbook: |
+      The layouts are written as prefill engines and decode engines: 1P2D is one TP4 prefill and
+      two TP4 decodes. The prefill keeps the KV of returning sessions in a UMBP pool in host
+      DRAM and writes each request's KV to its decode with `MoRIIOConnector` in WRITE mode over
+      RDMA. With two pools, a UMBP master spreads the blocks over both hosts, so the prefill also
+      uses the DRAM of the decodes' host.
+
+      | Points | Layout | Hosts and GPUs | Pool on the prefill's host | Pool on the decodes' host |
+      | --- | --- | --- | ---: | ---: |
+      | 1P3D, 40 and 64 | one prefill, three decodes | prefill 0-3 and decode 4-7 on host 1, decodes 0-3 and 4-7 on host 2 | 1.351 TB | none |
+      | 1P2D, 128 to 240 | one prefill, two decodes | prefill 0-3 on host 1, decodes 0-3 and 4-7 on host 2 | 1.42 TB | 1.85 TB |
+      | 1P1D, 192 | one prefill, one decode | prefill 0-3 and decode 4-7 on one host | 2.3 TB | none |
+      | 1P1D, 224 and 256 | one prefill, one decode | prefill 0-3 on host 1, decode 0-3 on host 2 | 1.42 TB | 1.49 TB |
+
+      **Image.** It's built from the vLLM branch
+      [`minimax-m31-agentx`](https://github.com/kliuae/vllm/tree/minimax-m31-agentx) and the MoRI
+      branch [`minimax-m31-agentx`](https://github.com/kliuae/mori/tree/minimax-m31-agentx). They have
+      changes for the MoRI-IO hand-off, the pool loads and the index cache that aren't on main yet.
+      Images built from main don't know `VLLM_M31_INDEX_RANK_OWNED` and `share_replicated_regions`.
+
+      **Start order.** Start the UMBP master (two pools only), then the pool servers, then the
+      engines, and vllm-router 0.1.16 last. Start every point with empty pools.
+
+      **UMBP master**, on the prefill's host, only for the layouts with two pools:
+
+      ```bash
+      MORI_DIR=$(python3 -c 'import mori, os; print(os.path.dirname(mori.__file__))')
+      export LD_LIBRARY_PATH="$MORI_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+      export UMBP_ROUTE_PUT_SELECT_ALGO=random UMBP_ROUTE_PUT_NODE_AFFINITY=none
+      "$MORI_DIR/umbp_master" 0.0.0.0:25190 25191
+      ```
+
+      The master picks the pool of each new block at random, weighted by the free memory of the pools.
+
+      **Pool server on the prefill's host.** Run it from the same image with `--network=host`,
+      `--ipc=host`, `--ulimit memlock=-1:-1` and the prefill's GPUs, and wait for
+      `[StandaloneServer] running on` before starting the prefill. The command is for two pools. With
+      one pool, take `UMBP_DRAM_CAPACITY` from the table:
+
+      ```bash
+      MORI_DIR=$(python3 -c 'import mori, os; print(os.path.dirname(mori.__file__))')
+      export LD_LIBRARY_PATH="$MORI_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+      export UMBP_STANDALONE_ADDRESS=unix:///dev/shm/umbp/standalone.grpc.sock
+      export UMBP_DRAM_CAPACITY=1420000000000 UMBP_DRAM_HIGH_WM=0.99 UMBP_DRAM_LOW_WM=0.97
+      export UMBP_DRAM_NUMA_NODE=0,1 UMBP_DRAM_PREFAULT=1 UMBP_HOST_USE_THP=1 UMBP_SSD_ENABLED=0
+      export UMBP_DRAM_HOST_REGISTER=1 UMBP_DRAM_HOST_REGISTER_CHUNK_MB=1024
+      export UMBP_HBM_COPY_HSA=1 UMBP_HBM_COPY_HSA_FORCE=1
+      export HSA_USERPTR_FOR_PAGED_MEM=0 ROCR_VISIBLE_DEVICES=0,1,2,3
+      # The lines below are for two pools. Leave them out when there is one pool.
+      export UMBP_MASTER_ADDRESS=$PREFILL_HOST:25190 UMBP_NODE_ID=$PREFILL_HOST UMBP_NODE_ADDRESS=$PREFILL_HOST
+      export UMBP_IO_ENGINE_HOST=$PREFILL_HOST UMBP_IO_ENGINE_PORT=25300 UMBP_PEER_SERVICE_PORT=25200
+      export UMBP_DISTRIBUTED_DRAM_PAGE_SIZE=65536 UMBP_DISTRIBUTED_CACHE_REMOTE_RANGE_FETCHES=none
+      export UMBP_DISTRIBUTED_RANGED_SCRATCH_BYTES=17179869184 UMBP_DISTRIBUTED_RANGED_SCRATCH_SHARDS=32
+      # The cards on the NUMA node that the prefill's GPUs aren't on. On the measured hosts:
+      export MORI_RDMA_DEVICES=ionic_4,ionic_5,ionic_6,ionic_7 MORI_IO_RAIL_AFFINITY=1
+      export MORI_IB_GID_INDEX=1 MORI_IO_QP_TIMEOUT=20 MORI_IO_QP_PER_TRANSFER=16 MORI_IO_QP_MAX_RD_ATOMIC=1
+      mkdir -p /dev/shm/umbp
+      "$MORI_DIR/umbp_standalone_server" "$UMBP_STANDALONE_ADDRESS"
+      ```
+
+      **Pool server on the decodes' host.** It only lends memory. Use the same command with that
+      host's own address in `UMBP_NODE_ID`, `UMBP_NODE_ADDRESS` and `UMBP_IO_ENGINE_HOST`, with
+      `UMBP_DRAM_CAPACITY` from the table and these settings in place of the ones above. It opens no
+      connection of its own, so it runs without `MORI_IB_GID_INDEX` and `MORI_IO_QP_PER_TRANSFER`.
+      `MORI_RDMA_DEVICES` has the same list on both hosts:
+
+      ```bash
+      export UMBP_DRAM_HOST_REGISTER=0 ROCR_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+      export UMBP_DISTRIBUTED_RANGED_SCRATCH_BYTES=2147483648 UMBP_DISTRIBUTED_RANGED_SCRATCH_SHARDS=16
+      unset MORI_IB_GID_INDEX MORI_IO_QP_PER_TRANSFER
+      ```
+
+      What the pool settings do:
+
+      - `UMBP_HOST_USE_THP=1` backs the pool with 2 MiB pages. The network cards can't register a
+        pool of this size on 4 KiB pages.
+      - `UMBP_DISTRIBUTED_CACHE_REMOTE_RANGE_FETCHES=none` keeps no second copy of a block read
+        from the other host, so the pools hold as many different blocks as possible.
+      - `MORI_RDMA_DEVICES` gives both pool servers only the cards on the NUMA node
+        that the prefill's GPUs aren't on. The prefill sends the hand-off over the cards of its own
+        GPUs, so the pool's traffic and the hand-off don't share a card. A card's node is in
+        `/sys/class/infiniband/<card>/device/numa_node`.
+
+      **Memory policy of the engines.** The measured engines ran without transparent huge pages
+      and the prefill interleaved its host memory over both NUMA nodes, as
+      `numactl --interleave=all` does. When the kernel moves pages that are pinned for the GPUs,
+      all queues of the process stop until the move is done. To turn the huge pages off for one
+      engine only, start it through `prctl`:
+
+      ```bash
+      python3 -c 'import ctypes, os, sys; assert ctypes.CDLL(None).prctl(41, 1, 0, 0, 0) == 0; os.execvp(sys.argv[1], sys.argv[1:])' \
+        vllm serve ...  # the generated command
+      ```
+
+      **More than one decode.** The preset renders the prefill and one decode. Start the others
+      with the same command and environment, with their own GPUs, `--port`, `handshake_port` and
+      `notify_port`.
+
+      The preset sets `MORI_IO_RAIL_AFFINITY=1` on every decode, and the pool servers of the layouts
+      with two pools run with it too. The two ends of a connection then use the cards at the same place
+      in their `MORI_RDMA_DEVICES` lists, so no transfer needs a route between cards with different
+      numbers.
+
+      **Router.** Run vllm-router with `--policy consistent_hash --prefill-policy consistent_hash
+      --decode-policy consistent_hash` in place of `round_robin`, so every turn of a conversation
+      reaches the engines that cache its prefix.
+
+      **Fabric.** `MORI_IB_GID_INDEX` and `MORI_RDMA_TC` are the RoCE v2 GID index and traffic
+      class of the measured fabric, and the engines' `MORI_RDMA_DEVICES` lists all its cards. Set your own
+      (`show_gids` lists the GIDs).
+
+      **Tuning rules.**
+
+      - The decode cap (`--max-num-seqs`) sets the trade between throughput and interactivity:
+        4 for 1P3D, 16 or 28 for 1P2D, and 160 for 1P1D. Its CUDA graphs cover the cap x (1 + 7
+        draft tokens).
+      - `VLLM_M31_INDEX_RANK_OWNED=1` stores each index page on one TP rank of the decode, which
+        leaves room for 29% more KV. The 1P3D points run without it, because their KV cache is far
+        from full.
+      - `"share_replicated_regions": true` stores KV that is equal on all TP ranks once in the
+        pool, which makes a block 23% smaller.
+      - `"kv_load_failure_policy": "recompute"` on the prefill computes a prompt again when a block
+        has left the pool between the lookup and the read. With the default, `fail`, that request
+        ends with an error. It can happen on 1P1D at 256 sessions, where both pools are nearly full.
+      - `MORI_IO_QP_MAX_SEND_WR=256` on the prefill limits how many writes a queue pair has in
+        flight. Set it on the `vllm serve` process only and not on the pool server.
+
+      Throughput runs replaced block verification with synthetic rejection at the golden DSpark
+      acceptance length (4.04) and left out the reasoning and tool-call parsers, as InferenceX does
+      for AgentX. The commands above keep both. Interactivity is
+      1 / p90 full-response inter-token latency, as plotted by InferenceX. One 3600-second run per
+      point:
+
+      | Concurrency | Layout | Decode cap | Total tokens/s per GPU | Interactivity p90 (tokens/s/user) | TTFT p90 |
+      | ---: | --- | ---: | ---: | ---: | ---: |
+      | 40 | 1P3D | 2 | 18,527 | 552.9 | 6.95s |
+      | 64 | 1P3D | 4 | 31,078 | 432.9 | 8.25s |
+      | 128 | 1P2D | 16 | 67,767 | 261.3 | 3.86s |
+      | 144 | 1P2D | 28 | 79,345 | 215.3 | 2.10s |
+      | 192 | 1P2D | 28 | 101,177 | 200.2 | 4.57s |
+      | 240 | 1P2D | 28 | 110,849 | 194.5 | 12.46s |
+      | 192 | 1P1D, one host | 160 | 133,491 | 114.7 | 2.85s |
+      | 224 | 1P1D, two hosts | 160 | 153,323 | 104.1 | 4.05s |
+      | 256 | 1P1D, two hosts | 160 | 153,392 | 99.6 | 11.01s |
 
   # MI355X 1P1D on the baseline pd_cluster commands, with the decode engine
   # serving the checkpoint's NVFP4 experts natively on the AITER NVFP4 MoE.
