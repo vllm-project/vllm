@@ -49,6 +49,8 @@ _TRITON_CPU_KERNEL_HEURISTICS = {
     "vllm.v1.worker.gpu.structured_outputs._apply_grammar_bitmask_kernel": {
         "BLOCK_SIZE": 1024
     },
+    # A smaller reduction bounds LLVM code generation during sampler warmup.
+    "vllm.v1.worker.gpu.sample.logprob._ranks_kernel": {"BLOCK_SIZE": 1024},
 }
 
 
