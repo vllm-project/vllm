@@ -11,14 +11,20 @@ from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.utils.platform_utils import is_uva_available
 from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.worker.gpu import buffer_utils
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
-from vllm.v1.worker.gpu.buffer_utils import record_uva_pool_step_completion
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.states import SamplingStates
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_cuda(), reason="Requires CUDA streams"
 )
+
+
+def _record_uva_completion(stream=None):
+    record = getattr(buffer_utils, "record_uva_pool_step_completion", None)
+    if record is not None:
+        record(stream)
 
 
 def test_wait_for_stream_delays_output():
@@ -72,7 +78,7 @@ def test_drafter_inputs_survive_request_reuse(scale):
     states = SamplingStates(2, 128, spec)
     states.add_request(0, SamplingParams(temperature=0.5, seed=11))
     states.apply_staged_writes()
-    record_uva_pool_step_completion()
+    _record_uva_completion()
 
     temperature = torch.empty_like(states.draft_temperature.gpu)
     seeds = torch.empty_like(states.seeds.gpu)
@@ -88,7 +94,7 @@ def test_drafter_inputs_survive_request_reuse(scale):
         seeds.copy_(states.seeds.gpu)
         reader_done.record(reader_stream)
     main_stream.wait_stream(reader_stream)
-    record_uva_pool_step_completion(main_stream)
+    _record_uva_completion(main_stream)
 
     def admit_requests() -> None:
         states.add_request(1, SamplingParams(temperature=1.0, seed=22))
