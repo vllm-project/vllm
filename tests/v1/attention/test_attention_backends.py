@@ -1676,19 +1676,66 @@ def test_flashinfer_avoids_seq_lens_copy_without_spec_tokens(
     assert builder.paged_kv_last_page_len.cpu[:3].tolist() == [1, 4, 16]
 
 
+def _flashinfer_test_vllm_config(*, max_num_seqs: int, cudagraph: bool):
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config import CacheConfig, CompilationConfig, SchedulerConfig
+    from vllm.config.compilation import CUDAGraphMode
+
+    cache_config = CacheConfig(block_size=16, cache_dtype="auto")
+    cache_config.num_gpu_blocks, cache_config.num_cpu_blocks = 1000, 0
+    cache_config.kv_cache_layout = "LBNHC"
+    return create_test_vllm_config(
+        LlamaConfig(
+            architectures=["LlamaForCausalLM"],
+            hidden_size=2048,
+            head_dim=128,
+            num_attention_heads=16,
+            num_key_value_heads=8,
+            num_hidden_layers=1,
+        ),
+        model_config_kwargs={"dtype": torch.bfloat16, "max_model_len": 1024, "seed": 0},
+        cache_config=cache_config,
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=max_num_seqs,
+            max_num_batched_tokens=64,
+            max_model_len=1024,
+            enable_chunked_prefill=True,
+            is_encoder_decoder=False,
+        ),
+        attention_config=AttentionConfig(
+            backend=AttentionBackendEnum.FLASHINFER, use_trtllm_attention=False
+        ),
+        compilation_config=CompilationConfig(
+            cudagraph_mode=(
+                CUDAGraphMode.FULL_AND_PIECEWISE if cudagraph else CUDAGraphMode.NONE
+            )
+        ),
+    )
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda()
     or AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST,
     reason="FlashInfer with CUDA is required.",
 )
-@pytest.mark.parametrize("query_len", [16, 1], ids=["prefill", "decode"])
-def test_flashinfer_plan_waits_for_previous_plan_copy(monkeypatch, tmp_path, query_len):
+@pytest.mark.parametrize(
+    ("query_len", "batch_sizes", "cudagraph"),
+    [(16, (1, 1, 1), False), (1, (1, 1, 1), False), (1, (1, 2, 4), True)],
+    ids=["prefill", "decode", "decode_cudagraph_shared"],
+)
+def test_flashinfer_plan_waits_for_previous_plan_copy(
+    monkeypatch, query_len, batch_sizes, cudagraph
+):
     """plan() refills a page-locked buffer that the GPU copies asynchronously.
 
-    When the host runs ahead of the GPU (e.g. several pipeline-parallel steps
-    in flight), replanning before that copy has run hands the earlier step's
-    kernel the later step's plan, which faults (issue #63505).
+    When the host runs ahead of the GPU (e.g. pipeline-parallel steps in flight
+    or CUDA-graph decode wrappers sharing one int workspace), replanning before
+    that copy has run hands the earlier kernel the later plan (issue #63505).
     """
+    import ctypes
+    import threading
+
+    from cuda.bindings import runtime as cudart
     from flashinfer import BatchPrefillWithPagedKVCacheWrapper
 
     from vllm.v1.attention.backends import flashinfer as flashinfer_backend
@@ -1703,58 +1750,250 @@ def test_flashinfer_plan_waits_for_previous_plan_copy(monkeypatch, tmp_path, que
             )
         },
     )
-    if query_len > 1:
-        owner, name = BatchPrefillWithPagedKVCacheWrapper, "plan"
-    else:
-        owner, name = flashinfer_backend, "fast_plan_decode"
+    owner, name = (
+        (BatchPrefillWithPagedKVCacheWrapper, "plan")
+        if query_len > 1
+        else (flashinfer_backend, "fast_plan_decode")
+    )
     plan = getattr(owner, name)
+    device = torch.device(f"{DEVICE_TYPE}:0")
+    stream = torch.cuda.Stream(device=device)
     plan_copies: list[torch.cuda.Event] = []
     copy_pending_at_plan: list[bool] = []
 
     def observed_plan(*args, **kwargs):
         copy_pending_at_plan.append(not all(e.query() for e in plan_copies))
-        plan(*args, **kwargs)
-        plan_copies.append(torch.cuda.Event())
-        plan_copies[-1].record()
+        res = plan(*args, **kwargs)
+        ev = torch.cuda.Event()
+        ev.record(stream)
+        plan_copies.append(ev)
+        return res
 
     monkeypatch.setattr(owner, name, observed_plan)
 
-    LlamaConfig(
-        architectures=["LlamaForCausalLM"],
-        hidden_size=2048,
-        head_dim=128,
-        num_attention_heads=16,
-        num_key_value_heads=8,
-        num_hidden_layers=1,
-    ).save_pretrained(tmp_path)
-    config = create_vllm_config(
-        model_name=str(tmp_path),
-        max_model_len=64,
-        dtype=torch.bfloat16,
-        max_num_seqs=1,
+    config = _flashinfer_test_vllm_config(
+        max_num_seqs=max(batch_sizes), cudagraph=cudagraph
     )
-    config.attention_config.use_trtllm_attention = False
-    device = torch.device(f"{DEVICE_TYPE}:0")
     with set_current_vllm_config(config):
         builder = flashinfer_backend.FlashInferMetadataBuilder(
             create_standard_kv_cache_spec(config), ["layer.0"], config, device
         )
-        # Created up front: creating them syncs with the GPU.
+        assert builder.enable_cuda_graph is cudagraph
         batches = [
             create_common_attn_metadata(
-                BatchSpec(seq_lens=[seq_len], query_lens=[query_len]), 16, device
+                BatchSpec(seq_lens=[s] * bs, query_lens=[query_len] * bs), 16, device
             )
-            for seq_len in (32, 33, 48)
+            for bs, s in zip(batch_sizes, (32, 33, 48))
         ]
-        builder.build(0, batches[0])
-        torch.accelerator.synchronize()
-        # Keep the GPU behind the host so the next plan copies stay queued.
-        torch.cuda._sleep(1_000_000_000)
-        for batch in batches[1:]:
-            builder.build(0, batch)
-    torch.accelerator.synchronize()
+        stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(stream):
+            for batch in batches:
+                builder.build(0, batch)
+        stream.synchronize()
+        if cudagraph:
+            wrappers = list(builder._decode_wrappers_cudagraph.values())
+            assert len(wrappers) == len(batch_sizes)
+            assert len({w._int_workspace_buffer.data_ptr() for w in wrappers}) == 1
+            assert (
+                len({w._pin_memory_int_workspace_buffer.data_ptr() for w in wrappers})
+                == 1
+            )
+
+        plan_copies.clear()
+        copy_pending_at_plan.clear()
+        gate_entered, release_gate = threading.Event(), threading.Event()
+        sync_entered, worker_done = threading.Event(), threading.Event()
+        worker_exc: list[BaseException] = []
+
+        orig_sync = torch.cuda.Event.synchronize
+
+        def observed_sync(self):
+            if plan_copies and not plan_copies[0].query():
+                sync_entered.set()
+            return orig_sync(self)
+
+        monkeypatch.setattr(torch.cuda.Event, "synchronize", observed_sync)
+
+        @ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+        def _hold_stream(_user_data: int) -> None:
+            gate_entered.set()
+            release_gate.wait(timeout=10.0)
+
+        def _run_remaining() -> None:
+            try:
+                with set_current_vllm_config(config), torch.cuda.stream(stream):
+                    for batch in batches[1:]:
+                        builder.build(0, batch)
+            except BaseException as exc:
+                worker_exc.append(exc)
+            finally:
+                worker_done.set()
+                sync_entered.set()
+
+        worker = threading.Thread(target=_run_remaining)
+        try:
+            with torch.cuda.stream(stream):
+                (err,) = cudart.cudaLaunchHostFunc(
+                    stream.cuda_stream,
+                    ctypes.cast(_hold_stream, ctypes.c_void_p).value,
+                    0,
+                )
+                assert err == cudart.cudaError_t.cudaSuccess
+                builder.build(0, batches[0])
+            assert gate_entered.wait(timeout=10.0)
+            assert len(plan_copies) == 1 and not plan_copies[0].query()
+
+            worker.start()
+            assert sync_entered.wait(timeout=10.0)
+            assert not worker_done.is_set()
+            assert len(plan_copies) == 1 and not plan_copies[0].query()
+
+            release_gate.set()
+            assert worker_done.wait(timeout=10.0)
+            worker.join(timeout=10.0)
+            if worker_exc:
+                raise worker_exc[0]
+        finally:
+            release_gate.set()
+            if worker.is_alive():
+                worker.join(timeout=10.0)
+            stream.synchronize()
 
     assert copy_pending_at_plan == [False, False, False]
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST,
+    reason="FlashInfer with CUDA is required.",
+)
+@torch.inference_mode()
+def test_flashinfer_decode_wrappers_share_int_workspace(dist_init):
+    """Decode wrappers share one GPU and pinned-host int workspace without
+    aliasing prefill or altering alternating CUDA-graph replay outputs."""
+    import gc
+
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.attention.backends.flashinfer import FlashInferMetadataBuilder
+
+    set_random_seed(0)
+    num_heads, num_kv_heads, head_size, block_size = 16, 8, 128, 16
+    dtype, device = torch.bfloat16, torch.device(f"{DEVICE_TYPE}:0")
+    config = _flashinfer_test_vllm_config(max_num_seqs=4, cudagraph=True)
+    batch_seq_lens = {1: [37], 2: [25, 51], 4: [19, 35, 48, 61]}
+
+    with set_current_vllm_config(config), set_default_torch_dtype(dtype):
+        layer = Attention(
+            num_heads=num_heads,
+            head_size=head_size,
+            scale=head_size**-0.5,
+            num_kv_heads=num_kv_heads,
+            cache_config=config.cache_config,
+            prefix="layer.0",
+        )
+        layer_config = layer.get_kv_cache_config(config)
+        assert layer_config is not None
+        stream = torch.cuda.Stream(device=device)
+
+        def _capture_graph(b, common, q, k, v, kv_cache, out):
+            meta = b.build(0, common)
+            layer.impl.forward(layer, q, k, v, kv_cache, meta, output=out)
+            stream.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                layer.impl.forward(layer, q, k, v, kv_cache, meta, output=out)
+            return graph
+
+        # Capture independent-workspace baseline outputs per batch size.
+        inputs: dict[int, tuple] = {}
+        baseline_outputs: dict[int, torch.Tensor] = {}
+        for bs, seq_lens in batch_seq_lens.items():
+            base = FlashInferMetadataBuilder(
+                layer_config.spec, ["layer.0"], config, device
+            )
+            common = create_common_attn_metadata(
+                BatchSpec(seq_lens=seq_lens, query_lens=[1] * bs), block_size, device
+            )
+            k_ctxs = [
+                torch.randn(s - 1, num_kv_heads, head_size, dtype=dtype, device=device)
+                for s in seq_lens
+            ]
+            v_ctxs = [torch.randn_like(k) for k in k_ctxs]
+            kv_cache = create_and_prepopulate_kv_cache(
+                k_ctxs,
+                v_ctxs,
+                block_size,
+                num_kv_heads,
+                head_size,
+                dtype,
+                device,
+                sum(cdiv(s, block_size) for s in seq_lens) + 2,
+                common,
+                base.kv_cache_layout,
+                randomize_blocks=True,
+            )
+            q = torch.randn(bs, num_heads, head_size, dtype=dtype, device=device)
+            k = torch.randn(bs, num_kv_heads, head_size, dtype=dtype, device=device)
+            v, out = torch.randn_like(k), torch.empty_like(q)
+            layer.impl.do_kv_cache_update(layer, k, v, kv_cache, common.slot_mapping)
+            stream.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(stream):
+                graph = _capture_graph(base, common, q, k, v, kv_cache, out)
+                out.fill_(float("nan"))
+                base.build(0, common)
+                graph.replay()
+                stream.synchronize()
+            baseline_outputs[bs] = out.clone()
+            assert not torch.isnan(baseline_outputs[bs]).any()
+            inputs[bs] = (common, q, k, v, kv_cache, out)
+            del graph, base
+
+        gc.collect()
+        torch.accelerator.synchronize(device)
+        torch.accelerator.empty_cache()
+
+        builder = FlashInferMetadataBuilder(
+            layer_config.spec, ["layer.0"], config, device
+        )
+        assert builder.enable_cuda_graph
+        mixed = create_common_attn_metadata(
+            BatchSpec(seq_lens=[32, 48], query_lens=[1, 8]), block_size, device
+        )
+        builder.build(0, mixed)
+        torch.accelerator.synchronize(device)
+        mem_before = torch.accelerator.memory_allocated(device)
+        for bs in batch_seq_lens:
+            builder.build(0, inputs[bs][0])
+        torch.accelerator.synchronize(device)
+        mem_delta = torch.accelerator.memory_allocated(device) - mem_before
+
+        decode_wrappers = [
+            builder._decode_wrapper,
+            *builder._decode_wrappers_cudagraph.values(),
+        ]
+        assert len(builder._decode_wrappers_cudagraph) == len(batch_seq_lens)
+        gpu_ptrs = {w._int_workspace_buffer.data_ptr() for w in decode_wrappers}
+        pin_ptrs = {
+            w._pin_memory_int_workspace_buffer.data_ptr() for w in decode_wrappers
+        }
+        assert len(gpu_ptrs) == 1 and len(pin_ptrs) == 1
+        assert builder._prefill_wrapper is not None
+        assert builder._prefill_wrapper._int_workspace_buffer.data_ptr() not in gpu_ptrs
+        # Without sharing, 3 CUDA-graph wrappers allocate 3 * 8 MiB = 24 MiB.
+        assert mem_delta < 4 * 1024 * 1024
+
+        with torch.cuda.stream(stream):
+            graphs = {bs: _capture_graph(builder, *inputs[bs]) for bs in batch_seq_lens}
+            for *_, out in inputs.values():
+                out.fill_(float("nan"))
+            for bs in (4, 1, 2):
+                builder.build(0, inputs[bs][0])
+                graphs[bs].replay()
+            stream.synchronize()
+
+        for bs in batch_seq_lens:
+            assert torch.equal(inputs[bs][5], baseline_outputs[bs])
 
 
 @pytest.mark.skipif(
