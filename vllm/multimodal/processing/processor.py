@@ -1330,6 +1330,16 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         `metadata_only` describes the submitted item. `allow_metadata_only`
         indicates that a remote cache consumer can supply its embeddings.
         """
+        for key, elem in item.items():
+            if (
+                isinstance(elem.field, MultiModalFlatField)
+                and elem.field.dim != 0
+                and not isinstance(elem.data, torch.Tensor)
+            ):
+                raise ValueError(
+                    f"{modality} field {key!r} with flat dim={elem.field.dim} "
+                    "requires a tensor value"
+                )
         if modality == "image" and not metadata_only:
             self.validate_mm_field_layout(modality, item)
 

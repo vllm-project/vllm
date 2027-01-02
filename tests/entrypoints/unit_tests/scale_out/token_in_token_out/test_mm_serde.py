@@ -13,9 +13,11 @@ from transformers import (
     PreTrainedConfig,
     Qwen2_5_VLConfig,
     Qwen2VLConfig,
+    Qwen3ASRConfig,
     SmolVLMConfig,
     TokenizersBackend,
 )
+from transformers.models.qwen3_asr import Qwen3ASRFeatureExtractor
 
 from vllm.config import ModelConfig
 from vllm.entrypoints.anthropic.protocol import AnthropicMessagesRequest
@@ -833,3 +835,230 @@ def test_metadata_cannot_change_field_settings_of_a_referenced_item():
 
     assert item is not None
     assert item["image_grid_thw"].field.keep_on_cpu
+
+
+@pytest.mark.parametrize("modality", ["image", "video", "audio"])
+def test_validate_flat_field_rejects_non_tensor_for_nonzero_dim(tmp_path, modality):
+    processor = _build_processor(
+        tmp_path,
+        SmolVLMConfig(architectures=["SmolVLMForConditionalGeneration"]),
+    )
+    options = dict(placeholder_length=1, metadata_only=False, allow_metadata_only=False)
+
+    nested_dim1 = MultiModalKwargsItem(
+        {
+            "input_audio_features": MultiModalFieldElem(
+                [torch.zeros(1, 1)],
+                MultiModalFlatField(slices=[slice(0, 1)], dim=1, keep_on_cpu=False),
+            )
+        }
+    )
+    with pytest.raises(ValueError, match="flat dim=1 requires a tensor value"):
+        processor.validate_preprocessed_item(modality, nested_dim1, **options)
+
+    if modality == "audio":
+        nested_dim0 = MultiModalKwargsItem(
+            {
+                "input_audio_features": MultiModalFieldElem(
+                    [torch.zeros(1, 1)],
+                    MultiModalFlatField(slices=[slice(0, 1)], dim=0, keep_on_cpu=False),
+                )
+            }
+        )
+        processor.validate_preprocessed_item(modality, nested_dim0, **options)
+
+        tensor_dim1 = MultiModalKwargsItem(
+            {
+                "input_audio_features": MultiModalFieldElem(
+                    torch.zeros(1, 1),
+                    MultiModalFlatField(slices=[slice(0, 1)], dim=1, keep_on_cpu=False),
+                )
+            }
+        )
+        processor.validate_preprocessed_item(modality, tensor_dim1, **options)
+
+
+@pytest.fixture(scope="module")
+def qwen3_asr_feature_processor(tmp_path_factory):
+    model_dir = tmp_path_factory.mktemp("Qwen3ASRForConditionalGeneration")
+    config = Qwen3ASRConfig(architectures=["Qwen3ASRForConditionalGeneration"])
+    config.save_pretrained(model_dir)
+    tokenizer = TokenizersBackend(
+        tokenizer_object=Tokenizer(
+            WordLevel(
+                {
+                    "[UNK]": 0,
+                    "<|audio_pad|>": 1,
+                    "<|audio_start|>": 2,
+                    "<|audio_end|>": 3,
+                },
+                unk_token="[UNK]",
+            )
+        ),
+        unk_token="[UNK]",
+        extra_special_tokens={
+            "audio_token": "<|audio_pad|>",
+            "audio_bos_token": "<|audio_start|>",
+            "audio_eos_token": "<|audio_end|>",
+        },
+    )
+    tokenizer.save_pretrained(model_dir)
+    Qwen3ASRFeatureExtractor().save_pretrained(model_dir)
+    model_config = ModelConfig(str(model_dir), dtype="float32", max_model_len=512)
+    return MULTIMODAL_REGISTRY.create_processor(
+        model_config, tokenizer=tokenizer
+    ), config
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "valid-flat",
+        "valid-batched",
+        "valid-batched-padded",
+        "metadata-only-ec",
+        "missing-ec",
+        "nested-list-dim1",
+        "missing-lengths",
+        "flat-dim0",
+        "shared-field",
+        "wrong-mel-bins",
+        "length-mismatch",
+        "non-positive-length",
+        "batched-too-short",
+        "placeholder-mismatch",
+        "non-float-dtype",
+    ],
+)
+def test_validate_decoded_qwen3_asr_audio_features(
+    qwen3_asr_feature_processor, variant
+):
+    processor, config = qwen3_asr_feature_processor
+    mel_bins = config.audio_config.num_mel_bins
+    feature_len = 100
+    placeholder_len = 13
+
+    lengths = MultiModalFieldElem(
+        torch.tensor(feature_len, dtype=torch.int64),
+        MultiModalBatchedField(keep_on_cpu=True),
+    )
+    mask = MultiModalFieldElem(
+        torch.ones(feature_len, dtype=torch.int32),
+        MultiModalBatchedField(keep_on_cpu=True),
+    )
+    audio = MultiModalKwargsItem(
+        {
+            "input_audio_features": MultiModalFieldElem(
+                torch.zeros(mel_bins, feature_len, dtype=torch.float32),
+                MultiModalFlatField(
+                    slices=[slice(0, feature_len)], dim=1, keep_on_cpu=False
+                ),
+            ),
+            "audio_feature_lengths": lengths,
+            "feature_attention_mask": mask,
+        }
+    )
+
+    if variant == "valid-batched":
+        audio["input_audio_features"] = MultiModalFieldElem(
+            torch.zeros(mel_bins, feature_len, dtype=torch.float32),
+            MultiModalBatchedField(),
+        )
+    elif variant == "valid-batched-padded":
+        audio["input_audio_features"] = MultiModalFieldElem(
+            torch.zeros(mel_bins, feature_len + 16, dtype=torch.float32),
+            MultiModalBatchedField(),
+        )
+    elif variant in ("metadata-only-ec", "missing-ec"):
+        audio = MultiModalKwargsItem({"audio_feature_lengths": lengths})
+    elif variant == "nested-list-dim1":
+        # Exact layout from issue #78987.
+        audio = MultiModalKwargsItem(
+            {
+                "input_audio_features": MultiModalFieldElem(
+                    [torch.zeros(1, 1, dtype=torch.float32)],
+                    MultiModalFlatField(slices=[slice(0, 1)], dim=1, keep_on_cpu=False),
+                )
+            }
+        )
+        placeholder_len = 1
+    elif variant == "missing-lengths":
+        audio.pop("audio_feature_lengths")
+    elif variant == "flat-dim0":
+        audio["input_audio_features"] = MultiModalFieldElem(
+            torch.zeros(mel_bins, feature_len, dtype=torch.float32),
+            MultiModalFlatField(
+                slices=[slice(0, feature_len)], dim=0, keep_on_cpu=False
+            ),
+        )
+    elif variant == "shared-field":
+        audio["input_audio_features"] = MultiModalFieldElem(
+            torch.zeros(mel_bins, feature_len, dtype=torch.float32),
+            MultiModalSharedField(batch_size=1),
+        )
+    elif variant == "wrong-mel-bins":
+        audio["input_audio_features"] = MultiModalFieldElem(
+            torch.zeros(mel_bins - 1, feature_len, dtype=torch.float32),
+            MultiModalFlatField(
+                slices=[slice(0, feature_len)], dim=1, keep_on_cpu=False
+            ),
+        )
+    elif variant == "length-mismatch":
+        audio["input_audio_features"] = MultiModalFieldElem(
+            torch.zeros(mel_bins, feature_len + 1, dtype=torch.float32),
+            MultiModalFlatField(
+                slices=[slice(0, feature_len + 1)], dim=1, keep_on_cpu=False
+            ),
+        )
+    elif variant == "non-positive-length":
+        audio["audio_feature_lengths"] = MultiModalFieldElem(
+            torch.tensor(0, dtype=torch.int64),
+            MultiModalBatchedField(keep_on_cpu=True),
+        )
+    elif variant == "batched-too-short":
+        audio["input_audio_features"] = MultiModalFieldElem(
+            torch.zeros(mel_bins, feature_len - 1, dtype=torch.float32),
+            MultiModalBatchedField(),
+        )
+    elif variant == "placeholder-mismatch":
+        placeholder_len = 12
+    elif variant == "non-float-dtype":
+        audio["input_audio_features"] = MultiModalFieldElem(
+            torch.zeros(mel_bins, feature_len, dtype=torch.int64),
+            MultiModalFlatField(
+                slices=[slice(0, feature_len)], dim=1, keep_on_cpu=False
+            ),
+        )
+
+    is_metadata_only = variant in ("metadata-only-ec", "missing-ec")
+    features = MultiModalFeatures(
+        mm_hashes={"audio": ["audio"]},
+        mm_placeholders={
+            "audio": [PlaceholderRangeInfo(offset=0, length=placeholder_len)]
+        },
+        kwargs_data={
+            "audio": [None if is_metadata_only else encode_mm_kwargs_item(audio)]
+        },
+        mm_metadata=(
+            {"audio": [encode_mm_kwargs_item(audio)]} if is_metadata_only else None
+        ),
+    )
+    (item,) = mm_kwargs_from_features(features)["audio"]
+    assert item is not None
+    options = dict(
+        placeholder_length=placeholder_len,
+        metadata_only=is_metadata_only,
+        allow_metadata_only=variant == "metadata-only-ec",
+    )
+    if variant in (
+        "valid-flat",
+        "valid-batched",
+        "valid-batched-padded",
+        "metadata-only-ec",
+    ):
+        processor.validate_preprocessed_item("audio", item, **options)
+        for elem in item.values():
+            elem.field.reduce_data([elem])
+    else:
+        with pytest.raises(ValueError):
+            processor.validate_preprocessed_item("audio", item, **options)

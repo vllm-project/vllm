@@ -376,6 +376,109 @@ async def test_serve_tokens_rejects_invalid_shm_handle_before_engine_handoff():
 
 
 @pytest.mark.asyncio
+async def test_serve_tokens_rejects_nested_flat_dim1_audio_and_keeps_serving(tmp_path):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import Qwen3ASRConfig, TokenizersBackend
+    from transformers.models.qwen3_asr import Qwen3ASRFeatureExtractor
+
+    from vllm.config import ModelConfig
+    from vllm.exceptions import VLLMValidationError
+    from vllm.multimodal import MULTIMODAL_REGISTRY
+    from vllm.multimodal.inputs import MultiModalFlatField
+
+    config = Qwen3ASRConfig(architectures=["Qwen3ASRForConditionalGeneration"])
+    config.save_pretrained(tmp_path)
+    tokenizer = TokenizersBackend(
+        tokenizer_object=Tokenizer(
+            WordLevel(
+                {
+                    "[UNK]": 0,
+                    "<|audio_pad|>": 1,
+                    "<|audio_start|>": 2,
+                    "<|audio_end|>": 3,
+                },
+                unk_token="[UNK]",
+            )
+        ),
+        unk_token="[UNK]",
+        extra_special_tokens={
+            "audio_token": "<|audio_pad|>",
+            "audio_bos_token": "<|audio_start|>",
+            "audio_eos_token": "<|audio_end|>",
+        },
+    )
+    tokenizer.save_pretrained(tmp_path)
+    Qwen3ASRFeatureExtractor().save_pretrained(tmp_path)
+    model_config = ModelConfig(str(tmp_path), dtype="float32", max_model_len=512)
+    processor = MULTIMODAL_REGISTRY.create_processor(model_config, tokenizer=tokenizer)
+
+    engine = _mock_engine()
+
+    async def _one_output(*args, **kwargs):
+        yield _make_request_output("req-valid", token_ids=[42], finished=True)
+
+    engine.generate = MagicMock(side_effect=_one_output)
+    serving = _build_serving_tokens(engine)
+    serving.online_renderer.renderer.mm_processor = processor
+
+    bad_item = MultiModalKwargsItem(
+        {
+            "input_audio_features": MultiModalFieldElem(
+                data=[torch.zeros(1, 1, dtype=torch.float32)],
+                field=MultiModalFlatField(
+                    slices=[slice(0, 1)], dim=1, keep_on_cpu=False
+                ),
+            )
+        }
+    )
+    bad_request = GenerateRequest(
+        token_ids=[1],
+        sampling_params=SamplingParams(max_tokens=1, temperature=0.0),
+        model=MODEL_NAME,
+        features=MultiModalFeatures(
+            mm_hashes={"audio": ["poc-dim1"]},
+            mm_placeholders={"audio": [PlaceholderRangeInfo(offset=0, length=1)]},
+            kwargs_data={"audio": [encode_mm_kwargs_item(bad_item)]},
+        ),
+    )
+
+    with pytest.raises(VLLMValidationError, match="flat dim=1 requires a tensor value"):
+        await serving.serve_tokens(bad_request)
+    engine.generate.assert_not_called()
+
+    valid_item = MultiModalKwargsItem(
+        {
+            "input_audio_features": MultiModalFieldElem(
+                data=torch.zeros(
+                    config.audio_config.num_mel_bins, 100, dtype=torch.float32
+                ),
+                field=MultiModalFlatField(
+                    slices=[slice(0, 100)], dim=1, keep_on_cpu=False
+                ),
+            ),
+            "audio_feature_lengths": MultiModalFieldElem(
+                data=torch.tensor(100, dtype=torch.int64),
+                field=MultiModalBatchedField(keep_on_cpu=True),
+            ),
+        }
+    )
+    valid_request = GenerateRequest(
+        token_ids=[1] * 13,
+        sampling_params=SamplingParams(max_tokens=1, temperature=0.0),
+        model=MODEL_NAME,
+        features=MultiModalFeatures(
+            mm_hashes={"audio": ["valid-audio"]},
+            mm_placeholders={"audio": [PlaceholderRangeInfo(offset=0, length=13)]},
+            kwargs_data={"audio": [encode_mm_kwargs_item(valid_item)]},
+        ),
+    )
+    response = await serving.serve_tokens(valid_request)
+    assert response.choices[0].token_ids == [42]
+    engine.generate.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_null_kwargs_refs_fall_back_to_inline_data(tmp_path):
     """`null` references don't need the feature enabled or a read slot."""
     SmolVLMConfig(architectures=["SmolVLMForConditionalGeneration"]).save_pretrained(
