@@ -13,8 +13,15 @@ import vllm.models.muse_spark.amd.model as amd_model
 def test_target_layers_share_fp32_rope_cache(monkeypatch, default_vllm_config):
     monkeypatch.setattr(rotary_embedding, "_ROPE_DICT", {})
     monkeypatch.setattr(amd_model, "get_tensor_model_parallel_world_size", lambda: 1)
-    for name in ("MuseSparkQKVOGateParallelLinear", "RowParallelLinear", "Attention"):
+    for name in ("MuseSparkQKVOGateParallelLinear", "RowParallelLinear"):
         monkeypatch.setattr(amd_model, name, lambda *args, **kwargs: nn.Identity())
+    monkeypatch.setattr(
+        amd_model,
+        "Attention",
+        lambda *args, **kwargs: SimpleNamespace(
+            impl=SimpleNamespace(supports_output_norm_gate=False)
+        ),
+    )
     monkeypatch.setattr(amd_model, "supports_fused_kv_insert", lambda attn: True)
     config = SimpleNamespace(
         hidden_size=128,

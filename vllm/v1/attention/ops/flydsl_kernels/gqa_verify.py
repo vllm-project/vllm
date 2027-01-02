@@ -6,8 +6,10 @@
 Up to 8 verify tokens x GQA 8 (64 query columns) per KV head (for fewer tokens the
 unused columns duplicate the last token and their tiles are trimmed), one wave per KV
 head, one workgroup per (request, split); BF16 Q, FP8 e4m3 paged KV
-`[pages, 16 or 32, kv_heads, 64]`, split-KV FP32 partials. QK and PV run on BF16
-MFMAs (K and V upcast exactly from FP8).
+`[pages, 16 or 32, kv_heads, head size]`, split-KV FP16 partials. QK and PV run on BF16
+MFMAs (K and V upcast exactly from FP8). Head size is 64; a draft's query block, whose
+tokens see each other, has head size 128 and a sliding window, and takes two waves per
+KV head: both score all 128 dims, each sums 64 of the V dims.
 
 Transposed form per wave: S^T = K Q^T (keys x query columns) and O^T = V^T P^T on
 16x16x32 BF16 MFMAs.
@@ -61,6 +63,9 @@ RESCALE = 8.0
 # = 0, never NaN.
 M_INIT = -1.0e30
 LDS_CU = 160 * 1024  # gfx950 LDS per CU
+# LDS row of the sliding-window epilogue's transpose (64 FP16 dims + 16 bytes of
+# padding, so the 16 columns of a tile start in different banks)
+XROW = 144
 
 
 def _raw(v):
@@ -133,6 +138,17 @@ def _half(vec4, hi):
     )
 
 
+def _pair_sum(pair, acc):
+    """Add both BF16 values of the i32 `pair` to `acc`, in FP32."""
+    a, ones = (
+        _raw(fx.Vector.from_elements([x], fx.Int32).bitcast(fx.BFloat16))
+        for x in (pair, fx.Int32(0x3F803F80))
+    )
+    return fx.Float32(
+        _rocdl.fdot2_f32_bf16(T.f32, a, ones, _raw(acc), clamp=False).result
+    )
+
+
 def _max4(vec):
     return arith.maximumf(
         arith.maximumf(_raw(vec[0]), _raw(vec[1])),
@@ -154,8 +170,13 @@ def _launcher(
     ql,
     window,
     page,
+    splits,
+    block,
 ):
-    # window > 0: sliding-window layer, query position p sees keys (p - window, p].
+    # block: a draft's query block (head size 128, a query token also sees the
+    # request's later ones), else causal attention at head size 64.
+    # window > 0: sliding-window layer, query position p sees keys (p - window, p],
+    # split `splits` ways per request.
     # ql query tokens per request: column n = li + 16 nt holds token n // 8, tokens
     # >= ql clamped to ql - 1 (duplicate columns: same loads and mask, identical
     # values). Only the NT = ceil(ql / 2) column tiles holding real tokens are computed.
@@ -165,16 +186,32 @@ def _launcher(
     # load slots and page ids
     O_END, N_END, T_END, L_END = 4 * NT, 5 * NT, 6 * NT, 7 * NT
     heads = GQA * kvh
+    halves = 2 if block else 1  # 64-dim halves of a head, one wave each
+    waves = kvh * halves
+    KS = 2 * halves  # MFMA k-steps over a key
+    LOADS = halves + 1  # 16-byte loads per 16 keys: K's halves, and this wave's V
+    head_dim = HD * halves
     lds_wave = 2 * CHUNK * HD  # two V stages of 32 rows x 64 bytes per wave
     exp_scale = float(scale) * LOG2E
     s0w, s1w = kv_s0 // 4, kv_s1 // 4  # dword strides
+    attrs = {"rocdl.waves_per_eu": waves_per_eu} if waves_per_eu else {}
+    if waves_per_eu == 2:
+        # packed FP32 ops wait while any wave's MFMA is in flight on the SIMD: with
+        # two waves per SIMD, scalar FP32 issues sooner
+        attrs["llvm.passthrough"] = [["target-features", "-packed-fp32-ops"]]
+    # The masked loops: keys of the tail chunks are inside every query token's window;
+    # with a window longer than NS + 1 chunks, keys of the head chunks also precede
+    # every query token, so each loop applies only its own bound.
+    both_bounds = 0 < window <= (NS + 1) * CHUNK
 
     @fx.struct
     class Lds:
         # occupancy pin: V stages padded so at most wg_per_cu workgroups share a CU (the
         # grid is sized for exactly that; when registers allow 2 waves / SIMD the
         # dispatcher otherwise stacks workgroups unevenly)
-        v: fx.Array[fx.Int8, max(kvh * lds_wave, LDS_CU // wg_per_cu - 1024), 16]
+        v: fx.Array[
+            fx.Int8, max(waves * (lds_wave + 16 * XROW), LDS_CU // wg_per_cu - 1024), 16
+        ]
 
     @flyc.kernel(name="gqa_verify_fly")
     def kernel(
@@ -188,13 +225,17 @@ def _launcher(
         maxi: fx.Tensor,
         den: fx.Tensor,
         wgmap: fx.Tensor,
-        splits: fx.Int32,
         t_stride: fx.Int32,
         q_s0: fx.Int32,
     ):
         work = fx.block_idx.x
         tid = fx.thread_idx.x
-        h = tid // 64
+        wave = tid // 64
+        h = wave
+        half = 0  # the V dims this wave sums: 64 half .. 64 half + 63
+        if fx.const_expr(block):
+            h = wave // halves
+            half = wave % halves
         lane = tid % 64
         g = lane // 16
         li = lane % 16
@@ -208,6 +249,7 @@ def _launcher(
             seq = _sload(wm_v, work * 4)
             bal_begin = _sload(wm_v, work * 4 + 1)
             bal_end = _sload(wm_v, work * 4 + 2)
+            kvlen = _sload(wm_v, work * 4 + 3)
             split = work
         else:
             seq = work // splits
@@ -221,11 +263,14 @@ def _launcher(
         else:
             k_v = buffer_view(k, fx.Int32, 4)
             v_v = buffer_view(v, fx.Int32, 4)
-        p_v = buffer_view(part, fx.Float32, 4)
+        # FP16 partials, 4 (p8_v) or 8 (p16_v) per access
+        p8_v = buffer_view(part, fx.Int32, 2)
+        p16_v = buffer_view(part, fx.Int32, 4)
         m_v = buffer_view(maxi, fx.Float32)
         d_v = buffer_view(den, fx.Float32)
 
-        kvlen = _sload(buffer_view(seqlens, fx.Int32), seq)
+        if fx.const_expr(not balanced):
+            kvlen = _sload(buffer_view(seqlens, fx.Int32), seq)
         kd_bits = _sload(buffer_view(kd, fx.Int32), fx.Int32(0))
         c_scale = arith.mulf(arith.bitcast(T.f32, _raw(kd_bits)), _f32(exp_scale))
         ctx = kvlen - ql
@@ -245,12 +290,16 @@ def _launcher(
             begin = bal_begin
             end = (bal_end < nchunks).select(bal_end, nchunks)
         else:
-            # chunks per split rounded up to whole slot groups, so only the last busy
-            # split runs dummy chunks
-            span = nchunks - first
-            cps = ((span + splits - 1) // splits + NS - 1) // NS * NS
-            begin = first + split * cps
-            end = (begin + cps < nchunks).select(begin + cps, nchunks)
+            # in whole slot groups: split 0 takes the window's first group (its
+            # masked head), the others the rest evenly; only the last busy split
+            # runs dummy chunks
+            rest = (nchunks - first + NS - 1) // NS - 1
+            rest = (rest > 0).select(rest, fx.Int32(0))
+            per = (rest + splits - 2) // (splits - 1)
+            g0 = (split > 0).select(1 + (split - 1) * per, fx.Int32(0))
+            begin = first + g0 * NS
+            end = begin + (split > 0).select(per, fx.Int32(1)) * NS
+            end = (end < nchunks).select(end, nchunks)
         begin = (begin < end).select(begin, end)
         start = begin
         if fx.const_expr(window):
@@ -260,7 +309,7 @@ def _launcher(
             head_groups = (head_groups > 0).select(head_groups, fx.Int32(0))
             start = begin + head_groups * NS
         # chunks below `interior` are visible to every query position: no masks
-        interior = (ctx + 1) // CHUNK
+        interior = (kvlen if block else ctx + 1) // CHUNK
         interior = (interior < end).select(interior, end)
         interior = (interior > start).select(interior, start)
         row_base = seq * t_stride
@@ -273,22 +322,22 @@ def _launcher(
             return t
 
         # Q^T fragments (B operand): column n = li + 16 nt -> token n // 8, head h * 8 +
-        # n % 8; k-step ks holds dims 16 g + 8 ks + 0..7
+        # n % 8; k-step ks holds dims 64 (ks // 2) + 16 g + 8 (ks % 2) + 0..7
         qf = []
         for nt in range_constexpr(NT):
             n = li + 16 * nt
             qrow = seq * ql + col_tok(n)
             qhead = h * GQA + n % GQA
-            for ks in range_constexpr(2):
-                qf.append(
-                    _raw(load_vec(q_v, qrow * q_s0 + qhead * HD + g * 16 + ks * 8, 8))
-                )
+            for ks in range_constexpr(KS):
+                dim = (ks // 2) * HD + (ks % 2) * 8
+                at = qrow * q_s0 + qhead * head_dim + g * 16 + dim
+                qf.append(_raw(load_vec(q_v, at, 8)))
         c_pair = _v2(c_scale)
         inv_c = arith.divf(_f32(1.0), c_scale)
 
         lds = fx.SharedAllocator().allocate(Lds).peek()
         vptr = lds.v.ptr
-        lds_base = h * lds_wave
+        lds_base = wave * lds_wave
 
         def page_ids(chunk):
             # the pages of the chunk's two 16-key halves (one 32-token page holds
@@ -316,7 +365,8 @@ def _launcher(
             key = (ip < 4).select(gp * 4 + ip, gp * 4 + ip + 12)
             logical = fx.Int32(arith.xori(_raw(lane % 4), _raw((kp // 4) % 4)))
             v_keys.append(key)
-            v_offs.append((key % page) * s1w + h * (kv_s2 // 4) + logical * 4)
+            v_off = (key % page) * s1w + h * (kv_s2 // 4) + logical * 4
+            v_offs.append(v_off + half * (HD // 4) if block else v_off)
 
         if fx.const_expr(addr64):
             # per-lane 64-bit base addresses; a load adds its page's 64-bit byte offset
@@ -329,12 +379,14 @@ def _launcher(
             for mt in range_constexpr(2):
                 pid = p0 if mt == 0 else p1
                 row = (16 * mt % page) * s1w  # second half of a 32-token page
-                if fx.const_expr(addr64):
-                    loads.append(
-                        _global_load16(k_lane + fx.Int64(pid) * kv_s0 + row * 4)
-                    )
-                else:
-                    loads.append(_raw(load_vec(k_v, pid * s0w + k_off + row, 4)))
+                for hk in range_constexpr(halves):
+                    off = row + hk * (HD // 4)
+                    if fx.const_expr(addr64):
+                        loads.append(
+                            _global_load16(k_lane + fx.Int64(pid) * kv_s0 + off * 4)
+                        )
+                    else:
+                        loads.append(_raw(load_vec(k_v, pid * s0w + k_off + off, 4)))
             for u in range_constexpr(2):
                 pid = (v_keys[u] < 16).select(p0, p1)
                 if fx.const_expr(addr64):
@@ -343,21 +395,31 @@ def _launcher(
                     loads.append(_raw(load_vec(v_v, pid * s0w + v_offs[u], 4)))
             return loads
 
-        def prepare(chunk, loaded, stage, masked):
+        def bounds(mask):
+            # (upper, lower): whether the masked loop `mask` ("head" of the window
+            # or "tail") checks the causal / window bound
+            upper = mask == "tail" or both_bounds
+            return upper, bool(window) and (mask == "head" or both_bounds)
+
+        def prepare(chunk, loaded, stage, mask):
             # consume a load slot: V rows to wave-private LDS (k-position order,
             # swizzled), K to A fragments
-            kraw = loaded[:2]
-            vraw = loaded[2:]
-            if fx.const_expr(masked):
+            kraw = loaded[: 2 * halves]
+            vraw = loaded[2 * halves :]
+            if fx.const_expr(mask):
                 # zero V rows outside the request (or below the window) so stale FP8
                 # bytes (NaN encodings) cannot reach P.V
+                upper, lower = bounds(mask)
                 zero = fx.full(4, 0, fx.Int32)
                 vraw_new = []
                 for u in range_constexpr(2):
                     key = chunk * CHUNK + v_keys[u]
-                    keep = key < kvlen
-                    if fx.const_expr(window):
-                        keep = keep & (key >= low)
+                    if fx.const_expr(upper and lower):
+                        keep = (key < kvlen) & (key >= low)
+                    elif fx.const_expr(upper):
+                        keep = key < kvlen
+                    else:
+                        keep = key >= low
                     vraw_new.append(
                         _raw(
                             keep.select(
@@ -373,54 +435,73 @@ def _launcher(
                     vptr + fx.Int64(vbase + u * 1024 + lane * 16),
                 )
             ka = []
-            for mt in range_constexpr(2):
-                words = fx.Vector(kraw[mt], shape=4, dtype=fx.Int32)
+            for i in range_constexpr(2 * halves):
+                words = fx.Vector(kraw[i], shape=4, dtype=fx.Int32)
                 ka.append(_cvt8(words[0], words[1]))
                 ka.append(_cvt8(words[2], words[3]))
             return ka, vbase
 
-        def scores(chunk, ka, masked):
+        def scores(chunk, ka, mask):
             # S^T = K Q^T: tile (mt, nt) rows = keys 16 mt + 4 g + j, column li + 16 nt
             ninf = fx.Float32(float("-inf"))
             # k-step outer: the 8 tiles' first MFMAs are independent, so the dependent
             # second ones never stall
             accs = [_raw(fx.full(4, 0.0, fx.Float32)) for _ in range(2 * NT)]
-            for ks in range_constexpr(2):
+            for ks in range_constexpr(KS):
                 for mt in range_constexpr(2):
                     for nt in range_constexpr(NT):
                         accs[mt * NT + nt] = fx.rocdl.mfma_f32_16x16x32_bf16(
                             T.f32x4,
                             [
-                                ka[mt * 2 + ks],
-                                qf[nt * 2 + ks],
+                                ka[mt * KS + ks],
+                                qf[nt * KS + ks],
                                 accs[mt * NT + nt],
                                 0,
                                 0,
                                 0,
                             ],
                         )
+            if fx.const_expr(mask):
+                # key chunk * CHUNK + 4 g + kl (kl = 16 mt + j) against per-column
+                # thresholds on kl; chunks past `end` take an offset that masks all
+                upper, lower = bounds(mask)
+                key0 = chunk * CHUNK + g * 4
+                live = chunk < end
+                hi = []
+                lo = []
+                for nt in range_constexpr(NT):
+                    qpos = ctx + col_tok(li + 16 * nt)
+                    if fx.const_expr(upper):
+                        newest = kvlen - 1 if block else qpos
+                        hi.append(newest - live.select(key0, fx.Int32(1 << 30)))
+                    if fx.const_expr(lower):
+                        lo.append(
+                            qpos - window - live.select(key0, fx.Int32(-(1 << 30)))
+                        )
             s = []
             for mt in range_constexpr(2):
                 for nt in range_constexpr(NT):
                     sv = fx.Vector(accs[mt * NT + nt], shape=4, dtype=fx.Float32)
-                    if fx.const_expr(masked):
-                        qpos = ctx + col_tok(li + 16 * nt)
+                    if fx.const_expr(mask):
                         elems = []
                         for j in range_constexpr(4):
-                            key = chunk * CHUNK + mt * 16 + g * 4 + j
-                            ok = (key <= qpos) & (chunk < end)
-                            if fx.const_expr(window):
-                                ok = ok & (key + window > qpos)
+                            kl = fx.Int32(mt * 16 + j)
+                            if fx.const_expr(upper and lower):
+                                ok = (kl <= hi[nt]) & (kl > lo[nt])
+                            elif fx.const_expr(upper):
+                                ok = kl <= hi[nt]
+                            else:
+                                ok = kl > lo[nt]
                             elems.append(ok.select(sv[j], ninf))
                         sv = fx.Vector.from_elements(elems, fx.Float32)
                     s.append(sv)
             return s
 
-        def finish(chunk, ka, vbase, o_acc, negm, thr, l_run, masked):
+        def finish(chunk, ka, vbase, o_acc, negm, thr, l_run, mask):
             # running state per column tile nt: negm = -m_used as an f32 pair (the exp
             # fma operand), thr = (m_used + RESCALE) / c (lazy-rescale trigger in raw
             # score units), l = f32 pair of partial denominators
-            s = scores(chunk, ka, masked)
+            s = scores(chunk, ka, mask)
             lmax = []
             need = None
             for nt in range_constexpr(NT):
@@ -481,16 +562,17 @@ def _launcher(
                             fx.Float32(fx.rocdl.exp2(T.f32, _raw(z[j])))
                             for j in range(2)
                         )
-                t = fx.Vector.from_elements(
-                    ps[:4], fx.Float32
-                ) + fx.Vector.from_elements(ps[4:], fx.Float32)
-                l_out.append(
-                    _raw(
-                        fx.Vector(l_run[nt], shape=2, dtype=fx.Float32)
-                        + (_half(t, False) + _half(t, True))
-                    )
-                )
-                pf.append(_raw(fx.Vector.from_elements(ps, fx.Float32).to(fx.BFloat16)))
+                p16 = fx.Vector.from_elements(ps, fx.Float32).to(fx.BFloat16)
+                pf.append(_raw(p16))
+                # l sums the rounded P: where one key holds most of the weight, its
+                # rounding error cancels in O / l
+                pairs = p16.bitcast(fx.Int32)
+                l_prev = fx.Vector(l_run[nt], shape=2, dtype=fx.Float32)
+                l_pair = [
+                    _pair_sum(pairs[i + 2], _pair_sum(pairs[i], l_prev[i]))
+                    for i in range_constexpr(2)
+                ]
+                l_out.append(_raw(fx.Vector.from_elements(l_pair, fx.Float32)))
             # O^T += V^T P^T, V^T fragments read transposed from LDS just in time
             out = [_raw(x) for x in o_acc]
             kp = g * 8 + li // 2
@@ -509,7 +591,7 @@ def _launcher(
                     )
             return out, [_raw(x) for x in negm], [_raw(x) for x in thr], l_out
 
-        def group_step(c0, st, masked):
+        def group_step(c0, st, mask):
             # chunks c0 .. c0 + NS - 1 from load slots 0 .. NS - 1; slot j is refilled
             # with chunk c0 + NS + j right after use, with page ids loaded one group
             # earlier (carried)
@@ -519,18 +601,18 @@ def _launcher(
                 list(st[N_END:T_END]),
                 list(st[T_END:L_END]),
             )
-            pids = [fx.Int32(x) for x in st[L_END + 4 * NS : L_END + 6 * NS]]
+            slots, ids = L_END, L_END + 2 * LOADS * NS
+            pids = [fx.Int32(x) for x in st[ids : ids + 2 * NS]]
             nxt = []
             for j in range_constexpr(NS):
                 nxt.extend(page_ids(clamp(c0 + 2 * NS + j)))
             refill = []
             for j in range_constexpr(NS):
-                ka, vb = prepare(
-                    c0 + j, list(st[L_END + 4 * j : L_END + 4 + 4 * j]), j % 2, masked
-                )
+                slot = slots + 2 * LOADS * j
+                ka, vb = prepare(c0 + j, list(st[slot : slot + 2 * LOADS]), j % 2, mask)
                 refill.extend(issue((pids[2 * j], pids[2 * j + 1])))
                 _fence()
-                o_a, n_a, t_a, l_a = finish(c0 + j, ka, vb, o_a, n_a, t_a, l_a, masked)
+                o_a, n_a, t_a, l_a = finish(c0 + j, ka, vb, o_a, n_a, t_a, l_a, mask)
                 _fence()
             return o_a + n_a + t_a + l_a + refill + [_raw(x) for x in nxt]
 
@@ -555,14 +637,14 @@ def _launcher(
         if fx.const_expr(window):
             for gi, st in range(0, head_groups, 1, init=init):  # type: ignore[call-overload]
                 c0 = begin + fx.Int32(arith.index_cast(T.i32, _raw(gi))) * NS
-                fin0 = yield group_step(c0, st, True)
+                fin0 = yield group_step(c0, st, "head")
             init = list(fin0)
         for gi, st in range(0, ngroups, 1, init=init):  # type: ignore[call-overload]
             c0 = start + fx.Int32(arith.index_cast(T.i32, _raw(gi))) * NS
-            fin = yield group_step(c0, st, False)
+            fin = yield group_step(c0, st, None)
         for gi, st in range(0, tail_groups, 1, init=list(fin)):  # type: ignore[call-overload]
             c0 = mid + fx.Int32(arith.index_cast(T.i32, _raw(gi))) * NS
-            fin2 = yield group_step(c0, st, True)
+            fin2 = yield group_step(c0, st, "tail")
         o_acc, n_run, l_run = (
             list(fin2[:O_END]),
             list(fin2[O_END:N_END]),
@@ -576,10 +658,9 @@ def _launcher(
             n = li + 16 * nt
             t = col_tok(n)
             qh = n % GQA
-            if fx.const_expr(balanced):
-                state = (work * ql + t) * heads + h * GQA + qh
-            else:
-                state = ((seq * ql + t) * heads + h * GQA + qh) * splits + split
+            # partial row (workgroup, token, head); for sliding windows the workgroup
+            # is request * splits + split
+            state = (work * ql + t) * heads + h * GQA + qh
             l2 = fx.Vector(l_run[nt], shape=2, dtype=fx.Float32)
             l_tot = _allreduce_groups(arith.addf(_raw(l2[0]), _raw(l2[1])), False)
             m_fin = arith.subf(
@@ -587,13 +668,51 @@ def _launcher(
             )
             m_v[state] = fx.Float32(m_fin)
             d_v[state] = fx.Float32(l_tot)
-            for mt in range_constexpr(4):
-                store_vec(
-                    p_v,
-                    state * HD + mt * 16 + g * 4,
-                    fx.Vector(o_acc[mt * NT + nt], shape=4, dtype=fx.Float32),
-                    4,
-                )
+            # partials are FP16 O / l: a convex combination of V rows
+            lt = fx.Float32(l_tot)
+            inv_l = (lt > fx.Float32(0.0)).select(fx.Float32(1.0) / lt, fx.Float32(0.0))
+            if fx.const_expr(balanced):
+                for mt in range_constexpr(4):
+                    o16 = (
+                        fx.Vector(o_acc[mt * NT + nt], shape=4, dtype=fx.Float32)
+                        * inv_l
+                    ).to(fx.Float16)
+                    store_vec(
+                        p8_v,
+                        state * (HD // 2) + mt * 8 + g * 2,
+                        o16.bitcast(fx.Int32),
+                        2,
+                    )
+            else:
+                # short splits: the partial stores are a large part of the call. The
+                # column tile goes through wave-private LDS ([column][dim] rows) so
+                # each store instruction writes 1 KB of consecutive rows instead of
+                # pieces of 16 rows. Lanes read rows other lanes wrote: no barrier, as
+                # one wave's LDS accesses execute in issue order (as for the V stages)
+                xbase = waves * lds_wave + wave * (16 * XROW)
+                for mt in range_constexpr(4):
+                    o16 = (
+                        fx.Vector(o_acc[mt * NT + nt], shape=4, dtype=fx.Float32)
+                        * inv_l
+                    ).to(fx.Float16)
+                    fx.ptr_store(
+                        o16.bitcast(fx.Int32),
+                        vptr + fx.Int64(xbase + li * XROW + mt * 32 + g * 8),
+                    )
+                for i in range_constexpr(2):
+                    c = 8 * i + lane // 8
+                    n_c = c + 16 * nt
+                    row = (work * ql + col_tok(n_c)) * heads + h * GQA + n_c % GQA
+                    raw = fx.ptr_load(
+                        vptr + fx.Int64(xbase + c * XROW + (lane % 8) * 16),
+                        T.vec(4, T.i32),
+                    )
+                    store_vec(
+                        p16_v,
+                        row * (head_dim // 2) + half * (HD // 2) + (lane % 8) * 4,
+                        fx.Vector(raw, shape=4, dtype=fx.Int32),
+                        4,
+                    )
 
     @flyc.jit
     def launch(
@@ -607,7 +726,6 @@ def _launcher(
         maxi: fx.Tensor,
         den: fx.Tensor,
         wgmap: fx.Tensor,
-        splits: fx.Int32,
         t_stride: fx.Int32,
         q_s0: fx.Int32,
         grid: fx.Int32,
@@ -624,11 +742,10 @@ def _launcher(
             maxi,
             den,
             wgmap,
-            splits,
             t_stride,
             q_s0,
-            value_attrs={"rocdl.waves_per_eu": waves_per_eu} if waves_per_eu else None,
-        ).launch(grid=(fx.Int64(grid), 1, 1), block=(kvh * 64, 1, 1), stream=stream)
+            value_attrs=attrs,
+        ).launch(grid=(fx.Int64(grid), 1, 1), block=(waves * 64, 1, 1), stream=stream)
 
     return launch
 
@@ -649,26 +766,29 @@ def _partials(
     wgmap=None,
     window=0,
 ):
-    """FP32 split-KV partials plus max / denom (log2 domain).
+    """Split-KV partials (FP16, normalized by their denominators) plus FP32 max /
+    denom (log2 domain).
 
-    Sliding window (`wgmap` None): equal splits, partials `[tokens, heads, splits(,
-    64)]`. Full attention (`wgmap` from `balance_map`): `splits` is the workgroup
-    count G and the partials are `[G, query_len, heads(, 64)]`, indexed by workgroup.
+    Sliding window (`wgmap` None): `pick_window_splits`, partials `[requests,
+    splits, query_len, heads(, head size)]`. Full attention (`wgmap` from
+    `balance_map`): `splits` is the workgroup count G and the partials are
+    `[G, query_len, heads(, 64)]`, indexed by workgroup.
     """
     import torch
 
     n = seq_lens.numel()
     heads, kvh = q.shape[1], k.shape[2]
     balanced = wgmap is not None
-    assert balanced != bool(window)
+    block = q.shape[2] != HD
+    assert balanced != bool(window) and not (balanced and block)
 
     # buffer offsets are 32-bit byte offsets: a pool past them takes the 64-bit loads
     def _span(t):  # strided-view span in elements
         return 1 + sum((n - 1) * st for n, st in zip(t.shape, t.stride()))
 
     addr64 = max(_span(k), _span(v)) * k.element_size() >= 2**31
-    st = (splits, query_len, heads) if balanced else (q.shape[0], heads, splits)
-    part = torch.empty((*st, HD), dtype=torch.float32, device=q.device)
+    st = (splits, query_len, heads) if balanced else (n, splits, query_len, heads)
+    part = torch.empty((*st, q.shape[2]), dtype=torch.float16, device=q.device)
     maxi = torch.empty(st, dtype=torch.float32, device=q.device)
     den = torch.empty(st, dtype=torch.float32, device=q.device)
     _run_compiled(
@@ -685,6 +805,8 @@ def _partials(
             int(query_len),
             int(window),
             int(k.shape[1]),
+            0 if balanced else int(splits),
+            block,
         ),
         q,
         k.view(torch.uint8),
@@ -696,13 +818,38 @@ def _partials(
         maxi,
         den,
         wgmap if balanced else seq_lens,
-        int(splits),
         int(block_table.stride(0)),
         int(q.stride(0)),
         int(splits if balanced else n * splits),
         fx.Stream(torch.cuda.current_stream(q.device).cuda_stream),
     )
     return part, maxi, den
+
+
+@triton.jit
+def _store_output(
+    OUT,
+    o,
+    token,
+    head,
+    o_stride_0,
+    o_stride_1,
+    GATE,
+    g_stride_0,
+    g_stride_1,
+    EPS,
+    GATED: tl.constexpr,
+    DIM: tl.constexpr,
+):
+    # a row's dims, optionally through RMSNorm (no weight) x sigmoid(gate)
+    d = tl.arange(0, DIM)
+    if GATED:
+        # the norm sees the attention output in the output dtype, as unfused
+        o = o.to(OUT.dtype.element_ty).to(tl.float32)
+        gate = tl.load(GATE + token * g_stride_0 + head * g_stride_1 + d)
+        gate = gate.to(tl.float32)
+        o = o * (1 / tl.sqrt(tl.sum(o * o, axis=0) / DIM + EPS)) * tl.sigmoid(gate)
+    tl.store(OUT + token * o_stride_0 + head * o_stride_1 + d, o)
 
 
 @triton.jit
@@ -716,34 +863,71 @@ def _reduce_splits(
     SPLITS: tl.constexpr,
     o_stride_0,
     o_stride_1,
+    GATE,
+    g_stride_0,
+    g_stride_1,
+    EPS,
+    GATED: tl.constexpr,
+    QLEN: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    DIM: tl.constexpr,
 ):
-    # log2-domain merge of a row's equal splits
+    # log2-domain merge of a row's splits
     token, head = tl.program_id(0), tl.program_id(1)
-    segments = tl.arange(0, SPLITS)
-    d = tl.arange(0, 64)
-    index = (token * HEADS + head) * SPLITS + segments
-    maximum = tl.load(MAXIMUM + index)
-    denom = tl.load(DENOM + index)
+    segments = tl.arange(0, BLOCK_S)
+    valid_s = segments < SPLITS
+    d = tl.arange(0, DIM)
+    index = ((token // QLEN * SPLITS + segments) * QLEN + token % QLEN) * HEADS + head
+    maximum = tl.load(MAXIMUM + index, mask=valid_s, other=float("-inf"))
+    denom = tl.load(DENOM + index, mask=valid_s, other=0.0)
     global_max = tl.max(tl.where(denom > 0, maximum, float("-inf")), axis=0)
     global_max = tl.where(global_max > float("-inf"), global_max, 0.0)
     weights = tl.where(denom > 0, tl.exp2(maximum - global_max), 0.0)
     total = tl.sum(denom * weights, axis=0)
-    partial = tl.load(PARTIAL + index[:, None] * 64 + d[None, :])
-    accum = tl.sum(partial * weights[:, None], axis=0)
+    # the partials are O / denom
+    partial = tl.load(
+        PARTIAL + index[:, None] * DIM + d[None, :], mask=valid_s[:, None], other=0.0
+    ).to(tl.float32)
+    accum = tl.sum(partial * (denom * weights)[:, None], axis=0)
     inverse = tl.where(total > 0, 1.0 / total, 0.0) * tl.load(V_SCALE)
-    tl.store(OUT + token * o_stride_0 + head * o_stride_1 + d, accum * inverse)
+    _store_output(
+        OUT,
+        accum * inverse,
+        token,
+        head,
+        o_stride_0,
+        o_stride_1,
+        GATE,
+        g_stride_0,
+        g_stride_1,
+        EPS,
+        GATED,
+        DIM,
+    )
 
 
-def pick_window_splits(num_seqs: int, kv_heads: int, num_cus: int) -> int:
-    """Splits per request of the sliding-window verify (a power of two). A window
-    spans few chunks: one or two requests split it finely, larger batches use fewer,
-    longer splits once the grid covers the CUs.
+def pick_window_splits(
+    num_seqs: int, kv_heads: int, num_cus: int, window: int, query_len: int
+) -> int:
+    """Splits per request of the sliding-window verify: the first split takes the
+    window's first slot group, the others `g` slot groups each: one group for up to
+    4 requests, then three up to 16 (two up to 8 with 2 or fewer KV heads), then the
+    fewest groups from five up that keep the grid within one workgroup per CU (two
+    with 2 or fewer KV heads). The partial stores and the merge grow with the grid,
+    so medium batches take longer splits than the CUs would allow.
     """
-    if num_seqs <= 2:
-        return 64 // num_seqs
-    if num_seqs * 16 <= num_cus:
-        return 16
-    return 8 if num_seqs * kv_heads * 2 <= num_cus else 4
+    groups = ((window + query_len + CHUNK - 1) // CHUNK + NS) // NS
+    few = kv_heads <= 2
+    if num_seqs <= 4:
+        g = 1
+    elif num_seqs <= 16:
+        g = 2 if few and num_seqs <= 8 else 3
+    else:
+        slots = num_cus * (2 if few else 1)
+        g = 5
+        while num_seqs * (1 + -(-(groups - 1) // g)) > slots and g < groups:
+            g += 1
+    return 1 + max(1, -(-(groups - 1) // g))
 
 
 def gqa_verify_window(
@@ -760,9 +944,14 @@ def gqa_verify_window(
     query_len,
     window,
     num_cus,
+    gate=None,
+    eps=0.0,
 ):
-    """Sliding-window verify with equal splits per request, merged into `out`."""
-    splits = pick_window_splits(seq_lens.numel(), k.shape[2], num_cus)
+    """Sliding-window verify split per request (`pick_window_splits`), merged into
+    `out` (with a `gate`: through RMSNorm (no weight, `eps`) x sigmoid(gate) per
+    head)."""
+    waves = k.shape[2] * (q.shape[2] // HD)  # as many as that many KV heads of 64
+    splits = pick_window_splits(seq_lens.numel(), waves, num_cus, window, query_len)
     partial, maximum, denom = _partials(
         q,
         k,
@@ -787,6 +976,14 @@ def gqa_verify_window(
         splits,
         out.stride(0),
         out.stride(1),
+        out if gate is None else gate,
+        0 if gate is None else gate.stride(0),
+        0 if gate is None else gate.stride(1),
+        eps,
+        gate is not None,
+        query_len,
+        triton.next_power_of_2(splits),
+        q.shape[2],
         num_warps=2,
     )
 
@@ -854,12 +1051,14 @@ def _balance_map(
     st = tl.sum(tl.where(own, start[None, :], 0), axis=1)
     pr = tl.sum(tl.where(own, per[None, :], 0), axis=1)
     ch = tl.sum(tl.where(own, chunks[None, :], 0), axis=1)
+    sl = tl.sum(tl.where(own, seqlen[None, :], 0), axis=1)
     b = (p - st) * pr
     e = tl.minimum(b + pr, ch)
     e = tl.maximum(e, b)
     tl.store(WGMAP + p * 4, seq, mask=pm)
     tl.store(WGMAP + p * 4 + 1, b, mask=pm)
     tl.store(WGMAP + p * 4 + 2, e, mask=pm)
+    tl.store(WGMAP + p * 4 + 3, sl, mask=pm)
 
 
 @triton.jit
@@ -875,6 +1074,11 @@ def _reduce_balanced(
     o_stride_0,
     o_stride_1,
     QLEN: tl.constexpr,
+    GATE,
+    g_stride_0,
+    g_stride_1,
+    EPS,
+    GATED: tl.constexpr,
 ):
     # log2-domain merge, online over the request's variable workgroup range
     token, head = tl.program_id(0), tl.program_id(1)
@@ -896,14 +1100,28 @@ def _reduce_balanced(
         m_new = tl.maximum(m_run, tl.max(tl.where(valid, maximum, -1.0e30), axis=0))
         alpha = tl.exp2(m_run - m_new)
         weights = tl.where(valid, tl.exp2(maximum - m_new), 0.0)
+        # the partials are O / denom
         partial = tl.load(
             PARTIAL + index[:, None] * 64 + d[None, :], mask=sm[:, None], other=0.0
-        )
-        accum = accum * alpha + tl.sum(partial * weights[:, None], axis=0)
+        ).to(tl.float32)
+        accum = accum * alpha + tl.sum(partial * (denom * weights)[:, None], axis=0)
         total = total * alpha + tl.sum(denom * weights, axis=0)
         m_run = m_new
     inverse = tl.where(total > 0, 1.0 / total, 0.0) * tl.load(V_SCALE)
-    tl.store(OUT + token * o_stride_0 + head * o_stride_1 + d, accum * inverse)
+    _store_output(
+        OUT,
+        accum * inverse,
+        token,
+        head,
+        o_stride_0,
+        o_stride_1,
+        GATE,
+        g_stride_0,
+        g_stride_1,
+        EPS,
+        GATED,
+        64,
+    )
 
 
 MAP_BLOCK_G = 16
@@ -911,6 +1129,12 @@ MAP_WARPS = 4
 TWO_WG_PER_CU_MIN_REQUESTS = 24
 # with 2 or fewer KV heads (one wave each) a single workgroup per CU leaves SIMDs idle
 TWO_WG_PER_CU_MIN_REQUESTS_FEW_HEADS = 3
+
+
+def reduce_block(groups: int, num_seqs: int) -> int:
+    """Partials the balanced merge reads per step: a request owns about groups /
+    num_seqs workgroups, so few requests mean long rows (one owns them all)."""
+    return min(128, max(32, triton.next_power_of_2(-(-groups // num_seqs))))
 
 
 def pick_balanced(
@@ -936,8 +1160,8 @@ def pick_balanced(
 
 def balance_map(seq_lens, groups, out=None):
     """Balanced-grid map, computed on device: `wgmap` `[G, 4]` int32 = (request, first
-    chunk, end chunk, -) and `wgstart` `[n + 1]` int32. `out` optionally gives
-    buffers of at least those sizes to fill.
+    chunk, end chunk, sequence length) and `wgstart` `[n + 1]` int32. `out`
+    optionally gives buffers of at least those sizes to fill.
     """
     import torch
 
@@ -976,8 +1200,11 @@ def gqa_verify_balanced(
     query_len,
     grid,
     maps,
+    gate=None,
+    eps=0.0,
 ):
-    """Full-attention verify on the length-balanced grid, merged into `out`.
+    """Full-attention verify on the length-balanced grid, merged into `out` (with
+    a `gate`: through RMSNorm (no weight, `eps`) x sigmoid(gate) per head).
 
     `grid` is `pick_balanced`'s (groups, wg_per_cu, waves_per_eu); `maps` the
     `balance_map` of `seq_lens` for those groups.
@@ -1006,9 +1233,14 @@ def gqa_verify_balanced(
         v_scale,
         wgstart,
         q.shape[1],
-        16,
+        reduce_block(groups, seq_lens.numel()),
         out.stride(0),
         out.stride(1),
         query_len,
+        out if gate is None else gate,
+        0 if gate is None else gate.stride(0),
+        0 if gate is None else gate.stride(1),
+        eps,
+        gate is not None,
         num_warps=2,
     )

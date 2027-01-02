@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Decode and speculative-decode verify attention for `ROCM_AITER_FA` (gfx950) on
-GQA 8, head size 64 layers with an FP8 KV cache.
+"""Decode, speculative-decode verify and block draft attention for `ROCM_AITER_FA`
+(gfx950) on GQA 8 layers with an FP8 KV cache.
 
 With an FP8 e4m3 KV cache, 16- or 32-token pages and every decode request having the
 same number of query tokens, 1 to 8 (plain decode, or 1 to 7 draft tokens; head size
@@ -15,8 +15,14 @@ AITER `paged_attention_v1` / `unified_attention`. It runs a FlyDSL split-KV kern
   the longest request while there are well under two requests per CU (each request
   takes at least one workgroup);
 * sliding-window layers: vLLM's window (keys with `q_pos - k_pos < sliding_window`
-  are visible, the same mask as `unified_attention`'s `1 + window_size[0]`), with
-  equal splits per request.
+  are visible, the same mask as `unified_attention`'s `1 + window_size[0]`), split
+  per request by `pick_window_splits`.
+
+Head size 128 is for the query blocks of a DFlash draft: non-causal batches (a query
+token also sees the request's later ones) on sliding-window layers.
+
+An optional output gate applies RMSNorm (no weight) x sigmoid(gate) per head in the
+merge kernels' epilogue.
 
 The kernel reads the block table and sequence lengths on device only, launches fixed
 grids for a given batch size and allocates its partials with `torch.empty`, so it is
@@ -43,6 +49,11 @@ HEAD_SIZE = 64
 BLOCK_SIZES = (16, 32)
 # KV heads per rank: one 64-lane wave each in a workgroup of at most 1024 threads.
 MAX_KV_HEADS = 16
+# Query blocks of a draft. Registers set both limits: a KV head takes two waves, and the
+# merge holds a request's splits, which grow with the window.
+DRAFT_HEAD_SIZE = 128
+MAX_DRAFT_KV_HEADS = 2
+MAX_DRAFT_WINDOW = 2048
 
 
 def supports_layer(
@@ -52,16 +63,27 @@ def supports_layer(
     alibi_slopes: torch.Tensor | None,
     sinks: torch.Tensor | None,
     logits_soft_cap: float,
+    sliding_window: int,
+    causal: bool,
 ) -> bool:
-    """Whether an attention layer has the shape and features the kernels handle.
+    """Whether the kernels handle a layer's causal batches, or its non-causal ones (a
+    draft's query blocks): head size, KV heads, window and features.
 
     Evaluated once per layer. Warns once and returns False when FlyDSL cannot be
     imported.
     """
+    if causal:
+        shape_ok = head_size == HEAD_SIZE and num_kv_heads <= MAX_KV_HEADS
+    else:
+        # The kernel applies only the window's lower bound, so a block has to fit in.
+        shape_ok = (
+            head_size == DRAFT_HEAD_SIZE
+            and num_kv_heads <= MAX_DRAFT_KV_HEADS
+            and QUERY_LEN <= sliding_window <= MAX_DRAFT_WINDOW
+        )
     if not (
-        head_size == HEAD_SIZE
+        shape_ok
         and num_heads == GQA * num_kv_heads
-        and num_kv_heads <= MAX_KV_HEADS
         and alibi_slopes is None
         and sinks is None
         and not logits_soft_cap
@@ -108,7 +130,7 @@ def layout_supported(
         key_cache.dtype == torch.float8_e4m3fn
         and value_cache.dtype == torch.float8_e4m3fn
         and key_cache.shape[1] in BLOCK_SIZES
-        and key_cache.shape[3] == HEAD_SIZE
+        and key_cache.shape[3] == query.shape[2]
         and ks == value_cache.stride()
         and ks[3] == 1
         and ks[0] % 16 == 0
@@ -117,7 +139,7 @@ def layout_supported(
         and query.dtype == torch.bfloat16
         and output.dtype == torch.bfloat16
         and query.stride(2) == 1
-        and query.stride(1) == HEAD_SIZE
+        and query.stride(1) == query.shape[2]
         and output.stride(2) == 1
         and seq_lens.dtype == torch.int32
         and block_table.dtype == torch.int32
@@ -135,7 +157,7 @@ def layout_supported(
             tuple(query.stride()),
             seq_lens.dtype,
             block_table.dtype,
-            HEAD_SIZE,
+            query.shape[2],
         )
     return ok
 
@@ -190,18 +212,22 @@ def fast_verify(
     sliding_window: int,
     layer: torch.nn.Module,
     maps: tuple[torch.Tensor, torch.Tensor] | None = None,
+    gate: torch.Tensor | None = None,
+    eps: float = 0.0,
 ) -> bool:
     """Attention for the decode requests of a step, if the batch fits.
 
     Runs when every decode request has the same number of query tokens, 1 to 8, the
     cache layout is supported and (full attention) the batch fits the balanced grid;
-    returns False, having done nothing, otherwise.
+    returns False, having done nothing, otherwise. The layer has to pass
+    `supports_layer`: at head size 64 the batch is causal, at 128 a query token also
+    sees the request's later ones.
 
     Args:
-        query: `[tokens, heads, 64]` bf16 query; the decode rows come first.
-        key_cache: `[num_blocks, 16 or 32, kv_heads, 64]` FP8 view of the K cache.
+        query: `[tokens, heads, head size]` bf16 query; the decode rows come first.
+        key_cache: `[num_blocks, 16 or 32, kv_heads, head size]` FP8 K cache view.
         value_cache: the same for V.
-        output: `[tokens, heads, 64]` bf16, the decode rows are written.
+        output: `[tokens, heads, head size]` bf16, the decode rows are written.
         attn_metadata: the backend's metadata (`seq_lens`, `block_table`).
         num_decodes: number of decode requests.
         num_decode_tokens: number of decode tokens.
@@ -210,12 +236,19 @@ def fast_verify(
         sliding_window: vLLM's window in tokens, or -1 / 0 for full attention.
         layer: the attention layer, for its `_k_scale` / `_v_scale`.
         maps: the step's `verify_map` for full-attention layers, if prebuilt.
+        gate: `[tokens, heads, head size]`, contiguous per head (any token and head
+            strides): the decode rows are written as RMSNorm(o) * sigmoid(gate)
+            per head, with no norm weight and `eps`.
+        eps: the gate's norm epsilon.
 
     Returns:
         Whether the kernels ran.
 
     """
     query_len = decode_max_query_len
+    # The merge epilogue reads a head's gate as contiguous elements.
+    if gate is not None and gate.stride(2) != 1:
+        return False
     if not uniform_query_len(num_decodes, num_decode_tokens, query_len):
         return False
     grid = None
@@ -245,19 +278,27 @@ def fast_verify(
         layer._k_scale.view(1),
         layer._v_scale,
     )
+    epilogue = {
+        "gate": None if gate is None else gate[:num_decode_tokens],
+        "eps": eps,
+    }
     if grid is None:
         fly.gqa_verify_window(
             *args,
             query_len=query_len,
             window=sliding_window,
             num_cus=num_compute_units(query.device.index),
+            **epilogue,
         )
     else:
         if maps is None:
             maps = fly.balance_map(args[4], grid[0])
-        fly.gqa_verify_balanced(*args, query_len=query_len, grid=grid, maps=maps)
+        fly.gqa_verify_balanced(
+            *args, query_len=query_len, grid=grid, maps=maps, **epilogue
+        )
     logger.info_once(
-        "GQA verify attention kernels active for %s layers.",
+        "GQA verify attention kernels active for %s layers%s.",
         "full-attention" if grid else "sliding-window",
+        "" if gate is None else ", with the output gate",
     )
     return True
