@@ -37,6 +37,7 @@ For two-tower vision encoders (e.g., DeepSeek-OCR's SAM + CLIP with dynamic tili
 | `LlavaOnevisionForConditionalGeneration` | `LLaVA-OneVision` | ✅︎ | ✅︎ | ❌︎ |
 | `Mistral3ForConditionalGeneration` | `Mistral 3` | ✅︎ | ❌︎ | ❌︎ |
 | `Molmo2ForConditionalGeneration` | `Molmo2` | ✅︎ | ❌︎ | ❌︎ |
+| `MuseGlimmerForCausalLM`, `MuseGlimmerForConditionalGeneration` | `Muse-Glimmer`, `Muse-Glimmer-1.5` | ✅︎ | ❌︎ | ❌︎ |
 | `NemotronParseForConditionalGeneration` | `Nemotron-Parse` | ✅︎ | ❌︎ | ❌︎ |
 | `PaddleOCRVLForConditionalGeneration` | `PaddleOCR-VL` | ✅︎ | ❌︎ | ❌︎ |
 | `Phi4ForCausalLMV` | `Phi-4-reasoning-vision` | ✅︎ | ❌︎ | ❌︎ |
