@@ -755,6 +755,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         pcp_manager: "PCPManager | None" = None,
         use_aux_hidden_state_outputs: bool = False,
         lora_capture_hook: Callable[[int, int, int], None] | None = None,
+        update_input_batch_hook: Callable[[InputBatch], None] | None = None,
         progress_bar_desc: str = "Capturing CUDA graphs",
         pp_handler: "PPHandler | None" = None,
     ) -> None:
@@ -922,6 +923,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                 full_cudagraph=desc.cg_mode == CUDAGraphMode.FULL,
                 max_query_len=desc.max_query_len or desc.uniform_token_count,
                 pcp_manager=pcp_manager,
+                update_input_batch_hook=update_input_batch_hook,
             )
 
             # Capture with dummy rows marked as padding.
@@ -1034,6 +1036,7 @@ def prepare_inputs_to_capture(
     max_query_len: int | None = None,
     pcp_manager: "PCPManager | None" = None,
     slot_mappings_buffer: torch.Tensor | None = None,
+    update_input_batch_hook: Callable[[InputBatch], None] | None = None,
 ) -> AttentionState:
     if full_cudagraph and max_query_len is None:
         # Mixed graphs can replay a single prefill spanning the entire batch,
@@ -1100,6 +1103,8 @@ def prepare_inputs_to_capture(
     # In summary: We always generate attention metadata for both FULL and PIECEWISE
     # CUDA graphs, setting for_capture=True for FULL graphs, and for_capture=False
     # for PIECEWISE graphs, to ensure correct execution and capture.
+    if update_input_batch_hook is not None:
+        update_input_batch_hook(input_batch)
     attn_metadata = model_state.prepare_attn(
         input_batch,
         CUDAGraphMode.NONE,
