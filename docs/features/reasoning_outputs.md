@@ -90,6 +90,14 @@ Next, make a request to the model that should return the reasoning content in th
 
 The `reasoning` field contains the reasoning steps that led to the final conclusion, while the `content` field contains the final conclusion.
 
+## Retrying a repetitive short answer
+
+The [short-answer client example](https://github.com/vllm-project/vllm/blob/main/examples/reasoning/retry_short_answer.py) shows how to retry once before displaying an answer. Start `vllm serve Qwen/Qwen3-8B --reasoning-parser qwen3` and run `python examples/reasoning/retry_short_answer.py`.
+
+The client opts into `repetition_detection` and waits for a complete, non-streaming response. It retries only when vLLM reports a repetition stop, visible text fails the application's format check, and at least two output tokens remain for the answer and its end marker. The second request disables thinking with Qwen3's `enable_thinking` template option. Both attempts share one completion token budget, including reasoning and discarded text. The second prompt incurs a separate prefill.
+
+Use this pattern for short answers with a known format. Detection applies to the whole request and can interrupt reasoning or intentional repetition. The example returns `None` if it cannot obtain a complete answer in the expected format. A format check cannot establish factual correctness.
+
 ## Streaming chat completions
 
 Streaming chat completions are also supported for reasoning models. The `reasoning` field is available in the `delta` field in [chat completion response chunks](https://platform.openai.com/docs/api-reference/chat/streaming).
