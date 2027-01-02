@@ -6,13 +6,75 @@ import pytest
 import torch
 import transformers
 from packaging.version import Version
+from PIL import Image
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import Mistral3Config, TokenizersBackend
+from transformers.models.pixtral import PixtralImageProcessor, PixtralProcessor
 
 from vllm.assets.image import ImageAsset
 from vllm.config import ModelConfig
+from vllm.entrypoints.scale_out.token_in_token_out.mm_serde import (
+    decode_mm_kwargs_item,
+    encode_mm_kwargs_item,
+)
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.renderers.chat_utils import MultiModalItemTracker
+
+
+def test_mistral3_unpadded_images_keep_layout_after_transport(tmp_path):
+    special_tokens = ["<unk>", "[IMG]", "[IMG_BREAK]", "[IMG_END]"]
+    tokenizer = TokenizersBackend(
+        tokenizer_object=Tokenizer(
+            WordLevel(
+                {token: i for i, token in enumerate(special_tokens)}, unk_token="<unk>"
+            )
+        ),
+        unk_token="<unk>",
+        additional_special_tokens=special_tokens[1:],
+    )
+    PixtralProcessor(
+        image_processor=PixtralImageProcessor(
+            size={"longest_edge": 56}, patch_size={"height": 14, "width": 14}
+        ),
+        tokenizer=tokenizer,
+        patch_size=14,
+        spatial_merge_size=2,
+    ).save_pretrained(tmp_path)
+    Mistral3Config(
+        architectures=["Mistral3ForConditionalGeneration"],
+        text_config={
+            "model_type": "mistral",
+            "num_hidden_layers": 1,
+            "hidden_size": 32,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+        },
+        vision_config={"model_type": "pixtral", "patch_size": 14},
+        image_token_index=1,
+        spatial_merge_size=2,
+    ).save_pretrained(tmp_path)
+    processor = MULTIMODAL_REGISTRY.create_processor(
+        ModelConfig(model=str(tmp_path), model_impl="transformers")
+    )
+    sizes = [(56, 56), (28, 56)]
+    images = [Image.new("RGB", size) for size in sizes]
+    result = processor(
+        prompt="[IMG][IMG]",
+        mm_items=processor.info.parse_mm_data({"image": images}),
+        hf_processor_mm_kwargs={},
+    )
+    assert len(result["mm_kwargs"]["image"]) == len(sizes)
+    for item, (width, height) in zip(result["mm_kwargs"]["image"], sizes):
+        assert item is not None
+        decoded = decode_mm_kwargs_item(encode_mm_kwargs_item(item))
+        processor.validate_mm_field_layout("image", decoded)
+        assert decoded["pixel_values"].data.shape == (3, height, width)
+        torch.testing.assert_close(
+            decoded["pixel_values"].data, item["pixel_values"].data
+        )
 
 
 @pytest.mark.parametrize("model_id", ["llava-hf/llava-onevision-qwen2-0.5b-ov-hf"])
