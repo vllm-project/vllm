@@ -864,7 +864,9 @@ def _seeded_resample_argmax(
     )
 
 
-@triton.jit(do_not_specialize=["watermark_key_0", "watermark_key_1"])
+@triton.jit(
+    do_not_specialize=["watermark_key_0", "watermark_key_1", "skip_masked_blocks"]
+)
 def _resample_kernel(
     # [num_reqs, num_blocks]
     resampled_local_argmax_ptr,
@@ -917,7 +919,8 @@ def _resample_kernel(
     CONTEXT_WIDTH: tl.constexpr,
     WATERMARK: tl.constexpr,
     DEDUPLICATE_CONTEXTS: tl.constexpr,
-    SKIP_MASKED_BLOCKS: tl.constexpr,
+    # Changes per batch, so a constexpr would compile a second kernel mid-serving.
+    skip_masked_blocks,
     draft_temp_ptr,
 ):
     req_idx = tl.program_id(0)
@@ -962,13 +965,14 @@ def _resample_kernel(
         resampled_local_max_ptr + req_idx * resampled_local_max_stride + block_idx
     )
     target_max_ptr = residual_max_ptr + tl.num_programs(1)
-    if SKIP_MASKED_BLOCKS and tl.max(target_logits, axis=0) == float("-inf"):
-        # No target token survives in this block (e.g. top-k/top-p masked it),
-        # so neither does the residual: skip the draft load and the Gumbel draw.
-        tl.store(local_argmax_ptr, block_idx * BLOCK_SIZE)
-        tl.store(residual_max_ptr, float("-inf"))
-        tl.store(target_max_ptr, float("-inf"))
-        return
+    if skip_masked_blocks:  # noqa: SIM102 (`and` would always compute the max)
+        if tl.max(target_logits, axis=0) == float("-inf"):
+            # No target token survives in this block (e.g. top-k/top-p masked it),
+            # so neither does the residual: skip the draft load and the Gumbel draw.
+            tl.store(local_argmax_ptr, block_idx * BLOCK_SIZE)
+            tl.store(residual_max_ptr, float("-inf"))
+            tl.store(target_max_ptr, float("-inf"))
+            return
 
     # Compute the residual logits to resample the rejected token from.
     is_watermarked = False
@@ -1517,7 +1521,7 @@ def rejection_sample(
         CONTEXT_WIDTH=context_width,
         WATERMARK=watermark,
         DEDUPLICATE_CONTEXTS=watermarking_skip_mask is not None,
-        SKIP_MASKED_BLOCKS=skip_masked_vocab_blocks,
+        skip_masked_blocks=skip_masked_vocab_blocks,
         draft_temp_ptr=draft_temperature,
     )
 
