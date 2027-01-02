@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""MXFP6 (OCP MX E2M3 / E3M2) weight linear for AMD CDNA4 (gfx950).
+"""MXFP6 (OCP MX E2M3 / E3M2) weight linear for AMD CDNA4 (gfx950) and CDNA3
+(gfx942).
 
 gfx950 converts one 32-element MXFP6 block (32 packed 6-bit codes in six
 dwords) with its E8M0 scale to bf16 in a single instruction
-(`v_cvt_scalef32_pk32_bf16_{fp6,bf6}`), so the kernels stream the 6-bit
-weight and convert in registers.
+(`v_cvt_scalef32_pk32_bf16_{fp6,bf6}`); gfx942 has no MX conversion and does
+it with VALU ops through fp16 (`_cvt_bf16_cdna3` in `rocm_gluon`). Either way
+the kernels stream the 6-bit weight and convert in registers.
 
 Storage keeps each block as the checkpoint's 24 bytes (code i at bits
 6i..6i+5), i.e. three int64, arranged in tiles of 16 rows x 256 k:
@@ -14,8 +16,9 @@ so a wavefront's load of one plane of a tile is a contiguous 1 KB. N is
 padded to a multiple of 256 (the largest BN, so no CTA reads past the
 weight) and K to 256 with zero codes; scales stay raw.
 
-M <= 256 runs an MFMA kernel that converts the weight tile to bf16 in
-registers; larger M dequantizes the weight once and calls the platform GEMM.
+M <= 256 (128 on gfx942) runs an MFMA kernel that converts the weight tile to
+bf16 in registers; larger M dequantizes the weight once and calls the platform
+GEMM.
 Its tile config comes from a tuned JSON in `configs/` for the (N, K, device)
 when one exists (written by `benchmarks/kernels/benchmark_rocm_mxfp6_linear.py
 --tune --save-configs`), else from the `_default_mfma_cfg` heuristic.
@@ -49,6 +52,16 @@ logger = init_logger(__name__)
 _N_ALIGN = 256  # >= every BN, which divides it
 _K_ALIGN = 256
 _MFMA_MAX_M = 256
+# gfx942 (swept on MI300X): M bucket -> config for N <= 4096, <= 12288, larger.
+# The smallest bucket loads A straight into the MFMA operand (DIRECT_A); larger
+# M is faster through the dequantized weight.
+_MFMA_CFG_GFX942 = {
+    4: ((16, 16, 8, 1), (16, 16, 4, 1), (16, 32, 2, 2)),
+    16: ((16, 16, 8, 1), (16, 64, 2, 2), (16, 32, 2, 2)),
+    32: ((32, 16, 4, 1), (32, 64, 1, 4), (32, 128, 1, 8)),
+    64: ((32, 32, 4, 2), (64, 64, 2, 4), (64, 128, 1, 8)),
+    128: ((32, 64, 2, 4), (64, 64, 1, 2), (64, 256, 1, 8)),
+}
 
 
 _CONFIG_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "configs")
@@ -89,8 +102,12 @@ def _mfma_cfg(M: int, N: int, K: int) -> tuple[int, int, int, int]:
 
 
 def _default_mfma_cfg(M: int, N: int, K: int) -> tuple[int, int, int, int]:
-    """(BM, BN, KW, WN): KW x WN warps split K x BN. Swept on MI350X."""
-    if M > 64:
+    """(BM, BN, KW, WN): KW x WN warps split K x BN. Swept on MI350X; see
+    `_MFMA_CFG_GFX942` for gfx942."""
+    if not current_platform.supports_mx():  # gfx942
+        bucket = next(m for m in _MFMA_CFG_GFX942 if m >= M)
+        cfg = _MFMA_CFG_GFX942[bucket][(N > 4096) + (N > 12288)]
+    elif M > 64:
         if N <= 4096:
             cfg = (32, 64, 2, 4) if M <= 128 else (32, 64, 1, 4)
         else:
@@ -118,6 +135,12 @@ def _default_mfma_cfg(M: int, N: int, K: int) -> tuple[int, int, int, int]:
     return bm, bn, kw, wn
 
 
+def _mfma_max_m() -> int:
+    """Largest M that runs the MFMA kernel; above it the weight is dequantized
+    and the platform GEMM runs."""
+    return _MFMA_MAX_M if current_platform.supports_mx() else max(_MFMA_CFG_GFX942)
+
+
 def _dequant(
     w: torch.Tensor, s: torch.Tensor, n: int, k: int, fmt: str
 ) -> torch.Tensor:
@@ -139,7 +162,8 @@ def _rocm_mxfp6_w6a16_linear_impl(
     fmt: str,
 ) -> torch.Tensor:
     M, K = x.shape
-    if M > _MFMA_MAX_M:
+    gfx942 = not current_platform.supports_mx()
+    if _mfma_max_m() < M:
         return torch.nn.functional.linear(x, _dequant(w, w_scale, n, K, fmt))
     k_pad = w.shape[1] * 32 // 3
     x = torch.nn.functional.pad(x, (0, k_pad - K)) if k_pad != K else x.contiguous()
@@ -158,6 +182,7 @@ def _rocm_mxfp6_w6a16_linear_impl(
         KW=kw,
         WN=wn,
         EVEN_M=M % bm == 0,
+        DIRECT_A=gfx942 and min(_MFMA_CFG_GFX942) >= M,
         num_warps=kw * wn,
     )
     return out
@@ -212,7 +237,7 @@ def repack_mxfp6_weight(
 
 
 class RocmMxfp6LinearKernel(MxFp6LinearKernel):
-    """MXFP6 weight-only (W6A16) linear for gfx950."""
+    """MXFP6 weight-only (W6A16) linear for gfx942 and gfx950."""
 
     def __init__(self, config: MxFp6LinearLayerConfig) -> None:
         super().__init__(config)
@@ -224,10 +249,10 @@ class RocmMxfp6LinearKernel(MxFp6LinearKernel):
     ) -> tuple[bool, str | None]:
         if not current_platform.is_rocm():
             return False, "not ROCm"
-        from vllm.platforms.rocm import on_gfx950
+        from vllm.platforms.rocm import on_gfx942, on_gfx950
 
-        if not on_gfx950():
-            return False, "requires gfx950"
+        if not (on_gfx950() or on_gfx942()):
+            return False, "requires gfx942 or gfx950"
         return True, None
 
     @classmethod
