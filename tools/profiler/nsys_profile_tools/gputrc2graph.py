@@ -98,7 +98,7 @@ class GPUTrace2Graph:
             by=color
         ).to_csv(f"{output_name}.csv", index=False)
         graph = px.histogram(
-            df.round(2),
+            df,
             x=x,
             y=y,
             title=(f"{y} for {title}"),
@@ -117,10 +117,10 @@ class GPUTrace2Graph:
             columns="Model_Engine",
             aggfunc="sum",
             observed=False,
-        ).round(2)
+        )
         # Add sum row at bottom
         pivot_df.loc["total_elapsed_sec"] = pivot_df.sum()
-        pivot_df.fillna("").to_html("temp.html")
+        pivot_df.to_html("temp.html", na_rep="", float_format="{:g}".format)
         with (
             open(f"{output_name}.html", "a", encoding="utf-8") as outfile,
             open("temp.html", encoding="utf-8") as infile,
