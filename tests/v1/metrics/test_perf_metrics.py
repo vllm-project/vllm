@@ -20,6 +20,7 @@ from vllm.transformers_utils.model_arch_config_convertor import (
     MODEL_ARCH_CONFIG_CONVERTORS,
     ModelArchConfigConvertorBase,
 )
+from vllm.v1.metrics import perf
 from vllm.v1.metrics.perf import (
     _QUANT_WEIGHT_BYTE_SIZE,
     AttentionMetrics,
@@ -1823,3 +1824,57 @@ def test_attention_metrics_per_gpu_layers_sum_to_whole_model():
 
     for key, value in whole.items():
         assert per_gpu[key] * pp_size == pytest.approx(value, rel=1e-9)
+
+
+@pytest.mark.parametrize(
+    "quant_method, attrs, warns",
+    [
+        (
+            "compressed-tensors",
+            {"target_scheme_map": {"re:.*_proj$": 8, "re:.*gate$": 4}},
+            True,
+        ),
+        ("compressed-tensors", {"target_scheme_map": {"Linear": 8}}, False),
+        (
+            "quark",
+            {
+                "quant_config": {
+                    "global_quant_config": {"weight": {"dtype": "fp6_e3m2"}}
+                }
+            },
+            True,
+        ),
+        (
+            "quark",
+            {
+                "quant_config": {
+                    "global_quant_config": {"weight": {"dtype": "fp4"}},
+                    "layer_quant_config": {"*self_attn*": {}},
+                }
+            },
+            True,
+        ),
+    ],
+)
+def test_quantization_weight_size_fallback_warns(
+    monkeypatch, quant_method, attrs, warns
+):
+    messages = []
+    monkeypatch.setattr(
+        perf.logger,
+        "warning_once",
+        lambda *args: messages.append(args),
+        raising=False,
+    )
+    if "target_scheme_map" in attrs:
+        attrs = {
+            "target_scheme_map": {
+                name: {"weights": SimpleNamespace(num_bits=bits)}
+                for name, bits in attrs["target_scheme_map"].items()
+            }
+        }
+    cfg = SimpleNamespace(get_name=lambda: quant_method, **attrs)
+
+    perf._container_weight_byte_size(cfg, ("attn", "attention"))
+
+    assert bool(messages) == warns

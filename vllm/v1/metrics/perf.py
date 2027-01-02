@@ -82,6 +82,14 @@ _QUARK_DTYPE_BYTE_SIZE: dict[str, float] = {
 }
 
 
+def _warn_weight_size_fallback(method: str) -> None:
+    logger.warning_once(
+        "Could not determine every quantized weight width from the %s config; "
+        "MFU memory metrics may be inaccurate.",
+        method,
+    )
+
+
 def _container_weight_byte_size(cfg: Any, hints: tuple[str, ...]) -> float | None:
     """Weight byte size for compressed-tensors and Quark checkpoints.
 
@@ -101,11 +109,17 @@ def _container_weight_byte_size(cfg: Any, hints: tuple[str, ...]) -> float | Non
         # Targets naming this component win over generic ones such as "Linear".
         own = [b for t, b in widths.items() if any(h in t for h in hints)]
         generic = [b for t, b in widths.items() if t == "linear"]
-        # ponytail: patterns matching neither fall back to the widest scheme.
+        # Patterns matching neither fall back to the widest scheme.
         bits = own or generic or list(widths.values())
-        return max(bits) / 8 if bits else None
+        if not bits:
+            _warn_weight_size_fallback(method)
+            return None
+        if not (own or generic) and len(set(bits)) > 1:
+            _warn_weight_size_fallback(method)
+        return max(bits) / 8
     if method == "quark":
-        global_config = getattr(cfg, "quant_config", {}).get("global_quant_config")
+        quant_config = getattr(cfg, "quant_config", {})
+        global_config = quant_config.get("global_quant_config")
         weight = (global_config or {}).get("weight") or []
         # Two-level schemes list several dtypes; the narrowest is the stored one.
         entries = weight if isinstance(weight, list) else [weight]
@@ -114,6 +128,9 @@ def _container_weight_byte_size(cfg: Any, hints: tuple[str, ...]) -> float | Non
             for entry in entries
             if entry.get("dtype") in _QUARK_DTYPE_BYTE_SIZE
         ]
+        # Per-layer overrides (`layer_quant_config`) are not read.
+        if not sizes or quant_config.get("layer_quant_config"):
+            _warn_weight_size_fallback(method)
         return min(sizes) if sizes else None
     return None
 
