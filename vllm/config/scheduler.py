@@ -513,3 +513,19 @@ class SchedulerConfig:
             )
 
         return self
+
+    def clamp_max_num_seqs(self, limit: int) -> int | None:
+        """Lower ``max_num_seqs`` to ``limit`` when ``limit`` is smaller.
+
+        Keeps ``max_num_active_seqs`` in sync when it is set, so the
+        scheduler's RUNNING admission cap never exceeds the number of
+        model-runner slots. Returns the previous ``max_num_seqs`` when a
+        clamp was applied, or ``None`` when no change was needed.
+        """
+        if limit <= 0 or limit >= self.max_num_seqs:
+            return None
+        previous = self.max_num_seqs
+        self.max_num_seqs = limit
+        if self.max_num_active_seqs is not None and self.max_num_active_seqs > limit:
+            self.max_num_active_seqs = limit
+        return previous

@@ -203,6 +203,24 @@ class EngineCore:
             except Exception:
                 logger.exception("Executor shutdown after failed startup failed")
             raise
+        # Mamba hybrid models need one Mamba cache block per decode sequence.
+        # If max_num_seqs was left at the default (1024) but profiling produced
+        # fewer blocks (for example Qwen4 on a 96 GiB GPU yields ~961), lower
+        # the scheduler limit before creating the scheduler and CUDA graphs
+        # instead of failing startup later with a ValueError.
+        if kv_cache_config.has_mamba_layers:
+            mamba_blocks = kv_cache_config.num_blocks
+            scheduler_config = vllm_config.scheduler_config
+            previous_max_num_seqs = scheduler_config.clamp_max_num_seqs(mamba_blocks)
+            if previous_max_num_seqs is not None:
+                logger.warning(
+                    "max_num_seqs (%d) exceeds available Mamba cache blocks (%d); "
+                    "lowering max_num_seqs to %d for this run.",
+                    previous_max_num_seqs,
+                    mamba_blocks,
+                    scheduler_config.max_num_seqs,
+                )
+
         self.structured_output_manager = StructuredOutputManager(vllm_config)
 
         # Setup scheduler.
