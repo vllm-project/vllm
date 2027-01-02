@@ -3,7 +3,8 @@
 """DSA lightning indexer and self-addressed FP8 key cache for Mistral 5."""
 
 import math
-from typing import Any
+from dataclasses import dataclass, fields, replace
+from typing import Any, Self
 
 import torch
 import torch.nn.functional as F
@@ -24,10 +25,6 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import get_fp8_min_max
 from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
-from vllm.models.kimi_k3.common.dsa_cache import (
-    KimiK3IndexerBackend,
-    SelfAddressedMLASpec,
-)
 from vllm.models.mistral.common.layer_pattern import get_mistral5_layer_specs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -39,15 +36,24 @@ from vllm.utils.torch_utils import (
     _resolve_layer_name,
     direct_register_custom_op,
 )
-from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
+from vllm.v1.attention.backend import AttentionBackend, CommonAttentionMetadata
+from vllm.v1.attention.backends.mla.compressor_utils import (
+    get_compressed_slot_mapping,
+)
+from vllm.v1.attention.backends.mla.indexer import (
+    DeepseekV32IndexerBackend,
+    DeepseekV32IndexerMetadata,
+    DeepseekV32IndexerMetadataBuilder,
+)
 from vllm.v1.attention.ops.common import pack_ue8m0_x4
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
+    KVCacheSpec,
     MLAAttentionSpec,
     SparseCacheRole,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 # DeepGEMM instantiates its MQA-logits kernels only for these indexer head
 # counts (`csrc/apis/attention.hpp` asserts num_heads == 32 or 64).
@@ -520,19 +526,103 @@ def packed_hybrid_block_size(
     return max(block_size, user_block_size)
 
 
+@dataclass(frozen=True, kw_only=True)
+class SelfAddressedMLASpec(MLAAttentionSpec):
+    """An MLA cache written at slots that already address its kernel blocks."""
+
+    @property
+    def uses_slot_mapping(self) -> bool:
+        return False
+
+    @classmethod
+    def from_spec(cls, spec: KVCacheSpec) -> Self:
+        return cls(**{f.name: getattr(spec, f.name) for f in fields(spec) if f.init})
+
+
+class Mistral5IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
+    """Writes the indexer keys at slots derived from the block table: in a
+    packed block row the block table addresses 64-token kernel pages, which
+    manager slots do not."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        if self.use_pcp:
+            raise NotImplementedError("Mistral 5 packed DSA caches with PCP")
+        self.slot_mapping_buffer = torch.zeros(
+            self.vllm_config.scheduler_config.max_num_batched_tokens,
+            dtype=torch.int64,
+            device=self.device,
+        )
+
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+    ) -> DeepseekV32IndexerMetadata:
+        # The runner refreshes this buffer in place before each draft step.
+        self.input_slot_mapping = common_attn_metadata.slot_mapping
+        slot_mapping = get_compressed_slot_mapping(
+            common_attn_metadata.num_actual_tokens,
+            common_attn_metadata.slot_mapping,
+            common_attn_metadata.query_start_loc,
+            common_attn_metadata.seq_lens,
+            common_attn_metadata.block_table_tensor,
+            self.kv_cache_spec.block_size,
+            compress_ratio=1,
+            out=self.slot_mapping_buffer,
+            dcp_world_size=self.dcp_world_size,
+            cp_interleave=self.cp_kv_cache_interleave_size,
+        )
+        return super().build(
+            common_prefix_len,
+            replace(common_attn_metadata, slot_mapping=slot_mapping),
+            fast_build,
+        )
+
+    def update_draft_decode_metadata(
+        self, metadata: DeepseekV32IndexerMetadata
+    ) -> None:
+        super().update_draft_decode_metadata(metadata)
+        if metadata.decode is None or metadata.num_decode_tokens == 0:
+            return
+        n = metadata.num_decode_tokens
+        assert metadata.block_table is not None
+        get_compressed_slot_mapping(
+            n,
+            self.input_slot_mapping[:n],
+            self.arange_buffer[: n + 1],
+            metadata.seq_lens[:n],
+            metadata.block_table[:n],
+            self.kv_cache_spec.block_size,
+            compress_ratio=1,
+            out=metadata.slot_mapping[:n],
+            dcp_world_size=self.dcp_world_size,
+            cp_interleave=self.cp_kv_cache_interleave_size,
+        )
+
+
+class Mistral5IndexerBackend(DeepseekV32IndexerBackend):
+    @staticmethod
+    def get_supported_kernel_block_sizes(kv_cache_spec=None):
+        return [64]
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        # Pack the indexer pages beside the attention pages inside each block,
+        # so a linear-attention state page sizes the whole block row.
+        return (KVCacheLayout.BLHNC,)
+
+    @staticmethod
+    def get_builder_cls() -> type[Mistral5IndexerMetadataBuilder]:
+        return Mistral5IndexerMetadataBuilder
+
+
 class MistralIndexerCache(nn.Module, AttentionLayerBase):
     """Self-addressed FP8/BF16 key cache of the Mistral 5 DSA indexer."""
 
-    def __init__(
-        self,
-        *,
-        head_dim: int,
-        dtype: torch.dtype,
-        prefix: str,
-        self_addressed: bool = True,
-    ) -> None:
+    def __init__(self, *, head_dim: int, dtype: torch.dtype, prefix: str) -> None:
         super().__init__()
-        self.self_addressed = self_addressed
         self.kv_cache = torch.tensor([], dtype=dtype)
         self.head_dim = head_dim
         self.dtype = dtype
@@ -555,17 +645,13 @@ class MistralIndexerCache(nn.Module, AttentionLayerBase):
             dtype=self.dtype,
             cache_role=SparseCacheRole.INDEXER,
         )
-        if self.self_addressed:
-            spec = SelfAddressedMLASpec.from_spec(spec)
-        return FullAttentionManager.layer_config(spec)
+        return FullAttentionManager.layer_config(SelfAddressedMLASpec.from_spec(spec))
 
     def forward(self) -> None:
         return None
 
     def get_attn_backend(self) -> type[AttentionBackend]:
-        if self.self_addressed:
-            return KimiK3IndexerBackend
-        return DeepseekV32IndexerBackend
+        return Mistral5IndexerBackend
 
 
 class Mistral5Indexer(nn.Module):
@@ -637,7 +723,6 @@ class Mistral5Indexer(nn.Module):
             head_dim=cache_head_dim,
             dtype=cache_dtype,
             prefix=f"{prefix}.k_cache",
-            self_addressed=True,
         )
         max_total_seq_len = _max_prefill_buffer_size(
             vllm_config, cache_head_dim, cache_dtype
