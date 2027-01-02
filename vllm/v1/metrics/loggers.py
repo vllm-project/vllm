@@ -4,6 +4,7 @@
 import logging
 import time
 from abc import ABC, abstractmethod
+from bisect import bisect_left
 from collections.abc import Callable
 
 from prometheus_client import Counter, Gauge, Histogram
@@ -499,6 +500,18 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             engine_indexes = [0]
 
         self.engine_indexes = engine_indexes
+        self.uncached_prompt_token_bounds = tuple(
+            vllm_config.observability_config.ttft_uncached_prompt_token_bounds or ()
+        )
+        if (
+            self.uncached_prompt_token_bounds
+            and vllm_config.kv_transfer_config is not None
+            and vllm_config.kv_transfer_config.is_kv_transfer_instance
+        ):
+            raise ValueError(
+                "--ttft-uncached-prompt-token-bounds requires a deployment "
+                "without a KV connector"
+            )
 
         unregister_vllm_metrics()
         self.vllm_config = vllm_config
@@ -979,6 +992,28 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             histogram_time_to_first_token, per_engine_labelvalues
         )
 
+        self.histogram_ttft_by_uncached_prompt_length: dict[int, list[Histogram]] = {}
+        if self.uncached_prompt_token_bounds:
+            histogram = self._histogram_cls(
+                name="vllm:time_to_first_token_by_uncached_prompt_length_seconds",
+                documentation=(
+                    "Time to first token in seconds, grouped by the prompt token "
+                    "count requiring local computation at initial scheduling."
+                ),
+                buckets=time_to_first_token_buckets,
+                labelnames=[*labelnames, "uncached_prompt_tokens_range"],
+            )
+            lower = 0
+            ranges = []
+            for upper in self.uncached_prompt_token_bounds:
+                ranges.append(f"{lower}-{upper}")
+                lower = upper + 1
+            ranges.append(f"{lower}+")
+            self.histogram_ttft_by_uncached_prompt_length = {
+                idx: [histogram.labels(*values, group) for group in ranges]
+                for idx, values in per_engine_labelvalues.items()
+            }
+
         histogram_inter_token_latency = self._histogram_cls(
             name="vllm:inter_token_latency_seconds",
             documentation="Histogram of inter-token latency in seconds.",
@@ -1333,6 +1368,14 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             self.histogram_n_request[engine_idx].observe(n_param)
         for ttft in iteration_stats.time_to_first_tokens_iter:
             self.histogram_time_to_first_token[engine_idx].observe(ttft)
+        if (
+            iteration_stats.uncached_prompt_ttft_samples
+            and self.histogram_ttft_by_uncached_prompt_length
+        ):
+            histograms = self.histogram_ttft_by_uncached_prompt_length[engine_idx]
+            for num_tokens, ttft in iteration_stats.uncached_prompt_ttft_samples:
+                group_idx = bisect_left(self.uncached_prompt_token_bounds, num_tokens)
+                histograms[group_idx].observe(ttft)
         for itl in iteration_stats.inter_token_latencies_iter:
             self.histogram_inter_token_latency[engine_idx].observe(itl)
 

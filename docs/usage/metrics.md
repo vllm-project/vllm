@@ -142,6 +142,44 @@ enabled.
     and query costs. Keep custom lists short, and only override the families
     you actively monitor.
 
+## TTFT by Uncached Prompt Length
+
+Set `--ttft-uncached-prompt-token-bounds` to expose
+`vllm:time_to_first_token_by_uncached_prompt_length_seconds`:
+
+```bash
+vllm serve Qwen/Qwen3-0.6B --ttft-uncached-prompt-token-bounds 8192 32768
+```
+
+This optional histogram uses the same engine-side TTFT measurement and latency
+buckets as `vllm:time_to_first_token_seconds`, including overrides in the
+`time_to_first_token` family. It requires the Python frontend, log stats, and a
+deployment without a KV connector. In automatic frontend mode, enabling the
+histogram selects the Python frontend.
+
+`uncached_prompt_tokens_range` groups first-token samples by the number of prompt
+tokens the scheduler marked for local computation on first scheduling. This
+includes any tokens needed to obtain the first logits, even on a cache hit.
+Later recomputations do not change the group. Outputs without a generated
+token or without prefill stats are skipped.
+
+Supply positive, strictly increasing token bounds. Both ends of
+each range are inclusive, and the last range has no upper bound. The example
+creates `0-8192`, `8193-32768`, and `32769+`. Each range adds one latency
+histogram per model and engine. With the default latency buckets, the example
+adds 75 series per model and engine for buckets, counts, and sums.
+
+To query P90 for each range and engine:
+
+```promql
+histogram_quantile(
+  0.9,
+  sum by (model_name, engine, uncached_prompt_tokens_range, le) (
+    rate(vllm:time_to_first_token_by_uncached_prompt_length_seconds_bucket[5m])
+  )
+)
+```
+
 ## Deprecation Policy
 
 Note: when metrics are deprecated in version `X.Y`, they are hidden in version `X.Y+1`

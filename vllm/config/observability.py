@@ -7,7 +7,7 @@ from itertools import pairwise
 from typing import Literal
 
 from packaging.version import parse
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, StrictInt, field_validator, model_validator
 
 import vllm.envs as envs
 from vllm import version
@@ -81,6 +81,12 @@ class ObservabilityConfig:
     `--custom-histogram-buckets '{"request_latency": [0.01, 0.05, 0.1, 0.5]}'`.
     Note that every extra bucket adds one time series per metric and label
     set."""
+
+    ttft_uncached_prompt_token_bounds: list[StrictInt] | None = None
+    """Enable a TTFT histogram grouped by uncached prompt length. Supply
+    strictly increasing, positive, inclusive token upper bounds.
+    Omit to disable. Requires the Python frontend, log stats, and no KV connector.
+    """
 
     cudagraph_metrics: bool = False
     """Log, at every stats logging interval, how the steps ran: their share per CUDA
@@ -180,6 +186,17 @@ class ObservabilityConfig:
                     f"installed. Original error:\n{otel_import_error_traceback}"
                 )
         return value
+
+    @field_validator("ttft_uncached_prompt_token_bounds")
+    @classmethod
+    def _validate_ttft_uncached_prompt_token_bounds(
+        cls, bounds: list[int] | None
+    ) -> list[int] | None:
+        if bounds and (bounds[0] <= 0 or any(a >= b for a, b in pairwise(bounds))):
+            raise ValueError(
+                "TTFT token bounds must be positive and strictly increasing"
+            )
+        return bounds
 
     @field_validator("custom_histogram_buckets", mode="before")
     @classmethod

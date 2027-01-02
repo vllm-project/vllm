@@ -460,3 +460,44 @@ def _get_running_metrics_from_api(server: RemoteOpenAIServer):
     assert kv_cache_usage is not None
 
     return running_requests, waiting_requests, kv_cache_usage
+
+
+@pytest.mark.skip_rust_frontend("TTFT by uncached prompt length uses Python stats")
+def test_ttft_by_uncached_prompt_length():
+    model = MODELS["text"]
+    args = [
+        "--dtype",
+        "bfloat16",
+        "--max-model-len",
+        "256",
+        "--max-num-batched-tokens",
+        "64",
+        "--enable-chunked-prefill",
+        "--enable-prefix-caching",
+        "--enforce-eager",
+        "--ttft-uncached-prompt-token-bounds",
+        "32",
+    ]
+    with RemoteOpenAIServer(model, args) as server:
+        prompt = list(range(100, 228))
+        with server.get_client() as client:
+            for _ in range(2):
+                client.completions.create(model=model, prompt=prompt, max_tokens=1)
+
+        metric = "vllm:time_to_first_token_by_uncached_prompt_length_seconds_count"
+        deadline = time.monotonic() + 10
+        while True:
+            response = requests.get(server.url_for("metrics"), timeout=10)
+            response.raise_for_status()
+            counts = {
+                sample.labels["uncached_prompt_tokens_range"]: sample.value
+                for family in text_string_to_metric_families(response.text)
+                for sample in family.samples
+                if sample.name == metric
+            }
+            if sum(counts.values()) == 2:
+                break
+            assert time.monotonic() < deadline, counts
+            time.sleep(0.1)
+
+        assert counts == {"0-32": 1, "33+": 1}

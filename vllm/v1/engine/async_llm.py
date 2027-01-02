@@ -915,6 +915,10 @@ class AsyncLLM(EngineClient):
         engine_core = self.engine_core
         output_processor = self.output_processor
         collect_stats = self.collect_stats
+        track_uncached_prompt_ttft = bool(
+            self.log_stats
+            and self.observability_config.ttft_uncached_prompt_token_bounds
+        )
         # We use a mutable list for logger_manager so that it can be updated
         # during elastic EP scaling (see scale_elastic_ep) without creating
         # a circular reference via self.
@@ -933,7 +937,11 @@ class AsyncLLM(EngineClient):
                     num_outputs = len(outputs.outputs)
 
                     iteration_stats = (
-                        IterationStats() if (collect_stats and num_outputs) else None
+                        IterationStats(
+                            track_uncached_prompt_ttft=track_uncached_prompt_ttft
+                        )
+                        if collect_stats and num_outputs
+                        else None
                     )
 
                     # Split outputs into chunks of at most

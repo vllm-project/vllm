@@ -55,6 +55,13 @@ def test_optional_type():
     assert optional_type_func("42") == 42
 
 
+def test_ttft_uncached_prompt_token_bounds_cli():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(["--ttft-uncached-prompt-token-bounds", "8", "32"])
+    config = EngineArgs.from_cli_args(args).create_observability_config()
+    assert config.ttft_uncached_prompt_token_bounds == [8, 32]
+
+
 def test_watermark_config_cli():
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
     args = parser.parse_args(

@@ -92,6 +92,9 @@ class LLMEngine:
         self.log_stats = log_stats
         # Tracing reads the collected stats without enabling stat logging.
         self.collect_stats = log_stats or tracing_endpoint is not None
+        self.track_uncached_prompt_ttft = bool(
+            log_stats and self.observability_config.ttft_uncached_prompt_token_bounds
+        )
 
         parallel_config = vllm_config.parallel_config
         executor_backend = parallel_config.distributed_executor_backend
@@ -368,7 +371,11 @@ class LLMEngine:
         # 2) Process EngineCoreOutputs.
         with record_function_or_nullcontext("llm_engine step: process_outputs"):
             iteration_stats = (
-                IterationStats() if self.collect_stats and outputs.outputs else None
+                IterationStats(
+                    track_uncached_prompt_ttft=self.track_uncached_prompt_ttft
+                )
+                if self.collect_stats and outputs.outputs
+                else None
             )
             processed_outputs = self.output_processor.process_outputs(
                 outputs.outputs,
