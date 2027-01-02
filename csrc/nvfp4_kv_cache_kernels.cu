@@ -320,10 +320,16 @@ void reshape_and_cache_nvfp4_dispatch(
   int scale_dim = head_size / 16;
   int full_dim = data_dim + scale_dim;
 
-  // key_cache is kv_cache[:, 0] with shape
-  // [num_blocks, block_size, num_heads, full_dim] in logical order.
-  // Strides encode the physical layout (HND or NHD).
-  STD_TORCH_CHECK(key_cache.dim() == 4, "key_cache must be 4D");
+  // key_cache/value_cache have logical shape
+  // [num_blocks, block_size, num_heads, full_dim].
+  // Strides encode the physical layout (side-contiguous HND or NHD).
+  STD_TORCH_CHECK(key_cache.dim() == 4 && value_cache.dim() == 4,
+                  "key_cache and value_cache must be 4D");
+  STD_TORCH_CHECK(key_cache.sizes().equals(value_cache.sizes()),
+                  "key_cache and value_cache must have the same shape");
+  STD_TORCH_CHECK(key_cache.size(2) == num_heads,
+                  "key_cache head dim mismatch: got ", key_cache.size(2),
+                  " expected ", num_heads);
   STD_TORCH_CHECK(key_cache.size(3) == full_dim,
                   "key_cache last dim must be data_dim + scale_dim, got ",
                   key_cache.size(3), " expected ", full_dim);
@@ -336,9 +342,33 @@ void reshape_and_cache_nvfp4_dispatch(
                   "block_size must be divisible by 4 for NVFP4 KV cache "
                   "swizzle");
 
-  // Detect physical layout from strides (based on full_dim).
-  // HND: head stride > block_offset stride.
-  bool is_hnd = key_cache.stride(2) > key_cache.stride(1);
+  // Validate side-contiguity (matching nvfp4_split_data_scale): interleaved
+  // token-major splits (LBNHC/BLNHC) have stride(1) == 2 * num_heads * full_dim
+  // and would alias K scales onto V data.
+  int64_t side_bytes = (int64_t)num_heads * block_size * full_dim;
+  auto validate_side = [&](const torch::stable::Tensor& cache,
+                           const char* name) -> bool {
+    STD_TORCH_CHECK(cache.stride(3) == 1, name, " last dim must be contiguous");
+    STD_TORCH_CHECK(cache.size(0) <= 1 || cache.stride(0) >= side_bytes, name,
+                    " block stride (", cache.stride(0),
+                    ") must be >= side size (", side_bytes, ")");
+    bool is_hnd_side =
+        cache.stride(1) == full_dim &&
+        (num_heads == 1 || cache.stride(2) == (int64_t)block_size * full_dim);
+    bool is_nhd_side = (num_heads == 1 || cache.stride(2) == full_dim) &&
+                       cache.stride(1) == (int64_t)num_heads * full_dim;
+    STD_TORCH_CHECK(
+        is_hnd_side || is_nhd_side, name,
+        " must be side-contiguous HND or NHD; interleaved token-major "
+        "(LBNHC/BLNHC) layouts alias scales onto V data");
+    return is_hnd_side;
+  };
+  bool is_hnd = validate_side(key_cache, "key_cache");
+  bool val_is_hnd = validate_side(value_cache, "value_cache");
+  STD_TORCH_CHECK(is_hnd == val_is_hnd,
+                  "key_cache and value_cache must share the same layout");
+  STD_TORCH_CHECK(key_cache.stride(0) == value_cache.stride(0),
+                  "key_cache and value_cache must share the same block stride");
 
   int64_t data_block_stride = key_cache.stride(0);  // page_bytes
   int64_t data_head_stride, data_block_offset_stride;
