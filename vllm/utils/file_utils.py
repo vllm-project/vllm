@@ -3,9 +3,10 @@
 """File helpers with no dependency on torch or the model executor."""
 
 import os
+import stat
 import tempfile
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import IO
 
@@ -14,44 +15,86 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 
+def _target_permissions(filepath: str | Path, require_writable: bool) -> int | None:
+    try:
+        mode = os.lstat(filepath).st_mode
+    except FileNotFoundError:
+        return None
+
+    if not stat.S_ISREG(mode):
+        if require_writable:
+            raise ValueError(f"Cannot replace non-regular file: {filepath}")
+        return None
+    if require_writable and not os.access(filepath, os.W_OK):
+        raise PermissionError(f"Cannot replace read-only file: {filepath}")
+    return mode & 0o777
+
+
 @contextmanager
 def atomic_writer(
-    filepath: str | Path, mode: str = "w", encoding: str | None = None
+    filepath: str | Path,
+    mode: str = "w",
+    encoding: str | None = None,
+    *,
+    follow_symlinks: bool = False,
+    preserve_permissions: bool = False,
+    require_writable_file: bool = False,
 ) -> Generator[IO]:
-    """Context manager that provides an atomic file writing routine.
+    """Write to a temporary file and atomically replace the target on success.
 
-    The context manager writes to a temporary file and, if successful,
-    atomically replaces the original file.
+    The parent directory must be writable. Other hard links still refer
+    to the old file.
 
     Args:
-        filepath (str or Path): The path to the file to write.
-        mode (str): The file mode for the temporary file (e.g., 'w', 'wb').
-        encoding (str): The encoding for text mode.
+        filepath: The path to the file to write.
+        mode: The file mode for the temporary file (e.g., 'w', 'wb').
+        encoding: The encoding for text mode.
+        follow_symlinks: Replace the resolved target of a symlink.
+        preserve_permissions: Copy the existing file's read, write and execute
+            bits. New files use normal creation permissions subject to umask.
+        require_writable_file: Reject an existing target unless it is a
+            writable regular file.
 
     Yields:
-        file object: A handle to the temporary file.
+        A handle to the temporary file.
 
     """
-    # Create a temporary file in the same directory as the target file
-    # to ensure it's on the same filesystem for an atomic replace.
-    temp_dir = os.path.dirname(filepath)
-    temp_fd, temp_path = tempfile.mkstemp(dir=temp_dir)
+    if follow_symlinks:
+        filepath = Path(filepath).resolve()
+    if require_writable_file:
+        _target_permissions(filepath, require_writable=True)
 
-    try:
-        # Open the temporary file for writing
-        with os.fdopen(temp_fd, mode=mode, encoding=encoding) as temp_file:
-            yield temp_file
+    parent = os.path.dirname(filepath) or "."
+    with ExitStack() as stack:
+        try:
+            if preserve_permissions:
+                # Let the OS apply umask without exposing partial contents.
+                tmp = stack.enter_context(tempfile.TemporaryDirectory(dir=parent))
+                directory = Path(tmp)
+                directory.chmod(directory.stat().st_mode | stat.S_IRWXU)
+                temp_path = directory / "output"
+                temp_file = temp_path.open(mode, encoding=encoding)
+            else:
+                fd, name = tempfile.mkstemp(dir=parent)
+                temp_path = Path(name)
+                stack.callback(temp_path.unlink, missing_ok=True)
+                temp_file = os.fdopen(fd, mode=mode, encoding=encoding)
+        except PermissionError as exc:
+            raise PermissionError(
+                exc.errno, "Atomic writes require a writable directory", parent
+            ) from exc
 
-        # If the 'with' block completes successfully,
-        # perform the atomic replace.
-        os.replace(temp_path, filepath)
+        try:
+            with temp_file:
+                yield temp_file
 
-    except Exception:
-        logger.exception(
-            "Error during atomic write. Original file '%s' not modified", filepath
-        )
-        raise
-    finally:
-        # Clean up the temporary file if it still exists.
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
+            if preserve_permissions or require_writable_file:
+                permissions = _target_permissions(filepath, require_writable_file)
+                if preserve_permissions and permissions is not None:
+                    temp_path.chmod(permissions)
+            os.replace(temp_path, filepath)
+        except Exception:
+            logger.exception(
+                "Error during atomic write. Original file '%s' not modified", filepath
+            )
+            raise
