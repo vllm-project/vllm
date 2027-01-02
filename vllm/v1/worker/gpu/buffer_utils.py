@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import array
 import contextvars
-import threading
 import weakref
 from collections.abc import Collection, Sequence
 from contextlib import contextmanager
@@ -39,10 +38,9 @@ _COMPLETION_EVENTS_SUPPORTED = not current_platform.is_cpu()
 _CAPTURE_DEPTH: contextvars.ContextVar[int] = contextvars.ContextVar(
     "vllm_uva_pool_capture_depth", default=0
 )
-_ALL_POOLS: weakref.WeakSet[Any] = weakref.WeakSet()
-_PERSISTENT_POOLS: weakref.WeakSet[Any] = weakref.WeakSet()
-_PENDING_POOLS: weakref.WeakSet[Any] = weakref.WeakSet()
-_POOLS_LOCK = threading.Lock()
+_POOL_REGISTRY: contextvars.ContextVar[weakref.WeakSet[Any] | None] = (
+    contextvars.ContextVar("vllm_uva_pool_registry", default=None)
+)
 
 
 def _is_capturing() -> bool:
@@ -77,6 +75,19 @@ class _SlotCompletion:
         if not self.event.query():
             with gpu_sync_allowed():
                 self.event.synchronize()
+
+
+_LATEST_COMPLETION: contextvars.ContextVar[_SlotCompletion | None] = (
+    contextvars.ContextVar("vllm_uva_latest_completion", default=None)
+)
+
+
+def _pool_registry() -> weakref.WeakSet[Any]:
+    registry = _POOL_REGISTRY.get()
+    if registry is None:
+        registry = weakref.WeakSet()
+        _POOL_REGISTRY.set(registry)
+    return registry
 
 
 def set_default_max_concurrency(n: int) -> None:
@@ -148,7 +159,6 @@ class UvaBufferPool:
         size: int | Sequence[int],
         dtype: torch.dtype,
         max_concurrency: int | None = None,
-        persistent_reads: bool = False,
     ):
         if max_concurrency is None:
             max_concurrency = _DEFAULT_MAX_CONCURRENCY
@@ -163,13 +173,9 @@ class UvaBufferPool:
         self._curr = 0
         self._slot_completions: list[_SlotCompletion | None] = [None] * max_concurrency
         self._pending_slots: set[int] = set()
-        self._last_slot: int | None = None
         # Keep old storage alive when a captured graph still points to it.
         self._retired_buffers: list[UvaBuffer | NonUvaBuffer] = []
-        with _POOLS_LOCK:
-            _ALL_POOLS.add(self)
-            if persistent_reads:
-                _PERSISTENT_POOLS.add(self)
+        _pool_registry().add(self)
 
     def _retire_slot(self, idx: int) -> None:
         completion = self._slot_completions[idx]
@@ -183,18 +189,6 @@ class UvaBufferPool:
         if not _COMPLETION_EVENTS_SUPPORTED:
             return
         self._pending_slots.add(idx)
-        self._last_slot = idx
-        with _POOLS_LOCK:
-            _PENDING_POOLS.add(self)
-
-    def _attach_current_completion(self, completion: _SlotCompletion) -> None:
-        if self._last_slot is not None:
-            self._slot_completions[self._last_slot] = completion
-
-    def _attach_pending_completion(self, completion: _SlotCompletion) -> None:
-        for idx in self._pending_slots:
-            self._slot_completions[idx] = completion
-        self._pending_slots.clear()
 
     def _retire_all(self) -> None:
         for idx, completion in enumerate(self._slot_completions):
@@ -203,8 +197,6 @@ class UvaBufferPool:
                     completion.wait()
                 self._slot_completions[idx] = None
         self._pending_slots.clear()
-        with _POOLS_LOCK:
-            _PENDING_POOLS.discard(self)
 
     def _next_buf(self, n: int) -> UvaBuffer | NonUvaBuffer:
         # Round robin to the next buffer.
@@ -212,6 +204,13 @@ class UvaBufferPool:
         idx = self._curr
         buf = self._uva_bufs[idx]
         growing = n > buf.cpu.shape[0]
+        # The completion event is published once per step. Bind it lazily to
+        # the slot when that slot is about to be reused. This avoids walking
+        # every pool on the step tail while still protecting read-only pools
+        # whose current slot was consumed without a host write in this step.
+        completion = _LATEST_COMPLETION.get()
+        if completion is not None:
+            self._slot_completions[idx] = completion
         self._retire_slot(idx)
         if growing:
             capacity = 1 << (n - 1).bit_length()
@@ -258,7 +257,7 @@ class UvaBackedTensor:
         self.np = self.cpu.numpy()
 
         # Buffers for concurrency
-        self.pool = UvaBufferPool(size, dtype, max_concurrency, persistent_reads=True)
+        self.pool = UvaBufferPool(size, dtype, max_concurrency)
         self.gpu = self.pool.copy_to_uva(self.np)
 
     def copy_to_uva(self, n: int | None = None) -> torch.Tensor:
@@ -270,24 +269,20 @@ class UvaBackedTensor:
 def record_uva_pool_step_completion(stream: torch.Stream | None = None) -> None:
     if not _COMPLETION_EVENTS_SUPPORTED or _is_capturing():
         return
-    with _POOLS_LOCK:
-        persistent = list(_PERSISTENT_POOLS)
-        pending = list(_PENDING_POOLS)
-        _PENDING_POOLS.clear()
-    if not persistent and not pending:
+    registry = _POOL_REGISTRY.get()
+    if not registry:
         return
-    completion = _SlotCompletion(stream)
-    for pool in persistent:
-        pool._attach_current_completion(completion)
-    for pool in pending:
-        pool._attach_pending_completion(completion)
+    _LATEST_COMPLETION.set(_SlotCompletion(stream))
 
 
 def synchronize_uva_pool_completions() -> None:
     if not _COMPLETION_EVENTS_SUPPORTED or _is_capturing():
         return
-    with _POOLS_LOCK:
-        pools = list(_ALL_POOLS)
+    completion = _LATEST_COMPLETION.get()
+    if completion is not None:
+        completion.wait()
+    registry = _POOL_REGISTRY.get()
+    pools = list(registry) if registry else []
     for pool in pools:
         pool._retire_all()
 
@@ -299,8 +294,8 @@ def clear_uva_pool_retired_buffers() -> None:
     still contain their UVA address. Callers must invoke this only after all
     graphs that could reference the old storage have been released.
     """
-    with _POOLS_LOCK:
-        pools = list(_ALL_POOLS)
+    registry = _POOL_REGISTRY.get()
+    pools = list(registry) if registry else []
     for pool in pools:
         pool._retired_buffers.clear()
 
