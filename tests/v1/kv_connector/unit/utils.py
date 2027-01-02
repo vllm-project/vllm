@@ -965,6 +965,9 @@ def make_nixl_push_scheduler(
     sched.vllm_config = vllm_config
 
     # Push-specific state.
+    sched._chunk_sizes = ()
+    sched._chunk_requests = {}
+    sched._chunk_started = set()
     sched._push_pending_registrations = {}
     sched._push_registration_deadlines = {}
     sched._finished_request_blocks = {}

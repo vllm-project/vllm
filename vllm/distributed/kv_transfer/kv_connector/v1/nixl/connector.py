@@ -475,6 +475,12 @@ class NixlPushConnector(NixlBaseConnector):
         else:
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
 
+    def handle_preemptions(self, kv_connector_metadata: KVConnectorMetadata) -> None:
+        assert isinstance(kv_connector_metadata, NixlConnectorMetadata)
+        if kv_connector_metadata.cancelled_chunks:
+            assert self.connector_worker is not None
+            self.connector_worker.cancel_chunks(kv_connector_metadata.cancelled_chunks)
+
     def can_preempt(self, request_id: str) -> bool:
         return (
             self.connector_scheduler is None

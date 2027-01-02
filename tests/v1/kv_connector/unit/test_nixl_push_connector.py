@@ -28,7 +28,7 @@ from collections import defaultdict
 from concurrent.futures import Future
 from types import SimpleNamespace
 from typing import Any, Self
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import msgspec
 import numpy as np
@@ -50,6 +50,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     PUSH_REG_NOTIF_PREFIX,
     NixlAgentMetadata,
     NixlConnectorMetadata,
+    PushChunk,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import (
     NixlPushConnectorWorker,
@@ -437,6 +438,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._send_failures = set()
         w._sending_transfers_lock = threading.Lock()
         w._push_finished_blocks = {}
+        w._chunks = {}
         w._push_kv_checksums = {}
         w._received_kv_checksums = {}
         w._pending_d_registrations = {}
@@ -1005,7 +1007,9 @@ def _eviction_worker(
     monkeypatch.setattr(w, "_logical_to_kernel_block_ids", lambda blocks, ratio: blocks)
     w.writes = []
     monkeypatch.setattr(
-        w, "_xfer_blocks_for_req", lambda req_id, meta: w.writes.append(req_id)
+        w,
+        "_xfer_blocks_for_req",
+        lambda req_id, meta, chunk=None: w.writes.append(req_id),
     )
     return w
 
@@ -2348,6 +2352,7 @@ class TestFarPush:
         ]
         assert len(metas) == 3
         assert [m.push_armed_blocks for m in metas[:2]] == [{}, {}]
+        assert not any(m.push_chunks for m in metas)
         assert len(metas[2].push_armed_blocks["id-1"][0][0]) == 10
         assert not sched.connector.can_preempt("id-1")
 
@@ -2506,3 +2511,132 @@ class TestFarPush:
         assert isinstance(meta, NixlConnectorMetadata)
         assert set(meta.reqs_to_send) == {req.request_id}
         assert not meta.push_finished_blocks and not meta.push_armed_blocks
+
+
+class TestChunkPush:
+    @pytest.mark.parametrize("abort", [False, True])
+    def test_chunked_prefill(self, abort):
+        cfg = create_vllm_config(
+            kv_connector="NixlPushConnector",
+            kv_role="kv_producer",
+            kv_connector_extra_config={"enable_chunk_push": True},
+        )
+        cfg.scheduler_config.async_scheduling = True
+        with patch.object(
+            push_scheduler.current_platform, "is_cuda_alike", return_value=True
+        ):
+            sched = create_scheduler(cfg, num_blocks=10000)
+        req = create_request(request_id=1, num_tokens=150, do_remote_decode=True)
+        assert req.kv_transfer_params is not None
+        req.kv_transfer_params["transfer_id"] = "transfer"
+        sched.add_request(req)
+        for count in (4, 8):
+            meta = sched.schedule().kv_connector_metadata
+            assert isinstance(meta, NixlConnectorMetadata)
+            assert not meta.push_armed_blocks
+            assert len(meta.push_chunks[req.request_id].blocks[0]) == count
+        if abort:
+            sched.finish_requests(req.request_id, RequestStatus.FINISHED_ABORTED)
+            meta = sched.schedule().kv_connector_metadata
+            assert isinstance(meta, NixlConnectorMetadata)
+            assert meta.cancelled_chunks == {req.request_id}
+            return
+        meta = sched.schedule().kv_connector_metadata
+        assert isinstance(meta, NixlConnectorMetadata)
+        assert not meta.push_chunks
+        assert len(meta.push_armed_blocks[req.request_id][0][0]) == 10
+
+    def test_registration_advertises_full_blocks(self):
+        cfg = create_vllm_config(
+            kv_connector="NixlPushConnector",
+            kv_role="kv_consumer",
+            kv_connector_extra_config={"enable_chunk_push": True},
+        )
+        sched = create_scheduler(cfg)
+        req = create_request(request_id=2, num_tokens=61, do_remote_prefill=True)
+        assert req.kv_transfer_params is not None
+        req.kv_transfer_params["transfer_id"] = "x"
+        sched.add_request(req)
+        meta = sched.schedule().kv_connector_metadata
+        assert isinstance(meta, NixlConnectorMetadata)
+        reg = meta.push_registrations[req.request_id]
+        assert reg["early_push_groups"] == [(16, 0)]
+        assert reg["early_push_range"] == (0, 61)
+
+    def test_coalesce_ready_chunks(self):
+        state = push_worker.ChunkWrite("x")
+        ready = Mock(spec=push_worker.torch.cuda.Event)
+        ready.query.return_value = True
+        computing = Mock(spec=push_worker.torch.cuda.Event)
+        computing.query.return_value = False
+        for count in range(1, 5):
+            chunk = PushChunk("x", 80, (16,), ([1, 2, 3, 4][:count],))
+            state.pending.append(
+                push_worker._PendingChunk("P", chunk, ready if count < 4 else computing)
+            )
+        selected = state.pop_ready()
+        assert selected is not None and selected.chunk.blocks == ([1, 2, 3],)
+        assert state.pop_ready() is None
+        computing.query.return_value = True
+        last = state.pop_ready()
+        assert last is not None and last.chunk.blocks == ([1, 2, 3, 4],)
+        assert not state.pending
+
+    def test_coalescing_preserves_incompatible_prefix(self):
+        ready = Mock(spec=push_worker.torch.cuda.Event)
+        ready.query.return_value = True
+        state = push_worker.ChunkWrite("x")
+        for ids in ([1, 2], [1, 9, 3]):
+            chunk = PushChunk("x", 64, (16,), (ids,))
+            state.pending.append(push_worker._PendingChunk("P", chunk, ready))
+        first = state.pop_ready()
+        second = state.pop_ready()
+        assert first is not None and first.chunk.blocks == ([1, 2],)
+        assert second is not None and second.chunk.blocks == ([1, 9, 3],)
+
+    def test_prefix_hit_and_final_tail(self):
+        reg = dict(
+            local_block_ids=[[21, 22, 23], [31]],
+            early_push_groups=[[16, 1], None],
+            early_push_range=[16, 64],
+        )
+        state = push_worker.ChunkWrite("x")
+        first = PushChunk("x", 64, (16, 0), ([1, 2], []))
+        assert state.plan(first, reg) == ([[2], []], [[21], []])
+        assert state.remaining(reg) == reg
+        state.complete()
+        assert state.plan(first, reg) is None
+        last = PushChunk("x", 64, (16, 0), ([1, 2, 3, 4], []))
+        assert state.plan(last, reg) == ([[3], []], [[22], []])
+        state.complete()
+        assert state.remaining(reg)["local_block_ids"] == [[23], [31]]
+
+    @pytest.mark.parametrize(
+        "tokens,size,ids", [(65, 16, [1, 2]), (64, 32, [1, 2]), (64, 16, [1, -1])]
+    )
+    def test_incompatible_chunk_keeps_full_final(self, tokens, size, ids):
+        reg = dict(
+            local_block_ids=[[21, 22, 23]],
+            early_push_groups=[[16, 1]],
+            early_push_range=[16, 64],
+        )
+        state = push_worker.ChunkWrite("x")
+        assert state.plan(PushChunk("x", tokens, (size,), (ids,)), reg) is None
+        assert state.remaining(reg) == reg
+
+    def test_only_final_write_notifies_decode(self, monkeypatch: pytest.MonkeyPatch):
+        w, engine = TestPushPrefixCaching._worker_driving_xfer(monkeypatch)
+        reg = _registration_data("D", local_block_ids=[[21, 22, 23]])
+        reg.update(early_push_range=[16, 64], early_push_groups=[[16, 1]])
+        state = push_worker.ChunkWrite("xfer-0")
+        plan = state.plan(PushChunk("xfer-0", 64, (16,), ([1, 2, 3],)), reg)
+        assert plan is not None
+        w._submit_push("P", *plan, engine, "D", state)
+        write = w.nixl_wrapper.make_prepped_xfer
+        assert TestPushPrefixCaching._written_block_ids(w) == ([2, 3], [21, 22])
+        assert write.call_args.kwargs["notif_msg"] == b""
+
+        state.complete()
+        _real_do_start_push_kv(w, "P", ([1, 2, 3, 4],), state.remaining(reg))
+        assert TestPushPrefixCaching._written_block_ids(w) == ([4], [23])
+        assert write.call_args.kwargs["notif_msg"] == b"D:1"

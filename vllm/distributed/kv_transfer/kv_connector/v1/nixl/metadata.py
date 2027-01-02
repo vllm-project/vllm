@@ -331,6 +331,14 @@ class ReqMeta:
     covered_sub_blocks: list[range] | None = None
 
 
+@dataclass
+class PushChunk:
+    transfer_id: TransferId
+    prompt_tokens: int
+    block_sizes: tuple[int, ...]
+    blocks: BlockIds
+
+
 class NixlConnectorMetadata(KVConnectorMetadata):
     def __init__(self):
         self.reqs_to_recv: dict[ReqId, ReqMeta] = {}
@@ -359,6 +367,8 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # Push mode (P side): prompt blocks (and their transfer_id) whose last
         # prefill chunk runs this step, pushed once that step's forward
         # completes.
+        self.push_chunks: dict[ReqId, PushChunk] = {}
+        self.cancelled_chunks: set[ReqId] = set()
         self.push_armed_blocks: dict[ReqId, tuple[BlockIds, TransferId]] = {}
 
     def _add_new_req(
