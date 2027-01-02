@@ -2,13 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from contextlib import suppress
-from dataclasses import dataclass, field
 from http import HTTPStatus
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from vllm.config.multimodal import MultiModalConfig
+from tests.renderers.utils import (
+    create_frontend_model_config,
+    create_frontend_vllm_config,
+)
+from vllm.config import ModelConfig
 from vllm.entrypoints.openai.completion.protocol import CompletionRequest
 from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
@@ -25,53 +28,6 @@ MODEL_NAME = "openai-community/gpt2"
 BASE_MODEL_PATHS = [BaseModelPath(name=MODEL_NAME, model_path=MODEL_NAME)]
 
 MOCK_RESOLVER_NAME = "mock_test_resolver"
-
-
-@dataclass(slots=True)
-class MockHFConfig:
-    model_type: str = "any"
-
-
-@dataclass(slots=True)
-class MockModelConfig:
-    """Minimal mock ModelConfig for testing."""
-
-    model: str = MODEL_NAME
-    served_model_name: str = MODEL_NAME
-    runner_type = "generate"
-    tokenizer: str = MODEL_NAME
-    trust_remote_code: bool = False
-    tokenizer_mode: str = "auto"
-    max_model_len: int = 100
-    tokenizer_revision: str | None = None
-    multimodal_config: MultiModalConfig = field(default_factory=MultiModalConfig)
-    hf_config: MockHFConfig = field(default_factory=MockHFConfig)
-    logits_processors: list[str] | None = None
-    diff_sampling_param: dict | None = None
-    allowed_local_media_path: str = ""
-    allowed_media_domains: list[str] | None = None
-    encoder_config = None
-    generation_config: str = "auto"
-    skip_tokenizer_init: bool = False
-    is_encoder_decoder: bool = False
-    is_multimodal_model: bool = False
-    supports_multimodal_inputs: bool = False
-    renderer_num_workers: int = 1
-    renderer_prefix_token_cache_tokens: int = 0
-
-    def get_diff_sampling_param(self):
-        return self.diff_sampling_param or {}
-
-
-@dataclass(slots=True)
-class MockParallelConfig:
-    _api_process_rank: int = 0
-
-
-@dataclass(slots=True)
-class MockVllmConfig:
-    model_config: MockModelConfig
-    parallel_config: MockParallelConfig
 
 
 class MockLoRAResolver(LoRAResolver):
@@ -104,9 +60,9 @@ def register_mock_resolver():
         del LoRAResolverRegistry.resolvers[MOCK_RESOLVER_NAME]
 
 
-def _build_renderer(model_config: MockModelConfig):
+def _build_renderer(model_config: ModelConfig):
     return HfRenderer(
-        MockVllmConfig(model_config, parallel_config=MockParallelConfig()),
+        create_frontend_vllm_config(model_config=model_config),
         cached_tokenizer_from_config(model_config),
     )
 
@@ -138,7 +94,7 @@ def mock_serving_setup():
     mock_engine.generate.reset_mock()
     mock_engine.add_lora.reset_mock()
 
-    mock_engine.model_config = MockModelConfig()
+    mock_engine.model_config = create_frontend_model_config(MODEL_NAME)
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
 

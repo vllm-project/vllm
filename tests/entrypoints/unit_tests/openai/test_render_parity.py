@@ -17,14 +17,16 @@ prompt cache salt, and truncation are out of scope for this file.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 from openai.types.shared import Reasoning
+from transformers import LlamaConfig
 
-from vllm.config.multimodal import MultiModalConfig
+from tests.renderers.utils import create_frontend_model_config
+from vllm.config import ModelConfig
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.entrypoints.openai.responses.serving import OpenAIServingResponses
@@ -59,44 +61,6 @@ _RESPONSES_WEATHER_TOOL = {
     "description": "Get the weather",
     "parameters": _WEATHER_PARAMETERS,
 }
-
-
-@dataclass(slots=True)
-class MockHFConfig:
-    model_type: str = "llama"
-
-
-@dataclass(slots=True)
-class MockModelConfig:
-    task = "generate"
-    runner_type = "generate"
-    model = _MODEL
-    served_model_name = _MODEL
-    tokenizer = _MODEL
-    trust_remote_code = False
-    tokenizer_mode = "auto"
-    max_model_len = 100
-    tokenizer_revision = None
-    multimodal_config = MultiModalConfig()
-    hf_config = MockHFConfig()
-    hf_text_config = MockHFConfig()
-    logits_processors: list[str] | None = None
-    diff_sampling_param: dict | None = None
-    allowed_local_media_path: str = ""
-    allowed_media_domains: list[str] | None = None
-    encoder_config = None
-    generation_config: str = "auto"
-    override_generation_config: dict[str, Any] = field(default_factory=dict)
-    media_io_kwargs: dict[str, dict[str, Any]] = field(default_factory=dict)
-    skip_tokenizer_init: bool = False
-    is_encoder_decoder: bool = False
-    is_multimodal_model: bool = False
-    supports_multimodal_inputs: bool = False
-    renderer_num_workers: int = 1
-    enable_prompt_embeds: bool = False
-
-    def get_diff_sampling_param(self):
-        return self.diff_sampling_param or {}
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,12 +185,24 @@ def _weather_tools(
 
 
 @pytest.fixture
-def model_config() -> MockModelConfig:
-    return MockModelConfig()
+def model_config() -> ModelConfig:
+    return create_frontend_model_config(
+        _MODEL,
+        hf_config=LlamaConfig(
+            architectures=["LlamaForCausalLM"],
+            hidden_size=256,
+            intermediate_size=512,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            vocab_size=32000,
+            max_position_embeddings=2048,
+        ),
+    )
 
 
 @pytest.fixture
-def online_renderer(model_config: MockModelConfig, request) -> OnlineRenderer:
+def online_renderer(model_config: ModelConfig, request) -> OnlineRenderer:
     exclude_tools_when_tool_choice_none = getattr(request, "param", False)
     renderer = MagicMock(
         is_mistral_tokenizer=False,
@@ -248,7 +224,7 @@ def online_renderer(model_config: MockModelConfig, request) -> OnlineRenderer:
 
 @pytest.fixture
 def serving_responses(
-    model_config: MockModelConfig,
+    model_config: ModelConfig,
     online_renderer: OnlineRenderer,
 ) -> OpenAIServingResponses:
     engine_client = MagicMock()

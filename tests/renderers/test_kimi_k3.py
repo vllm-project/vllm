@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +9,7 @@ from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import LlamaConfig, TokenizersBackend
 
+from tests.renderers.utils import create_frontend_vllm_config
 from tests.utils import RemoteLaunchRenderServer
 from vllm.config import DeviceConfig, ModelConfig, VllmConfig
 from vllm.exceptions import VLLMValidationError
@@ -38,40 +38,29 @@ class StubTokenizer:
         return list(self.token_ids)
 
 
-@dataclass(slots=True)
-class MockHFConfig:
-    model_type: str = "kimi_k3"
-
-
-@dataclass(slots=True)
-class MockModelConfig:
-    runner_type: str = "generate"
-    is_multimodal_model: bool = False
-    supports_multimodal_inputs: bool = False
-    multimodal_config: Any = None
-    hf_config: MockHFConfig = field(default_factory=MockHFConfig)
-    allowed_local_media_path: str = ""
-    allowed_media_domains: Any = None
-    enable_prompt_embeds: bool = False
-    renderer_num_workers: int = 1
-
-
-@dataclass(slots=True)
-class MockParallelConfig:
-    _api_process_rank: int = 0
-
-
-@dataclass(slots=True)
-class MockVllmConfig:
-    model_config: MockModelConfig
-    parallel_config: MockParallelConfig
-
-
 def _make_renderer(
     tokenizer: StubTokenizer, model_type: str = "kimi_k3"
 ) -> KimiK3Renderer:
-    model_config = MockModelConfig(hf_config=MockHFConfig(model_type=model_type))
-    config = MockVllmConfig(model_config, MockParallelConfig())
+    arch = (
+        "KimiK31ForConditionalGeneration"
+        if model_type == "kimi_k31"
+        else "KimiK3ForConditionalGeneration"
+    )
+    config = create_frontend_vllm_config(
+        model_config_kwargs={
+            "hf_config": {
+                "architectures": [arch],
+                "model_type": model_type,
+                "text_config": {
+                    "hidden_size": 256,
+                    "intermediate_size": 512,
+                    "num_hidden_layers": 2,
+                    "num_attention_heads": 4,
+                    "num_heads": 4,
+                },
+            }
+        }
+    )
     return KimiK3Renderer(config, tokenizer)
 
 

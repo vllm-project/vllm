@@ -13,12 +13,12 @@ tokenizer / melody bindings.
 import asyncio
 import json
 import time
-from dataclasses import dataclass
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
 
+from tests.renderers.utils import create_frontend_vllm_config
 from vllm.renderers import ChatParams
 from vllm.renderers.cohere import (
     CohereRenderer,
@@ -967,42 +967,6 @@ class TestBuildRenderConfig:
 # regressions in either path are caught uniformly.
 
 
-@dataclass(slots=True)
-class _MockHFConfig:
-    model_type: str = "any"
-
-
-@dataclass(slots=True)
-class _MockModelConfig:
-    runner_type = "generate"
-    model: str = "cohere-test"
-    tokenizer: str = "cohere-test"
-    trust_remote_code: bool = False
-    max_model_len: int = 100
-    tokenizer_revision = None
-    tokenizer_mode = "cohere"
-    hf_config = _MockHFConfig()
-    hf_text_config = _MockHFConfig()
-    encoder_config: dict[str, Any] | None = None
-    enable_prompt_embeds: bool = True
-    skip_tokenizer_init: bool = True
-    is_encoder_decoder: bool = False
-    is_multimodal_model: bool = False
-    supports_multimodal_inputs: bool = False
-    renderer_num_workers: int = 1
-
-
-@dataclass(slots=True)
-class _MockParallelConfig:
-    _api_process_rank: int = 0
-
-
-@dataclass(slots=True)
-class _MockVllmConfig:
-    model_config: _MockModelConfig
-    parallel_config: _MockParallelConfig
-
-
 @pytest.mark.asyncio
 async def test_async_cohere_renderer_does_not_block_event_loop():
     expected_prompt = "MOCK_RENDERED_PROMPT"
@@ -1013,7 +977,14 @@ async def test_async_cohere_renderer_does_not_block_event_loop():
 
     mock_tokenizer = Mock(spec=HfTokenizer)
     renderer = CohereRenderer(
-        _MockVllmConfig(_MockModelConfig(), _MockParallelConfig()),
+        create_frontend_vllm_config(
+            "cohere-test",
+            model_config_kwargs={
+                "tokenizer_mode": "cohere",
+                "enable_prompt_embeds": True,
+                "skip_tokenizer_init": True,
+            },
+        ),
         tokenizer=mock_tokenizer,
     )
 

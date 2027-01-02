@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
-from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
 
+from tests.renderers.utils import create_frontend_vllm_config
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers import ChatParams
 from vllm.renderers.qwen4 import Qwen4Renderer, _reorder_tool_results
@@ -50,37 +50,10 @@ class PooledStubTokenizer(StubTokenizer, ThreadSafeHFTokenizerMixin):
         return super().apply_chat_template(*args, **kwargs)
 
 
-@dataclass(slots=True)
-class MockHFConfig:
-    model_type: str = "qwen4_exp"
-
-
-@dataclass(slots=True)
-class MockModelConfig:
-    runner_type: str = "generate"
-    is_multimodal_model: bool = False
-    supports_multimodal_inputs: bool = False
-    multimodal_config: Any = None
-    hf_config: MockHFConfig = field(default_factory=MockHFConfig)
-    allowed_local_media_path: str = ""
-    allowed_media_domains: Any = None
-    enable_prompt_embeds: bool = False
-    renderer_num_workers: int = 1
-
-
-@dataclass(slots=True)
-class MockParallelConfig:
-    _api_process_rank: int = 0
-
-
-@dataclass(slots=True)
-class MockVllmConfig:
-    model_config: MockModelConfig
-    parallel_config: MockParallelConfig
-
-
 def _make_renderer(tokenizer: StubTokenizer) -> Qwen4Renderer:
-    config = MockVllmConfig(MockModelConfig(), MockParallelConfig())
+    config = create_frontend_vllm_config(
+        model_config_kwargs={"tokenizer_mode": "qwen4"}
+    )
     return Qwen4Renderer(config, tokenizer)
 
 

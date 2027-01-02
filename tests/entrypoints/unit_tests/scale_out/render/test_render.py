@@ -14,11 +14,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
-from tests.entrypoints.unit_tests.openai.chat_completion.test_serving_chat import (
-    MockModelConfig,
-    MockParallelConfig,
-    MockVllmConfig,
-)
+from tests.renderers.utils import create_frontend_vllm_config
 from vllm.entrypoints.anthropic.protocol import (
     AnthropicCountTokensRequest,
     AnthropicCountTokensResponse,
@@ -87,11 +83,11 @@ def test_render_response_serializes_multimodal_data_with_meteorjson(
 
 def _build_serving_render(monkeypatch: pytest.MonkeyPatch) -> ServingRender:
     serving = ServingRender.__new__(ServingRender)
-    serving.model_config = MockModelConfig()
+    config = create_frontend_vllm_config()
+    serving.model_config = config.model_config
     serving.default_sampling_params = {}
     serving.override_max_tokens = None
     serving.tool_server = MagicMock()
-    config = MockVllmConfig(serving.model_config, MockParallelConfig())
     renderer = HfRenderer(config, tokenizer=None)
     renderer.set_chat_template_config(
         ChatTemplateConfig(trust_request_chat_template=True)

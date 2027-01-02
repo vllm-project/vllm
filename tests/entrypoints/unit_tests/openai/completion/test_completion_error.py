@@ -3,14 +3,17 @@
 
 import json
 from collections.abc import AsyncGenerator
-from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from starlette.requests import Request
 
-from vllm.config.multimodal import MultiModalConfig
+from tests.renderers.utils import (
+    create_frontend_model_config,
+    create_frontend_vllm_config,
+)
+from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
 from vllm.entrypoints.openai.completion.protocol import (
     CompletionRequest,
@@ -49,55 +52,6 @@ BASE_MODEL_PATHS = [
     BaseModelPath(name=MODEL_NAME, model_path=MODEL_NAME),
     BaseModelPath(name=MODEL_NAME_SHORT, model_path=MODEL_NAME_SHORT),
 ]
-
-
-@dataclass(slots=True)
-class MockHFConfig:
-    model_type: str = "any"
-
-
-@dataclass(slots=True)
-class MockModelConfig:
-    task = "generate"
-    runner_type = "generate"
-    model = MODEL_NAME
-    served_model_name = MODEL_NAME
-    tokenizer = MODEL_NAME
-    trust_remote_code = False
-    tokenizer_mode = "auto"
-    max_model_len = 100
-    revision = None
-    code_revision = None
-    tokenizer_revision = None
-    multimodal_config = MultiModalConfig()
-    hf_config = MockHFConfig()
-    logits_processors: list[str] | None = None
-    diff_sampling_param: dict | None = None
-    allowed_local_media_path: str = ""
-    allowed_media_domains: list[str] | None = None
-    encoder_config = None
-    generation_config: str = "auto"
-    media_io_kwargs: dict[str, dict[str, Any]] = field(default_factory=dict)
-    skip_tokenizer_init: bool = False
-    is_encoder_decoder: bool = False
-    is_multimodal_model: bool = False
-    supports_multimodal_inputs: bool = False
-    renderer_num_workers: int = 1
-    renderer_prefix_token_cache_tokens: int = 0
-
-    def get_diff_sampling_param(self):
-        return self.diff_sampling_param or {}
-
-
-@dataclass(slots=True)
-class MockParallelConfig:
-    _api_process_rank: int = 0
-
-
-@dataclass(slots=True)
-class MockVllmConfig:
-    model_config: MockModelConfig
-    parallel_config: MockParallelConfig
 
 
 def _build_serving_completion(
@@ -162,7 +116,7 @@ async def test_beam_search_preserves_request_priority(header):
     """Body and header priority survive every beam expansion."""
     engine = MagicMock(spec=AsyncLLM)
     engine.errored = False
-    engine.model_config = MockModelConfig()
+    engine.model_config = create_frontend_model_config(MODEL_NAME)
     engine.input_processor = MagicMock()
     engine.renderer = _build_renderer(engine.model_config)
     priorities = []
@@ -201,7 +155,7 @@ async def test_beam_search_preserves_data_parallel_rank(header, expected_rank):
     """The X-data-parallel-rank header reaches every beam expansion."""
     engine = MagicMock(spec=AsyncLLM)
     engine.errored = False
-    engine.model_config = MockModelConfig()
+    engine.model_config = create_frontend_model_config(MODEL_NAME)
     engine.input_processor = MagicMock()
     engine.renderer = _build_renderer(engine.model_config)
     ranks = []
@@ -233,9 +187,9 @@ async def test_beam_search_preserves_data_parallel_rank(header, expected_rank):
     assert ranks == [expected_rank] * 3
 
 
-def _build_renderer(model_config: MockModelConfig):
+def _build_renderer(model_config: ModelConfig):
     return HfRenderer(
-        MockVllmConfig(model_config, parallel_config=MockParallelConfig()),
+        create_frontend_vllm_config(model_config=model_config),
         cached_tokenizer_from_config(model_config),
     )
 
@@ -440,7 +394,7 @@ async def test_completion_weight_versions(stream: bool, opt_in: bool):
 
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
-    mock_engine.model_config = MockModelConfig()
+    mock_engine.model_config = create_frontend_model_config(MODEL_NAME)
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
     mock_engine.generate = MagicMock(side_effect=mock_generate)
@@ -474,7 +428,7 @@ async def test_completion_weight_versions(stream: bool, opt_in: bool):
 
 
 def _build_online_renderer_for_completion(
-    model_config: MockModelConfig,
+    model_config: ModelConfig,
     renderer: Any | None = None,
 ) -> OnlineRenderer:
     if renderer is None:
@@ -489,10 +443,10 @@ def _build_online_renderer_for_completion(
 
 
 def _deepseek_v4_suffix_renderer(
-    model_config: MockModelConfig,
+    model_config: ModelConfig,
 ) -> DeepseekV4Renderer:
     return DeepseekV4Renderer(
-        MockVllmConfig(model_config, parallel_config=MockParallelConfig()),
+        create_frontend_vllm_config(model_config=model_config),
         None,
     )
 
@@ -502,7 +456,7 @@ def _deepseek_v4_suffix_renderer(
 async def test_completion_suffix_uses_renderer_capability(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    model_config = MockModelConfig()
+    model_config = create_frontend_model_config(MODEL_NAME)
     online_renderer = _build_online_renderer_for_completion(
         model_config,
         renderer=_deepseek_v4_suffix_renderer(model_config),
@@ -533,7 +487,7 @@ async def test_completion_suffix_uses_renderer_capability(
 async def test_completion_suffix_supports_text_prompt_list(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    model_config = MockModelConfig()
+    model_config = create_frontend_model_config(MODEL_NAME)
     online_renderer = _build_online_renderer_for_completion(
         model_config,
         renderer=_deepseek_v4_suffix_renderer(model_config),
@@ -567,7 +521,7 @@ async def test_completion_suffix_supports_text_prompt_list(
 async def test_completion_suffix_rejects_renderer_without_fim_support(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    model_config = MockModelConfig()
+    model_config = create_frontend_model_config(MODEL_NAME)
     online_renderer = _build_online_renderer_for_completion(model_config)
     preprocess_completion = AsyncMock()
     monkeypatch.setattr(online_renderer, "preprocess_completion", preprocess_completion)
@@ -588,7 +542,7 @@ async def test_completion_suffix_rejects_renderer_without_fim_support(
 @pytest.mark.asyncio
 @pytest.mark.skip_global_cleanup
 async def test_completion_suffix_rejects_echo(monkeypatch: pytest.MonkeyPatch):
-    model_config = MockModelConfig()
+    model_config = create_frontend_model_config(MODEL_NAME)
     online_renderer = _build_online_renderer_for_completion(
         model_config,
         renderer=_deepseek_v4_suffix_renderer(model_config),
@@ -615,7 +569,7 @@ async def test_completion_suffix_rejects_echo(monkeypatch: pytest.MonkeyPatch):
 async def test_completion_suffix_rejects_prompt_embeds(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    model_config = MockModelConfig()
+    model_config = create_frontend_model_config(MODEL_NAME)
     online_renderer = _build_online_renderer_for_completion(
         model_config,
         renderer=_deepseek_v4_suffix_renderer(model_config),
@@ -643,7 +597,7 @@ async def test_completion_suffix_rejects_prompt_embeds(
 async def test_completion_suffix_rejects_token_prompt(
     prompt, monkeypatch: pytest.MonkeyPatch
 ):
-    model_config = MockModelConfig()
+    model_config = create_frontend_model_config(MODEL_NAME)
     online_renderer = _build_online_renderer_for_completion(
         model_config,
         renderer=_deepseek_v4_suffix_renderer(model_config),
@@ -669,7 +623,7 @@ async def test_completion_error_non_stream():
     """Test finish_reason='error' returns 500 InternalServerError (non-streaming)."""
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
-    mock_engine.model_config = MockModelConfig()
+    mock_engine.model_config = create_frontend_model_config(MODEL_NAME)
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
 
@@ -719,7 +673,7 @@ async def test_openai_completion_keeps_mm_cache_for_engine_execution(
 ):
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
-    mock_engine.model_config = MockModelConfig()
+    mock_engine.model_config = create_frontend_model_config(MODEL_NAME)
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
 
@@ -778,7 +732,7 @@ async def test_renderer_only_completion_request_skips_mm_cache(
 ):
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
-    mock_engine.model_config = MockModelConfig()
+    mock_engine.model_config = create_frontend_model_config(MODEL_NAME)
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
 
@@ -808,7 +762,7 @@ async def test_completion_logs_outputs_when_enabled(stream: bool):
     """`--enable-log-outputs` covers /v1/completions like the chat endpoint."""
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
-    mock_engine.model_config = MockModelConfig()
+    mock_engine.model_config = create_frontend_model_config(MODEL_NAME)
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
     request_logger = MagicMock(spec=RequestLogger)
@@ -897,7 +851,7 @@ async def test_completion_stream_matches_model_serialization(
     from vllm.entrypoints.openai.completion import serving as serving_module
 
     engine = MagicMock(spec=AsyncLLM)
-    engine.model_config = MockModelConfig()
+    engine.model_config = create_frontend_model_config(MODEL_NAME)
     engine.input_processor = MagicMock()
     engine.renderer = _build_renderer(engine.model_config)
     serving = _build_serving_completion(
@@ -1030,7 +984,7 @@ async def test_completion_error_stream(include_usage: bool):
     """Test finish_reason='error' returns 500 InternalServerError (streaming)."""
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
-    mock_engine.model_config = MockModelConfig()
+    mock_engine.model_config = create_frontend_model_config(MODEL_NAME)
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
 
@@ -1114,7 +1068,7 @@ async def test_completion_error_stream_first_chunk(include_usage: bool):
     """An error before the first token must reach the streaming client."""
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
-    mock_engine.model_config = MockModelConfig()
+    mock_engine.model_config = create_frontend_model_config(MODEL_NAME)
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
 
@@ -1501,7 +1455,7 @@ async def test_completion_batch_gets_per_prompt_transfer_id(prompt, expected_ids
     """P must not pair prompt 1 of a batch with prompt 0 on D."""
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
-    mock_engine.model_config = MockModelConfig()
+    mock_engine.model_config = create_frontend_model_config(MODEL_NAME)
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
     serving_completion = _build_serving_completion(mock_engine)

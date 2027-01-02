@@ -14,6 +14,10 @@ import torch
 from tokenizers import Tokenizer, models, pre_tokenizers, processors
 from transformers import GPT2Config, TokenizersBackend
 
+from tests.renderers.utils import (
+    create_frontend_model_config,
+    create_frontend_vllm_config,
+)
 from vllm.config import ModelConfig, VllmConfig
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
@@ -38,49 +42,10 @@ from vllm.tokenizers.hf import get_cached_tokenizer
 MODEL_NAME = "openai-community/gpt2"
 
 
-@dataclass(slots=True)
-class MockHFConfig:
-    model_type: str = "any"
-
-
-@dataclass(slots=True)
-class MockModelConfig:
-    runner_type: str = "generate"
-    model: str = MODEL_NAME
-    tokenizer: str = MODEL_NAME
-    trust_remote_code: bool = False
-    tokenizer_revision = None
-    tokenizer_mode = "auto"
-    hf_config = MockHFConfig()
-    hf_text_config = hf_config
-    encoder_config: dict[str, Any] | None = None
-    enable_prompt_embeds: bool = True
-    skip_tokenizer_init: bool = False
-    is_encoder_decoder: bool = False
-    is_multimodal_model: bool = False
-    supports_multimodal_inputs: bool = False
-    renderer_num_workers: int = 1
-    renderer_prefix_token_cache_tokens: int = 0
-    hidden_size: int = 768
-    dtype: torch.dtype = torch.float32
-    max_model_len: int = 100
-
-    def get_hidden_size(self) -> int:
-        return self.hidden_size
-
-    def get_vocab_size(self) -> int:
-        return 100000
-
-
-@dataclass(slots=True)
-class MockParallelConfig:
-    _api_process_rank: int = 0
-
-
-@dataclass(slots=True)
-class MockVllmConfig:
-    model_config: MockModelConfig
-    parallel_config: MockParallelConfig
+def _make_model_config(**kwargs: Any) -> ModelConfig:
+    if "hf_config" not in kwargs:
+        kwargs.setdefault("vocab_size", 100000)
+    return create_frontend_model_config(MODEL_NAME, enable_prompt_embeds=True, **kwargs)
 
 
 @dataclass
@@ -142,13 +107,13 @@ def _cls_sep_tokenizer(*words: str, **kwargs: Any) -> TokenizersBackend:
 
 
 def _build_renderer(
-    model_config: MockModelConfig,
+    model_config: ModelConfig,
     *,
     truncation_side: str = "left",
     max_chars_per_token: int = 1,
 ):
     renderer = HfRenderer(
-        MockVllmConfig(model_config, parallel_config=MockParallelConfig()),
+        create_frontend_vllm_config(model_config=model_config),
         tokenizer=(
             None
             if model_config.skip_tokenizer_init
@@ -274,13 +239,13 @@ async def test_hf_renderer_padding_keeps_cached_text(
 
 class TestValidatePrompt:
     def test_empty_input(self):
-        renderer = _build_renderer(MockModelConfig())
+        renderer = _build_renderer(_make_model_config())
 
         with pytest.raises(VLLMValidationError, match="at least one prompt"):
             renderer.render_prompts(_preprocess_prompt(renderer.model_config, []))
 
     def test_invalid_type(self):
-        renderer = _build_renderer(MockModelConfig())
+        renderer = _build_renderer(_make_model_config())
 
         with pytest.raises(TypeError, match="should be a list of integers"):
             renderer.render_prompts(
@@ -290,7 +255,7 @@ class TestValidatePrompt:
 
 class TestRenderPrompt:
     def test_tokens_input(self):
-        renderer = _build_renderer(MockModelConfig())
+        renderer = _build_renderer(_make_model_config())
 
         tokens = [101, 7592, 2088]
         prompts = renderer.render_prompts(
@@ -305,7 +270,7 @@ class TestRenderPrompt:
         assert results[0]["prompt_token_ids"] == tokens
 
     def test_token_list_input(self):
-        renderer = _build_renderer(MockModelConfig())
+        renderer = _build_renderer(_make_model_config())
 
         token_lists = [[101, 7592, 2088], [102, 1234, 5678, 9012], [103, 4567]]
         prompts = renderer.render_prompts(
@@ -323,7 +288,7 @@ class TestRenderPrompt:
 
     @pytest.mark.parametrize("needs_detokenization", [False, True])
     def test_text_input(self, needs_detokenization):
-        renderer = _build_renderer(MockModelConfig())
+        renderer = _build_renderer(_make_model_config())
 
         text_input = "x" * 10
         prompts = renderer.render_prompts(
@@ -341,7 +306,7 @@ class TestRenderPrompt:
         assert results[0]["prompt"] == text_input
 
     def test_text_list_input(self):
-        renderer = _build_renderer(MockModelConfig())
+        renderer = _build_renderer(_make_model_config())
 
         text_list_input = ["x" * 10, "x" * 12, "x" * 14]
         prompts = renderer.render_prompts(
@@ -357,7 +322,7 @@ class TestRenderPrompt:
             assert len(result["prompt_token_ids"]) == len(text_input)
 
     def test_zero_truncation(self):
-        renderer = _build_renderer(MockModelConfig())
+        renderer = _build_renderer(_make_model_config())
 
         prompts = renderer.render_prompts(
             _preprocess_prompt(renderer.model_config, "x" * 200)
@@ -371,7 +336,7 @@ class TestRenderPrompt:
         assert len(results[0]["prompt_token_ids"]) == 0
 
     def test_pos_truncation(self):
-        renderer = _build_renderer(MockModelConfig())
+        renderer = _build_renderer(_make_model_config())
 
         prompts = renderer.render_prompts(
             _preprocess_prompt(renderer.model_config, "x" * 200)
@@ -385,7 +350,7 @@ class TestRenderPrompt:
         assert len(results[0]["prompt_token_ids"]) == 50
 
     def test_neg_truncation(self):
-        renderer = _build_renderer(MockModelConfig())
+        renderer = _build_renderer(_make_model_config())
 
         prompts = renderer.render_prompts(
             _preprocess_prompt(renderer.model_config, "x" * 200)
@@ -401,7 +366,7 @@ class TestRenderPrompt:
         assert len(results[0]["prompt_token_ids"]) == 100  # max_total_tokens
 
     def test_truncation_left(self):
-        renderer = _build_renderer(MockModelConfig(), truncation_side="left")
+        renderer = _build_renderer(_make_model_config(), truncation_side="left")
 
         long_tokens = [100, 101, 102, 103, 104, 105, 106, 107, 108, 109]  # 10 tokens
         prompts = renderer.render_prompts(
@@ -417,7 +382,7 @@ class TestRenderPrompt:
         assert results[0]["prompt_token_ids"] == [105, 106, 107, 108, 109]
 
     def test_truncation_right(self):
-        renderer = _build_renderer(MockModelConfig(), truncation_side="right")
+        renderer = _build_renderer(_make_model_config(), truncation_side="right")
 
         long_tokens = [100, 101, 102, 103, 104, 105, 106, 107, 108, 109]  # 10 tokens
         prompts = renderer.render_prompts(
@@ -433,7 +398,7 @@ class TestRenderPrompt:
         assert results[0]["prompt_token_ids"] == [100, 101, 102, 103, 104]
 
     def test_text_max_length_exceeded_obvious(self):
-        renderer = _build_renderer(MockModelConfig(), max_chars_per_token=1)
+        renderer = _build_renderer(_make_model_config(), max_chars_per_token=1)
 
         # Exceeds max_total_tokens and max_total_tokens * VLLM_MAX_CHARS_PER_TOKEN
         long_tokens = "x" * 150
@@ -454,7 +419,7 @@ class TestRenderPrompt:
         assert renderer.tokenizer._captured_encode_kwargs == {}
 
     def test_text_max_length_exceeded_nonobvious(self):
-        renderer = _build_renderer(MockModelConfig(), max_chars_per_token=2)
+        renderer = _build_renderer(_make_model_config(), max_chars_per_token=2)
 
         # Exceeds max_total_tokens but not max_total_tokens * VLLM_MAX_CHARS_PER_TOKEN
         long_tokens = "x" * 150
@@ -476,7 +441,7 @@ class TestRenderPrompt:
         assert renderer.tokenizer._captured_encode_kwargs["max_length"] == 101
 
     def test_token_max_length_exceeded(self):
-        renderer = _build_renderer(MockModelConfig())
+        renderer = _build_renderer(_make_model_config())
 
         long_tokens = list(range(150))  # Exceeds max_total_tokens=100
         prompts = renderer.render_prompts(
@@ -493,7 +458,7 @@ class TestRenderPrompt:
             )
 
     def test_no_tokenizer_for_text(self):
-        renderer = _build_renderer(MockModelConfig(skip_tokenizer_init=True))
+        renderer = _build_renderer(_make_model_config(skip_tokenizer_init=True))
 
         prompts = renderer.render_prompts(
             _preprocess_prompt(renderer.model_config, "Hello world")
@@ -506,7 +471,7 @@ class TestRenderPrompt:
             )
 
     def test_tokens_input_with_needs_detokenization(self):
-        renderer = _build_renderer(MockModelConfig())
+        renderer = _build_renderer(_make_model_config())
 
         tokens = [1, 2, 3, 4]
         prompts = renderer.render_prompts(
@@ -533,7 +498,7 @@ class TestRenderPrompt:
         self, prompt, truncation_side, expected
     ):
         """Echoed prompt text must match the truncated tokens sent to the engine."""
-        renderer = _build_renderer(MockModelConfig())
+        renderer = _build_renderer(_make_model_config())
         params = TokenizeParams(
             max_total_tokens=100,
             truncate_prompt_tokens=4,
@@ -554,7 +519,7 @@ class TestRenderPrompt:
             assert result["prompt"] == str(expected)
 
     def test_explicit_side_tokenizer_unbounded(self):
-        renderer = _build_renderer(MockModelConfig())
+        renderer = _build_renderer(_make_model_config())
 
         prompts = renderer.render_prompts(
             _preprocess_prompt(renderer.model_config, "x" * 500)
@@ -575,7 +540,7 @@ class TestRenderPrompt:
         assert kwargs["truncation"] is False
 
     def test_explicit_side_left_text(self):
-        renderer = _build_renderer(MockModelConfig())
+        renderer = _build_renderer(_make_model_config())
 
         prompts = renderer.render_prompts(
             _preprocess_prompt(renderer.model_config, "x" * 50)
@@ -594,7 +559,7 @@ class TestRenderPrompt:
         assert results[0]["prompt_token_ids"] == list(range(45, 50))
 
     def test_explicit_side_right_text(self):
-        renderer = _build_renderer(MockModelConfig())
+        renderer = _build_renderer(_make_model_config())
 
         prompts = renderer.render_prompts(
             _preprocess_prompt(renderer.model_config, "x" * 50)
@@ -642,7 +607,7 @@ class TestRenderPrompt:
             if token not in OPTIONAL_SPECIAL_TOKENS
         ]
         renderer = renderer_cls(
-            MockVllmConfig(MockModelConfig(), parallel_config=MockParallelConfig()),
+            create_frontend_vllm_config(model_config=_make_model_config()),
             tokenizer=_cls_sep_tokenizer(*inkling_tokens),
         )
         text = "a b c d e f g h i j"
@@ -686,7 +651,7 @@ class TestRenderPrompt:
         """When the limit only fits the tokens that the tokenizer added, they
         stay and no text does; when it can't fit them, the prompt is sliced."""
         renderer = HfRenderer(
-            MockVllmConfig(MockModelConfig(), parallel_config=MockParallelConfig()),
+            create_frontend_vllm_config(model_config=_make_model_config()),
             tokenizer=_cls_sep_tokenizer(),
         )
 
@@ -734,7 +699,7 @@ class TestRenderPrompt:
         tokens, and the request still succeeds -- so the model embeds nothing
         but padding.
         """
-        renderer = _build_renderer(MockModelConfig())
+        renderer = _build_renderer(_make_model_config())
         pad_id = renderer.tokenizer.pad_token_id
 
         prompts = renderer.render_prompts(
@@ -763,7 +728,7 @@ class TestRenderPrompt:
         assert token_ids[5:] == [pad_id] * 95
 
     def test_padding_without_truncation_is_unchanged(self):
-        renderer = _build_renderer(MockModelConfig())
+        renderer = _build_renderer(_make_model_config())
         pad_id = renderer.tokenizer.pad_token_id
 
         prompts = renderer.render_prompts(
@@ -778,7 +743,7 @@ class TestRenderPrompt:
         assert results[0]["prompt_token_ids"] == list(range(50)) + [pad_id] * 50
 
     def test_explicit_side_text_pretokenization_guard(self):
-        renderer = _build_renderer(MockModelConfig(), max_chars_per_token=1)
+        renderer = _build_renderer(_make_model_config(), max_chars_per_token=1)
 
         prompts = renderer.render_prompts(
             _preprocess_prompt(renderer.model_config, "x" * 500)
@@ -807,7 +772,7 @@ class TestMaxTokensNotReservation:
 
     def test_large_max_tokens_does_not_eat_prompt_budget(self):
         """Prompt fits in context even when max_tokens is large."""
-        renderer = _build_renderer(MockModelConfig())
+        renderer = _build_renderer(_make_model_config())
 
         # 50-token prompt with a 100-token context window and max_tokens=60.
         # Before the fix: max_input_tokens = 100 - 60 = 40 → 50 > 40 → error.
@@ -824,7 +789,7 @@ class TestMaxTokensNotReservation:
 
     def test_max_tokens_zero_still_rejects_oversized_prompt(self):
         """Genuine prompt overflow is still caught regardless of max_tokens."""
-        renderer = _build_renderer(MockModelConfig())
+        renderer = _build_renderer(_make_model_config())
 
         # 150-token prompt with 100-token context → should still fail.
         prompts = renderer.render_prompts(
@@ -843,7 +808,7 @@ class TestMaxTokensNotReservation:
         self, max_output_tokens, expected_length
     ):
         """Generation needs one output token; pooling can use the full context."""
-        renderer = _build_renderer(MockModelConfig())
+        renderer = _build_renderer(_make_model_config())
 
         prompts = renderer.render_prompts(
             _preprocess_prompt(renderer.model_config, "x" * 200)
@@ -864,7 +829,7 @@ class TestMaxTokensNotReservation:
         self, request_cls, token_prompt
     ):
         """Omitting an output limit must not make automatic truncation fail."""
-        model_config = MockModelConfig(max_model_len=100)
+        model_config = _make_model_config(max_model_len=100)
         renderer = _build_renderer(model_config)
         if request_cls is ChatCompletionRequest:
             request = request_cls(
@@ -908,7 +873,7 @@ class TestMaxTokensNotReservation:
         self, get_default_tok_params, runner_type, tokenization_kwargs, expected_length
     ):
         """Offline `tokenization_kwargs` leave a generate runner one output token."""
-        model_config = MockModelConfig(runner_type=runner_type)
+        model_config = _make_model_config(runner=runner_type)
         renderer = _build_renderer(model_config)
         tok_params = get_default_tok_params(renderer).with_kwargs(**tokenization_kwargs)
 
@@ -918,7 +883,7 @@ class TestMaxTokensNotReservation:
 
     def test_negative_pad_uses_max_total(self):
         """pad_prompt_tokens=-1 pads to max_total_tokens, not max_input."""
-        renderer = _build_renderer(MockModelConfig())
+        renderer = _build_renderer(_make_model_config())
         pad_id = renderer.tokenizer.pad_token_id
 
         prompts = renderer.render_prompts(
@@ -937,7 +902,7 @@ class TestMaxTokensNotReservation:
 
     def test_max_tokens_exceeds_context_is_still_clamped_by_api(self):
         """Renderer allows the prompt; API layer clamps max_tokens later."""
-        renderer = _build_renderer(MockModelConfig())
+        renderer = _build_renderer(_make_model_config())
 
         # Simulates the reported scenario: max_tokens > context - prompt_length.
         # Renderer should accept the 40-token prompt; get_max_tokens() clamps
@@ -983,7 +948,7 @@ class TestRenderEmbedPrompt:
         return pybase64.b64encode(buffer.read())
 
     def test_single_prompt_embed(self):
-        renderer = _build_renderer(MockModelConfig())
+        renderer = _build_renderer(_make_model_config())
 
         # Create a test tensor
         tensor_input = torch.randn(10, 768, dtype=torch.float32)
@@ -1002,7 +967,7 @@ class TestRenderEmbedPrompt:
 
     def test_multiple_prompt_embeds(self):
         hidden_size = 512
-        renderer = _build_renderer(MockModelConfig(hidden_size=hidden_size))
+        renderer = _build_renderer(_make_model_config(hidden_size=hidden_size))
 
         # Create multiple test tensors
         tensor_inputs = [
@@ -1026,7 +991,7 @@ class TestRenderEmbedPrompt:
             assert torch.allclose(result["prompt_embeds"], tensor_inputs[i])
 
     def test_prompt_embed_truncation(self):
-        renderer = _build_renderer(MockModelConfig())
+        renderer = _build_renderer(_make_model_config())
 
         # Create tensor with more tokens than truncation limit
         tensor_input = torch.randn(20, 768, dtype=torch.float32)
@@ -1056,7 +1021,7 @@ class TestRenderEmbedPrompt:
 
         for dtype in dtypes:
             renderer = _build_renderer(
-                MockModelConfig(hidden_size=hidden_size, dtype=dtype)
+                _make_model_config(hidden_size=hidden_size, dtype=dtype)
             )
             tensor_input = torch.randn(5, hidden_size, dtype=dtype)
 
@@ -1074,7 +1039,7 @@ class TestRenderEmbedPrompt:
             assert results[0]["prompt_embeds"].dtype == dtype
 
     def test_prompt_embed_squeeze_batch_dim(self):
-        renderer = _build_renderer(MockModelConfig())
+        renderer = _build_renderer(_make_model_config())
 
         # Test tensor with batch dimension gets squeezed
         tensor_input = torch.randn(1, 10, 768, dtype=torch.float32)
@@ -1095,7 +1060,7 @@ class TestRenderEmbedPrompt:
 
     def test_both_prompts_and_embeds(self):
         hidden_size = 256
-        renderer = _build_renderer(MockModelConfig(hidden_size=hidden_size))
+        renderer = _build_renderer(_make_model_config(hidden_size=hidden_size))
 
         text_input = "Hello world"
         tensor_input = torch.randn(5, hidden_size, dtype=torch.float32)
