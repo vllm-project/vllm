@@ -33,8 +33,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlConnectorMetadata,
     NixlHandshakePayload,
     ReqId,
+    validate_recv_params,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import zmq_ctx
+from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import make_zmq_path
@@ -222,6 +224,29 @@ class NixlBaseConnectorScheduler:
             self._nixl_handshake_listener_t.join()
             self._nixl_handshake_listener_t = None
 
+    def validate_request(self, request: "Request") -> None:
+        """Validate a new request before recording any connector state."""
+        params = request.kv_transfer_params
+        if params is None:
+            return
+        if not isinstance(params, dict):
+            raise VLLMValidationError(
+                "NIXL transfer parameters must be an object.",
+                parameter="kv_transfer_params",
+            )
+        if params.get("do_remote_prefill"):
+            # Pre-admission aborts may arrive before the producer has any KV.
+            if not request.abort_immediately or params.get("remote_engine_id"):
+                validate_recv_params(
+                    params, require_blocks=self._TRANSFER_MODE == "pull"
+                )
+        elif (
+            params.get("do_remote_decode")
+            and params.get("remote_block_ids")
+            and self.is_bidirectional_kv_xfer_enabled
+        ):
+            validate_recv_params(params, require_blocks=True)
+
     def checkpoint_prepare(self) -> None:
         # Stop the handshake listener, which is bound to this pod's address.
         self.shutdown()
@@ -277,6 +302,14 @@ class NixlBaseConnectorScheduler:
         # NOTE (NickLucche) This excludes request meant for P, ie heartbeats are
         # effectively disabled for Bidirectional KV transfer.
         if params is None or not params.get("do_remote_prefill"):
+            return
+        # Empty Pull groups have nothing to receive or release. A rejected
+        # request can also reach cleanup before a producer has been selected.
+        if not params.get("remote_engine_id") or (
+            self._TRANSFER_MODE == "pull"
+            and not any(params.get("remote_block_ids") or ())
+        ):
+            params["do_remote_prefill"] = False
             return
         # Only track if all required remote fields are present.
         remote_engine_id = params.get("remote_engine_id")

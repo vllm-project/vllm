@@ -79,6 +79,8 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             )
         ):
             remote_num_tokens = params.get("remote_num_tokens") or 0
+            if not remote_num_tokens or not self.is_bidirectional_kv_xfer_enabled:
+                return 0, False
             # P may have shortened this turn's prompt in on_new_request.
             prompt_len = request.num_prompt_tokens
             # NIXL matches blocks from the end. Capping the previous turn's
