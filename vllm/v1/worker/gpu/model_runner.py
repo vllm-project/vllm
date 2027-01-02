@@ -2447,6 +2447,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             output_intermediate_tensors = self.pp_handler.relay_aux_hidden_states(
                 model_inputs["intermediate_tensors"], output_intermediate_tensors
             )
+            # Non-last pipeline stages return directly from GPUWorker after
+            # sending these tensors, so sample_tokens() cannot record the
+            # completion event for this step.
+            record_uva_pool_step_completion()
             return self.pp_handler.send_positions(
                 output_intermediate_tensors, model_inputs["positions"]
             )[: input_batch.num_tokens]
