@@ -32,6 +32,8 @@ GET_META_MSG = b"get_meta_msg"
 # Sent worker-to-worker over NIXL: D worker -> P worker, encoded as
 # PUSH_REG_NOTIF_PREFIX + msgpack(registration_data).
 PUSH_REG_NOTIF_PREFIX = b"PUSH_REG:"
+# A non-UTF-8 byte distinguishes aborts from completions with user-supplied IDs.
+PUSH_ABORT_NOTIF_PREFIX = b"PUSH_ABORT:\xff"
 
 # Lease renewal notification, D worker -> P worker: HB_NOTIF_PREFIX + "req1,req2".
 HB_NOTIF_PREFIX = "HB:"
@@ -79,8 +81,9 @@ KV_CHECKSUM_NOTIF_PREFIX = b"KV_CHECKSUM:"
 #  19: Require transfer_id in kv_transfer_params and PUSH_REG for push mode
 #  20: Push WRITE completion notifs can carry KV checksums
 #  21: Both peers stop before the recomputed sliding-window token
+#  22: Push registrations select a single D rank and require PUSH_ABORT support
 #
-NIXL_CONNECTOR_VERSION: int = 21
+NIXL_CONNECTOR_VERSION: int = 22
 
 
 @dataclass(slots=True)
@@ -356,6 +359,10 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # Push mode (P side): KV checksums of push_finished_blocks requests,
         # sent to D on the WRITE completion notif.
         self.push_finished_kv_checksums: dict[ReqId, bytes] = {}
+        # Push mode (P side): transfer_ids of P requests that ended without
+        # producing blocks to push (e.g. client abort during prefill), so the
+        # P writer immediately drops any stashed D registration.
+        self.push_aborted_transfer_ids: set[TransferId] = set()
         # Push mode (P side): prompt blocks (and their transfer_id) whose last
         # prefill chunk runs this step, pushed once that step's forward
         # completes.
