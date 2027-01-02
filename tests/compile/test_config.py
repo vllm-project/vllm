@@ -1762,19 +1762,21 @@ def test_batch_invariant_pins_inductor_kernel_configs(
         "layername",
         "cuda_alike",
         "pcp_size",
+        "hisparse",
         "preset_flag",
         "expect_enabled",
         "expect_mla_split",
     ),
     [
-        (True, True, True, 1, None, True, False),
-        (False, True, True, 1, None, False, True),
-        (True, False, True, 1, None, False, True),
-        (True, True, False, 1, None, False, True),
-        (True, True, True, 2, None, False, True),
-        (None, True, True, 1, None, False, True),
-        (True, False, True, 1, True, False, True),
-        (True, True, True, 1, True, True, False),
+        (True, True, True, 1, False, None, True, False),
+        (False, True, True, 1, False, None, False, True),
+        (True, False, True, 1, False, None, False, True),
+        (True, True, False, 1, False, None, False, True),
+        (True, True, True, 2, False, None, False, True),
+        (True, True, True, 1, True, None, False, True),
+        (None, True, True, 1, False, None, False, True),
+        (True, False, True, 1, False, True, False, True),
+        (True, True, True, 1, False, True, True, False),
     ],
 )
 def test_mla_rope_kvcache_fusion_o2_splitting(
@@ -1783,6 +1785,7 @@ def test_mla_rope_kvcache_fusion_o2_splitting(
     layername,
     cuda_alike,
     pcp_size,
+    hisparse,
     preset_flag,
     expect_enabled,
     expect_mla_split,
@@ -1796,6 +1799,9 @@ def test_mla_rope_kvcache_fusion_o2_splitting(
 
     vllm_config = VllmConfig()
     vllm_config.parallel_config.prefill_context_parallel_size = pcp_size
+    vllm_config.attention_config.hisparse_config = (
+        SimpleNamespace() if hisparse else None
+    )
     comp = vllm_config.compilation_config
     comp.mode = CompilationMode.VLLM_COMPILE
     comp.use_inductor_graph_partition = False

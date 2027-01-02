@@ -314,6 +314,11 @@ def enable_rope_kvcache_mla_fusion(cfg: "VllmConfig") -> bool:
         and cfg.parallel_config.prefill_context_parallel_size > 1
     ):
         return False
+    if (
+        cfg.attention_config is not None
+        and cfg.attention_config.hisparse_config is not None
+    ):
+        return False
     comp = cfg.compilation_config
     if (
         comp.use_inductor_graph_partition
