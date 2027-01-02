@@ -63,11 +63,13 @@ from vllm.entrypoints.openai.decisions.strategies import (
     DiffusionGemmaCanvasStrategy,
     JointSchemaStrategy,
     KananaVDecideStrategy,
+    KarpoStrategy,
     KnowLineStrategy,
     LiquidStrategy,
     NemotronDecisionStrategy,
     NextTokenStrategy,
     ReadContext,
+    _KarpoState,
     cap_pixels,
     common_prefix_len,
     reply_label_ids,
@@ -119,6 +121,25 @@ TRACE_HEADERS = {
 }
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
+
+
+@pytest.mark.parametrize(
+    "url", ["https://example.com/screenshot.png", "data:image/png;base64,aW1hZ2U="]
+)
+@pytest.mark.parametrize("wrap", [False, True], ids=["string", "image-part"])
+def test_karpo_screenshot_is_separate_from_state_text(url, wrap):
+    screenshot = {"type": "image_url", "image_url": {"url": url}} if wrap else url
+    state = {"text": "Inspect the page.", "viewport_screenshot": screenshot}
+    rendered = KarpoStrategy.render_state(state)
+    assert json.loads(rendered) == {"text": "Inspect the page."}
+    assert isinstance(rendered, _KarpoState)
+    assert rendered.screenshot_url == url
+    assert state["viewport_screenshot"] == screenshot
+
+
+def test_karpo_rejects_non_web_screenshot_sources():
+    with pytest.raises(StructuredDecisionError, match="state.viewport_screenshot"):
+        KarpoStrategy.render_state({"viewport_screenshot": "file:///screenshot.png"})
 
 
 def model(
