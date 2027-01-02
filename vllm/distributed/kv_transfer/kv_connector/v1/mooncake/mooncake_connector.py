@@ -33,9 +33,12 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     byte_view,
     clip_ssm_state_blocks,
     get_current_attn_backends,
+    get_prefill_backoff,
+    get_prefill_stop,
     reject_mixed_dcp_sizes,
     serialize_layer_meta_tensors,
     sliding_window_transfer_blocks,
+    truncate_prompt_for_prefill,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -902,13 +905,12 @@ class MooncakeConnectorScheduler:
                 for g in kv_cache_config.transfer_groups
             )
         )
-        # Set by `bind_kv_cache_manager`, see `_num_prefill_backoff_tokens`.
         self._kv_cache_manager: KVCacheManager | None = None
         # GDN is represented as a MambaSpec in vLLM. This Mooncake MambaSpec
         # path is currently tested with GDN; Mamba2 is not validated yet.
         self._has_mamba = kv_cache_config.has_mamba_layers
-        self._bounded_replay = any(
-            g.prefix_replay_tokens > 0 for g in kv_cache_config.kv_cache_groups
+        self._prefill_backoff = get_prefill_backoff(
+            kv_cache_config, vllm_config.num_reprefillable_tokens
         )
 
         # Requests that need to start recv/send.
@@ -971,121 +973,24 @@ class MooncakeConnectorScheduler:
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
         self._kv_cache_manager = kv_cache_manager
 
-    def _prefill_backoff(self) -> int:
-        """Trailing prompt tokens the prefiller must not compute; the decoder
-        recomputes them locally."""
-        return max(
-            1 if self._has_mamba or self._bounded_replay else 0,
-            self.vllm_config.num_reprefillable_tokens,
+    def _prefill_stop(self, request: "Request") -> int:
+        get_checkpoint = (
+            self._kv_cache_manager.get_state_checkpoint_tokens
+            if self.connector_config.mamba_checkpoint_backoff
+            and self._kv_cache_manager is not None
+            else None
         )
-
-    def _num_prefill_backoff_tokens(self, num_prompt_tokens: int) -> int:
-        """Trailing prompt tokens the prefiller skips and the decoder
-        recomputes: `_prefill_backoff()`. With `mamba_checkpoint_backoff`, it
-        is widened for a prefix-cached Mamba model down to the last checkpoint
-        a local prefill would cache. Without it, D holds no prefix-cached
-        state for the prompt, but its steps stay decode-only."""
-        backoff = self._prefill_backoff()
-        if backoff and num_prompt_tokens <= backoff:
-            return 0
-        # Both peers opt in to prefill the tail from the last Mamba checkpoint.
-        if not self.connector_config.mamba_checkpoint_backoff:
-            return backoff
-        if self._kv_cache_manager is not None:
-            checkpoint = self._kv_cache_manager.get_state_checkpoint_tokens(
-                num_prompt_tokens - backoff + 1
-            )
-            if checkpoint > 0:
-                return num_prompt_tokens - checkpoint
-        return backoff
-
-    def _get_remote_prefill_token_count(self, request: "Request") -> int:
-        """D-side only. The number of prompt tokens to load from the prefiller:
-        the prompt minus `_num_prefill_backoff_tokens()`, mirroring P's cut.
-
-        If `remote_num_tokens` is provided in `kv_transfer_params` and
-        disagrees with the mirrored cut, follow it unless a recurrent state
-        sits past what this decoder must recompute."""
-        num_prompt_tokens = len(request.prompt_token_ids or [])
-        backoff = self._prefill_backoff()
-        max_tokens = (
-            num_prompt_tokens - backoff
-            if backoff and num_prompt_tokens > backoff
-            else num_prompt_tokens
-        )
-        if request.skip_reading_external_kv:
-            return max_tokens
-        expected = num_prompt_tokens - self._num_prefill_backoff_tokens(
-            num_prompt_tokens
-        )
-        params = request.kv_transfer_params or {}
-        remote_num_tokens = params.get("remote_num_tokens")
-        if not remote_num_tokens or remote_num_tokens == expected:
-            return expected
-        if remote_num_tokens <= max_tokens or not self._has_mamba:
-            logger.warning_once(
-                "Prefiller stopped at %d of %d prompt tokens, but this decoder "
-                "expected %d; outputs are correct but the transferred state may "
-                "not be prefix-cached. Check that P and D run the same vLLM "
-                "version, block size and speculative config.",
-                remote_num_tokens,
-                num_prompt_tokens,
-                expected,
-            )
-            return min(remote_num_tokens, max_tokens)
-        logger.warning_once(
-            "Prefiller computed %d of %d prompt tokens, more than this decoder "
-            "can load (%d) for a recurrent model; recomputing the prompt "
-            "locally. Check that P and D agree on the speculative config.",
-            remote_num_tokens,
-            num_prompt_tokens,
-            max_tokens,
-        )
-        return 0
-
-    def _truncate_mamba_request_for_prefill(self, request: "Request") -> None:
-        """P-side only: drop the trailing `_num_prefill_backoff_tokens()`
-        prompt tokens so the prefiller stops short of what the decoder
-        recomputes locally. For Mamba that is the single token needed to yield
-        h(N-1), or the tail past a prefix-cache checkpoint.
-
-        Guarded by `_p_side_truncated` to avoid repeated truncation if the
-        request is preempted and rescheduled."""
-        backoff = self._num_prefill_backoff_tokens(request.num_prompt_tokens)
-        params = request.kv_transfer_params
-        if (
-            backoff
-            and params is not None
-            and not params.get("_p_side_truncated")
-            # A request that skips reading external KV (prompt logprobs)
-            # loads nothing on the decoder, which recomputes past its local hit.
-            and not request.skip_reading_external_kv
-        ):
-            if request.prompt_token_ids is not None:
-                del request.prompt_token_ids[-backoff:]
-            elif request.prompt_embeds is not None:
-                request.prompt_embeds = request.prompt_embeds[:-backoff]
-            else:
-                return
-
-            del request._all_token_ids[-backoff:]
-            request.num_prompt_tokens -= backoff
-            request.max_tokens = 1
-            hash_block_size = self.kv_cache_config.hash_block_size
-            assert hash_block_size is not None
-            request.truncate_block_hashes(
-                hash_block_size, self.vllm_config.num_hash_lookahead_tokens
-            )
-            params["_p_side_truncated"] = True
+        return get_prefill_stop(request, self._prefill_backoff, get_checkpoint)
 
     def on_new_request(self, request: "Request") -> None:
         params = request.kv_transfer_params
-        if (
-            params is not None
-            and params.get("do_remote_decode")
-            and self._prefill_backoff() > 0
-        ):
-            self._truncate_mamba_request_for_prefill(request)
+        if params is not None and params.get("do_remote_decode"):
+            truncate_prompt_for_prefill(
+                request,
+                self._prefill_stop(request),
+                self.kv_cache_config.hash_block_size,
+                self.vllm_config.num_hash_lookahead_tokens,
+            )
 
         if (
             self._kv_lease_duration is not None
@@ -1124,8 +1029,7 @@ class MooncakeConnectorScheduler:
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int, bool]:
-        """For remote prefill, pull all prompt blocks from remote
-        asynchronously relative to engine execution.
+        """Load the remote prompt prefix asynchronously.
 
         Args:
             request (Request): the request object.
@@ -1150,9 +1054,8 @@ class MooncakeConnectorScheduler:
             return 0, False
 
         if params.get("do_remote_prefill"):
-            # Remote prefill: get all prompt blocks from remote.
             assert not self.is_kv_producer
-            count = self._get_remote_prefill_token_count(request) - num_computed_tokens
+            count = self._prefill_stop(request) - num_computed_tokens
             if count > 0:
                 return count, True
 
@@ -1576,6 +1479,8 @@ class MooncakeConnectorWorker:
         # Expired transfers in expiry order, so a late pull fails at once
         # instead of waiting for a prefill that already happened.
         self._expired_transfer_ids: OrderedDict[TransferId, float] = OrderedDict()
+        # Orphan-expired transfers whose late registration must not reactivate.
+        self._orphan_expired_transfers: set[TransferId] = set()
 
         # For kv_both, we will act both prefiller and decoder.
         if not self.is_kv_consumer:
@@ -2043,7 +1948,75 @@ class MooncakeConnectorWorker:
                 await sock.send_multipart((identity, self._encoder.encode(response)))
                 return
         expired_reqs: list[ReqId] = []
-        for d_req_id, (transfer_id, _) in meta.req_blocks.items():
+        release_only_reqs: list[tuple[ReqId, SendBlockMeta | None]] = []
+        for d_req_id, (transfer_id, blocks) in meta.req_blocks.items():
+            if not any(blocks):
+                send_meta = self.reqs_need_send.get(transfer_id)
+                # A release-only pull carries no destination blocks. D only
+                # asks P to free the blocks of a request that never reached
+                # D's scheduler (see AsyncLLM.notify_kv_transfer_request_rejected).
+                # Never wait for ready: P may never see the request. Count the
+                # peer as served and keep a bounded marker so a late P request
+                # still releases its blocks once ready.
+                if send_meta is None:
+                    if transfer_id not in self._expired_transfer_ids:
+                        send_meta = SendBlockMeta(
+                            p_req_id="",
+                            transfer_id=transfer_id,
+                            local_block_ids=[],
+                            ready=asyncio.Event(),
+                            expire_time=time.perf_counter()
+                            + self.worker_config.abort_request_timeout,
+                        )
+                        self.reqs_need_send[transfer_id] = send_meta
+                elif not send_meta.p_req_id:
+                    # Tighten an anonymous placeholder created by an earlier
+                    # data pull so it cannot live forever.
+                    send_meta.expire_time = min(
+                        send_meta.expire_time,
+                        time.perf_counter() + self.worker_config.abort_request_timeout,
+                    )
+                if send_meta is not None:
+                    if not send_meta.need_send:
+                        self.resolve_need_send(
+                            send_meta,
+                            remote_tp_ranks,
+                            meta.remote_pp_size,
+                            meta.remote_pcp_size,
+                        )
+                    peer = (
+                        meta.remote_hostname,
+                        meta.remote_port,
+                        meta.remote_tp_rank,
+                        meta.remote_pp_rank,
+                        meta.remote_pcp_rank,
+                    )
+                    if peer not in send_meta.claimed_peers and not (
+                        send_meta.need_send
+                        and send_meta.sent + send_meta.sending >= send_meta.need_send
+                    ):
+                        send_meta.claimed_peers.add(peer)
+                        # A release-only peer is served without a data transfer.
+                        send_meta.sent += 1
+                    if (
+                        send_meta.p_req_id
+                        and send_meta.ready.is_set()
+                        and not send_meta.awaiting_commit
+                        and send_meta.sending == 0
+                        and send_meta.need_send
+                        and send_meta.sent >= send_meta.need_send
+                        and self._drop_transfer(transfer_id) is not None
+                    ):
+                        self.finished_sending_reqs.add(send_meta.p_req_id)
+                logger.debug(
+                    "Acknowledging release-only pull for %s (transfer_id=%s, "
+                    "p_req_id=%s).",
+                    d_req_id,
+                    transfer_id,
+                    send_meta.p_req_id if send_meta is not None else "unregistered",
+                )
+                release_only_reqs.append((d_req_id, send_meta))
+                continue
             if transfer_id not in self.reqs_need_send:
                 if transfer_id in self._expired_transfer_ids:
                     expired_reqs.append(d_req_id)
@@ -2058,18 +2031,31 @@ class MooncakeConnectorWorker:
             send_meta = self.reqs_need_send[transfer_id]
             pending_reqs[d_req_id] = send_meta
 
-        if expired_reqs:
-            logger.warning(
-                "Requests %s were pulled after their KV expired on P side.",
-                expired_reqs,
-            )
+        if release_only_reqs or expired_reqs:
+            if expired_reqs:
+                logger.warning(
+                    "Requests %s were pulled after their KV expired on P side.",
+                    [
+                        (d_req_id, meta.req_blocks[d_req_id][0])
+                        for d_req_id in expired_reqs
+                    ],
+                )
             response = MooncakeXferResponse(
                 status=MooncakeXferResponseStatus.CONTINUE
                 if pending_reqs
                 else MooncakeXferResponseStatus.FINISH,
-                err_reqs=expired_reqs,
-                err_msg="KV expired on P side before the pull.",
+                ok_reqs=[d_req_id for d_req_id, _ in release_only_reqs] or None,
+                err_reqs=expired_reqs or None,
+                err_msg=(
+                    "KV expired on P side before the pull." if expired_reqs else None
+                ),
                 layout_id=meta.layout_id,
+                kv_checksums={
+                    d_req_id: send_meta.kv_checksums
+                    for d_req_id, send_meta in release_only_reqs
+                    if send_meta is not None and send_meta.kv_checksums is not None
+                }
+                or None,
             )
             await sock.send_multipart((identity, self._encoder.encode(response)))
 
@@ -2095,7 +2081,12 @@ class MooncakeConnectorWorker:
                 if not done:
                     # Timeout, abort all pending requests.
                     logger.warning(
-                        "Timeout waiting for P side ready: %s", list(pending_reqs)
+                        "Timeout waiting for P side ready: %s",
+                        [
+                            f"{d_req_id} (transfer_id={send_meta.transfer_id}, "
+                            f"p_req_id={send_meta.p_req_id or 'unregistered'})"
+                            for d_req_id, send_meta in pending_reqs.items()
+                        ],
                     )
                     response = MooncakeXferResponse(
                         status=MooncakeXferResponseStatus.FINISH,
@@ -2185,8 +2176,11 @@ class MooncakeConnectorWorker:
                             else:
                                 # Otherwise (expired, very unlikely), just forget it.
                                 logger.warning(
-                                    "Request %s expired before sending on P side.",
+                                    "Request %s (transfer_id=%s, p_req_id=%s) "
+                                    "expired before sending on P side.",
                                     d_req_id,
+                                    send_meta.transfer_id,
+                                    send_meta.p_req_id or "unregistered",
                                 )
 
                         (
@@ -2606,16 +2600,18 @@ class MooncakeConnectorWorker:
                 continue
             if self._kv_lease_duration is None:
                 logger.warning(
-                    "Request %s timed out after %d seconds without "
-                    "being sent. Freeing its blocks on the producer side.",
+                    "Request %s (transfer_id=%s) timed out after %d seconds "
+                    "without being sent. Freeing its blocks on the producer side.",
                     send_meta.p_req_id,
+                    send_meta.transfer_id,
                     self.worker_config.abort_request_timeout,
                 )
             else:
                 logger.warning(
-                    "KV lease of request %s expired before the decoder "
-                    "pulled it. Freeing its blocks on the producer side.",
+                    "KV lease of request %s (transfer_id=%s) expired before the "
+                    "decoder pulled it. Freeing its blocks on the producer side.",
                     send_meta.p_req_id,
+                    send_meta.transfer_id,
                 )
             self.xfer_stats.record_kv_expired_req()
             self.finished_sending_reqs.add(send_meta.p_req_id)
@@ -2623,6 +2619,8 @@ class MooncakeConnectorWorker:
 
         for transfer_id in orphan_transfer_ids:
             self._drop_transfer(transfer_id, abort=True)
+            self._expired_transfer_ids[transfer_id] = now
+            self._orphan_expired_transfers.add(transfer_id)
         for transfer_id in expired_transfer_ids:
             self._drop_transfer(transfer_id, abort=True)
             self._expired_transfer_ids[transfer_id] = now
@@ -2633,6 +2631,7 @@ class MooncakeConnectorWorker:
             if expired_at >= horizon:
                 break
             del self._expired_transfer_ids[transfer_id]
+            self._orphan_expired_transfers.discard(transfer_id)
 
     def _send_idle(self, transfer_id: TransferId) -> bool:
         """Whether a transfer's blocks are free to be released."""
@@ -2808,7 +2807,8 @@ class MooncakeConnectorWorker:
         reason: str,
     ) -> None:
         """Report a failed remote KV load so the scheduler can fail or recompute it."""
-        failed: list[ReqId] = []
+        failed: list[tuple[ReqId, TransferId]] = []
+        release_only_failed: list[tuple[ReqId, TransferId]] = []
         for req_id in req_ids:
             pull_meta = pull_metas.pop(req_id, None)
             if pull_meta is None:
@@ -2817,8 +2817,6 @@ class MooncakeConnectorWorker:
                 self._complete_pull_task(pull_meta)
                 continue
             pull_meta.failed = True
-            failed.append(req_id)
-            self.xfer_stats.record_failed_recv()
 
             invalid = {b for group in pull_meta.local_block_ids for b in group}
             if not invalid:
@@ -2828,16 +2826,37 @@ class MooncakeConnectorWorker:
                 # abort_immediately request just to run request_finished). No D
                 # request is waiting on a load, and reporting one here would trip
                 # the scheduler's `assert req_id in self.requests`.
+                # It is not a KV transfer failure either, so it must not count
+                # in num_failed_recvs.
+                release_only_failed.append((req_id, pull_meta.transfer_id))
                 self._complete_pull_task(pull_meta)
                 continue
+            failed.append((req_id, pull_meta.transfer_id))
+            self.xfer_stats.record_failed_recv()
             if self._is_hma_required:
                 self._failed_recv_reqs.put(pull_meta.d_req_id)
             else:
                 self._invalid_block_ids.put(invalid)
             self._complete_pull_task(pull_meta)
 
+        if release_only_failed:
+            logger.debug(
+                "Release-only KV pull for %s failed without a load: %s",
+                [
+                    f"{req_id} (transfer_id={transfer_id})"
+                    for req_id, transfer_id in release_only_failed
+                ],
+                reason,
+            )
         if failed:
-            logger.error("pulling kv_caches for %s failed: %s", failed, reason)
+            logger.error(
+                "pulling kv_caches for %s failed: %s",
+                [
+                    f"{req_id} (transfer_id={transfer_id})"
+                    for req_id, transfer_id in failed
+                ],
+                reason,
+            )
 
     def _complete_pull_task(self, pull_meta: PullReqMeta) -> None:
         # Bootstrap failures have no peer tasks to settle.
@@ -3091,7 +3110,15 @@ class MooncakeConnectorWorker:
                 self.receive_kv(remote_engine_id, pull_metas)
 
     async def record_send_reqs(self, metadata: MooncakeConnectorMetadata):
+        expired = getattr(self, "_expired_transfer_ids", None)
         for p_req_id, (transfer_id, block_ids) in metadata.reqs_to_send.items():
+            if expired is not None and transfer_id in expired:
+                if block_ids:
+                    # The decoder already gave up on this transfer; free the
+                    # prefiller blocks instead of reactivating it.
+                    self._drop_transfer(transfer_id)
+                    self.finished_sending_reqs.add(p_req_id)
+                continue
             if block_ids:
                 # Already gone through request_finished()
                 send_meta = self.reqs_need_send.get(transfer_id)
@@ -3110,6 +3137,15 @@ class MooncakeConnectorWorker:
                     self.worker_config.kv_retention_timeout
                 )
                 send_meta.ready.set()
+                if (
+                    not send_meta.awaiting_commit
+                    and send_meta.sending == 0
+                    and send_meta.need_send
+                    and send_meta.sent >= send_meta.need_send
+                    and self._drop_transfer(transfer_id) is not None
+                ):
+                    # Every expected consumer already acked release-only.
+                    self.finished_sending_reqs.add(p_req_id)
             else:
                 # From update_state_after_alloc(),
                 # but not reach request_finished() yet
@@ -3128,7 +3164,6 @@ class MooncakeConnectorWorker:
                     # created before this request reached request_finished().
                     existing.p_req_id = p_req_id
                     existing.expire_time = float("inf")
-        expired = getattr(self, "_expired_transfer_ids", None)
         for transfer_id in metadata.reqs_to_commit:
             send_meta = self.reqs_need_send[transfer_id]
             send_meta.awaiting_commit = False
@@ -3169,6 +3204,17 @@ class MooncakeConnectorWorker:
     ):
         armed = []
         for p_req_id, (transfer_id, block_ids) in reqs_to_arm.items():
+            if transfer_id in self._orphan_expired_transfers:
+                # D already released this transfer; complete it on commit.
+                self.reqs_need_send[transfer_id] = SendBlockMeta(
+                    p_req_id=p_req_id,
+                    transfer_id=transfer_id,
+                    local_block_ids=block_ids,
+                    ready=asyncio.Event(),
+                    cancelled=True,
+                    awaiting_commit=True,
+                )
+                continue
             send_meta = self.reqs_need_send.setdefault(
                 transfer_id,
                 SendBlockMeta(p_req_id, transfer_id, [], asyncio.Event()),
@@ -3202,7 +3248,18 @@ class MooncakeConnectorWorker:
             if self.reqs_need_send.get(send_meta.transfer_id) is send_meta:
                 send_meta.ready.set()
                 if not send_meta.awaiting_commit:
-                    send_meta.expire_time = time.perf_counter() + lease
+                    if (
+                        send_meta.sending == 0
+                        and send_meta.need_send
+                        and send_meta.sent >= send_meta.need_send
+                        and self._drop_transfer(send_meta.transfer_id) is not None
+                    ):
+                        # Every expected consumer already acked (for example a
+                        # release-only pull arrived after commit but before
+                        # ready was observed).
+                        self.finished_sending_reqs.add(send_meta.p_req_id)
+                    else:
+                        send_meta.expire_time = time.perf_counter() + lease
 
     async def _send_lease_heartbeats(
         self, lease_heartbeats: dict[EngineId, LeaseHeartbeat]

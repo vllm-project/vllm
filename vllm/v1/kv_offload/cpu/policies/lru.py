@@ -69,18 +69,24 @@ class LRUCachePolicy(CachePolicy):
         self._indexes[retained].add(key, self._ranks[key])
 
     def _update_recency(self, keys: Iterable[OffloadKey]) -> None:
+        chunks = self.chunks
+        ranks = self._ranks
+        evictable = self._evictable
+        indexes = self._indexes
+        next_rank = self._next_rank
         for key in keys:
-            if key not in self.chunks:
+            if key not in chunks:
                 continue
-            self._next_rank += 1
-            rank = (self._next_rank, 0)
-            self._ranks[key] = rank
-            retained = self._evictable.get(key)
+            next_rank += 1
+            rank = (next_rank, 0)
+            ranks[key] = rank
+            retained = evictable.get(key)
             if retained is not None:
-                index = self._indexes[retained]
+                index = indexes[retained]
                 index.discard(key)
                 # A fresh rank sorts after every indexed rank.
                 index.tail[key] = rank
+        self._next_rank = next_rank
 
     def _iter_evictable(self) -> Iterator[_IndexEntry]:
         return chain.from_iterable(self._indexes)
@@ -124,7 +130,7 @@ class LRUCachePolicy(CachePolicy):
         ranked = sorted(
             (-position, key)
             for key in keys
-            if (position := positions.get(key)) is not None and key in self.chunks
+            if key in self.chunks and (position := positions.get(key)) is not None
         )
         for neg_position, key in ranked:
             # All batches share one request rank; later positions precede
@@ -167,25 +173,52 @@ class LRUCachePolicy(CachePolicy):
         if n <= 0:
             return []
 
+        chunks = self.chunks
+        ranks = self._ranks
+        evictable = self._evictable
+        unretained, retained = self._indexes
+
+        if not protected and not unretained.sorted_ranks and len(unretained.tail) >= n:
+            tail = unretained.tail
+            candidates: list[tuple[OffloadKey, ChunkStatus]] = []
+            num_slots = 0
+            while num_slots < n:
+                key, _ = tail.popitem(last=False)
+                chunk = chunks.pop(key)
+                assert chunk.ref_cnt == 0
+                del evictable[key]
+                del ranks[key]
+                num_slots += chunk.num_slots
+                candidates.append((key, chunk))
+            return candidates
+
+        if not evictable:
+            return None
+
         selected: list[OffloadKey] = []
         num_slots = 0
-        for _, key in self._iter_evictable():
+        entries = (
+            iter(unretained)
+            if not retained.tail and not retained.sorted_ranks
+            else self._iter_evictable()
+        )
+        for _, key in entries:
             if key in protected:
                 continue
-            assert self.chunks[key].ref_cnt == 0
+            chunk = chunks[key]
+            assert chunk.ref_cnt == 0
             selected.append(key)
-            num_slots += self.chunks[key].num_slots
+            num_slots += chunk.num_slots
             if num_slots >= n:
                 break
         if num_slots < n:
             return None
 
-        candidates: list[tuple[OffloadKey, ChunkStatus]] = []
+        candidates = []
         for key in selected:
-            chunk = self.chunks[key]
+            chunk = chunks.pop(key)
             self._unindex(key)
-            del self.chunks[key]
-            del self._ranks[key]
+            del ranks[key]
             candidates.append((key, chunk))
         return candidates
 
@@ -204,8 +237,28 @@ class LRUCachePolicy(CachePolicy):
         # store completes - i.e. ref_cnt -1 -> 0 # not in evictable list
         # all loads complete - i.e ref_cnt 1 -> 0  # not in evictable list
         # Increasing ranks append to the index tail.
-        for key in sorted(keys, key=lambda k: (self._ranks[k], k)):
-            self._push_evictable(key)
+        chunks = self.chunks
+        ranks = self._ranks
+        evictable = self._evictable
+        indexes = self._indexes
+        unretained_pairs: list[_IndexEntry] = []
+        retained_pairs: list[_IndexEntry] = []
+        for key in keys:
+            retained = chunks[key].lease_cnt > 0
+            evictable[key] = retained
+            entry = (ranks[key], key)
+            if retained:
+                retained_pairs.append(entry)
+            else:
+                unretained_pairs.append(entry)
+        for retained, pairs in (
+            (False, unretained_pairs),
+            (True, retained_pairs),
+        ):
+            if not pairs:
+                continue
+            pairs.sort()
+            indexes[retained].add_sorted(pairs)
 
     @override
     def mark_non_evictable(self, key: OffloadKey) -> None:

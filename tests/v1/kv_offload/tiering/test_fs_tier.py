@@ -875,6 +875,63 @@ def test_finished_at_is_each_jobs_last_task():
     assert finished[2].finished_at < gate_opened_at < finished[1].finished_at
 
 
+@pytest.mark.parametrize(
+    ("n_read_threads", "n_write_threads"),
+    [(0, 0), (-1, 2), (2, -1), (1.5, 2), (2, True)],
+)
+def test_fs_tier_rejects_invalid_thread_counts(
+    tmp_path, n_read_threads, n_write_threads
+):
+    tensor = _page_aligned_zero_tensor(_NUM_BLOCKS, _BLOCK_ELEMENTS)
+    mock_view = memoryview(tensor.numpy())
+    with pytest.raises(
+        ValueError,
+        match=f"n_read_threads={n_read_threads}, n_write_threads={n_write_threads}",
+    ):
+        FileSystemTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=_parent_ctx(mock_view),
+            tier_type="fs",
+            root_dir=str(tmp_path),
+            n_read_threads=n_read_threads,
+            n_write_threads=n_write_threads,
+        )
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("root_dir", "message"),
+    [
+        (None, "root_dir must be specified"),
+        ("", "root_dir must be specified"),
+        (True, "root_dir must be a path, got True"),
+        (False, "root_dir must be a path, got False"),
+        (0, "root_dir must be a path, got 0"),
+        (123, "root_dir must be a path, got 123"),
+        ([], r"root_dir must be a path, got \[\]"),
+        (
+            np.array(["a", "b"]),
+            r"root_dir must be a path, got array\(\['a', 'b'\], dtype='<U1'\)",
+        ),
+        ("/tmp/kv\x00x", r"root_dir must be a path, got '/tmp/kv\\x00x'"),
+    ],
+)
+def test_fs_tier_rejects_invalid_root_dir(monkeypatch, root_dir, message):
+    monkeypatch.setattr(
+        os,
+        "makedirs",
+        MagicMock(side_effect=AssertionError("should not create directories")),
+    )
+    tensor = _page_aligned_zero_tensor(_NUM_BLOCKS, _BLOCK_ELEMENTS)
+    with pytest.raises(ValueError, match=message):
+        FileSystemTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
+            tier_type="fs",
+            root_dir=root_dir,
+        )
+
+
 def test_batch_lookup_c_extension(tmp_path):
     """Validates batch_lookup_C: empty, single, all-existing, all-missing,
     mixed ordering, and input type validation."""
@@ -1439,28 +1496,25 @@ def test_canonical_fs_upgrade_isolates_legacy_files(
     tmp_path, monkeypatch, layout, family
 ):
     """Rolling-upgrade peers cannot overwrite or delete the other format's files."""
-    new_spec = _canonical_gqa_spec(2, layout)
-    old_spec = _canonical_gqa_spec(2, layout)
-    tensors = [
-        _page_aligned_zero_tensor(4, spec.kv_bytes_per_chunk, torch.uint8)
-        for spec in (old_spec, new_spec)
-    ]
-    tensors[0][0].fill_(17)
-    tensors[1][0].fill_(93)
     tiers = []
+    tensors = []
     try:
         versions = (2, canonical_mapping.CANONICAL_FORMAT_VERSION)
-        for version, spec, tensor in zip(versions, (old_spec, new_spec), tensors):
+        for version, fill_value in zip(versions, (17, 93)):
             with monkeypatch.context() as patch:
                 patch.setattr(canonical_mapping, "CANONICAL_FORMAT_VERSION", version)
-                tiers.append(
-                    FileSystemTierManager(
-                        offloading_spec=spec,
-                        parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
-                        tier_type="fs",
-                        root_dir=str(tmp_path),
-                    )
+                spec = _canonical_gqa_spec(2, layout)
+            tensor = _page_aligned_zero_tensor(4, spec.kv_bytes_per_chunk, torch.uint8)
+            tensor[0].fill_(fill_value)
+            tensors.append(tensor)
+            tiers.append(
+                FileSystemTierManager(
+                    offloading_spec=spec,
+                    parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
+                    tier_type="fs",
+                    root_dir=str(tmp_path),
                 )
+            )
         old, new = tiers
         # Each reader misses the other version's key; both files remain intact.
         for i, tier in enumerate(tiers):

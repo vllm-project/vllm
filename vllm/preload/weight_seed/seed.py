@@ -10,7 +10,8 @@ from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
-from vllm.preload.protocol import WeightCacheKey, WeightCacheState
+from vllm.preload.fingerprint import WeightCacheKey
+from vllm.preload.protocol import WeightCacheState
 from vllm.preload.transport import Seedable, SeedTransport
 from vllm.preload.weight_seed.core import (
     MOONCAKE_BACKEND,

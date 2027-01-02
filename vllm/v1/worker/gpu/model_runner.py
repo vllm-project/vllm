@@ -104,10 +104,7 @@ from vllm.v1.outputs import (
 )
 from vllm.v1.watermarking import create_watermarker
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
-from vllm.v1.watermarking.spec_decode import (
-    create_sampler_watermarker,
-    speculative_target_watermark_key,
-)
+from vllm.v1.watermarking.spec_decode import create_sampler_watermarker
 from vllm.v1.worker.extensible_kv_cache import (
     ExtensibleKVCache,
     kv_cache_export_handle_types,
@@ -592,22 +589,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     **sampler_kwargs,
                 )
             custom = self.model_state.custom_sampler(self.sampler)
-
+            if self.speculator is not None:
+                self.rejection_sampler = self.speculator.build_rejection_sampler(
+                    self.sampler, bool(custom or custom_logits_processors)
+                )
             if custom:
                 assert draft_logits is None or draft_logits.row_mapping is None, (
                     "A custom rejection sampler cannot read batch-sharded draft logits"
                 )
                 self.vllm_config._check_supports_watermarking(custom_sampler=True)
                 self.sampler, self.rejection_sampler = custom
-            elif self.speculative_config is not None:
-                self.rejection_sampler = RejectionSampler(
-                    self.sampler,
-                    self.speculative_config,
-                    self.device,
-                    watermark_key=speculative_target_watermark_key(
-                        self.vllm_config.watermark_config
-                    ),
-                )
             self.prompt_logprobs_worker = PromptLogprobsWorker(
                 self.max_num_reqs,
                 self.device,
@@ -722,7 +713,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.reset_mm_cache()
 
     @functools.cached_property
-    def main_stream(self) -> torch.cuda.Stream:
+    def main_stream(self) -> torch.Stream:
         return current_stream()
 
     def get_encoder_timing_stats(self) -> dict[str, dict[str, float | int]]:
@@ -882,6 +873,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             is_profiling=is_profiling,
             piecewise_capture_available=piecewise_capture_available,
         )
+        if self.cudagraph_manager is not None:
+            self.release_graphs()
         self.cudagraph_manager = ModelCudaGraphManager(
             self.vllm_config,
             self.device,
@@ -1245,6 +1238,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         with self.eplb.suppress():
             return _profile_cudagraph_memory(self)
 
+    def release_graphs(self) -> None:
+        """Release graphs owned by the runner and its components.
+
+        Callers must handle compiled PIECEWISE wrappers separately.
+        """
+        torch.accelerator.synchronize()
+        if self.speculator is not None:
+            self.speculator.release_graphs()
+        if self.cudagraph_manager is not None:
+            self.cudagraph_manager.release_graphs()
+        self.model_state.release_inner_cudagraphs()
+        if self.model_state.supports_mm_inputs:
+            self.model_state.encoder_runner.clear()
+        # Live outputs can keep the old pool allocated but unusable for capture.
+        current_platform.reset_global_graph_pool()
+
     def needs_cudagraph_capture(self) -> bool:
         """Whether capture_model() has any CUDA graphs left to capture."""
         return (
@@ -1298,6 +1307,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         use_aux_hidden_state_outputs=self.use_aux_hidden_state_outputs,
                         lora_capture_hook=create_lora_capture_hook(
                             self.lora_config, self
+                        ),
+                        update_input_batch_hook=None
+                        if self.speculator is None
+                        else functools.partial(
+                            self.speculator.update_input_batch, dummy=True
                         ),
                         pp_handler=self.pp_handler,
                     )
@@ -2174,6 +2188,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         input_block_tables=block_tables,
                     )
 
+        if self.speculator is not None:
+            self.speculator.update_input_batch(input_batch, dummy_run)
+
         if self.dcp_size > 1 and not (dummy_run and skip_attn_for_dummy_run):
             input_buffers = self.input_buffers
             if self.pcp_manager is not None:
@@ -2522,7 +2539,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         num_drafted_tokens_per_req, num_verified_tokens_per_req = (
-            self._get_num_drafted_and_verified(input_batch)
+            self._get_num_drafted_and_verified(input_batch, num_sampled)
         )
         # Start async output copy here so that it can overlap with speculator proposal.
         async_output = AsyncOutput(
@@ -2538,8 +2555,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
         )
 
-        # Collect KV transfer results now; finalize saves after the drafter runs.
-        defer_kv_finalize = self.speculator is not None
+        # Collect KV transfer results now; finalize saves after postprocess
+        # and the drafter run.
+        defer_kv_finalize = (
+            self.speculator is not None or self.model_state.postprocess_writes_kv
+        )
         model_runner_output.kv_connector_output = self.kv_connector.post_forward(
             finished_req_ids, defer_finalize=defer_kv_finalize
         )
@@ -2561,6 +2581,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             mm_inputs = self.model_state.gather_mm_embeddings(
                 input_batch, draft_lookahead=1
             )
+
+        if self.speculator is not None:
+            self.speculator.commit_spec_tree(input_batch, num_sampled)
 
         # Postprocess results and update request states.
         # NOTE: This is intentionally done after creating the AsyncOutput,
@@ -2632,14 +2655,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector.finalize_step()
         model_runner_output.ec_connector_output = ec_connector_output
 
-        if self.speculator is not None and self.kv_connector.requires_step_completion:
-            # The output copy was enqueued before the drafter's KV writes.
+        if defer_kv_finalize and self.kv_connector.requires_step_completion:
+            # The output copy was enqueued before postprocess and drafter KV writes.
             async_output.wait_for_stream(self.main_stream)
 
         return self.kv_connector.add_kv_checksums(async_output)
 
     def _get_num_drafted_and_verified(
-        self, input_batch: InputBatch
+        self, input_batch: InputBatch, num_sampled: torch.Tensor
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         """Drafted and verified draft tokens per request.
 
@@ -2653,11 +2676,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
         # -1 marks a draft slot without a draft token.
         num_drafted = (draft_tokens != -1).sum(dim=-1)
-        if self.draft_early_exit is not None:
-            num_drafted = self.draft_early_exit.clamp_num_drafted(
-                num_drafted, input_batch.idx_mapping
-            )
         num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
+        if self.speculator.num_drafted_per_req is not None:
+            # A slot past the drafts still counts if verification accepted it.
+            num_drafted = torch.minimum(
+                num_drafted,
+                torch.maximum(
+                    self.speculator.num_drafted_per_req[input_batch.idx_mapping],
+                    num_sampled - num_bonus_tokens,
+                ),
+            )
         num_in_forward = input_batch.cu_num_logits.diff() - num_bonus_tokens
         num_verified = torch.minimum(num_in_forward, num_drafted)
         return num_drafted, num_verified

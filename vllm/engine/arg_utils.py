@@ -516,6 +516,7 @@ class EngineArgs:
     kv_cache_dtype: CacheDType | str = CacheConfig.cache_dtype
     seed: int = ModelConfig.seed
     max_model_len: int = ModelConfig.max_model_len
+    allow_long_max_model_len: bool = ModelConfig.allow_long_max_model_len
     cudagraph_capture_sizes: list[int] | None = (
         CompilationConfig.cudagraph_capture_sizes
     )
@@ -708,6 +709,9 @@ class EngineArgs:
     )
     io_processor_plugin: str | None = None
     renderer_num_workers: int | None = None
+    renderer_prefix_token_cache_tokens: int = (
+        ModelConfig.renderer_prefix_token_cache_tokens
+    )
     skip_mm_profiling: bool = MultiModalConfig.skip_mm_profiling
     video_pruning_rate: float | None = MultiModalConfig.video_pruning_rate
     video_pruning_method: str = MultiModalConfig.video_pruning_method
@@ -799,6 +803,7 @@ class EngineArgs:
     )
     jit_monitor_mode: Literal["warn", "error"] = ObservabilityConfig.jit_monitor_mode
     jit_monitor_verbose: bool = ObservabilityConfig.jit_monitor_verbose
+    log_model_inspection: bool = ObservabilityConfig.log_model_inspection
     enable_mm_processor_stats: bool = ObservabilityConfig.enable_mm_processor_stats
     scheduling_policy: SchedulerPolicy = SchedulerConfig.policy
     scheduler_cls: str | type[object] | None = SchedulerConfig.scheduler_cls
@@ -1052,6 +1057,10 @@ class EngineArgs:
             "--tokenizer-revision", **model_kwargs["tokenizer_revision"]
         )
         model_group.add_argument("--max-model-len", **model_kwargs["max_model_len"])
+        model_group.add_argument(
+            "--allow-long-max-model-len",
+            **model_kwargs["allow_long_max_model_len"],
+        )
         model_group.add_argument("--quantization", "-q", **model_kwargs["quantization"])
         model_group.add_argument(
             "--quantization-config", **model_kwargs["quantization_config"]
@@ -1138,6 +1147,10 @@ class EngineArgs:
         model_group.add_argument(
             "--renderer-num-workers",
             **model_kwargs["renderer_num_workers"],
+        )
+        model_group.add_argument(
+            "--renderer-prefix-token-cache-tokens",
+            **model_kwargs["renderer_prefix_token_cache_tokens"],
         )
 
         # Model loading arguments
@@ -1827,6 +1840,10 @@ class EngineArgs:
             "--jit-monitor-verbose",
             **observability_kwargs["jit_monitor_verbose"],
         )
+        observability_group.add_argument(
+            "--log-model-inspection",
+            **observability_kwargs["log_model_inspection"],
+        )
 
         # Scheduler arguments
         scheduler_kwargs = get_kwargs(SchedulerConfig)
@@ -2171,6 +2188,7 @@ class EngineArgs:
             model_class_overrides=self.model_class_overrides,
             tokenizer_revision=self.tokenizer_revision,
             max_model_len=self.max_model_len,
+            allow_long_max_model_len=self.allow_long_max_model_len,
             quantization=self.quantization,
             quantization_config=quantization_config,
             allow_deprecated_quantization=self.allow_deprecated_quantization,
@@ -2228,6 +2246,7 @@ class EngineArgs:
             mm_processor_device=self.mm_processor_device,
             io_processor_plugin=self.io_processor_plugin,
             renderer_num_workers=self.renderer_num_workers,
+            renderer_prefix_token_cache_tokens=self.renderer_prefix_token_cache_tokens,
         )
 
     def validate_tensorizer_args(self):
@@ -2434,6 +2453,7 @@ class EngineArgs:
             enable_logging_iteration_details=self.enable_logging_iteration_details,
             jit_monitor_mode=self.jit_monitor_mode,
             jit_monitor_verbose=self.jit_monitor_verbose,
+            log_model_inspection=self.log_model_inspection,
         )
 
     def create_logging_config(self) -> LoggingConfig:

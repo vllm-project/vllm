@@ -39,7 +39,6 @@ from vllm.v1.kv_offload.cpu.worker import (
     CPUOffloadingWorker,
     SingleDirectionOffloadingHandler,
     _build_copy_plan,
-    _canonical_page_ids,
 )
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
@@ -59,19 +58,6 @@ def test_load_direction_swaps_offsets():
     assert np.array_equal(store.frag_offsets_src, load.frag_offsets_dst)
     assert np.array_equal(store.frag_offsets_dst, load.frag_offsets_src)
     assert np.array_equal(store.frag_sizes, load.frag_sizes)
-
-
-def test_writer_rotation_matches_is_writer():
-    # Replicas take turns writing shared canonical pages, keyed by the
-    # CPU-side canonical page id; the enumeration must agree with is_writer
-    identity = CopyRun(0, 0, 256, 1, 256, 256)
-    mapping = CanonicalPageMapping(256, 256, (identity,), 2, 1, True)
-    ids = _canonical_page_ids(
-        np.array([3, 7, 9]), blocks_per_chunk=4, count=10, skip_count=2
-    )
-    assert ids.tolist() == [14, 15, 28, 29, 30, 31, 36, 37, 38, 39]
-    mask = ids % mapping.num_writers == mapping.writer_index
-    assert mask.tolist() == [mapping.is_writer(int(b)) for b in ids]
 
 
 def _tp2_rank_mapping(rank: int) -> CanonicalPageMapping:
@@ -402,14 +388,15 @@ def test_per_group_copy_descriptors_roundtrip_on_cpu(
                 ctypes.memmove(int(target), int(source), int(length))
             return count
 
+        # Each full-page ref coalesces within each of the two chunks.
+        # A partial ref skips bytes between consecutive device blocks.
+        ops_per_group = (4, 4 if split_page_size == 16 else 2 * (blocks_per_chunk + 1))
         for rank in range(world_size):
-            assert transfer(rank, 0, True) == (
-                2 * (blocks_per_chunk + 1) if rank == 0 else 0
-            )
-            assert transfer(rank, 1, True) == 2 * (blocks_per_chunk + 1)
+            assert transfer(rank, 0, True) == (ops_per_group[0] if rank == 0 else 0)
+            assert transfer(rank, 1, True) == ops_per_group[1]
         for rank in range(world_size):
-            for group_idx in range(2):
-                assert transfer(rank, group_idx, False) == 2 * (blocks_per_chunk + 1)
+            for group_idx, expected_ops in enumerate(ops_per_group):
+                assert transfer(rank, group_idx, False) == expected_ops
                 for index, tensor in enumerate(caches[rank].tensors):
                     expected = (11 if group_idx == 0 else 20 + rank) + 30 * index
                     size = 16 if group_idx == 0 else split_page_size

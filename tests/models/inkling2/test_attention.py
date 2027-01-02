@@ -660,6 +660,68 @@ def test_gate_sink(num_tokens):
     torch.testing.assert_close(actual.float(), expected, atol=1e-2, rtol=1e-2)
 
 
+def test_inkling2_attention_plan_is_forward_local():
+    """Reusing metadata across forwards must refresh mixed-batch offsets."""
+    from tests.config_utils import create_test_vllm_config
+    from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+    from vllm.config import CUDAGraphMode, set_current_vllm_config
+    from vllm.forward_context import set_forward_context
+    from vllm.models.inkling.nvidia.sconv_swa_attn import InklingConvState
+    from vllm.models.inkling2.configs import Inkling2ModelConfig
+    from vllm.models.inkling2.nvidia.attention import (
+        Inkling2Attention,
+        Inkling2AttentionMetadata,
+    )
+
+    config = create_test_vllm_config(model_config_kwargs={"dtype": "bfloat16"})
+    text_config = Inkling2ModelConfig(
+        hidden_size=128, num_attention_heads=4, num_key_value_heads=1
+    )
+    with set_current_vllm_config(config), override_parallel_groups(SingleRankGroup()):
+        conv = InklingConvState(
+            num_kv_heads=1,
+            head_dim=HEAD_DIM,
+            hidden_size=128,
+            kernel_size=text_config.sconv_kernel_size,
+            prefix="conv",
+        )
+        layer = Inkling2Attention(text_config, False, conv, prefix="attn")
+        peer = Inkling2Attention(text_config, False, conv, prefix="peer")
+
+    starts = torch.tensor([0, 1, 101, 461], dtype=torch.int32)
+    seq_lens = torch.tensor([32, 360, 360], dtype=torch.int32)
+    md = Inkling2AttentionMetadata(
+        num_actual_tokens=461,
+        max_query_len=360,
+        query_start_loc=starts,
+        max_seq_len=360,
+        seq_lens=seq_lens,
+        block_table=torch.zeros(3, 1, dtype=torch.int32),
+        slot_mapping=torch.full((512,), -1),
+        num_decode_reqs=1,
+        num_decode_tokens=1,
+        num_prefill_reqs=2,
+        num_prefill_tokens=460,
+        query_lens_cpu=starts.diff().numpy(),
+        seq_lens_cpu=seq_lens.numpy(),
+    )
+    # Swap the two prefills in place without changing the 512-token bucket.
+    metadata = {layer.prefix: md, peer.prefix: md}
+    for first in (100, 360, 100):
+        starts[2] = 1 + first
+        md.query_lens_cpu[:] = (1, first, 460 - first)
+        with set_forward_context(
+            metadata,
+            config,
+            num_tokens=512,
+            cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
+        ):
+            plan = layer._plan_attention(md, 512)
+            assert peer._plan_attention(md, 512) is plan
+            assert plan.prefill_starts is not None
+            assert plan.prefill_starts.tolist() == [0, first, 460]
+
+
 def _paged_batch(seqs, num_heads, num_kv_heads, block_size, num_padding=0):
     """Random inputs of `(query_len, kv_len)` requests in the model's layouts,
     followed by `num_padding` padding tokens (NaN)."""

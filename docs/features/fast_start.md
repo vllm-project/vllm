@@ -48,6 +48,7 @@ See [vllm preload](../cli/preload.md) for the full CLI reference.
 - **Dual-role scale-out (`Receiver → Donor`)**: `export` defaults to `true`, so once a receiver finishes warmup it automatically starts serving downstream replicas (`Node A → Node B → Node C ...`).
 - **Direct GPU-to-GPU RDMA**: peers authenticate over TCP JSON with a shared secret, verify `WeightCacheKey`, and transfer weights via Mooncake RDMA with async overlap during model initialization.
 - **Warmup cache sync**: setting `warmup_cache_stores` (e.g. `["mooncake"]`) pushes and pulls compilation artifacts and FlashInfer autotune tables across nodes.
+- **In-place weight reload**: engines running with `export=false` support in-place `reload_weights` (for example after level-2 sleep/wake) from a live peer while preserving tensor virtual addresses and captured CUDA graphs, falling back to disk when `fallback=true`.
 
 ### Quick Start (Chained Replication)
 

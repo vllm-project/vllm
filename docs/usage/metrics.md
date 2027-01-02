@@ -154,3 +154,7 @@ Currently deprecated:
   deprecated in v0.36.0. For the mean blocking lookup time per key, divide
   `vllm:kv_offload_tiering_lookup_sync_time_seconds` by
   `vllm:kv_offload_tiering_lookup_keys_queried`, both labeled by tier.
+- `vllm:kv_offload_tiering_promotion_allocation_failures` (tiered KV offloading),
+  deprecated in v0.37.0. It misses the promotions that are refused before they
+  start. `vllm:kv_offload_tiering_promotion_failed_requests` with `reason="no_space"`
+  counts each request without space once.

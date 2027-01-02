@@ -289,7 +289,7 @@ class B12xTensorFp8LinearKernel(Fp8LinearKernel):
                 packed_weight,
                 token_counts,
                 out_dtype=output_dtype,
-                stream=current_stream().cuda_stream,
+                stream=current_stream().native_handle,
             )
 
         return B12xWarmupUnit(

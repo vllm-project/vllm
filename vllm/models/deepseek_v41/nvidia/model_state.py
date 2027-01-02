@@ -345,6 +345,17 @@ class DeepseekV41ModelState(DefaultModelState):
                 vllm_config, layers.window
             )
 
+    def initialize_kv_cache(
+        self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
+    ) -> None:
+        super().initialize_kv_cache(kv_cache_config, block_tables)
+        # Profiling and serving may use different KV cache group layouts.
+        # Rebuild layout-dependent replay state on the next prepare_attn call.
+        self._replay = None
+        if self.decoder_replay_layers is not None:
+            self._kept_slot_mappings = None
+            self._replay_attn_groups = None
+
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
         self._replay_start_np[req_index] = new_req_data.replay_start
@@ -775,6 +786,14 @@ class DeepseekV41ModelState(DefaultModelState):
         or None to run it whole."""
         return None
 
+    def release_inner_cudagraphs(self) -> None:
+        if self.replay_cudagraphs is not None:
+            self.replay_cudagraphs.release_graphs()
+        if self.decoder_replay_layers is not None:
+            self.decoder_replay_layers.replay_batch = None
+            self.decoder_replay_layers._break_outputs = None
+            self._replay_attn_groups = None
+
     def capture_inner_cudagraphs(
         self,
         input_buffers: InputBuffers,
@@ -798,8 +817,7 @@ class DeepseekV41ModelState(DefaultModelState):
                 capture_desc=desc,
             )
 
-        if self.decoder_replay_layers is not None:
-            # profile_only captures use pre-KV-cache groups: rebuild the copies.
+        if self.decoder_replay_layers is not None and self._replay_attn_groups is None:
             self._init_replay_attn_groups(attn_groups, kv_cache_config)
         if self.replay_cudagraphs is not None:
             self.replay_cudagraphs.capture_replay_graphs(prepare, stream)

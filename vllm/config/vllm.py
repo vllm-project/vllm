@@ -1635,6 +1635,39 @@ class VllmConfig:
                 "stall running decodes."
             )
 
+    def _check_supports_spec_trees(self) -> None:
+        """Refuse what tree verification doesn't support. Custom logits
+        processors, model-specific samplers and attention backends are checked
+        by `DraftModelSpeculator`."""
+        spec_config = self.speculative_config
+        if spec_config is None or not spec_config.speculator_config.drafts_trees:
+            return
+        model_config = self.model_config
+        parallel_config = self.parallel_config
+        unsupported = {
+            "watermarking": self.watermark_config is not None,
+            "adaptive verification": spec_config.enable_adaptive_verification,
+            f"rejection_sample_method={spec_config.rejection_sample_method!r}": (
+                spec_config.rejection_sample_method != "standard"
+            ),
+            "trace replay": model_config is not None
+            and model_config.enable_trace_replay,
+            "sampling masks": model_config is not None
+            and model_config.return_sampling_mask,
+            "batch-sharded sampling": bool(
+                parallel_config.enable_batch_sharded_sampling
+            ),
+            "microbatching": parallel_config.use_ubatching,
+            "pipeline parallelism": parallel_config.pipeline_parallel_size > 1,
+            "prefill context parallelism": (
+                parallel_config.prefill_context_parallel_size > 1
+            ),
+        }
+        if names := [name for name, used in unsupported.items() if used]:
+            raise ValueError(
+                f"Tree speculative decoding does not support {', '.join(names)}."
+            )
+
     def _check_supports_watermarking(
         self,
         config: "SamplingParams | BeamSearchParams | None" = None,
@@ -1881,6 +1914,7 @@ class VllmConfig:
         self._resolve_and_verify_engram_config()
 
         self._check_supports_watermarking()
+        self._check_supports_spec_trees()
         # Models may have supplied their own DCP defaults above; anything still
         # unset falls back to the stock ones.
         self.parallel_config.set_dcp_defaults()
@@ -3691,8 +3725,8 @@ class VllmConfig:
             else self.kv_transfer_config.kv_cache_access()
         )
         unsupported = None
-        if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
-            unsupported = "it is only supported on CUDA, ROCm and XPU"
+        if current_platform.get_vmm_driver_cls() is None:
+            unsupported = "the current platform does not provide a VMM driver"
         elif cache_config.kv_cache_memory_bytes is not None:
             unsupported = (
                 "it sizes the KV cache from measured memory, which "
@@ -4370,10 +4404,24 @@ class VllmConfig:
             # cache), so KV connectors transfer it as usual.
             and not self.cache_config.use_kda_recoverssm
         ):
-            raise ValueError(
-                "--use-replayssm is incompatible with KV connectors "
-                "(P/D disaggregation, KV cache offload)"
+            from vllm.distributed.kv_transfer.kv_connector.factory import (
+                KVConnectorFactory,
             )
+
+            connector_cls = KVConnectorFactory.get_connector_class(
+                self.kv_transfer_config
+            )
+            if not connector_cls.supports_replayssm(self.kv_transfer_config):
+                hint = (
+                    " For --kv-offloading-size with the native backend, set "
+                    "VLLM_USE_SIMPLE_KV_OFFLOAD=1."
+                    if self.kv_transfer_config.has_connector("OffloadingConnector")
+                    else ""
+                )
+                raise ValueError(
+                    "--use-replayssm is not supported by KV connector "
+                    f"{self.kv_transfer_config.kv_connector}.{hint}"
+                )
         return self
 
 

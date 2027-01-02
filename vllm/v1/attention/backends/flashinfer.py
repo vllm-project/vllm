@@ -1506,7 +1506,8 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         if vllm_config.parallel_config.decode_context_parallel_size > 1:
             return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
 
-        use_non_causal = vllm_config.attention_config.use_non_causal
+        attn_config = vllm_config.attention_config
+        use_non_causal = attn_config.use_non_causal
         if _use_fa2_native_decode():
             # fa2 decodes uniform causal spec queries.
             if not use_non_causal:
@@ -1542,7 +1543,18 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             )
         )
 
-        if has_uniform_batch_support and (not use_non_causal or is_xqa_arch):
+        # Non-causal NVFP4 uses TRTLLM-gen context with persistent
+        # device offsets and sequence lengths, even for uniform draft batches.
+        if has_uniform_batch_support and (
+            not use_non_causal
+            or is_xqa_arch
+            or (
+                kv_cache_spec.kv_quant_mode.is_nvfp4
+                and current_platform.is_device_capability_family(100)
+                and supports_trtllm_attention(is_prefill=True)
+                and attn_config.flashinfer_paged_backend == "trtllm-gen"
+            )
+        ):
             return AttentionCGSupport.UNIFORM_BATCH
         else:
             return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
@@ -1559,6 +1571,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         # The native fa2 decode wrapper takes only uniform query lengths.
         if (
             _use_fa2_native_decode()
+            or vllm_config.attention_config.use_non_causal
             or cls.get_cudagraph_support(vllm_config, kv_cache_spec)
             != AttentionCGSupport.UNIFORM_BATCH
         ):

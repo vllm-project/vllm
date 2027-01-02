@@ -1001,6 +1001,8 @@ def test_sparse_backend_decode_correctness(
     v_head_dim: int,
     monkeypatch,
     block_stride_rows: int | None = None,
+    topk_tokens: int = 128,
+    force_mqa: bool = False,
 ):
     if qk_rope_head_dim == 0 and (
         backend_cls != FlashMLASparseBackend
@@ -1075,7 +1077,6 @@ def test_sparse_backend_decode_correctness(
 
     kv_lora_rank = 512
     head_size = kv_lora_rank + qk_rope_head_dim
-    topk_tokens = 128
 
     max_seqlen = max(batch_spec.seq_lens)
     total_cache_tokens = sum(batch_spec.seq_lens)
@@ -1097,7 +1098,7 @@ def test_sparse_backend_decode_correctness(
     # query token. ROCm normally routes short prefills to dense MHA, whose
     # output intentionally differs from that sparse reference. Keep this test
     # on the sparse-MQA path; dense-prefill routing has dedicated ROCm tests.
-    if current_platform.is_rocm():
+    if current_platform.is_rocm() or force_mqa:
         vllm_config.attention_config.sparse_mla_force_mqa = True
     model_config = vllm_config.model_config
     model_config.hf_text_config = SimpleNamespace(
@@ -1580,6 +1581,59 @@ def test_flashinfer_sparse_mla_reads_rows_past_the_last_whole_page():
     torch.testing.assert_close(out, decode(kv), rtol=0, atol=0)
 
 
+# GLM-5.3 attention: 64 heads, qk 192 + 64, v 256, 2048 index slots.
+GLM53_BATCH_SPECS = {
+    "glm53_decode_mixed8": BatchSpec(
+        seq_lens=[1, 2047, 2048, 2049, 4096, 16384, 63, 65], query_lens=[1] * 8
+    ),
+    "glm53_chunked_prefill": BatchSpec(
+        seq_lens=[2049, 4096, 300], query_lens=[1, 256, 300]
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "batch_name,force_mqa",
+    [
+        ("glm53_decode_mixed8", False),
+        ("glm53_chunked_prefill", False),
+        ("glm53_chunked_prefill", True),
+    ],
+)
+@pytest.mark.parametrize("kv_cache_dtype", ["fp8_ds_mla", "auto"])
+def test_sparse_backend_decode_correctness_glm53_topk2048(
+    default_vllm_config,
+    dist_init,
+    workspace_init,
+    monkeypatch,
+    batch_name,
+    kv_cache_dtype,
+    force_mqa,
+):
+    monkeypatch.setitem(
+        SPARSE_BACKEND_BATCH_SPECS, batch_name, GLM53_BATCH_SPECS[batch_name]
+    )
+    test_sparse_backend_decode_correctness(
+        default_vllm_config,
+        dist_init,
+        FlashMLASparseBackend,
+        batch_name,
+        kv_cache_dtype,
+        1,
+        64,
+        workspace_init,
+        1.0,
+        1.0,
+        64,
+        192,
+        64,
+        256,
+        monkeypatch,
+        topk_tokens=2048,
+        force_mqa=force_mqa,
+    )
+
+
 def _triton_convert_reference_impl(
     req_ids: torch.Tensor,
     block_table: torch.Tensor,
@@ -1768,8 +1822,6 @@ def test_index_group_convert_during_piecewise_capture():
     vllm_config = create_vllm_config(model_name="Qwen/Qwen3.5-0.8B")
     marker = torch.zeros(1, device=device)
     capture_stream = torch.cuda.Stream(device=device)
-    # torch.cuda.stream routes through vLLM's patched torch.cuda.set_stream,
-    # so current_stream() tracks the capture stream as in production.
     with (
         torch.cuda.stream(capture_stream),
         set_forward_context(
@@ -2400,6 +2452,12 @@ def test_sparse_backend_prefill_correctness(
         batch_name.startswith("masked_mha") or qk_nope_head_dim != 128
     ):
         pytest.skip("ROCm dense prefill requires the DeepSeek MLA layout")
+    if (
+        current_platform.is_cuda()
+        and batch_name.startswith("masked_mha")
+        and not current_platform.is_device_capability_family(100)
+    ):
+        pytest.skip("Masked MHA prefill runs on SM100-family GPUs only")
     if is_sm120 and batch_name.startswith("masked_mha"):
         pytest.skip("SM120 sparse MLA does not support masked-MHA prefill")
     if is_sm120 and qk_rope_head_dim == 0:
