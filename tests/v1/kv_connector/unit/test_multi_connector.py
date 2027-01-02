@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import copy
 import filecmp
 import shutil
 import tempfile
@@ -7,11 +8,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import MagicMock
+from unittest.mock import DEFAULT, MagicMock, patch
 
 import pytest
 import torch
 
+from tests.config_utils import create_test_vllm_config
 from tests.v1.kv_connector.umbp_test_utils import _hybrid_kv_cache_config
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from tests.v1.kv_connector.unit.utils import (
@@ -26,7 +28,7 @@ from tests.v1.kv_connector.unit.utils import (
     set_mtp_config,
 )
 from vllm import LLM, SamplingParams, TokensPrompt
-from vllm.config import KVTransferConfig, VllmConfig
+from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -73,7 +75,9 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     RSWAManager,
     SlidingWindowManager,
 )
+from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.engine.core_client import InprocClient
+from vllm.v1.engine.utils import _apply_dp_identity_suffix
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MambaSpec
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
@@ -96,6 +100,8 @@ PROMPTS = [
 ]
 
 SAMPLING_PARAMS = SamplingParams(temperature=0, max_tokens=20)
+
+_BAD_CFG = dict(kv_connector="MultiConnector", kv_connector_extra_config=["connectors"])
 
 
 # Test connector with custom stats for testing MultiConnector
@@ -2400,29 +2406,71 @@ def get_connector_events() -> dict[str, list[str]]:
     return connector_events
 
 
-@pytest.mark.cpu_test
-def test_multi_connector_child_engine_ids():
-    connectors = [
-        {
-            "kv_connector": "ExampleConnector",
-            "kv_role": "kv_both",
-            "engine_id": "child-engine",
-        },
-        {"kv_connector": "ExampleConnector", "kv_role": "kv_both"},
-    ]
-    config = create_vllm_config(
-        kv_connector="MultiConnector",
-        kv_connector_extra_config={"connectors": connectors},
-    )
-    child_configs = MultiConnector._get_connector_classes_and_configs(config)
+@pytest.fixture
+def multi_transfer():
+    example = dict(kv_connector="ExampleConnector", kv_role="kv_both")
+    parent = dict(kv_connector="MultiConnector", kv_role="kv_both", engine_id="parent")
+    leaves = {"connectors": [dict(example, engine_id="leaf"), example]}
+    nested = dict(parent, engine_id="nested", kv_connector_extra_config=leaves)
+    nixl = dict(example, kv_connector="NixlConnector", engine_id="child-engine")
+    inherited = [example, dict(example, engine_id=None), dict(example, engine_id="")]
+    extra = {"connectors": [nixl, *inherited, nested]}
+    return KVTransferConfig(**parent, kv_connector_extra_config=extra)
 
-    assert config.kv_transfer_config is not None
-    expected_ids = ("child-engine", config.kv_transfer_config.engine_id)
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "size,rank,suffix", [(1, 0, ""), (1, 1, "_dp1"), (2, 0, "_dp0"), (2, 1, "_dp1")]
+)
+def test_run_engine_core_kv_engine_ids(multi_transfer, size, rank, suffix):
+    connectors = multi_transfer.kv_connector_extra_config["connectors"]
+    config = create_test_vllm_config(
+        parallel_config=ParallelConfig(data_parallel_size=size),
+        kv_transfer_config=multi_transfer,
+    )
+    targets = ("configure_logging", "set_process_title", "decorate_logs", "signal")
+    mocks = dict.fromkeys(targets, DEFAULT)
+    mocks["EngineCoreProc"] = MagicMock(side_effect=SystemExit)
+    with patch.multiple("vllm.v1.engine.core", **mocks), pytest.raises(SystemExit):
+        EngineCoreProc.run_engine_core(vllm_config=config, dp_rank=rank)
+    assert multi_transfer.engine_id == "parent" + suffix
+    child_configs = MultiConnector._get_connector_classes_and_configs(config)
+    _, nested = child_configs[-1]
+    child_configs += MultiConnector._get_connector_classes_and_configs(nested)
+
+    ids = ["child-engine"] + ["parent"] * 3 + ["nested", "leaf", "nested"]
+    expected_ids = [name + suffix for name in ids]
     for (_, child), expected_id in zip(child_configs, expected_ids, strict=True):
         assert child.kv_transfer_config is not None
         assert child.kv_transfer_config.engine_id == expected_id
     assert connectors[0]["engine_id"] == "child-engine"
     assert "engine_id" not in connectors[1]
+
+
+@pytest.mark.cpu_test
+def test_multi_connector_child_engine_ids(multi_transfer):
+    original = copy.deepcopy(multi_transfer.kv_connector_extra_config)
+    ranks = [copy.copy(multi_transfer) for _ in range(2)]
+    for rank, kv in enumerate(ranks):
+        _apply_dp_identity_suffix(create_test_vllm_config(kv_transfer_config=kv), rank)
+    assert multi_transfer.kv_connector_extra_config == original
+    for rank, kv in enumerate(ranks):
+        assert kv.engine_id == f"parent_dp{rank}"
+        children = kv.kv_connector_extra_config["connectors"]
+        assert children[0]["engine_id"] == f"child-engine_dp{rank}"
+        assert "engine_id" not in children[1]
+        leaves = children[-1]["kv_connector_extra_config"]["connectors"]
+        assert leaves[0]["engine_id"] == f"leaf_dp{rank}"
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("connectors", [None, ["bad", ["list"]], [_BAD_CFG]])
+def test_dp_suffix_preserves_malformed_connectors(multi_transfer, connectors):
+    config = create_test_vllm_config(kv_transfer_config=multi_transfer)
+    multi_transfer.kv_connector_extra_config["connectors"] = copy.deepcopy(connectors)
+    _apply_dp_identity_suffix(config, 1)
+    assert multi_transfer.engine_id == "parent_dp1"
+    assert multi_transfer.kv_connector_extra_config == {"connectors": connectors}
 
 
 def test_engine_id_conflict():

@@ -152,6 +152,35 @@ class KVTransferConfig:
                 f"is set, supported roles are {get_args(KVRole)}"
             )
 
+    def apply_dp_suffix(self, dp_rank: int) -> None:
+        """Make explicit engine IDs rank-local without mutating shared children."""
+        if self.engine_id is not None:
+            self.engine_id = f"{self.engine_id}_dp{dp_rank}"
+        if self.kv_connector != "MultiConnector":
+            return
+
+        def suffix_children(extra: dict[str, Any]) -> dict[str, Any]:
+            connectors = extra.get("connectors")
+            if not isinstance(connectors, (list, tuple)):
+                return extra
+            children = list(connectors)
+            for index, child in enumerate(connectors):
+                if not isinstance(child, dict):
+                    continue
+                child = child.copy()
+                engine_id = child.get("engine_id")
+                if isinstance(engine_id, str) and engine_id:
+                    child["engine_id"] = f"{engine_id}_dp{dp_rank}"
+                nested = child.get("kv_connector_extra_config")
+                if child.get("kv_connector") == "MultiConnector" and isinstance(
+                    nested, dict
+                ):
+                    child["kv_connector_extra_config"] = suffix_children(nested)
+                children[index] = child
+            return {**extra, "connectors": children}
+
+        self.kv_connector_extra_config = suffix_children(self.kv_connector_extra_config)
+
     @property
     def is_kv_transfer_instance(self) -> bool:
         return self.kv_connector is not None and self.kv_role in get_args(KVRole)

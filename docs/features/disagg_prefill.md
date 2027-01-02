@@ -35,8 +35,11 @@ Now supports 9 types of connectors:
   --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_both","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_both"},{"kv_connector":"ExampleConnector","kv_role":"kv_both","kv_connector_extra_config":{"shared_storage_path":"local_storage"}}]}}'
   ```
 
-  Each child connector inherits the parent `engine_id` unless its configuration
-  explicitly sets `engine_id`.
+  A child inherits its parent's `engine_id` when the field is omitted, `null`,
+  or empty. With data parallelism, vLLM appends the global rank to the parent
+  ID and to each explicit child ID, including those in nested `MultiConnector`
+  configurations. For example, a child with `"engine_id": "prefill"` uses
+  `prefill_dp0` and `prefill_dp1` on ranks 0 and 1.
 
 - **OffloadingConnector**: enable offloading of KV data to CPU memory, customizing the CPU block size (in tokens) and total CPU memory bytes to allocate:
 
