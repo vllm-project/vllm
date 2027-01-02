@@ -274,6 +274,25 @@ class NixlBaseConnectorWorker:
             return self.host_buffer_kv_cache_layout
         return self.kv_cache_layout
 
+    def _unpadded_block_len(self, local: int, group: int) -> int:
+        """Unpadded content bytes of one kernel block of local region `local`."""
+        block_len = self.block_len_per_layer[local]
+        layer_specs = getattr(self, "_layer_specs", None)
+        if (
+            not layer_specs
+            or local >= len(self.region_members)
+            or not self.region_members[local]
+        ):
+            return block_len
+        spec = layer_specs.get(self.region_members[local][0])
+        if (
+            not isinstance(spec, AttentionSpec)
+            or spec.page_size_padded is None
+            or not spec.has_layer_views
+        ):
+            return block_len
+        return spec.unpadded_page_size_bytes // self._physical_blocks_per_group[group]
+
     def _transfer_block(
         self,
         spec: KVCacheSpec,
@@ -334,7 +353,13 @@ class NixlBaseConnectorWorker:
             # belong. Others land as the remote stores them, `ratio` to a
             # contiguous block of ours, and are reordered after the transfer.
             ratio = view_block_size_ratio(views, remote_views)
-            block_len = self.block_len_per_layer[local] // ratio
+            # Sub-blocks pack contiguously into the unpadded live prefix of a
+            # padded page, leaving trailing page padding untouched.
+            block_len = (
+                self._unpadded_block_len(local, group) // ratio
+                if ratio > 1
+                else self.block_len_per_layer[local]
+            )
             layout = nixl_agent_meta.kv_cache_layout
             if ratio != 1 or layout != self.transfer_kv_cache_layout:
                 if not receiving:
@@ -1835,14 +1860,31 @@ class NixlBaseConnectorWorker:
         block)."""
         pairs = stage.pairs
         remote_split = self._remote_block_splits.get(nixl_agent_meta.engine_id, 1)
-        local_regions = list(
-            zip(
-                self.kv_caches_base_addr[self.engine_id][self.tp_rank],
-                self.block_len_per_layer,
-                self.block_stride_per_layer,
-                self.region_num_blocks,
-            )
+        # When block_size_ratio > 1, pass each region's unpadded kernel-block
+        # length to _byte_range_descs so sub-block strides (unit_len =
+        # block_len // ratio) pack within the live prefix while block_stride
+        # steps across padded pages.
+        group_by_local = (
+            {local: group for _, local, group in pairs} if block_size_ratio > 1 else {}
         )
+        local_regions = [
+            (
+                base_addr,
+                self._unpadded_block_len(local, group_by_local[local])
+                if local in group_by_local
+                else block_len,
+                block_stride,
+                num_blocks,
+            )
+            for local, (base_addr, block_len, block_stride, num_blocks) in enumerate(
+                zip(
+                    self.kv_caches_base_addr[self.engine_id][self.tp_rank],
+                    self.block_len_per_layer,
+                    self.block_stride_per_layer,
+                    self.region_num_blocks,
+                )
+            )
+        ]
         num_remote = len(nixl_agent_meta.kv_caches_base_addr)
         remote_regions = list(
             zip(

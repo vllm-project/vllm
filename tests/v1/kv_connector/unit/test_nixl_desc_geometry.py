@@ -3507,3 +3507,637 @@ def test_pull_from_pp_stages_rejects_a_layer_no_stage_holds():
         decode.add_remote_agent(
             _pp_stage_metadata(stages[1], 1), remote_pp_rank=1, remote_pp_size=2
         )
+
+
+def _make_padded_pull_side(
+    engine_id: str,
+    specs: dict[str, AttentionSpec],
+    *,
+    block_size: int,
+    num_blocks: int,
+    layout: KVCacheLayout,
+    tp_rank: int = 0,
+    tp_size: int = 1,
+    enable_permute_local_kv: bool = False,
+    fill_byte: int = 0xCC,
+):
+    """Allocate a real padded KV cache pool and register a NixlPullConnectorWorker."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
+        NixlConnectorWorker,
+    )
+
+    use_mla = any(isinstance(spec, MLAAttentionSpec) for spec in specs.values())
+    block_stride = (
+        sum(spec.page_size_bytes for spec in specs.values())
+        if layout.is_block_outermost
+        else next(iter(specs.values())).page_size_bytes
+    )
+    kv_cache_tensors: list[KVCacheTensor] = []
+    if layout.is_block_outermost:
+        offset = 0
+        for name, spec in specs.items():
+            kv_cache_tensors.append(
+                KVCacheTensor(
+                    size=num_blocks * block_stride,
+                    layers=[name],
+                    offset=offset,
+                    block_stride=block_stride,
+                    layer_stride=spec.page_size_bytes,
+                )
+            )
+            offset += spec.page_size_bytes
+    else:
+        total_bytes = sum(num_blocks * spec.page_size_bytes for spec in specs.values())
+        offset = 0
+        for name, spec in specs.items():
+            layer_bytes = num_blocks * spec.page_size_bytes
+            kv_cache_tensors.append(
+                KVCacheTensor(
+                    size=total_bytes,
+                    layers=[name],
+                    offset=offset,
+                    block_stride=spec.page_size_bytes,
+                    layer_stride=layer_bytes,
+                )
+            )
+            offset += layer_bytes
+
+    kv_cache_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=num_blocks,
+            kv_cache_tensors=kv_cache_tensors,
+            kv_cache_groups=[
+                KVCacheGroup(
+                    specs,
+                    FullAttentionManager.layer_config(
+                        next(iter(specs.values()))
+                    ).manager_config,
+                    block_size=block_size,
+                    dcp_sharded=True,
+                )
+            ],
+        )
+    )
+    kv_caches = allocate_kv_cache(
+        kv_cache_config,
+        torch.device("cpu"),
+        layout,
+        [block_size],
+    )
+    raw_pools = kv_caches.memory.base_tensors
+    for pool in raw_pools:
+        pool.view(torch.uint8).fill_(fill_byte)
+
+    vllm_config = create_vllm_config(block_size=block_size)
+    vllm_config.parallel_config = ParallelConfig(tensor_parallel_size=tp_size)
+    vllm_config.cache_config.kv_cache_layout = layout.name
+    vllm_config.kv_transfer_config.kv_buffer_device = "cuda"
+    vllm_config.kv_transfer_config.enable_permute_local_kv = enable_permute_local_kv
+    vllm_config.kv_transfer_config.engine_id = engine_id
+    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = True
+
+    fake_backend = MagicMock()
+    fake_backend.get_name.return_value = "FLASHMLA" if use_mla else "FLASH_ATTN"
+    fake_backend.full_cls_name.return_value = "fake.backend"
+    fake_platform = MagicMock()
+    fake_platform.device_type = "cuda"
+    fake_platform.get_nixl_memory_type.return_value = "VRAM"
+    with (
+        patch.object(bw, "NixlWrapper", _RecordingNixl),
+        patch.object(bw, "get_tensor_model_parallel_rank", return_value=tp_rank),
+        patch.object(bw, "get_tensor_model_parallel_world_size", return_value=tp_size),
+        patch.object(bw, "get_current_attn_backends", return_value=[fake_backend]),
+        patch.object(bw, "select_common_block_size", lambda size, *_: size),
+        patch.object(bw, "current_platform", fake_platform),
+        set_current_vllm_config(vllm_config),
+    ):
+        worker = NixlConnectorWorker(vllm_config, engine_id, kv_cache_config)
+        worker.use_mla = use_mla
+        worker.register_kv_caches(kv_caches)
+    return worker, kv_caches, raw_pools, kv_cache_config
+
+
+def _raw_u8_view(kv_caches, name: str, cache: torch.Tensor) -> torch.Tensor:
+    pool = kv_caches.memory.base_tensors[kv_caches.memory.layer_spans[name][0].pool]
+    es = cache.element_size()
+    shape = (*cache.shape[:-1], cache.shape[-1] * es)
+    strides = (*(s * es for s in cache.stride()[:-1]), 1)
+    return pool.view(torch.uint8).as_strided(
+        shape, strides, cache.storage_offset() * es
+    )
+
+
+def _padding_slices_intact(
+    kv_caches,
+    num_blocks: int,
+    specs: dict[str, AttentionSpec],
+    expected_byte: int,
+) -> bool:
+    for name, spec in specs.items():
+        if spec.page_size_padded is None:
+            continue
+        span = kv_caches.memory.layer_spans[name][0]
+        raw_u8 = kv_caches.memory.base_tensors[span.pool].view(torch.uint8)
+        unpadded = spec.unpadded_page_size_bytes
+        padded = spec.page_size_bytes
+        for b in range(num_blocks):
+            start = span.offset + b * span.block_stride + unpadded
+            end = span.offset + b * span.block_stride + padded
+            if not bool((raw_u8[start:end] == expected_byte).all().item()):
+                return False
+    return True
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("layout_name", "p_bs", "d_bs", "p_tp", "d_tp", "num_tokens"),
+    [
+        ("LBHNC", 16, 32, 1, 1, 32),
+        ("LBNHC", 16, 32, 1, 1, 32),
+        ("BLHNC", 16, 32, 1, 1, 32),
+        ("BLNHC", 16, 32, 1, 1, 32),
+        ("LBHNC", 16, 64, 1, 1, 48),  # ratio=4 + partial tail block
+        ("LBHNC", 16, 32, 2, 1, 32),  # hetero TP: P_tp > D_tp
+        ("LBHNC", 16, 32, 1, 2, 32),  # hetero TP: P_tp < D_tp
+        ("BLHNC", 16, 32, 2, 1, 48),  # block-major + hetero TP + partial tail
+    ],
+)
+def test_pull_padded_attention_hetero_block_size(
+    layout_name, p_bs, d_bs, p_tp, d_tp, num_tokens
+):
+    """Pulling padded GQA pages into larger D blocks must pack sub-blocks into
+    D's unpadded prefix and never copy P's trailing padding bytes."""
+    layout = KVCacheLayout[layout_name]
+    total_heads, head_size = 4, 64
+    pad_bytes_per_token_per_head = 2 * head_size * 2  # K+V bf16
+
+    def _specs(bs: int, tp: int) -> dict[str, AttentionSpec]:
+        heads = total_heads // tp
+        # Pad by +1 head so padded_D // ratio == padded_P (triggers both
+        # sub-block stride shift and whole-page P-padding copy if broken).
+        pad_size = (heads + 1) * bs * pad_bytes_per_token_per_head
+        return {
+            "layer0": AttentionSpec(
+                block_size=bs,
+                num_kv_heads=heads,
+                head_size=head_size,
+                dtype=torch.bfloat16,
+                page_size_padded=pad_size,
+            ),
+            "layer1": AttentionSpec(
+                block_size=bs,
+                num_kv_heads=heads,
+                head_size=head_size,
+                dtype=torch.bfloat16,
+                page_size_padded=pad_size,
+            ),
+        }
+
+    ratio = d_bs // p_bs
+    n_p_blocks = math.ceil(num_tokens / p_bs)
+    n_d_blocks = math.ceil(num_tokens / d_bs)
+    p_ids = [1 + i for i in range(n_p_blocks)]
+    d_ids = [2 + i for i in range(n_d_blocks)]
+
+    p_workers, p_caches_list, p_raws = [], [], []
+    for pr in range(p_tp):
+        pw, pc, pr_raw, p_cfg = _make_padded_pull_side(
+            "P",
+            _specs(p_bs, p_tp),
+            block_size=p_bs,
+            num_blocks=n_p_blocks + 3,
+            layout=layout,
+            tp_rank=pr,
+            tp_size=p_tp,
+            fill_byte=0xA5,
+        )
+        p_heads = total_heads // p_tp
+        for layer_idx, (name, cache) in enumerate(pc.items()):
+            bv = _raw_u8_view(pc, name, cache)
+            for pos, bid in enumerate(p_ids):
+                for h in range(p_heads):
+                    gh = pr * p_heads + h
+                    for t in range(p_bs):
+                        gtok = pos * p_bs + t
+                        bv[bid, h, t, :] = (
+                            (layer_idx * 53 + gh * 31 + gtok * 7 + 11) % 150
+                        ) + 1
+        p_workers.append(pw)
+        p_caches_list.append(pc)
+        p_raws.append(pr_raw)
+
+    d_rank = d_tp - 1
+    d_specs = _specs(d_bs, d_tp)
+    dw, d_caches, d_raw, d_cfg = _make_padded_pull_side(
+        "D",
+        d_specs,
+        block_size=d_bs,
+        num_blocks=n_d_blocks + 4,
+        layout=layout,
+        tp_rank=d_rank,
+        tp_size=d_tp,
+        fill_byte=0xCC,
+    )
+    dw._remote_agents["P"] = {
+        (0, pr): dw.add_remote_agent(
+            msgspec.msgpack.Decoder(NixlAgentMetadata).decode(
+                pw.xfer_handshake_metadata.agent_metadata_bytes
+            ),
+            remote_tp_rank=pr,
+            remote_tp_size=p_tp,
+        )
+        for pr, pw in enumerate(p_workers)
+    }
+
+    metadata = NixlConnectorMetadata()
+    metadata.add_new_req_to_recv(
+        request_id="req",
+        local_block_ids=(d_ids,),
+        kv_transfer_params={
+            "remote_block_ids": [p_ids],
+            "remote_engine_id": "P",
+            "remote_request_id": "p-req",
+            "remote_host": "127.0.0.1",
+            "remote_port": 5557,
+            "remote_num_tokens": num_tokens,
+            "tp_size": p_tp,
+        },
+        awaiting_kvs=True,
+    )
+    dw.start_load_kv(metadata)
+    _run_recorded_copies(dw.nixl_wrapper)
+    _, recved = dw.get_finished()
+    assert recved == {"req"}
+
+    d_heads = total_heads // d_tp
+    for layer_idx, (name, cache) in enumerate(d_caches.items()):
+        bv = _raw_u8_view(d_caches, name, cache)
+        assert not bool((bv[d_ids] == 0xA5).any().item()), (
+            f"{name}: P trailing padding leaked into D"
+        )
+        for pos, bid in enumerate(d_ids):
+            for h in range(d_heads):
+                gh = d_rank * d_heads + h
+                for t in range(d_bs):
+                    gtok = pos * d_bs + t
+                    if gtok < n_p_blocks * p_bs:
+                        expected = (
+                            (layer_idx * 53 + gh * 31 + gtok * 7 + 11) % 150
+                        ) + 1
+                    else:
+                        expected = 0
+                    assert bool((bv[bid, h, t, :] == expected).all().item()), (
+                        f"{name} bid={bid} h={h} t={t}: expected {expected}"
+                    )
+    assert _padding_slices_intact(d_caches, d_cfg.num_blocks, d_specs, 0xCC)
+    # Keep p_raws alive until after _run_recorded_copies completes.
+    assert len(p_raws) == p_tp and ratio >= 2
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("layout_name", ["LBHNC", "LBNHC", "BLHNC", "BLNHC"])
+def test_pull_padded_mla_alignment_hetero_block_size(layout_name):
+    """Row-wise alignment-padded MLAAttentionSpec fixtures (alignment=576/512)
+    must transfer bit-exactly across P_bs=64 -> D_bs=128 in all layouts.
+
+    Note: this validates contiguous row-wise padded pages; planar per-page
+    [data | scale] layouts (such as DeepSeek-V4 fp8_ds_mla) additionally
+    require plane-aware repacking outside this stride fix.
+    """
+    layout = KVCacheLayout[layout_name]
+    p_bs, d_bs, num_tokens = 64, 128, 150  # 3 P blocks -> 2 D blocks (partial tail)
+
+    def _aligned_mla_specs(bs: int) -> dict[str, AttentionSpec]:
+        return {
+            # padded_D // 2 != padded_P (19008 vs 37440)
+            "attn": MLAAttentionSpec(
+                block_size=bs,
+                num_kv_heads=1,
+                max_tp_shards=1,
+                head_size=512,
+                dtype=torch.uint8,
+                tokens_per_state=2,
+                state_content_bytes=584,
+                alignment=576,
+            ),
+            # padded_D // 2 == padded_P (37440 vs 74880)
+            "swa_cache": MLAAttentionSpec(
+                block_size=bs,
+                num_kv_heads=1,
+                max_tp_shards=1,
+                head_size=512,
+                dtype=torch.uint8,
+                state_content_bytes=584,
+                alignment=576,
+            ),
+            # Plain uint8 indexer with alignment=512 (padded_D // 2 == padded_P)
+            "indexer.k_cache": MLAAttentionSpec(
+                block_size=bs,
+                num_kv_heads=1,
+                max_tp_shards=1,
+                head_size=132,
+                dtype=torch.uint8,
+                alignment=512,
+            ),
+        }
+
+    p_ids = [1, 3, 5]
+    d_ids = [2, 4]
+    p_specs = _aligned_mla_specs(p_bs)
+    d_specs = _aligned_mla_specs(d_bs)
+    pw, p_caches, p_raw, p_cfg = _make_padded_pull_side(
+        "P", p_specs, block_size=p_bs, num_blocks=7, layout=layout, fill_byte=0xA5
+    )
+    for layer_idx, (name, cache) in enumerate(p_caches.items()):
+        bv = _raw_u8_view(p_caches, name, cache)
+        states_per_p = cache.shape[2]
+        for pos, bid in enumerate(p_ids):
+            for s in range(states_per_p):
+                gs = pos * states_per_p + s
+                bv[bid, 0, s, :] = ((layer_idx * 41 + gs * 5 + 9) % 150) + 1
+
+    dw, d_caches, d_raw, d_cfg = _make_padded_pull_side(
+        "D", d_specs, block_size=d_bs, num_blocks=6, layout=layout, fill_byte=0xCC
+    )
+    dw._remote_agents["P"] = {
+        (0, 0): dw.add_remote_agent(
+            msgspec.msgpack.Decoder(NixlAgentMetadata).decode(
+                pw.xfer_handshake_metadata.agent_metadata_bytes
+            ),
+            remote_tp_rank=0,
+            remote_tp_size=1,
+        )
+    }
+
+    metadata = NixlConnectorMetadata()
+    metadata.add_new_req_to_recv(
+        request_id="req",
+        local_block_ids=(d_ids,),
+        kv_transfer_params={
+            "remote_block_ids": [p_ids],
+            "remote_engine_id": "P",
+            "remote_request_id": "p-req",
+            "remote_host": "127.0.0.1",
+            "remote_port": 5557,
+            "remote_num_tokens": num_tokens,
+            "tp_size": 1,
+        },
+        awaiting_kvs=True,
+    )
+    dw.start_load_kv(metadata)
+    _run_recorded_copies(dw.nixl_wrapper)
+    _, recved = dw.get_finished()
+    assert recved == {"req"}
+
+    for layer_idx, (name, cache) in enumerate(d_caches.items()):
+        bv = _raw_u8_view(d_caches, name, cache)
+        states_per_d = cache.shape[2]
+        states_per_p = p_caches[name].shape[2]
+        covered_states = len(p_ids) * states_per_p
+        assert not bool((bv[d_ids] == 0xA5).any().item()), name
+        for pos, bid in enumerate(d_ids):
+            for s in range(states_per_d):
+                gs = pos * states_per_d + s
+                expected = (
+                    ((layer_idx * 41 + gs * 5 + 9) % 150) + 1
+                    if gs < covered_states
+                    else 0
+                )
+                assert bool((bv[bid, 0, s, :] == expected).all().item()), (
+                    f"{name} bid={bid} s={s}: expected {expected}"
+                )
+    assert _padding_slices_intact(d_caches, d_cfg.num_blocks, d_specs, 0xCC)
+    assert len(p_raw) > 0
+
+
+@pytest.mark.cpu_test
+def test_pull_padded_attention_hetero_block_size_with_layout_permute():
+    """P(LBHNC, bs=16, padded) -> D(LBNHC, bs=32, padded) with
+    enable_permute_local_kv=True must preserve exact KV and leave D padding
+    untouched."""
+    p_bs, d_bs, heads, head_size = 16, 32, 4, 64
+    p_spec = AttentionSpec(
+        block_size=p_bs,
+        num_kv_heads=heads,
+        head_size=head_size,
+        dtype=torch.bfloat16,
+        page_size_padded=(heads + 1) * p_bs * 2 * head_size * 2,
+    )
+    d_spec = AttentionSpec(
+        block_size=d_bs,
+        num_kv_heads=heads,
+        head_size=head_size,
+        dtype=torch.bfloat16,
+        page_size_padded=(heads + 1) * d_bs * 2 * head_size * 2,
+    )
+    pw, p_caches, p_raw, p_cfg = _make_padded_pull_side(
+        "P",
+        {"layer0": p_spec},
+        block_size=p_bs,
+        num_blocks=5,
+        layout=KVCacheLayout.LBHNC,
+        fill_byte=0xA5,
+    )
+    p_bv = _raw_u8_view(p_caches, "layer0", p_caches["layer0"])
+    for pos, bid in enumerate([1, 2]):
+        for h in range(heads):
+            for t in range(p_bs):
+                p_bv[bid, h, t, :] = ((h * 29 + (pos * p_bs + t) * 5 + 7) % 150) + 1
+
+    dw, d_caches, d_raw, d_cfg = _make_padded_pull_side(
+        "D",
+        {"layer0": d_spec},
+        block_size=d_bs,
+        num_blocks=4,
+        layout=KVCacheLayout.LBNHC,
+        enable_permute_local_kv=True,
+        fill_byte=0xCC,
+    )
+    dw._remote_agents["P"] = {
+        (0, 0): dw.add_remote_agent(
+            msgspec.msgpack.Decoder(NixlAgentMetadata).decode(
+                pw.xfer_handshake_metadata.agent_metadata_bytes
+            ),
+            remote_tp_rank=0,
+            remote_tp_size=1,
+        )
+    }
+    metadata = NixlConnectorMetadata()
+    metadata.add_new_req_to_recv(
+        request_id="req",
+        local_block_ids=([2],),
+        kv_transfer_params={
+            "remote_block_ids": [[1, 2]],
+            "remote_engine_id": "P",
+            "remote_request_id": "p-req",
+            "remote_host": "127.0.0.1",
+            "remote_port": 5557,
+            "remote_num_tokens": 32,
+            "tp_size": 1,
+        },
+        awaiting_kvs=True,
+    )
+    dw.start_load_kv(metadata)
+    _run_recorded_copies(dw.nixl_wrapper)
+    _, recved = dw.get_finished()
+    assert recved == {"req"}
+
+    d_bv = _raw_u8_view(d_caches, "layer0", d_caches["layer0"])
+    for h in range(heads):
+        for t in range(d_bs):
+            expected = ((h * 29 + t * 5 + 7) % 150) + 1
+            assert bool((d_bv[2, h, t, :] == expected).all().item())
+    assert _padding_slices_intact(d_caches, d_cfg.num_blocks, {"layer0": d_spec}, 0xCC)
+    assert len(p_raw) > 0
+
+
+@pytest.mark.cpu_test
+def test_pull_padded_equal_bs_keeps_whole_page_and_unpadded_hetero_collapses():
+    """Guard regressions: equal-block-size padded BLHNC still transfers whole
+    pages (preserving layer coalescing), and unpadded hetero block-size LBHNC
+    still collapses into a single strided descriptor."""
+    # 1. Equal block size, padded BLHNC -> whole page transferred per layer,
+    #    coalesced into a single range across adjacent layers.
+    p_bs = 16
+    padded_spec = AttentionSpec(
+        block_size=p_bs,
+        num_kv_heads=4,
+        head_size=64,
+        dtype=torch.bfloat16,
+        page_size_padded=5 * p_bs * 2 * 64 * 2,
+    )
+    pw, _, _, _ = _make_padded_pull_side(
+        "P",
+        {"layer0": padded_spec, "layer1": padded_spec},
+        block_size=p_bs,
+        num_blocks=4,
+        layout=KVCacheLayout.BLHNC,
+    )
+    dw, _, _, _ = _make_padded_pull_side(
+        "D",
+        {"layer0": padded_spec, "layer1": padded_spec},
+        block_size=p_bs,
+        num_blocks=4,
+        layout=KVCacheLayout.BLHNC,
+    )
+    dw.add_remote_agent(
+        msgspec.msgpack.Decoder(NixlAgentMetadata).decode(
+            pw.xfer_handshake_metadata.agent_metadata_bytes
+        )
+    )
+    stage = remote_stage(dw, "P")
+    assert stage.byte_ranges == [
+        {0: [(0, 0, padded_spec.page_size_bytes)]},
+        {0: [(0, 0, padded_spec.page_size_bytes)]},
+    ]
+
+    # 2. Unpadded hetero block size (16 -> 32) in LBHNC -> collapses to 1 desc.
+    unpadded_p = AttentionSpec(
+        block_size=16, num_kv_heads=4, head_size=64, dtype=torch.bfloat16
+    )
+    unpadded_d = AttentionSpec(
+        block_size=32, num_kv_heads=4, head_size=64, dtype=torch.bfloat16
+    )
+    descs, _, _ = bw.NixlBaseConnectorWorker._byte_range_descs(
+        [(0, 0, unpadded_p.page_size_bytes, 2)],
+        [(0x1000, unpadded_d.page_size_bytes, unpadded_d.page_size_bytes, 4)],
+        0,
+    )
+    assert len(descs) == 1
+    assert int(descs[0, 3]) == unpadded_p.page_size_bytes
+    assert int(descs[0, 4]) == 8
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("p_padded", "d_padded", "layout"),
+    [
+        pytest.param(True, False, KVCacheLayout.LBHNC, id="p-only-padded-LBHNC"),
+        pytest.param(False, True, KVCacheLayout.BLHNC, id="d-only-padded-BLHNC"),
+    ],
+)
+def test_pull_asymmetric_padded_attention_hetero_block_size(
+    p_padded: bool,
+    d_padded: bool,
+    layout: KVCacheLayout,
+):
+    """Asymmetric padding (only P padded or only D padded) with ratio=2 must
+    transfer exact live tokens, leak no P padding (0xA5), and leave D padding
+    (0xCC) untouched."""
+    p_bs, d_bs, heads, head_size = 16, 32, 4, 64
+    p_spec = AttentionSpec(
+        block_size=p_bs,
+        num_kv_heads=heads,
+        head_size=head_size,
+        dtype=torch.bfloat16,
+        page_size_padded=(heads + 1) * p_bs * 2 * head_size * 2 if p_padded else None,
+    )
+    d_spec = AttentionSpec(
+        block_size=d_bs,
+        num_kv_heads=heads,
+        head_size=head_size,
+        dtype=torch.bfloat16,
+        page_size_padded=(heads + 1) * d_bs * 2 * head_size * 2 if d_padded else None,
+    )
+    pw, p_caches, p_raw, _ = _make_padded_pull_side(
+        "P",
+        {"layer0": p_spec},
+        block_size=p_bs,
+        num_blocks=5,
+        layout=layout,
+        fill_byte=0xA5,
+    )
+    p_bv = _raw_u8_view(p_caches, "layer0", p_caches["layer0"])
+    for pos, bid in enumerate([1, 2]):
+        for h in range(heads):
+            for t in range(p_bs):
+                p_bv[bid, h, t, :] = ((h * 31 + (pos * p_bs + t) * 7 + 5) % 150) + 1
+
+    dw, d_caches, _, d_cfg = _make_padded_pull_side(
+        "D",
+        {"layer0": d_spec},
+        block_size=d_bs,
+        num_blocks=4,
+        layout=layout,
+        fill_byte=0xCC,
+    )
+    dw._remote_agents["P"] = {
+        (0, 0): dw.add_remote_agent(
+            msgspec.msgpack.Decoder(NixlAgentMetadata).decode(
+                pw.xfer_handshake_metadata.agent_metadata_bytes
+            ),
+            remote_tp_rank=0,
+            remote_tp_size=1,
+        )
+    }
+    metadata = NixlConnectorMetadata()
+    metadata.add_new_req_to_recv(
+        request_id="req",
+        local_block_ids=([2],),
+        kv_transfer_params={
+            "remote_block_ids": [[1, 2]],
+            "remote_engine_id": "P",
+            "remote_request_id": "p-req",
+            "remote_host": "127.0.0.1",
+            "remote_port": 5557,
+            "remote_num_tokens": 32,
+            "tp_size": 1,
+        },
+        awaiting_kvs=True,
+    )
+    dw.start_load_kv(metadata)
+    _run_recorded_copies(dw.nixl_wrapper)
+    _, recved = dw.get_finished()
+    assert recved == {"req"}
+
+    d_bv = _raw_u8_view(d_caches, "layer0", d_caches["layer0"])
+    assert not bool((d_bv[2] == 0xA5).any().item())
+    for h in range(heads):
+        for t in range(d_bs):
+            expected = ((h * 31 + t * 7 + 5) % 150) + 1
+            assert bool((d_bv[2, h, t, :] == expected).all().item())
+    if d_padded:
+        assert _padding_slices_intact(
+            d_caches, d_cfg.num_blocks, {"layer0": d_spec}, 0xCC
+        )
+    assert len(p_raw) > 0
