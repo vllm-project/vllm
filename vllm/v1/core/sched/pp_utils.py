@@ -63,9 +63,16 @@ class PPMicrobatchCap:
                 break  # cap already at the full budget
             prefill += num_prefill_tokens(request)
         # num_prefill_lookahead: the MTP lookahead reservation must leave a token.
+        # spec_pad_floor: pad_spec_decode pads a 1-token waiting chunk (e.g. a
+        # full prefix-cache hit) to 1 + num_spec_tokens and breaks if it does
+        # not fit in the token budget.
+        spec_pad_floor = (
+            1 + scheduler.num_spec_tokens if scheduler.can_pad_spec_decode else 0
+        )
         cap = max(
             self.min_tokens,
             scheduler.num_prefill_lookahead,
+            spec_pad_floor,
             cdiv(prefill, self.pp_size),
         )
         return min(budget, cap + decode)
