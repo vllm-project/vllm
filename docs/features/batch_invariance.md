@@ -174,6 +174,11 @@ For multimodal vision attention, `VLLM_BATCH_INVARIANT=1` disables Split-KV when
 the `FLASH_ATTN` encoder backend uses FlashAttention 3 on Hopper. On B200,
 the FlashAttention version selector uses FlashAttention 2 in this mode.
 
+`TRITON_MLA` splits decode attention every 1024 keys of each request in this mode
+(a larger multiple of 1024 when `max_model_len` is above 131,072, keeping at most
+128 splits). Long contexts keep split-KV parallelism, and each request's result
+depends on its own length only.
+
 !!! note
     Enabling batch invariance may impact performance compared to the default non-deterministic mode. This trade-off is intentional to guarantee reproducibility.
 

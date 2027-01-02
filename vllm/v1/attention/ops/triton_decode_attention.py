@@ -78,6 +78,29 @@ def _page_stride(buf, page_size):
 
 
 @triton.jit
+def _split_kv_range(
+    seq_len,
+    split_kv_id,
+    NUM_KV_SPLITS: tl.constexpr,
+    SLIDING_WINDOW: tl.constexpr,
+    SPLIT_LEN: tl.constexpr,
+):
+    """Keys [start, end) of one split. With SPLIT_LEN > 0 a split starts every
+    SPLIT_LEN keys, so a row's splits do not depend on NUM_KV_SPLITS (nor on the
+    batch); otherwise the row's keys are spread evenly over NUM_KV_SPLITS."""
+    # A window of SLIDING_WINDOW keys ends at the sequence end.
+    window_start = 0
+    if SLIDING_WINDOW > 0:
+        window_start = tl.maximum(seq_len - SLIDING_WINDOW, 0)
+    if SPLIT_LEN > 0:
+        kv_len_per_split = SPLIT_LEN
+    else:
+        kv_len_per_split = tl.cdiv(seq_len - window_start, NUM_KV_SPLITS)
+    start = window_start + kv_len_per_split * split_kv_id
+    return start, tl.minimum(start + kv_len_per_split, seq_len)
+
+
+@triton.jit
 def _fwd_kernel_stage1(
     Q,
     K_Buffer,
@@ -110,6 +133,7 @@ def _fwd_kernel_stage1(
     Lk: tl.constexpr,
     Lv: tl.constexpr,
     SLIDING_WINDOW: tl.constexpr = 0,
+    SPLIT_LEN: tl.constexpr = 0,
 ):
     cur_batch = tl.program_id(0)
     cur_head = tl.program_id(1)
@@ -127,13 +151,9 @@ def _fwd_kernel_stage1(
     off_q = cur_batch * stride_qbs + cur_head * stride_qh + offs_d
     q = tl.load(Q + off_q, mask=mask_d, other=0.0)
 
-    # A window of SLIDING_WINDOW keys ends at the sequence end.
-    window_start = 0
-    if SLIDING_WINDOW > 0:
-        window_start = tl.maximum(cur_batch_seq_len - SLIDING_WINDOW, 0)
-    kv_len_per_split = tl.cdiv(cur_batch_seq_len - window_start, NUM_KV_SPLITS)
-    split_kv_start = window_start + kv_len_per_split * split_kv_id
-    split_kv_end = tl.minimum(split_kv_start + kv_len_per_split, cur_batch_seq_len)
+    split_kv_start, split_kv_end = _split_kv_range(
+        cur_batch_seq_len, split_kv_id, NUM_KV_SPLITS, SLIDING_WINDOW, SPLIT_LEN
+    )
 
     e_max = -float("inf")
     e_sum = 0.0
@@ -238,6 +258,7 @@ def _decode_att_m_fwd(
     k_scale,
     v_scale,
     sliding_window=0,
+    split_len=0,
 ):
     BLOCK = 64 if not is_hip_ else 8
 
@@ -291,6 +312,7 @@ def _decode_att_m_fwd(
         Lk=Lk,
         Lv=Lv,
         SLIDING_WINDOW=sliding_window,
+        SPLIT_LEN=split_len,
     )
 
 
@@ -332,6 +354,7 @@ def _fwd_grouped_kernel_stage1(
     IS_MLA: tl.constexpr = False,
     USE_TD: tl.constexpr = False,
     SLIDING_WINDOW: tl.constexpr = 0,
+    SPLIT_LEN: tl.constexpr = 0,
 ):
     cur_head_id = tl.program_id(0)
     cur_batch = tl.program_id(1)
@@ -394,13 +417,9 @@ def _fwd_grouped_kernel_stage1(
                 cache_modifier=".ca",
             )
 
-    # A window of SLIDING_WINDOW keys ends at the sequence end.
-    window_start = 0
-    if SLIDING_WINDOW > 0:
-        window_start = tl.maximum(cur_batch_seq_len - SLIDING_WINDOW, 0)
-    kv_len_per_split = tl.cdiv(cur_batch_seq_len - window_start, NUM_KV_SPLITS)
-    split_kv_start = window_start + kv_len_per_split * split_kv_id
-    split_kv_end = tl.minimum(split_kv_start + kv_len_per_split, cur_batch_seq_len)
+    split_kv_start, split_kv_end = _split_kv_range(
+        cur_batch_seq_len, split_kv_id, NUM_KV_SPLITS, SLIDING_WINDOW, SPLIT_LEN
+    )
 
     e_max = tl.zeros([BLOCK_H], dtype=tl.float32) - float("inf")
     e_sum = tl.zeros([BLOCK_H], dtype=tl.float32)
@@ -524,6 +543,7 @@ def _decode_grouped_att_m_fwd_warmup_inputs(
     kv_token_stride: int,
     num_kv_splits: tuple[int, ...],
     sliding_window: int = 0,
+    split_len: int = 0,
 ) -> dict[str, Any]:
     # TritonMLAImpl.forward_mqa: one latent KV head whose cache row holds the
     # latent (Lv = kv_lora_rank) then the RoPE part (Lk = head_size). K and V
@@ -554,6 +574,7 @@ def _decode_grouped_att_m_fwd_warmup_inputs(
         v_scale=TritonWarmupTensor(torch.float32),
         is_mla=True,
         sliding_window=sliding_window,
+        split_len=split_len,
     )
 
 
@@ -591,6 +612,7 @@ def _decode_grouped_att_m_fwd(
     v_scale,
     is_mla=False,
     sliding_window=0,
+    split_len=0,
 ) -> DispatchSpec:
     # with is_mla there is only a single c_kv in smem.
     # could increase BLOCK or num_stages.
@@ -683,6 +705,7 @@ def _decode_grouped_att_m_fwd(
         IS_MLA=is_mla,
         USE_TD=use_td,
         SLIDING_WINDOW=sliding_window,
+        SPLIT_LEN=split_len,
         **extra_kargs,
     )
 
@@ -704,6 +727,7 @@ def _fwd_kernel_stage2(
     Lv: tl.constexpr,
     OUTPUT_FP16: tl.constexpr = 0,
     SLIDING_WINDOW: tl.constexpr = 0,
+    SPLIT_LEN: tl.constexpr = 0,
 ):
     cur_batch = tl.program_id(0)
     cur_head = tl.program_id(1)
@@ -720,13 +744,10 @@ def _fwd_kernel_stage2(
     offs_v = cur_batch.to(tl.int64) * stride_mid_ob + cur_head * stride_mid_oh + offs_d
     offs_logic = cur_batch.to(tl.int64) * stride_mid_ob + cur_head * stride_mid_oh + Lv
 
-    window_start = 0
-    if SLIDING_WINDOW > 0:
-        window_start = tl.maximum(cur_batch_seq_len - SLIDING_WINDOW, 0)
     for split_kv_id in range(0, NUM_KV_SPLITS):
-        kv_len_per_split = tl.cdiv(cur_batch_seq_len - window_start, NUM_KV_SPLITS)
-        split_kv_start = window_start + kv_len_per_split * split_kv_id
-        split_kv_end = tl.minimum(split_kv_start + kv_len_per_split, cur_batch_seq_len)
+        split_kv_start, split_kv_end = _split_kv_range(
+            cur_batch_seq_len, split_kv_id, NUM_KV_SPLITS, SLIDING_WINDOW, SPLIT_LEN
+        )
 
         if split_kv_end > split_kv_start:
             tv = tl.load(
@@ -765,6 +786,7 @@ def _decode_softmax_reducev_fwd_warmup_inputs(
     kv_lora_rank: int,
     num_kv_splits: tuple[int, ...],
     sliding_window: int = 0,
+    split_len: int = 0,
 ) -> dict[str, Any]:
     # TritonMLAImpl.forward_mqa: [B, H, num_kv_splits, Lv + 1] scratch, and a
     # [B, H, Lv] output in the query dtype and an fp32 [B, H] LSE.
@@ -780,6 +802,7 @@ def _decode_softmax_reducev_fwd_warmup_inputs(
         b_seq_len=TritonWarmupTensor(torch.int32),
         num_kv_splits=splits,
         sliding_window=sliding_window,
+        split_len=split_len,
     )
 
 
@@ -796,6 +819,7 @@ def _decode_softmax_reducev_fwd(
     b_seq_len,
     num_kv_splits,
     sliding_window=0,
+    split_len=0,
 ) -> DispatchSpec:
     batch, head_num = q.shape[0], q.shape[1]
     Lv = v_buffer.shape[-1]
@@ -825,6 +849,7 @@ def _decode_softmax_reducev_fwd(
         BLOCK_DV=BLOCK_DV,
         Lv=Lv,
         SLIDING_WINDOW=sliding_window,
+        SPLIT_LEN=split_len,
         num_warps=4,
         num_stages=2,
         **extra_kargs,
@@ -847,6 +872,7 @@ def decode_attention_fwd_normal(
     k_scale=None,
     v_scale=None,
     sliding_window=0,
+    split_len=0,
 ):
     _decode_att_m_fwd(
         q,
@@ -862,9 +888,18 @@ def decode_attention_fwd_normal(
         k_scale,
         v_scale,
         sliding_window=sliding_window,
+        split_len=split_len,
     )
     _decode_softmax_reducev_fwd(
-        attn_logits, q, o, lse, v_buffer, b_seq_len, num_kv_splits, sliding_window
+        attn_logits,
+        q,
+        o,
+        lse,
+        v_buffer,
+        b_seq_len,
+        num_kv_splits,
+        sliding_window,
+        split_len,
     )
 
 
@@ -885,6 +920,7 @@ def decode_attention_fwd_grouped(
     v_scale=None,
     is_mla=False,
     sliding_window=0,
+    split_len=0,
 ):
     _decode_grouped_att_m_fwd(
         q,
@@ -901,9 +937,18 @@ def decode_attention_fwd_grouped(
         v_scale,
         is_mla=is_mla,
         sliding_window=sliding_window,
+        split_len=split_len,
     )
     _decode_softmax_reducev_fwd(
-        attn_logits, q, o, lse, v_buffer, b_seq_len, num_kv_splits, sliding_window
+        attn_logits,
+        q,
+        o,
+        lse,
+        v_buffer,
+        b_seq_len,
+        num_kv_splits,
+        sliding_window,
+        split_len,
     )
 
 
@@ -924,8 +969,14 @@ def decode_attention_fwd(
     v_scale=None,
     is_mla=False,
     sliding_window: int | None = None,
+    split_len: int = 0,
 ):
-    """`sliding_window` limits each row to its last `sliding_window` keys."""
+    """`sliding_window` limits each row to its last `sliding_window` keys.
+
+    With `split_len` > 0 a new split starts every `split_len` keys of a row, so
+    the row's result does not depend on `num_kv_splits`; `num_kv_splits` splits
+    must then cover the longest row. Otherwise each row's keys are spread evenly
+    over `num_kv_splits`."""
     assert num_kv_splits == attn_logits.shape[2]
     sliding_window = sliding_window or 0
 
@@ -954,6 +1005,7 @@ def decode_attention_fwd(
             k_scale,
             v_scale,
             sliding_window=sliding_window,
+            split_len=split_len,
         )
     else:
         # GQA/MQA/MLA
@@ -974,6 +1026,7 @@ def decode_attention_fwd(
             v_scale,
             is_mla=is_mla,
             sliding_window=sliding_window,
+            split_len=split_len,
         )
 
 

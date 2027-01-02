@@ -56,6 +56,8 @@ def _make_impl(dcp_world_size: int = 1) -> TritonMLAImpl:
     impl._sm_count = 304
     impl.dcp_world_size = dcp_world_size
     impl.decode_sliding_window = None
+    impl._max_kv_len = 4096  # max_model_len
+    impl._split_len = 0
     return impl
 
 
@@ -242,6 +244,11 @@ def test_decode_lse_is_fp32_for_bf16_query(dcp_world_size):
         f"decode LSE must be fp32 for a bf16 query, got {captured['lse'].dtype}"
     )
     assert captured["lse"].shape == (len(CONTEXT_LENS), NUM_HEADS)
+
+
+@pytest.mark.parametrize("split_len", [0, 1024])
+def test_there_is_always_a_kv_split(split_len: int):
+    assert _compute_num_kv_splits(0, 304, split_len) == 1
 
 
 def test_workspace_reservation_is_sized_by_the_sliding_window():
