@@ -15,9 +15,11 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 from .decoder import (
+    ALL_LAYERS,
     FIRST_LAYER,
     FP8_KV_DTYPES,
     LAST_LAYER,
+    MONO_LAYERS,
     NUM_CUS,
     MonoDims,
     MonoKernels,
@@ -55,6 +57,22 @@ def _load_kernels() -> tuple[MonoKernels | None, str | None]:
     except ImportError as e:
         return None, f"needs FlyDSL and AITER's FlyDSL helpers ({e})"
     return MonoKernels(**modules), None
+
+
+RING1_OPTION = "monokernel_ep_ring1"
+
+
+def ring1_option(vllm_config) -> bool:
+    """`additional_config["monokernel_ep_ring1"]`: every rank also holds rank r + 1's
+    routed experts, and each 8 / 16-row launch runs some of rank r + 1's used experts
+    on rank r to even out the step's per-rank expert load (default off)."""
+    extra = vllm_config.additional_config
+    value = extra.get(RING1_OPTION, False) if isinstance(extra, dict) else False
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"additional_config {RING1_OPTION!r} must be true or false, got {value!r}."
+        )
+    return value
 
 
 def static_refusals(lm: nn.Module, tp_rank: int, tp_size: int) -> list[str]:
@@ -99,14 +117,18 @@ def maybe_attach_mono(lm: nn.Module) -> None:
     rank, world_size = group.rank_in_group, group.world_size
     text_config = lm.vllm_config.model_config.hf_text_config
     reasons = static_refusals(lm, rank, world_size)
+    dims = MonoDims.from_config(text_config, world_size)
     kernels = None
+    edge_reasons: list[str] = []  # why layers 0 and 61 stay stock in the K3 steps
     if not reasons:
         kernels, missing = _load_kernels()
         if missing is not None:
             reasons.append(missing)
-    verdict = torch.tensor([0 if reasons else 1], dtype=torch.int32)
+        edge_reasons = layer_refusals(model, dims, ALL_LAYERS)
+    verdict = torch.tensor([not reasons, not edge_reasons], dtype=torch.int32)
     dist.all_reduce(verdict, op=dist.ReduceOp.MIN, group=group.cpu_group)
-    if int(verdict.item()) == 0:
+    supported, edges = verdict.tolist()
+    if not supported:
         raise ValueError(
             "--monokernel: Muse Spark cannot run the monokernel: "
             + ("; ".join(reasons) or "a peer rank refused the deployment")
@@ -114,6 +136,7 @@ def maybe_attach_mono(lm: nn.Module) -> None:
     assert kernels is not None
     fp8 = dense_fp8(model)
     buckets = built_buckets(lm.vllm_config.scheduler_config.max_num_seqs, fp8)
+    ring1 = ring1_option(lm.vllm_config)
     max_model_len = lm.vllm_config.model_config.max_model_len
     fused = fused_attention_layers(
         model.layers, max_model_len, kernels.attn_frag.VLLM_MAX_KEYS
@@ -131,17 +154,24 @@ def maybe_attach_mono(lm: nn.Module) -> None:
         rank=rank,
         group=group.cpu_group,
         device=torch.device("cuda", torch.accelerator.current_device_index()),
-        dims=MonoDims.from_config(text_config, world_size),
+        dims=dims,
         buckets=buckets,
         fused_attention=fused,
         kv_fp8=lm.vllm_config.cache_config.cache_dtype in FP8_KV_DTYPES,
+        ring1_group=group if ring1 else None,
+        k3_layers=ALL_LAYERS if edges else MONO_LAYERS,
     )
+    k3_steps = f"8 / 16 rows: 0-{LAST_LAYER + 1}"
+    if not edges:
+        why = "; ".join(edge_reasons) or "refused by a peer rank"
+        k3_steps = f"0 and {LAST_LAYER + 1} stock: {why}"
     logger.info(
-        "Muse Spark monokernel attached: layers %d-%d of verify steps with "
+        "Muse Spark monokernel attached: layers %d-%d (%s) of verify steps with "
         "up to %d rows run as FlyDSL launches (builds S=%s; MoE activations "
         "in bf16; %s qkv / pooler / unpooler weights; %s KV cache)",
         FIRST_LAYER,
         LAST_LAYER,
+        k3_steps,
         buckets[-1],
         ",".join(map(str, buckets)),
         "FP8 (row-scaled, W8A16)" if fp8 else "bf16",
