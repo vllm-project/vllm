@@ -76,8 +76,9 @@ def _apply_grammar_bitmask_kernel(
     position_idx = mapping_idx % MASK_STRIDE
     logits_idx = tl.load(cu_num_logits_ptr + req_idx)
     num_req_logits = tl.load(cu_num_logits_ptr + req_idx + 1) - logits_idx
+    if position_idx >= num_req_logits:
+        return
     logits_idx += position_idx
-    position_is_active = position_idx < num_req_logits
 
     # Load the bitmask.
     block_id = tl.program_id(1)
@@ -95,5 +96,5 @@ def _apply_grammar_bitmask_kernel(
     tl.store(
         logits_ptr + logits_idx * logits_stride + block_offset,
         -float("inf"),
-        mask=position_is_active & bitmask & (block_offset < vocab_size),
+        mask=bitmask & (block_offset < vocab_size),
     )
