@@ -65,9 +65,9 @@ def maybe_execute_in_parallel(
 
 def run_on_aux_stream(
     fn: Callable[[], Any],
-    start_event: torch.cuda.Event,
-    done_event: torch.cuda.Event,
-    aux_stream: torch.cuda.Stream,
+    start_event: torch.Event,
+    done_event: torch.Event,
+    aux_stream: torch.Stream,
 ) -> Any:
     """Enqueue fn on aux_stream after the work already on the current stream.
 
@@ -75,7 +75,14 @@ def run_on_aux_stream(
     keeps running and must call `done_event.wait()` before using the result.
     """
     start_event.record()
-    with torch.cuda.stream(aux_stream):
+    # torch.cuda.stream calls the set_stream hook that tracks current_stream()
+    # on CUDA and ROCm. Entering a stream directly bypasses it.
+    ctx = (
+        torch.cuda.stream(aux_stream)
+        if aux_stream.device.type == "cuda"
+        else aux_stream
+    )
+    with ctx:
         start_event.wait()
         result = fn()
         done_event.record()
