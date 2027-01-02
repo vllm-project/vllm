@@ -2005,7 +2005,7 @@ def add_cli_args(parser: FlexibleArgumentParser):
         type=str,
         default=None,
         help="Comma-separated list of selected metrics to report percentiles. "
-        "This argument specifies the metrics to report percentiles. "
+        "Whitespace around metric names is ignored. "
         'Allowed metric names are "ttft", "tpot", "itl", "e2el", '
         '"client_queue_time", "e2el_including_client_queue". '
         'If not specified, defaults to "ttft,tpot,itl" for generative models '
@@ -2456,7 +2456,9 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         disable_tqdm=args.disable_tqdm,
         num_warmups=args.num_warmups,
         profile=args.profile,
-        selected_percentile_metrics=percentile_metrics.split(","),
+        selected_percentile_metrics=[
+            metric.strip() for metric in percentile_metrics.split(",")
+        ],
         selected_percentiles=selected_percentiles,
         ignore_eos=args.ignore_eos,
         goodput_config_dict=goodput_config_dict,
