@@ -33,7 +33,8 @@ from vllm.config.load import (
     LoadConfig,
 )
 from vllm.distributed import (
-    get_node_count,
+    get_full_pp_group,
+    get_rank_to_node,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     get_world_group,
@@ -740,6 +741,62 @@ def filter_safetensors_files_by_weight_name(
     return kept
 
 
+def filter_pp_prefetch_safetensors_files(
+    hf_weights_files: list[str],
+    hf_folder: str,
+    index_file: str,
+    model: torch.nn.Module,
+    prefix: str = "",
+) -> list[str]:
+    """Select safetensors files to prefetch for the current stage when PP is enabled.
+
+    Maps weight names from `index_file` to vllm internal names using
+    `hf_to_vllm_mapper` and checks whether each weight belongs to a missing
+    layer. Drops a shard only when none of its weights need to be loaded.
+    """
+    from vllm.model_executor.models.utils import (
+        PPMissingLayer,
+        StageMissingLayer,
+    )
+
+    missing_prefixes = tuple(
+        f"{name}."
+        for name, module in model.named_modules()
+        if isinstance(module, (PPMissingLayer, StageMissingLayer))
+    )
+    if not missing_prefixes:
+        # PP is not enabled
+        return hf_weights_files
+
+    index_path = os.path.join(hf_folder, index_file)
+    if not os.path.isfile(index_path):
+        return hf_weights_files
+
+    with open(index_path) as f:
+        weight_map: dict[str, str] = json.load(f)["weight_map"]
+
+    weights_by_file: dict[str, list[str]] = {}
+    for weight_name, weight_file in weight_map.items():
+        weights_by_file.setdefault(weight_file, []).append(weight_name)
+
+    weights_mapper = getattr(model, "hf_to_vllm_mapper", None)
+
+    def _weight_is_unused(name: str) -> bool:
+        mapped = _mapped_weight_name(weights_mapper, prefix + name)
+        # mapped is None means the mapper dropped this weight, so it is also unused.
+        return mapped is None or mapped.startswith(missing_prefixes)
+
+    def _shard_is_unused(path: str) -> bool:
+        weights = weights_by_file.get(os.path.relpath(path, hf_folder))
+        if not weights:
+            # Using allow_patterns_overrides may cause hf_weights_files
+            # to contain files not in index_file.
+            return False
+        return all(_weight_is_unused(name) for name in weights)
+
+    return [path for path in hf_weights_files if not _shard_is_unused(path)]
+
+
 # explicitly use pure text format, with a newline at the end
 # this makes it impossible to see the animation in the progress bar
 # but will avoid messing up with ray or multiprocessing, which wraps
@@ -978,6 +1035,40 @@ def release_checkpoint_page_cache() -> None:
     )
 
 
+def _get_prefetch_rank_grouping() -> tuple[int, int, int]:
+    """Returns:
+    - `prefetch_group_rank`: 0-based rank of the current process in its prefetch group.
+    - `prefetch_group_size`: Number of processes in the current prefetch group.
+    - `pp_stages_on_node`: Number of PP stages on the current node.
+    """
+    if not model_parallel_is_initialized():
+        return 0, 1, 1
+
+    rank_to_node = get_rank_to_node()
+    rank = get_world_group().rank
+    my_node = rank_to_node[rank]
+    same_node_ranks = [r for r, n in enumerate(rank_to_node) if n == my_node]
+
+    pp_group = get_full_pp_group()
+    pp_size = pp_group.world_size
+    if pp_size > 1:
+        # Since ranks are numbered sequentially in a row-major grid (see
+        # `initialize_model_parallel`), adjacent ranks in a PP group differ by
+        # PCP * TP and we can compute each process's PP rank.
+        pp_stride = pp_group.ranks[1] - pp_group.ranks[0]
+        node_pp_ranks = {r: (r // pp_stride) % pp_size for r in same_node_ranks}
+        my_pp_rank = node_pp_ranks[rank]
+        group = [r for r in same_node_ranks if node_pp_ranks[r] == my_pp_rank]
+        pp_stages_on_node = (
+            1 if in_single_pp_stage() else len(set(node_pp_ranks.values()))
+        )
+    else:
+        group = same_node_ranks
+        pp_stages_on_node = 1
+
+    return group.index(rank), len(group), pp_stages_on_node
+
+
 def _prefetch_all_checkpoints(
     sorted_files: list[str],
     num_prefetch_threads: int = DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS,
@@ -989,15 +1080,10 @@ def _prefetch_all_checkpoints(
     if block_size < 1:
         raise ValueError("safetensors prefetch block size must be >= 1")
 
-    if torch.distributed.is_initialized():
-        # The page cache is per node and every rank reads every file, so split
-        # the files among the ranks of each node rather than across all ranks.
-        world = get_world_group()
-        local_world_size = max(world.world_size // get_node_count(), 1)
-        local_rank = world.local_rank % local_world_size
-    else:
-        local_rank, local_world_size = 0, 1
-    paths_to_prefetch = sorted_files[local_rank::local_world_size]
+    # All processes on the same node and the same PP stage form a prefetch group.
+    # They cooperatively prefetch the weights needed by that stage.
+    prefetch_group_rank, prefetch_group_size, _ = _get_prefetch_rank_grouping()
+    paths_to_prefetch = sorted_files[prefetch_group_rank::prefetch_group_size]
     total_for_rank = len(paths_to_prefetch)
 
     async def _prefetch_all() -> None:
@@ -1064,6 +1150,7 @@ def safetensors_weights_iterator(
     safetensors_prefetch_num_threads: int = DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS,
     safetensors_prefetch_block_size: int = DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
     shuffle_safetensors_files: bool = False,
+    prefetch_files: list[str] | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files.
 
@@ -1076,17 +1163,28 @@ def safetensors_weights_iterator(
         loading_desc += " (eager)"
 
     sorted_files = sorted(hf_weights_files, key=_natural_sort_key)
+    if prefetch_files is None:
+        sorted_prefetch_files = sorted_files
+    else:
+        sorted_prefetch_files = sorted(prefetch_files, key=_natural_sort_key)
 
     fs_type = _get_fs_type(sorted_files)
     is_net_fs = fs_type in ("nfs", "nfs4", "lustre", "wekafs")
     total_bytes = _get_checkpoints_size_bytes(sorted_files)
+    # Use a more accurate RAM requirement when prefetching only a subset of files.
+    # When a node hosts multiple PP stages (rare), their combined RAM requirement
+    # cannot be computed locally, so fall back to the full checkpoint size.
+    if sorted_prefetch_files != sorted_files:
+        _, _, pp_stages_on_node = _get_prefetch_rank_grouping()
+        if pp_stages_on_node == 1:
+            total_bytes = _get_checkpoints_size_bytes(sorted_prefetch_files)
     avail_bytes = get_available_memory()
     ram_threshold_pct = 90
     fits_in_ram = total_bytes <= (ram_threshold_pct / 100.0) * avail_bytes
     fs_name = fs_type.upper() if fs_type else "unknown"
 
     logger.info_once(
-        "Filesystem type for checkpoints: %s. Checkpoint size: %.2f GiB. "
+        "Filesystem type for checkpoints: %s. Checkpoint size to prefetch: %.2f GiB. "
         "Available RAM: %.2f GiB.",
         fs_name,
         total_bytes / 1024**3,
@@ -1099,8 +1197,8 @@ def safetensors_weights_iterator(
             should_prefetch = True
         elif is_net_fs and not fits_in_ram:
             logger.warning_once(
-                "Network filesystem (%s) detected but checkpoint total size "
-                "(%.2f GiB) exceeds %d%% of available RAM (%.2f GiB). "
+                "Network filesystem (%s) detected but checkpoint size to "
+                "prefetch (%.2f GiB) exceeds %d%% of available RAM (%.2f GiB). "
                 "Skipping auto-prefetch.",
                 fs_name,
                 total_bytes / 1024**3,
@@ -1118,7 +1216,7 @@ def safetensors_weights_iterator(
             logger.info_once(
                 "Auto-prefetch is disabled because the filesystem (%s) is not a "
                 "recognized network FS (NFS/Lustre/WekaFS) and the checkpoint size "
-                "(%.2f GiB) exceeds %d%% of available RAM (%.2f GiB).",
+                "to prefetch (%.2f GiB) exceeds %d%% of available RAM (%.2f GiB).",
                 fs_name,
                 total_bytes / 1024**3,
                 ram_threshold_pct,
@@ -1127,19 +1225,27 @@ def safetensors_weights_iterator(
     elif should_prefetch and not fits_in_ram:
         logger.warning_once(
             "safetensors_load_strategy='prefetch' was explicitly specified, but "
-            "checkpoint total size (%.2f GiB) exceeds %d%% of available RAM "
-            "(%.2f GiB). This may cause out-of-memory errors.",
+            "checkpoint size to prefetch (%.2f GiB) exceeds %d%% of available "
+            "RAM (%.2f GiB). This may cause out-of-memory errors.",
             total_bytes / 1024**3,
             ram_threshold_pct,
             avail_bytes / 1024**3,
         )
 
     if should_prefetch:
-        _prefetch_all_checkpoints(
-            sorted_files,
-            num_prefetch_threads=safetensors_prefetch_num_threads,
-            block_size=safetensors_prefetch_block_size,
-        )
+        if len(sorted_prefetch_files) < len(sorted_files):
+            logger.info_once(
+                "Skipped prefetching %d/%d safetensors shard(s) holding no weights "
+                "for the current PP stage.",
+                len(sorted_files) - len(sorted_prefetch_files),
+                len(sorted_files),
+            )
+        if sorted_prefetch_files:
+            _prefetch_all_checkpoints(
+                sorted_prefetch_files,
+                num_prefetch_threads=safetensors_prefetch_num_threads,
+                block_size=safetensors_prefetch_block_size,
+            )
 
     if shuffle_safetensors_files:
         sorted_files = _shuffle_files(sorted_files)

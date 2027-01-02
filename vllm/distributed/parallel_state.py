@@ -1544,6 +1544,7 @@ class GroupCoordinator:
 _WORLD: GroupCoordinator | None = None
 _INNER_DP_WORLD: GroupCoordinator | None = None
 _NODE_COUNT: int | None = None
+_RANK_TO_NODE: tuple[int, ...] | None = None
 
 
 def get_world_group() -> GroupCoordinator:
@@ -1622,6 +1623,7 @@ def _replace_active_groups(
     ep: GroupCoordinator | None,
     eplb: GroupCoordinator | None,
     node_count: int | None,
+    rank_to_node: tuple[int, ...] | None,
 ) -> tuple[GroupCoordinator | None, ...]:
     """Replace the active groups and return the groups they replaced.
 
@@ -1629,13 +1631,14 @@ def _replace_active_groups(
     collectively and in that order. Pass all-`None` to remove the active
     groups without replacement.
     """
-    global _WORLD, _DP, _EP, _EPLB, _NODE_COUNT
+    global _WORLD, _DP, _EP, _EPLB, _NODE_COUNT, _RANK_TO_NODE
     old_groups = _DP, _EP, _WORLD, _EPLB
     _WORLD = world
     _DP = dp
     _EP = ep
     _EPLB = eplb
     _NODE_COUNT = node_count
+    _RANK_TO_NODE = rank_to_node
     return old_groups
 
 
@@ -1751,6 +1754,8 @@ def get_dcp_world_size_and_rank(enabled: bool = True) -> tuple[int, int]:
 _PP: GroupCoordinator | None = None
 # This rank alone as a PP group, created when PP > 1 for `single_pp_stage()`.
 _PP_SINGLE_STAGE: GroupCoordinator | None = None
+# The original `_PP` while it's swapped out by `single_pp_stage()`.
+_PP_FULL: GroupCoordinator | None = None
 # The PP group's ranks on a separate communicator, created when PP > 1, so the
 # last rank's per-step broadcasts do not serialize with the inter-stage p2p ops.
 _PP_BROADCAST: GroupCoordinator | None = None
@@ -1774,25 +1779,32 @@ def single_pp_stage() -> Generator[None]:
     this rank. Speculative decoding runs the draft model whole on the last PP
     rank: built and run in this context, model code that reads its stage from
     the PP group, or communicates over it, behaves as at PP=1. Code in the
-    context that needs the target model's pipeline topology must not read it
-    from `get_pp_group()`. Without a PP group of more than one rank (PP=1, unit
-    tests), the context does nothing.
+    context that needs the target model's pipeline topology must read it from
+    `get_full_pp_group()` instead of `get_pp_group()`. Without a PP group of
+    more than one rank (PP=1, unit tests), the context does nothing.
     """
-    global _PP
+    global _PP, _PP_FULL
     if _PP_SINGLE_STAGE is None or _PP is _PP_SINGLE_STAGE:
         yield
         return
-    pp_group, _PP = _PP, _PP_SINGLE_STAGE
+    _PP_FULL, _PP = _PP, _PP_SINGLE_STAGE
     try:
         yield
     finally:
-        _PP = pp_group
+        _PP, _PP_FULL = _PP_FULL, None
 
 
 def in_single_pp_stage() -> bool:
     """Whether `single_pp_stage()` is active on a PP group of more than one
     rank, i.e. the other pipeline stages do not run the current model."""
     return _PP_SINGLE_STAGE is not None and _PP is _PP_SINGLE_STAGE
+
+
+def get_full_pp_group() -> GroupCoordinator:
+    """Return the full PP group, even inside `single_pp_stage()`."""
+    pp_group = _PP_FULL if in_single_pp_stage() else _PP
+    assert pp_group is not None, "pipeline model parallel group is not initialized"
+    return pp_group
 
 
 _DP: GroupCoordinator | None = None
@@ -1961,7 +1973,7 @@ def _init_elastic_ep_world(
 ) -> None:
     from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 
-    global _WORLD, _NODE_COUNT
+    global _WORLD, _NODE_COUNT, _RANK_TO_NODE
     assert _WORLD is None, "world group already initialized"
     parallel_config = config.parallel_config
     global_rank = parallel_config.data_parallel_rank * world_size + rank
@@ -1987,7 +1999,8 @@ def _init_elastic_ep_world(
     assert parallel_config.nnodes_within_dp == 1, (
         "Elastic EP is not supported with multi-node TP/PP"
     )
-    _NODE_COUNT = _node_count(world.tcp_store_group)
+    _RANK_TO_NODE = _pg_rank_to_node(world.tcp_store_group)
+    _NODE_COUNT = len(set(_RANK_TO_NODE))
     _WORLD = world
 
 
@@ -2161,7 +2174,7 @@ def init_distributed_environment(
         # setting, where we can use rank as local rank
         local_rank = envs.LOCAL_RANK if distributed_init_method == "env://" else rank
 
-    global _WORLD, _NODE_COUNT, _INNER_DP_WORLD
+    global _WORLD, _NODE_COUNT, _RANK_TO_NODE, _INNER_DP_WORLD
     if enable_elastic_ep:
         _init_elastic_ep_world(config, local_rank, backend, rank, world_size)
         return
@@ -2169,10 +2182,24 @@ def init_distributed_environment(
         ranks = list(range(torch.distributed.get_world_size()))
         _WORLD = init_world_group(ranks, local_rank, backend)
         if config is not None and config.parallel_config.nnodes > 1:
-            _NODE_COUNT = config.parallel_config.nnodes
+            # respect the configured node_rank first
+            gathered = [0] * len(ranks)
+            torch.distributed.all_gather_object(
+                gathered,
+                config.parallel_config.node_rank,
+                group=_WORLD.cpu_group,
+            )
+            if len(set(gathered)) == config.parallel_config.nnodes:
+                _RANK_TO_NODE = tuple(gathered)
+            else:
+                # fall back when node_rank is not set (e.g. external_launcher)
+                # or set incorrectly
+                _RANK_TO_NODE = _pg_rank_to_node(_WORLD.cpu_group)
         else:
-            _NODE_COUNT = _node_count(_WORLD.cpu_group)
+            _RANK_TO_NODE = _pg_rank_to_node(_WORLD.cpu_group)
+        _NODE_COUNT = len(set(_RANK_TO_NODE))
         logger.debug("Detected %d nodes in the distributed environment", _NODE_COUNT)
+        logger.debug("Rank-to-node mapping: %s", _RANK_TO_NODE)
     else:
         assert _WORLD.world_size == torch.distributed.get_world_size(), (
             "world group already initialized with a different world size"
@@ -2676,6 +2703,16 @@ def get_node_count() -> int:
     return _NODE_COUNT
 
 
+def get_rank_to_node() -> tuple[int, ...]:
+    """Return a tuple mapping each global rank to its node id.
+
+    The node ids use `--node-rank` if specified at startup;
+    otherwise they are 0-based ids generated by shared-memory probing.
+    """
+    assert _RANK_TO_NODE is not None, "distributed environment is not initialized"
+    return _RANK_TO_NODE
+
+
 def destroy_model_parallel():
     """Set the groups to none and destroy them."""
     global _TP, _ETP
@@ -2706,13 +2743,16 @@ def destroy_model_parallel():
         _PCP.destroy()
     _PCP = None
 
-    global _PP, _PP_SINGLE_STAGE, _PP_BROADCAST
-    if _PP:
+    global _PP, _PP_SINGLE_STAGE, _PP_FULL, _PP_BROADCAST
+    if _PP and _PP is not _PP_SINGLE_STAGE:
         _PP.destroy()
     _PP = None
     if _PP_SINGLE_STAGE:
         _PP_SINGLE_STAGE.destroy()
     _PP_SINGLE_STAGE = None
+    if _PP_FULL:
+        _PP_FULL.destroy()
+    _PP_FULL = None
     if _PP_BROADCAST:
         _PP_BROADCAST.destroy()
     _PP_BROADCAST = None
@@ -2737,11 +2777,12 @@ def destroy_model_parallel():
 
 
 def destroy_distributed_environment():
-    global _WORLD, _NODE_COUNT
+    global _WORLD, _NODE_COUNT, _RANK_TO_NODE
     if _WORLD:
         _WORLD.destroy()
     _WORLD = None
     _NODE_COUNT = None
+    _RANK_TO_NODE = None
     if torch.distributed.is_initialized():
         torch.distributed.destroy_process_group()
 
@@ -2934,6 +2975,42 @@ def is_local_first_rank() -> bool:
         return True
 
 
+def _pg_rank_to_node(pg: ProcessGroup | StatelessProcessGroup) -> tuple[int, ...]:
+    """Detect which node each process in the process group belongs to.
+
+    Returns:
+        tuple[int, ...]: 0-based node ids, ordered by rank in the process group.
+
+    """
+    if isinstance(pg, ProcessGroup):
+        world_size = torch.distributed.get_world_size(group=pg)
+    else:
+        world_size = pg.world_size
+
+    if world_size == 1:
+        return (0,)
+
+    # Build node assignment map
+    node_assignment = [-1] * world_size  # rank -> node_id
+    next_node_id = -1
+
+    for current_rank in range(world_size):
+        if node_assignment[current_rank] != -1:
+            continue  # Already assigned to a node
+
+        # Assign current rank to a new node
+        next_node_id += 1
+        node_assignment[current_rank] = next_node_id
+
+        # Find all ranks on the same node as current_rank
+        same_node_flags = in_the_same_node_as(pg, current_rank)
+        for other_rank, is_same_node in enumerate(same_node_flags):
+            if is_same_node and node_assignment[other_rank] == -1:
+                node_assignment[other_rank] = next_node_id
+
+    return tuple(node_assignment)
+
+
 def _node_count(pg: ProcessGroup | StatelessProcessGroup) -> int:
     """Returns the total number of nodes in the process group.
 
@@ -2944,30 +3021,4 @@ def _node_count(pg: ProcessGroup | StatelessProcessGroup) -> int:
         int: The total number of nodes
 
     """
-    if isinstance(pg, ProcessGroup):
-        world_size = torch.distributed.get_world_size(group=pg)
-    else:
-        world_size = pg.world_size
-
-    if world_size == 1:
-        return 1
-
-    # Build node assignment map
-    node_assignment = [0] * world_size  # rank -> node_id
-    next_node_id = 0
-
-    for current_rank in range(world_size):
-        if node_assignment[current_rank] != 0:
-            continue  # Already assigned to a node
-
-        # Assign current rank to a new node
-        next_node_id += 1
-        node_assignment[current_rank] = next_node_id
-
-        # Find all ranks on the same node as current_rank
-        same_node_flags = in_the_same_node_as(pg, current_rank)
-        for other_rank, is_same_node in enumerate(same_node_flags):
-            if is_same_node and node_assignment[other_rank] == 0:
-                node_assignment[other_rank] = next_node_id
-
-    return next_node_id
+    return len(set(_pg_rank_to_node(pg)))
