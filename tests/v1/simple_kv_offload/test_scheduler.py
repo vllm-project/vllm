@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from array import array
 from dataclasses import dataclass
@@ -185,9 +186,11 @@ def _make_scratch_kv_cache_config(
     return as_single_stage(kv_cache_config)
 
 
-def _make_vllm_config(block_size: int = BLOCK_SIZE) -> VllmConfig:
+def _make_vllm_config(
+    block_size: int = BLOCK_SIZE, model: str = "facebook/opt-125m"
+) -> VllmConfig:
     """Minimal VllmConfig for scheduler tests (no GPU)."""
-    model_config = ModelConfig(model="facebook/opt-125m", dtype="float16", seed=42)
+    model_config = ModelConfig(model=model, dtype="float16", seed=42)
     scheduler_config = SchedulerConfig(
         max_num_seqs=16,
         max_num_batched_tokens=64,
@@ -3505,8 +3508,8 @@ def test_finished_eager_store_caches_fa_partial_tail_for_hybrid_hit() -> None:
     )
     sched = fix.scheduler
     gpu_pool = fix.gpu_block_pool
-    assert sched.fa_block_size == scheduler_block_size
-    assert total_cached_tokens % sched.fa_block_size != 0
+    assert sched.group_block_sizes[0] == scheduler_block_size
+    assert total_cached_tokens % sched.group_block_sizes[0] != 0
 
     producer = _make_cp_request(num_blocks=5, virtual_block_size=hash_block_size)
     attention_blocks = gpu_pool.get_new_blocks(1)
@@ -3585,7 +3588,7 @@ def test_finished_eager_store_does_not_duplicate_completed_partial_tail() -> Non
     )
     sched = fix.scheduler
     gpu_pool = fix.gpu_block_pool
-    assert prompt_tokens % sched.fa_block_size != 0
+    assert prompt_tokens % sched.group_block_sizes[0] != 0
 
     producer = _make_cp_request(num_blocks=5, virtual_block_size=hash_block_size)
     attention_blocks = gpu_pool.get_new_blocks(1)
@@ -3610,7 +3613,7 @@ def test_finished_eager_store_does_not_duplicate_completed_partial_tail() -> Non
 
     # Decode carries the request past the physical attention block boundary, so
     # the positional scan now considers the same block the partial tail names.
-    producer.num_computed_tokens = sched.fa_block_size
+    producer.num_computed_tokens = sched.group_block_sizes[0]
     sched.request_finished_all_groups(producer, producer_blocks.get_block_ids())
     finish_meta = sched.build_connector_meta(make_scheduler_output({}))
 
@@ -3633,9 +3636,13 @@ def test_finished_eager_store_does_not_duplicate_completed_partial_tail() -> Non
         block_hasher=producer._block_hasher,
     )
     follow.append_output_token_ids(
-        list(range(1000, 1000 + sched.fa_block_size - len(follow.prompt_token_ids)))
+        list(
+            range(
+                1000, 1000 + sched.group_block_sizes[0] - len(follow.prompt_token_ids)
+            )
+        )
     )
-    follow.num_computed_tokens = sched.fa_block_size
+    follow.num_computed_tokens = sched.group_block_sizes[0]
     sched.update_state_after_alloc(follow, producer_blocks, num_external_tokens=0)
     step_meta = sched.build_connector_meta(
         make_scheduler_output(
@@ -4148,3 +4155,180 @@ def test_cpu_shared_prefix_hit_pins_junction() -> None:
 
     run_and_evict(fork_1)
     assert sched.get_num_new_matched_tokens(fork("fork-2", 2000), 0) == (48, True)
+
+
+# ---------------------------------------------------------------------------
+# Models without a full-attention group
+# ---------------------------------------------------------------------------
+def _make_no_fa_scheduler(
+    model: str,
+    *group_kinds: str,
+    num_gpu_blocks: int = 16,
+    lazy: bool = False,
+    attn_block_size: int = BLOCK_SIZE,
+) -> SchedulerFixture:
+    """Scheduler over groups of the given kinds ("swa", "mamba", "ring")."""
+    attn_spec = AttentionSpec(
+        block_size=attn_block_size,
+        num_kv_heads=NUM_KV_HEADS,
+        head_size=HEAD_SIZE,
+        dtype=DTYPE,
+    )
+    mamba_spec = MambaSpec(
+        block_size=BLOCK_SIZE, shapes=((1, 1),), dtypes=(torch.float32,)
+    )
+    groups, specs = [], []
+    for i, kind in enumerate(group_kinds):
+        if kind == "mamba":
+            spec = mamba_spec
+            group = make_kv_cache_group(
+                [f"l{i}"],
+                spec,
+                MambaManager,
+                MambaManager.config(enable_prefix_caching=True),
+            )
+        else:
+            spec = attn_spec
+            manager = SlidingWindowManager if kind == "swa" else CircularBufferManager
+            config = (
+                SlidingWindowManager.config(sliding_window=BLOCK_SIZE * 4)
+                if kind == "swa"
+                else None
+            )
+            group = make_kv_cache_group([f"l{i}"], spec, manager, config)
+        groups.append(group)
+        specs.append(spec)
+    tensors = [
+        KVCacheTensor(
+            size=spec.page_size_bytes * num_gpu_blocks,
+            layers=group.layer_names,
+            layer_stride=spec.page_size_bytes * num_gpu_blocks,
+            block_stride=spec.page_size_bytes,
+        )
+        for group, spec in zip(groups, specs)
+    ]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_gpu_blocks, kv_cache_tensors=tensors, kv_cache_groups=groups
+    )
+    vllm_config = _make_vllm_config(model=model)
+    sched = SimpleCPUOffloadScheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=as_single_stage(kv_cache_config),
+        cpu_capacity_bytes=max(spec.page_size_bytes for spec in specs) * 8 * len(specs),
+        scheduler_block_size=BLOCK_SIZE,
+        hash_block_size=BLOCK_SIZE,
+        lazy_offload=lazy,
+    )
+    gpu_manager = _make_gpu_kv_cache_manager(
+        kv_cache_config,
+        vllm_config=vllm_config,
+        scheduler_block_size=BLOCK_SIZE,
+        hash_block_size=BLOCK_SIZE,
+    )
+    sched.bind_kv_cache_manager(gpu_manager)
+    return SchedulerFixture(
+        scheduler=sched,
+        gpu_block_pool=gpu_manager.block_pool,
+        vllm_config=vllm_config,
+        kv_cache_config=kv_cache_config,
+        num_groups=len(groups),
+    )
+
+
+@pytest.fixture
+def local_model(tmp_path) -> str:
+    """Tiny local model config so the tests do not need the HF Hub."""
+    config = {
+        "architectures": ["OPTForCausalLM"],
+        "model_type": "opt",
+        "hidden_size": 32,
+        "ffn_dim": 64,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "vocab_size": 128,
+        "max_position_embeddings": 2048,
+        "word_embed_proj_dim": 32,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    return str(tmp_path)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("lazy", [False, True])
+def test_all_sliding_window_store_and_load_roundtrip(
+    local_model: str, lazy: bool
+) -> None:
+    """A model with only sliding-window layers (no full attention) works."""
+    fix = _make_no_fa_scheduler(local_model, "swa", lazy=lazy)
+    sched = fix.scheduler
+    assert tuple(sched.prefix_cacheable_group_ids) == (0,)
+    num_blocks = 2
+
+    req = make_request(num_blocks=num_blocks)
+    kv_blocks = _alloc_and_register(fix, req, num_blocks)
+    sched.update_state_after_alloc(req, kv_blocks, num_external_tokens=0)
+    sched_out = make_scheduler_output(
+        {req.request_id: num_blocks * BLOCK_SIZE},
+        new_reqs={req.request_id: kv_blocks.get_block_ids()},
+    )
+    meta = sched.build_connector_meta(sched_out)
+    if lazy:
+        # Lazy mode only offloads under GPU pressure; nothing to look up.
+        return
+    assert meta.store_event >= 0
+    assert len(meta.store_gpu_blocks) == num_blocks
+    simulate_store_completion(sched, meta.store_event)
+
+    req2 = Request(
+        request_id="req-swa-load",
+        prompt_token_ids=req.prompt_token_ids,
+        sampling_params=req.sampling_params,
+        pooling_params=None,
+        mm_features=None,
+        block_hasher=req._block_hasher,
+    )
+    hit_tokens, is_async = sched.get_num_new_matched_tokens(req2, num_computed_tokens=0)
+    assert hit_tokens == num_blocks * BLOCK_SIZE
+    assert is_async is True
+
+
+@pytest.mark.cpu_test
+def test_swa_mamba_hybrid_without_full_attention_offloads_swa_group(
+    local_model: str,
+) -> None:
+    fix = _make_no_fa_scheduler(local_model, "swa", "mamba")
+    sched = fix.scheduler
+    assert 0 in sched.prefix_cacheable_group_ids
+    assert all(
+        sched.block_size % sched.group_block_sizes[g] == 0
+        for g in sched.prefix_cacheable_group_ids
+    )
+    num_blocks = 2
+    req = make_request(num_blocks=num_blocks)
+    swa_blocks = _allocate_gpu_blocks(fix.gpu_block_pool, req, num_blocks, group_id=0)
+    mamba_blocks = fix.gpu_block_pool.get_new_blocks(num_blocks)
+    kv_blocks = KVCacheBlocks(blocks=(swa_blocks, mamba_blocks))
+    req.num_computed_tokens = num_blocks * BLOCK_SIZE
+    sched.update_state_after_alloc(req, kv_blocks, num_external_tokens=0)
+    sched_out = make_scheduler_output(
+        {req.request_id: num_blocks * BLOCK_SIZE},
+        new_reqs={req.request_id: kv_blocks.get_block_ids()},
+    )
+    meta = sched.build_connector_meta(sched_out)
+    assert meta.store_event >= 0
+    assert set(meta.store_gpu_blocks) == {b.block_id for b in swa_blocks}
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("kinds", [("ring",), ("ring", "ring")])
+def test_no_prefix_cacheable_group_raises_value_error(
+    local_model: str, kinds: tuple[str, ...]
+) -> None:
+    with pytest.raises(ValueError, match="prefix-cacheable KV cache group"):
+        _make_no_fa_scheduler(local_model, *kinds)
+
+
+@pytest.mark.cpu_test
+def test_indivisible_sliding_window_block_size_rejected(local_model: str) -> None:
+    with pytest.raises((AssertionError, ValueError)):
+        _make_no_fa_scheduler(local_model, "swa", attn_block_size=BLOCK_SIZE * 3 // 2)
