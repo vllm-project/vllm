@@ -2226,6 +2226,7 @@ MODELS_SUPPORT_VIT_CUDA_GRAPH = [
     "gemma4",
     "qwen2_vl",
     "qwen2_5_vl",
+    "qwen2_5_omni",
     "qwen3_vl",
     "qwen3_vl_moe",
     "kimi_vl",
