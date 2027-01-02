@@ -14,6 +14,13 @@ from tests.v1.kv_connector.unit.utils import (
     MockKVConnector,
     create_model_runner_output,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.metadata import (
+    MooncakeConnectorMetadata,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+    NixlConnectorMetadata,
+)
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
@@ -335,6 +342,68 @@ def test_remote_kv_hit_is_taken_in_whole_blocks():
     assert new_req.num_computed_tokens == hit - WINDOW
     swa_blocks = scheduler.kv_cache_manager.get_block_ids(request.request_id)[SWA]
     assert swa_blocks[new_req.replay_start // BLOCK_SIZE] != 0
+
+
+@pytest.mark.parametrize("connector", ["NixlConnector", "MooncakeConnector"])
+@pytest.mark.parametrize(
+    ("num_tokens", "remote_tokens", "swa_blocks"),
+    [
+        (17, 16, 1),
+        (33, 32, 2),
+        (97, 96, 2),
+        (100, 99, 3),  # Three external tokens already trigger the whole window.
+        (100, 96, 2),  # The prefiller stopped earlier than expected.
+    ],
+)
+def test_remote_prefill_loads_window_with_one_full_attention_block(
+    connector: str, num_tokens: int, remote_tokens: int, swa_blocks: int
+):
+    scheduler = _replay_scheduler(use_kv_connector=connector)
+    first, second = create_requests(
+        num_requests=2,
+        num_tokens=num_tokens,
+        same_prompt=True,
+        block_size=BLOCK_SIZE,
+    )
+    _prefill(scheduler, first)
+    second.kv_transfer_params = {
+        "do_remote_prefill": True,
+        "remote_engine_id": "peer",
+        "remote_request_id": "prefill",
+        "remote_host": "127.0.0.1",
+        "remote_port": 20000,
+        "remote_bootstrap_addr": "127.0.0.1:20000",
+        "transfer_id": "transfer",
+        "remote_block_ids": (
+            list(range(1, cdiv(remote_tokens, BLOCK_SIZE) + 1)),
+            list(range(10, 10 + swa_blocks)),
+        ),
+    }
+    if remote_tokens != num_tokens - 1:
+        second.kv_transfer_params["remote_num_tokens"] = remote_tokens
+    scheduler.add_request(second)
+    out = scheduler.schedule()
+    assert second.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    meta = out.kv_connector_metadata
+    if isinstance(meta, NixlConnectorMetadata):
+        blocks = meta.reqs_to_recv[second.request_id].local_block_ids
+    else:
+        assert isinstance(meta, MooncakeConnectorMetadata)
+        blocks = meta.reqs_to_recv["peer"][second.request_id].local_block_ids
+    assert len(blocks[FULL]) == 1
+    assert len(blocks[SWA]) == swa_blocks
+
+    scheduler.update_from_output(
+        out,
+        create_model_runner_output(
+            [first], finished_recving={second.request_id}, token_id=1000
+        ),
+    )
+    out = scheduler.schedule()
+    new_req = _new_req_data(out, second)
+    assert new_req.num_computed_tokens == remote_tokens
+    assert new_req.replay_start == 0
+    assert out.num_scheduled_tokens[second.request_id] == num_tokens - remote_tokens
 
 
 @pytest.mark.parametrize("is_async", [False, True])

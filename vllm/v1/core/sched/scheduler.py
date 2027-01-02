@@ -762,6 +762,25 @@ class Scheduler(SchedulerInterface):
         self, request: Request, max_cache_hit_length: int | None = None
     ) -> tuple[KVCacheBlocks, int, int, bool]:
         connector = self.connector
+        if (
+            self.prefix_replay_tokens
+            and connector is not None
+            and request.kv_transfer_params
+            and request.kv_transfer_params.get("do_remote_prefill")
+            and not request.skip_reading_external_kv
+        ):
+            # A nonempty P/D load carries the whole SWA window. Leave only
+            # the last remote token out of the local hit before block alignment.
+            backoff = max(1, self.vllm_config.num_reprefillable_tokens)
+            remote_tokens = request.num_prompt_tokens - backoff
+            if reported := request.kv_transfer_params.get("remote_num_tokens"):
+                remote_tokens = min(remote_tokens, reported)
+            if remote_tokens > 0:
+                max_cache_hit_length = min(
+                    request.get_max_cache_hit_length(max_cache_hit_length),
+                    remote_tokens - 1,
+                )
+
         if connector is not None and connector.supports_divergent_local_hybrid_hits:
             return self.kv_cache_manager.get_computed_blocks_for_connector(
                 request, max_cache_hit_length
