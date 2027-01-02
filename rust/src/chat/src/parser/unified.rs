@@ -73,6 +73,8 @@ pub(crate) fn register_builtin(registry: &mut UnifiedParserRegistry) {
         .auto_by_model_id("amazon-fmr/ergo", names::ERGO)
         .auto_by_model_id("gemma-4", names::GEMMA4)
         .auto_by_model_id("gemma4", names::GEMMA4)
+        // Nemotron 3.5 Bolt E2B and E4B are Gemma 4 models.
+        .auto_by_model_id("nemotron-3.5-bolt-e", names::GEMMA4)
         .auto_by_model_id("hy3", names::HY_V3)
         .auto_by_model_id("hy4", names::HY_V4)
         .auto_by_model_id("inkling", names::INKLING)
@@ -172,10 +174,12 @@ mod tests {
         let factory = builtin();
 
         assert!(factory.contains(names::GEMMA4));
-        assert_eq!(
-            factory.resolve_auto(None, "google/gemma-4-27b-it"),
-            Some(names::GEMMA4)
-        );
+        for model in [
+            "google/gemma-4-27b-it",
+            "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16",
+        ] {
+            assert_eq!(factory.resolve_auto(None, model), Some(names::GEMMA4));
+        }
         factory
             .create(
                 names::GEMMA4,
