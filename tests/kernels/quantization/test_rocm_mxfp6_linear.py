@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""gfx950 MXFP6 W6A16 linear (`RocmMxfp6LinearKernel`) against a
+"""gfx942 / gfx950 MXFP6 W6A16 linear (`RocmMxfp6LinearKernel`) against a
 reference that decodes the FP6 codes with a lookup table."""
 
 import json
@@ -12,16 +12,16 @@ import torch
 from vllm.platforms import current_platform
 
 
-def _on_gfx950() -> bool:
+def _on_gfx942_or_gfx950() -> bool:
     if not current_platform.is_rocm():
         return False
-    from vllm.platforms.rocm import on_gfx950
+    from vllm.platforms.rocm import on_gfx942, on_gfx950
 
-    return on_gfx950()
+    return on_gfx942() or on_gfx950()
 
 
 pytestmark = [
-    pytest.mark.skipif(not _on_gfx950(), reason="requires gfx950"),
+    pytest.mark.skipif(not _on_gfx942_or_gfx950(), reason="requires gfx942 or gfx950"),
     # Kernel-only tests: the per-test distributed/memory cleanup would
     # dominate their runtime.
     pytest.mark.skip_global_cleanup,
@@ -35,6 +35,9 @@ from vllm.model_executor.kernels.linear.mxfp6.rocm import (  # noqa: E402
     RocmMxfp6LinearKernel,
     _dequant,
     repack_mxfp6_weight,
+)
+from vllm.model_executor.layers.quantization.utils.mxfp6_utils import (  # noqa: E402
+    dequant_mxfp6,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (  # noqa: E402
     kMxfp6E2M3Static,
@@ -56,20 +59,27 @@ def _fp6_values(fmt: str) -> torch.Tensor:
     return torch.where(code >= 32, -mag, mag)
 
 
-def _random_mxfp6(
-    n: int, k: int, fmt: str
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Random codes packed four per three bytes (code j at bits 6j of the
-    little-endian 24-bit word), E8M0 scales, and the exact bf16 weight."""
-    codes = torch.randint(0, 64, (n, k // 4, 4), dtype=torch.int32, device="cuda")
+def _pack(codes: torch.Tensor) -> torch.Tensor:
+    """[n, k] FP6 codes -> [n, 3k/4] bytes, four codes per three bytes (code j
+    at bits 6j of the little-endian 24-bit word)."""
+    n, k = codes.shape
+    codes = codes.view(n, k // 4, 4)
     word = codes[..., 0] | codes[..., 1] << 6 | codes[..., 2] << 12
     word |= codes[..., 3] << 18
     packed = torch.stack([word & 0xFF, word >> 8 & 0xFF, word >> 16], dim=-1)
+    return packed.to(torch.uint8).reshape(n, k // 4 * 3)
+
+
+def _random_mxfp6(
+    n: int, k: int, fmt: str
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Random codes packed four per three bytes, E8M0 scales, and the exact
+    bf16 weight."""
+    codes = torch.randint(0, 64, (n, k), dtype=torch.int32, device="cuda")
     scale = torch.randint(118, 130, (n, k // 32), dtype=torch.uint8, device="cuda")
     values = _fp6_values(fmt).to("cuda")[codes.reshape(n, k // 32, 32).long()]
     ref = values * torch.exp2(scale.double() - 127)[..., None]
-    packed = packed.to(torch.uint8).reshape(n, k // 4 * 3)
-    return packed, scale, ref.reshape(n, k).to(torch.bfloat16)
+    return _pack(codes), scale, ref.reshape(n, k).to(torch.bfloat16)
 
 
 @pytest.mark.parametrize("fmt", ["e2m3", "e3m2"])
@@ -78,6 +88,18 @@ def test_dequant_bit_exact(fmt):
     weight, scale, ref = _random_mxfp6(1000, 1056, fmt)
     w, s = repack_mxfp6_weight(weight, scale)
     torch.testing.assert_close(_dequant(w, s, 1000, 1056, fmt), ref, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("fmt", ["e2m3", "e3m2"])
+def test_dequant_every_code_and_scale(fmt):
+    """Row s holds every FP6 code under E8M0 s, for every finite scale
+    (2^-127 to 2^127; 255 encodes NaN)."""
+    codes = torch.arange(64, dtype=torch.int32, device="cuda").repeat(255, 4)
+    scale = torch.arange(255, device="cuda").to(torch.uint8)[:, None].repeat(1, 8)
+    weight = _pack(codes)
+    w, s = repack_mxfp6_weight(weight, scale)
+    ref = dequant_mxfp6(weight, scale, torch.bfloat16, f"fp6_{fmt}")
+    torch.testing.assert_close(_dequant(w, s, 255, 256, fmt), ref, atol=0, rtol=0)
 
 
 # (m, n, k) covering each branch of `_default_mfma_cfg` with full and partial
@@ -100,6 +122,8 @@ CASES = [
     (16, 16448, 512),
     (32, 16448, 512),
     (64, 16448, 512),
+    (100, 16448, 512),
+    (128, 16448, 512),
     (256, 1000, 512),
     (257, 1000, 512),
 ]

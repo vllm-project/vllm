@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Gluon kernels for the gfx950 MXFP6 W6A16 linear in `rocm.py`.
+"""Gluon kernels for the gfx942 and gfx950 MXFP6 W6A16 linear in `rocm.py`.
 
 Kept in their own module, imported only when a kernel is launched, so that
 `rocm` (the kernel class and its tile configs) imports on platforms
 whose Triton has no Gluon AMD support (or where Triton is disabled).
 """
 
-from vllm.triton_utils import gl, gluon
+from vllm.triton_utils import gl, gluon, tl
 
 cdna4 = gl.amd.cdna4
 
@@ -32,6 +32,8 @@ def _cvt_bf16(w0, w1, w2, scale, FMT: gl.constexpr):
     """One block (three int64) -> 16 bf16 pairs times `scale`: output t,
     slot p is element 2t + p. Inputs are broadcast over a trailing dim of 2
     (pack=2)."""
+    if tl.target_info.is_hip_cdna3():
+        return _cvt_bf16_cdna3(w0, w1, w2, scale, FMT)
     if FMT == "e2m3":
         op: gl.constexpr = "v_cvt_scalef32_pk32_bf16_fp6"
     else:
@@ -52,6 +54,71 @@ def _cvt_bf16(w0, w1, w2, scale, FMT: gl.constexpr):
         is_pure=True,
         pack=2,
     )
+
+
+@gluon.jit
+def _bits(d, R: gl.constexpr):
+    """Bits R..R+31 of a block given as six uint32 (zeros below bit 0)."""
+    i: gl.constexpr = max(R, 0) // 32
+    sh: gl.constexpr = max(R, 0) % 32
+    if R < 0:
+        r = d[0] << -R
+    elif sh == 0:
+        r = d[i]
+    elif i == 5:
+        r = d[5] >> sh
+    else:
+        r = (d[i] >> sh) | (d[min(i + 1, 5)] << (32 - sh))
+    return r
+
+
+@gluon.jit
+def _cvt_bf16_cdna3(w0, w1, w2, scale, FMT: gl.constexpr):
+    """`_cvt_bf16` without the gfx950 pk32 conversion. With the two codes of
+    pair t at bits 10..15 of each half, an arithmetic shift and mask give an
+    fp16 pair (FP6 subnormals become fp16 subnormals), the fp16 multiply
+    rebiases it and v_fma_mix applies the fp32 scale into slot p (the -0.0
+    addend keeps -0). Truncating to bf16 is exact: at most 4 significant bits.
+    """
+    d = (
+        w0.to(gl.uint32), (w0 >> 32).to(gl.uint32),
+        w1.to(gl.uint32), (w1 >> 32).to(gl.uint32),
+        w2.to(gl.uint32), (w2 >> 32).to(gl.uint32),
+    )  # fmt: skip
+    # `_scale` gives E8M0 0 (2^-127, an fp32 denormal) as zero and 255 (NaN)
+    # as inf; fix both up as the gfx950 conversion does.
+    sb = scale.to(gl.uint32, bitcast=True)
+    sb = gl.where(sb == 0, 0x400000, gl.where(sb == 0x7F800000, 0x7FC00000, sb))
+    sc = sb.to(gl.float32, bitcast=True)
+    if FMT == "e2m3":
+        sh: gl.constexpr = "3"
+        mask: gl.constexpr = "0x8f808f80"
+        bias: gl.constexpr = 0x74007400  # fp16 2^14 pair
+    else:
+        sh: gl.constexpr = "2"
+        mask: gl.constexpr = "0x9f009f00"
+        bias: gl.constexpr = 0x6C006C00  # fp16 2^12 pair
+    layout: gl.constexpr = w0.type.layout
+    consts = [
+        gl.full(w0.shape, 0x80000000, gl.uint32, layout=layout),  # -0.0
+        gl.full(w0.shape, bias, gl.uint32, layout=layout),
+    ]
+    asm: gl.constexpr = (
+        "v_pk_ashrrev_i16 $1, " + sh + ", $2 op_sel_hi:[0,1]\n"
+        "v_and_b32 $1, " + mask + ", $1\nv_pk_mul_f16 $1, $1, $8\n"
+        "v_fma_mix_f32 $0, $1, $4, $6 op_sel_hi:[1,0,0]\n"
+        "v_fma_mix_f32 $1, $1, $4, $6 op_sel:[1,0,0] op_sel_hi:[1,0,0]"
+    )  # fmt: skip
+    out = ()
+    for t in gl.static_range(16):
+        # Code 2t at bits 10..15, code 2t + 1 at bits 26..31.
+        y = (_bits(d, 12 * t - 10) & 0xFFFF) | (_bits(d, 12 * t - 20) & 0xFFFF0000)
+        v = gl.inline_asm_elementwise(
+            asm, "=&v,=&v" + ",v" * 8, [y, sc] + consts, gl.float32, True, 2
+        )
+        v = (v.to(gl.uint32, bitcast=True) >> 16).to(gl.uint16)
+        out += (v.to(gl.bfloat16, bitcast=True),)
+    return out
 
 
 @gluon.jit
@@ -124,8 +191,13 @@ def _mxfp6_mfma_kernel(
 ):
     """KW x WN warps: KW split K (one 256-k step each, batched MFMA over KW,
     reduced at the end), WN split the BN columns and share the A tile."""
+    # CDNA3 bf16 MFMA is 16x16x16; k_width 16 keeps the operand k order.
+    CDNA3: gl.constexpr = tl.target_info.is_hip_cdna3()
     MF: gl.constexpr = gl.amd.AMDMFMALayout(
-        version=4, instr_shape=[16, 16, 32], transposed=True, warps_per_cta=[KW, 1, WN]
+        version=3 if CDNA3 else 4,
+        instr_shape=[16, 16, 16 if CDNA3 else 32],
+        transposed=True,
+        warps_per_cta=[KW, 1, WN],
     )
     LA: gl.constexpr = gl.DotOperandLayout(0, MF, k_width=16)
     LB: gl.constexpr = gl.DotOperandLayout(1, MF, k_width=16)
