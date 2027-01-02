@@ -252,7 +252,7 @@ class _WorkerRequestState:
     finished: bool = False
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, eq=False)
 class PendingAuxOutput:
     """Own one step's R3 snapshot until its asynchronous copy is consumed."""
 
@@ -819,11 +819,10 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         hashes = metadata.released_block_hashes or ()
         release_keys = routed_experts_keys(hashes, namespace)
         if metadata.generation > self._generation:
-            # A generation change follows a prefix-cache reset, which the
-            # scheduler only performs once all model output is consumed.
-            assert not self._pending_outputs, (
-                "auxiliary output generation changed with output in flight"
-            )
+            # A generation change follows a prefix-cache reset. Steps still in
+            # flight belong to requests the reset preempted, and the scheduler
+            # drops their output, so drop their rows too.
+            self._pending_outputs.clear()
             release_keys.extend(
                 key
                 for state in self._requests.values()
@@ -1056,11 +1055,6 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
             run.writes.extend(writes)
             objects.extend(run.take_ready(recyclable=recyclable))
         if metadata.generation > self._generation:
-            # A generation change follows a prefix-cache reset, which the
-            # scheduler only performs once all model output is consumed.
-            assert not self._pending_outputs, (
-                "auxiliary output generation changed with output in flight"
-            )
             self._runs.clear()
             self._generation = metadata.generation
         # Step outputs in flight keep the runs they cover; blocks still

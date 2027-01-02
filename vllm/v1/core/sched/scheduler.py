@@ -3940,6 +3940,11 @@ class Scheduler(SchedulerInterface):
             reset_successful = self.reset_connector_cache() and reset_successful
 
         if reset_successful and self.aux_output_connector is not None:
+            # The worker drops the rows of steps in flight, so requests preempted
+            # before this reset must drop that output too.
+            for request in self.requests.values():
+                if request.num_stale_output_tokens > 0:
+                    request.drop_stale_output = True
             self.aux_output_connector.reset(clear_dropped=self.connector is None)
 
         return reset_successful

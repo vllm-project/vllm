@@ -11,7 +11,9 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.core.utils import create_scheduler
 from tests.v1.kv_connector.unit.utils import as_single_stage
+from vllm import SamplingParams
 from vllm.config import KVTransferConfig
 from vllm.distributed.aux_output_connector import connector as connector_module
 from vllm.distributed.aux_output_connector import store as store_module
@@ -37,11 +39,15 @@ from vllm.distributed.aux_output_connector.store import (
 )
 from vllm.distributed.aux_output_connector.worker import (
     InlineAuxOutputWorkerConnector,
+    ObjectAuxOutputWorkerConnector,
     PendingAuxOutput,
 )
+from vllm.utils.hashing import sha256
 from vllm.utils.platform_utils import is_pin_memory_available
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.request import Request
 from vllm.v1.worker.gpu import async_utils
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
@@ -385,6 +391,70 @@ def test_finished_request_teardown_waits_for_pending_output(num_pending):
     assert isinstance(worker._store, BlockObjectStore)
     assert not worker._store._references
     worker.close()
+
+
+def test_prefix_cache_reset_drops_the_output_in_flight():
+    """A reset preempts the running requests, whose step may still be in flight."""
+    worker = _make_worker(1)
+    rows = np.arange(4 * 3 * 2, dtype=np.uint8).reshape(4, *_SHAPE)
+    worker._capturer = Mock()
+    worker._capturer.snapshot_routing_data.return_value = torch.from_numpy(rows)
+    request = _request_metadata("request", 0, 4, 0, [b"a" * 4])
+    worker.begin_step(_metadata(0, [request], {}).metadata)
+    stale = worker.prepare_output(
+        _input_batch(["request"], np.array([0]), np.array([0, 4]))
+    )
+    stale.enqueue_cpu_copy(np.array([1]), np.array([0]))
+
+    # The next generation's first step arrives before `stale` is consumed.
+    worker.begin_step(_metadata(1, [request], {}).metadata)
+    pending = worker.prepare_output(
+        _input_batch(["request"], np.array([0]), np.array([0, 4]))
+    )
+    pending.enqueue_cpu_copy(np.array([1]), np.array([0]))
+    assert worker.process_output(stale) == {}
+    np.testing.assert_array_equal(worker.process_output(pending)["request"].rows, rows)
+    worker.close()
+
+
+def test_object_worker_takes_a_reset_with_output_in_flight():
+    """An in-flight step holds its own runs, so a reset can drop the worker's."""
+    worker = object.__new__(ObjectAuxOutputWorkerConnector)
+    worker._generation = 0
+    worker._runs = {"request": Mock()}
+    worker._pending_outputs = [Mock()]
+
+    worker._apply_metadata(AuxOutputConnectorMetadata(1, {}, {}, ()))
+
+    assert not worker._runs
+    assert worker._generation == 1
+    assert len(worker._pending_outputs) == 1
+
+
+def test_prefix_cache_reset_drops_output_of_a_request_preempted_before_it():
+    """The worker drops every step in flight, so the scheduler must not wait for
+    rows of a request that was preempted just before the reset."""
+    init_none_hash(sha256)
+    scheduler = create_scheduler(async_scheduling=True)
+    scheduler.aux_output_connector = InlineAuxOutputSchedulerConnector(
+        scheduler.kv_cache_manager, 16
+    )
+    scheduler.add_request(
+        Request(
+            request_id="request",
+            prompt_token_ids=[1, 2, 3],
+            sampling_params=SamplingParams(max_tokens=8),
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(16, sha256),
+        )
+    )
+    scheduler.schedule()
+    request = scheduler.running.pop()
+    scheduler._preempt_request(request, 0.0)
+    assert request.num_stale_output_tokens and not request.drop_stale_output
+
+    assert scheduler.reset_prefix_cache()
+    assert request.drop_stale_output
 
 
 def test_pending_outputs_bounded_by_max_concurrent_batches():
