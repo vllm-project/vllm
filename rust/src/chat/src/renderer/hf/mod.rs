@@ -433,10 +433,11 @@ fn to_template_messages<'a>(
     template: &CompiledChatTemplate,
     multimodal: Option<&MultimodalRenderInfo>,
 ) -> Result<Vec<TemplateMessage<'a>>> {
+    let normalize_user_text_parts = template.normalize_user_text_parts(messages);
     messages
         .iter()
         .map(|message| {
-            let content_format = template.content_format_for(message);
+            let content_format = template.content_format_for(message, normalize_user_text_parts);
             to_template_message(
                 message,
                 tool_context,
@@ -1903,6 +1904,243 @@ mod tests {
         .unwrap();
 
         assert_eq!(rendered, "inner|outer");
+    }
+
+    #[test]
+    fn chat_template_preserves_user_content_shape_when_both_formats_render() {
+        let template = "{%- for m in messages %}{%- if m.content is string %}{{ m.content }}{%- else %}{%- for p in m.content %}[{{ p.text }}]{%- endfor %}{%- endif %}{%- endfor %}";
+        let text = sample_request(vec![ChatMessage::user("hello")]);
+        let parts = sample_request(vec![ChatMessage::user(vec![
+            ChatContentPart::text("hello"),
+            ChatContentPart::text("world"),
+        ])]);
+        for (format, expected_text, expected_parts) in [
+            (
+                ChatTemplateContentFormatOption::Auto,
+                "hello",
+                "[hello][world]",
+            ),
+            (
+                ChatTemplateContentFormatOption::String,
+                "hello",
+                "hello\nworld",
+            ),
+            (
+                ChatTemplateContentFormatOption::OpenAi,
+                "[hello]",
+                "[hello][world]",
+            ),
+        ] {
+            for (request, expected) in [(&text, expected_text), (&parts, expected_parts)] {
+                let rendered = render_mm(template, request, format).unwrap();
+                assert_eq!(rendered.prompt, Prompt::Text(expected.to_string()));
+            }
+        }
+    }
+
+    // Some templates find the last user query by inspecting its content shape.
+    // Keep the branch and the synthetic visible user/assistant content distinct.
+    const STRING_QUERY_TEMPLATE: &str = concat!(
+        "{% set ns = namespace(last=messages|length-1, found=false) %}",
+        "{% for m in messages|reverse %}",
+        "{% if not ns.found and m.role == 'user' and m.content is string %}",
+        "{% set ns.last=messages|length-loop.index %}{% set ns.found=true %}{% endif %}{% endfor %}",
+        "{% for m in messages %}",
+        "{% if m.role == 'assistant' %}",
+        "{% if loop.index0 > ns.last and m.reasoning_content and enable_thinking|default(true) %}",
+        "{{ m.reasoning_content }}|{% endif %}{{ m.content }}",
+        "{% elif m.content is string %}{{ m.content }}",
+        "{% else %}{% for p in m.content %}",
+        "{% if p.type == 'text' %}[{{ p.text }}]{% else %}<{{ p.type }}>{% endif %}",
+        "{% endfor %}{% endif %};{% endfor %}",
+    );
+
+    #[test]
+    fn chat_template_uses_consistent_user_strings_for_reasoning_boundary() {
+        let parts = |texts: &[&str]| {
+            ChatMessage::user(
+                texts.iter().map(|text| ChatContentPart::text(*text)).collect::<Vec<_>>(),
+            )
+        };
+        let assistant = || {
+            ChatMessage::assistant_blocks(vec![
+                AssistantContentBlock::Reasoning {
+                    text: "OLD".to_string(),
+                },
+                AssistantContentBlock::Text {
+                    text: "b".to_string(),
+                    phase: None,
+                },
+            ])
+        };
+        for (messages, expected) in [
+            (
+                vec![ChatMessage::user("a"), assistant(), parts(&["c"])],
+                "a;b;c;",
+            ),
+            (
+                vec![parts(&["a"]), assistant(), ChatMessage::user("c")],
+                "a;b;c;",
+            ),
+            (
+                vec![parts(&["a"]), assistant(), parts(&["c", "", "d"])],
+                "a;b;c\nd;",
+            ),
+            (
+                vec![ChatMessage::user("a"), assistant(), parts(&[])],
+                "a;b;;",
+            ),
+            (vec![parts(&["a", "", "b"]), assistant()], "a\nb;OLD|b;"),
+            (vec![ChatMessage::user("a"), assistant()], "a;OLD|b;"),
+        ] {
+            let request = sample_request(messages);
+            let rendered = render(Some(STRING_QUERY_TEMPLATE), &request).unwrap();
+            assert_eq!(rendered, expected);
+        }
+
+        let mut request = sample_request(vec![parts(&["a", "b"]), assistant()]);
+        request
+            .chat_options
+            .template_kwargs
+            .insert("enable_thinking".to_string(), Value::Bool(false));
+        assert_eq!(
+            render(Some(STRING_QUERY_TEMPLATE), &request).unwrap(),
+            "a\nb;b;"
+        );
+
+        let request = sample_request(vec![
+            ChatMessage::user("a"),
+            assistant(),
+            parts(&["c", "d"]),
+        ]);
+        let rendered = render_mm(
+            STRING_QUERY_TEMPLATE,
+            &request,
+            ChatTemplateContentFormatOption::String,
+        )
+        .unwrap();
+        assert_eq!(rendered.prompt, Prompt::Text("a;b;c\nd;".to_string()));
+        let request = sample_request(vec![ChatMessage::user("a"), parts(&["c", "d"])]);
+        let rendered = render_mm(
+            STRING_QUERY_TEMPLATE,
+            &request,
+            ChatTemplateContentFormatOption::OpenAi,
+        )
+        .unwrap();
+        assert_eq!(rendered.prompt, Prompt::Text("[a];[c][d];".to_string()));
+
+        let request = image_request();
+        let rendered = render_mm(
+            STRING_QUERY_TEMPLATE,
+            &request,
+            ChatTemplateContentFormatOption::Auto,
+        )
+        .unwrap();
+        assert_eq!(rendered.prompt, Prompt::Text("[a]<image>[b];".to_string()));
+    }
+
+    #[test]
+    fn string_query_template_preserves_structured_user_histories() {
+        let text = || ChatMessage::user(vec![ChatContentPart::text("a")]);
+        let assistant = || {
+            ChatMessage::assistant_blocks(vec![
+                AssistantContentBlock::Reasoning {
+                    text: "OLD".to_string(),
+                },
+                AssistantContentBlock::Text {
+                    text: "b".to_string(),
+                    phase: None,
+                },
+            ])
+        };
+        for (part, label) in [
+            (
+                ChatContentPart::image_url("data:image/png;base64,test"),
+                "image",
+            ),
+            (ChatContentPart::video_url("file://video.mp4"), "video"),
+            (ChatContentPart::audio_url("file://audio.wav"), "audio"),
+            (ChatContentPart::input_audio("test", None), "audio"),
+        ] {
+            let media = ChatMessage::user(vec![part, ChatContentPart::text("c")]);
+            for (messages, expected) in [
+                (
+                    vec![text(), assistant(), media.clone()],
+                    format!("[a];b;<{label}>[c];"),
+                ),
+                (
+                    vec![media.clone(), assistant(), text()],
+                    format!("<{label}>[c];b;[a];"),
+                ),
+                // Keep the already-existing scalar+media behavior unchanged.
+                (
+                    vec![ChatMessage::user("a"), assistant(), media],
+                    format!("a;OLD|b;<{label}>[c];"),
+                ),
+            ] {
+                let request = sample_request(messages);
+                let prompt = render_mm(
+                    STRING_QUERY_TEMPLATE,
+                    &request,
+                    ChatTemplateContentFormatOption::Auto,
+                )
+                .unwrap()
+                .prompt
+                .into_text()
+                .unwrap();
+                assert_eq!(prompt, expected);
+            }
+        }
+
+        let messages = vec![
+            text(),
+            assistant(),
+            ChatMessage::user(vec![ChatContentPart::tool_reference("lookup")]),
+        ];
+        let tool_context = ResolvedToolContext::new(
+            &messages,
+            vec![crate::renderer::test_utils::tool(
+                "lookup",
+                "lookup info",
+                json!({"type":"object"}),
+                false,
+            )],
+            None,
+            true,
+        )
+        .unwrap();
+        let request = ChatRequest {
+            messages,
+            tool_context,
+            ..ChatRequest::for_test()
+        };
+        let prompt = render(Some(STRING_QUERY_TEMPLATE), &request).unwrap();
+        assert!(prompt.starts_with("[a];b;["), "{prompt}");
+        assert!(prompt.contains("lookup"), "{prompt}");
+        assert!(!prompt.contains("OLD"), "{prompt}");
+    }
+
+    #[test]
+    fn qwen35_template_keeps_structured_text_at_reasoning_boundary() {
+        let request = sample_request(vec![
+            ChatMessage::user("a"),
+            ChatMessage::assistant_blocks(vec![
+                AssistantContentBlock::Reasoning {
+                    text: "OLD".to_string(),
+                },
+                AssistantContentBlock::Text {
+                    text: "b".to_string(),
+                    phase: None,
+                },
+            ]),
+            ChatMessage::user(vec![
+                ChatContentPart::text("last"),
+                ChatContentPart::text("query"),
+            ]),
+        ]);
+        let prompt = render(Some(QWEN3_5_0_8B_TEMPLATE), &request).unwrap();
+        assert!(prompt.contains("lastquery"), "{prompt}");
+        assert!(!prompt.contains("OLD"), "{prompt}");
     }
 
     #[test]

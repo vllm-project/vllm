@@ -109,6 +109,9 @@ pub(super) struct ContentCapabilities {
     string: bool,
     /// Text parts in a message of each role.
     typed_user: bool,
+    /// Mixed scalar and text-part user turns can move the template's last
+    /// query boundary backwards, retaining stale assistant reasoning.
+    user_strings_for_reasoning: bool,
     typed_system: bool,
     typed_developer: bool,
     typed_assistant: bool,
@@ -216,7 +219,7 @@ impl ContentCapabilities {
             })
         };
 
-        Self {
+        let mut capabilities = Self {
             string: passes(
                 &[probe_message(
                     "user",
@@ -228,6 +231,7 @@ impl ContentCapabilities {
                 &[probe_message("user", text_parts(&[PROBE_USER]))],
                 &[PROBE_USER],
             ),
+            user_strings_for_reasoning: false,
             typed_system: passes(
                 &[
                     probe_message("system", text_parts(&[PROBE_SYSTEM])),
@@ -254,21 +258,67 @@ impl ContentCapabilities {
             typed_image: renders_media(TemplateContentPart::Image),
             typed_video: renders_media(TemplateContentPart::Video),
             typed_audio: renders_media(TemplateContentPart::Audio),
+        };
+        // Only dual-format templates can mistake a structured latest user
+        // turn for part of the prior query. Compare the same visible history
+        // and change just that latest turn's shape.
+        if capabilities.string && capabilities.typed_user {
+            const PRIOR: &str = "PROBE_PRIOR_QUERY";
+            const LATEST: &str = "PROBE_LATEST_QUERY";
+            const STALE: &str = "PROBE_STALE_REASONING";
+            let assistant_content = if capabilities.typed_assistant {
+                text_parts(&[PROBE_ASSISTANT])
+            } else {
+                TemplateContent::String(PROBE_ASSISTANT.to_string())
+            };
+            let mut messages = [
+                probe_message("user", TemplateContent::String(PRIOR.to_string())),
+                TemplateMessage {
+                    reasoning: Some(STALE.to_string()),
+                    reasoning_content: Some(STALE.to_string()),
+                    ..probe_message("assistant", assistant_content)
+                },
+                probe_message("user", TemplateContent::String(LATEST.to_string())),
+            ];
+            let expected = &[PRIOR, PROBE_ASSISTANT, LATEST];
+            let scalar_omits_reasoning = render(&messages, tools)
+                .is_some_and(|prompt| renders_texts(&prompt, expected) && !prompt.contains(STALE));
+            messages[2].content = text_parts(&[LATEST]);
+            capabilities.user_strings_for_reasoning = scalar_omits_reasoning
+                && render(&messages, tools).is_some_and(|prompt| {
+                    renders_texts(&prompt, expected) && prompt.contains(STALE)
+                });
         }
+        capabilities
     }
 
     fn renders_any(&self) -> bool {
         self.string || self.typed_user || self.typed_image || self.typed_video || self.typed_audio
     }
 
-    /// Choose the content format for one message.
-    ///
-    /// Parts are used when the template renders the message as parts;
-    /// otherwise plain strings, unless the template renders only parts. The
-    /// choice does not depend on the other messages: one whose role takes only
-    /// strings must not flatten the media of another.
-    pub(super) fn content_format_for(&self, message: &ChatMessage) -> ChatTemplateContentFormat {
-        if self.renders_parts(message) {
+    /// Normalize text-part user turns only in an entirely textual user
+    /// history. A structured non-text turn cannot become a string without
+    /// changing its representation, so keep the existing formats throughout
+    /// those histories rather than moving the query boundary backwards.
+    pub(super) fn normalize_user_text_parts(&self, messages: &[ChatMessage]) -> bool {
+        self.user_strings_for_reasoning
+            && messages.iter().all(|message| match message {
+                ChatMessage::User {
+                    content: ChatContent::Parts(parts),
+                } => parts.iter().all(|part| matches!(part, ChatContentPart::Text { .. })),
+                _ => true,
+            })
+    }
+
+    /// Choose the content format for one message, preserving media and role
+    /// capabilities independently. Text-only user histories may use strings
+    /// when the probed reasoning boundary requires a consistent shape.
+    pub(super) fn content_format_for(
+        &self,
+        message: &ChatMessage,
+        normalize_user_text_parts: bool,
+    ) -> ChatTemplateContentFormat {
+        if self.renders_parts(message, normalize_user_text_parts) {
             ChatTemplateContentFormat::OpenAi
         } else if self.string || !self.typed_user {
             ChatTemplateContentFormat::String
@@ -277,13 +327,26 @@ impl ContentCapabilities {
         }
     }
 
-    fn renders_parts(&self, message: &ChatMessage) -> bool {
+    fn renders_parts(&self, message: &ChatMessage, normalize_user_text_parts: bool) -> bool {
         match message {
             // Media parts were probed in a user message, where a media-only
             // template may drop the text parts beside them.
             ChatMessage::User { content } => match self.renders_media(content) {
                 Some(renders_media) => renders_media,
-                None => self.typed_user,
+                None => {
+                    self.typed_user
+                        && (!self.string
+                            || match content {
+                                ChatContent::Text(_) => false,
+                                ChatContent::Parts(parts) => {
+                                    !normalize_user_text_parts
+                                        || !self.user_strings_for_reasoning
+                                        || parts.iter().any(|part| {
+                                            !matches!(part, ChatContentPart::Text { .. })
+                                        })
+                                }
+                            })
+                }
             },
             ChatMessage::System { content }
             | ChatMessage::ToolDeclaration {
@@ -540,6 +603,7 @@ mod tests {
         let ContentCapabilities {
             string,
             typed_user,
+            user_strings_for_reasoning: _,
             typed_system,
             typed_developer,
             typed_assistant,
@@ -594,10 +658,64 @@ mod tests {
     }
 
     #[test]
+    fn string_reasoning_boundary_only_normalizes_text_parts() {
+        let capabilities = ContentCapabilities {
+            string: true,
+            typed_user: true,
+            user_strings_for_reasoning: true,
+            typed_system: false,
+            typed_developer: false,
+            typed_assistant: false,
+            typed_tool: false,
+            typed_image: true,
+            typed_video: true,
+            typed_audio: true,
+        };
+        for content in [vec![ChatContentPart::text("text")], Vec::new()] {
+            assert_eq!(
+                capabilities.content_format_for(&ChatMessage::user(content), true),
+                ChatTemplateContentFormat::String
+            );
+        }
+        assert!(capabilities.normalize_user_text_parts(&[
+            ChatMessage::user("a"),
+            user_text_parts(),
+            ChatMessage::user(Vec::<ChatContentPart>::new()),
+        ]));
+        for part in [
+            image(),
+            ChatContentPart::video_url("https://example.com/a.mp4"),
+            audio(),
+            ChatContentPart::input_audio("test", None),
+            ChatContentPart::tool_reference("lookup"),
+        ] {
+            let structured = ChatMessage::user(vec![part]);
+            assert_eq!(
+                capabilities.content_format_for(&structured, true),
+                ChatTemplateContentFormat::OpenAi
+            );
+            for history in [
+                [user_text_parts(), structured.clone()],
+                [structured.clone(), user_text_parts()],
+            ] {
+                let normalize = capabilities.normalize_user_text_parts(&history);
+                assert!(!normalize);
+                for message in &history {
+                    assert_eq!(
+                        capabilities.content_format_for(message, normalize),
+                        ChatTemplateContentFormat::OpenAi
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn content_format_per_capabilities_and_request() {
         let none = ContentCapabilities {
             string: false,
             typed_user: false,
+            user_strings_for_reasoning: false,
             typed_system: false,
             typed_developer: false,
             typed_assistant: false,
@@ -612,6 +730,7 @@ mod tests {
                 ContentCapabilities {
                     string: true,
                     typed_user: true,
+                    user_strings_for_reasoning: false,
                     typed_system: true,
                     typed_developer: true,
                     typed_assistant: true,
@@ -709,7 +828,7 @@ mod tests {
             let formats = capabilities.iter().map(|(_, capabilities)| {
                 format!(
                     " {:11}",
-                    format_name(capabilities.content_format_for(message))
+                    format_name(capabilities.content_format_for(message, false))
                 )
             });
             format!("{name:18}{}", formats.collect::<String>())
@@ -721,7 +840,7 @@ mod tests {
             .join("\n");
         expect![[r#"
                                all         string      text_parts  user_parts  parts_only  audio_only  none
-            user               openai      string      openai      openai      openai      string      string
+            user               string      string      string      string      openai      string      string
             user_text_parts    openai      string      openai      openai      openai      string      string
             user_image         openai      string      string      openai      openai      string      string
             user_audio         openai      string      string      string      openai      openai      string
@@ -886,9 +1005,11 @@ mod tests {
             .iter()
             .map(|(name, template, messages)| {
                 let capabilities = probe(template);
+                assert!(!capabilities.user_strings_for_reasoning, "{name}");
+                let normalize = capabilities.normalize_user_text_parts(messages);
                 let formats: Vec<_> = messages
                     .iter()
-                    .map(|message| format_name(capabilities.content_format_for(message)))
+                    .map(|message| format_name(capabilities.content_format_for(message, normalize)))
                     .collect();
                 format!(
                     "{name:26} {:20} {}",
@@ -902,9 +1023,9 @@ mod tests {
             strings                    string               string=true  parts=[] media=[]
             strings_or_json            string               string=true  parts=[] media=[]
             parts_every_role           openai,openai        string=true  parts=[user,system,developer,assistant,tool] media=[image,video]
-            tool_content_printed       openai,string        string=true  parts=[user,system,developer,assistant] media=[]
+            tool_content_printed       string,string        string=true  parts=[user,system,developer,assistant] media=[]
             system_content_printed     string,openai        string=true  parts=[user] media=[image]
-            assistant_content_printed  openai,string,openai string=true  parts=[user] media=[image]
+            assistant_content_printed  openai,string,string string=true  parts=[user] media=[image]
             audio_skipped_image        openai               string=true  parts=[user,system,developer,assistant,tool] media=[image,video]
             audio_skipped_audio        string               string=true  parts=[user,system,developer,assistant,tool] media=[image,video]
             parts_only                 openai               string=false parts=[user,system,developer,assistant,tool] media=[image]

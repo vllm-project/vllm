@@ -231,10 +231,16 @@ enum ContentFormatSelection {
 }
 
 impl ContentFormatSelection {
-    fn content_format_for(&self, message: &ChatMessage) -> ChatTemplateContentFormat {
+    fn content_format_for(
+        &self,
+        message: &ChatMessage,
+        normalize_user_text_parts: bool,
+    ) -> ChatTemplateContentFormat {
         match self {
             Self::Configured(content_format) => *content_format,
-            Self::Auto(capabilities) => capabilities.content_format_for(message),
+            Self::Auto(capabilities) => {
+                capabilities.content_format_for(message, normalize_user_text_parts)
+            }
         }
     }
 }
@@ -274,7 +280,7 @@ impl CompiledChatTemplate {
         let none_effort_fallback = none_effort_fallback(
             &|ctx| render(&env, ctx),
             probe,
-            content_format.content_format_for(&ChatMessage::user("")),
+            content_format.content_format_for(&ChatMessage::user(""), false),
         );
         Ok(Self {
             env,
@@ -291,9 +297,23 @@ impl CompiledChatTemplate {
         render(&self.env, ctx)
     }
 
+    /// Whether Auto should normalize text-part user turns for this history.
+    pub fn normalize_user_text_parts(&self, messages: &[ChatMessage]) -> bool {
+        match &self.content_format {
+            ContentFormatSelection::Auto(capabilities) => {
+                capabilities.normalize_user_text_parts(messages)
+            }
+            ContentFormatSelection::Configured(_) => false,
+        }
+    }
+
     /// The content format to render `message` with.
-    pub fn content_format_for(&self, message: &ChatMessage) -> ChatTemplateContentFormat {
-        self.content_format.content_format_for(message)
+    pub fn content_format_for(
+        &self,
+        message: &ChatMessage,
+        normalize_user_text_parts: bool,
+    ) -> ChatTemplateContentFormat {
+        self.content_format.content_format_for(message, normalize_user_text_parts)
     }
 
     /// How developer messages reach this template.
@@ -335,7 +355,7 @@ mod tests {
     fn content_format_for_user_message(
         template: &CompiledChatTemplate,
     ) -> ChatTemplateContentFormat {
-        template.content_format_for(&ChatMessage::user("hello"))
+        template.content_format_for(&ChatMessage::user("hello"), false)
     }
 
     #[test]
