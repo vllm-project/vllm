@@ -2264,6 +2264,29 @@ class EngineArgs:
                 self.model_loader_extra_config = (
                     self.model_loader_extra_config.to_serializable()
                 )
+            elif isinstance(self.model_loader_extra_config, str):
+                extra_config = self.model_loader_extra_config.strip()
+                if not extra_config:
+                    self.model_loader_extra_config = {}
+                else:
+                    try:
+                        parsed = json.loads(extra_config)
+                    except json.JSONDecodeError as e:
+                        raise ValueError(
+                            f"Invalid JSON for model_loader_extra_config: {e}"
+                        ) from e
+                    if not isinstance(parsed, dict):
+                        raise ValueError(
+                            "model_loader_extra_config must be a JSON object "
+                            f"(dict), got {type(parsed).__name__}"
+                        )
+                    self.model_loader_extra_config = parsed
+            elif not isinstance(self.model_loader_extra_config, dict):
+                raise ValueError(
+                    "model_loader_extra_config must be a dict or JSON object "
+                    "string for load_format='tensorizer', "
+                    f"got {type(self.model_loader_extra_config).__name__}"
+                )
             self.model_loader_extra_config["tensorizer_config"] = {}
             self.model_loader_extra_config["tensorizer_config"]["tensorizer_dir"] = (
                 self.model
