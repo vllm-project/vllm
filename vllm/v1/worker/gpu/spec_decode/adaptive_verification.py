@@ -3,7 +3,8 @@
 """Adaptive verification for DSpark speculative decoding."""
 
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable, Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm.v1.worker.gpu.dp_utils import DPSyncState
     from vllm.v1.worker.gpu.input_batch import InputBatch
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm.v1.worker.gpu.spec_decode.draft_early_exit import DraftEarlyExit
     from vllm.v1.worker.gpu.states import RequestState
     from vllm.v1.worker.utils import AttentionGroup
@@ -48,6 +50,28 @@ def resolve_adaptive_cudagraph_mode(
     if mode == CUDAGraphMode.FULL_DECODE_ONLY or not piecewise_capture_available:
         return CUDAGraphMode.FULL_DECODE_ONLY
     return CUDAGraphMode.FULL_AND_PIECEWISE
+
+
+@contextmanager
+def fixed_draft_counts(model_runner: "GPUModelRunner") -> Generator[None]:
+    """Verify fixed draft counts: adaptive costs are calibrated during
+    capture, after the warmups."""
+    adaptive_verification = model_runner.adaptive_verification
+    model_runner.adaptive_verification = None
+    rejection_sampler = model_runner.rejection_sampler
+    adaptive_sampling = (
+        rejection_sampler is not None and rejection_sampler.enable_adaptive_verification
+    )
+    if adaptive_sampling:
+        assert rejection_sampler is not None
+        rejection_sampler.enable_adaptive_verification = False
+    try:
+        yield
+    finally:
+        model_runner.adaptive_verification = adaptive_verification
+        if adaptive_sampling:
+            assert rejection_sampler is not None
+            rejection_sampler.enable_adaptive_verification = True
 
 
 @triton.jit

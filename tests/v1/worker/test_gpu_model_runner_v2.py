@@ -342,6 +342,84 @@ def test_dummy_run_requests_fit_in_budget(
     assert scheduled == [expected]
 
 
+@pytest.mark.parametrize(
+    "max_num_tokens,max_num_reqs,decode_query_len,draft_slots,expected",
+    [
+        # One logits row per request without a speculator.
+        (2048, 256, 1, 0, (256, 1)),
+        # Verify steps: decode_query_len rows per request, up to the budget.
+        (2048, 256, 8, 0, (256, 8)),
+        (2048, 512, 8, 0, (256, 8)),
+        (64, 256, 4, 0, (16, 4)),
+        # Draft-model slots also take budget.
+        (2048, 512, 4, 1, (409, 4)),
+    ],
+)
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_dummy_sampler_run_profiles_verify_logits(
+    monkeypatch,
+    max_num_tokens,
+    max_num_reqs,
+    decode_query_len,
+    draft_slots,
+    expected,
+    adaptive,
+):
+    """With spec decoding, the profile must sample a verify step's
+    num_reqs * decode_query_len rows with fixed draft counts, as warmup_kernels
+    does after the KV cache is sized; one row per request under-reserves and
+    OOMs."""
+    monkeypatch.setattr(
+        model_runner_module, "maybe_reserve_topk_topp_workspace", Mock()
+    )
+    hidden_size = 16
+    sampled = []
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.max_num_tokens = max_num_tokens
+    runner.max_num_reqs = max_num_reqs
+    runner.decode_query_len = decode_query_len
+    runner.input_buffers = InputBuffers(
+        max_num_reqs=max_num_reqs,
+        max_num_tokens=max_num_tokens,
+        device=torch.device("cpu"),
+    )
+    runner.model_state = SimpleNamespace(dummy_sampler_run=lambda *args: False)
+    runner.vllm_config = None
+    runner.vocab_size = 32
+    adaptive_verification = object() if adaptive else None
+    runner.adaptive_verification = adaptive_verification
+    runner.sampler = Mock()
+    runner.rejection_sampler = None
+    if decode_query_len > 1:
+        runner.rejection_sampler = SimpleNamespace(
+            enable_adaptive_verification=adaptive
+        )
+        runner.speculative_config = SimpleNamespace(
+            max_num_new_slots_for_drafting=draft_slots
+        )
+
+    def sample(hidden_states, input_batch, grammar_output):
+        assert hidden_states.shape[0] == input_batch.cu_num_logits_np[-1]
+        assert input_batch.num_draft_tokens == input_batch.num_reqs * (
+            decode_query_len - 1
+        )
+        assert runner.adaptive_verification is None
+        if runner.rejection_sampler is not None:
+            assert not runner.rejection_sampler.enable_adaptive_verification
+        num_reqs = input_batch.num_reqs
+        sampled.append((num_reqs, hidden_states.shape[0] // num_reqs))
+
+    runner.sample = sample
+
+    num_reqs = min(max_num_reqs, max_num_tokens)
+    runner._dummy_sampler_run(torch.zeros(num_reqs, hidden_size))
+
+    assert sampled and set(sampled) == {expected}
+    assert runner.adaptive_verification is adaptive_verification
+    if runner.rejection_sampler is not None:
+        assert runner.rejection_sampler.enable_adaptive_verification is adaptive
+
+
 def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
     runner = GPUModelRunner.__new__(GPUModelRunner)
     runner.max_model_len = 262144
