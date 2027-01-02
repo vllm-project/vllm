@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from vllm.model_executor.kernels.attention.dsa.dcp_indexer_rocm import (
+    _pack_candidates_kernel,
     pack_dcp_candidates,
     select_dcp_candidates,
 )
@@ -127,3 +128,31 @@ def test_strided_candidates_mask_nonfinite_and_preserve_output_padding():
         atol=0,
     )
     assert bool((storage[:, 1::2] == 73).all())
+
+
+def test_pack_compiles_once_for_all_batch_shapes():
+    """Rows and logits width change every step; neither may trigger a compile."""
+
+    def compiled_variants() -> set:
+        return {
+            key
+            for caches in _pack_candidates_kernel.device_caches.values()
+            for key in caches[0]
+        }
+
+    def pack(rows: int, width: int) -> None:
+        pack_dcp_candidates(
+            torch.zeros(rows, width, device="cuda"),
+            torch.zeros(rows, 8, dtype=torch.int32, device="cuda"),
+            0,
+            4,
+            1,
+            torch.zeros(rows, dtype=torch.int32, device="cuda"),
+        )
+
+    pack(3, 19)
+    warmed = compiled_variants()
+    # Triton also specializes integers equal to 1 or divisible by 16.
+    for rows, width in ((1, 19), (16, 19), (3, 1), (3, 32), (5, 4099)):
+        pack(rows, width)
+    assert compiled_variants() == warmed

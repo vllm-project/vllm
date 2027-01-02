@@ -13,17 +13,17 @@ from vllm.v1.attention.backends.utils import (
 FP8_DTYPE = current_platform.fp8_dtype()
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows", "width", "logits_stride0"])
 def _pack_candidates_kernel(
     logits,
     indices,
     row_starts,
     output,
     rank,
-    rows: tl.constexpr,
+    rows,
     k: tl.constexpr,
-    width: tl.constexpr,
-    logits_stride0: tl.constexpr,
+    width,
+    logits_stride0,
     logits_stride1: tl.constexpr,
     indices_stride0: tl.constexpr,
     indices_stride1: tl.constexpr,
