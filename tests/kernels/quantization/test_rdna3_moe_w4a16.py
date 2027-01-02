@@ -25,10 +25,23 @@ from vllm.platforms import current_platform
 if not current_platform.is_rocm():
     pytest.skip("RDNA3 MoE W4A16 kernel is ROCm-only", allow_module_level=True)
 
+from tests.kernels.moe.utils import make_dummy_moe_config  # noqa: E402
 from vllm import _custom_ops as ops  # noqa: E402
 from vllm.model_executor.layers.fused_moe.activation import (  # noqa: E402
     MoEActivation,
     apply_moe_activation,
+)
+from vllm.model_executor.layers.fused_moe.all2all_utils import (  # noqa: E402
+    maybe_make_prepare_finalize,
+)
+from vllm.model_executor.layers.fused_moe.config import (  # noqa: E402
+    int4_w4a16_moe_quant_config,
+)
+from vllm.model_executor.layers.fused_moe.experts.rdna3_moe import (  # noqa: E402
+    Rdna3WNA16Experts,
+)
+from vllm.model_executor.layers.fused_moe.modular_kernel import (  # noqa: E402
+    FusedMoEKernel,
 )
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (  # noqa: E402
     moe_align_block_size,
@@ -493,3 +506,68 @@ def test_process_weights_from_compressed_tensors_layout(dtype):
             ref[m] += (w2_ref[e] @ a) * topk_w[m, k]
     rel_l2 = (torch.norm(out.float() - ref) / torch.norm(ref)).item()
     assert rel_l2 < (0.02 if dtype == torch.float16 else 0.05), rel_l2
+
+
+@gfx1100_only
+@pytest.mark.parametrize("M", [1, 64])
+def test_router_weight_on_input_applied_once(M, workspace_init):
+    """Llama 4 style top-1 routing with `apply_router_weight_on_input`: through
+    the modular kernel, the router weight must scale the input exactly once."""
+    E, K, N_inter, group_size = 16, 2048, 512, 32
+    dtype = torch.float16
+    torch.manual_seed(7)
+    w13 = _make_packed_weights(E, K, 2 * N_inter)
+    w13_s = _make_scales(E, K // group_size, 2 * N_inter, dtype)
+    w13_z = _make_qzeros(E, K // group_size, 2 * N_inter)
+    w2 = _make_packed_weights(E, N_inter, K)
+    w2_s = _make_scales(E, N_inter // group_size, K, dtype)
+    w2_z = _make_qzeros(E, N_inter // group_size, K)
+
+    moe_config = make_dummy_moe_config(
+        num_experts=E,
+        experts_per_token=1,
+        hidden_dim=K,
+        intermediate_size=N_inter,
+        in_dtype=dtype,
+    )
+    quant_config = int4_w4a16_moe_quant_config(
+        w1_scale=w13_s,
+        w2_scale=w2_s,
+        w1_zp=w13_z,
+        w2_zp=w2_z,
+        block_shape=[0, group_size],
+    )
+    kernel = FusedMoEKernel(
+        maybe_make_prepare_finalize(
+            moe=moe_config,
+            quant_config=quant_config,
+            allow_new_interface=True,
+            use_monolithic=False,
+        ),
+        Rdna3WNA16Experts(moe_config, quant_config),
+    )
+
+    x = torch.randn(M, K, dtype=dtype, device=device)
+    topk_ids = torch.randint(0, E, (M, 1), device=device, dtype=torch.int32)
+    topk_w = torch.full((M, 1), 0.5, device=device)
+    out = kernel.apply(
+        x,
+        w13,
+        w2,
+        topk_weights=topk_w,
+        topk_ids=topk_ids,
+        activation=MoEActivation.SILU,
+        global_num_experts=E,
+        expert_map=None,
+        apply_router_weight_on_input=True,
+    )
+
+    ref = torch.empty_like(out)
+    for m in range(M):
+        e = topk_ids[m, 0].item()
+        h = ops.gptq_gemm_rdna3(0.5 * x[m : m + 1], w13[e], w13_z[e], w13_s[e], False)
+        a = torch.empty(1, N_inter, dtype=dtype, device=device)
+        apply_moe_activation(MoEActivation.SILU, a, h)
+        ref[m] = ops.gptq_gemm_rdna3(a, w2[e], w2_z[e], w2_s[e], False)
+    rel_l2 = (torch.norm(out.float() - ref.float()) / torch.norm(ref.float())).item()
+    assert rel_l2 < 0.05, f"rel L2 = {rel_l2:.4f}"
