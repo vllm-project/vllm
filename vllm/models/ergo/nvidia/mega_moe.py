@@ -254,11 +254,7 @@ class ErgoMegaMoEExperts(DeepGemmMegaMoEExperts):
         shard_id, prefix = ("w1", "w13") if leaf == "up_proj" else ("w2", "w2")
         names = (f"{prefix}_weight", f"{prefix}_weight_scale")
         params = [getattr(self, n) for n in names]
-        local_logicals = {
-            p % self.num_logical_experts
-            for p in range(self.experts_start_idx, self.experts_end_idx)
-        }
-        for logical in sorted(local_logicals):
+        for logical in sorted(self._local_expert_slots()):
             weight = experts[logical].t().to(params[0].device, torch.bfloat16)
             for name, param, tensor in zip(
                 names, params, mxfp8_e4m3_quantize(weight.contiguous())

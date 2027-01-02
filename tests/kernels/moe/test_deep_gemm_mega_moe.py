@@ -12,6 +12,7 @@ import torch
 import torch.nn.functional as F
 
 from vllm.config.load import LoadConfig
+from vllm.distributed.eplb.eplb_state import compute_logical_maps
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_BF16,
     MEGA_MOE_FP8_BLOCK_SM90,
@@ -233,12 +234,17 @@ def _reference_mega_moe_layout(w13, s13, w2, s2):
 
 
 def _make_mega_moe_experts(
-    num_local_experts, num_logical_experts, weight_format=MEGA_MOE_MXFP4
+    num_local_experts,
+    num_logical_experts,
+    weight_format=MEGA_MOE_MXFP4,
+    *,
+    ep_size=1,
+    ep_rank=0,
 ):
     return _make_experts(
-        num_experts=num_local_experts,
+        num_experts=num_local_experts * ep_size,
         num_local_experts=num_local_experts,
-        experts_start_idx=0,
+        experts_start_idx=num_local_experts * ep_rank,
         top_k=1,
         hidden_size=256,
         intermediate_size=384,
@@ -399,6 +405,44 @@ def test_deep_gemm_mega_moe_reload_overwrites_kernel_layout_in_place(weight_form
 
 
 @requires_sm90_mega_moe_on_sm90
+@pytest.mark.parametrize("weight_format", [MEGA_MOE_MXFP4, MEGA_MOE_NVFP4])
+def test_mega_moe_reload_follows_eplb_placement(weight_format):
+    """A rank can gain, lose and replicate experts between two reloads."""
+    experts = _make_mega_moe_experts(4, 5, weight_format, ep_size=2, ep_rank=1)
+    reference = _make_mega_moe_experts(5, 5, weight_format)
+    load = torch.zeros(1, 8, dtype=torch.int32)
+    mapping, counts = compute_logical_maps(torch.tensor([[0, 1, 2, 3, 4, 0, 1, 2]]), 5)
+    experts.set_eplb_state(0, load, mapping, counts)
+    ptrs = [p.data_ptr() for p in experts.parameters()]
+    record_metadata_for_reloading(experts)
+    for seed, placement in enumerate(
+        ([0, 1, 3, 4, 2, 1, 2, 3], [0, 1, 2, 3, 4, 0, 3, 4])
+    ):
+        # EPLB updates the same tensors in place, including -1 padding.
+        new_map, new_counts = compute_logical_maps(torch.tensor([placement]), 5)
+        mapping.copy_(new_map)
+        counts.copy_(new_counts)
+        local = placement[4:]
+        _load_mega_moe_checkpoint_shuffled(reference, 5, seed)
+        _, shards = _mega_moe_checkpoint(experts, 5, seed)
+        initialize_layerwise_reload(experts)
+        for name, tensor, shard, logical in shards:
+            param = getattr(experts, name)
+            loaded = param.weight_loader(
+                param, tensor, name, shard, logical, return_success=True
+            )
+            assert loaded == (logical in local or name == "w2_input_scale")
+        finalize_layerwise_reload(experts, model_config=None)
+        assert [p.data_ptr() for p in experts.parameters()] == ptrs
+        for actual, expected in zip(
+            experts.get_expert_weights(), reference.get_expert_weights()
+        ):
+            assert torch.equal(actual, expected[local])
+        if weight_format.routed.has_global_scale:
+            assert torch.equal(experts.w2_input_scale, reference.w2_input_scale)
+
+
+@requires_sm90_mega_moe_on_sm90
 def test_deep_gemm_mega_moe_layerwise_reload():
     """Layerwise reload first loads each real shard into a meta parameter."""
     experts = _make_mega_moe_experts(2, 2)
@@ -478,6 +522,7 @@ def test_deep_gemm_mega_moe_load_plan_is_direct_and_matches_cold_start(
     start on the new checkpoint does, at the same addresses."""
     from vllm.distributed.weight_transfer.base import ParamMeta
     from vllm.model_executor.model_loader.reload import (
+        check_plannable,
         finish_reload,
         load_planned,
         plan_loads,
@@ -531,6 +576,11 @@ def test_deep_gemm_mega_moe_load_plan_is_direct_and_matches_cold_start(
     model.load_weights(weights[i] for i in order.tolist())
     finish_reload(model, model_config, device)
     assert_matches_cold_start(model, seed=2)
+
+    mapping, counts = compute_logical_maps(torch.tensor([[0, 1, 2, 0]]), 3)
+    model.experts.set_eplb_state(0, torch.zeros(1, 4), mapping, counts)
+    with pytest.raises(RuntimeError, match="EPLB"):
+        check_plannable(model)
 
 
 @requires_sm90_mega_moe_on_sm90
@@ -1247,7 +1297,7 @@ def test_prepare_megamoe_eplb_maps_and_records_under_graph_replay(
     """Fused EPLB staging maps each routed id to a replica of its logical expert
     and records unpadded load, and a replayed graph sees map and record-flag
     updates."""
-    from vllm.distributed.eplb.eplb_state import EplbLayerState, compute_logical_maps
+    from vllm.distributed.eplb.eplb_state import EplbLayerState
 
     device = torch.device("cuda")
     hidden_size, top_k = 256, 6
