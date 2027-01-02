@@ -278,6 +278,11 @@ def get_fi_ar_workspace(
     return workspace
 
 
+def fi_ar_workspaces_initialized() -> bool:
+    """Whether any row size already attempted workspace creation."""
+    return bool(_fi_ar_workspaces)
+
+
 _fi_ar_workspace_lock = threading.Lock()
 
 

@@ -27,6 +27,7 @@ from vllm.config import (
 from vllm.config.compilation import DynamicShapesType
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.import_utils import resolve_obj_by_qualname
 
@@ -571,6 +572,19 @@ def _support_torch_compile(
             cache_dir = os.path.join(cache_dir, f"rank_{rank}_{dp_rank}")
             aot_compilation_path = os.path.join(cache_dir, "model")
             if not envs.VLLM_DISABLE_COMPILE_CACHE:
+                # Workspace creation is collective across TP ranks. Initialize
+                # it before a cache hit can skip the fusion pass.
+                if (
+                    self.compilation_config.mode == CompilationMode.VLLM_COMPILE
+                    and self.compilation_config.backend != "eager"
+                    and self.compilation_config.pass_config.fuse_allreduce_rms
+                    and current_platform.is_cuda()
+                ):
+                    from vllm.compilation.passes.fusion.allreduce_rms_fusion import (
+                        init_fi_ar_fusion_workspace,
+                    )
+
+                    init_fi_ar_fusion_workspace(self.vllm_config)
                 loaded_fn = _try_load_aot_compiled_fn(self, aot_compilation_path)
                 if loaded_fn is not None:
                     self.aot_compiled_fn = loaded_fn

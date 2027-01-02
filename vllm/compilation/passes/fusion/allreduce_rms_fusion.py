@@ -152,6 +152,7 @@ def _select_flashinfer_allreduce_use_oneshot(
 if flashinfer_comm is not None:
     from vllm.distributed.device_communicators.flashinfer_all_reduce import (
         destroy_fi_ar_workspace,
+        fi_ar_workspaces_initialized,
         get_fi_ar_workspace,
     )
 
@@ -941,6 +942,33 @@ def _fused_ar_workspace_hidden_dim(config: VllmConfig) -> int:
     return hidden_dim
 
 
+def _fi_ar_fusion_workspace_kwargs(config: VllmConfig, max_size: int) -> dict[str, Any]:
+    hidden_dim = _fused_ar_workspace_hidden_dim(config)
+    dtype = config.model_config.dtype
+    assert isinstance(dtype, torch.dtype)
+    return dict(
+        world_size=get_tensor_model_parallel_world_size(),
+        rank=get_tensor_model_parallel_rank(),
+        max_token_num=min(
+            max_size // (hidden_dim * dtype.itemsize),
+            config.scheduler_config.max_num_batched_tokens,
+        ),
+        hidden_dim=hidden_dim,
+        dtype=dtype,
+        group=get_tp_group().cpu_group,
+    )
+
+
+def init_fi_ar_fusion_workspace(config: VllmConfig) -> None:
+    """Initialize the workspace for this compilation config on all TP ranks."""
+    if flashinfer_comm is None or config.model_config is None:
+        return
+    tp_size = get_tensor_model_parallel_world_size()
+    max_size = config.compilation_config.pass_config.flashinfer_max_size(tp_size)
+    if max_size is not None:
+        get_fi_ar_workspace(**_fi_ar_fusion_workspace_kwargs(config, max_size))
+
+
 class AllReduceFusionPass(VllmPatternMatcherPass):
     def __init__(self, config: VllmConfig) -> None:
         super().__init__(config)
@@ -957,11 +985,6 @@ class AllReduceFusionPass(VllmPatternMatcherPass):
                 "AllReduce fusion pass is disabled for missing model_config."
             )
             return
-        # Size the workspace for the widest model (the draft under speculative
-        # decoding may be wider than the target).
-        self.workspace_hidden_dim = _fused_ar_workspace_hidden_dim(config)
-        self.group = get_tp_group().cpu_group
-        rank = get_tensor_model_parallel_rank()
         if flashinfer_comm is None:
             logger.warning(
                 "Flashinfer is not installed or comm module not found, "
@@ -979,13 +1002,8 @@ class AllReduceFusionPass(VllmPatternMatcherPass):
                 self.tp_size,
             )
             return
-        element_size = torch.tensor([], dtype=self.model_dtype).element_size()
-        self.max_token_num = max_size // (self.workspace_hidden_dim * element_size)
-        # take the min to save workspace size and we'll never use more
-        # than max_num_batched_tokens anyways
-        self.max_token_num = min(
-            self.max_token_num, config.scheduler_config.max_num_batched_tokens
-        )
+        workspace_kwargs = _fi_ar_fusion_workspace_kwargs(config, max_size)
+        self.max_token_num = workspace_kwargs["max_token_num"]
         logger.debug_once(
             f"Flashinfer max size: {max_size // (1024 * 1024)} MB,"
             "Maximal number of tokens used by "
@@ -993,14 +1011,9 @@ class AllReduceFusionPass(VllmPatternMatcherPass):
             scope="global",
         )
 
-        workspace = get_fi_ar_workspace(
-            world_size=self.tp_size,
-            rank=rank,
-            max_token_num=self.max_token_num,
-            hidden_dim=self.workspace_hidden_dim,
-            dtype=self.model_dtype,
-            group=self.group,
-        )
+        # Only a pass that starts with an empty cache owns its cleanup.
+        self._owns_workspaces = not fi_ar_workspaces_initialized()
+        workspace = get_fi_ar_workspace(**workspace_kwargs)
         if workspace is None:
             logger.warning_once(
                 "Failed to initialize Flashinfer allreduce workspace. "
@@ -1091,7 +1104,9 @@ class AllReduceFusionPass(VllmPatternMatcherPass):
         logger.debug("Replaced %s patterns", self.matched_count)
 
     def __del__(self) -> None:
-        if getattr(self, "disabled", True):
+        if getattr(self, "disabled", True) or not getattr(
+            self, "_owns_workspaces", False
+        ):
             return
         with contextlib.suppress(Exception):
             destroy_fi_ar_workspace()
