@@ -19,6 +19,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     FullAttentionManager,
     MambaManager,
+    SingleTypeKVCacheManager,
     SlidingWindowManager,
     SparseSlidingWindowManager,
     create_single_type_manager,
@@ -156,6 +157,98 @@ class KVCacheCoordinator(ABC):
         self.group_block_sizes = tuple(
             manager.block_size for manager in self.single_type_managers
         )
+        self._twin_groups = self._build_twin_groups()
+
+    def _build_twin_groups(
+        self,
+    ) -> tuple[tuple[int, tuple[int, ...]], ...] | None:
+        """Group contiguous identical FullAttention/SlidingWindow managers.
+
+        Returns ``((rep_idx, (twin_idx, ...)), ...)`` in group order when at
+        least one class has twins and every class is contiguous; otherwise
+        ``None`` (zero runtime overhead).
+        """
+        managers = self.single_type_managers
+        if len(managers) < 2:
+            return None
+        classes: dict[object, list[int]] = {}
+        for i, m in enumerate(managers):
+            if type(m) in (FullAttentionManager, SlidingWindowManager):
+                key: object = (
+                    type(m),
+                    self.kv_cache_config.kv_cache_groups[i].manager_config,
+                    m.block_size,
+                    m.enable_caching,
+                    m.dcp_world_size,
+                    id(m.block_pool),
+                )
+            else:
+                key = (id(m),)
+            classes.setdefault(key, []).append(i)
+        if not any(len(idxs) > 1 for idxs in classes.values()):
+            return None
+        for idxs in classes.values():
+            if idxs != list(range(idxs[0], idxs[0] + len(idxs))):
+                return None
+        ordered = sorted(classes.values(), key=lambda idxs: idxs[0])
+        return tuple((idxs[0], tuple(idxs[1:])) for idxs in ordered)
+
+    def _get_num_blocks_to_allocate_for_manager(
+        self,
+        group_idx: int,
+        manager: SingleTypeKVCacheManager,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+        num_encoder_tokens: int,
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool,
+        prefill_end: int,
+        num_prompt_tokens: int | None,
+        reachable_boundaries: Sequence[int],
+    ) -> int:
+        if isinstance(manager, CrossAttentionManager):
+            # For cross-attention, we issue a single static allocation
+            # of blocks based on the number of encoder input tokens.
+            return manager.get_num_blocks_to_allocate(
+                request_id,
+                num_encoder_tokens,
+                [],
+                0,
+                0,
+                num_encoder_tokens,
+                apply_admission_cap=apply_admission_cap,
+            )
+        if isinstance(manager, MambaManager):
+            return manager.get_num_blocks_to_allocate(
+                request_id,
+                num_tokens,
+                new_computed_blocks[group_idx],
+                total_computed_tokens,
+                num_local_computed_tokens,
+                num_tokens_main_model,
+                apply_admission_cap=apply_admission_cap,
+                prefill_end=prefill_end,
+                num_prompt_tokens=num_prompt_tokens,
+                retention_interval=self.retention_interval,
+            )
+        return manager.get_num_blocks_to_allocate(
+            request_id,
+            num_tokens,
+            new_computed_blocks[group_idx],
+            total_computed_tokens,
+            num_local_computed_tokens,
+            num_tokens_main_model,
+            apply_admission_cap=apply_admission_cap,
+            prefill_end=prefill_end,
+            **(
+                {"reachable_boundaries": reachable_boundaries}
+                if isinstance(manager, SparseSlidingWindowManager)
+                else {}
+            ),
+        )
 
     def get_num_blocks_to_allocate(
         self,
@@ -202,50 +295,48 @@ class KVCacheCoordinator(ABC):
             The number of blocks to allocate.
 
         """
-        num_blocks_to_allocate = 0
-        for i, manager in enumerate(self.single_type_managers):
-            if isinstance(manager, CrossAttentionManager):
-                # For cross-attention, we issue a single static allocation
-                # of blocks based on the number of encoder input tokens.
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
-                    request_id,
-                    num_encoder_tokens,
-                    [],
-                    0,
-                    0,
-                    num_encoder_tokens,
-                    apply_admission_cap=apply_admission_cap,
-                )
-            elif isinstance(manager, MambaManager):
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+        if (
+            self._twin_groups is not None
+            and not any(new_computed_blocks)
+            and not apply_admission_cap
+        ):
+            return sum(
+                self._get_num_blocks_to_allocate_for_manager(
+                    rep_idx,
+                    self.single_type_managers[rep_idx],
                     request_id,
                     num_tokens,
-                    new_computed_blocks[i],
+                    new_computed_blocks,
+                    num_encoder_tokens,
                     total_computed_tokens,
                     num_local_computed_tokens,
                     num_tokens_main_model,
-                    apply_admission_cap=apply_admission_cap,
-                    prefill_end=prefill_end,
-                    num_prompt_tokens=num_prompt_tokens,
-                    retention_interval=self.retention_interval,
+                    apply_admission_cap,
+                    prefill_end,
+                    num_prompt_tokens,
+                    reachable_boundaries,
                 )
-            else:
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
-                    request_id,
-                    num_tokens,
-                    new_computed_blocks[i],
-                    total_computed_tokens,
-                    num_local_computed_tokens,
-                    num_tokens_main_model,
-                    apply_admission_cap=apply_admission_cap,
-                    prefill_end=prefill_end,
-                    **(
-                        {"reachable_boundaries": reachable_boundaries}
-                        if isinstance(manager, SparseSlidingWindowManager)
-                        else {}
-                    ),
-                )
-        return num_blocks_to_allocate
+                * (1 + len(twin_idxs))
+                for rep_idx, twin_idxs in self._twin_groups
+            )
+        return sum(
+            self._get_num_blocks_to_allocate_for_manager(
+                i,
+                manager,
+                request_id,
+                num_tokens,
+                new_computed_blocks,
+                num_encoder_tokens,
+                total_computed_tokens,
+                num_local_computed_tokens,
+                num_tokens_main_model,
+                apply_admission_cap,
+                prefill_end,
+                num_prompt_tokens,
+                reachable_boundaries,
+            )
+            for i, manager in enumerate(self.single_type_managers)
+        )
 
     def allocate_new_computed_blocks(
         self,
@@ -327,6 +418,33 @@ class KVCacheCoordinator(ABC):
             The new allocated blocks.
 
         """
+        if self._twin_groups is not None:
+            out: list[list[KVCacheBlock]] = [[] for _ in self.single_type_managers]
+            for rep_idx, twin_idxs in self._twin_groups:
+                rep = self.single_type_managers[rep_idx]
+                rep_blocks = rep.allocate_new_blocks(
+                    request_id,
+                    num_encoder_tokens
+                    if isinstance(rep, CrossAttentionManager)
+                    else num_tokens,
+                    num_tokens_main_model,
+                    **(
+                        {"reachable_boundaries": reachable_boundaries}
+                        if isinstance(rep, SparseSlidingWindowManager)
+                        else {}
+                    ),
+                )
+                out[rep_idx] = rep_blocks
+                if rep_blocks and twin_idxs:
+                    for twin_idx in twin_idxs:
+                        out[twin_idx] = self.single_type_managers[
+                            twin_idx
+                        ].allocate_new_blocks(
+                            request_id,
+                            num_tokens,
+                            num_tokens_main_model,
+                        )
+            return tuple(out)
         return tuple(
             manager.allocate_new_blocks(
                 request_id,
@@ -362,6 +480,26 @@ class KVCacheCoordinator(ABC):
             num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
         )
         num_cacheable_tokens = self.get_num_cacheable_tokens(num_computed_tokens)
+        if self._twin_groups is not None:
+            for rep_idx, twin_idxs in self._twin_groups:
+                rep = self.single_type_managers[rep_idx]
+                if not rep.enable_caching:
+                    continue
+                changed = rep.cache_blocks(
+                    request,
+                    num_cacheable_tokens,
+                    retention_interval=self.retention_interval,
+                    replay_boundaries=boundaries,
+                )
+                if twin_idxs and changed:
+                    for twin_idx in twin_idxs:
+                        self.single_type_managers[twin_idx].cache_blocks(
+                            request,
+                            num_cacheable_tokens,
+                            retention_interval=self.retention_interval,
+                            replay_boundaries=boundaries,
+                        )
+            return
         for manager in self.single_type_managers:
             if not manager.enable_caching:
                 continue
@@ -463,6 +601,20 @@ class KVCacheCoordinator(ABC):
                 manager types ignore it.
 
         """
+        if self._twin_groups is not None:
+            for rep_idx, twin_idxs in self._twin_groups:
+                rep = self.single_type_managers[rep_idx]
+                if type(rep) is FullAttentionManager:
+                    continue
+                removed = rep.remove_skipped_blocks(
+                    request_id, processed_computed_tokens, num_prompt_tokens
+                )
+                if twin_idxs and removed:
+                    for twin_idx in twin_idxs:
+                        self.single_type_managers[twin_idx].remove_skipped_blocks(
+                            request_id, processed_computed_tokens, num_prompt_tokens
+                        )
+            return
         for manager in self.single_type_managers:
             manager.remove_skipped_blocks(
                 request_id, processed_computed_tokens, num_prompt_tokens
