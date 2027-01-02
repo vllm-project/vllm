@@ -1113,6 +1113,60 @@ def test_concat_and_cache_mla(
 
 
 @pytest.mark.parametrize("device", CUDA_DEVICES)
+@torch.inference_mode()
+def test_concat_and_cache_mla_grouped_num_slots(device: str) -> None:
+    """Issue #70761: slots past the num_slots bound (whether still inside the
+    cache or past its end) must be skipped, not written."""
+    set_random_seed(0)
+    torch.set_default_device(device)
+    torch.accelerator.set_device_index(device)
+
+    num_layers = 2
+    num_tokens = 4
+    num_blocks = 8
+    block_size = 16
+    kv_lora_rank = 512
+    qk_rope_head_dim = 64
+    entry_size = kv_lora_rank + qk_rope_head_dim
+
+    kv_c = torch.randn(num_layers, num_tokens, kv_lora_rank, dtype=torch.bfloat16)
+    k_pe = torch.randn(num_layers, num_tokens, qk_rope_head_dim, dtype=torch.bfloat16)
+    kv_caches = torch.zeros(
+        num_layers, num_blocks, block_size, entry_size, dtype=torch.bfloat16
+    )
+
+    cache_ptrs = torch.tensor(
+        [kv_caches[layer_idx].data_ptr() for layer_idx in range(num_layers)],
+        dtype=torch.int64,
+    )
+    ref_cache = kv_caches[0]
+
+    for bad_slot in (10, num_blocks * block_size):
+        kv_caches.zero_()
+        # Slots 0..2 are inside the bound; the last token goes past it.
+        slot_mapping = torch.arange(num_tokens, dtype=torch.int64).repeat(num_layers, 1)
+        slot_mapping[:, -1] = bad_slot
+        ops.concat_and_cache_mla_grouped(
+            kv_c,
+            k_pe,
+            cache_ptrs,
+            slot_mapping,
+            ref_cache.size(1),
+            ref_cache.stride(0),
+            ref_cache.stride(1),
+            num_slots=num_tokens - 1,
+        )
+        expected = torch.zeros_like(kv_caches)
+        for layer_idx in range(num_layers):
+            for token in range(num_tokens - 1):
+                slot = slot_mapping[layer_idx, token].item()
+                expected[layer_idx, slot // block_size, slot % block_size] = torch.cat(
+                    (kv_c[layer_idx, token], k_pe[layer_idx, token])
+                )
+        torch.testing.assert_close(kv_caches, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("device", CUDA_DEVICES)
 @pytest.mark.parametrize("shared_slot_mapping", [False, True])
 @pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8", "fp8_e5m2"])
 @torch.inference_mode()
