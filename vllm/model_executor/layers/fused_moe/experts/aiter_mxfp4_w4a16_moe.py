@@ -715,7 +715,6 @@ class AiterW4A16Experts(mk.FusedMoEExpertsModular):
         # Round both GEMM inputs to MXFP8 values when the experts were trained
         # against MXFP8 activations.
         self.emulate_mxfp8_activations = moe_config.qat_activation_key == kMxfp8Dynamic
-        self._identity_expert_map: torch.Tensor | None = None
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
@@ -779,13 +778,11 @@ class AiterW4A16Experts(mk.FusedMoEExpertsModular):
     def _local_expert_map(
         self, expert_map: torch.Tensor | None, num_experts: int, device: torch.device
     ) -> torch.Tensor:
+        # Build a fresh map per call, because a post-load rerun replaces this
+        # experts object without recapturing CUDA graphs.
         if expert_map is not None:
             return expert_map
-        if self._identity_expert_map is None:
-            self._identity_expert_map = torch.arange(
-                num_experts, dtype=torch.int32, device=device
-            )
-        return self._identity_expert_map
+        return torch.arange(num_experts, dtype=torch.int32, device=device)
 
     def apply(
         self,

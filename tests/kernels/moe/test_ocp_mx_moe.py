@@ -4543,14 +4543,27 @@ def enable_rocm_aiter(monkeypatch: pytest.MonkeyPatch):
 )
 @pytest.mark.usefixtures("enable_rocm_aiter")
 @pytest.mark.parametrize(
-    ("activation", "moe_backend", "env", "enable_eplb", "selected"),
+    ("activation", "moe_backend", "env", "enable_eplb", "parallel", "selected"),
     [
-        ("relu2_no_mul", "auto", {}, False, True),
-        ("relu2_no_mul", "aiter", {}, False, True),
-        ("relu2_no_mul", "auto", {"VLLM_ROCM_USE_AITER_MOE": "0"}, False, False),
-        ("relu2_no_mul", "auto", {}, True, False),
-        ("silu", "auto", {}, False, False),
-        ("silu", "aiter", {}, False, False),
+        ("relu2_no_mul", "auto", {}, False, None, True),
+        ("relu2_no_mul", "aiter", {}, False, None, True),
+        ("relu2_no_mul", "auto", {"VLLM_ROCM_USE_AITER_MOE": "0"}, False, None, False),
+        ("relu2_no_mul", "auto", {}, True, None, False),
+        ("silu", "auto", {}, False, None, False),
+        ("silu", "aiter", {}, False, None, False),
+        (
+            "relu2_no_mul",
+            "auto",
+            {},
+            False,
+            {
+                "dp_size": 2,
+                "ep_size": 2,
+                "use_ep": True,
+                "all2all_backend": "deepep_high_throughput",
+            },
+            False,
+        ),
     ],
 )
 def test_aiter_w4a16_experts_selected_only_for_non_gated_relu2(
@@ -4558,6 +4571,7 @@ def test_aiter_w4a16_experts_selected_only_for_non_gated_relu2(
     moe_backend: str,
     env: dict[str, str],
     enable_eplb: bool,
+    parallel: dict | None,
     selected: bool,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -4585,6 +4599,9 @@ def test_aiter_w4a16_experts_selected_only_for_non_gated_relu2(
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     rocm_aiter_ops.refresh_env_variables()
+    moe_parallel_config = FusedMoEParallelConfig.make_no_parallel()
+    if parallel is not None:
+        moe_parallel_config = replace(moe_parallel_config, **parallel)
     moe_config = FusedMoEConfig(
         num_experts=32,
         experts_per_token=4,
@@ -4592,9 +4609,7 @@ def test_aiter_w4a16_experts_selected_only_for_non_gated_relu2(
         intermediate_size=256,
         num_local_experts=32,
         num_logical_experts=32,
-        moe_parallel_config=replace(
-            FusedMoEParallelConfig.make_no_parallel(), enable_eplb=enable_eplb
-        ),
+        moe_parallel_config=replace(moe_parallel_config, enable_eplb=enable_eplb),
         activation=MoEActivation(activation),
         in_dtype=torch.bfloat16,
         device="cuda:0",
@@ -4884,7 +4899,6 @@ def test_aiter_w4a16_experts_skip_padding_routes(expert_parallel: bool):
     )
     topk_ids = topk_ids.to(torch.int32)
     topk_ids[num_tokens:] = -1
-    topk_weights[num_tokens:] = 0
     moe_config = FusedMoEConfig(
         num_experts=num_experts,
         experts_per_token=topk,
@@ -5624,3 +5638,17 @@ def test_aiter_ep_local_routing_matches_global(module, routing: str) -> None:
         )
         torch.testing.assert_close(local_weight, torch.where(owned, global_weight, 0))
         torch.testing.assert_close(gate_valid.bool(), owned)
+
+
+def test_aiter_w4a16_local_expert_map_is_fresh_per_call():
+    from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_moe import (
+        AiterW4A16Experts,
+    )
+
+    experts = object.__new__(AiterW4A16Experts)
+    first = experts._local_expert_map(None, 8, torch.device("cpu"))
+    second = experts._local_expert_map(None, 8, torch.device("cpu"))
+    assert first is not second
+    assert first.data_ptr() != second.data_ptr()
+    assert not hasattr(experts, "_identity_expert_map")
+    torch.testing.assert_close(first, torch.arange(8, dtype=torch.int32))
