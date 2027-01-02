@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 import socket
 import threading
+from unittest.mock import MagicMock
 
+import psutil
 import pytest
 import zmq
 
@@ -46,6 +49,99 @@ def _call_with_timeout(func, timeout: float = 10.0):
     if "error" in result:
         raise result["error"]
     return result["value"]
+
+
+@pytest.mark.parametrize(
+    "family,source_ip,expected_ip",
+    [
+        (socket.AF_INET, "10.100.208.2", "10.100.208.2"),
+        (socket.AF_INET6, "fd00::2", "fd00::2"),
+        (socket.AF_INET, "127.0.0.1", "10.0.0.2"),
+        (socket.AF_INET, "127.0.1.1", "10.0.0.2"),
+        (socket.AF_INET6, "::1", "10.0.0.2"),
+    ],
+)
+def test_get_ip_uses_non_loopback_route(
+    monkeypatch: pytest.MonkeyPatch, family, source_ip, expected_ip
+):
+    monkeypatch.delenv("VLLM_HOST_IP", raising=False)
+    sock = MagicMock()
+    sock.__enter__.return_value = sock
+    sock.getsockname.side_effect = [(source_ip, 0), ("10.0.0.2", 0)]
+    monkeypatch.setattr(socket, "socket", lambda *args: sock)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(family, socket.SOCK_DGRAM, 0, "", (source_ip, 80))],
+    )
+    assert network_utils.get_ip("head-node") == expected_ip
+    monkeypatch.setenv("VLLM_HOST_IP", "10.1.2.3")
+    assert network_utils.get_ip("head-node") == "10.1.2.3"
+
+
+@pytest.mark.parametrize("first_error", [None, OSError("no IPv6 route")])
+def test_get_ip_tries_next_peer_before_default(monkeypatch, first_error):
+    monkeypatch.delenv("VLLM_HOST_IP", raising=False)
+    answers = [
+        (socket.AF_INET6, socket.SOCK_DGRAM, 0, "", ("::1", 80, 0, 0)),
+        (socket.AF_INET, socket.SOCK_DGRAM, 0, "", ("10.0.0.1", 80)),
+    ]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: answers)
+    sock = MagicMock()
+    sock.__enter__.return_value = sock
+    sources = {"::1": "::1", "10.0.0.1": "10.0.0.2", "8.8.8.8": "192.0.2.1"}
+
+    def connect(addr):
+        if addr[0] == "::1" and first_error is not None:
+            raise first_error
+        sock.getsockname.return_value = (sources[addr[0]], 0)
+
+    sock.connect.side_effect = connect
+    monkeypatch.setattr(socket, "socket", lambda *args: sock)
+
+    assert network_utils.get_ip("head-node") == "10.0.0.2"
+
+
+def test_get_ip_skips_scoped_ipv6_before_link_local_ipv4(monkeypatch):
+    monkeypatch.delenv("VLLM_HOST_IP", raising=False)
+    answers = [
+        (socket.AF_INET6, socket.SOCK_DGRAM, 0, "", ("::1", 80, 0, 0)),
+        (socket.AF_INET6, socket.SOCK_DGRAM, 0, "", ("fe80::1", 80, 0, 4)),
+        (socket.AF_INET, socket.SOCK_DGRAM, 0, "", ("169.254.2.1", 80)),
+    ]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: answers)
+    sources = [("::1", 0, 0, 0), ("fe80::2", 0, 0, 4), ("169.254.2.2", 0)]
+    sockets = []
+
+    def make_socket(family, kind):
+        index = len(sockets)
+        assert (family, kind) == answers[index][:2]
+        sock = MagicMock()
+        sock.__enter__.return_value = sock
+        sock.getsockname.return_value = sources[index]
+        sockets.append(sock)
+        return sock
+
+    monkeypatch.setattr(socket, "socket", make_socket)
+    assert network_utils.get_ip("head-node") == "169.254.2.2"
+    assert len(sockets) == len(answers)
+    for sock, answer in zip(sockets, answers):
+        sock.connect.assert_called_once_with(answer[-1])
+
+
+def test_set_gloo_interface_for_preserves_overrides(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("VLLM_HOST_IP", "127.0.0.1")
+    monkeypatch.setenv("GLOO_SOCKET_IFNAME", "")
+    loopback = next(
+        name
+        for name, addrs in psutil.net_if_addrs().items()
+        if any(addr.address == "127.0.0.1" for addr in addrs)
+    )
+    network_utils.set_gloo_interface_for("127.0.0.1")
+    assert os.environ["GLOO_SOCKET_IFNAME"] == loopback
+    monkeypatch.setenv("GLOO_SOCKET_IFNAME", "eth9")
+    network_utils.set_gloo_interface_for("127.0.0.1")
+    assert os.environ["GLOO_SOCKET_IFNAME"] == "eth9"
 
 
 def test_get_open_port(monkeypatch: pytest.MonkeyPatch):
