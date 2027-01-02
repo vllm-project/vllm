@@ -3,15 +3,16 @@
 """Unit tests for vLLM-native Mistral 5 config, pattern, and weight mapping."""
 
 import copy
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import torch
-from transformers import LlamaConfig
 
 from tests.config_utils import create_test_vllm_config
-from vllm.config import SpeculativeConfig, set_current_vllm_config
+from vllm.config import ModelConfig, SpeculativeConfig, set_current_vllm_config
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization import get_quantization_config
 from vllm.models.mistral.common.layer_pattern import (
@@ -1075,23 +1076,23 @@ def test_mistral5_mtp_propagates_target_max_model_len(monkeypatch: pytest.Monkey
     assert draft_model_config.max_model_len == 128_000
 
 
-def test_mistral5_mtp_top_tokens_match_full_argmax(dist_init):
+def test_mistral5_mtp_top_tokens_match_full_argmax(dist_init, tmp_path: Path):
     """`use_local_argmax_reduction` drafts the same tokens as the full logits."""
     from vllm.models.mistral.mistral5.nvidia.mtp import Mistral5MTP
 
-    hf_config = LlamaConfig(
-        architectures=["LlamaForCausalLM"],
-        vocab_size=1000,
-        hidden_size=64,
-        num_attention_heads=4,
-        num_hidden_layers=0,  # the output layer is not part of them
-        softmax_tanh_gating=30.0,
+    params = _mistral5_flash_params(with_vision=False)
+    # The output layer does not need the decoder layers.
+    mtp = {"n_layers": 0, "depth": 1}
+    params.update(dim=64, vocab_size=1000, dtype="bfloat16", mtp=mtp)
+    (tmp_path / "params.json").write_text(json.dumps(params))
+    model_config = ModelConfig(
+        str(tmp_path), config_format="mistral", skip_tokenizer_init=True
     )
-    vllm_config = create_test_vllm_config(hf_config)
+    vllm_config = create_test_vllm_config(model_config=model_config)
     vllm_config.speculative_config = SpeculativeConfig(
-        model=vllm_config.model_config.model,
+        method="mtp",
         num_speculative_tokens=1,
-        target_model_config=vllm_config.model_config,
+        target_model_config=model_config,
         target_parallel_config=vllm_config.parallel_config,
     )
     with set_current_vllm_config(vllm_config):
@@ -1099,7 +1100,7 @@ def test_mistral5_mtp_top_tokens_match_full_argmax(dist_init):
 
     generator = torch.Generator().manual_seed(0)
     torch.nn.init.normal_(draft_model.lm_head.weight, generator=generator)
-    hidden_states = torch.randn(32, hf_config.hidden_size, generator=generator)
+    hidden_states = torch.randn(32, 64, generator=generator).bfloat16()
     logits = draft_model.compute_logits(hidden_states)
     assert torch.equal(draft_model.get_top_tokens(hidden_states), logits.argmax(-1))
 
