@@ -133,6 +133,9 @@ lookup.
   prompt, including cached audio. The estimate accounts for padding and
   truncation settings. By default, Qwen2-Audio pads the batch to the configured
   maximum length, while Qwen3-ASR pads each clip independently.
+- Cosmos4 counts the waveforms and Mel features of all audio clips in the
+  prompt, including cached clips, plus the temporary buffers needed to
+  process the longest clip.
 - Nano Nemotron VL estimates host-side image preprocessing. The CPU resize
   path accounts for resized tiles, resize temporaries, and concatenation. It
   includes the largest full-resolution float32 source buffer when CPU
@@ -148,7 +151,7 @@ lookup.
   the concatenated output while the individual tensors are live. In the Python
   frontend, both processors accept up to 32 videos per prompt by default.
   The Qwen3-VL default also applies to processors that
-  inherit from it: Qwen3.5, Qwen3-VL-MoE, Cosmos3, Cosmos3-Edge,
+  inherit from it: Qwen3.5, Qwen3-VL-MoE, Cosmos3, Cosmos3-Edge, Cosmos4,
   InternS1-Pro, InternS2-Preview, InternS2-Mobius, LFM3-VL, LFM3-Omni,
   ColQwen3, ColQwen3.5, Alpamayo2-Super, and D3. Configure the count with
   `--limit-mm-per-prompt.video`. Frame, size, and embedding options alone do

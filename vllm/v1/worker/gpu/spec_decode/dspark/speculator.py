@@ -258,6 +258,12 @@ class DSparkSpeculator(DFlashSpeculator):
             return self.model.markov_step(prev, draft_hidden, state)
         return self.model.markov_embed(prev), None
 
+    def _markov_bias(
+        self, embed: torch.Tensor, draft_hidden: torch.Tensor, step: int
+    ) -> torch.Tensor | None:
+        """Bias for this position, independent of the confidence head's input."""
+        return self.model.markov_bias(embed)
+
     def _model_sample_sequential(
         self, num_reqs: int, head_hidden: torch.Tensor
     ) -> bool:
@@ -345,11 +351,13 @@ class DSparkSpeculator(DFlashSpeculator):
             markov_embed, state = self._markov_step(prev, hidden_by_step[:, i], state)
             if self.use_confidence_head:
                 markov_embeds.append(markov_embed)
-            bias = self.model.markov_bias(markov_embed)
+            bias = self._markov_bias(markov_embed, hidden_by_step[:, i], i)
             logits_i = base_logits[:, i]
             # The kernel rounds the sum to the logits dtype, as `logits + bias`
             # does only when the dtypes match.
-            if not self._fuse_markov_bias or bias.dtype != logits_i.dtype:
+            if bias is not None and (
+                not self._fuse_markov_bias or bias.dtype != logits_i.dtype
+            ):
                 logits_i = logits_i + bias
                 if hasattr(self.model, "apply_output_logit_transform"):
                     logits_i = self.model.apply_output_logit_transform(logits_i)

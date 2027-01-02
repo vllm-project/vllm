@@ -540,7 +540,8 @@ def _resolve_checkpoint_config_class(
 ) -> type[DraftModelSpeculatorConfig]:
     """The built-in config for the draft checkpoint: detected if no method is
     configured, else the configured one, checked against the speculator the
-    draft model declares (if any).
+    draft model declares (if any). A compatible checkpoint subclass can
+    specialize a built-in method's defaults before option validation.
     """
     declared_cls = _get_draft_declared_config_class(spec_config)
     if spec_config.method is not None:
@@ -556,6 +557,15 @@ def _resolve_checkpoint_config_class(
                 f"matching method or a matching draft checkpoint. Use "
                 f"method={declared!r} if that is what you intended."
             )
+        # Match get_speculator_config_class during setup too. Otherwise
+        # specifying the built-in method bypasses the checkpoint's width
+        # resolver, even when its configuration is used for serving.
+        if (
+            spec_config.custom_method is None
+            and declared_cls is not None
+            and issubclass(declared_cls, configured_cls)
+        ):
+            return declared_cls
         return configured_cls
     if spec_config.custom_method is not None:
         # Not based on a built-in speculator, so there's nothing to check.

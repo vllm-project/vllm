@@ -26,6 +26,7 @@ steps:
     - vllm/v1/
     - tests/config_utils.py
     - tests/v1/spec_decode
+    - tests/models/cosmos4_utils.py
   working_dir: "/vllm-workspace/"
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -690,6 +691,10 @@ steps:
     - vllm/config/speculative.py
     - vllm/v1/worker/gpu/spec_decode/
     - vllm/model_executor/models/qwen3_dspark.py
+    - vllm/model_executor/models/qwen3_dspark_conv.py
+    - vllm/model_executor/models/cosmos4.py
+    - vllm/model_executor/models/cosmos4_vlm.py
+    - tests/models/cosmos4_utils.py
     - vllm/model_executor/models/gemma4_dspark.py
     - tests/v1/e2e/spec_decode/
   working_dir: "/vllm-workspace/"
@@ -715,6 +720,10 @@ steps:
       - vllm/model_executor/models/qwen3.py
       - vllm/model_executor/models/qwen3_dflash.py
       - vllm/model_executor/models/qwen3_dspark.py
+      - vllm/model_executor/models/qwen3_dspark_conv.py
+      - vllm/model_executor/models/cosmos4.py
+      - vllm/model_executor/models/cosmos4_vlm.py
+      - tests/models/cosmos4_utils.py
       - vllm/model_executor/models/gemma4.py
       - vllm/model_executor/models/gemma4_mm.py
       - vllm/model_executor/models/gemma4_unified.py

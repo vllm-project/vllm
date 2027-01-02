@@ -567,6 +567,20 @@ See [this page](../features/multimodal_inputs.md) on how to pass multi-modal inp
 !!! note
     vLLM currently supports adding LoRA adapters to the language backbone for most multimodal models. Additionally, vLLM now experimentally supports adding LoRA to the tower and connector modules for some multimodal models. See [this page](../features/lora.md).
 
+!!! note "Cosmos4 media processing"
+    Cosmos4 supports tensor and expert parallelism. Pipeline parallelism
+    and video pruning (EVS and VidCom2) are unsupported.
+    Cosmos4 processes each audio clip independently so cached clips keep
+    the same features and token counts across requests.
+
+    Cosmos4 sizes each image and video independently using the checkpoint's
+    processor settings. Requests with multiple items can use more context
+    than with the previous shared budget. Use `mm_processor_kwargs` to override
+    sizing or sampling. For checkpoint frame sampling, load the full clip with
+    `--media-io-kwargs '{"video":{"num_frames":-1,"fps":-1}}'`.
+    For one complete clip of preselected frames, set `do_sample_frames=False`
+    and a positive `fps` to set its timeline. Multiple clips keep their own rates.
+
 ### Generative Models
 
 See [this page](generative_models.md) for more information on how to use generative models.

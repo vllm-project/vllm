@@ -1729,22 +1729,15 @@ class Qwen3LLMForCausalLM(Qwen3ForCausalLM):
         )
 
 
-@MULTIMODAL_REGISTRY.register_processor(
-    Qwen3VLMultiModalProcessor,
-    info=Qwen3VLProcessingInfo,
-    dummy_inputs=Qwen3VLDummyInputsBuilder,
-)
-class Qwen3VLForConditionalGeneration(
+class Qwen3VLBase(
     nn.Module,
     SupportsMultiModal,
     Qwen2VLEncoderCudaGraphMixin,
     DeepStackEmbeddingMixin,
     SupportsLoRA,
-    SupportsPP,
     SupportsMRoPE,
     SupportsEagle,
     SupportsEagle3,
-    SupportsMultiModalPruning,
 ):
     packed_modules_mapping: dict[str, list[str]] = {
         "qkv_proj": [
@@ -1762,8 +1755,6 @@ class Qwen3VLForConditionalGeneration(
     supports_encoder_tp_data = True
     supports_tower_connector_lora = True
     supports_mm_device_do_normalize = True
-
-    supported_video_pruning_methods = ("evs", "vidcom2")
 
     # To ensure correct weight loading and mapping.
     hf_to_vllm_mapper = WeightsMapper(
@@ -1839,8 +1830,7 @@ class Qwen3VLForConditionalGeneration(
             return marker_embed_tokens(input_ids)
         return self.get_language_model().embed_input_ids(input_ids)
 
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model"):
-        super().__init__()
+    def _init_vision(self, vllm_config: VllmConfig, prefix: str) -> None:
         config: Qwen3VLConfig = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         multimodal_config = vllm_config.model_config.get_multimodal_config()
@@ -1861,8 +1851,8 @@ class Qwen3VLForConditionalGeneration(
                 prefix=maybe_prefix(prefix, "visual"),
             )
 
-        self.use_deepstack = hasattr(
-            config.vision_config, "deepstack_visual_indexes"
+        self.use_deepstack = bool(
+            getattr(config.vision_config, "deepstack_visual_indexes", None)
         ) and not isinstance(self.visual, StageMissingLayer)
         self.deepstack_num_level = (
             len(config.vision_config.deepstack_visual_indexes)
@@ -1884,6 +1874,8 @@ class Qwen3VLForConditionalGeneration(
             # Zero means there is no active deepstack payload to consume.
             self.deepstack_input_embeds_num_tokens = 0
 
+    def _init_qwen3_llm(self, vllm_config: VllmConfig, prefix: str) -> None:
+        config = self.config
         with self._mark_language_model(vllm_config):
             self.language_model = Qwen3LLMForCausalLM(
                 vllm_config=vllm_config.with_hf_config(
@@ -1893,20 +1885,6 @@ class Qwen3VLForConditionalGeneration(
                 prefix=maybe_prefix(prefix, "language_model"),
             )
         self._init_marker_embed_tokens(vllm_config, prefix)
-
-        if not get_pp_group().is_first_rank and hasattr(
-            config.vision_config, "deepstack_visual_indexes"
-        ):
-            assert self.language_model.model.start_layer >= len(
-                config.vision_config.deepstack_visual_indexes
-            ), (
-                "start_layer should be greater than or equal to "
-                "len(deepstack_visual_indexes)"
-            )
-
-        self.make_empty_intermediate_tensors = (
-            self.language_model.make_empty_intermediate_tensors
-        )
 
     def _get_deepstack_input_embeds(
         self,
@@ -2512,7 +2490,7 @@ class Qwen3VLForConditionalGeneration(
             llm_grid_h,
             llm_grid_w,
             actual_num_tokens,
-        ) in Qwen3VLForConditionalGeneration._iter_mm_grid_hw(
+        ) in Qwen3VLBase._iter_mm_grid_hw(
             input_tokens,
             mm_features,
             video_token_id=config.video_token_id,
@@ -2731,7 +2709,7 @@ class Qwen3VLForConditionalGeneration(
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         """Run forward pass for Qwen3VL.
 
         Args:
@@ -2807,6 +2785,37 @@ class Qwen3VLForConditionalGeneration(
         vision_config = hf_config.vision_config
         merge_size = vision_config.spatial_merge_size
         return num_mm_embeds * merge_size**2, num_mm_embeds
+
+
+@MULTIMODAL_REGISTRY.register_processor(
+    Qwen3VLMultiModalProcessor,
+    info=Qwen3VLProcessingInfo,
+    dummy_inputs=Qwen3VLDummyInputsBuilder,
+)
+class Qwen3VLForConditionalGeneration(
+    Qwen3VLBase, SupportsPP, SupportsMultiModalPruning
+):
+    supported_video_pruning_methods = ("evs", "vidcom2")
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model"):
+        super().__init__()
+        self._init_vision(vllm_config, prefix)
+        self._init_qwen3_llm(vllm_config, prefix)
+
+        config = self.config
+        if not get_pp_group().is_first_rank and hasattr(
+            config.vision_config, "deepstack_visual_indexes"
+        ):
+            assert self.language_model.model.start_layer >= len(
+                config.vision_config.deepstack_visual_indexes
+            ), (
+                "start_layer should be greater than or equal to "
+                "len(deepstack_visual_indexes)"
+            )
+
+        self.make_empty_intermediate_tensors = (
+            self.language_model.make_empty_intermediate_tensors
+        )
 
 
 @lru_cache

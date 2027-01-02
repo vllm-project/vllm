@@ -25,6 +25,10 @@ llm = LLM(model="ibm-granite/granite-3.1-8b-instruct", tensor_parallel_size=2)
 
     You can convert the model checkpoint to a sharded checkpoint using [examples/features/sharded_state/load_sharded_state_offline.py](../../examples/features/sharded_state/load_sharded_state_offline.py). The conversion process might take some time, but later you can load the sharded checkpoint much faster. The model loading time should remain constant regardless of the size of tensor parallelism.
 
+Cosmos4 shards the LM head across tensor parallel ranks and gathers logits in vocabulary order.
+Cosmos4 produces FP32 logits by default while keeping the head weights in the model dtype.
+For BF16 models, use `--hf-overrides '{"head_dtype":"model"}'` to produce BF16 logits and halve the size of the logits all-gather.
+
 ## Quantization
 
 Quantized models take less memory at the cost of lower precision.

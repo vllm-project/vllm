@@ -199,6 +199,7 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
     get_max_chunk_logits,
 )
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+from vllm.v1.worker.gpu.spec_decode.tp_sync import SpecDecodeTPSync
 from vllm.v1.worker.gpu.spec_decode.utils import (
     DraftTokensHandler,
     get_drafter_hidden_states,
@@ -341,6 +342,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.use_aux_hidden_state_outputs = (
                 self.speculative_config.uses_aux_hidden_states
             )
+        self.spec_tp_sync = SpecDecodeTPSync.maybe_create(self.speculator)
         # The speculator's draft early exit state, if it stops drafting early.
         self.draft_early_exit: DraftEarlyExit | None = getattr(
             self.speculator, "early_exit", None
@@ -2491,6 +2493,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
+        if self.spec_tp_sync is not None:
+            self.spec_tp_sync.broadcast_sample(sampler_output)
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -2630,6 +2634,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
             if num_spec_tokens < self.num_speculative_steps:
                 draft_tokens[:, num_spec_tokens:] = -1
+            if self.spec_tp_sync is not None:
+                self.spec_tp_sync.broadcast_drafts(
+                    draft_tokens, adaptive=self.adaptive_verification is not None
+                )
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
             if self.draft_early_exit is not None:
                 self.draft_early_exit.record_num_drafted(

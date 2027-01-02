@@ -16,6 +16,7 @@ vLLM supports a variety of methods of speculative decoding. Model-based methods 
 - [Single- and Double-Forward Drafting](single_forward.md)
 - [Hierarchical LM Head (Experimental)](hierarchical_lm_head.md)
 - [Draft Model](draft_model.md)
+- [Cosmos4 DSpec](cosmos4.md)
 - [N-Gram](n_gram.md)
 - [Suffix Decoding](suffix.md)
 - [Hidden State Extraction](extract_hidden_states.md)
