@@ -517,7 +517,8 @@ class _SharedPoolWorkerHandle(_MoriWorkerHandle):
     def _release_client(self) -> None:
         for storage_ptr in self._registered_storages:
             try:
-                self.client.deregister_memory(storage_ptr)
+                # The client is set to None only after this list is cleared.
+                self.client.deregister_memory(storage_ptr)  # ty: ignore[missing-union-attribute]
             except Exception as exc:
                 logger.warning(
                     "UMBP %s deregister_memory(0x%x) failed: %s",
