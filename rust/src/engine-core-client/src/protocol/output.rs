@@ -198,6 +198,16 @@ impl RequestError {
     /// `VLLMValidationError` for it.
     pub const VALIDATION_ERROR: &str = "validation_error";
 
+    /// The error for a request cut off because the server is shutting down.
+    /// Matches Python's `ENGINE_SHUTTING_DOWN_ERROR` in `vllm/v1/engine/core.py`.
+    pub fn engine_shutting_down() -> Self {
+        Self {
+            code: "engine_shutting_down".to_string(),
+            message: "Server is shutting down. Please retry on another instance.".to_string(),
+            retryable: true,
+        }
+    }
+
     /// Whether the request itself is invalid, so frontends report a client
     /// error.
     pub fn is_validation_error(&self) -> bool {

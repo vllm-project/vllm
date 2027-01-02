@@ -12,6 +12,7 @@ use futures::stream::BoxStream;
 use tokio::sync::watch;
 use tracing::Span;
 use vllm_engine_core_client::protocol::multimodal::MmFeatures;
+use vllm_engine_core_client::protocol::output::RequestError;
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
 use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreOutputStream};
@@ -152,6 +153,13 @@ pub trait Llm: Any + Send + Sync {
     /// An empty slice aborts every in-flight request. Returns the number of
     /// engine requests aborted, where each of a request's `n` samples is one.
     async fn abort(&self, external_ids: &[String]) -> Result<usize>;
+
+    /// Abort every in-flight request because the server is shutting down.
+    /// Implementations that can do so end the requests with a retryable error,
+    /// so that clients retry on another instance. The default is a plain abort.
+    async fn abort_for_shutdown(&self) -> Result<usize> {
+        self.abort(&[]).await
+    }
 
     /// Shut down and stop background tasks.
     async fn shutdown(self: Box<Self>) -> Result<()>;
@@ -522,6 +530,18 @@ impl EngineCoreLlm {
         Ok(self.client.abort(&internal_ids).await?)
     }
 
+    /// Abort every in-flight request with the retryable "shutting down" error,
+    /// the one the Python engine uses at its shutdown deadline. Returns the
+    /// number of engine requests aborted.
+    pub async fn abort_for_shutdown(&self) -> Result<usize> {
+        let internal_ids = self.inflight.all_internal_ids();
+        if internal_ids.is_empty() {
+            return Ok(0);
+        }
+        let error = RequestError::engine_shutting_down();
+        Ok(self.client.abort_with_error(&internal_ids, &error).await?)
+    }
+
     /// Shut down the underlying engine-core client and its background tasks.
     pub async fn shutdown(self) -> Result<()> {
         self.client.shutdown().await?;
@@ -562,6 +582,10 @@ impl Llm for EngineCoreLlm {
 
     async fn abort(&self, external_ids: &[String]) -> Result<usize> {
         EngineCoreLlm::abort(self, external_ids).await
+    }
+
+    async fn abort_for_shutdown(&self) -> Result<usize> {
+        EngineCoreLlm::abort_for_shutdown(self).await
     }
 
     async fn shutdown(self: Box<Self>) -> Result<()> {

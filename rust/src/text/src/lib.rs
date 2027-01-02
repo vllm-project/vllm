@@ -387,6 +387,14 @@ impl TextLlm {
         Ok(self.llm.abort(external_ids).await?)
     }
 
+    /// Abort every in-flight request because the server is shutting down. See
+    /// [`Llm::abort_for_shutdown`]. Returns the number of engine requests
+    /// aborted.
+    pub async fn abort_for_shutdown(&self) -> Result<usize> {
+        self.beam_searches.abort(&[]);
+        Ok(self.llm.abort_for_shutdown().await?)
+    }
+
     /// Shut down the underlying LLM client and its background tasks.
     pub async fn shutdown(self) -> Result<()> {
         self.llm.shutdown().await?;

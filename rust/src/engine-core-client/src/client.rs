@@ -24,6 +24,7 @@ use crate::prompt_block_hasher::PromptBlockHasher;
 use crate::protocol::dtype::ModelDtype;
 use crate::protocol::handshake::EngineCoreReadyResponse;
 use crate::protocol::lora::LoraRequest;
+use crate::protocol::output::RequestError;
 use crate::protocol::request::EngineCoreRequest;
 use crate::protocol::utility::{
     CheckpointState, PauseMode, SleepLevel, StagingStatus, WeightUpdateState,
@@ -890,6 +891,16 @@ impl EngineCoreClient {
     /// Abort currently in-flight requests by request ID. Returns how many were
     /// still in flight.
     pub async fn abort(&self, ids: &[String]) -> Result<usize> {
+        self.abort_inner(ids, None).await
+    }
+
+    /// Like [`Self::abort`], but the requests end with `error` instead of
+    /// `finish_reason = Abort`.
+    pub async fn abort_with_error(&self, ids: &[String], error: &RequestError) -> Result<usize> {
+        self.abort_inner(ids, Some(error)).await
+    }
+
+    async fn abort_inner(&self, ids: &[String], error: Option<&RequestError>) -> Result<usize> {
         let abortable = self.inner.abortable_request_ids(ids)?;
 
         trace!(request_ids = ?ids, abortable_request_ids = ?abortable, "sending abort request ids");
@@ -900,7 +911,7 @@ impl EngineCoreClient {
 
         // Finalize the consumer streams first, before the engine round-trip.
         let all_request_ids: Vec<String> = abortable.values().flatten().cloned().collect();
-        let aborted = self.inner.abort_requests_locally(&all_request_ids).len();
+        let aborted = self.inner.abort_requests_locally(&all_request_ids, error).len();
 
         for (engine_id, request_ids) in abortable {
             self.inner.do_abort_requests(&engine_id, &request_ids).await?;
