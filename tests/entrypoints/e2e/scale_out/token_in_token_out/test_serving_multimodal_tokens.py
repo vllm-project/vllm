@@ -271,7 +271,6 @@ async def test_generate_rejects_reserved_multimodal_key(client, modality, source
     assert response.json()["choices"][0]["token_ids"]
 
 
-@pytest.mark.skip_rust_frontend("does not implement Generate raw media options")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("field", "value"),
@@ -292,7 +291,7 @@ async def test_generate_rejects_untrusted_raw_media_options(client, field, value
         },
     )
     assert response.status_code == 400
-    assert "--trust-request-mm-kwargs" in response.json()["error"]["message"]
+    assert response.json()["error"]["param"] == field
 
 
 @pytest.mark.asyncio
@@ -555,7 +554,6 @@ async def test_content_parts_generates_tokens(client, test_image):
     assert "features" not in gen_data
 
 
-@pytest.mark.skip_rust_frontend("does not implement return_prompt_features")
 @pytest.mark.asyncio
 async def test_content_parts_returns_forwardable_features(client, test_image):
     """Return the rendered layout and metadata, without encoder inputs."""
@@ -582,9 +580,20 @@ async def test_content_parts_returns_forwardable_features(client, test_image):
     assert result["features"] == {**features, "kwargs_data": None}
 
 
-@pytest.mark.skip_rust_frontend("does not implement encode_media_fragment")
 @pytest.mark.asyncio
-@pytest.mark.parametrize("marker", [151656, 42], ids=["video-marker", "unknown-marker"])
+@pytest.mark.parametrize(
+    "marker",
+    [
+        pytest.param(
+            151656,
+            id="video-marker",
+            marks=pytest.mark.skip_rust_frontend(
+                "does not implement encode_media_fragment"
+            ),
+        ),
+        pytest.param(42, id="unknown-marker"),
+    ],
+)
 async def test_generate_fragment_uses_normal_prompt_expansion(
     client, test_image, marker
 ):

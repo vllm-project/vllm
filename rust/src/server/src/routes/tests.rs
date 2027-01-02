@@ -8041,14 +8041,14 @@ async fn generate_expands_content_parts_after_features() {
     engine_task.finish().await;
 }
 
-/// With the SHM processor cache, an image prepared from raw media carries a
-/// cache address instead of `pixel_values`. It still reaches an engine that
-/// is no EC or KV consumer: only inline features face the encoder-input gate.
+/// Across all four flag combinations, either flag returns the expanded IDs.
+/// Only `return_token_ids` adds the top-level layout and only
+/// `return_prompt_features` adds forwardable metadata, even on SHM hits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn generate_content_parts_through_shm_cache_reach_a_non_consumer_engine() {
+async fn generate_prompt_features_and_token_ids_are_independent_on_shm_hits() {
     let rendered: serde_json::Value =
-        serde_json::from_slice(&render_image_chat(None, Some("image-1")).await)
+        serde_json::from_slice(&render_image_chat(Some("metadata"), Some("image-1")).await)
             .expect("decode render response");
     let placeholder = &rendered["features"]["mm_placeholders"]["image"][0];
     let offset = placeholder["offset"].as_u64().unwrap() as usize;
@@ -8057,25 +8057,10 @@ async fn generate_content_parts_through_shm_cache_reach_a_non_consumer_engine() 
         serde_json::from_value(rendered["token_ids"].clone()).expect("decode token IDs");
     token_ids.splice(offset..offset + length, [151655]);
 
-    let cache = Arc::new(
-        MmProcessorShmCache::create(MmCacheConfig {
-            shm_name: MmCacheConfig::unique_shm_name(),
-            // Room for the image's 4.8 MB of `pixel_values`.
-            data_buffer_size: 1 << 24,
-            max_object_size: 1 << 23,
-        })
-        .expect("create shm cache"),
-    );
-    cache.set_n_readers(1);
-    let (state, engine_task) = test_admin_state_with_mm_cache_and_engine_script(
-        default_ready_response(),
-        Arc::new(FakeChatBackend::with_multimodal_model_info(
-            qwen_multimodal_model_info(),
-        )),
-        Some(cache),
-        |state| state,
-        |dealer, push| {
-            boxed_test_future(async move {
+    let cases = [(false, false), (true, false), (false, true), (true, true)];
+    let (mut app, cache, engine_task) = test_shm_chat_app(move |dealer, push| {
+        boxed_test_future(async move {
+            for _ in cases {
                 let request = decode_add_request(&recv_engine_message(dealer).await);
                 let features = request.mm_features.as_ref().expect("multimodal features");
                 assert_eq!(features.len(), 1);
@@ -8085,30 +8070,279 @@ async fn generate_content_parts_through_shm_cache_reach_a_non_consumer_engine() 
                 let outputs =
                     engine_outputs_for_request(&request.request_id, default_stream_output_specs());
                 send_outputs(push, outputs).await;
-            })
-        },
-    )
+            }
+        })
+    })
     .await;
 
-    let (status, json) = post_json(
-        &mut build_router_with_gates(
-            state,
-            RouteGates {
-                scale_out: true,
-                ..RouteGates::default()
-            },
-        ),
+    for (index, (ids, features)) in cases.into_iter().enumerate() {
+        // A UUID alone can only succeed on a cache hit.
+        let url = if index == 0 { TINY_PNG_DATA_URI } else { "" };
+        let (status, result) = post_json(
+            &mut app,
+            "/inference/v1/generate",
+            json!({
+                "token_ids": token_ids,
+                "content_parts": [{"type": "image_url", "url": url, "uuid": "image-1"}],
+                "sampling_params": {},
+                "return_token_ids": ids,
+                "return_prompt_features": features,
+                "mm_processor_kwargs": {},
+                "media_io_kwargs": {},
+                "encode_media_fragment": null,
+            }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert!(cache.is_cached("uuid:image-1"));
+        let result = result.as_object().unwrap();
+        let prompt = (ids || features).then_some(&rendered["token_ids"]);
+        assert_eq!(result["prompt_token_ids"], json!(prompt));
+        for key in ["mm_hashes", "mm_placeholders"] {
+            let expected = ids.then_some(&rendered["features"][key]);
+            assert_eq!(result[key], json!(expected), "{key}");
+        }
+        assert_eq!(
+            result.get("features"),
+            features.then_some(&rendered["features"])
+        );
+    }
+    engine_task.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_prompt_features_encodes_empty_cpu_metadata_per_item() {
+    let info = vllm_chat::multimodal::MultimodalModelInfo::from_paths(
+        "llava".to_owned(),
+        Some("llava".to_owned()),
+        Default::default(),
+        Arc::new(fake_chat_tokenizer()),
+        Default::default(),
+        &Default::default(),
+        &Default::default(),
+        &crate::builtin_registry().multimodal,
+    )
+    .unwrap()
+    .expect("LLaVA processor");
+    let (chat, engine_task) = test_models_with_engine_outputs_and_backend(
+        b"engine-generate-empty-metadata",
+        default_stream_output_specs(),
+        Arc::new(FakeChatBackend::with_multimodal_model_info(info)),
+    )
+    .await;
+    let (status, result) = post_json(
+        &mut multimodal_generate_app(chat),
         "/inference/v1/generate",
         json!({
-            "token_ids": token_ids,
-            "content_parts": [{"type": "image_url", "url": TINY_PNG_DATA_URI, "uuid": "image-1"}],
+            "token_ids": [11, 999, 12, 999, 13],
+            "content_parts": [
+                {"type": "image_url", "url": TINY_PNG_DATA_URI, "uuid": "b"},
+                {"type": "image_url", "url": TINY_PNG_DATA_URI, "uuid": "a"}
+            ],
             "sampling_params": {},
+            "return_prompt_features": true,
         }),
     )
     .await;
 
-    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let features = &result["features"];
+    assert_eq!(features["mm_hashes"]["image"], json!(["uuid:b", "uuid:a"]));
+    assert_eq!(features.get("kwargs_data"), Some(&json!(null)));
+    let items = features["mm_metadata"]["image"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    for item in items {
+        assert!(decode_feature_item(item).is_empty());
+    }
     engine_task.finish().await;
+}
+
+fn prompt_features_request() -> serde_json::Value {
+    json!({
+        "token_ids": [11, 151655, 12],
+        "content_parts": [{"type": "image_url", "url": TINY_PNG_DATA_URI, "uuid": "image-1"}],
+        "sampling_params": {"max_tokens": 1},
+        "return_prompt_features": true,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_prompt_features_round_trip_from_encoder_only_to_ec_consumer() {
+    let backend = Arc::new(FakeChatBackend::with_multimodal_model_info(
+        qwen_multimodal_model_info(),
+    ));
+    let transfer = json!({"uuid:image-1": {"peer_host": "encoder", "peer_port": 1234}});
+    let reported = transfer.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (encoder, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+        b"engine-generate-ec-producer",
+        move |request_id| {
+            let mut output = request_output(request_id, vec![], Some(EngineCoreFinishReason::Stop));
+            output.ec_transfer_params = Some(Box::new(reported));
+            RequestBatchOutputs {
+                outputs: vec![output],
+                ..Default::default()
+            }
+            .into()
+        },
+        move |request| {
+            let ids = decode_prompt_token_ids(request).unwrap();
+            let features = request.mm_features.as_ref().unwrap();
+            assert!(features[0].has_encoder_input());
+            tx.send((ids, features[0].cpu_subset())).unwrap();
+        },
+        backend.clone(),
+    )
+    .await;
+    let (status, encoded) = post_json(
+        &mut multimodal_generate_app(encoder),
+        "/inference/v1/generate",
+        prompt_features_request(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{encoded}");
+    engine_task.finish().await;
+    let (ids, feature) = rx.await.unwrap();
+    assert_eq!(encoded["choices"][0]["token_ids"], json!([]));
+    assert_eq!(encoded["usage"]["completion_tokens"], 0);
+    assert_eq!(encoded["ec_transfer_params"], transfer);
+    assert_eq!(encoded["prompt_token_ids"], json!(ids));
+
+    let mut ready = default_ready_response();
+    ready.allow_missing_mm_embeddings = true;
+    let (consumer, engine_task) = test_models_with_ready_engine_outputs_and_backend(
+        b"engine-generate-ec-consumer",
+        ready,
+        |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+        move |request| {
+            assert_eq!(decode_prompt_token_ids(request), Some(ids));
+            assert_eq!(request.mm_features, Some(vec![feature]));
+            let params = request.sampling_params.as_ref().unwrap();
+            assert_eq!(
+                params.extra_args.as_ref().unwrap()["ec_transfer_params"],
+                transfer
+            );
+        },
+        backend,
+    )
+    .await;
+    let (status, result) = post_json(
+        &mut multimodal_generate_app(consumer),
+        "/inference/v1/generate",
+        json!({
+            "token_ids": encoded["prompt_token_ids"],
+            "features": encoded["features"],
+            "ec_transfer_params": encoded["ec_transfer_params"],
+            "sampling_params": {},
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    engine_task.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_prompt_features_rejects_invalid_inputs_before_preparing_media() {
+    let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
+        b"engine-generate-invalid-prompt-features",
+        default_stream_output_specs(),
+        Arc::new(FakeChatBackend::with_multimodal_model_info(
+            qwen_multimodal_model_info(),
+        )),
+    )
+    .await;
+    let mut app = multimodal_generate_app(chat);
+    let mut missing = prompt_features_request();
+    missing.as_object_mut().unwrap().remove("content_parts");
+    let mut streaming = prompt_features_request();
+    streaming["stream"] = json!(true);
+    let mut empty = prompt_features_request();
+    empty["content_parts"] = json!([]);
+    let mut mixed = prompt_features_request();
+    mixed["features"] = json!({"mm_hashes": {}, "mm_placeholders": {}});
+    for request in [missing, empty, streaming, mixed] {
+        let (status, result) = post_json(&mut app, "/inference/v1/generate", request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+        assert_eq!(result["error"]["type"], "BadRequestError");
+        assert_eq!(result["error"]["param"], "return_prompt_features");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_prompt_features_requires_a_multimodal_model() {
+    let (mut app, _engine_task) = test_app().await;
+    let (status, result) = post_json(
+        &mut app,
+        "/inference/v1/generate",
+        prompt_features_request(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+    assert_eq!(result["error"]["type"], "BadRequestError");
+    assert_eq!(result["error"]["param"], "return_prompt_features");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_prompt_features_rejects_unsupported_media_options() {
+    let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
+        b"engine-generate-media-options",
+        default_stream_output_specs(),
+        Arc::new(FakeChatBackend::with_multimodal_model_info(
+            qwen_multimodal_model_info(),
+        )),
+    )
+    .await;
+    let mut app = multimodal_generate_app(chat);
+    for (key, value) in [
+        ("mm_processor_kwargs", json!({"do_resize": true})),
+        ("media_io_kwargs", json!({"video": {"num_frames": 2}})),
+    ] {
+        let mut request = prompt_features_request();
+        request["return_prompt_features"] = json!(false);
+        request[key] = value;
+        let (status, result) = post_json(&mut app, "/inference/v1/generate", request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+        assert_eq!(result["error"]["type"], "BadRequestError");
+        assert_eq!(result["error"]["param"], key);
+    }
+
+    for (key, value) in [
+        ("encode_media_fragment", json!(false)),
+        ("encode_media_fragment", json!("unknown")),
+        ("mm_processor_kwargs", json!(false)),
+        ("media_io_kwargs", json!([])),
+    ] {
+        let mut request = prompt_features_request();
+        request[key] = value;
+        let (status, result) = post_json(&mut app, "/inference/v1/generate", request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+        assert_eq!(result["error"]["type"], "Bad Request");
+        assert_eq!(result["error"]["param"], format!("body.{key}"), "{result}");
+    }
+
+    let mut fragment = prompt_features_request();
+    fragment["token_ids"] = json!([151655]);
+    fragment["encode_media_fragment"] = json!("image");
+    fragment["return_prompt_features"] = json!(false);
+    let (status, result) = post_json(&mut app, "/inference/v1/generate", fragment.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+    assert_eq!(result["error"]["type"], "BadRequestError");
+    assert_eq!(
+        result["error"]["message"],
+        "encode_media_fragment requires return_prompt_features."
+    );
+
+    fragment["return_prompt_features"] = json!(true);
+    let (status, result) = post_json(&mut app, "/inference/v1/generate", fragment).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{result}");
+    assert_eq!(result["error"]["type"], "MediaFragmentUnsupported");
+    assert_eq!(result["error"]["code"], 501);
 }
 
 /// A `content_parts` placeholder before the last `features` range is left
