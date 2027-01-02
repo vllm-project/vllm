@@ -630,6 +630,45 @@ def test_packed_reads_run_where_the_model_backend_runs_every_read(
         )
 
 
+@pytest.mark.parametrize(
+    ("tokens", "tp", "ops", "enabled"),
+    [
+        (74898, 1, ["none"], False),
+        (74899, 1, ["none"], True),
+        (131073, 1, ["none", "-silu_and_mul"], False),
+        (131073, 2, ["none"], False),
+    ],
+)
+def test_large_silu_reads_select_custom_op(tmp_path, tokens, tp, ops, enabled):
+    """The first unsafe batch for a 14336-wide MLP is 74899 tokens on TP1."""
+    from vllm.config import CompilationConfig, DeviceConfig, ParallelConfig
+    from vllm.model_executor.layers.activation import SiluAndMul
+    from vllm.model_executor.models.config import NemotronDecisionConfig
+    from vllm.platforms import current_platform
+
+    save_checkpoint(tmp_path)
+    config = VllmConfig(
+        compilation_config=CompilationConfig(custom_ops=ops),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=tp, distributed_executor_backend="mp"
+        ),
+        scheduler_config=SchedulerConfig(
+            max_model_len=tokens,
+            max_num_batched_tokens=tokens,
+            is_encoder_decoder=False,
+        ),
+    )
+    config.device_config = DeviceConfig(device="cuda")
+    config.model_config = ModelConfig(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        hf_overrides={"intermediate_size": 14336, "max_position_embeddings": tokens},
+    )
+    NemotronDecisionConfig.verify_and_update_config(config)
+    with set_current_vllm_config(config):
+        assert SiluAndMul.enabled() is (enabled and not current_platform.is_rocm())
+
+
 def test_packed_read_sequences_follow_the_segment_mask():
     """A packed read's attention sequences give the segment layout: the shared
     tokens see themselves; each question sees them and itself, at the

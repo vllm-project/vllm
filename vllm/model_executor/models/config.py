@@ -1715,6 +1715,20 @@ class NemotronDecisionConfig(VerifyAndUpdateConfig):
         # Every prompt token can attend to the final question and mask.
         vllm_config.cache_config.enable_prefix_caching = False
         vllm_config.scheduler_config.enable_chunked_prefill = False
+        # A short warmup can leave Inductor using 32-bit offsets for later
+        # batches. Both halves of a TP shard must fit in the SiLU input.
+        compilation = vllm_config.compilation_config
+        max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        gate_up_width = 2 * model_config.hf_config.intermediate_size
+        tp = vllm_config.parallel_config.tensor_parallel_size
+        if (
+            vllm_config.device_config.device_type == "cuda"
+            and not current_platform.is_rocm()
+            and max_tokens * gate_up_width > (2**31 - 1) * tp
+            and "all" not in compilation.custom_ops
+        ):
+            compilation.enable_custom_op_by_default("silu_and_mul")
+
         layout = attention_layout(model_config.hf_config)
         reason = cannot_pack(vllm_config)
         if reason is None:

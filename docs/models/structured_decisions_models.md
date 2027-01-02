@@ -643,6 +643,9 @@ vllm serve <model> --max-num-batched-tokens <tokens>
   prompt the context length admits: with `<tokens>` below the checkpoint's
   context length minus one, also set `--max-model-len` to at most `<tokens>`
   plus one.
+- On CUDA, vLLM enables the `silu_and_mul` custom op by default when the
+  batch can exceed 32-bit indexing on a tensor-parallel rank. Keep it
+  enabled for long inputs. An explicit `-silu_and_mul` overrides this default.
 - The checkpoint owns the prompt: `decision_template.jinja` wraps a JSON object
   with the state, the question and its options, and `decision.json` names the
   option codes. Options stay in the request's order, and JSON values on
