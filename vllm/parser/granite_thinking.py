@@ -21,6 +21,10 @@ from typing import TYPE_CHECKING
 from vllm.parser.nemotron_v3 import NemotronV3Parser, nemotron_v3_config
 from vllm.parser.qwen3 import Qwen3Parser
 
+GRANITE_TURN_BOUNDARIES = frozenset(
+    ("<|start_of_role|>", "<|end_of_role|>", "<|end_of_text|>")
+)
+
 if TYPE_CHECKING:
     from vllm.entrypoints.generate.base.protocol import DeltaMessage
     from vllm.entrypoints.openai.chat_completion.protocol import (
@@ -38,6 +42,7 @@ def granite_thinking_config(thinking: bool = True) -> ParserEngineConfig:
     return dataclasses.replace(
         nemotron_v3_config(thinking=thinking),
         name="granite_thinking_parser",
+        turn_boundary_tokens=GRANITE_TURN_BOUNDARIES,
     )
 
 
