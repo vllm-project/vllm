@@ -30,3 +30,14 @@ async def test_dp_wake_up_requires_all_engines_awake(results, expected):
         call("wake_up", ["weights"], engine=b"engine-0"),
         call("wake_up", ["weights"], engine=b"engine-1"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_dp_checkpoint_prepare_propagates_refusal():
+    client = object.__new__(DPLBAsyncMPClient)
+    client.core_engines = [b"engine-0", b"engine-1"]
+    rpc = AsyncMock(side_effect=[None, "busy"])
+    client._call_utility_async = rpc  # type: ignore[method-assign]
+
+    assert await client.checkpoint_prepare_async("wait", True) == "busy"
+    rpc.assert_any_await("checkpoint_prepare", "wait", True, engine=b"engine-1")

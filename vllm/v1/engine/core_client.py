@@ -2002,6 +2002,14 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         # Only the result from the first engine is returned.
         return (await self.call_utility_all_async(method, *args))[0]
 
+    async def checkpoint_prepare_async(
+        self, mode: PauseMode, release_weights: bool = False
+    ) -> str | None:
+        results = await self.call_utility_all_async(
+            "checkpoint_prepare", mode, release_weights
+        )
+        return next((refusal for refusal in results if refusal is not None), None)
+
     async def checkpoint_state_async(self) -> tuple[CheckpointState, str | None]:
         # Engines move independently: failed if any failed, otherwise a state
         # all share or the transition in progress. A failure reports the first
