@@ -14,7 +14,10 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from vllm.model_executor.layers.mamba.ops import gdn_replayssm
+from vllm.model_executor.layers.mamba.ops import gdn_replayssm, replayssm_config
+from vllm.model_executor.layers.mamba.ops.replayssm_config import (
+    get_replayssm_config,
+)
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -38,15 +41,22 @@ CASES = [
     *(
         pytest.param(torch.float32, variant, v_scale, id=f"fp32-{name}-v{v_scale:g}")
         for name, variant in [
-            ("tile32", ("tile", 32)),
-            ("tile64", ("tile", 64)),
+            ("tile32", ("tile", 32, 4)),
+            ("tile64", ("tile", 64, 4)),
+            ("tile32w1", ("tile", 32, 1)),
+            ("tile64w1", ("tile", 64, 1)),
             ("fp32kernel64", ("fp32", 64, 8, 8, 3)),
             ("fp32kernel128", ("fp32", 128, 8, 8, 3)),
         ]
         for v_scale in (1.0, 1e-3)
     ),
     *(
-        pytest.param(dtype, ("tile", block_v), 1.0, id=f"{name}-tile{block_v}")
+        pytest.param(dtype, ("tile", block_v, 4), 1.0, id=f"{name}-tile{block_v}")
+        for name, dtype in [("bf16", torch.bfloat16), ("fp16", torch.float16)]
+        for block_v in (32, 64, 128)
+    ),
+    *(
+        pytest.param(dtype, ("tile", block_v, 1), 1.0, id=f"{name}-tile{block_v}-w1")
         for name, dtype in [("bf16", torch.bfloat16), ("fp16", torch.float16)]
         for block_v in (32, 64, 128)
     ),
@@ -226,7 +236,9 @@ def _run_spec_decode(state_dtype, T, v_scale, *, extra_capacity=0):
     return out_err, state_err, materialize_err
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="CUDA or ROCm is required"
+)
 @pytest.mark.parametrize("T,extra_capacity", [(2, 0), (4, 0), (8, 0), (4, 4)])
 @pytest.mark.parametrize(("state_dtype", "variant", "v_scale"), CASES)
 def test_gdn_replayssm_spec_decode_matches_recurrence(
@@ -242,3 +254,51 @@ def test_gdn_replayssm_spec_decode_matches_recurrence(
     assert out_err < out_tol, f"outputs: {out_err:.2e}"
     assert state_err < state_tol, f"checkpoint and ring rows: {state_err:.2e}"
     assert materialize_err < state_tol, f"materialized states: {materialize_err:.2e}"
+
+
+def _pin_platform(monkeypatch, cdna_version: int | None):
+    """Pretend to be CDNA of the given version, or a non-ROCm GPU for None."""
+    monkeypatch.setattr(replayssm_config, "_is_blackwell", lambda: False)
+    monkeypatch.setattr(replayssm_config, "_is_cdna4", lambda: cdna_version == 4)
+
+
+def _verify_variant(num_state_heads, state_fp32=True, query_len=4):
+    return get_replayssm_config(
+        "gdn_verify",
+        num_state_heads=num_state_heads,
+        head_k_dim=128,
+        head_v_dim=128,
+        query_len=query_len,
+        state_fp32=state_fp32,
+    )
+
+
+@pytest.mark.parametrize(
+    ("heads", "expected"),
+    [
+        (1, ("tile", 32, 1)),
+        (32, ("tile", 32, 1)),
+        (256, ("tile", 64, 1)),
+        (512, ("fp32", 64, 8, 8, 3)),
+        (1023, ("fp32", 64, 8, 8, 3)),
+        (1024, ("fp32", 128, 8, 8, 3)),
+        (2048, ("fp32", 128, 8, 8, 3)),
+    ],
+)
+def test_cdna4_fp32_state_launch_config(monkeypatch, heads, expected):
+    _pin_platform(monkeypatch, 4)
+    assert _verify_variant(heads) == expected
+
+
+def test_cdna4_tile_kernel_uses_one_warp(monkeypatch):
+    _pin_platform(monkeypatch, 4)
+    assert _verify_variant(256, state_fp32=False) == ("tile", 128, 1)
+    assert _verify_variant(256, query_len=8) == ("tile", 64, 1)
+
+
+@pytest.mark.parametrize("cdna_version", [None, 3])
+def test_other_platforms_keep_the_default_tiers(monkeypatch, cdna_version):
+    _pin_platform(monkeypatch, cdna_version)
+    assert _verify_variant(256) == ("tile", 64, 4)
+    assert _verify_variant(512) == ("fp32", 64, 8, 8, 3)
+    assert _verify_variant(256, state_fp32=False) == ("tile", 128, 4)

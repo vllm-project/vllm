@@ -1752,11 +1752,15 @@ steps:
   - image-build-amd
   source_file_dependencies:
   - vllm/config/mamba.py
+  - vllm/model_executor/layers/mamba/ops/gdn_replayssm.py
   - vllm/model_executor/layers/mamba/ops/mamba_ssm.py
+  - vllm/model_executor/layers/mamba/ops/replayssm_config.py
   - vllm/model_executor/layers/mamba/ops/selective_state_update_replayssm_output_only.py
   - vllm/platforms/rocm.py
   - tests/kernels/mamba/test_mamba_ssm.py
+  - tests/kernels/mamba/test_replayssm_spec_decode_gdn.py
   - tests/kernels/mamba/test_replayssm_standard_decode_mamba2.py
   - tests/kernels/mamba/utils.py
   commands:
   - pytest -v -s tests/kernels/mamba/test_mamba_ssm.py tests/kernels/mamba/test_replayssm_standard_decode_mamba2.py
+  - pytest -v -s tests/kernels/mamba/test_replayssm_spec_decode_gdn.py
