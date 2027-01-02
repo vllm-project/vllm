@@ -798,6 +798,21 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.attn.forward_kv(positions, x)
 
 
+def finalize_replay_rows(
+    norm: nn.Module, streams: torch.Tensor, pre_mix: torch.Tensor, num_tokens: int
+) -> torch.Tensor:
+    """Preserve the full batch's RMSNorm reduction order on compact rows."""
+    hidden = hc_collapse_triton(streams, pre_mix)
+    rows = hidden.shape[0]
+    if not rows:
+        return hidden
+    # CUDA rms_norm switches to smaller thread blocks at 256 tokens.
+    if rows < 256 <= num_tokens:
+        hidden = torch.nn.functional.pad(hidden, (0, 0, 0, 256 - rows))
+        return norm(hidden)[:rows]
+    return norm(hidden)
+
+
 class DeepseekV4Model(nn.Module, EagleModelMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -1119,6 +1134,17 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         else:
             self._mtp_hidden_buffer = None
 
+        # The replay graph and eager replay must return the same tensors.
+        # MTP and intermediate pipeline stages need the uncollapsed streams.
+        if (
+            self.decoder_replay_layers is not None
+            and get_pp_group().is_last_rank
+            and self._mtp_hidden_buffer is None
+        ):
+            self.decoder_replay_layers.finalize = partial(
+                finalize_replay_rows, self.norm
+            )
+
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
@@ -1359,9 +1385,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # Collapse the hc copies with the pre-mix from the last layer's FFN
         # mixes — the mix the reference applies via
         # ``last_layer.hc_pre(h, pre_mix)`` (v4.1 has no learned hc_head).
-        assert pre_mix is not None
-        hidden_states = hc_collapse_triton(hidden_states, pre_mix)
-        hidden_states = self.norm(hidden_states)
+        if pre_mix is not None:
+            hidden_states = self.norm(hc_collapse_triton(hidden_states, pre_mix))
         if self.use_sequence_parallel and self._mtp_hidden_buffer is None:
             # Without MTP, gather only the collapsed and normalized hidden states.
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]

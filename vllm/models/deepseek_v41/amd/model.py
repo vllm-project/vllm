@@ -1369,12 +1369,16 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         return (hidden_states, pre_mix, *cut_aux, *aux)
 
     def _finalize_replay_rows(
-        self, hidden_states: torch.Tensor, pre_mix: torch.Tensor
+        self, hidden_states: torch.Tensor, pre_mix: torch.Tensor, num_tokens: int
     ) -> torch.Tensor | None:
         """`DecoderReplayLayers.finalize`: `forward`'s final hc collapse and norm
         on the replay rows only, unless the pre-collapse hidden states of every
         row are needed (the MTP hidden buffer)."""
-        if self._mtp_hidden_buffer is not None or not get_pp_group().is_last_rank:
+        if (
+            in_piecewise_cudagraph()
+            or self._mtp_hidden_buffer is not None
+            or not get_pp_group().is_last_rank
+        ):
             return None
         hidden_states = torch.ops.vllm.hc_collapse_triton(hidden_states, pre_mix)
         return self.norm(hidden_states)
