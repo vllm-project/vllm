@@ -25,7 +25,7 @@ if not (
     or current_platform.is_xpu()
 ):
     pytest.skip(
-        "Inkling2 requires Hopper, Blackwell, gfx942, gfx950, RDNA4 or an Intel GPU",
+        "Inkling2 requires Hopper, Blackwell, a supported ROCm GPU, or an Intel GPU",
         allow_module_level=True,
     )
 

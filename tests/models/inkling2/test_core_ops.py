@@ -32,7 +32,7 @@ _is_rocm = current_platform.is_rocm()
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or (_is_rocm and not is_supported_rocm_arch()),
-    reason="needs CUDA, gfx942, gfx950 or RDNA4",
+    reason="needs CUDA or a supported ROCm GPU",
 )
 
 DEVICE = "cuda"

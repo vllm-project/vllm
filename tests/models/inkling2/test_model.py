@@ -33,7 +33,7 @@ _HOPPER_OR_BLACKWELL = (
 )
 requires_hopper_or_blackwell = pytest.mark.skipif(
     not (_HOPPER_OR_BLACKWELL or (_is_rocm and is_supported_rocm_arch())),
-    reason="Inkling2 requires Hopper, Blackwell, gfx942, gfx950 or RDNA4",
+    reason="Inkling2 requires Hopper, Blackwell or a supported ROCm GPU",
 )
 
 NUM_LAYERS = 2
@@ -284,7 +284,7 @@ def test_tiny_looped_model_shared_cache(tmp_path):
         or current_platform.is_device_capability(80)
         or (_is_rocm and is_supported_rocm_arch())
     ),
-    reason="Requires SM80, Hopper, Blackwell, gfx942, gfx950 or RDNA4",
+    reason="Requires SM80, Hopper, Blackwell or a supported ROCm GPU",
 )
 @pytest.mark.usefixtures("disable_log_dedup")
 @pytest.mark.parametrize(
