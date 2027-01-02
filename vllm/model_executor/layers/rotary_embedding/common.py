@@ -73,6 +73,38 @@ def yarn_get_mscale(scale: float = 1, mscale: float = 1) -> float:
     return 0.1 * mscale * math.log(scale) + 1.0
 
 
+def rope_phase_dtype(device: torch.device | None = None) -> torch.dtype:
+    """Use float64 for startup RoPE angle synthesis when supported by the device."""
+    dev = torch.get_default_device() if device is None else device
+    if dev.type == "mps":
+        return torch.float32
+    if dev.type == "xpu":
+        has_fp64 = getattr(torch, "xpu", None) is not None and bool(
+            torch.xpu.get_device_capability(dev).get("has_fp64", False)
+        )
+        return torch.float64 if has_fp64 else torch.float32
+    return torch.float64
+
+
+def compute_cos_sin_cache(
+    t: torch.Tensor,
+    inv_freq: torch.Tensor,
+    mscale: float = 1.0,
+) -> torch.Tensor:
+    """Compute a float32 [cos, sin] cache without float32 phase drift at long context."""
+    freqs = torch.einsum("i,j -> ij", t, inv_freq)
+    if freqs.dtype == torch.float64:
+        # Range-reduce modulo 2*pi in float64 before casting to float32 so trig
+        # runs at float32 accuracy without doubling cos/sin peak memory.
+        freqs = freqs.remainder_(2.0 * math.pi).to(torch.float32)
+    cos = freqs.cos()
+    sin = freqs.sin()
+    if mscale != 1.0:
+        cos = cos * mscale
+        sin = sin * mscale
+    return torch.cat((cos, sin), dim=-1)
+
+
 def _flashinfer_rotary_embedding(
     positions: torch.Tensor,
     query: torch.Tensor,

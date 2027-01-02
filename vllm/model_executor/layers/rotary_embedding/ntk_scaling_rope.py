@@ -36,11 +36,18 @@ class NTKScalingRotaryEmbedding(RotaryEmbedding):
             inv_freq = inv_freq / self.scaling_factor ** (2 / self.rotary_dim)
         else:
             a = (
-                torch.tensor(self.scaling_factor).log()
+                torch.tensor(self.scaling_factor, dtype=inv_freq.dtype).log()
                 / (self.rotary_dim / 2) ** self.mixed_b
             )
             lambda_1_m = (
-                a * torch.arange(1, self.rotary_dim // 2 + 1).float() ** self.mixed_b
+                a
+                * torch.arange(
+                    1,
+                    self.rotary_dim // 2 + 1,
+                    device=inv_freq.device,
+                    dtype=inv_freq.dtype,
+                )
+                ** self.mixed_b
             ).exp()
             inv_freq = inv_freq / lambda_1_m
 
