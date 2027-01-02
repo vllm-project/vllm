@@ -11,7 +11,7 @@ import torch
 
 import vllm.device_allocator.cumem as cumem
 from vllm import LLM, SamplingParams
-from vllm.device_allocator import get_mem_allocator_instance
+from vllm.device_allocator import alloc_conf, get_mem_allocator_instance
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import PIN_MEMORY
 
@@ -510,6 +510,36 @@ def test_workspace_scratch_discarded_on_sleep():
     backend.suspend()
     backend.resume(tags=["weights"])
     assert mapped_usage(allocator) == scratch.nbytes + big.nbytes
+
+
+@create_new_process_for_each_test("fork" if current_platform.is_cuda() else "spawn")
+@pytest.mark.skipif(current_platform.is_xpu(), reason="Uses the CuMem allocator")
+def test_cumem_bypasses_expandable_segments():
+    """CuMem bypasses expandable segments while the default pool keeps using them."""
+    allocator = cumem.CuMemAllocator.get_instance()
+    conf = "expandable_segments:True,max_non_split_rounding_mb:96"
+    alloc_conf.set_alloc_conf(conf)
+    torch.accelerator.empty_cache()
+    with allocator.use_memory_pool("weights"):
+        pooled = torch.empty(1 << 20, device=DEVICE_TYPE)
+        assert mapped_usage(allocator) >= pooled.nbytes
+        assert alloc_conf.expandable_segments_enabled() is True
+
+    default = torch.empty_like(pooled)
+    assert alloc_conf.current_alloc_conf() == conf
+    segments = torch.cuda.memory_snapshot()
+
+    def is_expandable(tensor):
+        ptr = tensor.data_ptr()
+        for segment in segments:
+            if segment["address"] <= ptr < segment["address"] + segment["total_size"]:
+                return segment["is_expandable"]
+        pytest.fail("Tensor not found in allocator snapshot")
+
+    assert is_expandable(pooled) is False
+    assert is_expandable(default) is True
+    del pooled
+    allocator.release_pools()
 
 
 @pytest.mark.parametrize("free_x_early", [True, False], ids=["x-freed", "x-alive"])
