@@ -19,12 +19,25 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEQuantConfig,
 )
+from vllm.model_executor.layers.fused_moe.experts.ocp_mx_inreg_mxfp4 import (
+    OCP_MX_GROUP_SIZE,
+    invoke_mxfp4_inreg_moe_gemm,
+    select_mxfp4_block_m,
+)
 from vllm.model_executor.layers.fused_moe.experts.ocp_mx_routed_dequant import (
     can_dequant_routed_mxfp4,
     dedup_routed_experts,
     dequant_routed_mxfp4,
 )
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
+from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+    moe_align_block_size,
+)
+from vllm.model_executor.layers.fused_moe.utils import (
+    _resize_cache,
+    masked_amax_scale,
+    moe_kernel_quantize_input,
+)
 from vllm.model_executor.layers.quantization.utils.mxfp4_utils import dequant_mxfp4
 from vllm.model_executor.layers.quantization.utils.mxfp6_utils import dequant_mxfp6
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import (
@@ -249,6 +262,164 @@ class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
             order.argsort().view_as(topk_ids).to(topk_ids.dtype),
         )
 
+    def _can_use_inreg_mxfp4(
+        self,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        w1_scale: torch.Tensor | None,
+        w2_scale: torch.Tensor | None,
+        topk_weights: torch.Tensor,
+        activation: MoEActivation,
+        expert_map: torch.Tensor | None,
+        apply_router_weight_on_input: bool,
+    ) -> bool:
+        num_tokens = hidden_states.shape[0]
+        if (
+            not self.ocp_mx_scheme.startswith("w_mxfp4")  # type: ignore[union-attr]
+            or self._lora_context is not None
+            or expert_map is not None
+            or apply_router_weight_on_input
+            or self._uses_post_gemm2_hook(num_tokens)
+            or self.defer_finalize
+            or w1_scale is None
+            or w2_scale is None
+            or w1_scale.dtype != torch.uint8
+            or w2_scale.dtype != torch.uint8
+            or hidden_states.dtype not in (torch.bfloat16, torch.float16)
+            or not topk_weights.is_contiguous()
+        ):
+            return False
+        num_experts, n1, k1_pack = w1.shape
+        k1 = hidden_states.shape[-1]
+        k2 = w2.shape[-1] * 2
+        cache2_dim = self.adjust_N_for_activation(n1, activation)
+        if (
+            w2.shape[0] != num_experts
+            or w2.shape[1] != k1
+            or k1_pack * 2 != k1
+            or k2 != cache2_dim
+            or k1 % OCP_MX_GROUP_SIZE != 0
+            or k2 % OCP_MX_GROUP_SIZE != 0
+            or tuple(w1_scale.shape) != (num_experts, n1, k1 // OCP_MX_GROUP_SIZE)
+            or tuple(w2_scale.shape) != (num_experts, k1, k2 // OCP_MX_GROUP_SIZE)
+        ):
+            return False
+        if (
+            self.quant_config.w1_bias is not None
+            and tuple(self.quant_config.w1_bias.shape) != (num_experts, n1)
+        ):
+            return False
+        if (
+            self.quant_config.w2_bias is not None
+            and tuple(self.quant_config.w2_bias.shape) != (num_experts, k1)
+        ):
+            return False
+        return True
+
+    def _apply_inreg_mxfp4(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        w1_scale: torch.Tensor,
+        w2_scale: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        a1q_scale: torch.Tensor | None,
+        a2_scale: torch.Tensor | None,
+        workspace13: torch.Tensor,
+        workspace2: torch.Tensor,
+    ) -> None:
+        assert a1q_scale is None, (
+            "OCP_MXQuantizationEmulationTritonExperts expects unquantized inputs"
+        )
+        num_tokens, hidden_dim = hidden_states.shape
+        top_k_num = topk_ids.shape[1]
+        num_experts = w1.shape[0]
+        n1 = w1.shape[1]
+        cache2_dim = self.adjust_N_for_activation(n1, activation)
+
+        qhidden_states, _ = moe_kernel_quantize_input(
+            hidden_states,
+            self.a1_scale,
+            self.quant_dtype,
+            self.per_act_token_quant,
+            self.block_shape,
+            quantization_emulation=self.quantization_emulation,
+        )
+
+        # Align against physical expert count w1.shape[0] so shared experts
+        # appended past global_num_experts are preserved.
+        block_m = select_mxfp4_block_m(num_tokens, top_k_num, num_experts)
+        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+            topk_ids, block_m, num_experts, None
+        )
+
+        # Match TritonExperts workspace layout: workspace2 holds caches 1 & 3,
+        # workspace13 holds cache 2 (output may alias workspace13).
+        intermediate_cache1 = _resize_cache(workspace2, (num_tokens, top_k_num, n1))
+        intermediate_cache2 = _resize_cache(
+            workspace13, (num_tokens * top_k_num, cache2_dim)
+        )
+        intermediate_cache3 = _resize_cache(
+            workspace2, (num_tokens, top_k_num, hidden_dim)
+        )
+
+        invoke_mxfp4_inreg_moe_gemm(
+            a=qhidden_states,
+            w_packed=w1,
+            w_scale=w1_scale,
+            c=intermediate_cache1,
+            topk_weights=topk_weights,
+            sorted_token_ids=sorted_token_ids,
+            expert_ids=expert_ids,
+            num_tokens_post_padded=num_tokens_post_padded,
+            top_k=top_k_num,
+            mul_routed_weight=False,
+            block_m=block_m,
+            bias=self.quant_config.w1_bias,
+        )
+
+        self.activation(
+            activation, intermediate_cache2, intermediate_cache1.view(-1, n1)
+        )
+
+        a2_quant_scale = a2_scale
+        if self.quant_config.act_scale_is_tensor_wide(a2_scale):
+            a2_quant_scale = masked_amax_scale(
+                intermediate_cache2,
+                self.quant_dtype,
+                row_valid=topk_ids.view(-1) >= 0,
+            )
+        qintermediate_cache2, _ = moe_kernel_quantize_input(
+            intermediate_cache2,
+            a2_quant_scale,
+            self.quant_dtype,
+            self.per_act_token_quant,
+            self.block_shape,
+            quantization_emulation=self.quantization_emulation,
+        )
+
+        invoke_mxfp4_inreg_moe_gemm(
+            a=qintermediate_cache2,
+            w_packed=w2,
+            w_scale=w2_scale,
+            c=intermediate_cache3,
+            topk_weights=topk_weights,
+            sorted_token_ids=sorted_token_ids,
+            expert_ids=expert_ids,
+            num_tokens_post_padded=num_tokens_post_padded,
+            top_k=1,
+            mul_routed_weight=True,
+            block_m=block_m,
+            bias=self.quant_config.w2_bias,
+        )
+
+        self._finalize_expert_output(intermediate_cache3, output, topk_ids, None)
+
     def apply(
         self,
         output: torch.Tensor,
@@ -269,13 +440,42 @@ class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
     ):
         """Apply emulated quantized MoE computation.
 
-        This dequantizes the weights on the fly and calls TritonExperts.apply
-        with activation quantization support.
+        For MXFP4 weights, dequantizes weights on the fly inside the Triton MoE
+        GEMM registers without materializing BF16/FP16 expert weights in HBM.
+        Other OCP MX schemes fall back to weight dequantization + TritonExperts.
         """
         assert w1.dtype == torch.uint8
         assert w2.dtype == torch.uint8
 
         w1_scale, w2_scale = self.w1_scale_val, self.w2_scale_val
+        if self._can_use_inreg_mxfp4(
+            hidden_states=hidden_states,
+            w1=w1,
+            w2=w2,
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            topk_weights=topk_weights,
+            activation=activation,
+            expert_map=expert_map,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+        ):
+            assert w1_scale is not None and w2_scale is not None
+            self._apply_inreg_mxfp4(
+                output=output,
+                hidden_states=hidden_states,
+                w1=w1,
+                w2=w2,
+                w1_scale=w1_scale,
+                w2_scale=w2_scale,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=activation,
+                a1q_scale=a1q_scale,
+                a2_scale=a2_scale,
+                workspace13=workspace13,
+                workspace2=workspace2,
+            )
+            return None
         # Dequantizing every local expert writes the whole layer in bf16/fp16
         # on each call. Dequantize only the batch's experts where possible.
         routed = None
@@ -297,7 +497,7 @@ class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
 
         # Activation quantization/dequantization is deferred to
         # `moe_kernel_quantize_input` in TritonExperts.apply.
-        super().apply(
+        return super().apply(
             output=output,
             hidden_states=hidden_states,
             w1=w1_dequant,
