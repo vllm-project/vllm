@@ -232,6 +232,11 @@ class DataTransport(ABC):
 
         Must be called before write_blocks() to this peer.
 
+        Invalid num_blocks, invalid or mismatched block_len, or a peer
+        region larger than the local region in bytes raise ValueError
+        before registration starts. Native registration errors propagate
+        here and are reported via a failed Future by add_remote_peer_async().
+
         Args:
             peer_id: Unique identifier for the remote peer.
             agent_metadata: Opaque bytes from the peer's get_agent_metadata().
@@ -258,6 +263,11 @@ class DataTransport(ABC):
         acknowledgement is therefore the peer's guarantee that this side
         is ready to serve, and no `write_blocks` can arrive before it.
 
+        Invalid num_blocks, invalid or mismatched block_len, or a peer
+        region larger than the local region in bytes raise ValueError
+        synchronously before registration starts. The returned Future
+        reports asynchronous or native registration failures.
+
         The default implementation runs `add_remote_peer` inline and
         returns an already-resolved future; transports whose registration
         is cheap need not override it.
@@ -283,6 +293,8 @@ class DataTransport(ABC):
                 num_blocks=num_blocks,
                 block_len=block_len,
             )
+        except ValueError:
+            raise
         except Exception as exc:
             future.set_exception(exc)
         else:

@@ -799,6 +799,8 @@ The P2P tier (`type: "p2p"`) shares completed KV blocks between vLLM instances o
 
 Block content hashes must match across instances for peers to exchange blocks (see [Cross-Process Sharing](#cross-process-sharing)). This works by default via the deterministic `NONE_HASH` seed, so setting `PYTHONHASHSEED` is optional. If you do set it, it must be the same value on all nodes. During the connect handshake, each peer advertises its seed and the hash of a fixed reference block, which depends on `--prefix-caching-hash-algo`. A peer that advertises a different value is rejected. A peer on an older version that does not send this hash is accepted with a warning if its seed matches. With the `xxhash`/`xxhash_cbor` algorithms the seed is random per process, so `PYTHONHASHSEED` must be set on every peer or the handshake rejects them.
 
+P2P peers must have primary-tier regions of the same size in bytes (`num_blocks * block_len`). During the connect handshake, each side rejects a peer that advertises a larger region than its own, so a size mismatch causes the handshake to fail on both sides.
+
 | Key | Required | Default | Notes |
 | --- | --- | --- | --- |
 | `type` | yes | — | Must be `p2p`. |
