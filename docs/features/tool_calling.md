@@ -94,7 +94,15 @@ For best results, we recommend ensuring that the expected output format / schema
 To use a named function, you need to define the functions in the `tools` parameter of the chat completion request, and
 specify the `name` of one of the tools in the `tool_choice` parameter of the chat completion request.
 
-In the Responses API, `tool_choice={"type": "function", "name": "..."}` can select a function inside a namespace by its full `namespace__function` name or by its local name. Names are matched literally first, so a plain function named `other__add` never stands in for `add`. A local name defined in more than one namespace must be selected by its full name.
+In the Responses API, a named `tool_choice` matches tools of the requested type
+(`function` or `custom`). For example, `{"type": "function", "name": "search"}`
+selects the `search` function in the `crm` namespace even if a top-level custom
+tool is also named `search`.
+
+Within a type, exact names take precedence over local names. If several namespaces
+define the same local name, use the full `namespace__name` (such as `crm__search`).
+If a function and a custom tool share that full name, a named choice is ambiguous
+and the request returns HTTP 400.
 
 The Responses API also accepts tools declared in the `input` list through `additional_tools` items (`{"type": "additional_tools", "role": "developer", "tools": [...]}`), as sent by clients such as Codex. vLLM appends their tools to the request's `tools` in input order, so they are offered to the model exactly like top-level tools.
 
