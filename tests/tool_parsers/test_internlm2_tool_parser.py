@@ -98,7 +98,7 @@ class TestInternLM2ToolParser(ToolParserTests):
             parallel_tool_calls_count=1,  # InternLM2 only supports single tool calls
             parallel_tool_calls_names=["get_weather"],
             # Parser-specific settings
-            allow_empty_or_json_empty_args=True,
+            allow_empty_or_json_empty_args=False,
             # xfail markers
             xfail_streaming={
                 "test_single_tool_call_simple_args": (
@@ -170,6 +170,21 @@ def test_streaming_arguments_in_single_delta(
                 streamed += arguments
 
     assert json.loads(streamed) == {"city": "Dallas", "state": "TX"}
+
+
+@pytest.mark.parametrize("suffix", [', "parameters": {}}', ', "arguments": {}}', "}"])
+def test_streaming_empty_arguments(default_tokenizer: TokenizerLike, suffix: str):
+    parser = Internlm2ToolParser(default_tokenizer)
+    deltas = [
+        '<|action_start|><|plugin|>{"name": "refresh"',
+        *suffix,
+        "<|action_end|>",
+    ]
+    result = run_tool_extraction_streaming(parser, deltas)
+
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].function.arguments == "{}"
+    assert parser.get_remaining_unstreamed_args() == ""
 
 
 @pytest.mark.parametrize(
