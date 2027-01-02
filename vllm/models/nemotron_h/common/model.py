@@ -25,6 +25,7 @@ import torch
 from torch import nn
 from transformers import NemotronHConfig
 
+import vllm.envs as envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import (
     CacheConfig,
@@ -91,6 +92,7 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
     sequence_parallel_chunk,
 )
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 
@@ -165,7 +167,12 @@ class NemotronHMoE(nn.Module):
             config.hidden_size,
             config.n_routed_experts,
             out_dtype=torch.float32,
-            force_fp32_compute=True,
+            # A bf16 CUDA gate computes bf16 x bf16 -> fp32 unless batch-invariant.
+            force_fp32_compute=not (
+                current_platform.is_cuda()
+                and not envs.VLLM_BATCH_INVARIANT
+                and torch.get_default_dtype() == torch.bfloat16
+            ),
             prefix=f"{prefix}.gate",
         )
 
