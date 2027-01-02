@@ -968,13 +968,8 @@ class Step5SplitKVFlashAttentionBackend(FlashAttentionBackend):
 
     @staticmethod
     def get_builder_cls():
-        config = get_current_vllm_config_or_none()
-        if (
-            config is not None
-            and config.kernel_config.step5_attention_backend == "prims_ts"
-        ):
-            return Step5FlashAttentionMetadataBuilder
-        return FlashAttentionMetadataBuilder
+        # Not the parent's: the fused SWA decode has no varlen decode bound.
+        return Step5FlashAttentionMetadataBuilder
 
 
 class Step5PrimsTSSWABackend(Step5SplitKVFlashAttentionBackend):

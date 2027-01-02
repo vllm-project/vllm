@@ -2128,6 +2128,30 @@ def test_flashinfer_varlen_decode_graph_replays_changed_layout(
         check([8, 4, 3, 1, 24], mixed_forward)
 
 
+def test_flash_attn_fa2_capture_drops_mixed_batch_split():
+    """build() splits one-token requests off a mixed batch by host lengths. A FULL
+    graph replays other lengths than its dummy batch, so it must not keep that."""
+    from vllm.v1.attention.backends import flash_attn as fa
+    from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
+
+    if not current_platform.is_cuda() or not is_fa_version_supported(2):
+        pytest.skip("FA2 is not supported.")
+    device = torch.device("cuda")
+    config = create_vllm_config()
+    config.attention_config.flash_attn_version = 2
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[8] * 4, query_lens=[1, 1, 2, 2]), 16, device
+    )
+    with set_current_vllm_config(config):
+        builder = fa.FlashAttentionMetadataBuilder(
+            create_standard_kv_cache_spec(config), ["layer"], config, device
+        )
+        assert builder.build(0, common).num_split_decodes == 2
+        captured = builder.build_for_cudagraph_capture(common)
+    assert captured.num_split_decodes == 0
+    assert captured.prefill_query_start_loc is None
+
+
 @pytest.mark.skipif(
     AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST
     or not current_platform.is_device_capability_family(100),

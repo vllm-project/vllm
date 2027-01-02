@@ -76,6 +76,7 @@ from vllm.v1.attention.backend import (
     AttentionCGSupport,
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
+    max_decode_query_len,
 )
 from vllm.v1.attention.ops.dcp import (
     run_split_fa2_dcp_context_attention,
@@ -807,6 +808,25 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
     ) -> AttentionCGSupport:
         return cls._cudagraph_support
 
+    @classmethod
+    def get_varlen_cudagraph_max_query_len(
+        cls,
+        vllm_config: "VllmConfig",
+        kv_cache_spec: "KVCacheSpec",
+    ) -> int | None:
+        # Not inherited: a subclass may decode uniform lengths only, as Step5 does.
+        # DCP also plans its rows from host query lengths, which a graph would keep.
+        if (
+            cls is not FlashAttentionMetadataBuilder
+            or vllm_config.parallel_config.decode_context_parallel_size > 1
+            or cls.get_cudagraph_support(vllm_config, kv_cache_spec)
+            != AttentionCGSupport.UNIFORM_BATCH
+        ):
+            return None
+        # FA2 reads per-request offsets from the device cu_seqlens_q unless
+        # max_seqlen_q == 1, and these graphs are captured at the decode width.
+        return max_decode_query_len(vllm_config)
+
     def _get_scheduler_metadata(
         self,
         *,
@@ -1017,6 +1037,16 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                 (max_num_tokens, 2), dtype=torch.int32, device=self.device
             )
 
+    def build_for_cudagraph_capture(
+        self, common_attn_metadata: CommonAttentionMetadata
+    ) -> FlashAttentionMetadata:
+        # The graph replays batches whose per-request lengths differ from the
+        # dummy batch, so it must not record a split of the dummy requests.
+        metadata = super().build_for_cudagraph_capture(common_attn_metadata)
+        metadata.num_split_decodes = 0
+        metadata.prefill_query_start_loc = None
+        return metadata
+
     def build(
         self,
         common_prefix_len: int,
@@ -1173,8 +1203,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             ) = split_decodes_and_prefills(common_attn_metadata, decode_threshold=1)
             if num_split_decodes and num_split_prefills:
                 assert num_split_decode_tokens == num_split_decodes
-                # Safe wrt CUDA graphs: FA2 uses UNIFORM_BATCH, so mixed
-                # batches are never captured or replayed in a FULL CUDA graph.
+                # Safe wrt CUDA graphs: build_for_cudagraph_capture drops the split.
                 prefill_query_start_loc = (
                     query_start_loc[num_split_decodes:] - num_split_decodes
                 )

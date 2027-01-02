@@ -661,6 +661,52 @@ def test_dsv41_sparse_builders_keep_varlen_decode_graphs_only(
     )
 
 
+@pytest.mark.parametrize(
+    ("backend_qualname", "dcp_size", "bound"),
+    [
+        ("vllm.v1.attention.backends.flash_attn.FlashAttentionBackend", 1, 8),
+        ("vllm.v1.attention.backends.flash_attn.FlashAttentionBackend", 2, None),
+        # Its fused SWA decode assumes uniform query lengths.
+        (
+            (
+                "vllm.models.step5.nvidia.sparse_attention."
+                "Step5SplitKVFlashAttentionBackend"
+            ),
+            1,
+            None,
+        ),
+    ],
+    ids=["flash_attn", "dcp", "step5_split_kv"],
+)
+def test_fa2_varlen_cudagraph_bound(monkeypatch, backend_qualname, dcp_size, bound):
+    """Adaptive verification needs this bound to start: FA2 declares the decode
+    width, except where it plans on host query lengths."""
+    from vllm.utils.import_utils import resolve_obj_by_qualname
+    from vllm.v1.attention.backends import flash_attn
+
+    monkeypatch.setattr(
+        flash_attn.FlashAttentionMetadataBuilder,
+        "_cudagraph_support",
+        AttentionCGSupport.UNIFORM_BATCH,
+    )
+    config: Any = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=7, max_num_new_slots_for_drafting=0
+        ),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp_size),
+    )
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=8, head_size=128, dtype=torch.bfloat16
+    )
+    backend = resolve_obj_by_qualname(backend_qualname)
+    group = AttentionGroup(backend, ["target"], spec, 0)
+    group.metadata_builders = [object.__new__(backend.get_builder_cls())]
+    unsupported = attn_utils.get_varlen_cudagraph_unsupported_backend
+    assert unsupported([[group]], config, 9) == (backend.__name__, bound)
+    if bound is not None:
+        assert unsupported([[group]], config, bound) is None
+
+
 def test_get_kv_sharing_fast_prefill_eligible_layers(monkeypatch: pytest.MonkeyPatch):
     """Fast prefill applies to the contiguous suffix of KV-sharing layers.
 
