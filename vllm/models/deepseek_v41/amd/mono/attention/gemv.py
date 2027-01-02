@@ -53,7 +53,7 @@ def _steps(c, nsteps, split, tiled):
     return [(part * per + i, None) for i in range(per)]
 
 
-def _step_load(c, r_w, r_ws, k, row0, st, pred=None, vscale=False):
+def _step_load(c, r_w, r_ws, k, row0, st, pred=None, vscale=False, cm=None):
     """Global step `st`'s weight operand of rows row0 .. +16: two 16 B chunks a
     lane (K bytes 16 j .. and 64 + 16 j .. of the step, row row0 + lane % 16)
     and the E8M0 byte of its K block. `pred` false: masked (out of range: no
@@ -62,17 +62,20 @@ def _step_load(c, r_w, r_ws, k, row0, st, pred=None, vscale=False):
     j = lane // 16
     row = row0 + lane % 16
     if const_expr(GFX942):
-        return _step_load_942(r_w, r_ws, k, row0, lane, st, vscale)
+        return _step_load_942(r_w, r_ws, k, row0, lane, st, vscale, cm)
+    cm_kw = {} if cm is None else {"cache_modifier": cm}
     base = row * k + 128 * st + 16 * j
-    lo = fx.Vector(bo.buffer_load(r_w, base // 4, vec_width=4, dtype=T.i32))
-    hi = fx.Vector(bo.buffer_load(r_w, (base + 64) // 4, vec_width=4, dtype=T.i32))
+    lo = fx.Vector(bo.buffer_load(r_w, base // 4, vec_width=4, dtype=T.i32, **cm_kw))
+    hi = fx.Vector(
+        bo.buffer_load(r_w, (base + 64) // 4, vec_width=4, dtype=T.i32, **cm_kw)
+    )
     kg = k // 32
     wsi = (row0 // 32) * kg + st * 4 + j
-    word = fx.Int32(bo.buffer_load(r_ws, wsi // 4, vec_width=1, dtype=T.i32))
+    word = fx.Int32(bo.buffer_load(r_ws, wsi // 4, vec_width=1, dtype=T.i32, **cm_kw))
     return lo, hi, (word >> (wsi % 4 * 8)) & 0xFF
 
 
-def _step_load_942(r_w, r_ws, k, row0, lane, st, vscale=False):
+def _step_load_942(r_w, r_ws, k, row0, lane, st, vscale=False, cm=None):
     """gfx942: step `st` of rows row0 .. + 16 of the runner's tile-major FP8
     copy of the weight (`weights942.dense_copy`). Lane 16 j + r takes row
     r's four 8-byte chunks of lane group j (K 32 b + 8 j .. + 8 for blocks
@@ -85,12 +88,13 @@ def _step_load_942(r_w, r_ws, k, row0, lane, st, vscale=False):
     every load before it) right at its issue."""
     # A step of the 16 rows is 2 KB, the first halves of the lanes and then
     # the second halves.
+    cm_kw = {} if cm is None else {"cache_modifier": cm}
     base = (row0 * k + 2048 * st) // 4 + 4 * lane
-    lo = fx.Vector(bo.buffer_load(r_w, base, vec_width=4, dtype=T.i32))
-    hi = fx.Vector(bo.buffer_load(r_w, base + 256, vec_width=4, dtype=T.i32))
+    lo = fx.Vector(bo.buffer_load(r_w, base, vec_width=4, dtype=T.i32, **cm_kw))
+    hi = fx.Vector(bo.buffer_load(r_w, base + 256, vec_width=4, dtype=T.i32, **cm_kw))
     wsi = (row0 // 32) * (k // 32) + st * 4
     at = fresh(wsi // 4) if const_expr(vscale) else wsi // 4
-    word = fx.Int32(bo.buffer_load(r_ws, at, vec_width=1, dtype=T.i32))
+    word = fx.Int32(bo.buffer_load(r_ws, at, vec_width=1, dtype=T.i32, **cm_kw))
     return lo, hi, word
 
 
@@ -106,6 +110,7 @@ def gemv_loads(
     nsteps=None,
     pred=None,
     vscale=False,
+    cm=None,
 ):
     """The weight operands of rows row0 .. +16 (`tiled`: row0 + 16 (wave //
     split)) over steps kbeg .. kbeg + nsteps for this wave, all in flight
@@ -130,6 +135,7 @@ def gemv_loads(
             kbeg + (st if live is None else fx.min(st, nsteps - 1)),
             pred,
             vscale,
+            cm,
         )
         for st, live in _steps(c, nsteps, split, tiled)
     ]

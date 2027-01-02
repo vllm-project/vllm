@@ -57,9 +57,10 @@ def scale_index(row, col, cols, sm=False):
 
 def udiv(x, d, unsigned=True):
     """`x // d` by a constant `d > 0` as a shift (`d` a power of two, any
-    sign) or an unsigned division (`x >= 0`), where a traced `//` is a
-    signed floor division with its fix-ups. `unsigned` false: `//`."""
-    if isinstance(x, int) or not unsigned:
+    sign) or an unsigned division (`x >= 0`). On gfx942, all callers pass
+    non-negative indices so the unsigned path is always taken; gfx950 keeps
+    `unsigned` False on `//`."""
+    if isinstance(x, int) or (not unsigned and not GFX942):
         return x // d
     if d & (d - 1) == 0:
         return x >> (d.bit_length() - 1)
@@ -68,7 +69,7 @@ def udiv(x, d, unsigned=True):
 
 def umod(x, d, unsigned=True):
     """`x % d` as a mask or an unsigned remainder (`udiv`)."""
-    if isinstance(x, int) or not unsigned:
+    if isinstance(x, int) or (not unsigned and not GFX942):
         return x % d
     if d & (d - 1) == 0:
         return x & (d - 1)

@@ -6,6 +6,7 @@ rank's share of them, task counts and the scratch (mailbox) layout."""
 from dataclasses import dataclass
 
 from ..common.arch import GFX942
+from ..common.plan import BLOCKS
 
 HIDDEN = 5120
 Q_RANK = 1280
@@ -25,8 +26,11 @@ EPS = 1e-20
 ROWS = 16  # GEMV rows a task
 # The tokens a GEMV pass takes, at most an MFMA's N (16). A gfx942 pass takes 6
 # tokens, as the seam and MoE stages do (``stages.gemv.TILE``), so that K1's x
-# tiles and K2's wo_a and wo_b tiles stay within its 64 KB of LDS.
+# tiles and K2's wo_a and wo_b tiles stay within its 64 KB of LDS. A 256-CTA
+# fast build (``layer.MonoBuild.fast_256``) aliases K1's q tile onto x and
+# serializes K2's wo_b on one accumulator set, fitting 12 tokens (`TILE_256`).
 TILE = 6 if GFX942 else 16
+TILE_256 = 12
 HEAD_TILE = 16  # heads an attention MFMA takes
 WOA_ROWS = 32  # a wo_a task's rows: one MX group of its output
 MAX_TOKENS = 48
@@ -52,6 +56,7 @@ PAIR = 8  # a mailbox (value, tag) pair
 # (XRDY, QRDY, CRDY, ARDY) into COPIES copies on lines of their own, and CTA b
 # polls copy b % COPIES: 256 CTAs spinning on one region's lines serialize.
 COPIES = 8
+COPIES_256 = 16
 # The heads a combine unit of K2's back merges: 8 (a wave a head); a gfx942
 # fast build (``back.BackBuild.fast``) 1 (256 threads, a RoPE pair a lane: a
 # wave a SIMD), so a SIMD's VALU work is an eighth of a generic unit's
@@ -79,6 +84,19 @@ def flag_copy(c, bid, stride):
     """The first pair of the flag copy CTA `bid` polls (generic: 0). A
     context's `copies` (K2's back: a tuned or a fast build) overrides its
     `tuned`."""
+    return bid % COPIES * stride if c.get("copies", c["tuned"]) else 0
+
+
+def fast_copies(c) -> int:
+    """Flag copy count of a build (16 for 256-CTA gfx942 fast builds, else 8)."""
+    return COPIES_256 if c.get("fast_256", False) else COPIES
+
+
+def fast_copy(c, bid, stride):
+    """`flag_copy` for a build that takes replicated flag copies (`c["fast_256"]`
+    uses `COPIES_256`; tuned / MI300X TP8 fast builds use `COPIES`)."""
+    if c.get("fast_256", False):
+        return bid % COPIES_256 * stride
     return bid % COPIES * stride if c.get("copies", c["tuned"]) else 0
 
 
@@ -161,12 +179,13 @@ WQKV_KPARTS = 2  # wqkv's K split: 224 (row tile, K half) parts
 KEYS = TOPK + WINDOW  # a token's attention keys at most
 
 
-def token_tiles(s):
-    return [(t0, min(TILE, s - t0)) for t0 in range(0, s, TILE)]
+def token_tiles(s, fast_256: bool = False):
+    tile = TILE_256 if fast_256 else TILE
+    return [(t0, min(tile, s - t0)) for t0 in range(0, s, tile)]
 
 
-def tile_rows(s):
-    return min(s, TILE)
+def tile_rows(s, fast_256: bool = False):
+    return min(s, TILE_256 if fast_256 else TILE)
 
 
 def pair_layout(items, start=0, align=256):
@@ -187,20 +206,21 @@ def byte_layout(items, start=0, align=256):
     return out
 
 
-def front_scratch(s: int, d: Dims, tuned: bool = False) -> dict:
+def front_scratch(s: int, d: Dims, tuned: bool = False, fast_256: bool = False) -> dict:
     """K1's scratch regions -> (byte offset, bytes): published data (plain
-    words behind a flag) and mailbox pairs (`tuned`: the polled flags'
-    copies)."""
+    words behind a flag) and mailbox pairs (`tuned`: `COPIES` copies;
+    `fast_256`: `COPIES_256` copies on the 256-CTA gfx942 layout)."""
+    nc = COPIES_256 if fast_256 else (COPIES if tuned else 1)
     xrdy = WQKV_KPARTS * s  # a flag a (token, K half)
     return byte_layout(
         [
             ("x8", s * HIDDEN),  # e4m3 words (S > 16: quantized once, shared)
             ("x8s", s * HIDDEN // 32 * 4),  # an i32 code a group
-            ("xrdy", (COPIES * flag_stride(xrdy) if tuned else xrdy) * PAIR),
+            ("xrdy", (nc * flag_stride(xrdy) if nc > 1 else xrdy) * PAIR),
             ("qkvp", WQKV_KPARTS * s * QKV_ROWS * PAIR),
             ("qx8", s * Q_RANK),  # e4m3 words
             ("qx8s", s * Q_RANK // 32 * 4),  # an i32 code a group
-            ("qrdy", (COPIES * flag_stride(s) if tuned else s) * PAIR),
+            ("qrdy", (nc * flag_stride(s) if nc > 1 else s) * PAIR),
         ]
     )
 
@@ -212,21 +232,36 @@ def index_qx_bytes(s: int) -> int:
 
 
 def back_scratch(
-    s: int, d: Dims, start: int = 0, tuned: bool = False, fast: bool = False
+    s: int,
+    d: Dims,
+    start: int = 0,
+    tuned: bool = False,
+    fast: bool = False,
+    fast_256: bool = False,
 ) -> dict:
     """K2's scratch regions, laid out past `start`: published data (plain)
-    and flag pairs (`tuned`, or `fast`: a gfx942 fast build's
-    (`back.BackBuild.fast`), one ARDY flag a wo_a task and a CRDY flag a
-    combine unit of `COMB_HEADS_FAST` heads: the polled flags' copies)."""
+    and flag pairs (`tuned`, `fast`: MI300X TP8 304-CTA build, or `fast_256`:
+    gfx942 256-CTA build with `COPIES_256` copies and halved combine units)."""
+    assert not (fast and fast_256)
     ck = (
         64 if GFX942 or (d.head_tiles == 2 and s * cdiv(KEYS, 64) <= 256) else 128
     )  # back.chunk_keys
     nchunk = cdiv(KEYS, ck)
-    copies = fast or tuned
-    crdy = s * d.heads // (COMB_HEADS_FAST if fast else COMB_HEADS)
-    ardy = (COPIES * (ardy_tiles(s, True, d.tp) if tuned else 1) if copies else 1) * (
-        d.o_rows // WOA_ROWS_FAST if fast else d.woa_tasks
-    )
+    if fast_256:
+        # a (token, head group, dims half) a combine unit (`back.comb_halves`)
+        crdy = s * d.heads // 4
+        nt = len(token_tiles(s, True))
+        woa_split = nt > 1 and d.woa_tasks * nt <= BLOCKS
+        ntu = nt if woa_split else ardy_tiles(s, True, d.tp)
+        ardy = COPIES_256 * ntu * d.woa_tasks
+        crdy_pairs = COPIES_256 * flag_stride(crdy)
+    else:
+        copies = fast or tuned
+        crdy = s * d.heads // (COMB_HEADS_FAST if fast else COMB_HEADS)
+        ardy = (
+            COPIES * (ardy_tiles(s, True, d.tp) if tuned else 1) if copies else 1
+        ) * (d.o_rows // WOA_ROWS_FAST if fast else d.woa_tasks)
+        crdy_pairs = COPIES * flag_stride(crdy) if copies else crdy
     return byte_layout(
         [
             ("part", s * nchunk * d.heads * HEAD_DIM * 2),  # bf16 partials
@@ -234,7 +269,7 @@ def back_scratch(
             ("srdy", s * nchunk * PAIR),
             ("xo", s * d.q_rows),  # e4m3 words
             ("xos", s * d.q_rows // 32 * 4),  # an i32 code a group
-            ("crdy", (COPIES * flag_stride(crdy) if copies else crdy) * PAIR),
+            ("crdy", crdy_pairs * PAIR),
             ("x8b", s * d.o_rows),
             ("x8bs", s * d.o_rows // 32 * 4),
             ("ardy", ardy * PAIR),
