@@ -319,6 +319,16 @@ def test_bmm_row_is_bitwise_invariant_across_tiles(dtype, b, k, n):
 
 
 @skip_unsupported
+def test_bmm_large_tile_grid():
+    """Exercise 65,537 output tiles per matrix with a small memory footprint."""
+    torch.manual_seed(42)
+    # One column and 128 rows per tile, including a partial last tile.
+    x = torch.randn(2, 65536 * 128 + 1, 1, device=DEVICE_TYPE, dtype=torch.bfloat16)
+    w = torch.ones(2, 1, 1, device=DEVICE_TYPE, dtype=x.dtype)
+    assert torch.equal(bmm_batch_invariant(x, w), x)
+
+
+@skip_unsupported
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_bmm_graph_replay_preserves_tile_invariance(dtype):
     """Graphs captured across adaptive M/N tiles preserve the same row's bits."""
