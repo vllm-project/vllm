@@ -619,10 +619,10 @@ def test_async_lookup_discovers_late_file_and_releases_request(tmp_path: Path) -
         manager.shutdown()
 
 
-def _resolved(manager, key, request_id):
+def _resolved(manager, key, request_id, file_size_bytes: int = 4):
     deadline = monotonic() + 5
     pause = Event()
-    while (result := manager.lookup(key, 4, request_id)) is None:
+    while (result := manager.lookup(key, file_size_bytes, request_id)) is None:
         assert monotonic() < deadline
         pause.wait(0.001)
     return result
@@ -1100,6 +1100,134 @@ def test_submit_write_keeps_valid_entry_when_unrecoverable_bytes_exceed_target(
         manager.drain()
         assert manager.poll_completed_reads()[0].success
         assert destination == b"old!"
+
+
+def test_submit_write_keeps_valid_entry_when_read_pins_exceed_target(tmp_path):
+    executor = _FakeExecutor()
+    manager = ECFileSystemTierManager(
+        root_dir=tmp_path,
+        namespace_digest=_NAMESPACE_DIGEST,
+        capacity_bytes=12,
+        n_read_threads=1,
+        n_write_threads=1,
+        executor=executor,
+    )
+    first, pinned, second = (f"{number:064x}" for number in range(1, 4))
+
+    assert manager.submit_write(first, [memoryview(b"old!")], 4)
+    executor.finish(0, success=True)
+    assert manager.submit_write(pinned, [memoryview(b"pin12345")], 8)
+    executor.finish(1, success=True)
+    manager.poll_completed_writes()
+
+    assert manager.submit_read(pinned, [memoryview(bytearray(8))])
+    assert not manager.submit_write(second, [memoryview(b"new12345")], 8)
+    assert manager.contains(first)
+    assert manager.contains(pinned)
+    assert not manager.contains(second)
+    assert [s for s in executor.submissions if s.operation == "delete"] == []
+
+    executor.finish(2, success=True)
+    assert manager.poll_completed_reads()[0].success
+    assert manager.submit_read(first, [memoryview(bytearray(4))])
+    executor.finish(3, success=True)
+    assert manager.poll_completed_reads()[0].success
+
+
+def test_lookup_preserves_unindexed_file_when_capacity_is_read_pinned(
+    tmp_path, monkeypatch
+):
+    from vllm.distributed.ec_transfer.ec_connector.tiering import executor, io
+
+    load_entry = executor.load_entry
+    release_read = Event()
+    block_reads = True
+
+    def gated_load_entry(*args, **kwargs):
+        if block_reads:
+            assert release_read.wait(5)
+        return load_entry(*args, **kwargs)
+
+    monkeypatch.setattr(executor, "load_entry", gated_load_entry)
+    manager = ECFileSystemTierManager(
+        root_dir=tmp_path,
+        namespace_digest=_NAMESPACE_DIGEST,
+        capacity_bytes=8,
+        n_read_threads=1,
+        n_write_threads=1,
+    )
+    first, peer = (f"{number:064x}" for number in range(1, 3))
+    peer_path = get_ec_entry_path(tmp_path, _NAMESPACE_DIGEST, peer)
+    peer_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        assert manager.submit_write(first, [memoryview(b"pinned12")], 8)
+        manager.drain()
+        assert manager.poll_completed_writes()[0].success
+        assert manager.submit_read(first, [memoryview(bytearray(8))])
+
+        io.store_entry(
+            peer_path,
+            get_ec_temporary_path(peer_path, "peer", "0" * 32),
+            [memoryview(b"peer")],
+            4,
+        )
+        assert manager.lookup(peer, 4, "req1") is None
+        assert _resolved(manager, peer, "req1") is False
+        assert not manager.contains(peer)
+
+        block_reads = False
+        release_read.set()
+        manager.drain()
+        assert manager.poll_completed_reads()[0].success
+        assert peer_path.exists()
+
+        assert _resolved(manager, peer, "req2") is True
+        manager.drain()
+        assert manager.contains(peer)
+        destination = bytearray(4)
+        assert manager.submit_read(peer, [memoryview(destination)])
+        manager.drain()
+        assert manager.poll_completed_reads()[0].success
+        assert destination == b"peer"
+    finally:
+        block_reads = False
+        release_read.set()
+        manager.release_request("req1")
+        manager.release_request("req2")
+        manager.shutdown()
+
+
+def test_lookup_keeps_valid_and_unindexed_files_when_unrecoverable_bytes_exceed_target(
+    tmp_path, monkeypatch
+):
+    from vllm.distributed.ec_transfer.ec_connector.tiering import io
+
+    with _cache_with_stuck_temporary_file(tmp_path, monkeypatch, b"failfail") as cache:
+        manager, first, peer = cache
+        peer_path = get_ec_entry_path(tmp_path, _NAMESPACE_DIGEST, peer)
+        peer_path.parent.mkdir(parents=True, exist_ok=True)
+        io.store_entry(
+            peer_path,
+            get_ec_temporary_path(peer_path, "peer", "0" * 32),
+            [memoryview(b"peer1234")],
+            8,
+        )
+        try:
+            assert manager.lookup(peer, 8, "request") is None
+            assert _resolved(manager, peer, "request", file_size_bytes=8) is False
+            manager.drain()
+            assert manager.contains(first)
+            assert not manager.contains(peer)
+            assert peer_path.exists()
+
+            destination = bytearray(4)
+            assert manager.submit_read(first, [memoryview(destination)])
+            manager.drain()
+            assert manager.poll_completed_reads()[0].success
+            assert destination == b"old!"
+            peer_path.unlink()
+        finally:
+            manager.release_request("request")
 
 
 def test_recovery_many_dead_owners_uses_bounded_file_descriptors(tmp_path):
