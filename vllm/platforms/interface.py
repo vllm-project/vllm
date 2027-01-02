@@ -1054,6 +1054,18 @@ class Platform:
             cache_config.mamba_page_size_padded = shared_page
 
     @classmethod
+    def _packed_hybrid_block_size(
+        cls,
+        vllm_config: "VllmConfig",
+        attn_page_size_1_token: int,
+        mamba_page_size: int,
+        alignment: int,
+    ) -> int | None:
+        """Return a block size for platform-level packed (BLHNC) hybrids, or
+        None to use standard Mamba/attention page-size alignment."""
+        return None
+
+    @classmethod
     def _align_hybrid_block_size(
         cls,
         vllm_config: "VllmConfig",
@@ -1257,15 +1269,23 @@ class Platform:
                 kernel_block_alignment_size, checkpoint_alignment
             )
 
-        # Models that pack every layer's page into one block row (BLHNC) size
-        # the row themselves; no page is padded then.
+        # Models or platforms that pack every layer's page into one block row
+        # (BLHNC) size the row themselves; no page is padded then.
+        packed_alignment = lcm(backend_block_alignment, checkpoint_alignment)
         packed_block_size = None
         if hasattr(model_cls, "get_packed_hybrid_block_size"):
             packed_block_size = model_cls.get_packed_hybrid_block_size(
                 vllm_config,
                 attn_page_size_1_token,
                 mamba_page_size,
-                lcm(backend_block_alignment, checkpoint_alignment),
+                packed_alignment,
+            )
+        if packed_block_size is None:
+            packed_block_size = cls._packed_hybrid_block_size(
+                vllm_config,
+                attn_page_size_1_token,
+                mamba_page_size,
+                packed_alignment,
             )
         if packed_block_size is not None:
             attn_block_size = packed_block_size
@@ -1282,11 +1302,18 @@ class Platform:
 
         if cache_config.block_size < attn_block_size:
             cache_config.block_size = attn_block_size
-            logger.info(
-                "Setting attention block size to %d tokens "
-                "to ensure that attention page size is >= mamba page size.",
-                attn_block_size,
-            )
+            if packed_block_size is not None:
+                logger.info(
+                    "Setting attention block size to %d tokens for packed "
+                    "hybrid KV cache.",
+                    attn_block_size,
+                )
+            else:
+                logger.info(
+                    "Setting attention block size to %d tokens "
+                    "to ensure that attention page size is >= mamba page size.",
+                    attn_block_size,
+                )
 
         if cache_config.enable_prefix_caching:
             cache_config.mamba_block_size = cache_config.block_size

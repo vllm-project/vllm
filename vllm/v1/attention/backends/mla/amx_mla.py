@@ -56,6 +56,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.v1.attention.backend import AttentionLayer, AttentionType, MultipleOf
+from vllm.v1.kv_cache_interface import KVCacheLayout
 
 _MIN_WORK_PER_SPLIT = 512
 _SPLIT_OCCUPANCY_MULTIPLIER = 2
@@ -138,6 +139,11 @@ class AMXMLABackend(MLACommonBackend):
         if block_size is None:
             return True
         return block_size % 32 == 0
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        # kv_cache.view(-1, ...) requires contiguous layer-outermost storage.
+        return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
 
     @staticmethod
     def get_name() -> str:

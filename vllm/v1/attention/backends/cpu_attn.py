@@ -14,6 +14,7 @@ from vllm import envs
 from vllm.config import (
     VllmConfig,
     get_current_vllm_config,
+    get_current_vllm_config_or_none,
     get_layers_from_vllm_config,
 )
 from vllm.logger import init_logger
@@ -90,8 +91,19 @@ class CPUAttentionBackend(AttentionBackend):
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        # The CPU backend only reads head-major block interiors.
-        return (KVCacheLayout.LBHNC,)
+        # The CPU backend reads head-major block interiors (layer-outermost
+        # or block-outermost). Prefer BLHNC for single-stage hybrids so the
+        # block-packed allocator can pack SSM states across attention rows.
+        vllm_config = get_current_vllm_config_or_none()
+        if (
+            vllm_config is not None
+            and vllm_config.model_config is not None
+            and vllm_config.model_config.is_hybrid
+            and vllm_config.parallel_config.pipeline_parallel_size == 1
+            and not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
+        ):
+            return (KVCacheLayout.BLHNC, KVCacheLayout.LBHNC)
+        return (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC)
 
     @staticmethod
     def get_name() -> str:

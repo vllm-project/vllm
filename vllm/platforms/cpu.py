@@ -581,6 +581,47 @@ class CpuPlatform(Platform):
             )
 
     @classmethod
+    def _packed_hybrid_block_size(
+        cls,
+        vllm_config: "VllmConfig",
+        attn_page_size_1_token: int,
+        mamba_page_size: int,
+        alignment: int,
+    ) -> int | None:
+        from vllm.config.vllm import set_current_vllm_config
+        from vllm.distributed.kv_transfer.kv_connector.utils import (
+            get_current_attn_backends,
+        )
+        from vllm.utils.math_utils import cdiv
+        from vllm.v1.attention.backends.utils import (
+            get_supported_kv_cache_layouts,
+            select_kv_cache_layout,
+        )
+
+        if not vllm_config.compilation_config.static_forward_context:
+            return None
+
+        backends = get_current_attn_backends(vllm_config)
+        if not backends:
+            return None
+        with set_current_vllm_config(vllm_config):
+            candidates = get_supported_kv_cache_layouts(backends)
+        if not select_kv_cache_layout(vllm_config, candidates).is_block_outermost:
+            return None
+
+        cache_config = vllm_config.cache_config
+        target = cache_config.block_size
+        # Raise to 256 only when the default page would otherwise inflate, so
+        # a packed attention row fits an FP32 GDN state even under FP8 KV
+        # without coarsening small-state hybrids (e.g. LFM2).
+        if (
+            not cache_config.user_specified_block_size
+            and target * attn_page_size_1_token < mamba_page_size
+        ):
+            target = max(target, 256)
+        return alignment * cdiv(target, alignment)
+
+    @classmethod
     def update_block_size_for_backend(cls, vllm_config: "VllmConfig") -> None:
         model_config = vllm_config.model_config
         if model_config is None:
