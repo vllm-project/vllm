@@ -800,3 +800,33 @@ def test_triton_unified_attention_per_token_head_scale(
     )
 
     torch.testing.assert_close(output_q, output_ref, atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "num_heads,head_dim",
+    [
+        (14, 64),
+        (2, 64),
+        (3, 128),
+        (4, 64),
+        (2, 128),
+        (3, 96),
+        (3, 256),
+    ],
+)
+@pytest.mark.parametrize("inverse", [False, True])
+def test_single_rht_row_isolation_with_nan_padding(
+    num_heads: int, head_dim: int, inverse: bool
+):
+    """NaN in a padded token row must never poison neighboring real token rows."""
+    torch.manual_seed(0)
+    clean = torch.randn(8, num_heads, head_dim, device="cuda", dtype=torch.float32)
+    padded = clean.clone()
+    padded[7] = float("nan")
+
+    y_clean = single_rht(clean, inverse=inverse)
+    y_padded = single_rht(padded, inverse=inverse)
+
+    assert not torch.isnan(y_padded[:7]).any()
+    torch.testing.assert_close(y_padded[:7], y_clean[:7], rtol=0.0, atol=0.0)
