@@ -540,7 +540,7 @@ def test_paused_streaming_and_stale_output_not_work():
     assert hold.local_row().work == 0
 
 
-@pytest.mark.parametrize("policy", ["fcfs", "priority"])
+@pytest.mark.parametrize("policy", ["fcfs", "priority", "shortest_prefill_first"])
 def test_scans_waiting_queues_in_admission_order(policy):
     """Requests in `async_kv_waiting` and `waiting` are scanned in admission order."""
     scheduler, hold = _hold_scheduler(

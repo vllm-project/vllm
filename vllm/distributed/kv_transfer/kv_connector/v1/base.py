@@ -701,6 +701,23 @@ class KVConnectorBase_V1(ABC):
         """
         pass
 
+    def lookahead_num_new_matched_tokens(
+        self, request: "Request", num_computed_tokens: int
+    ) -> int | None:
+        """For a waiting request not yet reached by admission: the number of
+        new tokens `get_num_new_matched_tokens(request, num_computed_tokens)`
+        would report, if already known, else None. A connector that knows
+        only a lower bound of it returns that bound.
+
+        The scheduler calls it to order waiting requests, for scheduling
+        policies that rank them by their hit (`Ordering.connector_lookahead`,
+        e.g. "shortest_prefill_first"), on every step that can admit a
+        prefill and for many requests per step. It must not block. A connector
+        may start a lookup here, provided a later `get_num_new_matched_tokens`
+        with the same arguments uses it.
+        """
+        return None
+
     def get_external_cache_hit_sources(
         self,
         request: "Request",
