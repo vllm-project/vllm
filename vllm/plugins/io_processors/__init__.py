@@ -11,22 +11,25 @@ from vllm.utils.import_utils import resolve_obj_by_qualname
 
 logger = logging.getLogger(__name__)
 
+_TERRATORCH_SEGMENTATION_PLUGINS = frozenset(
+    {"terratorch_segmentation", "terratorch_tm_segmentation"}
+)
+
 
 def has_io_processor(
     vllm_config: VllmConfig,
     plugin_from_init: str | None = None,
-):
-    if plugin_from_init:
-        model_plugin = plugin_from_init
-    else:
-        # A plugin can be specified via the model config
-        # Retrieve the model specific plugin if available
-        # This is using a custom field in the hf_config for the model
-        hf_config = vllm_config.model_config.hf_config.to_dict()
-        config_plugin = hf_config.get("io_processor_plugin")
-        model_plugin = config_plugin
+) -> bool:
+    return bool(plugin_from_init or vllm_config.model_config.io_processor_plugin)
 
-    return model_plugin is not None
+
+def _require_terratorch_plugin_trust(vllm_config: VllmConfig) -> None:
+    if not vllm_config.model_config.trust_remote_code:
+        raise ValueError(
+            "TerraTorch segmentation plugins can execute code from the model "
+            "configuration. Only load trusted models with trust_remote_code=True "
+            "(--trust-remote-code)."
+        )
 
 
 def get_io_processor(
@@ -39,19 +42,13 @@ def get_io_processor(
     # plugins, these plugins register a function that returns the class
     # name for the processor to install.
 
-    if plugin_from_init:
-        model_plugin = plugin_from_init
-    else:
-        # A plugin can be specified via the model config
-        # Retrieve the model specific plugin if available
-        # This is using a custom field in the hf_config for the model
-        hf_config = vllm_config.model_config.hf_config.to_dict()
-        config_plugin = hf_config.get("io_processor_plugin")
-        model_plugin = config_plugin
-
-    if model_plugin is None:
-        logger.debug("No IOProcessor plugins requested by the model")
+    model_plugin = plugin_from_init or vllm_config.model_config.io_processor_plugin
+    if not model_plugin:
+        logger.debug("No IOProcessor plugin explicitly selected")
         return None
+
+    if model_plugin in _TERRATORCH_SEGMENTATION_PLUGINS:
+        _require_terratorch_plugin_trust(vllm_config)
 
     logger.debug("IOProcessor plugin to be loaded %s", model_plugin)
 
@@ -83,6 +80,9 @@ def get_io_processor(
             f"Available plugins: {list(loadable_plugins.keys())}"
         )
 
-    activated_plugin_cls = resolve_obj_by_qualname(loadable_plugins[model_plugin])
+    plugin_class = loadable_plugins[model_plugin]
+    if plugin_class.startswith("terratorch.vllm.plugins.segmentation."):
+        _require_terratorch_plugin_trust(vllm_config)
+    activated_plugin_cls = resolve_obj_by_qualname(plugin_class)
 
     return activated_plugin_cls(vllm_config, renderer)

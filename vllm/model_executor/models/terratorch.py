@@ -32,7 +32,7 @@ from terratorch.vllm import (
 )
 from transformers import BatchFeature
 
-from vllm.config import VllmConfig
+from vllm.config import ModelConfig, VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import ModalityData, MultiModalDataDict, MultiModalInput, mm_input
 from vllm.logger import init_logger
@@ -67,6 +67,18 @@ from .interfaces import IsAttentionFree, MultiModalEmbeddings, SupportsMultiModa
 from .interfaces_base import attn_type
 
 logger = init_logger(__name__)
+
+
+def load_inference_runner(model_config: ModelConfig) -> InferenceRunner:
+    if not model_config.trust_remote_code:
+        raise ValueError(
+            "TerraTorch model configurations can execute arbitrary code. "
+            "Only load trusted models with trust_remote_code=True "
+            "(--trust-remote-code)."
+        )
+
+    config = model_config.hf_config.to_dict()["pretrained_cfg"]
+    return InferenceRunner(config)
 
 
 def _terratorch_field_names(input_definition: InputDefinition):
@@ -270,9 +282,7 @@ class Terratorch(nn.Module, IsAttentionFree, SupportsMultiModal):
     def __init__(self, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
 
-        config = vllm_config.model_config.hf_config.to_dict()["pretrained_cfg"]
-
-        self.inference_runner = InferenceRunner(config)
+        self.inference_runner = load_inference_runner(vllm_config.model_config)
         self.model = self.inference_runner.model
 
         self.pooler = IdentityPooler()

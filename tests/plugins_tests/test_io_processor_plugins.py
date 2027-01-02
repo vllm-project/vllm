@@ -1,16 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import sys
 from collections.abc import Sequence
 from unittest.mock import MagicMock, patch
 
 import pytest
+from transformers import BertConfig
 
 from vllm.config import VllmConfig
+from vllm.engine.arg_utils import EngineArgs
+from vllm.entrypoints.pooling.factories import init_pooling_io_processors
 from vllm.inputs import PromptType
 from vllm.outputs import PoolingRequestOutput
-from vllm.plugins.io_processors import get_io_processor
+from vllm.plugins.io_processors import get_io_processor, has_io_processor
 from vllm.plugins.io_processors.interface import IOProcessor
-from vllm.renderers import BaseRenderer
+from vllm.renderers import renderer_from_config
 
 
 class DummyIOProcessor(IOProcessor):
@@ -33,66 +37,135 @@ class DummyIOProcessor(IOProcessor):
         raise NotImplementedError
 
 
-@pytest.fixture
-def my_plugin_entry_points():
-    """Patch importlib.metadata.entry_points to expose a single 'my_plugin'
-    entry point backed by DummyIOProcessor, exercising the full plugin-loading
-    code path: entry_points → plugin.load() → func() →
-    resolve_obj_by_qualname → IOProcessor.__init__."""
-    qualname = f"{DummyIOProcessor.__module__}.{DummyIOProcessor.__qualname__}"
+def _plugin_entry_points(name="my_plugin", qualname=None):
+    """Expose a test processor through the external entry point registry."""
+    if qualname is None:
+        qualname = f"{DummyIOProcessor.__module__}.{DummyIOProcessor.__qualname__}"
     ep = MagicMock()
-    ep.name = "my_plugin"
+    ep.name = name
     ep.value = qualname
     ep.load.return_value = lambda: qualname
-    with patch("importlib.metadata.entry_points", return_value=[ep]):
-        yield
+    return patch("importlib.metadata.entry_points", return_value=[ep])
 
 
-def test_loading_missing_plugin():
-    vllm_config = VllmConfig()
-    renderer = MagicMock(spec=BaseRenderer)
-    with pytest.raises(ValueError):
-        get_io_processor(
-            vllm_config, renderer=renderer, plugin_from_init="wrong_plugin"
+@pytest.fixture
+def make_config_and_renderer(tmp_path, request):
+    BertConfig(
+        architectures=["BertModel"], io_processor_plugin="model_config_plugin"
+    ).save_pretrained(tmp_path)
+
+    def make_config(plugin=None, *, trust_remote_code=False):
+        args = EngineArgs(
+            model=str(tmp_path),
+            skip_tokenizer_init=True,
+            io_processor_plugin=plugin,
+            trust_remote_code=trust_remote_code,
         )
+        config = VllmConfig(model_config=args.create_model_config())
+        renderer = renderer_from_config(config)
+        request.addfinalizer(renderer.shutdown)
+        return config, renderer
+
+    return make_config
 
 
-def test_loading_plugin(my_plugin_entry_points):
-    # Plugin name supplied via plugin_from_init.
-    vllm_config = MagicMock(spec=VllmConfig)
-    renderer = MagicMock(spec=BaseRenderer)
+def test_loading_missing_plugin(make_config_and_renderer):
+    config, renderer = make_config_and_renderer("missing_plugin")
 
-    result = get_io_processor(
-        vllm_config, renderer=renderer, plugin_from_init="my_plugin"
-    )
-
-    assert isinstance(result, DummyIOProcessor)
+    with _plugin_entry_points(), pytest.raises(ValueError, match="missing_plugin"):
+        get_io_processor(config, renderer)
 
 
-def test_loading_missing_plugin_from_model_config():
-    # Build a mock VllmConfig whose hf_config advertises a plugin name,
-    # exercising the model-config code path without loading a real model.
-    mock_hf_config = MagicMock()
-    mock_hf_config.to_dict.return_value = {"io_processor_plugin": "wrong_plugin"}
+def test_loading_explicit_plugin(make_config_and_renderer):
+    config, renderer = make_config_and_renderer("my_plugin")
 
-    vllm_config = MagicMock(spec=VllmConfig)
-    vllm_config.model_config.hf_config = mock_hf_config
-
-    renderer = MagicMock(spec=BaseRenderer)
-    with pytest.raises(ValueError):
-        get_io_processor(vllm_config, renderer=renderer)
+    assert has_io_processor(config)
+    with _plugin_entry_points():
+        assert isinstance(get_io_processor(config, renderer), DummyIOProcessor)
 
 
-def test_loading_plugin_from_model_config(my_plugin_entry_points):
-    # Plugin name supplied via the model's hf_config.
-    mock_hf_config = MagicMock()
-    mock_hf_config.to_dict.return_value = {"io_processor_plugin": "my_plugin"}
+def test_explicit_init_plugin_overrides_configured_plugin(make_config_and_renderer):
+    config, renderer = make_config_and_renderer("another_plugin")
 
-    vllm_config = MagicMock(spec=VllmConfig)
-    vllm_config.model_config.hf_config = mock_hf_config
-
-    renderer = MagicMock(spec=BaseRenderer)
-
-    result = get_io_processor(vllm_config, renderer=renderer)
+    with _plugin_entry_points():
+        result = get_io_processor(config, renderer, plugin_from_init="my_plugin")
 
     assert isinstance(result, DummyIOProcessor)
+
+
+@pytest.mark.parametrize("trust_remote_code", [False, True])
+def test_hf_config_does_not_select_io_processor(
+    make_config_and_renderer, trust_remote_code
+):
+    config, renderer = make_config_and_renderer(trust_remote_code=trust_remote_code)
+
+    with _plugin_entry_points() as discover:
+        assert not has_io_processor(config)
+        assert get_io_processor(config, renderer) is None
+        discover.assert_not_called()
+
+
+def test_hf_config_does_not_register_plugin_task(make_config_and_renderer):
+    config, renderer = make_config_and_renderer()
+
+    processors = init_pooling_io_processors(("classify",), config, renderer, None)
+
+    assert processors.keys() == {"classify"}
+
+
+def test_llm_ignores_hf_config_plugin(vllm_runner):
+    with (
+        vllm_runner(
+            "cross-encoder/ms-marco-TinyBERT-L-2-v2",
+            runner="pooling",
+            hf_overrides={"io_processor_plugin": "missing_plugin"},
+            max_model_len=64,
+            enforce_eager=True,
+        ) as runner,
+        pytest.raises(ValueError, match="No IOProcessor plugin installed"),
+    ):
+        runner.llm.encode("hello", pooling_task="plugin")
+
+
+@pytest.mark.parametrize(
+    "plugin", ["terratorch_segmentation", "terratorch_tm_segmentation"]
+)
+def test_terratorch_plugin_requires_trust_before_discovery(
+    make_config_and_renderer, plugin
+):
+    config, renderer = make_config_and_renderer(plugin)
+
+    with _plugin_entry_points() as discover:
+        with pytest.raises(ValueError, match="trust_remote_code=True"):
+            get_io_processor(config, renderer)
+        discover.assert_not_called()
+
+
+_TERRATORCH_MODULE = "terratorch.vllm.plugins.segmentation.segmentation_io_processor"
+_TERRATORCH_CLASS = f"{_TERRATORCH_MODULE}.SegmentationIOProcessor"
+
+
+@pytest.mark.parametrize(
+    "plugin", ["terratorch_segmentation", "terratorch_tm_segmentation", "segmentation"]
+)
+def test_explicit_terratorch_plugin_loads_with_trust(make_config_and_renderer, plugin):
+    config, renderer = make_config_and_renderer(plugin, trust_remote_code=True)
+    module = MagicMock(SegmentationIOProcessor=DummyIOProcessor)
+
+    with (
+        _plugin_entry_points(plugin, _TERRATORCH_CLASS),
+        patch.dict(sys.modules, {_TERRATORCH_MODULE: module}),
+    ):
+        assert isinstance(get_io_processor(config, renderer), DummyIOProcessor)
+
+
+def test_terratorch_plugin_alias_requires_trust_before_import(make_config_and_renderer):
+    config, renderer = make_config_and_renderer("segmentation")
+
+    with (
+        _plugin_entry_points("segmentation", _TERRATORCH_CLASS),
+        patch("vllm.plugins.io_processors.resolve_obj_by_qualname") as resolve,
+    ):
+        with pytest.raises(ValueError, match="trust_remote_code=True"):
+            get_io_processor(config, renderer)
+        resolve.assert_not_called()

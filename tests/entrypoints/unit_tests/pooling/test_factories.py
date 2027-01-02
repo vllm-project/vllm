@@ -58,7 +58,6 @@ def test_combined_task_without_plugin_uses_rejection_processor():
 
 def test_combined_task_with_plugin_uses_plugin_processor(monkeypatch):
     vllm_config, renderer, chat_template_config = _bge_m3_config("bge_m3_sparse_plugin")
-    monkeypatch.setattr(factories, "has_io_processor", lambda *_: True)
     monkeypatch.setattr(
         "vllm.entrypoints.pooling.pooling.io_processor.get_io_processor",
         lambda *_: MagicMock(),
@@ -80,7 +79,6 @@ def test_combined_task_plain_pooling_request_has_actionable_error(monkeypatch):
     from vllm.entrypoints.pooling.pooling.serving import ServingPooling
 
     vllm_config, renderer, chat_template_config = _bge_m3_config("bge_m3_sparse_plugin")
-    monkeypatch.setattr(factories, "has_io_processor", lambda *_: True)
     monkeypatch.setattr(
         "vllm.entrypoints.pooling.pooling.io_processor.get_io_processor",
         lambda *_: MagicMock(),

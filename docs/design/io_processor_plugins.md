@@ -86,9 +86,15 @@ An example implementation of a plugin that enables generating geotiff images wit
 
 ## Using an IO Processor plugin
 
-IO Processor plugins are loaded at engine startup and there are two methods for specifying the name of the plugin to be loaded:
+Select the installed IO Processor plugin explicitly at startup. Pass
+`--io-processor-plugin <name>` to `vllm serve`, or set
+`io_processor_plugin="<name>"` on `LLM` or `EngineArgs`.
 
-1. Via vLLM's `EngineArgs`: setting the `io_processor_plugin` argument in the `EngineArgs` used to initialize the `AsyncLLM`. The same can be achieved by passing the `io_processor_plugin` argument to `LLM` in offline mode, or by passing the `--io-processor-plugin` argument in serving mode.
-2. Via the model HF configuration: adding an `io_processor_plugin` field to the model config (config.json).
+If a deployment previously relied on an `io_processor_plugin` field in the
+Hugging Face model's `config.json`, pass that plugin name explicitly when
+migrating. vLLM ignores the model's field when selecting a plugin.
 
-The order also determines method priority. i.e., setting the plugin name via `EngineArgs` will override any plugin name specified in the model HF config (config.json).
+The `terratorch_segmentation` and `terratorch_tm_segmentation` plugins can
+execute code specified in a model configuration. Only use these plugins with
+trusted models and set `trust_remote_code=True` in Python or
+`--trust-remote-code` when serving.

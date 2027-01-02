@@ -42,13 +42,14 @@ datamodule_config = {
 
 
 class PrithviMAE:
-    def __init__(self, model):
+    def __init__(self, model, *, trust_remote_code: bool = False):
         self.model = LLM(
             model=model,
             skip_tokenizer_init=True,
             dtype="float16",
             enforce_eager=True,
             model_impl="terratorch",
+            trust_remote_code=trust_remote_code,
             enable_mm_embeds=True,
         )
 
@@ -310,10 +311,11 @@ def main(
     output_dir: str,
     rgb_outputs: bool,
     input_indices: list[int] = None,
+    trust_remote_code: bool = False,
 ):
     os.makedirs(output_dir, exist_ok=True)
 
-    model_obj = PrithviMAE(model=model)
+    model_obj = PrithviMAE(model=model, trust_remote_code=trust_remote_code)
     datamodule = generate_datamodule()
     img_size = 512  # Size of Sen1Floods11
 
@@ -394,6 +396,11 @@ if __name__ == "__main__":
         type=str,
         default="ibm-nasa-geospatial/Prithvi-EO-2.0-300M-TL-Sen1Floods11",
         help="Path to a checkpoint file to load from.",
+    )
+    parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="Allow TerraTorch to execute code from a trusted model configuration.",
     )
     parser.add_argument(
         "--output_dir",
