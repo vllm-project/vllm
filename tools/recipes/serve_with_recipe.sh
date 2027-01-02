@@ -7,24 +7,28 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 CONVERTER="${SCRIPT_DIR}/recipe_json_to_vllm_config.py"
 OUTPUT_DIR="$(pwd -P)"
-CONFIG_PATH="${OUTPUT_DIR}/config.yml"
-ENV_PATH="${OUTPUT_DIR}/env.sh"
+CONFIG_PATH=config.yml
+ENV_PATH=env.sh
 
 args=("$@")
 hardware=""
 
 for ((i = 0; i < ${#args[@]}; i++)); do
-    case "${args[$i]}" in
-        --hardware)
-            if ((i + 1 < ${#args[@]})); then
-                hardware="${args[$((i + 1))]}"
-            fi
-            ;;
-        --hardware=*)
-            hardware="${args[$i]#*=}"
+    arg="${args[$i]}"
+    case "$arg" in
+        --hardware|--config-out|--env-out)
+            arg="$arg=${args[i+1]-}"
             ;;
     esac
+    case "$arg" in
+        --hardware=*) hardware="${arg#*=}" ;;
+        --config-out=*) CONFIG_PATH="${arg#*=}" ;;
+        --env-out=*) ENV_PATH="${arg#*=}" ;;
+    esac
 done
+
+[[ "$CONFIG_PATH" = /* ]] || CONFIG_PATH="$OUTPUT_DIR/$CONFIG_PATH"
+[[ "$ENV_PATH" = /* ]] || ENV_PATH="$OUTPUT_DIR/$ENV_PATH"
 
 # The registry owns backend-specific defaults; no accelerator checks here.
 backend_flags="$(python3 "${SCRIPT_DIR}/hardware/registry.py" "${hardware,,}")"
