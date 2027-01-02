@@ -164,8 +164,10 @@ def per_token_group_quant_int8(
     )
     # Prefer native stable kernel on CUDA/ROCm when available.
     if current_platform.is_cuda_alike():
+        # The native op expects a 2D scale buffer even for batched inputs.
+        scales_2d = x_s.flatten(end_dim=-2)
         torch.ops._C.per_token_group_quant_int8(
-            x, x_q, x_s, group_size, eps, float(int8_min), float(int8_max)
+            x, x_q, scales_2d, group_size, eps, float(int8_min), float(int8_max)
         )
         return x_q, x_s
 

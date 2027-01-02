@@ -520,6 +520,24 @@ def test_per_token_group_quant_int8(shape, dtype, group_size: int):
     assert torch.allclose(scale, ref_s, atol=0.01, rtol=0.01)
 
 
+@pytest.mark.parametrize("shape", [(3, 5, 384), (2, 1, 3, 128), (2, 0, 128)])
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="The native INT8 group quantizer is CUDA/ROCm only.",
+)
+def test_per_token_group_quant_int8_batched(shape):
+    """Batched values and scales must match quantizing the same rows in 2D."""
+    torch.manual_seed(42)
+    x = torch.randn(shape, device=current_platform.device_type, dtype=torch.bfloat16)
+    group_size = 128
+    rows = x.view(-1, shape[-1])
+    ref_q, ref_s = int8_utils.per_token_group_quant_int8(rows, group_size)
+    q, s = int8_utils.per_token_group_quant_int8(x, group_size)
+
+    assert torch.equal(q, ref_q.view(shape))
+    assert torch.equal(s, ref_s.view(*shape[:-1], shape[-1] // group_size))
+
+
 @pytest.mark.parametrize("shape", [(1, 128), (333, 128), (1024, 6144)])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.skipif(
