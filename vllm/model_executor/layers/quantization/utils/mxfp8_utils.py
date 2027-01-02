@@ -145,7 +145,8 @@ def _mxfp8_quant_triton_kernel():
         TINY: tl.constexpr,
         DEQUANT: tl.constexpr,
     ):
-        offs_m = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+        # int64: row offsets can pass 2**31 elements.
+        offs_m = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
         offs_k = tl.program_id(1) * BLOCK_K + tl.arange(0, BLOCK_K)
         offs_b = tl.program_id(1) * (BLOCK_K // 32) + tl.arange(0, BLOCK_K // 32)
         mask = (offs_m[:, None] < M) & (offs_k[None, :] < K)
