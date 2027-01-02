@@ -489,3 +489,60 @@ def _create_ragged_varlen_ref_outs(
             max_query_len=max_query_len,
         )
         yield out_ref
+
+
+@pytest.mark.parametrize("width", [2, 4, 7])
+@pytest.mark.parametrize("dim_first", [False, True])
+@pytest.mark.skipif(
+    current_platform.is_cpu(),
+    reason="Tests Triton ragged varlen non-spec causal_conv1d_update kernel.",
+)
+def test_causal_conv1d_update_ragged_varlen_non_spec(width, dim_first):
+    set_random_seed(0)
+    dim, max_query_len = 272, 3
+    query_start_loc = torch.tensor([0, 1, 1, 4], dtype=torch.int32, device=DEVICE)
+    x = torch.randn(4, dim, device=DEVICE, dtype=torch.bfloat16)
+    if dim_first:
+        conv_state = torch.randn(6, dim, width - 1, device=DEVICE, dtype=torch.bfloat16)
+    else:
+        conv_state = torch.randn(
+            6, width - 1, dim, device=DEVICE, dtype=torch.bfloat16
+        ).transpose(1, 2)
+    weight = torch.randn(dim, width, device=DEVICE, dtype=torch.bfloat16)
+    bias = torch.randn(dim, device=DEVICE, dtype=torch.bfloat16)
+    state_indices = torch.tensor([1, 2, 4], dtype=torch.int32, device=DEVICE)
+    ref_state_0 = conv_state[1:2].clone()
+    ref_state_1 = conv_state[2:3].clone()
+    ref_state_2 = conv_state[4:5].clone()
+
+    out = causal_conv1d_update(
+        x.clone(),
+        conv_state,
+        weight,
+        bias,
+        activation="silu",
+        conv_state_indices=state_indices,
+        num_accepted_tokens=None,
+        query_start_loc=query_start_loc,
+        max_query_len=max_query_len,
+    )
+    ref_out_0 = (
+        causal_conv1d_update_ref(
+            x[0:1].T.unsqueeze(0), ref_state_0, weight, bias, activation="silu"
+        )
+        .squeeze(0)
+        .T
+    )
+    ref_out_2 = (
+        causal_conv1d_update_ref(
+            x[1:4].T.unsqueeze(0), ref_state_2, weight, bias, activation="silu"
+        )
+        .squeeze(0)
+        .T
+    )
+
+    assert torch.equal(conv_state[1:2], ref_state_0)
+    assert torch.equal(conv_state[2:3], ref_state_1)
+    assert torch.equal(conv_state[4:5], ref_state_2)
+    assert torch.allclose(out[0:1], ref_out_0, rtol=1e-2, atol=5e-2)
+    assert torch.allclose(out[1:4], ref_out_2, rtol=1e-2, atol=5e-2)
