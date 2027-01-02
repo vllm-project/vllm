@@ -11,16 +11,6 @@
 
 namespace {
 
-// Byte-wise copy for FP8 elements (no remainder assumption)
-inline void copy_stub2(
-    at::Float8_e4m3fn* __restrict__ out,
-    const at::Float8_e4m3fn* __restrict__ input,
-    int64_t size) {
-  for (int64_t d = 0; d < size; d++) {
-    out[d] = input[d];
-  }
-}
-
 #define PER_TENSOR 1
 #define PER_ROW 2
 #define PER_GROUP 3
@@ -194,14 +184,10 @@ void fused_experts_fp8_a8_kernel_impl(
   const int64_t MB = div_up(num_tokens_post_pad, BLOCK_M);
   const int64_t NB = div_up(N, BLOCK_N_VAL);
 
-  int64_t scale_size_N = div_up(2 * N, block_size_N);
-  int64_t scale_size_K = div_up(K, block_size_K);
   int64_t blocks_n_per_group = block_size_N / BLOCK_N_VAL;
   int64_t num_groups = div_up(K, block_size_K);   // G
   int64_t blocks_k_per_group = block_size_K / BLOCK_K;
   const int64_t stride_e = 2 * N * K;  // per-expert stride for w1 (total elements)
-  bool use_brgemm = true;
-  int64_t num_thread = at::get_num_threads();
 
   // For the BF16 fallback path (no native FP8 brgemm), tinygemm_kernel needs temporary
   // BF16 buffers to dequantize FP8 inputs before running AMX-BF16 brgemm.
@@ -210,12 +196,13 @@ void fused_experts_fp8_a8_kernel_impl(
   // dqA: [T, BLOCK_M, BLOCK_K] BF16
   // dqB: [T, BLOCK_K, BLOCK_N] BF16
   // Layout: immediately after Ukernel_tmp[num_thread * 2 * BLOCK_M * BLOCK_N_VAL]
+  int64_t num_thread = at::get_num_threads();
   at::BFloat16* __restrict__ dq_base = reinterpret_cast<at::BFloat16*>(
       Ukernel_tmp + num_thread * 2 * BLOCK_M * BLOCK_N_VAL);
   const int64_t dq_per_thread = BLOCK_M * BLOCK_K + BLOCK_K * BLOCK_N_VAL;
 #endif
 
-  at::parallel_for(0, MB * NB, 1, [&](int64_t begin, int64_t end) {
+  parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
     int tid = get_thread_num();
     // A_tmp: FP8 activation buffer for this thread [BLOCK_M, K]
     at::Float8_e4m3fn* __restrict__ A = A_tmp + tid * BLOCK_M * K;
@@ -223,6 +210,7 @@ void fused_experts_fp8_a8_kernel_impl(
     float* __restrict__ C1 = C0 + BLOCK_M * BLOCK_N_VAL;
     alignas(64) float As_[BLOCK_M];
     float* __restrict__ ukernel_buf_1 = Ukernel_tmp + tid * 2 * BLOCK_M * BLOCK_N_VAL;
+    float* __restrict__ ukernel_buf_2 = ukernel_buf_1 + BLOCK_M * BLOCK_N_VAL;
 #ifndef CPUBLAS_BRGEMM_F8F8F32
     at::BFloat16* __restrict__ dqA_buf = dq_base + tid * dq_per_thread;
     at::BFloat16* __restrict__ dqB_buf = dqA_buf + BLOCK_M * BLOCK_K;
@@ -230,15 +218,15 @@ void fused_experts_fp8_a8_kernel_impl(
     at::BFloat16* __restrict__ dqA_buf = nullptr;
     at::BFloat16* __restrict__ dqB_buf = nullptr;
 #endif
-    float* __restrict__ ukernel_buf_2 = ukernel_buf_1 + BLOCK_M * BLOCK_N_VAL;
-    auto ldsa = 1;  // activation per-row quantized
+    constexpr int64_t ldsa = 1;  // activation per-row quantized
+    int64_t last_mb = -1;
 
-    for (int64_t i = begin; i < end; ++i) {
-      int64_t mb = i / NB;
-      int64_t nb = i % NB;
-      int64_t nb1 = nb + NB;  // gate is first N columns, up is second N columns
-
-      int64_t n_size = std::min(N - nb * BLOCK_N_VAL, BLOCK_N_VAL);
+    loop_2d<int8_t>(mb0, mb1, nb0, nb1, 2 * BLOCK_N_VAL * K, [&](int64_t mb, int64_t nb, int64_t) {
+      int64_t m_size = offsets[mb + 1] - offsets[mb];
+      if (m_size == 0) {
+        return;
+      }
+      int64_t nb_up = nb + NB;  // gate is first N columns, up is second N columns
 
       // B (weight) for expert expert_id: gate+up fused [2N, K] prepackaged as FP8
       int32_t expert_id = expert_ids[mb];
@@ -246,13 +234,14 @@ void fused_experts_fp8_a8_kernel_impl(
       const float* __restrict__ Bs = w1s + expert_id * num_groups * (2 * N);
 
       // Load activation tile for this M-block
-      const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
-      int64_t m_size = offsets[mb + 1] - offsets[mb];
-
-      for (int64_t m = 0; m < m_size; ++m) {
-        int32_t index = A_ids[m] / topk;
-        copy_stub2(A + m * K, input + index * K, K);
-        As_[m] = As[index];
+      if (mb != last_mb) {
+        const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
+        for (int64_t m = 0; m < m_size; ++m) {
+          int32_t index = A_ids[m] / topk;
+          copy_stub(A + m * K, input + index * K, K);
+          As_[m] = As[index];
+        }
+        last_mb = mb;
       }
 
       const int64_t offset = offsets[mb];
@@ -264,7 +253,7 @@ void fused_experts_fp8_a8_kernel_impl(
         tinygemm_kernel(
             /* C       */ C0,
             /* A       */ A + kci * BLOCK_K,
-            /* scales_a*/ As_ + kci / blocks_k_per_group,
+            /* scales_a*/ nullptr,
             /* B       */ B + (nb * KB + kci) * BLOCK_K * BLOCK_N_VAL,
             /* scales_b*/ Bs + nb * BLOCK_N_VAL * num_groups + kci / blocks_k_per_group * BLOCK_N_VAL,
             /* M       */ m_size,
@@ -285,15 +274,15 @@ void fused_experts_fp8_a8_kernel_impl(
           nullptr,
           nullptr);
 
-      // Up path (nb1): w1[N:, :]
+      // Up path (nb_up): w1[N:, :]
       zero_buffer(C1, BLOCK_M * BLOCK_N_VAL);
       for (int kci = 0; kci < KB; ++kci) {
         tinygemm_kernel(
             /* C       */ C1,
             /* A       */ A + kci * BLOCK_K,
-            /* scales_a*/ As_ + kci / blocks_k_per_group,
-            /* B       */ B + (nb1 * KB + kci) * BLOCK_K * BLOCK_N_VAL,
-            /* scales_b*/ Bs + nb1 * BLOCK_N_VAL * num_groups + kci / blocks_k_per_group * BLOCK_N_VAL,
+            /* scales_a*/ nullptr,
+            /* B       */ B + (nb_up * KB + kci) * BLOCK_K * BLOCK_N_VAL,
+            /* scales_b*/ Bs + nb_up * BLOCK_N_VAL * num_groups + kci / blocks_k_per_group * BLOCK_N_VAL,
             /* M       */ m_size,
             /* K       */ BLOCK_K,
             /* lda     */ K,
@@ -305,16 +294,15 @@ void fused_experts_fp8_a8_kernel_impl(
       }
       store_out<scalar_t, BLOCK_N_VAL, PER_ROW, PER_GROUP>(
           C1,
-          ic0 + offset * 2 * N + nb1 * BLOCK_N_VAL,
+          ic0 + offset * 2 * N + nb_up * BLOCK_N_VAL,
           m_size,
           2 * N,  // lda
           As_,
           nullptr,
           nullptr);
-    }
-    if (use_brgemm) {
-      at::native::cpublas::brgemm_release();
-    }
+    });
+
+    at::native::cpublas::brgemm_release();
   });
 
   // stage 1.5: intermediate_cache1 = activation(ic0[:, :N]) * ic0[:, N:]
@@ -338,21 +326,24 @@ void fused_experts_fp8_a8_kernel_impl(
   const int64_t IC = N;    // input channels (expert intermediate dim)
   const int64_t MB2 = MB;
   const int64_t NB2 = div_up(OC, BLOCK_N_VAL);
-  scale_size_N = div_up(K, block_size_N);
-  scale_size_K = div_up(N, block_size_K);
+  int64_t scale_size_N = div_up(K, block_size_N);
+  int64_t scale_size_K = div_up(N, block_size_K);
   const int64_t stride_e2 = OC * IC;   // per-expert stride for w2
   const int64_t stride_oc = IC;
-
-  int64_t avg_M = std::max(int64_t(1), M * topk / E);
-  bool use_brgemm2 = can_use_brgemm<at::Float8_e4m3fn>(avg_M);
 
   parallel_2d(MB2, NB2, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
     int tid = get_thread_num();
     alignas(64) scalar_t C[BLOCK_M * BLOCK_K];
+    bool use_brgemm = false;
 
     loop_2d<at::Float8_e4m3fn>(mb0, mb1, nb0, nb1, BLOCK_N_VAL * IC, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
       int64_t m_size = offsets[mb + 1] - offsets[mb];
+      if (m_size == 0) {
+        return;
+      }
       int64_t n_size = std::min(OC - nb * BLOCK_N_VAL, BLOCK_N_VAL);
+      const bool brg = can_use_brgemm<at::Float8_e4m3fn>(m_size, n_size);
+      use_brgemm |= brg;
 
       // A from ic1: [M*topk, N] in sorted order (contiguous after stage 1.5)
       const scalar_t* __restrict__ A2 = ic1 + offsets[mb] * N;
@@ -383,7 +374,7 @@ void fused_experts_fp8_a8_kernel_impl(
           /* lda        */ IC,
           /* ldb        */ n_size,
           /* ldc        */ BLOCK_N_VAL,
-          /* brg        */ use_brgemm2,
+          /* brg        */ brg,
           /* block_sz_K */ block_size_K,
           /* do_unpack  */ do_unpack);
 
@@ -395,7 +386,7 @@ void fused_experts_fp8_a8_kernel_impl(
       }
     });
 
-    if (use_brgemm2) {
+    if (use_brgemm) {
       at::native::cpublas::brgemm_release();
     }
   });

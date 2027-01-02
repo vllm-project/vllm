@@ -8,6 +8,7 @@
 #include <torch/all.h>
 
 #include "common.h"
+#include "gemm.h"
 #include "vec.h"
 
 // Runtime check for AMX-FP8, implemented in cpu_isa.cpp.
@@ -308,11 +309,12 @@ void _float8_linear_impl(
   int64_t Nc = weight.size(0);
   int64_t Kc = wei_quant_mode != PER_GROUP ? 1 : weight.size(1);
   int64_t block_k = wei_quant_mode != PER_GROUP ? weight.size(1) * weight.size(2) : weight.size(2);
-  constexpr int64_t block_n = BLOCK_N;
+  constexpr int64_t block_m = block_size_m();
+  constexpr int64_t block_n = block_size_n();
   TORCH_CHECK(weight.size(3) == block_n, "Float8 linear: unexpected weight shape");
   int64_t N = Nc * block_n;
   TORCH_CHECK(K == Kc * block_k, "Float8 linear: weight and input shapes mismatch");
-  auto [parallel_on_M, block_m, Mc, Mc_parallel] = get_m_blocking(M);
+  const int64_t Mc = div_up(M, block_m);
 
   // scales shape = [Nc, G, block_n]
   int64_t num_groups = wei_quant_mode == PER_TENSOR ? 1 : weight_scales.size(1);
@@ -332,32 +334,24 @@ void _float8_linear_impl(
   out_dtype* c_ptr = output.data_ptr<out_dtype>();
   const float* bias_ptr = bias.has_value() ? bias.value().data_ptr<float>() : nullptr;
 
-  int64_t block_size = block_m * block_n;
+#if defined(CPU_CAPABILITY_AVX512) && !defined(CPUBLAS_BRGEMM_F8F8F32)
   int64_t num_thread = at::get_num_threads();
-  at::Tensor y_buffer = at::empty({num_thread, block_size}, output.options().dtype(at::kFloat));
-  // Create buffer for brgemm output and dqA/dqB (optional)
-#if defined(CPU_CAPABILITY_AVX512)
-  // buffer for brgemm output in float32
-  int64_t buffer_size = block_size * 2;  // float32 = bfloat16 * 2
-#ifndef CPUBLAS_BRGEMM_F8F8F32
-  // buffers for dqA & dqB in bf16
-  buffer_size += (block_k * block_n + block_m * block_k);
-#endif
-  at::Tensor micro_gemm_buffer = at::empty({num_thread, buffer_size}, output.options().dtype(at::kBFloat16));
+  int64_t dq_buf_size = (block_m + block_n) * block_k;
+  at::Tensor dq_buffer = at::empty({num_thread, dq_buf_size}, output.options().dtype(at::kBFloat16));
 #endif
 
   parallel_2d(Mc, Nc, [&](int64_t mc0, int64_t mc1, int64_t nc0, int64_t nc1) {
-    int tid = get_thread_num();
-    float* y_buf = y_buffer.data_ptr<float>() + tid * block_size;
+    alignas(64) float y_buf[block_m * block_n];
     at::BFloat16 *dqA_buffer = nullptr, *dqB_buffer = nullptr;
     float* ukernel_buf = nullptr;
 #if defined(CPU_CAPABILITY_AVX512)
-    at::BFloat16* micro_gemm_buf = micro_gemm_buffer.data_ptr<at::BFloat16>() + tid * buffer_size;
-    ukernel_buf = reinterpret_cast<float*>(micro_gemm_buf);
+    alignas(64) float partial[block_m * block_n];
+    ukernel_buf = partial;
 #ifndef CPUBLAS_BRGEMM_F8F8F32
-    dqA_buffer = micro_gemm_buf;
-    dqB_buffer = micro_gemm_buf + block_m * block_k;
-    ukernel_buf = reinterpret_cast<float*>(micro_gemm_buf + block_m * block_k + block_k * block_n);
+    int tid = get_thread_num();
+    at::BFloat16* dq_buf = dq_buffer.data_ptr<at::BFloat16>() + tid * dq_buf_size;
+    dqA_buffer = dq_buf;
+    dqB_buffer = dq_buf + block_m * block_k;
 #endif
 #endif
 
@@ -365,8 +359,12 @@ void _float8_linear_impl(
       int64_t m_size = mci * block_m + block_m > M ? M - mci * block_m : block_m;
       zero_buffer(y_buf, m_size * block_n);
       for (int kci = 0; kci < Kc; ++kci) {
-        auto scales_a = a_scales_ptr + mci * block_m * num_groups + kci / block_per_group;
-        auto scales_b = b_scales_ptr + nc * block_n * num_groups + kci / block_per_group * block_n;
+        const float* scales_a = act_quant_mode == PER_GROUP
+                                    ? a_scales_ptr + mci * block_m * num_groups + kci / block_per_group
+                                    : nullptr;
+        const float* scales_b = wei_quant_mode == PER_GROUP
+                                    ? b_scales_ptr + nc * block_n * num_groups + kci / block_per_group * block_n
+                                    : nullptr;
         _micro_gemm<cpublas_can_pack, block_n, act_quant_mode, wei_quant_mode>(
             /* C */ y_buf,
             /* A */ a_ptr + mci * block_m * K + kci * block_k,

@@ -310,63 +310,124 @@ inline void parallel_for(int n, const func_t& f) {
 #endif
 }
 
-// for 1d parallel, use `actual_nth`
-// for 2d parallel, use even nths, e.g. 43->42
-int inline adjust_num_threads(int m) {
-  int actual_nth = at::get_num_threads();
-  if (m == 1) {
-    return actual_nth;
-  }
-  return std::max(1, (actual_nth >> 1) * 2);
-}
-
+// Adaptive 2D/1D partition over [0, m) x [0, n) using the active OpenMP team
+// (never resizes the team via num_threads()). Minimizes per-thread tile work
+// (mb_t * nb_t + m_scale * mb_t + n_scale * nb_t, breaking ties by aspect
+// ratio), and falls back to a flat 1D split (<= 3 contiguous rectangles per
+// thread) when 2D rounding inflates max per-thread tiles by >10% and
+// n_scale <= m_scale. The 3-arg overload defaults to (1, 1) (area + perimeter)
+// to avoid extreme needle grids while preserving the 1D fallback.
 template <typename func_t>
-inline void parallel_2d(int m, int n, const func_t& f) {
-  // make sure we have even num_threads
-  int nth = adjust_num_threads(m);
-
-  // [NOTE] thread blocking:
-  //
-  //   1) prefer square block per thread
-  //   2) use even number of CPU cores
-  //   3) use all `num_threads` cores
-  //
-  //   we have:
-  //     TM * TN = T
-  //     BM / TM = BN / TN
-  //   then:
-  //     TM = ((BM / BN) * T) ^ 0.5
-  //
-  float r = float(m) / n;
-  int nth_m = std::ceil(std::sqrt(r * nth));
-  int nth_n = 1;
-  for (; nth_m > 0; --nth_m) {
-    nth_n = nth / nth_m;
-    if (nth_m * nth_n == nth) {
-      break;
-    }
+inline void parallel_2d(int m, int n, int m_scale, int n_scale, const func_t& f) {
+  if (m <= 0 || n <= 0) {
+    return;
   }
-
 #if defined(_OPENMP)
-#pragma omp parallel num_threads(nth)
+  auto split = [](auto len, auto parts, auto idx, auto& begin, auto& end) {
+    auto q = len / parts;
+    auto r = len % parts;
+    begin = idx * q + std::min(idx, r);
+    end = begin + q + (idx < r ? 1 : 0);
+  };
+
+#pragma omp parallel
   {
-    int ith = omp_get_thread_num();
-    int ith_m = ith / nth_n;
-    int ith_n = ith % nth_n;
+    const int ith = omp_get_thread_num();
+    const int nth = omp_get_num_threads();
+    const int64_t total = static_cast<int64_t>(m) * n;
+    const int64_t max_1d = div_up(total, static_cast<int64_t>(nth));
 
-    int thread_block_m = div_up(m, nth_m);
-    int thread_block_n = div_up(n, nth_n);
+    bool use_flat_1d = (m == 1 || n == 1 || total <= nth);
+    int nth_m = 1;
+    int nth_n = std::min(n, nth);
 
-    int begin_m = ith_m * thread_block_m;
-    int end_m = std::min(m, begin_m + thread_block_m);
-    int begin_n = ith_n * thread_block_n;
-    int end_n = std::min(n, begin_n + thread_block_n);
+    if (!use_flat_1d) {
+      const int64_t nb_init = div_up(n, nth_n);
+      int64_t best_max = static_cast<int64_t>(m) * nb_init;
+      int64_t best_cost = best_max + static_cast<int64_t>(m_scale) * m +
+                          static_cast<int64_t>(n_scale) * nb_init;
+      float best_aspect = 1e30f;
+      const int max_tm = std::min(m, nth);
+      const int m_w = std::max(1, m_scale);
+      const int n_w = std::max(1, n_scale);
+      for (int tm = 1; tm <= max_tm; ++tm) {
+        int tn = std::min(n, nth / tm);
+        if (tn <= 0) {
+          continue;
+        }
+        int64_t mb_t = div_up(m, tm);
+        int64_t nb_t = div_up(n, tn);
+        int64_t mx = mb_t * nb_t;
+        int64_t cost = mx + static_cast<int64_t>(m_scale) * mb_t +
+                       static_cast<int64_t>(n_scale) * nb_t;
+        float tile_m = static_cast<float>(m) * m_w / tm;
+        float tile_n = static_cast<float>(n) * n_w / tn;
+        float aspect = tile_m > tile_n ? (tile_m / tile_n) : (tile_n / tile_m);
+        if (cost < best_cost || (cost == best_cost && aspect < best_aspect)) {
+          best_cost = cost;
+          best_max = mx;
+          nth_m = tm;
+          nth_n = tn;
+          best_aspect = aspect;
+        }
+      }
+      if (n_scale <= m_scale && best_max * 10 > max_1d * 11) {
+        use_flat_1d = true;
+      }
+    }
 
-    f(begin_m, end_m, begin_n, end_n);
+    struct Rect {
+      int m0, m1, n0, n1;
+    };
+    Rect rects[3];
+    int nrects = 0;
+
+    if (use_flat_1d) {
+      int64_t begin = 0, end = 0;
+      split(total, static_cast<int64_t>(nth), static_cast<int64_t>(ith), begin, end);
+      if (begin < end) {
+        int mb_first = static_cast<int>(begin / n);
+        int nb_first = static_cast<int>(begin % n);
+        int mb_last = static_cast<int>((end - 1) / n);
+        int nb_last = static_cast<int>((end - 1) % n) + 1;
+        if (mb_first == mb_last) {
+          rects[nrects++] = {mb_first, mb_first + 1, nb_first, nb_last};
+        } else {
+          if (nb_first > 0) {
+            rects[nrects++] = {mb_first, mb_first + 1, nb_first, n};
+            ++mb_first;
+          }
+          if (nb_last == n) {
+            rects[nrects++] = {mb_first, mb_last + 1, 0, n};
+          } else {
+            if (mb_first < mb_last) {
+              rects[nrects++] = {mb_first, mb_last, 0, n};
+            }
+            rects[nrects++] = {mb_last, mb_last + 1, 0, nb_last};
+          }
+        }
+      }
+    } else if (ith < nth_m * nth_n) {
+      int ith_m = ith / nth_n;
+      int ith_n = ith % nth_n;
+      int begin_m, end_m, begin_n, end_n;
+      split(m, nth_m, ith_m, begin_m, end_m);
+      split(n, nth_n, ith_n, begin_n, end_n);
+      rects[nrects++] = {begin_m, end_m, begin_n, end_n};
+    }
+
+    for (int r = 0; r < nrects; ++r) {
+      f(rects[r].m0, rects[r].m1, rects[r].n0, rects[r].n1);
+    }
   }
 #else
   f(0, m, 0, n);
 #endif
+}
+
+template <typename func_t>
+inline void parallel_2d(int m, int n, const func_t& f) {
+  parallel_2d(m, n, 1, 1, f);
 }
 
 // Like parallel_2d but with explicit nth_m x nth_n decomposition.
@@ -496,27 +557,6 @@ struct Unroll<1> {
 template <typename T>
 inline T* conditional_data_ptr(const std::optional<at::Tensor>& opt) {
   return opt.has_value() ? opt.value().data_ptr<T>() : nullptr;
-}
-
-// Adapted from sglang: M blocking utilities for FP8 W8A8 kernels
-inline int64_t get_m_block(int64_t M) {
-  if (M <= 48) {
-    return M;
-  } else if (M < 64) {
-    return 32;
-  } else if (M < 96) {
-    return 64;
-  } else {
-    return 128;
-  }
-}
-
-inline std::tuple<bool, int64_t, int64_t, int64_t> get_m_blocking(int64_t M) {
-  bool parallel_on_M = M > 128;
-  int64_t block_m = get_m_block(M);
-  int64_t Mc = (M + block_m - 1) / block_m;
-  int64_t Mc_parallel = parallel_on_M ? Mc : 1;
-  return std::make_tuple(parallel_on_M, block_m, Mc, Mc_parallel);
 }
 
 #if defined(CPU_CAPABILITY_AVX512)

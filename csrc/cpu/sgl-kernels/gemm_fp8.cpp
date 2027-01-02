@@ -879,8 +879,10 @@ void fp_scaled_mm_kernel_impl(
   const int64_t packed_K = get_row_size<packed_t>(K);
 
   // parallel on [MB, NB]
+  const int m_scale = use_brgemm ? 1 : 0;
+  const int n_scale = use_brgemm ? 4 : 0;
   AT_DISPATCH_BOOL(bias != nullptr, has_bias, [&] {
-    parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
+    parallel_2d(MB, NB, m_scale, n_scale, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
       int tid = get_thread_num();
       scalar_t* __restrict__ Btmp = buffer + tid * buffer_size_per_thread;
       float* __restrict__ Ctmp = (float*)((void*)(Btmp + MAX_CACHE_BLOCK_SIZE * BLOCK_N * K));
