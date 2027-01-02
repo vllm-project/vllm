@@ -65,6 +65,7 @@ from vllm.entrypoints.openai.decisions.strategies import (
     KananaVDecideStrategy,
     KnowLineStrategy,
     LiquidStrategy,
+    MobiusStrategy,
     NemotronDecisionStrategy,
     NextTokenStrategy,
     ReadContext,
@@ -110,6 +111,7 @@ from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.types import ChatTemplateConfig
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
 from vllm.tokenizers import cached_get_tokenizer, get_tokenizer
+from vllm.v1.core.sched.prefix_lm_scheduler import PREFIX_LM_LEN
 
 LIQUID = {"model": "LiquidAI/d1-3B"}
 
@@ -165,6 +167,8 @@ def test_strategy_selection():
         assert select_read_strategy(clef_vl, ("token_classify",)) is ClefFlashStrategy
     d3 = model("D3ForSequenceClassification", "raw_logits")
     assert select_read_strategy(d3, ("classify",)) is D3Strategy
+    mobius = model("MobiusForSequenceClassification", "raw_logits")
+    assert select_read_strategy(mobius, ("classify",)) is MobiusStrategy
     kanana = model("KananaVDecideModel", "raw_logits")
     assert select_read_strategy(kanana, ("embed",)) is KananaVDecideStrategy
     nemotron = model("NemotronForDecision")
@@ -1011,6 +1015,78 @@ async def test_d3_reads_each_question_with_its_own_codes(d3):
         len(p["prompt_token_ids"]) for p in prompts
     )
     assert response.usage.output_tokens == 0
+
+
+#: The temperature of each of `D3_REQUEST`'s questions: a choice of 3 options,
+#: a noul and a score.
+MOBIUS_TEMPERATURES = {
+    "Which team?": 2.0,
+    "Is it urgent?": 0.5,
+    "Choose the best matching option.": 1.0,
+}
+
+
+@pytest.fixture
+def mobius(engine_and_renderer):
+    engine, online_renderer = engine_and_renderer
+    letters = [chr(c) for c in range(ord("A"), ord("Z") + 1)]
+    engine.model_config.hf_config.decision_config = {
+        "header": "light",
+        "codes": [*letters, *(a + b for a in letters for b in letters)][:255],
+        "temperature": {
+            "default": 1.0,
+            "choice": {"2": 0.8, "3-4": 2.0, "5-9": 1.1, "10+": 1.6},
+            "noul": 0.5,
+        },
+    }
+    tokenizer = online_renderer.renderer.get_tokenizer()
+
+    async def encode(prompt, params, request_id, **kwargs):
+        text = tokenizer.decode(prompt["prompt_token_ids"])
+        question = text.split("Question:\n", 1)[1].split("\n", 1)[0]
+        probs = D3_PROBS[question]
+        logits = torch.full((255,), 100.0)
+        logits[: len(probs)] = MOBIUS_TEMPERATURES[question] * torch.tensor(probs).log()
+        yield PoolingRequestOutput(
+            request_id, PoolingOutput(logits), prompt["prompt_token_ids"], 0, True
+        )
+
+    engine.encode.side_effect = encode
+    strategy = MobiusStrategy(ReadContext(engine, online_renderer))
+    return serving(engine, strategy), engine, tokenizer
+
+
+@pytest.mark.asyncio
+async def test_mobius_sends_each_read_its_state_length(mobius):
+    serving, engine, tokenizer = mobius
+    response = await serving.create_decision(StructuredDecisionRequest(**D3_REQUEST))
+    assert isinstance(response, StructuredDecisionResponse)
+
+    prompts = [call.args[0] for call in engine.encode.call_args_list]
+    params = [call.args[1] for call in engine.encode.call_args_list]
+    assert all(p.task == "classify" and p.use_activation is False for p in params)
+    ids = [p["prompt_token_ids"] for p in prompts]
+    texts = [tokenizer.decode(i) for i in ids]
+    # Every question's prompt starts with the header and the state.
+    state_end = (
+        "Questions in this request:\n1. Which team?\n2. Is it urgent?\n"
+        "3. Choose the best matching option.\n\nState:\n"
+        "My card was charged twice."
+    )
+    assert all(state_end + "\n\nQuestion:\n" in text for text in texts)
+    assert all(text.endswith(" to=user<|message|>") for text in texts)
+    # The state block ends with the last token that ends inside the state.
+    state_lens = {p.extra_kwargs[PREFIX_LM_LEN] for p in params}
+    (state_len,) = state_lens
+    assert len({tuple(i[:state_len]) for i in ids}) == 1
+    assert tokenizer.decode(ids[0][:state_len]).endswith(state_end[:-1])
+    assert tokenizer.decode(ids[0][: state_len + 1]).endswith(state_end + "\n\n")
+
+    assert response.answers["team"]["probabilities"] == pytest.approx(
+        {"billing": 0.2, "shipping": 0.5, "x": 0.3}
+    )
+    assert response.answers["urgent"]["noul"] == pytest.approx(0.75)
+    assert response.answers["tone"]["score"] == pytest.approx(1.2)
 
 
 @pytest.mark.asyncio

@@ -338,6 +338,7 @@ _SEQUENCE_CLASSIFICATION_MODELS = {
         "llama",
         "LlamaBidirectionalForSequenceClassification",
     ),
+    "MobiusForSequenceClassification": ("mobius", "MobiusForSequenceClassification"),
     "ModernBertForSequenceClassification": (
         "modernbert",
         "ModernBertForSequenceClassification",

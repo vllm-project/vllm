@@ -829,8 +829,7 @@ def dummy_hf_overrides(
             }
         )
 
-    if hasattr(hf_config, "vision_config"):
-        vision_config = hf_config.vision_config
+    if (vision_config := getattr(hf_config, "vision_config", None)) is not None:
         vision_config.update(
             {
                 "num_layers": 1,

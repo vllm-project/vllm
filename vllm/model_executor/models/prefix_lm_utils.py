@@ -7,6 +7,7 @@ from typing import Any
 import torch
 
 from vllm.config.compilation import CUDAGraphMode
+from vllm.sampling_params import SamplingParams
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.core.sched.prefix_lm_scheduler import prefix_lm_len
@@ -48,7 +49,10 @@ class PrefixLMMixin(DefaultModelState):
             # The encoder budget can end a step inside the prompt.
             return
         ids = new_req_data.prompt_token_ids
-        prefix_len = prefix_lm_len(new_req_data.sampling_params, ids)
+        params = new_req_data.sampling_params
+        if params is None and new_req_data.pooling_params is not None:
+            params = SamplingParams(extra_args=new_req_data.pooling_params.extra_kwargs)
+        prefix_len = prefix_lm_len(params, ids)
         if prefix_len is not None:
             assert ids is not None
             blocks = [(0, prefix_len - 1)]

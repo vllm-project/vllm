@@ -32,7 +32,13 @@ from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.generate.label_reads import next_token_label_reads
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
 from vllm.exceptions import GenerationError, VLLMValidationError
-from vllm.inputs import EngineInput, MultiModalInput, TokensPrompt, tokens_input
+from vllm.inputs import (
+    EngineInput,
+    MultiModalInput,
+    TokensInput,
+    TokensPrompt,
+    tokens_input,
+)
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.model_executor.models.nemotron_packed_layout import (
@@ -1355,7 +1361,7 @@ class D3Strategy(ReadStrategy):
             f"question {q.id!r}: this model does not answer {q.type.name!r} questions"
         )
 
-    def _prompt(self, state: str, q: Question, media: Sequence[str]) -> str:
+    def _user_text(self, state: str, q: Question) -> str:
         texts, _ = self._options(q)
         lines = [
             "State:",
@@ -1369,7 +1375,10 @@ class D3Strategy(ReadStrategy):
             "",
             self.CLOSING_LINE,
         ]
-        content: Any = "\n".join(lines)
+        return "\n".join(lines)
+
+    def _prompt(self, state: str, q: Question, media: Sequence[str]) -> str:
+        content: Any = self._user_text(state, q)
         if media:
             content = [{"type": m} for m in media] + [{"type": "text", "text": content}]
         prompt = self.tokenizer.apply_chat_template(
@@ -1462,8 +1471,7 @@ class D3Strategy(ReadStrategy):
         ]
         prompts = [self._prompt(state, q, placeholders) for q in questions]
 
-        engine_inputs: list[EngineInput] = []
-        prompt_ids: list[list[int]] = []
+        engine_inputs: list[TokensInput | MultiModalInput] = []
         if placeholders:
             # The media come first, so every prompt starts with the same
             # prefix, which ends at the last media placeholder.
@@ -1477,12 +1485,35 @@ class D3Strategy(ReadStrategy):
             for p in prompts:
                 ids = media_input["prompt_token_ids"] + self._tokens(p[split:])
                 engine_inputs.append({**media_input, "prompt_token_ids": ids})
-                prompt_ids.append(ids)
         else:
-            prompt_ids = [self._tokens(p) for p in prompts]
             engine_inputs = [
-                tokens_input(ids, cache_salt=cache_salt) for ids in prompt_ids
+                tokens_input(self._tokens(p), cache_salt=cache_salt) for p in prompts
             ]
+        return await self._read_codes(
+            questions,
+            engine_inputs,
+            [None] * len(questions),
+            request_id=request_id,
+            lora_request=lora_request,
+            priority=priority,
+            trace_headers=trace_headers,
+        )
+
+    def _temperature(self, q: Question) -> float:
+        return self.temperature
+
+    async def _read_codes(
+        self,
+        questions: list[Question],
+        engine_inputs: Sequence[TokensInput | MultiModalInput],
+        extra_kwargs: Sequence[dict[str, Any] | None],
+        *,
+        request_id: str,
+        lora_request: LoRARequest | None,
+        priority: int,
+        trace_headers: Mapping[str, str] | None,
+    ) -> list[QuestionRead]:
+        prompt_ids = [inputs["prompt_token_ids"] for inputs in engine_inputs]
         for q, ids in zip(questions, prompt_ids):
             if len(ids) > self.max_model_len:
                 raise StructuredDecisionError(
@@ -1490,11 +1521,15 @@ class D3Strategy(ReadStrategy):
                     f"than max_model_len={self.max_model_len}; nothing is truncated"
                 )
 
-        async def read_one(n: int, engine_input: EngineInput) -> list[float]:
+        async def read_one(
+            n: int, engine_input: EngineInput, extra: dict[str, Any] | None
+        ) -> list[float]:
             result = None
             async for result in self.context.engine_client.encode(  # noqa: B007
                 engine_input,
-                PoolingParams(task="classify", use_activation=False),
+                PoolingParams(
+                    task="classify", use_activation=False, extra_kwargs=extra
+                ),
                 f"{request_id}-{n}",
                 lora_request=lora_request,
                 trace_headers=trace_headers,
@@ -1510,14 +1545,14 @@ class D3Strategy(ReadStrategy):
             return result.outputs.data.tolist()
 
         logits = await asyncio.gather(
-            *(read_one(n, inputs) for n, inputs in enumerate(engine_inputs))
+            *map(read_one, itertools.count(), engine_inputs, extra_kwargs)
         )
 
         reads = []
         for q, ids, code_logits in zip(questions, prompt_ids, logits):
             texts, order = self._options(q)
-            scaled = [v / self.temperature for v in code_logits[: len(texts)]]
-            probs = label_softmax(scaled)
+            temperature = self._temperature(q)
+            probs = label_softmax([v / temperature for v in code_logits[: len(texts)]])
             reads.append(
                 QuestionRead(
                     probs=[probs[i] for i in order],
@@ -1528,6 +1563,116 @@ class D3Strategy(ReadStrategy):
                 )
             )
         return reads
+
+
+class MobiusStrategy(D3Strategy):
+    """MOBIUS code-readout models. Each question is one classify read of the
+    prompt the checkpoint's `mobius_prompt.py` writes: D3's prompt under a header
+    that lists the request's questions. The full attention layers read the state
+    in both directions, so each read sends its state's length as `prefix_lm_len`.
+    A question's probabilities are the softmax of its own codes' logits at the
+    checkpoint's temperature for its type and option count."""
+
+    modalities = frozenset()
+
+    HEADER_TITLE = "Questions in this request:"
+    #: The final-answer channel, which closes the generation prompt.
+    ANSWER_HEADER = " to=user<|message|>"
+    #: The largest option count of each temperature bucket below "10+".
+    TEMPERATURE_BUCKETS = (("2", 2), ("3-4", 4), ("5-9", 9))
+
+    def __init__(self, context: ReadContext):
+        ReadStrategy.__init__(self, context)
+        model_config = context.engine_client.model_config
+        decision = model_config.hf_config.decision_config
+        if decision.get("header") != "light":
+            raise ValueError(f"unknown decision header {decision.get('header')!r}")
+        self.codes: list[str] = decision["codes"]
+        self.temperatures: dict[str, Any] = decision["temperature"]
+        self.max_model_len = model_config.max_model_len
+        self.tokenizer = context.online_renderer.renderer.get_tokenizer()
+
+    def _temperature(self, q: Question) -> float:
+        value = self.temperatures.get(q.type.name, self.temperatures["default"])
+        if isinstance(value, dict):
+            count = len(q.options)
+            buckets = self.TEMPERATURE_BUCKETS
+            value = value[next((name for name, top in buckets if count <= top), "10+")]
+        return float(value)
+
+    def _state_split(
+        self, header: str, state: str, q: Question
+    ) -> tuple[list[int], int]:
+        """The prompt's tokens and its state block's length: the tokens that
+        end by the end of the state, as in the runtime."""
+        prompt = self.tokenizer.apply_chat_template(
+            [
+                {"role": "system", "content": self.SYSTEM_PROMPT},
+                {"role": "user", "content": header + self._user_text(state, q)},
+            ],
+            tokenize=False,
+            add_generation_prompt=True,
+            reasoning_effort="low",
+            current_date=None,
+        )
+        assert isinstance(prompt, str)
+        prompt += self.ANSWER_HEADER
+        start = prompt.find(f"State:\n{state}\n\nQuestion:\n")
+        if start < 0:
+            raise StructuredDecisionError(
+                "state: the chat template rewrites this text, so the state's "
+                "end is unknown"
+            )
+        end = start + len(f"State:\n{state}")
+        encoded = self.tokenizer(
+            prompt,
+            add_special_tokens=False,
+            return_offsets_mapping=True,  # ty: ignore[unknown-argument]
+        )
+        offsets = encoded["offset_mapping"]
+        return encoded["input_ids"], next(
+            i for i, (_, stop) in enumerate(offsets) if stop > end
+        )
+
+    async def read(
+        self,
+        questions: list[Question],
+        instructions: str | None,
+        state: str,
+        *,
+        request_id: str,
+        chat_template_kwargs: dict[str, Any] | None,
+        lora_request: LoRARequest | None,
+        priority: int,
+        cache_salt: str | None = None,
+        trace_headers: Mapping[str, str] | None = None,
+        media: Mapping[str, Sequence[str]] | None = None,
+        data_parallel_rank: int | None = None,
+    ) -> list[QuestionRead]:
+        if instructions:
+            raise StructuredDecisionError(
+                "this model reads a fixed prompt, so it takes no instructions"
+            )
+        header = "\n".join(
+            [
+                self.HEADER_TITLE,
+                *(
+                    f"{n}. {q.instructions or self.DEFAULT_INSTRUCTIONS}"
+                    for n, q in enumerate(questions, 1)
+                ),
+                "\n",
+            ]
+        )
+        splits = [self._state_split(header, state, q) for q in questions]
+        return await self._read_codes(
+            questions,
+            [tokens_input(ids, cache_salt=cache_salt) for ids, _ in splits],
+            [{PREFIX_LM_LEN: state_len} for _, state_len in splits],
+            request_id=request_id,
+            lora_request=lora_request,
+            priority=priority,
+            trace_headers=trace_headers,
+        )
 
 
 def _nemotron_dumps(value: Any) -> str:
@@ -3363,6 +3508,7 @@ READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
     "JevForAudioDecision": JevAudioStrategy,
     "KananaVDecideModel": KananaVDecideStrategy,
     "Lfm2VlForConditionalGeneration": LiquidStrategy,
+    "MobiusForSequenceClassification": MobiusStrategy,
     "Qwen3ForCausalLM": NextTokenStrategy,
     "Qwen3_5ForConditionalGeneration": NextTokenStrategy,
     "Qwen3_5ForSlotDecision": SlotLMStrategy,
