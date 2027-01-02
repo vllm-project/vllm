@@ -489,3 +489,183 @@ def _create_ragged_varlen_ref_outs(
             max_query_len=max_query_len,
         )
         yield out_ref
+
+
+# ShortConv's gated prefill: causal_conv1d_fn(x, gate_b=B, gate_c=C) must equal
+# C * causal_conv1d_fn(B * x) bit for bit (bf16, the only dtype it accepts).
+
+
+def _bits(t: torch.Tensor) -> torch.Tensor:
+    # int16 view: unlike torch.equal, tells +0 from -0
+    return t.contiguous().view(torch.int16)
+
+
+def _gated_inputs(lens, dim, width, has_bias, layout, adversarial, slots=64):
+    """Packed in_proj output (T, 3 * dim) as ShortConv splits it, plus state.
+
+    adversarial: small dyadic values, so many B * x products and conv sums sit
+    exactly on bf16 rounding ties or cancel to signed zeros.
+    """
+    total = sum(lens)
+    if adversarial:
+        proj = torch.randint(-24, 25, (total, 3 * dim), device=DEVICE) / 8
+        # repeat each token's B and x once, so B * x repeats and the +w and -w
+        # taps cancel exactly
+        for cols in (slice(0, dim), slice(2 * dim, 3 * dim)):
+            proj[1::2, cols] = proj[0:-1:2, cols]
+        weight = torch.tensor([1.0, -1.0, 0.5, -0.5, 0.25, -0.25, 0.125][:width])
+        weight = weight.repeat(dim, 1).to(DEVICE)
+        weight[1::2] = weight[1::2].flip(-1)
+    else:
+        proj = torch.randn(total, 3 * dim, device=DEVICE)
+        weight = torch.randn(dim, width, device=DEVICE) * 0.3
+    proj, weight = proj.bfloat16(), weight.bfloat16()
+    bias = torch.randn(dim, device=DEVICE, dtype=torch.bfloat16) if has_bias else None
+    if layout == "SD":  # (slots, width - 1, dim) storage, (slots, dim, width - 1) view
+        state = torch.randn(slots, width - 1, dim, device=DEVICE).bfloat16()
+        state = state.transpose(1, 2)
+    else:
+        state = torch.randn(slots, dim, width - 1, device=DEVICE).bfloat16()
+    return proj, weight, bias, state
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="gated path: CUDA only")
+@pytest.mark.parametrize("layout", ["SD", "DS"])
+@pytest.mark.parametrize("width", [2, 3, 4, 5, 6, 7])
+def test_causal_conv1d_gated_matches_unfused(width, layout):
+    set_random_seed(0)
+    # lengths below, at and above the 8-token program chunk and the state length
+    lens = [1, 5, 7, 8, 9, 129, 512, 37]
+    dim = 1000 if layout == "DS" else 2048  # 1000: features not a block multiple
+    has_bias = width % 2 == 0
+    adversarial = width % 2 == 1
+    proj, weight, bias, state = _gated_inputs(
+        lens, dim, width, has_bias, layout, adversarial
+    )
+    B, C, x = proj.chunk(3, dim=-1)
+    qsl = torch.tensor([0, *lens], dtype=torch.int32).cumsum(0).int().to(DEVICE)
+    # slot 0 is NULL_BLOCK_ID: never give it to a live sequence
+    slots = (torch.randperm(state.shape[0] - 1, device=DEVICE)[: len(lens)] + 1).int()
+    has_init = (torch.arange(len(lens)) % 2 == 0).to(DEVICE)
+    kw = dict(query_start_loc=qsl, cache_indices=slots, has_initial_state=has_init)
+
+    state_ref = state.clone()
+    conv = causal_conv1d_fn(
+        (B * x).T, weight, bias, conv_states=state_ref, activation=None, **kw
+    )
+    out_ref = C * conv.T
+    state_new = state.clone()
+    out = causal_conv1d_fn(
+        x.T,
+        weight,
+        bias,
+        conv_states=state_new,
+        activation=None,
+        gate_b=B.T,
+        gate_c=C.T,
+        **kw,
+    ).T
+
+    assert out.shape == (sum(lens), dim) and out.is_contiguous()
+    assert torch.equal(_bits(out), _bits(out_ref))
+    assert torch.equal(_bits(state_new), _bits(state_ref))
+
+    # and against the independent reference, so a shared regression shows too
+    start = 0
+    for i, n in enumerate(lens):
+        bx = (B[start : start + n] * x[start : start + n]).T.unsqueeze(0)
+        init_state = state[slots[i]].unsqueeze(0) if has_init[i] else None
+        ref, _ = causal_conv1d_ref(
+            bx.float(),
+            weight.float(),
+            None if bias is None else bias.float(),
+            initial_states=None if init_state is None else init_state.float(),
+            activation=None,
+        )
+        ref = C[start : start + n] * ref.bfloat16().squeeze(0).T
+        torch.testing.assert_close(out[start : start + n], ref, rtol=1e-2, atol=5e-2)
+        start += n
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="gated path: CUDA only")
+def test_causal_conv1d_gated_padding():
+    """With NULL_BLOCK_ID padding sequences, live rows match and no state slot
+    but the live ones changes (padding output rows are unspecified)."""
+    set_random_seed(0)
+    lens, padding, dim, width = [37, 512, 9], 2, 2048, 7
+    proj, weight, _, state = _gated_inputs(
+        lens + [16] * padding, dim, width, False, "SD", False
+    )
+    B, C, x = proj.chunk(3, dim=-1)
+    qsl = torch.tensor([0, *lens, *[16] * padding]).cumsum(0).int().to(DEVICE)
+    live = (torch.randperm(state.shape[0] - 1, device=DEVICE)[: len(lens)] + 1).int()
+    slots = torch.cat([live, torch.full((padding,), NULL_BLOCK_ID, device=DEVICE)])
+    slots = slots.int()
+    has_init = torch.ones(len(slots), dtype=torch.bool, device=DEVICE)
+    kw = dict(query_start_loc=qsl, cache_indices=slots, has_initial_state=has_init)
+
+    state_ref = state.clone()
+    out_ref = (
+        C
+        * causal_conv1d_fn(
+            (B * x).T, weight, None, conv_states=state_ref, activation=None, **kw
+        ).T
+    )
+    state_new = state.clone()
+    out = causal_conv1d_fn(
+        x.T,
+        weight,
+        None,
+        conv_states=state_new,
+        activation=None,
+        gate_b=B.T,
+        gate_c=C.T,
+        **kw,
+    ).T
+
+    n = sum(lens)
+    assert torch.equal(_bits(out[:n]), _bits(out_ref[:n]))
+    untouched = torch.ones(state.shape[0], dtype=torch.bool, device=DEVICE)
+    untouched[live.long()] = False
+    assert torch.equal(_bits(state_new), _bits(state_ref))
+    assert torch.equal(_bits(state_new[untouched]), _bits(state[untouched]))
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="gated path: CUDA only")
+def test_causal_conv1d_gated_rejects_bad_gates():
+    dim, width = 256, 4
+    proj, weight, _, state = _gated_inputs([16], dim, width, False, "SD", False)
+    B, C, x = proj.chunk(3, dim=-1)
+    kw = dict(
+        query_start_loc=torch.tensor([0, 16], dtype=torch.int32, device=DEVICE),
+        cache_indices=torch.tensor([1], dtype=torch.int32, device=DEVICE),
+        has_initial_state=torch.ones(1, dtype=torch.bool, device=DEVICE),
+    )
+
+    def call(xx=x.T, gb=B.T, gc=C.T, st=state, act=None):
+        causal_conv1d_fn(
+            xx,
+            weight,
+            None,
+            conv_states=st,
+            activation=act,
+            gate_b=gb,
+            gate_c=gc,
+            **kw,
+        )
+
+    call()
+    # matching views of one buffer, but not feature-contiguous (feature stride 3 * T)
+    xs, bs, cs = torch.randn(dim, 16, 3, device=DEVICE).bfloat16().unbind(-1)
+    bad = [
+        dict(gc=None),
+        dict(act="silu"),
+        dict(st=state.float()),  # bf16 model, fp32 cache
+        dict(gb=B[:8].T),  # shape
+        dict(gb=B.T.contiguous()),  # strides
+        dict(gb=proj.clone().chunk(3, dim=-1)[0].T),  # same layout, other buffer
+        dict(xx=xs, gb=bs, gc=cs),
+    ]
+    for kwargs in bad:
+        with pytest.raises(ValueError, match="causal_conv1d_gates_supported"):
+            call(**kwargs)
