@@ -229,10 +229,28 @@ def sync_replicated_decode_rows(
 def finalize_mla_pcp_decode(
     output: torch.Tensor,
     num_heads: int,
+    decode_output: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    """Restore TP-local heads and replace just the merged decode prefix."""
+    if decode_output is not None:
+        n = decode_output.shape[0]
+        if n == output.shape[0]:
+            output = decode_output
+        elif decode_output.shape[1] == output.shape[1]:
+            output[:n] = decode_output
+        else:
+            # A2A has already scattered the decode heads over TP.
+            output = _tp_local_heads(output, num_heads)
+            output[:n] = decode_output
+            return output
+
     if output.shape[1] < num_heads:
         output = get_pcp_group().all_gather(output, dim=1)
     elif output.shape[1] > num_heads:
-        head_start = get_tp_group().rank_in_group * num_heads
-        output = output[:, head_start : head_start + num_heads]
+        output = _tp_local_heads(output, num_heads)
     return output
+
+
+def _tp_local_heads(output: torch.Tensor, num_heads: int) -> torch.Tensor:
+    head_start = get_tp_group().rank_in_group * num_heads
+    return output[:, head_start : head_start + num_heads]

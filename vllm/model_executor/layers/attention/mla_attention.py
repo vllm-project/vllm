@@ -1435,6 +1435,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                         if metadata.decode is not None
                         else metadata.seq_lens[:num_decodes]  # ty: ignore[missing-attribute]
                     )
+                combined = None
                 if use_fused_v_up_proj:
                     assert dcp.v_up_proj_combine is not None
                     dcp.v_up_proj_combine(
@@ -1446,16 +1447,17 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                         query_start_loc=query_start_loc,
                     )
                 elif n := lse.shape[0]:
-                    # PCP+DCP with all-gather returns LSE only for the decode prefix.
+                    # Only the decode prefix attends over sharded KV under PCP.
                     combined = dcp.combine(
                         out[:n], lse, seq_lens=seq_lens, query_start_loc=query_start_loc
                     )
-                    if n == out.shape[0]:
+                if self.use_pcp:
+                    out = finalize_mla_pcp_decode(out, self.num_heads, combined)
+                elif combined is not None:
+                    if combined.shape[0] == out.shape[0]:
                         out = combined
                     else:
-                        out[:n] = combined
-                if self.use_pcp:
-                    out = finalize_mla_pcp_decode(out, self.num_heads)
+                        out[: combined.shape[0]] = combined
 
         if shardq is not None:
             if (context := shardq.gathered_context) is not None:

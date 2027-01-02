@@ -575,6 +575,11 @@ steps:
   source_file_dependencies:
   - examples/features/torchrun/torchrun_dp_example_offline.py
   - vllm/config/parallel.py
+  - vllm/model_executor/layers/attention/mla_attention.py
+  - vllm/v1/attention/ops/dcp.py
+  - vllm/v1/attention/ops/pcp.py
+  - vllm/v1/worker/gpu/pcp_manager.py
+  - tests/distributed/test_dcp_a2a.py
   - vllm/distributed/
   - "!vllm/distributed/kv_transfer/"
   - vllm/v1/engine/llm_engine.py
@@ -584,6 +589,7 @@ steps:
   commands:
   # https://github.com/NVIDIA/nccl/issues/1838
   - export NCCL_CUMEM_HOST_ENABLE=0
+  - pytest -v -s tests/distributed/test_dcp_a2a.py -k pcp_dcp_packed_a2a
   # test with torchrun tp=2 and dp=4 with ep
   - torchrun --nproc-per-node=8 examples/features/torchrun/torchrun_dp_example_offline.py --tp-size=2 --pp-size=1 --dp-size=4 --enable-ep
   mirror:
@@ -792,9 +798,13 @@ steps:
     - vllm/v1/attention/backends/flashinfer.py
     - tests/distributed/test_cp_correctness.py
     - tests/distributed/test_context_parallel.py
+    - tests/distributed/test_dcp_a2a.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/distributed/test_cp_correctness.py
+    - >-
+      pytest -v -s tests/distributed/test_dcp_a2a.py
+      -k pcp_dcp_packed_a2a -m 'distributed(num_gpus=2)'
 
 - label: ":nvidia: (B200) Sparse MLA Context Parallel Core (2 GPUs)"
   key: cp-sparse-correctness-2xb200
