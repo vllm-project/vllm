@@ -41,6 +41,7 @@ from vllm.model_executor.models.interfaces import (
     _require_is_multimodal,
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
+from vllm.model_executor.models.utils import StageMissingLayer
 from vllm.model_executor.models.vision import get_vit_attn_backend
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalKwargsItems
 from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalFieldConfig
@@ -1303,6 +1304,9 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
                 "DeepStack features and must be on the first pipeline parallel rank."
             )
         if not self.pp_group.is_first_rank:
+            return
+        # An encoder-only instance has no decoder layers to add the features to
+        if isinstance(self.model.get_decoder(), StageMissingLayer):
             return
         if (layers := self._decoder_layers) is None:
             raise ValueError(

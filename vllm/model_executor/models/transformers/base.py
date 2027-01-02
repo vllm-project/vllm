@@ -104,6 +104,7 @@ from vllm.model_executor.models.utils import (
     PPMissingLayer,
     ShardId,
     ShardIds,
+    StageMissingLayer,
     WeightsMapper,
     WeightsTransformFn,
     is_pp_missing_parameter,
@@ -277,8 +278,10 @@ class Base(
         maybe_disable_dynamic_rope_update(self.model.get_decoder(), vllm_config)
         # Substitute remaining layers with vLLM's layers as needed
         self.replace_modules()
-        # Create attention instances for KV cache allocation
-        self._create_attention_instances(prefix)
+        # Create attention instances for KV cache allocation, unless this is an
+        # encoder-only instance, which has no language model
+        if not isinstance(self.model.get_decoder(), StageMissingLayer):
+            self._create_attention_instances(prefix)
 
         # Initialize any parameters that have not had their modules replaced
         self.init_parameters(self.model)
