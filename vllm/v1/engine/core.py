@@ -1856,6 +1856,12 @@ class EngineCoreProc(EngineCore):
             else:
                 logger.exception("EngineCore encountered a fatal error.")
                 engine_core._send_engine_dead()
+                # Already logged. Python would print the traceback again on exit,
+                # to stderr and past the logging configuration.
+                raise SystemExit(
+                    f"{process_title} failed with {type(e).__name__}; "
+                    "see the log above."
+                ) from None
             raise e
         finally:
             signal.signal(signal.SIGTERM, signal.SIG_DFL)
