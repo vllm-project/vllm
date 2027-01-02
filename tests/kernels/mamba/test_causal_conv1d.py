@@ -122,6 +122,41 @@ def causal_conv1d_update_ref(
     return (out if activation is None else F.silu(out)).to(dtype=dtype_in)
 
 
+@pytest.mark.parametrize("kernel", ["forward", "update"])
+@pytest.mark.skipif(
+    current_platform.is_cpu(), reason="CPU uses a separate causal convolution."
+)
+def test_causal_conv1d_bf16_product_rounding(kernel):
+    # The exact product is 1.51171875, which rounds to 1.515625 in BF16.
+    # The history tap subtracts 1.515625, exposing the rounding as a zero result.
+    dim = 8
+    x = torch.full((dim, 1), 1.0078125, device=DEVICE, dtype=torch.bfloat16)
+    weight = torch.tensor([1, 1.5], device=DEVICE, dtype=x.dtype).repeat(dim, 1)
+    state = torch.zeros(2, dim, 1, device=DEVICE, dtype=x.dtype)
+    state[1].fill_(-1.515625)
+    state_index = torch.tensor([1], device=DEVICE, dtype=torch.int32)
+
+    if kernel == "forward":
+        actual = causal_conv1d_fn(
+            x,
+            weight,
+            None,
+            state,
+            torch.tensor([0, 1], device=DEVICE, dtype=torch.int32),
+            cache_indices=state_index,
+            has_initial_state=torch.tensor([True], device=DEVICE),
+            activation=None,
+        ).T
+    else:
+        actual = causal_conv1d_update(
+            x.T, state, weight, conv_state_indices=state_index
+        )
+
+    torch.testing.assert_close(
+        actual, torch.full_like(actual, -(2**-8)), rtol=0, atol=0
+    )
+
+
 @pytest.mark.parametrize("width", [1, 8])
 @pytest.mark.skipif(
     current_platform.is_cpu(),
