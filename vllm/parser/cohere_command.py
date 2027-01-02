@@ -343,12 +343,13 @@ def _schema_from_json_schema_field(js_wr: Any) -> dict | None:
     if parsed_wr is not None:
         js_wr = parsed_wr
 
-    if hasattr(js_wr, "model_dump"):
+    model_dump = getattr(js_wr, "model_dump", None)
+    if callable(model_dump):
         for by_alias in (True, False):
             try:
-                data = js_wr.model_dump(by_alias=by_alias, exclude_none=False)
+                data = model_dump(by_alias=by_alias, exclude_none=False)
             except TypeError:
-                data = js_wr.model_dump(by_alias=by_alias)
+                data = model_dump(by_alias=by_alias)
             out = _unwrap_nested_schema(data.get("schema") or data.get("json_schema"))
             if out is not None:
                 return out

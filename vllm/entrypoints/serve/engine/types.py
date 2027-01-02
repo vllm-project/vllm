@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from typing import TypeAlias
+from typing import Protocol, TypeAlias
 
 from vllm.entrypoints.openai.chat_completion.protocol import (
     BatchChatCompletionRequest,
@@ -58,6 +58,22 @@ AnyRequest: TypeAlias = (
     | ResponsesRequest
     | GenerateRequest
 )
+
+
+class ModelRequest(Protocol):
+    """A request that names the model it targets.
+
+    ``BaseServing._check_model`` and ``_maybe_get_adapters`` only need the
+    model name (plus JSON serialization for request-body logging), so they
+    accept any request with this shape rather than enumerating every
+    request type in a union.
+    """
+
+    @property
+    def model(self) -> str | None: ...
+
+    def model_dump_json(self, *, exclude_unset: bool = ...) -> str: ...
+
 
 AnyResponse: TypeAlias = (
     CompletionResponse

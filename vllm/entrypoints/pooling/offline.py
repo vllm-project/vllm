@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, cast
 
 from tqdm.auto import tqdm
 
@@ -122,7 +122,7 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
         if isinstance(prompts, dict) and "data" in prompts:
             ctx = OfflinePluginInputsContext(
                 pooling_task=pooling_task,
-                prompts=prompts,  # type: ignore[arg-type]
+                prompts=cast(DataPrompt, prompts),
                 tokenization_kwargs=tokenization_kwargs,
                 pooling_params=pooling_params,
                 lora_request=lora_request,
@@ -134,7 +134,7 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
         else:
             ctx = OfflineEncodeInputsContext(
                 pooling_task=pooling_task,
-                prompts=prompts,
+                prompts=cast("PromptType | Sequence[PromptType]", prompts),
                 tokenization_kwargs=tokenization_kwargs,
                 pooling_params=pooling_params,
                 lora_request=lora_request,

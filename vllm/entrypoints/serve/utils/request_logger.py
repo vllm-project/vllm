@@ -7,8 +7,7 @@ from collections.abc import Sequence
 import torch
 
 from vllm import envs
-from vllm.entrypoints.pooling.types import AnyPoolingRequest
-from vllm.entrypoints.serve.engine.types import AnyRequest
+from vllm.entrypoints.serve.engine.types import ModelRequest
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.pooling_params import PoolingParams
@@ -70,7 +69,7 @@ class RequestLogger:
             lora_request,
         )
 
-    def log_request_body(self, request: AnyRequest | AnyPoolingRequest) -> None:
+    def log_request_body(self, request: ModelRequest) -> None:
         try:
             level = logging.getLevelNamesMapping()[envs.VLLM_REQUEST_BODY_LOG_LEVEL]
         except KeyError:

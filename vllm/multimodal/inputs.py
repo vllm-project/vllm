@@ -1013,14 +1013,13 @@ class MultiModalKwargsItems(UserDict[str, Sequence[_I]]):
 
         return MultiModalKwargsItems(items_by_modality)
 
-    def __getitem__(self, modality: str) -> Sequence[_I]:
-        if modality not in self:
+    def __getitem__(self, key: str) -> Sequence[_I]:
+        if key not in self:
             raise KeyError(
-                f"Modality {modality!r} not found. "
-                f"Available modalities: {set(self.keys())}"
+                f"Modality {key!r} not found. Available modalities: {set(self.keys())}"
             )
 
-        return super().__getitem__(modality)  # type: ignore[return-value]
+        return super().__getitem__(key)
 
     def require_data(self) -> "MultiModalKwargsItems[MultiModalKwargsItem]":
         for modality, items in self.items():
@@ -1028,7 +1027,7 @@ class MultiModalKwargsItems(UserDict[str, Sequence[_I]]):
                 if item is None:
                     raise RuntimeError(f"Found empty mm_items[{modality}][{i}]")
 
-        return self  # type: ignore[return-value]
+        return cast("MultiModalKwargsItems[MultiModalKwargsItem]", self)
 
     def get_data(
         self,

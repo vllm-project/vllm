@@ -77,6 +77,33 @@ def test_top_logprobs_defaults_to_zero():
     assert request.top_logprobs == 0
 
 
+def test_null_truncation_and_background_use_defaults():
+    """Explicit nulls normalize to the defaults.
+
+    Otherwise `truncation=None` executed as "auto" (anything other than
+    "disabled" truncates) while the response echoed "disabled".
+    """
+    request = ResponsesRequest(input="hello", truncation=None, background=None)
+
+    assert request.truncation == "disabled"
+    assert request.background is False
+
+
+def test_null_truncation_and_background_in_json_schema():
+    """The published schema must still advertise null for both fields."""
+    properties = ResponsesRequest.model_json_schema()["properties"]
+
+    for field in ("background", "truncation"):
+        assert {"type": "null"} in properties[field]["anyOf"]
+
+
+def test_explicit_truncation_and_background_are_kept():
+    request = ResponsesRequest(input="hello", truncation="auto", background=True)
+
+    assert request.truncation == "auto"
+    assert request.background is True
+
+
 def test_normalize_openresponses_input_item_stamps_type() -> None:
     """A typeless assistant item must keep its role and content.
 

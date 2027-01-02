@@ -6,6 +6,7 @@ import json
 from abc import abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
+from typing import Protocol, cast
 
 from openai.types.responses import ToolChoiceCustom, ToolChoiceFunction
 from pydantic import TypeAdapter, ValidationError
@@ -109,6 +110,17 @@ class StreamState:
             self.previous_token_ids = current_token_ids
 
 
+class _FinishStreamingParser(Protocol):
+    """Engine-based reasoning parsers flush buffered text at a transition.
+
+    `finish_streaming` is not part of the legacy `ReasoningParser`
+    interface; only parsers with `engine_based_streaming = True`
+    provide it.
+    """
+
+    def finish_streaming(self) -> DeltaMessage | None: ...
+
+
 class Parser:
     """Parse model output into reasoning, content and tool calls.
 
@@ -166,7 +178,7 @@ class Parser:
         if (
             self._reasoning_parser is None
             and self._tool_parser is not None
-            and hasattr(self._tool_parser, "skip_reasoning_parsing")
+            and isinstance(self._tool_parser, ParserEngineToolAdapter)
         ):
             # With no reasoning parser configured, reasoning markup is
             # plain content: an engine-based tool parser should pass it
@@ -644,7 +656,9 @@ class DelegatingParser(Parser):
         try:
             result = self._tool_parser.extract_tool_calls(
                 model_output,
-                request=request,  # type: ignore[arg-type]
+                # Legacy tool parsers declare ChatCompletionRequest, but
+                # engine-based parsers also accept ResponsesRequest.
+                request=cast(ChatCompletionRequest, request),
             )
             is_tool_called = bool(result.tools_called)
         except Exception as e:
@@ -680,7 +694,7 @@ class DelegatingParser(Parser):
                 previous_token_ids,
                 current_token_ids,
                 delta_token_ids,
-                request,  # type: ignore[arg-type]
+                cast(ChatCompletionRequest, request),
             )
             is_tool_called = bool(result and result.tool_calls)
         except Exception as e:
@@ -724,7 +738,7 @@ class DelegatingParser(Parser):
                     previous_token_ids,
                     current_token_ids,
                     delta_token_ids,
-                    request,  # type: ignore[arg-type]
+                    request,
                 )
                 if delta_message:
                     delta_message.tool_calls = []
@@ -915,7 +929,7 @@ class DelegatingParser(Parser):
                 # when _engine_based is True): it buffers the post-marker text
                 # (e.g. the "<" of "<tool_call>"), surfaced via finish_streaming().
                 flush_delta = (
-                    reasoning_parser.finish_streaming()  # type: ignore[union-attr, attr-defined]
+                    cast(_FinishStreamingParser, reasoning_parser).finish_streaming()
                     if reasoning_parser is not None
                     and reasoning_parser.engine_based_streaming
                     else None
@@ -959,7 +973,7 @@ class DelegatingParser(Parser):
                     previous_token_ids=state.previous_token_ids,
                     current_token_ids=current_token_ids,
                     delta_token_ids=delta_token_ids,
-                    request=request,  # type: ignore[arg-type]
+                    request=request,
                     tool_call_idx=state.history_tool_call_cnt,
                     tool_call_id_type=state.tool_call_id_type,
                     function_name_returned=state.function_name_returned,

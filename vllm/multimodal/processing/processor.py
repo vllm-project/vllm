@@ -277,20 +277,20 @@ class PromptUpdate(ABC):
 
     def _resolve_target(self, item_idx: int) -> UpdateTarget:
         target = self.target
-        if callable(target):
-            target = target(item_idx)
+        if isinstance(target, (list, PromptIndex)):
+            return target
 
-        return target
+        return target(item_idx)
 
     def _resolve_content(self, item_idx: int) -> PromptUpdateDetails:
         content = self.content
-        if callable(content):
+        if not isinstance(content, (list, PromptUpdateDetails)):
             content = content(item_idx)
 
-        if not isinstance(content, PromptUpdateDetails):
-            content = PromptUpdateDetails.from_seq(content)
+        if isinstance(content, PromptUpdateDetails):
+            return content
 
-        return content
+        return PromptUpdateDetails.from_seq(content)
 
     def resolve(self, item_idx: int) -> "ResolvedPromptUpdate":
         """Given the index of the processed item within

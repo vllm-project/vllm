@@ -11,10 +11,9 @@ from vllm.entrypoints.openai.models.serving import (
     OpenAIModelRegistry,
     OpenAIServingModels,
 )
-from vllm.entrypoints.pooling.types import AnyPoolingRequest
 from vllm.entrypoints.serve import create_error_response
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
-from vllm.entrypoints.serve.engine.types import AnyRequest
+from vllm.entrypoints.serve.engine.types import ModelRequest
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.exceptions import VLLMNotFoundError
 from vllm.inputs import EngineInput
@@ -48,7 +47,7 @@ class BaseServing:
 
     async def _check_model(
         self,
-        request: AnyRequest | AnyPoolingRequest,
+        request: ModelRequest,
     ) -> ErrorResponse | None:
         if self.request_logger is not None:
             self.request_logger.log_request_body(request)
@@ -157,17 +156,14 @@ class BaseServing:
         except ValueError:
             return None
 
-    def _get_message_types(self, request: AnyRequest | AnyPoolingRequest) -> set[str]:
+    def _get_message_types(self, request: ModelRequest) -> set[str]:
         """Retrieve the set of types from message content dicts up
         until `_`; we use this to match potential multimodal data
         with default per modality loras.
         """
         message_types: set[str] = set()
 
-        if not hasattr(request, "messages"):
-            return message_types
-
-        messages = request.messages
+        messages = getattr(request, "messages", None)
         if messages is None or isinstance(messages, (str, bytes)):
             return message_types
 
@@ -186,9 +182,7 @@ class BaseServing:
                             message_types.add(content_type.split("_")[0])
         return message_types
 
-    def _get_active_default_mm_loras(
-        self, request: AnyRequest | AnyPoolingRequest
-    ) -> LoRARequest | None:
+    def _get_active_default_mm_loras(self, request: ModelRequest) -> LoRARequest | None:
         """Determine if there are any active default multimodal loras."""
         # TODO: Currently this is only enabled for chat completions
         # to be better aligned with only being enabled for .generate
@@ -213,7 +207,7 @@ class BaseServing:
 
     def _maybe_get_adapters(
         self,
-        request: AnyRequest | AnyPoolingRequest,
+        request: ModelRequest,
         supports_default_mm_loras: bool = False,
     ) -> LoRARequest | None:
         if request.model in self.models.lora_requests:

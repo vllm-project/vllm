@@ -93,7 +93,9 @@ class _InflightRpcs(grpc.aio.ServerInterceptor):
         ):
             # grpc.aio runs interceptors in the task that serves the RPC.
             self.count += 1
-            asyncio.current_task().add_done_callback(self._done)
+            task = asyncio.current_task()
+            assert task is not None
+            task.add_done_callback(self._done)
         return handler
 
     def _done(self, task: asyncio.Task) -> None:

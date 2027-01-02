@@ -5,7 +5,7 @@ import sys
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Generic, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, Generic, TypeAlias, TypeVar, cast
 
 import torch
 from typing_extensions import override
@@ -123,7 +123,7 @@ class MultiModalCache:
             leaf,
             (MultiModalKwargsItems, MultiModalKwargsItem, MultiModalFieldElem),
         ):
-            return cls.get_item_size(leaf.data)
+            return cls.get_item_size(cast(MultiModalCacheValue, leaf.data))
 
         # sys.getsizeof doesn't work for tensors
         if isinstance(leaf, torch.Tensor):

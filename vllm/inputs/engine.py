@@ -3,7 +3,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Literal, NotRequired, TypeAlias, assert_never
+from typing import (
+    TYPE_CHECKING,
+    Literal,
+    NotRequired,
+    TypeAlias,
+    assert_never,
+    cast,
+)
 
 from typing_extensions import TypedDict
 
@@ -305,7 +312,9 @@ def _validate_enc_input(enc_input: SingletonInput) -> EncoderInput:
             "for encoder-decoder models."
         )
 
-    return enc_input  # type: ignore[return-value]
+    # The guards above rule out embeds and multi-modal inputs without
+    # encoder token ids, leaving TokensInput | MultiModalEncDecInput.
+    return cast(EncoderInput, enc_input)
 
 
 def _validate_dec_input(dec_input: SingletonInput) -> DecoderEngineInput:
