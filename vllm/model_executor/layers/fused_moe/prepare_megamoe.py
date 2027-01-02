@@ -530,6 +530,113 @@ def _eplb_kernel_args(eplb_state: EplbLayerState | None) -> tuple:
     )
 
 
+@triton.jit(do_not_specialize=["num_tokens"])
+def _prepare_megamoe_shared_x_kernel(
+    shared_x,
+    shared_x_out,
+    shared_x_sf,
+    num_tokens,
+    shared_hidden_size: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    SHARED_BLOCK_M: tl.constexpr,
+    shared_x_stride_m: tl.constexpr,
+    shared_x_stride_k: tl.constexpr,
+    shared_x_out_stride_m: tl.constexpr,
+    shared_x_sf_stride_m: tl.constexpr,
+    shared_x_sf_stride_k: tl.constexpr,
+) -> None:
+    """Quantize a cross-width shared-expert input into its own buffer.
+
+    The MXFP8 g32 layout the same-space staging produces: UE8M0 scales packed
+    four per int32 into `shared_x_sf`, rows permuted by the runtime BLOCK_M
+    for the kernel's UTCCP loads.
+    """
+    token_id = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    token_mask = token_id < num_tokens
+    k_block_id = tl.program_id(1)
+    k_offsets = k_block_id * BLOCK_K + tl.arange(0, BLOCK_K)
+    k_mask = token_mask[:, None] & (k_offsets[None, :] < shared_hidden_size)
+    block = tl.load(
+        shared_x
+        + token_id[:, None] * shared_x_stride_m
+        + k_offsets[None, :] * shared_x_stride_k,
+        mask=k_mask,
+        other=0.0,
+    ).to(tl.float32)
+
+    # Per-32-value E8M0 scales, like the routed MXFP8 staging.
+    fp8, quant_scale, scale_exp = _quantize_fp8_groups(
+        block, BLOCK_M, BLOCK_K, 32, True
+    )
+    tl.store(
+        shared_x_out + token_id[:, None] * shared_x_out_stride_m + k_offsets[None, :],
+        fp8,
+        mask=k_mask,
+    )
+    num_groups: tl.constexpr = BLOCK_K // 32
+    shared_scale = _pack_bytes(scale_exp, num_groups)
+    shared_row = _shared_sf_row(token_id, SHARED_BLOCK_M)
+    tl.store(
+        shared_x_sf
+        + shared_row * shared_x_sf_stride_m
+        + k_block_id * shared_x_sf_stride_k,
+        shared_scale,
+        mask=token_mask,
+    )
+
+
+def prepare_megamoe_shared_x(
+    shared_x: torch.Tensor,
+    shared_x_out: torch.Tensor,
+    shared_x_sf: torch.Tensor,
+    shared_block_m: int,
+) -> None:
+    """Quantize a latent-MoE shared-expert input (`shared_x`, at the model's
+    hidden width) into the MegaMoE symmetric buffer's shared activations.
+
+    Counterpart of `prepare_megamoe_inputs` for the cross-width fusion, where
+    the shared expert reads different activations than the routed experts.
+    """
+    num_tokens, shared_hidden_size = shared_x.shape
+    if num_tokens == 0:
+        return
+    if shared_hidden_size % 128 != 0:
+        raise ValueError(
+            "MegaMoE shared input staging requires the shared hidden size to "
+            "be a multiple of 128."
+        )
+    if shared_x_out.shape[1] != shared_hidden_size:
+        raise ValueError(
+            "MegaMoE shared activation buffer has width "
+            f"{shared_x_out.shape[1]}, expected {shared_hidden_size}."
+        )
+    if shared_x_sf.shape[1] != shared_hidden_size // 128:
+        raise ValueError(
+            "MegaMoE shared scale buffer has width "
+            f"{shared_x_sf.shape[1]}, expected {shared_hidden_size // 128}."
+        )
+    block_k = 128
+    block_m = 32 if num_tokens >= 1024 else 8 if num_tokens >= 64 else 1
+    grid = (triton.cdiv(num_tokens, block_m), triton.cdiv(shared_hidden_size, block_k))
+    _prepare_megamoe_shared_x_kernel[grid](
+        shared_x,
+        shared_x_out,
+        shared_x_sf,
+        num_tokens,
+        shared_hidden_size,
+        BLOCK_M=block_m,
+        BLOCK_K=block_k,
+        SHARED_BLOCK_M=shared_block_m,
+        shared_x_stride_m=shared_x.stride(0),
+        shared_x_stride_k=shared_x.stride(1),
+        shared_x_out_stride_m=shared_x_out.stride(0),
+        shared_x_sf_stride_m=shared_x_sf.stride(0),
+        shared_x_sf_stride_k=shared_x_sf.stride(1),
+        num_warps=4,
+    )
+
+
 def prepare_megamoe_inputs(
     hidden_states: torch.Tensor,
     topk_weights: torch.Tensor,
