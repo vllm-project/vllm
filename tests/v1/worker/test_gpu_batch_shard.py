@@ -529,6 +529,42 @@ def test_gather_sampler_output_kernels(tp_size: int):
 
 
 @requires_gpu
+def test_pack_sampler_output_kernel_does_not_specialize_stride():
+    """Varying sampled_token_ids row stride reuses one compiled kernel
+    variant for a fixed BLOCK_SIZE and packs bit-identical token ids."""
+    num_reqs, width = 8, 10
+    packed = torch.empty(num_reqs, width + 2, dtype=torch.int64, device=DEVICE)
+    zeros = torch.zeros(num_reqs, dtype=torch.int32, device=DEVICE)
+
+    compiled: set[int] = set()
+    for stride in (1, 4, 16):
+        sampled = torch.arange(
+            num_reqs * stride, dtype=torch.int64, device=DEVICE
+        ).view(num_reqs, stride)
+        copy_width = min(stride, width)
+        packed.fill_(-1)
+        variant = batch_shard._pack_sampler_output_kernel[(num_reqs,)](
+            packed,
+            packed.stride(0),
+            sampled,
+            sampled.stride(0),
+            zeros,
+            zeros,
+            None,
+            None,
+            width,
+            copy_width,
+            BLOCK_SIZE=16,
+        )
+        assert variant is not None
+        compiled.add(id(variant))
+        assert torch.equal(packed[:, :copy_width], sampled[:, :copy_width])
+        assert (packed[:, copy_width:] == 0).all()
+
+    assert len(compiled) == 1
+
+
+@requires_gpu
 # (num_logprobs, max_token_ids): top-k only, `logprob_token_ids` only (what a
 # request gets from a speculative-decoding batch), and token ids wider than top-k.
 @pytest.mark.parametrize("logprobs_dims", [(2, 0), (0, 2), (1, 2)])
