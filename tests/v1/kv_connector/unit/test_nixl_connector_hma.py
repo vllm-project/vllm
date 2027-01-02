@@ -27,6 +27,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import _Local
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
     NixlConnectorWorker,
 )
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
@@ -45,8 +46,10 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import Request
 
 from .utils import (
+    HandoffCore,
     as_single_stage,
     create_request,
+    create_scheduler,
     create_vllm_config,
     make_kv_cache_config,
     make_kv_cache_group,
@@ -195,7 +198,7 @@ def test_region_pull_ignores_allocation_padding(
     metadata.add_new_req_to_recv(
         request_id="request",
         local_block_ids=local,
-        local_num_computed_blocks=(0, cached, 0),
+        local_first_blocks=(cached, 0),
         awaiting_kvs=True,
         kv_transfer_params={
             "remote_engine_id": "P",
@@ -285,7 +288,7 @@ def test_dcp_region_pull(region_pull_worker, num_pages, region_groups):
         local,
         local,
         tp_size=8,
-        local_num_computed_blocks=(0, 1, 2),
+        local_first_blocks=(1, 2),
         remote=RemoteMeta(
             [[10, 11, 12]],
             "localhost",
@@ -385,7 +388,7 @@ def test_dcp_pull_reads_replicated_draft_group_from_one_rank(
         local,
         local,
         tp_size=4,
-        local_num_computed_blocks=(0, 0),
+        local_first_blocks=(0, 0),
         remote=RemoteMeta([[10, 11], remote_draft], "localhost", 1, "P", "P-req"),
     )
     if short_remote_draft:
@@ -408,6 +411,71 @@ def test_dcp_pull_reads_replicated_draft_group_from_one_rank(
         if rank == tp_rank:
             expected += [(100 + 45 + i, 100 + 21 + i) for i in range(3)]
         assert reads[rank] == expected
+
+
+@pytest.mark.cpu_test
+def test_dcp_pull_pairs_sliding_window_blocks_by_request_position(
+    region_pull_worker,
+):
+    """P sends the blocks a sliding window reaches and D loads its own, both
+    past blocks the window skips: under DCP, each pairs with the other's
+    block at the same position in the request."""
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
+    from vllm.v1.request import RequestStatus
+
+    # 226-token prompt (P computes 225, leaving 1 for D's sliding window):
+    # 8 full-attention blocks of 32 tokens under DCP 2, and 15 sliding-window
+    # blocks of 16, of which a 128-token window reaches the last 9 (positions
+    # 6 to 14).
+    prompt_tokens = 226
+    prefill_tokens = prompt_tokens - 1
+    prefill = make_nixl_scheduler(swa_enabled=True, is_hma_required=True)
+    prefill.engine_id, prefill.side_channel_port = "P", 1
+    prefill_core = HandoffCore(prefill)
+    request = create_request(num_tokens=prompt_tokens, do_remote_decode=True)
+    prefill_core.on_new_request(request)
+    assert request.num_prompt_tokens == prefill_tokens
+    request.num_computed_tokens = prefill_tokens
+    request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    _, params = prefill_core.request_finished(
+        request, (list(range(10, 18)), list(range(70, 85)))
+    )
+
+    decode = make_nixl_scheduler(swa_enabled=True, is_hma_required=True)
+    core = HandoffCore(decode)
+    request = create_request(num_tokens=prompt_tokens, do_remote_prefill=True)
+    request.kv_transfer_params = params
+    core.on_new_request(request)
+    assert core.get_num_new_matched_tokens(request, 0) == (prefill_tokens, True)
+    blocks = KVCacheBlocks(
+        (
+            [KVCacheBlock(i) for i in range(30, 38)],
+            [KVCacheBlock(0, is_null=True)] * 6
+            + [KVCacheBlock(i) for i in range(50, 59)],
+        )
+    )
+    core.update_state_after_alloc(request, blocks, num_external_tokens=prefill_tokens)
+    meta = decode.build_connector_meta(SchedulerOutput.make_empty())
+
+    worker = region_pull_worker
+    worker.kv_cache_config = decode.kv_cache_config
+    worker.dcp_size, worker.dcp_rank = 2, 0
+    remote = worker.transfer_topo.get_engine_info.return_value
+    remote.remote_tp_size = remote.remote_dcp_size = 2
+    remote.remote_physical_blocks_per_logical = 1
+    worker._remote_physical_blocks_per_group = {"P": [1, 1]}
+    worker.remote_group_ids = {"P": [0, 1]}
+    remote_stage(worker, "P").pairs = region_pairs_by_index(2, groups=[0, 1])
+    _whole_block_descs(worker)
+    worker._read_blocks_for_req(
+        request.request_id, meta.reqs_to_recv[request.request_id]
+    )
+
+    read = worker._read_blocks_mixed.call_args.kwargs
+    assert list(zip(read["local_block_descs_ids"], read["remote_block_descs_ids"])) == [
+        (30 + i, 10 + i) for i in range(8)
+    ] + [(100 + 50 + i, 100 + 76 + i) for i in range(9)]
 
 
 @pytest.mark.cpu_test
@@ -457,7 +525,7 @@ def test_dcp_pull_pairs_unsharded_swa_group_from_tail(
         local,
         local,
         tp_size=8,
-        local_num_computed_blocks=(0, 0, local_cached_swa),
+        local_first_blocks=(0, local_cached_swa),
         remote=RemoteMeta([[10, 11], remote_swa], "localhost", 1, "P", "P-req"),
     )
     worker._read_blocks_for_req("request", meta)
@@ -584,66 +652,15 @@ def test_region_pull_completion_report_waits_for_post_processing(
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "swa_enabled,expected_sw_sizes",
-    [
-        # SWA enabled: AttentionSpec (0) + AttentionSpec (2048/16=128)
-        (True, [0, 128 + 1]),
-        # SWA disabled: only AttentionSpec (0)
-        (False, [0]),
-    ],
-)
-@patch(
-    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler.current_platform"
-)
-def test_sw_sizes(mock_platform, swa_enabled, expected_sw_sizes):
-    """Test sw_sizes is correctly computed based on SWA enabled/disabled."""
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.scheduler import (
-        NixlConnectorScheduler,
-    )
-
-    mock_platform.device_type = "cpu"
-
-    block_size = 16
-    vllm_config = create_vllm_config(block_size=block_size)
-    # SW 2048 tokens=>128 blocks
-    kv_cache_config = make_kv_cache_config(
-        block_size=block_size, swa_enabled=swa_enabled, sw_size=2048
-    )
-
-    scheduler = NixlConnectorScheduler(
-        vllm_config=vllm_config,
-        engine_id="test-engine",
-        kv_cache_config=kv_cache_config,
-    )
-    # in number of blocks
-    assert scheduler.blocks_per_sw == expected_sw_sizes, (
-        f"Expected sw_sizes={expected_sw_sizes}, got {scheduler.blocks_per_sw}"
-    )
-
-
-@pytest.mark.cpu_test
 def test_update_state_after_alloc_tracks_cached_blocks_per_group():
     """Hybrid SWA+FA requests can have different prefix-cache-hit counts per
     KV cache group. Each group's count must be tracked independently rather
     than collapsed to a single scalar, or DCP read-phase alignment
-    (local_num_computed_blocks) would misalign one of the groups."""
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
-        NixlPullConnectorScheduler,
-    )
+    (local_first_blocks) would misalign one of the groups."""
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.core.kv_cache_utils import KVCacheBlock
 
-    scheduler = object.__new__(NixlPullConnectorScheduler)
-    scheduler._reqs_in_batch = set()
-    scheduler._reqs_need_save = {}
-    scheduler._reqs_need_recv = {}
-    scheduler.use_host_buffer = False
-    scheduler.is_bidirectional_kv_xfer_enabled = False
-    scheduler._is_hma_required = False
-    scheduler.kv_cache_config = MagicMock(
-        select_transfer_block_ids=lambda block_ids: block_ids
-    )
+    scheduler = make_nixl_scheduler(swa_enabled=True)
 
     def cached(block_id):
         return KVCacheBlock(block_id=block_id, block_hash=object())
@@ -661,16 +678,18 @@ def test_update_state_after_alloc_tracks_cached_blocks_per_group():
     )
 
     request = create_request(do_remote_prefill=True)
+    core = HandoffCore(scheduler)
+    core.on_new_request(request)
+    core.get_num_new_matched_tokens(request, 0)
+    core.update_state_after_alloc(request, blocks, num_external_tokens=2)
 
-    scheduler.update_state_after_alloc(request, blocks, num_external_tokens=2)
-
-    _, _, local_num_computed_blocks, awaiting_kvs = scheduler._reqs_need_recv[
-        request.request_id
-    ]
-    assert local_num_computed_blocks == (2, 1)
+    meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    recv = meta.reqs_to_recv[request.request_id]
+    assert recv.local_block_ids == ([2], [11, 12])
+    assert recv.local_first_blocks == (2, 1)
     # There are external tokens to pull, so the scheduler parks the request and
     # is waiting to see it in finished_recving.
-    assert awaiting_kvs is True
+    assert recv.awaiting_kvs is True
 
 
 @pytest.mark.cpu_test
@@ -682,31 +701,22 @@ def test_full_local_hit_is_not_awaited_by_the_scheduler():
     finished_recving. Doing so trips `assert RequestStatus.is_finished` in
     _update_from_kv_xfer_finished, which only tolerates a finished recv for a
     request that is parked or already done."""
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
-        NixlPullConnectorScheduler,
-    )
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.core.kv_cache_utils import KVCacheBlock
 
-    scheduler = object.__new__(NixlPullConnectorScheduler)
-    scheduler._reqs_in_batch = set()
-    scheduler._reqs_need_save = {}
-    scheduler._reqs_need_recv = {}
-    scheduler.use_host_buffer = False
-    scheduler.is_bidirectional_kv_xfer_enabled = False
-    scheduler._is_hma_required = False
-    scheduler.kv_cache_config = MagicMock(
-        select_transfer_block_ids=lambda block_ids: block_ids
-    )
-
+    scheduler = make_nixl_scheduler()
     blocks = KVCacheBlocks(blocks=([KVCacheBlock(block_id=0, block_hash=object())],))
     request = create_request(do_remote_prefill=True)
+    core = HandoffCore(scheduler)
+    core.on_new_request(request)
+    assert core.get_num_new_matched_tokens(request, request.num_tokens) == (0, False)
 
-    scheduler.update_state_after_alloc(request, blocks, num_external_tokens=0)
+    core.update_state_after_alloc(request, blocks, num_external_tokens=0)
 
-    _, local_block_ids, _, awaiting_kvs = scheduler._reqs_need_recv[request.request_id]
-    assert not local_block_ids  # full local hit: nothing to pull
-    assert awaiting_kvs is False
+    meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    recv = meta.reqs_to_recv[request.request_id]
+    assert not recv.local_block_ids  # full local hit: nothing to pull
+    assert recv.awaiting_kvs is False
 
 
 @pytest.mark.cpu_test
@@ -760,7 +770,7 @@ def test_pair_blocks_matches_global_dcp_positions(
         local_ids,
         0,
         remote_ids,
-        num_computed_blocks=local_num_computed_blocks,
+        first_blocks=(local_num_computed_blocks, 0),
     )
 
     assert actual_local == expected_local
@@ -1544,7 +1554,8 @@ def test_failed_load_rezeroes_unwritten_skipped_blocks():
 @pytest.mark.cpu_test
 def test_mamba_n1_d_side_builds_decode_metadata():
     req = create_request(num_tokens=10, do_remote_prefill=True)
-    sched = make_nixl_scheduler(has_mamba=True, is_hma_required=True)
+    sched = HandoffCore(make_nixl_scheduler(has_mamba=True, is_hma_required=True))
+    sched.on_new_request(req)
 
     num_computed_tokens, is_async = sched.get_num_new_matched_tokens(
         req, num_computed_tokens=0
@@ -1568,7 +1579,7 @@ def test_mamba_n1_d_side_builds_decode_metadata():
 @pytest.mark.cpu_test
 def test_mamba_n1_p_side_truncation():
     """P cuts the mixed prompt once, before the local prefix-cache lookup."""
-    sched = make_nixl_scheduler(has_mamba=True, is_hma_required=True)
+    sched = HandoffCore(make_nixl_scheduler(has_mamba=True, is_hma_required=True))
     params = {"do_remote_decode": True}
     sampling = SamplingParams(max_tokens=128, extra_args={"kv_transfer_params": params})
     embeds = torch.tensor([[1.0], [2.0], [3.0]])
@@ -1602,13 +1613,13 @@ def test_mamba_n1_p_side_truncation():
     assert req.num_prompt_tokens == 2
 
     # Full attention keeps the entire prompt.
-    fa_sched = make_nixl_scheduler(has_mamba=False, is_hma_required=False)
+    fa_sched = HandoffCore(make_nixl_scheduler(has_mamba=False, is_hma_required=False))
     fa_req = create_request(num_tokens=10, do_remote_decode=True)
     fa_sched.on_new_request(fa_req)
     assert fa_req.num_prompt_tokens == 10
 
     # Retain the window needed to recompute the last token.
-    swa_sched = make_nixl_scheduler(is_hma_required=True, has_sliding_window=True)
+    swa_sched = HandoffCore(make_nixl_scheduler(is_hma_required=True, swa_enabled=True))
     swa_req = create_request(num_tokens=10, do_remote_decode=True)
     swa_sched.on_new_request(swa_req)
     assert swa_req.num_prompt_tokens == 9
@@ -1622,16 +1633,17 @@ def test_mamba_n1_p_side_truncation():
     assert logprobs_req.num_prompt_tokens == 3
 
 
-def _bind_mamba_checkpoints(sched, backoff: bool = True) -> None:
-    """Stand in for a bound KVCacheManager with a 16-token Mamba prefix
-    caching group, with `mamba_checkpoint_backoff` set to `backoff`."""
-    sched._mamba_checkpoint_backoff = backoff
-    sched.bind_kv_cache_manager(
+def _with_mamba_checkpoints(sched, backoff: bool = True) -> HandoffCore:
+    """Core over `sched` with `mamba_checkpoint_backoff` set to `backoff`, and
+    a stand-in KVCacheManager with a 16-token Mamba prefix caching group."""
+    sched.mamba_checkpoint_backoff = backoff
+    return HandoffCore(
+        sched,
         SimpleNamespace(
             get_state_checkpoint_tokens=lambda num_tokens: get_reusable_prefix_length(
                 num_tokens, 0, alignment_tokens=16
             )
-        )
+        ),
     )
 
 
@@ -1656,9 +1668,8 @@ def test_mamba_checkpoint_cut(
     so D's steps stay decode-only."""
     expected = expected_backoff if backoff else expected_default
     make = make_nixl_push_scheduler if push else make_nixl_scheduler
-    p_sched, d_sched = make(has_mamba=True), make(has_mamba=True)
-    _bind_mamba_checkpoints(p_sched, backoff)
-    _bind_mamba_checkpoints(d_sched, backoff)
+    p_sched = _with_mamba_checkpoints(make(has_mamba=True), backoff)
+    d_sched = _with_mamba_checkpoints(make(has_mamba=True), backoff)
 
     p_req = create_request(num_tokens=num_tokens, do_remote_decode=True)
     p_sched.on_new_request(p_req)
@@ -1667,6 +1678,7 @@ def test_mamba_checkpoint_cut(
     d_req = create_request(num_tokens=num_tokens, do_remote_prefill=True)
     assert d_req.kv_transfer_params is not None
     d_req.kv_transfer_params["transfer_id"] = "xfer-0"
+    d_sched.on_new_request(d_req)
     assert d_sched.get_num_new_matched_tokens(d_req, 0) == (expected, True)
 
 
@@ -1680,14 +1692,46 @@ def test_mamba_checkpoint_cut_d_follows_prefiller(remote_num_tokens, expected):
     """D loads exactly what P computed when the two cuts disagree (e.g. a P
     that predates the cut stops at N-1), and recomputes locally when P's
     recurrent state is past D's backoff."""
-    sched = make_nixl_scheduler(has_mamba=True)
-    _bind_mamba_checkpoints(sched)
+    sched = _with_mamba_checkpoints(make_nixl_scheduler(has_mamba=True))
     req = create_request(num_tokens=50, do_remote_prefill=True)
     assert req.kv_transfer_params is not None
     req.kv_transfer_params["remote_num_tokens"] = remote_num_tokens
+    sched.on_new_request(req)
 
     count, _ = sched.get_num_new_matched_tokens(req, num_computed_tokens=0)
     assert count == expected
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("backoff", [False, True], ids=["default", "backoff"])
+@pytest.mark.parametrize("multi", [False, True], ids=["nixl", "multi_connector"])
+def test_mamba_checkpoint_backoff_from_nixl_config(multi, backoff):
+    """The handoff point follows NIXL's own `mamba_checkpoint_backoff`, also
+    under a MultiConnector, whose config does not carry it; a P and a D that
+    compose NIXL differently cut at the same token."""
+    extra_config: dict[str, Any] = {"mamba_checkpoint_backoff": backoff}
+    if multi:
+        nixl = {
+            "kv_connector": "NixlConnector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": extra_config,
+        }
+        extra_config = {"connectors": [nixl]}
+    vllm_config = create_vllm_config(
+        kv_connector="MultiConnector" if multi else "NixlConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config=extra_config,
+        disable_hybrid_kv_cache_manager=False,
+    )
+    kv_cache_config = make_kv_cache_config(
+        16, mamba_enabled=True, enable_prefix_caching=True
+    )
+    kv_cache_config.hash_block_size = 16
+    scheduler = create_scheduler(vllm_config, kv_cache_config=kv_cache_config)
+
+    request = create_request(num_tokens=50, do_remote_decode=True)
+    scheduler.add_request(request)
+    assert request.num_prompt_tokens == (48 if backoff else 49)
 
 
 @pytest.mark.cpu_test
@@ -1711,7 +1755,6 @@ def test_hybrid_prefill_match(
 
     block_size = 16
     vllm_config = create_vllm_config(block_size=block_size)
-    # Explicitly enable HMA so we can test the scheduler's own derivation.
     vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
     kv_cache_config = make_kv_cache_config(
         block_size=block_size,
@@ -1719,76 +1762,16 @@ def test_hybrid_prefill_match(
         mamba_enabled=mamba_enabled,
     )
 
-    scheduler = NixlConnectorScheduler(
-        vllm_config=vllm_config,
-        engine_id="test-engine",
-        kv_cache_config=kv_cache_config,
+    core = HandoffCore(
+        NixlConnectorScheduler(
+            vllm_config=vllm_config,
+            engine_id="test-engine",
+            kv_cache_config=kv_cache_config,
+        )
     )
     req = create_request(num_tokens=10, do_remote_prefill=True)
-    assert scheduler.get_num_new_matched_tokens(req, 0) == (expected_count, True)
-
-
-@pytest.mark.cpu_test
-def test_exchange_clipped_blocks_ssm_single_state():
-    """SSM lists are reduced to the running state slot: speculative scratch
-    slots, null placeholders and the previous step's state carry nothing.
-    Attention groups pass through untouched."""
-    sched = make_nixl_scheduler(has_mamba=True, is_hma_required=True)
-    sched.blocks_per_sw = [0, 0]
-    sched._ssm_spec_blocks = [None, 2]
-
-    # Align-mode list: null placeholders, state block, 2 speculative slots.
-    clipped = sched.get_exchange_clipped_blocks(([1, 2, 3], [0, 0, 7, 8, 9]))
-    assert clipped == ([1, 2, 3], [7])
-
-    # Same, still holding the previous step's state block (freed a step later).
-    assert sched.get_exchange_clipped_blocks(([1], [0, 6, 7, 8, 9]))[1] == [7]
-
-    # Default (mamba_block_size=max_model_len): state block, 2 scratch slots.
-    assert sched.get_exchange_clipped_blocks(([1], [7, 8, 9]))[1] == [7]
-
-    # Scratch slots not allocated: the state slot still survives.
-    assert sched.get_exchange_clipped_blocks(([1], [5]))[1] == [5]
-
-    assert sched.get_exchange_clipped_blocks(([1], [])) == ([1], [])
-    # Per-step partial lists must not be interpreted as state + scratch slots.
-    assert sched.get_exchange_clipped_blocks(([1], [7, 8]), clip_ssm=False) == (
-        [1],
-        [7, 8],
-    )
-    sched.blocks_per_sw = [2, 0]
-    assert sched.get_exchange_clipped_blocks(([1, 2, 3], [7, 8, 9])) == ([2, 3], [7])
-
-    # Non-mamba models pass through unchanged.
-    fa_sched = make_nixl_scheduler(has_mamba=False)
-    assert fa_sched.get_exchange_clipped_blocks(([1, 2],)) == ([1, 2],)
-
-
-@pytest.mark.cpu_test
-def test_exchange_clipped_blocks_swa_strips_leading_nulls():
-    """Sliding-window groups strip leading null-block placeholders freed by
-    remove_skipped_blocks so P and D exchange matching block lists."""
-    sched = make_nixl_scheduler(has_mamba=True, is_hma_required=True)
-    sched.blocks_per_sw = [0, 3]
-    sched._ssm_spec_blocks = [None, None]
-
-    # 3 blocks total, 1 skipped (0) + 2 active -> strip leading 0.
-    assert sched.get_exchange_clipped_blocks(([1, 2, 3], [0, 5, 6])) == (
-        [1, 2, 3],
-        [5, 6],
-    )
-    # 5 blocks total, 3 skipped + 2 active -> [-3:] has a leading 0 to strip.
-    assert sched.get_exchange_clipped_blocks(([1, 2], [0, 0, 0, 10, 11])) == (
-        [1, 2],
-        [10, 11],
-    )
-    # 6 blocks total, 3 skipped + 3 active -> [-3:] has no leading 0.
-    assert sched.get_exchange_clipped_blocks(([1, 2], [0, 0, 0, 10, 11, 12])) == (
-        [1, 2],
-        [10, 11, 12],
-    )
-    # All-null window yields an empty list instead of sending block 0.
-    assert sched.get_exchange_clipped_blocks(([1], [0, 0])) == ([1], [])
+    core.on_new_request(req)
+    assert core.get_num_new_matched_tokens(req, 0) == (expected_count, True)
 
 
 # ── Hybrid MLA+SSM (KimiLinear-shaped KDA+MLA) tests ─────────────────────

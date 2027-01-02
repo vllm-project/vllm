@@ -1,0 +1,267 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Core's side of a P/D handoff. The scheduler holds a `HandoffPlanner` over
+its connector's handoff side and calls it next to the connector."""
+
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
+
+from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
+    GPUBlocks,
+    GroupBlocks,
+    HandoffBackend,
+    IncomingTransfer,
+    RequestFinished,
+    RequestInfo,
+)
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    BlockIds,
+    get_prefill_backoff,
+    get_prefill_stop,
+    sliding_window_transfer_blocks,
+    ssm_state_block_index,
+    truncate_prompt_for_prefill,
+)
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
+from vllm.v1.request import RequestStatus
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.request import Request
+
+
+class HandoffBlocks:
+    """The blocks of each transfer group that a handoff carries. A
+    sliding-window group keeps the blocks its window reaches (the KV cache
+    manager frees the others only when the request finishes), a Mamba group
+    its running-state slot, any other group every block."""
+
+    def __init__(self, vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"):
+        self._kv_cache_config = kv_cache_config
+        # Without the hybrid manager every group is laid out as full attention.
+        groups = kv_cache_config.transfer_groups
+        hybrid = not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
+        self._window_blocks = [
+            sliding_window_transfer_blocks(g) if hybrid else 0 for g in groups
+        ]
+        self._spec_blocks = [
+            g.manager_config.params.num_speculative_blocks
+            if hybrid and isinstance(g.manager_config.params, MambaManager.Params)
+            else None
+            for g in groups
+        ]
+
+    def __call__(
+        self,
+        block_ids: BlockIds,
+        first_blocks: Sequence[int] | None = None,
+        clip_state: bool = True,
+    ) -> GPUBlocks:
+        """`block_ids[g]` are a request's blocks in KV cache group `g` from
+        position `first_blocks[g]` (default 0). Without `clip_state` a Mamba
+        group keeps every block, for per-step lists of new blocks."""
+        if len(block_ids) == 0:
+            return GPUBlocks()
+        config = self._kv_cache_config
+        groups = []
+        for i, (group_id, ids) in enumerate(
+            zip(config.transfer_group_ids, config.select_transfer_block_ids(block_ids))
+        ):
+            first = first_blocks[group_id] if first_blocks else 0
+            if n := self._window_blocks[i]:
+                first += max(0, len(ids) - n)
+                ids = ids[-n:]
+                # Drop skipped placeholders (NULL_BLOCK_ID) freed by
+                # remove_skipped_blocks so P and D exchange matching lists.
+                non_null = [b for b in ids if b != NULL_BLOCK_ID]
+                first += len(ids) - len(non_null)
+                ids = non_null
+            elif clip_state and ids and (n_spec := self._spec_blocks[i]) is not None:
+                state = ssm_state_block_index(len(ids), n_spec)
+                first += state
+                ids = ids[state : state + 1]
+            groups.append(GroupBlocks(group_id, first, ids))
+        return GPUBlocks(tuple(groups))
+
+
+class HandoffPlanner:
+    """Plans a handoff connector's transfers: which prompt tokens a request
+    hands off and which blocks carry them.
+
+    A prefill handed off to a peer (`do_remote_decode`) stops short of its
+    prompt's end by the tokens its decoder recomputes. A request a peer offers
+    KV for loads the peer's tokens past its local prefix hit, once; while the
+    offer is pending, the handoff loads the request if it can, and the V1
+    connector only otherwise. A request that finishes with its KV complete is
+    offered to a peer.
+    """
+
+    def __init__(
+        self,
+        vllm_config: "VllmConfig",
+        kv_cache_config: "KVCacheConfig",
+        connector: HandoffBackend,
+        kv_cache_manager: "KVCacheManager | None" = None,
+    ):
+        self._vllm_config = vllm_config
+        self._kv_cache_config = kv_cache_config
+        self._connector = connector
+        self._kv_cache_manager = kv_cache_manager
+        self._min_backoff = get_prefill_backoff(
+            kv_cache_config, vllm_config.num_reprefillable_tokens
+        )
+        self.transfer_blocks = HandoffBlocks(vllm_config, kv_cache_config)
+        # Offers of requests whose load is not planned yet.
+        self._incoming: dict[str, IncomingTransfer] = {}
+        # Requests whose last match loads from the peer.
+        self._loading: set[str] = set()
+
+    def has_offer(self, request: "Request") -> bool:
+        """Whether a peer offers KV that the request has not loaded yet."""
+        return request.request_id in self._incoming
+
+    def loads(self, request: "Request") -> bool:
+        """Whether the request's external tokens, as last matched, come from
+        the peer."""
+        return request.request_id in self._loading
+
+    def on_new_request(self, request: "Request") -> None:
+        params = request.kv_transfer_params
+        if not params:
+            return
+        if params.get("do_remote_decode"):
+            truncate_prompt_for_prefill(
+                request,
+                self._prefill_stop(request),
+                self._kv_cache_config.hash_block_size,
+                self._vllm_config.num_hash_lookahead_tokens,
+            )
+        transfer = self._connector.incoming(RequestInfo(request.request_id, params))
+        if transfer is not None:
+            self._incoming[request.request_id] = transfer
+
+    def get_num_new_matched_tokens(
+        self, request: "Request", num_computed_tokens: int
+    ) -> tuple[int, bool]:
+        self._loading.discard(request.request_id)
+        transfer = self._incoming.get(request.request_id)
+        if transfer is None:
+            return 0, False
+        count = self._num_incoming_tokens(request, transfer) - num_computed_tokens
+        if count < max(transfer.min_tokens, 1):
+            return 0, False
+        self._loading.add(request.request_id)
+        return count, True
+
+    def update_state_after_alloc(
+        self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
+    ) -> bool:
+        """Plan the load of a request with a pending offer, once: its
+        `num_external_tokens` if they come from the peer, else nothing, which
+        lets the peer release its KV. Returns whether they come from the
+        peer."""
+        if self._incoming.pop(request.request_id, None) is None:
+            return False
+        params = request.kv_transfer_params
+        assert params is not None
+        loads = self.loads(request)
+        num_tokens = num_external_tokens if loads else 0
+        dst = GPUBlocks()
+        if num_tokens > 0:
+            unhashed = blocks.get_unhashed_block_ids_all_groups()
+            dst = self.transfer_blocks(
+                unhashed,
+                [len(group) - len(ids) for group, ids in zip(blocks.blocks, unhashed)],
+            )
+        self._connector.load(RequestInfo(request.request_id, params), num_tokens, dst)
+        return loads
+
+    def request_finished(
+        self, request: "Request", block_ids: BlockIds
+    ) -> tuple[bool, dict | None]:
+        """Whether the request's blocks stay allocated for a peer, and the
+        kv_transfer_params to return to the client."""
+        params = request.kv_transfer_params
+        if not params:
+            return False, None
+        self._loading.discard(request.request_id)
+        result = self._offer(
+            request, RequestInfo(request.request_id, params), block_ids
+        )
+        self._connector.on_events((RequestFinished(request.request_id),))
+        return result
+
+    def _offer(
+        self, request: "Request", info: RequestInfo, block_ids: BlockIds
+    ) -> tuple[bool, dict | None]:
+        """Release a finished request's pending offer, or offer its KV to a
+        peer if it is complete."""
+        if self._incoming.pop(request.request_id, None) is not None:
+            # Finished before its load was planned, e.g. aborted while waiting.
+            self._connector.load(info, 0, GPUBlocks())
+            return False, None
+        if request.status not in (
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+            RequestStatus.FINISHED_STOPPED,
+        ):
+            return False, None
+        blocks = self.transfer_blocks(block_ids)
+        held = any(blocks.block_ids)
+        transfer = self._connector.outgoing(
+            info, request.num_computed_tokens if held else 0, blocks
+        )
+        if transfer is None:
+            return False, None
+        return held, transfer.kv_transfer_params
+
+    def get_loaded_kv_cache_group_ids_for_prefix(
+        self, request: "Request", end_token: int
+    ) -> tuple[int, ...]:
+        """The groups a load from the peer restores: every transfer group."""
+        return self._kv_cache_config.transfer_group_ids
+
+    def get_external_cache_hit_sources(
+        self, request: "Request", num_external_tokens: int
+    ) -> dict[CacheHitSource, int]:
+        return {CacheHitSource.P2P: num_external_tokens} if num_external_tokens else {}
+
+    def _prefill_stop(
+        self, request: "Request", *, remote_num_tokens: int | None = None
+    ) -> int:
+        get_checkpoint = (
+            self._kv_cache_manager.get_state_checkpoint_tokens
+            if self._connector.mamba_checkpoint_backoff
+            and self._kv_cache_manager is not None
+            else None
+        )
+        return get_prefill_stop(
+            request,
+            self._min_backoff,
+            get_checkpoint,
+            remote_num_tokens=remote_num_tokens,
+        )
+
+    def _num_incoming_tokens(
+        self, request: "Request", transfer: IncomingTransfer
+    ) -> int:
+        """The prompt tokens to load from the peer.
+
+        A prefill (`do_remote_decode`) loading the decoder's KV of an earlier
+        turn takes what the peer offers of its prompt when it fits. A decoder
+        stops where the prefill did (or where this engine would stop one).
+        """
+        assert request.kv_transfer_params is not None
+        if request.kv_transfer_params.get("do_remote_decode"):
+            remote = transfer.num_tokens or 0
+            prompt_len = request.num_prompt_tokens
+            # Blocks are matched from the end, so capping a longer previous
+            # turn could load the wrong blocks. A full hit also makes P
+            # recompute the last token, which is unsafe when backoff > 0.
+            if remote > prompt_len or (remote == prompt_len and self._min_backoff):
+                return 0
+            return remote
+        return self._prefill_stop(request, remote_num_tokens=transfer.num_tokens)
