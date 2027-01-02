@@ -4475,25 +4475,32 @@ class Scheduler(SchedulerInterface):
         preempted_early = set(failed) - affected
         async_affected: set[str] = set()
         blocks_to_evict = [set(ids) for ids in bad_block_ids]
-        for request in self.requests.values():
-            if request.status not in (
-                RequestStatus.RUNNING,
-                RequestStatus.WAITING_FOR_REMOTE_KVS,
-            ):
-                continue
-            # Everything a request holds from its first bad block on was
-            # computed over incomplete KV, including blocks of later steps.
-            block_ids = self.kv_cache_manager.get_block_ids_from_first_of(
-                request.request_id, bad_block_ids
-            )
-            if block_ids is None:
-                continue
-            for group_evict, ids in zip(blocks_to_evict, block_ids):
-                group_evict.update(ids)
-            if request.status == RequestStatus.RUNNING:
-                affected.add(request.request_id)
-            elif request.request_id not in failed:
-                async_affected.add(request.request_id)
+        # Everything a request holds from its first bad block on was computed
+        # over incomplete KV, including blocks of later steps, which can in
+        # turn be shared: a sliding-window request may hold only those.
+        matched: set[str] = set()
+        while True:
+            num_matched = len(matched)
+            for request in self.requests.values():
+                if request.request_id in matched or request.status not in (
+                    RequestStatus.RUNNING,
+                    RequestStatus.WAITING_FOR_REMOTE_KVS,
+                ):
+                    continue
+                block_ids = self.kv_cache_manager.get_block_ids_from_first_of(
+                    request.request_id, blocks_to_evict
+                )
+                if block_ids is None:
+                    continue
+                matched.add(request.request_id)
+                for group_evict, ids in zip(blocks_to_evict, block_ids):
+                    group_evict.update(ids)
+                if request.status == RequestStatus.RUNNING:
+                    affected.add(request.request_id)
+                elif request.request_id not in failed:
+                    async_affected.add(request.request_id)
+            if len(matched) == num_matched:
+                break
 
         self.kv_cache_manager.evict_blocks_by_group(blocks_to_evict)
         failed_async = self._handle_failed_recving(async_affected)
@@ -4582,6 +4589,37 @@ class Scheduler(SchedulerInterface):
                 self.running, invalid_block_ids, evict_blocks=True
             )
         )
+        # A sliding-window request can hold blocks computed over an invalid
+        # block without holding the invalid block itself.
+        bad_block_ids = sync_blocks_to_evict - invalid_block_ids
+        while bad_block_ids:
+            req_ids, num_tokens, blocks = self._update_requests_with_invalid_blocks(
+                [r for r in self.running if r.request_id not in sync_failed_req_ids],
+                bad_block_ids,
+                evict_blocks=True,
+            )
+            sync_failed_req_ids |= req_ids
+            num_failed_tokens += num_tokens
+            bad_block_ids = blocks - sync_blocks_to_evict
+            sync_blocks_to_evict |= blocks
+        # So can a request still waiting for its own async load, if it hit such
+        # a block before this report arrived: treat it like one holding an
+        # invalid block.
+        derived_block_ids = sync_blocks_to_evict - invalid_block_ids
+        if derived_block_ids:
+            req_ids, num_tokens, _ = self._update_requests_with_invalid_blocks(
+                (
+                    req
+                    for req in self.kv_holding_waiting
+                    if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+                    and req.request_id not in async_failed_req_ids
+                ),
+                derived_block_ids,
+                evict_blocks=False,
+            )
+            async_failed_req_ids |= req_ids
+            total_failed_requests += len(req_ids)
+            total_failed_tokens += num_tokens
 
         total_failed_requests += len(sync_failed_req_ids)
         total_failed_tokens += num_failed_tokens
