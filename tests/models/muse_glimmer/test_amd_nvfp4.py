@@ -4,6 +4,7 @@
 import pytest
 import torch
 
+from tests.config_utils import create_test_vllm_config
 from vllm.model_executor.kernels.linear.nvfp4.base import NvFp4LinearLayerConfig
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
@@ -247,3 +248,102 @@ def test_muse_glimmer_nvfp4_tiles(m: int, n: int, k: int) -> None:
         expected = (value * scale[:, col // 16].float() * g).bfloat16()
         actual = _linear(x, packed, scale, g)
         torch.testing.assert_close(actual, expected.expand_as(actual), atol=0, rtol=0)
+
+
+def _packed_layer(n: int, k: int, seed: int, packs: bool = True):
+    """A linear of random packed weights after loading, and the checkpoint's
+    weight, scales and global scale."""
+    from vllm.models.muse_glimmer.amd.nvfp4 import _GlimmerNvFp4Kernel
+
+    set_random_seed(seed)
+    layer = torch.nn.Module()
+    layer.is_w4a16_nvfp4 = True
+    w = torch.randint(256, (n, k // 2), device="cuda", dtype=torch.uint8)
+    # Every finite scale, zero and subnormal ones included
+    s = torch.randint(127, (n, k // 16), device="cuda", dtype=torch.uint8)
+    s = s.view(torch.float8_e4m3fn)
+    g = torch.tensor(0.00013, device="cuda")
+    layer.weight = torch.nn.Parameter(w.clone(), requires_grad=False)
+    layer.weight_scale = torch.nn.Parameter(s, requires_grad=False)
+    layer.weight_global_scale = g
+    config = NvFp4LinearLayerConfig(act_dtype=torch.bfloat16)
+    kernel = _GlimmerNvFp4Kernel(config)
+    kernel.process_weights_after_loading(layer)
+    assert (layer.weight_scale_packed is not None) == packs
+    assert torch.equal(layer.weight, w) != packs
+    return kernel, layer, (w, s, g)
+
+
+@pytest.mark.parametrize(
+    "n,k",
+    [(39936, 6656), (6656, 19968), (8704, 6656), (6656, 4096), (202048, 6656)],
+)
+def test_muse_glimmer_packed_weight(n: int, k: int) -> None:
+    """The target's weight shapes: the HIP kernel against the FP32 product, and
+    the Triton kernels on the packed weight against the checkpoint's order."""
+    from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
+        dequantize_to_dtype,
+    )
+    from vllm.models.muse_glimmer.amd import decode_gemm
+    from vllm.models.muse_glimmer.amd.nvfp4 import _linear
+
+    kernel, layer, stock = _packed_layer(n, k, 3)
+    dense = dequantize_to_dtype(*stock, torch.float32, swizzle=False)
+    most = decode_gemm.SHAPES[n, k][2]
+    for m in (1, 2, 13, 16, 17, 32, 33, 64, 128, 200, 256, 385, 513):
+        # Rows of very different sizes: the kernel scales each to FP16
+        size = torch.logspace(-12, 12, m, device="cuda")[:, None]
+        x = (torch.randn(m, k, device="cuda", dtype=torch.float32) * size).bfloat16()
+        y = kernel.apply_weights(layer, x)
+        expected = _linear(x, *stock)
+        if m > most:
+            assert torch.equal(y, expected)
+            continue
+        packed = layer.weight, layer.weight_scale_packed, layer.weight_global_scale
+        assert torch.equal(y, decode_gemm.decode_gemm(x, *packed))
+        ref = x.float() @ dense.T
+        norm = ref.norm(dim=1)
+        err = (y.float() - ref).norm(dim=1) / norm
+        assert (err <= 1.02 * (expected.float() - ref).norm(dim=1) / norm).all()
+    # A counter that kept growing would lose count of the parts at 2^32
+    space = decode_gemm._workspace(n, k, x.device)
+    assert space is None or not space.arrived.any()
+
+
+@pytest.mark.parametrize("update", ["none", "transfer", "sleep"])
+def test_muse_glimmer_weight_that_can_change_while_serving(update: str) -> None:
+    """An update can leave the weight out and still run post-load processing on
+    it, so the weight stays in the checkpoint's order."""
+    from vllm.config import WeightTransferConfig, set_current_vllm_config
+
+    kept = ["draft.*"] if update == "sleep" else []
+    config = create_test_vllm_config(
+        model_config_kwargs={"sleep_preserve_parameter_names": kept},
+        weight_transfer_config=WeightTransferConfig() if update == "transfer" else None,
+    )
+    packs = update == "none"
+    with set_current_vllm_config(config):
+        kernel, layer, (w, _, _) = _packed_layer(6656, 4096, 3, packs)
+    if not packs:
+        kernel.process_weights_after_loading(layer)
+        assert torch.equal(layer.weight, w)
+
+
+@pytest.mark.parametrize("checkpoint_format", [True, False])
+def test_muse_glimmer_packed_weight_reload(checkpoint_format: bool) -> None:
+    """A reload writes the checkpoint's or the kernels' order into the same
+    storage; captured graphs keep the addresses of all parameters."""
+    kernel, layer, _ = _packed_layer(6656, 4096, 3)
+    _, new, (w, s, g) = _packed_layer(6656, 4096, 4)
+    held = {name: p.data_ptr() for name, p in layer.named_parameters()}
+    if checkpoint_format:
+        layer.weight.data.copy_(w)
+        layer.weight_scale.data.copy_(s)
+        kernel.process_weights_after_loading(layer)
+    else:
+        for name, p in new.named_parameters():
+            layer.get_parameter(name).copy_(p)
+    assert held == {name: p.data_ptr() for name, p in layer.named_parameters()}
+    for m in (16, 48, 513):
+        x = torch.randn(m, 4096, device="cuda", dtype=torch.bfloat16)
+        assert torch.equal(kernel.apply_weights(layer, x), kernel.apply_weights(new, x))

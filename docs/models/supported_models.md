@@ -862,7 +862,9 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     ```
 
     On MI355X, leave the linear backend on `auto` to select the native Glimmer
-    NVFP4 kernels. The original Glimmer 30B uses `meta-models/Muse-Glimmer-30B-assistant`.
+    NVFP4 kernels. The decode kernel is built with `hipcc` at the first start.
+    Without `hipcc`, vLLM logs a warning and decodes on slower kernels. The
+    original Glimmer 30B uses `meta-models/Muse-Glimmer-30B-assistant`.
 
     For higher throughput at large batch sizes on MI355X, you can requantize
     the target model's MLP weights to MXFP4 at load time. Set

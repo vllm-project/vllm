@@ -1629,8 +1629,9 @@ package_data = {
         # Nemotron Shortcut GDP prefill conv + L2 norm kernels (FlashInfer JIT)
         "models/nemotron_shortcut/nvidia/gdp_conv_l2norm_*.cu",
         "models/nemotron_shortcut/nvidia/cake_ffi_checks.h",
-        # ZAYA1 gfx950 kernels, compiled at first use
+        # ZAYA1 and Muse Glimmer gfx950 kernels, compiled at first use
         "models/zaya/amd/*.hip",
+        "models/muse_glimmer/amd/*.hip",
         # Built-in multimodal chat template fallbacks (registry.py)
         "transformers_utils/chat_templates/*.jinja",
         # numa_utils.py execs NUMA-bound workers through this wrapper (default
