@@ -18,6 +18,7 @@ from vllm.utils.serial_utils import numpy2tensor, tensor2base64
 from vllm.utils.sparse_utils import check_numpy_payload_size, load_torch_payload
 
 from ..image import (
+    _is_16_bit_png,
     can_decode_with_torchcodec,
     convert_image_mode,
     decode_image_torchcodec,
@@ -93,6 +94,32 @@ def _decode_size(image: Image.Image, data: bytes) -> tuple[int, int]:
             if width * height > size[0] * size[1]:
                 return width, height
     return size
+
+
+def _remap_palette_key(image: Image.Image, converted: Image.Image) -> None:
+    # Dithering and clipping can map one color to several indices or vice versa.
+    key = image.info.get("transparency")
+    if image.mode == "RGB" and isinstance(key, tuple) and len(key) == 3:
+        mask = (np.asarray(image) == key).all(axis=-1)
+        color = key
+    elif image.mode in ("I", "I;16") and isinstance(key, int) and key >= 255:
+        mask = np.asarray(image) == key
+        color = (255, 255, 255)
+    else:
+        return
+    converted.info.pop("transparency", None)
+    if not mask.any():
+        return
+    # A full palette cannot represent another color without changing opaque pixels.
+    histogram = converted.histogram(mask=Image.fromarray(~mask))
+    if 0 in histogram:
+        index = histogram.index(0)
+        converted.paste(index, mask=Image.fromarray(mask))
+        palette = converted.getpalette()
+        assert palette is not None
+        palette[3 * index : 3 * index + 3] = color
+        converted.putpalette(palette)
+        converted.info["transparency"] = index
 
 
 class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
@@ -209,10 +236,21 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
                 and (tensor := decode_image_torchcodec(data)) is not None
             ):
                 io_config = self._io_config(image.mode != self.image_mode)
-                return MediaWithBytes(tensor, data, io_config)
+                return MediaWithBytes(tensor, data, io_config, channels_first=True)
+            # Keep Pillow's palette mapping when decoding discards the low bytes.
+            rgb16 = (
+                self.image_mode == "P"
+                and image.mode == "RGB"
+                and _is_16_bit_png(image, data)
+            )
             image = normalize_image(image)
             image.load()
             converted = self._convert_image_mode(image)
+            if converted.mode == "P" and converted is not image and not rgb16:
+                _remap_palette_key(image, converted)
+            elif image.mode == "P" and converted.mode in ("1", "I"):
+                # Pillow retains the palette index, not a grayscale color key.
+                converted.info.pop("transparency", None)
         # Pillow can raise SyntaxError for corrupt chunks and RuntimeError
         # for decoder failures.
         except (

@@ -175,6 +175,52 @@ def _prompt_logprobs(llm: LLM, prompt: list[int]) -> list[float]:
     ]
 
 
+@requires_hopper_or_blackwell
+def test_uncached_llm_preserves_loaded_image(tmp_path):
+    from io import BytesIO
+
+    from PIL import Image
+
+    from tests.models.inkling2.test_vision import CONFIG as vision_config
+    from vllm.models.inkling2.processing import IMAGE_MARKER_ID
+    from vllm.multimodal.media import ImageMediaIO
+
+    config = {
+        **TINY_CONFIG,
+        "vision_config": vision_config,
+        "text_config": {
+            **TINY_CONFIG["text_config"],
+            "vocab_size": 201024,
+            "unpadded_vocab_size": 200058,
+        },
+    }
+    llm = LLM(
+        model=_write_model(tmp_path, config),
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        tokenizer_mode="hf",
+        gpu_memory_utilization=0.1,
+        enforce_eager=True,
+        max_model_len=4096,
+        max_num_seqs=1,
+        limit_mm_per_prompt={"image": 1},
+        mm_processor_cache_gb=0,
+    )
+    buffer = BytesIO()
+    Image.new("RGBA", (2, 2)).save(buffer, format="PNG")
+    image = ImageMediaIO(rgba_background_color=(10, 20, 30)).load_bytes(
+        buffer.getvalue()
+    )
+    prompt = {
+        "prompt_token_ids": [IMAGE_MARKER_ID],
+        "multi_modal_data": {"image": [image]},
+    }
+    (rendered,) = llm.renderer.render_cmpl([prompt])
+    assert rendered["type"] == "multimodal"
+    pixels = rendered["mm_kwargs"].get_data()["vision_pixels"]
+    assert pixels[0, 0, 0].tolist() == [10, 20, 30]
+
+
 @pytest.mark.parametrize("text_overrides", [{}, {"loop_num_passes": 1}])
 @requires_hopper_or_blackwell
 def test_tiny_looped_model_decode_matches_prefill(tmp_path, text_overrides):

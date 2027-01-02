@@ -14,9 +14,12 @@ input-processing library (mistral-common style) later.
 """
 
 import contextlib
+from dataclasses import replace
+from typing import Any
 
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
+from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ConversationMessage,
@@ -194,6 +197,22 @@ class InklingRenderer(BaseHfRenderer[HfTokenizer]):
         if eos_token_id is None:
             return self._inkling_tokenizer.encode_special(CONTENT_MODEL_END_SAMPLING)
         return eos_token_id
+
+    def _prepare_chat_params(
+        self, chat_params: ChatParams, prompt_extras: dict[str, Any]
+    ) -> ChatParams:
+        params = super()._prepare_chat_params(chat_params, prompt_extras)
+        image_kwargs = (params.media_io_kwargs or {}).get("image", {})
+        if not self._is_inkling2 or "rgba_background_color" in image_kwargs:
+            return params
+
+        # Preserve alpha for Inkling 2's checkerboard unless a mode was requested.
+        return replace(
+            params,
+            media_io_kwargs=merge_media_io_kwargs(
+                {"image": {"image_mode": None}}, params.media_io_kwargs
+            ),
+        )
 
     def render_messages(
         self,

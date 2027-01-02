@@ -9,9 +9,9 @@ replaces it with `<|content_image|>` followed by `rows * cols` copies of
 
 from __future__ import annotations
 
-import io
 import math
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from functools import cached_property
 from typing import Any, TypeAlias
 
@@ -20,11 +20,15 @@ import torch
 from PIL import Image
 from transformers.feature_extraction_utils import BatchFeature
 from transformers.image_transforms import to_pil_image
+from transformers.image_utils import ChannelDimension
 
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
+from vllm.multimodal.hasher import _get_image_id_bytes
+from vllm.multimodal.image import convert_image_mode
 from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
-from vllm.multimodal.media import MediaWithBytes
+from vllm.multimodal.media import ImageMediaIO, MediaWithBytes
+from vllm.multimodal.media.base import get_image_palette, image_channels_first
 from vllm.multimodal.parse import (
     ImageProcessorItems,
     MultiModalDataItems,
@@ -50,7 +54,7 @@ PATCH_SIZE = 40
 # Dummy (profiling) images are at most this many pixels per side.
 MAX_DUMMY_IMAGE_SIDE = 2048
 
-ImageInput: TypeAlias = bytes | Image.Image | MediaWithBytes | np.ndarray
+ImageInput: TypeAlias = bytes | Image.Image | MediaWithBytes | np.ndarray | torch.Tensor
 
 
 def _composite_on_checkerboard(rgba: np.ndarray) -> np.ndarray:
@@ -64,34 +68,107 @@ def _composite_on_checkerboard(rgba: np.ndarray) -> np.ndarray:
 
 
 def _pil_to_rgb(image: Image.Image) -> np.ndarray:
-    if not image.has_transparency_data:
+    if image.mode == "La":
+        image = image.convert("LA")
+    # Grayscale conversion can leave a palette alpha table or RGB color key.
+    if (
+        (
+            image.mode == "P"
+            and image.palette is None
+            and "transparency" not in image.info
+        )
+        or not image.has_transparency_data
+        or (
+            image.mode in ("1", "L", "I", "I;16")
+            and not isinstance(image.info.get("transparency"), (int, np.integer))
+        )
+    ):
         return np.array(image.convert("RGB"), dtype=np.uint8)
+    if image.mode == "P":
+        # Pillow can update the source palette when applying transparency.
+        image = image.copy()
+        if isinstance(key := image.info.get("transparency"), np.integer):
+            image.info["transparency"] = int(key)
     return _composite_on_checkerboard(np.array(image.convert("RGBA")))
 
 
-def decode_image(image: ImageInput) -> np.ndarray:
-    """Decode an image to HWC uint8 RGB, compositing alpha on a checkerboard.
+def _channels_first(image: MediaWithBytes) -> bool:
+    if image.channels_first is not None:
+        return image.channels_first
+    media = image.media
+    if media.ndim != 3:
+        return False
+    if isinstance(media, torch.Tensor):
+        # Older serialized RGB tensors came from the CHW TorchCodec loader.
+        if (
+            "channels_first" not in vars(image)
+            and media.dtype == torch.uint8
+            and media.shape[0] == 3
+            and (
+                media.shape[2] == 3
+                or (
+                    isinstance(image.io_config, dict)
+                    and image.io_config.get("image_mode") == "RGB"
+                )
+            )
+        ):
+            return True
+        strides, unit = media.stride(), 1
+    else:
+        strides, unit = media.strides, media.itemsize
+    return image_channels_first(media.shape, strides, unit)
 
-    Encoded bytes (including `MediaWithBytes.original_bytes`) are preferred
-    over decoded media, so no vLLM-side mode conversion or EXIF handling
-    leaks into the pixels.
-    """
-    if isinstance(image, MediaWithBytes):
-        image = image.original_bytes
+
+def _array_to_pil(
+    media: torch.Tensor | np.ndarray, wrapper: MediaWithBytes | None
+) -> Image.Image:
+    if (
+        wrapper is None
+        and isinstance(media, np.ndarray)
+        and (
+            media.ndim == 2
+            or (media.dtype == np.uint8 and media.shape[-1] in (2, 3, 4))
+        )
+    ):
+        return Image.fromarray(media)
+    if isinstance(media, torch.Tensor):
+        media = media.detach().cpu()
+        if media.dtype == torch.bfloat16:
+            media = media.float()
+        media = media.numpy()
+
+    if wrapper is None:
+        # Preserve Transformers' scaling and channels-first tie break.
+        if media.dtype != np.uint8 or (
+            media.ndim == 3 and (media.shape[0] in (1, 3) or media.shape[-1] in (1, 3))
+        ):
+            return to_pil_image(media)
+        channels_first = media.shape[-1] not in (2, 4)
+    else:
+        channels_first = _channels_first(wrapper)
+        if (
+            np.issubdtype(media.dtype, np.floating)
+            and 0 <= media.min() <= media.max() <= 1
+        ):
+            media = np.rint(media * 255).astype(np.uint8)
+    if media.ndim == 2:
+        return Image.fromarray(media)
+    layout = ChannelDimension.FIRST if channels_first else ChannelDimension.LAST
+    return to_pil_image(media, input_data_format=layout)
+
+
+def decode_image(image: ImageInput) -> np.ndarray:
+    """Prepare HWC uint8 RGB pixels, compositing any remaining alpha."""
+    wrapper = image if isinstance(image, MediaWithBytes) else None
+    if wrapper is not None:
+        image = wrapper.media
     if isinstance(image, (bytes, bytearray, memoryview)):
         data = bytes(image)
         if data.startswith(b"\xff\xd8") and not data.endswith(b"\xff\xd9"):
             data += b"\xff\xd9"
-        with Image.open(io.BytesIO(data)) as pil:
-            pil.load()
-            return _pil_to_rgb(pil)
-    # PIL reads grayscale, LA and RGBA arrays, which to_pil_image rejects.
-    if isinstance(image, np.ndarray) and (
-        image.ndim == 2 or (image.dtype == np.uint8 and image.shape[-1] in (2, 3, 4))
-    ):
-        image = Image.fromarray(image)
-    elif not isinstance(image, Image.Image):
-        image = to_pil_image(image)
+        image = ImageMediaIO(image_mode=None).load_bytes(data).media
+    if isinstance(image, (torch.Tensor, np.ndarray)):
+        image = _array_to_pil(image, wrapper)
     return _pil_to_rgb(image)
 
 
@@ -136,19 +213,99 @@ class Inkling2ImageProcessor:
         }
 
 
+class _Inkling2ImageItems(ImageProcessorItems):
+    def __init__(self, data: Sequence[Any]) -> None:
+        super().__init__(list(data))
+
+    def __getitem__(self, index: int) -> Any:
+        # Cache misses reparse these items. Keep the loader's layout and mode.
+        return self.data[index]
+
+    def host_item(self, index: int) -> Any:
+        item = self.data[index]
+        media = item.media if isinstance(item, MediaWithBytes) else item
+        if isinstance(media, torch.Tensor) and media.device.type != "cpu":
+            # Share the host copy between hashing and preprocessing.
+            cpu = media.detach().cpu()
+            if isinstance(item, MediaWithBytes):
+                item = replace(item, media=cpu, channels_first=_channels_first(item))
+            else:
+                item = cpu
+        if (
+            isinstance(item, (torch.Tensor, np.ndarray))
+            and item.ndim == 3
+            and item.dtype in (torch.uint8, np.uint8)
+            and (
+                item.shape[-1] in (1, 2, 4)
+                or (item.shape[-1] != 3 and item.shape[0] in (2, 4))
+            )
+        ):
+            # Match the shared parser's RGB conversion of direct HWC images.
+            array = item.numpy() if isinstance(item, torch.Tensor) else item
+            if array.shape[-1] not in (1, 2, 4):
+                array = np.moveaxis(array, 0, -1)
+            if array.shape[-1] == 1:
+                array = array[..., 0]
+            item = convert_image_mode(Image.fromarray(array), "RGB")
+        if item is not self.data[index]:
+            assert isinstance(self.data, list)
+            self.data[index] = item
+        return item
+
+    def get_item_for_hash(self, index: int) -> Any:
+        item = self.host_item(index)
+        if isinstance(item, MediaWithBytes):
+            if isinstance(item.media, (torch.Tensor, np.ndarray)):
+                pixels = item.media
+                first = _channels_first(item)
+                # TorchCodec and Pillow can return the same RGB pixels.
+                if (
+                    isinstance(pixels, torch.Tensor)
+                    and pixels.device.type == "cpu"
+                    and pixels.dtype == torch.uint8
+                    and pixels.ndim == 3
+                    and pixels.shape[0 if first else -1] == 3
+                ):
+                    rgb = pixels.movedim(0, -1) if first else pixels
+                    return {"rgb": rgb.numpy()}
+                return {"pixels": pixels, "channels_first": first}
+            item = item.media
+        if isinstance(item, (bytes, bytearray, memoryview)):
+            return {"encoded": bytes(item)}
+        if isinstance(item, Image.Image):
+            image_id = _get_image_id_bytes(item)
+            if image_id is not None:
+                return image_id
+            if item.mode == "RGB" and not item.has_transparency_data:
+                return {"rgb": np.asarray(item)}
+            transparency = item.info.get("transparency")
+            if isinstance(transparency, np.integer):
+                transparency = int(transparency)
+            return {
+                "mode": item.mode,
+                "pixels": np.asarray(item),
+                "palette": get_image_palette(item),
+                "transparency": (type(transparency).__name__, transparency),
+            }
+        return item
+
+
 class Inkling2MultiModalDataParser(MultiModalDataParser):
     """Keeps PIL image modes so transparency reaches the checkerboard step."""
 
     def _parse_image_data(self, data: Any) -> Any:
         if isinstance(data, Image.Image):
-            return ImageProcessorItems([data])
+            return _Inkling2ImageItems([data])
         if (
             isinstance(data, Sequence)
             and data
             and all(isinstance(item, Image.Image) for item in data)
         ):
-            return ImageProcessorItems(list(data))
-        return super()._parse_image_data(data)
+            return _Inkling2ImageItems(data)
+        items = super()._parse_image_data(data)
+        if isinstance(items, ImageProcessorItems):
+            return _Inkling2ImageItems(items.data)
+        return items
 
 
 class Inkling2ProcessingInfo(BaseProcessingInfo):
@@ -219,8 +376,12 @@ class Inkling2MultiModalProcessor(BaseMultiModalProcessor[Inkling2ProcessingInfo
         images = mm_items.get("image")
         processed = None
         if isinstance(images, ImageProcessorItems) and images.get_count():
-            # Raw items keep MediaWithBytes.original_bytes for exact decoding.
-            processed = BatchFeature(self.info.image_processor.preprocess(images.data))
+            data = (
+                [images.host_item(i) for i in range(len(images))]
+                if isinstance(images, _Inkling2ImageItems)
+                else images.data
+            )
+            processed = BatchFeature(self.info.image_processor.preprocess(data))
         return self._finalize_hf_mm_data(
             hf_data, hf_kwargs, passthrough_data, processed
         )

@@ -102,7 +102,7 @@ class ProcessorInputs:
 
             # For None entries, compute a hash; otherwise, use provided ID.
             hashes: list[str] = []
-            for i, item in enumerate(data_items.get_all_items_for_hash()):
+            for i in range(len(data_items)):
                 uuid_item = uuid_items[i]
 
                 # NOTE: Even if a uuid_item is provided, model output depends
@@ -111,7 +111,11 @@ class ProcessorInputs:
                 if uuid_item is None or has_hash_factors:
                     # NOTE: use provided hash string to hash with kwargs
                     # if available for better performance.
-                    item = uuid_item if uuid_item is not None else item
+                    item = (
+                        uuid_item
+                        if uuid_item is not None
+                        else data_items.get_item_for_hash(i)
+                    )
                     hashes.append(
                         _MM_HASH_TAG_CONTENT
                         + hasher.hash_kwargs(
