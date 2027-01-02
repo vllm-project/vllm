@@ -18,6 +18,7 @@ from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
 )
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+from vllm.model_executor.parameter import PerTensorScaleParameter
 
 HIDDEN = 8
 HEAD = 2
@@ -152,6 +153,19 @@ def test_minimax_m3_qkv_with_indexer_loads_all_shards():
     index_k = ("weight", shard((HEAD, HIDDEN), "index_k"))
     load(layer, Q, K, V, index_q, index_k)
     assert layer.pop_missing_shards() == []
+
+
+def test_minimax_m3_qkv_with_indexer_loads_a_scale_per_shard():
+    layer = MinimaxM3QKVParallelLinearWithIndexer(
+        HIDDEN, HEAD, 2, 1, total_num_index_heads=1, index_head_size=HEAD
+    )
+    layer.weight_global_scale = PerTensorScaleParameter(
+        data=torch.zeros(5), weight_loader=layer.weight_loader_v2
+    )
+    for value, shard_id in enumerate(layer.shard_ids, 1):
+        scale = shard((1,), shard_id).fill_(value)
+        load(layer, ("weight_global_scale", scale))
+    assert layer.weight_global_scale.tolist() == [1, 2, 3, 4, 5]
 
 
 def test_loader_lists_missing_shards_as_weights_not_loaded():
