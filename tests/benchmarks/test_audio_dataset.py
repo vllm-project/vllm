@@ -171,7 +171,9 @@ def test_asr_dataset_sample_handles_embedded_audio_bytes(
 
     assert len(samples) == 1
     assert isinstance(samples[0].multi_modal_data, dict)
-    audio, sample_rate = samples[0].multi_modal_data["audio"]
+    audio_data = samples[0].multi_modal_data["audio"]
+    assert isinstance(audio_data, tuple)
+    audio, sample_rate = audio_data
     assert sample_rate == 16_000
     assert isinstance(audio, np.ndarray)
     assert audio.size > 0

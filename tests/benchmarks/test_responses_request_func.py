@@ -130,7 +130,7 @@ async def _serve(
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await response.prepare(request)
         for item in script:
-            if isinstance(item, float):
+            if not isinstance(item, bytes):
                 await asyncio.sleep(item)
             elif chunk_size is None:
                 await response.write(item)
