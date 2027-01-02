@@ -65,6 +65,7 @@ def _create_vllm_config_for_dsd(
     vllm_config.num_speculative_tokens = max_spec_tokens
 
     speculative_config = MagicMock()
+    speculative_config.num_speculative_tokens_per_prefill_tokens = None
     speculative_config.uses_dynamic_speculative_decoding.return_value = use_dynamic_sd
     speculative_config.enable_adaptive_verification = False
     if use_dynamic_sd:

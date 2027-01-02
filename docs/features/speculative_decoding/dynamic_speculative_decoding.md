@@ -32,6 +32,20 @@ implies that:
 * K=1 will be used when the concurrency is in range [65, 128]
 * K=0 will be used when the concurrency is in range [129, 512], i.e., no draft tokens will be produced.
 
+Use `num_speculative_tokens_per_prefill_tokens` to cap `K` based on the number of prefill tokens scheduled in the current step (useful for mixed prefill+decode bursts such as high-input/output multi-turn agent workloads, where drafting during heavy prefill steps increases TTFT without improving throughput). Each entry is `[start_prefill_tokens, end_prefill_tokens, optimal_K]` with inclusive non-negative ranges starting at `0` (pure decode step). Gaps and values above the last range carry forward the previous `K`. When combined with `num_speculative_tokens_per_batch_size`, the scheduler applies `min(k_batch, k_prefill)` at each step.
+
+```bash
+--speculative-config '{
+    "method": "mtp",
+    "num_speculative_tokens": 3,
+    "num_speculative_tokens_per_prefill_tokens": [
+      [0, 511, 3],
+      [512, 2047, 1],
+      [2048, 65536, 0]
+    ]
+  }'
+```
+
 ## Online Examples
 
 ### Dynamic SD Eagle Drafter
@@ -72,4 +86,4 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
 ## Limitations
 
 * Tested with Eagle, Eagle-3, and DFlash. Other SD methods may or may not work out of the box
-* Not compatible with data parallelism (`--data-parallel-size > 1`) for MoE models. Their DP ranks step together, but each schedules independently, so ranks can pick different K values, causing DP collective divergence and deadlocks. For MoE models with DP, vLLM automatically disables `num_speculative_tokens_per_batch_size` and falls back to the static `num_speculative_tokens` value. Dense models run each DP rank as an independent engine, so each rank uses its own schedule.
+* Not compatible with data parallelism (`--data-parallel-size > 1`) for MoE models. Their DP ranks step together, but each schedules independently, so ranks can pick different K values, causing DP collective divergence and deadlocks. For MoE models with DP, vLLM automatically disables dynamic speculative decoding schedules (`num_speculative_tokens_per_batch_size` and `num_speculative_tokens_per_prefill_tokens`) and falls back to the static `num_speculative_tokens` value. Dense models run each DP rank as an independent engine, so each rank uses its own schedule.
