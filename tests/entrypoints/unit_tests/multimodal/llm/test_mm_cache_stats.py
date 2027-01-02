@@ -3,12 +3,18 @@
 
 import logging
 
+import numpy as np
 import pytest
 import regex as re
+from PIL import Image
 
 from tests.entrypoints.unit_tests.multimodal.conftest import TEST_IMAGE_ASSETS
-from vllm import LLM
+from vllm import LLM, SamplingParams
+from vllm.config import ModelConfig
+from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.cache.base import MultiModalCache
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
+from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.metrics import loggers as stat_loggers
 from vllm.v1.metrics.reader import Counter, Metric
 
@@ -95,3 +101,57 @@ def test_mm_cache_stats(
         runner.llm.chat(_make_messages(image_urls[1]))
         assert _get_mm_cache_stats(runner.llm.get_metrics()) == (5, 1)
         assert _get_mm_cache_log(runner.llm, caplog_vllm) == pytest.approx(0.0)
+
+
+def test_mm_cache_p0_p1_stay_mirrored(vllm_runner):
+    """P1 must hold every item that P0 sends without data."""
+    model = "Qwen/Qwen2-VL-2B-Instruct"
+    media = {
+        "image": Image.new("RGB", (56, 56)),
+        "video": np.zeros((2, 56, 56, 3), dtype=np.uint8),
+    }
+    placeholders = {
+        "image": "<|vision_start|><|image_pad|><|vision_end|>",
+        "video": "<|vision_start|><|video_pad|><|vision_end|>",
+    }
+    processor = MULTIMODAL_REGISTRY.create_processor(ModelConfig(model))
+    processed = processor(
+        "".join(placeholders.values()),
+        mm_items=processor.info.parse_mm_data({m: [x] for m, x in media.items()}),
+    )
+    sizes = {
+        MultiModalCache.get_item_size(item)
+        for items in processed["mm_kwargs"].values()
+        for item in items
+    }
+    assert len(sizes) == 1, sizes
+    item_size = sizes.pop()
+
+    def prompt(keys: str):
+        modalities = ["video" if key == "c" else "image" for key in keys]
+        mm_uuids: dict[str, list[str]] = {}
+        for key, modality in zip(keys, modalities):
+            mm_uuids.setdefault(modality, []).append(key)
+        return {
+            "prompt": "".join(placeholders[m] for m in modalities),
+            "multi_modal_data": {m: [media[m]] * len(u) for m, u in mm_uuids.items()},
+            "multi_modal_uuids": mm_uuids,
+        }
+
+    # c is a video. Modality order (d, a, c) and prompt order (d, c, a) leave
+    # different items cached after "b" and "e".
+    requests = ["dca", "b", "e", "dca"]
+    with vllm_runner(
+        model,
+        enforce_eager=True,
+        disable_log_stats=False,
+        mm_processor_cache_type="lru",
+        # The cache holds three items.
+        mm_processor_cache_gb=3.5 * item_size / GiB_bytes,
+    ) as runner:
+        for keys in requests:
+            (output,) = runner.llm.generate(prompt(keys), SamplingParams(max_tokens=1))
+            assert output.outputs[0].finish_reason in ("length", "stop"), keys
+        # P0 sent its one hit without data, so the last request read it from P1.
+        queries = sum(map(len, requests))
+        assert _get_mm_cache_stats(runner.llm.get_metrics()) == (queries, 1)
