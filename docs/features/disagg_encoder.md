@@ -115,6 +115,18 @@ regions and the consumer initiates the read.
 
 For reuse between encoders, see [Cross-encoder output reuse](#cross-encoder-output-reuse).
 
+## Prepare encoder weights for offline use
+
+When the Hugging Face revision resolves to a commit, the default loader can
+skip language-model-only shards for an encoder-only worker. This applies to
+indexed safetensors at the repository root. Shards containing both encoder
+and language model weights are downloaded in full.
+
+The resulting cache may be incomplete. Before switching to offline mode or
+loading from a local directory, download the complete checkpoint at the same
+revision. Local and offline loads still require every shard in the index,
+even for an encoder-only worker.
+
 ## Run E + PD with NIXL
 
 The producer role automatically enables encoder-only mode on E.
