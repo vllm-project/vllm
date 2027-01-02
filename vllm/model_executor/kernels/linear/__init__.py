@@ -324,16 +324,30 @@ def _get_linear_backend(*, quantization: str) -> str:
     return config.kernel_config.linear_backend
 
 
+def _batch_invariant_fp8_block_kernel(config):
+    """AITER's CK kernel where it has a batch-invariant mode and takes the
+    layer, the Triton kernel with its default tile otherwise."""
+    if current_platform.is_rocm():
+        from vllm._aiter_ops import rocm_aiter_ops
+
+        if rocm_aiter_ops.gemm_a8w8_blockscale_is_batch_invariant():
+            kernel_cls, _ = _first_usable_kernel([AiterFp8BlockLinearKernel], config)
+            if kernel_cls is not None:
+                return AiterFp8BlockLinearKernel
+    return TritonFp8BlockLinearKernel
+
+
 def _batch_invariant_fp8_kernel(kernel, config, quantization: str):
     kernel_cls, failure_reasons = _first_usable_kernel([kernel], config)
     if kernel_cls is None:
         raise ValueError(f"Batch-invariant FP8: {failure_reasons[0]}")
     linear_backend = _get_linear_backend(quantization=quantization)
-    if linear_backend not in ("auto", "triton"):
+    if linear_backend not in ("auto", kernel.backend or "triton"):
         logger.warning_once(
             "VLLM_BATCH_INVARIANT overrides --linear-backend=%s; "
-            "using the Triton backend for deterministic execution.",
+            "using %s for deterministic execution.",
             linear_backend,
+            kernel.__name__,
         )
     return kernel
 
@@ -729,7 +743,7 @@ def init_fp8_linear_kernel(
             current_platform.is_rocm() or current_platform.is_xpu()
         ):
             force_kernel = _batch_invariant_fp8_kernel(
-                TritonFp8BlockLinearKernel,
+                _batch_invariant_fp8_block_kernel(scaled_mm_linear_kernel_config),
                 scaled_mm_linear_kernel_config,
                 "fp8_block_w8a8",
             )

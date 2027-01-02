@@ -545,6 +545,48 @@ def test_fbgemm_and_modelopt_fp8_select_aiter_ptpc_kernels_and_canonicalize_scal
         rocm_aiter_ops.refresh_env_variables()
 
 
+@pytest.mark.skipif(
+    not is_aiter_found_and_supported(),
+    reason="Requires ROCm CDNA3+ with aiter",
+)
+@pytest.mark.parametrize("aiter_has_mode", [False, True])
+def test_batch_invariant_fp8_block_kernel_follows_aiter(monkeypatch, aiter_has_mode):
+    """Under VLLM_BATCH_INVARIANT a block-scaled FP8 linear runs AITER's kernel
+    only when AITER has a batch-invariant mode, and the Triton kernel otherwise."""
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.kernels.linear import (
+        AiterFp8BlockLinearKernel,
+        TritonFp8BlockLinearKernel,
+    )
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_LINEAR", "1")
+    rocm_aiter_ops.refresh_env_variables()
+    monkeypatch.setattr(
+        rocm_aiter_ops,
+        "gemm_a8w8_blockscale_is_batch_invariant",
+        lambda: aiter_has_mode,
+    )
+    try:
+        with set_current_vllm_config(VllmConfig()):
+            kernel = init_fp8_linear_kernel(
+                activation_quant_key=kFp8Dynamic128Sym,
+                weight_quant_key=kFp8Static128BlockSym,
+                input_dtype=torch.bfloat16,
+                out_dtype=torch.bfloat16,
+                weight_shape=(128, 128),
+            )
+    finally:
+        monkeypatch.undo()
+        rocm_aiter_ops.refresh_env_variables()
+
+    expected = (
+        AiterFp8BlockLinearKernel if aiter_has_mode else TritonFp8BlockLinearKernel
+    )
+    assert type(kernel) is expected
+
+
 def test_cpu_kernel_accepts_all_configs():
     """Test that CPUInt8LinearKernel accepts all config combinations."""
     configs = [
