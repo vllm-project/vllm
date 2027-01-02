@@ -10,6 +10,8 @@ every materialized prefix state must match an fp64 recurrence over the
 accepted tokens.
 """
 
+import math
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -87,15 +89,19 @@ def _ring_state(state, d_cache, k_cache, g_cache, slot, start, committed):
 
 
 def _rel(x, ref):
-    return ((x.double() - ref).norm() / ref.norm()).item()
+    error = ((x.double() - ref).norm() / ref.norm()).item()
+    assert math.isfinite(error)
+    return error
 
 
-def _run_spec_decode(state_dtype, T, v_scale, *, extra_capacity=0):
+def _run_spec_decode(
+    state_dtype, T, v_scale, *, extra_capacity=0, window=WINDOW, steps=None
+):
     """Worst relative errors of the outputs, the ring states and the
     materialized states over a run."""
     set_random_seed(0)
     device = current_platform.device_type
-    ring_len = WINDOW + T + extra_capacity
+    ring_len = window + T + extra_capacity
     batch, num_slots, num_steps = 4, 10, 24
     scale = K**-0.5
 
@@ -109,6 +115,8 @@ def _run_spec_decode(state_dtype, T, v_scale, *, extra_capacity=0):
     # The in-page ring trackers: one buffer with a non-unit slot stride.
     trackers = torch.zeros(num_slots, 6, device=device, dtype=torch.int32)
     trackers[:, 0] = torch.randint(0, ring_len, (num_slots,), device=device)
+    if steps is not None:
+        trackers[:, 0] = ring_len - 2  # Wrap even the first full query.
     ring_start, num_committed = trackers[:, 0], trackers[:, 1]
     # Rows 1, 3, 4 and 6 hold requests; the last row is CUDA-graph padding.
     slots = torch.tensor([3, 1, 6, 4, NULL_BLOCK_ID], device=device, dtype=torch.int32)
@@ -119,8 +127,11 @@ def _run_spec_decode(state_dtype, T, v_scale, *, extra_capacity=0):
     true_state = {s: state[s].double() for s in slots[:batch].tolist()}
     out_err = state_err = 0.0
 
-    for _ in range(num_steps):
-        seqlens = torch.randint(1, T + 1, (batch + 1,)).tolist()
+    for step in range(num_steps if steps is None else len(steps)):
+        if steps is None:
+            seqlens = torch.randint(1, T + 1, (batch + 1,)).tolist()
+        else:
+            seqlens, accepts = steps[step]
         cu_seqlens = torch.tensor(
             [0, *torch.tensor(seqlens).cumsum(0).tolist()],
             device=device,
@@ -150,7 +161,7 @@ def _run_spec_decode(state_dtype, T, v_scale, *, extra_capacity=0):
             cu_seqlens,
             out,
             max_query_len=T,
-            logical_window=WINDOW,
+            logical_window=window,
             scale=scale,
         )
         assert out[int(cu_seqlens[batch]) :].eq(0).all(), "padded row must be zero"
@@ -158,7 +169,9 @@ def _run_spec_decode(state_dtype, T, v_scale, *, extra_capacity=0):
         q, k, v, g, beta = _ref_inputs(mixed_qkv, a, b, A_log, dt_bias, scale)
         for row, slot in enumerate(slots[:batch].tolist()):
             bos, seqlen = int(cu_seqlens[row]), seqlens[row]
-            accepted = int(torch.randint(1, seqlen + 1, ()))
+            accepted = (
+                int(torch.randint(1, seqlen + 1, ())) if steps is None else accepts[row]
+            )
             S = true_state[slot]
             for t in range(bos, bos + seqlen):
                 S, y = _step_ref(S, q[t], k[t], v[t], g[t], beta[t])
@@ -166,7 +179,7 @@ def _run_spec_decode(state_dtype, T, v_scale, *, extra_capacity=0):
                 if t == bos + accepted - 1:
                     true_state[slot] = S
             # Tracker transition of _postprocess_replayssm_kernel.
-            if int(prev_committed[slot]) + seqlen > WINDOW:
+            if int(prev_committed[slot]) + seqlen > window:
                 ring_start[slot] = (prev_start[slot] + prev_committed[slot]) % ring_len
                 num_committed[slot] = accepted
             else:
@@ -215,7 +228,7 @@ def _run_spec_decode(state_dtype, T, v_scale, *, extra_capacity=0):
         head_k_dim=K,
         head_v_dim=V,
         ring_buffer_len=ring_len,
-        logical_window=WINDOW,
+        logical_window=window,
     )
     untouched = [s for s in range(num_slots) if s not in dst_slots]
     assert state[untouched].equal(before[untouched])
@@ -242,3 +255,41 @@ def test_gdn_replayssm_spec_decode_matches_recurrence(
     assert out_err < out_tol, f"outputs: {out_err:.2e}"
     assert state_err < state_tol, f"checkpoint and ring rows: {state_err:.2e}"
     assert materialize_err < state_tol, f"materialized states: {materialize_err:.2e}"
+
+
+def _check_wide_window(state_dtype, T, window):
+    # Fill two wrapped histories to L-1 and L. The final single token should
+    # flush only the second. The other rows accept the seed or a partial draft.
+    steps = []
+    for offset in range(0, window, T):
+        q = min(T, window - offset)
+        first = min(T, window - 1 - offset)
+        steps.append(([first, q, T, T, T], [first, q, 1, T // 2]))
+    steps.append(([1, 1, T, 1, 1], [1, 1, 1, 1]))
+
+    out_err, state_err, materialize_err = _run_spec_decode(
+        state_dtype, T, 1.0, window=window, steps=steps
+    )
+    state_tol, out_tol = TOL[state_dtype]
+    assert out_err < out_tol
+    assert state_err < state_tol
+    assert materialize_err < state_tol
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA is required")
+@pytest.mark.parametrize("T", [9, 16])
+@pytest.mark.parametrize("window", [16, 32])
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+def test_gdn_replayssm_wide_window(state_dtype, T, window):
+    _check_wide_window(state_dtype, T, window)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA is required")
+@pytest.mark.parametrize(
+    ("state_dtype", "block_v"), [(torch.float32, 64), (torch.bfloat16, 128)]
+)
+def test_gdn_replayssm_wide_window_eight_warps(monkeypatch, state_dtype, block_v):
+    monkeypatch.setattr(
+        gdn_replayssm, "gdn_replayssm_verify_variant", lambda *args: ("tile", block_v)
+    )
+    _check_wide_window(state_dtype, T=16, window=32)

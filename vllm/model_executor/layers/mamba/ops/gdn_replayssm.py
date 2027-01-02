@@ -264,7 +264,7 @@ def _gdn_replayssm_verify_kernel(
         b_beta[:, None] * b_kk * new_decay,
         0.0,
     )
-    # Forward substitution on the strictly lower T x T system (T <= 8).
+    # Forward substitution on the strictly lower T x T system (T <= 16).
     b_D = tl.zeros([BT, BV], dtype=tl.float32)
     for row in range(T):
         row_mask = o_t == row
@@ -643,7 +643,7 @@ def gdn_replayssm_verify(
         slot_indices: `[N]` live state slot of each row (`NULL_BLOCK_ID` skips).
         cu_seqlens: `[N + 1]` token offsets of the rows.
         out: `[tokens, HV, V]` core output before the gated RMSNorm.
-        max_query_len: tokens per row `T` (num_spec + 1, at most 8).
+        max_query_len: tokens per row `T` (num_spec + 1, at most 16).
         logical_window: replay history length `B` before a checkpoint flush.
         scale: query scale.
 
@@ -656,7 +656,7 @@ def gdn_replayssm_verify(
     H = k_cache.shape[1]
     R = d_cache.shape[2]
     T = max_query_len
-    assert 1 <= T <= 8 and logical_window >= T and logical_window + T <= R
+    assert 1 <= T <= 16 and logical_window >= T and logical_window + T <= R
     assert triton.next_power_of_2(K) == K and triton.next_power_of_2(V) == V
     assert mixed_qkv.shape[-1] == 2 * H * K + HV * V and mixed_qkv.stride(-1) == 1
     assert a.stride(-1) == 1 and b.stride(-1) == 1 and out.is_contiguous()
@@ -734,7 +734,8 @@ def gdn_replayssm_verify(
         STATE_FP32=state_fp32,
         STATE_BF16=state.dtype == torch.bfloat16,
         RING_FP32=ring_fp32,
-        num_warps=4,
+        # Wide queries put the largest state tiles under register pressure.
+        num_warps=8 if T > 8 and block_v * state.element_size() >= 256 else 4,
         num_stages=1,
     )
 
