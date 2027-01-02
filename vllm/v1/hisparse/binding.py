@@ -34,6 +34,7 @@ from vllm.v1.hisparse.runtime import (
     initialize_hisparse_runtime_buffers,
     release_pinned_state,
 )
+from vllm.v1.hisparse.shared_pool import HiSparseSharedLRUPool
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheLayerConfig,
@@ -220,6 +221,52 @@ def allocate_hisparse_kv_caches(
     return kv_caches
 
 
+def _collect_shared_pool_plan(
+    vllm_config: VllmConfig,
+    kv_cache_config: KVCacheConfig,
+    forward_context: dict[str, Any],
+) -> tuple[int, int, int, int] | None:
+    """Return `(shared_hot_bytes, num_slots, max_batch_keys, unit_bytes)` when
+    `hisparse_config.shared_hot_pool` is enabled, else None."""
+    hisparse_cfg = vllm_config.attention_config.hisparse_config
+    if hisparse_cfg is None or not hisparse_cfg.shared_hot_pool:
+        return None
+    kv_sharing_readers = get_kv_sharing_readers(forward_context)
+    reader_handles = {
+        h for readers in kv_sharing_readers.values() for h in readers
+    }
+    runtimes = []
+    for group in kv_cache_config.kv_cache_groups:
+        if not issubclass(group.manager_cls, HiSparseHotManager):
+            continue
+        for cache_name in group.layer_names:
+            layer_name = cache_name[: -len(HISPARSE_HOT_SUFFIX)]
+            handle = _get_hisparse_cache(forward_context, layer_name)
+            if handle not in reader_handles:
+                runtimes.append(handle.runtime)
+    if not runtimes:
+        return None
+    first = runtimes[0]
+    unit_bytes = first.rows_per_unit * first.row_width * first.kv_dtype.itemsize
+    for rt in runtimes[1:]:
+        rt_ub = rt.rows_per_unit * rt.row_width * rt.kv_dtype.itemsize
+        if rt_ub != unit_bytes or rt.rows_per_unit != first.rows_per_unit:
+            raise ValueError(
+                "HiSparse shared_hot_pool requires all sparse layers to share "
+                "one residency unit size and byte width."
+            )
+    max_batch_keys = max(
+        rt.max_swap_rows * rt.index_group.shared_topk.physical_topk_indices.shape[1]
+        for rt in runtimes
+    )
+    if hisparse_cfg.shared_hot_pool_gib is not None:
+        desired_slots = int(hisparse_cfg.shared_hot_pool_gib * (2**30)) // unit_bytes
+    else:
+        desired_slots = sum(rt.max_num_reqs * rt.hot_buffer_stride for rt in runtimes)
+    num_slots = max(desired_slots, max_batch_keys)
+    return num_slots * unit_bytes, num_slots, max_batch_keys, unit_bytes
+
+
 def init_hisparse_kv_cache(
     kv_cache_config: KVCacheConfig,
     device: torch.device,
@@ -233,6 +280,25 @@ def init_hisparse_kv_cache(
     backend = get_hisparse_backend()
     backend.validate_kv_cache_config(kv_cache_config)
     host_pool = get_hisparse_host_pool(vllm_config, kv_cache_config)
+    shared_plan = _collect_shared_pool_plan(
+        vllm_config, kv_cache_config, forward_context
+    )
+    shared_backing_box: list[tuple[torch.Tensor, int]] = []
+    effective_allocate = allocate
+    if shared_plan is not None:
+        shared_hot_bytes, _, _, unit_bytes = shared_plan
+        base_alloc = allocate or (
+            lambda size: torch.empty(size, dtype=torch.uint8, device=device)
+        )
+        align = max(unit_bytes, 4096)
+
+        def _alloc_with_shared_hot(size: int) -> torch.Tensor:
+            shared_offset = ((size + align - 1) // align) * align
+            full_buf = base_alloc(shared_offset + shared_hot_bytes)
+            shared_backing_box.append((full_buf, shared_offset))
+            return full_buf[:size]
+
+        effective_allocate = _alloc_with_shared_hot
     try:
         kv_caches = allocate_hisparse_kv_caches(
             kv_cache_config,
@@ -240,8 +306,14 @@ def init_hisparse_kv_cache(
             vllm_config.cache_config.get_resolved_kv_cache_layout(),
             kernel_block_sizes,
             host_pool,
-            allocate=allocate,
+            allocate=effective_allocate,
         )
+        if shared_backing_box:
+            full_buf, _ = shared_backing_box[0]
+            _, host_backing = kv_caches.memory.base_tensors
+            kv_caches.memory = replace(
+                kv_caches.memory, base_tensors=(full_buf, host_backing)
+            )
         backend.prepare_kv_cache_views(kv_cache_config, kv_caches, forward_context)
         cache_handles = bind_hisparse_kv_caches(
             forward_context=forward_context,
@@ -249,6 +321,9 @@ def init_hisparse_kv_cache(
             kv_caches=kv_caches,
             block_tables=block_tables,
             host_pool=host_pool,
+            shared_hot_backing=shared_backing_box[0] if shared_backing_box else None,
+            shared_plan=shared_plan,
+            vllm_config=vllm_config,
         )
         initialize_hisparse_runtime_buffers(
             cache_handles,
@@ -289,8 +364,13 @@ def get_kv_sharing_readers(
 
 def unbind_hisparse_caches(forward_context: dict[str, Any]) -> None:
     """Detach HiSparse cache bindings without unregistering the host pool."""
+    closed_pools: set[int] = set()
     for layer in forward_context.values():
         if (cache := getattr(layer, "hisparse_cache", None)) is not None:
+            pool = getattr(cache.runtime, "shared_pool", None)
+            if pool is not None and id(pool) not in closed_pools:
+                pool.close()
+                closed_pools.add(id(pool))
             cache.unbind_cache()
 
 
@@ -315,6 +395,9 @@ def bind_hisparse_kv_caches(
     kv_caches: dict[str, torch.Tensor],
     block_tables: "BlockTables",
     host_pool: HiSparseHostPool,
+    shared_hot_backing: tuple[torch.Tensor, int] | None = None,
+    shared_plan: tuple[int, int, int, int] | None = None,
+    vllm_config: VllmConfig | None = None,
 ) -> list[HiSparseCacheHandle]:
     """Bind existing cache storage and block tables; return the bound handles."""
     assert host_pool.registered is not None
@@ -432,6 +515,81 @@ def bind_hisparse_kv_caches(
     for cache_handle in cache_handles:
         cache_handle.host_block_table = block_tables.input_block_tables[host_group_id]
         cache_handle.mirror_slot_mapping = block_tables.slot_mappings[host_group_id]
+
+    if shared_hot_backing is not None and shared_plan is not None:
+        full_buf, shared_offset = shared_hot_backing
+        shared_hot_bytes, num_slots, max_batch_keys, unit_bytes = shared_plan
+        reader_set = {h for readers in kv_sharing_readers.values() for h in readers}
+        owner_handles = [h for h in cache_handles if h not in reader_set]
+        first_rt = owner_handles[0].runtime
+        unit = first_rt.rows_per_unit
+        shared_hot_slab = (
+            full_buf.view(torch.uint8)[
+                shared_offset : shared_offset + shared_hot_bytes
+            ]
+            .view(first_rt.kv_dtype)
+            .view(num_slots, unit * first_rt.row_width)
+        )
+        num_host_units = int(first_rt.residency_host_cache.shape[0])
+        hisparse_cfg = (
+            vllm_config.attention_config.hisparse_config
+            if vllm_config is not None
+            else None
+        )
+        pool = HiSparseSharedLRUPool(
+            shared_hot_slab=shared_hot_slab,
+            num_layers=len(owner_handles),
+            num_host_units=num_host_units,
+            max_batch_keys=max_batch_keys,
+            unit_bytes=unit_bytes,
+            use_copy_engine_prefetch=(
+                hisparse_cfg.prefetch_copy_engine if hisparse_cfg is not None else True
+            ),
+        )
+        if hisparse_cfg is not None and hisparse_cfg.nvme_offload_dir is not None:
+            from vllm.v1.hisparse.nvme_tier import DirectNVMeMissFiller
+
+            pool.miss_filler = DirectNVMeMissFiller(
+                pool=pool,
+                offload_dir=hisparse_cfg.nvme_offload_dir,
+                num_layers=len(owner_handles),
+                num_host_units=num_host_units,
+                unit_bytes=unit_bytes,
+                max_batch_keys=max_batch_keys,
+                io_threads=hisparse_cfg.nvme_io_threads,
+                host_caches=[h.runtime.residency_host_cache for h in owner_handles],
+            )
+        for layer_id, owner_handle in enumerate(owner_handles):
+            rt = owner_handle.runtime
+            byte_offset = rt.hot_byte_offset
+            if (shared_offset - byte_offset) % unit_bytes != 0:
+                raise ValueError(
+                    f"HiSparse shared hot offset {shared_offset} minus layer "
+                    f"offset {byte_offset} must be a multiple of {unit_bytes} B."
+                )
+            layer_shared_base_unit = (shared_offset - byte_offset) // unit_bytes
+            rt.bind_shared_hot_pool(
+                pool,
+                layer_id=layer_id,
+                layer_shared_base_unit=layer_shared_base_unit,
+                full_backing=full_buf,
+                byte_offset=byte_offset,
+            )
+            for reader in kv_sharing_readers.get(
+                next(
+                    name
+                    for name, layer in forward_context.items()
+                    if getattr(layer, "hisparse_cache", None) is owner_handle
+                ),
+                (),
+            ):
+                reader.runtime.bind_shared_hot_pool(
+                    pool,
+                    layer_id=layer_id,
+                    layer_shared_base_unit=layer_shared_base_unit,
+                    full_backing=full_buf,
+                    byte_offset=byte_offset,
+                )
     return cache_handles
 
 

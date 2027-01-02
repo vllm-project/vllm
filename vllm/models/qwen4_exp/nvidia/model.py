@@ -524,6 +524,12 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
             if layer_type == "indexed_attention"
             and getattr(config, "indexer_n_heads", None) is not None
         )
+        hisparse_cfg = vllm_config.attention_config.hisparse_config
+        self._hisparse_lookahead_layers = (
+            hisparse_cfg.lookahead_layers
+            if hisparse_cfg is not None and hisparse_cfg.shared_hot_pool
+            else 0
+        )
         # Reserved for all QSA layers to reuse; on the model, not a local, so
         # the MTP proposer shares it with the draft.
         self.topk_indices_buffer: torch.Tensor | None
@@ -636,6 +642,21 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
             raise RuntimeError("PLE inputs were not prepared")
         ple.start_prefetch(input_ids, query_start_loc, ngram_context)
 
+    @staticmethod
+    def _start_qsa_lookahead_prefetch(
+        target_layer: nn.Module,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> None:
+        """Launch async HiSparse KV prefetch for a downstream QSA layer."""
+        self_attn = getattr(target_layer, "self_attn", None)
+        if self_attn is None or not hasattr(self_attn, "can_start_lookahead_prefetch"):
+            return
+        if not self_attn.can_start_lookahead_prefetch():
+            return
+        _, approx_block_input, _ = target_layer.attn_hyper_connection.mix(hidden_states)
+        self_attn.start_lookahead_prefetch(approx_block_input, positions)
+
     def _reduce_hc_aux_hidden(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return hidden_states.unflatten(
             -1, (self.config.hc_count, self.config.hidden_size)
@@ -703,6 +724,17 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
                     query_start_loc,
                     ngram_context,
                 )
+            if (
+                self._hisparse_lookahead_layers > 0
+                and not self.use_hc_sequence_parallel
+            ):
+                target_idx = layer_idx + self._hisparse_lookahead_layers
+                if target_idx < self.end_layer and target_idx in self._qsa_layer_ids:
+                    self._start_qsa_lookahead_prefetch(
+                        self.layers[target_idx],
+                        hidden_states,
+                        positions,
+                    )
             capture_here = use_hc_mix and layer_idx in self.aux_hidden_state_layers
             layer_out = layer(
                 hidden_states=hidden_states,
