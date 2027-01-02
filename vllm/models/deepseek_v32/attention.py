@@ -8,7 +8,13 @@ from transformers import DeepseekV2Config, DeepseekV3Config
 
 from vllm import ir
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import CacheConfig, CUDAGraphMode, ParallelGroup, VllmConfig
+from vllm.config import (
+    CacheConfig,
+    CompilationMode,
+    CUDAGraphMode,
+    ParallelGroup,
+    VllmConfig,
+)
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.forward_context import get_forward_context
@@ -44,6 +50,12 @@ from vllm.model_executor.utils import replace_parameter
 from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 from vllm.models.deepseek_v32.common.kernels import fused_norm_rope, fused_q
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import (
+    LayerNameType,
+    _encode_layer_name,
+    _resolve_layer_name,
+    direct_register_custom_op,
+)
 from vllm.v1.attention.ops.pcp import maybe_gather_mla_latent_cache_inputs
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
@@ -237,7 +249,9 @@ class DeepseekV32Attention(MLAAttention):
         )
         self.num_local_heads = num_local_heads
         self.use_q_proj_pcp = (
-            get_pcp_group(ParallelGroup.Q_PROJ).world_size > 1 and self.use_shardq
+            get_pcp_group(ParallelGroup.Q_PROJ).world_size > 1
+            and self.use_shardq
+            and vllm_config.compilation_config.mode == CompilationMode.NONE
         )
         if indexer is not None:
             indexer.k_cache.use_q_proj_pcp = self.use_q_proj_pcp
@@ -337,13 +351,114 @@ class DeepseekV32Attention(MLAAttention):
         if self.indexer is not None:
             self.indexer.process_weights_after_loading()
 
+    def _run_fused_norm_rope(
+        self,
+        cache_positions: torch.Tensor,
+        q_c: torch.Tensor,
+        kv_c: torch.Tensor,
+        k_pe: torch.Tensor,
+        index_k: torch.Tensor | None,
+        rope_cache: torch.Tensor,
+        indexer_rope_cache: torch.Tensor | None,
+        q_c_out: torch.Tensor,
+        kv_c_out: torch.Tensor,
+        k_pe_out: torch.Tensor,
+        index_k_out: torch.Tensor | None,
+    ) -> "MLACommonMetadata | None":
+        forward_context = get_forward_context()
+        slot_mapping = forward_context.slot_mapping
+        assert isinstance(slot_mapping, dict)
+        mla_slot = slot_mapping.get(self.layer_name)
+        indexer_slot = (
+            slot_mapping.get(self.indexer.k_cache.prefix)
+            if self.indexer is not None
+            else None
+        )
+        hisparse_cache = self.hisparse_cache
+        layer_attn_metadata, _, _, _ = get_attention_context(self.layer_name)
+        self.impl.prepare_for_batch(layer_attn_metadata)
+
+        if self.indexer is not None and not self.skip_topk:
+            has_indexer = True
+            indexer_k_norm_w = self.indexer.k_norm.weight
+            indexer_k_norm_bias = self.indexer.k_norm.bias
+            indexer_k_norm_eps = self.indexer.k_norm.eps
+            indexer_k_rope_cos_sin_cache = indexer_rope_cache
+            indexer_cache_shuffled = self.indexer.k_cache.uses_shuffled_layout
+            indexer_k_cache = None if self.use_pcp else self.indexer.k_cache.kv_cache
+        else:
+            has_indexer = False
+            indexer_k_norm_w = None
+            indexer_k_norm_bias = None
+            indexer_k_norm_eps = 1e-6
+            indexer_k_rope_cos_sin_cache = None
+            indexer_k_cache = None
+            indexer_cache_shuffled = False
+
+        if forward_context.attn_metadata is None or self.use_pcp:
+            mla_kv_cache = None
+            mla_k_scale = None
+            indexer_k_cache = None
+            mla_slot = None
+            indexer_slot = None
+        else:
+            mla_kv_cache = None if hisparse_cache is not None else self.kv_cache
+            mla_k_scale = self._k_scale
+
+        fused_norm_rope(
+            cache_positions,
+            q_c,
+            self.q_a_layernorm.weight,
+            self.q_a_layernorm.variance_epsilon,
+            kv_c,
+            self.kv_a_layernorm.weight,
+            self.kv_a_layernorm.variance_epsilon,
+            k_pe,
+            rope_cache,
+            index_k,
+            indexer_k_norm_w,
+            indexer_k_norm_bias,
+            indexer_k_norm_eps,
+            indexer_k_rope_cos_sin_cache,
+            self.impl.topk_indices_buffer,  # type: ignore[attr-defined]
+            slot_mapping=mla_slot,
+            indexer_slot_mapping=indexer_slot,
+            indexer_k_cache=indexer_k_cache,
+            indexer_cache_shuffled=indexer_cache_shuffled,
+            mla_kv_cache=mla_kv_cache,
+            mla_kv_cache_dtype=self.kv_cache_dtype,
+            mla_k_scale=mla_k_scale,
+            skip_scale=self._k_scale_float == 1.0,
+            has_indexer=has_indexer,
+            index_rope_interleave=self._index_rope_interleave,
+            q_c_out=q_c_out,
+            kv_c_out=kv_c_out,
+            k_pe_out=k_pe_out,
+            index_k_out=index_k_out,
+        )
+
+        if hisparse_cache is not None and mla_slot is not None:
+            self.update_kv_cache(
+                kv_c_out,
+                k_pe_out,
+                self.kv_cache,
+                mla_slot,
+                layer_attn_metadata,
+                self.kv_cache_dtype,
+                self._k_scale,
+            )
+        return layer_attn_metadata
+
     def forward(  # type: ignore[override]
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        layer_attn_metadata, _, _, mla_slot = get_attention_context(self.layer_name)
-        q_proj_pcp = _uses_q_proj_pcp(layer_attn_metadata)
+        if torch.compiler.is_compiling():
+            q_proj_pcp = False
+        else:
+            layer_attn_metadata, _, _, _ = get_attention_context(self.layer_name)
+            q_proj_pcp = _uses_q_proj_pcp(layer_attn_metadata)
         cache_positions, rope_cache, indexer_rope_cache = self._get_rope_inputs(
             positions
         )
@@ -363,7 +478,11 @@ class DeepseekV32Attention(MLAAttention):
 
         # SP-MoE also shards one-token batches, whose row counts are equal.
         if not q_proj_pcp and (
-            self.sequence_parallel_moe or hidden_states.shape[0] < full_num_tokens
+            self.sequence_parallel_moe
+            or (
+                not torch.compiler.is_compiling()
+                and hidden_states.shape[0] < full_num_tokens
+            )
         ):
             # Gather the smaller replicated projections, keeping TP weights intact.
             projected = qkv_lora if kw is None else torch.cat((qkv_lora, kw), dim=-1)
@@ -405,100 +524,69 @@ class DeepseekV32Attention(MLAAttention):
             dtype=hidden_states.dtype,
             device=hidden_states.device,
         )
-        forward_context = get_forward_context()
-        slot_mapping = forward_context.slot_mapping
-        assert isinstance(slot_mapping, dict)
-        indexer_slot = (
-            slot_mapping.get(self.indexer.k_cache.prefix)
-            if self.indexer is not None
-            else None
-        )
-        hisparse_cache = self.hisparse_cache
-        self.impl.prepare_for_batch(layer_attn_metadata)
-
-        prepare_mqa_query = q_proj_pcp or self._should_prepare_mqa_query(
-            layer_attn_metadata, forward_context.cudagraph_runtime_mode
-        )
         if self.indexer is not None and not self.skip_topk:
             has_indexer = True
-            indexer_k_norm_w = self.indexer.k_norm.weight
-            indexer_k_norm_bias = self.indexer.k_norm.bias
-            indexer_k_norm_eps = self.indexer.k_norm.eps
-            indexer_k_rope_cos_sin_cache = indexer_rope_cache
-            indexer_cache_shuffled = self.indexer.k_cache.uses_shuffled_layout
-            indexer_k_cache = None if self.use_pcp else self.indexer.k_cache.kv_cache
             index_k_out = torch.empty_like(index_k) if self.use_pcp else None
             indexer_softmax_scale = self.indexer.softmax_scale
             indexer_n_head_scale = self.indexer.n_head**-0.5
         else:
             has_indexer = False
-            indexer_k_norm_w = None
-            indexer_k_norm_bias = None
-            indexer_k_norm_eps = 1e-6
-            indexer_k_rope_cos_sin_cache = None
-            indexer_k_cache = None
-            indexer_cache_shuffled = False
             index_k_out = None
             indexer_softmax_scale = 0.0
             indexer_n_head_scale = 0.0
 
-        if forward_context.attn_metadata is None or self.use_pcp:
-            mla_kv_cache = None
-            mla_k_scale = None
-            indexer_k_cache = None
-            mla_slot = None
-            indexer_slot = None
-        else:
-            mla_kv_cache = None if hisparse_cache is not None else self.kv_cache
-            mla_k_scale = self._k_scale
-
+        # empty_like's default would keep a one-token column slice's row stride;
+        # the low-latency GEMM tables behind q_b_proj and wq_b only take packed rows.
+        q_c_out = torch.empty_like(q_c, memory_format=torch.contiguous_format)
         kv_c_out = torch.empty_like(kv_c)
         k_pe_out = torch.empty_like(k_pe)
-        q_c = fused_norm_rope(
-            cache_positions,
-            q_c,
-            self.q_a_layernorm.weight,
-            self.q_a_layernorm.variance_epsilon,
-            kv_c,
-            self.kv_a_layernorm.weight,
-            self.kv_a_layernorm.variance_epsilon,
-            k_pe,
-            rope_cache,
-            index_k,
-            indexer_k_norm_w,
-            indexer_k_norm_bias,
-            indexer_k_norm_eps,
-            indexer_k_rope_cos_sin_cache,
-            self.impl.topk_indices_buffer,  # type: ignore[attr-defined]
-            slot_mapping=mla_slot,
-            indexer_slot_mapping=indexer_slot,
-            indexer_k_cache=indexer_k_cache,
-            indexer_cache_shuffled=indexer_cache_shuffled,
-            mla_kv_cache=mla_kv_cache,
-            mla_kv_cache_dtype=self.kv_cache_dtype,
-            mla_k_scale=mla_k_scale,
-            skip_scale=self._k_scale_float == 1.0,
-            has_indexer=has_indexer,
-            index_rope_interleave=self._index_rope_interleave,
-            kv_c_out=kv_c_out,
-            k_pe_out=k_pe_out,
-            index_k_out=index_k_out,
-        )
-
-        if hisparse_cache is not None and mla_slot is not None:
-            self.update_kv_cache(
+        if torch.compiler.is_compiling():
+            kv_cache_dummy_dep: torch.Tensor | None = (
+                torch.ops.vllm.deepseek_v32_fused_norm_rope(
+                    cache_positions,
+                    q_c,
+                    kv_c,
+                    k_pe,
+                    index_k,
+                    rope_cache,
+                    indexer_rope_cache if has_indexer else None,
+                    q_c_out,
+                    kv_c_out,
+                    k_pe_out,
+                    index_k_out,
+                    _encode_layer_name(self.layer_name),
+                )
+            )
+            # Keep a single static shape for ql_nope/mqa_q across warmup,
+            # decode, and prefill; _sparse_indexer_and_attn still handles dense
+            # MHA prefill using q_nope/q_pe when needed.
+            layer_attn_metadata = None
+            prepare_mqa_query = True
+        else:
+            kv_cache_dummy_dep = None
+            layer_attn_metadata = self._run_fused_norm_rope(
+                cache_positions,
+                q_c,
+                kv_c,
+                k_pe,
+                index_k,
+                rope_cache,
+                indexer_rope_cache if has_indexer else None,
+                q_c_out,
                 kv_c_out,
                 k_pe_out,
-                self.kv_cache,
-                mla_slot,
-                layer_attn_metadata,
-                self.kv_cache_dtype,
-                self._k_scale,
+                index_k_out,
+            )
+            prepare_mqa_query = q_proj_pcp or self._should_prepare_mqa_query(
+                layer_attn_metadata, get_forward_context().cudagraph_runtime_mode
             )
 
-        q = self.q_b_proj(q_c)[0].unflatten(-1, (-1, self.qk_head_dim))
+        q = self.q_b_proj(q_c_out)[0].unflatten(-1, (-1, self.qk_head_dim))
         weight = self.W_UK_T_sp if q_proj_pcp else self.W_UK_T
         if self.dcp_q_replicate:
+            assert not torch.compiler.is_compiling(), (
+                "DCP query replication is not supported under torch.compile"
+            )
             # The prefill token exchange only takes this TP rank's heads.
             if getattr(layer_attn_metadata, "shardq", None) is not None:
                 q = self._local_query_heads(q)
@@ -514,7 +602,7 @@ class DeepseekV32Attention(MLAAttention):
             ql_nope = q_nope
 
         if self.indexer is not None and not self.skip_topk:
-            index_q = self.indexer.wq_b(q_c)[0]
+            index_q = self.indexer.wq_b(q_c_out)[0]
             index_q = index_q.view(-1, self.indexer.n_head, self.indexer.head_dim)
         else:
             index_q = None
@@ -535,21 +623,39 @@ class DeepseekV32Attention(MLAAttention):
             quantize_mqa=self._fp8_query and prepare_mqa_query,
         )
 
-        self._sparse_indexer_and_attn(
-            positions,
-            q_c,
-            q_nope,
-            q_pe,
-            index_q_fp8,
-            index_k_out,
-            index_weights_out,
-            kv_c_out,
-            k_pe_out,
-            ql_nope,
-            mqa_q,
-            output,
-            self.layer_name,
-        )
+        if torch.compiler.is_compiling():
+            torch.ops.vllm.deepseek_v32_sparse_indexer_and_attn(
+                positions,
+                q_c_out,
+                q_nope,
+                q_pe,
+                index_q_fp8,
+                index_k_out,
+                index_weights_out,
+                kv_c_out,
+                k_pe_out,
+                ql_nope,
+                mqa_q,
+                output,
+                _encode_layer_name(self.layer_name),
+                kv_cache_dummy_dep,
+            )
+        else:
+            self._sparse_indexer_and_attn(
+                positions,
+                q_c_out,
+                q_nope,
+                q_pe,
+                index_q_fp8,
+                index_k_out,
+                index_weights_out,
+                kv_c_out,
+                k_pe_out,
+                ql_nope,
+                mqa_q,
+                output,
+                self.layer_name,
+            )
         return self.o_proj(output)[0]
 
     def _get_rope_inputs(
@@ -697,3 +803,128 @@ class DeepseekV32Attention(MLAAttention):
         )
         if self.use_pcp and num_actual < output.shape[0]:
             output[num_actual:].zero_()
+
+
+def _deepseek_v32_fused_norm_rope(
+    cache_positions: torch.Tensor,
+    q_c: torch.Tensor,
+    kv_c: torch.Tensor,
+    k_pe: torch.Tensor,
+    index_k: torch.Tensor | None,
+    rope_cache: torch.Tensor,
+    indexer_rope_cache: torch.Tensor | None,
+    q_c_out: torch.Tensor,
+    kv_c_out: torch.Tensor,
+    k_pe_out: torch.Tensor,
+    index_k_out: torch.Tensor | None,
+    layer_name: LayerNameType,
+) -> torch.Tensor:
+    layer = cast(
+        DeepseekV32Attention,
+        get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)],
+    )
+    layer._run_fused_norm_rope(
+        cache_positions,
+        q_c,
+        kv_c,
+        k_pe,
+        index_k,
+        rope_cache,
+        indexer_rope_cache,
+        q_c_out,
+        kv_c_out,
+        k_pe_out,
+        index_k_out,
+    )
+    return torch.empty(0, device=q_c.device, dtype=q_c.dtype)
+
+
+def _deepseek_v32_fused_norm_rope_fake(
+    cache_positions: torch.Tensor,
+    q_c: torch.Tensor,
+    kv_c: torch.Tensor,
+    k_pe: torch.Tensor,
+    index_k: torch.Tensor | None,
+    rope_cache: torch.Tensor,
+    indexer_rope_cache: torch.Tensor | None,
+    q_c_out: torch.Tensor,
+    kv_c_out: torch.Tensor,
+    k_pe_out: torch.Tensor,
+    index_k_out: torch.Tensor | None,
+    layer_name: LayerNameType,
+) -> torch.Tensor:
+    return torch.empty(0, device=q_c.device, dtype=q_c.dtype)
+
+
+direct_register_custom_op(
+    op_name="deepseek_v32_fused_norm_rope",
+    op_func=_deepseek_v32_fused_norm_rope,
+    mutates_args=["q_c_out", "kv_c_out", "k_pe_out", "index_k_out"],
+    fake_impl=_deepseek_v32_fused_norm_rope_fake,
+)
+
+
+def _deepseek_v32_sparse_indexer_and_attn(
+    positions: torch.Tensor,
+    q_c: torch.Tensor,
+    q_nope: torch.Tensor,
+    q_pe: torch.Tensor,
+    index_q_fp8: torch.Tensor | None,
+    index_k: torch.Tensor | None,
+    index_weights_out: torch.Tensor | None,
+    kv_c: torch.Tensor | None,
+    k_pe: torch.Tensor | None,
+    ql_nope: torch.Tensor,
+    mqa_q: torch.Tensor,
+    output: torch.Tensor,
+    layer_name: LayerNameType,
+    kv_cache_dummy_dep: torch.Tensor | None = None,
+) -> None:
+    del kv_cache_dummy_dep
+    layer_name_str = _resolve_layer_name(layer_name)
+    layer = cast(
+        DeepseekV32Attention,
+        get_forward_context().no_compile_layers[layer_name_str],
+    )
+    layer._sparse_indexer_and_attn(
+        positions,
+        q_c,
+        q_nope,
+        q_pe,
+        index_q_fp8,
+        index_k,
+        index_weights_out,
+        kv_c,
+        k_pe,
+        ql_nope,
+        mqa_q,
+        output,
+        layer_name_str,
+    )
+
+
+def _deepseek_v32_sparse_indexer_and_attn_fake(
+    positions: torch.Tensor,
+    q_c: torch.Tensor,
+    q_nope: torch.Tensor,
+    q_pe: torch.Tensor,
+    index_q_fp8: torch.Tensor | None,
+    index_k: torch.Tensor | None,
+    index_weights_out: torch.Tensor | None,
+    kv_c: torch.Tensor | None,
+    k_pe: torch.Tensor | None,
+    ql_nope: torch.Tensor,
+    mqa_q: torch.Tensor,
+    output: torch.Tensor,
+    layer_name: LayerNameType,
+    kv_cache_dummy_dep: torch.Tensor | None = None,
+) -> None:
+    return
+
+
+direct_register_custom_op(
+    op_name="deepseek_v32_sparse_indexer_and_attn",
+    op_func=_deepseek_v32_sparse_indexer_and_attn,
+    mutates_args=["output"],
+    fake_impl=_deepseek_v32_sparse_indexer_and_attn_fake,
+)

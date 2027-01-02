@@ -30,8 +30,13 @@ from vllm.model_executor.layers.linear import (
     LinearBase,
     UnquantizedLinearMethod,
 )
+from vllm.model_executor.layers.utils import (
+    cuda_unquantized_gemm,
+    default_unquantized_gemm,
+)
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel, zip_inputs
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import direct_register_custom_op
 
 Backend = Literal["cute", "dsv3_fused_a", "fi_warp_splitk"]
 # Warp split-K tactic, as `WarpSplitKTactic` fields: (output_tile, token_tile,
@@ -599,6 +604,32 @@ def build_glm52_plan(
     return spec.build_plan()
 
 
+@functools.cache
+def _cached_plan_for_shape(n: int, k: int) -> dict[int, ResolvedCall] | None:
+    table = _low_latency_table()
+    spec = None if table is None else table.get((n, k))
+    return None if spec is None else spec.build_plan()
+
+
+def _glm52_low_latency_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    plan = _cached_plan_for_shape(weight.shape[0], weight.shape[1])
+    output = run_glm52_plan(plan, x, weight)
+    if output is not None:
+        return output
+    return torch.nn.functional.linear(x, weight)
+
+
+def _glm52_low_latency_gemm_fake(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return x.new_empty((*x.shape[:-1], weight.shape[0]))
+
+
+direct_register_custom_op(
+    op_name="glm52_low_latency_gemm",
+    op_func=_glm52_low_latency_gemm,
+    fake_impl=_glm52_low_latency_gemm_fake,
+)
+
+
 class GLM52LowLatencyLinearMethod(UnquantizedLinearMethod):
     def __init__(self, plan: dict[int, ResolvedCall]) -> None:
         super().__init__()
@@ -611,9 +642,18 @@ class GLM52LowLatencyLinearMethod(UnquantizedLinearMethod):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if bias is None:
-            output = run_glm52_plan(self._plan, x, layer.weight)
-            if output is not None:
-                return output
+            if torch.compiler.is_compiling():
+                if (
+                    not envs.VLLM_BATCH_INVARIANT
+                    and self._gemm_impl
+                    in (cuda_unquantized_gemm, default_unquantized_gemm)
+                    and not getattr(layer, "use_skinny_gemm", False)
+                ):
+                    return torch.ops.vllm.glm52_low_latency_gemm(x, layer.weight)
+            else:
+                output = run_glm52_plan(self._plan, x, layer.weight)
+                if output is not None:
+                    return output
         return super().apply(layer, x, bias)
 
 
