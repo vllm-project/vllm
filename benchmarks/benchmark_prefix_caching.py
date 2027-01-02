@@ -30,6 +30,7 @@ ShareGPT example usage:
 import dataclasses
 import json
 import random
+import statistics
 import time
 
 from transformers import PreTrainedTokenizerBase
@@ -49,10 +50,48 @@ PROMPT = "You are a helpful assistant in recognizes the content of tables in mar
 def test_prefix(llm=None, sampling_params=None, prompts=None):
     start_time = time.time()
 
-    llm.generate(prompts, sampling_params=sampling_params)
+    outputs = llm.generate(prompts, sampling_params=sampling_params)
 
     end_time = time.time()
     print(f"cost time {end_time - start_time}")
+    print_ttft_and_prefix_cache_stats(llm, outputs)
+
+
+def print_ttft_and_prefix_cache_stats(llm, outputs) -> None:
+    """Print TTFT and the prefix cache hit rate.
+
+    These are the numbers prefix caching is meant to move. Both need engine
+    stats, which are on unless --disable-log-stats is passed.
+    """
+    ttfts = sorted(
+        o.metrics.first_token_latency
+        for o in outputs
+        if o.metrics is not None and o.metrics.first_token_latency > 0
+    )
+    if ttfts:
+        p99 = ttfts[min(len(ttfts) - 1, int(0.99 * len(ttfts)))]
+        print(
+            f"TTFT (ms, includes queueing): mean "
+            f"{1000 * statistics.mean(ttfts):.2f}, median "
+            f"{1000 * statistics.median(ttfts):.2f}, p99 {1000 * p99:.2f}"
+        )
+    if not llm.llm_engine.log_stats:
+        print(
+            "TTFT and prefix cache hit rate need engine stats "
+            "(--disable-log-stats is set)."
+        )
+        return
+    queries = hits = 0
+    for metric in llm.get_metrics():
+        if metric.name == "vllm:prefix_cache_queries":
+            queries += metric.value
+        elif metric.name == "vllm:prefix_cache_hits":
+            hits += metric.value
+    if queries > 0:
+        print(
+            f"Prefix cache hit rate: {hits / queries:.2%} "
+            f"({hits}/{queries} prompt tokens)"
+        )
 
 
 @dataclasses.dataclass(slots=True)
