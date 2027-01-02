@@ -8,6 +8,7 @@ from threading import Event
 
 import numpy as np
 import pytest
+import regex as re
 from transformers import AutoTokenizer
 
 from vllm.config import (
@@ -22,7 +23,8 @@ from vllm.config.speculative import SpeculativeConfig
 from vllm.config.structured_outputs import StructuredOutputsBackend
 from vllm.parser.engine.adapters import ParserEngineReasoningAdapter
 from vllm.parser.engine.parser_engine import ReasoningEnd
-from vllm.reasoning import ReasoningParser
+from vllm.parser.plamo3 import BEGIN_TOOL_REQUESTS
+from vllm.reasoning import ReasoningParser, ReasoningParserManager
 from vllm.reasoning.kimi_k3_reasoning_parser import KimiK3ReasoningParser
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.request import Request
@@ -778,6 +780,57 @@ def test_reasoning_rows_mask_grammar_invalid_implicit_end(
     )
     assert bitmask is not None
     assert _row_pattern(bitmask[: len(drafts) + 1], [marker]) == expected_row_pattern
+
+
+@pytest.mark.parametrize("backend", REGEX_BACKENDS)
+@pytest.mark.parametrize("num_committed", [0, 1, -1])
+@pytest.mark.parametrize("accepted", [True, False])
+def test_multi_token_implicit_end(
+    tokenizer, backend: StructuredOutputsBackend, num_committed: int, accepted: bool
+):
+    """A tool-call opener split across steps is replayed into a grammar that
+    starts with it, and cannot be completed under one that does not."""
+    opener = tokenizer.encode(BEGIN_TOOL_REQUESTS)
+    history, rest = opener[:num_committed], opener[num_committed:]
+    draft = [*rest, *tokenizer.encode("1")]
+    regex = (re.escape(BEGIN_TOOL_REQUESTS) if accepted else "") + DIGITS_REGEX
+    manager, request = _build_harness(
+        tokenizer,
+        backend,
+        reasoning_ended=False,
+        structured_outputs=StructuredOutputsParams(regex=regex),
+        num_spec_tokens=len(draft),
+    )
+    manager.reasoner_cls = ReasoningParserManager.get_reasoning_parser("plamo3")
+    request.append_output_token_ids(tokenizer.encode("Plan") + history)
+    try:
+        assert manager.trim_spec_tokens(request, draft) == draft
+
+        def rows(drafts: list[int]) -> np.ndarray:
+            bitmask = manager.grammar_bitmask(
+                {request.request_id: request},
+                [request.request_id],
+                {request.request_id: drafts},
+            )
+            assert bitmask is not None
+            return bitmask.copy()
+
+        bitmask = rows(draft)
+        pattern = _row_pattern(bitmask, [opener[-1]])
+        num_reasoning = len(rest)
+        if not accepted:
+            assert pattern == "U" * (num_reasoning - 1) + "RUU"
+            return
+        assert pattern == "U" * num_reasoning + "CC"
+
+        # Committing one token at a time reaches the same grammar states.
+        for i, token in enumerate(draft):
+            assert (rows([])[0] == bitmask[i]).all()
+            request.append_output_token_ids(token)
+            assert manager.accept_tokens(request, [token])
+        assert (rows([])[0] == bitmask[len(draft)]).all()
+    finally:
+        manager.clear_backend()
 
 
 @pytest.mark.parametrize("backend", BACKENDS)

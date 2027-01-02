@@ -79,6 +79,8 @@ class OutlinesBackend(StructuredOutputBackend):
             if self.vllm_config.speculative_config is not None
             else 0
         )
+        # A reasoning end split across steps is replayed ahead of the draft.
+        max_rollback_tokens += 32
         return OutlinesGrammar(
             vocab_size=self.vocab_size,
             eos_token_id=self.vocabulary.inner.get_eos_token_id(),

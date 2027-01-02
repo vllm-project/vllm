@@ -188,6 +188,9 @@ class Plamo3Parser(ParserEngine):
             literal: tuple(tokenizer.encode(literal, add_special_tokens=False))
             for literal in self.parser_engine_config.terminal_literals
         }
+        self.tool_requests_start_ids = self._terminal_token_id_sequences[
+            BEGIN_TOOL_REQUESTS
+        ]
 
     def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
         # Detect PLaMo reasoning boundaries that span multiple token IDs.

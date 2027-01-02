@@ -71,6 +71,11 @@ class ReasoningParser:
         """Reasoning-end tokens that are also content, e.g. a tool-call start."""
         return frozenset()
 
+    @property
+    def implicit_reasoning_end_sequences(self) -> tuple[tuple[int, ...], ...]:
+        """Token sequences that end reasoning and are also content."""
+        return tuple((i,) for i in sorted(self.implicit_reasoning_end_token_ids))
+
     def find_reasoning_end(self, token_ids: Sequence[int]) -> "ReasoningEnd | None":
         """Find the first reasoning end in `token_ids`.
 

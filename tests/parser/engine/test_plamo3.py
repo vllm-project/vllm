@@ -33,6 +33,7 @@ from vllm.parser.plamo3 import (
     PLAMO_MARKER_TOKENS,
     Plamo3Parser,
 )
+from vllm.reasoning import ReasoningParserManager
 
 
 def _tool_header(name="weather"):
@@ -460,6 +461,24 @@ def test_tool_block_can_end_reasoning_implicitly(
     result = collect_output(_stream(parser_cls(mock_tokenizer), mock_tokenizer, output))
     assert (result.reasoning, result.content) == ("reasoning", "")
     assert result.tool_calls == [{"name": "weather", "arguments": "{}"}]
+
+
+@pytest.mark.parametrize("reasoning", ["", "reasoning", BEGIN_THINK + "reasoning"])
+def test_reasoning_end_detection_matches_extraction(mock_tokenizer, reasoning):
+    parser = ReasoningParserManager.get_reasoning_parser("plamo3")(mock_tokenizer)
+    prefix = mock_tokenizer.encode(reasoning)
+    opener = mock_tokenizer.encode(BEGIN_TOOL_REQUESTS)
+    ids = prefix + opener + mock_tokenizer.encode(_tool_header())
+    ended = [
+        parser.is_reasoning_end_streaming(ids[:i], ids[i - 1 : i])
+        for i in range(1, len(ids) + 1)
+    ]
+    assert ended.index(True) + 1 == len(prefix + opener)
+    # A tool block in the prompt does not end the reasoning of the next turn.
+    assert not parser.is_reasoning_end(ids)
+    assert parser.implicit_reasoning_end_sequences == (tuple(opener),)
+    # A tool block of an earlier turn does not end this turn's reasoning.
+    assert not parser.is_reasoning_end(ids + mock_tokenizer.encode(EOT))
 
 
 def test_every_cut_point_matches_non_streaming(
