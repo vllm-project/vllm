@@ -22,6 +22,9 @@ from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig, get_current_vllm
 from vllm.distributed import get_dcp_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention.sparse_mla_attention import (
+    SparseMLACommonImpl,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -69,6 +72,7 @@ from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, _encode_layer_name
 from vllm.v1.attention.backends.mla import indexer as v32_indexer
 from vllm.v1.attention.backends.mla.index_group import (
+    HiSparseMLAIndexGroup,
     SparseMLAIndexGroupBuilder,
     get_sparse_mla_index_group_max_rows,
 )
@@ -340,6 +344,37 @@ class KimiK3DSAIndexer(nn.Module):
             # q_lora_rank is None: MultiHeadLatentAttention.forward_native
             # passes q_c=None, so the indexer query reads hidden_states.
             index_q_input = hidden_states
+        index_k, index_weights = self.produce_key(hidden_states)
+        return self.score_query(
+            hidden_states, index_q_input, index_k, index_weights, positions, rotary_emb
+        )
+
+    def produce_key(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor | None, torch.Tensor]:
+        """`wkv_index` and the key insert, which read only the layer input.
+        Returns `(index_k, index_weights)`; `index_k` is None once inserted."""
+        index_k, index_weights = self.wkv_index(hidden_states)[0].split(
+            [self.index_head_dim, self.index_num_heads], dim=-1
+        )
+        if not self.use_fused_k_insert:
+            return self.k_index_norm(index_k), index_weights
+        rows = self._shardq_indexer_rows()
+        if rows is not None:
+            index_weights = index_weights[rows]
+        self._fused_k_insert(index_k, hidden_states.shape[0])
+        return None, index_weights
+
+    def score_query(
+        self,
+        hidden_states: torch.Tensor,
+        index_q_input: torch.Tensor,
+        index_k: torch.Tensor | None,
+        index_weights: torch.Tensor,
+        positions: torch.Tensor | None = None,
+        rotary_emb: nn.Module | None = None,
+    ) -> torch.Tensor:
+        """`wq_index` and the scoring op, given `produce_key`'s outputs."""
         # A ShardQ step scores this rank's rows only: project and quantize the
         # query of just those (the op detects the compact query).
         rows = self._shardq_indexer_rows() if self.use_fused_k_insert else None
@@ -348,25 +383,15 @@ class KimiK3DSAIndexer(nn.Module):
         index_q = self.wq_index(index_q_input)[0].view(
             -1, self.index_num_heads, self.index_head_dim
         )
-        index_k, index_weights = self.wkv_index(hidden_states)[0].split(
-            [self.index_head_dim, self.index_num_heads], dim=-1
-        )
-        if rows is not None:
-            index_weights = index_weights[rows]
-        if self.use_fused_k_insert:
-            self._fused_k_insert(index_k, hidden_states.shape[0])
-            index_k = None
-        else:
-            index_k = self.k_index_norm(index_k)
-            if self.index_rope_dim > 0:
-                assert positions is not None and rotary_emb is not None, (
-                    "index_rope_dim > 0 requires positions and the main "
-                    "attention rotary_emb (mla_use_nope models cannot enable "
-                    "indexer rope)"
-                )
-                index_q, index_k = self._apply_index_rope(
-                    index_q, index_k, positions, rotary_emb
-                )
+        if index_k is not None and self.index_rope_dim > 0:
+            assert positions is not None and rotary_emb is not None, (
+                "index_rope_dim > 0 requires positions and the main "
+                "attention rotary_emb (mla_use_nope models cannot enable "
+                "indexer rope)"
+            )
+            index_q, index_k = self._apply_index_rope(
+                index_q, index_k, positions, rotary_emb
+            )
         return self.score(hidden_states, index_q, index_weights, index_k)
 
     def score(
@@ -420,6 +445,20 @@ class KimiK3DSAIndexer(nn.Module):
             topk_backend=self.topk_backend,
             logits_dtype=self.logits_dtype,
         )
+
+
+_topk_stream: torch.cuda.Stream | None = None
+
+
+def _shared_topk_stream() -> torch.cuda.Stream:
+    """The stream of every layer's deferred indexer. High priority: the top-k is
+    on the critical path. Shared, since the caching allocator reuses a freed
+    block only on its own stream: per-layer streams would each keep their own
+    decode scores in the CUDA graph pool."""
+    global _topk_stream
+    if _topk_stream is None:
+        _topk_stream = torch.cuda.Stream(priority=-1)
+    return _topk_stream
 
 
 class KimiK3DSAAttention(nn.Module):
@@ -678,6 +717,23 @@ class KimiK3DSAAttention(nn.Module):
             prefix,
             shardq_eligible=True,
         )
+        # FULL CUDA graph decode steps of NoPE layers run the indexer on this
+        # stream (`_forward_deferred_topk`, which applies no RoPE) where sparse
+        # attention reads the top-k only through its index group's conversion,
+        # which waits for it.
+        impl = cast(Any, self.mla_attn.mla_attn.impl)
+        self.topk_stream = (
+            _shared_topk_stream()
+            if self.use_nope
+            and self.q_lora_rank is not None
+            and vllm_config.speculative_config is None
+            and not vllm_config.parallel_config.use_ubatching
+            and type(impl).forward_mqa is SparseMLACommonImpl.forward_mqa
+            and not isinstance(impl.index_group, HiSparseMLAIndexGroup)
+            and impl.dcp_world_size == 1
+            and not impl.group_conversion_decode_only
+            else None
+        )
 
         # Dense-MHA prefills never read the top-k indices (PCP excluded, as
         # upstream).
@@ -755,6 +811,11 @@ class KimiK3DSAAttention(nn.Module):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         if self._packed is None:
+            if (
+                self.topk_stream is not None
+                and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
+            ):
+                return self._forward_deferred_topk(hidden_states)
             return self.mla_attn(positions, hidden_states)
         # As in the dense Kimi-K3 MLA: the output-gate GEMM overlaps the
         # attention front-end on the aux stream for small batches.
@@ -772,6 +833,40 @@ class KimiK3DSAAttention(nn.Module):
             attn_out = self._fused_attention(hidden_states)
             gate = self.g_proj(hidden_states)[0]
         return self.o_proj(_gate_sigmoid_mul(attn_out, gate))[0]
+
+    def _forward_deferred_topk(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """`MultiHeadLatentAttentionWrapper.forward` for this NoPE layer with the
+        indexer on `topk_stream`, while this stream issues the work that never
+        reads the kept tokens. Attention's index group conversion waits for
+        the top-k; `hidden_states` and `q_c`, read on that stream, stay
+        referenced until then."""
+        attn = cast(Any, self.mla_attn.mla_attn)
+        indexer = self.dsa_indexer
+        main, side = torch.cuda.current_stream(), self.topk_stream
+        assert self.q_lora_rank is not None and side is not None
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            index_k, index_weights = indexer.produce_key(hidden_states)
+        q_c, kv_c, k_pe = self.fused_qkv_a_proj(hidden_states)[0].split(
+            [self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
+        )
+        q_c = self.q_a_layernorm(q_c)
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            indexer.score_query(hidden_states, q_c, index_k, index_weights)
+            attn.impl.record_logical_topk_ready()
+        logger.info_once("Kimi K3.1 DSA layers run the indexer on a side stream.")
+
+        kv_c_normed = self.kv_a_layernorm(kv_c)
+        q = self.q_b_proj(q_c)[0].view(-1, self.num_local_heads, self.qk_head_dim)
+        gate = None
+        if hasattr(self, "g_proj"):
+            gate = self.g_proj(hidden_states)[0].sigmoid()
+        out_shape = (hidden_states.shape[0], self.num_local_heads * self.v_head_dim)
+        attn_out = attn(q, kv_c_normed, k_pe.unsqueeze(1), output_shape=out_shape)
+        if gate is not None:
+            attn_out = attn_out * gate
+        return self.o_proj(attn_out)[0]
 
     def _fused_attention(self, hidden_states: torch.Tensor) -> torch.Tensor:
         assert self.q_lora_rank is not None and self._packed is not None

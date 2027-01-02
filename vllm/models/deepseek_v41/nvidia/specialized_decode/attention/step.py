@@ -47,7 +47,10 @@ import torch
 
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
-from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
+from vllm.model_executor.layers.sparse_attn_indexer import (
+    DeferredCandidateSelection,
+    SparseAttnIndexer,
+)
 from vllm.model_executor.layers.sparse_mqa_indexer import SparseMQAIndexer
 from vllm.models.deepseek_v41.attention import DeepseekV4Indexer
 from vllm.models.deepseek_v41.common.ops.query_quant import (
@@ -546,6 +549,11 @@ class AttentionStep:
                     # stream, after the token top-k (see below).
                     plan.defer_blocks = True
                 finish_decode_rows(op, x, q_quant, index_weights, plan, self.all_gather)
+                # Both fork() and inline expansion can read the fallback's blocks.
+                if plan is None and op.candidate_write:
+                    selection = DeferredCandidateSelection.instance
+                    if selection is not None:
+                        selection.wait()
             else:
                 # The side-stream table builds read the top-k indices this
                 # overwrites.
