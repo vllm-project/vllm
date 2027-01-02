@@ -963,6 +963,7 @@ def test_postprocess_state_scalar_with_int32_mapping(
     num_sampled: int, expected_value: int
 ) -> None:
     state = object.__new__(MambaHybridModelState)
+    state.num_speculative_tokens = 2
     state.num_accepted_tokens_gpu = torch.full(
         (4,), 9, dtype=torch.int32, device=GPU_DEVICE
     )
@@ -980,9 +981,40 @@ def test_postprocess_state_scalar_with_int32_mapping(
     torch.testing.assert_close(state.num_accepted_tokens_gpu, expected)
 
 
+@pytest.mark.skipif(not HAS_GPU, reason="Requires CUDA or XPU")
+def test_postprocess_state_skips_when_non_spec() -> None:
+    """Non-spec decode without RecoverSSM/ReplaySSM skips acceptance resets and
+    postprocess alignment, leaving num_accepted_tokens_gpu untouched."""
+    config = create_vllm_config(max_num_seqs=4, max_num_batched_tokens=16)
+    config.cache_config.enable_prefix_caching = True
+    config.cache_config.mamba_block_size = 16
+    state = MambaHybridModelState(config, torch.nn.Module(), None, DEVICE)
+
+    sentinel = torch.full((4,), 9, dtype=torch.int32, device=DEVICE)
+    state.num_accepted_tokens_gpu.copy_(sentinel)
+    ctx = Mock()
+    state._mamba_ctx = ctx
+
+    state.add_request(1, SimpleNamespace(num_computed_tokens=32))
+    assert state._mamba_state_idx_gpu[1].item() == 1
+    torch.testing.assert_close(state.num_accepted_tokens_gpu, sentinel)
+
+    state.postprocess_state(
+        torch.tensor([0, 1], dtype=torch.int64, device=DEVICE),
+        torch.tensor([1, 1], dtype=torch.int32, device=DEVICE),
+        num_computed_tokens=torch.tensor(
+            [16, 32, 0, 0], dtype=torch.int32, device=DEVICE
+        ),
+    )
+
+    torch.testing.assert_close(state.num_accepted_tokens_gpu, sentinel)
+    ctx.run_fused_postprocess_align.assert_not_called()
+
+
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
 def test_flashinfer_replayssm_prefix_uses_original_accepted_counts() -> None:
     state = object.__new__(MambaHybridModelState)
+    state.num_speculative_tokens = 2
     state.prefix_caching = True
     state._use_replayssm_trackers = True
     state.recoverssm = None
@@ -1055,6 +1087,7 @@ def test_recoverssm_align_tracks_mixed_batch_state_and_neutralizes_copy_bias(
     computed: int, sampled: int, expected_column: int
 ) -> None:
     state = object.__new__(MambaHybridModelState)
+    state.num_speculative_tokens = 2
     state.prefix_caching = True
     state._use_replayssm_trackers = False
     state._mamba_ctx = None

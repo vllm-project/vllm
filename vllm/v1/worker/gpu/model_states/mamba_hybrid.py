@@ -83,6 +83,17 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
 class MambaHybridModelState(DefaultModelState):
     """Model state for hybrid attention + Mamba / linear-attention models."""
 
+    num_speculative_tokens: int = 0
+    _use_replayssm_trackers: bool = False
+    recoverssm: RecoverSSMState | None = None
+
+    def _has_postprocess_work(self) -> bool:
+        return (
+            self.num_speculative_tokens > 0
+            or self.recoverssm is not None
+            or self._use_replayssm_trackers
+        )
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -136,8 +147,10 @@ class MambaHybridModelState(DefaultModelState):
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
-        # Must reset the speculative acceptance count in this idx which could be stale.
-        self.num_accepted_tokens_gpu[req_index].fill_(1)
+        if self._has_postprocess_work():
+            # Must reset the speculative acceptance count in this idx which
+            # could be stale.
+            self.num_accepted_tokens_gpu[req_index].fill_(1)
         if self.prefix_caching:
             # Seed the running state block from the resumed/prefilled position.
             # The column is in mamba blocks. cache_config.block_size is the
@@ -400,6 +413,13 @@ class MambaHybridModelState(DefaultModelState):
         num_sampled: torch.Tensor | int,
         num_computed_tokens: torch.Tensor | None = None,
     ) -> None:
+        # Without speculative verification, RecoverSSM, or ReplaySSM trackers,
+        # num_accepted_tokens_gpu stays at 1 and postprocess alignment is a
+        # no-op (preprocess_state already advanced the running block with zero
+        # accepted-token bias).
+        if not self._has_postprocess_work():
+            return
+
         # Chunked prefill does not sample a token, so num_sampled can be 0.
         # Mamba treats num_accepted_tokens=1 as the neutral non-spec value.
         num_reqs = idx_mapping.shape[0]
