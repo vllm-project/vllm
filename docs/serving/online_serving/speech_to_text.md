@@ -112,6 +112,11 @@ For `verbose_json` response format:
       ]
     }
     ```
+
+For Whisper, `avg_logprob` averages the log probabilities of the segment's text
+tokens and closing timestamp. The opening timestamp is excluded. A segment
+with no scored tokens has an `avg_logprob` of `0.0`.
+
 Currently “verbose_json” response format doesn’t support no_speech_prob.
 
 For models with hotword support, `hotwords` takes a comma-separated list of terms

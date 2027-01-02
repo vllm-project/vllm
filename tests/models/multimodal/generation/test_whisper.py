@@ -2,15 +2,22 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Sequence
+from io import BytesIO
 from typing import Any
 
 import pytest
 import torch
+from fastapi import UploadFile
 from transformers import AutoModelForSpeechSeq2Seq, AutoTokenizer
 
 from vllm import SamplingParams
 from vllm.assets.audio import AudioAsset
 from vllm.config.speech_to_text import SpeechToTextConfig, SpeechToTextParams
+from vllm.entrypoints.speech_to_text.base.serving import SpeechToTextBaseServing
+from vllm.entrypoints.speech_to_text.transcription.protocol import (
+    TranscriptionRequest,
+    TranscriptionSegment,
+)
 from vllm.model_executor.models.whisper import WhisperForConditionalGeneration
 from vllm.multimodal.audio import AudioResampler
 from vllm.platforms import current_platform
@@ -172,6 +179,32 @@ def test_audio_tensor_inputs(vllm_runner: type[VllmRunner]) -> None:
                 name_0="NumPy",
                 name_1=name,
             )
+
+
+@pytest.mark.core_model
+def test_verbose_segment_avg_logprob(vllm_runner, resampled_assets):
+    """Compare the first segment with the scores from the same generation."""
+    model = "openai/whisper-tiny"
+    tokenizer = AutoTokenizer.from_pretrained(model)
+    prompt = VLLM_PROMPT.replace("<|notimestamps|>", "<|0.00|>")
+    with vllm_runner(
+        model, dtype="half", max_model_len=448, enforce_eager=True
+    ) as runner:
+        (result,) = runner.generate_greedy_logprobs(
+            [prompt], max_tokens=64, num_logprobs=1, audios=[resampled_assets[0]]
+        )
+
+    tokens, _, logprobs = result
+    request = TranscriptionRequest(
+        file=UploadFile(BytesIO()), response_format="verbose_json"
+    )
+    segments = SpeechToTextBaseServing._get_verbose_segments(
+        tokenizer, tuple(tokens), logprobs, request, TranscriptionSegment
+    )
+    assert segments and segments[0].tokens
+    n = len(segments[0].tokens) + 1  # Include the closing timestamp.
+    total = sum(logprobs[i][tokens[i]].logprob for i in range(n))
+    assert segments[0].avg_logprob == pytest.approx(total / n, rel=1e-12)
 
 
 @pytest.mark.parametrize("dtype", ["half"])
