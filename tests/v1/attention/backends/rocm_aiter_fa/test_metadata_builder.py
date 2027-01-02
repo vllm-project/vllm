@@ -198,6 +198,7 @@ def test_sliding_window_extend_skips_rows_without_queries(tail_seq):
 @pytest.mark.parametrize("block_size", [16, 32])
 def test_sliding_window_decode_tables(block_size):
     window = MUSE_SPARK_SLIDING.sliding_window
+    assert window is not None
     # Below, at, and just past the window and block edges.
     seq_lens = [
         1,
@@ -306,7 +307,7 @@ def test_asm_scale_tables_only_for_fp8_shuffle(monkeypatch, kv_cache_dtype, shuf
     expect_tables = shuffle and kv_cache_dtype == "fp8"
     assert (md.k_scale is not None) == expect_tables
     assert (md.v_scale is not None) == expect_tables
-    if expect_tables:
+    if md.k_scale is not None:
         table = md.k_scale["target"]
         assert table.shape == (case.num_blocks, QWEN3_235B.num_kv_heads, 16)
         assert torch.all(table == case.layer._k_scale_float)

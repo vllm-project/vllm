@@ -9,10 +9,10 @@ marked non-strict instead. Patterns are pytest node ids in which `*`
 matches any text; everything else, brackets included, is literal.
 """
 
-import re
 from dataclasses import dataclass
 
 import pytest
+import regex as re
 
 
 @dataclass(frozen=True)
@@ -33,24 +33,6 @@ _FEATURE = _DISPATCH + "test_feature_in_every_phase"
 _ENGINE = "tests/v1/e2e/attention/test_rocm_aiter_fa_runtime.py::"
 
 KNOWN_DEFECTS: dict[str, Defect] = {}
-
-KNOWN_DEFECTS["mrv2-batch-order"] = Defect(
-    "Model runner v2 orders non-decodes by token count, so a prefill can "
-    "precede an extend; split_decodes_prefills_and_extends then runs that "
-    "extend without its context.",
-    (
-        _DISPATCH + "test_batch_order_from_each_model_runner[runner-v2-order]",
-        # Every engine comparison: model runner v2 is the only runner. Only
-        # Muse Spark's fp8-KV runs stay within tolerance.
-        _ENGINE + "test_engine_modes[*]",
-        _ENGINE + "test_engine_modes_full[*]",
-        _ENGINE + "test_fp8_kv_cache[*-qwen3]",
-        _ENGINE + "test_fp8_kv_cache[*-qwen3_8]",
-        _ENGINE + "test_fp8_kv_cache[*-gpt_oss]",
-        _ENGINE + "test_muse_spark_takes_the_fused_kv_insert",
-        _ENGINE + "test_ngram_spec_decode[*]",
-    ),
-)
 
 KNOWN_DEFECTS["prefill-features"] = Defect(
     "AITER varlen prefill/extend drops the logits soft cap, and ALiBi "

@@ -25,6 +25,10 @@ def _aiter_fa_runnable() -> str | None:
 
 SKIP_REASON = _aiter_fa_runnable()
 
+# ROCm-only kernels are unavailable at module import time on other platforms.
+if not current_platform.is_rocm():
+    collect_ignore_glob = ["test_*.py"]
+
 
 def pytest_collection_modifyitems(config, items):
     mark_known_defects(items)

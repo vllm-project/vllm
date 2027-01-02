@@ -95,6 +95,7 @@ def test_extend_gathers_into_the_persistent_workspace(spy):
     spy.reset()
     case.run(batch, case.query(batch.num_tokens))
     (gather,) = spy.kwargs_of(GATHER)
+    assert case.builder.extend_workspace is not None
     assert gather["key"].data_ptr() == case.builder.extend_workspace[0].data_ptr()
     assert gather["value"].data_ptr() == case.builder.extend_workspace[1].data_ptr()
 
@@ -120,11 +121,11 @@ def test_decode_transient_allocation_matches_formula(max_seq_len, monkeypatch):
     metadata = case.build(batch)
     case.run(batch, query, metadata)  # JIT warm-up
     torch.accelerator.synchronize()
-    torch.cuda.reset_peak_memory_stats()
-    base = torch.cuda.memory_allocated()
+    torch.accelerator.reset_peak_memory_stats()
+    base = torch.accelerator.memory_allocated()
     case.run(batch, query, metadata)
     torch.accelerator.synchronize()
-    transient = torch.cuda.max_memory_allocated() - base
+    transient = torch.accelerator.max_memory_allocated() - base
     expected = _decode_workspace_bytes(
         num_seqs, QWEN3_235B.num_heads, QWEN3_235B.head_size, max_seq_len, 2
     )

@@ -27,7 +27,7 @@ from vllm.v1.attention.backends.rocm_aiter_fa import (
     AiterFlashAttentionMetadataBuilder,
 )
 from vllm.v1.attention.selector import AttentionSelectorConfig
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheLayout
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
 
 BACKEND = AiterFlashAttentionBackend
 SUPPORTED_HEAD_SIZES = [64, 128, 256]
@@ -157,8 +157,8 @@ def test_impl_rejects_non_decoder_attention():
         )
 
 
-def _spec(block_size: int = 16, head_size: int = 128) -> FullAttentionSpec:
-    return FullAttentionSpec(
+def _spec(block_size: int = 16, head_size: int = 128) -> AttentionSpec:
+    return AttentionSpec(
         block_size=block_size,
         num_kv_heads=4,
         head_size=head_size,
@@ -205,7 +205,7 @@ def test_kv_update_bypass_follows_the_shuffle_toggle(monkeypatch):
             monkeypatch.setenv("VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT", str(int(enabled)))
             rocm_aiter_ops.refresh_env_variables()
             assert rocm_aiter_ops.is_shuffle_kv_cache_enabled() == enabled
-            assert BACKEND.supports_kv_update_bypass() == (not enabled)
+            assert BACKEND.supports_kv_cache_update_bypass == (not enabled)
     finally:
         monkeypatch.undo()
         rocm_aiter_ops.refresh_env_variables()

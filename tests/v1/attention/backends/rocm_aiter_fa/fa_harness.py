@@ -41,7 +41,7 @@ from vllm.v1.attention.backends.rocm_aiter_fa import (
     AiterFlashAttentionMetadataBuilder,
 )
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheLayout,
     get_kv_quant_mode,
     is_quantized_kv_cache,
@@ -230,7 +230,7 @@ class FaCase:
                     **extra,
                 )
             spec = AiterFlashAttentionBackend.customize_spec(
-                FullAttentionSpec(
+                AttentionSpec(
                     block_size=self.block_size,
                     num_kv_heads=kv,
                     head_size=d,

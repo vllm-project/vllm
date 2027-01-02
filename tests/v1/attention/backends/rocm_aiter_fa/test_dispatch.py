@@ -13,6 +13,7 @@ Dispatch table (rocm_aiter_fa.py, AiterFlashAttentionImpl.forward):
 | D1  | decode  | q=1, packed cache, head >= 64     | paged_attention_v1             |
 | D2  | decode  | q=1, sliding window, no           | paged_attention_v1 over the    |
 |     |         | sinks/alibi                       | window-trimmed block table     |
+|     |         | gfx950 FP8 GQA-8, head 64        | gqa_verify_window with FlyDSL |
 | D3  | decode  | sliding window with alibi         | unified_attention              |
 | D4  | decode  | sinks                             | unified_attention              |
 | D5  | decode  | q>1 (spec decode), causal         | unified_attention              |
@@ -28,6 +29,7 @@ Dispatch table (rocm_aiter_fa.py, AiterFlashAttentionImpl.forward):
 | X3  | decode  | shuffle + window / sinks / q>1    | assertion                      |
 """
 
+import importlib.util
 from collections import Counter
 from dataclasses import dataclass, field, replace
 
@@ -213,8 +215,23 @@ def _run_row(row: Row, spy, monkeypatch, kv_cache_dtype: str = "auto"):
 @pytest.mark.parametrize("row", ROWS, ids=lambda r: r.id)
 @pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
 def test_dispatch_row(row, kv_cache_dtype, spy, monkeypatch):
+    from vllm.platforms.rocm import on_gfx950
+
+    expected = Counter(row.kernels)
+    # On gfx950, the GQA-8 FP8 window kernel also handles plain decode.
+    if (
+        row.shape is MUSE_SPARK_SLIDING
+        and PAGED_V1 in expected
+        and kv_cache_dtype == "fp8"
+        and on_gfx950()
+        and importlib.util.find_spec("flydsl") is not None
+    ):
+        from vllm.v1.attention.ops.flydsl_kernels import gqa_verify
+
+        spy.watch(gqa_verify, "gqa_verify_window")
+        expected["gqa_verify_window"] = expected.pop(PAGED_V1)
     case, batch, query, output = _run_row(row, spy, monkeypatch, kv_cache_dtype)
-    assert Counter(spy.names()) == Counter(row.kernels), spy.names()
+    assert Counter(spy.names()) == expected, spy.names()
     case.check(batch, query, output)
 
 
