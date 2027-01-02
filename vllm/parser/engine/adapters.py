@@ -145,6 +145,10 @@ class ParserEngineReasoningAdapter(ReasoningParser):
         with self._skip_tool_parsing():
             return self._parser_engine.finish_streaming()
 
+    def finish_reasoning_pass(self) -> DeltaMessage | None:
+        with self._skip_tool_parsing():
+            return self._parser_engine.finish_reasoning_pass()
+
     def get_streaming_fallback_content(
         self,
         text: str,
