@@ -118,6 +118,12 @@ QWEN4_EXP_SM80_CASES = [
     for num_tokens, config in plans.items()
 ]
 
+QWEN4_EXP_SM86_CASES = [
+    (n, k, num_tokens, config)
+    for (n, k), plans in qwen4_exp_gemm.QWEN4_EXP_SM86_GEMM_PLANS.items()
+    for num_tokens, config in plans.items()
+]
+
 QWEN4_EXP_SM89_CASES = [
     (n, k, num_tokens, config)
     for (n, k), plans in qwen4_exp_gemm.QWEN4_EXP_SM89_GEMM_PLANS.items()
@@ -913,10 +919,17 @@ def test_qwen4_exp_ada_plans_are_valid() -> None:
                 assert config.static_k >= 2 * k_tile
 
 
-def test_qwen4_exp_ampere_plans_are_valid() -> None:
-    plans = qwen4_exp_gemm.QWEN4_EXP_SM80_GEMM_PLANS
-
-    assert len(plans) == 11
+@pytest.mark.parametrize(
+    "plans,num_shapes",
+    [
+        (qwen4_exp_gemm.QWEN4_EXP_SM80_GEMM_PLANS, 11),
+        (qwen4_exp_gemm.QWEN4_EXP_SM86_GEMM_PLANS, 19),
+    ],
+)
+def test_qwen4_exp_ampere_plans_are_valid(
+    plans: dict[tuple[int, int], dict[int, SkinnyGemmConfig]], num_shapes: int
+) -> None:
+    assert len(plans) == num_shapes
     for (n, k), shape_plans in plans.items():
         for num_tokens, config in shape_plans.items():
             assert config.num_rows == num_tokens
@@ -938,7 +951,7 @@ def test_qwen4_exp_ampere_plans_are_valid() -> None:
         ((12, 0), qwen4_exp_gemm.QWEN4_EXP_SM120_GEMM_PLANS),
         ((8, 9), qwen4_exp_gemm.QWEN4_EXP_SM89_GEMM_PLANS),
         ((8, 0), qwen4_exp_gemm.QWEN4_EXP_SM80_GEMM_PLANS),
-        ((8, 6), {}),
+        ((8, 6), qwen4_exp_gemm.QWEN4_EXP_SM86_GEMM_PLANS),
     ],
 )
 def test_qwen4_exp_gemm_capability_routing(
@@ -1136,6 +1149,29 @@ def test_qwen4_exp_sm80_selected_shapes(
     assert selected == config
     assert qwen4_exp_gemm._runtime_ok(x, weight, config)
     output = qwen4_exp_gemm.shape_dynamic_skinny_gemm(x, weight, config)
+
+    reference = torch.nn.functional.linear(x, weight)
+    cosine = torch.nn.functional.cosine_similarity(
+        output.float().flatten(), reference.float().flatten(), dim=0
+    ).item()
+    assert cosine > 0.999
+
+
+@pytest.mark.parametrize("n,k,num_tokens,config", QWEN4_EXP_SM86_CASES)
+def test_qwen4_exp_sm86_selected_shapes(
+    n: int,
+    k: int,
+    num_tokens: int,
+    config: SkinnyGemmConfig,
+) -> None:
+    _require_capability_and_cute((8, 6))
+    torch.manual_seed(42 + num_tokens)
+    x = torch.randn(num_tokens, k, dtype=torch.bfloat16, device="cuda")
+    weight = torch.randn(n, k, dtype=torch.bfloat16, device="cuda")
+
+    selected = qwen4_exp_gemm.QWEN4_EXP_SM86_GEMM_PLANS[(n, k)][num_tokens]
+    assert selected == config
+    output = qwen4_exp_gemm._qwen4_exp_low_latency_gemm(x, weight)
 
     reference = torch.nn.functional.linear(x, weight)
     cosine = torch.nn.functional.cosine_similarity(
