@@ -39,6 +39,7 @@ class PullReqMeta:
     # destination blocks to prevent write-after-free from delayed peer writes.
     failed: bool = False
     num_external_tokens: int = 0
+    num_tokens: int | None = None
 
 
 @dataclass(slots=True)
@@ -51,6 +52,7 @@ class SendBlockMeta:
     need_send: int = 0
     sent: int = 0
     sending: int = 0
+    num_tokens: int | None = None
     # Set when the prefiller drops the transfer, so a connector whose peer
     # waits for these blocks stops waiting instead of running into its own
     # timeout.
@@ -76,6 +78,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         # Use (engine_id, dp_rank) to group reqs with same dp.
         # See comments in MooncakeBootstrapServer.
         self.reqs_to_recv: dict[EngineId, dict[ReqId, PullReqMeta]] = defaultdict(dict)
+        self.num_tokens: dict[ReqId, int] = {}
         self.reqs_to_send: dict[ReqId, tuple[TransferId, list[list[int]]]] = {}
         # P side: prompt blocks whose last prefill chunk runs this step, sent
         # once its forward completes; committed or cancelled after finish.
@@ -98,6 +101,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         kv_transfer_params: dict[str, Any],
         load_remote_cache: bool = True,
         num_external_tokens: int = 0,
+        num_tokens: int | None = None,
     ):
         transfer_id = kv_transfer_params["transfer_id"]
         if load_remote_cache:
@@ -109,6 +113,9 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
                 remote_bootstrap_addr=kv_transfer_params["remote_bootstrap_addr"],
                 transfer_id=transfer_id,
                 num_external_tokens=num_external_tokens,
+                num_tokens=num_tokens,
             )
         else:
+            if num_tokens is not None:
+                self.num_tokens[request_id] = num_tokens
             self.reqs_to_send[request_id] = (transfer_id, local_block_ids)
