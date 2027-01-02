@@ -230,6 +230,9 @@ def apply_top_k_top_p(
     return apply_top_k_top_p_pytorch(logits, k, p)
 
 
+_PYTORCH_SORT_MAX_ELEMENTS = 32 * 1024 * 1024
+
+
 def apply_top_k_top_p_pytorch(
     logits: torch.Tensor,
     k: torch.Tensor | None,
@@ -243,6 +246,18 @@ def apply_top_k_top_p_pytorch(
     The logits tensor may be updated in-place.
     """
     if p is None and k is None:
+        return logits
+
+    # Chunk large batches so sort() temporaries do not exhaust device memory.
+    if logits.numel() > _PYTORCH_SORT_MAX_ELEMENTS and logits.shape[0] > 1:
+        chunk_rows = max(1, _PYTORCH_SORT_MAX_ELEMENTS // logits.shape[-1])
+        for start in range(0, logits.shape[0], chunk_rows):
+            end = start + chunk_rows
+            apply_top_k_top_p_pytorch(
+                logits[start:end],
+                k[start:end] if k is not None and k.shape[0] > 1 else k,
+                p[start:end] if p is not None and p.shape[0] > 1 else p,
+            )
         return logits
 
     logits_sort, logits_idx = logits.sort(dim=-1, descending=False)
