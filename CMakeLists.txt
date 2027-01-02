@@ -597,6 +597,13 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     SRCS "csrc/ihc_boundary_kernels.cu"
   )
 
+  # DeepSeek-V4.1 SM12x fused shifted-mHC boundary (<= 8 KiB SMEM/CTA, no DSMEM).
+  optional_cuda_sources(dsv41_mhc_sm120
+    ARCHS ${SM120_ARCHS}
+    SRCS "csrc/dsv41_mhc_sm120_kernels.cu"
+    DEFINES VLLM_ENABLE_DSV41_MHC_SM120=1
+  )
+
   #
   # CUTLASS scaled_mm kernels: c3x (CUTLASS 3.x) for Hopper and Blackwell, c2x
   # (CUTLASS 2.x) for older archs (8.9 for FP8).
