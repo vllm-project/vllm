@@ -745,7 +745,18 @@ async def test_render_then_generate_forwards_reasoning_parser_kwargs(client, mes
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "server", [["--reasoning-parser", "deepseek_v3"]], indirect=True
+    "server",
+    [
+        [
+            "--reasoning-parser",
+            "deepseek_v3",
+            # A model that wants a key the schema forbids can otherwise emit
+            # whitespace inside the JSON until the budget runs out.
+            "--structured-outputs-config",
+            '{"backend": "xgrammar", "disable_any_whitespace": true}',
+        ]
+    ],
+    indirect=True,
 )
 async def test_render_then_generate_forwards_reasoning_ended(
     client, tokenizer, messages
