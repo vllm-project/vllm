@@ -192,8 +192,8 @@ class PoolsideV1ToolParser(ToolParser):
                 tc_detail = self.func_detail_regex.search(match)
                 if not tc_detail:
                     logger.warning(
-                        "Failed to parse tool call details (%d chars).",
-                        len(match),
+                        "Failed to parse tool call details from: %s",
+                        match,
                     )
                     continue
                 tc_name = tc_detail.group(1).strip()

@@ -266,19 +266,23 @@ def _resolve_ref_type(
     if not isinstance(ref, str):
         return {}
     if ref in seen_refs:
-        logger.warning_once("Cyclic JSON Schema $ref; treating it as untyped.")
+        logger.warning_once(
+            "Cyclic JSON Schema $ref '%s'; treating it as untyped.", ref
+        )
         return {}
     if ref_hops >= _MAX_REF_HOPS:
         logger.warning_once(
-            "JSON Schema $ref chain exceeded %d hops; treating it as untyped.",
+            "JSON Schema $ref chain exceeded %d hops at '%s'; treating it as untyped.",
             _MAX_REF_HOPS,
+            ref,
         )
         return {}
 
     target = _resolve_local_schema_ref(root_schema, ref)
     if target is None:
         logger.warning_once(
-            "Could not resolve local JSON Schema $ref; treating it as untyped."
+            "Could not resolve local JSON Schema $ref '%s'; treating it as untyped.",
+            ref,
         )
         return {}
 
@@ -350,13 +354,14 @@ def _get_arg_schema(
             return _resolve_union_ref_types(arg_schema, parameters) or arg_schema
         except Exception as exc:
             logger.warning_once(
-                "Failed to resolve the schema type for an argument (%s: %s); "
+                "Failed to resolve the schema type for argument '%s' (%s: %s); "
                 "treating it as untyped.",
+                arg_key,
                 type(exc).__name__,
                 exc,
             )
             return {}
-    logger.warning_once("Parsed tool name is not in the tools list.")
+    logger.warning_once("No tool named '%s'.", function_name)
     return {}
 
 

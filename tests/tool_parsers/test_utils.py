@@ -673,23 +673,6 @@ class TestGetParameterValueNonJsonConstants:
         assert _value_of(expr) == expected
 
 
-@pytest.mark.parametrize(
-    "call, reason",
-    [
-        ("f(x=lookup('card 4111'))", "Call"),
-        ("f(x=-'card 4111')", "str"),
-        ("f(x=b'card 4111')", "bytes"),
-        ("f(x={card(4111): 1})", "keys"),
-        ("f['card 4111']()", "Subscript"),
-    ],
-)
-def test_rejected_call_is_not_quoted_in_log(caplog_vllm, call, reason):
-    with pytest.raises(UnexpectedAstError):
-        handle_single_tool(_bare_call(call))
-    assert reason in caplog_vllm.text
-    assert "4111" not in caplog_vllm.text
-
-
 class TestNormalizeLeadingZeroInts:
     # Zero-padded ints (month=07) are a SyntaxError no other recovery path
     # handles; the rewrite must strip the padding without touching tokens

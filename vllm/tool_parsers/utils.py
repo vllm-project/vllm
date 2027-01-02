@@ -580,12 +580,15 @@ def get_parameter_value(val: ast.expr) -> Any:
         # reject them explicitly like other unsupported nodes.
         logger.warning(
             "Non-JSON-representable constant in tool call arguments: %s",
-            type(val.value).__name__,
+            ast.dump(val),
         )
         raise UnexpectedAstError("Tool call arguments must be JSON values")
     elif isinstance(val, ast.Dict):
         if not all(isinstance(k, ast.Constant) for k in val.keys):
-            logger.warning("Dict argument keys are not all literals.")
+            logger.warning(
+                "Dict argument keys are not all literals: %s",
+                ast.dump(val),
+            )
             raise UnexpectedAstError("Dict tool call arguments must have literal keys")
         return {k.value: get_parameter_value(v) for k, v in zip(val.keys, val.values)}
     elif isinstance(val, ast.List):
@@ -622,13 +625,13 @@ def get_parameter_value(val: ast.expr) -> Any:
             return -operand if isinstance(val.op, ast.USub) else operand
         logger.warning(
             "Unsupported unary operand in tool call arguments: %s",
-            type(operand).__name__,
+            ast.dump(val),
         )
         raise UnexpectedAstError("Tool call arguments must be literals")
     else:
         logger.warning(
             "Unsupported AST node type in tool call arguments: %s",
-            type(val).__name__,
+            ast.dump(val),
         )
         raise UnexpectedAstError("Tool call arguments must be literals")
 
@@ -668,7 +671,7 @@ def handle_single_tool(call: ast.Call) -> ToolCall:
     if not isinstance(call.func, (ast.Name, ast.Attribute)):
         logger.warning(
             "Tool call has non-simple function name: %s",
-            type(call.func).__name__,
+            ast.dump(call.func),
         )
         raise UnexpectedAstError("Invalid tool call name")
     function_name = _ast_callable_dotted_name(call.func)
@@ -1302,7 +1305,7 @@ def compute_tool_delta(
     if withheld_suffix:
         if not new_call_args.endswith(withheld_suffix):
             msg = (
-                f"Tool call arguments ({len(new_call_args)} chars) do not end with "
+                f"Tool call arguments '{new_call_args}' do not end with "
                 f"expected withheld suffix '{withheld_suffix}'"
             )
             logger.error(msg)

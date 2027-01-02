@@ -361,8 +361,9 @@ class MuseToolParser(ToolParser):
             logger.debug("Muse: mapped emitted tool name %r to %r.", emitted, head)
             return head
         logger.warning(
-            "Muse: emitted tool name does not match any registered tool; "
-            "passing through unchanged."
+            "Muse: emitted tool name %r does not match any registered tool; "
+            "passing through unchanged.",
+            emitted,
         )
         return emitted
 
