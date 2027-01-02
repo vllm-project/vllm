@@ -266,6 +266,7 @@ class CPUOffloadingSpec(OffloadingSpec):
         world_size = config.parallel.world_size
         self.num_chunks = 0
         self.kv_bytes_per_chunk = 0
+        self.kv_payload_bytes_per_chunk = 0
         self.cpu_page_size_per_worker = 0
         mixed_layout = not config.replicated_layout and any(
             g.replicated_layout for g in config.groups
@@ -285,6 +286,7 @@ class CPUOffloadingSpec(OffloadingSpec):
             if self.replicated_layout and not config.replicated_layout:
                 kv_bytes_per_block = max(g.kv_bytes_per_block for g in config.groups)
             kv_bytes_per_chunk = kv_bytes_per_block * self.blocks_per_chunk
+            self.kv_payload_bytes_per_chunk = kv_bytes_per_chunk
 
             # calculate cpu_page_size_per_worker
             self.cpu_page_size_per_worker = kv_bytes_per_chunk // num_copies

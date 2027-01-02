@@ -706,6 +706,8 @@ The exception is the non-cryptographic `xxhash` and `xxhash_cbor` values of `--p
 PYTHONHASHSEED=<shared-value> vllm serve ...
 ```
 
+Hosts with different base page sizes can share the `root_dir` of an `fs` tier: files hold the KV payload padded to a multiple of 4 KiB, whatever the page size of the host.
+
 ### Object Store
 
 Set `type: "obj"` to use the object-storage tier. The `client` field selects the storage client: `nixl-obj` (the default) for S3-compatible storage, `nixl-azure-blob` for Azure Blob Storage, or `nixl-infinia` for Infinia storage.
