@@ -43,7 +43,7 @@ from vllm.tool_parsers.utils import (
 _FUNCTION_START = "<function"
 _FUNCTION_END = "</function>"
 _FUNCTION_NAME = re.compile(r"""<function\s*name=['"]([^'"]+)['"][^<>]*>""")
-_PARAM = re.compile(r"""<param(?:\s*name=['"]([^'"]+)['"]|(?=\s|>))[^<>]*>""")
+_PARAM = re.compile(r"""<param(?:\s*name=(?|"([^"<]+)"|'([^'<]+)')|(?=\s|>))[^<>]*>""")
 _PARAM_END = "</param>"
 _CDATA_START = "<![CDATA["
 _CDATA_END = "]]>"
