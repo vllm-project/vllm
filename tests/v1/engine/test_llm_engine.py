@@ -345,6 +345,29 @@ def test_engine_metrics(vllm_runner, example_prompts):
         assert len(num_accepted_tokens_per_pos[0].values) == 5
 
 
+def test_remote_prefill_kv_computed_metric(vllm_runner):
+    """A P/D decode request reports the prefill worker's cache hits to the
+    client, while the metric counts the prompt tokens this engine computed."""
+    prompt = TokensPrompt(prompt_token_ids=list(range(11, 19)))
+    kv_transfer_params = {"do_remote_prefill": True, "remote_prefill_cached_tokens": 5}
+    params = SamplingParams(
+        max_tokens=1, extra_args={"kv_transfer_params": kv_transfer_params}
+    )
+    with vllm_runner(
+        "vllm/tiny-random-LlamaForCausalLM",
+        max_model_len=128,
+        enforce_eager=True,
+        kv_cache_memory_bytes=64 * 1024**2,
+        disable_log_stats=False,
+    ) as vllm_model:
+        [output] = vllm_model.llm.generate(prompt, params)
+        metrics = {m.name: m for m in vllm_model.llm.get_metrics()}
+
+    assert output.num_cached_tokens == 5
+    # No KV connector is configured, so the whole prompt is computed locally.
+    assert metrics["vllm:request_prefill_kv_computed_tokens"].sum == 8
+
+
 @pytest.mark.parametrize("model", ["meta-llama/Llama-3.2-1B-Instruct"])
 def test_skip_tokenizer_initialization(model: str):
     # This test checks if the flag skip_tokenizer_init skips the initialization
