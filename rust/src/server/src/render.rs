@@ -245,7 +245,7 @@ async fn build_state(config: &RenderConfig, registry: &ModelRegistry) -> Result<
     // Only multimodal preprocessing reads the dtype.
     let dtype =
         (config.dtype).unwrap_or_else(|| auto_model_dtype(loaded.text_backend.config_dtype()));
-    if loaded.chat_backend.multimodal_model_info().is_some() {
+    if loaded.chat_backend.mm_support().is_some() {
         info!(dtype = dtype.as_str(), "multimodal preprocessing enabled");
     }
     let max_model_len = config.max_model_len.unwrap_or(u32::MAX);

@@ -2,14 +2,14 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use llm_multimodal::registry::{ModelRegistryError, RegistryResult};
 use llm_multimodal::{
     EncoderInputFormat, ModelMetadata, ModelProcessorSpec, ModelRegistry, TokenId,
 };
 
-use super::MmModality;
+use super::{MmBackend, MmModality};
 
 /// Checkpoint lookups the model specs make, as `llm-multimodal` makes them
 /// for its own specs.
@@ -77,6 +77,9 @@ impl MultimodalOverrides {
 /// `llm-multimodal` registry, model type aliases, and per-model overrides.
 #[derive(Clone, Default)]
 pub struct MultimodalRegistry {
+    /// Asked for a model's processor before `llm-multimodal`, in registration
+    /// order.
+    pub(super) backends: Vec<Arc<dyn MmBackend>>,
     /// Consulted before the `llm-multimodal` registry, first match in
     /// registration order.
     specs: Vec<&'static dyn ModelProcessorSpec>,
@@ -90,6 +93,13 @@ pub struct MultimodalRegistry {
 }
 
 impl MultimodalRegistry {
+    /// Add a backend, asked after those registered earlier and before
+    /// `llm-multimodal`. The rest of this registry configures `llm-multimodal`.
+    pub fn register_backend(&mut self, backend: Arc<dyn MmBackend>) -> &mut Self {
+        self.backends.push(backend);
+        self
+    }
+
     /// Add a spec, consulted after every spec registered earlier and before
     /// the `llm-multimodal` registry. A spec built at runtime is leaked once at
     /// startup with `Box::leak`.
@@ -116,8 +126,9 @@ impl MultimodalRegistry {
     /// by the image's size alone: its replacements read nothing of a
     /// preprocessed batch but `feature_token_counts` and `item_sizes`, and its
     /// processor's token count does not depend on the request's token budget.
-    /// A frontend that leaves preprocessing to a remote worker serves the
-    /// images of only these specs.
+    /// A frontend that leaves preprocessing to a remote worker reads only the
+    /// headers of these specs' images, and preprocesses the images of the others
+    /// itself to expand them.
     pub fn expand_images_by_size(&mut self, spec_name: &'static str) -> &mut Self {
         self.image_expansion_by_size.insert(spec_name);
         self
