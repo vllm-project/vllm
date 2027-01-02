@@ -227,6 +227,36 @@ class TestCoerceToSchemaType:
         def test_unknown_type_returns_string(self):
             assert coerce_to_schema_type("hello", "unknown_type") == "hello"
 
+        def test_untyped_schema_null_becomes_json_null(self):
+            # Matches the Rust frontend: the literal text "null" for a
+            # parameter the schema does not constrain converts to JSON null.
+            assert coerce_to_schema_type("null", extract_types_from_schema({})) is None
+            assert (
+                coerce_to_schema_type("null", extract_types_from_schema(None)) is None
+            )
+            assert (
+                coerce_to_schema_type(
+                    "null", extract_types_from_schema({"description": "anything"})
+                )
+                is None
+            )
+
+        def test_untyped_schema_keeps_other_values_as_strings(self):
+            assert coerce_to_schema_type("42", extract_types_from_schema({})) == "42"
+            assert coerce_to_schema_type("hello", extract_types_from_schema({})) == (
+                "hello"
+            )
+
+        def test_string_typed_schema_keeps_null_literal_as_text(self):
+            types = extract_types_from_schema({"type": "string"})
+            assert coerce_to_schema_type("null", types) == "null"
+
+        def test_string_schema_with_constraints_keeps_null_literal_as_text(self):
+            types = extract_types_from_schema(
+                {"type": "string", "allOf": [{"minLength": 1}]}
+            )
+            assert coerce_to_schema_type("null", types) == "null"
+
         def test_json_fallback_for_unknown_type(self):
             assert coerce_to_schema_type('{"a": 1}', "unknown_type") == {"a": 1}
 
@@ -263,6 +293,38 @@ class TestExtractTypesFromSchema:
         schema = {"allOf": [{"type": "object"}]}
         assert extract_types_from_schema(schema) == ["object"]
 
+    def test_constraint_only_allof_choice_contributes_nothing(self):
+        # A length bound does not make a typed schema nullable.
+        schema = {"type": "string", "allOf": [{"minLength": 1}]}
+        assert extract_types_from_schema(schema) == ["string"]
+
+    def test_const_choice_infers_its_value_type(self):
+        # Like the equivalent {"enum": ["true"]}: a string const keeps the
+        # text "true" a string instead of letting it coerce to boolean.
+        schema = {"anyOf": [{"type": "integer"}, {"const": "true"}]}
+        result = set(extract_types_from_schema(schema))
+        assert result == {"integer", "string"}
+
+    def test_const_true_infers_boolean(self):
+        assert extract_types_from_schema({"const": True}) == ["boolean"]
+
+    def test_const_string_keeps_literal_as_text(self):
+        types = extract_types_from_schema(
+            {"anyOf": [{"type": "integer"}, {"const": "true"}]}
+        )
+        assert coerce_to_schema_type("true", types) == "true"
+
+    def test_explicit_null_in_allof_still_nullable(self):
+        schema = {"allOf": [{"type": "null"}, {"type": "string"}]}
+        result = set(extract_types_from_schema(schema))
+        assert result == {"null", "string"}
+
+    def test_constraint_only_schema_still_defaults_to_nullable(self):
+        assert extract_types_from_schema({"allOf": [{"minLength": 1}]}) == [
+            "string",
+            "null",
+        ]
+
     def test_enum_infers_types(self):
         schema = {"enum": [1, "a", None]}
         result = set(extract_types_from_schema(schema))
@@ -282,13 +344,13 @@ class TestExtractTypesFromSchema:
         assert result == {"array", "object"}
 
     def test_none_schema_defaults_to_string(self):
-        assert extract_types_from_schema(None) == ["string"]
+        assert extract_types_from_schema(None) == ["string", "null"]
 
     def test_non_dict_schema_defaults_to_string(self):
-        assert extract_types_from_schema("string") == ["string"]
+        assert extract_types_from_schema("string") == ["string", "null"]
 
     def test_empty_dict_defaults_to_string(self):
-        assert extract_types_from_schema({}) == ["string"]
+        assert extract_types_from_schema({}) == ["string", "null"]
 
     def test_nested_anyof(self):
         schema = {
