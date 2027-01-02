@@ -7,17 +7,20 @@ from typing import Any
 
 from huggingface_hub import ResolvedRevision
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     BlockIds,
     EngineId,
     SerializedLayerMetaTensors,
+    get_batch_invariant_kv_identity,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
 )
 from vllm.logger import init_logger
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 logger = init_logger(__name__)
 
@@ -183,6 +186,8 @@ def get_nixl_compatibility_factors(
     vllm_config: VllmConfig,
     attn_backend_name: str,
     transfer_mode: str = "pull",
+    *,
+    kv_cache_config: KVCacheConfig | None = None,
 ) -> dict[str, Any]:
     """Return the factors hashed by `compute_nixl_compatibility_hash`.
 
@@ -195,6 +200,7 @@ def get_nixl_compatibility_factors(
     - Model architecture (dtype, KV heads, layers)
     - KV cache format (dtype, sliding window)
     - Attention backend
+    - Batch-invariant mode and device architecture, when enabled
     - EAGLE/MTP configuration that affects transferred state
     - Transfer mode (push vs pull)
     - Push mode: the Mamba checkpoint backoff, when enabled
@@ -242,6 +248,12 @@ def get_nixl_compatibility_factors(
     }
     if per_layer := cache_config.resolved_kv_cache_dtype_per_layer:
         factors["cache_dtype_per_layer"] = per_layer
+    if envs.VLLM_BATCH_INVARIANT:
+        factors["batch_invariant"] = True
+        backends, device = get_batch_invariant_kv_identity(kv_cache_config)
+        factors["device_identity"] = device
+        if backends:
+            factors["attn_backend_name"] = ",".join(backends)
     # Push mode registers the decoder's blocks at the cut it mirrors before the
     # prefiller computes, so both must agree on the Mamba checkpoint backoff
     # (pull mode follows the prefiller's count). Off, the hash is unchanged.
@@ -259,6 +271,8 @@ def compute_nixl_compatibility_hash(
     vllm_config: VllmConfig,
     attn_backend_name: str,
     transfer_mode: str = "pull",
+    *,
+    kv_cache_config: KVCacheConfig | None = None,
 ) -> str:
     """Compute compatibility hash for NIXL KV transfer.
 
@@ -271,7 +285,10 @@ def compute_nixl_compatibility_hash(
     from vllm.config.utils import hash_factors
 
     factors = get_nixl_compatibility_factors(
-        vllm_config, attn_backend_name, transfer_mode=transfer_mode
+        vllm_config,
+        attn_backend_name,
+        transfer_mode=transfer_mode,
+        kv_cache_config=kv_cache_config,
     )
     compat_hash = hash_factors(factors)
     logger.debug("NIXL compatibility hash: %s, factors: %s", compat_hash, factors)

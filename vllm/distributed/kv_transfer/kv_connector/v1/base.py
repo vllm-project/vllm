@@ -246,6 +246,13 @@ class KVConnectorBase_V1(ABC):
         return True
 
     @classmethod
+    def supports_batch_invariant_compat_check(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> bool:
+        """Whether the connector verifies batch-invariant compatibility."""
+        return False
+
+    @classmethod
     def kv_cache_access(cls, kv_transfer_config: "KVTransferConfig") -> KVCacheAccess:
         """How the connector's workers reach the device KV cache, as
         `KVCacheAccess` flags, which decide how the extensible KV cache

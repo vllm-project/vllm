@@ -13,6 +13,9 @@ import numpy as np
 import pytest
 import torch
 
+import vllm.envs as envs
+from tests.config_utils import create_test_vllm_config
+from tests.v1.core.utils import full_layer, plan_kv_cache
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     MockOffloadingSpec,
     make_kv_cache_group,
@@ -25,6 +28,7 @@ from tests.v1.kv_connector.unit.utils import (
     make_stage_configs,
 )
 from vllm.config import (
+    AttentionConfig,
     AuxOutputConfig,
     KVTransferConfig,
     ParallelConfig,
@@ -46,8 +50,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
 from vllm.platforms import current_platform
+from vllm.platforms.interface import DeviceCapability
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backend import MultipleOf
+from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
+from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
 from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_config_from_groups,
     kv_cache_groups_tp_replicas,
@@ -89,7 +98,7 @@ from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
 from vllm.v1.kv_offload.fs.worker import FSOffloadingWorker
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
-from vllm.v1.worker.utils import allocate_kv_cache
+from vllm.v1.worker.utils import allocate_kv_cache, customize_layer_config
 
 
 def _make_vllm_config(
@@ -2599,3 +2608,106 @@ def test_build_offloading_config_resolves_canonical_format(layout, expected):
         build_offloading_config(direct_cfg, as_single_stage(kv_cfg)).canonical_format
         is None
     )
+
+
+def test_batch_invariant_offloading_config_matches_scheduler_and_worker(
+    monkeypatch, tmp_path
+):
+    config = create_test_vllm_config(
+        parallel_config=ParallelConfig(
+            pipeline_parallel_size=2, distributed_executor_backend="mp"
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="OffloadingConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "spec_name": "FSOffloadingSpec",
+                "root_dir": str(tmp_path),
+            },
+        ),
+    )
+    config.cache_config.kv_cache_layout = "LBNHC"
+    main = _full_attention_spec(block_size=config.cache_config.block_size)
+    indexer = replace(main, cache_role=SparseCacheRole.INDEXER)
+
+    def plan(first, second):
+        # Each worker sees only one of the two backends that identify the cache.
+        stages = [
+            {
+                "layer.0": customize_layer_config(first, full_layer(main), "layer.0"),
+                "indexer": customize_layer_config(
+                    DeepseekV32IndexerBackend, full_layer(indexer), "indexer"
+                ),
+            },
+            {"layer.1": customize_layer_config(second, full_layer(main), "layer.1")},
+        ]
+        return plan_kv_cache(config, stages, [1 << 30] * 2)
+
+    monkeypatch.setitem(vars(envs), "VLLM_BATCH_INVARIANT", False)
+    legacy, _ = plan(TritonAttentionBackend, FlashAttentionBackend)
+    disabled = build_offloading_config(config, legacy)
+    assert disabled.batch_invariance is None
+
+    monkeypatch.setitem(vars(envs), "VLLM_BATCH_INVARIANT", True)
+    with (
+        patch.object(current_platform, "is_rocm", return_value=False),
+        patch.object(
+            current_platform,
+            "get_device_capability",
+            return_value=DeviceCapability(9, 0),
+        ),
+    ):
+        scheduler_kv, workers = plan(TritonAttentionBackend, FlashAttentionBackend)
+        swapped, _ = plan(FlashAttentionBackend, TritonAttentionBackend)
+    scheduler = build_offloading_config(config, scheduler_kv)
+    assert scheduler.batch_invariance is not None
+    path = FSOffloadingSpec(scheduler).file_mapper.base_path
+    assert path != FSOffloadingSpec(disabled).file_mapper.base_path
+
+    assert (
+        scheduler.batch_invariance.device_identity
+        == f"{current_platform.device_name}:9.0"
+    )
+    other = build_offloading_config(config, swapped)
+    assert FSOffloadingSpec(other).file_mapper.base_path != path
+    assert scheduler.batch_invariance.attn_backends == (
+        "layer.0=TRITON_ATTN",
+        "layer.1=FLASH_ATTN",
+    )
+
+    assert len(workers) == 2
+    for rank, worker_kv in enumerate(workers):
+        config.parallel_config.rank = rank
+        worker = build_offloading_config(config, worker_kv)
+        assert worker.batch_invariance == scheduler.batch_invariance
+        assert FSOffloadingSpec(worker).file_mapper.base_path == path
+
+
+def test_batch_invariant_offloading_config_falls_back_to_explicit_backend(monkeypatch):
+    config = create_test_vllm_config(
+        attention_config=AttentionConfig(backend=AttentionBackendEnum.TRITON_ATTN),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="OffloadingConnector", kv_role="kv_both"
+        ),
+    )
+    config.cache_config.kv_cache_layout = "LBNHC"
+    spec = _full_attention_spec(block_size=config.cache_config.block_size)
+    monkeypatch.setitem(vars(envs), "VLLM_BATCH_INVARIANT", True)
+    scheduler, _ = plan_kv_cache(config, [{"layer": full_layer(spec)}], [1 << 30])
+    result = build_offloading_config(config, scheduler)
+    assert result.batch_invariance is not None
+    assert result.batch_invariance.attn_backends == ("TRITON_ATTN",)
+
+
+def test_customize_layer_config_stamps_backend_without_changing_identity(monkeypatch):
+    layer = full_layer(_full_attention_spec())
+    monkeypatch.setitem(vars(envs), "VLLM_BATCH_INVARIANT", False)
+    default = customize_layer_config(TritonAttentionBackend, layer, "layer")
+    monkeypatch.setitem(vars(envs), "VLLM_BATCH_INVARIANT", True)
+    customized = customize_layer_config(TritonAttentionBackend, layer, "layer")
+    assert customized == default
+    assert hash(customized) == hash(default)
+    group = KVCacheGroup.from_layers({"layer": customized})
+    assert not KVCacheGroup.from_layers({"layer": default}).attn_backends
+    assert group.attn_backends["layer"].name == "TRITON_ATTN"
+    assert not group.for_layers(set()).attn_backends

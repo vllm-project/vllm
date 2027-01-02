@@ -11,6 +11,7 @@ from vllm.v1.kv_offload.base import (
     get_offload_block_hash,
     get_offload_group_idx,
 )
+from vllm.v1.kv_offload.config import OffloadingBatchInvarianceConfig
 
 _BASE_PATH_HASH_LEN = 12
 _CONFIG_FILENAME = "config.json"
@@ -37,6 +38,7 @@ class FileMapper:
         replicated_layout: bool = False,
         canonical_format: str | None = None,
         kv_cache_layout: str | None = None,
+        batch_invariance: OffloadingBatchInvarianceConfig | None = None,
     ):
         """Initialize the file mapper. Each worker constructs its own, but
         `config.json` is shared across workers since rank lives outside the hash.
@@ -67,6 +69,11 @@ class FileMapper:
         # unchanged (False is the historical default and must not appear).
         if replicated_layout:
             self.fields["replicated_layout"] = True
+        if batch_invariance is not None:
+            self.fields["batch_invariant"] = True
+            if batch_invariance.attn_backends:
+                self.fields["attn_backends"] = list(batch_invariance.attn_backends)
+            self.fields["device_identity"] = batch_invariance.device_identity
         # The canonical byte format is not interchangeable with the direct
         # layout (or with other canonical format versions/families), so its
         # identity participates in the storage namespace.
@@ -135,6 +142,7 @@ class FileMapper:
             replicated_layout=(parallel_agnostic and config.replicated_layout),
             canonical_format=canonical_format,
             kv_cache_layout=config.kv_cache_layout,
+            batch_invariance=config.batch_invariance,
         )
 
     def get_file_name(self, key: OffloadKey) -> str:

@@ -83,6 +83,14 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
     _cache_hit_source = CacheHitSource.P2P
 
     @classmethod
+    def supports_batch_invariant_compat_check(
+        cls, kv_transfer_config: KVTransferConfig
+    ) -> bool:
+        return bool(
+            kv_transfer_config.get_from_extra_config("enforce_handshake_compat", True)
+        )
+
+    @classmethod
     def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
         # With a CPU kv_buffer_device, NIXL registers host staging buffers.
         if kv_transfer_config.kv_buffer_device == "cpu":

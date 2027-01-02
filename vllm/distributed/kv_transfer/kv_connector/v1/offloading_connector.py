@@ -309,6 +309,14 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         return self.connector_scheduler.take_events()
 
     @classmethod
+    def supports_batch_invariant_compat_check(
+        cls, kv_transfer_config: KVTransferConfig
+    ) -> bool:
+        extra_config = kv_transfer_config.kv_connector_extra_config
+        spec_cls = OffloadingSpecFactory.get_spec_cls(extra_config)
+        return spec_cls.supports_batch_invariant_compat_check(extra_config)
+
+    @classmethod
     def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
         extra_config = kv_transfer_config.kv_connector_extra_config
         spec_cls = OffloadingSpecFactory.get_spec_cls(extra_config)

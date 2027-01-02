@@ -1331,6 +1331,7 @@ def _num_fs_tier_files(root_dir) -> int:
 def test_fs_tier_reloads_lhbnc_after_restart(vllm_runner, monkeypatch, tmp_path):
     """A fresh engine must restore every head of each LHBNC block from disk."""
     monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "LHBNC")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
     block_size = 16
     blocks_per_chunk = 4
     num_chunks = 4
@@ -1378,6 +1379,12 @@ def test_fs_tier_reloads_lhbnc_after_restart(vllm_runner, monkeypatch, tmp_path)
         assert read_bytes > 0
         assert _offload_bytes(reader.llm, "vllm:kv_offload_load_bytes") == read_bytes
         assert restored.outputs[0].token_ids == gpu.outputs[0].token_ids
+
+    # The same files must be invisible to a batch-invariant reader.
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    with runner() as invariant_reader:
+        [cold] = invariant_reader.llm.generate(prompt, params, use_tqdm=False)
+        assert cold.num_cached_tokens == 0
 
 
 def test_tiering_cache_reset_resumes_promotions_on_idle_engine(

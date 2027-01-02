@@ -316,6 +316,9 @@ class SecondaryTierManager(ABC):
     # ``medium`` unless a subclass sets it; ``None`` medium means unknown.
     cache_hit_source: ClassVar[CacheHitSource] = CacheHitSource.EXTERNAL_UNSPECIFIED
 
+    # Opt in when lookups are isolated by the batch-invariant run configuration.
+    supports_batch_invariant_compat_check: ClassVar[bool] = False
+
     # Opt-in tiers must defer primary-memory access until workers finish pinning.
     allows_deferred_primary: ClassVar[bool] = False
 

@@ -36,6 +36,26 @@ def xpu_is_initialized() -> bool:
     return torch.xpu.is_initialized()
 
 
+def get_device_identity() -> str:
+    """Platform and architecture of the active worker device."""
+    from vllm.platforms import current_platform
+
+    device_id = 0
+    if torch.cuda.is_initialized() or xpu_is_initialized():
+        device_id = torch.accelerator.current_device_index()
+        if current_platform.is_rocm():
+            # ROCm's cached capability may describe a different visible device.
+            props = torch.cuda.get_device_properties(device_id)
+            return f"rocm:{props.gcnArchName.split(':')[0]}"
+    cap = current_platform.get_device_capability(device_id)
+    arch = (
+        cap.as_version_str()
+        if cap is not None
+        else current_platform.get_device_name(device_id)
+    )
+    return f"{current_platform.device_name}:{arch}"
+
+
 def cuda_get_device_properties(
     device, names: Sequence[str], init_cuda=False
 ) -> tuple[Any, ...]:

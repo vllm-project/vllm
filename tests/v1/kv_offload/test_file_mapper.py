@@ -3,15 +3,17 @@
 """Unit tests for FileMapper."""
 
 import ast
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
-from tests.v1.kv_offload.conftest import TEST_HASH_ALGO
+from tests.v1.kv_offload.conftest import TEST_HASH_ALGO, make_offloading_config
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.kv_offload.base import OffloadingSpec, make_offload_key
 from vllm.v1.kv_offload.config import (
+    OffloadingBatchInvarianceConfig,
     OffloadingCacheConfig,
     OffloadingConfig,
     OffloadingGroupConfig,
@@ -19,6 +21,7 @@ from vllm.v1.kv_offload.config import (
     OffloadingParallelConfig,
 )
 from vllm.v1.kv_offload.file_mapper import FileMapper
+from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
 
 # ---------------------------------------------------------------------------
 # Helper
@@ -104,6 +107,30 @@ def test_get_file_name_full_structure():
         "/tmp/cache/test-model_a469a92f9c3a_r3/000/10_g2/0001020304050607.bin"
     )
     assert path == expected_path
+
+
+def test_batch_invariant_namespace_separates_backend_and_device(tmp_path):
+    config = make_offloading_config(
+        spec_name="FSOffloadingSpec",
+        cpu_bytes_to_use=None,
+        extra_config={"root_dir": str(tmp_path)},
+    )
+    legacy = FSOffloadingSpec(config).file_mapper
+
+    def mapper(backend, device):
+        identity = OffloadingBatchInvarianceConfig((backend,), device)
+        return FSOffloadingSpec(replace(config, batch_invariance=identity)).file_mapper
+
+    flash = mapper("FLASH_ATTN", "cuda:8.0")
+    assert flash.get_run_config() == {
+        **legacy.get_run_config(),
+        "batch_invariant": True,
+        "attn_backends": ["FLASH_ATTN"],
+        "device_identity": "cuda:8.0",
+    }
+    assert flash.base_path != legacy.base_path
+    assert flash.base_path != mapper("TRITON_ATTN", "cuda:8.0").base_path
+    assert flash.base_path != mapper("FLASH_ATTN", "cuda:9.0").base_path
 
 
 def test_get_run_config_fields():

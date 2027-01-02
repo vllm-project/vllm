@@ -604,6 +604,16 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
 
     @classmethod
     @override
+    def supports_batch_invariant_compat_check(
+        cls, extra_config: Mapping[str, Any]
+    ) -> bool:
+        return all(
+            tier_cls.supports_batch_invariant_compat_check
+            for _, tier_cls in cls._get_secondary_tiers(extra_config)
+        )
+
+    @classmethod
+    @override
     def config_info_keys(cls, extra_config: dict[str, Any]) -> tuple[str, ...]:
         """Return TIER_LABEL and the label names of all tiers, with no repeat."""
         # dict.fromkeys() keeps one copy of a name that two tier types share.

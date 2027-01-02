@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+import vllm.envs as envs
 from tests.v1.kv_connector.umbp_test_utils import _hybrid_kv_cache_config
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from tests.v1.kv_connector.unit.utils import (
@@ -3049,6 +3050,94 @@ def test_multi_connector_children_use_configured_lookahead_hashes(
                 leaf._vllm_config.num_hash_lookahead_tokens == expected
                 for leaf in child.sub_connectors
             )
+
+
+@pytest.mark.parametrize(
+    "connector,extra_config,supported",
+    [
+        ("NixlConnector", {}, True),
+        ("NixlConnector", {"enforce_handshake_compat": False}, False),
+        ("SimpleCPUOffloadConnector", {}, True),
+        ("SimpleCPUOffloadConnector", {"kv_offload_backend": "disk"}, False),
+        ("OffloadingConnector", {}, True),
+        ("OffloadingConnector", {"spec_name": "FSOffloadingSpec"}, True),
+    ],
+)
+def test_batch_invariant_compat_check(connector, extra_config, supported):
+    config = KVTransferConfig(
+        kv_connector=connector,
+        kv_role="kv_consumer",
+        kv_connector_extra_config=extra_config,
+    )
+    cls = KVConnectorFactory.get_connector_class(config)
+    assert cls.supports_batch_invariant_compat_check(config) is supported
+
+
+@pytest.mark.parametrize(
+    "tiers,supported",
+    [(["fs", "obj", "p2p"], True), (["fs", "example"], False)],
+)
+def test_batch_invariant_compat_check_requires_all_tiers(tiers, supported):
+    config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "spec_name": "TieringOffloadingSpec",
+            "secondary_tiers": [{"type": tier} for tier in tiers],
+        },
+    )
+    assert (
+        OffloadingConnector.supports_batch_invariant_compat_check(config) is supported
+    )
+
+
+@pytest.mark.parametrize(
+    "children,supported",
+    [
+        (["NixlConnector", "OffloadingConnector"], True),
+        (["NixlConnector", "ExampleConnector"], False),
+        ([], False),
+    ],
+)
+def test_multi_connector_batch_invariant_compat_check(children, supported):
+    config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_consumer",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": name, "kv_role": "kv_consumer"} for name in children
+            ]
+        },
+    )
+    assert MultiConnector.supports_batch_invariant_compat_check(config) is supported
+
+
+@pytest.mark.parametrize(
+    "connector,role,enabled,warn",
+    [
+        ("ExampleConnector", KVConnectorRole.SCHEDULER, False, False),
+        ("ExampleConnector", KVConnectorRole.WORKER, True, False),
+        ("NixlConnector", KVConnectorRole.SCHEDULER, True, False),
+        ("ExampleConnector", KVConnectorRole.SCHEDULER, True, True),
+    ],
+)
+def test_factory_batch_invariant_warning(
+    monkeypatch, caplog_vllm, disable_log_dedup, connector, role, enabled, warn
+):
+    config = create_vllm_config(
+        kv_connector=connector,
+        kv_role="kv_consumer",
+        disable_hybrid_kv_cache_manager=True,
+    )
+    monkeypatch.setitem(vars(envs), "VLLM_BATCH_INVARIANT", enabled)
+    instance = KVConnectorFactory.create_connector(
+        config, role, make_kv_cache_config(block_size=16)
+    )
+    try:
+        message = "does not verify VLLM_BATCH_INVARIANT compatibility"
+        assert (message in caplog_vllm.text) is warn
+    finally:
+        instance.shutdown()
 
 
 def test_multi_connector_worker_metadata(mc):

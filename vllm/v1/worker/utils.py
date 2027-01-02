@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import torch
 
+import vllm.envs as envs
 from vllm.config import CacheConfig
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
@@ -20,6 +21,7 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import MemorySnapshot, format_gib
+from vllm.utils.platform_utils import get_device_identity
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -29,6 +31,7 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.kv_cache_interface import (
+    AttentionBackendInfo,
     AttentionSpec,
     KVCacheConfig,
     KVCacheGroup,
@@ -510,6 +513,11 @@ def customize_layer_config(
     return replace(
         layer_config,
         spec=customize_attention_spec(backend, layer_config.spec, layer_name),
+        attn_backend=(
+            AttentionBackendInfo(backend.get_name(), get_device_identity())
+            if envs.VLLM_BATCH_INVARIANT
+            else None
+        ),
     )
 
 

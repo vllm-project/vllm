@@ -305,6 +305,21 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 return False
         return True
 
+    @classmethod
+    def supports_batch_invariant_compat_check(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> bool:
+        children = [
+            cls._build_child_config(kv_transfer_config, c)
+            for c in kv_transfer_config.kv_connector_extra_config.get("connectors", [])
+        ]
+        return bool(children) and all(
+            KVConnectorFactory.get_connector_class(
+                c
+            ).supports_batch_invariant_compat_check(c)
+            for c in children
+        )
+
     @staticmethod
     def _build_child_config(
         parent: "KVTransferConfig", child: dict[str, Any]
