@@ -5,6 +5,7 @@ import pytest
 from PIL import Image
 
 from vllm import SamplingParams
+from vllm.transformers_utils.configs.deepseek_vl2 import DeepseekVLV2Config
 
 from ....conftest import VllmRunner
 
@@ -12,11 +13,14 @@ from ....conftest import VllmRunner
 @pytest.mark.core_model
 @pytest.mark.parametrize("image_counts", [(1, 3), (3, 1)])
 def test_deepseek_vl2_encoder_cache_cropping(
-    vllm_runner: type[VllmRunner], image_counts: tuple[int, int]
+    vllm_runner: type[VllmRunner], image_counts: tuple[int, int], tmp_path
 ):
+    model = "deepseek-ai/deepseek-vl2-tiny"
+    DeepseekVLV2Config.from_pretrained(model).save_pretrained(tmp_path)
     images = [Image.new("RGB", (768, 768), color) for color in ("red", "green", "blue")]
     with vllm_runner(
-        "deepseek-ai/deepseek-vl2-tiny",
+        model,
+        hf_config_path=str(tmp_path),
         hf_overrides={"architectures": ["DeepseekVLV2ForCausalLM"]},
         max_model_len=4096,
         max_num_seqs=1,
