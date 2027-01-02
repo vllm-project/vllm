@@ -11,6 +11,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import (
     AttentionCGSupport,
@@ -87,6 +88,7 @@ class Qwen4ExpQSANvidiaMetadata(AttentionMetadata):
     flashinfer_prefill: Qwen4ExpQSAFlashInferPrefillMetadata | None
     nvfp4_primts: QSAPrimTSMetadata | None = None
     seq_lens: torch.Tensor | None = None
+    is_mixed_full_cudagraph: bool = False
 
 
 class Qwen4ExpQSANvidiaMetadataBuilder(
@@ -97,6 +99,20 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
     supports_update_block_table = True
     supports_draft_decode_metadata_update = True
+
+    @classmethod
+    def get_cudagraph_support(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_spec: AttentionSpec,
+    ) -> AttentionCGSupport:
+        if (
+            current_platform.is_cuda()
+            and HAS_TRITON
+            and not kv_cache_spec.kv_quant_mode.is_nvfp4
+        ):
+            return AttentionCGSupport.ALWAYS
+        return super().get_cudagraph_support(vllm_config, kv_cache_spec)
 
     def __init__(
         self,
@@ -182,11 +198,17 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
     ) -> Qwen4ExpQSANvidiaMetadata:
         cm = common_attn_metadata
         # Exact under adaptive verification, which trims drafts only on device.
-        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
-            split_decodes_and_prefills(
-                cm, decode_threshold=self.reorder_batch_threshold or 1
+        if cm.is_mixed_full_cudagraph:
+            query_lens_cpu = cm.query_start_loc_cpu[1:] - cm.query_start_loc_cpu[:-1]
+            num_decodes = num_decode_tokens = 0
+            num_prefills = int((query_lens_cpu > 0).sum())
+            num_prefill_tokens = int(cm.query_start_loc_cpu[-1])
+        else:
+            num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
+                split_decodes_and_prefills(
+                    cm, decode_threshold=self.reorder_batch_threshold or 1
+                )
             )
-        )
         metadata = Qwen4ExpQSANvidiaMetadata(
             num_actual_tokens=cm.num_actual_tokens,
             max_query_len=cm.max_query_len,
@@ -196,6 +218,7 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
             num_decode_tokens=num_decode_tokens,
             flashinfer_prefill=None,
             seq_lens=cm.seq_lens[: cm.num_reqs],
+            is_mixed_full_cudagraph=cm.is_mixed_full_cudagraph,
         )
         if self.is_nvfp4 and cm.num_actual_tokens:
             spec = cast(AttentionSpec, self.kv_cache_spec)
@@ -230,7 +253,12 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
                 ),
             )
             return metadata
-        if not self.use_flashinfer or fast_build or num_prefills == 0:
+        if (
+            not self.use_flashinfer
+            or fast_build
+            or num_prefills == 0
+            or cm.is_mixed_full_cudagraph
+        ):
             return metadata
         query_start_loc = cm.query_start_loc_cpu[num_decodes : cm.num_reqs + 1]
         from flashinfer.attention.prims_ts import make_q_token_kv_block_sparse_qo_indptr
@@ -254,6 +282,13 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
                 workspace_size=self.workspace_size,
             ),
         )
+
+    def build_for_cudagraph_capture(
+        self, common_attn_metadata: CommonAttentionMetadata
+    ) -> Qwen4ExpQSANvidiaMetadata:
+        if common_attn_metadata.is_mixed_full_cudagraph:
+            return self.build(0, common_attn_metadata, fast_build=True)
+        return super().build_for_cudagraph_capture(common_attn_metadata)
 
     def update_block_table(
         self,

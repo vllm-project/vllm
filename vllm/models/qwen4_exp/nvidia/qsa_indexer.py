@@ -231,6 +231,7 @@ class QSAIndexer(nn.Module):
         qkv: torch.Tensor | None = None,
         slot_mapping: torch.Tensor | None = None,
         main_kv_cache: torch.Tensor | None = None,
+        use_mixed_full_graph: bool = False,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Update indexer caches and select compressed blocks from pre-projected Q/K.
 
@@ -405,6 +406,22 @@ class QSAIndexer(nn.Module):
         decode_query_len = compressed_metadata.decode_query_len
         visible_blocks = compressed_metadata.visible_blocks[:num_tokens]
         block_indices = out
+        if use_mixed_full_graph:
+            qsa_select_paged_prefill(
+                q,
+                compressed_key_cache,
+                compressed_metadata.block_table,
+                compressed_metadata.query_start_loc,
+                visible_blocks,
+                self.token_topk,
+                self.compress_ratio,
+                compressed_metadata.max_query_len,
+                block_indices,
+                compressed_metadata.max_seq_len,
+                self.topk_backend,
+            )
+            return out, main_outputs
+
         # Decode requests occupy the leading rows and share one query length.
         if num_decode_tokens:
             num_decodes = compressed_metadata.num_decodes

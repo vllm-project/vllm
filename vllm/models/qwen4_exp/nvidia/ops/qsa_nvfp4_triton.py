@@ -146,6 +146,7 @@ def _qsa_nvfp4_splitk_kernel(
     request = tl.load(token_to_req_ptr + row)
     safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
     position = tl.load(positions_ptr + row)
+    valid_row = position >= 0
     valid_count = qsa_selection_count(position, BLOCK_TOPK, COMPRESS_RATIO)
 
     head_offsets = tl.arange(0, BLOCK_M)
@@ -236,7 +237,7 @@ def _qsa_nvfp4_splitk_kernel(
             + row * stride_output_gate_row
             + (first_head + head_offsets[:, None]) * stride_output_gate_head
             + dim_offsets[None, :],
-            mask=head_mask,
+            mask=head_mask & valid_row,
             other=0.0,
         ).to(tl.float32)
         tl.store(
@@ -245,7 +246,7 @@ def _qsa_nvfp4_splitk_kernel(
             + (first_head + head_offsets[:, None]) * stride_output_head
             + dim_offsets[None, :],
             normalized_output.to(tl.float32) * tl.sigmoid(output_gate),
-            mask=head_mask,
+            mask=head_mask & valid_row,
         )
     else:
         partial_lse = tl.where(
@@ -260,12 +261,12 @@ def _qsa_nvfp4_splitk_kernel(
             * HEAD_DIM
             + dim_offsets[None, :],
             tl.reshape(tl.join(output_even, output_odd), (BLOCK_M, HEAD_DIM)),
-            mask=head_mask,
+            mask=head_mask & valid_row,
         )
         tl.store(
             partial_lse_ptr + partial_row * NUM_QUERY_HEADS + first_head + head_offsets,
             partial_lse,
-            mask=head_offsets < GROUP_SIZE,
+            mask=(head_offsets < GROUP_SIZE) & valid_row,
         )
         if launch_pdl:
             tl.extra.cuda.gdc_launch_dependents()
@@ -391,6 +392,7 @@ def _launch(
             partial_lse,
             out,
             gate,
+            positions,
             out.stride(0),
             out.stride(1),
             gate.stride(0),

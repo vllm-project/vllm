@@ -318,12 +318,12 @@ class Qwen4ExpQSAImpl(
         output_gate: torch.Tensor,
         block_indices: torch.Tensor,
         positions: torch.Tensor,
+        use_mixed_full_graph: bool = False,
     ) -> torch.Tensor:
         """Run sparse attention over the owner's indexer-selected K/V rows."""
         num_tokens = attn_metadata.num_actual_tokens
-        # No zero fill: the kernel writes every actual row (empty selections
-        # included), and padding rows only feed row-wise ops, never sampled
-        # outputs — same contract as the other attention backends.
+        # No zero fill: active rows are written by the kernel, while padded
+        # rows (position < 0) are masked out and keep their previous output.
         if num_tokens == 0:
             return output
         rows = QSAPagedRows(
@@ -350,6 +350,7 @@ class Qwen4ExpQSAImpl(
             kv_cache,
             attn_metadata,
             use_prefill_config=use_prefill_config,
+            use_mixed_full_graph=use_mixed_full_graph,
         )
         return output
 
@@ -362,6 +363,7 @@ class Qwen4ExpQSAImpl(
         *,
         use_prefill_config: bool,
         block_table: torch.Tensor | None = None,
+        use_mixed_full_graph: bool = False,
     ) -> None:
         """Attend `rows` over one paged K/V cache with the platform's kernel.
 
@@ -440,6 +442,9 @@ class Qwen4ExpQSAImpl(
                 rows.output,
                 rows.output_gate,
             )
+            return
+        if use_mixed_full_graph:
+            self._attend_split_k(layer, rows, kv_cache, block_table, True)
             return
         num_decode_tokens = metadata.num_decode_tokens
         self._attend_split_k(
@@ -818,7 +823,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     ) -> None:
         # query/key/value/output_gate are None when the fused prepare runs
         # inside the indexer launch.
-        metadata = get_forward_context().attn_metadata
+        forward_context = get_forward_context()
+        metadata = forward_context.attn_metadata
         if isinstance(metadata, list):
             metadata = metadata[0]
         if not isinstance(metadata, dict):
@@ -881,6 +887,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             raise RuntimeError("QSA main K/V cache is not bound")
 
         num_tokens = main_metadata.num_actual_tokens
+        use_mixed_full_graph = (
+            main_metadata.is_mixed_full_cudagraph
+            and not self.impl.is_nvfp4
+            and self.index_group is None
+        )
         indexer_metadata = cast(
             QSAIndexerMetadata,
             metadata[self.indexer.raw_key_cache.prefix],
@@ -901,6 +912,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             qkv=qkv,
             slot_mapping=slot_mapping,
             main_kv_cache=main_kv_cache,
+            use_mixed_full_graph=use_mixed_full_graph,
         )
         if selected.shape != (num_tokens, self.indexer.block_topk):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
@@ -911,6 +923,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             if not self.indexer.skip_topk:
                 positions_buffer[:num_tokens].copy_(
                     indexer_metadata.logical_positions[:num_tokens]
+                )
+            else:
+                positions_buffer[:num_tokens].masked_fill_(
+                    indexer_metadata.logical_positions[:num_tokens] < 0, -1
                 )
             selected_positions = positions_buffer[:num_tokens]
         if main_outputs is None:
@@ -939,6 +955,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             output_gate=output_gate,
             block_indices=selected,
             positions=selected_positions,
+            use_mixed_full_graph=use_mixed_full_graph,
         )
 
     def forward(
