@@ -7,7 +7,9 @@ import pytest
 
 from vllm import SamplingParams
 from vllm.config.diffusion import DiffusionConfig
+from vllm.config.structured_outputs import StructuredOutputsConfig
 from vllm.exceptions import VLLMValidationError
+from vllm.sampling_params import StructuredOutputsParams
 from vllm.utils.diffusion import validate_diffusion_sampling_params
 from vllm.v1.engine.input_processor import InputProcessor
 
@@ -353,3 +355,60 @@ def test_aux_output_bounds_survive_sampling_params_serialization(start, end):
 def test_aux_output_bounds_reject_invalid_values(start, end):
     with pytest.raises(VLLMValidationError, match="aux_output_(start|end)"):
         SamplingParams(aux_output_start=start, aux_output_end=end)
+
+
+@pytest.mark.parametrize("budget", [0, 16])
+@pytest.mark.parametrize(
+    "structured_kwargs",
+    [
+        {"json": {"type": "object"}},
+        {"regex": "[a-z]+"},
+    ],
+)
+def test_thinking_token_budget_rejected_with_enable_in_reasoning(
+    budget: int, structured_kwargs: dict
+):
+    """Constrained decoding in reasoning conflicts with forcing </think>."""
+    params = SamplingParams(
+        thinking_token_budget=budget,
+        structured_outputs=StructuredOutputsParams(**structured_kwargs),
+    )
+    with pytest.raises(VLLMValidationError, match="enable_in_reasoning") as exc:
+        params.verify(
+            MockModelConfig(),
+            None,
+            StructuredOutputsConfig(enable_in_reasoning=True),
+            object(),
+        )
+    assert exc.value.parameter == "thinking_token_budget"
+    assert exc.value.value == budget
+
+
+@pytest.mark.parametrize(
+    "params,enable_in_reasoning",
+    [
+        (SamplingParams(thinking_token_budget=16), True),
+        (
+            SamplingParams(
+                structured_outputs=StructuredOutputsParams(json={"type": "object"})
+            ),
+            True,
+        ),
+        (
+            SamplingParams(
+                thinking_token_budget=16,
+                structured_outputs=StructuredOutputsParams(json={"type": "object"}),
+            ),
+            False,
+        ),
+    ],
+)
+def test_thinking_token_budget_allowed_without_conflicting_enable_in_reasoning(
+    params: SamplingParams, enable_in_reasoning: bool
+):
+    params.verify(
+        MockModelConfig(),
+        None,
+        StructuredOutputsConfig(enable_in_reasoning=enable_in_reasoning),
+        object(),
+    )
