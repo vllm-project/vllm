@@ -7,6 +7,7 @@
 
 #ifndef USE_ROCM
 static const char* PYARGS_PARSE = "KKKK";
+static const char* PYARGS_FREE_PARSE = "KKKK|i";
 #else
   #include <cstdlib>
   #include <cstdint>
@@ -71,6 +72,7 @@ static CUresult reserve_rocm_address(CUdeviceptr* d_mem, size_t size,
 }
 
 static const char* PYARGS_PARSE = "KKKO";
+static const char* PYARGS_FREE_PARSE = "KKKO|i";
 #endif
 
 extern "C" {
@@ -500,26 +502,32 @@ void my_free(void* ptr, ssize_t size, int device, CUstream stream) {
   PyObject* py_result =
       PyObject_CallFunctionObjArgs(g_python_free_callback, py_ptr, NULL);
 
-  if (!py_result || !PyTuple_Check(py_result) || PyTuple_Size(py_result) != 4) {
-    PyErr_SetString(PyExc_TypeError, "Expected a tuple of size 4");
+  if (!py_result || !PyTuple_Check(py_result) ||
+      (PyTuple_Size(py_result) != 4 && PyTuple_Size(py_result) != 5)) {
+    if (!PyErr_Occurred()) {
+      PyErr_SetString(PyExc_TypeError, "Expected a tuple of size 4 or 5");
+    }
     Py_XDECREF(py_result);
     Py_XDECREF(py_ptr);
+    PyGILState_Release(gstate);
     return;
   }
 
   unsigned long long recv_device, recv_size;
   unsigned long long recv_d_mem;
+  int skip_unmap = 0;
 #ifndef USE_ROCM
   unsigned long long recv_p_memHandle;
 #else
   PyObject* recv_p_memHandle;
 #endif
-  // Unpack the tuple into four C integers
-  if (!PyArg_ParseTuple(py_result, PYARGS_PARSE, &recv_device, &recv_size,
-                        &recv_d_mem, &recv_p_memHandle)) {
+  // Unpack the tuple into four C values plus optional skip_unmap flag
+  if (!PyArg_ParseTuple(py_result, PYARGS_FREE_PARSE, &recv_device, &recv_size,
+                        &recv_d_mem, &recv_p_memHandle, &skip_unmap)) {
     // PyArg_ParseTuple sets an error if it fails
     Py_XDECREF(py_result);
     Py_XDECREF(py_ptr);
+    PyGILState_Release(gstate);
     return;
   }
 
@@ -572,7 +580,7 @@ void my_free(void* ptr, ssize_t size, int device, CUstream stream) {
   // were already unmapped and released by sleep(), but the virtual address is
   // still held as a placeholder reservation. Skip unmap/release (freeing the
   // placeholder address happens below).
-  if (num_chunks > 0) {
+  if (!skip_unmap && num_chunks > 0) {
     unmap_and_release(device, size, d_mem, p_memHandle, chunk_sizes,
                       num_chunks);
   }
@@ -585,7 +593,9 @@ void my_free(void* ptr, ssize_t size, int device, CUstream stream) {
 
   CUmemGenericAllocationHandle* p_memHandle =
       (CUmemGenericAllocationHandle*)recv_p_memHandle;
-  unmap_and_release(device, size, d_mem, p_memHandle);
+  if (!skip_unmap) {
+    unmap_and_release(device, size, d_mem, p_memHandle);
+  }
 #endif
 
   // Free the virtual address. On ROCm this also covers an asleep allocation,
