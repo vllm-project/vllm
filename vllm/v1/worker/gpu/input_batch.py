@@ -10,6 +10,7 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.utils import random_uuid
 from vllm.utils.math_utils import cdiv
+from vllm.v1.worker.gpu.sample.penalties import increment_output_count
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.attn_utils import FastPrefillBatchMetadata
@@ -650,28 +651,24 @@ def _post_update_kernel(
 
     total_len = tl.load(total_len_ptr + req_state_idx)
     num_sampled = tl.load(num_sampled_ptr + req_id)
+    sampled = sampled_tokens_ptr + req_id * sampled_tokens_stride
     if num_sampled > 0:
-        token_id = tl.load(
-            sampled_tokens_ptr + req_id * sampled_tokens_stride + num_sampled - 1
-        )
+        token_id = tl.load(sampled + num_sampled - 1)
         tl.store(last_sampled_tokens_ptr + req_state_idx, token_id)
         tl.store(total_len_ptr + req_state_idx, total_len + num_sampled)
 
-    for i in range(num_sampled):
-        token_id = tl.load(sampled_tokens_ptr + req_id * sampled_tokens_stride + i)
-        tl.store(
-            all_token_ids_ptr + req_state_idx * all_token_ids_stride + total_len + i,
-            token_id,
-        )
+    # Coalesce writes to UVA. Accepted tokens can share a counter word.
+    history = all_token_ids_ptr + req_state_idx * all_token_ids_stride + total_len
+    for start in range(0, num_sampled, 32):
+        offsets = start + tl.arange(0, 32)
+        mask = offsets < num_sampled
+        tokens = tl.load(sampled + offsets, mask=mask, other=0)
+        tl.store(history + offsets, tokens, mask=mask)
 
-        if output_bin_counts_ptr is not None:
-            token_ptr = (
-                output_bin_counts_ptr
-                + req_state_idx * output_bin_counts_stride
-                + token_id
-            )
-            count = tl.load(token_ptr)
-            tl.store(token_ptr, count + 1)
+    if output_bin_counts_ptr is not None:
+        counts = output_bin_counts_ptr + req_state_idx * output_bin_counts_stride
+        for i in range(num_sampled):
+            increment_output_count(counts, tl.load(sampled + i))
 
     if query_start_loc_ptr is None:
         query_len = 0
@@ -694,7 +691,7 @@ def post_update(
     num_computed_tokens: torch.Tensor,
     # [max_num_reqs]
     last_sampled_tokens: torch.Tensor,
-    # [max_num_reqs, vocab_size]
+    # [max_num_reqs, words_per_row]
     output_bin_counts: torch.Tensor | None,
     # [num_reqs, num_speculative_steps + 1]
     sampled_tokens: torch.Tensor,

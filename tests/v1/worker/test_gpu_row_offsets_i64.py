@@ -92,6 +92,7 @@ def test_bincount_high_row():
         prompt_bin_mask,
         output_bin_counts,
         max_prefill_len=PREFILL_LEN,
+        penalties=torch.full((NUM_ROWS, 3), 2.0, device=device),
     )
     torch.accelerator.synchronize()
 

@@ -52,6 +52,7 @@ from vllm.v1.worker.gpu.sample.gumbel import (
     spec_step_seed,
     tl_rand32,
 )
+from vllm.v1.worker.gpu.sample.penalties import increment_output_count
 
 ROWCAP = 48  # logits rows at most (head.MAX_ROWS)
 SPLIT = 1024  # columns of a shard row one program reads (one block of BLOCK)
@@ -317,9 +318,8 @@ def _final_kernel(
                         all_token_ids_ptr + req_state * all_stride + total_len + i, out
                     )
                     if BINS:
-                        token_ptr = bin_counts_ptr + req_state * bin_stride + out
-                        count = tl.load(token_ptr)
-                        tl.store(token_ptr, count + 1)
+                        counts = bin_counts_ptr + req_state * bin_stride
+                        increment_output_count(counts, out)
                     last_tok = out
     num_sampled = tl.where(chunked, 0, accepted + 1)
     num_rejected = tl.where(chunked, 0, n - (accepted + 1))
