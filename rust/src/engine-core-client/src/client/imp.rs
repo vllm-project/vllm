@@ -29,7 +29,7 @@ use crate::error::{client_closed, dispatcher_closed, unexpected_dispatcher_outpu
 use crate::metrics::{
     EngineLoadReport, EngineSleepState, IterationMetricHandles, SchedulerStatsRecorder,
 };
-use crate::protocol::output::{EngineCoreOutput, EngineCoreOutputs};
+use crate::protocol::output::{EngineCoreOutput, EngineCoreOutputs, RequestError};
 use crate::protocol::request::{EngineCoreRequest, EngineCoreRequestType};
 use crate::protocol::stats::SchedulerStats;
 use crate::protocol::utility::{EngineCoreUtilityRequest, UtilityOutput};
@@ -226,18 +226,19 @@ impl ClientInner {
         self.request_reg.lock().finish_many(request_ids)
     }
 
-    /// Finalize client-initiated aborts by pushing a terminal `Abort` output
-    /// down each request's stream and removing it from the registry. Returns
-    /// the request ids that were still active. See [`RequestRegistry::abort_many`].
+    /// Finalize aborts by pushing a terminal output down each request's stream
+    /// and removing it from the registry. Returns the request ids that were
+    /// still active. See [`RequestRegistry::abort_many`] for `error`.
     pub fn abort_requests_locally<'a>(
         &self,
         request_ids: impl IntoIterator<Item = &'a String>,
+        error: Option<&RequestError>,
     ) -> Vec<String> {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
-        self.request_reg.lock().abort_many(request_ids, timestamp, None)
+        self.request_reg.lock().abort_many(request_ids, timestamp, error)
     }
 
     /// Apply one scheduler stats update for the given engine to the local
