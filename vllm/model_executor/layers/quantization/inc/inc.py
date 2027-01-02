@@ -366,7 +366,14 @@ class INCConfig(QuantizationConfig):
 
     def _is_checkpoint_unquantized(self, prefix: str) -> bool:
         modules = self.checkpoint_unquantized_modules
-        return bool(modules) and (prefix in modules or f"model.{prefix}" in modules)
+        proj_name = prefix.rpartition(".")[2]
+        # One 16-bit shard is enough: fused layers may not store every shard
+        # (Gemma 4's `attention_k_eq_v` layers have no `v_proj`).
+        names = [prefix] + [
+            prefix.replace(proj_name, shard)
+            for shard in self.packed_modules_mapping.get(proj_name, [])
+        ]
+        return any(name in modules or f"model.{name}" in modules for name in names)
 
     def get_quant_method(self, layer: torch.nn.Module, prefix: str):
         from .schemes.factory import resolve_scheme
@@ -382,15 +389,10 @@ class INCConfig(QuantizationConfig):
                         return UnquantizedFusedMoEMethod(layer.moe_config)
                     return None
 
-        if (
-            prefix
-            and isinstance(layer, LinearBase)
-            and self._is_checkpoint_unquantized(prefix)
-        ):
-            return UnquantizedLinearMethod()
-
         layer_config = self.config_parser.resolve(layer, prefix)
-        if not layer_config.quantized:
+        if not layer_config.quantized or (
+            isinstance(layer, LinearBase) and self._is_checkpoint_unquantized(prefix)
+        ):
             if isinstance(layer, (LinearBase, ParallelLMHead)):
                 return UnquantizedLinearMethod()
             if isinstance(layer, RoutedExperts):

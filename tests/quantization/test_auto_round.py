@@ -488,12 +488,15 @@ def test_inc_maybe_update_config_detects_unquantized_checkpoint_modules(
     monkeypatch,
 ) -> None:
     """A linear module stored as a float `weight` resolves to
-    UnquantizedLinearMethod even inside a quantized block, while a module
-    stored as `qweight` keeps the INC path."""
+    UnquantizedLinearMethod even inside a quantized block, also when it is
+    fused and lacks a shard (Gemma 4's `attention_k_eq_v` layers), while a
+    module stored as `qweight` keeps the INC path."""
     _patch_safetensors_metadata(
         monkeypatch,
         {
             "model.layers.0.mlp.gate.weight": {"dtype": "BF16"},
+            "model.layers.0.self_attn.q_proj.weight": {"dtype": "BF16"},
+            "model.layers.0.self_attn.k_proj.weight": {"dtype": "BF16"},
             "model.layers.1.mlp.gate.qweight": {"dtype": "I32"},
             "model.layers.1.mlp.gate.qzeros": {"dtype": "I32"},
             "model.layers.1.mlp.gate.scales": {"dtype": "F16"},
@@ -501,14 +504,19 @@ def test_inc_maybe_update_config_detects_unquantized_checkpoint_modules(
         },
     )
     config = make_config(block_name_to_quantize="model.layers")
+    config.packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
     config.maybe_update_config("dummy-model")
 
     assert config.checkpoint_unquantized_modules == {
         "model.layers.0.mlp.gate",
+        "model.layers.0.self_attn.q_proj",
+        "model.layers.0.self_attn.k_proj",
         "model.norm",
     }
     layer = object.__new__(LinearBase)
     method = config.get_quant_method(layer, "model.layers.0.mlp.gate")
+    assert isinstance(method, UnquantizedLinearMethod)
+    method = config.get_quant_method(layer, "model.layers.0.self_attn.qkv_proj")
     assert isinstance(method, UnquantizedLinearMethod)
     assert not config._is_checkpoint_unquantized("model.layers.1.mlp.gate")
 
