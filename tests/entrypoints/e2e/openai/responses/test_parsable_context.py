@@ -10,6 +10,7 @@ import pytest_asyncio
 from openai import OpenAI
 
 from tests.utils import RemoteOpenAIServer
+from vllm.tokenizers import get_tokenizer
 
 from .conftest import (
     BASE_TEST_ENV,
@@ -63,6 +64,24 @@ def server():
 async def client(server):
     async with server.get_async_client() as async_client:
         yield async_client
+
+
+@pytest.mark.asyncio
+async def test_empty_output_on_immediate_stop(client: OpenAI):
+    (token_id,) = get_tokenizer(MODEL_NAME).encode("Hello", add_special_tokens=False)
+    response = await client.responses.create(
+        model=MODEL_NAME,
+        input="Say hello.",
+        temperature=0.0,
+        max_output_tokens=2,
+        extra_body={
+            "chat_template_kwargs": {"enable_thinking": False},
+            "logit_bias": {str(token_id): 100},
+            "stop": ["Hello"],
+        },
+    )
+    assert response.status == "completed"
+    assert response.output == []
 
 
 @pytest.mark.asyncio

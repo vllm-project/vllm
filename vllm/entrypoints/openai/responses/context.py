@@ -445,8 +445,12 @@ class ParsableContext(ConversationContext):
         self.response_messages.extend(output)
 
     def need_builtin_tool_call(self) -> bool:
-        """Return true if the last message is a builtin tool call
-        that the request has enabled."""
+        """Check whether to dispatch a built-in tool for this turn."""
+        # A follow-up turn would overwrite the generation error.
+        if self.finish_reason == "error":
+            return False
+        if len(self.response_messages) == self.num_init_messages:
+            return False
         last_message = self.response_messages[-1]
         if last_message.type != "function_call":
             return False
