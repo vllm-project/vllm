@@ -203,6 +203,24 @@ def load_lora_op_config(op_type: str, add_inputs: bool | None) -> dict | None:
     return config_data
 
 
+def _choose_rocm_split_k(hidden_size: int, batch: int, bi_mode: bool) -> int:
+    """Pick Split-K dividing hidden_size cleanly; M-independent under BI=1."""
+    if bi_mode:
+        target = 16 if hidden_size >= 4096 else (8 if hidden_size >= 1024 else 4)
+    elif batch <= 2048:
+        target = 8
+    else:
+        target = 8 if (batch <= 4096 and hidden_size >= 2048) else 4
+    return next(
+        (
+            sk
+            for sk in (16, 8, 4, 2, 1)
+            if sk <= target and hidden_size % (sk * 64) == 0
+        ),
+        1,
+    )
+
+
 @functools.lru_cache
 def get_lora_op_configs(
     op_type: str,
@@ -227,20 +245,35 @@ def get_lora_op_configs(
     # default config
     default = {}
     if op_type == "shrink":
-        split_k = 64 if batch < 128 else 8
-        if is_batch_invariant:
-            split_k = 1
-        default = {
-            "block_m": 32,
-            "block_n": 16,
-            "block_k": 256 if batch < 128 else 32,
-            "split_k": split_k,
-            "num_warps": 4,
-            "num_ctas": 1,
-            "group_size_m": 8,
-            "num_stages": 2,
-            "max_nreg": None,
-        }
+        if current_platform.is_rocm() and (is_batch_invariant or batch >= 128):
+            split_k = _choose_rocm_split_k(hidden_size, batch, is_batch_invariant)
+            block_k = 128 if (hidden_size // split_k) % 128 == 0 else 64
+            default = {
+                "block_m": 16 if batch <= 16 else (32 if batch <= 128 else 64),
+                "block_n": max(16, min(64, next_power_of_2(rank))),
+                "block_k": block_k,
+                "split_k": split_k,
+                "num_warps": 4,
+                "num_ctas": 1,
+                "group_size_m": 8,
+                "num_stages": 2,
+                "max_nreg": None,
+            }
+        else:
+            split_k = 64 if batch < 128 else 8
+            if is_batch_invariant:
+                split_k = 1
+            default = {
+                "block_m": 32,
+                "block_n": 16,
+                "block_k": 256 if batch < 128 else 32,
+                "split_k": split_k,
+                "num_warps": 4,
+                "num_ctas": 1,
+                "group_size_m": 8,
+                "num_stages": 2,
+                "max_nreg": None,
+            }
     # The default config for fused_moe_lora ops
     elif op_type in [
         "fused_moe_lora_w13_shrink",
@@ -267,6 +300,21 @@ def get_lora_op_configs(
             "num_stages": 3,
             "group_size_m": 8,
             "split_k": 1,
+        }
+    elif current_platform.is_rocm() and (is_batch_invariant or batch >= 128):
+        block_n = (
+            256
+            if (not is_batch_invariant and hidden_size >= 2304 and batch >= 768)
+            else (128 if hidden_size >= 1024 else 64)
+        )
+        default = {
+            "block_m": 16 if batch <= 16 else (32 if batch <= 32 else 64),
+            "block_n": block_n,
+            "block_k": max(16, min(64, next_power_of_2(rank))),
+            "num_warps": 8 if block_n == 256 else 4,
+            "num_ctas": 1,
+            "num_stages": 2,
+            "max_nreg": None,
         }
     else:
         default = {
