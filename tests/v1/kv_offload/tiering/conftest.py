@@ -19,6 +19,7 @@ from tests.v1.kv_offload.conftest import positions_for
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
 )
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.kv_offload.base import (
     LookupResult,
@@ -26,6 +27,7 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
     ScheduleEndContext,
     StoreTrigger,
+    make_offload_key,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.tiering.base import SecondaryTierManager
@@ -51,18 +53,28 @@ def manager_lock() -> threading.Lock:
 def make_gqa_offloading_spec(
     tp_size: int,
     *,
+    dcp_size: int = 1,
+    blocks_per_chunk: int = 1,
     canonical: bool = True,
     layout: str = "LBNHC",
     total_kv_heads: int = 1,
     block_size: int = 64,
     head_size: int = 128,
+    sliding_window: int | None = None,
 ) -> TieringOffloadingSpec:
-    """Build a TieringOffloadingSpec for a GQA attention layer via
-    build_offloading_config."""
+    """Build a GQA spec with an optional second, sliding-window group."""
+    extra_config: dict[str, int | bool] = {
+        "canonical_layout": canonical,
+        "cpu_bytes_to_use": 1 << 20,
+    }
+    if blocks_per_chunk != 1:
+        extra_config["blocks_per_chunk"] = blocks_per_chunk
     config = _make_vllm_config(
         tensor_parallel_size=tp_size,
-        extra_config={"canonical_layout": canonical, "cpu_bytes_to_use": 1 << 20},
+        decode_context_parallel_size=dcp_size,
+        extra_config=extra_config,
     )
+    config.cache_config.block_size = block_size
     get_kv_heads = config.model_config.get_total_num_kv_heads
     assert isinstance(get_kv_heads, MagicMock)
     get_kv_heads.return_value = total_kv_heads
@@ -74,14 +86,42 @@ def make_gqa_offloading_spec(
         head_size=head_size,
         dtype=torch.float16,
     )
+    groups = [make_kv_cache_group(["layer"], cache_spec)]
+    if sliding_window is not None:
+        swa = SlidingWindowManager.layer_config(
+            cache_spec, sliding_window=sliding_window
+        )
+        groups.append(make_kv_cache_group(["swa"], swa))
     kv_config = KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[],
-        kv_cache_groups=[make_kv_cache_group(["layer"], cache_spec)],
+        kv_cache_groups=groups,
     )
     return TieringOffloadingSpec(
         build_offloading_config(config, as_single_stage(kv_config))
     )
+
+
+@pytest.fixture(
+    params=[(1, 2, None), (1, 2, 128), (2, 1, 128)],
+    ids=["full", "full+swa-1to2", "full+swa-2to1"],
+)
+def cross_tp_restart(request):
+    writer_tp, reader_tp, sliding_window = request.param
+
+    def spec(tp: int) -> TieringOffloadingSpec:
+        return make_gqa_offloading_spec(
+            tp, total_kv_heads=4, sliding_window=sliding_window
+        )
+
+    writer, reader = spec(writer_tp), spec(reader_tp)
+    if sliding_window is None:
+        keys = [make_offload_key(h, 0) for h in (b"prefix-a", b"prefix-b")]
+    else:
+        # The same prefix has distinct KV bytes in the full and sliding groups.
+        assert len(writer.config.groups) == len(reader.config.groups) == 2
+        keys = [make_offload_key(b"prefix-a", group) for group in (0, 1)]
+    return writer, reader, keys
 
 
 def _wait_tiering_idle(
@@ -114,7 +154,7 @@ def _lookup_and_promote(
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         with manager.lock:
-            results = [manager.lookup(k, req_ctx) for k in keys]
+            results = list(manager.lookup(keys, req_ctx))
             if all(r == LookupResult.HIT for r in results):
                 return
             assert all(
@@ -135,8 +175,8 @@ def run_eviction_and_cross_tp_restart_promotion(
         [TieringOffloadingSpec, memoryview, threading.Lock], SecondaryTierManager
     ],
     alloc_tensor_fn: Callable[[int, int], torch.Tensor],
-    tp1_spec: TieringOffloadingSpec,
-    tp2_spec: TieringOffloadingSpec,
+    writer_spec: TieringOffloadingSpec,
+    reader_spec: TieringOffloadingSpec,
     manager_lock: threading.Lock,
     target_keys: list[OffloadKey],
     evict_keys: list[OffloadKey],
@@ -144,8 +184,8 @@ def run_eviction_and_cross_tp_restart_promotion(
 ) -> None:
     """Verify canonical blocks survive CPU eviction (promoted back on the same
     engine) and a cold-CPU restart at a different TP size."""
-    chunk_bytes = tp1_spec.kv_bytes_per_chunk
-    assert tp2_spec.kv_bytes_per_chunk == chunk_bytes
+    chunk_bytes = writer_spec.kv_bytes_per_chunk
+    assert reader_spec.kv_bytes_per_chunk == chunk_bytes
 
     def make_engine(spec: TieringOffloadingSpec):
         tensor = alloc_tensor_fn(2, chunk_bytes)
@@ -160,7 +200,7 @@ def run_eviction_and_cross_tp_restart_promotion(
 
     target_positions = positions_for(target_keys)
     evict_positions = positions_for(evict_keys)
-    tensor1, primary1, manager1 = make_engine(tp1_spec)
+    tensor1, primary1, manager1 = make_engine(writer_spec)
     try:
         store_ctx = ReqContext(req_id="store-target")
         with manager1.lock:
@@ -206,7 +246,7 @@ def run_eviction_and_cross_tp_restart_promotion(
 
         probe_ctx = ReqContext(req_id="after-eviction")
         with manager1.lock:
-            assert [primary1.lookup(k, probe_ctx) for k in target_keys] == [
+            assert list(primary1.lookup(target_keys, probe_ctx)) == [
                 LookupResult.MISS
             ] * len(target_keys)
             manager1.on_new_request(probe_ctx)
@@ -221,11 +261,11 @@ def run_eviction_and_cross_tp_restart_promotion(
         manager1.shutdown()
 
     # Simulated restart with a different TP size and cold CPU pool.
-    tensor2, primary2, manager2 = make_engine(tp2_spec)
+    tensor2, primary2, manager2 = make_engine(reader_spec)
     try:
-        restart_ctx = ReqContext(req_id="tp2-restart")
+        restart_ctx = ReqContext(req_id="restart")
         with manager2.lock:
-            assert [primary2.lookup(k, restart_ctx) for k in target_keys] == [
+            assert list(primary2.lookup(target_keys, restart_ctx)) == [
                 LookupResult.MISS
             ] * len(target_keys)
             manager2.on_new_request(restart_ctx)

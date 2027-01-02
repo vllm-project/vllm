@@ -10,12 +10,37 @@ import pytest
 import regex as re
 import torch
 from safetensors.torch import load_file, save_file
-from transformers import AutoModelForCausalLM, DeepseekV32Config
+from transformers import AutoModelForCausalLM, DeepseekV32Config, PreTrainedConfig
 
 from tests.models.utils import check_logprobs_close
 from vllm import SamplingParams
 from vllm.outputs import CompletionOutput
 from vllm.platforms import current_platform
+
+
+def save_deepseek_moe_checkpoint(config: PreTrainedConfig, path: Path) -> str:
+    """Save seeded weights using per-expert checkpoint names for TP/EP loading."""
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        model = AutoModelForCausalLM.from_config(config).to(torch.bfloat16)
+    weights = {}
+    # Transformers stores fused experts. The checkpoint uses per-expert tensors.
+    for name, tensor in model.state_dict().items():
+        if ".experts.gate_up_proj" in name:
+            prefix = name.removesuffix("gate_up_proj")
+            for expert, fused in enumerate(tensor):
+                gate, up = fused.chunk(2)
+                weights[f"{prefix}{expert}.gate_proj.weight"] = gate.contiguous()
+                weights[f"{prefix}{expert}.up_proj.weight"] = up.contiguous()
+        elif ".experts.down_proj" in name:
+            prefix = name.removesuffix("down_proj")
+            for expert, down in enumerate(tensor):
+                weights[f"{prefix}{expert}.down_proj.weight"] = down.contiguous()
+        else:
+            weights[name] = tensor.contiguous()
+    config.save_pretrained(path)
+    save_file(weights, path / "model.safetensors", metadata={"format": "pt"})
+    return str(path)
 
 
 @pytest.fixture(scope="module")
@@ -48,28 +73,7 @@ def shardq_checkpoint(tmp_path_factory):
         topk_method="noaux_tc",
     )
     config.architectures = ["DeepseekV32ForCausalLM"]
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(42)
-        model = AutoModelForCausalLM.from_config(config).to(torch.bfloat16)
-    weights = {}
-    # Transformers stores fused experts; write the checkpoint's per-expert
-    # format so the real TP/EP weight loaders are exercised on both runs.
-    for name, tensor in model.state_dict().items():
-        if ".experts.gate_up_proj" in name:
-            prefix = name.removesuffix("gate_up_proj")
-            for expert, fused in enumerate(tensor):
-                gate, up = fused.chunk(2)
-                weights[f"{prefix}{expert}.gate_proj.weight"] = gate.contiguous()
-                weights[f"{prefix}{expert}.up_proj.weight"] = up.contiguous()
-        elif ".experts.down_proj" in name:
-            prefix = name.removesuffix("down_proj")
-            for expert, down in enumerate(tensor):
-                weights[f"{prefix}{expert}.down_proj.weight"] = down.contiguous()
-        else:
-            weights[name] = tensor.contiguous()
-    config.save_pretrained(path)
-    save_file(weights, path / "model.safetensors", metadata={"format": "pt"})
-    return str(path)
+    return save_deepseek_moe_checkpoint(config, path)
 
 
 @pytest.fixture(scope="module")
@@ -136,8 +140,10 @@ def test_dcp_replicated_queries_match_gather(
             block_size=64,
             skip_tokenizer_init=True,
             enforce_eager=True,
-            max_model_len=1024,
+            max_model_len=780,
             max_num_seqs=2,
+            # The short prompt prefills densely beside the first one's decode.
+            max_num_batched_tokens=780,
             gpu_memory_utilization=0.1,
             kv_cache_memory_bytes=1 << 30,
             attention_config={"backend": "FLASHMLA_SPARSE"},
@@ -159,7 +165,9 @@ def test_dcp_replicated_queries_match_gather(
     )
 
 
-def _check_local_execution(worker, *, sequence_parallel=True, min_tokens=1024):
+def _check_local_execution(
+    worker, *, sequence_parallel=True, min_tokens=1024, local_projections=("A",)
+):
     from vllm.forward_context import get_forward_context
     from vllm.model_executor.layers.attention.sparse_mla_attention import (
         SparseMLACommonMetadata,
@@ -179,7 +187,7 @@ def _check_local_execution(worker, *, sequence_parallel=True, min_tokens=1024):
             if sequence_parallel and full_rows >= min_tokens
             else full_rows
         )
-        expected = local_rows if projection == "A" else full_rows
+        expected = local_rows if projection in local_projections else full_rows
         assert args[0].shape[0] == expected, (projection, full_rows, expected)
         worker.shardq_observed_rows.append((projection, full_rows, args[0].shape[0]))
 
@@ -387,6 +395,75 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
         name_0="Below SP threshold",
         name_1="Above SP threshold",
     )
+
+
+def test_parallel_groups_match_tp(vllm_runner, shardq_checkpoint, monkeypatch):
+    """Compare uneven and mixed steps with different query and KV owners."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    monkeypatch.setenv("VLLM_RESIDUAL_SP_MIN_TOKENS", "0")
+    # The second prompt shares a step with the first prompt's decode.
+    prompts = [
+        {"prompt_token_ids": [2 + i % 997 for i in range(n)]} for n in (1537, 1536)
+    ]
+    sampling = SamplingParams(temperature=0, max_tokens=4, ignore_eos=True, logprobs=16)
+
+    def run(*, pcp=1, q_pcp=1, dcp=1, indexer_dcp=1):
+        with vllm_runner(
+            shardq_checkpoint,
+            tensor_parallel_size=2 // pcp,
+            prefill_context_parallel_size=pcp,
+            prefill_context_parallel_group_sizes={"q_proj": q_pcp, "attention": q_pcp},
+            decode_context_parallel_size=dcp,
+            decode_context_parallel_group_sizes={"indexer": indexer_dcp},
+            dcp_comm_backend="ag_rs",
+            cp_kv_cache_interleave_size=4 if pcp > 1 else 1,
+            skip_tokenizer_init=True,
+            enforce_eager=True,
+            dtype="bfloat16",
+            max_model_len=2048,
+            max_num_seqs=4,
+            max_num_batched_tokens=1537,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=False,
+            block_size=64,
+            gpu_memory_utilization=0.1,
+            kv_cache_memory_bytes=1 << 30,
+            kv_cache_dtype="fp8_ds_mla",
+            attention_config={"backend": "FLASHMLA_SPARSE"},
+        ) as runner:
+            llm = runner.llm
+            if pcp == 1:
+                layouts = llm.collective_rpc(_layout)
+                assert [layout[2] for layout in layouts] == [2 // q_pcp] * 2
+                llm.collective_rpc(
+                    partial(
+                        _check_local_execution,
+                        sequence_parallel=q_pcp == 2,
+                        local_projections=("A", "B"),
+                    )
+                )
+            outputs = llm.generate(prompts, sampling, use_tqdm=False)
+            if pcp == 1:
+                for rows in llm.collective_rpc(_observed_rows):
+                    assert ("B", 1537, 1537 if q_pcp == 1 else 769) in rows
+                    assert ("B", 1, 1) in rows
+        completions = [output.outputs[0] for output in outputs]
+        return [(list(c.token_ids), "", c.logprobs) for c in completions]
+
+    reference = run()
+    for name, sizes in (
+        ("Attention DCP", {"dcp": 2}),
+        ("Indexer DCP", {"indexer_dcp": 2}),
+        ("Token-sharded Q", {"q_pcp": 2}),
+        ("PCP with DCP", {"pcp": 2, "dcp": 2, "indexer_dcp": 2}),
+        ("PCP with indexer DCP", {"pcp": 2, "indexer_dcp": 2}),
+    ):
+        check_logprobs_close(
+            outputs_0_lst=reference,
+            outputs_1_lst=run(**sizes),
+            name_0="TP",
+            name_1=name,
+        )
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm sparse MLA path")

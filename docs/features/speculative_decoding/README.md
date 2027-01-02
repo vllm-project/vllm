@@ -161,6 +161,34 @@ A preempted request's slot is freed without a hook, and the request is added
 again when it resumes, so keep such state per slot and reset it in
 `add_request`.
 
+To draft trees instead of chains, subclass `DraftModelSpeculator`, set
+`drafts_trees` on its `SpeculatorConfig`, allocate `spec_tree_parents` in
+`__init__` and write it in `propose`: an int32
+`[max_num_reqs, num_speculative_tokens + 1]` tensor holding, per
+request-state slot, each verify row's parent (`-1` for the root). vLLM then:
+
+- positions each verify row at its depth in the tree; KV slots stay in chain
+  order;
+- passes the parents, in batch order, to attention as
+  `CommonAttentionMetadata.spec_tree_parents`, and refuses to start unless
+  every target attention backend, recurrent ones included, sets
+  `supports_spec_tree_verify`;
+- samples the target at every verify row and, from the root, accepts the
+  child whose draft token is its parent's sample. Each request's accepted
+  rows are the first `num_sampled` entries of `InputBatch.spec_tree_path`;
+- calls the speculator's `commit_spec_tree`, which must move every accepted
+  row's KV and recurrent state into chain order before the target's state is
+  post-processed (e.g. saved for prefix caching).
+
+Requests with penalties, bad words, a thinking budget or structured outputs
+verify their drafts as a chain, since these read each verify row's preceding
+rows as its history; `SpecTreeInputs.chain_only` marks their request-state
+slots so `propose` can draft chains for them. Startup is refused with
+watermarking, adaptive verification, a non-`standard` rejection sampling
+method, trace replay, sampling masks, batch-sharded sampling, microbatching,
+pipeline or prefill context parallelism, custom logits processors or a
+model-specific sampler.
+
 ## `--speculative-config` schema
 
 Use `--speculative-config` to pass speculative decoding settings as a JSON

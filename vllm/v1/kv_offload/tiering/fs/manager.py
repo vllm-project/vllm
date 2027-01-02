@@ -16,7 +16,7 @@ File naming:  <base_path>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash_hex>.bin
 
 import json
 import os
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
@@ -31,7 +31,7 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     ReqContext,
 )
-from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.config import OffloadAccessMode, check_path_option
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.lookup import FsAsyncLookupManager
 from vllm.v1.kv_offload.tiering.backpressure import BackpressureDetector
@@ -92,6 +92,7 @@ class FileSystemTierManager(SecondaryTierManager):
 
     allows_deferred_primary: ClassVar[bool] = True
     medium: ClassVar[Medium] = Medium.STORAGE
+    backpressure_profile: ClassVar[str | None] = "fs"
 
     def __init__(
         self,
@@ -133,6 +134,17 @@ class FileSystemTierManager(SecondaryTierManager):
             enable_kv_events=enable_kv_events,
             locality=locality,
         )
+        root_dir = check_path_option("root_dir", root_dir)
+        thread_counts = (n_read_threads, n_write_threads)
+        # bool is an int subclass, so compare the exact type.
+        if any(type(n) is not int or n < 0 for n in thread_counts) or not any(
+            thread_counts
+        ):
+            raise ValueError(
+                "n_read_threads and n_write_threads must be integers >= 0 with at "
+                f"least one thread, got n_read_threads={n_read_threads!r}, "
+                f"n_write_threads={n_write_threads!r}"
+            )
         # Record job execution information.
         self._job_records: dict[JobId, _JobRecord] = {}
         # Fatal errors recorded by FS worker threads.
@@ -186,11 +198,20 @@ class FileSystemTierManager(SecondaryTierManager):
         self._draining = False
 
     @override
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
-        result = self._lookup_manager.lookup(key, req_context)
-        if result is None:
-            return LookupResult.RETRY
-        return LookupResult.HIT if result else LookupResult.MISS
+    def lookup(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+    ) -> Sequence[LookupResult]:
+        results: list[LookupResult] = []
+        for result in self._lookup_manager.lookup(keys, req_context):
+            if result is None:
+                results.append(LookupResult.RETRY)
+            elif result:
+                results.append(LookupResult.HIT)
+            else:
+                results.append(LookupResult.MISS)
+        return results
 
     @override
     def submit_store(self, job_metadata: TransferJob) -> None:

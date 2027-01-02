@@ -855,13 +855,16 @@ class DeepStackEmbeddingMixin:
     visual_dim: int
     multiscale_dim: int
     deepstack_num_level: int
+    deepstack_input_embeds: list[torch.Tensor]
+    deepstack_input_embeds_num_tokens: int
 
-    def _compute_deepstack_embeds(
+    def _resize_deepstack_input_embeds(self, num_tokens: int) -> None:
+        raise NotImplementedError
+
+    def _split_deepstack_embeds(
         self,
-        inputs_embeds: torch.Tensor,
         multimodal_embeddings: MultiModalEmbeddings,
-        is_multimodal: torch.Tensor,
-    ) -> tuple[torch.Tensor, MultiModalEmbeddings]:
+    ) -> tuple[MultiModalEmbeddings, list[torch.Tensor]]:
         main_embeds = []
         multiscale_embeds = []
         for embed in multimodal_embeddings:
@@ -875,6 +878,49 @@ class DeepStackEmbeddingMixin:
                 )
             main_embeds.append(main)
             multiscale_embeds.append(multiscale)
+        return main_embeds, multiscale_embeds
+
+    def _merge_deepstack_embeds(
+        self,
+        num_tokens: int,
+        multimodal_embeddings: MultiModalEmbeddings,
+        is_multimodal: torch.Tensor,
+    ) -> MultiModalEmbeddings:
+        """Split off main embeddings and write residuals into buffers."""
+        main_embeds, multiscale_embeds = self._split_deepstack_embeds(
+            multimodal_embeddings
+        )
+        buffers = getattr(self, "deepstack_input_embeds", None)
+        if not buffers:
+            return main_embeds
+        if num_tokens > buffers[0].size(0):
+            self._resize_deepstack_input_embeds(num_tokens)
+            buffers = self.deepstack_input_embeds
+        self.deepstack_input_embeds_num_tokens = num_tokens
+        for level, buffer in enumerate(buffers):
+            start = level * self.visual_dim
+            level_embeds = [
+                embed[..., start : start + self.visual_dim]
+                for embed in multiscale_embeds
+            ]
+            _merge_multimodal_embeddings(
+                inputs_embeds=buffer[:num_tokens],
+                multimodal_embeddings=(
+                    level_embeds[0] if len(level_embeds) == 1 else level_embeds
+                ),
+                is_multimodal=is_multimodal,
+            )
+        return main_embeds
+
+    def _compute_deepstack_embeds(
+        self,
+        inputs_embeds: torch.Tensor,
+        multimodal_embeddings: MultiModalEmbeddings,
+        is_multimodal: torch.Tensor,
+    ) -> tuple[torch.Tensor, MultiModalEmbeddings]:
+        main_embeds, multiscale_embeds = self._split_deepstack_embeds(
+            multimodal_embeddings
+        )
 
         deepstack_input_embeds = inputs_embeds.new_zeros(
             inputs_embeds.size(0), self.deepstack_num_level * inputs_embeds.size(1)
@@ -1020,6 +1066,21 @@ def spec_decode_needs_target_embed(vllm_config: VllmConfig) -> bool:
     return not getattr(draft_cls, "has_own_embed_tokens", False)
 
 
+def resolve_language_model(model: nn.Module) -> nn.Module:
+    """Unwrap a multimodal model to its inner language model, or return `model`."""
+    get_lm = getattr(model, "get_language_model", None)
+    return get_lm() if callable(get_lm) else model
+
+
+def resolve_lm_head(
+    model: nn.Module, language_model: nn.Module | None = None
+) -> nn.Module | None:
+    """Resolve `lm_head`, returning `None` if absent or PP-missing."""
+    lm = resolve_language_model(model) if language_model is None else language_model
+    lm_head = getattr(lm, "lm_head", None) or getattr(model, "lm_head", None)
+    return None if isinstance(lm_head, PPMissingLayer) else lm_head
+
+
 def build_target_embed_for_drafter(
     model: nn.Module, vllm_config: VllmConfig, prefix: str = ""
 ) -> None:
@@ -1030,9 +1091,7 @@ def build_target_embed_for_drafter(
     """
     if not spec_decode_needs_target_embed(vllm_config):
         return
-    language_model = (
-        model.get_language_model() if hasattr(model, "get_language_model") else model
-    )
+    language_model = resolve_language_model(model)
     inner = getattr(language_model, "model", None)
     missing = getattr(inner, "embed_tokens", None) or getattr(inner, "embedding", None)
     if not isinstance(missing, PPMissingLayer):

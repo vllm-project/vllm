@@ -4,7 +4,7 @@
 
 import ctypes
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 import numpy as np
@@ -60,6 +60,9 @@ _PROBE_ADDR: int = 0
 _PROBE_LEN: int = 1
 _PROBE_DEV_ID: int = 0
 _CUOBJ_MAX_MEMORY_REG_SIZE_BYTES = 4 * 1024 * 1024 * 1024 - 64 * 1024
+
+_SHUTDOWN_DRAIN_TIMEOUT_S = 3.0
+_SLOW_DRAIN_WARNING_S = 5.0
 
 # Object store client -> store_config schema.
 _CLIENTS: dict[
@@ -118,9 +121,7 @@ class ObjAsyncLookupManager(AsyncLookupManager):
         super().__init__(tier_type=tier_type)
         self._tier = tier
 
-    def batch_lookup(
-        self, keys: list[OffloadKey], req_context: ReqContext
-    ) -> Iterable[bool]:
+    def batch_lookup(self, keys: list[OffloadKey]) -> Iterable[bool]:
         descriptors = [
             (
                 _PROBE_ADDR,
@@ -144,6 +145,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
     """
 
     medium: ClassVar[Medium] = Medium.STORAGE
+    backpressure_profile: ClassVar[str | None] = "obj"
 
     def __init__(
         self,
@@ -347,13 +349,22 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             obj_handle=obj_handle,
         )
 
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+    def lookup(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+    ) -> Sequence[LookupResult]:
         if not self._request_is_ready(req_context):
-            return LookupResult.MISS
-        result = self._lookup_manager.lookup(key, req_context)
-        if result is None:
-            return LookupResult.RETRY
-        return LookupResult.HIT if result else LookupResult.MISS
+            return [LookupResult.MISS] * len(keys)
+        results: list[LookupResult] = []
+        for result in self._lookup_manager.lookup(keys, req_context):
+            if result is None:
+                results.append(LookupResult.RETRY)
+            elif result:
+                results.append(LookupResult.HIT)
+            else:
+                results.append(LookupResult.MISS)
+        return results
 
     def submit_store(self, job_metadata: TransferJob) -> None:
         if not self._request_is_ready(job_metadata.req_context):
@@ -489,43 +500,38 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         `_pending_results` and are surfaced by the next
         `get_finished_jobs()` call.
         """
-        start = time.monotonic()
-        warned = False
-        while self._transfers:
-            self._poll_active_transfers()
-            if not self._transfers:
-                break
-            if not warned and time.monotonic() - start > 5.0:
-                logger.warning(
-                    "ObjectStoreSecondaryTierManager.drain_jobs: still "
-                    "draining after 5s (%d transfers in flight); a stuck "
-                    "transfer will block the engine.",
-                    len(self._transfers),
-                )
-                warned = True
+        self._drain_transfers(_SLOW_DRAIN_WARNING_S)
+        if self._transfers:
+            logger.warning(
+                "ObjectStoreSecondaryTierManager.drain_jobs: still "
+                "draining after %ss (%d transfers in flight); a stuck "
+                "transfer will block the engine.",
+                _SLOW_DRAIN_WARNING_S,
+                len(self._transfers),
+            )
+            self._drain_transfers(None)
+
+    def _drain_transfers(self, timeout_s: float | None) -> None:
+        """Poll until no transfer is in flight, for at most `timeout_s` if set."""
+        deadline = None if timeout_s is None else time.monotonic() + timeout_s
+        self._poll_active_transfers()
+        while self._transfers and (deadline is None or time.monotonic() < deadline):
             time.sleep(0.001)
+            self._poll_active_transfers()
 
     def shutdown(self) -> None:
         super().shutdown()
         if not self.is_ready():
             return
         self._lookup_manager.shutdown()
-        for job_id, entry in self._transfers.items():
-            try:
-                self._agent.release_xfer_handle(entry.xfer_handle)
-            except Exception as exc:
-                logger.warning("release_xfer_handle failed for job %d: %s", job_id, exc)
-            try:
-                self._agent.release_dlist_handle(entry.obj_handle)
-            except Exception as exc:
-                logger.warning(
-                    "release_dlist_handle failed for job %d: %s", job_id, exc
-                )
-            try:
-                self._agent.deregister_memory(entry.files_desc)
-            except Exception as exc:
-                logger.warning("deregister_memory failed for job %d: %s", job_id, exc)
-        self._transfers.clear()
+        # Releasing the handle of an in-flight transfer may leave its I/O running,
+        # so wait for it. Raising makes the parent keep the primary memory mapped.
+        self._drain_transfers(_SHUTDOWN_DRAIN_TIMEOUT_S)
+        if self._transfers:
+            raise TimeoutError(
+                f"{len(self._transfers)} object store transfers still in flight "
+                f"after {_SHUTDOWN_DRAIN_TIMEOUT_S}s"
+            )
         if self._dram_prepped_handle is not None:
             try:
                 self._agent.release_dlist_handle(self._dram_prepped_handle)

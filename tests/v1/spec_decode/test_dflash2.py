@@ -92,7 +92,10 @@ def test_beam_conv_residual_norm(rows, width, query, group, taps, warps, dtype):
     torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
 
 
-@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="CUDA or XPU required",
+)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize(
     "batch,num_groups,group_size,block_size,taps",
@@ -113,10 +116,11 @@ def test_grouped_conv_triton_matches_reference(
     taps: int,
 ):
     torch.manual_seed(0)
+    device = current_platform.device_type
     rows = batch * block_size
-    hidden = torch.randn(rows, num_groups * group_size, device="cuda", dtype=dtype)
-    base = torch.randn(taps, num_groups * group_size, device="cuda", dtype=dtype)
-    projected = torch.randn(rows, 2, taps, num_groups, device="cuda", dtype=dtype)
+    hidden = torch.randn(rows, num_groups * group_size, device=device, dtype=dtype)
+    base = torch.randn(taps, num_groups * group_size, device=device, dtype=dtype)
+    projected = torch.randn(rows, 2, taps, num_groups, device=device, dtype=dtype)
     delta = projected[:, 1]
 
     actual = _grouped_conv(
@@ -292,7 +296,10 @@ def test_selector_edges_match_sequential_reference():
     torch.testing.assert_close(actual, expected)
 
 
-@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="CUDA or XPU required",
+)
 @pytest.mark.parametrize(
     "batch,steps,top_k,rank",
     [(1, 1, 3, 5), (1, 15, 8, 128), (32, 15, 16, 256), (3, 5, 17, 65)],
@@ -305,15 +312,16 @@ def test_fused_score_edges_match_reference(
     """The GPU edge kernel keeps the reference's anchors and predecessor
     mapping, and returns FP32 scores whatever the unary dtype."""
     torch.manual_seed(1)
+    device = current_platform.device_type
     vocab = 257
-    predecessors = torch.randn(vocab, rank, device="cuda", dtype=torch.bfloat16)
+    predecessors = torch.randn(vocab, rank, device=device, dtype=torch.bfloat16)
     successors = torch.randn_like(predecessors)
-    candidates = torch.randint(vocab, (batch, steps, top_k), device="cuda")
-    unary = torch.randn(batch, steps, top_k, device="cuda", dtype=unary_dtype)
-    hidden = torch.randn(batch, steps, rank, device="cuda", dtype=torch.bfloat16)
+    candidates = torch.randint(vocab, (batch, steps, top_k), device=device)
+    unary = torch.randn(batch, steps, top_k, device=device, dtype=unary_dtype)
+    hidden = torch.randn(batch, steps, rank, device=device, dtype=torch.bfloat16)
     # Production anchors are a strided view of the query token buffer, and can
     # lie past the draft vocabulary.
-    anchors = torch.randint(2 * vocab, (batch * 8,), device="cuda", dtype=anchor_dtype)[
+    anchors = torch.randint(2 * vocab, (batch * 8,), device=device, dtype=anchor_dtype)[
         ::8
     ]
     args = (predecessors, successors, candidates, unary, hidden, anchors, top_k)
@@ -546,6 +554,35 @@ def test_dflash2_conv_block_matches_query_layout(
         model = DFlash2Qwen3Model(vllm_config=vllm_config)
 
     assert model.layers[0].attention_conv.block_size == expected_block_size
+
+
+@pytest.mark.skip_global_cleanup
+def test_dflash2_layers_replicate_at_draft_tp1(monkeypatch):
+    """At `draft_tensor_parallel_size=1` under a TP target every rank holds the
+    whole draft layer, also where its KV heads do not split over the TP ranks
+    (the GLM-5.4 DFlash2 draft has 12 KV heads, for a TP8 target)."""
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.models.qwen3_dflash2 import DFlash2Qwen3Model
+
+    hf_config = _dflash2_hf_config(None, None, 5)
+    hf_config.hidden_size, hf_config.head_dim = 384, 16
+    hf_config.num_attention_heads, hf_config.num_key_value_heads = 24, 12
+    vllm_config = _draft_vllm_config(monkeypatch, hf_config)
+
+    class EightRanks:
+        rank_in_group = 3
+        world_size = 8
+
+    monkeypatch.setattr("vllm.distributed.parallel_state._TP", EightRanks())
+    with set_current_vllm_config(vllm_config), torch.device("meta"):
+        model = DFlash2Qwen3Model(vllm_config=vllm_config)
+
+    attn, mlp = model.layers[0].self_attn, model.layers[0].mlp
+    assert (attn.num_heads, attn.num_kv_heads) == (24, 12)
+    assert tuple(attn.qkv_proj.weight.shape) == ((24 + 2 * 12) * 16, 384)
+    assert tuple(attn.o_proj.weight.shape) == (384, 24 * 16)
+    assert tuple(mlp.gate_up_proj.weight.shape) == (2 * 512, 384)
+    assert tuple(mlp.down_proj.weight.shape) == (384, 512)
 
 
 @pytest.mark.skip_global_cleanup
@@ -1070,3 +1107,166 @@ def test_dflash2_candidate_walk_matches_dense_step_loop_on_cuda(deduplicate_cont
         ),
     ):
         torch.testing.assert_close(actual[valid], expected[valid], rtol=0, atol=0)
+
+
+def test_glm54_dflash2_checkpoint_config():
+    """The public GLM-5.4 DFlash2 draft's speculators config (as published,
+    minus the HF bookkeeping and with a generic verifier path): method
+    `dflash` with 7 tokens, the DFlash2 architecture with its conv and
+    selector, non-causal sliding windows, and the target's aux hidden states
+    at effective slots 82-106 of the 106-slot unrolled loop schedule (the coda
+    and the final norm's input)."""
+    from vllm.transformers_utils.configs.speculators.base import SpeculatorsConfig
+    from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
+        get_eagle3_aux_layers_from_config,
+    )
+
+    config = {
+        "architectures": ["DFlash2DraftModel"],
+        "auto_map": {"": "config.DFlash2SpeculatorConfig"},
+        "aux_hidden_state_layer_ids": [82, 88, 94, 100, 106],
+        "block_size": 8,
+        "conv_group_size": 16,
+        "conv_kernel_size": 2,
+        "draft_vocab_size": 154880,
+        "dtype": "bfloat16",
+        "mask_token_id": 154856,
+        "sample_from_anchor": False,
+        "selector_rank": 256,
+        "selector_top_k": 16,
+        "sliding_window_non_causal": True,
+        "speculators_config": {
+            "algorithm": "dflash2",
+            "default_proposal_method": "greedy",
+            "proposal_methods": [
+                {
+                    "accept_tolerance": 0.0,
+                    "proposal_type": "greedy",
+                    "speculative_tokens": 7,
+                    "verifier_accept_k": 1,
+                }
+            ],
+            "verifier": {
+                "architectures": ["GlmLoopForConditionalGeneration"],
+                "name_or_path": "zai-org/GLM-5.4",
+            },
+        },
+        "speculators_model_type": "dflash2",
+        "target_hidden_size": None,
+        "tie_word_embeddings": False,
+        "transformer_layer_config": {
+            "architectures": ["Qwen3ForCausalLM"],
+            "head_dim": 64,
+            "hidden_size": 6144,
+            "intermediate_size": 12288,
+            "layer_types": ["sliding_attention"] * 5,
+            "model_type": "qwen3",
+            "num_attention_heads": 96,
+            "num_hidden_layers": 5,
+            "num_key_value_heads": 12,
+            "rms_norm_eps": 1e-05,
+            "rope_parameters": {"rope_theta": 8000000.0, "rope_type": "default"},
+            "sliding_window": 2048,
+            "use_sliding_window": True,
+            "vocab_size": 154880,
+        },
+    }
+
+    assert SpeculatorsConfig.extract_vllm_speculative_config(config) == {
+        "method": "dflash",
+        "num_speculative_tokens": 7,
+    }
+    hf_config = SpeculatorsConfig(
+        **SpeculatorsConfig.extract_transformers_pre_trained_config(config)
+    )
+    assert hf_config.architectures == ["DFlash2DraftModel"]
+    assert hf_config.dflash_config == {
+        "mask_token_id": 154856,
+        "target_layer_ids": [81, 87, 93, 99, 105],
+        "sample_from_anchor": False,
+        "causal": False,
+        "conv_kernel_size": 2,
+        "conv_group_size": 16,
+        "selector_rank": 256,
+        "selector_top_k": 16,
+    }
+    spec_config = SimpleNamespace(
+        draft_model_config=SimpleNamespace(hf_config=hf_config)
+    )
+    assert get_eagle3_aux_layers_from_config(spec_config) == (82, 88, 94, 100, 106)
+
+
+def _context_rows_speculator(context_kv_only, rows=None, groups=None):
+    """A DFlashSpeculator holding only what a no-draft step's context K/V
+    store reads, with a drafter stub that records what it is given."""
+    num_tokens, hidden_size = 6, 4
+    speculator = DFlashSpeculator.__new__(DFlashSpeculator)
+    calls = []
+
+    def store(hidden_states, positions, slots):
+        calls.append(
+            (
+                hidden_states.clone(),
+                positions.clone(),
+                [s.clone() for s in slots]
+                if isinstance(slots, list)
+                else slots.clone(),
+            )
+        )
+
+    speculator.model = SimpleNamespace(
+        combine_hidden_states=lambda h: h * 2,
+        precompute_and_store_context_kv=store,
+    )
+    speculator.dtype = torch.float32
+    speculator.hidden_states = torch.zeros(num_tokens, hidden_size)
+    speculator.context_positions = torch.arange(num_tokens) + 100
+    speculator._layer_group_idx = groups
+    speculator._context_slot_mappings = [
+        torch.arange(num_tokens) + 1000 * (group + 1) for group in range(2)
+    ]
+    speculator._aux_staging = None
+    speculator.context_kv_only = context_kv_only
+    speculator.model_state = SimpleNamespace(draft_context_rows=lambda: rows)
+    return speculator, calls
+
+
+@pytest.mark.parametrize("aux", [False, True])
+@pytest.mark.parametrize("groups", [None, [1, 0]])
+def test_context_rows_path_matches_all_rows_on_kept_rows(aux, groups):
+    """`_store_context_rows` passes the drafter the same hidden states,
+    positions and slot mappings for the kept rows as the all-rows path."""
+    num_tokens = 6
+    last_hidden_states = torch.randn(num_tokens, 4)
+    aux_hidden_states = (
+        [torch.randn(num_tokens, 2), torch.randn(num_tokens, 2)] if aux else None
+    )
+    rows = torch.tensor([1, 4, 5])
+
+    every, every_calls = _context_rows_speculator(True, groups=groups)
+    every._store_hidden_states(num_tokens, last_hidden_states, aux_hidden_states)
+    every._precompute_context_kv(0, num_tokens)
+    kept, kept_calls = _context_rows_speculator(True, rows, groups=groups)
+    kept._store_context_rows(rows, last_hidden_states, aux_hidden_states)
+
+    ((all_hidden, all_positions, all_slots),) = every_calls
+    ((hidden, positions, slots),) = kept_calls
+    torch.testing.assert_close(hidden, all_hidden[rows])
+    assert torch.equal(positions, all_positions[rows])
+    if groups is None:
+        assert torch.equal(slots, all_slots[rows])
+    else:
+        assert len(slots) == len(all_slots) == len(groups)
+        for group_slots, all_group_slots in zip(slots, all_slots):
+            assert torch.equal(group_slots, all_group_slots[rows])
+
+
+@pytest.mark.parametrize("context_kv_only", [False, True])
+def test_colocated_skip_drafts_keeps_storing_every_row(context_kv_only):
+    """Only a P/D prefill instance (`prefill_context_kv_only`) stores just the
+    model's kept rows; a co-located step that skips drafts stores every row."""
+    rows = torch.tensor([2])
+    speculator, _ = _context_rows_speculator(context_kv_only, rows)
+    assert speculator._kept_context_rows(dummy_run=True) is None
+    kept = speculator._kept_context_rows(dummy_run=False)
+    assert kept is (rows if context_kv_only else None)

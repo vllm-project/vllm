@@ -1,11 +1,81 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from typing import NamedTuple
+
+import numpy as np
 import torch
 
 from vllm.distributed.parallel_state import (
     get_pcp_group,
     get_tp_group,
 )
+
+
+class QuerySegment(NamedTuple):
+    """`length` tokens of a request's query, starting at its token `offset`."""
+
+    request_index: int
+    offset: int
+    length: int
+
+
+def segment_token_ids(
+    segments: list[QuerySegment], query_start_loc: np.ndarray
+) -> np.ndarray:
+    """Batch token ids of `segments`, concatenated."""
+    requests, offsets, lengths = np.array(segments, dtype=np.int64).reshape(-1, 3).T
+    local_starts = np.cumsum(lengths) - lengths
+    token_ids = np.repeat(query_start_loc[requests] + offsets - local_starts, lengths)
+    token_ids += np.arange(len(token_ids))
+    return token_ids
+
+
+def zigzag_partition(
+    query_lens: np.ndarray,
+    world: int,
+    distribute_evenly: bool = True,
+    replicated_mask: np.ndarray | bool = False,
+) -> list[list[QuerySegment]]:
+    """Pair early and late chunks of each query to balance causal attention work.
+
+    With four ranks, rank r gets chunks r and 7 - r::
+
+        query: | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+        rank 0:  0                           7
+        rank 1:      1                   6
+        rank 2:          2           5
+        rank 3:              3   4
+
+    With `distribute_evenly`, chunk lengths differ by at most one token. Without
+    it, chunks are full-sized until the query runs out, so only the last ones
+    are short or empty.
+
+    Requests in `replicated_mask` are not split: every rank gets the full query.
+
+    Returns segments indexed by `[rank][segment]`, in batch order.
+    """
+    segments_by_rank: list[list[QuerySegment]] = [[] for _ in range(world)]
+    if not query_lens.any():
+        return segments_by_rank
+    query_lens = query_lens[:, None]
+    num_chunks = np.where(replicated_mask, 1, 2 * world)[..., None]
+    padded_lens = query_lens
+    if not distribute_evenly:
+        padded_lens = -(-query_lens // num_chunks) * num_chunks
+
+    # A replicated query is not cut: chunk 0 is all of it and chunk 1 is empty.
+    ranks = np.arange(world)[:, None, None]
+    rank_chunks = np.concatenate((ranks, 2 * world - 1 - ranks), axis=-1)
+    chunks = np.where(num_chunks == 1, [0, 1], rank_chunks)
+    starts = np.minimum(chunks * padded_lens // num_chunks, query_lens)
+    ends = np.minimum((chunks + 1) * padded_lens // num_chunks, query_lens)
+
+    rank, request, chunk = np.nonzero(starts < ends)
+    offsets = starts[rank, request, chunk]
+    lengths = ends[rank, request, chunk] - offsets
+    for owner, *segment in np.stack((rank, request, offsets, lengths), 1).tolist():
+        segments_by_rank[owner].append(QuerySegment(*segment))
+    return segments_by_rank
 
 
 def _gather_prefill_cache_inputs(
@@ -80,6 +150,34 @@ def maybe_gather_mla_latent_cache_inputs(
     assert slot_mapping is not None
     num_tokens = kv_c_normed.shape[0]
     k_pe_flat = k_pe.reshape(num_tokens, -1)
+    kv_dim = kv_c_normed.shape[-1]
+    pe_dim = k_pe_flat.shape[-1]
+    packed_dim = kv_dim + pe_dim
+    elem_size = kv_c_normed.element_size()
+    needed_bytes = (kv_c_normed.storage_offset() + num_tokens * packed_dim) * elem_size
+    # When kv_c_normed and k_pe are adjacent slices of one packed [N, kv + pe]
+    # buffer (and its storage covers the tail, unlike a sliced weak-ref view),
+    # gather the packed buffer in a single collective instead of two.
+    if (
+        kv_c_normed.stride(0) == packed_dim
+        and kv_c_normed.stride(1) == 1
+        and k_pe_flat.stride(0) == packed_dim
+        and k_pe_flat.stride(1) == 1
+        and k_pe_flat.data_ptr() == kv_c_normed.data_ptr() + kv_dim * elem_size
+        and kv_c_normed.untyped_storage().nbytes() >= needed_bytes
+    ):
+        packed = kv_c_normed.as_strided((num_tokens, packed_dim), (packed_dim, 1))
+        (gathered,), cache_slot_mapping = _gather_prefill_cache_inputs(
+            (packed,),
+            slot_mapping,
+            num_decode_tokens,
+            pcp_shard_decode_requests,
+        )
+        return (
+            gathered[:, :kv_dim],
+            gathered[:, kv_dim:].view(-1, *k_pe.shape[1:]),
+            cache_slot_mapping,
+        )
     (cache_kv_c, cache_k_pe_flat), cache_slot_mapping = _gather_prefill_cache_inputs(
         (kv_c_normed, k_pe_flat),
         slot_mapping,

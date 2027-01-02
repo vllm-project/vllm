@@ -102,6 +102,7 @@ def _check_against_reference(
     image_std: list[float] | None = None,
     rescale_factor: float = _RGB_RESCALE,
     layout: InputLayout = "pcl",
+    input_dtype: torch.dtype = torch.uint8,
     **close_kwargs,
 ):
     """Run `FusedMMInputNorm` on `pixel_values` and compare against the
@@ -118,6 +119,7 @@ def _check_against_reference(
         rescale_factor=rescale_factor,
         channel=channel,
         layout=layout,
+        input_dtype=input_dtype,
     ).to(_DEVICE)
 
     if layout == "bchw":
@@ -206,6 +208,27 @@ class TestFusedMMInputNormDtypes:
         _check_against_reference(
             pixel_values,
             out_dtype,
+            image_mean=[0.5, 0.5, 0.5],
+            image_std=[0.5, 0.5, 0.5],
+            atol=1e-2,
+            rtol=1e-2,
+        )
+
+    @pytest.mark.parametrize("layout", ["pcl", "bchw"])
+    @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
+    def test_int16_input(self, layout: InputLayout, out_dtype: torch.dtype):
+        set_random_seed(0)
+        scale = 64
+        shape = (32, 3 * 16) if layout == "pcl" else (4, 3, 8, 16)
+        pixel_values = torch.randint(
+            -100 * scale, 355 * scale + 1, shape, dtype=torch.int16, device=_DEVICE
+        )
+        _check_against_reference(
+            pixel_values,
+            out_dtype,
+            layout=layout,
+            rescale_factor=1 / (255 * scale),
+            input_dtype=torch.int16,
             image_mean=[0.5, 0.5, 0.5],
             image_std=[0.5, 0.5, 0.5],
             atol=1e-2,
@@ -430,6 +453,12 @@ class TestFusedMMInputInputLayoutConfig:
         norm = FusedMMInputNorm(_RGB_MEAN, _RGB_STD, _RGB_RESCALE)
         assert norm.input_dtype is torch.uint8
         assert FusedMMInputNorm.enabled() is True
+
+    def test_input_dtype_override(self):
+        norm = FusedMMInputNorm(
+            _RGB_MEAN, _RGB_STD, _RGB_RESCALE, input_dtype=torch.int16
+        )
+        assert norm.input_dtype is torch.int16
 
 
 # ===========================================================================

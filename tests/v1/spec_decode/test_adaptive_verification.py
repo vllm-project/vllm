@@ -689,6 +689,66 @@ def test_draft_budget_kernel_matches_global_topk(num_steps, num_reqs):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_nan_confidences_do_not_affect_other_requests():
+    """One request's NaN confidences neither shrink the batch's budget, overrun
+    the logits layout, nor reach the estimates new requests start from."""
+    device = torch.device("cuda")
+    req_states = SimpleNamespace(
+        device=device,
+        num_speculative_steps=2,
+        max_num_reqs=2,
+        num_computed_tokens_np=np.ones(2, dtype=np.int32),
+        prefill_len=SimpleNamespace(np=np.ones(2, dtype=np.int32)),
+    )
+    manager = AdaptiveVerificationManager(
+        req_states,
+        torch.zeros(3, dtype=torch.int32, device=device),
+        num_bonus_tokens=1,
+        max_total_logits=16,
+    )
+    manager.cost_tables = (np.zeros(3), np.ones(7))
+    early_exit = early_exit_module.DraftEarlyExit(
+        max_num_reqs=2, num_speculative_steps=2, device=device
+    )
+    early_exit.num_drafted_per_req.fill_(2)
+    manager.enable_draft_early_exit(early_exit)
+    slots = np.arange(2)
+    idx_mapping = torch.arange(2, device=device)
+    batch = SimpleNamespace(num_reqs=2, idx_mapping=idx_mapping, idx_mapping_np=slots)
+    probs = torch.tensor([[float("nan")] * 2, [0.9, 0.9]], device=device)
+    for _ in range(3):
+        manager.record_confidences(probs, batch)  # type: ignore[arg-type]
+
+    # Two target tokens and both of the valid request's drafts.
+    assert manager.get_num_tokens(np.array([3, 3]), np.array([2, 2]), slots) == 4
+    cu_num_logits, *_ = manager.reallocate_drafts(idx_mapping)
+    assert cu_num_logits.tolist() == [0, 1, 4]
+    assert manager._undrafted is not None
+    manager._undrafted.reset(0)
+    assert np.isfinite(manager._undrafted.mean(slots)).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "invalid", [float("nan"), -float("nan"), float("inf"), -float("inf"), -1.0, 1.1]
+)
+def test_draft_budget_kernel_admits_exact_budget_on_invalid_confidences(invalid):
+    """The step is sized for exactly draft_budget drafts: an invalid confidence
+    must neither take slots past the budget nor leave it short."""
+    confidence_probs = torch.tensor(
+        [[0.9] * 5, [invalid] * 5], dtype=torch.float32, device="cuda"
+    )
+    idx_mapping = torch.arange(2, device="cuda")
+    survival = torch.empty(10, dtype=torch.int32, device="cuda")
+    for draft_budget in range(1, 10):
+        capacities = torch.full((2,), 5, dtype=torch.int32, device="cuda")
+        assign_draft_token_budget(
+            confidence_probs, idx_mapping, capacities, draft_budget, survival
+        )
+        assert capacities.tolist() == [min(draft_budget, 5), max(draft_budget - 5, 0)]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_draft_budget_kernel_admits_exact_budget_on_ties():
     """Tied survivals are handed out in request order, across request blocks."""
     num_reqs, num_steps = 300, 3
