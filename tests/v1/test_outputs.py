@@ -91,6 +91,33 @@ def test_sampling_mask_lists_slices_multiple_positions_by_request():
     assert multi.cu_num_generated_tokens is None
 
 
+@pytest.mark.parametrize("compact_width", [0, 2])
+def test_sampling_mask_tensors_decode_sparse_bitmask(compact_width):
+    vocab_size = 8195
+    sparse_ids = [0, 7, 9, vocab_size - 1]
+    compact_ids = [8, 1024]
+    bits = np.zeros((4, vocab_size + 1), dtype=np.uint8)
+    bits[0, sparse_ids + [vocab_size]] = 1  # Ignore the trailing padding bit.
+    bits[1, 3] = 1  # Ignore the inactive speculative slot.
+    bits[2, compact_ids] = 1
+    bits[3, :vocab_size] = 1
+    token_ids = torch.zeros((4, compact_width), dtype=torch.int32)
+    if compact_width:
+        token_ids[2] = torch.tensor(compact_ids, dtype=torch.int32)
+    tensors = SamplingMaskTensors(
+        token_ids,
+        torch.from_numpy(np.packbits(bits, axis=1, bitorder="little")),
+        torch.tensor([4, 1, 2, vocab_size], dtype=torch.int32),
+        vocab_size,
+        rows_per_request=2,
+    )
+
+    result = tensors.tolists(np.array([1, 2], dtype=np.int32))
+
+    assert result.to_nested_list() == [sparse_ids, compact_ids, list(range(vocab_size))]
+    assert result.cu_num_generated_tokens == [0, 1, 3]
+
+
 @pytest.mark.parametrize("max_num_kept", [512, 20_001])
 def test_sampling_mask_tensors_match_finite_support(max_num_kept):
     """Whatever its size (empty, one, around the compact width, beyond the
