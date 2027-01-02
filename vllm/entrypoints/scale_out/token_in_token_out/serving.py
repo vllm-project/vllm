@@ -86,6 +86,7 @@ from vllm.sampling_params import (
     SamplingParams,
 )
 from vllm.tokenizers import TokenizerLike
+from vllm.tokenizers.detokenizer_utils import get_token_bytes
 from vllm.utils.collection_utils import as_list
 from vllm.utils.serial_utils import numpy2base64
 
@@ -188,7 +189,7 @@ def _clamp_logprob(logprob: float) -> float:
 def _logprob_token(
     token_id: int, logprob: Logprob | None, tokenizer: TokenizerLike | None
 ) -> tuple[str, list[int] | None]:
-    """Token string and UTF-8 bytes for one logprob entry.
+    """Token string and raw bytes for one logprob entry.
 
     Without a tokenizer the token is a `token_id:N` placeholder with no bytes.
     """
@@ -199,7 +200,7 @@ def _logprob_token(
         if logprob is None
         else GenerateBaseServing._get_decoded_token(logprob, token_id, tokenizer)
     )
-    return token, list(token.encode("utf-8", errors="replace"))
+    return token, get_token_bytes(tokenizer, token_id, token)
 
 
 def _top_logprob(

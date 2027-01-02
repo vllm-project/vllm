@@ -17,6 +17,7 @@ from vllm.tokenizers.detokenizer_utils import (
     convert_prompt_ids_to_tokens,
     decode_token_ids_with_offsets,
     detokenize_incrementally,
+    get_token_bytes,
 )
 from vllm.tokenizers.hf import (
     batch_decode_singleton_tokens,
@@ -149,6 +150,14 @@ def test_batch_decode_singleton_tokens_preserves_hf_policies(
     if pooled:
         tokenizer = maybe_make_thread_pool(tokenizer)
     assert batch_decode_singleton_tokens(tokenizer, ids) == expected
+
+
+@pytest.mark.parametrize("byte_fallback", [False, True])
+def test_get_token_bytes_of_split_unicode(byte_fallback):
+    tokenizer = _byte_tokenizer(byte_fallback)
+    # The engine decodes the first half of é to "" and the second half to "é".
+    assert get_token_bytes(tokenizer, 0xC3, "") == [0xC3]
+    assert get_token_bytes(tokenizer, 0xA9, "é") == [0xA9]
 
 
 def test_decode_offsets_leave_unknown_decoder_unsupported():
