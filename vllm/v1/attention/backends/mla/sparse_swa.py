@@ -28,6 +28,7 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
     MultipleOf,
+    get_max_num_local_attn_rows,
     max_decode_query_len,
 )
 from vllm.v1.attention.backends.mla.compressor_utils import (
@@ -403,21 +404,8 @@ class ComputePrefillMetadataKernel(
 
     def get_warmup_keys(self, vllm_config: VllmConfig) -> list[CompileKey]:
         scheduler_config = vllm_config.scheduler_config
-        # PCP partitions each prefill request into two rank-local segments
-        # (DualChunkSwap), so one local batch can hold up to twice as many
-        # prefill rows as there are scheduled requests.
-        pcp_multiplier = (
-            2
-            if int(vllm_config.parallel_config.prefill_context_parallel_size or 1) > 1
-            else 1
-        )
-        max_prefills = max(
-            1,
-            min(
-                scheduler_config.max_num_seqs * pcp_multiplier,
-                scheduler_config.max_num_batched_tokens,
-            ),
-        )
+        max_rows = get_max_num_local_attn_rows(vllm_config)
+        max_prefills = max(1, min(max_rows, scheduler_config.max_num_batched_tokens))
         return self._trace_dispatch(self.dispatch)(
             num_prefills=WarmupIntRange(1, max_prefills + 1),
         )
@@ -593,10 +581,9 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         self.decode_swa_indices_noncausal: torch.Tensor | None = None
         self._max_tokens = max_tokens
         # replay_start when no group replays: no lower bound.
+        max_rows = get_max_num_local_attn_rows(self.vllm_config)
         self.no_replay_start = torch.zeros(
-            self.vllm_config.scheduler_config.max_num_seqs + 1,
-            dtype=torch.int32,
-            device=self.device,
+            max_rows + 1, dtype=torch.int32, device=self.device
         )
 
     def build(

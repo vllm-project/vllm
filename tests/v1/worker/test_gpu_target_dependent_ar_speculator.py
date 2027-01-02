@@ -975,7 +975,7 @@ def test_pcp_draft_prefill_graph_replays_the_partition(monkeypatch):
         pcp_rank=1,
         device=torch.device("cpu"),
         shard_decode_requests=True,
-        max_num_reqs=2,
+        max_num_local_reqs=4,
         max_num_tokens=4,
     )
     speculator.pcp_manager = manager
@@ -1023,7 +1023,7 @@ def test_pcp_draft_steps_mask_only_padding(monkeypatch, dummy_run, cg_mode):
         pcp_rank=0,
         device=device,
         shard_decode_requests=True,
-        max_num_reqs=4,
+        max_num_local_reqs=8,
         max_num_tokens=8,
     )
     speculator.block_tables = Mock()
