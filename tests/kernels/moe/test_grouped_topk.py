@@ -7,6 +7,7 @@ Run `pytest tests/kernels/moe/test_grouped_topk.py`.
 
 import pytest
 import torch
+from torch._dynamo.utils import counters
 
 import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
@@ -21,6 +22,7 @@ from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
     GroupedTopk,
     GroupedTopKRouter,
     fused_grouped_topk,
+    grouped_topk,
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
@@ -154,6 +156,53 @@ def test_grouped_topk_skips_mask_for_rows_gathered_before_routing(
             torch.int32,
         )
     assert torch.all(topk_ids >= 0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="This test is skipped on non-CUDA platform."
+)
+@pytest.mark.parametrize("has_bias", [True, False])
+@pytest.mark.parametrize("scoring_func", ["sigmoid", "softmax"])
+def test_grouped_topk_router_skips_compile_for_fused_kernel(
+    has_bias: bool, scoring_func: str, monkeypatch
+):
+    """Eligible routing calls the fused kernel without torch.compile and matches
+    the compiled grouped_topk; ineligible routing still compiles."""
+    monkeypatch.setenv("VLLM_USE_FUSED_MOE_GROUPED_TOPK", "1")
+    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
+    set_random_seed(0)
+    bias = torch.randn(256, device="cuda") if has_bias else None
+    router = GroupedTopKRouter(
+        top_k=8,
+        global_num_experts=256,
+        num_expert_group=8,
+        topk_group=4,
+        scoring_func=scoring_func,
+        routed_scaling_factor=2.5,
+        e_score_correction_bias=bias,
+    )
+    hidden_states = torch.empty((4, 0), device="cuda")
+    gating_output = torch.randn((4, 256), device="cuda")
+    is_padding = torch.tensor([False, False, False, True], device="cuda")
+    torch._dynamo.reset()
+    counters.clear()
+
+    with set_forward_context(None, VllmConfig(), is_padding=is_padding):
+        weights, ids = router._compute_routing(
+            hidden_states, gating_output, torch.int32
+        )
+    assert (counters["stats"]["unique_graphs"] == 0) == has_bias
+
+    expected_weights, expected_ids = grouped_topk(
+        hidden_states, gating_output, 8, True, 8, 4, scoring_func, 2.5, bias, is_padding
+    )
+    assert torch.equal(ids, expected_ids)
+    # Only softmax with bias runs a different softmax: eager instead of Inductor.
+    exact = scoring_func == "sigmoid" or not has_bias
+    torch.testing.assert_close(
+        weights, expected_weights, rtol=0 if exact else None, atol=0 if exact else None
+    )
+    assert torch.all(ids[3] == -1) and torch.all(weights[3] == 0)
 
 
 @pytest.mark.skipif(
