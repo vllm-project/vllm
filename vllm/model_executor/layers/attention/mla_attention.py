@@ -286,6 +286,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backend import (
     AttentionBackend,
+    AttentionCGSupport,
     AttentionLayer,
     AttentionMetadata,
     AttentionMetadataBuilder,
@@ -327,6 +328,7 @@ from vllm.v1.kv_cache_interface import (
     DS_MLA_STATE_CONTENT_BYTES,
     AttentionSpec,
     KVCacheLayerConfig,
+    KVCacheSpec,
     KVQuantMode,
     MLAAttentionSpec,
     SparseCacheRole,
@@ -2737,6 +2739,36 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
     # when speculative decoding is enabled.
     reorder_batch_threshold: int = 1
 
+    @classmethod
+    def _supports_dcp_with_varlen(cls, vllm_config: VllmConfig) -> bool:
+        """Whether causal multi-token decode queries can stay on the decode
+        path when the KV cache is sharded by DCP. Used by __init__ when no
+        explicit value is passed, and by get_cudagraph_support()."""
+        return False
+
+    @classmethod
+    def get_cudagraph_support(
+        cls: type["MLACommonMetadataBuilder"],
+        vllm_config: VllmConfig,
+        kv_cache_spec: KVCacheSpec,
+    ) -> AttentionCGSupport:
+        support = super().get_cudagraph_support(vllm_config, kv_cache_spec)
+        # Without DCP varlen support, _init_reorder_batch_threshold() caps the
+        # decode threshold at 1, so the uniform 1 + num_speculative_tokens
+        # batches a FULL decode graph would capture are prefills to this
+        # builder. Only single-token decode can be captured.
+        if (
+            support.value > AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE.value
+            and cls.query_len_support != QueryLenSupport.SINGLE_ONLY
+            and vllm_config.speculative_config is not None
+            and vllm_config.parallel_config.decode_context_parallel_size > 1
+            and isinstance(kv_cache_spec, AttentionSpec)
+            and kv_cache_spec.dcp_sharded
+            and not cls._supports_dcp_with_varlen(vllm_config)
+        ):
+            return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+        return support
+
     def _validate_dspark_dcp_support(self, supports_dcp_with_varlen: bool) -> None:
         speculative_config = getattr(self.vllm_config, "speculative_config", None)
         parallel_config = self.vllm_config.parallel_config
@@ -2839,8 +2871,10 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
         vllm_config: VllmConfig,
         device: torch.device,
         metadata_cls: type[M] | None = None,
-        supports_dcp_with_varlen: bool = False,
+        supports_dcp_with_varlen: bool | None = None,
     ):
+        if supports_dcp_with_varlen is None:
+            supports_dcp_with_varlen = self._supports_dcp_with_varlen(vllm_config)
         self.metadata_cls = (
             metadata_cls if metadata_cls is not None else MLACommonMetadata
         )

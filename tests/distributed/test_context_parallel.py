@@ -1202,6 +1202,82 @@ def test_flash_attention_dcp_matches_tp(vllm_runner, tmp_path, case):
         assert dcp_logprobs[0][tokens[0]].logprob == pytest.approx(expected, abs=0.02)
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="TRITON_MLA on CUDA")
+@multi_gpu_test(num_gpus=2)
+def test_triton_mla_dcp_spec_decode_cudagraphs(vllm_runner, tmp_path):
+    """Spec decode on an MLA backend without DCP varlen support captures
+    cudagraphs and matches decoding without speculation (#73922)."""
+    from transformers import DeepseekV2Config, DeepseekV2ForCausalLM
+
+    config = DeepseekV2Config(
+        architectures=["DeepseekV2ForCausalLM"],
+        vocab_size=256,
+        hidden_size=512,
+        intermediate_size=1024,
+        num_hidden_layers=2,
+        first_k_dense_replace=2,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        kv_lora_rank=512,
+        q_lora_rank=None,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+        max_position_embeddings=1024,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        DeepseekV2ForCausalLM(config).to(torch.bfloat16).save_pretrained(tmp_path)
+
+    # Repeated n-grams give the ngram proposer drafts to verify.
+    prompts = [
+        TokensPrompt(prompt_token_ids=list(range(3 + i, 19 + i)) * 4) for i in range(2)
+    ]
+    sampling_params = SamplingParams(
+        temperature=0, max_tokens=16, ignore_eos=True, logprobs=5
+    )
+    results = []
+    for speculative_config in (
+        None,
+        {"method": "ngram", "num_speculative_tokens": 3, "prompt_lookup_max": 4},
+    ):
+        with vllm_runner(
+            str(tmp_path),
+            skip_tokenizer_init=True,
+            dtype="bfloat16",
+            tensor_parallel_size=2,
+            decode_context_parallel_size=2,
+            speculative_config=speculative_config,
+            distributed_executor_backend="mp",
+            attention_config={"backend": "TRITON_MLA"},
+            async_scheduling=False,
+            max_model_len=256,
+            max_num_seqs=2,
+            enforce_eager=False,
+            kv_cache_memory_bytes=64 * 1024 * 1024,
+            disable_log_stats=False,
+        ) as runner:
+            outputs = runner.llm.generate(prompts, sampling_params, use_tqdm=False)
+            if speculative_config is not None:
+                accepted = _offload_metric(
+                    runner.llm, "vllm:spec_decode_num_accepted_tokens", Counter
+                )
+                assert accepted > 0, "no drafts were accepted"
+        results.append(
+            [
+                (list(o.outputs[0].token_ids), o.outputs[0].text, o.outputs[0].logprobs)
+                for o in outputs
+            ]
+        )
+
+    check_logprobs_close(
+        outputs_0_lst=results[0],
+        outputs_1_lst=results[1],
+        name_0="DCP",
+        name_1="DCP+ngram",
+    )
+
+
 @pytest.mark.skipif(
     current_platform.is_rocm(),
     reason="No ROCm attention backend supports DCP for non-MLA models",

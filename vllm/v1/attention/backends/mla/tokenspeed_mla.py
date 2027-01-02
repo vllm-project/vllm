@@ -81,6 +81,10 @@ class TokenspeedMLAMetadataBuilder(MLACommonMetadataBuilder[MLACommonMetadata]):
     supports_non_causal_multi_token_decode: ClassVar[bool] = True
     supports_non_causal_multi_token_dcp: ClassVar[bool] = True
 
+    @classmethod
+    def _supports_dcp_with_varlen(cls, vllm_config: "VllmConfig") -> bool:
+        return True
+
     def __init__(
         self,
         kv_cache_spec: "AttentionSpec",
@@ -94,7 +98,6 @@ class TokenspeedMLAMetadataBuilder(MLACommonMetadataBuilder[MLACommonMetadata]):
             vllm_config,
             device,
             MLACommonMetadata,
-            supports_dcp_with_varlen=True,
         )
 
 

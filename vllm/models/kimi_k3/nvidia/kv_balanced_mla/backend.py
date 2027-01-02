@@ -48,6 +48,10 @@ class KimiK3KvBalancedMLAMetadataBuilder(MLACommonMetadataBuilder[MLACommonMetad
     supports_non_causal_multi_token_decode: ClassVar[bool] = True
     supports_non_causal_multi_token_dcp: ClassVar[bool] = True
 
+    @classmethod
+    def _supports_dcp_with_varlen(cls, vllm_config: "VllmConfig") -> bool:
+        return True
+
     def __init__(
         self,
         kv_cache_spec: AttentionSpec,
@@ -61,7 +65,6 @@ class KimiK3KvBalancedMLAMetadataBuilder(MLACommonMetadataBuilder[MLACommonMetad
             vllm_config,
             device,
             MLACommonMetadata,
-            supports_dcp_with_varlen=True,
         )
 
 

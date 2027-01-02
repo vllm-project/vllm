@@ -1080,6 +1080,21 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
             return None
         return max_decode_query_len(vllm_config)
 
+    @classmethod
+    def _supports_dcp_with_varlen(cls, vllm_config: VllmConfig) -> bool:
+        parallel_config = vllm_config.parallel_config
+        dcp_size = parallel_config.decode_context_parallel_size
+        interleave_size = parallel_config.cp_kv_cache_interleave_size
+        return (
+            _segmented_dcp_verify_supported(dcp_size, interleave_size)
+            or _asm_dcp_verify_configured(
+                dcp_size,
+                interleave_size,
+                multi_token_decode=vllm_config.speculative_config is not None,
+            )
+            or _triton_dcp_verify_supported(dcp_size, interleave_size)
+        )
+
     def __init__(
         self,
         kv_cache_spec: AttentionSpec,
@@ -1107,11 +1122,6 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
             vllm_config,
             device,
             AiterMLAMetadata,
-            supports_dcp_with_varlen=(
-                supports_segmented_dcp_verify
-                or asm_dcp_verify_config
-                or supports_triton_dcp_verify
-            ),
         )
         self._asm_dcp_verify = False
         self._asm_dcp_verify_heads = 0
