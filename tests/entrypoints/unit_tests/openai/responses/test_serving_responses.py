@@ -78,6 +78,7 @@ from vllm.exceptions import VLLMValidationError
 from vllm.inputs import tokens_input
 from vllm.logprobs import Logprob as SampleLogprob
 from vllm.outputs import CompletionOutput, RequestOutput
+from vllm.parser import ParserManager
 from vllm.parser.harmony import ChunkResult, HarmonyParser, Segment
 from vllm.renderers import BaseRenderer, TokenizeParams
 from vllm.renderers.hf import HfRenderer
@@ -506,7 +507,7 @@ async def test_online_renderer_tool_search_output_follows_template(
             {"type": "tool_search_output", "call_id": "c1", "tools": [jira]},
         ],
         tools=[{"type": "tool_search", "execution": "client"}, jira],
-        tool_choice="none" if exclude_tools else "auto",
+        tool_choice="none",
         chat_template_kwargs={"chat_template": nested} if nested else None,
     )
 
@@ -521,6 +522,173 @@ async def test_online_renderer_tool_search_output_follows_template(
         assert content == [{"type": "tool_reference", "name": "jira_search"}]
     else:
         assert json.loads(content)["name"] == "jira_search"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_choice", "enable_auto_tools", "expected_message"),
+    [
+        ("required", False, "--tool-call-parser"),
+        ({"type": "function", "name": "lookup"}, False, "--tool-call-parser"),
+        ("auto", False, "--enable-auto-tool-choice"),
+    ],
+    ids=["required", "named_function", "auto_without_auto_tools"],
+)
+async def test_online_renderer_rejects_tool_choice_without_parser(
+    tool_choice, enable_auto_tools, expected_message
+):
+    renderer = _new_online_renderer()
+    renderer.use_harmony = False
+    renderer.enable_auto_tools = enable_auto_tools
+    renderer.enable_prompt_token_ids = False
+    renderer.model_config = MockModelConfig()
+    renderer.renderer.is_mistral_tokenizer = False
+    renderer._preprocess_chat = AsyncMock(return_value=([], [tokens_input([1, 2])]))
+    request = ResponsesRequest(
+        input="look up the weather",
+        tools=[
+            {
+                "type": "function",
+                "name": "lookup",
+                "description": "Look up a value",
+                "parameters": {"type": "object", "properties": {}},
+            }
+        ],
+        tool_choice=tool_choice,
+    )
+
+    result = await renderer.render_responses(request)
+
+    assert isinstance(result, ErrorResponse)
+    assert result.error.param == "tool_choice"
+    assert expected_message in result.error.message
+
+
+@pytest.mark.asyncio
+async def test_online_renderer_allows_tool_free_request_without_parser():
+    renderer = _new_online_renderer()
+    renderer.use_harmony = False
+    renderer.enable_auto_tools = False
+    renderer.enable_prompt_token_ids = False
+    renderer.model_config = MockModelConfig()
+    renderer.renderer.is_mistral_tokenizer = False
+    renderer._preprocess_chat = AsyncMock(return_value=([], [tokens_input([1, 2])]))
+    request = ResponsesRequest(input="hello", tools=[], tool_choice="auto")
+
+    result = await renderer.render_responses(request)
+
+    assert not isinstance(result, ErrorResponse)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_choice", "tools", "expected_message"),
+    [
+        (
+            {
+                "type": "allowed_tools",
+                "mode": "required",
+                "tools": [{"type": "function", "name": "lookup"}],
+            },
+            [
+                {
+                    "type": "function",
+                    "name": "lookup",
+                    "description": "Look up a value",
+                    "parameters": {"type": "object", "properties": {}},
+                }
+            ],
+            "--tool-call-parser",
+        ),
+        (
+            {
+                "type": "allowed_tools",
+                "mode": "auto",
+                "tools": [{"type": "function", "name": "lookup"}],
+            },
+            [
+                {
+                    "type": "function",
+                    "name": "lookup",
+                    "description": "Look up a value",
+                    "parameters": {"type": "object", "properties": {}},
+                }
+            ],
+            "--enable-auto-tool-choice",
+        ),
+        (
+            "required",
+            [
+                {
+                    "type": "namespace",
+                    "name": "ns",
+                    "description": "",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "lookup",
+                            "description": "Look up a value",
+                            "parameters": {"type": "object", "properties": {}},
+                        }
+                    ],
+                }
+            ],
+            "--tool-call-parser",
+        ),
+    ],
+    ids=["allowed_tools_required", "allowed_tools_auto", "namespace_function"],
+)
+async def test_online_renderer_rejects_allowed_tools_and_namespace_without_parser(
+    tool_choice, tools, expected_message
+):
+    renderer = _new_online_renderer()
+    renderer.use_harmony = False
+    renderer.enable_auto_tools = False
+    renderer.enable_prompt_token_ids = False
+    renderer.model_config = MockModelConfig()
+    renderer.renderer.is_mistral_tokenizer = False
+    renderer._preprocess_chat = AsyncMock(return_value=([], [tokens_input([1, 2])]))
+    request = ResponsesRequest(
+        input="look up the weather", tools=tools, tool_choice=tool_choice
+    )
+
+    result = await renderer.render_responses(request)
+
+    assert isinstance(result, ErrorResponse)
+    assert result.error.param == "tool_choice"
+    assert expected_message in result.error.message
+
+
+@pytest.mark.asyncio
+async def test_online_renderer_rejects_tool_choice_with_reasoning_only_parser():
+    renderer = _new_online_renderer()
+    renderer.use_harmony = False
+    renderer.enable_auto_tools = False
+    renderer.enable_prompt_token_ids = False
+    renderer.model_config = MockModelConfig()
+    renderer.renderer.is_mistral_tokenizer = False
+    renderer.parser = ParserManager.get_parser(reasoning_parser_name="deepseek_r1")
+    assert renderer.parser is not None
+    assert renderer.parser.tool_parser_cls is None
+    renderer._preprocess_chat = AsyncMock(return_value=([], [tokens_input([1, 2])]))
+    request = ResponsesRequest(
+        input="look up the weather",
+        tools=[
+            {
+                "type": "function",
+                "name": "lookup",
+                "description": "Look up a value",
+                "parameters": {"type": "object", "properties": {}},
+            }
+        ],
+        tool_choice="required",
+    )
+
+    result = await renderer.render_responses(request)
+
+    assert isinstance(result, ErrorResponse)
+    assert result.error.param == "tool_choice"
+    assert "--tool-call-parser" in result.error.message
 
 
 _REUSED_IDS = [10, 20, 30]
