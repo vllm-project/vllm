@@ -998,7 +998,8 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 name="vllm:time_to_first_token_by_uncached_prompt_length_seconds",
                 documentation=(
                     "Time to first token in seconds, grouped by the prompt token "
-                    "count requiring local computation at initial scheduling."
+                    "count requiring local computation at initial scheduling. "
+                    "Enabled with --ttft-uncached-prompt-token-bounds."
                 ),
                 buckets=time_to_first_token_buckets,
                 labelnames=[*labelnames, "uncached_prompt_tokens_range"],

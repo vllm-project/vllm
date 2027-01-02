@@ -120,7 +120,7 @@ Each family key overrides a group of related histograms:
 | Family key | Histograms |
 | --- | --- |
 | `request_latency` | `vllm:e2e_request_latency_seconds`, `vllm:request_queue_time_seconds`, `vllm:request_inference_time_seconds`, `vllm:request_prefill_time_seconds`, `vllm:request_decode_time_seconds` |
-| `time_to_first_token` | `vllm:time_to_first_token_seconds` |
+| `time_to_first_token` | `vllm:time_to_first_token_seconds`, `vllm:time_to_first_token_by_uncached_prompt_length_seconds` |
 | `inter_token_latency` | `vllm:inter_token_latency_seconds`, `vllm:request_time_per_output_token_seconds` |
 | `iteration_tokens` | `vllm:iteration_tokens_total`, `vllm:cudagraph_step_tokens` |
 | `request_params_n` | `vllm:request_params_n` |
@@ -163,11 +163,9 @@ includes any tokens needed to obtain the first logits, even on a cache hit.
 Later recomputations do not change the group. Outputs without a generated
 token or without prefill stats are skipped.
 
-Supply positive, strictly increasing token bounds. Both ends of
-each range are inclusive, and the last range has no upper bound. The example
-creates `0-8192`, `8193-32768`, and `32769+`. Each range adds one latency
-histogram per model and engine. With the default latency buckets, the example
-adds 75 series per model and engine for buckets, counts, and sums.
+Token bounds must be positive and strictly increasing. The example creates
+inclusive ranges `0-8192`, `8193-32768`, and `32769+`. Each range adds a
+latency histogram per model and engine, increasing the number of time series.
 
 To query P90 for each range and engine:
 

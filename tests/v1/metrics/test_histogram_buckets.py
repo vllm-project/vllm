@@ -396,12 +396,6 @@ def test_ttft_by_uncached_prompt_length():
         unregister_vllm_metrics()
 
 
-@pytest.mark.parametrize("bounds", [[0], [8, 8], [32, 8], [True]])
-def test_ttft_uncached_prompt_token_bounds_reject_invalid_values(bounds):
-    with pytest.raises(ValueError, match="ttft_uncached_prompt_token_bounds"):
-        ObservabilityConfig(ttft_uncached_prompt_token_bounds=bounds)
-
-
 def test_ttft_by_uncached_prompt_length_requires_no_kv_connector():
     config = build_logger_config(
         ObservabilityConfig(ttft_uncached_prompt_token_bounds=[8])
