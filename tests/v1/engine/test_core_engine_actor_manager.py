@@ -511,3 +511,102 @@ def test_add_dp_placement_groups_noop_without_growth():
     assert CoreEngineActorManager.add_dp_placement_groups(
         _elastic_ep_config(dp_size=2, world_size=1, master_ip="10.0.0.1"), 2
     ) == ([], [])
+
+
+class _FailingSecondRankActor(_StubEngineCoreActor):
+    def wait_for_init(self) -> None:
+        if self.dp_rank == 1:
+            raise RuntimeError("simulated rank-1 init failure")
+
+
+@pytest.mark.timeout(120)
+def test_core_engine_actor_manager_shutdown_skips_ray_after_disconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shutdown must not reconnect Ray after the driver has disconnected."""
+    if ray.is_initialized():
+        ray.shutdown()
+    project_root = str(Path(__file__).resolve().parents[3])
+    ray.init(
+        num_cpus=2,
+        include_dashboard=False,
+        runtime_env={"env_vars": {"PYTHONPATH": project_root}},
+        log_to_driver=False,
+    )
+
+    def create_dp_placement_groups(vllm_config: Any):
+        return [_make_cpu_placement_group()], [0]
+
+    monkeypatch.setattr("vllm.v1.engine.core.EngineCoreActor", _StubEngineCoreActor)
+    monkeypatch.setattr(
+        CoreEngineActorManager,
+        "create_dp_placement_groups",
+        staticmethod(create_dp_placement_groups),
+    )
+
+    try:
+        manager = CoreEngineActorManager(
+            vllm_config=_make_vllm_config(),
+            addresses=_make_addresses(),
+            executor_class=_DummyExecutor,
+            collect_stats=False,
+        )
+        assert len(manager.local_engine_actors) == 1
+        assert len(manager.created_placement_groups) == 1
+
+        ray.shutdown()
+        assert not ray.is_initialized()
+
+        manager.shutdown()
+        assert manager.manager_stopped.is_set()
+        assert not ray.is_initialized()
+        assert manager.local_engine_actors == []
+        assert manager.remote_engine_actors == []
+        assert manager.created_placement_groups == []
+    finally:
+        if ray.is_initialized():
+            ray.shutdown()
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.usefixtures("ray_context_dp2")
+def test_core_engine_actor_manager_init_failure_cleans_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failed actor initialization cleans up sibling actors and placement groups."""
+    created_pgs: list[Any] = []
+
+    def create_dp_placement_groups(vllm_config: Any):
+        pgs = [_make_cpu_placement_group(), _make_cpu_placement_group()]
+        created_pgs.extend(pgs)
+        return pgs, [0, 1]
+
+    monkeypatch.setattr("vllm.v1.engine.core.EngineCoreActor", _FailingSecondRankActor)
+    monkeypatch.setattr(
+        CoreEngineActorManager,
+        "create_dp_placement_groups",
+        staticmethod(create_dp_placement_groups),
+    )
+
+    try:
+        with pytest.raises(RuntimeError, match="simulated rank-1 init failure"):
+            CoreEngineActorManager(
+                vllm_config=_make_vllm_config_ray_dp_multinode(),
+                addresses=_make_addresses(),
+                executor_class=_DummyExecutor,
+                collect_stats=False,
+            )
+
+        assert len(created_pgs) == 2
+        deadline = time.monotonic() + 10.0
+        states: list[str] = []
+        while time.monotonic() < deadline:
+            states = [ray.util.placement_group_table(pg)["state"] for pg in created_pgs]
+            if all(state == "REMOVED" for state in states):
+                break
+            time.sleep(0.1)
+        assert states == ["REMOVED", "REMOVED"]
+    finally:
+        for pg in created_pgs:
+            if ray.util.placement_group_table(pg)["state"] != "REMOVED":
+                ray.util.remove_placement_group(pg)
