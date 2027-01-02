@@ -47,6 +47,17 @@ def test_weak_ref_tensors_does_not_keep_nested_tensors_alive() -> None:
     assert torch.accelerator.memory_allocated() == allocated - nbytes
 
 
+def test_weak_ref_tensors_keeps_non_cuda_tensors() -> None:
+    # Inductor graph partitions can return pass-through CPU metadata tensors
+    # (e.g. LoRA flags) next to CUDA outputs; only CUDA tensors have a
+    # weak-ref kernel.
+    cpu = torch.arange(4, dtype=torch.int32)
+    out = weak_ref_tensors((cpu, [cpu], 3))
+    assert out[0] is cpu
+    assert out[1][0] is cpu
+    assert out[2] == 3
+
+
 def test_weak_ref_tensors_rejects_unknown_nested_types() -> None:
     with pytest.raises(ValueError):
         weak_ref_tensors((1, [None]))
