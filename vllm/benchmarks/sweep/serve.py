@@ -15,7 +15,7 @@ from vllm.utils.import_utils import PlaceholderModule
 
 from .param_sweep import ParameterSweep, ParameterSweepItem
 from .server import ServerProcess
-from .utils import sanitize_filename
+from .utils import sanitize_filename, stage_result
 
 try:
     import pandas as pd
@@ -74,21 +74,9 @@ def run_benchmark(
     output_path: Path,
     dry_run: bool,
 ):
-    benchmark_cmd = [
-        *bench_overrides.apply_to_cmd(bench_cmd),
-        "--percentile-metrics",
-        "ttft,tpot,itl,e2el",
-        "--save-result",
-        "--result-dir",
-        str(output_path.parent),
-        "--result-filename",
-        output_path.name,
-    ]
-
     print("[BEGIN BENCHMARK]")
     print(f"Benchmark overrides: {bench_overrides}")
     print(f"Run Number: {run_number}")
-    print(f"Benchmark command: {benchmark_cmd}")
     print(f"Output file: {output_path}")
 
     run_data: dict[str, object]
@@ -106,30 +94,34 @@ def run_benchmark(
                 run_number,
             )
 
-    if server is None:
-        if not dry_run:
+    with stage_result(output_path, dry_run=dry_run) as pending:
+        benchmark_cmd = [
+            *bench_overrides.apply_to_cmd(bench_cmd),
+            "--percentile-metrics",
+            "ttft,tpot,itl,e2el",
+            "--save-result",
+            "--result-dir",
+            str(pending.parent),
+            "--result-filename",
+            pending.name,
+        ]
+        print(f"Benchmark command: {benchmark_cmd}")
+        if dry_run:
+            print("[END BENCHMARK]")
+            return None
+        if server is None:
             raise ValueError(f"Cannot find results at {output_path}")
 
-        print("[END BENCHMARK]")
-        return None
+        server.run_subcommand(benchmark_cmd)
+        server.after_bench()
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    server.run_subcommand(benchmark_cmd)
-    server.after_bench()
-
-    with output_path.open("rb") as f:
-        run_data = json.load(f)
-
-    run_data = _update_run_data(
-        run_data,
-        serve_overrides,
-        bench_overrides,
-        run_number,
-    )
-
-    with output_path.open("w") as f:
-        json.dump(run_data, f, indent=4)
+        with pending.open("rb") as f:
+            run_data = json.load(f)
+        run_data = _update_run_data(
+            run_data, serve_overrides, bench_overrides, run_number
+        )
+        with pending.open("w", encoding="utf-8") as f:
+            json.dump(run_data, f, indent=4)
 
     print("[END BENCHMARK]")
 

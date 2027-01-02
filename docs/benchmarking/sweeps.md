@@ -112,7 +112,7 @@ cleanup scope.
     This becomes mandatory if the file name would otherwise exceed the maximum path length allowed by the filesystem.
 
 !!! tip
-    You can use the `--resume` option to continue the parameter sweep if an unexpected error occurs, e.g., timeout when connecting to HF Hub.
+    Use `--resume` to continue an interrupted sweep. The sweep saves `run=<number>.json` only after the benchmark and any `--after-bench-cmd` finish successfully. A failed command can no longer leave a result that `--resume` counts as a completed run.
 
 ### Workload Explorer
 
@@ -206,6 +206,8 @@ vllm bench sweep startup \
 !!! important
     By default, unsupported parameters in `--serve-params` or `--startup-params` are ignored with a warning.
     Use `--strict-params` to fail fast on unknown keys.
+
+Use `--resume` to reuse completed startup runs. A failed startup command leaves no reusable result, even if it wrote output before exiting.
 
 ## Visualization
 

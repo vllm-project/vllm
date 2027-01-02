@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -8,6 +10,7 @@ import pytest
 
 from vllm.benchmarks.sweep import serve as sweep_serve
 from vllm.benchmarks.sweep.param_sweep import ParameterSweep, ParameterSweepItem
+from vllm.benchmarks.sweep.server import ServerProcess
 
 
 class TestParameterSweepItem:
@@ -248,6 +251,37 @@ class TestParameterSweepItemKeyNormalization:
         # The prefix (compilation_config) gets converted to hyphens,
         # but the suffix (some_nested_param) is preserved
         assert any("compilation-config.some_nested_param" in arg for arg in cmd)
+
+
+def test_resume_does_not_reuse_output_from_failed_benchmark(tmp_path: Path):
+    script = """
+import json
+import sys
+from pathlib import Path
+
+directory = Path(sys.argv[sys.argv.index("--result-dir") + 1])
+filename = sys.argv[sys.argv.index("--result-filename") + 1]
+(directory / filename).write_text(json.dumps({"completed": int(sys.argv[1])}))
+sys.exit(int(sys.argv[2]))
+"""
+    server = ServerProcess([], [sys.executable, "-c", "pass"], show_stdout=False)
+
+    def run(completed: int, exit_code: int):
+        return sweep_serve.run_comb(
+            server,
+            [sys.executable, "-c", script, str(completed), str(exit_code)],
+            serve_comb=ParameterSweepItem(),
+            bench_comb=ParameterSweepItem(),
+            link_vars=[],
+            base_path=tmp_path,
+            num_runs=1,
+            dry_run=False,
+        )
+
+    with pytest.raises(subprocess.CalledProcessError):
+        run(1, 27)
+    assert run(2, 0) == [{"completed": 2, "run_number": 0}]
+    assert run(3, 27) == [{"completed": 2, "run_number": 0}]
 
 
 def test_run_comb_excludes_warmup_from_measured_results(
