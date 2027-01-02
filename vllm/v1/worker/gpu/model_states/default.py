@@ -304,6 +304,7 @@ class DefaultModelState(ModelState):
             is_prefilling=torch.from_numpy(input_batch.is_prefilling_np),
             mm_req_doc_ranges=req_doc_ranges,
             for_cudagraph_capture=for_capture,
+            cudagraph_mode=cudagraph_mode,
             rswa_prefix_lens=input_batch.prompt_lens,
             spec_tree_parents=input_batch.spec_tree_parents,
             req_idx=input_batch.idx_mapping_np,
