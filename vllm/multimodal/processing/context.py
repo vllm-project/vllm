@@ -66,13 +66,20 @@ def is_profiling_media() -> bool:
     return _profiling_media.get()
 
 
-def validate_video_preprocessing_budget(size_bytes: int) -> None:
+def validate_media_preprocessing_budget(
+    size_bytes: int, modality: Literal["image", "video"]
+) -> None:
     limit = envs.VLLM_MAX_MEDIA_PREPROCESSING_BYTES
     if limit > 0 and size_bytes > limit and not is_profiling_media():
         raise VLLMValidationError(
-            f"Video preprocessing exceeds VLLM_MAX_MEDIA_PREPROCESSING_BYTES={limit}.",
-            parameter="video",
+            f"{modality.capitalize()} preprocessing exceeds "
+            f"VLLM_MAX_MEDIA_PREPROCESSING_BYTES={limit}.",
+            parameter=modality,
         )
+
+
+def validate_video_preprocessing_budget(size_bytes: int) -> None:
+    validate_media_preprocessing_budget(size_bytes, "video")
 
 
 def estimate_video_pixel_element_size(

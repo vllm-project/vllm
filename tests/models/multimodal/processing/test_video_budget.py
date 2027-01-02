@@ -108,23 +108,8 @@ def test_qwen3_vl_video_preflight_uses_patch_overrides(
     assert pixels.nbytes * 2 == budget
 
 
-@pytest.mark.parametrize(
-    ("decoded_frames", "sampling_kwargs", "processed_frames"),
-    [
-        (2, {"do_sample_frames": False}, 2),
-        (6, {"do_sample_frames": True, "fps": 1, "max_frames": 4}, 3),
-        (6, {"do_sample_frames": True, "fps": 1, "max_frames": 2}, 2),
-        (2, {"do_sample_frames": True, "fps": 3, "overflow_strategy": None}, 3),
-    ],
-    ids=["unsampled", "fps", "frame-cap", "upsample"],
-)
-def test_embedding_gemma2_video_budget_uses_effective_options(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    decoded_frames: int,
-    sampling_kwargs: dict[str, object],
-    processed_frames: int,
-):
+@pytest.fixture
+def embedding_gemma2_processor(tmp_path: Path):
     pytest.importorskip("transformers.models.embedding_gemma2")
     from transformers import (
         AutoTokenizer,
@@ -152,19 +137,40 @@ def test_embedding_gemma2_video_budget_uses_effective_options(
         video_token_id=hf_processor.video_token_id,
     ).save_pretrained(tmp_path)
 
-    # Only the effective frame count and soft-token limit fit the byte budget.
-    # Both the output tensor and its concatenated copy count toward the budget.
-    pixel_shape = (processed_frames, 70 * 3**2, 16**2 * 3)
-    budget = 2 * processed_frames * pixel_shape[1] * pixel_shape[2] * 4
-    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", budget)
     config = ModelConfig(
         model=str(tmp_path),
         dtype="float32",
         max_model_len=4096,
-        limit_mm_per_prompt={"image": 0, "video": 1, "audio": 0},
+        limit_mm_per_prompt={"image": 1, "video": 1, "audio": 0},
         mm_device_do_normalize=False,
     )
-    processor = MULTIMODAL_REGISTRY.create_processor(config)
+    return MULTIMODAL_REGISTRY.create_processor(config)
+
+
+@pytest.mark.parametrize(
+    ("decoded_frames", "sampling_kwargs", "processed_frames"),
+    [
+        (2, {"do_sample_frames": False}, 2),
+        (6, {"do_sample_frames": True, "fps": 1, "max_frames": 4}, 3),
+        (6, {"do_sample_frames": True, "fps": 1, "max_frames": 2}, 2),
+        (2, {"do_sample_frames": True, "fps": 3, "overflow_strategy": None}, 3),
+    ],
+    ids=["unsampled", "fps", "frame-cap", "upsample"],
+)
+def test_embedding_gemma2_video_budget_uses_effective_options(
+    embedding_gemma2_processor,
+    monkeypatch: pytest.MonkeyPatch,
+    decoded_frames: int,
+    sampling_kwargs: dict[str, object],
+    processed_frames: int,
+):
+    processor = embedding_gemma2_processor
+    hf_processor = processor.info.get_hf_processor()
+    # Only the effective frame count and soft-token limit fit the byte budget.
+    # Both the output tensor and its concatenated copy count toward the budget.
+    pixel_shape = (processed_frames, 70 * 3**2, 16**2 * 3)
+    budget = 2 * processed_frames * pixel_shape[1] * pixel_shape[2] * 4
+    monkeypatch.setitem(vars(envs), "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", budget)
     frames = np.zeros((decoded_frames, 64, 64, 3), dtype=np.uint8)
     metadata = {
         "fps": 2.0,
@@ -188,6 +194,34 @@ def test_embedding_gemma2_video_budget_uses_effective_options(
     assert isinstance(pixels, torch.Tensor)
     assert pixels.shape == pixel_shape
     assert pixels.nbytes * 2 == budget
+
+
+def test_embedding_gemma2_images_and_video_share_budget(
+    embedding_gemma2_processor, monkeypatch: pytest.MonkeyPatch
+):
+    processor = embedding_gemma2_processor
+    hf_processor = processor.info.get_hf_processor()
+    frames = np.zeros((2, 64, 64, 3), dtype=np.uint8)
+    metadata = {"fps": 2.0, "total_num_frames": 2, "frames_indices": [0, 1]}
+    inputs = ProcessorInputs(
+        prompt=[hf_processor.image_token_id, hf_processor.video_token_id],
+        mm_data_items=processor.info.parse_mm_data(
+            {"image": PILImage.new("RGB", (480, 336)), "video": [(frames, metadata)]}
+        ),
+        hf_processor_mm_kwargs={
+            "images_kwargs": {"max_soft_tokens": 70},
+            "videos_kwargs": {"do_sample_frames": False, "max_soft_tokens": 70},
+        },
+    )
+    # Image input, rescaled pixels, patches and stack, plus both video copies.
+    budget = (1 + 3 * 4 + 2 * len(frames) * 4) * 70 * 3**2 * 16**2 * 3
+    monkeypatch.setitem(vars(envs), "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", budget - 1)
+    with pytest.raises(VLLMValidationError, match="VLLM_MAX_MEDIA_PREPROCESSING_BYTES"):
+        processor.apply(inputs, TimingContext(enabled=False))
+
+    monkeypatch.setitem(vars(envs), "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", budget)
+    output = processor.apply(inputs, TimingContext(enabled=False))
+    assert set(output["mm_kwargs"]) == {"image", "video"}
 
 
 EMBEDDING_GEMMA2 = "google/embeddinggemma-2"
