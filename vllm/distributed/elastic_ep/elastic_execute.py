@@ -12,6 +12,7 @@ import torch
 import torch.nn as nn
 from torch.distributed import P2POp
 
+from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.compilation.wrapper import reset_compile_wrapper
 from vllm.config import ParallelConfig, set_current_vllm_config
 from vllm.config.utils import hash_config_cached
@@ -36,6 +37,7 @@ from vllm.distributed.eplb.eplb_communicator import (
 from vllm.distributed.parallel_state import (
     GroupCoordinator,
     _replace_active_groups,
+    release_graph_buffers,
 )
 from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 from vllm.logger import init_logger
@@ -464,6 +466,8 @@ class ElasticEPScalingExecutor:
     def _release_cuda_graphs(self) -> None:
         runner = self.worker.model_runner
         runner.release_graphs()
+        # release_graph_buffers() below also needs the compiled graphs gone.
+        CUDAGraphWrapper.clear_all_graphs()
 
         torch.compiler.reset()
         with set_current_vllm_config(self.worker.vllm_config):
@@ -472,6 +476,7 @@ class ElasticEPScalingExecutor:
                 reset_compile_wrapper(draft_model)
 
         gc.collect()
+        release_graph_buffers()
         torch.accelerator.empty_cache()
 
     def switch_and_remove(self) -> None:

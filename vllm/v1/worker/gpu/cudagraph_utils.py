@@ -35,6 +35,7 @@ from vllm.distributed.parallel_state import (
     get_pp_group,
     graph_capture,
     is_global_first_rank,
+    release_graph_buffers,
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
@@ -1137,6 +1138,7 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
         # Don't count profiling captures; the real capture_model() runs later.
         saved_num_cudagraph_captured = compilation_counter.num_cudagraph_captured
         saved_capture_triggers = compilation_counter.num_gpu_runner_capture_triggers
+        captured = False
         try:
             if not runner.needs_cudagraph_capture():
                 return 0
@@ -1146,6 +1148,7 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
 
             with capture_outside_cumem_pool():
                 measured = int(runner.capture_model(profile_only=True))
+            captured = True
 
             # The measured delta covers PIECEWISE, encoder and speculator graphs
             # plus the sampled FULL graphs; swap the sampled FULL cost for the
@@ -1165,9 +1168,11 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
             runner.release_graphs()
             CUDAGraphWrapper.clear_all_graphs()
             # Drop local references before teardown detaches the runner's
-            # manager and flushes the allocator.
+            # manager: the release below needs every graph gone.
             del manager
             _teardown_profiling_state(runner)
+            release_graph_buffers(wait=captured)
+            torch.accelerator.empty_cache()
     finally:
         platform_cls._global_graph_pool = saved_global_pool
 
@@ -1227,4 +1232,3 @@ def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
     runner.cache_config.num_gpu_blocks = None
     runner.maybe_remove_all_loras(runner.lora_config)
     gc.collect()
-    torch.accelerator.empty_cache()

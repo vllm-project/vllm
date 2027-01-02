@@ -125,6 +125,7 @@ steps:
   commands:
   - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
   - pytest -v -s tests/distributed/test_elastic_ep.py
+  - pytest -v -s tests/distributed/test_custom_all_reduce.py -k release_graph_buffers
   mirror:
     amd:
       label: ":amd: (MI355) Elastic EP Scaling"

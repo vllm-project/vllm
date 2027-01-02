@@ -168,6 +168,8 @@ class CustomAllreduce:
         self._IS_CAPTURING = False
         self._capture_registered = register_graph_buffers
         self._ptr = 0
+        self._registered_ptrs: list[list[int]] = []
+        self._num_releases = 0
         self.disabled = True
         self.mnnvl_buffer = None
         self.mnnvl_handle = None
@@ -351,7 +353,7 @@ class CustomAllreduce:
         self._ptr = ops.init_custom_ar(
             self.meta_ptrs, self.rank_data, rank, self.fully_connected
         )
-        ops.register_buffer(self._ptr, self.buffer_ptrs)
+        self._register_buffer(self.buffer_ptrs)
         self._init_mnnvl_buffer(
             max(
                 max_mnnvl_all_gather_size * world_size,
@@ -396,8 +398,8 @@ class CustomAllreduce:
             lamport_rs_offset = stage_size * 3
             lamport_ag_ptrs = [ptr + lamport_ag_offset for ptr in ptrs]
             lamport_rs_ptrs = [ptr + lamport_rs_offset for ptr in ptrs]
-            ops.register_buffer(self._ptr, lamport_ag_ptrs)
-            ops.register_buffer(self._ptr, lamport_rs_ptrs)
+            self._register_buffer(lamport_ag_ptrs)
+            self._register_buffer(lamport_rs_ptrs)
 
             buffer.view(torch.int32).fill_(-2147483648)
             epochs = torch.zeros(
@@ -490,6 +492,33 @@ class CustomAllreduce:
             self._IS_CAPTURING = False
             if not self.disabled:
                 self.register_graph_buffers()
+
+    def release_graph_buffers(self, wait: bool = True) -> None:
+        """Drop what capture() registered: `rank_data` slots and peer handles.
+
+        See `parallel_state.release_graph_buffers` for when to call it.
+        """
+        if self.disabled or not self._ptr or self.mnnvl_only:
+            return
+        ops.dispose(self._ptr)  # closes the peer handles
+        self._ptr = 0
+        self._ptr = ops.init_custom_ar(
+            self.meta_ptrs, self.rank_data, self.rank, self.fully_connected
+        )
+        for ptrs in self._registered_ptrs:
+            ops.register_buffer(self._ptr, ptrs)
+        # A store, not a barrier: peers must not hang on a rank that does not wait.
+        store = dist.distributed_c10d._get_process_group_store(self.group)
+        prefix = f"release_graph_buffers/{self._num_releases}"
+        self._num_releases += 1
+        store.set(f"{prefix}/{self.rank}", "")
+        if wait:
+            # CUDA forbids freeing exported memory that a peer still has open.
+            store.wait([f"{prefix}/{rank}" for rank in range(self.world_size)])
+
+    def _register_buffer(self, ptrs: list[int]) -> None:
+        ops.register_buffer(self._ptr, ptrs)
+        self._registered_ptrs.append(ptrs)
 
     def register_graph_buffers(self):
         if self.mnnvl_only:

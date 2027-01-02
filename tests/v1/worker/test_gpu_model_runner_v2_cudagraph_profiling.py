@@ -14,6 +14,7 @@ import contextlib
 import gc
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -93,7 +94,7 @@ def _make_profiling_runner(
     return runner
 
 
-def _patch_module(monkeypatch) -> None:
+def _patch_module(monkeypatch) -> Mock:
     @contextlib.contextmanager
     def _fake_set_current_vllm_config(_cfg):
         yield
@@ -116,6 +117,9 @@ def _patch_module(monkeypatch) -> None:
     monkeypatch.setattr(
         cgu.torch.accelerator, "get_memory_info", lambda: (1 << 30, 1 << 30)
     )
+    release = Mock()
+    monkeypatch.setattr(cgu, "release_graph_buffers", release)
+    return release
 
 
 def test_profile_cudagraph_memory_disabled_returns_zero(monkeypatch):
@@ -143,7 +147,7 @@ def test_profile_cudagraph_memory_no_graphs_tears_down(monkeypatch):
 
 
 def test_profile_cudagraph_memory_samples_and_extrapolates(monkeypatch):
-    _patch_module(monkeypatch)
+    release = _patch_module(monkeypatch)
     gib = 1 << 30
     # Measured delta 1000 MiB includes the sampled FULL graphs (100 + 20 MiB).
     # Extrapolated FULL cost for 3 graphs: 100 + 2 * 20 = 140 MiB.
@@ -159,6 +163,7 @@ def test_profile_cudagraph_memory_samples_and_extrapolates(monkeypatch):
     assert result == (1000 - (100 + 20) + (100 + 2 * 20)) * gib
     # Bootstrap, capture, and teardown run in order.
     assert runner.events == ["init", "capture", "teardown"]
+    release.assert_called_once_with(wait=True)
     # Capture must use a throwaway pool, not the persistent global pool.
     assert runner.capture_pool == THROWAWAY_POOL
     # FULL capture must be limited to the largest few graphs.
@@ -204,7 +209,7 @@ def test_profile_cudagraph_memory_piecewise_or_encoder_returns_measured(
 def test_profile_cudagraph_memory_tears_down_on_capture_error(
     monkeypatch, encoder_only
 ):
-    _patch_module(monkeypatch)
+    release = _patch_module(monkeypatch)
     runner = _make_profiling_runner(
         CUDAGraphMode.NONE if encoder_only else CUDAGraphMode.FULL,
         needs_capture=not encoder_only,
@@ -226,6 +231,8 @@ def test_profile_cudagraph_memory_tears_down_on_capture_error(
 
     # Teardown still runs even if capture raises.
     assert runner.events == ["init", "capture", "teardown"]
+    # The peers' captures may have succeeded: do not wait for them.
+    release.assert_called_once_with(wait=False)
     assert cgu.current_platform.get_global_graph_pool() == GLOBAL_POOL
 
 
@@ -430,6 +437,7 @@ def test_profile_cudagraph_memory_frees_throwaway_pool(monkeypatch):
 
     monkeypatch.setattr(cgu, "set_current_vllm_config", _fake_set_current_vllm_config)
     monkeypatch.setattr(cgu, "_init_minimal_kv_cache_for_profiling", _init)
+    monkeypatch.setattr(cgu, "release_graph_buffers", lambda wait: None)
     runner.capture_model = _capture_model
 
     cgu.profile_cudagraph_memory(runner)

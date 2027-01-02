@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import datetime
 import random
 from unittest.mock import Mock
 
@@ -1006,6 +1007,78 @@ def test_custom_allreduce(
     if world_size > torch.accelerator.device_count():
         pytest.skip("Not enough GPUs to run the test.")
     multi_process_parallel(monkeypatch, tp_size, pipeline_parallel_size, test_target)
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def recapture_allreduce(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_size,
+    pp_size,
+    rank,
+    distributed_init_port,
+):
+    with monkeypatch.context() as m:
+        m.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        m.delenv("HIP_VISIBLE_DEVICES", raising=False)
+        device = torch.device(f"cuda:{rank}")
+        torch.accelerator.set_device_index(device)
+        init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
+        ensure_model_parallel_initialized(tp_size, pp_size)
+        fa = _vllm_custom_allreduce(device)
+        numel = 256 * 1024
+        data = torch.full((numel,), float(rank + 1), device=device)
+        expected = sum(range(1, tp_size + 1))
+        free = []
+        for _ in range(4):
+            graph = torch.cuda.CUDAGraph()
+            with (
+                fa.capture(),
+                torch.cuda.graph(graph, stream=torch.cuda.Stream(device=device)),
+            ):
+                # Make the graph pool much larger than the all-reduce's input.
+                wide = data.repeat(64) * 1
+                out = fa.custom_all_reduce(wide[:numel])
+                # `rank_data` has 65,536 slots: enough for three captures.
+                for _ in range(20_000):
+                    fa.custom_all_reduce(wide[:16])
+            graph.replay()
+            torch.accelerator.synchronize()
+            assert (out == expected).all()
+
+            del graph, wide, out
+            fa.release_graph_buffers()
+            torch.accelerator.empty_cache()
+            # Eager calls need the shared buffers, which are registered again.
+            eager = fa.custom_all_reduce(data)
+            torch.accelerator.synchronize()
+            assert (eager == expected).all()
+            del eager
+            torch.accelerator.empty_cache()
+            dist.barrier(group=fa.group)
+            free.append(torch.accelerator.get_memory_info(device)[0])
+        # Each graph pool takes over 64 MiB; none may outlive its graph.
+        assert free[0] - free[-1] < 64 * 1024 * 1024
+
+        # A rank whose capture failed neither waits for its peers nor blocks them.
+        store = dist.distributed_c10d._get_default_store()
+        for failed_rank in range(tp_size):
+            returned = f"returned/{failed_rank}"
+            if rank == failed_rank:
+                fa.release_graph_buffers(wait=False)
+                store.set(returned, "")
+            else:
+                store.wait([returned], datetime.timedelta(seconds=30))
+                fa.release_graph_buffers()
+            dist.barrier(group=fa.group)
+
+
+@pytest.mark.parametrize("tp_size", [2])
+def test_custom_allreduce_release_graph_buffers(
+    monkeypatch: pytest.MonkeyPatch, tp_size
+):
+    if tp_size > torch.accelerator.device_count():
+        pytest.skip("Not enough GPUs to run the test.")
+    multi_process_parallel(monkeypatch, tp_size, 1, recapture_allreduce)
 
 
 def _order_sensitive_inputs(
