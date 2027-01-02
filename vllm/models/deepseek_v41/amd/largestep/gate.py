@@ -60,6 +60,13 @@ def build(layer):
     experts = getattr(ffn.experts, "routed_experts", None)
     if getattr(experts, "mono942", None) is None:
         return None
+    # At TP4, packed gfx942 BF16xMXFP4 W4A16 MoE beats LargeStepHook by
+    # 1.31x-1.53x across M=48..256 while keeping BF16 activations (TP8 stays on
+    # LargeStepHook).
+    w13 = getattr(experts, "w13_weight", None)
+    w13_data = getattr(getattr(w13, "storage", None), "data", w13)
+    if tp == 4 and getattr(w13_data, "dim", lambda: 0)() == 5:
+        return None
     hook = lsmoe.LargeStepHook(layer, ffn, tp, layer.attn_norm.weight.device)
     logger.info_once(
         "DSv4.1 gfx942 large-step MoE on (decode steps of %d to %d rows)",
