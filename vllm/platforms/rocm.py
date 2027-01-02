@@ -662,6 +662,7 @@ class RocmPlatform(Platform):
         "compressed-tensors",
         "experts_int8",
         "fbgemm_fp8",
+        "fractional_q4",
         "inc",
         "quark",
         "mxfp4",
