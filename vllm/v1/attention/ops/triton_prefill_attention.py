@@ -92,7 +92,7 @@ def _fwd_kernel(
     cur_kv_head = cur_head // kv_group_num
 
     cur_batch_seq_len = tl.load(B_Seqlen + cur_batch)
-    cur_batch_in_all_start_index = tl.load(B_Start_Loc + cur_batch)
+    cur_batch_in_all_start_index = tl.load(B_Start_Loc + cur_batch).to(tl.int64)
 
     block_start_loc = BLOCK_M * start_m
 
