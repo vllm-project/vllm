@@ -37,6 +37,11 @@ from vllm.tokenizers import (
     deepseek_v32_encoding,
     deepseek_v41_encoding,
 )
+from vllm.v1.core.sched.prefix_lm_scheduler import (
+    PREFIX_LM_LEN,
+    PrefixLMMediaScheduler,
+    PrefixLMScheduler,
+)
 from vllm.v1.engine.input_processor import InputProcessor
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
@@ -164,6 +169,47 @@ def test_rejected_mm_request_invalidates_sender_cache(monkeypatch):
     with pytest.raises(VLLMValidationError):
         processor.process_inputs("rejected", prompt, SamplingParams(), ("generate",))
     assert invalidated == ["a", "b", "c"]
+
+
+@pytest.mark.parametrize(
+    "scheduler_cls,prefix_len,rejected",
+    [
+        (PrefixLMMediaScheduler, 300, True),
+        (PrefixLMMediaScheduler, 676, False),
+        (PrefixLMMediaScheduler, 100, False),
+        # A model that does not read media under the mask reads it causally.
+        (PrefixLMScheduler, 300, False),
+    ],
+    ids=["crosses", "ends-at-prefix-end", "starts-at-prefix-end", "causal-media"],
+)
+def test_prefix_lm_media_items_must_not_cross_the_prefix_end(
+    scheduler_cls, prefix_len, rejected
+):
+    """A model that reads media under the PrefixLM mask is trained with each
+    item inside the prefix or after it, so the frontend refuses an item that
+    crosses the prefix end."""
+    config = EngineArgs(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_model_len=2048,
+        enable_chunked_prefill=False,
+        scheduler_cls=scheduler_cls,
+    ).create_engine_config()
+    processor = InputProcessor(config)
+    # A 576-token image at [100, 676).
+    prompt = mm_input(
+        prompt_token_ids=[0] * 1000,
+        mm_kwargs={"image": [None]},
+        mm_hashes={"image": ["a"]},
+        mm_placeholders={"image": [PlaceholderRange(offset=100, length=576)]},
+    )
+    params = SamplingParams(max_tokens=1, extra_args={PREFIX_LM_LEN: prefix_len})
+    if rejected:
+        with pytest.raises(
+            VLLMValidationError, match="crosses the end of the PrefixLM"
+        ):
+            processor.process_inputs("req", prompt, params, ("generate",))
+    else:
+        processor.process_inputs("req", prompt, params, ("generate",))
 
 
 @pytest.mark.parametrize("offset", [-1, 0, 2, 3, 4, 2**127])
