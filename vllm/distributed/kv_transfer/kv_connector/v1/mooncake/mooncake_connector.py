@@ -1227,7 +1227,11 @@ class MooncakeConnectorScheduler:
         assert not self.is_kv_consumer
 
         was_armed = self.far.finish(request)
-        if request.status != RequestStatus.FINISHED_LENGTH_CAPPED:
+        # A prefill also stops on its one token when it is a stop token.
+        if request.status not in (
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+            RequestStatus.FINISHED_STOPPED,
+        ):
             # Cancel the handoff; layerwise sends may still read these blocks.
             self._reqs_not_processed.add(params["transfer_id"])
             if (
