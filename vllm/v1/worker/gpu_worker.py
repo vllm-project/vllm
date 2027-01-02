@@ -83,7 +83,10 @@ from vllm.model_executor.model_loader.weight_checksum import WeightCheckerModel
 from vllm.model_executor.model_loader.weight_utils import (
     release_checkpoint_page_cache,
 )
-from vllm.model_executor.warmup.kernel_warmup import kernel_warmup
+from vllm.model_executor.warmup.kernel_warmup import (
+    kernel_warmup,
+    maybe_setup_flashinfer_pcie_ipc,
+)
 from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
 from vllm.platforms import current_platform
 from vllm.preload.model_share import (
@@ -849,6 +852,9 @@ class Worker(WorkerBase):
 
         """
         maybe_apply_startup_plan(self)
+
+        # Count persistent IPC buffers without including tuning in the transient peak.
+        maybe_setup_flashinfer_pcie_ipc(self, enable_dispatch=False)
 
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
             # still need a profile run which compiles the model for

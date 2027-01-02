@@ -70,6 +70,12 @@ with KV connectors that share or register the KV cache in ways it doesn't suppor
 (LMCache's multi-process connector; NIXL, Mooncake or MoRIIO on ROCm), and with NIXL
 within a host that has no IMEX channel.
 
+On supported GPUs, FlashInfer PCIe IPC all-reduce allocates its workspace
+before memory profiling. Automatic KV cache sizing accounts for this persistent
+memory, which can reduce KV cache capacity. The workspace size depends on the
+model hidden size and the largest CUDA graph capture size within the backend's
+message size limit for the GPU and tensor parallel size.
+
 ## Preemption
 
 Due to the autoregressive nature of transformer architecture, there are times when KV cache space is insufficient to handle all batched requests.
