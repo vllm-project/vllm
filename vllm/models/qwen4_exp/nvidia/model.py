@@ -260,6 +260,8 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         routed = self.experts(hidden_states=hidden_states, router_logits=hidden_states)
         if stream is not None:
             output_ready.wait(main)
+            shared.record_stream(main)
+            shared_gate.record_stream(main)
         return GatedSharedMoEOutput(routed, shared, shared_gate)
 
 
