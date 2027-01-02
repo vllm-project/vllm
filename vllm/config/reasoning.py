@@ -3,6 +3,8 @@
 
 from dataclasses import field
 
+import regex as re
+
 from vllm.config.model import ModelConfig
 from vllm.config.utils import config
 from vllm.reasoning import ReasoningParserManager
@@ -101,15 +103,37 @@ class ReasoningConfig:
             # If we don't have valid strings to tokenize,
             # we can't initialize the token IDs.
             return
-        self._reasoning_start_token_ids = tokenizer.encode(
-            reasoning_start_str, add_special_tokens=False
-        )
-        self._reasoning_end_token_ids = tokenizer.encode(
-            reasoning_end_str, add_special_tokens=False
-        )
-        self._natural_reasoning_end_token_ids = tokenizer.encode(
-            natural_reasoning_end_str, add_special_tokens=False
-        )
+
+        special_ids = {
+            str(token): token_id
+            for token, token_id in zip(
+                tokenizer.all_special_tokens, tokenizer.all_special_ids
+            )
+        }
+
+        def token_ids(text: str) -> list[int]:
+            ids = tokenizer.encode(text, add_special_tokens=False)
+            # Some tokenizers never encode text to special tokens; encode around them.
+            missed = [
+                t for t, i in special_ids.items() if t and t in text and i not in ids
+            ]
+            if not missed:
+                return ids
+            pattern = "|".join(map(re.escape, sorted(missed, key=len, reverse=True)))
+            return [
+                token_id
+                for part in re.split(f"({pattern})", text)
+                if part
+                for token_id in (
+                    [special_ids[part]]
+                    if part in special_ids
+                    else tokenizer.encode(part, add_special_tokens=False)
+                )
+            ]
+
+        self._reasoning_start_token_ids = token_ids(reasoning_start_str)
+        self._reasoning_end_token_ids = token_ids(reasoning_end_str)
+        self._natural_reasoning_end_token_ids = token_ids(natural_reasoning_end_str)
 
         if (
             not self._reasoning_start_token_ids
