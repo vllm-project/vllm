@@ -59,6 +59,20 @@ REASONING_ONLY_END_THINK = {
     "content": "No thoughts!",
 }
 
+CONTENT_ENDING_WITH_TAG_SUBSTRING = {
+    "output": f"{START_REASONING}ok{END_REASONING}Let me think",
+    "reasoning": "ok",
+    "content": "Let me think",
+}
+
+CONTENT_WITH_LITERAL_END_THINK = {
+    "output": (
+        f"{START_REASONING}step1{END_REASONING}Use tag {END_REASONING} carefully."
+    ),
+    "reasoning": "step1",
+    "content": f"Use tag {END_REASONING} carefully.",
+}
+
 TEST_CASES = [
     pytest.param(
         False,  # not streaming
@@ -134,6 +148,26 @@ TEST_CASES = [
         True,  # enable streaming
         REASONING_ONLY_END_THINK,
         id="yes_reasoning_only_end_think_streaming",
+    ),
+    pytest.param(
+        False,  # not streaming
+        CONTENT_ENDING_WITH_TAG_SUBSTRING,
+        id="content_ending_with_tag_substring",
+    ),
+    pytest.param(
+        True,  # enable streaming
+        CONTENT_ENDING_WITH_TAG_SUBSTRING,
+        id="content_ending_with_tag_substring_streaming",
+    ),
+    pytest.param(
+        False,  # not streaming
+        CONTENT_WITH_LITERAL_END_THINK,
+        id="content_with_literal_end_think",
+    ),
+    pytest.param(
+        True,  # enable streaming
+        CONTENT_WITH_LITERAL_END_THINK,
+        id="content_with_literal_end_think_streaming",
     ),
 ]
 
