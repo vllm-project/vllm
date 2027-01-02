@@ -4546,6 +4546,34 @@ def test_hisparse_remaps_strided_hma_rows_for_attention(stride_rows):
 
 
 @requires_hisparse_ops
+@pytest.mark.parametrize("compact", [False, True], ids=["plan", "compact"])
+def test_hisparse_gather_registered_host_cache(compact: bool) -> None:
+    """Gather from a view into the registered HiSparse host pool."""
+    pool, registered = hisparse_runtime.allocate_pinned_host_pool(3 * 16)
+    try:
+        pool.copy_(torch.arange(pool.numel(), dtype=pool.dtype, device="cpu"))
+        host_cache = pool[16:].view(2, 16)
+        hot_cache = torch.full((1, 2, 16), -1, dtype=pool.dtype, device=DEVICE_TYPE)
+        src = torch.tensor([[1]], dtype=torch.int32, device=DEVICE_TYPE)
+        dst = torch.zeros_like(src)
+
+        if compact:
+            torch.ops._C_cache_ops.hisparse_gather_compact(
+                host_cache, hot_cache, src, dst, torch.ones_like(src[0])
+            )
+        else:
+            torch.ops._C_cache_ops.hisparse_gather_plan(
+                host_cache, hot_cache, src, dst, torch.ones_like(src)
+            )
+
+        expected = torch.full_like(host_cache, -1)
+        expected[0].copy_(host_cache[1])
+        torch.testing.assert_close(hot_cache[0].cpu(), expected)
+    finally:
+        hisparse_runtime.release_pinned_state([registered])
+
+
+@requires_hisparse_ops
 def test_hisparse_gather_zeroes_unaligned_destination():
     """Invalid host rows are safely zeroed even at a byte-unaligned address."""
     device = torch.device(DEVICE_TYPE)
