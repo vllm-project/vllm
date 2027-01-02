@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Attention layer with AiterFlashAttention."""
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import ClassVar
@@ -1999,8 +2000,14 @@ class AiterFlashAttentionImpl(AttentionImpl):
             assert attn_metadata.v_scale is not None
             k_qscale_asm = attn_metadata.k_scale[layer.layer_name]
             v_qscale_asm = attn_metadata.v_scale[layer.layer_name]
+        # AITER picks the kernel here, and its pa_fwd_asm has no scale argument:
+        # it always uses 1 / sqrt(head_size). Fold another scale into the query.
+        decode_query = query[:num_decode_tokens]
+        default_scale = head_size**-0.5
+        if not math.isclose(self.scale, default_scale, rel_tol=1e-6):
+            decode_query = decode_query * (self.scale / default_scale)
         rocm_aiter_ops.paged_attention_common(
-            Q=query[:num_decode_tokens],
+            Q=decode_query,
             K=new_key_cache,
             V=new_value_cache,
             tmp_out=tmp_out,
@@ -2010,7 +2017,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
             block_tables=attn_metadata.block_table[:num_decodes],
             context_lens=attn_metadata.seq_lens[:num_decodes],
             block_tables_stride0=attn_metadata.block_table[:num_decodes].stride(0),
-            scale=self.scale,
+            scale=default_scale,
             K_QScale_hip=layer._k_scale,
             V_QScale_hip=layer._v_scale,
             K_QScale_asm=k_qscale_asm,
