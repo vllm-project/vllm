@@ -524,6 +524,7 @@ def test_kv_transfer_handshake(dist_init):
         # Pull connector advertises its transfer mode in kv_transfer_params so
         # an external router can distinguish it from a push producer.
         assert kv_connector_metadata["transfer_mode"] == "pull"
+        assert expected_agent_metadata.transfer_tp_size == 1
 
         # Decode connector will be able to create handshake with the prefill connector.
         decode_connector = NixlConnector(
@@ -5432,16 +5433,15 @@ def test_mla_broadcast_notif_uses_remote_request_id(
         # are performed by the real worker, not installed by the fixture.
         local_payload = worker.xfer_handshake_metadata
         assert local_payload is not None
-        local_agent_meta = msgspec.msgpack.decode(
-            local_payload.agent_metadata_bytes, type=NixlAgentMetadata
-        )
+        local_agent_meta = msgspec.msgpack.decode(local_payload.agent_metadata_bytes)
         remote_engine_id = "prefill_engine"
         replies = []
         for rank in range(prefill_tp_size):
-            remote_agent_meta = replace(
+            remote_agent_meta = dict(
                 local_agent_meta,
                 engine_id=remote_engine_id,
                 agent_metadata=f"agent_p{rank}".encode(),
+                transfer_tp_size=prefill_tp_size,
             )
             payload = NixlHandshakePayload(
                 compatibility_hash=local_payload.compatibility_hash,
@@ -5454,6 +5454,15 @@ def test_mla_broadcast_notif_uses_remote_request_id(
                 ]
             )
         socket = MagicMock()
+        # An omitted tp_size defaults to one. Reject it before installing a
+        # rank-zero-only peer, then retry with the producer's actual TP.
+        socket.recv_multipart.return_value = replies[0]
+        with patch.object(nixl.base_worker, "zmq_ctx") as zmq_ctx:
+            zmq_ctx.return_value.__enter__.return_value = socket
+            with pytest.raises(RuntimeError, match="transfer TP size mismatch"):
+                worker._nixl_handshake("localhost", 1234, 1, remote_engine_id)
+        assert remote_engine_id not in worker._remote_stages
+        socket.reset_mock()
         socket.recv_multipart.side_effect = replies
 
         decode_req_id = "decode-req-AAAA"

@@ -95,7 +95,10 @@ By default, a **compatibility hash** is checked during handshake. P and D instan
 
 ### What can safely differ between P and D
 
-- `tensor-parallel-size` (heterogeneous TP, subject to model restrictions above)
+- `tensor-parallel-size` (heterogeneous TP, subject to model restrictions above).
+  Forward the prefiller's `tp_size` unchanged in `kv_transfer_params`. In pull mode,
+  omitting it defaults to 1. The handshake rejects a mismatch when the peer
+  advertises its transfer TP size.
 - `block-size` (heterogeneous block size, subject to restrictions above)
 - Number of KV cache blocks (determined by available memory on each instance)
 - `num_speculative_tokens` (prefill and decode may use different draft depths)

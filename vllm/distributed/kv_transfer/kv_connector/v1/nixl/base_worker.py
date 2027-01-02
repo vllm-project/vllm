@@ -1244,6 +1244,13 @@ class NixlBaseConnectorWorker:
                         f"received {metadata.engine_id}."
                     )
 
+                peer_tp_size = metadata.transfer_tp_size
+                if peer_tp_size is not None and peer_tp_size != remote_tp_size:
+                    raise RuntimeError(
+                        f"NIXL transfer TP size mismatch for {metadata.engine_id}: "
+                        f"requested {remote_tp_size}, peer reports {peer_tp_size}."
+                    )
+
                 # Register Remote agent.
                 if notif_agents_only:
                     remote_agent_name = self._add_notif_only_remote_agent(
@@ -1736,6 +1743,7 @@ class NixlBaseConnectorWorker:
             region_mem_types=self.region_mem_types,
             dcp_size=self.dcp_size,
             pcp_size=self.pcp_size,
+            transfer_tp_size=self.transfer_tp_size,
             region_members=self.region_members,
             layer_group_ids={
                 name: self.kv_cache_config.transfer_group_index_by_layer[name]

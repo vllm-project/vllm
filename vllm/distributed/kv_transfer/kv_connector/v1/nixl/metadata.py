@@ -110,6 +110,8 @@ class NixlAgentMetadata:
     layer_meta_tensors: dict[str, SerializedLayerMetaTensors] = field(
         default_factory=dict
     )
+    # Older peers do not advertise their transfer TP size.
+    transfer_tp_size: int | None = None
 
 
 @dataclass(slots=True)
