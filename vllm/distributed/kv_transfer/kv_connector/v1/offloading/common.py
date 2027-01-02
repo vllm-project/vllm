@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
@@ -10,6 +11,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.kv_offload.base import LoadStoreSpec, OffloadKey, StoreTrigger
 from vllm.v1.kv_offload.stats import OffloadingStats
+
+if TYPE_CHECKING:
+    from .scheduler.state import RequestOffloadState
 
 ReqId = str
 CachedBlockIds = Callable[[BlockHash, list[int]], list[int] | None]
@@ -35,7 +39,8 @@ class TransferJob:
 class TransferJobStatus:
     """Tracks scheduler-side state for a single transfer job."""
 
-    req_id: ReqId
+    # A request ID may be reused before the worker reports completion.
+    owner: "RequestOffloadState"
     # Number of workers still pending. Starts at num_workers,
     # decremented as each worker reports completion. Job is done at 0.
     pending_count: int
