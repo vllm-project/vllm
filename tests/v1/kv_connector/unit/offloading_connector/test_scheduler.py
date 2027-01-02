@@ -2844,6 +2844,12 @@ def test_pending_chunk_inside_the_hit_defers_until_stored():
     assert scheduler.get_num_new_matched_tokens(request, 0) == (48, True)
 
 
+def _make_shared_prefix_reader() -> Request:
+    return create_request(
+        num_tokens=48, common_prefix_len=48, block_size=16, max_tokens=1
+    )
+
+
 def _make_connector_over(manager: OffloadingManager):
     """A connector over manager, and a new 48-token request of three keys."""
     vllm_config = _make_vllm_config()
@@ -2855,7 +2861,7 @@ def _make_connector_over(manager: OffloadingManager):
     spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_config))
     spec.manager = manager
     scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_config)
-    request = create_request(num_tokens=48, block_size=16, max_tokens=1)
+    request = _make_shared_prefix_reader()
     scheduler.on_new_request(request)
     req_status = scheduler._req_status[request.request_id]
     keys = list(req_status.group_states[0].offload_keys)
@@ -2911,28 +2917,38 @@ _NO_LIVE_PLANS = ScheduleEndContext(
 
 
 @pytest.mark.cpu_test
-def test_zero_hit_after_deferred_commit_releases_pins(tmp_path):
-    """A zero-hit lookup after a deferred commit releases committed pins."""
+@pytest.mark.parametrize("readers", [1, 2])
+def test_zero_hit_after_deferred_commit_releases_pins(tmp_path, readers):
+    """A shared chunk stays pinned until the last reader gives up its plan."""
     env = _make_tiering_env(tmp_path)
     scheduler, manager, primary = env.scheduler, env.manager, env.primary
-    request, req_status, keys = env.request, env.req_status, env.keys
+    keys = env.keys
     producer, trigger = env.producer, StoreTrigger.ON_COMPUTE
     try:
+        requests = [env.request]
+        for _ in range(1, readers):
+            request = _make_shared_prefix_reader()
+            scheduler.on_new_request(request)
+            requests.append(request)
+
         # Leave k0 and k2 pending while k1 is readable so step 1 commits all
         # three and pins k1, then defers on HIT_PENDING.
         manager.complete_store(keys[1:2], [32], producer, trigger=trigger, success=True)
 
-        assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
-        assert req_status.load_sources
+        for request in requests:
+            assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+            assert scheduler._req_status[request.request_id].load_sources
         assert not primary.is_evictable(keys[1])
         scheduler._release_step()
 
         # Failing k0 turns the next lookup into a zero-hit while k2 stays pending.
         manager.complete_store(keys[:1], [16], producer, trigger=trigger, success=False)
-        assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
-        assert req_status.load_sources == {}
-        assert req_status.partial_tail_boundary is None
-        assert primary.is_evictable(keys[1])
+        for i, request in enumerate(requests, 1):
+            assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+            req_status = scheduler._req_status[request.request_id]
+            assert req_status.load_sources == {}
+            assert req_status.partial_tail_boundary is None
+            assert primary.is_evictable(keys[1]) is (i == readers)
         scheduler._release_step()
 
         manager.on_schedule_end(_NO_LIVE_PLANS)
@@ -4250,6 +4266,53 @@ def test_cache_reset_quarantines_fatal_chunks_from_promotions(
         assert not scheduler.has_requests()
         assert manager.commit_hits([key], [4], ctx) is None
         manager.on_request_finished(ctx)
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.cpu_test
+def test_stale_report_does_not_complete_replacement_store():
+    """A late pre-reset report must not complete a replacement store of the same key."""
+    scheduler, manager = _make_tiering_engine_scheduler([])
+    connector_scheduler = scheduler.connector.connector_scheduler
+    assert connector_scheduler is not None
+    try:
+        flushed = set(_pending_store_jobs(scheduler, common_prefix_len=16))
+        old_keys = {
+            key
+            for job_id in flushed
+            for key in connector_scheduler._job_statuses[job_id].keys
+        }
+        assert old_keys
+
+        assert scheduler.reset_prefix_cache(reset_connector=True)
+
+        replacement = set(_pending_store_jobs(scheduler, common_prefix_len=16))
+        new_keys = {
+            key
+            for job_id in replacement
+            for key in connector_scheduler._job_statuses[job_id].keys
+        }
+        assert replacement.isdisjoint(flushed)
+        assert new_keys == old_keys
+
+        reader = ReqContext("reader")
+        manager.on_new_request(reader)
+        for key in new_keys:
+            assert manager.lookup([key], reader)[0] is LookupResult.HIT_PENDING
+
+        # Deliver the single reachable late report for the flushed pre-reset job.
+        assert connector_scheduler._reset_fence.keys() == flushed
+        _report_jobs(scheduler, scheduler.schedule(), flushed)
+        assert not connector_scheduler._reset_fence
+
+        for key in new_keys:
+            assert manager.lookup([key], reader)[0] is LookupResult.HIT_PENDING
+
+        _report_jobs(scheduler, scheduler.schedule(), replacement)
+        for key in new_keys:
+            assert manager.lookup([key], reader)[0] is LookupResult.HIT
+        manager.on_request_finished(reader)
     finally:
         scheduler.shutdown()
 
