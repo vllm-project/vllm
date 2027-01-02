@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import ctypes
 import math
+from collections.abc import Generator
+from contextlib import contextmanager
 
 import numpy
 import torch
@@ -414,6 +417,34 @@ def marlin_make_workspace_new(
     return torch.zeros(sms * max_blocks_per_sm, dtype=torch.int, device=device)
 
 
+@contextmanager
+def _allocate_outside_graph_capture(device: torch.device) -> Generator[None]:
+    if (
+        device.type != "cuda"
+        or current_platform.is_rocm()
+        or not torch.cuda.is_current_stream_capturing()
+    ):
+        yield
+        return
+
+    from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
+
+    # Persistent locks must be initialized even if the graph is never replayed.
+    cudart = CudaRTLibrary()
+    exchange = cudart.lib.cudaThreadExchangeStreamCaptureMode
+    exchange.restype = ctypes.c_int
+    exchange.argtypes = [ctypes.POINTER(ctypes.c_int)]
+    mode = ctypes.c_int(2)  # cudaStreamCaptureModeRelaxed
+    cudart.CUDART_CHECK(exchange(ctypes.byref(mode)))
+    try:
+        helper_stream = torch.cuda.Stream(device=device)
+        with torch.cuda.stream(helper_stream):
+            yield
+        helper_stream.synchronize()
+    finally:
+        cudart.CUDART_CHECK(exchange(ctypes.byref(mode)))
+
+
 def get_marlin_workspace(device: torch.device) -> torch.Tensor:
     """Get zero-initialized locks for the current stream, ubatch, and lane.
 
@@ -428,12 +459,13 @@ def get_marlin_workspace(device: torch.device) -> torch.Tensor:
     if not is_workspace_manager_initialized():
         return marlin_make_workspace_new(device, MARLIN_MAX_BLOCKS_PER_SM)
 
-    return current_workspace_manager().get_persistent(
-        ("marlin_locks", current_stream()),
-        (num_compute_units(device.index) * MARLIN_MAX_BLOCKS_PER_SM,),
-        torch.int,
-        zero_init=True,
-    )
+    key = ("marlin_locks", current_stream())
+
+    def _allocate() -> torch.Tensor:
+        with _allocate_outside_graph_capture(device):
+            return marlin_make_workspace_new(device, MARLIN_MAX_BLOCKS_PER_SM)
+
+    return current_workspace_manager().get_persistent_resource(key, _allocate)
 
 
 def _marlin_gemm(
