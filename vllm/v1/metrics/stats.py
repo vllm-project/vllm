@@ -54,10 +54,10 @@ class CachingMetrics:
         self.aggregated_query_total = 0
         self.aggregated_query_hit = 0
 
-        # A deque of (requests, queries, hits) for the most recent requests.
-        self.query_queue = deque[tuple[int, int, int]]()
+        # One shared window of (engine_idx, requests, queries, hits).
+        self.query_queue = deque[tuple[int, int, int, int]]()
 
-    def observe(self, stats: BaseCacheStats):
+    def observe(self, stats: BaseCacheStats, engine_idx: int = 0):
         """Observe the prefix caching for a set of requests.
 
         This function is called with information gathered when new requests
@@ -68,12 +68,12 @@ class CachingMetrics:
 
         Args:
             stats: The prefix cache stats.
+            engine_idx: Engine that produced this update.
 
         """
-        # reset_prefix_cache was invoked before the current update.
-        # Reset the metrics before aggregating the current stats.
+        # Other engines may have already reported new samples after the reset.
         if stats.reset:
-            self.reset()
+            self.reset(engine_idx)
 
         # DO NOT appending empty stats to avoid helpful info get kicked out
         # due to sliding window.
@@ -81,7 +81,7 @@ class CachingMetrics:
             return
 
         # Update the metrics.
-        self.query_queue.append((stats.requests, stats.queries, stats.hits))
+        self.query_queue.append((engine_idx, stats.requests, stats.queries, stats.hits))
         self.aggregated_requests += stats.requests
         self.aggregated_query_total += stats.queries
         self.aggregated_query_hit += stats.hits
@@ -93,17 +93,27 @@ class CachingMetrics:
             len(self.query_queue) > 1
             and self.aggregated_requests > self.max_recent_requests
         ):
-            old_requests, old_queries, old_hits = self.query_queue.popleft()
+            _, old_requests, old_queries, old_hits = self.query_queue.popleft()
             self.aggregated_requests -= old_requests
             self.aggregated_query_total -= old_queries
             self.aggregated_query_hit -= old_hits
 
-    def reset(self):
-        """Reset the metrics."""
+    def reset(self, engine_idx: int | None = None):
+        """Discard samples from one engine, or all samples if none is specified."""
+        if engine_idx is None:
+            self.query_queue.clear()
+        else:
+            self.query_queue = deque(
+                batch for batch in self.query_queue if batch[0] != engine_idx
+            )
+
         self.aggregated_requests = 0
         self.aggregated_query_total = 0
         self.aggregated_query_hit = 0
-        self.query_queue.clear()
+        for _, requests, queries, hits in self.query_queue:
+            self.aggregated_requests += requests
+            self.aggregated_query_total += queries
+            self.aggregated_query_hit += hits
 
     @property
     def empty(self) -> bool:

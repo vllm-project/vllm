@@ -15,6 +15,7 @@ from vllm.v1.metrics.loggers import StatLoggerManager
 from vllm.v1.metrics.stats import (
     FinishedRequestStats,
     IterationStats,
+    PrefixCacheStats,
     SchedulerIterationDetails,
     SchedulerStats,
 )
@@ -51,6 +52,7 @@ def manager(_mock_prometheus, caplog_vllm):
 def aggregated_manager(_mock_prometheus, caplog_vllm):
     return StatLoggerManager(
         VllmConfig(device_config=DeviceConfig(device="cpu")),
+        engine_idxs=[0, 1],
         aggregate_engine_logging=True,
     )
 
@@ -167,6 +169,37 @@ def test_aggregated_logger_sums_engines(aggregated_manager, caplog_vllm):
     assert "Running: 3 reqs" in line
     assert "Finished: 2 reqs" in line
     assert _throughput(line, "Avg generation") > 0
+
+
+@pytest.mark.parametrize("late_reset", [False, True])
+def test_aggregated_prefix_reset_preserves_other_engine_hits(
+    aggregated_manager, caplog_vllm, late_reset
+):
+    caplog_vllm.set_level(logging.DEBUG, logger=LOGGER_NAME)
+
+    def record(engine_idx, hits, reset=False):
+        stats = PrefixCacheStats(reset=reset, requests=1, queries=64, hits=hits)
+        aggregated_manager.record(
+            SchedulerStats(
+                prefix_cache_stats=stats, connector_prefix_cache_stats=stats
+            ),
+            None,
+            engine_idx=engine_idx,
+        )
+
+    record(0, 32)
+    record(1, 32)
+    # Reset markers travel with each engine's first post-reset sample.
+    record(0, 0, reset=True)
+    if late_reset:
+        record(0, 48)
+    record(1, 0, reset=True)
+    if not late_reset:
+        record(0, 48)
+
+    line = _log_and_capture(aggregated_manager, caplog_vllm).getMessage()
+    assert "Prefix cache hit rate: 25.0%" in line
+    assert "External prefix cache hit rate: 25.0%" in line
 
 
 def test_quiet_intervals_drop_to_debug(manager, caplog_vllm):

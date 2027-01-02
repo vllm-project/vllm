@@ -236,11 +236,13 @@ class LoggingStatLogger(StatLoggerBase):
         if scheduler_stats is not None:
             self.num_preemptions += scheduler_stats.num_preempted_reqs
             self._log_iteration_details(scheduler_stats, engine_idx)
-            self.prefix_caching_metrics.observe(scheduler_stats.prefix_cache_stats)
+            self.prefix_caching_metrics.observe(
+                scheduler_stats.prefix_cache_stats, engine_idx
+            )
 
             if scheduler_stats.connector_prefix_cache_stats is not None:
                 self.connector_prefix_caching_metrics.observe(
-                    scheduler_stats.connector_prefix_cache_stats
+                    scheduler_stats.connector_prefix_cache_stats, engine_idx
                 )
 
             if scheduler_stats.spec_decoding_stats is not None:
