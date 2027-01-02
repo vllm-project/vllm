@@ -29,6 +29,10 @@ _EOM = "<|eom|>"
 _EOT = "<|eot|>"
 _TRAILING_RECIPIENT_RE = re.compile(r"to=(?P<recipient>[^\s<]+)\s*$")
 _FUNCTION_CALLS_OPEN = "<atem:function_calls>"
+_ANSWER_OPEN = "to=user<|message|>"
+_TOOL_OPENERS = (_FUNCTION_CALLS_OPEN, "<atem:invoke")
+_GRAMMAR_MARKERS = (_ANSWER_OPEN, *_TOOL_OPENERS)
+_MARKER_WINDOW = max(map(len, _GRAMMAR_MARKERS))
 _REASONING_OPEN = "to=self<|message|>"
 _ASSISTANT_TURN_OPEN = "<|start|>assistant"
 # A channel header: ``to=<recipient><|message|>`` where recipient is ``self``
@@ -194,6 +198,51 @@ class MuseReasoningParser(ReasoningParser):
         self, input_ids: Sequence[int], delta_ids: Iterable[int]
     ) -> bool:
         return self.is_reasoning_end(list(input_ids))
+
+    def is_structured_output_start(self, input_ids: Sequence[int]) -> bool:
+        """A prompt can end in an answer without handing off to a tool."""
+        try:
+            text = self.model_tokenizer.decode(input_ids)
+        except Exception:
+            return False
+        turn = _muse_current_turn(text)
+        remainder = self._tool_channel_remainder(turn)
+        if any(marker in remainder for marker in _TOOL_OPENERS):
+            return True
+        messages = list(_muse_messages(turn))
+        if not messages:
+            return False
+        recipient, _, closed, _ = messages[-1]
+        return recipient == "user" and not closed
+
+    def is_structured_output_start_streaming(
+        self, input_ids: Sequence[int], delta_ids: Iterable[int]
+    ) -> bool:
+        # Drafts are checked in reverse prefix order. Inspect only the delta
+        # and enough context to recognize a marker split across decode steps.
+        delta = list(delta_ids)
+        if not delta:
+            return False
+        try:
+            text = self.model_tokenizer.decode(delta)
+            if not any(marker[-1] in text for marker in _GRAMMAR_MARKERS):
+                return False
+            tail = self.model_tokenizer.decode(
+                list(input_ids[-(_MARKER_WINDOW + len(delta)) :])
+            )
+        except Exception:
+            return False
+
+        def completed(marker: str) -> bool:
+            # At least one character of the marker must fall inside this delta.
+            return marker in tail[-(len(marker) + len(text) - 1) :]
+
+        if completed(_ANSWER_OPEN):
+            return True
+        # A literal ATEM example inside reasoning must not activate the grammar.
+        return any(map(completed, _TOOL_OPENERS)) and self.is_reasoning_end(
+            list(input_ids)
+        )
 
     def extract_content_ids(self, input_ids: list[int]) -> list[int]:
         # Content-id slicing is unreliable for multi-token markers; the serving
