@@ -205,6 +205,18 @@ def test_rope_module_cache(default_vllm_config):
         assert id(rope) == rope_setting_id_map[str(setting)]
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_rotary_embedding_native_mixed_precision(dtype, default_vllm_config):
+    """A lower-precision query must not change subsequent FP32 rotations."""
+    rope = RotaryEmbedding(64, 64, 128, 10000.0, False, torch.float32)
+    positions = torch.arange(120, 128)
+    query = torch.ones(8, 64)
+    expected, _ = rope.forward_native(positions, query)
+    rope.forward_native(positions, query.to(dtype))
+    actual, _ = rope.forward_native(positions, query)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 def _assert_gptj_fp64_rotation(got, query, table, positions):
     cos, sin = table.double()[positions].chunk(2, dim=-1)
     cos, sin = cos[:, None], sin[:, None]
@@ -222,14 +234,19 @@ def _assert_gptj_fp64_rotation(got, query, table, positions):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
-@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float32])
-def test_rotary_embedding_fp32_cache_with_bf16_query(cache_dtype, default_vllm_config):
+@pytest.mark.parametrize(
+    ("cache_dtype", "cache_device"),
+    [(torch.bfloat16, "cuda"), (torch.float32, "cuda"), (torch.float32, "cpu")],
+)
+def test_rotary_embedding_fp32_cache_with_bf16_query(
+    cache_dtype, cache_device, default_vllm_config
+):
     """Preserve an FP32 table without changing the output dtype."""
     torch.manual_seed(0)
     rope = RotaryEmbedding(64, 64, 128, 10000.0, False, torch.float32)
-    table = torch.randn(128, 64, dtype=cache_dtype, device="cuda")
+    table = torch.randn(128, 64, dtype=cache_dtype, device=cache_device)
     rope.cos_sin_cache = table
-    saved_table = table.clone()
+    saved_table = table.to("cuda", copy=True)
     positions = torch.arange(17, device="cuda")
     query = torch.randn(17, 128, dtype=torch.bfloat16, device="cuda")
     key = torch.randn(17, 64, dtype=torch.bfloat16, device="cuda")
@@ -243,9 +260,10 @@ def test_rotary_embedding_fp32_cache_with_bf16_query(cache_dtype, default_vllm_c
     torch.testing.assert_close(out_key, ref_key, atol=0, rtol=0)
     assert out_query.dtype == query.dtype
     assert out_key.dtype == key.dtype
-    assert rope.cos_sin_cache is table
+    if cache_device == "cuda":
+        assert rope.cos_sin_cache is table
     assert rope.cos_sin_cache.dtype == cache_dtype
-    assert torch.equal(table, saved_table)
+    assert torch.equal(rope.cos_sin_cache, saved_table)
 
     if cache_dtype == torch.float32:
         _assert_gptj_fp64_rotation(out_query, query, saved_table, positions)
