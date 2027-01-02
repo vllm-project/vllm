@@ -279,3 +279,62 @@ async def test_rejects(jev_context, body, message):
     }
     with pytest.raises(StructuredDecisionError, match=message):
         await read(strategy, request)
+
+
+@pytest.fixture(scope="module")
+def jev_cached_context():
+    model_config = ModelConfig(MODEL, max_model_len=256, mm_processor_cache_gb=0.1)
+    vllm_config = VllmConfig(model_config=model_config)
+    renderer = renderer_from_config(vllm_config)
+    online_renderer = OnlineRenderer(model_config, renderer, request_logger=None)
+    yield model_config, online_renderer
+    renderer.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_rejected_request_does_not_poison_mm_cache(jev_cached_context):
+    strategy, engine = make_strategy(jev_cached_context)
+    with pytest.raises(StructuredDecisionError, match="more than max_model_len"):
+        await read(
+            strategy,
+            {
+                "state": None,
+                "audio": [AUDIO_URL],
+                "questions": {
+                    "q": {"type": "noul", "instructions": "word " * 300},
+                },
+            },
+        )
+    assert not engine.requests
+
+    await read(
+        strategy,
+        {
+            "state": None,
+            "audio": [AUDIO_URL],
+            "questions": {"q": {"type": "noul", "instructions": "Speech?"}},
+        },
+    )
+    ((prompt, _),) = engine.requests
+    assert prompt["mm_kwargs"]["audio"][0] is not None
+    assert prompt.get("skip_mm_cache") is True
+
+
+@pytest.mark.asyncio
+async def test_multi_question_read_skips_mm_cache(jev_cached_context):
+    strategy, engine = make_strategy(jev_cached_context)
+    fresh_audio = _silent_wav_data_url(3360)
+    await read(
+        strategy,
+        {
+            "state": None,
+            "audio": [fresh_audio],
+            "questions": {
+                "q1": {"type": "noul", "instructions": "Speech?"},
+                "q2": {"type": "noul", "instructions": "Music?"},
+            },
+        },
+    )
+    assert len(engine.requests) == 2
+    assert all(p["mm_kwargs"]["audio"][0] is not None for p, _ in engine.requests)
+    assert all(p.get("skip_mm_cache") is True for p, _ in engine.requests)
