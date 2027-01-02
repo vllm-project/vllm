@@ -397,14 +397,14 @@ def test_online_quantization_of_bf16_checkpoints_only_targets_experts(
 
 @pytest.mark.parametrize(
     "cdna, default_gemm",
-    [(2, False), (3, True), (4, True), (5, False)],
+    [(2, False), (3, True), (4, True), (5, True)],
     ids=["cdna2", "cdna3", "cdna4", "cdna5"],
 )
 def test_pooler_gemm_dispatch_follows_the_cdna_version(
     monkeypatch, dist_init, cdna, default_gemm
 ) -> None:
     """Fails if the pooler or unpooler leaves the default unquantized GEMM
-    dispatch on CDNA3 and CDNA4, or leaves PyTorch linear on any other CDNA."""
+    dispatch on CDNA3 to CDNA5, or leaves PyTorch linear on any other CDNA."""
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
     monkeypatch.setitem(
