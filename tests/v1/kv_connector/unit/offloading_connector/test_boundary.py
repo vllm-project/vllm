@@ -287,6 +287,27 @@ def test_decode_state_sources_match_core_decode_resume_idx(
 
 
 @pytest.mark.cpu_test
+def test_finish_keeps_rewound_decode_boundary_with_stale_in_flight():
+    """Stale in-flight tokens are already excluded from computed tokens.
+
+    Collect must keep `state@96` instead of subtracting that token again.
+    The resumable skip stays in place, so this uses a normal finish.
+    """
+    config = _hybrid_scheduler_config(attn_block_size=16, mamba_block_size=16, dcp=1)
+    request = create_request(num_tokens=48, block_size=config.tokens_per_hash)
+    _finish_request(request, computed_tokens=96, tokens_per_hash=config.tokens_per_hash)
+    request.status = RequestStatus.FINISHED_STOPPED
+    request.num_in_flight_tokens = 1
+    request.num_stale_output_tokens = 1
+    block_ids = ([list(range(10))], [1, 2, 3, 4, 5, 7])
+
+    states = collect_finished_decode_states(
+        config, _req_status(config, request), block_ids, lambda *_: None
+    )
+    assert states == [(1, 7, 96)]
+
+
+@pytest.mark.cpu_test
 def test_recovered_decode_state_missing_from_core_cache():
     """A cache miss must not fall back to the recovered request's block table."""
     config = _hybrid_scheduler_config(attn_block_size=16, mamba_block_size=16, dcp=1)

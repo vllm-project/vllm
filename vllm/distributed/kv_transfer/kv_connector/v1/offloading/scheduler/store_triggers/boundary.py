@@ -46,11 +46,10 @@ def collect_finished_decode_states(
     ):
         return []
 
-    # Same processed-token basis as Core's `cache_blocks_on_free`: tokens that
-    # are still in flight have no finalized state yet.
-    confirmed_tokens = max(
-        0, request.num_computed_tokens - request.num_in_flight_tokens
-    )
+    # Same processed-token basis as Core's `cache_retained_blocks`. Stale
+    # in-flight tokens are already excluded from `num_computed_tokens`.
+    in_flight_tokens = request.num_in_flight_tokens - request.num_stale_output_tokens
+    confirmed_tokens = max(0, request.num_computed_tokens - in_flight_tokens)
     if request.num_preemptions:
         # Core caches valid resume states before calling request_finished.
         # Recomputed mid-block prefill inputs are not eligible sources.
