@@ -218,18 +218,15 @@ def test_weight_reload_releases_the_checkpoint_page_cache(monkeypatch):
     the reload instead of staying cached for the life of the process."""
     log: list[str] = []
     monkeypatch.setattr(
-        gpu_worker, "release_checkpoint_page_cache", lambda: log.append("release")
+        gpu_worker, "release_checkpoint_page_cache", lambda: log.append("release_pages")
     )
-    worker = object.__new__(gpu_worker.Worker)
-    worker.vllm_config = SimpleNamespace(
-        load_config=SimpleNamespace(release_weight_page_cache=True)
+    worker = _weight_update_worker(
+        monkeypatch, free_bytes=4 * GiB, layer_bytes=GiB, reclaimable=False, log=log
     )
-    worker.model_runner = SimpleNamespace(
-        reload_weights=lambda *args: log.append("reload")
-    )
+    worker.vllm_config.load_config.release_weight_page_cache = True
     with patch.object(gpu_worker, "set_current_vllm_config", nullcontext):
         worker.reload_weights(is_checkpoint_format=False)
-    assert log == ["reload", "release"]
+    assert log == ["reload", "release_pages"]
 
 
 @pytest.mark.skipif(
@@ -1115,6 +1112,7 @@ def _weight_update_worker(
     )
     worker.model_runner = runner
     worker._kv_cache_reclaimable = reclaimable
+    worker._asleep_tags = set()
     return worker
 
 
@@ -1224,6 +1222,7 @@ def test_discarding_the_kv_cache_releases_an_extensible_one(
     worker = SimpleNamespace(
         model_runner=SimpleNamespace(extensible_kv_cache=kv_cache),
         sleep_mode_backend=SimpleNamespace(discard=lambda tags: log.append("pool")),
+        _asleep_tags=set(),
     )
     Worker.discard(worker, ("kv_cache",))
     assert log == ["release", "pool"]

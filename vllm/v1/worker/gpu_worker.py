@@ -122,6 +122,7 @@ from vllm.utils.torch_utils import (
 from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+from vllm.v1.executor.abstract import SLEEP_TAGS
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
@@ -281,6 +282,10 @@ class Worker(WorkerBase):
 
         # Resolved lazily on first sleep/wake; persists worker-process state.
         self._sleep_mode_backend: SleepModeBackend | None = None
+        # Memory tags whose GPU allocations are currently unmapped by sleep
+        # mode (mirrors the executor's ``sleeping_tags``). Weight updates and
+        # reloads are refused while "weights" is in here.
+        self._asleep_tags: set[str] = set()
 
         # Set on the worker that times engine iterations.
         self.iteration_timer = make_iteration_timer(vllm_config, rank)
@@ -373,6 +378,7 @@ class Worker(WorkerBase):
         if extensible_kv_cache is not None:
             extensible_kv_cache.release_physical()
         self.sleep_mode_backend.suspend(discardable)
+        self._asleep_tags.update(SLEEP_TAGS)
         if self.vllm_config.model_config.enable_nccl_comm_suspend:
             suspend_device_comms()
 
@@ -402,6 +408,10 @@ class Worker(WorkerBase):
             extensible_kv_cache.recommit()
         if has_kv_transfer_group() and wake_kv_cache:
             get_kv_transfer_group().restore_kv_caches()
+        if tags is None:
+            self._asleep_tags.clear()
+        else:
+            self._asleep_tags.difference_update(tags)
         if self.vllm_config.model_config.enable_nccl_comm_suspend:
             resume_device_comms()
 
@@ -418,6 +428,44 @@ class Worker(WorkerBase):
         if extensible_kv_cache is not None and "kv_cache" in tags:
             extensible_kv_cache.release_physical()
         self.sleep_mode_backend.discard(tags)
+        self._asleep_tags.update(tags)
+
+    def _require_resident_weights(self, action: str) -> None:
+        """Refuse to touch model weights whose GPU memory is unmapped.
+
+        After `sleep()` (level 1 or 2) the weight allocations stay unmapped
+        until `wake_up(tags=["weights"])`. Copying into them would crash the
+        worker process (a segfault in the device copy), so fail the request
+        instead.
+        """
+        if "weights" in self._asleep_tags:
+            raise RuntimeError(
+                f"Cannot {action} while the model weights are asleep; "
+                "call wake_up(tags=['weights']) first."
+            )
+
+    def _abort_weight_update_session(self) -> None:
+        """Drop the active update session after a refused or failed update.
+
+        The engine gets to put back whatever it moved aside while it still
+        points at the session's target model; a failure there is logged, so the
+        error that ended the update stays the one the caller sees. The trainer
+        has to start again from `start_weight_update`: chunks already received
+        are not replayed.
+        """
+        assert self.weight_transfer_engine is not None
+        self._weight_update_active = False
+        try:
+            self.weight_transfer_engine.abort_weight_update()
+        # A BaseException (e.g. KeyboardInterrupt) is left to propagate; the
+        # target is still reset in `finally`.
+        except Exception:
+            logger.exception(
+                "Could not restore the model after the failed weight update; "
+                "it may be left partially loaded."
+            )
+        finally:
+            self._end_weight_update(refresh=False)
 
     def checkpoint_prepare(self) -> None:
         aux_connector = getattr(self.model_runner, "aux_output_connector", None)
@@ -804,6 +852,7 @@ class Worker(WorkerBase):
         weights_path: str | None = None,
         is_checkpoint_format: bool = True,
     ) -> None:
+        self._require_resident_weights("reload weights")
         # Kernel-format weights are copied into place, needing no room.
         kv_cache_loan = (
             kv_cache_lent_for_weight_update(
@@ -1955,6 +2004,7 @@ class Worker(WorkerBase):
     def _start_weight_update(self, is_draft: bool = False) -> None:
         self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
+        self._require_resident_weights("start a weight update")
         self._drop_staging()
 
         if is_draft and not self.weight_transfer_engine.supports_draft_weight_update:
@@ -1974,39 +2024,39 @@ class Worker(WorkerBase):
             )
 
         if self._weight_update_active:
-            self._end_weight_update(refresh=False)
+            self._abort_weight_update_session()
 
         draft_model = self.get_draft_model() if is_draft else None
-        try:
-            if is_draft:
+        if is_draft:
+            try:
                 self._set_draft_weight_update_target()
-            if draft_model is not None:
-                # Load through the unquantized target head, as without
-                # draft_lm_head_quantization; finish re-derives the copies.
-                share_source_lm_heads(draft_model)
-            # Starting may already move weights; only a successful finish
-            # restores them.
-            self._weight_update_states[is_draft] = WeightUpdateState.INCOMPLETE
-            self.weight_transfer_engine.start_weight_update()
-        except BaseException:
-            if is_draft in self._weight_update_states:
-                self._weight_update_states[is_draft] = WeightUpdateState.POISONED
-            self.weight_transfer_engine.reset_weight_update_target()
-            if draft_model is not None:
-                restore_quantized_lm_heads(draft_model, refresh=False)
-            raise
-        # Engines may receive kernel-format weights, needing no room; so warn
-        # rather than fail when short.
-        self._weight_update_kv_cache_loan.enter_context(
-            kv_cache_lent_for_weight_update(
-                getattr(self.model_runner, "extensible_kv_cache", None),
-                draft_model or self.model_runner.get_model(),
-                reclaimable=self._kv_cache_reclaimable,
-                fail_if_short=False,
-            )
-        )
-        self._weight_update_active = True
+                if draft_model is not None:
+                    share_source_lm_heads(draft_model)
+            except BaseException:
+                self.weight_transfer_engine.reset_weight_update_target()
+                if draft_model is not None:
+                    restore_quantized_lm_heads(draft_model, refresh=False)
+                raise
+
+        # Starting may already move weights. Only a successful finish commits.
         self._weight_update_is_draft = is_draft
+        self._weight_update_states[is_draft] = WeightUpdateState.INCOMPLETE
+        try:
+            self.weight_transfer_engine.start_weight_update()
+            # Kernel-format weights may need no extra room.
+            self._weight_update_kv_cache_loan.enter_context(
+                kv_cache_lent_for_weight_update(
+                    getattr(self.model_runner, "extensible_kv_cache", None),
+                    draft_model or self.model_runner.get_model(),
+                    reclaimable=self._kv_cache_reclaimable,
+                    fail_if_short=False,
+                    should_recommit=lambda: "kv_cache" not in self._asleep_tags,
+                )
+            )
+        except BaseException:
+            self._abort_weight_update_session()
+            raise
+        self._weight_update_active = True
 
     def update_weights(self, update_info: dict | list[dict]) -> None:
         """Receive one weight update chunk from the trainer.
@@ -2029,13 +2079,19 @@ class Worker(WorkerBase):
                 "start_weight_update must be called before update_weights."
             )
 
+        try:
+            self._require_resident_weights("update weights")
+        except RuntimeError:
+            self._abort_weight_update_session()
+            raise
+
         with set_current_vllm_config(self.vllm_config):
             try:
                 self.weight_transfer_engine.update_weights(
                     self._local_update_info(update_info)
                 )
             except BaseException:
-                self._end_weight_update(refresh=False)
+                self._abort_weight_update_session()
                 raise
 
     def _local_update_info(self, update_info: dict | list[dict]) -> dict:
@@ -2054,12 +2110,14 @@ class Worker(WorkerBase):
             self._weight_update_states[self._weight_update_is_draft] = (
                 WeightUpdateState.POISONED
             )
-        self._weight_update_kv_cache_loan.close()
-        self.weight_transfer_engine.reset_weight_update_target()
-        if self._weight_update_is_draft and (
-            (draft_model := self.get_draft_model()) is not None
-        ):
-            restore_quantized_lm_heads(draft_model, refresh=refresh)
+        try:
+            self._weight_update_kv_cache_loan.close()
+        finally:
+            self.weight_transfer_engine.reset_weight_update_target()
+            if self._weight_update_is_draft and (
+                (draft_model := self.get_draft_model()) is not None
+            ):
+                restore_quantized_lm_heads(draft_model, refresh=refresh)
 
     def finish_weight_update(self) -> None:
         """Finish the current weight update session."""
@@ -2071,6 +2129,13 @@ class Worker(WorkerBase):
                 "finish_weight_update called without a matching start_weight_update."
             )
 
+        # finish may still write into the weights (layerwise reload finalize).
+        try:
+            self._require_resident_weights("finish a weight update")
+        except RuntimeError:
+            self._abort_weight_update_session()
+            raise
+
         with set_current_vllm_config(self.vllm_config):
             try:
                 self.weight_transfer_engine.finish_weight_update()
@@ -2080,7 +2145,7 @@ class Worker(WorkerBase):
                     self.model_runner.on_target_weights_replaced()
             except BaseException:
                 if self._weight_update_active:
-                    self._end_weight_update(refresh=False)
+                    self._abort_weight_update_session()
                 else:
                     self._weight_update_states[self._weight_update_is_draft] = (
                         WeightUpdateState.POISONED

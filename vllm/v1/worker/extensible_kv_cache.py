@@ -5,7 +5,7 @@
 import copy
 import gc
 from bisect import bisect_right
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import replace
 from itertools import pairwise
@@ -745,6 +745,7 @@ def kv_cache_lent_for_weight_update(
     *,
     reclaimable: bool,
     fail_if_short: bool,
+    should_recommit: Callable[[], bool] | None = None,
 ) -> Generator[None]:
     """Make room for a layerwise weight update of model within the context.
 
@@ -771,12 +772,15 @@ def kv_cache_lent_for_weight_update(
     finally:
         if lent or torch_memory_limit is not None:
             torch.accelerator.empty_cache()
-        if lent:
-            kv_cache.recommit()
-            if has_kv_transfer_group():
-                get_kv_transfer_group().restore_kv_caches()
-        if torch_memory_limit is not None:
-            kv_cache.set_torch_memory_limit(torch_memory_limit)
+        try:
+            # A sleep or discard between RPCs transfers ownership to wake_up.
+            if lent and (should_recommit is None or should_recommit()):
+                kv_cache.recommit()
+                if has_kv_transfer_group():
+                    get_kv_transfer_group().restore_kv_caches()
+        finally:
+            if torch_memory_limit is not None:
+                kv_cache.set_torch_memory_limit(torch_memory_limit)
 
 
 def _release_for_weight_update(
