@@ -1836,6 +1836,16 @@ class ModelConfig:
         self.verify_eplb_config(parallel_config)
 
         pipeline_parallel_size = parallel_config.pipeline_parallel_size
+        if (
+            pipeline_parallel_size > 1
+            and self.multimodal_config is not None
+            and self.multimodal_config.mm_encoder_only
+        ):
+            raise ValueError(
+                "An encoder-only instance (`--mm-encoder-only`) does not "
+                "support pipeline parallelism "
+                f"(`--pipeline-parallel-size`={pipeline_parallel_size})."
+            )
         if pipeline_parallel_size > 1 and not self.registry.is_pp_supported_model(
             self.architectures, self
         ):
