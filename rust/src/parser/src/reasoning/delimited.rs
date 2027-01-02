@@ -8,7 +8,7 @@ use winnow::error::ErrMode;
 use winnow::stream::StreamIsPartial;
 use xgrammar_structural_tag::format::Format;
 
-use super::{ReasoningDelta, ReasoningError, Result};
+use super::{ReasoningDelta, ReasoningError, ReasoningTokenBoundaries, Result};
 use crate::utils::{
     Attributed, Marker, MarkerToken, attributed_with_markers, peek_markers, safe_text_len_mul,
 };
@@ -202,6 +202,16 @@ impl DelimitedReasoningParser {
     /// Return whether the parser is currently inside a reasoning section.
     pub(crate) fn in_reasoning(&self) -> bool {
         self.current_in_reasoning
+    }
+
+    /// Return the token boundaries and current reasoning state for stop-string
+    /// scoping.
+    pub(crate) fn token_boundaries(&self) -> ReasoningTokenBoundaries {
+        ReasoningTokenBoundaries {
+            start_token_id: self.start_token_id,
+            end_token_id: self.end_token_id,
+            in_reasoning: self.current_in_reasoning,
+        }
     }
 
     /// The end delimiter, guarded by its token.

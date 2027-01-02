@@ -5,7 +5,7 @@ use vllm_tokenizer::{DecodedText, DynTokenizer};
 
 use super::{
     DelimitedReasoningParser, DelimitedReasoningParserBuilder, ReasoningDelta, ReasoningParser,
-    ReasoningParserContext, Result,
+    ReasoningParserContext, ReasoningTokenBoundaries, Result,
 };
 
 /// Reasoning parser for Cohere Command models that use explicit START/END tags.
@@ -35,6 +35,10 @@ impl CohereCmdReasoningParser {
 impl ReasoningParser for CohereCmdReasoningParser {
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.inner.initialize(prompt_token_ids)
+    }
+
+    fn reasoning_token_boundaries(&self) -> Option<ReasoningTokenBoundaries> {
+        Some(self.inner.token_boundaries())
     }
 
     fn push(&mut self, delta: DecodedText) -> Result<ReasoningDelta> {

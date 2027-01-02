@@ -6,7 +6,7 @@ use winnow::error::ErrMode;
 
 use super::{
     DelimitedReasoningParser, DelimitedReasoningParserBuilder, ReasoningDelta, ReasoningParser,
-    ReasoningParserContext, Result,
+    ReasoningParserContext, ReasoningTokenBoundaries, Result,
 };
 use crate::utils::{MarkerLike as _, attributed_with_markers};
 
@@ -96,6 +96,10 @@ impl ReasoningParser for MiniMaxM3ReasoningParser {
         self.at_response_start = true;
         self.leading_end_buffer.clear();
         Ok(())
+    }
+
+    fn reasoning_token_boundaries(&self) -> Option<ReasoningTokenBoundaries> {
+        Some(self.inner.token_boundaries())
     }
 
     fn push(&mut self, delta: DecodedText) -> Result<ReasoningDelta> {

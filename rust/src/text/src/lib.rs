@@ -24,8 +24,8 @@ pub use lower::{
 };
 pub use output::{
     CollectedTextOutput, DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs,
-    DecodedText, DecodedTextEvent, DecodedTokenLogprob, Finished, SampledDelta, TextDecodeOptions,
-    TextOutputStreamExt, TokenAnchor, TokenAttribution,
+    DecodedText, DecodedTextEvent, DecodedTokenLogprob, Finished, SampledDelta, StopStringScope,
+    TextDecodeOptions, TextOutputStreamExt, TokenAnchor, TokenAttribution,
 };
 pub use request::{Prompt, SamplingParams, TextRequest, normalize_top_k, validate_cache_salt};
 use trait_set::trait_set;
@@ -335,11 +335,22 @@ impl TextLlm {
     /// each sample's incrementally decoded text, in index order.
     pub async fn generate_prepared_n(
         &self,
+        prepared: PreparedTextRequest,
+        n: NonZeroU32,
+    ) -> Result<Vec<impl TextOutputStream + use<>>> {
+        self.generate_prepared_n_with_stop_scope(prepared, n, None).await
+    }
+
+    /// Submit one already prepared request with an optional token-level
+    /// reasoning scope for stop-string matching.
+    pub async fn generate_prepared_n_with_stop_scope(
+        &self,
         PreparedTextRequest {
             text_request,
             generate_request,
         }: PreparedTextRequest,
         n: NonZeroU32,
+        stop_scope: Option<StopStringScope>,
     ) -> Result<Vec<impl TextOutputStream + use<>>> {
         // Like Python's `SamplingParams`, checked against the resolved
         // temperature, after model generation-config defaults. Python raises a
@@ -359,6 +370,7 @@ impl TextLlm {
                     raw_stream,
                     text_request.decode_options.clone(),
                     text_request.intermediate,
+                    stop_scope,
                 )
             })
             .collect())

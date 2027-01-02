@@ -9,7 +9,7 @@ use crate::utils::Marker;
 
 use super::{
     DelimitedReasoningParser, DelimitedReasoningParserBuilder, ReasoningDelta, ReasoningParser,
-    ReasoningParserContext, Result,
+    ReasoningParserContext, ReasoningTokenBoundaries, Result,
 };
 
 /// Reasoning parser for Kimi K2 models, which use bare `<think>`/`</think>`
@@ -49,6 +49,10 @@ impl ReasoningParser for KimiK2ReasoningParser {
         visible: &Format,
     ) -> output_grammar::Result<Option<Format>> {
         Ok(Some(self.inner.wrap_visible_format(visible)))
+    }
+
+    fn reasoning_token_boundaries(&self) -> Option<ReasoningTokenBoundaries> {
+        Some(self.inner.token_boundaries())
     }
 
     fn push(&mut self, delta: DecodedText) -> Result<ReasoningDelta> {
