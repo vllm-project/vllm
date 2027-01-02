@@ -224,11 +224,12 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self.kv_role = vllm_config.kv_transfer_config.kv_role
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
         save_decode_cache = extra_config.get("save_decode_cache", False)
+        self._enable_lookup = extra_config.get("enable_lookup", True)
         # Capacity-only: contributes its segment to the store pool but transfers
         # no KV, so the KV-cache-shape invariants below cannot be reached.
         self._capacity_only = (
             self.kv_role == "kv_consumer"
-            and not extra_config.get("enable_lookup", True)
+            and not self._enable_lookup
             and not save_decode_cache
         )
         if not self._capacity_only:
@@ -245,6 +246,12 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             )
         else:
             self.connector_worker = MooncakeStoreWorker(vllm_config, kv_cache_config)
+
+    @property
+    def has_unordered_loads(self) -> bool:
+        # Loads write blocks from a transfer thread in any role, including a
+        # kv_producer that looks up the store.
+        return self._enable_lookup or super().has_unordered_loads
 
     def shutdown(self):
         """Release connector resources on teardown.

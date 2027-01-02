@@ -66,6 +66,8 @@ from vllm.v1.request import Request, RequestStatus
 
 from .utils import (
     as_single_stage,
+    create_model_runner_output,
+    create_request,
     create_scheduler,
     create_vllm_config,
     kv_cache_views,
@@ -1811,3 +1813,39 @@ def test_reset_running_requests_resumes_in_reporting_step():
     assert isinstance(resumed.kv_connector_metadata, MooncakeStoreConnectorMetadata)
     (meta,) = resumed.kv_connector_metadata.requests
     assert meta.can_save
+
+
+@pytest.mark.cpu_test
+def test_producer_store_load_skips_blocks_of_in_flight_steps():
+    """A kv_producer looks up the store by default, and its loads write blocks
+    off the compute stream. With overlapping steps, a block that a step in
+    flight still writes must not become a load target."""
+    config = create_vllm_config(
+        kv_connector="MooncakeStoreConnector", kv_role="kv_producer"
+    )
+    config.scheduler_config.async_scheduling = True
+    hits: dict[str, int] = {}
+    with patch.object(scheduler, "LookupKeyClient") as lookup:
+        lookup.return_value.lookup.side_effect = lambda req_id, *args, **kwargs: (
+            MooncakeLookupResult(hits.get(req_id, 0))
+        )
+        engine_scheduler = create_scheduler(config, num_blocks=64)
+
+    finisher = create_request(num_tokens=10, max_tokens=8)
+    engine_scheduler.add_request(finisher)
+    first = engine_scheduler.schedule()
+    # Scheduled before the first step's output lands: writes the finisher's block.
+    engine_scheduler.schedule()
+    (in_flight,) = engine_scheduler.kv_cache_manager.get_block_ids(finisher.request_id)
+    engine_scheduler.update_from_output(
+        first, create_model_runner_output([finisher], use_eos=True)
+    )
+    assert finisher.is_finished()
+
+    loader = create_request(num_tokens=49, max_tokens=8)
+    hits[loader.request_id] = 48
+    engine_scheduler.add_request(loader)
+    meta = engine_scheduler.schedule().kv_connector_metadata
+    assert isinstance(meta, MooncakeStoreConnectorMetadata)
+    (load,) = [m for m in meta.requests if m.load_spec and m.load_spec.can_load]
+    assert not set(in_flight) & {b for group in load.block_ids for b in group}
