@@ -46,9 +46,6 @@ from .matcher_utils import MatcherQuantFP8
 
 FP8_DTYPE = current_platform.fp8_dtype()
 
-_IR_RMS_NORM_OP = torch.ops.vllm_ir.rms_norm.default
-_IR_FUSED_ADD_RMS_NORM_OP = torch.ops.vllm_ir.fused_add_rms_norm.default
-
 
 def _view_nvfp4_scale_out_for_flashinfer(
     scale_out: torch.Tensor,
@@ -62,21 +59,6 @@ def _view_flashinfer_nvfp4_scale_out_as_int32(
 ) -> torch.Tensor:
     """View FlashInfer's NVFP4 scale buffer back as vLLM's int32 format."""
     return torch.ops.aten.view.dtype(scale_out, torch.int32)
-
-
-def _norm_input_weight_dtype_match(match: pm.Match) -> bool:
-    """Prevent fusion when the norm input and weight dtypes differ (e.g. a Gemma
-    fp32 weight.float()+1 gamma), covering rms_norm and fused_add_rms_norm."""
-    for node in match.nodes:
-        if node.target == _IR_RMS_NORM_OP:
-            x, weight = node.args[0], node.args[1]
-        elif node.target == _IR_FUSED_ADD_RMS_NORM_OP:
-            x, weight = node.args[0], node.args[2]
-        else:
-            continue
-        if isinstance(x, fx.Node) and isinstance(weight, fx.Node):
-            return x.meta["val"].dtype == weight.meta["val"].dtype
-    return True
 
 
 # The empirical value for small batch
@@ -429,7 +411,7 @@ class AllReduceFusedAddRMSNormPattern(BasePattern):
             self.get_inputs(),
             pm.fwd_only,
             pm_pass,
-            extra_check=_norm_input_weight_dtype_match,
+            extra_check=_rms_input_weight_dtype_match,
         )
 
         # Same pattern, but only return the output and not residual
@@ -442,7 +424,7 @@ class AllReduceFusedAddRMSNormPattern(BasePattern):
             self.get_inputs(),
             pm.fwd_only,
             pm_pass,
-            extra_check=_norm_input_weight_dtype_match,
+            extra_check=_rms_input_weight_dtype_match,
         )
 
 
@@ -719,7 +701,7 @@ class AllReduceFusedAddRMSNormStaticQuantFP8Pattern(BasePattern):
             self.get_inputs(),
             pm.fwd_only,
             pm_pass,
-            extra_check=_norm_input_weight_dtype_match,
+            extra_check=_rms_input_weight_dtype_match,
         )
 
 
@@ -921,7 +903,7 @@ class AllReduceFusedAddRMSNormStaticQuantNVFP4Pattern(BasePattern):
             self.get_inputs(),
             pm.fwd_only,
             pm_pass,
-            extra_check=_norm_input_weight_dtype_match,
+            extra_check=_rms_input_weight_dtype_match,
         )
 
 
