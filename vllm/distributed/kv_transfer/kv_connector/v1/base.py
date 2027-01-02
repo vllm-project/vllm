@@ -229,6 +229,14 @@ class KVConnectorBase_V1(ABC):
         return False
 
     @property
+    def start_load_kv_before_forward(self) -> bool:
+        """Whether `start_load_kv()` only does lightweight enqueue work on the
+        model thread and should run in `pre_forward()` even without sync loads
+        so async I/O overlaps with the forward pass. Defaults to False.
+        """
+        return False
+
+    @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         """Whether external hits can complete divergent local hybrid hits.
 
