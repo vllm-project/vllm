@@ -3071,6 +3071,18 @@ class rocm_aiter_ops:
             "qkvz_layout" in params and "query_start_loc" in params and "out" in params
         )
 
+    @classmethod
+    @if_aiter_supported
+    def is_fused_gdn_decode_gfx942_enabled(cls) -> bool:
+        """The gfx942 counterpart of `is_fused_gdn_decode_enabled`."""
+        if not cls._AITER_ENABLED:
+            return False
+        try:
+            from aiter.ops.asm.fused_gdn_decode import fused_gdn_decode_available
+        except ImportError:
+            return False
+        return fused_gdn_decode_available()
+
     @staticmethod
     def _gdn_flydsl_prefill_kernels_importable() -> bool:
         try:
