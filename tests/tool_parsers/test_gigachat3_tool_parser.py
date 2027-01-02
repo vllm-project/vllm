@@ -348,3 +348,91 @@ def test_streaming_tool_call_with_large_steps(
     assert call.function.name == "manage_user_memory"
     args_dict = json.loads(call.function.arguments)
     assert args_dict == COMPLEX_ARGS_DICT
+
+
+@pytest.mark.parametrize(
+    "model_output, expected_tool_calls, expected_content",
+    [
+        pytest.param(model_output, tool_calls, content, id=case.id)
+        for case in TEST_CASES
+        if case.values[0]
+        for model_output, tool_calls, content in [case.values[1:]]
+    ],
+)
+def test_streaming_tool_call_single_delta(
+    model_output: str,
+    expected_tool_calls: list[FunctionCall],
+    expected_content: str | None,
+    gigachat_tokenizer: TokenizerLike,
+):
+    """Header, name and arguments can arrive in the same streamed delta."""
+    tool_parser: ToolParser = ToolParserManager.get_tool_parser("gigachat3")(
+        gigachat_tokenizer
+    )
+    reconstructor = run_tool_extraction_streaming(tool_parser, [model_output])
+    assert reconstructor.other_content == (expected_content or "")
+    assert len(reconstructor.tool_calls) == len(expected_tool_calls)
+    for actual, expected in zip(reconstructor.tool_calls, expected_tool_calls):
+        assert actual.type == "function"
+        assert actual.function.name == expected.name
+        assert json.loads(actual.function.arguments) == json.loads(expected.arguments)
+
+
+@pytest.mark.parametrize(
+    "model_output, expected_tool_calls, expected_content",
+    [
+        pytest.param(model_output, tool_calls, content, id=case.id)
+        for case in TEST_CASES
+        if case.values[0]
+        for model_output, tool_calls, content in [case.values[1:]]
+    ],
+)
+def test_streaming_tool_call_arbitrary_chunk_boundaries(
+    model_output: str,
+    expected_tool_calls: list[FunctionCall],
+    expected_content: str | None,
+    gigachat_tokenizer: TokenizerLike,
+):
+    """Token-safe chunk splits must reconstruct the same content and tool calls."""
+    special_tokens = (
+        MSG_SEP_TOKEN,
+        TOOL_HEADER_GIGACHAT3,
+        TOOL_HEADER_GIGACHAT31,
+        EOS_TOKEN,
+    )
+    forbidden = [
+        (start, start + len(token))
+        for token in special_tokens
+        for start in range(len(model_output))
+        if model_output.startswith(token, start)
+    ]
+    positions = [
+        pos
+        for pos in range(1, len(model_output))
+        if all(not (start < pos < end) for start, end in forbidden)
+    ]
+    step = max(1, len(positions) // 4)
+    sample = sorted(set(positions[::step]) | {positions[0], positions[-1]})
+    splits = [[model_output[:pos], model_output[pos:]] for pos in sample]
+    splits.append(
+        [
+            model_output[: sample[0]],
+            model_output[sample[0] : sample[-1]],
+            model_output[sample[-1] :],
+        ]
+    )
+    for deltas in splits:
+        tool_parser: ToolParser = ToolParserManager.get_tool_parser("gigachat3")(
+            gigachat_tokenizer
+        )
+        reconstructor = run_tool_extraction_streaming(
+            tool_parser, deltas, assert_one_tool_per_delta=False
+        )
+        assert reconstructor.other_content == (expected_content or "")
+        assert len(reconstructor.tool_calls) == len(expected_tool_calls)
+        for actual, expected in zip(reconstructor.tool_calls, expected_tool_calls):
+            assert actual.type == "function"
+            assert actual.function.name == expected.name
+            assert json.loads(actual.function.arguments) == json.loads(
+                expected.arguments
+            )
