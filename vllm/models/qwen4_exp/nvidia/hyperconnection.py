@@ -181,11 +181,15 @@ class GatedResidual(nn.Module):
             # CuTe DSL is imported only where the kernel can run.
             from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
 
-            # Covers M <= 32, the largest threshold in _up_gate_mix.
+            # Covers M <= 64 on SM120 (HcUpGateMixSmallM MAX_ROWS = 64) and
+            # M <= 32 elsewhere, matching the thresholds in _up_gate_mix.
+            warmup_max_m = (
+                64 if current_platform.is_device_capability_family(120) else 32
+            )
             hc_up_gate_mix_small_m.register_warmup(
                 self.hidden_size,
                 self.hc_lowrank,
-                32,
+                warmup_max_m,
                 w_up.dtype,
                 # Processed-weight loading builds the model on meta.
                 torch.accelerator.current_device_index(),
@@ -255,7 +259,15 @@ class GatedResidual(nn.Module):
             return hc_up_gate_mix_tcgen05(lowrank, xn, w_up)
 
         if not lora and sm120:
-            if self._use_hc_up_gate_mix_small_m and num_tokens <= 32:
+            if (
+                self._use_hc_up_gate_mix_small_m
+                and num_tokens <= 64
+                and lowrank.stride(1) == 1
+                and lowrank.stride(0) % 8 == 0
+                and lowrank.data_ptr() % 16 == 0
+                and xn.is_contiguous()
+                and w_up.is_contiguous()
+            ):
                 from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
 
                 return hc_up_gate_mix_small_m(lowrank, xn, w_up)

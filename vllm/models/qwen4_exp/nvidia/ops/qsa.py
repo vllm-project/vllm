@@ -6,6 +6,7 @@ from functools import lru_cache
 
 import torch
 
+import vllm.envs as envs
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     TritonWarmupTensor,
 )
@@ -136,6 +137,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     NUM_TILES: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    COALESCED_K: tl.constexpr = False,
     launch_pdl: tl.constexpr = False,
 ) -> None:
     row = tl.program_id(0)
@@ -200,15 +202,28 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
         # physical_page * block stride can overflow int32 for large caches.
         safe_page = tl.maximum(physical_page, 0).to(tl.int64)
-        keys = tl.load(
-            k_cache_ptr
-            + safe_page[None, :] * stride_k_block
-            + page_offset[None, :] * stride_k_token
-            + kv_head * stride_k_head
-            + dim_offsets[:, None],
-            mask=valid[None, :],
-            other=0.0,
-        )
+        if COALESCED_K:
+            keys = tl.trans(
+                tl.load(
+                    k_cache_ptr
+                    + safe_page[:, None] * stride_k_block
+                    + page_offset[:, None] * stride_k_token
+                    + kv_head * stride_k_head
+                    + dim_offsets[None, :],
+                    mask=valid[:, None],
+                    other=0.0,
+                )
+            )
+        else:
+            keys = tl.load(
+                k_cache_ptr
+                + safe_page[None, :] * stride_k_block
+                + page_offset[None, :] * stride_k_token
+                + kv_head * stride_k_head
+                + dim_offsets[:, None],
+                mask=valid[None, :],
+                other=0.0,
+            )
         # FP8 Q and K go to tl.dot as is: sm_89/sm_120 run an FP8 mma.sync;
         # sm_90/sm_100 have FP8 MMAs only via wgmma/tcgen05, whose tiles are
         # larger than BLOCK_M here, so Triton upcasts both to fp16 (exact).
@@ -562,7 +577,7 @@ def _select_sm120_config(
     """
     if is_fp8:
         if base_programs > 2048:
-            return (32, 2, 1) if use_prefill_config else (64, 1, 2)
+            return (32, 2, 4) if use_prefill_config else (32, 1, 4)
         if base_programs <= 24:
             return 64, 64, 8
         if base_programs <= 32:
@@ -575,10 +590,11 @@ def _select_sm120_config(
             return 128, 4, 4
         if base_programs <= 512:
             return 64, 4, 4
-        return 32, 2, 1
-    # bf16 K/V cache.
+        return 32, 2, 4
+    # bf16 K/V cache: keep num_warps >= 4 (BN=32 on prefill bp > 128 compiles
+    # with 0 register spills on sm_120) so all tiles take coalesced K loads.
     if base_programs > 2048:
-        return 64, 2, 2
+        return 32, 2, 4
     if base_programs <= 24:
         return 64, 64, 8
     if base_programs <= 64:
@@ -586,10 +602,8 @@ def _select_sm120_config(
     if base_programs <= 128:
         return 32, 8, 8
     if base_programs <= 256:
-        return 32, 8, 1
-    if base_programs <= 512:
-        return 64, 4, 2
-    return 32, 4, 1
+        return 32, 8, 4
+    return 32, 4, 4
 
 
 def _select_sm121_config(base_programs: int) -> tuple[int, int, int]:
@@ -680,6 +694,8 @@ def _select_config(
     sm_90 (Hopper) to _select_sm90_config, and sm_100 (B200/GB200) to
     _select_sm100_config.
     """
+    if envs.VLLM_BATCH_INVARIANT:
+        return 32, 4, max(1, triton.cdiv(num_columns, 32)), 1
     base_programs = num_rows * num_kv_heads
     if _is_sm120():
         BLOCK_N, target_splits, num_warps = _select_sm120_config(
@@ -993,6 +1009,7 @@ def _qsa_sparse_paged_splitk(
         NUM_TILES=num_tiles,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
+        COALESCED_K=partial_warps >= 4,
         num_warps=partial_warps,
         num_stages=2,
         launch_pdl=use_pdl,
@@ -1157,6 +1174,7 @@ def warmup_qsa_sparse_paged_attention(
             NUM_TILES=num_tiles,
             BLOCK_M=block_m,
             BLOCK_N=block_n,
+            COALESCED_K=warps >= 4,
             num_warps=warps,
             num_stages=2,
             launch_pdl=use_pdl,
