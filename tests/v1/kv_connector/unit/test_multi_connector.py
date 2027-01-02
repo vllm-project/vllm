@@ -288,6 +288,93 @@ def test_register_finished_partial_tail_notifies_every_connector():
     )
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("partial_tail_flags", "request_finished_flags", "expected_extra"),
+    [
+        # Child 0 delays via partial tail, child 1 delays via request_finished.
+        ((True, False), (False, True), 1),
+        # Both children delay via partial tail only.
+        ((True, True), (False, False), 1),
+        # Same child delays via both hooks: must count once, not twice.
+        ((True, False), (True, False), None),
+        # Child 0 delays via both hooks, child 1 delays via partial tail.
+        ((True, True), (True, False), 1),
+    ],
+)
+@pytest.mark.parametrize("use_hma", [False, True])
+def test_partial_tail_async_saves_tracked_in_extra_async_saves(
+    mc: MultiConnector,
+    partial_tail_flags: tuple[bool, bool],
+    request_finished_flags: tuple[bool, bool],
+    expected_extra: int | None,
+    use_hma: bool,
+):
+    if use_hma:
+        first = MagicMock(spec_set=MockHMAConnector)
+        second = MagicMock(spec_set=MockHMAConnector)
+        mc._connectors = [first, second]
+        mc._all_support_hma = True
+        first.request_finished_all_groups.return_value = (
+            request_finished_flags[0],
+            None,
+        )
+        second.request_finished_all_groups.return_value = (
+            request_finished_flags[1],
+            None,
+        )
+    else:
+        first, second = cast(list[MagicMock], mc._connectors)
+        mc._all_support_hma = False
+        first.request_finished.return_value = (request_finished_flags[0], None)
+        second.request_finished.return_value = (request_finished_flags[1], None)
+
+    first.register_finished_partial_tail.return_value = partial_tail_flags[0]
+    second.register_finished_partial_tail.return_value = partial_tail_flags[1]
+    first.build_connector_meta.return_value = KVConnectorMetadata()
+    second.build_connector_meta.return_value = KVConnectorMetadata()
+
+    request = MagicMock(request_id="req-pt")
+    block_ids = ([1], [2]) if use_hma else ([1],)
+    offloads = [(0, 1, 12)]
+
+    partial_delay = mc.register_finished_partial_tail(request, block_ids, offloads)
+    assert partial_delay is any(partial_tail_flags)
+
+    if use_hma:
+        delay_free, _ = mc.request_finished_all_groups(request, block_ids)
+    else:
+        delay_free, _ = mc.request_finished(request, block_ids[0])
+    assert (delay_free or partial_delay) is True
+
+    meta = mc.build_connector_meta(MagicMock())
+    if expected_extra is None:
+        assert meta.extra_async_saves is None
+    else:
+        assert meta.extra_async_saves == {"req-pt": expected_extra}
+
+    # Verify worker-side drain releases the request exactly once after all
+    # participating child connectors finish saving.
+    mc.bind_connector_metadata(meta)
+    first.get_transfer_results.return_value = KVConnectorTransferResults(
+        finished_sending={"req-pt"}
+    )
+    second.get_transfer_results.return_value = KVConnectorTransferResults()
+    poll1 = mc.get_transfer_results(set())
+
+    if expected_extra is None:
+        assert poll1.finished_sending == {"req-pt"}
+    else:
+        assert poll1.finished_sending == set()
+        first.get_transfer_results.return_value = KVConnectorTransferResults()
+        second.get_transfer_results.return_value = KVConnectorTransferResults(
+            finished_sending={"req-pt"}
+        )
+        poll2 = mc.get_transfer_results(set())
+        assert poll2.finished_sending == {"req-pt"}
+        assert "req-pt" not in mc._extra_async_saves
+
+
 @pytest.fixture
 def mc() -> MultiConnector:
     """MultiConnector using two mocked connectors."""
