@@ -42,6 +42,11 @@ class ExtractHiddenStatesConfig(PreTrainedConfig):
                 # config under its original key for get_hf_text_config().
                 combined[_find_text_config_key(model, text_config)] = text_config
 
+        layer_ids = combined.get("eagle_aux_hidden_state_layer_ids")
+        if isinstance(layer_ids, (list, tuple)):
+            # Match EagleModelMixin so cache slots and captured layers agree.
+            combined["eagle_aux_hidden_state_layer_ids"] = sorted(set(layer_ids))
+
         super().__init__(**combined)
 
     @classmethod
