@@ -127,3 +127,20 @@ Every route checks its amd-kernels entry's blocker and runs the stock path
 # Ergo with every route except the sharded draft Markov chain
 --kernel-config '{"amd_kernels": {"disabled_routes": ["ergo_draft_markov_sharded"]}}'
 ```
+
+## Fused EP MXFP8 MoE (DP8 x EP8)
+
+When the AITER MXFP8 experts serve a bf16 model's MoE with hidden size 6144,
+intermediate size 2048, 256 experts, top-8 and SiLU without a SwiGLU clamp
+(e.g. GLM-5.3 with `--quantization-config '{"moe": "mxfp8"}'`) under
+`--data-parallel-size 8 --enable-expert-parallel` on one node, dispatch, experts
+and combine run in one launch per rank (`moe.mxfp8_expert_parallel`) in steps
+whose tokens per DP rank `moe.mxfp8_expert_parallel_blocker` accepts. It reads
+the AITER experts' weights in place.
+Every rank logs `fused EP MoE active`, or why it keeps the AITER experts.
+The route is `fused_ep_mxfp8` (`amd_kernels routes (mxfp8_moe)` at startup);
+`--kernel-config '{"amd_kernels": {"disabled_routes": ["fused_ep_mxfp8"]}}'`
+turns it off.
+
+`moe.mxfp8_expert_parallel` needs an amd-kernels revision with
+Inferact/amd-kernels#108; without it every rank keeps the AITER experts.
