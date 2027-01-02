@@ -476,6 +476,70 @@ def validate_transfer_block_ids(
             raise ValueError(f"{side} block id {invalid} is outside [0, {num_blocks})")
 
 
+BlockTransferOffsets = tuple[np.ndarray, np.ndarray, np.ndarray]
+
+
+def plan_block_transfer_offsets(
+    layer_name: str,
+    geometry: LayerTransferGeometry,
+    element_size: int,
+    local_block_ids: list[int],
+    remote_block_ids: list[int],
+    remote_num_blocks: int,
+    remote_block_stride_bytes: int | None = None,
+) -> BlockTransferOffsets:
+    """Merged (local, remote, size) byte offsets of whole-block copies,
+    relative to the layer's region, so layers of one geometry can share them.
+    `remote_block_stride_bytes` is the peer's block stride, when it differs
+    from this worker's (a pipeline stage under a block-outer layout)."""
+    validate_transfer_block_ids(
+        local_block_ids, remote_block_ids, geometry.num_blocks, remote_num_blocks
+    )
+    local_stride = element_size * geometry.block_stride
+    remote_stride = remote_block_stride_bytes or local_stride
+    if geometry.transfers_per_block == 2 and remote_stride != local_stride:
+        raise ValueError(
+            f"MoRIIO cannot copy layer {layer_name}: its K and V regions are "
+            "split and the peer's block stride differs from this worker's"
+        )
+    local = np.asarray(local_block_ids, dtype=np.int64) * local_stride
+    remote = (
+        np.asarray(remote_block_ids[: len(local_block_ids)], dtype=np.int64)
+        * remote_stride
+    )
+    if geometry.transfers_per_block == 2:
+        assert geometry.local_kv_stride is not None
+        assert geometry.remote_kv_stride is not None
+        local = np.stack(
+            (local, local + element_size * geometry.local_kv_stride), axis=1
+        ).ravel()
+        remote = np.stack(
+            (remote, remote + element_size * geometry.remote_kv_stride), axis=1
+        ).ravel()
+    sizes = np.full(len(local), geometry.block_len, dtype=np.int64)
+    return _merge_contiguous_offset_arrays(local, remote, sizes)
+
+
+def _merge_contiguous_offset_arrays(
+    local: np.ndarray, remote: np.ndarray, sizes: np.ndarray
+) -> BlockTransferOffsets:
+    if len(local) == 0:
+        return local, remote, sizes
+    order = np.argsort(local, kind="stable")
+    local, remote, sizes = local[order], remote[order], sizes[order]
+    breaks = (
+        np.flatnonzero((np.diff(local) != sizes[:-1]) | (np.diff(remote) != sizes[:-1]))
+        + 1
+    )
+    starts = np.concatenate(([0], breaks))
+    ends = np.append(breaks, len(local))
+    return (
+        local[starts],
+        remote[starts],
+        local[ends - 1] + sizes[ends - 1] - local[starts],
+    )
+
+
 def compute_block_transfer_offsets(
     layer_name: str,
     kv_cache: torch.Tensor,
@@ -483,9 +547,6 @@ def compute_block_transfer_offsets(
     local_block_ids: list[int],
     remote_block_ids: list[int],
     remote_num_blocks: int,
-    merge_fn: Callable[
-        [list[int], list[int], list[int]], tuple[list[int], list[int], list[int]]
-    ] = merge_contiguous_offsets,
     remote_block_stride_bytes: int | None = None,
 ) -> tuple[list[int], list[int], list[int]]:
     """`remote_block_stride_bytes` is the peer's block stride, when it differs
@@ -493,41 +554,16 @@ def compute_block_transfer_offsets(
     geometry = get_layer_transfer_geometry(
         layer_name, kv_cache, layer_to_spec, remote_num_blocks
     )
-    validate_transfer_block_ids(
-        local_block_ids, remote_block_ids, geometry.num_blocks, remote_num_blocks
+    local, remote, sizes = plan_block_transfer_offsets(
+        layer_name,
+        geometry,
+        kv_cache.element_size(),
+        local_block_ids,
+        remote_block_ids,
+        remote_num_blocks,
+        remote_block_stride_bytes,
     )
-    element_size = kv_cache.element_size()
-    local_stride = geometry.block_stride * element_size
-    remote_stride = remote_block_stride_bytes or local_stride
-    transfer_size_byte = geometry.block_len
-    per_block = geometry.transfers_per_block
-    if per_block == 2 and remote_stride != local_stride:
-        raise ValueError(
-            f"MoRIIO cannot copy layer {layer_name}: its K and V regions are "
-            "split and the peer's block stride differs from this worker's"
-        )
-    total = len(local_block_ids) * per_block
-    offset_local = [0] * total
-    offset_remote = [0] * total
-    sizes = [transfer_size_byte] * total
-
-    w = 0
-    for lb, rb in zip(local_block_ids, remote_block_ids):
-        offset_local[w] = lb * local_stride
-        offset_remote[w] = rb * remote_stride
-        w += 1
-        if per_block == 2:
-            assert geometry.local_kv_stride is not None
-            assert geometry.remote_kv_stride is not None
-            offset_local[w] = element_size * (
-                geometry.local_kv_stride + lb * geometry.block_stride
-            )
-            offset_remote[w] = element_size * (
-                geometry.remote_kv_stride + rb * geometry.block_stride
-            )
-            w += 1
-
-    return merge_fn(offset_local, offset_remote, sizes)
+    return local.tolist(), remote.tolist(), sizes.tolist()
 
 
 @cache
