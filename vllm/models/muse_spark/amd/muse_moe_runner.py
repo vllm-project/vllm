@@ -5,7 +5,7 @@
 import time
 from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, fields
 
 import torch
 import torch.distributed as dist
@@ -695,11 +695,6 @@ class MuseSparkAiterW4A4Experts(MuseSparkAiterMxfp4Experts):
         quant_config: FusedMoEQuantConfig,
     ) -> None:
         super().__init__(moe_config, quant_config)
-        # The kernel clamps gate/up at 7.0 when no limit is set; MuseSpark1x
-        # experts are unclamped SiLU, and a limit <= 0 disables the clamp.
-        if quant_config.gemm1_clamp_limit is None:
-            quant_config = replace(quant_config, gemm1_clamp_limit=0.0)
-        self._kernel_quant_config = quant_config
         # Set by process_weights_after_loading once the weights are shuffled.
         self.preshuffle_weights = False
 
@@ -787,7 +782,7 @@ class MuseSparkAiterW4A4Experts(MuseSparkAiterMxfp4Experts):
             topk=1,
             renormalize=True,
             activation=activation,
-            quant_config=self._kernel_quant_config,
+            quant_config=self.quant_config,
             apply_router_weight_on_input=False,
             global_num_experts=global_num_experts,
             preshuffle_weights=self.preshuffle_weights,

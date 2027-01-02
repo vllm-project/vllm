@@ -278,14 +278,17 @@ def _aiter_w4a4_gemms(
 
     gammas = routing_data.gate_scal if routing_data else None
 
-    clamp = quant_config.gemm1_clamp_limit
-    swiglu_limit = 7.0 if clamp is None else (None if clamp <= 0 else clamp)
     # Every supported activation runs the swiglu fused into the GEMM1
     # epilogue, which reads gate/up interleaved along N (see the oracle's
     # weight prep). SILU is the same epilogue with alpha 1 and no residual:
     # plain silu(gate) * up, whatever gemm1_alpha / gemm1_beta say.
     assert AiterW4A4ExpertsMonolithic._supports_activation(activation), activation
     is_silu = activation == MoEActivation.SILU
+    clamp = quant_config.gemm1_clamp_limit
+    if clamp is None:
+        # 7.0 is the SwigluOAI clamp; a SILU model without a limit has none.
+        clamp = 0.0 if is_silu else 7.0
+    swiglu_limit = clamp if clamp > 0 else None
     assert is_silu or quant_config.gemm1_beta in (None, 1.0), (
         "aiter's fused swiglu hardcodes the residual to (up + 1); "
         f"gemm1_beta={quant_config.gemm1_beta} cannot be expressed"
