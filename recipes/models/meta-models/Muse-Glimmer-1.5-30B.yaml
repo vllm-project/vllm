@@ -158,6 +158,15 @@ strategy_overrides:
 
 # RTX 4090 presets, deltas on the rtx_4090 command above.
 presets:
+  rtx_4090_sliding_window:
+    label: "Triton sliding-window attention"
+    hardware: rtx_4090
+    variants: [nvfp4]
+    workload: "Text generation"
+    description: "Uses Triton for the 39 sliding-window layers and keeps FlashAttention 2 for the 13 global layers. On one RTX 4090, single-request decode rose from 50 to 56 tokens/s at 4K input and from 48 to 54 tokens/s at 65K input. The first request can take longer while Triton compiles."
+    select:
+      features: { spec_decoding: false }
+    args: ["--attention-config", '{"backend_per_kind":{"sliding_window":"TRITON_ATTN"}}']
   rtx_4090_images:
     label: "Image input"
     hardware: rtx_4090
