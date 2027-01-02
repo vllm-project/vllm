@@ -1296,30 +1296,25 @@ class CompressedTensorsKVCacheMethod(BaseKVCacheMethod):
 
         n_scales = int(layer.num_kv_heads) if strategy == "attn_head" else 1
 
-        layer.k_scale = torch.nn.Parameter(
-            torch.ones(n_scales, requires_grad=False, dtype=torch.float32)
-        )
-        layer.v_scale = torch.nn.Parameter(
-            torch.ones(n_scales, requires_grad=False, dtype=torch.float32)
-        )
+        def placeholder(value: float, dtype: torch.dtype | None = None):
+            param = torch.nn.Parameter(torch.full((n_scales,), value, dtype=dtype))
+            if strategy is None:
+                # Direct reload may need to rebuild omitted, discarded parameters.
+                param.reload_default = value
+            return param
+
+        layer.k_scale = placeholder(1.0, torch.float32)
+        layer.v_scale = placeholder(1.0, torch.float32)
         # -1.0 marks a q_scale the checkpoint does not provide.
-        layer.q_scale = torch.nn.Parameter(
-            torch.full((n_scales,), -1.0, requires_grad=False, dtype=torch.float32)
-        )
+        layer.q_scale = placeholder(-1.0, torch.float32)
 
         # Zero points are not used in vLLM as currently only symmetric quantization is
         # supported. We need to create them here to enable loading of llm-compressor
         # checkpoints which contain them irrespective of the symmetric/asymmetric
         # scheme used during quantization.
-        layer.k_zero_point = torch.nn.Parameter(
-            torch.zeros(n_scales, requires_grad=False)
-        )
-        layer.v_zero_point = torch.nn.Parameter(
-            torch.zeros(n_scales, requires_grad=False)
-        )
-        layer.q_zero_point = torch.nn.Parameter(
-            torch.zeros(n_scales, requires_grad=False)
-        )
+        layer.k_zero_point = placeholder(0.0)
+        layer.v_zero_point = placeholder(0.0)
+        layer.q_zero_point = placeholder(0.0)
 
         # TP-aware loading for attn_head strategy follows attention head partitioning:
         # - q_scale is partitioned over query heads.

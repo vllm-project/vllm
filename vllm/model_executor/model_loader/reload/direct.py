@@ -224,6 +224,18 @@ def _check_update_complete(
             f"cold start loaded (e.g. {missing[:8]}); every update must resend "
             "them, start a new full update"
         )
+    if not allow_partial:
+        # A full reload after level 2 sleep cannot reuse the contents of
+        # discarded placeholders. Respect supplied aliases and retained values.
+        for name, param in params.items():
+            default = getattr(param, "reload_default", None)
+            if (
+                default is not None
+                and param not in covered
+                and _owned(model, param)
+                and not any(fnmatchcase(name, pattern) for pattern in preserved)
+            ):
+                param.fill_(default)
     return {id(p) for p in covered if isinstance(p, torch.Tensor)}, left_out
 
 
