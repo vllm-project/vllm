@@ -2060,10 +2060,16 @@ class MoRIIOConnectorScheduler:
         )
 
         for req_id, (req, block_ids) in self._reqs_need_save.items():
+            if req_id not in scheduler_output.num_scheduled_tokens:
+                # Only another connector's load started. The request is admitted
+                # again to compute the rest of its prompt.
+                continue
             kv_params = self._req_kv_params.get(req_id, req.kv_transfer_params or {})
             if not self._is_final_prefill_chunk(req, scheduler_output):
                 self._reqs_need_pending_save[req_id] = (req, block_ids)
                 continue
+            # Left by an earlier admission of the same request.
+            self._reqs_need_pending_save.pop(req_id, None)
             save_block_ids = self._get_write_blocks(req, block_ids, scheduler_output)
             meta.add_new_req(
                 request_id=req_id,
@@ -2320,6 +2326,12 @@ class MoRIIOConnectorScheduler:
             # Even an unallocated request keeps its mapping until the worker
             # ACK: only the worker can close the submission gate safely.
             return True, None
+
+        if self.is_producer and self.mode == MoRIIOMode.WRITE:
+            # A finished request plans no further WRITE.
+            self._reqs_need_save.pop(request_id, None)
+            self._reqs_need_pending_save.pop(request_id, None)
+            self._req_kv_params.pop(request_id, None)
 
         if params.get("do_remote_prefill"):
             # If do_remote_prefill is still True when the request is finished,

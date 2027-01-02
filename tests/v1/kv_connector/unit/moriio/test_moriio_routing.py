@@ -14,6 +14,9 @@ stand-in rather than constructing a full scheduler.
 
 from types import SimpleNamespace
 
+from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
+    MoRIIOMode,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_connector import (
     MoRIIOConnectorScheduler,
 )
@@ -37,6 +40,7 @@ def _producer(global_dp_rank: int, dp_size: int, dp_size_local: int):
         host_ip="10.0.0.1",
         handshake_port=6300,
         side_notify_port=7300,
+        mode=MoRIIOMode.READ,
         vllm_config=SimpleNamespace(
             parallel_config=SimpleNamespace(
                 data_parallel_size=dp_size,
