@@ -75,6 +75,12 @@ class GPUTrace2Graph:
         df["Elapsed Time (ns)"] = elapsed
         return df
 
+    def get_trace_elapsed_sec(self, trace_file):
+        """Returns the seconds from the first GPU activity to the last."""
+        df = self.pd.read_csv(trace_file, usecols=["Start (ns)", "Duration (ns)"])
+        ends = df["Start (ns)"] + df["Duration (ns)"]
+        return (ends.max() - df["Start (ns)"].min()) / 1e9
+
     # functions for generating html files
     def make_html(self, df, output_dir, title):
         """Make html graph from df."""
@@ -174,7 +180,7 @@ class GPUTrace2Graph:
 
     def gen_sum_file(self, file, nsys_cmd):
         """Generates sum file from nsys trace with times per kernel and
-        returns the name of the sum file
+        returns the names of the trace file and the sum file
         """
         import subprocess
 
@@ -215,7 +221,7 @@ class GPUTrace2Graph:
             self.gen_nonoverlapped_sum_from_gputrace(nsys_stats_file, sum_file)
         self.is_valid_file(sum_file)
         logger.info("Finished generating %s", sum_file)
-        return sum_file
+        return nsys_stats_file, sum_file
 
     def gen_graph(self, in_file, out_dir, title, nsys_cmd, engine_model):
         """Generates graph and csv file from in_file into out_dir."""
@@ -226,7 +232,7 @@ class GPUTrace2Graph:
             file_name = os.path.basename(file)
             if not file_dir:
                 file_dir = "."
-            sum_file = self.gen_sum_file(file, nsys_cmd)
+            trace_file, sum_file = self.gen_sum_file(file, nsys_cmd)
             # read kernel summary file
             df = self.pd.read_csv(sum_file)
             # annotate kernel to their categories
@@ -238,7 +244,10 @@ class GPUTrace2Graph:
             self.anno_gpu_kernname(df, engine_model[engine][model])
             # patch in non-gpu time
             gpu_sec = round(df["Elapsed Time (sec)"].sum(), 1)
-            total_sec = round(float(total_sec), 1)
+            total_sec = float(total_sec)
+            if total_sec == 0:
+                total_sec = self.get_trace_elapsed_sec(trace_file)
+            total_sec = round(total_sec, 1)
             if total_sec < gpu_sec:
                 logger.warning(
                     "Elapsed sec %.2f < GPU sec %.2f resetting Elapsed sec ",
