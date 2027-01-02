@@ -8,7 +8,9 @@ above (`two_shot`): a rank pushes each column only to the column's owner
 (rank col / (H / TP)), which sums the ranks' partials in rank order and pushes
 the bf16 sum to every other rank's slot [owner] (free there: the owner pushes
 its partial of its own columns only to itself); 2 / 8 of the one-shot's
-bytes a link, one hop more. Every rank reads the same bits either way."""
+bytes a link, one hop more. Every rank reads the same bits either way. With
+`row_owners` a partial goes to its row's owner instead, which finishes the row
+(`stages.row_owners`)."""
 
 import flydsl.expr as fx
 from flydsl.expr import range_constexpr
@@ -52,7 +54,9 @@ def push(c, region, t, col, vs, src=None):
     at = _word(c["rank"] if src is None else src, c["S"], t, col)
     w = sent_word(bf16_pair(vs[0], vs[1]))
     if fx.const_expr(two_shot(c["S"])):
-        put_sent(_peer_at(c["peer"][region], col // own_cols, tp), at, w)
+        # to the rank that sums it: the column's owner, or the row's
+        dest = t % tp if fx.const_expr(c["row_owners"]) else col // own_cols
+        put_sent(_peer_at(c["peer"][region], dest, tp), at, w)
     else:
         for p in range_constexpr(tp):
             put_sent(c["peer"][region][p], at, w)

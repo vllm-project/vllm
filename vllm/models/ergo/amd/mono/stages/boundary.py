@@ -23,7 +23,7 @@ from flydsl.expr import math as fmath
 from flydsl.expr.typing import T
 
 from vllm.models.ergo.amd.mono import layout as L
-from vllm.models.ergo.amd.mono.base import WAVES, row_sum
+from vllm.models.ergo.amd.mono.base import BLOCKS, THREADS, WAVES, row_sum
 from vllm.models.ergo.amd.mono.common import copies as CP
 from vllm.models.ergo.amd.mono.ops import (
     CM_DEV,
@@ -157,6 +157,45 @@ def o_issue(c):
     else:
         core = []
     return core, [o_loads(c, c["bid"] + 256 * j) for j in range(2)]
+
+
+# the CTAs that touch the next layer's wo: the highest ones, which poll nothing
+# between their combine and the end of the launch
+WO_TOUCH_CTAS = 32
+LINE = 128  # an L2 line: one dword a line fills it
+
+
+@traced
+def touch_next_wo(c):
+    """Load one dword of every L2 line of the next layer's wo slices that the
+    CTAs on this CTA's XCD (`bid % 8` under round-robin dispatch) stream first
+    in the next launch, so `o_issue` there reads them from L2. The XCD's
+    `WO_TOUCH_CTAS / 8` touchers share its 32 slices; slice cc is wo rows
+    16 (cc + 256 j) .., one contiguous span in the row-major and packed
+    layouts alike."""
+    bid, tid = c["bid"], c["tid"]
+    per_xcd = WO_TOUCH_CTAS // 8
+    each = BLOCKS // 8 // per_xcd
+    k = (bid - (BLOCKS - WO_TOUCH_CTAS)) // 8
+    row_bytes = c["core"] * 2
+    lines = 16 * row_bytes // LINE
+    acc = fx.Int32(0)
+    for i in range_constexpr(each):
+        cc = bid % 8 + 8 * (each * k + i)
+        for j in range_constexpr(2):
+            for q in range_constexpr(-(-lines // THREADS)):
+                at = (
+                    16 * (cc + 256 * j) * row_bytes
+                    + fx.min(tid + THREADS * q, lines - 1) * LINE
+                )
+                acc = acc + ld(c["args"]["w_o_next"], at // 4)
+    # keep the loads: a store that depends on them (to this CTA's sink word)
+    if acc == fx.Int32(0x5EED5EED):
+        ptr = fx.inttoptr(
+            fx.Pointer[fx.Int32, fx.AddressSpace.Global, 4].ir_type,
+            c["wsink"] + fx.Int64(bid) * fx.Int64(8),
+        )
+        fx.generic_store(ptr, acc)
 
 
 @traced
@@ -330,6 +369,72 @@ def _reduce_passes(c, regions, col):
 
 
 # ---------------------------------------------------------------- after attention
+def attn_weights(a, col):
+    """The attention boundary's per-column weights at columns col, col + 1:
+    post_attn_w, attn_bc, attn_rc."""
+    return [_f2(a[n], col) for n in ("post_attn_w", "attn_bc", "attn_rc")]
+
+
+def attn_terms(w, b, x):
+    """A lane's terms of the attention boundary's row sums
+    (`stage_attn_boundary`) from the bf16 branch sum and the residual."""
+    (pw0, pw1), (bc0, bc1), (rc0, rc1) = w
+    (b0, b1), (x0, x1) = b, x
+    p0, p1 = bc0 * pw0, bc1 * pw1
+    q0, q1 = rc0 * x0, rc1 * x1
+    return [b0 * b0 + b1 * b1, p0 * p0 * b0 * b0 + p1 * p1 * b1 * b1,
+            p0 * b0 * q0 + p1 * b1 * q1, q0 * q0 + q1 * q1]  # fmt: skip
+
+
+def attn_scales(c, t):
+    """Row t's norm scales from its row sums: the branch's and the mix's."""
+    r1 = _rsq(c, _stat(c, t, 0))
+    r2 = _rsq(
+        c,
+        r1 * r1 * _stat(c, t, 1)
+        + fx.Float32(2.0) * r1 * _stat(c, t, 2)
+        + _stat(c, t, 3),
+    )
+    return r1, r2
+
+
+def attn_mix(w, b, x, r1):
+    """The residual after attention, z."""
+    pw, bc, rc = w
+    return [bc[d] * (b[d] * r1 * pw[d]) + rc[d] * x[d] for d in range(2)]
+
+
+@traced
+def store_x(c, j, t, live, col, y0, y1):
+    """X of (row t, columns col, col + 1 of task j) -> XBUF, XQ, XQS."""
+    lane = c["lane"]
+    # the MXFP8 block of 32 columns: 16 lanes
+    amax = fx.max(fx.Float32(fmath.absf(y0)), fx.Float32(fmath.absf(y1)))
+    for off in range_constexpr(4):
+        amax = xred(amax, 1 << off, fx.max)
+    code = e8m0(amax)
+    h = fp8x2(y0, y1, code)
+    word = h | (xshfl(h, 1) << 16)
+    # the task's four block codes (lanes 0, 16, 32, 48) in one word, lane 0
+    c16 = xshfl(code, 16)
+    codes = code | (c16 << 8) | (xshfl(code, 32) << 16) | (xshfl(c16, 32) << 24)
+    if live:
+        bo.buffer_store(
+            _pair(y0, y1),
+            rsrc(c["xbuf"]),
+            (t * H + col) // 2,
+            cache_modifier=CM_DEV,
+        )
+        if lane % 2 == 0:
+            bo.buffer_store(
+                word, rsrc(c["xq"]), (t * H + col) // 4, cache_modifier=CM_DEV
+            )
+        if lane == 0:
+            bo.buffer_store(
+                codes, rsrc(c["xqs"]), t * (H // 128) + j, cache_modifier=CM_DEV
+            )
+
+
 @traced
 def stage_attn_boundary(c, j):
     """Columns 128 j .. (module docstring): AR1 -> branch b; one hand-off of
@@ -340,22 +445,17 @@ def stage_attn_boundary(c, j):
     a = c["args"]
     np_ = token_passes(s)
     col = j * COLS + 2 * lane
-    pw0, pw1 = _f2(a["post_attn_w"], col)
-    bc0, bc1 = _f2(a["attn_bc"], col)
-    rc0, rc1 = _f2(a["attn_rc"], col)
-    p0, p1 = bc0 * pw0, bc1 * pw1
+    w = attn_weights(a, col)
     br = []
     got = _reduce_passes(c, ("ar1",), col)
     for p in range_constexpr(np_):
         tt = tid // 64 + WAVES * p
         t = fx.min(tt, s - 1)
-        x0, x1 = _f2(a["residual"], t * H + col)
+        x = _f2(a["residual"], t * H + col)
         lo, hi = got[p][0]
-        b0, b1 = bf16_round(lo), bf16_round(hi)
-        q0, q1 = rc0 * x0, rc1 * x1
-        br.append((b0, b1, x0, x1))
-        sums = [b0 * b0 + b1 * b1, p0 * p0 * b0 * b0 + p1 * p1 * b1 * b1,
-                p0 * b0 * q0 + p1 * b1 * q1, q0 * q0 + q1 * q1]  # fmt: skip
+        b = bf16_round(lo), bf16_round(hi)
+        br.append((b, x))
+        sums = attn_terms(w, b, x)
         if const_expr(folds(c)):
             _stage_stats(c, t, tt < s, sums)
         else:
@@ -367,47 +467,17 @@ def stage_attn_boundary(c, j):
     for p in range_constexpr(np_):
         tt = tid // 64 + WAVES * p
         t = fx.min(tt, s - 1)
-        r1 = _rsq(c, _stat(c, t, 0))
-        r2 = _rsq(
-            c,
-            r1 * r1 * _stat(c, t, 1)
-            + fx.Float32(2.0) * r1 * _stat(c, t, 2)
-            + _stat(c, t, 3),
-        )
-        b0, b1, x0, x1 = br[p]
-        z0 = bc0 * (b0 * r1 * pw0) + rc0 * x0
-        z1 = bc1 * (b1 * r1 * pw1) + rc1 * x1
+        r1, r2 = attn_scales(c, t)
+        b, x = br[p]
+        z0, z1 = attn_mix(w, b, x, r1)
         y0, y1 = bf16_round(z0 * r2 * fw0), bf16_round(z1 * r2 * fw1)
-        # the MXFP8 block of 32 columns: 16 lanes
-        amax = fx.max(fx.Float32(fmath.absf(y0)), fx.Float32(fmath.absf(y1)))
-        for off in range_constexpr(4):
-            amax = xred(amax, 1 << off, fx.max)
-        code = e8m0(amax)
-        h = fp8x2(y0, y1, code)
-        word = h | (xshfl(h, 1) << 16)
-        # the task's four block codes (lanes 0, 16, 32, 48) in one word, lane 0
-        c16 = xshfl(code, 16)
-        codes = code | (c16 << 8) | (xshfl(code, 32) << 16) | (xshfl(c16, 32) << 24)
         if tt < s:
             bo.buffer_store(
                 fx.Vector.from_elements([z0, z1], fx.Float32),
                 rsrc(c["res1"]),
                 t * H + col,
             )
-            bo.buffer_store(
-                _pair(y0, y1),
-                rsrc(c["xbuf"]),
-                (t * H + col) // 2,
-                cache_modifier=CM_DEV,
-            )
-            if lane % 2 == 0:
-                bo.buffer_store(
-                    word, rsrc(c["xq"]), (t * H + col) // 4, cache_modifier=CM_DEV
-                )
-            if lane == 0:
-                bo.buffer_store(
-                    codes, rsrc(c["xqs"]), t * (H // 128) + j, cache_modifier=CM_DEV
-                )
+        store_x(c, j, t, tt < s, col, y0, y1)
     CP.publish(c, "xqf", j)
 
 
@@ -420,6 +490,59 @@ def wait_x(c):
 
 
 # ---------------------------------------------------------------- after the FFN
+def ffn_weights(a, col):
+    """The FFN boundary's per-column weights at columns col, col + 1:
+    shared_scale, post_ffn_w, ffn_bc, ffn_rc."""
+    return [_f2(a[n], col) for n in ("shared_scale", "post_ffn_w", "ffn_bc", "ffn_rc")]
+
+
+def ffn_terms(w, sh, g, x):
+    """A lane's terms of the FFN boundary's row sums (`stage_ffn_boundary`)
+    from the bf16 shared and routed sums and RES1."""
+    (ss0, ss1), (pw0, pw1), (bc0, bc1), (rc0, rc1) = w
+    (s0, s1), (g0, g1), (x0, x1) = sh, g, x
+    p0, p1 = bc0 * pw0, bc1 * pw1
+    n0, n1 = s0 * ss0, s1 * ss1
+    q0, q1 = rc0 * x0, rc1 * x1
+    pp0, pp1 = p0 * p0, p1 * p1
+    return [s0 * s0 + s1 * s1, g0 * g0 + g1 * g1, g0 * n0 + g1 * n1,
+            n0 * n0 + n1 * n1, pp0 * g0 * g0 + pp1 * g1 * g1,
+            pp0 * g0 * n0 + pp1 * g1 * n1, pp0 * n0 * n0 + pp1 * n1 * n1,
+            p0 * q0 * g0 + p1 * q1 * g1, p0 * q0 * n0 + p1 * q1 * n1,
+            q0 * q0 + q1 * q1]  # fmt: skip
+
+
+def ffn_scales(c, t):
+    """Row t's norm scales from its row sums: the shared expert's, the
+    branch's and the mix's."""
+    r3 = _rsq(c, _stat(c, t, 0))
+    r4 = _rsq(
+        c,
+        _stat(c, t, 1)
+        + fx.Float32(2.0) * r3 * _stat(c, t, 2)
+        + r3 * r3 * _stat(c, t, 3),
+    )
+    zz = (
+        r4
+        * r4
+        * (
+            _stat(c, t, 4)
+            + fx.Float32(2.0) * r3 * _stat(c, t, 5)
+            + r3 * r3 * _stat(c, t, 6)
+        )
+        + fx.Float32(2.0) * r4 * (_stat(c, t, 7) + r3 * _stat(c, t, 8))
+        + _stat(c, t, 9)
+    )
+    return r3, r4, _rsq(c, zz)
+
+
+def ffn_mix(w, sh, g, x, r3, r4):
+    """The residual after the FFN, z."""
+    ss, pw, bc, rc = w
+    b = [bf16_round(g[d] + bf16_round(sh[d] * r3 * ss[d])) for d in range(2)]
+    return [bc[d] * (b[d] * r4 * pw[d]) + rc[d] * x[d] for d in range(2)]
+
+
 @traced
 def stage_ffn_boundary(c, j):
     """Columns 128 j .. (module docstring): AR2 -> shared S, AR3 -> routed R;
@@ -433,28 +556,16 @@ def stage_ffn_boundary(c, j):
     a = c["args"]
     np_ = token_passes(s)
     col = j * COLS + 2 * lane
-    ss0, ss1 = _f2(a["shared_scale"], col)
-    pw0, pw1 = _f2(a["post_ffn_w"], col)
-    bc0, bc1 = _f2(a["ffn_bc"], col)
-    rc0, rc1 = _f2(a["ffn_rc"], col)
-    p0, p1 = bc0 * pw0, bc1 * pw1
+    w = ffn_weights(a, col)
     vals = []
     got = _reduce_passes(c, ("ar2", "ar3"), col)
     for p in range_constexpr(np_):
         tt = tid // 64 + WAVES * p
         t = fx.min(tt, s - 1)
-        x0, x1 = _f2(c["res1"], t * H + col)
-        (s0, s1), (g0, g1) = got[p]
-        s0, s1, g0, g1 = bf16_round(s0), bf16_round(s1), bf16_round(g0), bf16_round(g1)
-        n0, n1 = s0 * ss0, s1 * ss1
-        q0, q1 = rc0 * x0, rc1 * x1
-        vals.append((s0, s1, g0, g1, x0, x1))
-        pp0, pp1 = p0 * p0, p1 * p1
-        sums = [s0 * s0 + s1 * s1, g0 * g0 + g1 * g1, g0 * n0 + g1 * n1,
-                n0 * n0 + n1 * n1, pp0 * g0 * g0 + pp1 * g1 * g1,
-                pp0 * g0 * n0 + pp1 * g1 * n1, pp0 * n0 * n0 + pp1 * n1 * n1,
-                p0 * q0 * g0 + p1 * q1 * g1, p0 * q0 * n0 + p1 * q1 * n1,
-                q0 * q0 + q1 * q1]  # fmt: skip
+        x = _f2(c["res1"], t * H + col)
+        sh, g = [(bf16_round(lo), bf16_round(hi)) for lo, hi in got[p]]
+        vals.append((sh, g, x))
+        sums = ffn_terms(w, sh, g, x)
         if const_expr(folds(c)):
             _stage_stats(c, t, tt < s, sums)
         else:
@@ -466,30 +577,8 @@ def stage_ffn_boundary(c, j):
     for p in range_constexpr(np_):
         tt = tid // 64 + WAVES * p
         t = fx.min(tt, s - 1)
-        r3 = _rsq(c, _stat(c, t, 0))
-        r4 = _rsq(
-            c,
-            _stat(c, t, 1)
-            + fx.Float32(2.0) * r3 * _stat(c, t, 2)
-            + r3 * r3 * _stat(c, t, 3),
-        )
-        zz = (
-            r4
-            * r4
-            * (
-                _stat(c, t, 4)
-                + fx.Float32(2.0) * r3 * _stat(c, t, 5)
-                + r3 * r3 * _stat(c, t, 6)
-            )
-            + fx.Float32(2.0) * r4 * (_stat(c, t, 7) + r3 * _stat(c, t, 8))
-            + _stat(c, t, 9)
-        )
-        r5 = _rsq(c, zz)
-        s0, s1, g0, g1, x0, x1 = vals[p]
-        b0 = bf16_round(g0 + bf16_round(s0 * r3 * ss0))
-        b1 = bf16_round(g1 + bf16_round(s1 * r3 * ss1))
-        z0 = bc0 * (b0 * r4 * pw0) + rc0 * x0
-        z1 = bc1 * (b1 * r4 * pw1) + rc1 * x1
+        r3, r4, r5 = ffn_scales(c, t)
+        z0, z1 = ffn_mix(w, *vals[p], r3, r4)
         if tt < s:
             bo.buffer_store(
                 fx.Vector.from_elements([z0, z1], fx.Float32),

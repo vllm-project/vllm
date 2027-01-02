@@ -53,7 +53,9 @@ from .akr_spec import install_lm_head_method, model_state_cls, register_drafter
 from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
+from .ops.moe import relu2_row_skip_refusals
 from .ops.norm import AllReduceBoundary, residual_norm
+from .ring_policy import ring_refusals
 
 logger = init_logger(__name__)
 
@@ -243,6 +245,12 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
         )
         # `--monokernel`: built after loading (`mono.runtime.ErgoMonoModelState`)
         self.mono = None
+        # `KernelConfig.ring_expert_copies`: one pool for the monokernel and the
+        # moe_experts route, built after loading; its step counter
+        self.ring_copies = vllm_config.kernel_config.ring_expert_copies
+        self.use_mono = vllm_config.kernel_config.monokernel
+        self.ring = None
+        self.ring_step: torch.Tensor | None = None
         parallel_config = vllm_config.parallel_config
         self.num_ubatches = (
             parallel_config.num_ubatches if parallel_config.enable_dbo else 1
@@ -285,6 +293,46 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
             )
         if self.use_vocab_table:
             self._prepare_vocab_table()
+        if self.ring_copies and self.ring is None:
+            self._prepare_ring()
+
+    def _prepare_ring(self) -> None:
+        """The ring placement of every MoE layer's routed experts (host side
+        `mono.ring.RingPool`), when a path runs it: the monokernel, or the
+        moe_experts route with an amd_kernels that has it."""
+        from .mono.ring import RingPool
+
+        moes = {
+            i: layer.feed_forward
+            for i, layer in enumerate(self.layers)
+            if isinstance(layer.feed_forward, ErgoMoE)
+        }
+        if not self.use_mono and not any(
+            m.akr_experts is not None and m.akr_experts.ring_supported()
+            for m in moes.values()
+        ):
+            logger.warning(
+                "ring_expert_copies: no path here runs the ring placement (it "
+                "needs --monokernel or the amd_kernels moe_experts route with "
+                "ring support); the copies are not made"
+            )
+            return
+        tensors = {i: m.routed_expert_tensors() for i, m in moes.items()}
+        device = self.norm.weight.device
+        self.ring = RingPool(tensors, get_tp_group(), self.ring_copies, device)
+        self.ring_step = torch.zeros(1, dtype=torch.int32, device=device)
+        for i, m in moes.items():
+            m.expert_storage_moved()
+            m.attach_ring(self.ring, i)
+        routed = sum(
+            m.akr_experts is not None and m.akr_experts.ring is not None
+            for m in moes.values()
+        )
+        logger.info(
+            "Ergo ring placement: %d copies a block, %d MoE layers, %d of them "
+            "on the moe_experts route",
+            self.ring_copies, len(moes), routed,
+        )  # fmt: skip
 
     def _prepare_boundaries(self) -> None:
         layers = [m for m in self.layers if m.attn_boundary or m.ffn_boundary]
@@ -431,6 +479,12 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
     def validate_weight_reload(self) -> None:
         """Refuses a reload before any weight is written (`reload_weights`
         resets the layers before it calls `load_weights`)."""
+        if self.ring is not None:
+            # an update rewrites the own experts, not the next rank's copies
+            raise NotImplementedError(
+                "Ergo ring_expert_copies keeps copies of the previous rank's "
+                "experts; reloading or updating weights is not supported."
+            )
         if self.mono is not None:
             # built after the first load (`ErgoMonoModelState`)
             raise NotImplementedError(
@@ -448,6 +502,11 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         num_tokens = positions.shape[-1]
+        if self.ring is not None:
+            # a new step: the table half every path reads in it
+            assert self.ring_step is not None
+            self.ring_step.add_(1)
+            self.ring.set_phase(self.ring_step)
         if inputs_embeds is None and self.vocab_table is not None:
             from amd_kernels.embedding.vocab_embed_rmsnorm_f32_h8192 import (
                 vocab_embed_rmsnorm,
@@ -550,11 +609,15 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         config: ErgoConfig = vllm_config.model_config.hf_config
         self.config = config
         self.use_mono = vllm_config.kernel_config.monokernel
+        if reasons := relu2_row_skip_refusals(vllm_config):
+            raise ValueError("Ergo: " + "; ".join(reasons))
         if self.use_mono:
             from .mono.runtime import config_refusals
 
             if reasons := config_refusals(vllm_config):
                 raise ValueError("Ergo --monokernel: " + "; ".join(reasons))
+        if not self.use_mono and (reasons := ring_refusals(vllm_config)):
+            raise ValueError("Ergo: " + "; ".join(reasons))
         self.model = ErgoModel(vllm_config=vllm_config, prefix=f"{prefix}model")
         if self.use_mono:
             from .mono.runtime import expert_refusals

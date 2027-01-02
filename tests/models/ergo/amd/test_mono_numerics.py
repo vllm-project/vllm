@@ -50,6 +50,10 @@ def _layer_checks(mono, model, experts, inp, i, s, kv, tag):
     eps = layer.post_attention_norm.variance_epsilon
     out = M.launch(mono, i, s, inp["core"], inp["residual"], inp["positions"], kv)
     view = M.scratch_views(mono, s)
+    # with row owners a rank computes the residual of its own rows only: the
+    # checks take every row from its owner
+    view["res1"] = M.owned_rows(mono, s, view["res1"])
+    res_out = M.owned_rows(mono, s, out["res_out"])
     with set_forward_context(None, get_current_vllm_config()):
         # ---- the attention boundary. The launch sums the ranks' bf16 wo
         # partials in fp32 and rounds once; vLLM's all-reduce rounds each
@@ -97,7 +101,7 @@ def _layer_checks(mono, model, experts, inp, i, s, kv, tag):
         f"{tag}: {int((~sure).sum())} rows at a near top-8 tie (at most "
         f"{allowed}); the inputs' seed puts them there, pick another"
     )
-    got_res, got_out = out["res_out"][sure], out["out"][sure]
+    got_res, got_out = res_out[sure], out["out"][sure]
     assert M.cos(got_res, res_ref[sure]) > 0.99999, tag
     assert M.rel(got_res, res_ref[sure]) < 3e-3, tag
     assert M.cos(got_out, out_ref[sure]) > 0.99998, tag
@@ -139,9 +143,16 @@ def _layer_checks(mono, model, experts, inp, i, s, kv, tag):
     want = torch.zeros_like(cache)
     M.insert_kv(want, out["k"], out["v"], slots, mode == 2, ks, vs)
     assert torch.equal(cache.view(torch.uint8), want.view(torch.uint8)), tag
-    # q / k / v are each rank's own heads; the layer's outputs are replicated
-    for name in ("out", "res_out"):
-        assert M.same_on_every_rank(out[name]), (tag, name)
+    # q / k / v are each rank's own heads; the layer's outputs are replicated,
+    # with row owners the residual rounded to bf16 on every rank but its row's
+    for name, t in (("out", out["out"]), ("res_out", res_out)):
+        assert M.same_on_every_rank(t), (tag, name)
+    if mono.keys[s].row_owners:
+        mine = torch.arange(s, device=res_out.device)[:, None] % tp == rank
+        rounded = res_out.bfloat16().float()
+        assert torch.equal(out["res_out"], torch.where(mine, res_out, rounded)), tag
+        # fp32 at its owner: next to no value is a bf16 one by chance
+        assert (res_out != rounded).float().mean() > 0.999, tag
     return out, cache.clone()
 
 
@@ -185,23 +196,27 @@ def _check(tp: int, rank: int, device) -> None:
 def _replay(mono, rank: int, tp: int, device) -> None:
     """Two step widths, each a step of layers 1 and 2 (with their fronts and
     KV inserts), replayed in one CUDA graph: every replay bit for bit the eager
-    run. Inside the graph each rank is late into each step by its own amount,
-    and before each replay every rank sleeps a random time, so the ranks reach
-    every hand-off out of step."""
-    steps = []
+    run. Layer 1's launch is a step's usual one, layer 2's the one before an
+    auxiliary layer of the drafter (`aux`). Inside the graph each rank is late
+    into each step by its own amount, and before each replay every rank sleeps a
+    random time, so the ranks reach every hand-off out of step."""
+    steps, usual = [], []
     for s in (7, 14):
         inp = M.step_inputs(s, tp, rank, device, seed=s)
         kvs = {i: _kv(tp, i, device, inp["slots"]) for i in (1, 2)}
+        # not cleared in the graph: that would part the launches in time
+        res = {i: torch.zeros_like(inp["residual"]) for i in (1, 2)}
+        usual.append(res[1])
         outs = {}
 
-        def step(s=s, inp=inp, kvs=kvs, outs=outs):
+        def step(s=s, inp=inp, kvs=kvs, res=res, outs=outs):
             # one epoch a step, as the step's first launch bumps it
             # (`ErgoMono._layer`)
             mono.epoch[:1].add_(1)
             for i in (1, 2):
                 outs[i] = M.launch(
                     mono, i, s, inp["core"], inp["residual"], inp["positions"],
-                    kvs[i], new_step=False,
+                    kvs[i], new_step=False, aux=i == 2, res_out=res[i],
                 )  # fmt: skip
             return [t for o in outs.values() for t in o.values()] + [
                 kv[1] for kv in kvs.values()
@@ -210,6 +225,8 @@ def _replay(mono, rank: int, tp: int, device) -> None:
         steps.append(step)
     ref = [t.clone() for step in steps for t in step()]
     torch.accelerator.synchronize()
+    for t in usual:  # nothing in the rows other ranks own
+        assert not t[torch.arange(t.shape[0], device=device) % tp != rank].any()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         got = []

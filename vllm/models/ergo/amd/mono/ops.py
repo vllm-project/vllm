@@ -25,8 +25,10 @@ from __future__ import annotations
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
+from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
 from flydsl.compiler.ast_rewriter import ASTRewriter
+from flydsl.compiler.mlir_utils import convert_to_mlir_attr
 from flydsl.expr import math as fmath
 from flydsl.expr import rocdl
 from flydsl.expr.typing import T, as_ir_value
@@ -476,19 +478,66 @@ def lds_signal(addr):
     )
 
 
-def lds_read_now(addr):
-    """The LDS word at byte address `addr`, re-read on every call (a
+def lds_ptr(addr):
+    """The LDS pointer at byte address `addr` (an i32)."""
+    return llvm.inttoptr(ir.Type.parse("!llvm.ptr<3>"), fx.Int32(addr).ir_value())
+
+
+def lds_read(addr, n=1):
+    """`n` (1 or 4) i32 at LDS byte address `addr`: one ds_read."""
+    if n == 1:
+        return fx.Int32(llvm.load(T.i32, lds_ptr(addr), alignment=4))
+    return fx.Vector(llvm.load(T.vec(n, T.i32), lds_ptr(addr), alignment=4 * n))
+
+
+def lds_write(addr, *words):
+    """The i32 `words` (1 or 4) at LDS byte address `addr`: one ds_write."""
+    if len(words) == 1:
+        v = fx.Int32(words[0])
+    else:
+        v = fx.Vector.from_elements([fx.Int32(w) for w in words], fx.Int32)
+    llvm.StoreOp(v.ir_value(), lds_ptr(addr), alignment=4 * len(words))
+
+
+def lds_wait(dma=False):
+    """Wait for this wave's LDS accesses (`lgkmcnt(0)`), and with `dma` for its
+    vector memory ops too (`vmcnt(0)`), which lands its untracked LDS-DMAs
+    (`lds_dma16`). An asm wait: the memory clobber keeps LDS accesses on their
+    side of it."""
+    llvm.inline_asm(
+        res=None,
+        operands_=[],
+        asm_string=f"s_waitcnt {'vmcnt(0) ' if dma else ''}lgkmcnt(0)",
+        constraints="~{memory}",
+        has_side_effects=True,
+    )
+
+
+def lds_dma16(r, lds_base, voff, aux=CM_DEV, tracked=True):
+    """16 B a lane of buffer `r` at byte `voff` -> LDS at the wave-uniform
+    `lds_base` + 16 lane (cache policy `aux`). The compiler waits for a tracked
+    DMA before LDS reads; an untracked one (the async form) only the caller's
+    `lds_wait(dma=True)` lands."""
+    p = lds_ptr(uniform(lds_base))
+    args = [fx.Int32(v).ir_value() for v in (16, voff, 0, 0)]
+    if tracked:
+        rocdl.raw_ptr_buffer_load_lds(r, p, *args, aux=aux)
+    else:
+        rocdl.raw_ptr_buffer_load_async_lds(r, p, *args, aux=convert_to_mlir_attr(aux))
+
+
+def lds_read_now(addr, n=1):
+    """`n` (1 or 4) i32 at LDS byte address `addr`, re-read on every call (a
     side-effecting load, so not hoisted out of a spin loop; the memory clobber
     keeps later LDS reads behind it)."""
-    return fx.Int32(
-        llvm.inline_asm(
-            T.i32,
-            [fx.Int32(addr).ir_value()],
-            "ds_read_b32 $0, $1\ns_waitcnt lgkmcnt(0)",
-            "=v,v,~{memory}",
-            has_side_effects=True,
-        )
+    v = llvm.inline_asm(
+        T.i32 if n == 1 else T.vec(n, T.i32),
+        [fx.Int32(addr).ir_value()],
+        f"ds_read_b{32 * n} $0, $1\ns_waitcnt lgkmcnt(0)",
+        "=v,v,~{memory}",
+        has_side_effects=True,
     )
+    return fx.Int32(v) if n == 1 else fx.Vector(v)
 
 
 @traced
@@ -497,3 +546,14 @@ def lds_wait_ge(addr, target):
     v = lds_read_now(addr)
     while v < target:
         v = lds_read_now(addr)
+
+
+@traced
+def lds_wait_ready(addr):
+    """Spin until the LDS word at byte address `addr` has its sign bit (a
+    ready bit) set; returns it, wave-uniform."""
+    v = uniform(lds_read_now(addr))
+    while v >= 0:
+        rocdl.s_sleep(1)
+        v = uniform(lds_read_now(addr))
+    return v
