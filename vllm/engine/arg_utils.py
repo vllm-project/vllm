@@ -1358,7 +1358,9 @@ class EngineArgs:
             "--data-parallel-address",
             "-dpa",
             type=str,
-            help="Address of data parallel cluster head-node.",
+            help="Address of the data parallel cluster head node. With --headless, "
+            "this sets the engine handshake host and takes precedence over "
+            "VLLM_DP_MASTER_IP even at data parallel size 1.",
         )
         parallel_group.add_argument(
             "--data-parallel-rpc-port",

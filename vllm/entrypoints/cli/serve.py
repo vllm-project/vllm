@@ -286,7 +286,8 @@ def run_headless(args: argparse.Namespace):
         executor.start_worker_monitor(inline=True)
         return
 
-    host = parallel_config.data_parallel_master_ip
+    # DP=1 falls back to the offline SPMD environment in ParallelConfig.
+    host = engine_args.data_parallel_address or parallel_config.data_parallel_master_ip
     port = parallel_config.data_parallel_rpc_port
     handshake_address = get_tcp_uri(host, port)
 
