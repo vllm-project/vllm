@@ -85,9 +85,12 @@ class _ClosedParams:
 
 
 def _qwen3_parse_params(
-    raw_args: str, partial: bool, closed: _ClosedParams | None = None
+    raw_args: str,
+    partial: bool,
+    closed: _ClosedParams | None = None,
+    trim_newlines: bool = True,
 ) -> tuple[dict[str, str], re.Match | None]:
-    """Return the closed parameters, trimmed, and the open trailing one."""
+    """Return the closed parameters and the open trailing one."""
     params: dict[str, str] = {}
     outside: list[str] = []
     pos = 0
@@ -99,7 +102,10 @@ def _qwen3_parse_params(
 
     for match in _PARAM_RE.finditer(raw_args, pos):
         outside.append(raw_args[pos : match.start()])
-        params[match.group(1)] = _trim_wrapping_newlines(match.group(2))
+        value = match.group(2)
+        params[match.group(1)] = (
+            _trim_wrapping_newlines(value) if trim_newlines else value
+        )
         pos = match.end()
 
     if closed is not None and pos > start:
@@ -117,11 +123,17 @@ def _qwen3_parse_params(
 
 
 def _qwen3_arg_converter(
-    raw_args: str, partial: bool, closed: _ClosedParams | None = None
+    raw_args: str,
+    partial: bool,
+    closed: _ClosedParams | None = None,
+    trim_newlines: bool = True,
 ) -> str:
-    params, open_param = _qwen3_parse_params(raw_args, partial, closed)
+    params, open_param = _qwen3_parse_params(raw_args, partial, closed, trim_newlines)
     if open_param is not None and open_param.group(1):
-        params[open_param.group(1)] = _trim_wrapping_newlines(open_param.group(2))
+        value = open_param.group(2)
+        params[open_param.group(1)] = (
+            _trim_wrapping_newlines(value) if trim_newlines else value
+        )
 
     return json.dumps(params, ensure_ascii=False)
 
@@ -139,8 +151,8 @@ def _param_value_end_window(text: str) -> str:
     return tail if _PARAM_VALUE_END_RE.fullmatch(tail, partial=True) else ""
 
 
-def _param_value_extender(
-    raw_args: str, trim_newlines: bool, closed: _ClosedParams | None = None
+def _qwen3_arg_value_extender(
+    raw_args: str, closed: _ClosedParams | None = None, trim_newlines: bool = True
 ) -> ArgValueExtender | None:
     """Extend the open trailing `<parameter=...>` value of *raw_args*.
 
@@ -148,7 +160,7 @@ def _param_value_extender(
     With *trim_newlines* it follows `_trim_wrapping_newlines`: it drops a
     leading newline of the value and holds back a trailing one.
     """
-    closed_params, match = _qwen3_parse_params(raw_args, True, closed)
+    closed_params, match = _qwen3_parse_params(raw_args, True, closed, trim_newlines)
     if match is None:
         return None
     name, value = match.group(1), match.group(2)
@@ -178,12 +190,6 @@ def _param_value_extender(
         return json.dumps(text, ensure_ascii=False)[1:-1]
 
     return extend
-
-
-def _qwen3_arg_value_extender(
-    raw_args: str, closed: _ClosedParams | None = None
-) -> ArgValueExtender | None:
-    return _param_value_extender(raw_args, trim_newlines=True, closed=closed)
 
 
 @functools.cache
@@ -338,8 +344,9 @@ class Qwen3Parser(ParserEngine):
       also feeds `is_reasoning_end` and the structured-output gate)
 
     Subclasses that share the grammar but differ only in the four wrapper
-    token strings (reasoning + tool-call) override the class attributes
-    below; everything else is inherited unchanged.
+    token strings (reasoning + tool-call), or whose chat template does not wrap
+    parameter values in newlines (`TRIM_NEWLINES`), override the class
+    attributes below; everything else is inherited unchanged.
     """
 
     CONFIG_NAME = "qwen3"
@@ -348,6 +355,7 @@ class Qwen3Parser(ParserEngine):
     TOOL_START = TOOL_CALL_START
     TOOL_END = TOOL_CALL_END
     TURN_BOUNDARIES: frozenset[str] = CHATML_TURN_BOUNDARIES
+    TRIM_NEWLINES = True
 
     def __init__(
         self,
@@ -374,12 +382,13 @@ class Qwen3Parser(ParserEngine):
             **kwargs,
         )
         # Each streaming conversion resumes after the last closed parameter.
-        if self._arg_converter is _qwen3_arg_converter:
-            closed = _ClosedParams()
-            self._arg_converter = functools.partial(_qwen3_arg_converter, closed=closed)
-            self._arg_value_extender = functools.partial(
-                _qwen3_arg_value_extender, closed=closed
-            )
+        closed = _ClosedParams()
+        self._arg_converter = functools.partial(
+            _qwen3_arg_converter, closed=closed, trim_newlines=self.TRIM_NEWLINES
+        )
+        self._arg_value_extender = functools.partial(
+            _qwen3_arg_value_extender, closed=closed, trim_newlines=self.TRIM_NEWLINES
+        )
 
     def extract_reasoning(
         self,
