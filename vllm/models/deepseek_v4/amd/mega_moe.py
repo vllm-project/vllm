@@ -33,11 +33,20 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import next_power_of_2, prev_power_of_2
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 logger = init_logger(__name__)
+
+
+def on_gfx942() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx942 as _rocm_on_gfx942
+
+    return _rocm_on_gfx942()
 
 
 @triton.jit
@@ -186,6 +195,40 @@ def _register_aiter_profile(experts_per_rank: int, hidden: int, inter: int) -> b
     return True
 
 
+def _validate_gfx942_mega_moe_config(
+    *,
+    ep_size: int,
+    model_dim: int,
+    inter_dim: int,
+    experts: int,
+    topk: int,
+    quant: str = "a8w4",
+) -> None:
+    if quant != "a8w4":
+        raise NotImplementedError(
+            "AITER MegaMoE on gfx942 only supports mxfp8 activations (a8w4), "
+            f"got {quant!r}."
+        )
+    from aiter.ops.flydsl.kernels.mega_moe_gfx942.protocol import (
+        EP_SIZES,
+        layer_takes,
+    )
+
+    if (
+        ep_size in EP_SIZES
+        and experts % ep_size == 0
+        and layer_takes(model_dim, inter_dim, experts, topk)
+    ):
+        return
+    raise NotImplementedError(
+        "AITER MegaMoE on gfx942 requires EP4 or EP8 and a layer geometry "
+        "supported by MegaMoEGfx942; got "
+        f"ep_size={ep_size}, model_dim={model_dim}, inter_dim={inter_dim}, "
+        f"experts={experts}, topk={topk}. Use a supported configuration or "
+        "the auto MoE backend."
+    )
+
+
 class DeepseekV4AiterMegaMoEExperts(nn.Module):
     # MegaMoEV2 owns large symmetric-heap buffers, so every layer shares one
     # instance and passes its own weights per call.
@@ -282,7 +325,10 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         counts[key] = self.layer_slot + 1
         self.phys2log = phys2log
         # Keyed on the slots AITER sees, the fused shared expert's included.
-        if self.num_local_experts != self.num_logical_experts // self.ep_size:
+        if (
+            not on_gfx942()
+            and self.num_local_experts != self.num_logical_experts // self.ep_size
+        ):
             _register_aiter_profile(
                 self.num_local_experts, hidden_size, intermediate_size
             )
@@ -383,22 +429,53 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         every weight update."""
         self._reload_log2local = None
         n = self.num_local_experts
+        gfx942 = on_gfx942()
+        if gfx942:
+            if self._capacities:
+                raise NotImplementedError(
+                    "Reloading weights is not supported with MegaMoEGfx942."
+                )
+            _validate_gfx942_mega_moe_config(
+                ep_size=self.ep_size,
+                model_dim=self.hidden_size,
+                inter_dim=self.intermediate_size,
+                experts=self.num_experts,
+                topk=self.top_k,
+                quant=self.quant,
+            )
         for name, is_w13, k_dim in (
             ("w13_weight", True, self.hidden_size),
             ("w2_weight", False, self.intermediate_size),
         ):
+            gate_up = is_w13 and not gfx942
             weight = getattr(self, name).data
             replace_parameter(
-                self, name, rocm_aiter_ops.shuffle_weight_a16w4(weight, 16, is_w13)
+                self, name, rocm_aiter_ops.shuffle_weight_a16w4(weight, 16, gate_up)
             )
             scale = getattr(self, f"{name}_scale").data
             replace_parameter(
                 self,
                 f"{name}_scale",
                 rocm_aiter_ops.shuffle_scale_a16w4(
-                    scale.view(-1, k_dim // 32), n, is_w13
+                    scale.view(-1, k_dim // 32), n, gate_up
                 ),
             )
+        if gfx942:
+            from aiter.ops.flydsl.kernels.mega_moe_gfx942 import MegaMoEGfx942
+
+            w1, w1_s, w2, w2_s = MegaMoEGfx942.prepare_weights(
+                self.w13_weight.data,
+                self.w13_weight_scale.data,
+                self.w2_weight.data,
+                self.w2_weight_scale.data,
+            )
+            replace_parameter(self, "w13_weight", w1)
+            replace_parameter(self, "w13_weight_scale", w1_s)
+            replace_parameter(self, "w2_weight", w2)
+            replace_parameter(self, "w2_weight_scale", w2_s)
+            # MegaMoEGfx942 holds small_M, main, and hybrid in one instance.
+            self._capacities = [self.max_num_tokens]
+            return
         if self._capacities:
             return
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
@@ -453,9 +530,7 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         )
         runtime = self._runtime_cache.get(key)
         if runtime is None:
-            from aiter.ops.flydsl.kernels.mega_moe import MegaMoEV2
-
-            runtime = MegaMoEV2(
+            kwargs: dict[str, Any] = dict(
                 rank=self.ep_rank,
                 world_size=self.ep_size,
                 model_dim=self.hidden_size,
@@ -469,15 +544,29 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
                 w2_scale=self.w2_weight_scale,
                 max_tok_per_rank=max_tok_per_rank,
                 swiglu_limit=self.swiglu_limit,
+            )
+            if on_gfx942():
+                from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+                    FIXED_SLOT_MAX_MTPR,
+                )
+                from aiter.ops.flydsl.kernels.mega_moe_gfx942 import MegaMoEGfx942
+
+                kwargs["small_m_mtprs"] = (
+                    min(max_tok_per_rank, prev_power_of_2(FIXED_SLOT_MAX_MTPR)),
+                )
+                runtime = MegaMoEGfx942(**kwargs)
+            else:
+                from aiter.ops.flydsl.kernels.mega_moe import MegaMoEV2
+
                 # Builds the fused routes; see _ensure_runtimes for why
                 # large_m_state_slots is read here, not per layer. Counted only
                 # over layers that share this runtime shape (not a global count),
                 # so a drafter's layers don't inflate it and drop the route.
-                routed=True,
-                large_m_state_slots=max(
+                kwargs["routed"] = True
+                kwargs["large_m_state_slots"] = max(
                     self._layer_slot_counts.get(self._slot_group_key(), 1), 1
-                ),
-            )
+                )
+                runtime = MegaMoEV2(**kwargs)
             self._runtime_cache[key] = runtime
         return runtime
 
@@ -531,16 +620,36 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
 
         AITER's MXFP4 shuffles keep each expert's bytes contiguous, so an
         expert-major view moves a whole expert; the fused shared slot is left
-        out since it is not an EPLB expert.
+        out since it is not an EPLB expert. On gfx942, `prepare_weights()`
+        packs 1-D `fd2` scales as `[all experts' delta bytes | all experts'
+        int32 tail exponents]`, so those two regions are exposed separately.
         """
         views = []
-        for name in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"):
-            param = getattr(self, name)
-            assert param.is_contiguous(), f"MegaMoE EPLB {name} is not contiguous"
-            views.append(
-                param.view(self.num_local_experts, -1)[: self.num_routed_local_experts]
+        for prefix in ("w13", "w2"):
+            weight = getattr(self, f"{prefix}_weight")
+            scale = getattr(self, f"{prefix}_weight_scale")
+            assert weight.is_contiguous(), (
+                f"MegaMoE EPLB {prefix}_weight is not contiguous"
             )
-        return views
+            assert scale.is_contiguous(), (
+                f"MegaMoE EPLB {prefix}_weight_scale is not contiguous"
+            )
+            views.append(weight.view(self.num_local_experts, -1))
+            if scale.ndim == 1:
+                delta_nbytes = weight.numel() // 16
+                tail_nbytes = weight.shape[0] * weight.shape[1] * 4
+                assert scale.numel() == delta_nbytes + tail_nbytes
+                views.extend(
+                    (
+                        scale[:delta_nbytes].view(self.num_local_experts, -1),
+                        scale[delta_nbytes:]
+                        .view(torch.int32)
+                        .view(self.num_local_experts, -1),
+                    )
+                )
+            else:
+                views.append(scale.view(self.num_local_experts, -1))
+        return [view[: self.num_routed_local_experts] for view in views]
 
     def update_expert_map(self) -> None:
         pass
@@ -690,11 +799,19 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
             if out is not None:
                 return out
         runtime, max_tokens = self.select_runtime(hidden_states.shape[0])
-        # MegaMoEV2 reads these per launch; rebind to this layer's experts.
-        runtime._s1_w1 = self.w13_weight
-        runtime._s1_w1_scale = self.w13_weight_scale
-        runtime.w2 = self.w2_weight
-        runtime.w2_scale = self.w2_weight_scale
+        if on_gfx942():
+            runtime.bind_weights(
+                self.w13_weight,
+                self.w13_weight_scale,
+                self.w2_weight,
+                self.w2_weight_scale,
+            )
+        else:
+            # MegaMoEV2 reads these per launch; rebind to this layer's experts.
+            runtime._s1_w1 = self.w13_weight
+            runtime._s1_w1_scale = self.w13_weight_scale
+            runtime.w2 = self.w2_weight
+            runtime.w2_scale = self.w2_weight_scale
         # A no-op on a build without the large-input route.
         runtime.select_layer_state(self.layer_slot)
         return runtime.forward(

@@ -7,7 +7,10 @@ from vllm.config import ModelConfig, ParallelConfig, VllmConfig, replace
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.worker.gpu.spec_decode.dspark.config import dspark_draft_supports_eplb
+from vllm.v1.worker.gpu.spec_decode.dspark.config import (
+    dspark_draft_supports_eplb,
+    dspark_gfx942_uses_auto_moe,
+)
 
 logger = init_logger(__name__)
 
@@ -30,6 +33,31 @@ def _resolve_dspark_attention_backend(
             )
         return target_backend
     return None
+
+
+def _resolve_dspark_moe_backend(
+    vllm_config: VllmConfig, draft_model_config: ModelConfig
+) -> str | None:
+    """Keep gfx942 DSpark's smaller experts off the target-only MegaMoE."""
+    spec = vllm_config.speculative_config
+    assert spec is not None
+    if spec.moe_backend is not None:
+        return spec.moe_backend
+    target_backend = vllm_config.kernel_config.moe_backend
+    if target_backend == "aiter_mega_moe" and dspark_gfx942_uses_auto_moe(
+        draft_model_config
+    ):
+        hf = draft_model_config.hf_config
+        logger.info_once(
+            "Using auto MoE for DeepSeek V4.1 DSpark geometry (%d, %d); "
+            "aiter_mega_moe remains enabled for target geometry (%d, %d).",
+            hf.dspark_n_routed_experts,
+            hf.dspark_num_experts_per_tok,
+            hf.n_routed_experts,
+            hf.num_experts_per_tok,
+        )
+        return "auto"
+    return target_backend
 
 
 def _get_dspark_parallel_config(
@@ -127,6 +155,15 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
             load_config=get_draft_load_config(vllm_config),
         )
     )
+    draft_moe_backend = _resolve_dspark_moe_backend(vllm_config, draft_model_config)
+    if draft_moe_backend != draft_vllm_config.kernel_config.moe_backend:
+        draft_vllm_config = replace(
+            draft_vllm_config,
+            kernel_config=replace(
+                draft_vllm_config.kernel_config,
+                moe_backend=draft_moe_backend,
+            ),
+        )
     # VllmConfig post-init restores the target's quant config because the target
     # config is retained for DSpark's target-layer metadata, so we must override it.
     draft_vllm_config.quant_config = get_draft_quant_config(vllm_config)

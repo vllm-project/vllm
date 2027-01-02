@@ -98,6 +98,7 @@ from vllm.model_executor.utils import (
 )
 from vllm.models.deepseek_v4.amd.mega_moe import (
     DeepseekV4AiterMegaMoEExperts,
+    _validate_gfx942_mega_moe_config,
     finalize_mega_moe_weights,
 )
 from vllm.models.deepseek_v4.amd.mono_decode import MonoDecodeLayer
@@ -106,7 +107,7 @@ from vllm.models.deepseek_v4.amd.silu_and_mul_mxfp8 import silu_and_mul_mxfp8
 from vllm.models.deepseek_v4.common.spec_decode import needs_mtp_hidden_buffer
 from vllm.models.deepseek_v4.compressor import dsv4_swa_replay_enabled
 from vllm.platforms import current_platform
-from vllm.platforms.rocm import on_gfx950, on_gfx1250
+from vllm.platforms.rocm import on_gfx942, on_gfx950, on_gfx1250
 from vllm.sequence import IntermediateTensors
 from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
 from vllm.utils.torch_utils import aux_stream
@@ -641,8 +642,8 @@ def _validate_aiter_mega_moe_config(
             "--moe-backend aiter_mega_moe requires VLLM_ROCM_USE_AITER=1 "
             " and VLLM_ROCM_USE_AITER_MOE=1."
         )
-    if not on_gfx950():
-        raise NotImplementedError("AITER MegaMoE requires gfx950.")
+    if not (on_gfx942() or on_gfx950()):
+        raise NotImplementedError("AITER MegaMoE requires gfx942 or gfx950.")
     if (
         not parallel_config.enable_expert_parallel
         or parallel_config.tensor_parallel_size != 1
@@ -674,6 +675,20 @@ def _validate_aiter_mega_moe_config(
             )
     if getattr(vllm_config.model_config.hf_config, "expert_dtype", "fp4") != "fp4":
         raise NotImplementedError("AITER MegaMoE only supports fp4 experts.")
+    if on_gfx942():
+        hf_config = vllm_config.model_config.hf_config
+        redundant = (
+            parallel_config.eplb_config.num_redundant_experts or 0
+            if parallel_config.enable_eplb
+            else 0
+        )
+        _validate_gfx942_mega_moe_config(
+            ep_size=parallel_config.world_size_across_dp,
+            model_dim=hf_config.hidden_size,
+            inter_dim=hf_config.moe_intermediate_size,
+            experts=hf_config.n_routed_experts + redundant,
+            topk=hf_config.num_experts_per_tok,
+        )
 
 
 def _initial_placement_row(
@@ -800,6 +815,7 @@ class DeepseekV4MoE(nn.Module):
         self.use_mega_moe = vllm_config.kernel_config.moe_backend == "aiter_mega_moe"
         fuse_mega_moe_shared_expert = (
             self.use_mega_moe
+            and not on_gfx942()
             and config.n_shared_experts == 1
             and resolve_layer_fused_shared_expert(
                 quant_config, prefix, moe_backend="aiter_mega_moe"

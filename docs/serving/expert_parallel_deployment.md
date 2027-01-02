@@ -172,7 +172,7 @@ Behavior:
 
 - For NVFP4 experts, the checkpoint's activation input scales (the layer maximum over the EP group) set the activation and FC1-output quantization. A non-finite scale, or a layer whose scales are all zero, fails at load. MXFP4 experts have no such scales.
 - For DeepSeek-V4 routing (DeepSeek-V4 and V4.1 checkpoints), vLLM sets `FLASHINFER_SM107_MEGA_CHECK_ROUTES=0` unless it is already set, because that router can return non-finite scores on valid routes and a failed check stops the worker. This disables all of FlashInfer's SM107 route checks in the process (non-finite scores, expert ids out of range, duplicate ids), so a router bug is not caught on the device. Export `FLASHINFER_SM107_MEGA_CHECK_ROUTES=1` to enable them. Other models keep FlashInfer's default.
-- Draft and MTP expert layers use the target's `--moe-backend` unless `--speculative-config` sets `moe_backend` and the speculative method applies it; DSpark does not, so its drafts always use the target's. For example, with DeepSeek-V4.1-Flash-NVFP4 and `--speculative-config '{"method": "dspark", ...}'`, both the target's NVFP4 experts and the draft's MXFP4 experts run on this backend.
+- Draft and MTP expert layers use the target's `--moe-backend` unless `--speculative-config` sets `moe_backend`. For example, with DeepSeek-V4.1-Flash-NVFP4 and `--speculative-config '{"method": "dspark", ...}'`, both the target's NVFP4 experts and the draft's MXFP4 experts run on this backend. On ROCm gfx942, DeepSeek-V4.1 DSpark's smaller `dspark_n_routed_experts` / `dspark_num_experts_per_tok` geometry is not supported by `MegaMoEGfx942`, so the draft automatically uses `auto` while the target retains `aiter_mega_moe` (unless `speculative_config.moe_backend` is set explicitly).
 - Use `--enable-eplb` with this backend to rebalance experts across ranks. vLLM moves the packed expert weights and passes physical expert IDs to the megakernel.
 - Reloading weights (`reload_weights`) remains unsupported on SM107 with this backend. The `flashinfer_moe_ep_mega_deep_gemm` backend does not support SM107.
 
@@ -279,8 +279,11 @@ or data parallelism must also be greater than `1`.
 Draft EPLB for DSpark is not supported with Elastic EP; set
 `speculative_config.draft_enable_eplb=false` to disable EPLB for the draft.
 On ROCm, DeepSeek-V4.1 DSpark draft EPLB runs on the AITER MegaMoE experts
-(`--moe-backend aiter_mega_moe`); a draft moved to another MoE backend with
-`speculative_config.moe_backend` needs `draft_enable_eplb=false`.
+(`--moe-backend aiter_mega_moe`, gfx950). On gfx942, where the smaller DSpark
+draft automatically falls back to `auto` MoE, draft EPLB is disabled
+automatically while target EPLB remains active; a draft moved to another MoE
+backend explicitly with `speculative_config.moe_backend` needs
+`draft_enable_eplb=false`.
 
 ### EPLB Parameters
 

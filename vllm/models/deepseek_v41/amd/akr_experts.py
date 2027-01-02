@@ -27,8 +27,17 @@ from vllm.models.deepseek_v41.amd.akr_routes import (
     ROUTES,
     decode_rows,
 )
+from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
+
+
+def on_gfx942() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx942 as _rocm_on_gfx942
+
+    return _rocm_on_gfx942()
 
 
 class FusedEp8:
@@ -82,6 +91,8 @@ def post_load(model, draft: bool) -> None:
             continue
         if not experts._capacities:
             why = "not finalized"
+        elif on_gfx942():
+            why = "MegaMoEGfx942 fd2 weight layout"
         elif experts.fuse_shared_expert:
             why = "the shared expert is fused into the routed experts"
         elif experts.swiglu_limit not in (0.0, 10.0):

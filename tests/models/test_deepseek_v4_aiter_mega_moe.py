@@ -21,6 +21,7 @@ from vllm.model_executor.layers.quantization.utils.config_utils import (
     is_shared_expert_quant_fse_compatible,
 )
 from vllm.models.deepseek_v4.amd import mega_moe as mega_moe_module
+from vllm.models.deepseek_v4.amd import model as model_module
 from vllm.models.deepseek_v4.amd.mega_moe import (
     DeepseekV4AiterMegaMoEExperts,
 )
@@ -41,6 +42,7 @@ def _make_experts(
     ep_rank=0,
     ep_size=1,
     num_experts=2,
+    hidden_size=HIDDEN,
     intermediate_size=INTER,
     max_num_batched_tokens=3000,
     swiglu_limit=None,
@@ -62,7 +64,7 @@ def _make_experts(
         vllm_config,
         num_experts=num_experts,
         top_k=top_k,
-        hidden_size=HIDDEN,
+        hidden_size=hidden_size,
         intermediate_size=intermediate_size,
         swiglu_limit=swiglu_limit,
         fuse_shared_expert=fuse_shared_expert,
@@ -260,6 +262,7 @@ def test_route_hint(monkeypatch, max_tokens, capturing, expected):
 def test_forward_selects_layer_slot_and_passes_hint(monkeypatch):
     # forward() must pick this layer's large-input slot and pass the DP-group
     # max row count as the route hint to the shared runtime.
+    monkeypatch.setattr(mega_moe_module, "on_gfx942", lambda: False, raising=False)
     experts = _make_experts(monkeypatch)
     runtime = _RouteRuntime()
     experts._capacities = [4096]
@@ -288,6 +291,7 @@ def test_forward_selects_layer_slot_and_passes_hint(monkeypatch):
 def _finalize_on_cpu(monkeypatch, experts, shuffle=lambda data, *a, **k: data):
     """Run finalize_weights() on CPU: stub the AITER weight shuffles (with
     `shuffle`) and the fixed-slot config it imports."""
+    monkeypatch.setattr(mega_moe_module, "on_gfx942", lambda: False, raising=False)
     monkeypatch.setattr(
         mega_moe_module.rocm_aiter_ops,
         "shuffle_weight_a16w4",
@@ -427,6 +431,7 @@ def _record_mega_moe_v2(monkeypatch) -> list[dict]:
 
     fake_mod = ModuleType("aiter.ops.flydsl.kernels.mega_moe")
     fake_mod.MegaMoEV2 = FakeMegaMoEV2  # ty: ignore[missing-attribute]
+    monkeypatch.setattr(mega_moe_module, "on_gfx942", lambda: False, raising=False)
     monkeypatch.setattr(DeepseekV4AiterMegaMoEExperts, "_runtime_cache", {})
     for name in (
         "aiter",
@@ -545,6 +550,7 @@ def test_unsupported_moe_activation_rejected(monkeypatch, activation):
 def test_a4w4_experts_keep_fused_ep8_off(monkeypatch):
     """amd_kernels `fused_ep8` runs MXFP8 activations, so A4W4 layers must not
     take it: their decode-sized steps would silently run a8w4."""
+    monkeypatch.setattr(akr_experts, "on_gfx942", lambda: False, raising=False)
     with layer_target_spec_scope(QuantSpec(activation="mxfp4")):
         experts = _make_experts(monkeypatch)
     _finalize_on_cpu(monkeypatch, experts)
@@ -555,6 +561,391 @@ def test_a4w4_experts_keep_fused_ep8_off(monkeypatch):
         assert experts.akr is None
     finally:
         ROUTES.reset()
+
+
+def _install_gfx942_protocol_stub(monkeypatch) -> None:
+    """Provide `aiter.ops.flydsl.kernels.mega_moe_gfx942.protocol` when AITER
+    is not installed (e.g. CPU/CUDA CI); keep the real AITER module on ROCm."""
+    try:
+        import aiter.ops.flydsl.kernels.mega_moe_gfx942.protocol  # noqa: F401
+
+        return
+    except ImportError:
+        pass
+
+    layers = {
+        (4096, 2048): (256, (6, 8)),
+        (5120, 2304): (384, (6,)),
+        (4096, 4096): (256, (8,)),
+    }
+    proto = ModuleType("aiter.ops.flydsl.kernels.mega_moe_gfx942.protocol")
+    proto.EP_SIZES = (4, 8)  # ty: ignore[missing-attribute]
+    proto.layer_takes = (  # ty: ignore[missing-attribute]
+        lambda model_dim, inter_dim, experts, topk: (
+            0
+            < (spec := layers.get((model_dim, inter_dim), (0, ())))[0]
+            <= experts
+            <= spec[0] + spec[0] // 2
+            and topk in spec[1]
+        )
+    )
+    for name in (
+        "aiter",
+        "aiter.ops",
+        "aiter.ops.flydsl",
+        "aiter.ops.flydsl.kernels",
+        "aiter.ops.flydsl.kernels.mega_moe_gfx942",
+    ):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    monkeypatch.setitem(sys.modules, proto.__name__, proto)
+
+
+def _gfx942_vllm_config(
+    *,
+    ep_size: int = 8,
+    experts: int = 384,
+    topk: int = 6,
+    enable_eplb: bool = False,
+    redundant: int = 0,
+):
+    return SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(
+                expert_dtype="fp4",
+                hidden_size=5120,
+                moe_intermediate_size=2304,
+                n_routed_experts=experts,
+                num_experts_per_tok=topk,
+            )
+        ),
+        parallel_config=SimpleNamespace(
+            enable_expert_parallel=True,
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            all2all_backend="mori",
+            mori_ep_v2=False,
+            enable_eplb=enable_eplb,
+            expert_placement_strategy="linear",
+            world_size_across_dp=ep_size,
+            eplb_config=SimpleNamespace(
+                num_redundant_experts=redundant, initial_placement=None
+            ),
+        ),
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("ep_size", "enable_eplb", "redundant"),
+    [(4, False, 0), (8, False, 0), (8, True, 16)],
+)
+def test_mega_moe_validation_accepts_gfx942_target(
+    monkeypatch, ep_size, enable_eplb, redundant
+):
+    _install_gfx942_protocol_stub(monkeypatch)
+    monkeypatch.setattr(
+        model_module.rocm_aiter_ops, "is_fused_moe_enabled", lambda: True
+    )
+    monkeypatch.setattr(model_module, "on_gfx950", lambda: False)
+    monkeypatch.setattr(model_module, "on_gfx942", lambda: True, raising=False)
+    cfg = _gfx942_vllm_config(
+        ep_size=ep_size, enable_eplb=enable_eplb, redundant=redundant
+    )
+    model_module._validate_aiter_mega_moe_config(cfg, supports_eplb=True)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("ep_size", [2, 16])
+def test_mega_moe_validation_rejects_gfx942_topology(monkeypatch, ep_size):
+    _install_gfx942_protocol_stub(monkeypatch)
+    monkeypatch.setattr(
+        model_module.rocm_aiter_ops, "is_fused_moe_enabled", lambda: True
+    )
+    monkeypatch.setattr(model_module, "on_gfx950", lambda: False)
+    monkeypatch.setattr(model_module, "on_gfx942", lambda: True, raising=False)
+    cfg = _gfx942_vllm_config(ep_size=ep_size)
+    with pytest.raises(NotImplementedError, match="EP4 or EP8.*auto MoE backend"):
+        model_module._validate_aiter_mega_moe_config(cfg, supports_eplb=True)
+
+
+@pytest.mark.cpu_test
+def test_gfx942_rejects_incompatible_geometry_and_a4w4_before_shuffle(monkeypatch):
+    _install_gfx942_protocol_stub(monkeypatch)
+    monkeypatch.setattr(mega_moe_module, "on_gfx942", lambda: True, raising=False)
+
+    def unexpected_shuffle(*args, **kwargs):
+        raise AssertionError("weight shuffle must not run for rejected gfx942 configs")
+
+    monkeypatch.setattr(
+        mega_moe_module.rocm_aiter_ops,
+        "shuffle_weight_a16w4",
+        unexpected_shuffle,
+        raising=False,
+    )
+    with torch.device("meta"):
+        dspark_experts = _make_experts(
+            monkeypatch,
+            ep_size=4,
+            num_experts=128,
+            top_k=3,
+            hidden_size=5120,
+            intermediate_size=2304,
+        )
+        with layer_target_spec_scope(QuantSpec(activation="mxfp4")):
+            a4w4_experts = _make_experts(
+                monkeypatch,
+                ep_size=8,
+                num_experts=384,
+                top_k=6,
+                hidden_size=5120,
+                intermediate_size=2304,
+            )
+
+    with pytest.raises(NotImplementedError, match="supported.*auto MoE backend"):
+        dspark_experts.finalize_weights()
+    with pytest.raises(NotImplementedError, match="mxfp8 activations"):
+        a4w4_experts.finalize_weights()
+
+
+@pytest.mark.cpu_test
+def test_gfx942_finalize_runtime_and_forward_binding(monkeypatch):
+    """gfx942 preshuffles w13 with gate_up=False, runs prepare_weights into a
+    single runtime capacity, builds MegaMoEGfx942 with small_m_mtprs=(128,),
+    and binds weights via bind_weights() on forward."""
+    _install_gfx942_protocol_stub(monkeypatch)
+    monkeypatch.setattr(mega_moe_module, "on_gfx942", lambda: True, raising=False)
+    monkeypatch.setattr(DeepseekV4AiterMegaMoEExperts, "_runtime_cache", {})
+    monkeypatch.setattr(
+        torch.accelerator, "current_device_index", lambda: 0, raising=False
+    )
+
+    shuffle_gate_up_flags: list[tuple[str, bool]] = []
+    monkeypatch.setattr(
+        mega_moe_module.rocm_aiter_ops,
+        "shuffle_weight_a16w4",
+        lambda w, tile, gate_up: shuffle_gate_up_flags.append(("w", gate_up)) or w,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        mega_moe_module.rocm_aiter_ops,
+        "shuffle_scale_a16w4",
+        lambda s, n, gate_up: shuffle_gate_up_flags.append(("s", gate_up)) or s,
+        raising=False,
+    )
+
+    runtime_calls: list[dict] = []
+    bound_calls: list[tuple] = []
+
+    class FakeMegaMoEGfx942:
+        small_m_mtpr = 128
+
+        def __init__(self, **kwargs):
+            runtime_calls.append(kwargs)
+
+        @staticmethod
+        def prepare_weights(w1, w1_s, w2, w2_s):
+            return (
+                w1,
+                torch.zeros(w1_s.shape[0] * (w1_s.shape[1] + 4), dtype=torch.uint8),
+                w2,
+                torch.zeros(w2_s.shape[0] * (w2_s.shape[1] + 4), dtype=torch.uint8),
+            )
+
+        def bind_weights(self, w1, w1_s, w2, w2_s):
+            bound_calls.append((w1, w1_s, w2, w2_s))
+
+        def select_layer_state(self, slot):
+            pass
+
+        def forward(self, x, wts, ids, **kwargs):
+            self.last_kwargs = kwargs
+            return x
+
+    gfx942_mod = sys.modules.get("aiter.ops.flydsl.kernels.mega_moe_gfx942")
+    if gfx942_mod is None:
+        gfx942_mod = ModuleType("aiter.ops.flydsl.kernels.mega_moe_gfx942")
+        monkeypatch.setitem(sys.modules, gfx942_mod.__name__, gfx942_mod)
+    monkeypatch.setattr(gfx942_mod, "MegaMoEGfx942", FakeMegaMoEGfx942, raising=False)
+
+    mega_cfg = ModuleType("aiter.ops.flydsl.kernels.mega_moe.mega_moe_config")
+    mega_cfg.FIXED_SLOT_MAX_MTPR = 255  # ty: ignore[missing-attribute]
+    for name in (
+        "aiter",
+        "aiter.ops",
+        "aiter.ops.flydsl",
+        "aiter.ops.flydsl.kernels",
+        "aiter.ops.flydsl.kernels.mega_moe",
+    ):
+        if name not in sys.modules:
+            monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    monkeypatch.setitem(sys.modules, mega_cfg.__name__, mega_cfg)
+
+    with torch.device("meta"):
+        experts = _make_experts(
+            monkeypatch,
+            ep_size=8,
+            num_experts=384,
+            top_k=6,
+            hidden_size=5120,
+            intermediate_size=2304,
+            max_num_batched_tokens=4096,
+        )
+        experts.finalize_weights()
+
+    assert shuffle_gate_up_flags == [
+        ("w", False),
+        ("s", False),
+        ("w", False),
+        ("s", False),
+    ]
+    assert experts._capacities == [4096]
+    with pytest.raises(NotImplementedError, match="Reloading weights"):
+        experts.finalize_weights()
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(mega_moe_module, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(
+        mega_moe_module,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            dp_metadata=SimpleNamespace(num_tokens_across_dp_cpu=torch.tensor([4, 32]))
+        ),
+    )
+    hidden = torch.zeros((4, 5120), device="meta", dtype=torch.bfloat16)
+    weights = torch.zeros((4, 6), device="meta", dtype=torch.float32)
+    ids = torch.zeros((4, 6), device="meta", dtype=torch.int32)
+    out = experts.forward(hidden, weights, ids)
+
+    assert out is hidden
+    assert len(runtime_calls) == 1
+    assert runtime_calls[0]["small_m_mtprs"] == (128,)
+    assert "routed" not in runtime_calls[0]
+    assert "large_m_state_slots" not in runtime_calls[0]
+    assert len(bound_calls) == 1
+    assert bound_calls[0][1] is experts.w13_weight_scale
+    assert experts._runtimes[0][1].last_kwargs == {"max_tokens": 32}
+
+
+@pytest.mark.cpu_test
+def test_gfx942_eplb_expert_weights_split_fd2_deltas_and_tail_exponents(monkeypatch):
+    """MegaMoEGfx942 `prepare_weights()` stores 1-D `fd2` scales globally as
+    `[all experts' delta bytes | all experts' int32 tail exponents]`. Swapping
+    experts via `get_expert_weights()` must keep each expert's delta bytes and
+    int32 tail exponents intact without mixing across that boundary."""
+    experts = _make_experts(monkeypatch, ep_size=2, num_experts=4)
+    for prefix, rows, k_dim in (
+        ("w13", 2 * INTER, HIDDEN),
+        ("w2", HIDDEN, INTER),
+    ):
+        delta_per_expert = rows * (k_dim // 32)
+        deltas = torch.cat(
+            [
+                torch.full((delta_per_expert,), 11 + slot, dtype=torch.uint8)
+                for slot in range(2)
+            ]
+        )
+        tails = torch.cat(
+            [torch.full((rows,), 1000 + slot, dtype=torch.int32) for slot in range(2)]
+        )
+        fd2_scale = torch.cat([deltas, tails.view(torch.uint8)])
+        setattr(
+            experts,
+            f"{prefix}_weight_scale",
+            torch.nn.Parameter(fd2_scale, requires_grad=False),
+        )
+
+    views = experts.get_expert_weights()
+    assert len(views) == 6
+    for view in views:
+        assert view.shape[0] == 2
+        assert view.is_contiguous()
+        tmp = view[0].clone()
+        view[0].copy_(view[1])
+        view[1].copy_(tmp)
+
+    for prefix, rows, k_dim in (
+        ("w13", 2 * INTER, HIDDEN),
+        ("w2", HIDDEN, INTER),
+    ):
+        scale = getattr(experts, f"{prefix}_weight_scale")
+        delta_nbytes = 2 * rows * (k_dim // 32)
+        swapped_deltas = scale[:delta_nbytes].view(2, -1)
+        swapped_tails = scale[delta_nbytes:].view(torch.int32).view(2, rows)
+        assert torch.all(swapped_deltas[0] == 12)
+        assert torch.all(swapped_deltas[1] == 11)
+        assert torch.all(swapped_tails[0] == 1001)
+        assert torch.all(swapped_tails[1] == 1000)
+
+
+@pytest.mark.cpu_test
+def test_gfx942_disables_mega_moe_shared_expert_fusion(monkeypatch):
+    """MegaMoEGfx942 supports target `top_k=6`, not `top_k=7` fused shared
+    experts; `DeepseekV4MoE` must keep the shared expert unfused on gfx942."""
+    from vllm.config import CompilationConfig, KernelConfig, set_current_vllm_config
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    _install_gfx942_protocol_stub(monkeypatch)
+    monkeypatch.setenv("VLLM_DISABLE_SHARED_EXPERTS_STREAM", "1")
+    monkeypatch.setattr(
+        model_module.rocm_aiter_ops, "is_fused_moe_enabled", lambda: True
+    )
+    monkeypatch.setattr(
+        model_module.rocm_aiter_ops,
+        "is_fusion_moe_shared_experts_enabled",
+        lambda: False,
+    )
+    monkeypatch.setattr(model_module, "on_gfx950", lambda: False)
+    monkeypatch.setattr(model_module, "on_gfx942", lambda: True, raising=False)
+    monkeypatch.setattr(mega_moe_module, "on_gfx942", lambda: True, raising=False)
+    from vllm.distributed import parallel_state
+
+    monkeypatch.setattr(
+        parallel_state,
+        "_TP",
+        SimpleNamespace(rank_in_group=0, world_size=1),
+    )
+    monkeypatch.setattr(
+        model_module,
+        "get_ep_group",
+        lambda: SimpleNamespace(rank_in_group=0, world_size=8, cpu_group="ep"),
+    )
+    monkeypatch.setattr(
+        mega_moe_module,
+        "get_ep_group",
+        lambda: SimpleNamespace(rank_in_group=0, world_size=8, cpu_group="ep"),
+    )
+
+    monkeypatch.setattr(
+        model_module,
+        "resolve_layer_fused_shared_expert",
+        lambda *args, **kwargs: kwargs.get("moe_backend") == "aiter_mega_moe",
+    )
+    cfg = _gfx942_vllm_config(ep_size=8)
+    cfg.model_config.dtype = torch.bfloat16
+    cfg.model_config.quantization_config = None
+    cfg.quant_config = SimpleNamespace(
+        online_quantization_config=None,
+        get_quant_method=lambda layer, prefix: UnquantizedLinearMethod(),
+    )
+    cfg.kernel_config = KernelConfig(moe_backend="aiter_mega_moe")
+    cfg.scheduler_config = SimpleNamespace(max_num_batched_tokens=4096)
+    cfg.compilation_config = CompilationConfig(custom_ops=["none"])
+    hf = cfg.model_config.hf_config
+    hf.swiglu_limit = 10.0
+    hf.norm_topk_prob = True
+    hf.scoring_func = "sqrtsoftplus"
+    hf.routed_scaling_factor = 1.0
+    hf.n_shared_experts = 1
+    hf.hidden_act = "silu"
+    hf.num_hash_layers = 0
+    hf.topk_method = "noaux_tc"
+
+    with set_current_vllm_config(cfg), torch.device("meta"):
+        moe = DeepseekV4MoE(cfg, prefix="model.layers.3.ffn")
+
+    assert moe.experts.fuse_shared_expert is False
+    assert moe.experts.top_k == 6
+    assert moe.shared_experts is not None
 
 
 @pytest.mark.cpu_test
