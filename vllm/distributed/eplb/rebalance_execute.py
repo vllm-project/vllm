@@ -5,6 +5,7 @@
 This involves the exchange of expert weights between GPUs.
 """
 
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -500,12 +501,54 @@ def move_to_buffer(
     return transfer_metadata
 
 
+class RowIndexRing:
+    """Bounded index scratch for one async model's copy-back thread and stream."""
+
+    def __init__(self, device: torch.device, num_local_experts: int):
+        self._owner = threading.current_thread()
+        self._stream = torch.cuda.current_stream(device)
+        # Each local destination occurs at most once, with one source index.
+        self._host = torch.empty(
+            (8, 2 * num_local_experts), dtype=torch.int32, device="cpu", pin_memory=True
+        )
+        self._device = torch.empty_like(self._host, device=device, pin_memory=False)
+        self._events = [torch.cuda.Event() for _ in range(len(self._host))]
+        self._next = 0
+
+    def try_stage(
+        self, indices: list[int], device: torch.device
+    ) -> torch.Tensor | None:
+        # Stream ordering protects device indices through the last kernel read.
+        # The host write additionally needs the preceding H2D to have finished.
+        if (
+            threading.current_thread() is not self._owner
+            or torch.cuda.current_stream(device) != self._stream
+            or len(indices) > self._host.shape[1]
+        ):
+            return None
+
+        for offset in range(len(self._events)):
+            slot = (self._next + offset) % len(self._events)
+            event = self._events[slot]
+            if not event.query():
+                continue
+            host = self._host[slot, : len(indices)]
+            host.numpy()[:] = indices
+            rows = self._device[slot, : len(indices)]
+            rows.copy_(host, non_blocking=True)
+            event.record(self._stream)
+            self._next = (slot + 1) % len(self._events)
+            return rows
+        return None
+
+
 def move_from_buffer(
     expert_weights: Sequence[torch.Tensor],
     expert_weights_buffers: list[torch.Tensor],
     transfer_metadata: TransferMetadata,
     new_indices: np.ndarray,
     ep_rank: int,
+    row_indices: RowIndexRing | None = None,
 ) -> None:
     """Copies expert weights from communication buffers back to the target weight
     tensors after EPLB rebalancing.
@@ -518,6 +561,7 @@ def move_from_buffer(
         new_indices: (num_experts_total,) mapping from local rows to desired
             (possibly global) expert id, after rebalance.
         ep_rank: Rank of the process in the expert parallel group.
+        row_indices: Optional async copy-back scratch.
 
     """
     is_unchanged = transfer_metadata.is_unchanged
@@ -567,6 +611,7 @@ def move_from_buffer(
             dst_rows.tolist(),
             expert_weights_buffers,
             src_rows.tolist(),
+            row_indices=row_indices,
         )
 
 
@@ -588,6 +633,7 @@ def copy_rows(
     dst_rows: list[int],
     src: Sequence[torch.Tensor],
     src_rows: list[int],
+    row_indices: RowIndexRing | None = None,
 ) -> None:
     """`d[i].copy_(s[j])` for every tensor pair `(d, s)` and row pair `(i, j)`,
     in one launch per tensor on CUDA (expert weights are contiguous)."""
@@ -596,7 +642,11 @@ def copy_rows(
             for i, j in zip(dst_rows, src_rows):
                 d[i].copy_(s[j], non_blocking=True)
         return
-    rows = async_tensor_h2d(dst_rows + src_rows, dst[0].device, torch.int32)
+    device = dst[0].device
+    indices = dst_rows + src_rows
+    rows = row_indices.try_stage(indices, device) if row_indices is not None else None
+    if rows is None:
+        rows = async_tensor_h2d(indices, device, torch.int32)
     for d, s in zip(dst, src):
         row_len = d.numel() // d.shape[0]
         block = 16384 // d.element_size()
