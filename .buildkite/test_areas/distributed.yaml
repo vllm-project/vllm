@@ -479,6 +479,8 @@ steps:
   - "!vllm/distributed/kv_transfer/"
   - tests/distributed/test_pynccl
   - tests/distributed/test_events
+  - tests/distributed/test_kv_replay_audit.py
+  - examples/features/kv_events/kv_replay_audit.py
   - tests/distributed/test_kv_events_snapshot.py
   - tests/distributed/test_kv_snapshot_bootstrap.py
   - tests/distributed/test_kv_cache_events.py
@@ -490,6 +492,7 @@ steps:
   - export NCCL_CUMEM_HOST_ENABLE=0
   - pytest -v -s tests/distributed/test_pynccl.py
   - pytest -v -s tests/distributed/test_events.py
+  - pytest -v -s tests/distributed/test_kv_replay_audit.py
   - >-
     pytest -v -s
     tests/distributed/test_kv_events_snapshot.py
