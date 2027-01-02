@@ -32,6 +32,7 @@ from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.model_loader.reload import weight_update_active
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import (
     HasInnerState,
@@ -51,6 +52,7 @@ from vllm.model_executor.models.radio import (
     radio_config_from_args,
 )
 from vllm.model_executor.models.utils import (
+    StageMissingLayer,
     WeightsMapper,
     init_vllm_registered_model,
     maybe_prefix,
@@ -1708,10 +1710,13 @@ class NemotronH_Nano_VL_V2(
     ) -> torch.Tensor | None:
         return self.language_model.compute_logits(hidden_states)
 
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        loaded_params: set[str] = set()
         mm_config = self.model_config.multimodal_config
         assert mm_config is not None
-        load_multimodal_weights = not all(
+        load_multimodal_weights = not isinstance(
+            self.vision_model, StageMissingLayer
+        ) and not all(
             mm_config.get_limit_per_prompt(modality) == 0
             for modality in ("image", "video", "audio")
         )
@@ -1785,11 +1790,14 @@ class NemotronH_Nano_VL_V2(
                     )
                     with torch.no_grad():
                         default_weight_loader(vision_norm_params[param_name], w)
+                    loaded_params.add(f"vision_final_layernorm.{param_name}")
 
         # Fully drain the generator so every mm tensor is buffered, even if
         # the LLM loader stops iterating early.
         llm_weights_iter = llm_weights_gen()
-        self.language_model.load_weights(llm_weights_iter)
+        if not isinstance(self.language_model, StageMissingLayer):
+            for name in self.language_model.load_weights(llm_weights_iter):
+                loaded_params.add(f"language_model.{name}")
         for _ in llm_weights_iter:
             pass
 
@@ -1800,9 +1808,31 @@ class NemotronH_Nano_VL_V2(
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 with torch.no_grad():
                     weight_loader(param, w)
-            self.vision_model.load_weights(vision_weights)
+                loaded_params.add(f"mlp1.{trimmed_name}")
+
+            # Nano 12B VL omits all RADIO LayerScale gains. A partial set
+            # still indicates a missing weight, and reloads can arrive in chunks.
+            legacy_radio = any(
+                name.startswith("radio_model.model.blocks.")
+                for name, _ in vision_weights
+            )
+            gains = (".layer_scale1.lambda1", ".layer_scale2.lambda1")
+            has_gains = any(
+                name.endswith((".ls1", ".ls2", *gains)) for name, _ in vision_weights
+            )
+            if legacy_radio and not has_gains and not weight_update_active():
+                vision_weights.extend(
+                    (name, torch.ones_like(param))
+                    for name, param in self.vision_model.named_parameters()
+                    if name.endswith(gains)
+                )
+            for name in self.vision_model.load_weights(vision_weights):
+                loaded_params.add(f"vision_model.{name}")
             if self.sound_encoder is not None and len(sound_weights) > 0:
-                self.sound_encoder.load_weights(sound_weights)
+                for name in self.sound_encoder.load_weights(sound_weights):
+                    loaded_params.add(f"sound_encoder.{name}")
+
+        return loaded_params
 
     def get_vit_model_from_radio_config(
         self,
