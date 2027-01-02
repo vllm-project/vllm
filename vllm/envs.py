@@ -148,6 +148,9 @@ if TYPE_CHECKING:
     VLLM_MXFP4_EMULATION_DEQUANT_AT_LOAD: bool = False
     VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD: bool = True
     VLLM_RESIDUAL_SP_MIN_TOKENS: int = 1024
+    VLLM_ROCM_ERGO_STAGED_SDMA: int = 2
+    VLLM_ROCM_ERGO_STAGED_SDMA_MAX_ROWS: int = 2112
+    VLLM_ROCM_ERGO_STAGED_SDMA_SPLIT: float = 0.8
     VLLM_ROCM_USE_AITER: bool = False
     VLLM_ROCM_USE_AITER_CUSTOM_AR: bool = True
     VLLM_ROCM_MUSE_MOE_REDUCE_DTYPE: str = "fp32"
@@ -1408,6 +1411,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "VLLM_ROCM_MUSE_SP_MIN_TOKENS",
             os.getenv("VLLM_RESIDUAL_SP_MIN_TOKENS", "1024"),
         )
+    ),
+    # Ergo on ROCm, staged token-sharded MoE at TP4/EP4: collectives of the
+    # MoE layer on the SDMA copy engines. 0: the kernel collectives
+    # (AITER / RCCL); 1: SDMA, the step's rows at once; 2: SDMA in two parts,
+    # the second part's experts beside the first part's reduce-scatters.
+    "VLLM_ROCM_ERGO_STAGED_SDMA": lambda: int(
+        os.getenv("VLLM_ROCM_ERGO_STAGED_SDMA", "2")
+    ),
+    # Rows per rank one SDMA region holds; a step above it stays on the kernel
+    # collectives.
+    "VLLM_ROCM_ERGO_STAGED_SDMA_MAX_ROWS": lambda: int(
+        os.getenv("VLLM_ROCM_ERGO_STAGED_SDMA_MAX_ROWS", "2112")
+    ),
+    # The first part's share of the rows in mode 2.
+    "VLLM_ROCM_ERGO_STAGED_SDMA_SPLIT": lambda: float(
+        os.getenv("VLLM_ROCM_ERGO_STAGED_SDMA_SPLIT", "0.8")
     ),
     # use aiter linear op if aiter ops are enabled
     # The following list of related ops

@@ -17,6 +17,7 @@ from vllm.distributed.communication_op import (
     tensor_model_parallel_all_reduce,
 )
 from vllm.distributed.eplb.eplb_state import EplbState
+from vllm.distributed.parallel_state import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import ReLUSquaredActivation
 from vllm.model_executor.layers.fused_moe import (
@@ -457,6 +458,8 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         self.akr_shared: AkrRelu2Mlp | None = None
         self.akr_fused_ep: AkrFusedEp | None = None
         self.replicated_shared: ReplicatedSharedExpert | None = None
+        # the staged path's collectives on the SDMA copy engines, set at load
+        self.staged_sdma = False
         self.akr_shared_weights = ffn_packed_weights() and ROUTES.on("shared_ffn")
         self.use_fused_ep_prefill = fused_ep_prefill_enabled(vllm_config) and ROUTES.on(
             "moe_fused_ep"
@@ -561,6 +564,19 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                     self.shared_act_fn,
                     prefer_mxfp8=self.use_fused_ep_shared_mxfp8,
                 )
+        if (
+            self.use_fused_ep_prefill
+            and self.akr_fused_ep is None
+            and self.replicated_shared is None
+            and self.akr_experts is not None
+            and self.experts.routed_experts.moe_config.skip_final_all_reduce
+            and not self.shared_down_proj.reduce_results
+        ):
+            # Token-sharded steps the fused EP MoE does not serve (TP4 + EP4)
+            # take the staged path; its collectives run on the copy engines.
+            from .ops import sdma_staged
+
+            self.staged_sdma = sdma_staged.enabled()
 
     @property
     def _expert_slot_map(self) -> torch.Tensor | None:
@@ -692,6 +708,113 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             shared = sp_reduce_scatter_fp32(self._shared_partial(sp_all_gather(x)))
         return routed, shared
 
+    def _warm_staged_parts(self, tp: int) -> None:
+        """Runs the shared expert at every row count a staged part can have,
+        so that hipBLASLt loads those GEMM solutions at startup."""
+        from .ops.sdma_staged import MAX_ROWS_PER_RANK, MIN_ROWS_PER_RANK, parts
+
+        steps = range(MIN_ROWS_PER_RANK, MAX_ROWS_PER_RANK + 1)
+        rows = sorted({tp * (b - a) for n in steps for a, b in parts(n)})
+        weight = self.shared_up_proj.weight
+        x = torch.zeros(
+            rows[-1], weight.shape[1], dtype=torch.bfloat16, device=weight.device
+        )
+        for m in rows:
+            self._shared_partial(x[:m])
+
+    def _forward_staged_sdma(
+        self, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """The staged path with its collectives on the SDMA copy engines. The
+        rows go in up to two parts, so that the second part's experts overlap
+        the first part's reduce-scatters. None: not for this step."""
+        from .ops.sdma_staged import (
+            GATHER,
+            PER_PART,
+            ROUTED,
+            SHARED,
+            SdmaStagedMoe,
+            fits,
+            parts,
+        )
+
+        n, hidden = x.shape
+        if not fits(n):
+            return None
+        akr = self.akr_experts
+        assert akr is not None
+        tp = get_tensor_model_parallel_world_size()
+        meta = dict(dtype=torch.bfloat16, device="meta")
+        if x.dtype != torch.bfloat16 or not akr.serves(
+            torch.empty(tp * n, hidden, **meta)
+        ):
+            return None
+        router = self.experts.router
+        k = self.top_k
+        row_bytes = 2 * hidden + 8 * k
+        first = SdmaStagedMoe._instance is None
+        t = SdmaStagedMoe.get(row_bytes, hidden)
+        if first and t is not None:
+            self._warm_staged_parts(tp)
+        if t is None:
+            return None
+        cuts = parts(n)
+        if not all(
+            akr.serves(torch.empty(tp * (b - a), hidden, **meta)) for a, b in cuts
+        ):
+            cuts = ((0, n),)
+        x = x.contiguous()
+        router_logits, _ = self.gate(x)
+        topk_weights, topk_ids = router.select_experts(
+            hidden_states=x,
+            router_logits=router_logits,
+            topk_indices_dtype=torch.int32,
+        )
+        u8 = torch.uint8
+        k4 = 4 * k
+        packed = torch.cat(
+            [
+                x.view(u8),
+                topk_weights.contiguous().float().view(u8).view(n, k4),
+                topk_ids.contiguous().int().view(u8).view(n, k4),
+            ],
+            dim=1,
+        )
+        assert packed.shape[1] == row_bytes, (packed.shape, row_bytes)
+        is_padding = get_moe_padding_mask(n * tp)
+        if is_padding is not None and router.masks_padding:
+            is_padding = None
+        if is_padding is not None:
+            is_padding = is_padding.view(tp, n)
+        t.begin_layer()
+        seqs = [
+            t.gather_push(
+                PER_PART * i + GATHER,
+                packed[a:b].contiguous() if len(cuts) > 1 else packed,
+            )
+            for i, (a, b) in enumerate(cuts)
+        ]
+        routed_out = torch.empty(n, hidden, dtype=x.dtype, device=x.device)
+        shared_out = torch.empty(n, hidden, dtype=x.dtype, device=x.device)
+        pending = []
+        for i, (a, b) in enumerate(cuts):
+            full = t.gathered(PER_PART * i + GATHER, seqs[i], b - a)
+            rows = full[:, : 2 * hidden].contiguous().view(torch.bfloat16)
+            routes = full[:, 2 * hidden :].contiguous()
+            w = routes[:, :k4].contiguous().view(torch.float32)
+            ids = routes[:, k4:].contiguous().view(torch.int32)
+            if is_padding is not None:
+                ids = ids.masked_fill(is_padding[:, a:b].reshape(-1, 1), -1)
+            routed = akr(rows, None, w, ids, self.eps).contiguous()
+            r_seq = t.partials_push(PER_PART * i + ROUTED, routed)
+            shared = self._shared_partial(rows).contiguous()
+            s_seq = t.partials_push(PER_PART * i + SHARED, shared)
+            pending.append((i, r_seq, routed, s_seq, shared, a, b))
+        for i, r_seq, routed, s_seq, shared, a, b in pending:
+            t.partials_sum(PER_PART * i + ROUTED, r_seq, routed, routed_out[a:b])
+            t.partials_sum(PER_PART * i + SHARED, s_seq, shared, shared_out[a:b])
+        return routed_out, shared_out
+
     def forward(
         self, x: torch.Tensor, sequence_parallel: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -701,6 +824,10 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         if sequence_parallel:
             if self.akr_fused_ep is not None and self.akr_fused_ep.serves(x.shape[0]):
                 return self._forward_fused_ep(x)
+            if self.staged_sdma and not torch.cuda.is_current_stream_capturing():
+                out = self._forward_staged_sdma(x)
+                if out is not None:
+                    return out
             router_logits, _ = self.gate(x)
             router_logits = sp_all_gather(router_logits)
             x_full = sp_all_gather(x)
