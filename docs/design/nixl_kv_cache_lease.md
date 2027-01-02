@@ -202,6 +202,7 @@ The lease mechanism is controlled through `kv_connector_extra_config` in `--kv-t
 |-------------------------|---------|---------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `kv_lease_duration`     | 30s     | Initial lease duration on P. Heartbeat interval and extension amount are derived automatically (`interval = duration // 6`, `extension = duration * 2 // 3`). |
 | `decoder_kv_blocks_ttl` | 480s    | TTL for KV blocks cached on D in bidirectional transfer mode. Simple fixed timeout, not renewed via heartbeats.                                               |
+| `engine_ttl`            | 3600s   | Idle timeout for remote engine state. Set to a non-positive value to disable eviction.                                                                        |
 
 ```bash
 vllm serve <MODEL> \
