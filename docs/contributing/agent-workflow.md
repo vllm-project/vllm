@@ -45,6 +45,8 @@ uv pip install -r requirements/test/cuda.in
 
 Before writing tests, read [`tests/AGENTS.md`](https://github.com/vllm-project/vllm/blob/main/tests/AGENTS.md). For model-specific requirements, see [model tests](model/tests.md).
 
+Runtime, serving, model, and kernel changes must be validated end-to-end (E2E) on real target hardware (`LLM`, `RemoteOpenAIServer`, `vllm serve`, or E2E pytest suites). Mock-only tests and macOS (Apple Silicon / CPU-only) or CPU-only runs do not validate GPU or serving changes; strictly non-runtime (docs/CI) or CPU/macOS-only changes still require genuine validation on their actual target.
+
 ## Linting and Style
 
 ```bash
@@ -82,10 +84,12 @@ gh pr list --repo vllm-project/vllm --state open --search "<short area keywords>
 PR descriptions for AI-assisted work must include:
 
 - Why this does not duplicate an existing PR.
-- Test commands run and results (for unit tests, the reproducible pytest command and the exact pytest summary line, including time).
+- Real E2E validation evidence: full validation commands (including server startup or pytest commands), raw before/after output (for bug fixes, failing on base and passing with the fix), commit SHA, OS, target hardware/accelerator (e.g. GPU model or CPU), and Python version. For added or modified pytest tests, also include the reproducible pytest command and exact summary line (including time).
 - Model evaluation results when the change affects output, accuracy, or serving.
 - A clear statement that AI assistance was used.
 
+If target-hardware E2E validation cannot be run (e.g. on a macOS or CPU-only host for a GPU/serving change), **fail closed**: stop and report what could not be validated rather than opening a PR (see [`AGENTS.md`](https://github.com/vllm-project/vllm/blob/main/AGENTS.md#contribution-policy-mandatory)).
+
 User-visible changes (features, CLI args, config fields, env vars, models, hardware, defaults, deprecations) must update the rendered docs in the same PR; see [Documenting User-Visible Changes](README.md#documenting-user-visible-changes).
 
-Before opening a PR (drafts included) or requesting re-review, run the `pr-checklist` skill and address its findings.
+Before opening a PR (drafts included) or requesting re-review, run the [`pr-checklist`](https://github.com/vllm-project/vllm/blob/main/.agents/skills/pr-checklist/SKILL.md) skill and address its findings.

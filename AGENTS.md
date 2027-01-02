@@ -43,7 +43,8 @@ Breaching these rules can result in automatic banning.
 - **No duplicates.** Before proposing a PR, check open issues and PRs for the same work. If your approach is materially different, explain why in the issue.
 - **No busywork.** No one-off PRs for tiny edits (a single typo, style change, or mutable default); bundle mechanical cleanups with substantive work.
 - **Human accountability.** Pure agent PRs are not allowed. The human submitter must understand and defend the change end-to-end, review every changed line, and run the relevant tests.
-- **Fail closed.** If the work is duplicate or busywork, do not proceed; explain what is missing.
+- **Mandatory E2E validation.** PRs affecting runtime, serving, model, or kernel behavior must be validated end-to-end (E2E) on real target hardware (`LLM`, `RemoteOpenAIServer`, `vllm serve`, or E2E pytest suites). Mock-only tests and macOS (Apple Silicon / CPU-only) or CPU-only runs do not validate GPU or serving changes; see [`pr-checklist`](.agents/skills/pr-checklist/SKILL.md#2-testing-and-validation).
+- **Fail closed.** If the work is duplicate or busywork, or required E2E validation on target hardware cannot be run (e.g. macOS or CPU-only host for a GPU/serving change), stop and report what is missing — do not open a PR.
 
 PR description, commit, and documentation requirements are in the [agent workflow guide](docs/contributing/agent-workflow.md#pull-requests).
 

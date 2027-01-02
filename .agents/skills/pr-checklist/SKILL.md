@@ -98,7 +98,9 @@ Account for Model Runner V1 (MRV1) deprecation when reviewing model-runner chang
 
 ### 2. Testing and Validation
 
-All serving-engine changes contributed to vLLM must be _validated_: bug fixes must be tested on a reproducer, and new features or performance optimizations must be run locally and/or benchmarked to ensure correctness and effectiveness. It is unacceptable, for example, to contribute a bugfix patch without running vLLM end-to-end and verifying that it resolves the issue as intended.
+All runtime, serving, model, kernel, and behavioral changes contributed to vLLM must be _validated_ end-to-end (E2E) on the real target hardware/backend (`LLM`, `RemoteOpenAIServer`, `vllm serve`, `vllm bench serve`, or E2E pytest suites): bug fixes must be reproduced and verified before and after the fix, and new features or performance optimizations must be run locally and/or benchmarked to confirm correctness and effectiveness. Mock-only tests and macOS (Apple Silicon / CPU-only) or CPU-only runs do not validate GPU, serving, or other-backend runtime changes. Strictly non-runtime (docs, CI, tooling) or strictly CPU/macOS-only changes still require genuine validation on their actual target; Rust frontend changes follow [`rust/AGENTS.md`](../../../rust/AGENTS.md#validation) (in-process `mock_engine` tests validate HTTP/gRPC routing and error mapping only, not deployment wiring or model output).
+
+**Fail closed:** If required E2E validation on target hardware has not been run by the agent or the human submitter (e.g. working on macOS or a CPU-only host for a GPU/serving change), stop, report what could not be validated, and do not open a PR.
 
 Beyond _validation_, many (but not all) changes to vLLM should be _tested_: this includes writing new tests, updating existing tests, and ensuring that the test suite continues to provide reliable coverage of the affected functionality.
 
@@ -106,13 +108,13 @@ Beyond _validation_, many (but not all) changes to vLLM should be _tested_: this
 
 When adding or modifying tests, consider both the coverage and the effectiveness of the test suite. Coverage refers to the extent to which the codebase is exercised by tests, while effectiveness refers to the ability of the tests to catch regressions and ensure correctness.
 
-Assess whether the included test cases are meaningful, concise, and maintainable. Testing should not be exhaustive: local validation is typically sufficient to ensure a baseline correctness of the change. Contributed tests should focus exclusively on areas that are deemed prone to errors, regressions, or complex interactions within the codebase. Recommend deletion of redundant, trivial, or otherwise unnecessary tests: this is one of the most common complaints raised during code reviews.
+Assess whether the included test cases are meaningful, concise, and maintainable. Testing should not be exhaustive: local E2E validation is typically sufficient to ensure baseline correctness of the change. Contributed tests should focus exclusively on areas that are deemed prone to errors, regressions, or complex interactions within the codebase. Recommend deletion of redundant, trivial, or otherwise unnecessary tests: this is one of the most common complaints raised during code reviews.
 
-Check added and changed tests against [`tests/AGENTS.md`](../../../tests/AGENTS.md). For reproducible bugs, the PR must show the new test failing without the fix and passing with it.
+Check added and changed tests against [`tests/AGENTS.md`](../../../tests/AGENTS.md) for test-construction, mock-restriction, and reproducer rules (or [`rust/AGENTS.md`](../../../rust/AGENTS.md#validation) for Rust frontend tests). For reproducible bugs, the PR must show the new test failing without the fix and passing with it on target hardware.
 
 Verify that testing actually exercises the new path, rather than passing through an unchanged path or fallback. Ensure added speculative decoding correctness tests assert nonzero acceptance rate, selection tests identify the desired backend, etc.
 
-Aim to write tests that are meaningful, targeted, and maintainable. Avoid redundant or trivial tests that do not contribute to the overall reliability of the test suite. Avoid using mock objects, especially when highly coupled with internal logic.
+Do not rely on mock-only unit tests to prove behavioral or runtime fixes; mocks coupled to internal logic do not substitute for real E2E validation.
 
 #### 2.2: Test Reliability and Robustness
 
@@ -125,7 +127,7 @@ Frequent sources of flaky tests include:
 
 #### 2.3: Test Automation and Integration
 
-vLLM's CI runs in Buildkite, with the launch configuration under `.buildkite/`. Ensure new tests run in an appropriate CI workflow when the required resources are available; add or update a workflow where needed. If CI cannot exercise the changed path because the required hardware or checkpoint is unavailable, document the missing coverage, the resource constraint, and validation performed outside CI. A CI coverage gap does not waive validation: the human submitter must confirm the required validation before publishing the PR.
+vLLM's CI runs in Buildkite, with the launch configuration under `.buildkite/`, and does not auto-run on untrusted PRs. Ensure new tests run in an appropriate CI workflow when the required resources are available; add or update a workflow where needed. If CI cannot exercise the changed path because the required hardware or checkpoint is unavailable, document the missing coverage, the resource constraint, and validation performed outside CI. A CI coverage gap — or waiting on CI — never waives local E2E validation on target hardware: the human submitter must confirm the required validation before publishing the PR.
 
 ### 3. Code Quality and Style
 
@@ -186,15 +188,13 @@ Ensure the Result section makes clear, concise claims about the accomplishment:
 
 For the stated claims, ensure the PR provides sufficient evidence, examples, or references to support them, making it easy for reviewers to verify the correctness and impact of the changes.
 
-For newly added tests, the PR description must disclose the commit SHA tests were run on, the testing commands and pytest summary output, including test time.
+Disclose the commit SHA, OS and target hardware/accelerator (e.g. GPU model or CPU), Python version, model configuration, full E2E and pytest commands (including server startup), and raw before/after output (including pytest summary lines and test times) for both main and the PR. Mocked unit tests and macOS (Apple Silicon / CPU-only) or CPU-only runs are not valid evidence for GPU, serving, or other-backend runtime fixes. Results measured on Python 3.12 or older, 3.13 before 3.13.13, or 3.14 before 3.14.4 do not support performance claims; see the [agent workflow guide](../../../docs/contributing/agent-workflow.md#environment-setup). Paste or attach raw reproducer, accuracy, and benchmark output; summary tables are not a substitute. For repeated benchmarks, report run count and variability. For kernel performance changes, include before/after profile visualizations/timelines when they help explain the measured gains. Link relevant CI failures or regressing PRs when they motivate the change. Use detail tags to organize and contain long sections.
 
-Present main and PR results with full commands (including server startup), commit IDs, and model/hardware configuration, including the Python version. Results measured on Python 3.12 or older, 3.13 before 3.13.13, or 3.14 before 3.14.4 do not support performance claims; see the [agent workflow guide](../../../docs/contributing/agent-workflow.md#environment-setup). Paste or attach raw reproducer, accuracy, and benchmark output;  summary tables are not a substitute. For repeated benchmarks, report run count and variability. For kernel performance changes, include before/after profile visualizations/timelines when they help explain the measured gains. Link relevant CI failures or regressing PRs when they motivate the change. Use detail tags to organize and contain long sections.
-
-- For bug fixes, show the same command failing on main and passing on the PR, with raw error and success logs.
-- For new features, ensure that usage examples are included and validated to confirm that the feature works as intended.
-- For refactoring, ensure that changes are sufficiently validated at appropriate test levels (unit is sufficient for minor refactors, E2E serving is required for significant refactoring).
+- For bug fixes, show the same E2E command failing on main and passing on the PR on target hardware, with raw error and success logs.
+- For new features, ensure that E2E usage examples are included and validated on target hardware to confirm that the feature works as intended.
+- For refactoring, ensure that changes are sufficiently validated at appropriate test levels (unit is sufficient for minor refactors, E2E serving on target hardware is required for significant refactoring).
 - For model-affecting changes, include before/after accuracy evaluation commands and raw output (e.g. `lm_eval`) on relevant tasks.
-- For performance optimizations, include benchmarks or tests that validate the claimed gains. Demonstrate an end-to-end speedup on a concrete serving workload (e.g. `vllm bench serve`), microbenchmarks alone is insufficient.
+- For performance optimizations, include benchmarks or tests that validate the claimed gains. Demonstrate an end-to-end speedup on a concrete serving workload (e.g. `vllm bench serve`); microbenchmarks alone are insufficient.
 
 #### 4.4: Implementation Details
 

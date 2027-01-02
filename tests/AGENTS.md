@@ -20,15 +20,23 @@
   (search for `def create_test_model_config`). Mock only external services.
   Pick the cheapest setup that exercises the change: a layer or kernel test
   does not need `vllm_runner`, and single-rank parallel state is enough when
-  parallelism is irrelevant. A fix to user-visible behavior needs at least one
-  regression test through `LLM` (`vllm_runner`) or `RemoteOpenAIServer`, with
-  real weights when loading is involved. A test that only asserts
+  parallelism is irrelevant. A fix to user-visible or serving behavior needs
+  real E2E regression coverage through `LLM` (`vllm_runner`) or
+  `RemoteOpenAIServer` (e.g. `tests/v1/e2e/`, `tests/entrypoints/e2e/`), with
+  real weights when loading is involved. Mock-only tests (`MagicMock` /
+  `SimpleNamespace` stand-ins, or unit-only route mocks) and macOS (Apple
+  Silicon / CPU-only) or CPU-only runs never validate GPU or serving fixes (or
+  fixes targeting another backend); tests must run on the real target
+  hardware/backend exercising the changed path. A test that only asserts
   `assert_called*` or "no exception" guards nothing.
 - **Show the failure before the fix.** When the bug is reproducible, run the new
-  test on the base commit (rebuild if the fix touches `csrc/`) and confirm it
-  fails for the reported reason, then passes with the fix. Paste both commands
-  and the relevant output in the PR; "fails before" without output is not
-  evidence.
+  reproducer or E2E regression test on the real target hardware/backend on the
+  base commit (rebuild if the fix touches `csrc/`) and confirm it fails for the
+  reported reason, then passes with the fix. Paste both commands, the
+  OS/hardware environment, and raw output in the PR (see
+  [`pr-checklist`](../.agents/skills/pr-checklist/SKILL.md#43-result-claims-and-supporting-evidence));
+  "fails before" without output, or a mocked/CPU-only run for a GPU/serving
+  bug, is not evidence.
 - **Never buy a green CI.** Do not add `flaky`/reruns, retry loops, `skip`,
   `xfail`, lowered thresholds, wider `atol`/`rtol`, or deletions to make a test
   pass. Find out whether the failure is caused by your change or also happens

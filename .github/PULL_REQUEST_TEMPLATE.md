@@ -10,7 +10,7 @@
 
 ### Result
 
-<!-- State the accomplishments in a few concrete, verifiable bullets: speedups, feature support, bug fixes, etc. Show evidence that the original goal was met by the changes, and steps to reproduce validations. For added tests, paste the exact pytest summary (including the time of newly added tests and modified tests) and the commit SHA the tests were run on. -->
+<!-- State the accomplishments in a few concrete, verifiable bullets: speedups, feature support, bug fixes, etc. Show evidence that the original goal was met by including real end-to-end (E2E) validation commands, raw before/after output, OS, target hardware/accelerator (e.g. GPU model or CPU), Python version, and commit SHA. For added or modified tests, also paste the exact pytest summary (including test time). Mock-only tests and macOS/CPU-only runs do not validate GPU or serving changes. -->
 
 ---
 
@@ -27,7 +27,7 @@
 - [ ] AI assistance was used during the creation of this PR.
 
 - [ ] **Design Fit:** Minimizes impact on core components, reuses existing functionality, and justifies added complexity.
-- [ ] **Testing and Validation:** Validates the change and ensures any added tests are meaningful and reliable, with CI coverage or documented CI resource constraints and validation performed outside CI.
+- [ ] **Testing and Validation:** Validates the change end-to-end on real target hardware (mock-only or macOS/CPU-only runs do not validate GPU/serving changes) and ensures any added tests are meaningful and reliable, with CI coverage or documented CI resource constraints and validation performed outside CI.
 - [ ] **Code Quality and Style:** Keeps code and comments clear and concise, and updates relevant documentation and examples.
 - [ ] **Pull Request Contents:** Includes a brief summary and relevant links, supports claims with evidence, explains root causes and implementation trade-offs, and follows the contributing guide.
 </details>
