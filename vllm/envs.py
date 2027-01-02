@@ -298,6 +298,8 @@ if TYPE_CHECKING:
     VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB: int | None = None
     VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB: int | None = None
     VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB: int | None = None
+    VLLM_NCCL_QUANT_ALLREDUCE: Literal["NONE", "INT8"] = "NONE"
+    VLLM_NCCL_QUANT_ALLREDUCE_MIN_SIZE_KB: int = 4096
     VLLM_ROCM_VIT_FP8_PAD_HEAD_DIM: int = 16
     VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT: int = 480
     VLLM_MOONCAKE_CONNECTOR_TIMEOUT: float = 30.0
@@ -1617,6 +1619,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # QuickReduce. This does not affect QuickReduce eligibility.
     "VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB": lambda: maybe_convert_int(
         os.environ.get("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB", None)
+    ),
+    # INT8-compressed tensor-parallel all-reduce over NCCL, for GPUs that fall
+    # back to NCCL for all-reduce (e.g. PCIe GPUs without P2P, where custom
+    # all-reduce is unavailable). Only eager (not CUDA-graph-captured) BF16/FP16
+    # all-reduces of at least VLLM_NCCL_QUANT_ALLREDUCE_MIN_SIZE_KB use it, i.e.
+    # prefill; decode keeps the exact NCCL path. Two-shot, per-32-value INT8
+    # blocks with FP32 scales and FP32 accumulation (QuickReduce-style).
+    # Lossy (~1% relative RMS error per all-reduce): validate model accuracy.
+    "VLLM_NCCL_QUANT_ALLREDUCE": env_with_choices(
+        "VLLM_NCCL_QUANT_ALLREDUCE", "NONE", ["NONE", "INT8"]
+    ),
+    # Minimum all-reduce size (KB) for VLLM_NCCL_QUANT_ALLREDUCE. Default 4 MiB.
+    "VLLM_NCCL_QUANT_ALLREDUCE_MIN_SIZE_KB": lambda: int(
+        os.getenv("VLLM_NCCL_QUANT_ALLREDUCE_MIN_SIZE_KB", "4096")
     ),
     # Enable parallel decode top-16 selection for the MiniMax-M3.1 NVFP4
     # indexer on ROCm gfx950 (MI355X). Set to 1 to enable; disabled by default.
