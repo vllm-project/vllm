@@ -295,6 +295,12 @@ class RequestState:
             self.stats.arrival_time = update.arrival_time
         self.is_prefilling = True
 
+    @property
+    def num_cached_tokens_for_usage(self) -> int:
+        if self.remote_prefill_cached_tokens is not None:
+            return self.remote_prefill_cached_tokens
+        return self.num_cached_tokens
+
     def observe_prefill(self, output: EngineCoreOutput) -> None:
         if self._previous_prompt is not None:
             # The scheduler ends a dropped update with an empty LENGTH output.
@@ -309,20 +315,14 @@ class RequestState:
             self._previous_prompt = None
 
         stats = output.prefill_stats
-
-        # The prefill worker's count overrides decode cache hits
-        if self.remote_prefill_cached_tokens is not None:
-            self.num_cached_tokens = self.remote_prefill_cached_tokens
-        elif stats is not None:
-            self.num_cached_tokens = stats.num_cached_tokens
-
         if stats is None:
             return
 
+        self.num_cached_tokens = stats.num_cached_tokens
         self.num_cache_creation_tokens = stats.num_cache_creation_tokens
         if self.parent_req is not None:
             self.parent_req.observe_prefill(
-                self.num_cached_tokens, self.num_cache_creation_tokens
+                self.num_cached_tokens_for_usage, self.num_cache_creation_tokens
             )
 
     @classmethod
@@ -460,7 +460,7 @@ class RequestState:
                 self.sent_tokens_offset = self.detokenizer.num_output_tokens()
 
         external_req_id = self.external_req_id
-        num_cached_tokens = self.num_cached_tokens
+        num_cached_tokens = self.num_cached_tokens_for_usage
         num_cache_creation_tokens = self.num_cache_creation_tokens
 
         output = self._new_completion_output(new_token_ids, finish_reason, stop_reason)

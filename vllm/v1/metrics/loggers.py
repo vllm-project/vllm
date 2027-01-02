@@ -1358,10 +1358,16 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             self.histogram_request_num_preemptions[engine_idx].observe(
                 finished_request.num_preemptions
             )
-            # Calculate prefill KV compute (excludes cached tokens)
-            prefill_kv_computed = finished_request.num_prompt_tokens - max(
-                finished_request.num_cached_tokens, 0
-            )
+            # A KV load can fail before Decode runs any prefill.
+            if (
+                finished_request.finish_reason == FinishReason.ERROR
+                and not finished_request.has_prefill_stats
+            ):
+                prefill_kv_computed = 0
+            else:
+                prefill_kv_computed = finished_request.num_prompt_tokens - max(
+                    finished_request.num_cached_tokens, 0
+                )
             self.histogram_prefill_kv_computed_request[engine_idx].observe(
                 prefill_kv_computed
             )

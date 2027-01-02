@@ -299,6 +299,8 @@ class RequestStateStats:
     # Track if this request asked for the watermark but could not use it
     is_watermark_skipped: bool = False
 
+    has_prefill_stats: bool = False
+
 
 @dataclass(slots=True)
 class FinishedRequestStats:
@@ -318,6 +320,7 @@ class FinishedRequestStats:
     mean_time_per_output_token: float = 0.0
     is_corrupted: bool = False
     num_cached_tokens: int = 0
+    has_prefill_stats: bool = False
 
 
 @dataclass(slots=True)
@@ -549,6 +552,7 @@ class IterationStats:
         self.num_generation_tokens += num_new_generation_tokens
         if is_prefilling:
             if output.prefill_stats is not None:
+                req_stats.has_prefill_stats = True
                 self.prompt_token_stats.update_from_output(output.prefill_stats)
 
             first_token_latency = self._time_since(req_stats.arrival_time)
@@ -662,6 +666,7 @@ class IterationStats:
             mean_time_per_output_token=mean_time_per_output_token,
             is_corrupted=req_stats.is_corrupted,
             num_cached_tokens=num_cached_tokens,
+            has_prefill_stats=req_stats.has_prefill_stats,
         )
         self.finished_requests.append(finished_req)
 
