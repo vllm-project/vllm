@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM-5.3-Flash planar KDA prefill conv (`kda_prefill_conv`: `auto`, the default,
-takes it on SM10x): the kernel, its startup JIT warmup and its wiring in the KDA
+takes it on SM80+): the kernel, its startup JIT warmup and its wiring in the KDA
 layer.
 
 Kernel. `causal_conv1d_planar` replaces `causal_conv1d_fn` on the chunked
@@ -909,10 +909,10 @@ def test_resolve_kda_prefill_conv(monkeypatch):
     # bf16 weights it is refused like any other mixed pairing.
     with pytest.raises(ValueError, match="bfloat16"):
         kda._resolve_kda_prefill_conv("planar", 4, bf16, torch.float32, bf16)
-    # "auto" (the default) takes the planar kernel on SM10x devices only, for
+    # "auto" (the default) takes the planar kernel on SM80+ CUDA devices, for
     # the two pairings above, and never raises; "planar" stays available on
-    # other CUDA devices. The device capability is patched at class level so
-    # the real family check runs.
+    # older CUDA devices. The device capability is patched at class level so
+    # the real capability check runs.
     platform_cls = type(kda.current_platform)
 
     def set_capability(major, minor):
@@ -922,9 +922,10 @@ def test_resolve_kda_prefill_conv(monkeypatch):
             classmethod(lambda cls, device_id=0: DeviceCapability(major, minor)),
         )
 
-    set_capability(10, 3)
-    assert kda._resolve_kda_prefill_conv("auto", 4, bf16, bf16) == "planar"
-    assert kda._resolve_kda_prefill_conv("auto", 4, bf16, torch.float32) == "planar"
+    for major, minor in ((8, 0), (8, 9), (9, 0), (10, 3), (12, 0)):
+        set_capability(major, minor)
+        assert kda._resolve_kda_prefill_conv("auto", 4, bf16, bf16) == "planar"
+        assert kda._resolve_kda_prefill_conv("auto", 4, bf16, torch.float32) == "planar"
     assert kda._resolve_kda_prefill_conv("auto", 4, bf16, torch.float16) == (
         "causal_conv1d"
     )
@@ -932,7 +933,7 @@ def test_resolve_kda_prefill_conv(monkeypatch):
         "causal_conv1d"
     )
     assert kda._resolve_kda_prefill_conv("auto", 3, bf16, bf16) == "causal_conv1d"
-    for major, minor in ((9, 0), (12, 0)):
+    for major, minor in ((7, 0), (7, 5)):
         set_capability(major, minor)
         assert kda._resolve_kda_prefill_conv("auto", 4, bf16, bf16) == ("causal_conv1d")
         assert kda._resolve_kda_prefill_conv("planar", 4, bf16, bf16) == "planar"

@@ -3,7 +3,7 @@
 """Varlen causal short conv + SiLU as a tile stencil, planar output.
 
 Written for the GLM-5.3-Flash KDA prefill path (`kda_prefill_conv`: the
-default `auto` takes it on SM10x); the kernels are width-4 `causal_conv1d_fn`
+default `auto` takes it on SM80+); the kernels are width-4 `causal_conv1d_fn`
 replacements for any caller.
 
 Same math and conv-state contract as `causal_conv1d_fn` (vLLM Triton, width
