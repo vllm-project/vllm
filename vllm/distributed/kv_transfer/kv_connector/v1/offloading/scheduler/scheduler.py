@@ -3200,6 +3200,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
         )
         return self._cached_block_ids(block_hash, group_ids)
 
+    def on_kv_cache_discard(self) -> None:
+        """Stop the store handlers from reading the requests' GPU blocks."""
+        for req_id in self._req_status:
+            for handler in self._store_handlers.values():
+                handler.on_request_restarted(req_id)
+
     def reset_cache(self) -> None:
         """Reset the offloading manager cache, evicting all stored chunks."""
         # reset_cache cannot be called in the middle of a schedule step.

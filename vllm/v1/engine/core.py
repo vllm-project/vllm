@@ -1020,6 +1020,11 @@ class EngineCore:
             reset_connector=reset_connector,
         ):
             raise RuntimeError("Failed to reset the KV connector cache.")
+        # The KV cache memory can be released before the next step, so the
+        # connector must not store the preempted requests' blocks in that step.
+        connector = self.scheduler.get_kv_connector()
+        if connector is not None:
+            connector.on_kv_cache_discard()
         if reset_mm_cache:
             self.reset_mm_cache()
         self.reset_encoder_cache()
