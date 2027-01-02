@@ -299,6 +299,8 @@ curl -X POST http://localhost:8000/v1/load_lora_adapter \
 }'
 ```
 
+For gRPC, `Control.LoadLora` uses `source_path` for the adapter path and accepts the optional fields `load_inplace` and `lora_version`. Older servers ignore both fields and reject same-name reloads with `ALREADY_EXISTS`.
+
 Generation requests still select the adapter by name only. Offline, set `lora_version` on the `LoRARequest` passed to both `add_lora` and later generation requests.
 
 Finish or abort the adapter's in-flight requests before replacing its weights: `lora_version` does not recompute their KV. The SageMaker `/adapters` endpoint does not support `lora_version`.

@@ -45,6 +45,7 @@ use vllm_engine_core_client::protocol::handshake::{
 use vllm_engine_core_client::protocol::kv_events::{
     BlockRemoved, BlockStored, ExternalBlockHash, ExtraKeyValue, KvCacheEvent, KvEventBatch,
 };
+use vllm_engine_core_client::protocol::lora::LoraRequest;
 use vllm_engine_core_client::protocol::multimodal::{
     MmBatchedField, MmFeatureSpec, MmField, MmFieldElem, MmKwargValue,
 };
@@ -3461,7 +3462,15 @@ async fn control_lora_lifecycle_selects_adapter_for_generation() {
             None,
             |dealer, push| {
                 boxed_test_future(async move {
-                    reply_utility_bool(dealer, push, "add_lora", true).await;
+                    for (load_inplace, lora_version) in [(false, "step-1"), (true, "step-2")] {
+                        let args =
+                            reply_utility(dealer, push, "add_lora", Value::Boolean(true)).await;
+                        let (lora,): (LoraRequest,) =
+                            rmpv::ext::from_value(args).expect("decode add_lora arguments");
+                        assert_eq!(lora.lora_int_id, 1);
+                        assert_eq!(lora.load_inplace, load_inplace);
+                        assert_eq!(lora.lora_version.as_deref(), Some(lora_version));
+                    }
 
                     let frames = recv_engine_message(dealer).await;
                     assert_eq!(frames[0].as_ref(), &[0x00]);
@@ -3470,6 +3479,8 @@ async fn control_lora_lifecycle_selects_adapter_for_generation() {
                     let lora = request.lora_request.expect("generation LoRA request");
                     assert_eq!(lora.lora_name, "adapter");
                     assert_eq!(lora.lora_int_id, 1);
+                    assert!(!lora.load_inplace);
+                    assert_eq!(lora.lora_version.as_deref(), Some("step-2"));
                     send_outputs(
                         push,
                         engine_outputs_for_request(
@@ -3500,32 +3511,34 @@ async fn control_lora_lifecycle_selects_adapter_for_generation() {
         .load_lora(pb::LoadLoraRequest {
             lora_name: "denied-adapter".to_string(),
             source_path: denied_source_path.to_string_lossy().into_owned(),
+            ..Default::default()
         })
         .await
         .expect_err("local LoRA path should be validated before engine load");
     assert_eq!(denied.code(), tonic::Code::InvalidArgument);
 
-    let loaded = control_client
-        .load_lora(pb::LoadLoraRequest {
-            lora_name: "adapter".to_string(),
-            source_path: "adapter".to_string(),
-        })
-        .await
-        .expect("load LoRA")
-        .into_inner();
+    let mut load = pb::LoadLoraRequest {
+        lora_name: "adapter".to_string(),
+        source_path: "adapter".to_string(),
+        lora_version: Some("step-1".to_string()),
+        ..Default::default()
+    };
+    let loaded = control_client.load_lora(load.clone()).await.expect("load LoRA").into_inner();
     assert_eq!(
         loaded.adapter.as_ref().map(|adapter| adapter.lora_id),
         Some(1)
     );
 
+    load.lora_version = Some("step-2".to_string());
     let duplicate = control_client
-        .load_lora(pb::LoadLoraRequest {
-            lora_name: "adapter".to_string(),
-            source_path: "adapter".to_string(),
-        })
+        .load_lora(load.clone())
         .await
         .expect_err("duplicate LoRA name should be rejected");
     assert_eq!(duplicate.code(), tonic::Code::AlreadyExists);
+
+    load.load_inplace = true;
+    let reloaded = control_client.load_lora(load).await.expect("reload LoRA in place").into_inner();
+    assert_eq!(reloaded.adapter, loaded.adapter);
 
     let listed = control_client
         .list_loras(pb::ListLorasRequest {})
