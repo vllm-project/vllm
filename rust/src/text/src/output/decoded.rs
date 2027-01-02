@@ -154,7 +154,7 @@ pub enum DecodedTextEvent {
     /// The request has reached the point where prompt-scoped decoding metadata
     /// is ready.
     Start {
-        /// The actual prompt token IDs for this request.
+        /// The original prompt IDs, or empty for embedding prompts.
         prompt_token_ids: Arc<[u32]>,
         /// Cache accounting from the first engine output.
         prompt_cache_usage: PromptCacheUsage,
@@ -259,17 +259,16 @@ pub async fn decoded_text_event_stream(
 
         // If it's the first output, init states and yield `Start` event.
         if decoder.is_none() {
-            let prompt_token_id_logprobs = output
+            let info = output
                 .prompt_info
                 .as_mut()
-                .and_then(|info| info.prompt_token_id_logprobs.take());
-            let prompt_token_ids =
-                output.prompt_token_ids().expect("first llm output must carry prompt token ids");
-            prompt_token_count = prompt_token_ids.len();
+                .expect("first llm output must carry prompt metadata");
+            let prompt_token_ids = info.context.token_ids();
+            prompt_token_count = info.context.num_tokens();
 
             let dec = match text_tokenizer {
                 Some(tokenizer) => tokenizer.create_decode_stream(
-                    prompt_token_ids,
+                    info.context.decode_ids(),
                     decode_options.skip_special_tokens.unwrap_or(true),
                     decode_options.min_bytes_to_buffer(),
                 ),
@@ -278,15 +277,16 @@ pub async fn decoded_text_event_stream(
             decoder = Some(dec);
 
             y.yield_ok(DecodedTextEvent::Start {
-                prompt_token_ids: prompt_token_ids.clone(),
+                prompt_token_ids: prompt_token_ids.cloned().unwrap_or_default(),
                 prompt_cache_usage,
-                prompt_logprobs: output
-                    .prompt_logprobs()
-                    .map(|logprobs| {
+                prompt_logprobs: prompt_token_ids
+                    .zip(info.prompt_logprobs.as_ref())
+                    .map(|(prompt_token_ids, logprobs)| {
                         decode_prompt_logprobs(text_tokenizer, prompt_token_ids, logprobs)
                     })
                     .transpose()?,
-                prompt_token_id_logprobs,
+                prompt_token_id_logprobs: prompt_token_ids
+                    .and_then(|_| info.prompt_token_id_logprobs.take()),
             })
             .await;
         };

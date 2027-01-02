@@ -9,8 +9,8 @@ use serde_json::Value;
 use uuid::Uuid;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputConstraint;
 use vllm_llm::{
-    EncodedImage, Error as LlmError, GenerateRequest, Logprobs, MmInputs, PositionLogprobs,
-    TokenLogprob,
+    EncodedImage, Error as LlmError, GeneratePrompt, GenerateRequest, Logprobs, MmInputs,
+    PositionLogprobs, TokenLogprob,
 };
 use vllm_proto as pb;
 use vllm_proto::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParamsJson;
@@ -21,6 +21,11 @@ pub(crate) fn to_grpc_request(
     rpc_request_id: Uuid,
     request: GenerateRequest,
 ) -> Result<pb::GenerateRequest, LlmError> {
+    let GeneratePrompt::TokenIds(ids) = request.prompt else {
+        return Err(LlmError::Unsupported {
+            field: "prompt_embeds",
+        });
+    };
     let sampling_params = request.sampling_params;
     let (stop_strings, skip_special_tokens) = request
         .stop_strings
@@ -60,9 +65,7 @@ pub(crate) fn to_grpc_request(
     };
     Ok(pb::GenerateRequest {
         request_id: rpc_request_id.to_string(),
-        prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
-            ids: request.prompt_token_ids,
-        })),
+        prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds { ids })),
         media,
         temperature: Some(sampling_params.temperature),
         sampling: Some(pb::RandomSampling {
@@ -245,7 +248,8 @@ mod tests {
     use serde_json::json;
     use uuid::Uuid;
     use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
-    use vllm_llm::StopStrings;
+    use vllm_engine_core_client::protocol::tensor::WireTensor;
+    use vllm_llm::{PromptEmbeds, StopStrings};
     use vllm_proto::candidate_tokens::Select;
 
     use super::*;
@@ -254,7 +258,7 @@ mod tests {
     fn base_request() -> GenerateRequest {
         GenerateRequest {
             request_id: String::new(),
-            prompt_token_ids: vec![1],
+            prompt: GeneratePrompt::TokenIds(vec![1]),
             sampling_params: Default::default(),
             mm_inputs: None,
             arrival_time: None,
@@ -269,6 +273,22 @@ mod tests {
             lora_request: None,
             stop_strings: None,
         }
+    }
+
+    #[test]
+    fn prompt_embeds_are_not_sent_to_remote_workers() {
+        let embeds =
+            PromptEmbeds::pure(WireTensor::from_f32(vec![1, 1], vec![0.]).unwrap()).unwrap();
+        let request = GenerateRequest {
+            prompt: GeneratePrompt::Embeddings(embeds),
+            ..base_request()
+        };
+        assert!(matches!(
+            to_grpc_request(Uuid::nil(), request),
+            Err(LlmError::Unsupported {
+                field: "prompt_embeds"
+            })
+        ));
     }
 
     #[test]

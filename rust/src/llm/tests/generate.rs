@@ -28,14 +28,15 @@ use vllm_engine_core_client::protocol::request::EngineCoreRequest;
 use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
 use vllm_engine_core_client::protocol::sampling_mask::{MaybeWireSamplingMask, SamplingMask};
 use vllm_engine_core_client::protocol::stats::{PrefillStats, SchedulerStats};
-use vllm_engine_core_client::protocol::tensor::WireNdArray;
+use vllm_engine_core_client::protocol::tensor::{WireNdArray, WireTensor};
 use vllm_engine_core_client::test_utils::{
     IpcNamespace, spawn_mock_engine_task, spawn_mock_engine_task_with_ready,
 };
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig, EngineId};
 use vllm_llm::{
     AdmissionLimits, EngineCoreLlm, Error, FinishReason, GenerateOutputStreamExt as _,
-    GeneratePromptInfo, GenerateRequest, MmInputs, WeightVersionSpan, WeightVersions,
+    GeneratePrompt, GeneratePromptInfo, GenerateRequest, MmInputs, PromptContext, PromptEmbeds,
+    WeightVersionSpan, WeightVersions,
 };
 use vllm_metrics::METRICS;
 use zeromq::prelude::{SocketRecv, SocketSend};
@@ -167,7 +168,7 @@ fn prompt_logprobs() -> Logprobs {
 fn sample_generate_request(request_id: &str, max_tokens: u32) -> GenerateRequest {
     GenerateRequest {
         request_id: request_id.to_string(),
-        prompt_token_ids: vec![11, 22],
+        prompt: GeneratePrompt::TokenIds(vec![11, 22]),
         sampling_params: EngineCoreSamplingParams {
             max_tokens,
             ..EngineCoreSamplingParams::for_test()
@@ -185,6 +186,76 @@ fn sample_generate_request(request_id: &str, max_tokens: u32) -> GenerateRequest
         lora_request: None,
         stop_strings: None,
     }
+}
+
+#[tokio::test]
+async fn pure_embeds_count_toward_admission_and_raw_usage_without_ids() {
+    let model_name = request_metrics_model_name("pure-embeds");
+    let ipc = IpcNamespace::new().unwrap();
+    let address = ipc.handshake_endpoint();
+    let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+    let (shutdown_tx, engine_task) = spawn_mock_engine_task_with_ready(
+        address.clone(),
+        EngineId::from_engine_index(0),
+        EngineCoreReadyResponse {
+            prompt_embeds_size: Some(4),
+            ..default_ready_response()
+        },
+        move |dealer, push| {
+            Box::pin(async move {
+                let add = recv_engine_message(dealer).await;
+                let request: EngineCoreRequest = rmp_serde::from_slice(&add[1]).unwrap();
+                assert!(request.prompt_token_ids.is_none());
+                assert!(request.prompt_is_token_ids.is_none());
+                assert_eq!(request.prompt_embeds.unwrap().shape, [3, 4]);
+                finish_rx.await.unwrap();
+                send_outputs(
+                    push,
+                    RequestBatchOutputs {
+                        outputs: vec![request_output(
+                            &request.request_id,
+                            vec![1],
+                            Some(EngineCoreFinishReason::Length),
+                        )],
+                        finished_requests: Some(BTreeSet::from([request.request_id])),
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+            })
+        },
+    );
+    let llm = connect_async_llm_with_ipc(address, 0, &model_name, &ipc)
+        .await
+        .with_admission_limits(AdmissionLimits {
+            max_num_queued_tokens: Some(3),
+            ..Default::default()
+        });
+    let embeds =
+        PromptEmbeds::pure(WireTensor::from_f32(vec![3, 4], vec![0.; 12]).unwrap()).unwrap();
+    let first = llm
+        .generate(GenerateRequest {
+            prompt: GeneratePrompt::Embeddings(embeds),
+            ..sample_generate_request("embeds", 1)
+        })
+        .await
+        .unwrap();
+    let second = llm.generate(sample_generate_request("queued", 1)).await.map(|_| ());
+    assert_matches!(second, Err(Error::PrefillBacklogFull));
+    finish_tx.send(()).unwrap();
+    let collected = first.collect_output().await.unwrap();
+    assert!(collected.prompt_token_ids.is_empty());
+    assert_eq!(collected.usage.prompt_token_count, 3);
+    let metrics = METRICS.render().unwrap();
+    for (stat, value) in [("count", 1), ("sum", 3)] {
+        assert!(metrics.contains(&format!(
+            "vllm:request_prompt_tokens_{stat}{{model_name=\"{model_name}\",engine=\"0\"}} {value}"
+        )));
+    }
+    let _ = shutdown_tx.send(());
+    engine_task.await.unwrap();
+    llm.shutdown().await.unwrap();
 }
 
 async fn send_outputs(push: &mut PushSocket, outputs: EngineCoreOutputs) {
@@ -297,7 +368,7 @@ async fn generate_streams_outputs() {
     assert_eq!(
         first.prompt_info,
         Some(Box::new(GeneratePromptInfo {
-            prompt_token_ids: vec![11, 22].into(),
+            context: PromptContext::TokenIds(vec![11, 22].into()),
             prompt_logprobs: Some(prompt_logprobs()),
             prompt_token_id_logprobs: None,
         }))
@@ -642,7 +713,7 @@ async fn collect_output_rejects_partial_sampling_mask() {
     let output = vllm_llm::GenerateOutput {
         request_id: "req-partial-mask".to_string(),
         prompt_info: Some(Box::new(GeneratePromptInfo {
-            prompt_token_ids: Arc::from([11_u32, 22]),
+            context: PromptContext::TokenIds(Arc::from([11_u32, 22])),
             prompt_logprobs: None,
             prompt_token_id_logprobs: None,
         })),
@@ -698,7 +769,7 @@ async fn remote_prefill_cache_usage_preserves_decoder_metrics() {
         let ipc = IpcNamespace::new().unwrap();
         let handshake_address = ipc.handshake_endpoint();
         let mut request = sample_generate_request(name, 2);
-        request.prompt_token_ids = (1..=8).collect();
+        request.prompt = GeneratePrompt::TokenIds((1..=8).collect());
         request.sampling_params.extra_args =
             Some([("kv_transfer_params".to_string(), metadata)].into());
         let expected_args = request.sampling_params.extra_args.clone();
@@ -870,7 +941,7 @@ async fn mm_items_exceeding_encoder_cache_rejected_before_submission() {
 
     let mm_request = |request_id: &str, identifiers: [&str; 2]| {
         let mut request = sample_generate_request(request_id, 1);
-        request.prompt_token_ids = vec![11; 1300];
+        request.prompt = GeneratePrompt::TokenIds(vec![11; 1300]);
         request.mm_inputs = Some(MmInputs::Features(
             identifiers
                 .iter()

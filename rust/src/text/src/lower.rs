@@ -19,7 +19,7 @@ use vllm_engine_core_client::protocol::sampling::{
 use vllm_engine_core_client::protocol::structured_outputs::{
     EngineCoreStructuredOutputsParams, StructuredOutputBackend,
 };
-use vllm_llm::{GenerateRequest, StopStrings};
+use vllm_llm::{GeneratePrompt, GenerateRequest, StopStrings};
 use vllm_tokenizer::Tokenizer;
 
 use crate::backend::{DefaultMaxTokens, SamplingHints, SamplingLimits};
@@ -82,7 +82,7 @@ pub fn lower_text_request(
 
     let generate_request = GenerateRequest {
         request_id: request.request_id.clone(),
-        prompt_token_ids,
+        prompt: GeneratePrompt::TokenIds(prompt_token_ids),
         // Align with Python's response path: decoded output state does not retain
         // `mm_inputs`; move them to the engine request to avoid cloning large
         // multimodal tensor payloads.

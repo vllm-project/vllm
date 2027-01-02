@@ -25,7 +25,8 @@ use uuid::Uuid;
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::{
     CollectedGenerateOutput, FinishReason, GenerateOutput, GenerateOutputStreamExt as _,
-    GeneratePromptInfo, GenerateRequest, Logprobs, PositionLogprobs, TokenLogprob,
+    GeneratePrompt, GeneratePromptInfo, GenerateRequest, Logprobs, PositionLogprobs, PromptContext,
+    TokenLogprob,
 };
 use vllm_metrics::{METRICS, RenderRequestType};
 
@@ -585,7 +586,7 @@ impl TextLlm {
             user_max_tokens,
             sampling_hints.default_max_tokens,
             self.processor.max_model_len(),
-            step_template.prompt_token_ids.len() as u32,
+            step_template.prompt.num_tokens() as u32,
         )?;
         let search = BeamSearch::new(
             beam_width.get() as usize,
@@ -619,12 +620,17 @@ impl TextLlm {
             mut search,
         }: PreparedBeamSearch,
     ) -> Result<Vec<impl TextOutputStream + use<>>> {
-        let prompt_token_ids: Arc<[u32]> = step_template.prompt_token_ids.as_slice().into();
+        let GeneratePrompt::TokenIds(ids) = &step_template.prompt else {
+            return Err(Error::UnsupportedWithBeamSearch {
+                param: "prompt_embeds",
+            });
+        };
+        let prompt_token_ids: Arc<[u32]> = ids.as_slice().into();
         let registered = self.beam_searches.register(step_template.request_id.clone());
         for _ in 0..sampling.max_tokens {
             // Cancellation wins a tie, so no step is submitted after it, and
             // drops the step requests in flight, which aborts them.
-            let step = self.run_step(&step_template, &search);
+            let step = self.run_step(&step_template, ids, &search);
             let Either::Right((step_outputs, _)) =
                 future::select(pin!(registered.cancel.cancelled()), pin!(step)).await
             else {
@@ -674,19 +680,19 @@ impl TextLlm {
     async fn run_step(
         &self,
         template: &GenerateRequest,
+        ids: &[u32],
         search: &BeamSearch,
     ) -> Result<Vec<CollectedGenerateOutput>> {
         // Like Python, each step request has its own ID; an abort by the
         // request's ID reaches the search through `BeamSearches` instead.
         let step_id = format!("{}-{}", template.request_id, Uuid::new_v4().simple());
         try_join_all(search.live.iter().enumerate().map(|(index, beam)| {
-            let mut prompt_token_ids =
-                Vec::with_capacity(template.prompt_token_ids.len() + beam.len as usize);
-            prompt_token_ids.extend_from_slice(&template.prompt_token_ids);
+            let mut prompt_token_ids = Vec::with_capacity(ids.len() + beam.len as usize);
+            prompt_token_ids.extend_from_slice(ids);
             search.extend_with_path(beam.leaf, &mut prompt_token_ids);
             let request = GenerateRequest {
                 request_id: format!("{step_id}-beam-{index}"),
-                prompt_token_ids,
+                prompt: GeneratePrompt::TokenIds(prompt_token_ids),
                 // Stamped at submission, like Python.
                 arrival_time: None,
                 // Like Python, steps keep the request's `data_parallel_rank`, so
@@ -712,7 +718,7 @@ impl TextLlm {
         let output = GenerateOutput {
             request_id: text_request.request_id.clone(),
             prompt_info: Some(Box::new(GeneratePromptInfo {
-                prompt_token_ids: prompt_token_ids.clone(),
+                context: PromptContext::TokenIds(prompt_token_ids.clone()),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             })),

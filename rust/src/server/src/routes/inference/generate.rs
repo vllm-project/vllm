@@ -860,7 +860,7 @@ mod tests {
             request_id: String::new(),
             prompt_info: prompt_token_ids.map(|ids| {
                 Box::new(GeneratePromptInfo {
-                    prompt_token_ids: Arc::from(ids),
+                    context: vllm_llm::PromptContext::TokenIds(Arc::from(ids)),
                     prompt_logprobs: None,
                     prompt_token_id_logprobs: None,
                 })

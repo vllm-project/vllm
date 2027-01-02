@@ -28,6 +28,7 @@ use crate::{Error, FinishReason, Result, TextOutputStream};
 #[derive(Debug, Clone, PartialEq)]
 pub struct CollectedTextOutput {
     pub text: String,
+    /// The original prompt IDs, or empty for embedding prompts.
     pub prompt_token_ids: Arc<[u32]>,
     pub prompt_logprobs: Option<DecodedPromptLogprobs>,
     /// Log probabilities of the request's `prompt_logprob_token_ids`, when

@@ -449,7 +449,10 @@ mod tests {
         };
 
         let prepared = processor.prepare(token_ids()).unwrap();
-        assert_eq!(prepared.generate_request.prompt_token_ids, vec![1, 2, 99]);
+        assert_eq!(
+            prepared.generate_request.prompt.token_ids(),
+            Some(&[1, 2, 99][..])
+        );
         // The output is never detokenized.
         assert!(!prepared.text_request.decode_options.detokenize);
 
@@ -530,8 +533,8 @@ mod tests {
 
         assert_eq!(processor.tokenize(request.clone()).unwrap(), vec![3, 4, 5]);
         assert_eq!(
-            processor.prepare(request).unwrap().generate_request.prompt_token_ids,
-            vec![3, 4, 5]
+            processor.prepare(request).unwrap().generate_request.prompt.token_ids(),
+            Some(&[3, 4, 5][..])
         );
     }
 
@@ -601,8 +604,8 @@ mod tests {
 
             let generate_request = processor.prepare(request).unwrap().generate_request;
             assert_eq!(
-                generate_request.prompt_token_ids,
-                (6..15).collect::<Vec<_>>()
+                generate_request.prompt.token_ids(),
+                Some((6..15).collect::<Vec<_>>().as_slice())
             );
             assert_eq!(generate_request.sampling_params.max_tokens, 1);
         }

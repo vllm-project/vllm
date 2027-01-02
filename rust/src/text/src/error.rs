@@ -201,6 +201,7 @@ fn engine_core_error_kind(error: &EngineCoreError) -> ErrorKind {
         EngineCoreError::InvalidStructuredOutputsParams { .. } => {
             ErrorKind::invalid_param("structured_outputs")
         }
+        EngineCoreError::InvalidPromptEmbeds { .. } => ErrorKind::invalid_param("prompt_embeds"),
         EngineCoreError::Shared(inner) => engine_core_error_kind(inner),
         _ => ErrorKind::Internal,
     }
