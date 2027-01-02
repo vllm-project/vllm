@@ -637,22 +637,26 @@ class MistralParser(ParserEngine):
                 delta_token_ids,
                 request,
             )
-        # Pre-v11: latch on [TOOL_CALLS] or on the first content of a guided
-        # required/named request (bare JSON array, no special token).
-        if self.bot_token_id in delta_token_ids or self.bot_token in delta_text:
-            self.tool_call_started = True
-        elif not self.tool_call_started and delta_text:
+        content = None
+        if not self.tool_call_started:
             is_guided = request.tool_choice == "required" or isinstance(
                 request.tool_choice, ChatCompletionNamedToolChoiceParam
             )
-            if is_guided:
-                self.tool_call_started = True
-        if not self.tool_call_started:
-            return DeltaMessage(content=delta_text)
+            # Guided output can be a bare JSON array containing a literal marker.
+            if self.bot_token in delta_text and not (
+                is_guided and delta_text.lstrip().startswith(("[", "{"))
+            ):
+                content, _, delta_text = delta_text.partition(self.bot_token)
+            elif self.bot_token_id not in delta_token_ids and not (
+                is_guided and delta_text
+            ):
+                return DeltaMessage(content=delta_text)
+            self.tool_call_started = True
+
         try:
             return self._extract_tool_calls_streaming_pre_v11_tokenizer(
                 delta_text=delta_text,
-                delta_token_ids=delta_token_ids,
+                content=content,
             )
         except Exception:
             logger.exception("Error trying to handle streaming tool call.")
@@ -698,24 +702,24 @@ class MistralParser(ParserEngine):
     def _extract_tool_calls_streaming_pre_v11_tokenizer(
         self,
         delta_text: str,
-        delta_token_ids: Sequence[int],
+        content: str | None,
     ) -> DeltaMessage | None:
         """Extract tool calls for pre-v11 Mistral models.
 
         Handles `[TOOL_CALLS][{"name": "add", "arguments":{"a": 3.5}}]`.
         """
         assert self.parse_coro is not None
-        content = None
         delta_tool_calls: list[DeltaToolCall] = []
         current_tool_call: DeltaToolCall = DeltaToolCall(
             index=self.current_tool_id, type="function"
         )
         current_tool_call_modified = False
-        if self.bot_token_id in delta_token_ids or self.bot_token in delta_text:
-            # this is the first tool call
-            if not delta_text.startswith(self.bot_token):
-                content = delta_text.split(self.bot_token)[0]
-            delta_text = "".join(delta_text.split(self.bot_token)[1:])
+
+        # Some models repeat the opening marker. Never strip markers inside JSON.
+        if self.streaming_state == StreamingState.WAITING_FOR_TOOL_START:
+            delta_text = delta_text.lstrip()
+            while delta_text.startswith(self.bot_token):
+                delta_text = delta_text.removeprefix(self.bot_token).lstrip()
 
         # ijson gives no text index per event, so split the delta manually
         # to know where each event is emitted from.
@@ -770,7 +774,7 @@ class MistralParser(ParserEngine):
                     stop_after_closing_brackets=1,
                 )
             elif self.streaming_state == StreamingState.ALL_TOOLS_COMPLETE:
-                content = delta_text
+                content = (content or "") + delta_text
                 delta_text = ""
             else:
                 delta_to_be_parsed = delta_text

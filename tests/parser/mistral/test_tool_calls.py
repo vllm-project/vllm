@@ -30,6 +30,7 @@ from mistral_common.protocol.instruct.tool_calls import (
 )
 from partial_json_parser.core.options import Allow
 
+from tests.tool_parsers.utils import run_tool_extraction_streaming
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
     DeltaMessage,
@@ -1753,6 +1754,60 @@ def test_fast_detokenization_text_detection(
     assert len(delta_message.tool_calls) == 1
     assert delta_message.tool_calls[0].function is not None
     assert delta_message.tool_calls[0].function.name == "add"
+
+
+_CALL_START = '[{"name":"get_weather","arguments":{"city":"'
+_CALL_END = '"}}]'
+_LITERAL_MARKER_CALL = _CALL_START + "a[TOOL_CALLS]b" + _CALL_END
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    "deltas, tool_choice, expected_content",
+    [
+        (["[TOOL_CALLS]" + _CALL_START, "a[TOOL", "_CALLS]b", _CALL_END], "auto", ""),
+        (
+            ["[TOOL_CALLS]" + _CALL_START, "a", "[TOOL_CALLS]", "b", _CALL_END],
+            "auto",
+            "",
+        ),
+        (["[TOOL_CALLS]" + _CALL_START, "a[TOOL_CALLS]b", _CALL_END], "auto", ""),
+        (["[TOOL_CALLS]", _LITERAL_MARKER_CALL], "auto", ""),
+        (["Hello[TOOL_CALLS] [TOOL_CALLS]" + _LITERAL_MARKER_CALL], "auto", "Hello"),
+        (
+            ["Hello[TOOL_CALLS]" + _LITERAL_MARKER_CALL + " trailing"],
+            "auto",
+            "Hello trailing",
+        ),
+        ([_LITERAL_MARKER_CALL], "required", ""),
+        (["Hello[TOOL_CALLS]" + _LITERAL_MARKER_CALL], "required", "Hello"),
+    ],
+    ids=[
+        "split",
+        "standalone",
+        "coalesced",
+        "separate-start",
+        "single-delta",
+        "prefix-and-trailing",
+        "guided",
+        "guided-with-prefix",
+    ],
+)
+def test_streaming_pre_v11_literal_tool_marker_in_argument(
+    non_mistral_parser: MistralToolParser,
+    deltas: list[str],
+    tool_choice: str,
+    expected_content: str,
+):
+    """Only markers before the JSON payload delimit a pre-v11 tool call."""
+    result = run_tool_extraction_streaming(
+        non_mistral_parser, deltas, request=_make_request(tool_choice=tool_choice)
+    )
+    (call,) = result.tool_calls
+    assert call.function.name == "get_weather"
+    assert json.loads(call.function.arguments) == {"city": "a[TOOL_CALLS]b"}
+    assert result.other_content == expected_content
 
 
 def test_extract_tool_calls_streaming_exception_returns_none(
