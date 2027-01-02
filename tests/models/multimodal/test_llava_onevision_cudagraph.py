@@ -160,17 +160,36 @@ def test_llava_onevision_video_postprocess_matches_eager_path():
     torch.testing.assert_close(dest[0], expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("vision_aspect_ratio", ["anyres_max_6", "anyres"])
 @pytest.mark.parametrize(
     "height,width",
-    [(384, 384), (384, 768), (768, 384), (700, 500), (500, 700)],
+    [
+        (384, 384),
+        (384, 768),
+        (768, 384),
+        (700, 500),
+        (500, 700),
+        (1152, 1152),
+        (1536, 1536),
+        (768, 1536),
+        # With anyres_max_6: 1.0 < ratio <= 1.1, over the budget but not downscaled.
+        (650, 1536),
+    ],
 )
-def test_llava_onevision_image_token_count_matches_eager_merge(height, width):
+def test_llava_onevision_image_token_count_matches_eager_merge(
+    vision_aspect_ratio, height, width
+):
+    # 4x4 pinpoints, as in Bee-8B's config (anyres_max_6).
     model = _model_stub()
+    model.config.vision_aspect_ratio = vision_aspect_ratio
+    model.config.image_grid_pinpoints = [
+        [384 * h, 384 * w] for h in range(1, 5) for w in range(1, 5)
+    ]
     hidden_size = 2
     image_newline = torch.zeros(hidden_size)
     object.__setattr__(model, "image_newline", image_newline)
     image_size = torch.tensor([height, width])
-    padded = [torch.empty(8, 3, 384, 384)]
+    padded = [torch.empty(4**2 + 1, 3, 384, 384)]
     num_tiles = model._get_image_tile_counts(padded, image_size[None])[0]
     raw_tiles = torch.zeros(num_tiles, 729, hidden_size)
     expected = model._merge_image_patch_embeddings(
