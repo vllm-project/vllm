@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import tempfile
+from dataclasses import replace
 from unittest.mock import Mock
 
 import huggingface_hub.constants
@@ -10,6 +11,12 @@ import torch
 from huggingface_hub.utils import LocalEntryNotFoundError
 
 import vllm.model_executor.model_loader.weight_utils as weight_utils
+from vllm.config.load import LoadConfig
+from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+from vllm.model_executor.layers.fused_moe.expert_map_manager import (
+    ExpertMapManager,
+)
+from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.model_executor.model_loader.weight_utils import (
     download_weights_from_hf,
     drop_checkpoint_cache,
@@ -499,6 +506,151 @@ def test_dummy_packed_weight_gets_random_bytes(dtype):
     raw = params[0].view(torch.uint8)
     assert raw.unique().numel() > 250
     assert torch.equal(raw, params[1].view(torch.uint8))
+
+
+def test_dummy_weight_seed_follows_full_name():
+    """Same-shaped parameters in different modules get different dummy values."""
+    first = torch.empty(1024, dtype=torch.float32)
+    second = torch.empty_like(first)
+    same = torch.empty_like(first)
+    initialize_single_dummy_weight(first, name="model.layers.0.mlp.up_proj.weight")
+    initialize_single_dummy_weight(second, name="model.layers.1.mlp.up_proj.weight")
+    initialize_single_dummy_weight(same, name="model.layers.0.mlp.up_proj.weight")
+    assert not torch.equal(first, second)
+    assert torch.equal(first, same)
+
+
+def test_dummy_scale_detection_uses_leaf_name():
+    """A module path containing 'scale' does not make a uint8 weight an E8M0 scale."""
+    weight = torch.zeros(256, dtype=torch.uint8)
+    initialize_single_dummy_weight(weight, name="model.scale_proj.weight")
+    assert not (weight == 120).all()
+    scale = torch.zeros(256, dtype=torch.uint8)
+    initialize_single_dummy_weight(scale, name="model.up_proj.weight_scale")
+    assert (scale == 120).all()
+
+
+def test_dummy_loader_seeds_layers_by_qualified_name():
+    """The loader passes each parameter's module path, not just its leaf name."""
+    model = torch.nn.Sequential(
+        torch.nn.Linear(8, 8, bias=False),
+        torch.nn.Linear(8, 8, bias=False),
+    )
+    again = torch.nn.Sequential(
+        torch.nn.Linear(8, 8, bias=False),
+        torch.nn.Linear(8, 8, bias=False),
+    )
+    loader = DummyModelLoader(LoadConfig(load_format="dummy"))
+    loader.load_weights(model, None)
+    loader.load_weights(again, None)
+    assert not torch.equal(model[0].weight, model[1].weight)
+    assert torch.equal(model[0].weight, again[0].weight)
+    assert torch.equal(model[1].weight, again[1].weight)
+
+
+def test_dummy_loader_llm_layers_get_distinct_weights(tmp_path, monkeypatch):
+    """LLM dummy loading gives same-shaped layers different dummy weights."""
+    from transformers import LlamaConfig
+
+    from vllm import LLM
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        max_position_embeddings=64,
+    ).save_pretrained(tmp_path)
+    llm = LLM(
+        model=str(tmp_path),
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        enforce_eager=True,
+        max_model_len=64,
+        kv_cache_memory_bytes=16 * 1024 * 1024,
+    )
+    weights = llm.apply_model(
+        lambda model: [
+            p.detach().clone()
+            for name, p in model.named_parameters()
+            if name.endswith("mlp.gate_up_proj.weight")
+        ]
+    )[0]
+    del llm
+    assert len(weights) == 2
+    assert not torch.equal(weights[0], weights[1])
+
+
+class _ExpertParamLayer(torch.nn.Module):
+    """Minimal expert container exposing only the RoutedExperts loader state."""
+
+    def __init__(self, manager: ExpertMapManager):
+        super().__init__()
+        self.expert_map_manager = manager
+        self.local_num_experts = manager.local_num_experts
+        self.weight = torch.nn.Parameter(
+            torch.empty(manager.local_num_experts, 4), requires_grad=False
+        )
+
+
+def _expert_map_manager(
+    ep_size: int, ep_rank: int, global_num_experts: int, placement: str = "linear"
+) -> ExpertMapManager:
+    parallel_config = replace(
+        FusedMoEParallelConfig.make_no_parallel(),
+        tp_size=ep_size,
+        tp_rank=ep_rank,
+        ep_size=ep_size,
+        ep_rank=ep_rank,
+        use_ep=ep_size > 1,
+    )
+    return ExpertMapManager(
+        max_num_batched_tokens=8,
+        top_k=1,
+        global_num_experts=global_num_experts,
+        num_redundant_experts=0,
+        num_expert_group=2 if placement == "round_robin" else None,
+        moe_parallel_config=parallel_config,
+        placement_strategy=placement,
+        enable_eplb=False,
+    )
+
+
+def _load_expert_weights(
+    ep_size: int, ep_rank: int, global_num_experts: int, placement: str = "linear"
+) -> tuple[torch.Tensor, ExpertMapManager]:
+    manager = _expert_map_manager(ep_size, ep_rank, global_num_experts, placement)
+    layer = _ExpertParamLayer(manager)
+    DummyModelLoader(LoadConfig(load_format="dummy")).load_weights(layer, None)
+    return layer.weight, manager
+
+
+def test_dummy_loader_seeds_experts_by_global_id():
+    """An expert gets the same dummy weights at any EP size, and slots differ."""
+    ep1, _ = _load_expert_weights(1, 0, 4)
+    assert all(not torch.equal(ep1[0], ep1[i]) for i in range(1, ep1.shape[0]))
+    ep2, ep2_manager = _load_expert_weights(2, 1, 4)
+    assert ep2_manager.local_to_global_expert_ids() == [2, 3]
+    ep4, ep4_manager = _load_expert_weights(4, 2, 4)
+    assert ep4_manager.local_to_global_expert_ids() == [2]
+    assert torch.equal(ep2[0], ep4[0])
+    assert torch.equal(ep2[0], ep1[2])
+    assert not torch.equal(ep2[0], ep2[1])
+
+
+def test_dummy_loader_seeds_round_robin_experts_by_global_id():
+    """Round-robin local slots use their placed global expert IDs."""
+    ep1, _ = _load_expert_weights(1, 0, 4)
+    linear, _ = _load_expert_weights(2, 1, 4)
+    round_robin, manager = _load_expert_weights(2, 1, 4, "round_robin")
+    assert manager.local_to_global_expert_ids() == [1, 3]
+    assert torch.equal(round_robin[0], ep1[1])
+    assert torch.equal(round_robin[1], linear[1])
 
 
 @pytest.mark.skipif(current_platform.is_rocm(), reason="ROCm zeroes integer params")
