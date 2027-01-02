@@ -428,6 +428,7 @@ def _bind_markov(model, vllm_config) -> None:
             model.sample_sequential = chain
         else:
             model.sample_markov_chain = ReplicatedMarkov(model, num_steps)
+        model.supports_scheduled_width = False
     except Exception as e:
         logger.exception("amd_kernels %s failed", route)
         ROUTES.fail(route, f"{type(e).__name__}: {e}")
