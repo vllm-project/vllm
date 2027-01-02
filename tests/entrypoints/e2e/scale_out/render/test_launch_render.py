@@ -56,6 +56,38 @@ def local_chat_model(tmp_path):
     return str(tmp_path)
 
 
+def test_messages_render_accepts_claude_code_requests_for_devstral():
+    """Devstral 2 has no reasoning efforts and no [THINK] tokens."""
+    model = "mistralai/Devstral-Small-2-24B-Instruct-2512"
+    with RemoteLaunchRenderServer(model, ["--tokenizer-mode", "mistral"]) as server:
+
+        def render(assistant_content, **fields):
+            response = httpx.post(
+                server.url_for("v1/messages/render"),
+                json={
+                    "model": model,
+                    "max_tokens": 16,
+                    "messages": [
+                        {"role": "user", "content": "What is 2+2?"},
+                        {"role": "assistant", "content": assistant_content},
+                        {"role": "user", "content": "Are you sure?"},
+                    ],
+                    **fields,
+                },
+                timeout=60,
+            )
+            assert response.status_code == 200, response.text
+            return response.json()["token_ids"]
+
+        answer = {"type": "text", "text": "4"}
+        thinking = {"type": "thinking", "thinking": "2+2 equals 4", "signature": ""}
+        assert render(
+            [thinking, answer],
+            thinking={"type": "adaptive"},
+            output_config={"effort": "high"},
+        ) == render([answer])
+
+
 def test_chat_render_reserves_deepseek_tokenizer_options(local_chat_model):
     with RemoteLaunchRenderServer(
         local_chat_model, ["--tokenizer-mode", "deepseek_v32"]
