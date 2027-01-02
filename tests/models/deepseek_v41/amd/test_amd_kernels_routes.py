@@ -20,6 +20,7 @@ from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 from vllm.config.kernel import AmdKernelsConfig
 from vllm.model_executor import amd_kernels_routes
 from vllm.models.deepseek_v41.amd import (
+    akr_attn,
     akr_experts,
     akr_indexer,
     akr_mhc,
@@ -149,6 +150,44 @@ def test_indexer_route_skip_decode_ends_with_its_call(monkeypatch):
     )
     cls._sparse_indexer_and_attn(layer, None, 0, *[None] * 6)
     assert seen == [True] and not op.skip_decode
+
+
+@pytest.mark.parametrize("p_terms", [1, 2])
+def test_sparse_mla_takes_p_terms_from_the_config(routes, monkeypatch, p_terms):
+    """`amd_kernels.sparse_mla_p_terms` is the kernel's e4m3 P terms."""
+    seen = []
+    attention = types.ModuleType("amd_kernels.attention")
+    vars(attention).update(
+        sparse_mla_decode_blocker=lambda *args: None,
+        sparse_mla_decode=lambda *args, p_terms: seen.append(p_terms),
+    )
+    gemm = types.ModuleType("amd_kernels.gemm")
+    vars(gemm).update(prepare_mxfp8_grouped_gemm=None)
+    monkeypatch.setitem(sys.modules, "amd_kernels.attention", attention)
+    monkeypatch.setitem(sys.modules, "amd_kernels.gemm", gemm)
+    cls = DeepseekV41ROCMAiterMLAAttention
+    layer = cls.__new__(cls)
+    torch.nn.Module.__init__(layer)
+    layer._plain_fp8_kv, layer._use_aiter_sparse_mla, layer.use_pcp = True, True, False
+    layer.akr = akr_attn.LayerState(layer)
+    layer.wo_a = layer.wo_b = torch.nn.Module()
+    layer.rotary_emb = types.SimpleNamespace(cos_sin_cache=torch.zeros(8, 64))
+    layer.attn_sink = layer.scale = None
+    layer._flashinfer_fp8_q_scale = layer._flashinfer_fp8_kv_scale = None
+    model = types.SimpleNamespace(modules=lambda: [layer])
+    cfg = VllmConfig(
+        kernel_config=KernelConfig(
+            amd_kernels=AmdKernelsConfig(sparse_mla_p_terms=p_terms)
+        )
+    )
+    with set_current_vllm_config(cfg):
+        akr_mla.post_load(model, draft=False)
+    cache = torch.zeros(4, 64, 512, dtype=torch.float8_e4m3fn)
+    ints = torch.zeros(7, dtype=torch.int32)
+    out = (torch.empty(6, 1), torch.empty(6, 1))
+    args = (torch.zeros(6, 64, 512), ints[:6], cache, ints, ints, None, None, None)
+    assert akr_mla.sparse_mla_decode(layer, *args, out)
+    assert seen == [p_terms]
 
 
 # ---------------------------------------------------------------- GPU

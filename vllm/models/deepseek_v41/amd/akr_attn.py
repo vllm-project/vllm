@@ -67,6 +67,7 @@ class LayerState:
         self.indexer: Any = None  # akr_indexer
         self.sparse_mla = False  # akr_mla
         self.mla_caches_ok: bool | None = None
+        self.mla_p_terms = 2  # akr_mla: sparse_mla_decode's e4m3 P terms
         self.wo_a: Any = None  # akr_mla
         self.wo_b: Any = None  # akr_mla
         self.wo_a_bf16: Any = None  # akr_mla: wo_a with bf16 output for wo_b
