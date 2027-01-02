@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import hashlib
+import threading
+from array import array
 from collections.abc import Sequence
 from functools import cached_property
 from pathlib import Path
@@ -44,6 +47,7 @@ from vllm.tokenizers.detokenizer_utils import (
     decode_utf8_with_offsets,
 )
 from vllm.tokenizers.protocol import SupportsPromptOffsets, TokenizerLike
+from vllm.utils.cache import LRUCache
 
 if TYPE_CHECKING:
     import llguidance
@@ -227,6 +231,17 @@ def tekken_convert_tokens_to_string(
 # mistral-common request fields, so don't forward them to `from_openai`.
 _TEMPLATE_ONLY_KWARGS = ("cohere_format", "enable_thinking")
 
+# Shorter texts encode in microseconds, and a cache entry would cost more than
+# its ids.
+_MIN_CACHED_CHARS = 256
+
+
+def _shallow_copy(obj: Any) -> Any:
+    """`copy.copy` would load a mistral-common tokenizer from its file again."""
+    new = object.__new__(type(obj))
+    new.__dict__.update(obj.__dict__)
+    return new
+
 
 class MistralTokenizer(TokenizerLike, SupportsPromptOffsets):
     IS_MISTRAL_TOKENIZER = True  # used by vllm.utils.mistral
@@ -302,6 +317,41 @@ class MistralTokenizer(TokenizerLike, SupportsPromptOffsets):
             self.tokenizer.decode([i], special_token_policy=SpecialTokenPolicy.KEEP)
             for i in all_special_ids
         ]
+
+    def with_chat_cache(self, max_tokens: int) -> "MistralTokenizer":
+        """A copy that keeps up to `max_tokens` ids of chat texts for the next turn.
+
+        Every turn sends the whole chat again. mistral-common encodes it text by
+        text (a message, a tool result, the tool list), so the ids of a text do
+        not depend on what surrounds it.
+        """
+        encode = self.tokenizer.encode
+        cache: LRUCache[bytes, array[int]] = LRUCache(max_tokens, getsizeof=len)
+        lock = threading.Lock()
+
+        def encode_once(s: str, bos: bool, eos: bool) -> list[int]:
+            if bos or eos or len(s) < _MIN_CACHED_CHARS:
+                return encode(s, bos=bos, eos=eos)
+            # Client JSON can hold lone surrogates.
+            text = s.encode("utf-8", "surrogatepass")
+            key = hashlib.blake2b(text, digest_size=16).digest()
+            with lock:
+                ids = cache.get(key)
+            if ids is None:
+                ids = array("i", encode(s, bos=False, eos=False))
+                if len(ids) <= max_tokens:
+                    with lock:
+                        cache[key] = ids
+            return ids.tolist()
+
+        # The engines of a process share `self`, so copy what leads to `encode`.
+        new = _shallow_copy(self)
+        new.transformers_tokenizer = _shallow_copy(self.transformers_tokenizer)
+        new.mistral = new.transformers_tokenizer.tokenizer = _shallow_copy(self.mistral)
+        new.instruct = new.mistral.instruct_tokenizer = _shallow_copy(self.instruct)
+        new.instruct.tokenizer = _shallow_copy(self.tokenizer)
+        new.instruct.tokenizer.encode = encode_once  # type: ignore[method-assign]
+        return new
 
     def num_special_tokens_to_add(self) -> int:
         return len(self.encode(""))

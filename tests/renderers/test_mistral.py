@@ -53,6 +53,7 @@ class MockModelConfig:
     supports_multimodal_inputs: bool = False
     multimodal_config: Any = None
     renderer_num_workers: int = 1
+    renderer_prefix_token_cache_tokens: int = 0
 
 
 @dataclass(slots=True)
@@ -340,6 +341,51 @@ def test_explicit_truncation_side_keeps_bos(truncation_side):
     # `.get`, as the result is typed as any `TokPrompt` and not every member of
     # that union has this key.
     assert result.get("prompt_token_ids") == expected["input_ids"]
+
+
+def test_growing_chat_encodes_each_text_once(monkeypatch: pytest.MonkeyPatch):
+    """Every turn sends the whole chat again. With the cache the ids are the same,
+    and the texts of earlier turns are not encoded again."""
+    model_id = "mistralai/Mistral-Small-3.1-24B-Instruct-2503"
+    # The engines of a process share the tokenizer, but not the cache.
+    tokenizer = MistralTokenizer.from_pretrained(model_id)
+    encode = tokenizer.tokenizer.encode
+    encoded: list[str] = []
+
+    def recording_encode(s: str, bos: bool, eos: bool) -> list[int]:
+        encoded.append(s)
+        return encode(s, bos=bos, eos=eos)
+
+    monkeypatch.setattr(tokenizer.tokenizer, "encode", recording_encode)
+
+    def renderer(max_tokens: int) -> MistralRenderer:
+        model_config = ModelConfig(
+            model_id,
+            tokenizer_mode="mistral",
+            renderer_prefix_token_cache_tokens=max_tokens,
+        )
+        config = VllmConfig(
+            model_config=model_config, device_config=DeviceConfig("cpu")
+        )
+        return MistralRenderer(config, tokenizer)
+
+    def render_chat(renderer: MistralRenderer) -> tuple[list[Any], int]:
+        encoded.clear()
+        prompts: list[Any] = []
+        messages: list[Any] = []
+        for turn in range(4):
+            question = f"turn {turn}: 🙂 \ud800 " + "def f(x):\n\treturn x\n" * 40
+            messages.append({"role": "user", "content": question})
+            prompt = renderer.render_messages(messages, ChatParams())[1]
+            prompts.append(prompt.get("prompt_token_ids"))
+            messages.append({"role": "assistant", "content": f"ok {turn}"})
+        return prompts, sum(len(text) > 256 for text in encoded)
+
+    cached, plain = renderer(4096), renderer(0)
+    cached_prompts, cached_count = render_chat(cached)
+    plain_prompts, plain_count = render_chat(plain)
+    assert cached_prompts == plain_prompts
+    assert (cached_count, plain_count) == (4, 10)
 
 
 @pytest.mark.asyncio

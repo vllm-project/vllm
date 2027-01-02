@@ -519,7 +519,8 @@ class ModelConfig:
     prompt then reuses the ids of the previous turn it extends and encodes only
     the rest, with ids equal to a whole encode. The `hf` and DeepSeek-V4.1
     renderers use it for fast tokenizers whose added tokens match the raw text
-    and for prompts of at least 16384 characters. 0 turns the cache off."""
+    and for prompts of at least 16384 characters. The Mistral renderer keeps the
+    ids of each message instead. 0 turns the cache off."""
 
     # Pooler config
     pooler_config: PoolerConfig | None = None
