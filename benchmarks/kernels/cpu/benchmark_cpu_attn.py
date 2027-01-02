@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import functools
+import itertools
 import time
 
 import numpy as np
@@ -71,6 +72,7 @@ def main(
     kv_cache_dtype: str = "auto",
     seed: int = 0,
     iters: int = 20,
+    num_caches: int = 1,
 ) -> None:
     set_random_seed(seed)
     num_seqs = len(seq_lens)
@@ -168,14 +170,29 @@ def main(
 
     out_with_split = torch.empty_like(query)
 
+    # A model calls this kernel once per layer, each layer with its own KV
+    # cache, so in a real decode step the cache contents are not in the CPU
+    # caches. Rotating over several copies (across warm-up and timing)
+    # reproduces that; one copy measures the warm case.
+    if num_caches < 1:
+        raise ValueError(f"num_caches must be >= 1, got {num_caches}")
+    kv_caches = itertools.cycle(
+        [(packed_key_cache, packed_value_cache)]
+        + [
+            (packed_key_cache.clone(), packed_value_cache.clone())
+            for _ in range(num_caches - 1)
+        ]
+    )
+
     def run_benchmark(iters: int) -> list[float]:
         times = []
         for _ in range(iters):
+            key_cache_i, value_cache_i = next(kv_caches)
             start_time = time.perf_counter_ns()
             cpu_attention_with_kv_cache(
                 query=query,
-                key_cache=packed_key_cache,
-                value_cache=packed_value_cache,
+                key_cache=key_cache_i,
+                value_cache=value_cache_i,
                 output=out_with_split,
                 query_start_loc=cu_query_lens,
                 seq_lens=kv_lens_tensor,
@@ -196,7 +213,7 @@ def main(
     # warmup
     run_benchmark(5)
     # benchmark
-    times = run_benchmark(iters)
+    times = run_benchmark(max(iters, num_caches))
 
     time_min = min(times)
     time_max = max(times)
@@ -208,6 +225,11 @@ def main(
     print("\tmean (ms) = ", time_mean)
     print("\tstd = ", time_std)
     print("\tmedian (ms) = ", np.median(times))
+    if max(query_lens) == 1 and sliding_window is None:
+        # Decode reads every cached K and V element exactly once.
+        kv_bytes = 2 * sum(kv_lens) * num_kv_heads * head_size
+        kv_bytes *= packed_key_cache.element_size()
+        print("\tKV read (GB/s) = ", kv_bytes / np.median(times) / 1e6)
 
 
 def generate_seq_lens(
@@ -278,6 +300,14 @@ if __name__ == "__main__":
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--iters", type=int, default=20)
+    parser.add_argument(
+        "--num-caches",
+        type=int,
+        default=1,
+        help="Number of KV cache copies to rotate over, one per call. Use "
+        "enough copies to exceed the last-level cache (as the layers of a "
+        "model do) to measure decode with a cold KV cache.",
+    )
 
     args = parser.parse_args()
     print(args)
@@ -314,4 +344,5 @@ if __name__ == "__main__":
         kv_cache_dtype=args.kv_cache_dtype,
         seed=args.seed,
         iters=args.iters,
+        num_caches=args.num_caches,
     )
