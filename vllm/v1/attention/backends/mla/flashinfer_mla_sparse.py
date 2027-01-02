@@ -152,6 +152,9 @@ class FlashInferMLASparseTRTLLMBackend(_FlashInferMLASparseBackendBase):
         use_mm_prefix: bool,
         device_capability: DeviceCapability,
     ) -> str | None:
+        if not use_mla:
+            # validate_configuration() already reports "non-MLA not supported".
+            return None
         from vllm.config import get_current_vllm_config
 
         vllm_config = get_current_vllm_config()
