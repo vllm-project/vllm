@@ -167,7 +167,12 @@ class GuidanceBackend(StructuredOutputBackend):
                 )
             return ll_tokenizer
 
-        return llguidance_hf.from_tokenizer(tokenizer, vocab_size)
+        try:
+            return llguidance_hf.from_tokenizer(tokenizer, vocab_size)
+        except ValueError as exc:
+            raise VLLMValidationError(
+                f"Guidance backend cannot build a tokenizer for this model: {exc}"
+            ) from exc
 
     def __post_init__(self):
         self.disable_any_whitespace = (
