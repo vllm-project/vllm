@@ -207,6 +207,33 @@ P99 ITL (ms):                            8.39
     If cache reuse is not intended, vary `--seed`, reset or restart the server,
     or use `vllm bench sweep serve`, which resets server caches between runs.
 
+#### Filling the Prefix Cache
+
+`--num-cache-fill-prompts N` measures a warm prefix cache in a single run. The
+client draws `N` extra prompts from the dataset and sends them first. It measures the
+`--num-prompts` prompts once all of them finish:
+
+```bash
+vllm bench serve \
+  --model meta-llama/Llama-3.1-8B-Instruct \
+  --dataset-name prefix_repetition \
+  --num-prompts 500 \
+  --num-cache-fill-prompts 100
+```
+
+`N` must be large enough for the fill to reach every shared prefix. With shuffling, use
+about five times the number of prefixes. Multiply that by the number of LoRA adapters and
+data parallel engines, which cache separately. With `--disable-shuffle`, prompts that share a prefix are drawn next to each other, so a
+small `N` reaches only a few. The dataset must have enough prompts for both the fill and
+the measured run, and for `prefix_repetition` their sum must be a multiple of
+`--prefix-repetition-num-prefixes`. The fill uses `--max-concurrency` but not
+`--request-rate`, and the run stops if any fill request fails. By contrast,
+`--num-warmups` keeps its requests out of the prefix cache. Only the Python client
+supports this option.
+
+The measured results do not show how fast uncached prompts are. Compare the reported
+cache fill duration and TTFT for that.
+
 #### Failed Requests
 
 When a measured request fails, the Python `vllm bench serve` client reports

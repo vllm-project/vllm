@@ -22,6 +22,7 @@ import argparse
 import asyncio
 import contextlib
 import importlib.util
+import itertools
 import json
 import math
 import os
@@ -915,6 +916,7 @@ async def benchmark(
     ssl_context: ssl.SSLContext | bool | None = None,
     self_timed: bool = False,
     probe_request_rate: float = 0.0,
+    cache_fill_requests: list[SampleRequest] | None = None,
 ):
     try:
         request_func = ASYNC_REQUEST_FUNCS[endpoint_type]
@@ -1058,24 +1060,94 @@ async def benchmark(
             warmup_pbar.close()
         print("Warmup run completed.")
 
-    print("Starting main benchmark run...")
-
     lora_modules_iter: Iterator[str] | None = None
     if lora_modules:
         lora_modules_list = list(lora_modules)
         if lora_assignment == "round-robin":
             # Deterministic round-robin assignment across requests.
-            lora_modules_iter = iter(
-                [
-                    lora_modules_list[i % len(lora_modules_list)]
-                    for i in range(len(input_requests))
-                ]
-            )
+            lora_modules_iter = itertools.cycle(lora_modules_list)
         else:
-            # For each input request, choose a LoRA module at random.
-            lora_modules_iter = iter(
-                [random.choice(lora_modules_list) for _ in range(len(input_requests))]
+            # For each request, choose a LoRA module at random.
+            lora_modules_iter = iter(lambda: random.choice(lora_modules_list), None)
+
+    def make_request_input(request: SampleRequest) -> RequestFuncInput:
+        prompt, prompt_len, output_len, mm_content, request_id = (
+            request.prompt,
+            request.prompt_len,
+            request.expected_output_len,
+            request.multi_modal_data,
+            request.request_id,
+        )
+        per_request_extra_body = _merge_overrides(extra_body, request.request_overrides)
+        req_model_id, req_model_name = model_id, model_name
+        if lora_modules_iter:
+            req_lora_module = next(lora_modules_iter)
+            req_model_id, req_model_name = req_lora_module, req_lora_module
+
+        mm_content_typed: dict[str, Any] | list[dict[str, Any]] | None = None
+        if isinstance(mm_content, (dict, list)):
+            mm_content_typed = mm_content
+
+        return RequestFuncInput(
+            model=req_model_id,
+            model_name=req_model_name,
+            prompt=prompt,
+            api_url=api_url,
+            prompt_len=prompt_len,
+            output_len=output_len or 0,
+            logprobs=logprobs,
+            multi_modal_content=mm_content_typed,
+            ignore_eos=ignore_eos,
+            extra_headers=extra_headers,
+            extra_body=per_request_extra_body,
+            request_id=request_id,
+            chat_messages=request.chat_messages,
+        )
+
+    semaphore = (
+        asyncio.Semaphore(max_concurrency)
+        if max_concurrency
+        else contextlib.nullcontext()
+    )
+
+    async def limited_request_func(
+        request_func_input, session, pbar, request_arrival_time
+    ):
+        async with semaphore:
+            output = await request_func(
+                request_func_input=request_func_input, session=session, pbar=pbar
             )
+        # Preserve start_time as the time the request was sent. It is used by
+        # throughput calculations; record client-side semaphore delay separately.
+        output.client_queue_time = output.start_time - request_arrival_time
+        return output
+
+    cache_fill_stats: dict[str, float] = {}
+    if cache_fill_requests:
+        print(f"Filling the prefix cache with {len(cache_fill_requests)} prompts...")
+        fill_start_time = time.perf_counter()
+        fill_outputs = await asyncio.gather(
+            *(
+                limited_request_func(
+                    make_request_input(request), session, None, fill_start_time
+                )
+                for request in cache_fill_requests
+            )
+        )
+        cache_fill_stats["cache_fill_duration"] = time.perf_counter() - fill_start_time
+        fill_errors = [output.error for output in fill_outputs if not output.success]
+        if fill_errors:
+            raise ValueError(
+                f"{len(fill_errors)} of {len(fill_outputs)} cache fill requests "
+                f"failed. First error: {fill_errors[0]}"
+            )
+        if task_type == TaskType.GENERATION:
+            cache_fill_stats["cache_fill_mean_ttft_ms"] = 1000 * float(
+                np.mean([output.ttft for output in fill_outputs])
+            )
+        print("Prefix cache fill completed.")
+
+    print("Starting main benchmark run...")
 
     should_stop_profile = False
     if profile:
@@ -1110,24 +1182,6 @@ async def benchmark(
     diffusion_metrics_before = await fetch_diffusion_metrics(base_url, session)
 
     pbar = None if disable_tqdm else tqdm(total=len(input_requests))
-
-    semaphore = (
-        asyncio.Semaphore(max_concurrency)
-        if max_concurrency
-        else contextlib.nullcontext()
-    )
-
-    async def limited_request_func(
-        request_func_input, session, pbar, request_arrival_time
-    ):
-        async with semaphore:
-            output = await request_func(
-                request_func_input=request_func_input, session=session, pbar=pbar
-            )
-        # Preserve start_time as the time the request was sent. It is used by
-        # throughput calculations; record client-side semaphore delay separately.
-        output.client_queue_time = output.start_time - request_arrival_time
-        return output
 
     probe_outputs: list[RequestFuncOutput] = []
     probe_stop = asyncio.Event()
@@ -1189,38 +1243,7 @@ async def benchmark(
                 for rps_val in range(last_int_rps + 1, current_int_rps + 1):
                     rps_change_events.append({"rps": rps_val, "timestamp": timestamp})
                 last_int_rps = current_int_rps
-        prompt, prompt_len, output_len, mm_content, request_id = (
-            request.prompt,
-            request.prompt_len,
-            request.expected_output_len,
-            request.multi_modal_data,
-            request.request_id,
-        )
-        per_request_extra_body = _merge_overrides(extra_body, request.request_overrides)
-        req_model_id, req_model_name = model_id, model_name
-        if lora_modules_iter:
-            req_lora_module = next(lora_modules_iter)
-            req_model_id, req_model_name = req_lora_module, req_lora_module
-
-        mm_content_typed: dict[str, Any] | list[dict[str, Any]] | None = None
-        if isinstance(mm_content, (dict, list)):
-            mm_content_typed = mm_content
-
-        request_func_input = RequestFuncInput(
-            model=req_model_id,
-            model_name=req_model_name,
-            prompt=prompt,
-            api_url=api_url,
-            prompt_len=prompt_len,
-            output_len=output_len or 0,
-            logprobs=logprobs,
-            multi_modal_content=mm_content_typed,
-            ignore_eos=ignore_eos,
-            extra_headers=extra_headers,
-            extra_body=per_request_extra_body,
-            request_id=request_id,
-            chat_messages=request.chat_messages,
-        )
+        request_func_input = make_request_input(request)
         request_arrival_time = time.perf_counter()
         tasks.append(
             asyncio.create_task(
@@ -1356,6 +1379,19 @@ async def benchmark(
         print("{:<40} {:<10}".format("Maximum request concurrency:", max_concurrency))
     if request_rate != float("inf"):
         print("{:<40} {:<10.2f}".format("Request rate configured (RPS):", request_rate))
+    if cache_fill_stats:
+        print(
+            "{:<40} {:<10.2f}".format(
+                "Cache fill duration (s):", cache_fill_stats["cache_fill_duration"]
+            )
+        )
+    if "cache_fill_mean_ttft_ms" in cache_fill_stats:
+        print(
+            "{:<40} {:<10.2f}".format(
+                "Cache fill Mean TTFT (ms):",
+                cache_fill_stats["cache_fill_mean_ttft_ms"],
+            )
+        )
     print("{:<40} {:<10.2f}".format("Benchmark duration (s):", benchmark_duration))
     print("{:<40} {:<10}".format("Total input tokens:", metrics.total_input))
     if isinstance(metrics, BenchmarkMetrics) and tokenizer:
@@ -1486,6 +1522,7 @@ async def benchmark(
             "errors": [output.error for output in outputs],
         }
 
+    result.update(cache_fill_stats)
     result.update(_get_server_metrics_results(outputs))
     if failed_by_status:
         result["failed_by_status"] = failed_by_status
@@ -1940,6 +1977,15 @@ def add_cli_args(parser: FlexibleArgumentParser):
         "they are retried without it.",
     )
     parser.add_argument(
+        "--num-cache-fill-prompts",
+        type=int,
+        default=0,
+        help="Send this many prompts from the dataset before the --num-prompts "
+        "measured ones to fill the prefix cache, and wait for them to finish. "
+        "The results then do not show how fast uncached prompts are, except in "
+        "the cache fill duration and TTFT.",
+    )
+    parser.add_argument(
         "--profile",
         action="store_true",
         help="Use vLLM Profiling. --profiler-config must be provided on the server.",
@@ -2382,13 +2428,38 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         # for any non self-timed trace, this is False
         args.self_timed = False
 
-    # Load the dataset.
+    num_cache_fill_prompts = args.num_cache_fill_prompts
+    if num_cache_fill_prompts < 0:
+        raise ValueError("--num-cache-fill-prompts must not be negative.")
+    if num_cache_fill_prompts and (args.self_timed or args.random_batch_size > 1):
+        raise ValueError(
+            "--num-cache-fill-prompts does not support --self-timed or "
+            "--random-batch-size."
+        )
+    if num_cache_fill_prompts and args.num_prompts <= 0:
+        raise ValueError("--num-cache-fill-prompts needs a positive --num-prompts.")
+
+    # Load the dataset. The fill and measured prompts come from one draw, so that
+    # they share prefixes.
+    if num_cache_fill_prompts:
+        # Oversampling would measure prompts that the fill has already sent.
+        args.no_oversample = True
+    args.num_prompts += num_cache_fill_prompts
     input_requests = get_samples(args, tokenizer)
+    if num_cache_fill_prompts and len(input_requests) != args.num_prompts:
+        raise ValueError(
+            f"The cache fill and the measured run need {args.num_prompts} prompts, "
+            f"but the dataset gave {len(input_requests)}."
+        )
+    args.num_prompts -= num_cache_fill_prompts
 
     if args.dataset_name in ("random", "prefix_repetition"):
         input_requests = await _align_prompts_to_server_tokenizer(
             base_url, model_id, input_requests, ssl_context
         )
+
+    cache_fill_requests = input_requests[:num_cache_fill_prompts]
+    input_requests = input_requests[num_cache_fill_prompts:]
 
     goodput_config_dict = check_goodput_args(args)
 
@@ -2472,6 +2543,7 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         ssl_context=ssl_context,
         self_timed=args.self_timed,
         probe_request_rate=args.probe_request_rate,
+        cache_fill_requests=cache_fill_requests,
     )
 
     # Save config and results to json
@@ -2486,6 +2558,8 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
     result_json["model_id"] = model_id
     result_json["tokenizer_id"] = tokenizer_id
     result_json["num_prompts"] = args.num_prompts
+    if num_cache_fill_prompts:
+        result_json["num_cache_fill_prompts"] = num_cache_fill_prompts
 
     # Metadata
     if args.metadata:
