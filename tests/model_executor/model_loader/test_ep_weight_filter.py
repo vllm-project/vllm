@@ -4,11 +4,16 @@
 
 import glob
 import tempfile
+from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import huggingface_hub.constants
 import pytest
 import torch
 
+from vllm.config import LoadConfig
+from vllm.model_executor.model_loader import DefaultModelLoader, weight_utils
 from vllm.model_executor.model_loader.ep_weight_filter import (
     compute_eplb_local_expert_ids,
     compute_local_expert_ids,
@@ -18,6 +23,154 @@ from vllm.model_executor.model_loader.ep_weight_filter import (
 from vllm.model_executor.model_loader.weight_utils import (
     safetensors_weights_iterator,
 )
+from vllm.model_executor.models.interfaces import MixtureOfExperts, SupportsMultiModal
+
+
+class _MoEStage(torch.nn.Module, MixtureOfExperts):
+    num_moe_layers = 0
+    num_logical_experts = num_physical_experts = 4
+
+    def __init__(self):
+        super().__init__()
+        self.moe_layers = []
+
+    def update_physical_experts_metadata(
+        self, num_physical_experts: int, num_local_physical_experts: int
+    ) -> None:
+        raise AssertionError("Weight filtering must not update expert metadata")
+
+
+@pytest.fixture
+def ep_loader(monkeypatch):
+    parallel = SimpleNamespace(
+        enable_expert_parallel=True,
+        enable_ep_weight_filter=True,
+        enable_elastic_ep=False,
+        enable_eplb=True,
+        eplb_config=SimpleNamespace(num_redundant_experts=0),
+        expert_placement_strategy="linear",
+        pipeline_parallel_size=2,
+        data_parallel_size=1,
+        tensor_parallel_size=2,
+        prefill_context_parallel_size=1,
+    )
+    config = SimpleNamespace(parallel_config=parallel)
+    monkeypatch.setattr("vllm.config.get_current_vllm_config", lambda: config)
+    monkeypatch.setattr("vllm.distributed.get_tensor_model_parallel_rank", lambda: 1)
+    model_config = SimpleNamespace(is_moe=True, get_num_experts=lambda: 4)
+    load_config = LoadConfig(
+        load_format="safetensors", safetensors_load_strategy="lazy"
+    )
+    return DefaultModelLoader(load_config), model_config, parallel
+
+
+def test_dense_pp_stage_reads_only_non_expert_weights(ep_loader, tmp_path, monkeypatch):
+    from safetensors.torch import save_file
+
+    loader, config, _ = ep_loader
+    stage = _MoEStage()
+    config.model = str(tmp_path)
+    config.revision = None
+    loader._init_ep_weight_filter(stage, config)
+    assert loader.ep_filter_enabled is True
+
+    kept = {
+        "model.embed_tokens.weight",
+        "mlp.shared_experts.gate_proj.weight",
+        "mlp.experts.gate_proj.weight",
+        "mlp.experts.0.gate_proj.weight_scale",
+    }
+    routed = {f"mlp.experts.{i}.gate_proj.weight" for i in range(4)}
+    routed.add("mlp.experts.0.up_proj.weight_packed")
+    tensors = {name: torch.tensor([i]) for i, name in enumerate(sorted(kept | routed))}
+    path = str(tmp_path / "model.safetensors")
+    save_file(tensors, path)
+    safe_open = weight_utils.safe_open
+    reads = []
+
+    @contextmanager
+    def track_open(*args, **kwargs):
+        with safe_open(*args, **kwargs) as handle:
+            reader = Mock(wraps=handle)
+            yield reader
+            reads.extend(call.args[0] for call in reader.get_tensor.call_args_list)
+
+    monkeypatch.setattr(weight_utils, "safe_open", track_open)
+    loaded = dict(loader.get_all_weights(config, stage))
+    assert sorted(reads) == sorted(kept)
+    assert loader.local_expert_ids == set()
+    assert loaded.keys() == kept
+    for name in kept:
+        assert torch.equal(loaded[name], tensors[name])
+
+
+@pytest.mark.parametrize(
+    ("overrides", "enabled", "expected"),
+    [
+        ({"pipeline_parallel_size": 1}, True, None),
+        ({"tensor_parallel_size": 1}, False, None),
+        ({"enable_ep_weight_filter": False}, False, None),
+        ({"enable_expert_parallel": False}, False, None),
+        ({"enable_elastic_ep": True}, False, None),
+        ({"enable_eplb": False}, True, {2, 3}),
+    ],
+)
+def test_ep_filter_reinitialization(ep_loader, overrides, enabled, expected):
+    loader, config, parallel = ep_loader
+    stage = _MoEStage()
+    stage.num_moe_layers = 1
+    stage.moe_layers = [object()]
+    loader._init_ep_weight_filter(stage, config)
+    assert loader.ep_filter_enabled is True
+    assert loader.local_expert_ids == {2, 3}
+
+    vars(parallel).update(overrides)
+    loader._init_ep_weight_filter(_MoEStage(), config)
+    assert loader.ep_filter_enabled is enabled
+    assert loader.local_expert_ids == expected
+
+
+def test_ep_filter_uncertain_layout(ep_loader):
+    class Wrapper(_MoEStage, SupportsMultiModal):
+        _processor_factory = None
+
+        @classmethod
+        def get_placeholder_str(cls, modality: str, i: int):
+            raise AssertionError("Weight filtering must not request placeholders")
+
+        def embed_multimodal(self, **kwargs: object):
+            raise AssertionError("Weight filtering must not embed multimodal inputs")
+
+        def get_mm_lora_token_counts(self, *, modality, mm_kwargs, num_mm_embeds):
+            raise AssertionError("Weight filtering must not count multimodal tokens")
+
+        def get_language_model(self):
+            return self.language_model
+
+    loader, config, _ = ep_loader
+    stage = _MoEStage()
+    unknown = torch.nn.Module()
+    unknown.num_moe_layers = 0
+    unknown.moe_layers = []
+    wrapper = Wrapper()
+    wrapper.language_model = stage
+    mismatched = _MoEStage()
+    mismatched.num_moe_layers = 1
+    mismatched.moe_layers = [object()]
+    mismatched.num_physical_experts = 8
+    incomplete = _MoEStage()
+    del incomplete.moe_layers
+    for model in (unknown, wrapper, mismatched, incomplete):
+        loader._init_ep_weight_filter(model, config)
+        assert loader.ep_filter_enabled is True
+        assert loader.local_expert_ids is None
+
+    for layers in ([object()], None, ()):
+        stage.moe_layers = layers
+        loader._init_ep_weight_filter(stage, config)
+        assert loader.ep_filter_enabled is True
+        assert loader.local_expert_ids is None
+
 
 # ---------------------------------------------------------------------------
 # Unit tests for parse_expert_id
