@@ -140,9 +140,6 @@ def test_split_k_scratch_rows_follow_speculative_config(
     rows,
     kv_quant_mode,
 ):
-    # The INT4 launcher never runs multi-query split-K.
-    if kv_quant_mode == KVQuantMode.INT4_PER_TOKEN_HEAD:
-        rows = max_num_seqs
     builder, _ = _build(
         monkeypatch,
         TritonAttentionMetadataBuilder,
