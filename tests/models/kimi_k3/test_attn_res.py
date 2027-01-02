@@ -7,6 +7,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from vllm import envs
 from vllm.models.kimi_k3.common.mtp import fused_mtp_input
 from vllm.models.kimi_k3.nvidia.ops import attn_res
 from vllm.platforms import current_platform
@@ -15,6 +16,7 @@ HIDDEN_SIZE = 7168
 MAX_BLOCKS = 8
 EPS = 1e-5
 attn_res_module = importlib.import_module("vllm.models.kimi_k3.nvidia.ops.attn_res")
+xpu_attn_res_module = importlib.import_module("vllm.models.kimi_k3.xpu.ops.attn_res")
 
 
 def _on_rocm_below_10() -> bool:
@@ -301,6 +303,89 @@ def test_sm100_variants_do_not_fall_back_to_triton(
         EPS,
         EPS,
     )
+
+
+@pytest.mark.parametrize("backend", ["nvidia", "xpu"])
+@pytest.mark.parametrize("num_blocks", [2, 4])
+def test_triton_fallback_tiling_is_batch_invariant(
+    monkeypatch, backend: str, num_blocks: int
+):
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    module = attn_res_module if backend == "nvidia" else xpu_attn_res_module
+    launches: list[tuple[object, object]] = []
+
+    class RecordingKernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launches.append((kwargs["BLOCK_L"], kwargs["num_warps"]))
+
+            return launch
+
+    monkeypatch.setattr(module, "_attn_res_kernel", RecordingKernel())
+    # CPU tensors and a non-Kimi hidden size: no native op, no kernel launch.
+    hidden_size = 128
+    weight = torch.ones(hidden_size, dtype=torch.bfloat16)
+    for num_tokens in (1, 255, 256, 1000):
+        prefix = torch.zeros(num_tokens, hidden_size, dtype=torch.bfloat16)
+        blocks = torch.zeros(num_tokens, num_blocks, hidden_size).bfloat16()
+        module.attn_res(
+            prefix, None, blocks, weight, weight, None, num_blocks, -1, EPS, 0.0
+        )
+
+    assert len(launches) == 4
+    assert len(set(launches)) == 1, launches
+
+
+def _padded_rows(x: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    # Padded rows keep SM100 on the Triton fallback.
+    out = _randn_with_row_padding(len(rows), *x.shape[1:], padding=8)
+    return out.copy_(x[rows])
+
+
+@pytest.mark.parametrize("backend", ["nvidia", "xpu"])
+@pytest.mark.parametrize("batch_size", [8, 300])
+@pytest.mark.parametrize("num_blocks", [2, 4])
+def test_triton_fallback_rows_batch_invariant(
+    monkeypatch, backend: str, batch_size: int, num_blocks: int
+):
+    if backend == "nvidia" and not current_platform.is_cuda_alike():
+        pytest.skip("NVIDIA Triton fallback requires CUDA or ROCm")
+    if backend == "xpu" and not current_platform.is_xpu():
+        pytest.skip("XPU AttnRes requires XPU")
+    _skip_on_old_rocm(num_blocks)
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    module = attn_res_module if backend == "nvidia" else xpu_attn_res_module
+    torch.manual_seed(0)
+    num_tokens = batch_size + 5
+    prefix = _randn_with_row_padding(num_tokens, HIDDEN_SIZE)
+    delta = 0.3 * _randn_with_row_padding(num_tokens, HIDDEN_SIZE)
+    blocks = _randn_with_row_padding(num_tokens, MAX_BLOCKS, HIDDEN_SIZE)
+    norm_weight = 1 + 0.1 * _randn_with_row_padding(HIDDEN_SIZE)
+    qk_weight = _randn_with_row_padding(HIDDEN_SIZE) / HIDDEN_SIZE**0.5
+    output_norm_weight = 1 + 0.1 * _randn_with_row_padding(HIDDEN_SIZE)
+
+    def run(rows: torch.Tensor) -> torch.Tensor:
+        output = module.attn_res(
+            _padded_rows(prefix, rows),
+            _padded_rows(delta, rows),
+            blocks[rows],
+            norm_weight,
+            qk_weight,
+            output_norm_weight,
+            num_blocks,
+            -1,
+            EPS,
+            EPS,
+        )
+        assert isinstance(output, torch.Tensor)
+        return output
+
+    device = current_platform.device_type
+    targets = torch.arange(5, device=device)
+    others = torch.arange(5, num_tokens, device=device)
+    alone = run(targets)
+    batched = run(torch.cat((others, targets)))
+    torch.testing.assert_close(batched[batch_size:], alone, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("num_tokens", [0, 1, 17])

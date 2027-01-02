@@ -10,6 +10,7 @@
 
 import torch
 
+from vllm import envs
 from vllm.model_executor.layers.quantization.utils.quant_utils import get_fp8_min_max
 from vllm.triton_utils import tl, triton
 
@@ -182,7 +183,8 @@ def attn_res(
         return output if scale is None else (output, scale)
 
     # Source tiling helps decode, while one-source tiles scale better for prefill.
-    if num_tokens >= 256 or num_blocks <= 1:
+    # Batch invariance needs one tiling for every batch size.
+    if num_tokens >= 256 or num_blocks <= 1 or envs.VLLM_BATCH_INVARIANT:
         block_l, num_warps = 1, 4
     else:
         block_l, num_warps = 4, 8
