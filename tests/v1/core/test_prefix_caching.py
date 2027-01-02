@@ -7203,6 +7203,57 @@ def test_mamba_sparse_retention_caches_decode_resume_state_on_free(lookahead):
     assert [len(blocks) for blocks in computed_blocks.get_block_ids()] == [6, 6]
 
 
+@pytest.mark.parametrize("retention", [0, None], ids=["sparse", "dense"])
+@pytest.mark.parametrize("chunk_alignment", [1, 16])
+def test_mamba_prefill_chunk_alignment_keeps_decode_states_out_of_the_cache(
+    retention, chunk_alignment
+):
+    """Under a prefill chunk alignment (GDN under batch invariance) a decode
+    state differs bitwise from the state a prefill computes for the same
+    tokens, so the next turn may resume only from a prompt (prefill) state."""
+    block_size = 16
+    kv_cache_config = _make_hybrid_kv_cache_config(block_size, 200, ["full", "mamba"])
+    _replace_group(kv_cache_config, 1, prefill_chunk_alignment=chunk_alignment)
+    manager = make_kv_cache_manager(
+        kv_cache_config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+        retention_interval=retention,
+    )
+
+    prompt = [i for i in range(3) for _ in range(block_size)] + [3] * 4
+    req0 = make_request("0", prompt, block_size, sha256)
+    for chunk_end in (16, 32, 48, 52):
+        blocks = manager.allocate_slots(req0, chunk_end - req0.num_computed_tokens)
+        assert blocks is not None
+        req0.num_computed_tokens = chunk_end
+    # Decode crosses boundaries 64, 80 and 96.
+    for token in range(100, 156):
+        req0.append_output_token_ids(token)
+        assert manager.allocate_slots(req0, 1) is not None
+        req0.num_computed_tokens += 1
+    manager.free(req0)
+
+    pool = manager.block_pool
+    cached_mamba_blocks = {
+        i
+        for i, block_hash in enumerate(req0.block_hashes)
+        if pool.get_cached_block(block_hash, kv_cache_group_ids=[1])
+    }
+    # The next turn replays the whole first turn.
+    req1 = make_request("1", list(req0.all_token_ids) + [7] * 20, block_size, sha256)
+    _, num_computed_tokens, _ = manager.get_computed_blocks(req1)
+    if chunk_alignment == 1:
+        # The state at 96, reached by decode, is reused.
+        assert 5 in cached_mamba_blocks
+        assert num_computed_tokens == 6 * block_size
+    else:
+        # Only states the prompt's prefill computed (up to 48) are cached.
+        assert cached_mamba_blocks and max(cached_mamba_blocks) == 2
+        assert num_computed_tokens == 3 * block_size
+
+
 @pytest.mark.parametrize("lookahead", [0, 1])
 @pytest.mark.parametrize("fa_block_size,dcp", [(16, 1), (16, 8), (128, 1)])
 def test_mamba_decode_retains_only_latest_common_boundary(
