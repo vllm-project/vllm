@@ -169,7 +169,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
     def _read_blocks_for_req(self, req_id: str, meta: ReqMeta):
         assert meta.remote is not None and self.transfer_topo is not None
         engine_id = meta.remote.engine_id
-        if engine_id in self._invalid_remote_engines:
+        if self._is_remote_engine_disconnected_or_invalid(engine_id):
             self._handle_failed_transfer(
                 req_id, None, self._recv_failures, record_failed_transfer=False
             )
@@ -419,8 +419,22 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         }
         notif_id = f"{meta.remote.request_id}:{num_consumers}".encode()
         remote_agents = self._remote_agents[meta.remote.engine_id]
+        if self._is_remote_engine_disconnected_or_invalid(meta.remote.engine_id):
+            logger.debug(
+                "Skipping unread-rank notifications for %s to disconnected/invalid "
+                "remote engine %s",
+                req_id,
+                meta.remote.engine_id,
+            )
+            for rank_to_notify in remote_agents:
+                if rank_to_notify not in read_ranks:
+                    self.xfer_stats.record_failed_notification()
+            return
         for rank_to_notify, agent in remote_agents.items():
             if rank_to_notify in read_ranks:
+                continue
+            if self._is_remote_engine_disconnected_or_invalid(meta.remote.engine_id):
+                self.xfer_stats.record_failed_notification()
                 continue
             try:
                 self.nixl_wrapper.send_notif(agent, notif_msg=notif_id)
@@ -436,6 +450,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     remote_agent_name=agent,
                 )
                 self.xfer_stats.record_failed_notification()
+                self._record_remote_disconnect(meta.remote.engine_id, e)
 
     def _read_blocks(
         self,
@@ -475,20 +490,31 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # we need.
         if not len(local_block_descs_ids):
             # A full prefix cache hit is indicated with an empty list.
-            try:
-                self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_id)
-            except Exception as e:
-                self._log_failure(
-                    failure_type="notification_failed",
-                    msg="P worker blocks will be freed after timeout. "
-                    "This may indicate network issues.",
-                    req_id=request_id,
-                    error=e,
-                    dst_engine_id=dst_engine_id,
-                    remote_rank=remote_rank,
-                    remote_agent_name=agent_name,
+            if self._is_remote_engine_disconnected_or_invalid(dst_engine_id):
+                logger.debug(
+                    "Skipping prefix-hit notification for %s to disconnected/invalid "
+                    "remote engine %s (agent %s)",
+                    request_id,
+                    dst_engine_id,
+                    agent_name,
                 )
                 self.xfer_stats.record_failed_notification()
+            else:
+                try:
+                    self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_id)
+                except Exception as e:
+                    self._log_failure(
+                        failure_type="notification_failed",
+                        msg="P worker blocks will be freed after timeout. "
+                        "This may indicate network issues.",
+                        req_id=request_id,
+                        error=e,
+                        dst_engine_id=dst_engine_id,
+                        remote_rank=remote_rank,
+                        remote_agent_name=agent_name,
+                    )
+                    self.xfer_stats.record_failed_notification()
+                    self._record_remote_disconnect(dst_engine_id, e)
             # Report even on notification failure: the KV is already local, and
             # an unreported parked request would hold its blocks forever.
             # Notify-only recvs must stay unreported (scheduler asserts).
