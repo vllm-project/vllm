@@ -3,12 +3,42 @@
 
 import pytest
 import torch
-from transformers import AutoModel
+from transformers import AutoModel, RobertaConfig, RobertaTokenizer
 
 from vllm import PoolingParams
 from vllm.config import PoolerConfig
+from vllm.exceptions import VLLMValidationError
 
 from ...utils import check_embeddings_close
+
+
+@pytest.mark.core_model
+@pytest.mark.parametrize("model_impl", ["vllm", "transformers"])
+def test_roberta_embedding_position_limit(vllm_runner, tmp_path, model_impl):
+    config = RobertaConfig(
+        vocab_size=128,
+        hidden_size=64,
+        num_attention_heads=1,
+        num_hidden_layers=1,
+        intermediate_size=128,
+        max_position_embeddings=34,
+        pad_token_id=1,
+    )
+    AutoModel.from_config(config, add_pooling_layer=False).save_pretrained(tmp_path)
+    RobertaTokenizer().save_pretrained(tmp_path)
+
+    with vllm_runner(
+        str(tmp_path),
+        runner="pooling",
+        model_impl=model_impl,
+        max_model_len=None,
+        enforce_eager=True,
+    ) as model:
+        assert model.llm.llm_engine.model_config.max_model_len == 32
+        with pytest.raises(VLLMValidationError, match="maximum context length"):
+            model.llm.embed({"prompt_token_ids": [3] * 33})
+        output = model.llm.embed({"prompt_token_ids": [3] * 32})[0]
+        assert len(output.outputs.embedding) == config.hidden_size
 
 
 @pytest.mark.cpu_test
