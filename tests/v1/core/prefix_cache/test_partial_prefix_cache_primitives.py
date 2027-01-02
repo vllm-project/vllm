@@ -533,3 +533,240 @@ def test_partial_block_promotes_to_direct_full_block_hash(dcp_world_size: int):
     )
     assert pool.get_cached_block(promoted_full_hash, [kv_cache_group_id]) == [blocks[1]]
     assert pool.get_cached_block(partial_hash, [kv_cache_group_id]) is None
+
+
+def _event_hashes(events) -> list[list[bytes]]:
+    return [list(event.block_hashes) for event in events]
+
+
+def test_duplicate_partial_tail_emits_paired_store_and_remove():
+    hash_block_size = 2
+    block_size = 6
+    kv_cache_group_id = 0
+    token_ids = [0, 0, 1, 1, 2, 2, 3, 3, 4, 4]
+    pool = BlockPool(
+        num_gpu_blocks=6,
+        enable_caching=True,
+        hash_block_size=hash_block_size,
+        enable_kv_cache_events=True,
+    )
+    req = make_request("0", token_ids, hash_block_size, sha256)
+    blocks = pool.get_new_blocks(2)
+    pool.cache_full_blocks(
+        request=req,
+        blocks=blocks,
+        num_cached_blocks=0,
+        num_full_blocks=1,
+        block_size=block_size,
+        kv_cache_group_id=kv_cache_group_id,
+    )
+    partial_hash_10 = boundary_hash(req, hash_block_size, 10)
+    assert pool.cache_partial_block(
+        request=req,
+        block=blocks[1],
+        num_tokens=10,
+        kv_cache_group_id=kv_cache_group_id,
+        block_size=block_size,
+    )
+
+    # The second request skips the prefix-cache lookup, so it caches the same
+    # full block and partial tail again as duplicate copies.
+    replay = make_request("1", token_ids, hash_block_size, sha256)
+    replay.sampling_params.skip_reading_prefix_cache = True
+    replay_blocks = pool.get_new_blocks(2)
+    pool.cache_full_blocks(
+        request=replay,
+        blocks=replay_blocks,
+        num_cached_blocks=0,
+        num_full_blocks=1,
+        block_size=block_size,
+        kv_cache_group_id=kv_cache_group_id,
+    )
+    assert pool.cache_partial_block(
+        request=replay,
+        block=replay_blocks[1],
+        num_tokens=10,
+        kv_cache_group_id=kv_cache_group_id,
+        block_size=block_size,
+    )
+
+    stored = pool.take_events()
+    assert [isinstance(event, BlockStored) for event in stored] == [True, True]
+    stored_hashes = [
+        block_hash for hashes in _event_hashes(stored) for block_hash in hashes
+    ]
+    full_hash = kv_cache_utils.maybe_convert_block_hash(
+        BlockHashListWithBlockSize(req.block_hashes, hash_block_size, block_size)[0]
+    )
+    partial_hash = kv_cache_utils.maybe_convert_block_hash(partial_hash_10)
+    assert stored_hashes.count(full_hash) == 1
+    assert stored_hashes.count(partial_hash) == 1
+    assert len(stored_hashes) == len(set(stored_hashes))
+
+    # Evicting the first copy leaves the surviving copy mapped and silent.
+    pool.evict_blocks({blocks[1].block_id})
+    assert pool.take_events() == []
+    assert pool.get_cached_block(partial_hash_10, [kv_cache_group_id]) == [
+        replay_blocks[1]
+    ]
+
+    # Evicting the last copy emits the single paired BlockRemoved.
+    pool.evict_blocks({replay_blocks[1].block_id})
+    removed = pool.take_events()
+    assert _event_hashes(removed) == [[partial_hash]]
+    assert isinstance(removed[0], BlockRemoved)
+
+    # The duplicate full blocks pair the same way when the last copy goes.
+    pool.evict_blocks({blocks[0].block_id})
+    assert pool.take_events() == []
+    pool.evict_blocks({replay_blocks[0].block_id})
+    removed = pool.take_events()
+    assert isinstance(removed[0], BlockRemoved)
+    assert _event_hashes(removed) == [[full_hash]]
+
+
+def test_duplicate_full_blocks_emit_paired_store_and_remove():
+    block_size = 4
+    token_ids = list(range(8))
+    pool = BlockPool(
+        num_gpu_blocks=8,
+        enable_caching=True,
+        hash_block_size=block_size,
+        enable_kv_cache_events=True,
+    )
+    req = make_request("0", token_ids, block_size, sha256)
+    blocks = pool.get_new_blocks(2)
+    pool.cache_full_blocks(
+        request=req,
+        blocks=blocks,
+        num_cached_blocks=0,
+        num_full_blocks=2,
+        block_size=block_size,
+        kv_cache_group_id=0,
+    )
+    stored = pool.take_events()
+    assert len(stored) == 1
+    assert isinstance(stored[0], BlockStored)
+    stored_hashes = _event_hashes(stored)[0]
+
+    # A second request that skips the prefix-cache lookup caches the same
+    # blocks but must not announce them again.
+    replay = make_request("1", token_ids, block_size, sha256)
+    replay.sampling_params.skip_reading_prefix_cache = True
+    replay_blocks = pool.get_new_blocks(2)
+    pool.cache_full_blocks(
+        request=replay,
+        blocks=replay_blocks,
+        num_cached_blocks=0,
+        num_full_blocks=2,
+        block_size=block_size,
+        kv_cache_group_id=0,
+    )
+    assert pool.take_events() == []
+
+    pool.evict_blocks({block.block_id for block in blocks})
+    assert pool.take_events() == []
+
+    pool.evict_blocks({block.block_id for block in replay_blocks})
+    removed = pool.take_events()
+    assert len(removed) == 2
+    assert all(isinstance(event, BlockRemoved) for event in removed)
+    removed_hashes = [h for hashes in _event_hashes(removed) for h in hashes]
+    assert sorted(removed_hashes) == sorted(stored_hashes)
+
+
+def test_duplicate_prefix_announces_only_new_suffix():
+    block_size = 4
+    pool = BlockPool(
+        num_gpu_blocks=8,
+        enable_caching=True,
+        hash_block_size=block_size,
+        enable_kv_cache_events=True,
+    )
+    req = make_request("0", list(range(4)), block_size, sha256)
+    pool.cache_full_blocks(
+        request=req,
+        blocks=pool.get_new_blocks(1),
+        num_cached_blocks=0,
+        num_full_blocks=1,
+        block_size=block_size,
+        kv_cache_group_id=0,
+    )
+    original_block = pool.take_events()[0].block_hashes
+
+    replay = make_request("1", list(range(8)), block_size, sha256)
+    replay.sampling_params.skip_reading_prefix_cache = True
+    pool.cache_full_blocks(
+        request=replay,
+        blocks=pool.get_new_blocks(2),
+        num_cached_blocks=0,
+        num_full_blocks=2,
+        block_size=block_size,
+        kv_cache_group_id=0,
+    )
+    stored = pool.take_events()
+    assert len(stored) == 1
+    assert isinstance(stored[0], BlockStored)
+    assert original_block not in stored[0].block_hashes
+    assert stored[0].block_hashes == [
+        kv_cache_utils.maybe_convert_block_hash(replay.block_hashes[1])
+    ]
+    assert stored[0].parent_block_hash == original_block[0]
+    assert stored[0].token_ids == list(range(4, 8))
+
+
+def test_block_mask_splits_events_into_aligned_runs():
+    block_size = 4
+    token_ids = list(range(24))
+    pool = BlockPool(
+        num_gpu_blocks=16,
+        enable_caching=True,
+        hash_block_size=block_size,
+        enable_kv_cache_events=True,
+    )
+    first = make_request("0", token_ids[:block_size], block_size, sha256)
+    pool.cache_full_blocks(
+        request=first,
+        blocks=pool.get_new_blocks(1),
+        num_cached_blocks=0,
+        num_full_blocks=1,
+        block_size=block_size,
+        kv_cache_group_id=0,
+    )
+    first_events = pool.take_events()
+    assert len(first_events) == 1
+    assert isinstance(first_events[0], BlockStored)
+    assert len(first_events[0].block_hashes) == 1
+
+    replay = make_request("1", token_ids, block_size, sha256)
+    replay.sampling_params.skip_reading_prefix_cache = True
+    pool.cache_full_blocks(
+        request=replay,
+        blocks=pool.get_new_blocks(6),
+        num_cached_blocks=0,
+        num_full_blocks=6,
+        block_size=block_size,
+        kv_cache_group_id=0,
+        block_mask=[True, True, True, False, True, True],
+    )
+
+    stored = pool.take_events()
+    assert len(stored) == 2
+    assert all(isinstance(event, BlockStored) for event in stored)
+    external_hashes = [
+        kv_cache_utils.maybe_convert_block_hash(block_hash)
+        for block_hash in replay.block_hashes
+    ]
+
+    # Block 0 is already cached and block 3 is masked out, so the new hashes
+    # are announced as two runs of adjacent blocks.
+    expected_runs = [(1, 3), (4, 6)]
+    for event, (start_block, end_block) in zip(stored, expected_runs):
+        assert list(event.block_hashes) == external_hashes[start_block:end_block]
+        assert event.parent_block_hash == external_hashes[start_block - 1]
+        assert event.block_size == block_size
+        assert (
+            event.token_ids
+            == token_ids[start_block * block_size : end_block * block_size]
+        )
+        assert len(event.token_ids) == len(event.block_hashes) * event.block_size

@@ -336,7 +336,9 @@ class BlockPool:
         )
 
         new_block_hashes = block_hashes[num_cached_blocks:]
-        stored_indices: list[int] | None = [] if self.enable_kv_cache_events else None
+        new_block_indices: list[int] | None = (
+            [] if self.enable_kv_cache_events else None
+        )
         # Appended per block below: much cheaper than packing the group id each time.
         group_suffix = make_block_hash_with_group_id(BlockHash(b""), kv_cache_group_id)
         for i, blk in enumerate(new_full_blocks):
@@ -350,6 +352,11 @@ class BlockPool:
 
             # Update and added the full block to the cache.
             block_hash_with_group_id = BlockHashWithGroupId(block_hash + group_suffix)
+            if new_block_indices is not None and (
+                self.cached_block_hash_to_block.get_one_block(block_hash_with_group_id)
+                is None
+            ):
+                new_block_indices.append(i)
             if blk.block_hash is not None:
                 # The only valid case where a "new full block" already has a
                 # hash is partial->full promotion of the same cache block.
@@ -366,23 +373,58 @@ class BlockPool:
             )
             if not materialized:
                 self._unmaterialized_block_ids.add(blk.block_id)
-            if stored_indices is not None:
-                stored_indices.append(num_cached_blocks + i)
 
-        if stored_indices is not None:
+        if new_block_indices:
+            self._emit_block_stored_events(
+                request=request,
+                new_block_indices=new_block_indices,
+                num_cached_blocks=num_cached_blocks,
+                block_size=block_size,
+                kv_cache_group_id=kv_cache_group_id,
+            )
+
+    def _emit_block_stored_events(
+        self,
+        request: Request,
+        new_block_indices: list[int],
+        num_cached_blocks: int,
+        block_size: int,
+        kv_cache_group_id: int,
+    ) -> None:
+        """Emit `BlockStored` for the hashes that became cached in
+        `cache_full_blocks`. A hash already cached by another block is not
+        announced again, so stores and removals pair one to one.
+
+        Hashes are split into runs of adjacent blocks so each event keeps its
+        parent hash and token range consistent.
+        """
+        run: list[int] = []
+
+        def flush_run() -> None:
+            if not run:
+                return
+            first_block = num_cached_blocks + run[0]
+            last_block = num_cached_blocks + run[-1]
             self.kv_event_queue.append(
                 build_block_stored_event(
                     request,
                     block_size,
                     kv_cache_group_id,
-                    num_cached_blocks,
-                    num_full_blocks,
-                    stored_indices,
+                    first_block,
+                    last_block + 1,
+                    [num_cached_blocks + i for i in run],
                     hash_block_size=self.hash_block_size,
                     num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
                     medium=self.medium,
                 )
             )
+            run.clear()
+
+        for i in new_block_indices:
+            if run and run[-1] + 1 != i:
+                flush_run()
+            run.append(i)
+        flush_run()
 
     def generate_event_extra_keys(
         self, request: Request, start: int, end: int, start_mm_idx: int
@@ -472,6 +514,10 @@ class BlockPool:
                 block_hash_with_group_id, block.block_id
             )
         )
+        hash_was_cached = (
+            self.cached_block_hash_to_block.get_one_block(block_hash_with_group_id)
+            is not None
+        )
         newly_populated = (
             block.block_hash_num_tokens is None
             or block.block_hash_num_tokens < num_hash_blocks * self.hash_block_size
@@ -491,7 +537,7 @@ class BlockPool:
         )
         if newly_populated:
             self._unmaterialized_block_ids.add(block.block_id)
-        if self.enable_kv_cache_events and not already_cached:
+        if self.enable_kv_cache_events and not already_cached and not hash_was_cached:
             self.kv_event_queue.append(
                 build_block_stored_event(
                     request,
@@ -547,6 +593,8 @@ class BlockPool:
         if not self.enable_kv_cache_events:
             return
         for block_hash in block_hashes:
+            if self.cached_block_hash_to_block.get_one_block(block_hash) is not None:
+                continue
             self.kv_event_queue.append(
                 BlockRemoved(
                     block_hashes=[maybe_convert_block_hash(get_block_hash(block_hash))],
