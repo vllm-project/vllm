@@ -8,6 +8,7 @@ steps:
   timeout_in_minutes: 30
   device: h200_18gb
   source_file_dependencies:
+  - vllm/collect_env.py
   - vllm/compilation/
   - vllm/config/
   - vllm/engine/
@@ -24,6 +25,7 @@ steps:
   - tests/test_config
   - tests/test_logger
   - tests/test_vllm_port
+  - tests/test_collect_env.py
   - tests/jit_monitor/test_hooks.py
   - tests/jit_monitor/test_hooks_gpu.py
   working_dir: "/vllm-workspace/"
@@ -35,6 +37,7 @@ steps:
     tests/test_config.py
     tests/test_logger.py
     tests/test_vllm_port.py
+    tests/test_collect_env.py
     tests/jit_monitor/test_hooks.py
     tests/jit_monitor/test_hooks_gpu.py
   mirror:

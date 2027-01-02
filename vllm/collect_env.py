@@ -712,7 +712,15 @@ def is_xnnpack_available():
 
 def get_env_vars():
     env_vars = ""
-    secret_terms = ("secret", "token", "api", "access", "password")
+    secret_terms = (
+        "secret",
+        "token",
+        "api",
+        "access",
+        "password",
+        "_key",
+        "connection_string",
+    )
     report_prefix = (
         "TORCH",
         "NCCL",
