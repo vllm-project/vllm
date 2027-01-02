@@ -36,6 +36,7 @@ def test_replayssm_does_not_reserve_speculative_state_blocks(
         mamba_type=MambaAttentionBackendEnum.MAMBA2,
         is_kv_cache_tp_replicated=False,
         use_flashinfer_replayssm=False,
+        uses_speculative_state_blocks=True,
     )
     layer.get_kv_cache_spec = partial(MambaBase.get_kv_cache_spec, layer)
     layer.get_prefill_chunk_alignment = partial(
