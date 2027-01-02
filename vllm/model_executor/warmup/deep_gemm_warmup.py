@@ -6,11 +6,12 @@ be used during model execution beforehand.
 """
 
 import sys
-from typing import TYPE_CHECKING, TypeAlias, TypeGuard
+from typing import TYPE_CHECKING, Any, TypeAlias, TypeGuard
 
 import torch
 from tqdm import tqdm
 
+import vllm.distributed.parallel_state as ps
 import vllm.envs as envs
 from vllm.distributed.parallel_state import (
     get_dp_group,
@@ -58,6 +59,33 @@ if TYPE_CHECKING:
         | Glm5NextMoE
         | Inkling2MoE
     )
+
+# Active sharding state: [rank, size, complement, shape_calls].
+_SHARD: list[int] | None = None
+
+
+def _shard(items: list[Any]) -> list[Any]:
+    if _SHARD is None:
+        return items
+    rank, size, complement, calls = _SHARD
+    _SHARD[3] = calls + 1
+    n, sq, slot = len(items), size * size, (rank + calls) % size
+    # Quadratic splits keep small-M slices finer where tile configs change most.
+    start = n * slot * slot // sq if n >= sq else n * slot // size
+    end = n * (slot + 1) ** 2 // sq if n >= sq else n * (slot + 1) // size
+    return items[:start] + items[end:] if complement else items[start:end]
+
+
+def _get_shard_group():
+    if not (torch.distributed.is_initialized() and ps.model_parallel_is_initialized()):
+        return None
+    from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
+
+    # PP stages can have distinct shapes; elastic EP barrier has a 30s timeout.
+    group = ps.get_world_group()
+    if ps.get_pp_group().world_size > 1 or isinstance(group, StatelessGroupCoordinator):
+        group = ps.get_tp_group()
+    return group if group.world_size > 1 else None
 
 
 def _generate_optimal_warmup_m_values(
@@ -242,7 +270,7 @@ def _deepgemm_fp8_gemm_nt_warmup(
     )
     out = torch.empty((max_tokens, n), device=device, dtype=torch.bfloat16)
 
-    m_values = _get_fp8_gemm_nt_m_values(w, max_tokens)
+    m_values = _shard(_get_fp8_gemm_nt_m_values(w, max_tokens))
 
     for num_tokens in m_values:
         fp8_gemm_nt(
@@ -357,7 +385,7 @@ def _deepgemm_fp8_einsum_warmup(
     scale_dtype = torch.int32 if tma_aligned_scales else torch.float32
     device = weight.device
 
-    for num_tokens in _get_fp8_einsum_m_values(weight, max_tokens):
+    for num_tokens in _shard(_get_fp8_einsum_m_values(weight, max_tokens)):
         tma_aligned_t = get_tma_aligned_size(num_tokens, 4)
         a = torch.empty(
             (n_groups, num_tokens, d), device=device, dtype=torch.float8_e4m3fn
@@ -493,7 +521,7 @@ def _deepgemm_grouped_fp8_gemm_nt_contiguous_warmup(
         # Must be initialized (UE8M0 packing asserts zero sign/mantissa bits).
         a1q_scales.zero_()
 
-        for num_tokens, align_used, expert_ids in warmup_cases:
+        for num_tokens, align_used, expert_ids in _shard(warmup_cases):
             with mk_alignment_scope(align_used):
                 m_grouped_fp8_gemm_nt_contiguous(
                     (a1q[:num_tokens], a1q_scales[:num_tokens]),
@@ -704,15 +732,25 @@ def deep_gemm_warmup(model: torch.nn.Module, max_tokens: int):
     if total == 0:
         return
 
-    # Only show progress bar on rank 0 to avoid cluttered output
-    if is_global_first_rank():
-        with tqdm(total=total, desc="DeepGEMM warmup") as pbar:
-            deepgemm_fp8_gemm_nt_warmup(model, max_tokens, pbar)
-            deepgemm_fp8_einsum_warmup(model, max_tokens, pbar)
-            deepgemm_grouped_fp8_gemm_nt_contiguous_warmup(model, max_tokens, pbar)
-            deepgemm_fp8_fp4_mega_moe_warmup(model, max_tokens, pbar)
-    else:
-        deepgemm_fp8_gemm_nt_warmup(model, max_tokens, None)
-        deepgemm_fp8_einsum_warmup(model, max_tokens, None)
-        deepgemm_grouped_fp8_gemm_nt_contiguous_warmup(model, max_tokens, None)
-        deepgemm_fp8_fp4_mega_moe_warmup(model, max_tokens, None)
+    g, off = _get_shard_group(), not is_global_first_rank()
+    caches = (
+        FP8_GEMM_NT_WARMUP_CACHE,
+        FP8_EINSUM_WARMUP_CACHE,
+        GROUPED_FP8_GEMM_NT_CONTIGUOUS_WARMUP_CACHE,
+    )
+    with tqdm(total=total, desc="DeepGEMM warmup", disable=off) as pbar:
+        global _SHARD
+        try:
+            for phase in (0, 1) if g else (-1,):
+                _SHARD = [g.rank_in_group, g.world_size, phase, 0] if g else None
+                saved = [set(c) for c in caches] if phase == 0 else []
+                deepgemm_fp8_gemm_nt_warmup(model, max_tokens, pbar)
+                deepgemm_fp8_einsum_warmup(model, max_tokens, pbar)
+                deepgemm_grouped_fp8_gemm_nt_contiguous_warmup(model, max_tokens, pbar)
+                if g is not None and phase == 0:
+                    for cache, prev in zip(caches, saved):
+                        cache.intersection_update(prev)
+                    g.barrier()
+        finally:
+            _SHARD = None
+        deepgemm_fp8_fp4_mega_moe_warmup(model, max_tokens, pbar)

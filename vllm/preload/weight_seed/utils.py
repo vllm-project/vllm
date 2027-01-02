@@ -3,14 +3,14 @@
 """Helpers for weight shard seeding (manifest format and fingerprint)."""
 
 from collections.abc import Mapping
-from dataclasses import fields
 from typing import Any, TypedDict, cast
 
 import torch
 from pydantic import TypeAdapter
 
-from vllm.preload.ipc_backends.base import TensorKind
-from vllm.preload.protocol import WeightCacheKey
+from vllm.preload.fingerprint import WeightCacheKey
+from vllm.preload.ipc_backends.base import TensorKind, storage_bytes
+from vllm.preload.utils import EXPORTED_MODEL_ATTRS
 
 
 class WeightsSeedPayload(TypedDict):
@@ -110,6 +110,40 @@ def rebuild_tensors(
     return tensors
 
 
+def _manifest_layout(
+    manifest: Mapping[str, Any],
+) -> tuple[list[tuple[int, str]], dict[str, tuple[Any, ...]]]:
+    return (
+        [(s["nbytes"], s["device"]) for s in manifest["storages"]],
+        {
+            name: (v["storage"], v["offset"], v["shape"], v["stride"], v["dtype"])
+            for name, v in manifest["tensors"].items()
+        },
+    )
+
+
+def resolve_inplace_buffers(
+    tensors: Mapping[str, torch.Tensor],
+    kinds: Mapping[str, TensorKind],
+    target_aliases: Mapping[str, str],
+    manifest: Mapping[str, Any],
+    device: torch.device,
+    aliases: Mapping[str, str] | None = None,
+) -> list[torch.Tensor]:
+    """Validate `manifest` matches the live model layout and return its buffers."""
+    target_manifest, target_storages = build_manifest(tensors, kinds)
+    if _manifest_layout(target_manifest) != _manifest_layout(
+        manifest
+    ) or target_aliases != (aliases or {}):
+        raise RuntimeError("Peer weight manifest does not match live model layout")
+    if any(
+        s.nbytes() > 0 and s.device.type != "cpu" and s.device != device
+        for s in target_storages
+    ):
+        raise RuntimeError(f"Live model storages are not on expected device {device}")
+    return [storage_bytes(s) for s in target_storages]
+
+
 def allocate_storage(storage: Mapping[str, Any], device: torch.device) -> torch.Tensor:
     """A fresh byte buffer for one manifest storage, on the source's device type."""
     if storage["device"] == "cpu":
@@ -130,8 +164,11 @@ def seed_mismatches(
 ) -> list[str]:
     """Fields on which a seed source's shard differs (model-path fallback)."""
     mismatched = local.mismatched_fields(source)
-    if "checkpoint" in mismatched and local.checkpoint == model == source_model:
-        mismatched.remove("checkpoint")
+    if (
+        "model.checkpoint" in mismatched
+        and local.model.checkpoint == model == source_model
+    ):
+        mismatched.remove("model.checkpoint")
     return mismatched
 
 
@@ -157,19 +194,24 @@ def validate_weights_payload(
     for key in ("aliases", "attrs"):
         if payload.get(key) is not None and not isinstance(payload[key], dict):
             raise ValueError(f"Seed daemon returned malformed {key}")
+    attrs = payload.get("attrs")
+    if attrs is not None:
+        for attr_name, attr_val in attrs.items():
+            if attr_name not in EXPORTED_MODEL_ATTRS or not isinstance(attr_val, bool):
+                raise ValueError(
+                    f"Seed daemon returned disallowed model attr {attr_name!r}"
+                )
     cache_config = payload.get("cache_config")
     if not isinstance(cache_config, dict):
         raise ValueError("Seed daemon returned a malformed cache key")
-    declared = {f.name for f in fields(WeightCacheKey)}
-    if unknown := set(cache_config) - declared:
-        raise ValueError(f"Unknown WeightCacheKey fields: {sorted(unknown)}")
     source_key = TypeAdapter(WeightCacheKey).validate_python(cache_config)
     mismatched = seed_mismatches(expected_key, source_key, model, source_model)
     if mismatched:
         hint = (
             f"; no safetensors under {model} to fingerprint here, so the "
             "mirror needs the source's --model path or the checkpoint files"
-            if mismatched == ["checkpoint"] and expected_key.checkpoint == model
+            if mismatched == ["model.checkpoint"]
+            and expected_key.model.checkpoint == model
             else ""
         )
         raise ValueError(

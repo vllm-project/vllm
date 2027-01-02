@@ -72,7 +72,7 @@ The table replaces the individual `Using <backend> ...` and `Selected <kernel> f
 
 If loading the weights fails, the table is logged before the error with the selections made up to that point (its first line ends in `before loading failed`); MoE rows then show the experts class without the precision.
 
-For the full module tree instead, set `VLLM_LOG_MODEL_INSPECTION=1` or call `LLM.get_model_inspection()`.
+For the full module tree instead, pass `--log-model-inspection` or call `LLM.get_model_inspection()`.
 
 ## Enable more logging
 

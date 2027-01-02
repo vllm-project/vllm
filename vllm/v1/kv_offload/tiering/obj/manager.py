@@ -145,6 +145,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
     """
 
     medium: ClassVar[Medium] = Medium.STORAGE
+    backpressure_profile: ClassVar[str | None] = "obj"
 
     def __init__(
         self,

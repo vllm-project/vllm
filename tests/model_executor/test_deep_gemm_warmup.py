@@ -449,6 +449,48 @@ def test_count_warmup_iterations_counts_each_fp8_einsum_shape_once(
     assert deep_gemm_warmup._count_warmup_iterations(model, 3) == 3
 
 
+def test_sharded_warmup(monkeypatch) -> None:
+    dg, mp = deep_gemm_warmup, monkeypatch.setattr
+    for size, n in ((1, 0), (2, 3), (8, 615)):
+        items, slices = list(range(n)), []
+        for r in range(size):
+            dg._SHARD = [r, size, 0, 0]
+            own = dg._shard(items)
+            dg._SHARD = [r, size, 1, 0]
+            assert sorted(own + dg._shard(items)) == items
+            slices.append(own)
+        dg._SHARD = None
+        assert sorted(sum(slices, [])) == items
+        assert not (n >= size * size > 1) or len(slices[0]) < len(slices[-1])
+    w, tp = SimpleNamespace(world_size=8), SimpleNamespace(world_size=4)
+    ev, mega, compiled = [], [], []
+    mp(torch.distributed, "is_initialized", lambda: True)
+    mp(dg.ps, "model_parallel_is_initialized", lambda: True)
+    mp(dg.ps, "get_world_group", lambda: w)
+    mp(dg.ps, "get_tp_group", lambda: tp)
+    for pp, expected in ((1, w), (2, tp)):
+        mp(dg.ps, "get_pp_group", lambda p=pp: SimpleNamespace(world_size=p))
+        assert dg._get_shard_group() is expected
+    mp(dg, "FP8_GEMM_NT_WARMUP_CACHE", set())
+    mp(dg, "is_global_first_rank", lambda: False)
+    mp(dg, "get_mk_alignment_for_contiguous_layout", lambda: [128, 128])
+    mp(dg, "_get_fp8_gemm_nt_m_values", lambda w, m: [1, 2, 4, 8])
+    mp(dg, "fp8_gemm_nt", lambda a, b, o: ev.append(len(a[0])))
+    mp(dg, "deepgemm_fp8_fp4_mega_moe_warmup", lambda *a: mega.append(1))
+    model = SimpleNamespace(modules=lambda: iter([_block_fp8_layer(256, 128)] * 2))
+    for r in range(4):
+        dg.FP8_GEMM_NT_WARMUP_CACHE.clear()
+        ev.clear()
+        g = SimpleNamespace(rank_in_group=r, world_size=4, barrier=lambda: ev.append(0))
+        mp(dg, "_get_shard_group", lambda g=g: g)
+        dg.deep_gemm_warmup(model, max_tokens=8)
+        bi = ev.index(0)
+        assert sorted(ev[:bi] + ev[bi + 1 :]) == [1, 2, 4, 8]
+        assert torch.Size((256, 128)) in dg.FP8_GEMM_NT_WARMUP_CACHE
+        compiled += ev[:bi]
+    assert sorted(compiled) == [1, 2, 4, 8] and len(mega) == 4
+
+
 @pytest.mark.skipif(not is_deep_gemm_supported(), reason="Requires DeepGEMM kernels")
 def test_kernels_are_compiled_into_vllm_cache_root(
     vllm_runner, monkeypatch, tmp_path
