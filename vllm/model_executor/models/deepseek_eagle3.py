@@ -30,6 +30,7 @@ from .utils import (
     AutoWeightsLoader,
     WeightsMapper,
     get_draft_quant_config,
+    load_draft_vocab_map,
     maybe_prefix,
     process_eagle_weight,
 )
@@ -372,11 +373,8 @@ class Eagle3DeepseekV2ForCausalLM(LocalArgmaxMixin, DeepseekV2ForCausalLM):
         includes_draft_id_mapping = False
         includes_embed_tokens = False
 
-        for name, loaded_weight in weights:
-            if "t2d" in name:
-                continue
-            if "d2t" in name:
-                name = name.replace("d2t", "draft_id_to_target_id")
+        for name, loaded_weight in load_draft_vocab_map(weights):
+            if name == "draft_id_to_target_id":
                 includes_draft_id_mapping = True
             elif "lm_head" not in name:
                 name = "model." + name

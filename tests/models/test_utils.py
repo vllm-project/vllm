@@ -15,6 +15,7 @@ from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
     _merge_multimodal_embeddings,
+    load_draft_vocab_map,
 )
 from vllm.platforms import current_platform
 
@@ -379,3 +380,19 @@ def test_cache_scale_rules_run_before_stacked_rules(quant_config, name, expected
     assert mapper.map_name("h.0.self_attn.k_proj.weight") == (
         "h.0.self_attn.qkv_proj.weight"
     )
+
+
+@pytest.mark.cpu_test
+def test_load_draft_vocab_map_repairs_rounded_d2t():
+    """A d2t rounded to bfloat16 would send most draft tokens to wrong target ids."""
+    draft_ids = torch.arange(5, 4096, 8)
+    t2d = torch.zeros(4096, dtype=torch.bool)
+    t2d[draft_ids] = True
+    exact = draft_ids - torch.arange(draft_ids.numel())
+    # Valid too: the checkpoint may order its draft vocab differently.
+    permuted = draft_ids.flip(0) - torch.arange(draft_ids.numel())
+
+    for d2t, expected in ((exact.bfloat16().long(), exact), (permuted, permuted)):
+        loaded = dict(load_draft_vocab_map([("d2t", d2t), ("t2d", t2d)]))
+        assert loaded.keys() == {"draft_id_to_target_id"}
+        assert torch.equal(loaded["draft_id_to_target_id"], expected)

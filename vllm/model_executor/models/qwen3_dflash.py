@@ -66,6 +66,7 @@ from .utils import (
     AutoWeightsLoader,
     WeightsMapper,
     get_draft_quant_config,
+    load_draft_vocab_map,
     map_draft_quant_config,
     maybe_prefix,
     process_eagle_weight,
@@ -1210,16 +1211,13 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         model_weights = {}
         includes_draft_id_mapping = False
         includes_embed_tokens = False
-        for name, loaded_weight in weights:
+        for name, loaded_weight in load_draft_vocab_map(weights):
             assert "mask_hidden" not in name, (
                 "DFlash embeds masked slots via mask_token_id (optionally "
                 "overridden by a mask_embedding.pt file); it should not ship a "
                 "mask_hidden weight."
             )
-            if "t2d" in name:
-                continue
-            if "d2t" in name:
-                name = name.replace("d2t", "draft_id_to_target_id")
+            if name == "draft_id_to_target_id":
                 includes_draft_id_mapping = True
             elif "lm_head" not in name:
                 name = "model." + name
