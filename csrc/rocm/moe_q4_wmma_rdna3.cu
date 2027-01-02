@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 //
-// Prefill path for the W4A16 GPTQ MoE on RDNA3 (gfx1100): WMMA over tiles of
+// Prefill path for the W4A16 GPTQ MoE on RDNA3 (gfx110x): WMMA over tiles of
 // one expert's tokens. moe_q_gemm_rdna3.cu (fdot2, up to 8 tokens per block)
 // stays the decode path; it re-decodes the expert weights every few tokens,
 // which dominates once an expert sees tens of tokens.
@@ -26,7 +26,8 @@
 
 #include "torch_utils.h"
 
-#if defined(__HIPCC__) && defined(__gfx1100__)
+#if defined(__HIPCC__) && (defined(__gfx1100__) || defined(__gfx1101__) || \
+                           defined(__gfx1102__) || defined(__gfx1103__))
   #define __HIP__RDNA3__
 #endif
 

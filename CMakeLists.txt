@@ -956,9 +956,9 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
 
     # RDNA kernels. The VLLM_ROCM_GFX* and VLLM_ROCM_RDNA_ATTN definitions set
     # on _C below gate their registrations.
-    set(VLLM_ROCM_HAS_GFX1100 OFF)
-    if(VLLM_GPU_ARCHES MATCHES "gfx1100")
-      set(VLLM_ROCM_HAS_GFX1100 ON)
+    set(VLLM_ROCM_HAS_GFX110X OFF)
+    if(VLLM_GPU_ARCHES MATCHES "gfx110[0-3]")
+      set(VLLM_ROCM_HAS_GFX110X ON)
       list(APPEND VLLM_STABLE_EXT_SRC
         "csrc/rocm/q_gemm_rdna3.cu"
         "csrc/rocm/q_gemm_rdna3_wmma.cu"
@@ -1038,8 +1038,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       "Building RDNA4 Octave ops for ${VLLM_OCTAVE_RDNA4_ARCHES}")
   endif()
   # These gate the RDNA registrations in rocm/torch_bindings.cpp.
-  if(VLLM_ROCM_HAS_GFX1100)
-    target_compile_definitions(_C PRIVATE VLLM_ROCM_GFX1100)
+  if(VLLM_ROCM_HAS_GFX110X)
+    target_compile_definitions(_C PRIVATE VLLM_ROCM_GFX110X)
   endif()
   if(VLLM_ROCM_HAS_GFX115X)
     target_compile_definitions(_C PRIVATE VLLM_ROCM_GFX115X)

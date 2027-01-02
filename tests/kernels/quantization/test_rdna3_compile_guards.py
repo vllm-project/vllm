@@ -3,19 +3,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Compile-guard tests for the ROCm RDNA3 W4A16 kernels (dense + MoE).
 
-Verifies that the gfx1100 compilation and dispatch guards are hermetic:
-  - On gfx1100: all ops exist, dispatch selects RDNA3 kernels.
-  - On CDNA (gfx942/gfx950) or other non-gfx1100: ops must NOT exist,
+Verifies that the gfx110x compilation and dispatch guards are hermetic:
+  - On gfx110x: all ops exist, dispatch selects RDNA3 kernels.
+  - On CDNA (gfx942/gfx950) or other non-gfx110x: ops must NOT exist,
     dispatch must fall through to Triton/Marlin, and no RDNA3 code
     path is reachable.
 
-The negative (non-gfx1100) tests verify at three layers:
-  1. Compile-level: on non-gfx1100 hardware, the RDNA3 ops are absent
+The negative (non-gfx110x) tests verify at three layers:
+  1. Compile-level: on non-gfx110x hardware, the RDNA3 ops are absent
      from the _rocm_C op namespace — real binary verification.
   2. Static source analysis: parses CMakeLists.txt and
      torch_bindings.cpp to verify that all RDNA3 .cu files and op
-     registrations are inside gfx1100-only guards.
-  3. Runtime mock: patches on_gfx1100() to False and verifies that the
+     registrations are inside gfx110x-only guards.
+  3. Runtime mock: patches on_gfx110x() to False and verifies that the
      Python dispatch chain rejects the RDNA3 path.
 
 The int4 x int8 MoE decode kernel (GFX11_OPS) supports every gfx11 GPU, so it
@@ -45,38 +45,40 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (  # noqa:
     kInt4StaticAsym,
     kInt8Static,
 )
-from vllm.platforms.rocm import on_gfx1100  # noqa: E402
+from vllm.platforms.rocm import on_gfx110x  # noqa: E402
 
-gfx1100_only = pytest.mark.skipif(
-    not on_gfx1100(),
-    reason="Requires gfx1100 hardware",
+rdna3_only = pytest.mark.skipif(
+    not on_gfx110x(),
+    reason="Requires gfx110x hardware",
 )
 
-not_gfx1100 = pytest.mark.skipif(
-    on_gfx1100(),
-    reason="This test verifies non-gfx1100 builds — skip on gfx1100",
+not_rdna3 = pytest.mark.skipif(
+    on_gfx110x(),
+    reason="This test verifies non-gfx110x builds — skip on gfx110x",
 )
 
 RDNA3_OPS = [
     "gptq_gemm_rdna3",
     "gptq_gemm_rdna3_wmma",
     "moe_gptq_gemm_rdna3",
+    "moe_q4_wmma_gemm_rdna3",
     "mxfp4_w4a8_gemv_rdna3",
 ]
 RDNA3_CU_FILES = [
     "q_gemm_rdna3.cu",
     "q_gemm_rdna3_wmma.cu",
     "moe_q_gemm_rdna3.cu",
+    "moe_q4_wmma_rdna3.cu",
     "mxfp4_w4a8_gemv_rdna3.cu",
 ]
-# Built whenever any gfx11 target is requested, not only gfx1100.
+# Built whenever any gfx11 target is requested, not only gfx110x.
 GFX11_OPS = ["moe_w4a8_decode_rdna3"]
 GFX11_CU_FILES = ["moe_w4a8_decode_rdna3.cu"]
 # torch_bindings.cpp guards that keep RDNA ops out of CDNA builds:
-# gfx1100 for the W4A16 kernels above, gfx115x for the RDNA3.5-only ones, gfx11
+# gfx110x for the W4A16 kernels above, gfx115x for the RDNA3.5-only ones, gfx11
 # for the kernels built for every gfx11 target.
 RDNA_GUARDS = (
-    "#ifdef VLLM_ROCM_GFX1100",
+    "#ifdef VLLM_ROCM_GFX110X",
     "#ifdef VLLM_ROCM_GFX115X",
     "#ifdef VLLM_ROCM_GFX11",
 )
@@ -142,25 +144,25 @@ def _read_pkg_source_or_skip(*relparts: str) -> str:
 
 
 # ============================================================================
-# Part A: POSITIVE — on gfx1100, ops exist and dispatch works
+# Part A: POSITIVE — on gfx110x, ops exist and dispatch works
 # ============================================================================
 
 
-@gfx1100_only
+@rdna3_only
 @pytest.mark.parametrize("op_name", RDNA3_OPS)
-def test_op_registered_on_gfx1100(op_name):
-    """On gfx1100, all RDNA3 ops must be registered in _rocm_C."""
+def test_op_registered_on_gfx110x(op_name):
+    """On gfx110x, all RDNA3 ops must be registered in _rocm_C."""
     assert hasattr(torch.ops, "_rocm_C"), "_rocm_C module not loaded"
     assert hasattr(torch.ops._rocm_C, op_name), (
         f"_rocm_C.{op_name} not registered — "
-        "check CMakeLists.txt VLLM_ROCM_HAS_GFX1100 "
-        "and torch_bindings.cpp #ifdef VLLM_ROCM_GFX1100"
+        "check CMakeLists.txt VLLM_ROCM_HAS_GFX110X "
+        "and torch_bindings.cpp #ifdef VLLM_ROCM_GFX110X"
     )
 
 
-@gfx1100_only
+@rdna3_only
 def test_all_ops_present_or_all_absent():
-    """The 3 RDNA3 ops are behind the same #ifdef — all present or all absent.
+    """The 5 RDNA3 ops are behind the same #ifdef — all present or all absent.
 
     Catches someone accidentally moving an op outside the guard.
     """
@@ -172,14 +174,14 @@ def test_all_ops_present_or_all_absent():
     values = set(present.values())
     assert len(values) == 1, (
         f"Guard inconsistency — some RDNA3 ops registered, others not: "
-        f"{present}. Check torch_bindings.cpp #ifdef VLLM_ROCM_GFX1100 block."
+        f"{present}. Check torch_bindings.cpp #ifdef VLLM_ROCM_GFX110X block."
     )
 
 
 @pytest.mark.skipif(not _on_gfx11(), reason="Requires gfx11 hardware")
 @pytest.mark.parametrize("op_name", GFX11_OPS)
 def test_gfx11_op_registered_on_gfx11(op_name):
-    """On any gfx11 GPU (not only gfx1100) the gfx11 ops must be registered."""
+    """On any gfx11 GPU (not only gfx110x) the gfx11 ops must be registered."""
     assert hasattr(torch.ops, "_rocm_C"), "_rocm_C module not loaded"
     assert hasattr(torch.ops._rocm_C, op_name), (
         f"_rocm_C.{op_name} not registered — check CMakeLists.txt "
@@ -188,42 +190,42 @@ def test_gfx11_op_registered_on_gfx11(op_name):
 
 
 # ============================================================================
-# Part B: NEGATIVE — compile-level verification on non-gfx1100
+# Part B: NEGATIVE — compile-level verification on non-gfx110x
 # ============================================================================
 
 
-@not_gfx1100
+@not_rdna3
 @pytest.mark.parametrize("op_name", RDNA3_OPS)
-def test_op_absent_on_non_gfx1100(op_name):
-    """On non-gfx1100 (CDNA), RDNA3 ops must NOT exist in _rocm_C.
+def test_op_absent_on_non_gfx110x(op_name):
+    """On non-gfx110x (CDNA), RDNA3 ops must NOT exist in _rocm_C.
 
     This is the real compile-level check: the binary was built without
-    gfx1100 support, so the ops should not have been compiled or registered.
+    gfx110x support, so the ops should not have been compiled or registered.
     """
     if not hasattr(torch.ops, "_rocm_C"):
         return
     assert not hasattr(torch.ops._rocm_C, op_name), (
-        f"_rocm_C.{op_name} is registered on non-gfx1100 hardware — "
+        f"_rocm_C.{op_name} is registered on non-gfx110x hardware — "
         "compile guard is broken: check CMakeLists.txt "
-        "VLLM_ROCM_HAS_GFX1100 and torch_bindings.cpp #ifdef"
+        "VLLM_ROCM_HAS_GFX110X and torch_bindings.cpp #ifdef"
     )
 
 
-@not_gfx1100
-def test_rocm_moe_not_supported_on_non_gfx1100():
-    """The RDNA3 MoE experts must not be selectable on non-gfx1100 hardware."""
+@not_rdna3
+def test_rocm_moe_not_supported_on_non_gfx110x():
+    """The RDNA3 MoE experts must not be selectable on non-gfx110x hardware."""
     from vllm.model_executor.layers.fused_moe.experts.rdna3_moe import (
         Rdna3WNA16Experts,
     )
 
     assert Rdna3WNA16Experts._supports_current_device() is False, (
-        "Rdna3WNA16Experts reported support on non-gfx1100 — dispatch guard is broken"
+        "Rdna3WNA16Experts reported support on non-gfx110x — dispatch guard is broken"
     )
 
 
-@not_gfx1100
-def test_dense_kernel_rejects_on_non_gfx1100():
-    """RDNA3W4A16LinearKernel.can_implement must reject on non-gfx1100."""
+@not_rdna3
+def test_dense_kernel_rejects_on_non_gfx110x():
+    """RDNA3W4A16LinearKernel.can_implement must reject on non-gfx110x."""
     from vllm.model_executor.kernels.linear.mixed_precision.MPLinearKernel import (  # noqa: E501
         MPLinearLayerConfig,
     )
@@ -241,7 +243,7 @@ def test_dense_kernel_rejects_on_non_gfx1100():
         zero_points=False,
     )
     ok, reason = RDNA3W4A16LinearKernel.can_implement(config)
-    assert ok is False, f"RDNA3 dense kernel accepted on non-gfx1100: {reason}"
+    assert ok is False, f"RDNA3 dense kernel accepted on non-gfx110x: {reason}"
 
 
 # ============================================================================
@@ -251,7 +253,7 @@ def test_dense_kernel_rejects_on_non_gfx1100():
 
 @needs_source
 class TestCMakeGuards:
-    """Verify CMakeLists.txt only compiles RDNA3 .cu files for gfx1100."""
+    """Verify CMakeLists.txt only compiles RDNA3 .cu files for gfx110x."""
 
     @staticmethod
     def _read_cmake():
@@ -260,10 +262,10 @@ class TestCMakeGuards:
     @pytest.mark.parametrize(
         "arch_marker,cu_files",
         [
-            ('VLLM_GPU_ARCHES MATCHES "gfx1100"', RDNA3_CU_FILES),
+            ('VLLM_GPU_ARCHES MATCHES "gfx110[0-3]"', RDNA3_CU_FILES),
             ('VLLM_GPU_ARCHES MATCHES "gfx11[0-9]+"', GFX11_CU_FILES),
         ],
-        ids=["gfx1100", "gfx11"],
+        ids=["gfx110x", "gfx11"],
     )
     def test_cu_files_inside_arch_conditional(self, arch_marker, cu_files):
         """RDNA .cu files must be listed inside their
@@ -288,10 +290,10 @@ class TestCMakeGuards:
     @pytest.mark.parametrize(
         "has_flag,define",
         [
-            ("VLLM_ROCM_HAS_GFX1100", "VLLM_ROCM_GFX1100"),
+            ("VLLM_ROCM_HAS_GFX110X", "VLLM_ROCM_GFX110X"),
             ("VLLM_ROCM_HAS_GFX11", "VLLM_ROCM_GFX11"),
         ],
-        ids=["gfx1100", "gfx11"],
+        ids=["gfx110x", "gfx11"],
     )
     def test_compile_definition_inside_conditional(self, has_flag, define):
         """The compile definition must only be set inside
@@ -323,7 +325,7 @@ class TestTorchBindingsGuards:
 
     def test_all_rdna3_ops_inside_ifdef(self):
         """Every rdna3 op def/impl must be between an RDNA guard
-        (#ifdef VLLM_ROCM_GFX1100 or VLLM_ROCM_GFX115X) and #endif. If any is
+        (#ifdef VLLM_ROCM_GFX110X or VLLM_ROCM_GFX115X) and #endif. If any is
         outside, a CDNA build would try to register the op and link a symbol
         that doesn't exist.
         """
@@ -355,7 +357,7 @@ class TestTorchBindingsGuards:
 
     def test_gfx11_ops_inside_gfx11_ifdef(self):
         """The gfx11 ops must be registered under #ifdef VLLM_ROCM_GFX11, not
-        the gfx1100 guard, so gfx1150/gfx1151-only builds register them."""
+        the gfx110x guard, so gfx1150/gfx1151-only builds register them."""
         src = self._read_bindings()
         guard = None
         for i, line in enumerate(src.splitlines(), 1):
@@ -424,20 +426,20 @@ class TestCustomOpsGuards:
 
 
 # ============================================================================
-# Part D: Runtime mock (simulate CDNA on gfx1100 hardware)
+# Part D: Runtime mock (simulate CDNA on gfx110x hardware)
 # ============================================================================
 
 
 class TestMoEDispatchMocked:
-    """Mock on_gfx1100() to False and verify RDNA3 MoE is unreachable."""
+    """Mock on_gfx110x() to False and verify RDNA3 MoE is unreachable."""
 
     def test_kernel_unavailable_when_mocked_cdna(self):
-        """The device gate must reject when not on gfx1100."""
+        """The device gate must reject when not on gfx110x."""
         from vllm.model_executor.layers.fused_moe.experts.rdna3_moe import (
             rdna3_moe_kernel_available,
         )
 
-        with patch("vllm.platforms.rocm.on_gfx1100", return_value=False):
+        with patch("vllm.platforms.rocm.on_gfx110x", return_value=False):
             assert rdna3_moe_kernel_available() is False
 
     def test_int4_int8_kernel_unavailable_when_mocked_non_gfx11(self):
@@ -491,9 +493,9 @@ class TestMoEDispatchMocked:
 
 
 class TestDenseKernelSelectionMocked:
-    """Mock on_gfx1100() and verify dense RDNA3 kernel is not selected."""
+    """Mock on_gfx110x() and verify dense RDNA3 kernel is not selected."""
 
-    @gfx1100_only
+    @rdna3_only
     def test_can_implement_rejects_when_mocked_cdna(self):
         """RDNA3W4A16LinearKernel.can_implement must reject on mocked CDNA."""
         from vllm.model_executor.kernels.linear.mixed_precision.MPLinearKernel import (  # noqa: E501
@@ -516,13 +518,13 @@ class TestDenseKernelSelectionMocked:
         assert ok is True
 
         with (
-            patch("vllm.platforms.rocm.on_gfx1100", return_value=False),
-            patch("vllm.platforms.rocm._ON_GFX1100", False),
+            patch("vllm.platforms.rocm.on_gfx110x", return_value=False),
+            patch("vllm.platforms.rocm._ON_GFX110X", False),
         ):
             ok, reason = RDNA3W4A16LinearKernel.can_implement(config)
             assert ok is False, f"RDNA3 kernel accepted on simulated CDNA: {reason}"
 
-    @gfx1100_only
+    @rdna3_only
     def test_chooser_skips_rdna3_when_mocked_cdna(self):
         """choose_mp_linear_kernel must NOT return RDNA3 on mocked CDNA."""
         from vllm.model_executor.kernels.linear import (
@@ -542,8 +544,8 @@ class TestDenseKernelSelectionMocked:
             zero_points=False,
         )
         with (
-            patch("vllm.platforms.rocm.on_gfx1100", return_value=False),
-            patch("vllm.platforms.rocm._ON_GFX1100", False),
+            patch("vllm.platforms.rocm.on_gfx110x", return_value=False),
+            patch("vllm.platforms.rocm._ON_GFX110X", False),
         ):
             chosen = choose_mp_linear_kernel(config)
             assert chosen.__name__ != "RDNA3W4A16LinearKernel", (
