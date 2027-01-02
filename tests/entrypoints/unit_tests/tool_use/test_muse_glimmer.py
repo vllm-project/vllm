@@ -313,6 +313,20 @@ def _check_toolcall_stream(chunk):
     assert content == "", repr(content)
 
 
+def test_unescape_parameter_names_once_and_keep_values_literal():
+    raw = (
+        ' to=echo<|message|><atem:function_calls><atem:invoke name="echo">'
+        '<atem:parameter name="a&amp;b">A&amp;B</atem:parameter>'
+        '<atem:parameter name="&amp;lt;">literal</atem:parameter>'
+        "</atem:invoke></atem:function_calls><|eot|>"
+    )
+    expected = {"a&b": "A&amp;B", "&lt;": "literal"}
+    (call,) = T.extract_tool_calls(raw, _fake_req()).tool_calls
+    assert json.loads(call.function.arguments) == expected
+    _, _, (streamed,) = _stream(raw, chunk=1)
+    assert json.loads(_fn_of(streamed)[1]) == expected
+
+
 def test_streaming_toolcall_chunk3():
     _check_toolcall_stream(3)
 
