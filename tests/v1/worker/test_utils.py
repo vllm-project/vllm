@@ -659,6 +659,30 @@ def test_bind_kv_cache_keeps_scheduler_block_views_for_runner():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.int64])
+def test_copy_kv_cache_blocks_inplace_cuda_ragged_runs(dtype):
+    """Splitting long runs must preserve partial tiles and strided row gaps."""
+    rng = torch.Generator(device="cuda").manual_seed(0)
+    caches = []
+    for rows, width in [(2048, 3), (2, 8192), (2, 17 * 4096 + 3)]:
+        # Extra storage prevents the whole-storage fast path.
+        shape = (3, rows, width + 1)
+        caches.append(
+            torch.randint(256, shape, device="cuda", dtype=dtype, generator=rng)
+        )
+    expected = [cache.clone() for cache in caches]
+    for cache in expected:
+        cache[1, :, :-1] = cache[0, :, :-1]
+
+    copy_kv_cache_blocks_inplace(
+        [cache[:2, :, :-1] for cache in caches], 2, [KVCacheBlockCopy(0, 1)]
+    )
+
+    for actual, reference in zip(caches, expected):
+        assert torch.equal(actual, reference)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_copy_kv_cache_blocks_inplace_cuda_skips_gather_temporary():
     """Gathering the source blocks into a temporary needs as much free memory
     as the copies span, which a copy-on-write wave over large state blocks may
