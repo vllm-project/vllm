@@ -12,6 +12,7 @@ import pytest
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.observability import ObservabilityConfig
 from vllm.config.watermarking import WatermarkConfig
+from vllm.v1.engine import FinishReason
 from vllm.v1.metrics.buckets import (
     BUCKET_FAMILY_KEYS,
     build_1_2_5_buckets,
@@ -19,6 +20,7 @@ from vllm.v1.metrics.buckets import (
 )
 from vllm.v1.metrics.loggers import PrometheusStatLogger
 from vllm.v1.metrics.prometheus import unregister_vllm_metrics
+from vllm.v1.metrics.stats import IterationStats, RequestStateStats
 
 pytestmark = pytest.mark.cpu_test
 
@@ -107,6 +109,7 @@ DEFAULT_BUCKET_SNAPSHOTS: dict[str, list[float]] = {
         16384,
     ],
     "request_params_n": [1, 2, 5, 10, 20],
+    "request_priority": [-1000, -100, -10, -1, 0, 1, 10, 100, 1000],
     "request_num_preemptions": [1, 2, 3, 4, 5, 10, 20],
     "kv_cache_residency": [
         0.001,
@@ -145,6 +148,7 @@ METRIC_FAMILIES: dict[str, str] = {
     "vllm:iteration_tokens_total": "iteration_tokens",
     "vllm:cudagraph_step_tokens": "iteration_tokens",
     "vllm:request_params_n": "request_params_n",
+    "vllm:request_priority": "request_priority",
     "vllm:request_num_preemptions": "request_num_preemptions",
     "vllm:request_prompt_tokens": "request_tokens",
     "vllm:request_generation_tokens": "request_tokens",
@@ -221,6 +225,7 @@ def test_bucket_family_keys():
         "inter_token_latency",
         "iteration_tokens",
         "request_params_n",
+        "request_priority",
         "request_num_preemptions",
         "request_tokens",
         "kv_cache_residency",
@@ -260,6 +265,7 @@ def test_prometheus_logger_default_buckets():
     covered by METRIC_FAMILIES.
     """
     config = build_logger_config(ObservabilityConfig(kv_cache_metrics=True))
+    config.scheduler_config.policy = "priority"
     assert config.model_config.max_model_len == TEST_MODEL_MAX_LEN
     try:
         PrometheusStatLogger(config)
@@ -311,6 +317,7 @@ def test_prometheus_logger_applies_overrides():
             custom_histogram_buckets=overridden,
         )
     )
+    config.scheduler_config.policy = "priority"
     try:
         PrometheusStatLogger(config)
         found = collect_histogram_buckets()
@@ -330,5 +337,37 @@ def test_watermark_requests_counter_registration(with_config: bool):
         PrometheusStatLogger(config)
         names = {m.name for m in prometheus_client.REGISTRY.collect()}
         assert ("vllm:watermark_requests" in names) == with_config
+    finally:
+        unregister_vllm_metrics()
+
+
+@pytest.mark.parametrize("policy", ["fcfs", "priority"])
+def test_finished_request_priority(policy):
+    config = build_logger_config(
+        ObservabilityConfig(custom_histogram_buckets={"request_priority": [-2, 0, 2]})
+    )
+    config.scheduler_config.policy = policy
+    try:
+        logger = PrometheusStatLogger(config)
+        stats = IterationStats()
+        for priority in (-2, 0, 3):
+            stats.update_from_finished_request(
+                finish_reason=FinishReason.STOP,
+                request_id=str(priority),
+                num_prompt_tokens=1,
+                max_tokens_param=None,
+                req_stats=RequestStateStats(arrival_time=0.0, priority=priority),
+            )
+        logger.record(None, stats)
+        buckets = {
+            float(s.labels["le"]): s.value
+            for metric in prometheus_client.REGISTRY.collect()
+            for s in metric.samples
+            if s.name == "vllm:request_priority_bucket"
+        }
+        if policy == "fcfs":
+            assert not buckets
+        else:
+            assert buckets == {-2: 1, 0: 2, 2: 2, float("inf"): 3}
     finally:
         unregister_vllm_metrics()

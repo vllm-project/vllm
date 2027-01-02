@@ -208,6 +208,7 @@ class RequestState:
         temperature: float | None = None,
         stream_input: bool = False,
         remote_prefill_cached_tokens: int | None = None,
+        priority: int = 0,
     ):
         self.request_id = request_id
         self.external_req_id = external_req_id
@@ -239,7 +240,9 @@ class RequestState:
         self.spec_decode_metrics: RequestSpecDecodeMetrics | None = None
 
         self.stats = (
-            RequestStateStats(arrival_time=arrival_time) if collect_stats else None
+            RequestStateStats(arrival_time=arrival_time, priority=priority)
+            if collect_stats
+            else None
         )
 
         # Routed experts accumulation (prompt + sample chunks)
@@ -395,6 +398,7 @@ class RequestState:
             n=n,
             temperature=temperature,
             arrival_time=request.arrival_time,
+            priority=request.priority,
             queue=queue,
             collect_stats=collect_stats,
             stream_interval=stream_interval,

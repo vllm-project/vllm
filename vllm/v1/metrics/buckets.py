@@ -18,6 +18,7 @@ BucketFamilyKey = Literal[
     "inter_token_latency",
     "iteration_tokens",
     "request_params_n",
+    "request_priority",
     "request_num_preemptions",
     "request_tokens",
     "kv_cache_residency",
@@ -164,6 +165,7 @@ _STATIC_FAMILY_DEFAULTS: dict[str, tuple[float, ...]] = {
     "inter_token_latency": INTER_TOKEN_LATENCY_BUCKETS,
     "iteration_tokens": ITERATION_TOKENS_BUCKETS,
     "request_params_n": REQUEST_PARAMS_N_BUCKETS,
+    "request_priority": (-1000, -100, -10, -1, 0, 1, 10, 100, 1000),
     "request_num_preemptions": REQUEST_NUM_PREEMPTIONS_BUCKETS,
     "kv_cache_residency": KV_CACHE_RESIDENCY_BUCKETS,
 }

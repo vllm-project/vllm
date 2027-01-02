@@ -202,6 +202,7 @@ class RayPerfMetricsProm(PerfMetricsProm):
 class RayPrometheusStatLogger(PrometheusStatLogger):
     """RayPrometheusStatLogger uses Ray metrics instead."""
 
+    _supports_request_priority_histogram = False
     _gauge_cls = RayGaugeWrapper
     _counter_cls = RayCounterWrapper
     _histogram_cls = RayHistogramWrapper

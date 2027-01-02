@@ -484,6 +484,7 @@ class PerEngineStatLoggerAdapter(AggregateStatLoggerBase):
 
 
 class PrometheusStatLogger(AggregateStatLoggerBase):
+    _supports_request_priority_histogram = True
     _gauge_cls = Gauge
     _counter_cls = Counter
     _histogram_cls = Histogram
@@ -1049,6 +1050,26 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             histogram_decode_time_request, per_engine_labelvalues
         )
 
+        self.histogram_request_priority = None
+        if vllm_config.scheduler_config.policy == "priority":
+            if self._supports_request_priority_histogram:
+                self.histogram_request_priority = create_metric_per_engine(
+                    self._histogram_cls(
+                        name="vllm:request_priority",
+                        documentation="Scheduling priority of finished requests.",
+                        buckets=histogram_buckets(
+                            "request_priority", overrides=custom_buckets
+                        ),
+                        labelnames=labelnames,
+                    ),
+                    per_engine_labelvalues,
+                )
+            else:
+                logger.warning_once(
+                    "The Ray stat logger does not export vllm:request_priority "
+                    "because Ray requires positive histogram bucket boundaries."
+                )
+
         histogram_request_num_preemptions = self._histogram_cls(
             name="vllm:request_num_preemptions",
             documentation="Histogram of the number of times a request was preempted.",
@@ -1337,6 +1358,10 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             self.histogram_inter_token_latency[engine_idx].observe(itl)
 
         for finished_request in iteration_stats.finished_requests:
+            if self.histogram_request_priority is not None:
+                self.histogram_request_priority[engine_idx].observe(
+                    finished_request.priority
+                )
             self.counter_request_success[finished_request.finish_reason][
                 engine_idx
             ].inc()

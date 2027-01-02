@@ -6,9 +6,11 @@ from unittest.mock import MagicMock
 import pytest
 import ray
 
+from tests.config_utils import create_test_vllm_config
 from tests.utils import wait_for_memory_to_settle
 from vllm.config import CacheConfig
 from vllm.config.model import ModelDType
+from vllm.config.observability import ObservabilityConfig
 from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.v1.engine.async_llm import AsyncEngineArgs, AsyncLLM
@@ -87,6 +89,19 @@ def test_engine_log_metrics_ray(
                 or CacheConfig.DEFAULT_GPU_MEMORY_UTILIZATION
             )
         )
+
+
+@pytest.mark.parametrize("bounds", [None, [-5, 0, 5], [1, 5]])
+def test_ray_logger_skips_request_priority_histogram(bounds):
+    config = create_test_vllm_config(
+        observability_config=ObservabilityConfig(
+            custom_histogram_buckets={"request_priority": bounds} if bounds else None
+        )
+    )
+    config.scheduler_config.policy = "priority"
+    logger = RayPrometheusStatLogger(config)
+    assert logger.histogram_request_priority is None
+    assert isinstance(logger.histogram_request_num_preemptions[0], RayHistogramWrapper)
 
 
 def test_sanitized_opentelemetry_name():

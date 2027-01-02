@@ -124,12 +124,21 @@ Each family key overrides a group of related histograms:
 | `inter_token_latency` | `vllm:inter_token_latency_seconds`, `vllm:request_time_per_output_token_seconds` |
 | `iteration_tokens` | `vllm:iteration_tokens_total`, `vllm:cudagraph_step_tokens` |
 | `request_params_n` | `vllm:request_params_n` |
+| `request_priority` | `vllm:request_priority` (priority scheduling only) |
 | `request_num_preemptions` | `vllm:request_num_preemptions` |
 | `request_tokens` | `vllm:request_prompt_tokens`, `vllm:request_generation_tokens`, `vllm:request_max_num_generation_tokens`, `vllm:request_params_max_tokens`, `vllm:request_prefill_kv_computed_tokens` |
 | `kv_cache_residency` | `vllm:kv_block_lifetime_seconds`, `vllm:kv_block_idle_before_evict_seconds`, `vllm:kv_block_reuse_gap_seconds` |
 
-Bucket values must be positive, finite, and strictly increasing; unknown
-family keys are rejected at startup. Families you do not list keep their
+With `--scheduling-policy priority`, each finished request contributes one
+observation to `vllm:request_priority`. Lower numbers mean higher priority.
+For example, use `--custom-histogram-buckets '{"request_priority": [-5, 0, 5]}'`
+to group requests by your deployment's priority levels.
+The Ray stat logger does not export this histogram because Ray requires
+strictly positive bucket boundaries.
+
+Bucket values must be finite and strictly increasing. Only `request_priority`
+accepts zero and negative bounds. Unknown family keys are rejected at startup.
+Families you do not list keep their
 default boundaries. The `request_tokens` defaults normally scale with
 `--max-model-len`; an override replaces that computed list. The
 `kv_cache_residency` family only takes effect when `--kv-cache-metrics` is

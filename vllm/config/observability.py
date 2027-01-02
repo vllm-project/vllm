@@ -72,12 +72,14 @@ class ObservabilityConfig:
 
     custom_histogram_buckets: dict[str, list[float]] | None = None
     """Custom Prometheus histogram bucket boundaries, as a JSON mapping from
-    bucket-family key to a list of strictly increasing, positive, finite
-    upper bounds. When a family key is present, its list replaces the default
+    bucket-family key to a list of strictly increasing, finite upper
+    bounds. Only `request_priority` accepts nonpositive bounds.
+    When a family key is present, its list replaces the default
     buckets for every histogram in that family; families not listed keep
     their defaults. Known families: `request_latency`, `time_to_first_token`,
     `inter_token_latency`, `iteration_tokens`, `request_params_n`,
-    `request_num_preemptions`, `request_tokens`, `kv_cache_residency`. Example:
+    `request_num_preemptions`, `request_priority`, `request_tokens`,
+    `kv_cache_residency`. Example:
     `--custom-histogram-buckets '{"request_latency": [0.01, 0.05, 0.1, 0.5]}'`.
     Note that every extra bucket adds one time series per metric and label
     set."""
@@ -218,7 +220,10 @@ class ObservabilityConfig:
                     "must not be empty"
                 )
             for bound in buckets:
-                if not math.isfinite(bound) or bound <= 0:
+                if family == "request_priority":
+                    if not math.isfinite(bound):
+                        raise ValueError("request_priority bounds must be finite")
+                elif not math.isfinite(bound) or bound <= 0:
                     raise ValueError(
                         f"custom_histogram_buckets[{family!r}]: bound "
                         f"{bound!r} must be finite and greater than 0"
