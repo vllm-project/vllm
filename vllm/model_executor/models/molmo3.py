@@ -156,9 +156,14 @@ class Molmo3PoolingAttention(nn.Module):
         n_q, n_kv = config.num_attention_heads, config.num_key_value_heads
         hd = config.head_dim
         assert config.hidden_size == n_q * hd and n_q % tp == 0
-        assert (n_kv % tp if n_kv >= tp else tp % n_kv) == 0
+        if n_kv < tp or n_kv % tp != 0:
+            raise ValueError(
+                f"num_key_value_heads ({n_kv}) must be a multiple of "
+                f"tensor_parallel_size ({tp}) for Molmo3PoolingAttention; "
+                "KV heads cannot be replicated across TP ranks in this layer."
+            )
         self.tp_size, self.head_dim, self.scale = tp, hd, hd**-0.5
-        self.num_heads, self.num_kv_heads = n_q // tp, max(1, n_kv // tp)
+        self.num_heads, self.num_kv_heads = n_q // tp, n_kv // tp
         self.kv_size = self.num_kv_heads * hd
         self.q_proj = ColumnParallelLinear(
             input_dim,
