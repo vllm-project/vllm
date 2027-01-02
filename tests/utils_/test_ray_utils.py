@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from vllm.v1.executor import ray_utils
 from vllm.v1.executor.ray_utils import build_actor_name, get_bundles_sorted_by_node
 
 NODE_A = "node_a"
@@ -105,3 +106,33 @@ def test_build_actor_name_follows_pp_pcp_tp_layout():
     names = [build_actor_name("x", rank, 2, 2, 2) for rank in range(8)]
     assert names[5] == "vllm_Worker_x_TP1_PP1_PCP0"
     assert names[6] == "vllm_Worker_x_TP0_PP1_PCP1"
+
+
+def test_placement_group_ready_wait_stops_at_deadline():
+    clock = [1000.0]
+    waits = []
+    placement_group = MagicMock()
+    placement_group.bundle_specs = [{"GPU": 1}]
+
+    def wait(refs, timeout):
+        waits.append(timeout)
+        clock[0] += timeout
+        return [], refs
+
+    class GetTimeoutError(Exception):
+        pass
+
+    with (
+        patch.object(ray_utils.time, "time", side_effect=lambda: clock[0]),
+        patch.object(ray_utils.time, "monotonic", side_effect=lambda: clock[0]),
+        patch.object(ray_utils, "ray") as mock_ray,
+    ):
+        mock_ray.wait.side_effect = wait
+        mock_ray.exceptions.GetTimeoutError = GetTimeoutError
+        mock_ray.get.side_effect = GetTimeoutError
+        with pytest.raises(ValueError, match="within 1800 seconds"):
+            ray_utils._wait_until_pg_ready(placement_group)
+
+    assert clock[0] == 1000.0 + ray_utils.PG_WAIT_TIMEOUT
+    assert sum(waits) == ray_utils.PG_WAIT_TIMEOUT
+    assert waits[-1] < waits[-2]
