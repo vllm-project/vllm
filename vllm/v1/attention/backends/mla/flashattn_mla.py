@@ -173,6 +173,14 @@ class FlashAttnMLAMetadataBuilder(MLACommonMetadataBuilder[FlashAttnMLAMetadata]
 
         if envs.VLLM_BATCH_INVARIANT:
             self.max_num_splits = 1
+            if self.dcp_world_size <= 1:
+                # reorder_batch_threshold's query-length cutoff otherwise
+                # picks decode vs. MHA prefill by new-token count, so e.g. a
+                # prefix-cache hit and a cold miss of the same prompt take
+                # different kernels. Route every row through decode instead.
+                self.reorder_batch_threshold = (
+                    vllm_config.scheduler_config.max_num_batched_tokens
+                )
 
     def _schedule_decode(
         self,
