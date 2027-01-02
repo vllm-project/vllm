@@ -8,6 +8,7 @@ import pytest
 from vllm import SamplingParams
 from vllm.config.diffusion import DiffusionConfig
 from vllm.exceptions import VLLMValidationError
+from vllm.sampling_params import DRYParams
 from vllm.utils.diffusion import validate_diffusion_sampling_params
 from vllm.v1.engine.input_processor import InputProcessor
 
@@ -315,6 +316,37 @@ def test_extra_args_preserves_custom_objects_and_shared_containers():
     assert params.extra_args is not None
     assert params.extra_args["first"][0] is custom
     assert params.extra_args["first"] is params.extra_args["second"]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"multiplier": -0.1},
+        {"multiplier": float("inf")},
+        {"base": 0.9},
+        # Values that don't fit the samplers' 32-bit buffers.
+        {"base": 1e39},
+        {"allowed_length": 0},
+        {"allowed_length": 2**31},
+        {"range": -1},
+        {"sequence_breakers": ["x"] * 33},
+    ],
+)
+def test_dry_rejects_invalid_params(kwargs: dict):
+    with pytest.raises(VLLMValidationError):
+        DRYParams(**kwargs)
+
+
+class _CharTokenizer:
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return [ord(c) for c in text]
+
+
+def test_dry_sequence_breakers_map_to_their_last_token():
+    dry = DRYParams(multiplier=0.8, sequence_breakers=["\n", "ab", "\n", ""])
+    params = SamplingParams(dry=dry)
+    params.update_from_tokenizer(_CharTokenizer())
+    assert sorted(params._dry_sequence_breaker_ids) == [ord("\n"), ord("b")]
 
 
 @pytest.mark.parametrize(

@@ -15,7 +15,7 @@ if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
     pytest.skip("CUDA or XPU required for sampler flag tests", allow_module_level=True)
 
 from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import DRYParams, SamplingParams
 from vllm.v1.worker.gpu.sample.logits_processor import (
     LogitsContext,
     LogitsProcessor,
@@ -137,6 +137,9 @@ def test_draft_temperature_scale_preserves_target_and_reused_slots(
         pytest.param(SamplingParams(frequency_penalty=0.1), True, True, id="penalty"),
         pytest.param(
             SamplingParams(_bad_words_token_ids=[[1]]), True, True, id="bad-words"
+        ),
+        pytest.param(
+            SamplingParams(dry=DRYParams(multiplier=0.8)), True, True, id="dry"
         ),
         pytest.param(SamplingParams(temperature=0.7), True, False, id="temperature"),
         pytest.param(SamplingParams(min_p=0.1), True, True, id="min-p"),

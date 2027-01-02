@@ -96,7 +96,7 @@ class LogitsProcessor(ABC):
     through a free list, so per-slot state must be fully (re)initialized in
     `add_request()`.
 
-    `apply()` runs after the built-in bias, penalty, bad-words and grammar
+    `apply()` runs after the built-in bias, penalty, DRY, bad-words and grammar
     stages and before temperature, min_p and top-k/top-p, so it sees unscaled
     logits and must not re-inflate grammar-masked tokens. Thinking-budget
     forcing runs after `apply()` and wins over its edits for requests whose

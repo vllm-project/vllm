@@ -8,9 +8,10 @@ import pytest
 import torch
 
 from vllm.platforms import CpuArchEnum, current_platform
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import DRYParams, SamplingParams
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.worker.cpu.logits_processors import (
+    CPUDRY,
     CPUBadWords,
     CPUPenalties,
     LogitsContext,
@@ -243,6 +244,60 @@ def test_cpu_bad_words_match_across_committed_and_expanded_rows() -> None:
     for row, token_ids in enumerate([[65, 67], [66, 67], [64, 67]]):
         expected[row, token_ids] = -torch.inf
     torch.testing.assert_close(actual, expected)
+
+
+# "1 2 3" was followed by 4 before and ends the committed context again.
+DRY_COMMITTED = [7, 1, 2, 3, 4, 8, 1, 2, 3]
+
+
+@pytest.mark.parametrize(
+    ("dry", "breaker_ids", "expected"),
+    [
+        # Row 0 repeats "1 2 3" (penalty 2 ** (3 - 2) on 4); row 1 adds draft
+        # token 4 and repeats "1 2 3 4" (penalty 2 ** (4 - 2) on 8).
+        (DRYParams(multiplier=1.0, base=2.0), [], [{4: -2.0}, {8: -4.0}]),
+        # A breaker inside the repeats shortens them to "3" and "3 4".
+        (
+            DRYParams(multiplier=1.0, base=2.0, allowed_length=1),
+            [2],
+            [{4: -1.0}, {8: -2.0}],
+        ),
+        # The last 4 tokens hold no repeat.
+        (DRYParams(multiplier=1.0, base=2.0, range=4), [], [{}, {}]),
+    ],
+)
+def test_cpu_dry_penalizes_repeats_across_committed_and_draft_rows(
+    dry: DRYParams, breaker_ids: list[int], expected: list[dict[int, float]]
+) -> None:
+    req_states = CPURequestState(
+        max_num_reqs=4,
+        max_model_len=64,
+        max_num_batched_tokens=16,
+        vocab_size=VOCAB_SIZE,
+        device=torch.device("cpu"),
+    )
+    req_states.add_request(
+        req_id="req",
+        prompt_len=2,
+        all_token_ids=DRY_COMMITTED,
+        num_computed_tokens=len(DRY_COMMITTED),
+        max_tokens=32,
+    )
+    req_idx = req_states.req_id_to_index["req"]
+    state = CPUDRY(None, LogitsProcRequestState.from_request_state(req_states))
+    params = SamplingParams(dry=dry, _dry_sequence_breaker_ids=breaker_ids)
+    assert state.add_request(req_idx, params)
+
+    ctx = _context(req_idx, (DRY_COMMITTED[-1], 4))
+    actual = state.apply(torch.zeros((2, VOCAB_SIZE)), ctx)
+    expected_logits = torch.zeros_like(actual)
+    for row, penalties in enumerate(expected):
+        for token_id, value in penalties.items():
+            expected_logits[row, token_id] = value
+    torch.testing.assert_close(actual, expected_logits)
+
+    assert not state.add_request(req_idx, SamplingParams())
+    assert not state.apply(torch.zeros((2, VOCAB_SIZE)), ctx).any()
 
 
 class RepeatLastPromptToken(LogitsProcessor):

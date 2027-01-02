@@ -61,6 +61,7 @@ from vllm.renderers.chat_utils import (
 )
 from vllm.sampling_params import (
     BeamSearchParams,
+    DRYParams,
     RepetitionDetectionParams,
     RequestOutputKind,
     SamplingParams,
@@ -581,6 +582,14 @@ class ChatCompletionRequest(OpenAIBaseModel):
         "can detect such behavior and terminate early, saving time and tokens.",
     )
 
+    dry: DRYParams | None = Field(
+        default=None,
+        description='Parameters for DRY ("Don\'t Repeat Yourself") sampling, '
+        "which penalizes tokens that would extend a sequence already present "
+        "in the context. Useful to curb verbatim loops of small models over "
+        "long contexts.",
+    )
+
     stream_interval: Annotated[int, Field(ge=1, le=_INT64_MAX)] | None = Field(
         default=None,
         description=(
@@ -838,6 +847,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
             extra_args=extra_args or None,
             skip_clone=True,  # Created fresh per request, safe to skip clone
             repetition_detection=self.repetition_detection,
+            dry=self.dry,
             routed_experts_prompt_start=self.routed_experts_prompt_start,
         )
 

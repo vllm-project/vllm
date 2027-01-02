@@ -184,6 +184,29 @@ The following extra parameters are supported:
     --8<-- "vllm/entrypoints/openai/completion/protocol.py:completion-extra-params"
     ```
 
+#### DRY sampling
+
+`dry` enables DRY ("Don't Repeat Yourself") sampling in the Completions and Chat
+Completions APIs. It penalizes a token that would extend a sequence that already
+occurred in the context (prompt included). When the last `n >= allowed_length`
+tokens repeat an earlier sequence, the token that followed that sequence gets
+`multiplier * base ** (n - allowed_length)` subtracted from its logit. Repeats
+end at `sequence_breakers` and are measured up to `allowed_length + 64` tokens.
+`range` limits the search to the most recent tokens (0 searches the whole context);
+the context is rescanned at every step, so a `range` bounds the cost on long contexts.
+
+```python
+completion = client.completions.create(
+    model="Qwen/Qwen3-0.6B",
+    prompt="Once upon a time",
+    max_tokens=512,
+    extra_body={"dry": {"multiplier": 0.8, "base": 1.75, "allowed_length": 2}},
+)
+```
+
+The Rust frontend does not read `dry` yet; set `VLLM_USE_RUST_FRONTEND=0` to use it
+with `vllm serve`.
+
 #### Prompt truncation
 
 `truncate_prompt_tokens` and `truncation_side` are vLLM extensions. With an explicit

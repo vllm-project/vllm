@@ -13,6 +13,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejected
 from vllm.v1.worker.gpu.metrics.logits import get_num_nans
 from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
+from vllm.v1.worker.gpu.sample.dry import DRYState
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
 from vllm.v1.worker.gpu.sample.logits_processor.interface import (
@@ -73,6 +74,7 @@ class Sampler:
         self.logits_processors: list[LogitsProcessor] = [
             logit_bias_state,
             self.penalties_state,
+            DRYState(vllm_config, lp_req_state),
             bad_words_state,
             *custom_logits_processors,
         ]

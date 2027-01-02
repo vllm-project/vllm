@@ -22,6 +22,7 @@ from vllm.models.deepseek_v41.amd.mono.common.peer_memory import MonoUnsupported
 from vllm.models.deepseek_v41.amd.mono.lm_head import kernels as K
 from vllm.models.deepseek_v41.amd.mono.lm_head import merged
 from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
+from vllm.v1.worker.gpu.sample.dry import DRYState
 from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
 from vllm.v1.worker.gpu.sample.penalties import PenaltiesState
 
@@ -56,7 +57,7 @@ def _state(sampler, cls):
 def custom_processors(sampler) -> bool:
     """Whether the sampler has logits processors other than vLLM's own."""
     return any(
-        not isinstance(p, (LogitBiasState, PenaltiesState, BadWordsState))
+        not isinstance(p, (LogitBiasState, PenaltiesState, DRYState, BadWordsState))
         for p in sampler.logits_processors
     )
 
@@ -88,6 +89,8 @@ def unsupported_reason(sampler, req_idx: int, sampling_params) -> str | None:
         return "logit bias or allowed token ids"
     if _state(sampler, PenaltiesState).use_penalty[req_idx]:
         return "penalties"
+    if _state(sampler, DRYState).multiplier.np[req_idx]:
+        return "DRY"
     if _state(sampler, BadWordsState).num_bad_words.np[req_idx]:
         return "bad words"
     thinking = sampler.thinking_budget_state
