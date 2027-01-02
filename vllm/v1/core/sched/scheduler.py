@@ -1208,6 +1208,21 @@ class Scheduler(SchedulerInterface):
                 else:
                     step_skipped_waiting.appendleft(request_to_skip)
 
+            pad_spec_tokens = self.num_spec_tokens
+            if self.dynamic_sd_lookup is not None:
+                # Verify the running batch's drafts. The next bucket determines
+                # the number of drafts to generate, not the current query width.
+                pad_spec_tokens = 0
+                if (
+                    num_waiting
+                    and scheduled_spec_decode_tokens
+                    and len(scheduled_spec_decode_tokens) == len(scheduled_running_reqs)
+                ):
+                    widths = iter(scheduled_spec_decode_tokens.values())
+                    first = len(next(widths))
+                    if all(len(tokens) == first for tokens in widths):
+                        pad_spec_tokens = first
+
             num_async_kv_loads = 0
             max_async_kv_loads = (
                 self.scheduler_config.max_async_kv_loads_per_step or float("inf")
@@ -1522,13 +1537,13 @@ class Scheduler(SchedulerInterface):
                     # preserve full cudagraph for this step.
                     # Not for diffusion where draft tokens can't be padded.
                     if (
-                        (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
+                        pad_spec_tokens > 0
                         and self.num_sampled_tokens_per_step > 0
                         and num_new_tokens == 1
                         and not prefill_scheduled
                         and (scheduled_running_reqs or num_computed_tokens > 0)
                     ):
-                        padded_num_tokens = 1 + self.num_spec_tokens
+                        padded_num_tokens = 1 + pad_spec_tokens
                         # Pad only when there is room for the sampled token(s).
                         if (
                             num_computed_tokens
@@ -1569,14 +1584,11 @@ class Scheduler(SchedulerInterface):
                         )
                         if num_new_tokens == 0:
                             break
-                        if (
-                            pad_spec_decode
-                            and num_new_tokens != 1 + self.num_spec_tokens
-                        ):
+                        if pad_spec_decode and num_new_tokens != 1 + pad_spec_tokens:
                             # Alignment clipped the placeholder rows. The split
                             # aligns prefill chunks, but the padded tail rows are
                             # speculative positions, not prefill tokens. A padded
-                            # request must keep all 1 + num_spec rows or the
+                            # request must keep all 1 + K rows or the
                             # sampler's row count stops matching its query rows,
                             # so drop the padding instead of shortening it.
                             num_new_tokens = 1
@@ -1833,10 +1845,8 @@ class Scheduler(SchedulerInterface):
                     request, num_computed_tokens, num_new_tokens
                 )
                 if pad_spec_decode:
-                    assert num_new_tokens == 1 + self.num_spec_tokens
-                    scheduled_spec_decode_tokens[request_id] = [
-                        -1
-                    ] * self.num_spec_tokens
+                    assert num_new_tokens == 1 + pad_spec_tokens
+                    scheduled_spec_decode_tokens[request_id] = [-1] * pad_spec_tokens
                 # Track requests still prefilling after this chunk. A promoted load
                 # also stays tracked until _update_after_schedule drops it.
                 if (
@@ -2808,6 +2818,13 @@ class Scheduler(SchedulerInterface):
         req_indices = {
             req_id: i for i, req_id in enumerate(model_runner_output.req_ids)
         }
+        # Draft slots on a just-admitted request are padding for graph replay.
+        new_reqs = scheduler_output.scheduled_new_reqs
+        new_req_ids = (
+            {req.req_id for req in new_reqs}
+            if new_reqs and scheduler_output.scheduled_spec_decode_tokens
+            else ()
+        )
         for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
             assert num_tokens_scheduled > 0
             request = self.requests.get(req_id)
@@ -2852,13 +2869,6 @@ class Scheduler(SchedulerInterface):
             if scheduled_spec_token_ids and (
                 generated_token_ids or self.num_sampled_tokens_per_step == 0
             ):
-                if num_drafted_tokens_per_req is not None:
-                    assert num_verified_tokens_per_req is not None
-                    num_draft_tokens = num_drafted_tokens_per_req[req_index]
-                    num_verified = num_verified_tokens_per_req[req_index]
-                else:
-                    # The (out-of-tree) model runner does not report the counts.
-                    num_draft_tokens = num_verified = len(scheduled_spec_token_ids)
                 num_sampled = self.num_sampled_tokens_per_step
                 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
                 num_rejected = len(scheduled_spec_token_ids) - num_accepted
@@ -2872,16 +2882,24 @@ class Scheduler(SchedulerInterface):
                     if request.num_output_placeholders > 0:
                         request.num_output_placeholders -= num_rejected
 
-                spec_decoding_stats = self.make_spec_decoding_stats(
-                    spec_decoding_stats,
-                    num_draft_tokens=num_draft_tokens,
-                    num_accepted_tokens=num_accepted,
-                    num_verified_tokens=num_verified,
-                )
-                if request.pending_spec_decode_steps is not None:
-                    request.pending_spec_decode_steps.append(
-                        (num_draft_tokens, num_accepted, num_verified)
+                if req_id not in new_req_ids:
+                    if num_drafted_tokens_per_req is not None:
+                        assert num_verified_tokens_per_req is not None
+                        num_draft_tokens = num_drafted_tokens_per_req[req_index]
+                        num_verified = num_verified_tokens_per_req[req_index]
+                    else:
+                        # The (out-of-tree) model runner does not report the counts.
+                        num_draft_tokens = num_verified = len(scheduled_spec_token_ids)
+                    spec_decoding_stats = self.make_spec_decoding_stats(
+                        spec_decoding_stats,
+                        num_draft_tokens=num_draft_tokens,
+                        num_accepted_tokens=num_accepted,
+                        num_verified_tokens=num_verified,
                     )
+                    if request.pending_spec_decode_steps is not None:
+                        request.pending_spec_decode_steps.append(
+                            (num_draft_tokens, num_accepted, num_verified)
+                        )
 
             # Frees inputs held back by pending output placeholders.
             if request.has_encoder_inputs:

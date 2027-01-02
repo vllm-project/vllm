@@ -7,6 +7,7 @@ import pytest
 from tests.v1.core.utils import create_requests, create_scheduler
 from vllm.config.speculative import build_dynamic_sd_schedule_lookup
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.structured_output import StructuredOutputManager
 
 
@@ -252,3 +253,76 @@ def test_scheduler_passes_max_num_seqs_as_dsd_runtime_batch_limit():
     assert len(scheduler.dynamic_sd_lookup) == 17
     assert len(output.num_scheduled_tokens) == 16
     assert output.num_spec_tokens_to_schedule == 3
+
+
+@pytest.mark.parametrize(
+    "prompt_len, drafts, expected_padding",
+    [
+        (33, [[1, 2], [3, 4]], [-1, -1]),
+        (34, [[1, 2], [3, 4]], []),
+        (33, [[1, 2], [3]], []),
+        (33, [[1, 2], []], []),
+        (33, [[], []], []),
+    ],
+)
+def test_dynamic_sd_pads_new_decode_request_to_running_uniform_k(
+    prompt_len, drafts, expected_padding
+):
+    """Match the current verification width, even across a draft bucket change."""
+    scheduler = create_scheduler(
+        num_speculative_tokens=3,
+        num_speculative_tokens_per_batch_size=[(1, 1, 3), (2, 2, 2), (3, 16, 1)],
+        enable_prefix_caching=True,
+        per_request_spec_decode_metrics="summary",
+    )
+    first, second, joining = create_requests(3, num_tokens=prompt_len, same_prompt=True)
+    scheduler.add_request(first)
+    scheduler.add_request(second)
+    prefill = scheduler.schedule()
+    ids = list(prefill.num_scheduled_tokens)
+    scheduler.update_from_output(
+        prefill, ModelRunnerOutput(req_ids=ids, sampled_token_ids=[[100], [101]])
+    )
+    scheduler.update_draft_token_ids(DraftTokenIds(ids, drafts))
+
+    # The first 32 tokens hit the prefix cache. Only a one-token tail can be padded.
+    scheduler.add_request(joining)
+    out = scheduler.schedule()
+    assert out.num_spec_tokens_to_schedule == 1
+    assert out.num_scheduled_tokens[joining.request_id] == (
+        prompt_len - 32 + len(expected_padding)
+    )
+    assert (
+        out.scheduled_spec_decode_tokens.get(joining.request_id, []) == expected_padding
+    )
+
+    # The worker's fresh draft buffer contains zeros. These rows are rejected
+    # as placeholders during sampling, even if the worker reports them as drafts.
+    draft_counts = [len(tokens) for tokens in drafts]
+    results = scheduler.update_from_output(
+        out,
+        ModelRunnerOutput(
+            req_ids=[*ids, joining.request_id],
+            sampled_token_ids=[[102], [103], [104]],
+            num_drafted_tokens_per_req=[*draft_counts, 3],
+            num_verified_tokens_per_req=[*draft_counts, len(expected_padding)],
+        ),
+    )
+    assert joining.num_computed_tokens == prompt_len
+    per_request = {o.request_id: o.spec_decode_stats for o in results[0].outputs}
+    joining_stats = per_request[joining.request_id]
+    assert joining_stats is not None
+    assert joining_stats.steps == []
+    for req_id, count in zip(ids, draft_counts):
+        running_stats = per_request[req_id]
+        assert running_stats is not None
+        assert running_stats.steps == ([(count, 0, count)] if count else [])
+    scheduler_stats = results[0].scheduler_stats
+    assert scheduler_stats is not None
+    stats = scheduler_stats.spec_decoding_stats
+    if any(draft_counts):
+        assert stats is not None
+        assert stats.num_drafts == sum(count > 0 for count in draft_counts)
+        assert stats.num_draft_tokens == stats.num_verified_tokens == sum(draft_counts)
+    else:
+        assert stats is None
