@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for FileMapper."""
 
+import ast
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -64,6 +66,7 @@ def make_mapper_from_offloading_spec(**kwargs) -> FileMapper:
         ),
         replicated_layout=kwargs.get("replicated_layout", False),
         canonical_layout=kwargs.get("canonical_layout", False),
+        canonical_format=kwargs.get("canonical_format"),
         kv_cache_layout=kwargs.get("kv_cache_layout", "LBNHC"),
     )
     spec = MagicMock(spec=OffloadingSpec)
@@ -226,11 +229,13 @@ def test_canonical_layout_changes_storage_namespace():
     # Canonical bytes are not interchangeable with the direct layout, so the
     # format id must fork the storage namespace.
     direct = make_mapper_from_offloading_spec()
-    canonical = make_mapper_from_offloading_spec(canonical_layout=True)
+    canonical = make_mapper_from_offloading_spec(
+        canonical_layout=True, canonical_format="v3-nhd"
+    )
     assert "canonical_format" not in direct.fields
     assert canonical.fields["canonical_format"] == "v3-nhd"
     hnd = make_mapper_from_offloading_spec(
-        canonical_layout=True, kv_cache_layout="LBHNC"
+        canonical_layout=True, canonical_format="v3-hnd", kv_cache_layout="LBHNC"
     )
     assert hnd.fields["canonical_format"] == "v3-hnd"
     assert len({direct.base_path, canonical.base_path, hnd.base_path}) == 3
@@ -253,10 +258,15 @@ def test_direct_layout_requires_resolved_layout():
 
 def test_canonical_namespace_does_not_repeat_the_layout():
     fm = make_mapper_from_offloading_spec(
-        canonical_layout=True, kv_cache_layout="LBNHC"
+        canonical_layout=True, canonical_format="v3-nhd", kv_cache_layout="LBNHC"
     )
     assert fm.fields["canonical_format"] == "v3-nhd"
     assert "kv_cache_layout" not in fm.fields
+
+
+def test_canonical_layout_requires_resolved_canonical_format():
+    with pytest.raises(ValueError, match="Canonical format has not been resolved"):
+        make_mapper_from_offloading_spec(canonical_layout=True, canonical_format=None)
 
 
 # ---------------------------------------------------------------------------
@@ -369,6 +379,7 @@ def test_canonical_layout_unifies_tp_and_dcp_mla_namespaces():
         groups=((64, "mla_layer"),),
         tokens_per_hash=64,
         canonical_layout=True,
+        canonical_format="v3-hnd",
         replicated_layout=False,
         kv_cache_layout="LBHNC",
         is_parallelism_agnostic=True,
@@ -384,3 +395,63 @@ def test_canonical_layout_unifies_tp_and_dcp_mla_namespaces():
     assert dcp1.get_run_config() == dcp2.get_run_config()
     assert "replicated_layout" not in dcp1.fields
     assert dcp1.fields["canonical_format"] == "v3-hnd"
+
+
+def _find_forbidden_imports(source: str, label: str, forbidden: str) -> list[str]:
+    prefix = forbidden + "."
+    violations: list[str] = []
+    tree = ast.parse(source, filename=label)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == forbidden or alias.name.startswith(prefix):
+                    violations.append(f"{label}:{node.lineno}: {alias.name}")
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            if node.module == forbidden or node.module.startswith(prefix):
+                violations.append(f"{label}:{node.lineno}: {node.module}")
+                continue
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                target = f"{node.module}.{alias.name}"
+                if target == forbidden or target.startswith(prefix):
+                    violations.append(f"{label}:{node.lineno}: {target}")
+    return violations
+
+
+def test_kv_offload_does_not_import_connector_adapter():
+    """Enforce ARCHITECTURE.md: vllm/v1/kv_offload must stay adapter-independent."""
+    root = Path(__file__).resolve().parents[3] / "vllm" / "v1" / "kv_offload"
+    forbidden = "vllm.distributed.kv_transfer.kv_connector"
+    violations: list[str] = []
+    for path in sorted(root.rglob("*.py")):
+        violations.extend(
+            _find_forbidden_imports(
+                path.read_text(encoding="utf-8"),
+                str(path.relative_to(root)),
+                forbidden,
+            )
+        )
+    assert not violations, f"Forbidden connector adapter imports: {violations}"
+
+
+def test_connector_boundary_guard_catches_parent_package_import():
+    forbidden = "vllm.distributed.kv_transfer.kv_connector"
+    assert _find_forbidden_imports(
+        "from vllm.distributed.kv_transfer import kv_connector\n",
+        "sample.py",
+        forbidden,
+    ) == [f"sample.py:1: {forbidden}"]
+    assert _find_forbidden_imports(
+        "from vllm.distributed.kv_transfer import kv_connector as kc\n",
+        "sample.py",
+        forbidden,
+    ) == [f"sample.py:1: {forbidden}"]
+    assert (
+        _find_forbidden_imports(
+            "from vllm.v1.kv_offload.base import OffloadKey\n",
+            "sample.py",
+            forbidden,
+        )
+        == []
+    )

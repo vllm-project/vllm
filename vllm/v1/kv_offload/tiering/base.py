@@ -68,6 +68,7 @@ class TieringOffloadingMetrics:
     PROMOTION_ALLOCATION_FAILURES = (
         "vllm:kv_offload_tiering_promotion_allocation_failures"
     )
+    PROMOTION_FAILED_REQUESTS = "vllm:kv_offload_tiering_promotion_failed_requests"
     ACTIVE_PROMOTION_JOBS = "vllm:kv_offload_tiering_active_promotion_jobs"
     ACTIVE_CASCADE_JOBS = "vllm:kv_offload_tiering_active_cascade_jobs"
     BACKPRESSURE_STORE_LATENCY_EMA = (
@@ -267,13 +268,6 @@ class ParentManager(ABC):
         ...
 
     @abstractmethod
-    def is_landing(self, key: OffloadKey, req_context: ReqContext) -> bool:
-        """Whether `key` is on its way into the primary tier: a promotion of
-        it is queued or running, or a write into the primary is in flight. A
-        `HIT_PENDING` key that is not landing needs another claim."""
-        ...
-
-    @abstractmethod
     def on_request_finished(self, req_context: ReqContext) -> None: ...
 
     @abstractmethod
@@ -312,6 +306,10 @@ class SecondaryTierManager(ABC):
     tier-poll thread, and any tier can be reached from there via
     ParentManager fan-out. Keep per-thread assumptions out of tier state.
     """
+
+    # Subclasses inherit their parent's backpressure defaults. With no
+    # profile, the detector looks up defaults by the configured tier name.
+    backpressure_profile: ClassVar[str | None] = None
 
     medium: ClassVar[Medium | None] = None
     # Cache tier reported for hits served from this tier. Derived from

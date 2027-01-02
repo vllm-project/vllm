@@ -250,7 +250,12 @@ def test_multi_graph_piecewise_compile(
         num_backend_compilations=num_piecewise_capturable_fx,
         num_cudagraph_captured=8,  # num_cudagraph_sizes * num_partitions
     ):
-        outputs.append(run_model(vllm_config, model, inputs, cudagraph_runtime_mode))
+        stream = torch.Stream()
+        stream.wait_stream(torch.accelerator.current_stream())
+        with stream:
+            outputs.append(
+                run_model(vllm_config, model, inputs, cudagraph_runtime_mode)
+            )
 
     # no compile or cudagraph
     vllm_config = VllmConfig(

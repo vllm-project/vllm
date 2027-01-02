@@ -162,14 +162,16 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
             MonoRejectionSampler,
             MonoSampler,
         )
-        from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
+        from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
+            ChainRejectionSampler,
+        )
 
         mono_sampler = MonoSampler(sampler)
         base_rejection = None
         mono_rejection = None
         spec = self.vllm_config.speculative_config
         if spec is not None:
-            base_rejection = RejectionSampler(sampler, spec, self.device)
+            base_rejection = ChainRejectionSampler(sampler, spec, self.device)
             mono_rejection = MonoRejectionSampler(base_rejection)
         head = MonoLmHead(
             self, self.vllm_config, self.model, self.device, mono_sampler,

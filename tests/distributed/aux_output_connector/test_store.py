@@ -2386,8 +2386,22 @@ def test_connector_forgets_loaded_blocks_once_evicted():
 
 @pytest.mark.parametrize(
     "prompt_start,num_external,refused",
-    [(0, 16, True), (0, 14, True), (16, 16, False), (0, 0, False)],
-    ids=["missing-rows", "mid-block", "within-prompt-start", "no-external-hit"],
+    [
+        (0, 16, True),
+        (0, 14, True),
+        (16, 16, False),
+        (16, 17, False),
+        (15, 17, True),
+        (0, 0, False),
+    ],
+    ids=[
+        "missing-rows",
+        "mid-block",
+        "within-prompt-start",
+        "whole-prompt-last-token",
+        "whole-prompt-before-last-token",
+        "no-external-hit",
+    ],
 )
 def test_connector_warns_when_refusing_external_hit(
     prompt_start, num_external, refused

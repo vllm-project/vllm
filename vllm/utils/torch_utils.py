@@ -6,7 +6,6 @@ import functools
 import os
 import random
 import sys
-import threading
 from collections.abc import Callable, Collection, Sequence
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -838,64 +837,9 @@ def make_ndarray_with_pad(
     return padded_x
 
 
-prev_set_stream = torch.cuda.set_stream
-
-_current_stream_tls = threading.local()
-
-
-def _patched_set_stream(stream: torch.cuda.Stream) -> None:
-    _current_stream_tls.value = stream
-    prev_set_stream(stream)
-
-
-torch.cuda.set_stream = _patched_set_stream
-
-
-class _StreamPlaceholder:
-    def __init__(self):
-        self.synchronize = lambda: None
-
-
-def current_stream() -> torch.cuda.Stream:
-    """Replace `torch.cuda.current_stream()` with `vllm.utils.current_stream()`.
-    it turns out that `torch.cuda.current_stream()` is quite expensive,
-    as it will construct a new stream object at each call.
-    here we patch `torch.cuda.set_stream` to keep track of the current stream
-    directly, so that we can avoid calling `torch.cuda.current_stream()`.
-
-    the underlying hypothesis is that we do not call `torch._C._cuda_setStream`
-    from C/C++ code.
-    """
-    from vllm.platforms import current_platform
-
-    if not hasattr(_current_stream_tls, "value") or _current_stream_tls.value is None:
-        # when this function is called before any stream is set,
-        # we return the default stream.
-        # On ROCm using the default 0 stream in combination with RCCL
-        # is hurting performance.
-        # On CUDA, we capture and replay cudagraph on the same stream,
-        # so we need to avoid using the default stream as well. The default
-        # stream cannot be used for cudagraph capture, see
-        # https://github.com/pytorch/pytorch/blob/42ad9edfb754743fdae3276ade43de000beb4f60/aten/src/ATen/cuda/CUDAGraph.cpp#L77
-        # for more details. Therefore, we create a dedicated stream per process.
-        if current_platform.is_rocm() or current_platform.is_cuda():
-            # Ensure new stream is ordered w.r.t. replaced stream's work.
-            new_stream = torch.cuda.Stream()
-            new_stream.wait_stream(torch.cuda.current_stream())
-            # torch.cuda.set_stream here is the alias of _pathed_set_stream
-            torch.cuda.set_stream(new_stream)
-        elif current_platform.is_cpu():
-            _current_stream_tls.value = _StreamPlaceholder()
-        else:
-            current_stream = current_platform.current_stream
-            if current_stream is not None:
-                _current_stream_tls.value = current_stream()
-            else:
-                raise ValueError(
-                    "Fail to set current stream, current platform "
-                    "may not support current_stream with torch API"
-                )
-    return _current_stream_tls.value
+def current_stream() -> torch.Stream:
+    """Return the calling thread's active accelerator stream."""
+    return torch.accelerator.current_stream()
 
 
 _CUDA_STREAM_NON_BLOCKING = 0x01
@@ -942,21 +886,24 @@ def new_unpooled_stream(
 #
 # aux_stream() is currently used for:
 #   - MoE shared_expert overlap with router
-_aux_stream: torch.cuda.Stream | None = None
+_aux_stream: torch.Stream | None = None
 
 
-def aux_stream() -> torch.cuda.Stream | None:
-    """Ensures aux_stream is initialized only once. On NVIDIA GPUs it is created
-    with `new_unpooled_stream()`, outside torch's stream pool; on other platforms
-    it behaves the same as `torch.Stream`."""
+def aux_stream() -> torch.Stream | None:
+    """Ensures aux_stream is initialized only once. On CUDA it is created with
+    `new_unpooled_stream()`, outside torch's stream pool; CUDA-like platforms
+    keep `torch.cuda.Stream`, and other platforms use `torch.Stream`."""
     global _aux_stream
 
     from vllm.platforms import current_platform
 
-    if _aux_stream is None and current_platform.is_cuda_alike():
-        _aux_stream = (
-            new_unpooled_stream() if current_platform.is_cuda() else torch.cuda.Stream()
-        )
+    if _aux_stream is None:
+        if current_platform.is_cuda():
+            _aux_stream = new_unpooled_stream()
+        elif current_platform.is_cuda_alike():
+            _aux_stream = torch.cuda.Stream()
+        else:
+            _aux_stream = torch.Stream()
 
     return _aux_stream
 

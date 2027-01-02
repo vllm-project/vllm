@@ -71,9 +71,10 @@ def test_paddleocr_image_placeholders(trust_remote_code, kwargs, expected):
     )
     processor = MULTIMODAL_REGISTRY.create_processor(config)
     images = [Image.new("RGB", (side, side)) for side in (336, 560)]
-    inputs = processor(
-        "<|IMAGE_PLACEHOLDER|>" * 2,
-        mm_items=processor.info.parse_mm_data({"image": images}),
-    )
+    mm_items = processor.info.parse_mm_data({"image": images})
+    hf_data = processor._get_hf_mm_inputs(mm_items, {}).hf_data
+    assert ("text" in hf_data) == trust_remote_code
+
+    inputs = processor("<|IMAGE_PLACEHOLDER|>" * 2, mm_items=mm_items)
     placeholders = inputs["mm_placeholders"]["image"]
     assert [p.get_num_embeds() for p in placeholders] == expected
