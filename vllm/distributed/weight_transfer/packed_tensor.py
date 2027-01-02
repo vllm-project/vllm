@@ -10,7 +10,8 @@ from functools import cache
 from typing import Any, NamedTuple
 
 import torch
-from torch.multiprocessing.reductions import rebuild_cuda_tensor, reduce_tensor
+from torch.multiprocessing import reductions
+from torch.multiprocessing.reductions import rebuild_cuda_tensor
 
 from vllm.utils.math_utils import round_down, round_up
 
@@ -108,8 +109,8 @@ def grow_buffer(
 def _record_sources(
     srcs: list[torch.Tensor], device: torch.device, stream: torch.Stream
 ) -> None:
-    """Keep GPU `srcs` alive until their copies end: on `stream` on `device`, on
-    the source device's current stream (where `copy_` runs) on another GPU."""
+    """Keep device `srcs` alive until their copies end: on `stream` on `device`,
+    or the source device's current stream (where `copy_` runs) on another device."""
     for t in srcs:
         if t.device == device:
             t.record_stream(stream)
@@ -406,14 +407,16 @@ def packed_nccl_broadcast_consumer(
 def local_rebuild_args(
     ipc_handle: dict[str, tuple], gpu_uuid: str, device_index: int
 ) -> list:
-    """`rebuild_cuda_tensor` args of this GPU's entry, on `device_index`."""
+    """Return the local IPC rebuild arguments with the receiver's storage device."""
     if gpu_uuid not in ipc_handle:
         raise ValueError(
             f"IPC handle not found for GPU UUID {gpu_uuid}. "
             f"Available UUIDs: {list(ipc_handle.keys())}"
         )
     args = list(ipc_handle[gpu_uuid])
-    args[6] = device_index  # the exporter's device index
+    if len(args) <= 6:
+        raise ValueError("IPC rebuild arguments do not contain a device index")
+    args[6] = device_index  # storage_device in the PyTorch IPC reducer
     return args
 
 
@@ -431,12 +434,28 @@ class PackedIpcChunk:
     last: bool
 
 
+def _resolve_device(device: torch.device | None, device_index: int) -> torch.device:
+    if device is not None:
+        if device.index is None:
+            return torch.device(device.type, device_index)
+        assert device.index == device_index, (
+            f"Device {device} does not match device_index={device_index}"
+        )
+        return device
+    accelerator = torch.accelerator.current_accelerator()
+    if accelerator is None:
+        return torch.device("cuda", device_index)
+    return torch.device(accelerator.type, device_index)
+
+
 def packed_ipc_producer(
     iterator: Iterator[tuple[str, torch.Tensor]],
     gpu_uuid: str,
     device_index: int,
     post_iter_func: Callable[[tuple[str, torch.Tensor]], torch.Tensor],
     buffer_size_bytes: int = DEFAULT_PACKED_BUFFER_SIZE_BYTES,
+    *,
+    device: torch.device | None = None,
 ) -> Iterator[PackedIpcChunk]:
     """Pack tensors into one IPC buffer, refilled and yielded per chunk.
 
@@ -446,15 +465,17 @@ def packed_ipc_producer(
 
     Args:
         iterator: Iterator of (name, tensor) pairs.
-        gpu_uuid: Physical GPU UUID string of `device_index`.
-        device_index: The CUDA device the IPC buffer is allocated on.
+        gpu_uuid: Physical device identifier used as the IPC handle key.
+        device_index: Local device index the IPC buffer is allocated on.
         post_iter_func: Applied to each (name, tensor) before packing.
         buffer_size_bytes: Chunk size; the IPC buffer grows up to it while the
             first chunk is packed.
+        device: Device owning the buffer. Defaults to the current accelerator on
+            `device_index`, or CUDA if no accelerator is registered.
 
     """
     capacity = chunk_capacity(buffer_size_bytes)
-    device = torch.device("cuda", device_index)
+    device = _resolve_device(device, device_index)
     caller_stream = torch.accelerator.current_stream(device)
     buf: torch.Tensor | None = None  # at the first byte: none for no bytes
     filled = 0  # the bytes of the current chunk's copied pieces end at
@@ -497,7 +518,7 @@ def packed_ipc_producer(
             last = ahead[0] is None
         handle = None
         if k == 0 and buf is not None:  # only the first chunk grows `buf`
-            handle = {gpu_uuid: reduce_tensor(buf)[1]}
+            handle = {gpu_uuid: reductions.reduce_tensor(buf)[1]}
         yield PackedIpcChunk(
             names=[name for name, _, _ in started],
             shapes=[shape for _, shape, _ in started],
@@ -515,11 +536,23 @@ class PackedIpcConsumer:
 
     The first chunk of a transfer maps the producer's buffer, if it has bytes;
     `close()` releases it and raises if a transfer did not reach its last
-    chunk."""
+    chunk. Non-CUDA handles require a native `rebuild_tensor(*args)` callback
+    with the same storage device argument position as CUDA."""
 
-    def __init__(self, device_index: int, gpu_uuid: str) -> None:
+    def __init__(
+        self,
+        device_index: int,
+        gpu_uuid: str,
+        *,
+        device: torch.device | None = None,
+        rebuild_tensor: Callable[..., torch.Tensor] | None = None,
+    ) -> None:
         self._device_index = device_index
         self._gpu_uuid = gpu_uuid
+        self._device = _resolve_device(device, device_index)
+        if rebuild_tensor is None and self._device.type == "cuda":
+            rebuild_tensor = rebuild_cuda_tensor
+        self._rebuild_tensor = rebuild_tensor
         self._buf: torch.Tensor | None = None
         self._unpacker: _Unpacker | None = None  # of the transfer in progress
 
@@ -537,7 +570,7 @@ class PackedIpcConsumer:
         producer refills the buffer.
 
         Args:
-            ipc_handle: GPU UUID to `rebuild_cuda_tensor` args; set on the
+            ipc_handle: Device key to native IPC reconstruction args; set on the
                 first chunk of a transfer with bytes only.
             names: Names of the tensors that start in this chunk
             shapes: Their shapes
@@ -549,14 +582,18 @@ class PackedIpcConsumer:
         if self._unpacker is None:  # the first chunk of a transfer
             assert chunk_capacity is not None
             if ipc_handle:
+                if self._rebuild_tensor is None:
+                    raise ValueError(
+                        f"rebuild_tensor is required for IPC on device {self._device}."
+                    )
                 args = local_rebuild_args(
                     ipc_handle, self._gpu_uuid, self._device_index
                 )
-                self._buf = rebuild_cuda_tensor(*args)
+                self._buf = self._rebuild_tensor(*args)
+            elif any(math.prod(shape) for shape in shapes):
+                raise ValueError("Missing IPC handle for a non-empty packed transfer")
             else:  # no bytes
-                self._buf = torch.empty(
-                    0, dtype=torch.uint8, device=f"cuda:{self._device_index}"
-                )
+                self._buf = torch.empty(0, dtype=torch.uint8, device=self._device)
             self._unpacker = _Unpacker(chunk_capacity, views=False)
         assert self._buf is not None
         unpacker = self._unpacker
