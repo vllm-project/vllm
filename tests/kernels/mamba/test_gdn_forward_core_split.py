@@ -529,9 +529,9 @@ def _ring_metadata(builder, state, batch, slots, blocks, rings, prefilling):
     context = state._replay_rings
     context.prepare(
         (common.block_table_tensor, ids(rings)[:, None]),
-        {context.metadata_layer: meta},
         ids(slots),
         len(blocks),
+        meta.replayssm_verify_mask,
     )
     return meta
 
@@ -632,7 +632,7 @@ def test_request_ring_single_token_chunk(dist_init):
     layer = layers[0]
     builder, x, b, a = _ring_inputs(cfg, layer, spec, 2)
     runner = _make_runner({"A": (3, 10), "B": (8, 8)}, 1)
-    runner.one_token_prefill_mask = state.one_token_prefill_mask
+    runner.supports_mid_prompt_decode = state.supports_mid_prompt_decode
     tracker = layer.replay_counters
 
     def run(order):

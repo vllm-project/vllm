@@ -171,7 +171,6 @@ from vllm.v1.worker.gpu.lora_utils import (
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
 from vllm.v1.worker.gpu.model_states import init_model_state
-from vllm.v1.worker.gpu.model_states.interface import OneTokenPrefillMask
 from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
 from vllm.v1.worker.gpu.pp_utils import PPHandler
 from vllm.v1.worker.gpu.sample.batch_shard import (
@@ -516,7 +515,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.model_state.positions_depend_on_encoder
             )
 
-        self.one_token_prefill_mask = self.model_state.one_token_prefill_mask
+        self.supports_mid_prompt_decode = self.model_state.supports_mid_prompt_decode
         self.decode_query_len = (
             self.vllm_config.num_spec_tokens_for_verification
             + self.model_state.num_new_sampled_tokens_per_step
@@ -1517,10 +1516,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
-        classify = self.one_token_prefill_mask
-        needs_prefill = classify(self.req_states) if classify is not None else None
         req_ids = sort_batch_req_ids(
-            num_tokens_per_req, draft_tokens, self.decode_query_len, needs_prefill
+            num_tokens_per_req, draft_tokens, self.decode_query_len
         )
 
         numtoks_iter = map(num_tokens_per_req.__getitem__, req_ids)
@@ -1534,10 +1531,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ]
         is_prefilling_np = num_computed_prefill_tokens_np < prefill_len_np
         has_prefill = bool(is_prefilling_np.any())
-        max_seq_len_np = None
-        if self.use_pp and has_prefill:
-            # consumed by the PP `compute_need_sampled_mask` for batches with prefill.
-            max_seq_len_np = self.req_states.max_seq_len[idx_mapping_np]
 
         num_draft_tokens_np = None
         if draft_tokens:
@@ -1559,12 +1552,31 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if num_draft_tokens_np is not None:
                 num_new_tokens = num_new_tokens - num_draft_tokens_np
             one_token_ext = (num_new_tokens == 1) & (num_computed_prefill_tokens_np > 0)
-            if needs_prefill is not None:
-                one_token_ext &= ~needs_prefill.by_slot[idx_mapping_np]
+            if not self.supports_mid_prompt_decode:
+                one_token_ext &= num_computed_prefill_tokens_np + 1 == prefill_len_np
             prefill_runs_as_decode_np = is_prefilling_np & one_token_ext
-            decode_graph_eligible = bool(
-                (prefill_runs_as_decode_np | ~is_prefilling_np).all()
-            )
+            needs_prefill = is_prefilling_np & ~one_token_ext
+            decode_graph_eligible = not needs_prefill.any()
+
+            # Single-token prefills can tie with decodes in the length sort.
+            if (
+                not self.supports_mid_prompt_decode
+                and self.decode_query_len == 1
+                and (needs_prefill[:-1] & ~needs_prefill[1:]).any()
+            ):
+                order = np.argsort(needs_prefill, kind="stable")
+                req_ids = [req_ids[i] for i in order]
+                idx_mapping_np = idx_mapping_np[order]
+                num_scheduled_tokens = num_scheduled_tokens[order]
+                prefill_len_np = prefill_len_np[order]
+                num_computed_prefill_tokens_np = num_computed_prefill_tokens_np[order]
+                is_prefilling_np = is_prefilling_np[order]
+                prefill_runs_as_decode_np = prefill_runs_as_decode_np[order]
+
+        max_seq_len_np = None
+        if self.use_pp and has_prefill:
+            # consumed by the PP `compute_need_sampled_mask` for batches with prefill.
+            max_seq_len_np = self.req_states.max_seq_len[idx_mapping_np]
 
         batch_state = BatchReqState(
             req_ids=req_ids,
@@ -2854,14 +2866,7 @@ def sort_batch_req_ids(
     num_tokens_per_req: dict[str, int],
     draft_tokens: dict[str, list[int]],
     decode_query_len: int,
-    needs_prefill: OneTokenPrefillMask | None = None,
 ) -> list[str]:
-    if decode_query_len == 1 and needs_prefill is not None:
-        by_slot, req_id_to_index = needs_prefill
-        return sorted(
-            num_tokens_per_req,
-            key=lambda r: (num_tokens_per_req[r], by_slot[req_id_to_index[r]]),
-        )
     # Order verification/decode -> short_extend -> prefill;
     # split_decodes_and_prefills relies on decode-like requests leading.
     key = lambda r: (

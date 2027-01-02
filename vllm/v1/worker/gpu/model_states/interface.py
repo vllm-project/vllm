@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
-from collections.abc import Callable
 from contextlib import nullcontext
-from typing import Any, ClassVar, NamedTuple, cast
+from typing import Any, ClassVar, cast
 
-import numpy as np
 import torch
 import torch.nn as nn
 
@@ -27,13 +25,6 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.utils import AttentionGroup
-
-
-class OneTokenPrefillMask(NamedTuple):
-    """Requests that need prefill even when scheduled for one new token."""
-
-    by_slot: np.ndarray
-    req_id_to_index: dict[str, int]
 
 
 class ModelSpecificAttnMetadata:
@@ -59,7 +50,8 @@ class ModelState(ABC):
     Only the first PP stage runs the encoder, so later stages take the
     positions from it."""
 
-    one_token_prefill_mask: Callable[[RequestState], OneTokenPrefillMask] | None = None
+    supports_mid_prompt_decode: bool = True
+    """Whether a one-token prompt chunk can run as decode before the prompt ends."""
 
     postprocess_writes_kv: bool = False
     """Whether `postprocess_state` writes to KV cache pages."""

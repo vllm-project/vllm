@@ -10,6 +10,7 @@ every materialized prefix state must match an fp64 recurrence over the
 accepted tokens.
 """
 
+import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
@@ -263,33 +264,21 @@ def test_request_replay_mtp3_matches_recurrence(state_dtype):
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA graphs")
 def test_replay_indices_follow_batch_order_on_graph_replay():
     from vllm.model_executor.layers.mamba.abstract import ReplayIndices
-    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
     from vllm.v1.worker.replayssm_utils import ReplayRingContext
 
     opts = dict(device="cuda", dtype=torch.int32)
     mapping = torch.tensor([5, 2, 7, 3], **opts)
     indices = torch.zeros(2, 3, 8, **opts)
     mask = torch.tensor([True, False, True, False], device="cuda")
-    state = GDNAttentionMetadata(
-        num_prefills=2,
-        num_prefill_tokens=16,
-        num_decodes=0,
-        num_decode_tokens=0,
-        num_spec_decodes=2,
-        num_spec_decode_tokens=8,
-        num_actual_tokens=24,
-        spec_sequence_masks=mask,
-    )
     context = ReplayRingContext(
         torch.zeros(8, 1, 2, **opts),
         {i: ReplayIndices(*views.unbind()) for i, views in enumerate(indices)},
-        "gdn",
     )
     blocks = torch.tensor([[13, 9, 4, 1], [3, 8, 2, 6]], **opts)
     tables = tuple(blocks.unsqueeze(-1).unbind())
 
     def stage():
-        context.prepare(tables, {"gdn": state}, mapping, 4)
+        context.prepare(tables, mapping, 4, mask)
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -313,6 +302,42 @@ def test_replay_indices_follow_batch_order_on_graph_replay():
     assert indices[:, 0, :2].tolist() == [[-1, 0], [-1, 0]]
     assert indices[:, 1, :2].tolist() == [[0, 4], [0, 2]]
     assert indices[:, 2, 1].tolist() == [0, 0]
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA is required")
+@torch.inference_mode()
+def test_mixed_verify_compacts_ring_indices_but_publishes_in_batch_order(dist_init):
+    from tests.kernels.mamba.test_gdn_forward_core_split import _request_ring_stack
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.attn_utils import init_attn_backend
+    from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+
+    cfg, layers, kv, state, _ = _request_ring_stack(False, drafts=3)
+    device = torch.device("cuda")
+    groups, _, _ = init_attn_backend(kv, cfg, device)
+    # A verify row, a prompt chunk, then a decode without drafts.
+    batch = InputBatch.make_dummy(3, 9, InputBuffers(3, 9, device), is_prefill=True)
+    batch.num_scheduled_tokens[:] = [4, 4, 1]
+    batch.query_start_loc_np[:] = [0, 4, 8, 9]
+    batch.query_start_loc.copy_(torch.from_numpy(batch.query_start_loc_np))
+    batch.seq_lens_cpu_upper_bound[:] = torch.tensor([8, 4, 5])
+    batch.seq_lens.copy_(batch.seq_lens_cpu_upper_bound)
+    batch.is_prefilling_np[:] = [False, True, False]
+    batch.num_draft_tokens_per_req = np.array([3, 0, 0], dtype=np.int32)
+    batch.num_draft_tokens = 3
+    tables = torch.tensor([[3, 5, 6], [7, 9, 11]], dtype=torch.int32, device=device)
+    state.prepare_attn(
+        batch,
+        CUDAGraphMode.NONE,
+        tuple(tables.unsqueeze(-1).unbind()),
+        torch.zeros(2, 9, device=device, dtype=torch.int64),
+        groups,
+        kv,
+    )
+    indices = layers[0].replay_indices
+    assert indices.request_slots[:2].tolist() == [0, 2]
+    assert indices.ring_blocks[:2].tolist() == [7, 11]
+    assert indices.batch_ring_blocks[:3].tolist() == [7, 9, 11]
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA is required")

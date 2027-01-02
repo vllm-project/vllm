@@ -49,7 +49,6 @@ class ReplayRingContext:
 
     trackers: torch.Tensor
     indices: dict[int, ReplayIndices]
-    metadata_layer: str
 
     @classmethod
     def create(
@@ -83,18 +82,15 @@ class ReplayRingContext:
             indices[gid] = ReplayIndices(*views.unbind())
             for i, replay in members:
                 replay.bind(group_trackers[i], indices[gid])
-        return cls(trackers, indices, next(iter(groups[0])))
+        return cls(trackers, indices)
 
     def prepare(
         self,
         block_tables: tuple[torch.Tensor, ...],
-        metadata: Mapping[str, Any],
         idx_mapping: torch.Tensor,
         num_rows: int,
+        verify_mask: torch.Tensor | None,
     ) -> None:
-        state = metadata.get(self.metadata_layer)
-        if state is None:  # Profiling or draft-only capture.
-            return
         capacity = len(self.trackers)
         assert len(idx_mapping) <= num_rows <= capacity
         for gid, views in self.indices.items():
@@ -104,7 +100,7 @@ class ReplayRingContext:
             _stage_replay_indices[(1,)](
                 idx_mapping,
                 table[:, 0],
-                state.replayssm_verify_mask,
+                verify_mask,
                 *views,
                 len(idx_mapping),
                 num_rows,
@@ -593,17 +589,6 @@ class ReplaySSMModelContext:
             materialize_prefixes=materialize_prefixes,
             materialize=materialize,
         )
-
-    def prefilling_rows(
-        self, attn_metadata: Mapping[str, object], num_reqs: int
-    ) -> torch.Tensor | None:
-        """CPU bool mask of the rows whose forward rewrote the canonical state,
-        or None if `attn_metadata` has no metadata for these layers."""
-        layer = self.mixers[0]
-        metadata = attn_metadata.get(layer.prefix)
-        if metadata is None:
-            return None
-        return layer.replayssm_prefilling_rows(metadata, num_reqs)
 
     def reset_new_slots(
         self,
