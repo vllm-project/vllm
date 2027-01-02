@@ -14,7 +14,7 @@ Key components:
 """
 
 import atexit
-import concurrent
+import concurrent.futures
 import copy
 import hashlib
 import os

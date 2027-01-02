@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 from vllm.parser.engine.parser_engine_config import ParserState
 from vllm.reasoning.abs_reasoning_parsers import ReasoningParser
@@ -31,24 +31,26 @@ if TYPE_CHECKING:
     from vllm.tokenizers import TokenizerLike
     from vllm.tool_parsers.utils import Tool
 
+EngineT = TypeVar("EngineT", bound="ParserEngine")
 
-class ParserEngineReasoningAdapter(ReasoningParser):
+
+class ParserEngineReasoningAdapter(ReasoningParser, Generic[EngineT]):
     """Adapts a `ParserEngine` to the `ReasoningParser`
     interface so parser engines can be used as reasoning parsers in the
     existing serving code.
 
-    Subclasses set `_parser_engine_cls` to the concrete
-    `ParserEngine` class.
+    Subclasses parameterize the adapter with the concrete `ParserEngine`
+    class and set `_parser_engine_cls` to it.
     """
 
-    _parser_engine_cls: type[ParserEngine]
+    _parser_engine_cls: type[EngineT]
     engine_based_streaming: bool = True
 
     def __init__(self, tokenizer: TokenizerLike, *args, **kwargs) -> None:
         super().__init__(tokenizer, *args, **kwargs)
         self._parser_engine = self._parser_engine_cls(tokenizer, **kwargs)  # type: ignore[call-arg]
         self._parser_engine_kwargs = kwargs
-        self._counting_parser_engine: ParserEngine | None = None
+        self._counting_parser_engine: EngineT | None = None
         # TODO: Remove once Responses finalization reuses accumulated streaming
         # parser results instead of reparsing the complete output.
         self._streaming_count_valid = False
@@ -170,7 +172,7 @@ class ParserEngineReasoningAdapter(ReasoningParser):
         return self._counting_parser_engine.count_reasoning_tokens(token_ids)
 
 
-class ParserEngineToolAdapter(ToolParser):
+class ParserEngineToolAdapter(ToolParser, Generic[EngineT]):
     """Adapts a `ParserEngine` to the `ToolParser` interface.
 
     `extract_tool_calls` starts the parser engine in `CONTENT`
@@ -186,11 +188,11 @@ class ParserEngineToolAdapter(ToolParser):
     grammar like Inkling, whose block closer is shared with text and
     tool blocks, keeps parsing unchanged.
 
-    Subclasses set `_parser_engine_cls` to the concrete
-    `ParserEngine` class.
+    Subclasses parameterize the adapter with the concrete `ParserEngine`
+    class and set `_parser_engine_cls` to it.
     """
 
-    _parser_engine_cls: type[ParserEngine]
+    _parser_engine_cls: type[EngineT]
     engine_based_streaming: bool = True
 
     def __init__(

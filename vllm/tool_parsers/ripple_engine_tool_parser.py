@@ -4,5 +4,5 @@
 from vllm.parser.engine.registered_adapters import RippleParserToolAdapter
 
 
-class RippleEngineToolParser(RippleParserToolAdapter):  # type: ignore[valid-type, misc]
+class RippleEngineToolParser(RippleParserToolAdapter):
     structural_tag_model = "hermes"
