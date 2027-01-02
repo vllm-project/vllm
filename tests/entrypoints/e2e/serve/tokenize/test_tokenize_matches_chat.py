@@ -30,7 +30,7 @@ def server():
         "8",
         "--trust-request-chat-template",
         "--reasoning-effort-map",
-        json.dumps({"minimal": "none"}),
+        json.dumps({"minimal": "none", "low": "off"}),
     ]
     with RemoteOpenAIServer(MODEL_NAME, args) as remote_server:
         yield remote_server
@@ -88,6 +88,13 @@ def test_tokenize_reasoning_effort_changes_prompt(server: RemoteOpenAIServer):
     no_think_ids = _tokenize(server, base | {"reasoning_effort": "none"})
     assert no_think_ids != default_ids
     assert len(no_think_ids) > len(default_ids)
+
+    mapped = base | {"reasoning_effort": "low"}
+    assert _tokenize(server, mapped) == no_think_ids
+    assert _chat_prompt_ids(server, mapped) == no_think_ids
+    override = mapped | {"chat_template_kwargs": {"enable_thinking": True}}
+    assert _tokenize(server, override) == default_ids
+    assert _chat_prompt_ids(server, override) == default_ids
 
 
 def test_tokenize_matches_chat_documents(server: RemoteOpenAIServer):

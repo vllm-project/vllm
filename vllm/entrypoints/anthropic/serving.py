@@ -66,6 +66,7 @@ from vllm.renderers.inputs.preprocess import (
 )
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import (
+    DISABLED_REASONING_EFFORTS,
     RawChatParams,
     TokenizeParams,
     apply_max_tokenize_tokens,
@@ -250,7 +251,10 @@ class DisabledThinkingEffortResolver:
         none_prompt = await self._render_probe_prompt("none")
         if none_prompt is None:
             return "low"
+        config = self._renderer.chat_template_config
         for effort in get_args(AnthropicEffort):
+            if config.resolve_reasoning_effort(effort) in DISABLED_REASONING_EFFORTS:
+                continue
             if await self._render_probe_prompt(effort) == none_prompt:
                 return "low"
         return "none"

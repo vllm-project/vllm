@@ -29,6 +29,8 @@ _S = TypeVar("_S", list[int], "torch.Tensor")
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 
+DISABLED_REASONING_EFFORTS = ("none", "off")
+
 _UNSET_VALUES = (None, "auto")
 
 # Prompt keys whose entry i describes token i of the prompt, so they must be
@@ -167,7 +169,9 @@ class RawChatParams(_BaseChatParams):
         request_has_tools = None if "tools" in kwargs else self.request_has_tools
         if effort is not None:
             kwargs = merge_kwargs(kwargs, {"reasoning_effort": effort})
-            kwargs.setdefault("enable_thinking", effort != "none")
+            kwargs.setdefault(
+                "enable_thinking", effort not in DISABLED_REASONING_EFFORTS
+            )
         if config.default_chat_template_kwargs:
             kwargs = config.default_chat_template_kwargs | kwargs
         validate_chat_template_type(template)
