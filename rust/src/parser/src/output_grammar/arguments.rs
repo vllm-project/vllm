@@ -21,7 +21,8 @@
 //!   alternative, so a syntax can keep a value's type label consistent with
 //!   the value.
 //! - Additional-property keys are not required to differ from declared keys.
-//! - String `format` and length constraints are not enforced. `pattern` is.
+//! - `raw_string` enforces `pattern`. The argument syntax can handle length
+//!   constraints separately. String `format` is not enforced.
 //! - `minProperties` and `maxProperties` are not enforced.
 //! - `allOf` with more than one schema accepts any value.
 
@@ -100,6 +101,14 @@ pub struct ValueOption<'a> {
 }
 
 impl ValueOption<'_> {
+    /// The resolved schema of a non-literal raw string option.
+    pub(crate) fn string_schema(&self) -> Option<&serde_json::Map<String, Value>> {
+        match &self.source {
+            OptionSource::Schema(schema) if self.ty == JsonType::String => Some(schema),
+            _ => None,
+        }
+    }
+
     /// The option as JSON text.
     pub fn json(&self) -> Format {
         match &self.source {
