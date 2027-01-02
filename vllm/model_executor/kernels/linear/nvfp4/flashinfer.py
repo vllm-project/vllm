@@ -1,13 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import ClassVar
+
 import torch
 
 from vllm._custom_ops import scaled_fp4_quant
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
 )
+from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
+    NVFP4_PER_TOKEN_BASE_GLOBAL_SCALE,
+)
 from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
+    nvfp4_weight_padding_bytes,
+    pad_nvfp4_activation_for_cutlass,
     pad_nvfp4_weight_for_cutlass,
     slice_nvfp4_output,
     swizzle_blockscale,
@@ -15,6 +22,8 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kNvfp4Dynamic,
+    kNvfp4DynamicToken,
+    kNvfp4Static,
 )
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
@@ -118,13 +127,113 @@ class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
         return out.view(*output_shape)
 
 
-class FlashInferCuteDslNvFp4LinearKernel(NvFp4LinearKernel):
+class _FlashInferNvFp4LinearKernel(NvFp4LinearKernel):
+    """NVFP4 GEMM via the FlashInfer `mm_fp4` backends that take CUTLASS-padded
+    weights and 128x4-swizzled block scales."""
+
+    mm_backend: ClassVar[str]
+    # Whether the GEMM takes one `alpha` per row, instead of a scalar.
+    per_row_alpha: ClassVar[bool] = False
+
+    def input_quant_key(self) -> QuantKey | None:
+        """By convention, pre-quantized block scales use the swizzled layout.
+        Per-token scales have no pre-quantized form."""
+        return None if self.per_token_activation else kNvfp4Dynamic
+
+    @property
+    def per_token_activation(self) -> bool:
+        return self.config.activation_quant_key == kNvfp4DynamicToken
+
+    @classmethod
+    def _supports_quant_scheme(
+        cls, weight_key: QuantKey | None, activation_key: QuantKey | None
+    ) -> bool:
+        return weight_key == kNvfp4Static and activation_key in (
+            None,
+            kNvfp4Dynamic,
+            kNvfp4DynamicToken,
+        )
+
+    @classmethod
+    def can_implement(cls, config: NvFp4LinearLayerConfig) -> tuple[bool, str | None]:
+        return True, None
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        replace_parameter(
+            layer, "weight_scale", swizzle_blockscale(layer.weight_scale.data)
+        )
+        padded_weight, _ = pad_nvfp4_weight_for_cutlass(layer.weight.data)
+        replace_parameter(layer, "weight", padded_weight)
+        if self.per_token_activation:
+            # On the device: FlashInfer would copy a float from the host per call.
+            base_scale = padded_weight.new_full(
+                (1,), NVFP4_PER_TOKEN_BASE_GLOBAL_SCALE, dtype=torch.float32
+            )
+            replace_parameter(layer, "input_base_scale", base_scale)
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor | QuantizedActivation,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if self.per_token_activation:
+            assert isinstance(x, torch.Tensor)
+            out = self._per_token_mm(layer, x)
+            orig_shape = x.shape
+        else:
+            qa = self.prepare_input(layer, x)
+            out = self._mm(layer, qa.data, qa.scale, layer.alpha, qa.orig_dtype)
+            orig_shape = qa.orig_shape
+
+        output_size = layer.output_size_per_partition
+        out = slice_nvfp4_output(out, output_size)
+        if bias is not None:
+            out = out + bias
+        return out.view(*orig_shape[:-1], output_size)
+
+    def _mm(
+        self,
+        layer: torch.nn.Module,
+        data: torch.Tensor,
+        scale: torch.Tensor,
+        alpha: torch.Tensor,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        return flashinfer_scaled_fp4_mm(
+            data,
+            layer.weight,
+            scale,
+            layer.weight_scale,
+            alpha,
+            out_dtype,
+            backend=self.mm_backend,
+        )
+
+    def _per_token_mm(self, layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
+        """The GEMM with every row of `x` quantized with its own global scale."""
+        from vllm.utils.flashinfer import flashinfer_nvfp4_quantize_per_token
+
+        weight_global_scale = layer.weight_global_scale.view(1)
+        data, scale, row_scale = flashinfer_nvfp4_quantize_per_token(
+            x.reshape(-1, x.shape[-1]),
+            layer.input_base_scale,
+            weight_global_scale if self.per_row_alpha else None,
+        )
+        data = pad_nvfp4_activation_for_cutlass(data, nvfp4_weight_padding_bytes(layer))
+        if self.per_row_alpha:
+            return self._mm(layer, data, scale, row_scale, x.dtype)
+        # Before the rescale the output can exceed the FP16 range.
+        out = self._mm(layer, data, scale, weight_global_scale, torch.bfloat16)
+        return (out * row_scale.unsqueeze(-1)).to(x.dtype)
+
+
+class FlashInferCuteDslNvFp4LinearKernel(_FlashInferNvFp4LinearKernel):
     """NVFP4 GEMM via FlashInfer's cutedsl backend."""
 
     backend = "flashinfer_cutedsl"
-
-    def input_quant_key(self) -> QuantKey | None:
-        return kNvfp4Dynamic
+    mm_backend = "cute-dsl"
+    per_row_alpha = True
 
     @classmethod
     def is_supported(
@@ -138,53 +247,18 @@ class FlashInferCuteDslNvFp4LinearKernel(NvFp4LinearKernel):
 
     @classmethod
     def can_implement(cls, config: NvFp4LinearLayerConfig) -> tuple[bool, str | None]:
+        if config.activation_quant_key == kNvfp4DynamicToken:
+            capability = current_platform.get_device_capability()
+            if capability is None or capability.to_int() not in (100, 103):
+                return False, "per-token activation scales require sm_100 or sm_103"
         return True, None
 
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        # cutedsl uses the same swizzled + padded layout as cutlass.
-        replace_parameter(
-            layer,
-            "weight_scale",
-            swizzle_blockscale(layer.weight_scale.data),
-        )
-        padded_weight, _ = pad_nvfp4_weight_for_cutlass(layer.weight.data)
-        replace_parameter(layer, "weight", padded_weight)
 
-    def apply_weights(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor | QuantizedActivation,
-        bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        output_size = layer.output_size_per_partition
-        qa = self.prepare_input(layer, x)
-
-        out = flashinfer_scaled_fp4_mm(
-            qa.data,
-            layer.weight,
-            qa.scale,
-            layer.weight_scale,
-            layer.alpha,
-            qa.orig_dtype,
-            backend="cute-dsl",
-        )
-
-        out = slice_nvfp4_output(out, output_size)
-
-        if bias is not None:
-            out = out + bias
-        return out.view(*qa.orig_shape[:-1], output_size)
-
-
-class FlashInferCutlassNvFp4LinearKernel(NvFp4LinearKernel):
+class FlashInferCutlassNvFp4LinearKernel(_FlashInferNvFp4LinearKernel):
     """NVFP4 GEMM via FlashInfer's CUTLASS wrapper."""
 
     backend = "flashinfer_cutlass"
-
-    def input_quant_key(self) -> QuantKey | None:
-        """This kernel supports dynamic quantization of the input. By
-        convention, pre-quantized blockscales must use the swizzled layout."""
-        return kNvfp4Dynamic
+    mm_backend = "cutlass"
 
     @classmethod
     def is_supported(
@@ -201,44 +275,6 @@ class FlashInferCutlassNvFp4LinearKernel(NvFp4LinearKernel):
         ):
             return True, None
         return False, "FlashInfer + >=sm_100 required"
-
-    @classmethod
-    def can_implement(cls, config: NvFp4LinearLayerConfig) -> tuple[bool, str | None]:
-        return True, None
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        replace_parameter(
-            layer,
-            "weight_scale",
-            swizzle_blockscale(layer.weight_scale.data),
-        )
-        padded_weight, _ = pad_nvfp4_weight_for_cutlass(layer.weight.data)
-        replace_parameter(layer, "weight", padded_weight)
-
-    def apply_weights(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor | QuantizedActivation,
-        bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        output_size = layer.output_size_per_partition
-        qa = self.prepare_input(layer, x)
-
-        out = flashinfer_scaled_fp4_mm(
-            qa.data,
-            layer.weight,
-            qa.scale,
-            layer.weight_scale,
-            layer.alpha,
-            qa.orig_dtype,
-            backend="cutlass",
-        )
-
-        out = slice_nvfp4_output(out, output_size)
-
-        if bias is not None:
-            out = out + bias
-        return out.view(*qa.orig_shape[:-1], output_size)
 
 
 class FlashInferTrtllmNvFp4LinearKernel(NvFp4LinearKernel):
@@ -318,13 +354,11 @@ class FlashInferTrtllmNvFp4LinearKernel(NvFp4LinearKernel):
         return out.view(*output_shape)
 
 
-class FlashInferCudnnNvFp4LinearKernel(NvFp4LinearKernel):
+class FlashInferCudnnNvFp4LinearKernel(_FlashInferNvFp4LinearKernel):
     """NVFP4 GEMM via FlashInfer's cuDNN wrapper."""
 
     backend = "flashinfer_cudnn"
-
-    def input_quant_key(self) -> QuantKey:
-        return kNvfp4Dynamic
+    mm_backend = "cudnn"
 
     @classmethod
     def is_supported(
@@ -338,53 +372,12 @@ class FlashInferCudnnNvFp4LinearKernel(NvFp4LinearKernel):
             return True, None
         return False, "FlashInfer required"
 
-    @classmethod
-    def can_implement(cls, config: NvFp4LinearLayerConfig) -> tuple[bool, str | None]:
-        return True, None
 
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        # cuDNN uses the same swizzled + padded layout as CUTLASS
-        replace_parameter(
-            layer,
-            "weight_scale",
-            swizzle_blockscale(layer.weight_scale.data),
-        )
-        padded_weight, _ = pad_nvfp4_weight_for_cutlass(layer.weight.data)
-        replace_parameter(layer, "weight", padded_weight)
-
-    def apply_weights(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor | QuantizedActivation,
-        bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        output_size = layer.output_size_per_partition
-        qa = self.prepare_input(layer, x)
-
-        out = flashinfer_scaled_fp4_mm(
-            qa.data,
-            layer.weight,
-            qa.scale,
-            layer.weight_scale,
-            layer.alpha,
-            qa.orig_dtype,
-            backend="cudnn",
-        )
-
-        out = slice_nvfp4_output(out, output_size)
-
-        if bias is not None:
-            out = out + bias
-        return out.view(*qa.orig_shape[:-1], output_size)
-
-
-class FlashInferB12xNvFp4LinearKernel(NvFp4LinearKernel):
+class FlashInferB12xNvFp4LinearKernel(_FlashInferNvFp4LinearKernel):
     """NVFP4 GEMM via FlashInfer's b12x CuTe DSL warp-level MMA kernel (SM12x)."""
 
     backend = "flashinfer_b12x"
-
-    def input_quant_key(self) -> QuantKey:
-        return kNvfp4Dynamic
+    mm_backend = "b12x"
 
     @classmethod
     def is_supported(
@@ -403,39 +396,3 @@ class FlashInferB12xNvFp4LinearKernel(NvFp4LinearKernel):
                 "with Sm120BlockScaledDenseGemmKernel"
             ),
         )
-
-    @classmethod
-    def can_implement(cls, config: NvFp4LinearLayerConfig) -> tuple[bool, str | None]:
-        return True, None
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        replace_parameter(
-            layer, "weight_scale", swizzle_blockscale(layer.weight_scale.data)
-        )
-        padded_weight, _ = pad_nvfp4_weight_for_cutlass(layer.weight.data)
-        replace_parameter(layer, "weight", padded_weight)
-
-    def apply_weights(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor | QuantizedActivation,
-        bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        output_size = layer.output_size_per_partition
-        qa = self.prepare_input(layer, x)
-
-        out = flashinfer_scaled_fp4_mm(
-            qa.data,
-            layer.weight,
-            qa.scale,
-            layer.weight_scale,
-            layer.alpha,
-            qa.orig_dtype,
-            backend="b12x",
-        )
-
-        out = slice_nvfp4_output(out, output_size)
-
-        if bias is not None:
-            out = out + bias
-        return out.view(*qa.orig_shape[:-1], output_size)

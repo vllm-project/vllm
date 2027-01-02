@@ -5,6 +5,7 @@ import torch
 from torch.nn import Module
 
 from vllm._custom_ops import scaled_fp4_quant
+from vllm.config.quantization import QuantSpec, layer_target_spec_scope
 from vllm.model_executor.kernels.linear import init_nvfp4_linear_kernel
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.config import (
@@ -98,17 +99,36 @@ def _pack_nvfp4(
     return packed, scales
 
 
-class Nvfp4WeightOnlyOnlineLinearMethod(OnlineLinearBase):
-    """Online weight-only NVFP4 (W4A16) linear method.
+class Nvfp4OnlineLinearMethod(OnlineLinearBase):
+    """Online NVFP4 linear method.
 
     Quantizes fp16/bf16 weights to NVFP4 during loading, with one global scale
-    per weight shared across TP ranks, and runs them on the platform's W4A16
-    kernel.
-    Activations stay in the model dtype.
+    per weight shared across TP ranks. Activations stay in the model dtype
+    (W4A16, the default) or are quantized to NVFP4 with a dynamic global scale
+    per token (W4A4).
     """
 
     activation_quant_key: QuantKey | None = None
+    accepts_activation_override = True
     supports_lm_head = True
+
+    def __init__(self, activation_quant_key: QuantKey | None = None):
+        super().__init__()
+        self.activation_quant_key = self.resolve_activation_quant_key(
+            activation_quant_key, explicit=True
+        )
+
+    @classmethod
+    def resolve_activation_quant_key(
+        cls, activation_quant_key: QuantKey | None, explicit: bool
+    ) -> QuantKey | None:
+        key = super().resolve_activation_quant_key(activation_quant_key, explicit)
+        if key not in (None, kNvfp4DynamicToken):
+            raise NotImplementedError(
+                f"activation override for online {cls.__name__} supports only "
+                f"{kNvfp4DynamicToken} or null, got {key}"
+            )
+        return key
 
     def create_weights(
         self,
@@ -137,9 +157,12 @@ class Nvfp4WeightOnlyOnlineLinearMethod(OnlineLinearBase):
             **extra_weight_attrs,
         )
 
-        self.kernel = init_nvfp4_linear_kernel(
-            activation_quant_key=None, act_dtype=params_dtype
-        )
+        # The key is already resolved for this layer (e.g. an lm_head), so
+        # `quantization_config.linear.activation` must not override it.
+        with layer_target_spec_scope(QuantSpec(activation=self.activation_quant_key)):
+            self.kernel = init_nvfp4_linear_kernel(
+                self.activation_quant_key, act_dtype=params_dtype
+            )
 
     def process_weights_after_loading(self, layer: Module) -> None:
         if getattr(layer, "_already_called_process_weights_after_loading", False):
@@ -244,8 +267,9 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
             or current_platform.is_rocm()
         ):
             raise ValueError(
-                "nvfp4_per_token online quantization requires a Blackwell (SM100) "
-                "or ROCm GPU."
+                "Online NVFP4 MoE quantization requires an SM10x Blackwell or ROCm "
+                "GPU. To quantize only the linear layers, use --quantization online "
+                "--quantization-config.linear nvfp4_per_token."
             )
         super().__init__(moe)
         self.nvfp4_backend, self.experts_cls = select_nvfp4_moe_backend(

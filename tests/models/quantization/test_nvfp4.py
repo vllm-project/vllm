@@ -31,8 +31,13 @@ from vllm.model_executor.layers.quantization.compressed_tensors.transform.scheme
 from vllm.model_executor.layers.quantization.compressed_tensors.transform.schemes.linear_humming_nvfp4 import (  # noqa: E501
     HummingNvFP4HadamardLinearMethod,
 )
+from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
+    cutlass_fp4_supported,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import kNvfp4Dynamic
 from vllm.platforms import current_platform
+
+from ..utils import check_logprobs_close
 
 os.environ["TOKENIZERS_PARALLELISM"] = "true"
 
@@ -259,3 +264,31 @@ def test_hadamard_fp4_routing(
         Mock(), scheme, {0: input_tfm}, output_tfms
     )
     assert isinstance(method, HummingNvFP4HadamardLinearMethod) is expect_humming
+
+
+@pytest.mark.skipif(not cutlass_fp4_supported(), reason="No native FP4 GEMM.")
+@pytest.mark.quant_model
+def test_nvfp4_per_token_logprobs(
+    vllm_runner, quant_baseline_logprobs, example_prompts
+):
+    """`--quantization nvfp4_per_token` must stay close to BF16."""
+    model, max_tokens, num_logprobs = "Qwen/Qwen3-8B", 4, 8
+    baseline = quant_baseline_logprobs(
+        model,
+        example_prompts,
+        max_model_len=MAX_MODEL_LEN,
+        max_tokens=max_tokens,
+        num_logprobs=num_logprobs,
+    )
+    with vllm_runner(
+        model, max_model_len=MAX_MODEL_LEN, quantization="nvfp4_per_token"
+    ) as vllm_model:
+        outputs = vllm_model.generate_greedy_logprobs(
+            example_prompts, max_tokens, num_logprobs
+        )
+    check_logprobs_close(
+        outputs_0_lst=baseline,
+        outputs_1_lst=outputs,
+        name_0="bf16",
+        name_1="nvfp4_per_token",
+    )

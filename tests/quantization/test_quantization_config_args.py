@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for QuantizationConfigArgs parsing."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from tests.quantization.utils import quant_config_args, quant_spec
@@ -12,6 +14,7 @@ from vllm.config.quantization import (
     QuantizationConfigArgs,
     QuantSpec,
     resolve_quantization_config,
+    user_activation_override,
 )
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase
@@ -121,7 +124,7 @@ def test_args_lm_head_fields_take_linear_values(field):
         quant_config_args(**{field: "int8_per_group_32"}), field
     ) == QuantSpec(weight=kInt8Static32Sym)
     with pytest.raises(ValueError, match="does not define a linear spec"):
-        quant_config_args(**{field: "nvfp4_per_token"})
+        quant_config_args(**{field: "nvfp4_per_token_moe"})
 
 
 def test_args_reject_lm_head_with_draft_lm_head():
@@ -140,10 +143,14 @@ def test_args_accepts_dict_form(activation, expected):
 
 
 def test_online_shorthands_do_not_set_activation_defaults():
-    for args in _ONLINE_SHORTHANDS.values():
-        for spec in (args.linear, args.moe):
-            if spec is not None:
-                assert "activation" not in spec.fields_set
+    # Except for NVFP4 linears, whose default activation is unquantized.
+    explicit = {
+        name
+        for name, args in _ONLINE_SHORTHANDS.items()
+        for spec in (args.linear, args.moe)
+        if spec is not None and "activation" in spec.fields_set
+    }
+    assert explicit == {"nvfp4_per_token"}
 
 
 def test_targets_reject_non_string_keys():
@@ -176,7 +183,7 @@ def test_resolve_colliding_shorthand_is_deferred(quantization: str):
     "shorthand,weight",
     [
         ("int8_per_channel_weight_only", kInt8StaticChannelSym),
-        ("nvfp4_per_token", kNvfp4Static),
+        ("nvfp4_per_token_moe", kNvfp4Static),
         ("lut_b_moe", kLutBStatic),
     ],
 )
@@ -214,6 +221,17 @@ def test_resolve_merges_explicit_over_shorthand():
     assert args.linear == QuantSpec(weight=kFp8Static128BlockSym)
     assert args.moe == QuantSpec(weight=kFp8StaticTensorSym)
     assert "activation" not in args.linear.fields_set
+
+
+def test_resolve_linear_scheme_replaces_shorthand_activation():
+    """A new linear scheme does not inherit the shorthand's activation."""
+    args = resolve_quantization_config(
+        "nvfp4_per_token", {"linear": "nvfp4_weight_only"}
+    )
+    assert args is not None and args.linear is not None
+    assert args.linear.weight == kNvfp4Static
+    assert args.linear.fields_set == {"weight"}
+    assert args.moe == QuantSpec(weight=kNvfp4Static)
 
 
 def test_resolve_preserves_explicit_null_activation():
@@ -307,7 +325,7 @@ def test_targets_reject_fused_shards_with_different_schemes():
 def test_targets_reject_moe_only_shorthand_for_linear_layer():
     config = OnlineQuantizationConfig(
         QuantizationConfigArgs(
-            targets={"model.layers.0.self_attn.o_proj": "nvfp4_per_token"}
+            targets={"model.layers.0.self_attn.o_proj": "nvfp4_per_token_moe"}
         )
     )
 
@@ -395,3 +413,19 @@ def test_hadamard_size_composes_with_quantization_config(
     )
     assert resolved is not None
     assert resolved[3].hadamard_size == expected_hadamard
+
+
+@pytest.mark.parametrize(
+    "linear,expected",
+    [
+        ("nvfp4_per_token", (None, False)),
+        ({"activation": "nvfp4_per_token"}, (kNvfp4DynamicToken, True)),
+        ({"weight": None, "activation": None}, (None, True)),
+    ],
+)
+def test_linear_scheme_is_not_an_activation_override(linear, expected):
+    """The activation of an online scheme does not apply to other layers, e.g.
+    those of a speculative drafter with its own scheme."""
+    model_config = SimpleNamespace(quantization_config=quant_config_args(linear=linear))
+    config = SimpleNamespace(model_config=model_config)
+    assert user_activation_override("linear", config) == expected
