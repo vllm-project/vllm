@@ -33,8 +33,8 @@ pub use error::{Result, ToolParserError};
 pub use glm_xml::{Glm45MoeToolParser, Glm47MoeToolParser};
 pub(crate) use hy::{HyDialect, HyToolMarkers, HyToolParser};
 pub use json::{
-    Granite4ToolParser, HermesToolParser, Internlm2ToolParser, Llama3JsonToolParser,
-    Qwen3JsonToolParser,
+    Granite4ToolParser, GraniteToolParser, HermesToolParser, Internlm2ToolParser,
+    Llama3JsonToolParser, Qwen3JsonToolParser,
 };
 pub use kimi_k2::KimiK2ToolParser;
 pub use mimo::MiMoToolParser;
