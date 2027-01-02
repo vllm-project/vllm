@@ -434,3 +434,45 @@ class TestValidateStructuredOutputs:
                 )
             params = self._validate_guidance(self._make_tokenizer(tokenizer_id))
             assert params.structured_outputs._backend == "guidance"
+
+
+@pytest.mark.parametrize(
+    "config, match",
+    [
+        pytest.param(
+            {"backend": "xgrammar", "json_separators": (", ", ": ")},
+            "requires disable_any_whitespace",
+            id="without-disable_any_whitespace",
+        ),
+        pytest.param(
+            {
+                "backend": "outlines",
+                "disable_any_whitespace": True,
+                "json_separators": (", ", ": "),
+            },
+            "only supported for xgrammar and guidance",
+            id="outlines",
+        ),
+        pytest.param(
+            {
+                "backend": "xgrammar",
+                "disable_any_whitespace": True,
+                "json_separators": (",\n", ":"),
+            },
+            "optional spaces",
+            id="newline",
+        ),
+        pytest.param(
+            {
+                "backend": "guidance",
+                "disable_any_whitespace": True,
+                "json_separators": (":", ","),
+            },
+            "optional spaces",
+            id="swapped",
+        ),
+    ],
+)
+def test_invalid_json_separators_rejected(config, match):
+    with pytest.raises(ValueError, match=match):
+        StructuredOutputsConfig(**config)

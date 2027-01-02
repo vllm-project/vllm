@@ -49,6 +49,28 @@ request. You may also choose a specific backend, along with
 some options. A full set of options is available in the `vllm serve --help`
 text.
 
+By default, the backend may allow whitespace between JSON tokens. With the
+xgrammar and guidance backends, `disable_any_whitespace` removes whitespace
+outside of strings except what the separators contain, and `json_separators`
+sets the item and key separators, as in Python's `json.dumps(separators=...)`.
+The item separator is `,` and the key separator `:`, each with optional spaces
+around it. Both options need an explicit backend:
+
+```bash
+vllm serve Qwen/Qwen2.5-1.5B-Instruct \
+    --structured-outputs-config '{"backend": "xgrammar", "disable_any_whitespace": true, "json_separators": [", ", ": "]}'
+```
+
+| `json_separators` | Example |
+| --- | --- |
+| unset, or `[",", ":"]` | `{"a":[1,2],"b":true}` |
+| `[", ", ": "]` | `{"a": [1, 2], "b": true}` |
+
+Some models produce worse output when a format they rarely saw in training is
+enforced; for those, `[", ", ": "]` (the `json.dumps` default) can help.
+With xgrammar, neither option applies to structural tags, including JSON
+schemas that a tool or reasoning parser wraps into one (e.g. gpt-oss).
+
 Now let's see an example for each of the cases, starting with the `choice`, as it's the easiest one:
 
 ??? code
