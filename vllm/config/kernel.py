@@ -421,7 +421,13 @@ class AmdKernelsConfig:
         )
         factors["disabled_routes"] = sorted(set(self.disabled_routes))
         factors["amd_kernels"] = _amd_kernels_version() if self.enabled else None
+        factors["route_coverage"] = ROUTE_COVERAGE if self.enabled else None
         return factors
+
+
+ROUTE_COVERAGE = 2
+"""Bumped when a route binds where it fell back before, so that a graph
+compiled with the fallback is not reused."""
 
 
 def _amd_kernels_version() -> str | None:

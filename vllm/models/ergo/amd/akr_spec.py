@@ -474,10 +474,11 @@ def draft_attention_reason(attn_module, ql: int) -> str | None:
     attn = attn_module.attn
     if attn.attn_backend.get_name() != "TRITON_ATTN":
         return f"backend {attn.attn_backend.get_name()}"
-    if (attn_module.num_heads, attn_module.num_kv_heads, attn_module.head_dim) != (
-        8,
-        1,
-        128,
+    # 8 query heads per KV head; one KV head per rank at TP8, two at TP4
+    if (
+        attn_module.head_dim != 128
+        or attn_module.num_kv_heads not in (1, 2)
+        or attn_module.num_heads != 8 * attn_module.num_kv_heads
     ):
         return (
             f"heads {attn_module.num_heads}/{attn_module.num_kv_heads}/"
@@ -535,7 +536,7 @@ def warm_up_drafter(model) -> None:
                     h.ql,
                     SWA_WINDOW,
                     int(bs),
-                    h.max_reqs,
+                    h.max_reqs * bound[0].num_kv_heads,
                     causal=causal,
                 )
         except Exception as e:
@@ -614,15 +615,11 @@ def draft_attention_forward(
     handle = getattr(layer, "akr_draft_attention", None)
     reason = _draft_attention_call_reason(handle, query, attn_metadata, kv_cache)
     if reason is None:
-        from amd_kernels.attention.swa_draft_block_bf16kv_gqa8_d128_w32k import (
-            swa_draft_block_bf16kv,
-        )
-
         assert handle is not None
 
         n = attn_metadata.seq_lens.shape[0]
-        swa_draft_block_bf16kv(
-            query.view(-1, 8, 128),
+        draft_block_attention(
+            query,
             kv_cache,
             attn_metadata.block_table[:n],
             attn_metadata.seq_lens,
@@ -630,11 +627,50 @@ def draft_attention_forward(
             layer.impl.scale,
             handle.window,
             handle.causal,
-            output.view(-1, 8, 128),
+            output,
         )
         return
     covered("ergo_draft_attention", reason)
     layer.impl.forward(layer, query, None, None, kv_cache, attn_metadata, output=output)
+
+
+def draft_block_attention(
+    query: torch.Tensor,  # [reqs * ql, 8 * kv_heads, 128]
+    kv_cache: torch.Tensor,  # [pages, kv_heads, page, 256]
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    ql: int,
+    scale: float,
+    window: int,
+    causal: bool,
+    output: torch.Tensor,  # [reqs * ql, 8 * kv_heads, 128]
+) -> None:
+    """`swa_draft_block_bf16kv` (8 query heads on one KV head) for this rank's
+    KV heads. With several, every (request, KV head) pair is a request of one
+    launch: KV head h of page p is page `p * kv_heads + h` of the cache seen
+    as single-head pages."""
+    from amd_kernels.attention.swa_draft_block_bf16kv_gqa8_d128_w32k import (
+        swa_draft_block_bf16kv,
+    )
+
+    heads = kv_cache.shape[1]
+    q, out = query.view(-1, 8, 128), output.view(-1, 8, 128)
+    if heads > 1:
+        reqs = seq_lens.shape[0]
+        by_token = (reqs, ql, heads, 8, 128)
+        q = query.view(by_token).transpose(1, 2).reshape(-1, 8, 128)
+        # rows of requests shorter than `ql` keep their values
+        out = output.view(by_token).transpose(1, 2).reshape(-1, 8, 128)
+        kv_cache = kv_cache.view(-1, 1, *kv_cache.shape[2:])
+        head = torch.arange(heads, dtype=block_table.dtype, device=block_table.device)
+        block_table = (block_table[:, None] * heads + head[:, None]).flatten(0, 1)
+        # a copy: the kernel reads a dense array
+        seq_lens = seq_lens[:, None].repeat(1, heads).flatten()
+    swa_draft_block_bf16kv(
+        q, kv_cache, block_table, seq_lens, ql, scale, window, causal, out
+    )
+    if heads > 1:
+        output.view(by_token).copy_(out.view(reqs, heads, ql, 8, 128).transpose(1, 2))
 
 
 def _draft_attention_call_reason(handle, query, md, kv_cache) -> str | None:
@@ -654,7 +690,8 @@ def _draft_attention_call_reason(handle, query, md, kv_cache) -> str | None:
     if (
         kv_cache.dtype != torch.bfloat16
         or kv_cache.dim() != 4
-        or kv_cache.shape[1] != 1
+        or kv_cache.shape[1] not in (1, 2)
+        or query.shape[1] != 8 * kv_cache.shape[1]
         or kv_cache.shape[3] != 256
         or kv_cache.stride(2) != 256
         or kv_cache.stride(3) != 1
