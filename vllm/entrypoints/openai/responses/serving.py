@@ -715,6 +715,7 @@ class OpenAIServingResponses(GenerateBaseServing):
         if created_time is None:
             created_time = int(time.time())
 
+        error: Exception | None = None
         async with AsyncExitStack() as exit_stack:
             try:
                 await self._initialize_tool_sessions(request, context, exit_stack)
@@ -722,6 +723,13 @@ class OpenAIServingResponses(GenerateBaseServing):
                     pass
             except asyncio.CancelledError:
                 return self.create_error_response("Client disconnected")
+            except Exception as e:
+                error = e
+
+        # Raised outside the tool sessions: their task groups would wrap it in an
+        # ExceptionGroup, turning e.g. a 503 or 400 into a 500.
+        if error is not None:
+            raise error
 
         # NOTE: Implementation of status is still WIP, but for now
         # we guarantee that if the status is not "completed", it is accurate.
