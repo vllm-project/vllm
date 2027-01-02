@@ -19,7 +19,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
     CudaGraphManager,
 )
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
-from vllm.v1.worker.gpu.ubatch_utils import adjacent_rows, merge_ubatch_outputs
+from vllm.v1.worker.gpu.ubatch_runner import adjacent_rows, merge_ubatch_outputs
 
 
 def test_merge_tensors_concatenates_along_tokens():
