@@ -925,7 +925,7 @@ Some models are supported only via the [Transformers modeling backend](#transfor
 
 !!! note
     The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) serves text input for Mistral
-    checkpoints with a v15 `tekken.json`, such as
+    checkpoints with a v15 `tekken.json` and no `tokenizer.json`, such as
     `mistralai/NemoChonk-Flash-422B-A24B-Preview`, with `--tokenizer-mode mistral`.
     Image inputs need the Python frontend.
 
