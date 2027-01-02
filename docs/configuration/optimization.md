@@ -51,7 +51,11 @@ Set it below 1.0 only to leave memory for something vLLM doesn't measure:
   memory for the weights borrows the cache's memory, but that check doesn't count
   these buffers.
 - **KV connectors that allocate their own device buffers**, which they do after the
-  KV cache is sized (for example the HF3FS connector's copy buffers).
+  KV cache is sized. For `HF3FSKVConnector`, budget for separate save and load
+  buffers. Each buffer holds one full manager block across all registered layers,
+  even when their cache shapes or data types differ. For example, with
+  `--block-size 128` and a backend that uses 64-token kernel blocks, include
+  both kernel blocks per layer. The layers must share the same block IDs.
 
 Once the KV cache is sized, vLLM limits how much memory PyTorch's caching allocator
 may reserve, so that it releases cached blocks rather than taking the memory kept for
