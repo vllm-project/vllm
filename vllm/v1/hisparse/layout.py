@@ -204,9 +204,15 @@ def get_hisparse_page_layer_configs(
     )
     assert config is not None
     device_manager = HiSparseDeviceManager.config()
-    hot_manager = HiSparseHotManager.config(
-        blocks_per_request=cdiv(config.device_buffer_size, gpu_block_size)
+    # Keep 1 minimal placeholder block when shared_hot_pool=True so BlockTables
+    # retains a non-empty per-group allocation without reserving per-request hot
+    # slabs from the shared HMA pool.
+    hot_blocks_per_req = (
+        1
+        if config.shared_hot_pool
+        else cdiv(config.device_buffer_size, gpu_block_size)
     )
+    hot_manager = HiSparseHotManager.config(blocks_per_request=hot_blocks_per_req)
     layer_configs: dict[str, KVCacheLayerConfig] = {}
     for name, spec in host_specs.items():
         layer_configs[f"{name}{HISPARSE_DEVICE_SUFFIX}"] = KVCacheLayerConfig(
