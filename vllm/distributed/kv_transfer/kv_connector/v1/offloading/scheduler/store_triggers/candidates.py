@@ -90,7 +90,7 @@ def select_store_candidates(
     elif req.status is RequestStatus.FINISHED_ABORTED:
         num_tokens_after_batch = req.num_computed_tokens
     elif finished:
-        num_tokens_after_batch = _committed_num_tokens(req)
+        num_tokens_after_batch = committed_num_tokens(req, req.num_computed_tokens)
     else:
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens[req.request_id]
         num_tokens_after_batch = req.num_computed_tokens + num_scheduled_tokens
@@ -623,21 +623,24 @@ def final_swa_tail_start_chunk(
     num_chunks = req_status.storable_chunks(
         group_config,
         req_status.group_states[config_group_idx],
-        req_status.num_offloadable_tokens(_committed_num_tokens(req_status.req)),
+        req_status.num_offloadable_tokens(
+            committed_num_tokens(req_status.req, req_status.req.num_computed_tokens)
+        ),
     )
     return _segment_start_chunk(config.blocks_per_chunk, alignment_blocks, num_chunks)
 
 
-def _committed_num_tokens(req: Request) -> int:
-    """The tokens of a finished request that the GPU prefix cache commits.
+def committed_num_tokens(req: Request, num_computed_tokens: int) -> int:
+    """The tokens that the GPU prefix cache commits of a request that stops, by
+    finishing or by preemption, with `num_computed_tokens`.
 
-    For a running request, this is a lower bound of the value at finish.
+    For a running request, this is a lower bound of the value when it stops.
     """
     # The final sampled token's slot is never committed (under spec decode it
     # holds a rejected draft's KV), so a block ending there must not be
     # stored. A request that finished before its prefill completed (e.g. an
     # error) has computed only num_computed_tokens of its prompt.
-    return min(req.num_computed_tokens, max(req.num_prompt_tokens, req.num_tokens - 1))
+    return min(num_computed_tokens, max(req.num_prompt_tokens, req.num_tokens - 1))
 
 
 def _segment_start_chunk(

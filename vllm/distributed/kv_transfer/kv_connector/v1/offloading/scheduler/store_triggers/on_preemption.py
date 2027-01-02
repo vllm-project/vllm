@@ -23,6 +23,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_tri
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.candidates import (  # noqa: E501
     KeyChunk,
     add_store_job,
+    committed_num_tokens,
     iter_store_chunks,
     store_boundaries,
     window_is_masked,
@@ -34,6 +35,7 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     StoreTrigger,
 )
+from vllm.v1.request import RequestStatus
 
 logger = init_logger(__name__)
 
@@ -69,7 +71,28 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
     def first_live_chunk_idx(
         self, req_status: RequestOffloadState, config_group_idx: int
     ) -> int | None:
-        return 0
+        req = req_status.req
+        if req.is_finished() or req.status is RequestStatus.PREEMPTED:
+            # Nothing reads the blocks of a finished request after this step. A
+            # preempted one gets new blocks before the next spill.
+            return None
+        if self._config.supports_handoff:
+            # The spill ends at a recurrent state, which can be much earlier.
+            return 0
+        groups = self._config.kv_group_configs
+        num_tokens = req_status.num_offloadable_tokens(
+            committed_num_tokens(req, req.num_computed_tokens)
+        )
+        # The spill ends at most this far below its tokens: it rounds them down to
+        # the chunks of each group, and then to the largest chunk.
+        slack = 2 * max(group.tokens_per_chunk for group in groups)
+        start_chunk = groups[config_group_idx].load_start_chunk(
+            max(0, num_tokens - slack), req.num_tokens
+        )
+        # The tokens only grow until the spill, but it can start two chunks earlier:
+        # its `window` counts a partial chunk at the end that is not stored, and
+        # `load_start_chunk` rounds up at the end of an attention chunk.
+        return max(0, start_chunk - 2)
 
     @override
     def needs_write_candidates(self, scheduler_output: SchedulerOutput) -> bool:
@@ -106,11 +129,7 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
                     len(req_status.transfer_jobs),
                 )
                 continue
-            # Bound to the committed KV horizon so rejected speculative drafts
-            # or unconfirmed sampled slots are never stored.
-            req = req_status.req
-            committed_cap = max(req.num_prompt_tokens, req.num_tokens - 1)
-            committed_tokens = min(computed_tokens, committed_cap)
+            committed_tokens = committed_num_tokens(req_status.req, computed_tokens)
             if committed_tokens <= 0:
                 continue
             self._offer_preempted(req_status, committed_tokens, sink)

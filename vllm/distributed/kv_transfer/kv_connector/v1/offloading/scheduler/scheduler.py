@@ -2406,7 +2406,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
             idx = handler.first_live_chunk_idx(req_status, config_group_idx)
             if idx is not None and (first is None or idx < first):
                 first = idx
-        return 0 if first is None else first * self.config.blocks_per_chunk
+        if first is None:
+            return len(req_status.group_states[config_group_idx].block_ids)
+        return first * self.config.blocks_per_chunk
 
     def _update_req_states(self, scheduler_output: SchedulerOutput) -> None:
         """Update request states from the Scheduler's output."""

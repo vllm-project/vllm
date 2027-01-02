@@ -619,6 +619,7 @@ def test_reset_running_requests_readmit_spills_on_next_preemption(request_runner
     runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_loaded=blocks)
 
 
+@pytest.mark.parametrize("async_init", [False, True])
 @pytest.mark.parametrize(
     ("num_gpu_blocks", "decode_steps", "expect_hit"),
     [
@@ -628,7 +629,11 @@ def test_reset_running_requests_readmit_spills_on_next_preemption(request_runner
     ],
 )
 def test_preemption_swa_null_block_filtering(
-    request_runner, num_gpu_blocks: int, decode_steps: int, expect_hit: bool
+    request_runner,
+    num_gpu_blocks: int,
+    decode_steps: int,
+    expect_hit: bool,
+    async_init: bool,
 ):
     """A fresh peer needs both in-window blocks of the spilled prompt."""
     spec = dict(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32)
@@ -643,8 +648,13 @@ def test_preemption_swa_null_block_filtering(
                 ["swa"], sliding_window_layer(**spec, sliding_window=8)
             ),
         ],
-        extra_config_overrides={"store_trigger": "on_preemption"},
+        extra_config_overrides={
+            "store_trigger": "on_preemption",
+            "async_init": async_init,
+        },
     )
+    ready = not async_init
+    runner.offloading_spec.handler.is_ready = lambda: ready
     _attach_cpu_manager(runner)
     scheduler = runner.scheduler
     prefix = [11] * 12
@@ -658,7 +668,10 @@ def test_preemption_swa_null_block_filtering(
 
     # Each extra GPU block lets decode recycle one more SWA prompt block
     # before preemption: [0, a, b], [0, 0, b], then [0, 0, 0].
-    runner.run(decoded_tokens=[12] * decode_steps)
+    # With async_init, the worker gets ready after the last of them.
+    runner.run(decoded_tokens=[12] * (decode_steps - 2))
+    ready = True
+    runner.run(decoded_tokens=[12] * 2)
     out = scheduler.schedule()
     assert out.preempted_req_ids == {"victim"}
     meta = out.kv_connector_metadata
@@ -695,6 +708,102 @@ def test_preemption_swa_null_block_filtering(
     else:
         assert not loads
         assert peer.num_scheduled_tokens == {"peer": len(prefix) + 1}
+
+
+@pytest.mark.parametrize("blocks_per_chunk", [1, 2])
+@pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("max_offload_tokens", [None, 20])
+@pytest.mark.parametrize("num_gpu_blocks", range(9, 13))
+def test_preemption_never_spills_a_reused_swa_block(
+    request_runner,
+    num_gpu_blocks: int,
+    max_offload_tokens: int | None,
+    async_scheduling: bool,
+    blocks_per_chunk: int,
+):
+    """Decode reuses the SWA blocks that it frees. A spill whose window starts at
+    a freed block must not store what the block holds now."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=num_gpu_blocks,
+        blocks_per_chunk=blocks_per_chunk,
+        async_scheduling=async_scheduling,
+        kv_cache_groups=_hybrid_swa_full_groups(),
+        extra_config_overrides={"store_trigger": "on_preemption"},
+    )
+    manager = _attach_cpu_manager(runner)
+    scheduler = runner.scheduler
+    runner.new_request(
+        [7] * 8,
+        kv_transfer_params={"max_offload_tokens": max_offload_tokens},
+        req_id="victim",
+    )
+    # What each GPU block was last allocated for: a group and a position in it.
+    allocated_for: dict[int, tuple[int, int]] = {}
+    for _ in range(4 * num_gpu_blocks):
+        out = scheduler.schedule()
+        if out.preempted_req_ids:
+            break
+        block_ids = scheduler.kv_cache_manager.get_block_ids("victim")
+        for group, ids in enumerate(block_ids):
+            allocated_for.update((bid, (group, i)) for i, bid in enumerate(ids) if bid)
+        _complete_step(scheduler, out, token_id=8)
+    else:
+        pytest.fail("the request was never preempted")
+
+    (job,) = out.kv_connector_metadata.store_jobs.values()
+    num_swa_blocks, _ = job.src_spec.group_sizes
+    positions = [
+        end // 4 - blocks_per_chunk + i
+        for end in manager.store_positions
+        for i in range(blocks_per_chunk)
+    ]
+    for i, (bid, position) in enumerate(
+        zip(job.src_spec.block_ids.tolist(), positions, strict=True)
+    ):
+        # 0 stands for a block that the window does not need.
+        assert not bid or allocated_for[bid] == (int(i >= num_swa_blocks), position)
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_preemption_spills_a_freed_block_that_another_request_gets(
+    request_runner, async_scheduling: bool
+):
+    """A block that the window freed keeps its KV until the forward pass of the
+    step that allocates it again. The spill of that step may read it before."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=13,
+        blocks_per_chunk=2,
+        async_scheduling=async_scheduling,
+        kv_cache_groups=_hybrid_swa_full_groups(),
+        extra_config_overrides={"store_trigger": "on_preemption"},
+    )
+    manager = _attach_cpu_manager(runner)
+    scheduler = runner.scheduler
+    kv_cache_manager = scheduler.kv_cache_manager
+    runner.new_request([5] * 5, req_id="other")
+    runner.new_request([7] * 5, req_id="victim")
+    out = scheduler.schedule()
+    first_block = kv_cache_manager.get_block_ids("victim")[0][0]
+    while not out.preempted_req_ids:
+        # The window has freed the block before the last of these steps.
+        first_block_is_free = not kv_cache_manager.get_block_ids("victim")[0][0]
+        _complete_step(scheduler, out, token_id=8)
+        out = scheduler.schedule()
+
+    assert out.preempted_req_ids == {"victim"} and first_block_is_free
+    assert any(first_block in ids for ids in kv_cache_manager.get_block_ids("other"))
+    meta = out.kv_connector_metadata
+    (job_id,) = (
+        job_id
+        for job_id, job in meta.store_jobs.items()
+        if first_block in job.src_spec.block_ids
+    )
+    # The worker copies a flushed job first, and the forward pass waits for it.
+    assert job_id in meta.jobs_to_flush
+    assert meta.store_jobs[job_id].src_spec.block_ids[0] == first_block
+    assert manager.store_positions[0] == 8
 
 
 def test_preemption_spills_the_attention_chunk_of_the_last_stored_chunk(
