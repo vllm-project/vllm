@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import argparse
 import math
+from contextlib import ExitStack
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import ClassVar, Literal, assert_never, get_args
@@ -16,6 +17,7 @@ from .param_sweep import ParameterSweep, ParameterSweepItem
 from .serve import (
     SweepServeArgs,
     _get_comb_base_path,
+    record_server_failure,
     run_comb,
     server_ctx,
 )
@@ -233,7 +235,7 @@ def explore_combs_workloads(
 
     all_data = list[dict[str, object]]()
     for serve_comb in serve_params:
-        with server_ctx(
+        ctx = server_ctx(
             serve_cmd,
             after_bench_cmd,
             show_stdout=show_stdout,
@@ -242,7 +244,17 @@ def explore_combs_workloads(
             bench_params=bench_params,
             experiment_dir=experiment_dir,
             dry_run=dry_run,
-        ) as server:
+        )
+        with ExitStack() as stack:
+            # Only recover from startup failures, not workload validation errors.
+            try:
+                server = stack.enter_context(ctx)
+            except Exception as exc:
+                if not continue_on_error:
+                    raise
+                record_server_failure(serve_comb, experiment_dir, exc)
+                continue
+
             for bench_comb in bench_params:
                 comb_data = explore_comb_workloads(
                     server,

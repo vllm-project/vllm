@@ -301,6 +301,34 @@ def run_comb(
     return comb_data
 
 
+def record_server_failure(
+    serve_comb: ParameterSweepItem, experiment_dir: Path, exc: Exception
+):
+    failure_name = sanitize_filename(
+        f"SERVE-{serve_comb.name or 'default'}-failure.json"
+    )
+    failure_path = experiment_dir / failure_name
+    failure_path.parent.mkdir(parents=True, exist_ok=True)
+    failure_path.write_text(
+        json.dumps(
+            {
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+                "serve_overrides": dict(serve_comb),
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    print(
+        "[FAILED SERVER COMBINATION] "
+        f"{serve_comb.name or '(default)'}: "
+        f"{type(exc).__name__}: {exc}"
+    )
+    print(f"Failure details: {failure_path}")
+
+
 def run_combs(
     serve_cmd: list[str],
     bench_cmd: list[str],
@@ -353,29 +381,7 @@ def run_combs(
         except Exception as exc:
             if not continue_on_error:
                 raise
-            failure_name = sanitize_filename(
-                f"SERVE-{serve_comb.name or 'default'}-failure.json"
-            )
-            failure_path = experiment_dir / failure_name
-            failure_path.parent.mkdir(parents=True, exist_ok=True)
-            failure_path.write_text(
-                json.dumps(
-                    {
-                        "error_type": type(exc).__name__,
-                        "error": str(exc),
-                        "serve_overrides": dict(serve_comb),
-                    },
-                    indent=2,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-            print(
-                "[FAILED SERVER COMBINATION] "
-                f"{serve_comb.name or '(default)'}: "
-                f"{type(exc).__name__}: {exc}"
-            )
-            print(f"Failure details: {failure_path}")
+            record_server_failure(serve_comb, experiment_dir, exc)
 
     if dry_run:
         return None
@@ -558,8 +564,8 @@ class SweepServeArgs:
             "--continue-on-error",
             action="store_true",
             help=(
-                "Record and skip a failed warmup or benchmark run instead of "
-                "terminating the entire sweep."
+                "Record a failed warmup, benchmark run, or server configuration "
+                "and continue with the remaining sweep combinations."
             ),
         )
         parser.add_argument(
