@@ -175,3 +175,22 @@ def test_gemm(N, K, M, splitK, group_size):
     torch.testing.assert_close(
         output_triton.cpu(), output_torch.cpu(), atol=1e-1, rtol=1e-1
     )
+
+
+def test_gemm_overwrites_all_split_k_partials():
+    # Exercise partial M/N tiles and splits with no input K values. With
+    # deterministic allocation, an unwritten partial would still be NaN.
+    x = torch.zeros((33, 64), device=device, dtype=torch.float16)
+    qweight = torch.ones((64, 5), device=device, dtype=torch.int32)
+    qzeros = torch.zeros((1, 5), device=device, dtype=torch.int32)
+    scales = torch.ones((1, 40), device=device, dtype=torch.float16)
+    deterministic = torch.get_deterministic_debug_mode()
+    fill = torch.utils.deterministic.fill_uninitialized_memory
+    try:
+        torch.use_deterministic_algorithms(True)
+        torch.utils.deterministic.fill_uninitialized_memory = True
+        out = awq_gemm_triton(x, qweight, scales, qzeros, split_k_iters=8)
+    finally:
+        torch.set_deterministic_debug_mode(deterministic)
+        torch.utils.deterministic.fill_uninitialized_memory = fill
+    torch.testing.assert_close(out, x.new_zeros((33, 40)), atol=0, rtol=0)
