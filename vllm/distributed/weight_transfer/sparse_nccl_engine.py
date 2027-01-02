@@ -184,14 +184,18 @@ class SparseNCCLWeightTransferEngine(
 
     def init_transfer_engine(self, init_info: NCCLWeightTransferInitInfo) -> None:
         """Initialize the NCCL process group with the trainer."""
-        from vllm.model_executor.model_loader.reload import check_sparse_plannable
+        from vllm.model_executor.model_loader.reload import (
+            check_sparse_patchable,
+            check_sparse_plannable,
+        )
 
         self.shutdown()
         self.model_update_group = self._init_process_group(init_info)
         # After the group forms, so these errors reach the trainer; destroy the
         # group on refusal, so a retry starts clean.
-        if init_info.use_load_plan:
-            try:
+        try:
+            check_sparse_patchable(self._default_model)
+            if init_info.use_load_plan:
                 if not init_info.metadata:
                     raise ValueError(
                         "Sparse NCCL weight transfer: use_load_plan needs the "
@@ -199,10 +203,10 @@ class SparseNCCLWeightTransferEngine(
                     )
                 check_sparse_plannable(self._default_model)
                 self._plan_metadata = parse_metadata(init_info.metadata)
-            except Exception:
-                self.shutdown()
-                raise
-            self._plan_manifest = build_manifest(self._plan_metadata)
+                self._plan_manifest = build_manifest(self._plan_metadata)
+        except Exception:
+            self.shutdown()
+            raise
 
     def start_weight_update(self) -> None:
         """Plan on the first target update; sparse patches change live tensors
