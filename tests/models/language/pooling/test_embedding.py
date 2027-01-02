@@ -125,6 +125,8 @@ def test_lfm2_bidirectional_embeddings_are_batch_independent(
         ),
         pytest.param("sentence-transformers/all-MiniLM-L12-v2"),
         pytest.param("vllm/multilingual-e5-small"),
+        # Weights saved with a `bert.` prefix and an MLM head
+        pytest.param("sentence-transformers/use-cmlm-multilingual"),
         # [Cross-Encoder]
         pytest.param(
             "sentence-transformers/stsb-roberta-base-v2",
@@ -148,6 +150,7 @@ def test_models(
     if model in [
         "sentence-transformers/all-MiniLM-L12-v2",
         "sentence-transformers/stsb-roberta-base-v2",
+        "sentence-transformers/use-cmlm-multilingual",
     ]:
         max_model_len = None
 
