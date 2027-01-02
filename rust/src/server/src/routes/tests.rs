@@ -12705,6 +12705,7 @@ async fn openai_non_stream_responses_report_orca_load_metrics() {
                                 }],
                                 queued_workload: Some(QueuedWorkload {
                                     sum_prefill_tokens: 300,
+                                    ..Default::default()
                                 }),
                                 ..Default::default()
                             };

@@ -16,8 +16,9 @@ pub struct ListenerArgs {
     /// Unix domain socket path. If set, host and port arguments are ignored.
     #[arg(long)]
     pub uds: Option<String>,
-    /// TCP port for the gRPC Inference service, and Control and KvEvents when
-    /// the server drives engine-core. When not set, no gRPC server is started.
+    /// TCP port for the gRPC Inference service, and Control, KvEvents and
+    /// IterationDetails when the server drives engine-core. When not set, no
+    /// gRPC server is started.
     #[arg(long)]
     pub grpc_port: Option<u16>,
 }

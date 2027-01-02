@@ -211,6 +211,10 @@ class EngineCoreReadyResponse:
     # Pooling task the frontend serves by default (`get_pooling_task`), which
     # selects the `/v1/embeddings` handler, for the same frontends.
     pooling_task: PoolingTask | None = None
+    # Whether the engine reports iteration details in its scheduler stats, for
+    # frontends without a VllmConfig (the Rust frontend): it was started with
+    # --enable-logging-iteration-details and collects stats.
+    reports_iteration_details: bool = False
 
 
 class EngineCoreRequest(

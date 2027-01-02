@@ -373,6 +373,7 @@ mod tests {
             iteration_records,
             queued_workload: Some(QueuedWorkload {
                 sum_prefill_tokens: 300,
+                ..Default::default()
             }),
             ..Default::default()
         };

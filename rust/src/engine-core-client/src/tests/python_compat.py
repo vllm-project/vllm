@@ -606,6 +606,7 @@ class EngineCoreReadyResponse:
     kv_cache_metrics: bool = False
     supported_tasks: tuple[str, ...] = ()
     pooling_task: str | None = None
+    reports_iteration_details: bool = False
 
 
 ready_response = EngineCoreReadyResponse(
@@ -666,6 +667,7 @@ ready_response = EngineCoreReadyResponse(
     device_type="cpu",
     kv_connectors=["NixlConnector", "OffloadingConnector"],
     kv_cache_metrics=True,
+    reports_iteration_details=True,
 )
 
 nixl_stats = {

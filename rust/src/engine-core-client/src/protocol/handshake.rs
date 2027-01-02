@@ -195,6 +195,11 @@ pub struct EngineCoreReadyResponse {
     /// handler; `None` for generation models and engines that predate it.
     #[serde(default)]
     pub pooling_task: Option<PoolingTask>,
+    /// Whether the engine reports iteration details in its scheduler stats:
+    /// it was started with `--enable-logging-iteration-details` and collects
+    /// stats.
+    #[serde(default)]
+    pub reports_iteration_details: bool,
 }
 
 impl EngineCoreReadyResponse {
