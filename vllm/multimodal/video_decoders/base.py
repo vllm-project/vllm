@@ -25,6 +25,9 @@ class VideoSourceMetadata(NamedTuple):
     total_frames_num: int
     original_fps: float
     duration: float
+    # Per-frame presentation timestamps in seconds when the decoder exposes
+    # them. `None` means only the average fps is available.
+    frame_timestamps: tuple[float, ...] | None = None
 
 
 def check_frame_pixel_limit(width: int, height: int) -> None:
