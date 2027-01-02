@@ -59,6 +59,39 @@ from .passes.pass_manager import PostGradPassManager
 logger = init_logger(__name__)
 
 
+def _specialize_skinny_gemm(graph: fx.GraphModule, lower: int) -> fx.GraphModule:
+    """Restore linear outside the small MLP range. Keep the shared FX graph intact."""
+    op = getattr(torch.ops.vllm, "cuda_skinny_unquantized_gemm", None)
+    if op is None or lower <= 1:
+        return graph
+
+    from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm_plans import (
+        SM90_DECODE_MLP_PLANS,
+    )
+
+    replace = set()
+    for node in graph.graph.nodes:
+        if node.op != "call_function" or node.target not in (op, op.default):
+            continue
+        weight = node.args[1]
+        if not isinstance(weight, fx.Node):
+            continue
+        value = weight.meta.get("example_value")
+        if value is None or not all(type(d) is int for d in value.shape):
+            continue
+        plan = SM90_DECODE_MLP_PLANS.get(tuple(value.shape))
+        if plan and lower > max(plan):
+            replace.add(node.name)
+
+    if not replace:
+        return graph
+    specialized = deepcopy(graph.graph)
+    for node in specialized.nodes:
+        if node.name in replace:
+            node.target = torch.nn.functional.linear
+    return fx.GraphModule(graph, specialized)
+
+
 def make_compiler(
     compilation_config: CompilationConfig, *, use_aot_compile: bool
 ) -> CompilerInterface:
@@ -260,6 +293,9 @@ class CompilerManager:
 
         compiled_graph = None
         handle = None
+
+        if not is_encoder:
+            graph = _specialize_skinny_gemm(graph, compile_range.start)
 
         # try to load from the cache
         compiled_graph = self.load(graph, example_inputs, graph_index, compile_range)

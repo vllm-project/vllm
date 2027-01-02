@@ -683,6 +683,7 @@ direct_register_custom_op(
 def maybe_use_skinny_gemm(layer: torch.nn.Module) -> None:
     """Mark `layer` for the skinny GEMM if its weight shape has a plan."""
     from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm_plans import (
+        SM90_DECODE_MLP_PLANS,
         get_skinny_gemm_plan,
     )
 
@@ -694,8 +695,26 @@ def maybe_use_skinny_gemm(layer: torch.nn.Module) -> None:
         not envs.VLLM_BATCH_INVARIANT
         and weight.dtype == torch.bfloat16
         and getattr(layer, "bias", None) is None
-        and get_skinny_gemm_plan(*weight.shape) is not None
+        and (plan := get_skinny_gemm_plan(*weight.shape)) is not None
     ):
+        # These MLP plans target full decode graph replay. Avoid marking
+        # eager-only layers, even on token counts that would fall through.
+        if SM90_DECODE_MLP_PLANS.get(tuple(weight.shape)) is plan:
+            from vllm.config import get_current_vllm_config_or_none
+
+            cfg = get_current_vllm_config_or_none()
+            if cfg is not None:
+                mode = cfg.compilation_config.cudagraph_mode
+                if mode is None or not mode.has_full_cudagraphs():
+                    return
+                # Keep prefill on the native linear path. Split the token
+                # domain just once, independently of the number of MLPs.
+                ends = cfg.compilation_config.compile_ranges_endpoints
+                cutoff = max(max(p) for p in SM90_DECODE_MLP_PLANS.values())
+                if ends and max(ends) > cutoff and cutoff not in ends:
+                    cfg.compilation_config.compile_ranges_endpoints = sorted(
+                        [*ends, cutoff]
+                    )
         layer.use_skinny_gemm = True
 
 
