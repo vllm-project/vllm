@@ -54,20 +54,20 @@ app = FastAPI(lifespan=lifespan)
 class StatsCalculator:
     def __init__(self):
         self._stats = []
-        self._last_log_time = time.time()
+        self._last_log_time = time.perf_counter()
 
     def add(self, value):
         self._stats.append(value)
-        if time.time() - self._last_log_time > 5:
+        if time.perf_counter() - self._last_log_time > 5:
             self._log_stats()
-            self._last_log_time = time.time()
+            self._last_log_time = time.perf_counter()
 
     def _log_stats(self):
         # Print average, median, and 99th percentile
-        np_arr = np.array(self._stats)
+        np_arr = np.array(self._stats) * 1000
         output_str = (
             f"\nNum requests: {len(self._stats)}"
-            "\nPrefill node TTFT stats:"
+            "\nPrefill request latency stats:"
             f"\n - Average (ms): {np.mean(np_arr)}"
             f"\n - Median (ms): {np.median(np_arr)}"
             f"\n - 99th Percentile (ms): {np.percentile(np_arr, 99)}\n"
@@ -139,7 +139,7 @@ async def handle_completions(request: Request):
     global counter, stats_calculator
     counter += 1
 
-    st = time.time()
+    st = time.perf_counter()
     try:
         req_data = await request.json()
 
@@ -148,7 +148,7 @@ async def handle_completions(request: Request):
             app.state.prefill_client, "/completions", req_data
         )
 
-        et = time.time()
+        et = time.perf_counter()
         stats_calculator.add(et - st)
 
         # Stream response from decode service
@@ -176,7 +176,7 @@ async def handle_chat_completions(request: Request):
     global counter, stats_calculator
     counter += 1
 
-    st = time.time()
+    st = time.perf_counter()
     try:
         req_data = await request.json()
 
@@ -185,7 +185,7 @@ async def handle_chat_completions(request: Request):
             app.state.prefill_client, "/chat/completions", req_data
         )
 
-        et = time.time()
+        et = time.perf_counter()
         stats_calculator.add(et - st)
 
         # Stream response from decode service
