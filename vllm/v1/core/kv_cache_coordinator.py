@@ -120,6 +120,7 @@ class KVCacheCoordinator(ABC):
             for g in kv_cache_config.kv_cache_groups
         )
         self.scheduler_block_size = scheduler_block_size
+        self.has_mamba_layers = kv_cache_config.has_mamba_layers
 
         # 0 = keep only semantic boundaries (replay / shared-prefix); None = dense.
         # Positive intervals apply only to sliding-window attention and must be a
@@ -357,10 +358,20 @@ class KVCacheCoordinator(ABC):
                 (including tokens that are already cached).
 
         """
-        boundaries = replay_boundaries(
+        boundaries: tuple[int, ...] = replay_boundaries(
             request.num_prompt_tokens,
             num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
         )
+        if self.has_mamba_layers and request.mm_features:
+            position = request.mm_features[-1].mm_position
+            shared = (
+                position.offset
+                + position.length
+                - self.block_pool.num_hash_lookahead_tokens
+            )
+            boundary = shared // self.scheduler_block_size * self.scheduler_block_size
+            if boundary > 0:
+                boundaries = (*boundaries, boundary)
         num_cacheable_tokens = self.get_num_cacheable_tokens(num_computed_tokens)
         for manager in self.single_type_managers:
             if not manager.enable_caching:

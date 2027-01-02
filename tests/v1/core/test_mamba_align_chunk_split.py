@@ -1101,3 +1101,137 @@ def test_encoder_cap_keeps_the_alignment():
 def test_configs_that_would_stall_an_aligned_prefill_are_rejected(kwargs, message):
     with pytest.raises(ValueError, match=message):
         _aligned_scheduler(**kwargs)
+
+
+@pytest.mark.parametrize("retention", [None, 0])
+def test_appended_image_reuses_hybrid_boundary(retention):
+    """An appended image should hit the last full Mamba block of the first."""
+    spec = MambaSpec(block_size=64, shapes=((1, 1),), dtypes=(torch.float32,))
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_model_len=2048,
+        max_num_batched_tokens=1024,
+        block_size=64,
+        mamba_layer_config=mamba_layer(spec, enable_prefix_caching=True),
+        enable_prefix_caching=True,
+        prefix_cache_retention_interval=retention,
+    )
+    image = PlaceholderRange(offset=16, length=128)
+    appended = PlaceholderRange(offset=144, length=64)
+    cold, sibling = create_requests(
+        2,
+        num_tokens=402,
+        block_size=64,
+        same_prompt=True,
+        mm_hashes_list=[["a"], ["a", "b"]],
+        mm_positions=[[image], [image, appended]],
+        max_tokens=1,
+    )
+    _prefill_chunks(scheduler, cold)
+    (warm,) = _prefill_chunks(scheduler, sibling)
+    assert warm[0][0] == 128
+
+
+@pytest.mark.parametrize("dcp", [1, 2])
+@pytest.mark.parametrize("lookahead, mm_end", [(0, 256), (1, 256), (3, 257), (3, 260)])
+def test_appended_image_respects_hash_lookahead_and_dcp(dcp, lookahead, mm_end):
+    """A reusable state must fit the common block grid and its hash proof."""
+    block_size = 64
+    grid = block_size * dcp
+    spec = MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,))
+    base = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_model_len=2048,
+        max_num_batched_tokens=1024,
+        block_size=block_size,
+        mamba_layer_config=mamba_layer(spec, enable_prefix_caching=True),
+        enable_prefix_caching=True,
+        prefix_cache_retention_interval=0,
+    )
+    config = base.vllm_config
+    config.num_hash_lookahead_tokens = lookahead
+    config.parallel_config = ParallelConfig(
+        tensor_parallel_size=dcp,
+        decode_context_parallel_size=dcp,
+        distributed_executor_backend="mp",
+    )
+    scheduler = Scheduler(
+        vllm_config=config,
+        kv_cache_config=base.kv_cache_config,
+        block_size=grid,
+        hash_block_size=block_size,
+        structured_output_manager=StructuredOutputManager(config),
+    )
+    first = PlaceholderRange(offset=0, length=mm_end)
+    extra = PlaceholderRange(offset=mm_end, length=64)
+    init_none_hash(sha256)
+    requests = [
+        make_request(
+            name,
+            [1] * 660,
+            block_size,
+            sha256,
+            mm_positions=items,
+            num_hash_lookahead_tokens=lookahead,
+            sampling_params=SamplingParams(max_tokens=1),
+        )
+        for name, items in (("original", [first]), ("sibling", [first, extra]))
+    ]
+    (cold,) = _prefill_chunks(scheduler, requests[0])
+    (warm,) = _prefill_chunks(scheduler, requests[1])
+    expected = (mm_end - lookahead) // grid * grid
+    assert cold[0] == (0, expected)
+    assert warm[0][0] == expected
+
+
+@pytest.mark.parametrize("skip_cache", [False, True])
+def test_appending_mm_item_preserves_shared_prefill_splits(skip_cache):
+    """Appending an image leaves the shared prefix's prefill chunks unchanged."""
+    spec = MambaSpec(block_size=64, shapes=((1, 1),), dtypes=(torch.float32,))
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_model_len=2048,
+        max_num_batched_tokens=1024,
+        block_size=64,
+        mamba_layer_config=mamba_layer(spec, enable_prefix_caching=True),
+        enable_prefix_caching=True,
+    )
+    shared = [
+        PlaceholderRange(offset=10, length=20),
+        PlaceholderRange(offset=200, length=80),
+        PlaceholderRange(offset=281, length=10),
+        PlaceholderRange(offset=310, length=40),
+    ]
+    appended = PlaceholderRange(offset=370, length=60)
+    init_none_hash(sha256)
+    for index, items in enumerate([shared, [*shared, appended]]):
+        request = make_request(
+            str(index),
+            [1] * 600,
+            64,
+            sha256,
+            mm_positions=items,
+            cache_salt=str(index),
+            sampling_params=SamplingParams(
+                max_tokens=1, skip_reading_prefix_cache=skip_cache
+            ),
+        )
+        (chunks,) = _prefill_chunks(scheduler, request)
+        assert chunks[:2] == [(0, 256), (256, 320)]
+
+
+def test_mamba_mm_prefill_without_chunking():
+    scheduler = _aligned_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1024,
+        max_model_len=1024,
+        enable_chunked_prefill=False,
+        prefix_caching=True,
+    )
+    requests = create_requests(
+        1,
+        num_tokens=402,
+        block_size=64,
+        mm_positions=[[PlaceholderRange(offset=16, length=128)]],
+    )
+    assert _prefill_chunks(scheduler, *requests) == [[(0, 402)]]
