@@ -180,40 +180,115 @@ def test_eviction_index_pop_first_matches_sorted_order():
     assert list(idx) == []
 
 
-def test_eviction_index_discard_many_handles_contiguous_and_straddling_runs():
+def test_eviction_index_discard_many_handles_contiguous_and_straddling_runs(
+    monkeypatch: pytest.MonkeyPatch,
+):
     idx: EvictionIndex[tuple[int, int]] = EvictionIndex()
     # Force provisional batches into sorted_entries by seeding tail above them.
     idx.add(_key(999_999), (10_000, 0))
+    batch_size = 60  # does not divide _SUBLIST_LOAD (512), so a batch straddles.
     batches: list[list[tuple[tuple[int, int], OffloadKey]]] = []
     next_id = 0
     for req_rank in range(1, 30):
-        batch = [((req_rank, -pos), _key(next_id + pos)) for pos in range(64, 0, -1)]
-        next_id += 64
+        batch = [
+            ((req_rank, -pos), _key(next_id + pos)) for pos in range(batch_size, 0, -1)
+        ]
+        next_id += batch_size
         idx.add_sorted(batch)
         batches.append(batch)
 
-    assert len(idx.sorted_entries._lists) >= 2
+    assert len(idx.sorted_entries._lists) >= 3
+    straddle_idx = len(idx.sorted_entries._lists[0]) // batch_size
+    assert len(idx.sorted_entries._lists[0]) % batch_size != 0
+    assert (
+        batches[straddle_idx][0]
+        <= idx.sorted_entries._maxes[0]
+        < batches[straddle_idx][-1]
+    )
+
     expected = dict(
         [(key, rank) for batch in batches for rank, key in batch]
         + [(_key(999_999), (10_000, 0))]
     )
 
-    # Discard a front batch, a middle contiguous batch, a sublist-straddling
-    # batch, a tail key, duplicates, and unknown keys.
-    straddle_idx = len(idx.sorted_entries._lists[0]) // 64
-    to_remove = [
-        *(k for _, k in batches[0]),
-        *(k for _, k in batches[3]),
-        *(k for _, k in batches[straddle_idx]),
-        *(k for _, k in batches[0][:4]),  # duplicates
-        _key(999_999),  # tail key
-        _key(888_888),  # missing key
-    ]
-    idx.discard_many(to_remove)
-    for k in to_remove:
-        expected.pop(k, None)
+    remove_calls = 0
+    orig_remove = _SortedEntries.remove
 
-    expected_sorted = sorted((rank, key) for key, rank in expected.items())
-    assert list(idx) == expected_sorted
-    assert len(idx) == len(expected_sorted)
-    assert len(idx.sorted_entries) == len(idx.sorted_ranks)
+    def spy_remove(self, entry):
+        nonlocal remove_calls
+        remove_calls += 1
+        return orig_remove(self, entry)
+
+    monkeypatch.setattr(_SortedEntries, "remove", spy_remove)
+
+    def discard_and_verify(keys: list[OffloadKey]) -> None:
+        idx.discard_many(keys)
+        for k in keys:
+            expected.pop(k, None)
+        expected_sorted = sorted((rank, key) for key, rank in expected.items())
+        assert list(idx) == expected_sorted
+        assert len(idx) == len(expected_sorted)
+        assert len(idx.sorted_entries) == len(idx.sorted_ranks)
+
+    # 1. Front contiguous batch (+ duplicates, tail key, and unknown key):
+    # exercises remove_sorted's _head-advance fast path without per-entry remove.
+    first_sublist = idx.sorted_entries._lists[0]
+    discard_and_verify(
+        [
+            *(k for _, k in batches[0]),
+            *(k for _, k in batches[0][:4]),  # duplicates
+            _key(999_999),  # tail key
+            _key(888_888),  # missing key
+        ]
+    )
+    assert remove_calls == 0
+    assert idx.sorted_entries._lists[0] is first_sublist
+    assert idx.sorted_entries._head == batch_size
+
+    # 2. Middle contiguous batch inside lists[0] (while _head > 0):
+    # exercises remove_sorted's contiguous slice-delete branch.
+    len_before = len(idx.sorted_entries._lists[0])
+    discard_and_verify([k for _, k in batches[3]])
+    assert remove_calls == 0
+    assert len(idx.sorted_entries._lists[0]) == len_before - batch_size
+    assert idx.sorted_entries._head == batch_size
+
+    # 3. Suffix contiguous slice of lists[1]:
+    # exercises contiguous slice-delete + maxes[i] update.
+    suffix_keys = [k for _, k in idx.sorted_entries._lists[1][-20:]]
+    discard_and_verify(suffix_keys)
+    assert remove_calls == 0
+    assert idx.sorted_entries._maxes[1] == idx.sorted_entries._lists[1][-1]
+
+    # 4. Truly sublist-straddling batch crossing lists[0] | lists[1]:
+    # exercises fallback to per-entry remove.
+    assert (
+        batches[straddle_idx][0]
+        <= idx.sorted_entries._maxes[0]
+        < batches[straddle_idx][-1]
+    )
+    discard_and_verify([k for _, k in batches[straddle_idx]])
+    assert remove_calls == batch_size
+
+    # 5. Non-contiguous keys within one sublist:
+    # exercises fallback when endpoints match one sublist but run has gaps.
+    non_contiguous = [k for _, k in batches[2][::2]]
+    discard_and_verify(non_contiguous)
+    assert remove_calls == batch_size + len(non_contiguous)
+
+    # 6. Drain remaining lists[0] via front _head-advance branch, then drain an
+    # entire non-zero sublist via contiguous slice-delete branch.
+    prev_calls = remove_calls
+    num_lists_before = len(idx.sorted_entries._lists)
+    remaining_first = [
+        k for _, k in idx.sorted_entries._lists[0][idx.sorted_entries._head :]
+    ]
+    discard_and_verify(remaining_first)
+    assert remove_calls == prev_calls
+    assert idx.sorted_entries._head == 0
+    assert len(idx.sorted_entries._lists) == num_lists_before - 1
+
+    whole_second = [k for _, k in idx.sorted_entries._lists[1]]
+    discard_and_verify(whole_second)
+    assert remove_calls == prev_calls
+    assert len(idx.sorted_entries._lists) == num_lists_before - 2
