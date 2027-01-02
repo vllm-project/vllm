@@ -76,6 +76,8 @@ pub struct RenderConfig {
     pub mm_processor_kwargs: HashMap<String, Value>,
     /// Which media sources a request may name besides inline data.
     pub media_access: MediaAccess,
+    /// Video pruning options of the inference engine consuming the prompt.
+    pub video_pruning: vllm_chat::multimodal::VideoPruningConfig,
     /// How many requests may prepare media at once.
     pub media_concurrency: NonZeroUsize,
     pub tls: Option<TlsConfig>,
@@ -231,6 +233,7 @@ async fn build_state(config: &RenderConfig, registry: &ModelRegistry) -> Result<
             limit_mm_per_prompt: config.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: config.mm_processor_kwargs.clone(),
             media_access: config.media_access.clone(),
+            video_pruning: config.video_pruning,
         },
         registry,
     )
@@ -377,6 +380,7 @@ mod tests {
             limit_mm_per_prompt: Default::default(),
             mm_processor_kwargs: Default::default(),
             media_access: Default::default(),
+            video_pruning: Default::default(),
             media_concurrency: NonZeroUsize::MIN,
             tls: None,
         }

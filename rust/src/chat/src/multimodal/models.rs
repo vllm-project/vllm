@@ -13,11 +13,12 @@
 
 use llm_multimodal::PreProcessorConfig;
 
-use super::{MmModality, MultimodalOverrides, MultimodalRegistry};
+use super::{MmModality, MultimodalOverrides, MultimodalRegistry, VideoPruningMethod};
 
 mod hy_v4_vl;
 mod inkling2;
 mod muse_spark;
+mod nemotron_evs;
 mod step3_vl;
 
 /// Register the built-in multimodal specs, model type aliases, and default
@@ -30,6 +31,14 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
         .register(&muse_spark::MuseSparkSpec)
         .register(&hy_v4_vl::Hy4VLSpec)
         .register(&inkling2::Inkling2Spec);
+
+    for spec in ["nemotron_vl", "nemotron_vl_tiled"] {
+        registry.register_video_pruning(
+            spec,
+            VideoPruningMethod::Evs,
+            nemotron_evs::reserve_video_tokens,
+        );
+    }
 
     registry
         // Kimi K3.1 ships K3's vision tower and preprocessing unchanged.

@@ -9,7 +9,8 @@ use llm_multimodal::{
     EncoderInputFormat, ModelMetadata, ModelProcessorSpec, ModelRegistry, TokenId,
 };
 
-use super::MmModality;
+use super::video_pruning::VideoPruningPolicy;
+use super::{MmModality, VideoPruningMethod};
 
 /// Checkpoint lookups the model specs make, as `llm-multimodal` makes them
 /// for its own specs.
@@ -87,6 +88,8 @@ pub struct MultimodalRegistry {
     overrides: HashMap<String, MultimodalOverrides>,
     /// Names of the specs whose image placeholders expand by image size alone.
     pub(super) image_expansion_by_size: HashSet<&'static str>,
+    /// Prompt reservation rules by resolved processor spec name and method.
+    video_pruning: HashMap<(&'static str, VideoPruningMethod), VideoPruningPolicy>,
 }
 
 impl MultimodalRegistry {
@@ -167,6 +170,23 @@ impl MultimodalRegistry {
             .and_then(|model_type| self.overrides.get(model_type))
             .cloned()
             .unwrap_or_default()
+    }
+
+    pub(super) fn register_video_pruning(
+        &mut self,
+        spec: &'static str,
+        method: VideoPruningMethod,
+        policy: VideoPruningPolicy,
+    ) {
+        self.video_pruning.insert((spec, method), policy);
+    }
+
+    pub(super) fn video_pruning_policy(
+        &self,
+        spec: &'static str,
+        method: VideoPruningMethod,
+    ) -> Option<VideoPruningPolicy> {
+        self.video_pruning.get(&(spec, method)).copied()
     }
 }
 

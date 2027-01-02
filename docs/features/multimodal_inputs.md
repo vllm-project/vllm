@@ -396,6 +396,14 @@ vllm serve Qwen/Qwen3-VL-8B-Instruct \
     are rejected at startup. Enabling video pruning also disables encoder CUDA
     graphs, since the retained token count becomes data-dependent.
 
+    The Rust frontend supports EVS for the Nano Nemotron VL video processors.
+    For other video processors or for VidCom2, use the Python frontend. VidCom2
+    has a different minimum token budget, so EVS prompt reservations cannot be
+    reused for it. With `vllm-rs serve`, pass pruning options before `--`.
+    If the managed engine also loads a `--config` file, startup fails when its
+    resolved pruning settings differ from the Rust frontend's. With a separate
+    `vllm-rs render` process, match the inference engine's options.
+
 On Qwen3-VL, chunked prefill can split a pruned video within a frame.
 The retained tokens use the same M-RoPE positions as in a single prefill step.
 

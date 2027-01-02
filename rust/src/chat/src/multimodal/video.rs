@@ -124,8 +124,23 @@ impl MultimodalModelInfo {
                 clip_replacements.len()
             );
         }
+        let mut replacement = clip_replacements.pop().unwrap();
+        if let Some(pruning) = self.video_pruning {
+            (pruning.replace)(
+                &mut replacement,
+                support.placeholder.embed_token_id,
+                pruning.rate,
+            );
+        } else if let Some([span]) = replacement.feature_ranges.as_deref()
+            && span.offset == 0
+            && span.length == replacement.tokens.len()
+        {
+            // Some processors mark the whole clip as features even though the
+            // unpruned engine embeds only the model's video token IDs.
+            replacement.feature_ranges = None;
+        }
         let item = build_video_item(support, preprocessed, mm_hash, model_dtype)?;
-        Ok((clip_replacements.pop().unwrap(), item))
+        Ok((replacement, item))
     }
 
     /// Preprocess one decoded video clip with the model's resolved vision
@@ -520,9 +535,9 @@ mod tests {
     }
 
     /// Nemotron's reference layout needs the decoder's source frame indices,
-    /// and the engine embeds the whole replacement.
+    /// and the unpruned engine embeds only image tokens.
     #[tokio::test]
-    async fn nemotron_video_carries_frame_indices_and_embeds_the_whole_replacement() {
+    async fn unpruned_nemotron_video_keeps_frame_indices_and_embeds_only_image_tokens() {
         use llm_multimodal::types::{DecodedRgbFrame, DecodedRgbVideo};
         use llm_multimodal::{Modality, VideoSamplingInfo, VideoSource};
 

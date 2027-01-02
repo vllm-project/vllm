@@ -139,11 +139,10 @@ pub(super) fn expand_prompt_token_ids(
 /// range starts at `offset`.
 ///
 /// The range covers the replacement's structural prefix (tokens the template
-/// already emitted before the marker) followed by its tokens. Only a
-/// replacement token equal to `embed_token_id` receives an embedding, so the
-/// prefix and structural tokens such as Llama 4's tile separators are masked
-/// out. Shared by prompt expansion and by the check of a caller-expanded
-/// prompt, so both derive the same range from one replacement.
+/// already emitted before the marker) followed by its tokens. Explicit feature
+/// ranges select the embeddings when present. Otherwise, match the embed token
+/// ID. Both prompt expansion and validation of caller-expanded prompts exclude
+/// the structural prefix from the mask.
 pub(super) fn replacement_range(
     offset: usize,
     replacement: &PromptReplacement,
@@ -156,10 +155,25 @@ pub(super) fn replacement_range(
         );
     }
     let structural_prefix = replacement.structural_prefix;
-    let length = structural_prefix + replacement.tokens.len();
+    let replacement_len = replacement.tokens.len();
+    let length = structural_prefix + replacement_len;
     let mut mask = Vec::with_capacity(length);
-    mask.extend(std::iter::repeat_n(false, structural_prefix));
-    mask.extend(replacement.tokens.iter().map(|&token| token as u32 == embed_token_id));
+    if let Some(features) = &replacement.feature_ranges {
+        mask.resize(length, false);
+        for feature in features {
+            let end = feature.offset.saturating_add(feature.length);
+            let Some(span) = mask[structural_prefix..].get_mut(feature.offset..end) else {
+                bail_multimodal!(
+                    "feature range {}..{end} exceeds replacement length {replacement_len}",
+                    feature.offset
+                );
+            };
+            span.fill(true);
+        }
+    } else {
+        mask.resize(structural_prefix, false);
+        mask.extend(replacement.tokens.iter().map(|&id| id as u32 == embed_token_id));
+    }
     let is_embed = WireTensor::from_bool(vec![length], mask).map_err(Error::Multimodal)?;
     Ok(PlaceholderRange {
         offset,
@@ -534,6 +548,37 @@ mod tests {
         assert_eq!(range.offset, 1);
         assert_eq!(range.length, 4);
         assert_bool_mask(range, &[false, true, true, true]);
+    }
+
+    #[test]
+    fn explicit_feature_ranges_override_token_ids_after_the_structural_prefix() {
+        let replacement = PromptReplacement {
+            structural_prefix: 1,
+            ..PromptReplacement::sequence(
+                Modality::Video,
+                "<|video_pad|>",
+                vec![7, QWEN3_VIDEO_PAD_ID as TokenId, 8, 9],
+            )
+            .with_feature_ranges(vec![
+                llm_multimodal::PlaceholderRange {
+                    offset: 0,
+                    length: 1,
+                },
+                llm_multimodal::PlaceholderRange {
+                    offset: 2,
+                    length: 2,
+                },
+            ])
+        };
+        let prepared = [qwen3_video_prepared(vec![replacement])];
+        let mut tokens = vec![1, QWEN3_VIDEO_PAD_ID];
+
+        let ranges = expand_prompt_token_ids(&mut tokens, &prepared).unwrap();
+
+        assert_bool_mask(
+            &ranges[&Modality::Video][0],
+            &[false, true, false, true, true],
+        );
     }
 
     /// Every frame block has its own markers, so the pair the chat template

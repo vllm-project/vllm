@@ -121,6 +121,7 @@ pub struct LoadModelBackendsOptions {
     pub mm_processor_kwargs: HashMap<String, Value>,
     /// Which media sources a request may name besides inline data.
     pub media_access: MediaAccess,
+    pub video_pruning: crate::multimodal::VideoPruningConfig,
 }
 
 /// Shared backends loaded from a model id.

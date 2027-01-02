@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 
 use clap::Args as _;
 use serde::de::DeserializeOwned;
-use serde_json::{Map, Value};
+use serde_json::{Map, Number, Value, value::RawValue};
 use serde_path_to_error::Segment;
 
 use super::SharedRuntimeArgs;
@@ -39,20 +39,41 @@ pub(crate) fn parse_runtime_args_json(value: &str) -> Result<SharedRuntimeArgs, 
     // --args-json is parsed with serde, so clap's env support does not run for
     // the Python-supervised frontend path; Python passes the settings it
     // resolves from the environment instead.
-    let value: Value = serde_json::from_str(value)
+    let mut parsed: Value = serde_json::from_str(value)
         .map_err(|error| ArgsJsonError::Malformed(format!("invalid JSON: {error}")))?;
-    let Some(object) = value.as_object() else {
+    if let Some(rate) = parsed.get_mut("video_pruning_rate").filter(|rate| rate.is_number()) {
+        // Keep Python's rate bits without changing number parsing for the
+        // rest of the server. A rounded rate can change a prompt reservation.
+        #[derive(serde::Deserialize)]
+        struct RawPruningRate<'a> {
+            #[serde(borrow)]
+            video_pruning_rate: &'a RawValue,
+        }
+        let raw: RawPruningRate<'_> = serde_json::from_str(value)
+            .map_err(|error| ArgsJsonError::Rejected(format!("--video-pruning-rate: {error}")))?;
+        let exact = raw
+            .video_pruning_rate
+            .get()
+            .parse::<f64>()
+            .ok()
+            .and_then(Number::from_f64)
+            .ok_or_else(|| {
+                ArgsJsonError::Rejected("--video-pruning-rate: expected a finite number".into())
+            })?;
+        *rate = Value::Number(exact);
+    }
+    let Some(object) = parsed.as_object() else {
         return Err(ArgsJsonError::Malformed(format!(
-            "expected a JSON object, got `{value}`"
+            "expected a JSON object, got `{parsed}`"
         )));
     };
     // Each group reads its own arguments from the one object. Flattening them
     // into a single struct would lose the paths of their errors.
     let args = SharedRuntimeArgs {
-        server: read_group(&value, object)?,
-        engine_core: read_group(&value, object)?,
-        mm_processor_cache: read_group(&value, object)?,
-        unsupported: read_group(&value, object)?,
+        server: read_group(&parsed, object)?,
+        engine_core: read_group(&parsed, object)?,
+        mm_processor_cache: read_group(&parsed, object)?,
+        unsupported: read_group(&parsed, object)?,
     };
     warn_noops::<SharedRuntimeArgs>(object);
     Ok(args)

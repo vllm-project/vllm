@@ -41,6 +41,7 @@ impl Cli {
         );
         let cli = <Self as Parser>::try_parse_from(&args)?;
         if let Command::Frontend(command) = &cli.command {
+            command.validate_video_pruning_args()?;
             command.debug_cli(&original_args, &args);
         }
         Ok(cli)

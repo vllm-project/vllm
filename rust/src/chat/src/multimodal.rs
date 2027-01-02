@@ -59,6 +59,10 @@ mod tensor;
 mod timing;
 mod tracker;
 mod video;
+mod video_pruning;
+
+use video_pruning::ResolvedVideoPruning;
+pub use video_pruning::{VideoPruningConfig, VideoPruningMethod, VideoPruningRate};
 
 use self::expand::{expand_prompt_token_ids, replacement_range};
 pub use self::input::{MultimodalInput, RawMedia, RawMediaAtPlaceholder};
@@ -160,6 +164,7 @@ pub struct MultimodalModelInfo {
     /// Maximum number of input items allowed per prompt for each modality:
     /// the `--limit-mm-per-prompt` count, else the model's default, else 999.
     item_limits: HashMap<MmModality, usize>,
+    video_pruning: Option<ResolvedVideoPruning>,
 }
 
 /// Per-modality item-count limits configured by `--limit-mm-per-prompt`.
@@ -381,7 +386,7 @@ struct ResolvedPlaceholder {
     /// `marker_token_ids` with the template's tokens around them that the
     /// replacement takes the place of too, where the prompt has them.
     wrapped_marker_token_ids: Option<Vec<u32>>,
-    /// The model-declared embed token ID marked in `is_embed` masks.
+    /// Embed token ID used when the replacement declares no feature ranges.
     embed_token_id: u32,
 }
 
@@ -822,6 +827,7 @@ impl MultimodalModelInfo {
             unserved_modalities,
             media_connector,
             item_limits,
+            video_pruning: None,
         }))
     }
 
