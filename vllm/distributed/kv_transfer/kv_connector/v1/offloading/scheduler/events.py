@@ -25,7 +25,7 @@ no captured store keeps the placeholder payload.
 """
 
 from collections import OrderedDict
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -43,8 +43,9 @@ from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
+    ExternalBlockHash,
     generate_lookahead_block_hash_extra_keys,
-    maybe_convert_block_hash,
+    get_block_hash_converter,
     resolve_block_hashes,
     to_event_extra_keys,
 )
@@ -586,14 +587,17 @@ class OffloadingEventsTracker:
             the underlying `OffloadingEvent` stream.
 
         """
+        convert_block_hash: Callable[[BlockHash], ExternalBlockHash] | None = None
         removed_keys: set[OffloadKey] = set()
         for event in events:
+            if convert_block_hash is None:
+                convert_block_hash = get_block_hash_converter()
             if event.removed:
                 if self.self_describing_enabled:
                     removed_keys.update(event.keys)
-                yield from self._take_removed_event(event)
+                yield from self._take_removed_event(event, convert_block_hash)
             else:
-                yield from self._take_stored_event(event)
+                yield from self._take_stored_event(event, convert_block_hash)
 
         # A primary removal can precede a queued secondary store in this batch.
         # Keep its payload until all stores have registered their residencies.
@@ -718,6 +722,7 @@ class OffloadingEventsTracker:
         medium: Medium,
         locality: str | None,
         ownership: str | None,
+        convert_block_hash: Callable[[BlockHash], ExternalBlockHash],
     ) -> BlockStored:
         group_idx = get_offload_group_idx(key)
         # Static classification is part of the self-describing contract only;
@@ -728,9 +733,7 @@ class OffloadingEventsTracker:
             else _EMPTY_GROUP_SPEC
         )
         return BlockStored(
-            block_hashes=[
-                maybe_convert_block_hash(BlockHash(get_offload_block_hash(key)))
-            ],
+            block_hashes=[convert_block_hash(BlockHash(get_offload_block_hash(key)))],
             parent_block_hash=None,
             token_ids=[],
             lora_id=None,
@@ -744,7 +747,11 @@ class OffloadingEventsTracker:
             ownership=ownership,
         )
 
-    def _take_stored_event(self, event: OffloadingEvent) -> Iterable[KVCacheEvent]:
+    def _take_stored_event(
+        self,
+        event: OffloadingEvent,
+        convert_block_hash: Callable[[BlockHash], ExternalBlockHash],
+    ) -> Iterable[KVCacheEvent]:
         # Complete chunks use the originating request. Retained metadata still
         # covers partial tails until their request-context path moves in C.
         locality = event.locality.value if event.locality is not None else None
@@ -787,7 +794,7 @@ class OffloadingEventsTracker:
             if meta is not None and event.removal_expected:
                 meta.active_residencies |= residency_bit
             if run and (meta is None or not _continues_run(run[-1], meta)):
-                yield self._described_stored(run, event, locality)
+                yield self._described_stored(run, event, locality, convert_block_hash)
                 run = []
             if meta is None:
                 if self.self_describing_enabled:
@@ -800,19 +807,20 @@ class OffloadingEventsTracker:
                         "observed as a primary-tier hit before translation."
                     )
                 yield self._placeholder_stored(
-                    key, event.medium, locality, event.ownership
+                    key, event.medium, locality, event.ownership, convert_block_hash
                 )
                 continue
 
             run.append(meta)
         if run:
-            yield self._described_stored(run, event, locality)
+            yield self._described_stored(run, event, locality, convert_block_hash)
 
     def _described_stored(
         self,
         run: list[_OffloadEventMetadata],
         event: OffloadingEvent,
         locality: str | None,
+        convert_block_hash: Callable[[BlockHash], ExternalBlockHash],
     ) -> BlockStored:
         """One event for chunks that follow each other (see `_continues_run`)."""
         first = run[0]
@@ -825,10 +833,10 @@ class OffloadingEventsTracker:
             ]
         return BlockStored(
             block_hashes=[
-                maybe_convert_block_hash(h) for meta in run for h in meta.block_hashes
+                convert_block_hash(h) for meta in run for h in meta.block_hashes
             ],
             parent_block_hash=(
-                maybe_convert_block_hash(first.parent_block_hash)
+                convert_block_hash(first.parent_block_hash)
                 if first.parent_block_hash is not None
                 else None
             ),
@@ -848,7 +856,11 @@ class OffloadingEventsTracker:
             ownership=event.ownership,
         )
 
-    def _take_removed_event(self, event: OffloadingEvent) -> Iterable[KVCacheEvent]:
+    def _take_removed_event(
+        self,
+        event: OffloadingEvent,
+        convert_block_hash: Callable[[BlockHash], ExternalBlockHash],
+    ) -> Iterable[KVCacheEvent]:
         # Keep group_idx unambiguous if a manager batch spans groups.
         locality = event.locality.value if event.locality is not None else None
         by_group: dict[int, list] = {}
@@ -862,7 +874,7 @@ class OffloadingEventsTracker:
             if meta is not None:
                 group_idx = meta.group_idx
                 by_group.setdefault(group_idx, []).extend(
-                    maybe_convert_block_hash(h) for h in meta.block_hashes
+                    convert_block_hash(h) for h in meta.block_hashes
                 )
             else:
                 if self.self_describing_enabled:
@@ -875,7 +887,7 @@ class OffloadingEventsTracker:
                     )
                 group_idx = get_offload_group_idx(key)
                 by_group.setdefault(group_idx, []).append(
-                    maybe_convert_block_hash(BlockHash(get_offload_block_hash(key)))
+                    convert_block_hash(BlockHash(get_offload_block_hash(key)))
                 )
 
         for group_idx, hashes in by_group.items():

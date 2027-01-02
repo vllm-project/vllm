@@ -26,9 +26,9 @@ from vllm.v1.core.kv_cache_utils import (
     generate_block_hash_extra_keys,
     generate_lookahead_block_hash_extra_keys,
     get_block_hash,
+    get_block_hash_converter,
     get_group_id,
     make_block_hash_with_group_id,
-    maybe_convert_block_hash,
     resolve_block_hashes,
     to_event_extra_keys,
 )
@@ -134,9 +134,8 @@ def build_block_stored_event(
     block_hashes = resolve_block_hashes(
         request.block_hashes, hash_block_size, block_size
     )
-    parent = (
-        maybe_convert_block_hash(block_hashes[start_block - 1]) if start_block else None
-    )
+    convert_block_hash = get_block_hash_converter()
+    parent = convert_block_hash(block_hashes[start_block - 1]) if start_block else None
     start = start_block * block_size
     end = end_block * block_size
     if stored_indices is None:
@@ -150,7 +149,7 @@ def build_block_stored_event(
         [] if num_hash_lookahead_tokens else None
     )
     for i in stored_indices:
-        hashes.append(maybe_convert_block_hash(block_hashes[i]))
+        hashes.append(convert_block_hash(block_hashes[i]))
         block_start = i * block_size
         block_end = block_start + block_size
         extra_keys, curr_mm_idx = _generate_event_extra_keys(
@@ -544,12 +543,13 @@ class BlockPool:
         self,
         block_hashes: list[BlockHashWithGroupId],
     ) -> None:
-        if not self.enable_kv_cache_events:
+        if not self.enable_kv_cache_events or not block_hashes:
             return
+        convert_block_hash = get_block_hash_converter()
         for block_hash in block_hashes:
             self.kv_event_queue.append(
                 BlockRemoved(
-                    block_hashes=[maybe_convert_block_hash(get_block_hash(block_hash))],
+                    block_hashes=[convert_block_hash(get_block_hash(block_hash))],
                     medium=self.medium,
                     group_idx=get_group_id(block_hash),
                 )
