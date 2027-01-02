@@ -542,8 +542,11 @@ def _make_moe_config(
         # Hidden size is not 32-aligned.
         (112, 128, MoEActivation.SILU, False),
         (128, 176, MoEActivation.SILU, True),
-        # SwiGLUOAI's interleaved gate/up layout cannot be padded.
-        (128, 176, MoEActivation.SWIGLUOAI, False),
+        (128, 176, MoEActivation.SWIGLUOAI, True),
+        # gpt-oss intermediate size 2880 at tp=4, tp=8 and tp=2.
+        (2880, 720, MoEActivation.SWIGLUOAI, True),
+        (2880, 360, MoEActivation.SWIGLUOAI, True),
+        (2880, 1440, MoEActivation.SWIGLUOAI, True),
         (128, 176, MoEActivation.RELU2_NO_MUL, True),
     ],
 )
@@ -573,6 +576,7 @@ def test_cpu_vec_fused_moe_shape_support(
 
 @pytest.mark.parametrize("expert_num", EXPERT_NUM)
 @pytest.mark.parametrize("hidden_size", HIDDEN_DIM)
+@pytest.mark.parametrize("intermediate_size", [UNALIGNED_INTERMEDIATE_DIM, 360, 720])
 @pytest.mark.parametrize("use_bias", USE_BIAS)
 @pytest.mark.parametrize("dtype", DTYPE)
 @pytest.mark.parametrize("isa", ISA)
@@ -580,6 +584,7 @@ def test_cpu_vec_fused_moe_shape_support(
     "act",
     [
         MoEActivation.SILU,
+        MoEActivation.SWIGLUOAI,
         MoEActivation.GELU,
         MoEActivation.GELU_TANH,
         MoEActivation.RELU2_NO_MUL,
@@ -589,6 +594,7 @@ def test_cpu_fused_moe_unaligned_intermediate_size(
     default_vllm_config,
     expert_num: int,
     hidden_size: int,
+    intermediate_size: int,
     use_bias: bool,
     dtype: torch.dtype,
     isa: str,
@@ -598,7 +604,6 @@ def test_cpu_fused_moe_unaligned_intermediate_size(
     weights before prepacking."""
     set_random_seed(0)
     batch_size = 64
-    intermediate_size = UNALIGNED_INTERMEDIATE_DIM
     topk_num = max(expert_num // 2, 1)
     up_dim = 2 * intermediate_size if act.is_gated else intermediate_size
 
