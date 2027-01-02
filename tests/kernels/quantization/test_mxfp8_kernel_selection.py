@@ -27,6 +27,9 @@ from vllm.model_executor.kernels.linear import (
     TorchMxFp8LinearKernel,
     init_mxfp8_linear_kernel,
 )
+from vllm.model_executor.kernels.linear.mxfp8.deep_gemm import (
+    DeepGemmMxfp8BmmLinearKernel,
+)
 from vllm.model_executor.kernels.linear.mxfp8.xpu import XPUMxFp8LinearKernel
 from vllm.model_executor.layers.quantization.quark.schemes.quark_ocp_mx import (
     QuarkOCP_MX,
@@ -160,7 +163,19 @@ def test_init_mxfp8_linear_kernel(capability, weight_shape, expected_kernel_cls)
 
 
 def test_init_mxfp8_bmm_linear_kernel_xpu():
-    with patch("vllm.model_executor.kernels.linear.current_platform") as platform:
+    with (
+        patch("vllm.model_executor.kernels.linear.current_platform") as platform,
+        patch.object(
+            XPUMxFp8LinearKernel,
+            "is_supported",
+            return_value=(True, None),
+        ),
+        patch.object(
+            XPUMxFp8LinearKernel,
+            "can_implement",
+            return_value=(True, None),
+        ),
+    ):
         platform._enum = PlatformEnum.XPU
         platform.is_xpu.return_value = True
         platform.is_cuda.return_value = False
@@ -170,6 +185,31 @@ def test_init_mxfp8_bmm_linear_kernel_xpu():
         )
 
     assert isinstance(kernel, XPUMxFp8LinearKernel)
+
+
+def test_init_mxfp8_bmm_linear_kernel_cuda_unchanged():
+    with (
+        patch("vllm.model_executor.kernels.linear.current_platform") as platform,
+        patch.object(
+            DeepGemmMxfp8BmmLinearKernel,
+            "is_supported",
+            return_value=(True, None),
+        ),
+        patch.object(
+            DeepGemmMxfp8BmmLinearKernel,
+            "can_implement",
+            return_value=(True, None),
+        ),
+    ):
+        platform._enum = PlatformEnum.CUDA
+        platform.is_xpu.return_value = False
+        platform.is_cuda.return_value = True
+        kernel = init_mxfp8_linear_kernel(
+            weight_shape=_SUPPORTED_SHAPE,
+            bmm_batch_size=8,
+        )
+
+    assert isinstance(kernel, DeepGemmMxfp8BmmLinearKernel)
 
 
 @pytest.mark.parametrize(
