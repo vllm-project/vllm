@@ -301,8 +301,71 @@ def fused_mtp_decode_impl() -> Callable[..., torch.Tensor]:
 
 
 def xpu_gdn_kernel_available() -> bool:
-    """Whether vllm-xpu-kernels was built with the fused SYCL GDN op."""
+    """Whether an XPU fused GDN backend (vllm-xpu-kernels or DeepKLOX) is available."""
+    from vllm._xpu_ops import _DEEPKLOX_AVAILABLE
+
+    if _DEEPKLOX_AVAILABLE:
+        return True
+    is_xe3p_arch = getattr(torch.ops._xpu_C, "is_xe3p_arch", None)
+    if is_xe3p_arch is not None and is_xe3p_arch():
+        return False
     return hasattr(torch.ops._xpu_C, "gdn_attention")
+
+
+def _deepklox_gdn_unsupported_reasons(
+    vllm_config: VllmConfig, head_k_dim: int | None, head_v_dim: int | None
+) -> list[str]:
+    """Every reason DeepKLOX GDN kernels cannot serve this model, or []."""
+    reasons: list[str] = []
+    text_config = vllm_config.model_config.hf_text_config
+    if getattr(text_config, "model_type", None) == "qwen3_next":
+        reasons.append("interleaved GQA layout is not supported by DeepKLOX GDN")
+    dtype = vllm_config.model_config.dtype
+    if dtype != torch.bfloat16:
+        reasons.append(f"model dtype is {dtype}; DeepKLOX GDN requires bfloat16")
+    if (
+        head_k_dim is None
+        or head_v_dim is None
+        or head_k_dim % 64 != 0
+        or head_v_dim % 64 != 0
+    ):
+        reasons.append(
+            f"linear head dims are K={head_k_dim} V={head_v_dim}; "
+            "DeepKLOX GDN requires multiples of 64"
+        )
+    cache_config = vllm_config.cache_config
+    conv_dtype, ssm_dtype = MambaStateDtypeCalculator.gated_delta_net_state_dtype(
+        dtype,
+        cache_config.mamba_cache_dtype,
+        cache_config.mamba_ssm_cache_dtype,
+        cache_config.use_replayssm,
+    )[:2]
+    if conv_dtype != torch.bfloat16:
+        reasons.append(
+            f"conv state dtype is {conv_dtype}; DeepKLOX GDN requires bfloat16"
+        )
+    if ssm_dtype not in (torch.bfloat16, torch.float32):
+        reasons.append(
+            f"SSM state dtype is {ssm_dtype}; DeepKLOX GDN requires bf16/fp32"
+        )
+    elif ssm_dtype == torch.bfloat16 and head_k_dim is not None and head_k_dim > 128:
+        reasons.append(
+            f"bf16 SSM state with head_k_dim={head_k_dim} (> 128) is not supported"
+        )
+    if vllm_config.speculative_config is not None:
+        if cache_config.use_replayssm:
+            reasons.append("DeepKLOX GDN spec decode does not support ReplaySSM")
+        width = vllm_config.num_spec_tokens_for_verification + 1
+        if head_k_dim != 128 or head_v_dim not in (64, 128, 256):
+            reasons.append(
+                f"spec decode requires K=128 and V in (64, 128, 256), "
+                f"got K={head_k_dim} V={head_v_dim}"
+            )
+        if not 1 <= width <= 8:
+            reasons.append(
+                f"spec decode width {width} is outside DeepKLOX supported range [1, 8]"
+            )
+    return reasons
 
 
 def _aiter_flydsl_unsupported_reasons(
@@ -390,12 +453,33 @@ def _resolve_gdn_prefill_backend(
     if backend == "sycl" and not current_platform.is_xpu():
         raise ValueError("GDN prefill backend 'sycl' is only supported on XPU.")
 
+    head_k_dim = getattr(
+        vllm_config.model_config.hf_text_config, "linear_key_head_dim", None
+    )
+    head_v_dim = getattr(
+        vllm_config.model_config.hf_text_config, "linear_value_head_dim", None
+    )
+
     if current_platform.is_xpu():
         if getattr(
             vllm_config.model_config.hf_text_config, "linear_allow_neg_eigval", False
         ):
             if backend == "sycl":
                 raise ValueError("The SYCL GDN kernel does not support scaled beta.")
+            return backend, "triton"
+        from vllm._xpu_ops import _DEEPKLOX_AVAILABLE
+
+        if _DEEPKLOX_AVAILABLE:
+            reasons = _deepklox_gdn_unsupported_reasons(
+                vllm_config, head_k_dim, head_v_dim
+            )
+            if not reasons and backend in ("auto", "sycl"):
+                return backend, "sycl"
+            if reasons and backend == "sycl":
+                raise ValueError(
+                    "GDN prefill backend 'sycl' with DeepKLOX is not supported "
+                    f"for this model: {'; '.join(reasons)}"
+                )
             return backend, "triton"
         if backend in ("auto", "sycl") and xpu_gdn_kernel_available():
             return backend, "sycl"
@@ -406,13 +490,6 @@ def _resolve_gdn_prefill_backend(
                 "vllm-xpu-kernels with VLLM_GDN_ENABLED."
             )
         return backend, "triton"
-
-    head_k_dim = getattr(
-        vllm_config.model_config.hf_text_config, "linear_key_head_dim", None
-    )
-    head_v_dim = getattr(
-        vllm_config.model_config.hf_text_config, "linear_value_head_dim", None
-    )
 
     if current_platform.is_rocm():
         if backend == "aiter_flydsl":
@@ -1131,20 +1208,27 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 # The native kernel saves states on its chunk boundaries.
                 self._checkpoint_alignment = FLA_CHUNK_SIZE
             elif self.gdn_prefill_backend == "sycl":
-                from vllm._xpu_ops import SYCL_GDN_CHECKPOINT_ALIGNMENT
+                from vllm._xpu_ops import (
+                    _DEEPKLOX_GDN_CHECKPOINT_ALIGNMENT,
+                    SYCL_GDN_CHECKPOINT_ALIGNMENT,
+                )
 
                 self._checkpoint_alignment = SYCL_GDN_CHECKPOINT_ALIGNMENT
-        if (
-            self._checkpoint_alignment is not None
-            and self.gdn_prefill_backend != "sycl"
-            and not current_platform.is_cpu()
-        ):
-            self._max_num_batched_tokens = (
-                vllm_config.scheduler_config.max_num_batched_tokens
-            )
-            self._checkpoint_exporter = MambaPrefillCheckpointExporter(
-                state_len=self.conv_kernel_size - 1
-            )
+                if _DEEPKLOX_GDN_CHECKPOINT_ALIGNMENT is not None:
+                    self.requires_grid_checkpoint_alignment = True
+        if self._checkpoint_alignment is not None and not current_platform.is_cpu():
+            needs_exporter = self.gdn_prefill_backend != "sycl"
+            if not needs_exporter:
+                from vllm._xpu_ops import _DEEPKLOX_AVAILABLE
+
+                needs_exporter = _DEEPKLOX_AVAILABLE
+            if needs_exporter:
+                self._max_num_batched_tokens = (
+                    vllm_config.scheduler_config.max_num_batched_tokens
+                )
+                self._checkpoint_exporter = MambaPrefillCheckpointExporter(
+                    state_len=self.conv_kernel_size - 1
+                )
         # Decodes must take the same kernels with or without prefills alongside.
         self.enable_packed_recurrent_decode = (
             envs.VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE
@@ -1316,7 +1400,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.head_v_dim,
             self.head_k_dim,
         )
-        if self.gdn_prefill_backend != "flashinfer":
+        uses_grid_checkpoints = self.gdn_prefill_backend == "flashinfer"
+        if not uses_grid_checkpoints and self.gdn_prefill_backend == "sycl":
+            from vllm._xpu_ops import _DEEPKLOX_GDN_CHECKPOINT_ALIGNMENT
+
+            uses_grid_checkpoints = _DEEPKLOX_GDN_CHECKPOINT_ALIGNMENT is not None
+        if not uses_grid_checkpoints:
             # One state per sequence, in the cache dtype.
             return (
                 (self.vllm_config.scheduler_config.max_num_seqs, *state_shape),
