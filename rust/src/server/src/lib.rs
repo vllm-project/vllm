@@ -12,6 +12,7 @@ mod lora;
 mod middleware;
 mod mm_wire;
 mod model_names;
+mod otel;
 mod render;
 mod routes;
 mod runtime;
@@ -35,7 +36,8 @@ pub use config::{
     AccessLogConfig, ApiServerOptions, CoordinatorMode, CorsConfig, DEFAULT_KEEP_ALIVE_TIMEOUT,
     DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_COMPLETION_PROMPTS, DEFAULT_MAX_N_SEQUENCES,
     DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy, DefaultMmLoras, EngineCoreConfig,
-    HttpListenerMode, LoraModulePath, OutputLogConfig, OutputLogging, ServerConfig, TlsConfig,
+    HttpListenerMode, LoraModulePath, ObservabilityConfig, OutputLogConfig, OutputLogging,
+    ServerConfig, TlsConfig,
 };
 pub use fingerprint::FingerprintMode;
 use hyper::body::Incoming;
@@ -43,6 +45,7 @@ use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
+use opentelemetry_sdk::trace::SdkTracer;
 pub use render::{RenderConfig, serve_render};
 pub use routes::openai::utils::types::ReasoningEffort;
 use thiserror_ext::AsReport as _;
@@ -196,6 +199,7 @@ async fn build_state(
     llm: LlmSource,
     backends: LoadedModelBackends,
     mm_processor_cache: Option<Arc<MmProcessorCache>>,
+    tracer: Option<SdkTracer>,
 ) -> Result<Arc<AppState>> {
     // If no served names are specified, fall back to the backend model path so
     // that the API always has at least one valid model ID. Use the same primary
@@ -215,6 +219,7 @@ async fn build_state(
                 mm_processor_cache.as_ref(),
                 text_backend.is_moe(),
                 metrics_model_name.clone(),
+                tracer,
             )
             .await?;
             (
@@ -299,6 +304,7 @@ async fn connect_engine_core(
     mm_processor_cache: Option<&Arc<MmProcessorCache>>,
     model_is_moe: bool,
     metrics_model_name: String,
+    tracer: Option<SdkTracer>,
 ) -> Result<(EngineCoreLlm, ServerInfoSnapshot)> {
     let coordinator_mode = engine_core.effective_coordinator_mode(model_is_moe);
     info!(
@@ -350,7 +356,8 @@ async fn connect_engine_core(
         .with_request_id_randomization(!engine_core.disable_request_id_randomization)
         .with_stream_interval(engine_core.stream_interval)
         .with_admission_limits(engine_core.admission_limits)
-        .with_mm_handouts(mm_handouts);
+        .with_mm_handouts(mm_handouts)
+        .with_tracer(tracer);
     Ok((llm, server_info))
 }
 
@@ -454,15 +461,50 @@ async fn serve(
     shutdown: CancellationToken,
     extend_router: RouterExtension,
 ) -> Result<()> {
+    let tracer_provider = otel::init_tracer_provider(&config.observability)?;
+    let tracer = tracer_provider.as_ref().map(otel::tracer);
+    let outcome = serve_with_tracer(
+        config,
+        llm,
+        registry,
+        mm_processor_cache,
+        shutdown,
+        extend_router,
+        tracer,
+    )
+    .await;
+    let (result, deadline) = match outcome {
+        Ok((result, deadline)) => (result, deadline),
+        Err(error) => (Err(error), Instant::now()),
+    };
+
+    // Flush on every exit path (clean or error); `shutdown_provider` bounds the
+    // budget by the shutdown deadline.
+    if let Some(provider) = tracer_provider {
+        otel::shutdown_provider(provider, deadline).await;
+    }
+
+    result
+}
+
+async fn serve_with_tracer(
+    config: ServerConfig,
+    llm: LlmSource,
+    registry: ModelRegistry,
+    mm_processor_cache: Option<Arc<MmProcessorCache>>,
+    shutdown: CancellationToken,
+    extend_router: RouterExtension,
+    tracer: Option<SdkTracer>,
+) -> Result<(Result<()>, Instant)> {
     // Also check shutdown during the (potentially long) model loading, startup
     // handshake and static LoRA loading.
     let (server_tls, state) = tokio::select! {
         result = async {
             let Prepared { tls, backends } = prepare(&config, &registry, &llm).await?;
-            let state = build_state(&config, llm, backends, mm_processor_cache).await?;
+            let state = build_state(&config, llm, backends, mm_processor_cache, tracer).await?;
             anyhow::Ok((tls, state))
         } => result?,
-        _ = shutdown.cancelled() => return Ok(()),
+        _ = shutdown.cancelled() => return Ok((Ok(()), Instant::now())),
     };
     let model = state.primary_model_name().to_owned();
     let mut app = extend_router(build_router(state.clone()));
@@ -642,15 +684,18 @@ async fn serve(
     };
 
     let (http_res, grpc_res, health_res) = tokio::join!(http_fut, grpc_fut, health_fut);
-    http_res.and(grpc_res)?;
+    let serve_result = http_res.and(grpc_res);
 
     let shutdown_deadline = shutdown_deadline
         .get()
         .copied()
         .unwrap_or_else(|| Instant::now() + config.shutdown_timeout);
     let shutdown_result = state.shutdown(shutdown_deadline).await;
-    health_res?;
-    shutdown_result
+
+    Ok((
+        serve_result.and(health_res).and(shutdown_result),
+        shutdown_deadline,
+    ))
 }
 
 /// Per-connection timeouts applied while serving HTTP/HTTPS.

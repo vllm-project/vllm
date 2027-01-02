@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
@@ -53,6 +54,7 @@ impl InferenceServiceImpl {
         mut proto_request: pb::GenerateRequest,
         response_opts: &ResponseOpts,
         data_parallel_rank: Option<u32>,
+        trace_headers: Option<BTreeMap<String, String>>,
         stream: bool,
         rpc: &'static str,
     ) -> Result<PreparedGrpcRequest, Status> {
@@ -88,6 +90,7 @@ impl InferenceServiceImpl {
                 convert::to_text_request(proto_request, stream, &self.state.base_model_names())?;
             text_request.arrival_time = Some(arrival_time);
             text_request.data_parallel_rank = data_parallel_rank;
+            text_request.trace_headers = trace_headers;
 
             if !lora_name.is_empty() {
                 if !self.state.llm().info().supports_lora {
@@ -153,6 +156,22 @@ impl InferenceServiceImpl {
     }
 }
 
+/// Extract the W3C trace context the client sends as gRPC metadata, like
+/// HTTP's `resolve_request_context`. Values that are not valid UTF-8 are
+/// skipped.
+fn trace_headers_from_metadata<T>(request: &Request<T>) -> Option<BTreeMap<String, String>> {
+    let trace_headers: BTreeMap<_, _> = ["traceparent", "tracestate"]
+        .into_iter()
+        .filter_map(|name| {
+            Some((
+                name.to_owned(),
+                request.metadata().get(name)?.to_str().ok()?.to_owned(),
+            ))
+        })
+        .collect();
+    (!trace_headers.is_empty()).then_some(trace_headers)
+}
+
 fn data_parallel_rank_from_metadata(
     request: &Request<pb::GenerateRequest>,
 ) -> Result<Option<u32>, Status> {
@@ -178,6 +197,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
         request: Request<pb::GenerateRequest>,
     ) -> Result<Response<pb::GenerateResponse>, Status> {
         let data_parallel_rank = data_parallel_rank_from_metadata(&request)?;
+        let trace_headers = trace_headers_from_metadata(&request);
         let proto_req = request.into_inner();
         let response_opts = ResponseOpts::from_proto(proto_req.response.as_ref());
         let PreparedGrpcRequest {
@@ -191,6 +211,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
                 proto_req,
                 &response_opts,
                 data_parallel_rank,
+                trace_headers,
                 false,
                 "Generate",
             )
@@ -259,6 +280,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
         request: Request<pb::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStreamStream>, Status> {
         let data_parallel_rank = data_parallel_rank_from_metadata(&request)?;
+        let trace_headers = trace_headers_from_metadata(&request);
         let proto_req = request.into_inner();
         let response_opts = ResponseOpts::from_proto(proto_req.response.as_ref());
         let PreparedGrpcRequest {
@@ -272,6 +294,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
                 proto_req,
                 &response_opts,
                 data_parallel_rank,
+                trace_headers,
                 true,
                 "GenerateStream",
             )

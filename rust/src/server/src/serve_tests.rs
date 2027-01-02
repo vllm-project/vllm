@@ -175,6 +175,7 @@ fn server_config(model_dir: &Path, socket: &Path) -> ServerConfig {
         shutdown_timeout: Duration::from_secs(5),
         keep_alive_on_engine_death: false,
         keep_alive_timeout: Duration::from_secs(5),
+        observability: Default::default(),
     }
 }
 
@@ -443,6 +444,7 @@ async fn mm_cache_lookups_are_labeled_with_the_engine_sharing_the_cache() {
         Some(&cache),
         false,
         model_name.to_string(),
+        None,
     )
     .await
     .expect("connect to the mock engine");

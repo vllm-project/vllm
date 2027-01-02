@@ -26,6 +26,7 @@ use crate::aux_output::AuxOutputRows;
 use crate::error::Result;
 use crate::inflight::RequestGuard;
 use crate::request_metrics::{RequestMetricsTracker, current_unix_timestamp_secs};
+use crate::request_trace::RequestTrace;
 use crate::weight_versions::{WeightVersionSpan, WeightVersions};
 
 /// Token usage metadata for one request.
@@ -428,6 +429,8 @@ pub struct GenerateOutputStream {
     remote_prefill_cached_tokens: Option<usize>,
     raw_stream: EngineCoreOutputStream,
     request_metrics: RequestMetricsTracker,
+    /// Taken when the request finishes and its `llm_request` span is exported.
+    trace: Option<RequestTrace>,
     /// Removes this request's external→internal tracking edge on drop. Held for
     /// its `Drop` side effect only; never read directly.
     _request_guard: RequestGuard,
@@ -441,6 +444,7 @@ impl GenerateOutputStream {
         remote_prefill_cached_tokens: Option<usize>,
         raw_stream: EngineCoreOutputStream,
         request_metrics: RequestMetricsTracker,
+        trace: Option<RequestTrace>,
         request_guard: RequestGuard,
     ) -> Self {
         Self {
@@ -452,7 +456,15 @@ impl GenerateOutputStream {
             })),
             raw_stream,
             request_metrics,
+            trace,
             _request_guard: request_guard,
+        }
+    }
+
+    /// Export the request's `llm_request` span, at most once.
+    fn emit_trace(&mut self, finished_at: f64) {
+        if let Some(trace) = self.trace.take() {
+            trace.emit(&self.request_metrics, finished_at);
         }
     }
 
@@ -535,6 +547,10 @@ impl GenerateOutputStream {
             && !rejected
         {
             self.request_metrics.record_finished(received_at, finish_reason.clone());
+            // Python's `do_tracing` runs for every finish reason the engine
+            // reports, including engine-reported aborts; only a client abort
+            // (a dropped stream) stays untraced.
+            self.emit_trace(received_at);
         }
         Ok(GenerateOutput {
             spec_decode_chunks: SpecDecodeChunks::new(
@@ -594,13 +610,18 @@ impl Drop for GenerateOutputStream {
         // matching terminal request metrics here so frontend-driven aborts are still
         // visible as `finished_reason=...` instead of disappearing from observability
         // entirely.
+        let finished_at = current_unix_timestamp_secs();
         let finish_reason = match AbortCause::current() {
             AbortCause::DroppedStream => FinishReason::Abort,
-            AbortCause::StopStringMatched => FinishReason::Stop(None),
+            AbortCause::StopStringMatched => {
+                // Python finishes such a request in its output processor, which
+                // traces it; a client abort removes the request untraced.
+                self.emit_trace(finished_at);
+                FinishReason::Stop(None)
+            }
         };
 
-        self.request_metrics
-            .record_finished(current_unix_timestamp_secs(), finish_reason);
+        self.request_metrics.record_finished(finished_at, finish_reason);
     }
 }
 

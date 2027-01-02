@@ -7,7 +7,7 @@
 //! Original Python definition: `NextTokenStrategy` in
 //! `vllm/entrypoints/openai/decisions/strategies.py`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU32;
 
 use futures::future;
@@ -62,6 +62,8 @@ pub(super) struct ReadOptions {
     pub cache_salt: Option<String>,
     /// The engine every read runs on, from `X-data-parallel-rank`.
     pub data_parallel_rank: Option<u32>,
+    /// W3C trace context from the request, forwarded to every read.
+    pub trace_headers: Option<BTreeMap<String, String>>,
 }
 
 impl NextTokenReads {
@@ -276,6 +278,7 @@ fn chat_request(
         data_parallel_rank: options.data_parallel_rank,
         // Like Python, reads run outside any session.
         session_id: None,
+        trace_headers: options.trace_headers.clone(),
         lora_request: options.lora_request.clone(),
         return_prompt_text: false,
         attach_logprobs_to_blocks: false,

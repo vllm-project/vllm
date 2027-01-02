@@ -13,6 +13,8 @@ bytes.workspace = true
 easy-ext.workspace = true
 enum-as-inner.workspace = true
 futures.workspace = true
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -29,6 +31,7 @@ vllm-mm-cache.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 expect-test.workspace = true
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 rmp-serde.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
