@@ -565,3 +565,16 @@ def test_uva_pool_completion_prevents_late_read_overwrite():
     torch.accelerator.synchronize()
 
     torch.testing.assert_close(snapshot.cpu(), torch.full((8,), 1, dtype=torch.int32))
+
+
+@pytest.mark.skipif(not is_uva_available(), reason="UVA is not available.")
+def test_uva_pool_retired_buffers_are_released_explicitly():
+    """Retained graph storage is released after the graph lifetime ends."""
+    pool = buffer_utils.UvaBufferPool(1, torch.int32, max_concurrency=2)
+    pool.copy_to_uva(np.zeros(1, dtype=np.int32))
+    pool.copy_to_uva(np.zeros(2, dtype=np.int32))
+    assert len(pool._retired_buffers) == 1
+
+    buffer_utils.clear_uva_pool_retired_buffers()
+
+    assert pool._retired_buffers == []

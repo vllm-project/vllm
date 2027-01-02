@@ -292,6 +292,19 @@ def synchronize_uva_pool_completions() -> None:
         pool._retire_all()
 
 
+def clear_uva_pool_retired_buffers() -> None:
+    """Release storage retained for CUDA graphs that have been destroyed.
+
+    A growing pool keeps replaced buffers alive while a captured graph may
+    still contain their UVA address. Callers must invoke this only after all
+    graphs that could reference the old storage have been released.
+    """
+    with _POOLS_LOCK:
+        pools = list(_ALL_POOLS)
+    for pool in pools:
+        pool._retired_buffers.clear()
+
+
 class StagedWriteTensor:
     def __init__(
         self,

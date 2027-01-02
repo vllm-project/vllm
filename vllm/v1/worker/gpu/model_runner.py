@@ -126,6 +126,7 @@ from vllm.v1.worker.gpu.attn_utils import (
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.buffer_utils import (
+    clear_uva_pool_retired_buffers,
     record_uva_pool_step_completion,
     set_default_max_concurrency,
     synchronize_uva_pool_completions,
@@ -1261,6 +1262,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.model_state.encoder_runner.clear()
         # Live outputs can keep the old pool allocated but unusable for capture.
         current_platform.reset_global_graph_pool()
+        clear_uva_pool_retired_buffers()
 
     def needs_cudagraph_capture(self) -> bool:
         """Whether capture_model() has any CUDA graphs left to capture."""
