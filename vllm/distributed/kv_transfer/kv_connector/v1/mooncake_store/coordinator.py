@@ -1,75 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""External-store cache-hit coordinator for MooncakeStoreConnector."""
+"""Which blocks MooncakeStoreConnector saves."""
 
-from collections.abc import Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import replay_boundaries
-from vllm.v1.core.kv_cache_utils import (
-    BlockHash,
-    KVCacheBlock,
-    is_mamba_group,
-    resolve_dcp_kv_block_size,
-)
-from vllm.v1.core.single_type_kv_cache_manager import (
-    FullAttentionManager,
-    SlidingWindowManager,
-)
-from vllm.v1.kv_cache_interface import (
-    KVCacheConfig,
-    KVCacheGroup,
-    ManagerConfig,
-    prefix_lookup_groups,
-)
+from vllm.v1.core.kv_cache_utils import is_mamba_group, resolve_dcp_kv_block_size
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 
-class ExternalCachedBlockPool:
-    """Duck-typed BlockPool backed by a `(group_id, hash)` exists set."""
-
-    def __init__(
-        self,
-        hash_block_size: int,
-        exists: set[tuple[int, bytes]] | None = None,
-    ) -> None:
-        # ``exists=None`` is used on the recv side where hit_length is already
-        # determined and we just want each spec's manager to apply its own mask.
-        self._exists = exists
-        self.hash_block_size = hash_block_size
-        self.null_block = KVCacheBlock(block_id=0)
-        # Dummy ID 1 for present block for duck-typing.
-        self._present_block = KVCacheBlock(block_id=1)
-
-    def get_cached_block(
-        self,
-        block_hash: BlockHash,
-        group_ids: list[int],
-    ) -> list[KVCacheBlock] | None:
-        # Mirrors BlockPool.get_cached_block: hit only when every group_id
-        # (groups sharing a spec) has the hash cached.
-        if self._exists is None:
-            return [self._present_block] * len(group_ids)
-        h = bytes(block_hash)
-        if all((g, h) in self._exists for g in group_ids):
-            return [self._present_block] * len(group_ids)
-        return None
-
-    def contains(self, group_id: int, block_hash: BlockHash) -> bool:
-        """Return whether a group has a loadable key for this hash."""
-        return (
-            self._exists is not None and (group_id, bytes(block_hash)) in self._exists
-        )
-
-
 class MooncakeStoreCoordinator:
-    """Mirror of `HybridKVCacheCoordinator.find_longest_cache_hit` over an
-    `ExternalCachedBlockPool`."""
+    """The store's block sizes and the blocks a save writes."""
 
     def __init__(
         self,
@@ -108,7 +54,6 @@ class MooncakeStoreCoordinator:
         self.enable_partial_hash_hits = enable_partial_hash_hits
         # Mirror vLLM core's KVCacheCoordinator.retention_interval.
         self.retention_interval = retention_interval
-        self._verify_and_split_kv_cache_groups()
 
     @classmethod
     def from_kv_cache_config(
@@ -144,61 +89,6 @@ class MooncakeStoreCoordinator:
             ),
         )
 
-    def align_lookup_length(self, length: int) -> int:
-        alignment = (
-            self.hash_block_size
-            if self.enable_partial_hash_hits
-            else self.lcm_block_size
-        )
-        return length // alignment * alignment
-
-    def _verify_and_split_kv_cache_groups(self) -> None:
-        """Group the prefix-cacheable groups into joint cache-hit lookups."""
-        attention_groups = [
-            g._replace(manager_config=_coverage_config(g.manager_config))
-            for g in prefix_lookup_groups(self.kv_cache_groups)
-        ]
-        # Full attention first (matches upstream convergence ordering).
-        attention_groups.sort(
-            key=lambda g: not issubclass(g.manager_cls, FullAttentionManager)
-        )
-        self.attention_groups = attention_groups
-
-    def find_longest_cache_hit(
-        self,
-        block_hashes: Sequence[BlockHash],
-        max_length: int,
-        cached_block_pool: ExternalCachedBlockPool,
-    ) -> tuple[tuple[list[bool], ...], int]:
-        """Returns `(load_mask_per_group, hit_length)`. `mask[g][i]` is True iff
-        group `g` populates physical block `i` (e.g. SWA and Mamba tail-only);
-        recv-side callers skip False slots.
-        """
-        blocks_per_group, hit_length = self._find_hit_blocks(
-            block_hashes, max_length, cached_block_pool
-        )
-        masks = tuple(
-            [blk is not cached_block_pool.null_block for blk in blocks]
-            for blocks in blocks_per_group
-        )
-        return masks, hit_length
-
-    def load_mask(
-        self,
-        block_hashes: Sequence[BlockHash],
-        token_len: int,
-    ) -> tuple[list[bool], ...]:
-        """Per-group load masks: `mask[g][i]` is True iff group `g`'s
-        spec would populate physical block `i` at length `token_len`
-        (e.g. SWA / Mamba tail-only).
-        """
-        masks, _ = self.find_longest_cache_hit(
-            block_hashes,
-            token_len,
-            ExternalCachedBlockPool(self.hash_block_size),
-        )
-        return masks
-
     def store_mask(
         self,
         aligned_token_len: int,
@@ -217,40 +107,6 @@ class MooncakeStoreCoordinator:
         Mamba groups are all-False; checkpoint block IDs arrive through
         `SchedulerOutput.kv_connector_block_state.boundary_state_offloads`.
         """
-        return self._reachable_masks(
-            aligned_token_len,
-            start_token,
-            retention_interval=self.retention_interval,
-            num_prompt_tokens=num_prompt_tokens,
-            exclude_mamba=True,
-        )
-
-    def lookup_mask(
-        self,
-        aligned_token_len: int,
-    ) -> tuple[list[bool] | None, ...]:
-        """Per-group lookup masks.
-
-        `mask[g][i]` is True iff physical block `i` of group `g` should be
-        looked up as an aligned hit boundary. `None` is the all-True
-        sentinel.
-        """
-        return self._reachable_masks(
-            aligned_token_len,
-            0,
-            retention_interval=None,
-            num_prompt_tokens=None,
-        )
-
-    def _reachable_masks(
-        self,
-        aligned_token_len: int,
-        start_token: int,
-        *,
-        retention_interval: int | None,
-        num_prompt_tokens: int | None,
-        exclude_mamba: bool = False,
-    ) -> tuple[list[bool] | None, ...]:
         mask_alignment = (
             self.hash_block_size
             if self.enable_partial_hash_hits
@@ -272,7 +128,7 @@ class MooncakeStoreCoordinator:
         for g_idx, g in enumerate(self.kv_cache_groups):
             end_block = aligned_token_len // g.block_size
             start_block = min(end_block, max(0, cdiv(start_token, g.block_size)))
-            if exclude_mamba and g_idx in self.mamba_group_ids:
+            if g_idx in self.mamba_group_ids:
                 masks.append([False] * (end_block - start_block))
                 continue
             mask = g.manager_cls.reachable_block_mask(
@@ -280,8 +136,8 @@ class MooncakeStoreCoordinator:
                 end_block=end_block,
                 alignment_tokens=self.lcm_block_size,
                 block_size=g.block_size,
-                manager_config=_coverage_config(g.manager_config),
-                retention_interval=retention_interval,
+                manager_config=g.manager_config,
+                retention_interval=self.retention_interval,
                 reachable_boundaries=reachable_boundaries,
                 # Worker initialization has already resolved DCP in this block size.
                 dcp_world_size=1,
@@ -290,106 +146,3 @@ class MooncakeStoreCoordinator:
                 assert len(mask) == end_block - start_block
             masks.append(mask)
         return tuple(masks)
-
-    def _find_hit_blocks(
-        self,
-        block_hashes: Sequence[BlockHash],
-        max_length: int,
-        cached_block_pool: ExternalCachedBlockPool,
-    ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
-        """Converge registered managers' hits as in HybridKVCacheCoordinator."""
-        alignment_tokens = (
-            self.hash_block_size
-            if self.enable_partial_hash_hits
-            else self.lcm_block_size
-        )
-        if len(self.attention_groups) == 1:
-            manager_config, block_size, group_ids = self.attention_groups[0]
-            manager_cls = manager_config.manager_cls
-            hit_blocks, hit_length = manager_cls.find_longest_cache_hit(
-                block_hashes=block_hashes,  # type: ignore[arg-type]
-                max_length=max_length,
-                kv_cache_group_ids=group_ids,
-                block_pool=cast(BlockPool, cached_block_pool),
-                block_size=block_size,
-                manager_config=manager_config,
-                alignment_tokens=alignment_tokens,
-            )
-            num_groups = len(self.kv_cache_groups)
-            blocks_by_group: list[list[KVCacheBlock]] = [[] for _ in range(num_groups)]
-            for gid, blks in zip(group_ids, hit_blocks, strict=True):
-                blocks_by_group[gid] = blks
-            return tuple(blocks_by_group), hit_length
-
-        num_groups = len(self.kv_cache_groups)
-        hit_length = max_length
-        hit_blocks_by_group: list[list[KVCacheBlock] | None] = [None] * num_groups
-
-        is_simple_hybrid = len(self.attention_groups) == 2 and issubclass(
-            self.attention_groups[0].manager_cls, FullAttentionManager
-        )
-
-        while True:
-            curr_hit_length = hit_length
-
-            for manager_config, block_size, group_ids in self.attention_groups:
-                manager_cls = manager_config.manager_cls
-                first_group_id = group_ids[0]
-                cached = hit_blocks_by_group[first_group_id]
-                if issubclass(manager_cls, FullAttentionManager) and cached is not None:
-                    continue
-
-                hit_blocks, _new_hit_length = manager_cls.find_longest_cache_hit(
-                    block_hashes=block_hashes,  # type: ignore[arg-type]
-                    max_length=curr_hit_length,
-                    kv_cache_group_ids=group_ids,
-                    block_pool=cast(BlockPool, cached_block_pool),
-                    block_size=block_size,
-                    manager_config=manager_config,
-                    alignment_tokens=alignment_tokens,
-                )
-                curr_hit_length = _new_hit_length
-                for gid, blocks in zip(group_ids, hit_blocks, strict=True):
-                    hit_blocks_by_group[gid] = blocks
-
-            if curr_hit_length >= hit_length:
-                break
-            hit_length = curr_hit_length
-            if is_simple_hybrid:
-                break
-
-        # Truncate full-attention hit_blocks to final converged length;
-        # other specs already trim themselves inside their hit logic. cdiv keeps
-        # the partial tail block when hit_length is not block-aligned.
-        for group in self.attention_groups:
-            if not issubclass(group.manager_cls, FullAttentionManager):
-                continue
-            num_blocks = cdiv(hit_length, group.block_size)
-            for group_id in group.group_ids:
-                full_blks = hit_blocks_by_group[group_id]
-                assert full_blks is not None
-                del full_blks[num_blocks:]
-
-        return (
-            tuple(blks if blks is not None else [] for blks in hit_blocks_by_group),
-            hit_length,
-        )
-
-
-def _coverage_config(config: ManagerConfig) -> ManagerConfig:
-    """The config whose window covers every block an external hit restores.
-
-    An external SWA hit allocates the MTP re-prefill tail
-    (`extra_retained_tokens`) below the window, so lookup, load and store
-    must cover it too, as the offloading connector does.
-    """
-    if (
-        isinstance(config.params, SlidingWindowManager.Params)
-        and config.params.extra_retained_tokens
-    ):
-        return config.replace_params(
-            sliding_window=config.params.sliding_window
-            + config.params.extra_retained_tokens,
-            extra_retained_tokens=0,
-        )
-    return config
