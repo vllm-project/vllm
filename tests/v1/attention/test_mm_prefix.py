@@ -1216,3 +1216,45 @@ def test_xpu_flash_attn_mm_prefix_matches_reference(clamp_window, sliding_window
         mm_clamp_sw=mm_clamp_sw,
     )
     torch.testing.assert_close(actual.float(), expected, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    ("mm_prefix", "compile_mode", "cudagraph_mode", "splitting_ops", "expected"),
+    [
+        (True, "VLLM_COMPILE", "FULL", None, "FULL_AND_PIECEWISE"),
+        (True, "NONE", "FULL", None, "FULL_DECODE_ONLY"),
+        (True, "VLLM_COMPILE", "FULL", [], "FULL_DECODE_ONLY"),
+        (True, "VLLM_COMPILE", "FULL_AND_PIECEWISE", [], "FULL_DECODE_ONLY"),
+        (False, "VLLM_COMPILE", "FULL", None, "FULL"),
+    ],
+)
+def test_mm_prefix_downgrades_full_cudagraph_mode(
+    monkeypatch, mm_prefix, compile_mode, cudagraph_mode, splitting_ops, expected
+):
+    from transformers import Gemma3Config
+
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config.compilation import (
+        CompilationConfig,
+        CompilationMode,
+        CUDAGraphMode,
+    )
+    from vllm.v1.attention.backend import AttentionCGSupport
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+    monkeypatch.setattr(current_platform, "support_static_graph_mode", lambda: True)
+    config = create_test_vllm_config(
+        Gemma3Config(architectures=["Gemma3ForConditionalGeneration"])
+        if mm_prefix
+        else None,
+        compilation_config=CompilationConfig(
+            mode=CompilationMode[compile_mode],
+            cudagraph_mode=CUDAGraphMode[cudagraph_mode],
+            splitting_ops=splitting_ops,
+        ),
+    )
+    assert config.compilation_config.cudagraph_mode == CUDAGraphMode[expected]
+    # Keep DefaultModelState's additional CG support unconstrained so
+    # decode-only features such as adaptive verification remain compatible.
+    state = DefaultModelState(config, torch.nn.Module(), None, torch.device("cpu"))
+    assert state.get_additional_cg_support() == (AttentionCGSupport.ALWAYS, None)

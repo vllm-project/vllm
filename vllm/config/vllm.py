@@ -1329,6 +1329,29 @@ class VllmConfig:
                 compilation_config.max_cudagraph_capture_size = 0
                 compilation_config.cudagraph_capture_sizes = []
 
+    def _downgrade_mm_prefix_full_cudagraph(self, *, allow_piecewise: bool) -> None:
+        if self.compilation_config.cudagraph_mode != CUDAGraphMode.FULL:
+            return
+        model_config = self.model_config
+        if (
+            model_config is None
+            or model_config.multimodal_config is None
+            or not model_config.is_mm_prefix_lm
+            or not model_config.supports_multimodal_inputs
+        ):
+            return
+        target_mode = (
+            CUDAGraphMode.FULL_AND_PIECEWISE
+            if allow_piecewise
+            else CUDAGraphMode.FULL_DECODE_ONLY
+        )
+        logger.warning_once(
+            "Multimodal prefix-LM models do not support "
+            "cudagraph_mode=FULL. Overriding cudagraph_mode to %s.",
+            target_mode.name,
+        )
+        self.compilation_config.cudagraph_mode = target_mode
+
     def _post_init_kv_transfer_config(self) -> None:
         """Update KVTransferConfig based on top-level configs in VllmConfig.
 
@@ -2343,6 +2366,13 @@ class VllmConfig:
                     self.compilation_config.cudagraph_mode = (
                         CUDAGraphMode.FULL_DECODE_ONLY
                     )
+                self._downgrade_mm_prefix_full_cudagraph(
+                    allow_piecewise=(
+                        self.compilation_config.mode == CompilationMode.VLLM_COMPILE
+                        and self.compilation_config.splitting_ops != []
+                    )
+                    or breakable_cudagraph_enabled
+                )
 
             # Check if KV connector requires PIECEWISE mode for CUDA graphs
             if (
@@ -2558,6 +2588,9 @@ class VllmConfig:
             all2all_backend=self.parallel_config.all2all_backend,
             data_parallel_size=effective_dp_size,
         )
+        # set_splitting_ops_for_v1 can promote FULL_AND_PIECEWISE to FULL
+        # when splitting_ops is empty or fuse_attn_quant disables splitting.
+        self._downgrade_mm_prefix_full_cudagraph(allow_piecewise=False)
 
         # final check of cudagraph mode after all possible updates
         if (
