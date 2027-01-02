@@ -634,7 +634,7 @@ mod tests {
                 "messages": [{"role": "user", "content": "hello"}],
                 "reasoning_effort": effort,
             });
-            assert!(serde_json::from_value::<ChatCompletionRequest>(request).is_err());
+            serde_json::from_value::<ChatCompletionRequest>(request).unwrap_err();
         }
     }
 
@@ -644,7 +644,7 @@ mod tests {
             "messages": [{"role": "user", "content": "hello"}],
             "stream_interval": 0,
         });
-        assert!(serde_json::from_value::<ChatCompletionRequest>(request).is_err());
+        serde_json::from_value::<ChatCompletionRequest>(request).unwrap_err();
     }
 
     #[test]
@@ -800,6 +800,35 @@ mod tests {
                 .error
                 .message
                 .contains("json cannot be an empty string")
+        );
+    }
+
+    #[test]
+    fn prepare_chat_request_rejects_non_object_json_schema() {
+        let mut request = base_request();
+        request.response_format = Some(ResponseFormat::JsonSchema {
+            json_schema: JsonSchemaFormat {
+                name: "answer".to_string(),
+                description: None,
+                schema: json!(true),
+                strict: None,
+            },
+        });
+
+        let error = prepare_chat_request(
+            request,
+            &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
+            ResolvedRequestContext::default(),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
+        assert!(
+            error
+                .to_error_response()
+                .error
+                .message
+                .contains("must be a JSON object or a string")
         );
     }
 

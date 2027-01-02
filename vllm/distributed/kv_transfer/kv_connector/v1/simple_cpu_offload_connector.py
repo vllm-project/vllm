@@ -74,6 +74,12 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         return False
 
     @property
+    def has_unordered_loads(self) -> bool:
+        # CPU hits load in every role, on a stream that does not wait for the
+        # compute stream.
+        return True
+
+    @property
     def supports_transfer_polling(self) -> bool:
         return True
 
@@ -90,6 +96,14 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
             extra_config.get("canonical_kv") is True
             and extra_config.get("kv_offload_backend", "cpu") == "cpu"
         )
+
+    @classmethod
+    def supports_replayssm(cls, kv_transfer_config: "KVTransferConfig") -> bool:
+        # Copies whole pages of hashed blocks after step KV finalize, so a loaded
+        # block is the canonical page a local prefix-cache hit would reuse.
+        # Restrict to the CPU backend until disk offload is validated with ReplaySSM.
+        extra_config = kv_transfer_config.kv_connector_extra_config or {}
+        return extra_config.get("kv_offload_backend", "cpu") == "cpu"
 
     def __init__(
         self,

@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,7 @@ import pytest
 
 import vllm.snapshot.attachments as snapshot_attachments
 import vllm.snapshot.engine as snapshot_engine
+import vllm.snapshot.pidns as snapshot_pidns
 import vllm.snapshot.runtime as snapshot_runtime
 import vllm.snapshot.server as snapshot_server
 from vllm.entrypoints.cli import snapshot as snapshot_cli
@@ -45,6 +47,11 @@ from vllm.snapshot.controller import (
     _child_engine_argv,
     create_snapshot,
     restore_snapshot,
+)
+from vllm.snapshot.device_map import (
+    SnapshotDeviceMapError,
+    parse_device_map,
+    resolve_device_map,
 )
 from vllm.snapshot.engine import SnapshotCanaryError
 from vllm.snapshot.manifest import (
@@ -220,6 +227,7 @@ def test_snapshot_environment_contract(
 
     tools = LocalSnapshotTools()
     monkeypatch.setattr(tools, "current_identity", lambda _uuid: _runtime_identity())
+    monkeypatch.setattr(tools, "visible_gpu_uuids", lambda: ("GPU-abc",))
     manifest = tools.make_manifest(
         argparse.Namespace(
             hf_token=secret,
@@ -314,6 +322,8 @@ def test_snapshot_manifest_redacts_accepted_secret_options(case):
     engine_argv, expected = case
     tools = create_autospec(LocalSnapshotTools, instance=True)
     tools.current_identity.return_value = _runtime_identity()
+    tools.visible_gpu_uuids.return_value = ("GPU-abc",)
+    tools.gpu_index.return_value = 0
     tools._artifact_bytes.return_value = 0
     manifest = LocalSnapshotTools.make_manifest(
         tools,
@@ -493,7 +503,7 @@ def test_snapshot_e2e_cleanup_requires_successful_empty_probes(probe, status, ou
     functions = source[source.index("link_remaps() {") : source.index("wait_clean() {")]
     shell = (
         """set -Eeuo pipefail
-GPU_UUID=fixture PORT_ONE=18001 PORT_TWO=18002 LINK_REMAP_BASELINE=''
+GPU_UUID=fixture PORT_ONE=18001 PORT_TWO=18002 PORT_THREE=18003 LINK_REMAP_BASELINE=''
 SNAPSHOT_PIDS=(999999999)
 nvidia-smi() { :; }
 find() { :; }
@@ -595,6 +605,25 @@ def test_snapshot_create_rejects_invalid_config(
         snapshot_cli.validate_create_args(args)
 
 
+_SOURCE_GPU = "GPU-1111aaaa-1111-1111-1111-11111111aaaa"
+_TARGET_GPU = "GPU-2222bbbb-2222-2222-2222-22222222bbbb"
+_OTHER_GPU = "GPU-3333aaaa-3333-3333-3333-33333333ffff"
+_REMOTE_GPU_A = "GPU-4444bbbb-4444-4444-4444-44444444eeee"
+_REMOTE_GPU_B = "GPU-5555cccc-5555-5555-5555-55555555dddd"
+_REMOTE_GPU_C = "GPU-6666dddd-6666-6666-6666-66666666cccc"
+_LOCAL_GPUS = (_OTHER_GPU, _TARGET_GPU, _SOURCE_GPU)
+_REMOTE_GPUS = (_REMOTE_GPU_A, _REMOTE_GPU_B, _REMOTE_GPU_C)
+_SINGLE_MAP = f"{_SOURCE_GPU}={_TARGET_GPU}"
+_SWAP_MAP = f"{_SOURCE_GPU}={_TARGET_GPU},{_TARGET_GPU}={_SOURCE_GPU}"
+_FULL_MAP = f"{_SWAP_MAP},{_OTHER_GPU}={_OTHER_GPU}"
+_IDENTITY_FULL_MAP = (
+    f"{_OTHER_GPU}={_OTHER_GPU},{_TARGET_GPU}={_TARGET_GPU},{_SOURCE_GPU}={_SOURCE_GPU}"
+)
+_REORDERED_FULL_MAP = (
+    f"{_OTHER_GPU}={_OTHER_GPU},{_TARGET_GPU}={_SOURCE_GPU},{_SOURCE_GPU}={_TARGET_GPU}"
+)
+
+
 def _oracle(
     token_ids: tuple[int, ...] = (12095,),
     text: str = " Paris",
@@ -656,6 +685,8 @@ def _fake_snapshot_tools() -> Any:
     tools.launch_child.return_value = 100
     tools.wait_ready.return_value = _oracle()
     tools.inventory.return_value = ProcessInventory(100, (100, 101), (101,), "GPU-abc")
+    tools.visible_gpu_uuids.return_value = ("GPU-abc",)
+    tools.gpu_index.return_value = 0
 
     tools.current_identity.side_effect = lambda _gpu_uuid: _runtime_identity()
     tools.restore.return_value = 100
@@ -1085,6 +1116,210 @@ def test_snapshot_release_marker_ignores_unknown_keys(tmp_path: Path):
     assert listener == snapshot_server.ListenerConfig(host=None, port=8000)
 
 
+def test_snapshot_gpu_queries_sort_and_normalize_uuids(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    tools = LocalSnapshotTools()
+    replies = iter(
+        [
+            (
+                f"00000000:AF:00.0, {_SOURCE_GPU.upper()}\n"
+                f"00000000:18:00.0, {_OTHER_GPU}\n"
+                f"00000000:9b:00.0, {_TARGET_GPU.lower()}\n"
+            ),
+            f"NVIDIA GPU, {_SOURCE_GPU.upper()}, 580.0\n",
+            "2\n",
+        ]
+    )
+    monkeypatch.setattr(
+        tools,
+        "_run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, next(replies), ""),
+    )
+    assert tools.visible_gpu_uuids() == (_OTHER_GPU, _TARGET_GPU, _SOURCE_GPU)
+    assert tools._gpu_identity(_SOURCE_GPU) == ("NVIDIA GPU", _SOURCE_GPU, "580.0")
+    assert tools.gpu_index(_TARGET_GPU) == 2
+
+
+def test_snapshot_manifest_round_trips_and_validates_gpu_inventory(tmp_path: Path):
+    artifact = tmp_path / "snapshot"
+    artifact.mkdir(mode=0o700)
+    write_manifest_atomic(
+        artifact, _manifest(gpu_uuid=_SOURCE_GPU, gpu_inventory=_LOCAL_GPUS)
+    )
+    assert read_manifest(artifact).gpu_inventory == _LOCAL_GPUS
+
+    payload = _manifest(gpu_uuid=_SOURCE_GPU).model_dump(mode="json")
+    del payload["gpu_inventory"]
+    (artifact / "manifest.json").write_text(json.dumps(payload))
+    assert read_manifest(artifact).gpu_inventory == ()
+
+    payload["gpu_inventory"] = [_OTHER_GPU, _TARGET_GPU]
+    (artifact / "manifest.json").write_text(json.dumps(payload))
+    with pytest.raises(SnapshotCompatibilityError, match="invalid snapshot"):
+        read_manifest(artifact)
+
+
+@pytest.mark.parametrize(
+    ("spec", "sources", "targets", "expected_target", "expected_option"),
+    [
+        ("auto", _LOCAL_GPUS, _LOCAL_GPUS, None, None),
+        (
+            "auto",
+            _LOCAL_GPUS,
+            _REMOTE_GPUS,
+            _REMOTE_GPU_C,
+            f"{_OTHER_GPU}={_REMOTE_GPU_A},{_TARGET_GPU}={_REMOTE_GPU_B},{_SOURCE_GPU}={_REMOTE_GPU_C}",
+        ),
+        (
+            _TARGET_GPU.upper(),
+            _LOCAL_GPUS,
+            _LOCAL_GPUS,
+            _TARGET_GPU,
+            _REORDERED_FULL_MAP,
+        ),
+        (_TARGET_GPU, (_SOURCE_GPU,), _LOCAL_GPUS, _TARGET_GPU, _SINGLE_MAP),
+        (
+            f"{_SOURCE_GPU}={_SOURCE_GPU}",
+            (_SOURCE_GPU,),
+            _LOCAL_GPUS,
+            _SOURCE_GPU,
+            f"{_SOURCE_GPU}={_SOURCE_GPU}",
+        ),
+        (_IDENTITY_FULL_MAP, _LOCAL_GPUS, _LOCAL_GPUS, None, None),
+        (f"{_SOURCE_GPU}={_SOURCE_GPU}", (), (_SOURCE_GPU,), None, None),
+    ],
+)
+def test_snapshot_resolve_device_map(
+    spec: str,
+    sources: tuple[str, ...],
+    targets: tuple[str, ...],
+    expected_target: str | None,
+    expected_option: str | None,
+):
+    result = resolve_device_map(spec, _SOURCE_GPU, sources, targets)
+    if expected_option is None:
+        assert result is None
+    else:
+        assert result is not None
+        assert result.target_for(_SOURCE_GPU) == expected_target
+        assert result.option == expected_option
+
+
+@pytest.mark.parametrize(
+    ("spec", "sources", "targets", "message"),
+    [
+        ("2", _LOCAL_GPUS, _LOCAL_GPUS, "'auto', a GPU UUID"),
+        (
+            f"{_SINGLE_MAP},{_SOURCE_GPU}={_OTHER_GPU}",
+            _LOCAL_GPUS,
+            _LOCAL_GPUS,
+            "each GPU once",
+        ),
+        (
+            "auto",
+            (_SOURCE_GPU,),
+            _LOCAL_GPUS,
+            "same number of visible GPUs.*GPU-<target>",
+        ),
+        (
+            f"{_SOURCE_GPU}={_SOURCE_GPU}",
+            _LOCAL_GPUS,
+            _LOCAL_GPUS,
+            f"missing source GPU.*{_OTHER_GPU}",
+        ),
+        (_SINGLE_MAP, (), _LOCAL_GPUS, f"missing target GPU.*{_OTHER_GPU}"),
+        (
+            f"{_SWAP_MAP},{_OTHER_GPU}={_REMOTE_GPU_A}",
+            _LOCAL_GPUS,
+            _LOCAL_GPUS,
+            f"not visible on this host.*{_REMOTE_GPU_A}",
+        ),
+    ],
+)
+def test_snapshot_resolve_device_map_rejections(
+    spec: str,
+    sources: tuple[str, ...],
+    targets: tuple[str, ...],
+    message: str,
+):
+    with pytest.raises(SnapshotDeviceMapError, match=message):
+        resolve_device_map(spec, _SOURCE_GPU, sources, targets)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_session_and_child_apply_device_map(
+    snapshot_child, monkeypatch: pytest.MonkeyPatch
+):
+    child = snapshot_child
+    events: list[tuple[object, ...]] = []
+    fail_remap = False
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    child.control.release_file.write_text(
+        json.dumps({"release": True, "port": 8000, "target_gpu_index": 2})
+    )
+
+    async def handle_rpc(
+        method: str, *, timeout: float | None = None, args: tuple = ()
+    ) -> None:
+        if fail_remap and method == "apply_snapshot_device_map":
+            raise RuntimeError("worker device map failed")
+        events.append(("rpc", method, args, timeout))
+
+    child.engine.collective_rpc.side_effect = handle_rpc
+    child.engine.checkpoint_restore.side_effect = lambda: events.append(("restore",))
+
+    await snapshot_server.run_vllm_snapshot_child(child.control, child.args)
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == "0"
+    idx = next(
+        i for i, e in enumerate(events) if e[:2] == ("rpc", "apply_snapshot_device_map")
+    )
+    assert events[idx] == (
+        "rpc",
+        "apply_snapshot_device_map",
+        (2,),
+        child.control.release_timeout_s,
+    )
+    assert events[idx + 1] == ("restore",)
+
+    fail_remap = True
+    child.control.ready_file.unlink()
+    child.bind.reset_mock()
+    child.engine.shutdown.reset_mock()
+    with pytest.raises(RuntimeError, match="worker device map failed"):
+        await snapshot_server.run_vllm_snapshot_child(child.control, child.args)
+    error = json.loads(child.control.ready_file.with_name("error.json").read_text())
+    assert error["phase"] == "recovery: device map"
+    child.bind.assert_not_called()
+    child.engine.shutdown.assert_called_once_with(timeout=0)
+
+
+def test_snapshot_identity_ignores_cuda_visible_devices_when_remapping():
+    captured_env = (("VLLM_TEST_MARKER", "h1"),)
+    restored_env = (("CUDA_VISIBLE_DEVICES", "h2"), ("VLLM_TEST_MARKER", "h1"))
+
+    with pytest.raises(SnapshotCompatibilityError, match="environment"):
+        validate_identity(
+            _runtime_identity(gpu_uuid=_SOURCE_GPU, environment=captured_env),
+            _runtime_identity(gpu_uuid=_SOURCE_GPU, environment=restored_env),
+        )
+
+    dm = parse_device_map(_FULL_MAP)
+    validate_identity(
+        _runtime_identity(gpu_uuid=_SOURCE_GPU.upper(), environment=captured_env),
+        _runtime_identity(gpu_uuid=_TARGET_GPU.upper(), environment=restored_env),
+        device_map=dm,
+    )
+    with pytest.raises(SnapshotCompatibilityError, match="environment"):
+        validate_identity(
+            _runtime_identity(gpu_uuid=_SOURCE_GPU, environment=captured_env),
+            _runtime_identity(
+                gpu_uuid=_TARGET_GPU, environment=(("VLLM_TEST_MARKER", "other"),)
+            ),
+            device_map=dm,
+        )
+
+
 @pytest.mark.parametrize(
     "payload",
     [
@@ -1097,6 +1332,7 @@ def test_snapshot_release_marker_ignores_unknown_keys(tmp_path: Path):
         {"release": True, "port": True},
         {"release": True, "port": "8000"},
         {"release": True, "port": 8000, "host": 5},
+        {"release": True, "port": 8000, "target_gpu_index": -1},
     ],
 )
 def test_snapshot_release_marker_rejects_an_invalid_payload(
@@ -1318,6 +1554,62 @@ def test_snapshot_restore_rejects_identity_mismatch(tmp_path: Path):
 
 
 @pytest.mark.parametrize(
+    ("spec", "inventory", "expected_target", "expected_option"),
+    [
+        (_TARGET_GPU, (_SOURCE_GPU,), _TARGET_GPU, _SINGLE_MAP),
+        (
+            f"{_SOURCE_GPU}={_SOURCE_GPU}",
+            (_SOURCE_GPU,),
+            _SOURCE_GPU,
+            f"{_SOURCE_GPU}={_SOURCE_GPU}",
+        ),
+        (_IDENTITY_FULL_MAP, _LOCAL_GPUS, _SOURCE_GPU, None),
+    ],
+)
+def test_snapshot_restore_device_map_wiring(
+    tmp_path: Path,
+    spec: str,
+    inventory: tuple[str, ...],
+    expected_target: str,
+    expected_option: str | None,
+):
+    args = _restore_fixture(
+        tmp_path,
+        gpu_uuid=_SOURCE_GPU,
+        gpu_inventory=inventory,
+        environment=(("CUDA_VISIBLE_DEVICES", "captured-hash"),),
+    )
+    args.device_map = spec
+    tools = _fake_snapshot_tools()
+    tools.visible_gpu_uuids.return_value = _LOCAL_GPUS
+    tools.gpu_index.side_effect = lambda uuid: _LOCAL_GPUS.index(uuid)
+    tools.current_identity.side_effect = lambda gpu_uuid: _runtime_identity(
+        gpu_uuid=gpu_uuid,
+        environment=(("CUDA_VISIBLE_DEVICES", "restore-hash"),),
+    )
+
+    restore_snapshot(args, tools=tools)
+
+    tools.current_identity.assert_called_once_with(expected_target)
+    assert tools.release.call_args.kwargs["target_gpu_index"] == _LOCAL_GPUS.index(
+        expected_target
+    )
+    if expected_option is None:
+        tools.require_device_map_support.assert_not_called()
+        assert tools.restore.call_args.kwargs["device_map"] is None
+    else:
+        tools.require_device_map_support.assert_called_once()
+        assert tools.restore.call_args.kwargs["device_map"].option == expected_option
+
+    if expected_option is None:
+        args.device_map = _SINGLE_MAP
+        tools.restore.reset_mock()
+        with pytest.raises(SnapshotRestoreError, match=f"missing source.*{_OTHER_GPU}"):
+            restore_snapshot(args, tools=tools)
+        tools.restore.assert_not_called()
+
+
+@pytest.mark.parametrize(
     ("manifest_portable", "requested_portable"),
     [
         (True, None),
@@ -1357,6 +1649,7 @@ def test_snapshot_manifest_records_whether_the_work_dir_is_cleaned_up(
     external = tmp_path / "work"
     tools = LocalSnapshotTools()
     monkeypatch.setattr(tools, "current_identity", lambda _uuid: _runtime_identity())
+    monkeypatch.setattr(tools, "visible_gpu_uuids", lambda: ("GPU-abc",))
     base = argparse.Namespace(
         model_tag="Qwen/Qwen3-0.6B",
         revision=_MODEL_REVISION,
@@ -1402,7 +1695,9 @@ def test_snapshot_restore_releases_through_the_manifest_work_dir(tmp_path: Path)
 
     # The barrier marker belongs to the restoring machine's copy of the work
     # directory, never to the shared artifact.
-    tools.release.assert_called_once_with(Path("/tmp/snap-work"), "127.0.0.1", 9000)
+    tools.release.assert_called_once_with(
+        Path("/tmp/snap-work"), "127.0.0.1", 9000, target_gpu_index=None
+    )
 
 
 def test_snapshot_create_work_dir_requires_portable():
@@ -1579,10 +1874,44 @@ def test_snapshot_restore_refuses_a_work_dir_under_an_untrusted_parent(
         tools.restore(artifact, manifest)
 
 
+def _patch_portable_restore_work_dir_test(
+    monkeypatch: pytest.MonkeyPatch,
+    tools: LocalSnapshotTools,
+    criu_arguments: list[list[str]],
+    *,
+    assert_pidfile_cmd: bool = False,
+) -> tuple[socket.socket, socket.socket]:
+    ctrl_sock, peer_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    pidns = snapshot_pidns.PortablePidns(490, 90, 4026534001, ctrl_sock)
+
+    def fake_criu(
+        _action: str,
+        _artifact: Path,
+        arguments: list[str],
+        _work_dir: Path,
+        **_kwargs: object,
+    ) -> snapshot_pidns.PortablePidns:
+        criu_arguments.append(list(arguments))
+        Path(arguments[arguments.index("--pidfile") + 1]).write_text("100\n")
+        return pidns
+
+    def fake_run(command: list[str], **_kwargs: object):
+        if assert_pidfile_cmd:
+            assert command[-1].endswith("restored.pid")
+        return subprocess.CompletedProcess(command, 0, "100\n", "")
+
+    monkeypatch.setattr(
+        snapshot_runtime, "choose_namespace_pid", lambda *_a, **_kw: 164
+    )
+    monkeypatch.setattr(tools, "_criu", fake_criu)
+    monkeypatch.setattr(tools, "_run", fake_run)
+    monkeypatch.setattr(tools, "_pin_restored_tree", lambda *_args, **_kw: 500)
+    return ctrl_sock, peer_sock
+
+
 def test_snapshot_restore_reuses_a_work_dir_after_an_earlier_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    _mark_snapshot_pids_free(monkeypatch)
     work_dir = tmp_path / "work"
     work_dir.mkdir(mode=0o700)
     (work_dir / "release.json").write_text('{"release": true}')
@@ -1594,35 +1923,26 @@ def test_snapshot_restore_reuses_a_work_dir_after_an_earlier_run(
     manifest = _manifest(portable=True, work_dir=str(work_dir))
     tools = LocalSnapshotTools()
     criu_arguments: list[list[str]] = []
-
-    def fake_criu(
-        _action: str, _artifact: Path, arguments: list[str], _work_dir: Path
-    ) -> None:
-        criu_arguments.append(list(arguments))
-        pidfile = Path(arguments[arguments.index("--pidfile") + 1])
-        pidfile.write_text("100\n")
-
-    def fake_run(command: list[str], **_kwargs: object):
-        return subprocess.CompletedProcess(command, 0, "100\n", "")
-
-    monkeypatch.setattr(tools, "_criu", fake_criu)
-    monkeypatch.setattr(tools, "_run", fake_run)
-    monkeypatch.setattr(tools, "_pin_restored_tree", lambda *_args: None)
-
-    assert tools.restore(artifact, manifest) == 100
+    ctrl_sock, peer_sock = _patch_portable_restore_work_dir_test(
+        monkeypatch, tools, criu_arguments
+    )
+    try:
+        assert tools.restore(artifact, manifest) == 500
+    finally:
+        ctrl_sock.close()
+        peer_sock.close()
 
     # The earlier run's transaction files are replaced, so their stale
     # contents cannot reach this run's barrier or PID check.
     assert criu_arguments[0][criu_arguments[0].index("--pidfile") + 1] == str(
         work_dir / "restored.pid"
     )
-    assert (work_dir / "restored.pid").read_text() == "100\n"
+    assert (work_dir / "restored.pid").read_text() == "500\n"
 
 
 def test_snapshot_restore_populates_a_fresh_work_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    _mark_snapshot_pids_free(monkeypatch)
     work_dir = tmp_path / "work"
     work_dir.mkdir(mode=0o700)
     (work_dir / "child.log").write_bytes(b"x" * 5)
@@ -1632,23 +1952,14 @@ def test_snapshot_restore_populates_a_fresh_work_dir(
     manifest = _manifest(portable=True, work_dir=str(work_dir))
     tools = LocalSnapshotTools()
     criu_arguments: list[list[str]] = []
-
-    def fake_criu(
-        _action: str, _artifact: Path, arguments: list[str], _work_dir: Path
-    ) -> None:
-        criu_arguments.append(list(arguments))
-        pidfile = Path(arguments[arguments.index("--pidfile") + 1])
-        pidfile.write_text("100\n")
-
-    def fake_run(command: list[str], **_kwargs: object):
-        assert command[-1].endswith("restored.pid")
-        return subprocess.CompletedProcess(command, 0, "100\n", "")
-
-    monkeypatch.setattr(tools, "_criu", fake_criu)
-    monkeypatch.setattr(tools, "_run", fake_run)
-    monkeypatch.setattr(tools, "_pin_restored_tree", lambda *_args: None)
-
-    assert tools.restore(artifact, manifest) == 100
+    ctrl_sock, peer_sock = _patch_portable_restore_work_dir_test(
+        monkeypatch, tools, criu_arguments, assert_pidfile_cmd=True
+    )
+    try:
+        assert tools.restore(artifact, manifest) == 500
+    finally:
+        ctrl_sock.close()
+        peer_sock.close()
 
     # An empty work directory is taken over as found, the control files land
     # in it, and CRIU keeps its scratch state out of the artifact.
@@ -1656,8 +1967,53 @@ def test_snapshot_restore_populates_a_fresh_work_dir(
     assert arguments[arguments.index("--pidfile") + 1] == str(work_dir / "restored.pid")
     assert arguments[arguments.index("--work-dir") + 1] == str(work_dir)
     assert "restored.pid" in [path.name for path in work_dir.iterdir()]
+    assert (work_dir / "restored.pid").read_text() == "500\n"
     assert (work_dir / "child.log").stat().st_size == 5
     assert [path.name for path in artifact.iterdir()] == ["child.log.snapshot-size"]
+
+
+def test_snapshot_restore_passes_the_device_map_to_criu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    work_dir = tmp_path / "work"
+    work_dir.mkdir(mode=0o700)
+    (work_dir / "child.log").write_bytes(b"")
+    artifact = tmp_path / "snapshot"
+    artifact.mkdir(mode=0o700)
+    (artifact / "child.log.snapshot-size").write_text("0\n")
+    manifest = _manifest(portable=True, work_dir=str(work_dir), gpu_uuid=_SOURCE_GPU)
+    tools = LocalSnapshotTools()
+    criu_args: list[list[str]] = []
+    ctrl_sock, peer_sock = _patch_portable_restore_work_dir_test(
+        monkeypatch, tools, criu_args
+    )
+    try:
+        assert (
+            tools.restore(artifact, manifest, device_map=parse_device_map(_FULL_MAP))
+            == 500
+        )
+    finally:
+        ctrl_sock.close()
+        peer_sock.close()
+    assert criu_args[0][criu_args[0].index("--plugin-option") + 1] == (
+        f"cuda_plugin.device-map={_FULL_MAP}"
+    )
+    with pytest.raises(SnapshotRestoreError, match="CRIU 4.3"):
+        tools.require_device_map_support()
+
+    # _criu unsets CUDA_VISIBLE_DEVICES so root containers match nvidia-smi.
+    tools.plugin_dir = tmp_path
+    ran: list[list[str]] = []
+    monkeypatch.setattr(
+        tools,
+        "_run",
+        lambda cmd, **_kw: (
+            ran.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", "")
+        ),
+    )
+    LocalSnapshotTools._criu(tools, "restore", artifact, ["--help"], work_dir)
+    env_index = ran[0].index("env")
+    assert ran[0][env_index + 1 : env_index + 3] == ["-u", "CUDA_VISIBLE_DEVICES"]
 
 
 def test_snapshot_restore_refuses_a_work_dir_it_does_not_own(
@@ -1713,6 +2069,14 @@ def test_snapshot_restore_cleans_oracle_mismatch(tmp_path: Path):
             "oracle_sampled_token_logprob",
         ),
         ({"portable": "yes"}, "portable"),
+        (
+            {
+                "portable": True,
+                "process_tree": [1, 2],
+                "cuda_holders": [2],
+            },
+            "root",
+        ),
         ({"cleanup_work_dir": True}, "root"),
         (
             {
@@ -2116,6 +2480,7 @@ def test_snapshot_inventory_records_open_generated_cache_files(
     monkeypatch.setattr(tools, "_cuda_process_rows", lambda: ("101, GPU-abc",))
     monkeypatch.setattr(tools, "_tcp_records", lambda: ())
     monkeypatch.setattr(tools, "current_identity", lambda _uuid: _runtime_identity())
+    monkeypatch.setattr(tools, "visible_gpu_uuids", lambda: ("GPU-abc",))
     inventory = tools.inventory(100, artifact, artifact)
 
     manifest = tools.make_manifest(
@@ -2869,10 +3234,13 @@ def test_snapshot_restore_rematerializes_a_work_dir_child_log(
     class Restored(RuntimeError):
         """Stands in for CRIU so the test can see what it was handed."""
 
-    def fail_restore(*_args: object) -> None:
+    def fail_restore(*_args: object, **_kwargs: object) -> None:
         reopened.append(child_log.exists())
         raise Restored("criu stopped here")
 
+    monkeypatch.setattr(
+        snapshot_runtime, "choose_namespace_pid", lambda *_a, **_kw: 164
+    )
     monkeypatch.setattr(tools, "_criu", fail_restore)
 
     with pytest.raises(Restored, match="criu stopped here"):
@@ -3025,3 +3393,252 @@ def test_snapshot_runtime_installer_logs_the_failing_exit_code():
 
     assert result.returncode == 7
     assert "(exit 7)" in result.stdout
+
+
+def test_snapshot_pidns_selection_and_helper_cli(tmp_path: Path):
+    # Always place CRIU above the highest reserved PID/TID when headroom permits.
+    assert snapshot_pidns.choose_namespace_pid((1000, 1001), pid_max=32768) == 1065
+    assert snapshot_pidns.choose_namespace_pid((10, 40), pid_max=32768) == 104
+    # Near pid_max, fall back to the largest contiguous free gap.
+    assert snapshot_pidns.choose_namespace_pid((5, 990), pid_max=1000) == 6
+    assert snapshot_pidns.choose_namespace_pid((200, 350), pid_max=360) == 2
+    for bad_pids, pid_max, pattern in (
+        ((1, 20), 1000, "PID 1"),
+        ((1000,), 1000, "outside target pid_max"),
+        ((2, 3), 4, "no free PID"),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            snapshot_pidns.choose_namespace_pid(bad_pids, pid_max=pid_max)
+
+    # _reserved_restore_pids unions manifest.process_tree with images/core-*.img.
+    tools = LocalSnapshotTools()
+    artifact = tmp_path / "snap"
+    (artifact / "images").mkdir(parents=True)
+    (artifact / "images" / "core-15.img").write_bytes(b"")
+    (artifact / "images" / "core-999.img").write_bytes(b"")
+    (artifact / "images" / "pstree.img").write_bytes(b"")
+    assert tools._reserved_restore_pids(artifact, (100, 101)) == {15, 100, 101, 999}
+    bad_art = tmp_path / "bad-snap"
+    bad_art.mkdir()
+    (bad_art / "images").symlink_to(artifact / "images")
+    with pytest.raises(SnapshotRestoreError, match="symlink"):
+        tools._reserved_restore_pids(bad_art, (100,))
+
+    # Isolated `python -I -S` helper rejects invalid arguments.
+    bad_cli = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            str(snapshot_pidns.HELPER_PATH),
+            "restore",
+            "0",
+            "0",
+            "/tmp/arm.sock",
+            "2",
+            "--",
+            "relative-criu",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert bad_cli.returncode == 2
+    assert "invalid restore PID namespace arguments" in bad_cli.stderr
+
+
+def test_snapshot_portable_restore_isolates_pidns_and_rewrites_pidfile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    artifact = tmp_path / "portable"
+    artifact.mkdir(mode=0o700)
+    (artifact / "images").mkdir(mode=0o700)
+    (artifact / "images" / "core-20.img").write_bytes(b"")
+    (artifact / "child.log.snapshot-size").write_text("3\n")
+    work = tmp_path / "work"
+    work.mkdir(mode=0o700)
+    (work / "child.log").write_bytes(b"log")
+    manifest = _manifest(
+        portable=True,
+        work_dir=str(work),
+        process_tree=(2, 3),
+        cuda_holders=(3,),
+    )
+
+    tools = LocalSnapshotTools()
+    tools.plugin_dir = tmp_path
+    tools.criu = str(tmp_path / "criu")
+    tools.cuda_checkpoint = str(tmp_path / "cuda-checkpoint")
+    ctrl_sock, peer_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    pidns = snapshot_pidns.PortablePidns(490, 990, 4026534001, ctrl_sock)
+    restore_calls: list[tuple[list[str], int | None]] = []
+    closed_fds: list[int] = []
+    try:
+        with monkeypatch.context() as mp:
+            # Host PIDs 2 and 3 appear occupied, yet portable restore proceeds.
+            mp.setattr(snapshot_runtime.os, "kill", lambda *_a: None)
+            mp.setattr(
+                snapshot_runtime,
+                "choose_namespace_pid",
+                lambda reserved: snapshot_pidns.choose_namespace_pid(
+                    reserved, pid_max=32768
+                ),
+            )
+
+            def fake_pidns_restore(
+                criu_command: list[str],
+                *,
+                ns_last_pid: int | None = None,
+                **_kwargs: object,
+            ) -> snapshot_pidns.PortablePidns:
+                restore_calls.append((list(criu_command), ns_last_pid))
+                (work / "restored.pid").write_text("2\n")
+                return pidns
+
+            mp.setattr(snapshot_pidns.PortablePidns, "restore", fake_pidns_restore)
+            mp.setattr(tools, "_privileged", lambda: [])
+            mp.setattr(
+                tools,
+                "_run",
+                lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, "2\n", ""),
+            )
+            mp.setattr(snapshot_pidns, "_poll_pidfd", lambda *_a: False)
+            mp.setattr(
+                snapshot_pidns,
+                "map_namespace_processes",
+                lambda _s, _i: {2: 500, 3: 501},
+            )
+            mp.setattr(tools, "_pidfd_open", lambda pid: 1000 + pid)
+            mp.setattr(tools, "_pidfd_exited", lambda _fd: False)
+            mp.setattr(tools, "_process_state", lambda _p: (490, 500, 500, 1))
+            mp.setattr(
+                tools,
+                "_process_command",
+                lambda _p: (
+                    "python",
+                    "-m",
+                    "vllm.snapshot.server",
+                    "--release-file",
+                    str(work / "release.json"),
+                ),
+            )
+            assert tools.restore(artifact, manifest) == 500
+            assert (work / "restored.pid").read_text() == "500\n"
+            criu_cmd, selected_pid = restore_calls[0]
+            assert selected_pid == 84
+            assert "--external" not in criu_cmd and "--inherit-fd" not in criu_cmd
+
+            mp.setattr(os, "close", closed_fds.append)
+            tools.complete_restore(500)
+            assert peer_sock.recv(1) == b"A"
+            assert 500 not in tools._restored_namespaces
+            assert set(closed_fds) == {990, 1500, 1501}
+
+        # Different euid in /proc/<pid>/status fails fast (root -> non-root).
+        with monkeypatch.context() as mp:
+            mp.setattr(snapshot_pidns.os, "listdir", lambda _p: ["700"])
+            mp.setattr(
+                snapshot_pidns, "read_namespace_inode", lambda _p, _k: 4026534001
+            )
+            mp.setattr(
+                snapshot_pidns,
+                "_read_proc_status",
+                lambda _p: ((700, 2), os.geteuid() + 1),
+            )
+            with pytest.raises(snapshot_pidns.PidnsError, match="UID does not match"):
+                snapshot_pidns.map_namespace_processes(490, 4026534001)
+    finally:
+        ctrl_sock.close()
+        peer_sock.close()
+
+
+def test_snapshot_portable_restore_abort_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Post-CRIU failure writes abort marker, terminates pidns, clears pidfile.
+    art = tmp_path / "abort-art"
+    art.mkdir(mode=0o700)
+    (art / "child.log.snapshot-size").write_text("3\n")
+    work = tmp_path / "abort-work"
+    work.mkdir(mode=0o700)
+    (work / "child.log").write_bytes(b"log")
+    manifest = _manifest(portable=True, work_dir=str(work))
+    tools = LocalSnapshotTools()
+    ctrl2, peer2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        pidns2 = snapshot_pidns.PortablePidns(491, 91, 4026534001, ctrl2)
+        terminated: list[bool] = []
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                snapshot_runtime, "choose_namespace_pid", lambda *_a, **_kw: None
+            )
+            mp.setattr(
+                tools,
+                "_criu",
+                lambda *_a, **_kw: (
+                    (work / "restored.pid").write_text("100\n"),
+                    pidns2,
+                )[1],
+            )
+            mp.setattr(
+                tools,
+                "_pin_restored_tree",
+                lambda *_a, **_kw: (_ for _ in ()).throw(
+                    SnapshotRestoreError("pin failed")
+                ),
+            )
+            mp.setattr(
+                snapshot_pidns.PortablePidns,
+                "terminate",
+                lambda self, _t: (self.close_arm_channel(), terminated.append(True)),
+            )
+            with pytest.raises(SnapshotRestoreError, match="pin failed"):
+                tools.restore(art, manifest)
+        assert terminated == [True]
+        assert peer2.recv(1) == b""
+        assert json.loads((work / "release.json").read_text())["release"] is False
+        assert not (work / "restored.pid").exists()
+    finally:
+        ctrl2.close()
+        peer2.close()
+
+    # cleanup() signals restored processes + stub, waits via real poll, and
+    # drops tracked handles once the stub exits.
+    ctrl3, peer3 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    r_proc, w_proc = os.pipe()
+    r_stub, w_stub = os.pipe()
+    try:
+        os.close(w_proc)
+        pidns3 = snapshot_pidns.PortablePidns(492, r_stub, 4026534001, ctrl3)
+        tools3 = LocalSnapshotTools()
+        tools3.timeout_s = 0.02
+        tools3._restored_processes[500] = ((500, r_proc),)
+        tools3._restored_namespaces[500] = pidns3
+        sent: list[tuple[int, int]] = []
+        monkeypatch.setattr(
+            snapshot_runtime.signal,
+            "pidfd_send_signal",
+            lambda fd, sig, *_a: sent.append((fd, int(sig))),
+            raising=False,
+        )
+        monkeypatch.setattr(snapshot_runtime.time, "sleep", lambda _s: None)
+        with pytest.raises(SnapshotRestoreError, match="cleanup is incomplete"):
+            tools3.cleanup(500)
+        assert (r_proc, int(signal.SIGTERM)) in sent
+        assert (r_proc, int(signal.SIGKILL)) in sent
+        assert (r_stub, int(signal.SIGKILL)) in sent
+        assert peer3.recv(1) == b""
+
+        os.close(w_stub)
+        w_stub = -1
+        tools3.cleanup(500)
+        assert 500 not in tools3._restored_processes
+        assert 500 not in tools3._restored_namespaces
+    finally:
+        if w_stub >= 0:
+            os.close(w_stub)
+        if 500 in tools3._restored_processes:
+            os.close(r_proc)
+        if pidns3.stub_pidfd >= 0:
+            os.close(r_stub)
+        ctrl3.close()
+        peer3.close()

@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call
 
 import pytest
+import torch
 
 from tests.utils import core_dumped_bytes
 from tests.v1.kv_offload.cpu.helpers import (
@@ -950,8 +951,8 @@ def test_single_chunk_segments_preserve_shared_canonical_views(
                 2 * huge_page,
                 huge_page + PAGE_SIZE,
             ]
-        a = regions[0].create_next_canonical_view(pool_bytes)
-        b = regions[1].create_next_canonical_view(pool_bytes)
+        a = regions[0].create_canonical_view(0, pool_bytes)
+        b = regions[1].create_canonical_view(0, pool_bytes)
         a.fill_(17)
         assert (b == 17).all()
         b[2 * huge_page - 1 : 2 * huge_page + 1] = 29
@@ -1739,3 +1740,230 @@ def test_barrier_release_failure_keeps_original_error(iid, monkeypatch, failure_
 
     assert barrier.call_count == (2 if failure_phase == "population" else 1)
     assert not os.path.exists(f"/dev/shm/vllm_offload_{iid}.mmap")
+
+
+# ---------------------------------------------------------------------------
+# Layer-major layout
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("second_page", [3 * PAGE_SIZE // 2, 3 * PAGE_SIZE // 4])
+def test_layer_major_pin_cut_backtracks_to_previous_slab(iid, second_page):
+    """The target can precede the first aligned block end of its slab."""
+    limit = 2 * PAGE_SIZE
+    sizes = (PAGE_SIZE // 2, second_page)
+    region = SharedOffloadRegion(
+        engine_id=iid,
+        num_chunks=3,
+        rank=0,
+        kv_bytes_per_chunk=limit,
+        cpu_page_size=sum(sizes),
+        private=True,
+        unlink_owner=True,
+        populate=False,
+        layer_major=True,
+        tensor_page_sizes=sizes,
+    )
+    try:
+        for size in sizes:
+            region.create_next_worker_view(size)
+        ranges = list(region.iter_layer_major_pin_ranges(limit, worker_slot_only=False))
+        # With 4 KiB pages the 8192 target must backtrack to 4096.
+        assert ranges[:2] == [(0, PAGE_SIZE), (PAGE_SIZE, limit)]
+        if second_page == 3 * PAGE_SIZE // 2:
+            # The last two 6144-byte blocks meet at 18432, off the page grid.
+            assert ranges[2:] == [(3 * PAGE_SIZE, 3 * PAGE_SIZE)]
+        else:
+            assert all(length <= limit for _, length in ranges)
+        assert sum(length for _, length in ranges) == region.total_size_bytes
+    finally:
+        region.cleanup()
+
+
+def test_layer_major_views_are_contiguous_and_disjoint(iid):
+    """In layer-major mode, each tensor gets a contiguous (num_chunks, page)
+    slab with stride (page, 1), and multiple tensors never overlap."""
+    num_chunks = 6
+    t0_size = PAGE_SIZE
+    t1_size = 2 * PAGE_SIZE
+    cpu_page_size = t0_size + t1_size
+
+    region = SharedOffloadRegion(
+        engine_id=iid,
+        num_chunks=num_chunks,
+        rank=0,
+        kv_bytes_per_chunk=cpu_page_size,
+        cpu_page_size=cpu_page_size,
+        private=True,
+        unlink_owner=True,
+        layer_major=True,
+    )
+    try:
+        assert region.layer_major
+        t0 = region.create_next_worker_view(t0_size)
+        t1 = region.create_next_worker_view(t1_size)
+
+        assert t0.shape == (num_chunks, t0_size)
+        assert t0.stride() == (t0_size, 1)
+        assert t0.is_contiguous()
+        assert t0.storage_offset() == 0
+
+        assert t1.shape == (num_chunks, t1_size)
+        assert t1.stride() == (t1_size, 1)
+        assert t1.is_contiguous()
+        assert t1.storage_offset() == num_chunks * t0_size
+
+        # Write distinct values to every view and confirm zero aliasing.
+        t0.fill_(11)
+        t1.fill_(22)
+        assert torch.all(t0 == 11)
+        assert torch.all(t1 == 22)
+
+        # Single contiguous worker slot range covering all tensor slabs.
+        worker_bytes = num_chunks * cpu_page_size
+        assert list(region.iter_worker_slot_ranges()) == [(0, worker_bytes)]
+
+        # Overflow guard must raise without mutating _worker_offset.
+        saved_offset = region._worker_offset
+        with pytest.raises(AssertionError):
+            region.create_next_worker_view(1)
+        assert region._worker_offset == saved_offset
+    finally:
+        region.cleanup()
+
+
+def test_layer_major_rejects_chunk_major_apis(iid):
+    """create_kv_memoryview() and create_canonical_view() require
+    chunk-major rows and must fail loudly on a layer-major region."""
+    region = SharedOffloadRegion(
+        engine_id=iid,
+        num_chunks=4,
+        rank=0,
+        kv_bytes_per_chunk=PAGE_SIZE,
+        cpu_page_size=PAGE_SIZE,
+        private=True,
+        unlink_owner=True,
+        layer_major=True,
+    )
+    try:
+        with pytest.raises(ValueError, match="chunk-major"):
+            region.create_kv_memoryview()
+        with pytest.raises(ValueError, match="chunk-major"):
+            region.create_canonical_view(0, PAGE_SIZE)
+    finally:
+        region.cleanup()
+
+
+@pytest.mark.parametrize(
+    ("num_chunks", "page_ratios", "expect_layer_major"),
+    [
+        # 2, 16, 2 KiB (at 4 KiB pages) with odd chunks leaves no slack to
+        # page-align the 16 KiB slab -> SharedOffloadRegion falls back.
+        (65, (0.5, 4.0, 0.5), False),
+        # Same sizes with even chunks need zero slab padding -> layer-major.
+        (64, (0.5, 4.0, 0.5), True),
+        # Odd chunks with row-alignment slack fit the aligned 16 KiB slab.
+        (65, (0.5, 4.0, 0.25), True),
+    ],
+)
+def test_layer_major_falls_back_when_aligned_slabs_do_not_fit(
+    iid,
+    num_chunks: int,
+    page_ratios: tuple[float, ...],
+    expect_layer_major: bool,
+):
+    """SharedOffloadRegion owns the layer-major fit check and falls back to
+    chunk-major when aligned slab starts exceed the worker's area."""
+    tensor_page_sizes = [int(r * PAGE_SIZE) for r in page_ratios]
+    cpu_page_size = sum(tensor_page_sizes)
+    row_bytes = ((cpu_page_size + PAGE_SIZE - 1) // PAGE_SIZE) * PAGE_SIZE
+    region = SharedOffloadRegion(
+        engine_id=iid,
+        num_chunks=num_chunks,
+        rank=0,
+        kv_bytes_per_chunk=row_bytes,
+        cpu_page_size=cpu_page_size,
+        private=True,
+        unlink_owner=True,
+        populate=False,
+        layer_major=True,
+        tensor_page_sizes=tensor_page_sizes,
+    )
+    try:
+        assert region.layer_major is expect_layer_major
+        views = [region.create_next_worker_view(sz) for sz in tensor_page_sizes]
+        expected_strides = (
+            [(sz, 1) for sz in tensor_page_sizes]
+            if expect_layer_major
+            else [(row_bytes, 1) for _ in tensor_page_sizes]
+        )
+        assert [v.stride() for v in views] == expected_strides
+    finally:
+        region.cleanup()
+
+
+@pytest.mark.parametrize(
+    ("r0_ratios", "r1_ratios", "r1_passes_sizes"),
+    [
+        ((1.0, 0.5), (1.0, 0.5), True),
+        # Heterogeneous per-rank page orders: rank 0 alone would fit aligned
+        # layer-major while rank 1 would not; both must fall back together.
+        ((1.0, 0.5, 0.5), (0.5, 1.0, 0.5), True),
+        # One-sided tensor_page_sizes=None must not bypass fallback either.
+        ((1.0,), (1.0,), False),
+    ],
+)
+def test_shared_layer_major_fallback_is_consistent_across_ranks(
+    iid,
+    r0_ratios: tuple[float, ...],
+    r1_ratios: tuple[float, ...],
+    r1_passes_sizes: bool,
+):
+    """In a multi-slot shared region, every rank falls back to chunk-major
+    together regardless of per-rank page order or omitted tensor_page_sizes."""
+    num_chunks = 3
+    r0_sizes = [int(r * PAGE_SIZE) for r in r0_ratios]
+    r1_sizes = [int(r * PAGE_SIZE) for r in r1_ratios]
+    cpu_page_size = sum(r0_sizes)
+    assert sum(r1_sizes) == cpu_page_size
+    kv_bytes_per_chunk = 2 * cpu_page_size
+
+    r0 = SharedOffloadRegion(
+        engine_id=iid,
+        num_chunks=num_chunks,
+        rank=0,
+        kv_bytes_per_chunk=kv_bytes_per_chunk,
+        cpu_page_size=cpu_page_size,
+        unlink_owner=False,
+        populate=False,
+        layer_major=True,
+        tensor_page_sizes=r0_sizes,
+    )
+    r1 = SharedOffloadRegion(
+        engine_id=iid,
+        num_chunks=num_chunks,
+        rank=1,
+        kv_bytes_per_chunk=kv_bytes_per_chunk,
+        cpu_page_size=cpu_page_size,
+        unlink_owner=False,
+        populate=False,
+        layer_major=True,
+        tensor_page_sizes=r1_sizes if r1_passes_sizes else None,
+    )
+    try:
+        assert not r0.layer_major
+        assert not r1.layer_major
+        r0_views = [r0.create_next_worker_view(sz) for sz in r0_sizes]
+        r1_views = [r1.create_next_worker_view(sz) for sz in r1_sizes]
+        for i, v in enumerate(r0_views):
+            v.fill_(10 + i)
+        for i, v in enumerate(r1_views):
+            v.fill_(20 + i)
+        for i, v in enumerate(r0_views):
+            assert torch.all(v == 10 + i)
+        for i, v in enumerate(r1_views):
+            assert torch.all(v == 20 + i)
+    finally:
+        r1.cleanup()
+        r0.cleanup()
+        _cleanup_file(f"/dev/shm/vllm_offload_{iid}.mmap")

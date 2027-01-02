@@ -68,6 +68,7 @@ from .utils import (
     as_single_stage,
     create_scheduler,
     create_vllm_config,
+    kv_cache_views,
     set_mtp_config,
 )
 
@@ -356,7 +357,7 @@ def test_scheduler_reports_mooncake_cache_source():
 def test_worker_methods_delegate_to_store_worker():
     vllm_config = _make_vllm_config()
     kv_cache_config = _make_kv_cache_config()
-    kv_caches = {"layer0": MagicMock()}
+    kv_caches = kv_cache_views(kv_cache_config, {"layer0": MagicMock()})
     metadata = MooncakeStoreConnectorMetadata(set(), set())
     finished_req_ids = {"req-1"}
 

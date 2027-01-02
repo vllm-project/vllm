@@ -114,6 +114,7 @@ class MockModelConfig:
     is_multimodal_model: bool = False
     supports_multimodal_inputs: bool = False
     renderer_num_workers: int = 1
+    renderer_prefix_token_cache_tokens: int = 0
     enable_prompt_embeds: bool = False
 
     def get_diff_sampling_param(self):
@@ -602,6 +603,8 @@ async def test_chat_full_generator_parse_runs_off_event_loop():
     parser_release = threading.Event()
     parser_thread_id: int | None = None
     parser_released = False
+    loop = asyncio.get_running_loop()
+    loop_free_while_counting = False
 
     class BlockingParser:
         tool_parser_cls = None
@@ -617,6 +620,10 @@ async def test_chat_full_generator_parse_runs_off_event_loop():
             return None, model_output, None
 
         def count_reasoning_tokens(self, token_ids):
+            nonlocal loop_free_while_counting
+            loop_ran = threading.Event()
+            loop.call_soon_threadsafe(loop_ran.set)
+            loop_free_while_counting = loop_ran.wait(timeout=1)
             return 0
 
     parser = BlockingParser()
@@ -652,6 +659,7 @@ async def test_chat_full_generator_parse_runs_off_event_loop():
 
     assert parser_thread_id != threading.get_ident()
     assert parser_released
+    assert loop_free_while_counting
     assert not isinstance(response, ErrorResponse)
     assert response.choices[0].message.content == "Hello"
 
@@ -2797,7 +2805,7 @@ def _build_harmony_online_renderer(
 ) -> OnlineRenderer:
     engine = MockEngine()
     engine.model_config.hf_config = MockHFConfig(model_type="gpt_oss")
-    engine.renderer.chat_template_config = None
+    engine.renderer.chat_template_config = ChatTemplateConfig()
     engine.renderer.config.kv_transfer_config = (
         KVTransferConfig(kv_connector=kv_connector, kv_role="kv_both")
         if kv_connector

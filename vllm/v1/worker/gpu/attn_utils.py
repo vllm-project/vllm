@@ -143,6 +143,8 @@ def get_kv_cache_layer_configs(
     layer_configs: dict[str, KVCacheLayerConfig] = {}
     layer_type = cast(type[Any], AttentionLayerBase)
     attn_layers = get_layers_from_vllm_config(vllm_config, layer_type)
+    parallel_config = vllm_config.parallel_config
+    use_dcp = parallel_config.max_dcp_size > 1
     for layer_name, attn_module in attn_layers.items():
         if attn_module.kv_sharing_target_layer_name:
             # This layer will use KV cache of the sharing target layer.
@@ -152,6 +154,10 @@ def get_kv_cache_layer_configs(
             layer_config = customize_layer_config(
                 attn_module.get_attn_backend(), layer_config, layer_name
             )
+            group_config = parallel_config.for_group(attn_module.parallel_group)
+            if use_dcp and group_config.decode_context_parallel_size == 1:
+                spec = replace(layer_config.spec, dcp_sharded=False)
+                layer_config = replace(layer_config, spec=spec)
             if attn_module.is_draft_layer:
                 layer_config = replace(layer_config, is_draft=True)
             layer_configs[layer_name] = layer_config
@@ -222,6 +228,29 @@ def get_kv_sharing_fast_prefill_eligible_layers(
             break
         eligible_layers.add(layer_name)
     return eligible_layers
+
+
+def check_spec_tree_support(
+    attn_groups: list[list[AttentionGroup]],
+    draft_layer_names: set[str],
+) -> None:
+    """Fail closed for a speculator that drafts trees: every target layer's
+    backend, recurrent ones included, must verify them. Draft layers verify
+    nothing, even when they share a KV cache group with target layers."""
+    unsupported = sorted(
+        {
+            group.backend.get_name()
+            for groups in attn_groups
+            for group in groups
+            if not group.backend.supports_spec_tree_verify
+            and not draft_layer_names.issuperset(group.layer_names)
+        }
+    )
+    if unsupported:
+        raise ValueError(
+            "The speculator drafts trees, but the target attention backend(s) "
+            f"{', '.join(unsupported)} do not verify them."
+        )
 
 
 def init_attn_backend(
@@ -512,6 +541,7 @@ def build_attn_metadata(
     ubatch_idx: int = 0,
     fast_prefill: FastPrefillBatchMetadata | None = None,
     req_idx: np.ndarray | None = None,
+    spec_tree_parents: torch.Tensor | None = None,
     pcp_partitioned: bool = False,
 ) -> dict[str, Any]:
     seq_lens = seq_lens[:num_reqs]
@@ -586,6 +616,7 @@ def build_attn_metadata(
             rswa_prefix_lens=rswa_prefix_lens,
             req_idx=req_idx,
             _token_to_req_indices_cache=token_to_req_indices,
+            spec_tree_parents=spec_tree_parents,
             **common_attn_metadata_extra_kwargs,
         )
 

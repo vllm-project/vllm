@@ -22,7 +22,7 @@ from vllm.v1.worker.gpu.sample.watermark import philox_gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.fly import compute_fly_entropy
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
-    RejectionSampler,
+    ChainRejectionSampler,
     gather_draft_sampled,
     unconditional_to_conditional_rates,
 )
@@ -1070,8 +1070,81 @@ def test_synthetic_rejection_sample(
         )
 
 
+@pytest.mark.parametrize("skip_masked_vocab_blocks", [False, True])
+@pytest.mark.parametrize("use_fp64", [False, True])
+@pytest.mark.parametrize("has_draft_logits", [False, True])
+@pytest.mark.parametrize(
+    "kept,peaked_draft",
+    [([1234], True), ([1234, 3001], True), ([100, 3001], False)],
+    ids=["one_token", "two_tokens", "draft_is_target"],
+)
+def test_recovery_with_empty_residual_samples_the_target(
+    kept: list[int],
+    peaked_draft: bool,
+    has_draft_logits: bool,
+    use_fp64: bool,
+    skip_masked_vocab_blocks: bool,
+):
+    """A rejected draft whose probability covers the target's everywhere leaves
+    max(p - q, 0) empty in FP32. The recovered token is then drawn from p;
+    otherwise the residual decides."""
+    torch.manual_seed(0)
+    num_trials, num_speculative_steps = 64, 2
+    # The sampler's top-k/top-p masks every token outside `kept`.
+    target = torch.full((VOCAB_SIZE,), float("-inf"), device=DEVICE)
+    target[kept] = torch.tensor([3.0, 0.0][: len(kept)], device=DEVICE)
+    if peaked_draft:
+        # A draft peaked on the target's best token: q rounds to 1 there.
+        draft = torch.randn(VOCAB_SIZE, device=DEVICE)
+        draft[kept[0]] = 100.0
+    else:
+        # q == p, over two vocab blocks.
+        draft = target.clone()
+    inputs = _build_rejection_sample_inputs(
+        target,
+        draft,
+        num_speculative_steps,
+        temperature=1.0,
+        num_trials=num_trials,
+        draft_temperature=None if has_draft_logits else 0.0,
+    )
+    sampled, num_sampled = _rejection_sample(
+        **inputs,
+        num_speculative_steps=num_speculative_steps,
+        # Reject the first draft of every request.
+        synthetic_conditional_rates=torch.zeros(num_speculative_steps, device=DEVICE),
+        use_fp64=use_fp64,
+        skip_masked_vocab_blocks=skip_masked_vocab_blocks,
+    )
+    assert (num_sampled == 1).all()
+    if has_draft_logits and not peaked_draft:
+        # Every residual is empty: the same draw as sampling the target.
+        first = slice(None, None, num_speculative_steps + 1)
+        expected = gumbel_sample(
+            inputs["target_logits"][first],
+            inputs["expanded_idx_mapping"][first],
+            inputs["temperature"],
+            inputs["seed"],
+            inputs["pos"][first],
+            apply_temperature=False,
+            is_drafting=False,
+            use_fp64=use_fp64,
+        )
+        assert expected.unique().tolist() == kept
+    else:
+        # The draft is kept[0]. If that is the only kept token, the residual is
+        # empty and p is that token; if not, the residual is the other one.
+        assert (inputs["draft_sampled"].view(num_trials, -1)[:, 1] == kept[0]).all()
+        expected = torch.full((num_trials,), kept[-1], device=DEVICE)
+    torch.testing.assert_close(sampled[:, 0], expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("skip_masked_vocab_blocks", [False, True])
+@pytest.mark.parametrize("fill", [float("nan"), float("-inf")])
 @pytest.mark.parametrize("temperature", [0.0, 1.0])
-def test_all_nan_target_logits_in_range(temperature: float):
+def test_all_nan_target_logits_in_range(
+    temperature: float, fill: float, skip_masked_vocab_blocks: bool
+):
     """Regression test for NaN breaking tl.argmax index bounds.
 
     An all-NaN target logits row makes every per-block local max NaN.
@@ -1081,7 +1154,8 @@ def test_all_nan_target_logits_in_range(temperature: float):
     (stochastic). The vocab size below gives a non-power-of-2 block count
     (3 blocks of 8192, padded to 4) so the padded region exists. Post-fix,
     NaN is mapped to -inf, so the kernels must complete without error and
-    emit in-range token ids.
+    emit in-range token ids. All -inf rows, whose blocks the resample kernel
+    may skip, must too.
     """
     torch.manual_seed(0)
     device = DEVICE
@@ -1090,7 +1164,7 @@ def test_all_nan_target_logits_in_range(temperature: float):
     vocab_size = 20000  # 3 vocab blocks of 8192, padded to 4
 
     target_logits_1d = torch.full(
-        (vocab_size,), float("nan"), device=device, dtype=torch.float32
+        (vocab_size,), fill, device=device, dtype=torch.float32
     )
     draft_logits_1d = torch.randn(vocab_size, device=device, dtype=torch.float32)
 
@@ -1102,7 +1176,11 @@ def test_all_nan_target_logits_in_range(temperature: float):
         num_trials=num_trials,
     )
 
-    sampled, num_sampled = _rejection_sample(**inputs, num_speculative_steps=K)
+    sampled, num_sampled = _rejection_sample(
+        **inputs,
+        num_speculative_steps=K,
+        skip_masked_vocab_blocks=skip_masked_vocab_blocks,
+    )
 
     assert ((num_sampled >= 1) & (num_sampled <= K + 1)).all()
     steps = torch.arange(K + 1, device=device).unsqueeze(0)
@@ -1332,7 +1410,7 @@ def test_verify_rejects_unproposed_drafts():
     for row in range(num_trials):
         sampling_states.add_request(row, SamplingParams(temperature=1.0, seed=row))
     sampling_states.apply_staged_writes()
-    rejection_sampler = object.__new__(RejectionSampler)
+    rejection_sampler = object.__new__(ChainRejectionSampler)
     rejection_sampler.sampler = SimpleNamespace(
         apply_sampling_params=lambda logits, *args: logits,
         sampling_states=sampling_states,
@@ -1439,7 +1517,7 @@ def test_greedy_drafts_are_verified_against_the_watermarked_sample(monkeypatch):
         prompt_len=SimpleNamespace(gpu=torch.full((num_reqs,), 2, device=device)),
         total_len=SimpleNamespace(gpu=torch.full((num_reqs,), 4, device=device)),
     )
-    rejection_sampler = object.__new__(RejectionSampler)
+    rejection_sampler = object.__new__(ChainRejectionSampler)
     rejection_sampler.sampler = sampler
     rejection_sampler.num_speculative_steps = K
     rejection_sampler.synthetic_conditional_rates = None

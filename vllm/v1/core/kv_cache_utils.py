@@ -7,7 +7,9 @@ import math
 import os
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import cache
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -24,6 +26,8 @@ from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.hashing import xxhash, xxhash_cbor
+from vllm.utils.math_utils import cdiv
+from vllm.utils.torch_utils import available_cpu_count
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
@@ -626,24 +630,27 @@ def _gen_mm_extra_hash_keys(
     return extra_keys, curr_mm_idx
 
 
-def _gen_lora_extra_hash_keys(request: Request) -> list[tuple[str, str, str]]:
+def _gen_lora_extra_hash_keys(request: Request) -> list[tuple[str, ...]]:
     """Generate extra keys related to LoRA for block hash computation.
 
-    The adapter path is included so that re-pointing a LoRA name at a different
-    adapter does not reuse KV computed with the previous one.
+    The adapter path and version are included so that re-pointing a LoRA name at
+    a different adapter does not reuse KV computed with the previous one.
 
     Args:
         request: The request object.
 
     Returns:
-        Return the LoRA name and path of the request if it is a LoRA request.
-        Return empty list otherwise.
+        Return the LoRA name, path and version (if set) of the request if it is
+        a LoRA request. Return empty list otherwise.
 
     """
     lora_request = request.lora_request
     if not lora_request:
         return []
-    return [("lora", lora_request.lora_name, lora_request.lora_path)]
+    key = ("lora", lora_request.lora_name, lora_request.lora_path)
+    if lora_request.lora_version is not None:
+        return [(*key, lora_request.lora_version)]
+    return [key]
 
 
 def _gen_prompt_embeds_extra_hash_keys(
@@ -671,6 +678,107 @@ def _gen_prompt_embeds_extra_hash_keys(
         embeds_hash = hashlib.sha256(tensor_data(block_prompt_embeds)).digest()
         request._prompt_embeds_per_block_hashes[block_range] = embeds_hash
     return [("prompt_embeds", embeds_hash)]
+
+
+# Hash prompt embeds on the thread pool only when the new blocks hold at least
+# this many bytes in total and per block. Below them, thread dispatch and GIL
+# handoffs between blocks cost about as much as the threads save.
+PROMPT_EMBEDS_PARALLEL_HASH_MIN_BYTES = 4 << 20
+PROMPT_EMBEDS_PARALLEL_HASH_MIN_BLOCK_BYTES = 32 << 10
+# Cap on the threads hashing prompt embeds. Empirically, hashing scales nearly
+# linearly to 8 threads. Measured on Threadripper 3970X and Xeon 8480+
+MAX_PROMPT_EMBEDS_HASH_THREADS = 8
+
+
+def num_prompt_embeds_hash_threads(vllm_config: VllmConfig) -> int:
+    """Threads to hash prompt embeds with: up to MAX_PROMPT_EMBEDS_HASH_THREADS,
+    sharing this node's usable CPUs with the other local data-parallel engine
+    cores. They are busy only while a large prompt is hashed."""
+    if not vllm_config.model_config.enable_prompt_embeds:
+        return 1
+    num_local_engines = max(1, vllm_config.parallel_config.data_parallel_size_local)
+    num_cpus = available_cpu_count() // (2 * num_local_engines)
+    return max(1, min(MAX_PROMPT_EMBEDS_HASH_THREADS, num_cpus))
+
+
+@cache
+def _prompt_embeds_hash_pool(num_threads: int) -> ThreadPoolExecutor:
+    """A pool of `num_threads` threads, created on first use so deployments
+    without large prompt embeds never start threads. `@cache` keeps one pool
+    per distinct `num_threads` until the process exits, where its idle threads
+    are joined; an engine core resolves a single count, so it has one pool."""
+    return ThreadPoolExecutor(num_threads, thread_name_prefix="prompt_embeds_hash")
+
+
+def _prehash_prompt_embeds_blocks(
+    request: Request,
+    start_token_idx: int,
+    num_tokens: int,
+    hash_block_size: int,
+    embeds_hash_span: int,
+    num_threads: int,
+) -> None:
+    """Hash the prompt embeds of the full blocks from `start_token_idx` on, in
+    parallel, into the request's per-block cache that
+    `_gen_prompt_embeds_extra_hash_keys` reads. Blocks too few or too small to
+    pay for thread dispatch and GIL handoffs are left to that per-block path.
+
+    `hashlib` releases the GIL while hashing large buffers, so the threads
+    scale. Each task hashes a contiguous run of blocks to amortize dispatch.
+    """
+    prompt_embeds = request.prompt_embeds
+    if prompt_embeds is None:
+        return
+    embeds_end = min(num_tokens, len(prompt_embeds))
+    num_blocks = (embeds_end - start_token_idx) // hash_block_size
+    if num_blocks < 2:
+        # Nothing to parallelize, e.g. on decode steps, which start past the
+        # prompt.
+        return
+    row_nbytes = prompt_embeds.nbytes // len(prompt_embeds)
+    block_nbytes = embeds_hash_span * row_nbytes
+    if (
+        block_nbytes < PROMPT_EMBEDS_PARALLEL_HASH_MIN_BLOCK_BYTES
+        or num_blocks * block_nbytes < PROMPT_EMBEDS_PARALLEL_HASH_MIN_BYTES
+    ):
+        return
+    if not (prompt_embeds.is_cpu and prompt_embeds.is_contiguous()):
+        # tensor_data would copy the whole tensor, the per-block path
+        # copies one block at a time.
+        return
+
+    cached = request._prompt_embeds_per_block_hashes
+    block_starts = range(
+        start_token_idx, start_token_idx + num_blocks * hash_block_size, hash_block_size
+    )
+    todo = [
+        block
+        for start in block_starts
+        if (block := (start, start + embeds_hash_span)) not in cached
+    ]
+    if (
+        len(todo) < 2
+        or len(todo) * block_nbytes < PROMPT_EMBEDS_PARALLEL_HASH_MIN_BYTES
+    ):
+        # Too few blocks are left once those already hashed are skipped.
+        return
+
+    # The bytes `_gen_prompt_embeds_extra_hash_keys` hashes, sliced without
+    # torch ops because they re-acquire the GIL, which serializes the threads.
+    data = tensor_data(prompt_embeds)
+
+    def hash_blocks(ranges: list[tuple[int, int]]) -> list[bytes]:
+        return [
+            hashlib.sha256(data[start * row_nbytes : end * row_nbytes]).digest()
+            for start, end in ranges
+        ]
+
+    # A few runs per thread even out threads that land on busier cores.
+    chunk_size = cdiv(len(todo), 4 * num_threads)
+    chunks = [todo[i : i + chunk_size] for i in range(0, len(todo), chunk_size)]
+    pool = _prompt_embeds_hash_pool(num_threads)
+    for ranges, digests in zip(chunks, pool.map(hash_blocks, chunks)):
+        cached.update(zip(ranges, digests))
 
 
 def generate_block_hash_extra_keys(
@@ -878,7 +986,7 @@ def resolve_kv_cache_block_sizes(
       hashing is inactive, or prefix caching is off for a mamba group.
     """
     cache_config = vllm_config.cache_config
-    dcp = vllm_config.parallel_config.decode_context_parallel_size
+    dcp = vllm_config.parallel_config.max_dcp_size
     groups = kv_cache_config.kv_cache_groups
 
     if len(groups) <= 1:
@@ -1002,7 +1110,7 @@ def resolve_cache_hit_alignment_tokens(
     if partial_hash_hits_enabled(
         groups,
         hash_block_size,
-        vllm_config.parallel_config.decode_context_parallel_size,
+        vllm_config.parallel_config.max_dcp_size,
         manager_classes,
     ):
         return hash_block_size
@@ -1013,6 +1121,7 @@ def get_request_block_hasher(
     hash_block_size: int,
     caching_hash_fn: Callable[[Any], bytes],
     num_hash_lookahead_tokens: int = 0,
+    num_prompt_embeds_hash_threads: int = 1,
 ) -> Callable[[Request], list[BlockHash]]:
     """Returns a function which computes the list of un-computed block hashes
     of a request.
@@ -1027,6 +1136,10 @@ def get_request_block_hasher(
     depends on, so it is emitted only once those tokens exist. The block tokens
     stay the hashed tokens; the extra keys become `(E, *tokens)`, where `E`
     covers the block and those tokens.
+
+    With `num_prompt_embeds_hash_threads` > 1, the prompt embeds of large
+    batches of new blocks are hashed on a lazily created pool of that many
+    threads. The digests, and so the block hashes, are the same.
     """
 
     def request_block_hasher(request: Request) -> list[BlockHash]:
@@ -1047,6 +1160,16 @@ def get_request_block_hasher(
                     start_token_idx,
                     start_token_idx + hash_block_size,
                 )
+
+        if num_prompt_embeds_hash_threads > 1:
+            _prehash_prompt_embeds_blocks(
+                request,
+                start_token_idx,
+                num_tokens,
+                hash_block_size,
+                hash_block_size + num_hash_lookahead_tokens,
+                num_prompt_embeds_hash_threads,
+            )
 
         prev_block_hash_value = (
             request.block_hashes[-1] if request.block_hashes else None

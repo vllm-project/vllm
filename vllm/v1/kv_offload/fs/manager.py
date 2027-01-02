@@ -76,23 +76,38 @@ class FSOffloadingManager(OffloadingManager):
     @override
     def lookup(
         self,
-        key: OffloadKey,
+        keys: Sequence[OffloadKey],
         req_context: ReqContext,
         *,
         record_sync: bool = True,
-    ) -> LookupResult:
-        if key in self._index:
-            self._index.move_to_end(key)
-            return LookupResult.HIT
-        if key in self._storing:
-            return LookupResult.HIT_PENDING
-        found = self._fs_lookup.lookup(key, req_context)
-        if found is None:
-            return LookupResult.RETRY
-        if not found:
-            return LookupResult.MISS
-        self._remember(key)
-        return LookupResult.HIT
+    ) -> Sequence[LookupResult]:
+        results = [LookupResult.MISS] * len(keys)
+        unprobed: list[int] = []
+        for i, key in enumerate(keys):
+            if key in self._index:
+                results[i] = LookupResult.HIT
+            elif key in self._storing:
+                results[i] = LookupResult.HIT_PENDING
+            else:
+                unprobed.append(i)
+        if unprobed:
+            found = self._fs_lookup.lookup([keys[i] for i in unprobed], req_context)
+            assert len(found) == len(unprobed)
+            for i, hit in zip(unprobed, found):
+                if hit is None:
+                    results[i] = LookupResult.RETRY
+                elif hit:
+                    results[i] = LookupResult.HIT
+        # Touch indexed hits and insert disk hits in input order, so a mixed
+        # batch keeps its LRU order.
+        for key, result in zip(keys, results):
+            if result is not LookupResult.HIT:
+                continue
+            if key in self._index:
+                self._index.move_to_end(key)
+            else:
+                self._remember(key)
+        return results
 
     @override
     def commit_hits(
@@ -130,9 +145,17 @@ class FSOffloadingManager(OffloadingManager):
         trigger: StoreTrigger,
         drain: bool = False,
     ) -> PrepareStoreOutput | None:
-        keys_to_store = [
-            k for k in keys if k not in self._index and k not in self._storing
-        ]
+        # The bounded index can forget a hit's files; do not rewrite them.
+        # Deduplicate in order so unsplit stores match the deduped GPU spec.
+        keys_to_store = list(
+            dict.fromkeys(
+                k
+                for k in keys
+                if trigger is not StoreTrigger.ON_HIT
+                and k not in self._index
+                and k not in self._storing
+            )
+        )
         self._storing.update(keys_to_store)
         # Empty, not None: None counts as an allocation failure.
         return PrepareStoreOutput(
@@ -195,7 +218,9 @@ class FSOffloadingManager(OffloadingManager):
         self._fs_lookup.cleanup(req_context.req_id)
 
     @override
-    def reset_cache(self) -> None:
+    def reset_cache(
+        self, flushed_keys: Collection[OffloadKey] = (), *, reset_id: int = 0
+    ) -> None:
         # Pre-reset jobs never reach complete_store, so drop them here too.
         self._index.clear()
         self._storing.clear()

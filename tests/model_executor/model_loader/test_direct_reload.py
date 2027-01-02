@@ -887,3 +887,39 @@ def test_auto_refused_model_reloads_layerwise(monkeypatch):
     finish_reload(target, _MODEL_CONFIG, _DEVICE)
     assert calls == ["init", "finalize"]
     assert reloads_directly(_cold_start(_checkpoint()))
+
+
+def test_meta_processed_weights_direct_reload():
+    """Models built on meta with pre-processed peer weights reload directly."""
+    from vllm.model_executor.model_loader.utils import _register_processed_tensors
+    from vllm.preload.ipc_backends.base import storage_bytes
+    from vllm.preload.utils import collect_tensors
+    from vllm.preload.weight_seed.utils import build_manifest, rebuild_tensors
+
+    donor = _cold_start(_checkpoint())
+    tensors, kinds, aliases = collect_tensors(donor)
+    manifest, storages = build_manifest(tensors, kinds)
+    rebuilt = rebuild_tensors(manifest, [storage_bytes(s).clone() for s in storages])
+
+    with torch.device("meta"):
+        receiver = _ToyModel()
+    record_checkpoint_layout(receiver, from_meta=True)
+    _register_processed_tensors(receiver, rebuilt, manifest, aliases)
+    assert reloads_directly(receiver)
+
+    before_ptrs = {n: p.data_ptr() for n, p in receiver.named_parameters()}
+    start_reload(receiver)
+    receiver.load_weights(_checkpoint(1.01).items())
+    finish_reload(receiver, _MODEL_CONFIG, _DEVICE)
+
+    _assert_same(_state(receiver), _state(_cold_start(_checkpoint(1.01))))
+    assert {n: p.data_ptr() for n, p in receiver.named_parameters()} == before_ptrs
+    assert receiver.nvfp4.weight_scale_2.retired
+
+    # First direct reload populates _required_params; later partial loads fail.
+    begin_direct_reload(receiver)
+    receiver.load_weights(
+        [(k, v) for k, v in _checkpoint().items() if k != "engram.weight"]
+    )
+    with pytest.raises(RuntimeError, match=r"did not load 1 .*engram\.weight"):
+        finish_direct_reload(receiver, _MODEL_CONFIG, _DEVICE)

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
@@ -166,7 +167,31 @@ def gather_draft_sampled(
     return draft_sampled, pos
 
 
-class RejectionSampler:
+class RejectionSampler(ABC):
+    """Verifies a step's drafts and samples the target's tokens. Implemented
+    by `ChainRejectionSampler` and `TreeRejectionSampler`: a new sampling
+    feature (e.g. sampling masks, watermarking) must be added to every
+    implementation it is compatible with, and refused for the others (for
+    trees, in `VllmConfig._check_supports_spec_trees`)."""
+
+    enable_adaptive_verification: bool = False
+
+    @abstractmethod
+    def __call__(
+        self,
+        logits: torch.Tensor,
+        input_batch: InputBatch,
+        draft_logits: DraftLogitsCache | None = None,
+        num_drafts: torch.Tensor | None = None,
+    ) -> SamplerOutput:
+        raise NotImplementedError
+
+
+class ChainRejectionSampler(RejectionSampler):
+    """Verifies chain drafts. Keep `TreeRejectionSampler._sample_target` in
+    sync with `_verify_in_chunks`: a sampling feature added here must be
+    added there too, or refused for trees."""
+
     def __init__(
         self,
         sampler: Sampler,
@@ -478,7 +503,11 @@ class RejectionSampler:
         past it as placeholders and samples the first from the target."""
         # NOTE(woosuk): We intentionally compute num_nans before sampling to make clear
         # that num_nans is computed before applying penalties and temperature.
-        num_nans = get_num_nans(logits) if self.sampler.compute_nans else None
+        num_nans = (
+            get_num_nans(logits, input_batch.cu_num_logits)
+            if self.sampler.compute_nans
+            else None
+        )
 
         draft_sampled, pos = gather_draft_sampled(
             input_batch.input_ids,

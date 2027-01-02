@@ -9,7 +9,7 @@ import uuid
 from abc import ABC, abstractmethod
 from collections import OrderedDict, defaultdict
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import chain, islice
 from typing import TYPE_CHECKING, Any
 
@@ -20,6 +20,7 @@ from vllm.distributed.aux_output_connector.object_store import (
     aux_salt_dir,
     client_cache_salt,
 )
+from vllm.distributed.aux_output_connector.params import aux_output_window
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     get_routed_experts_bytes_per_token,
@@ -227,6 +228,7 @@ class AuxOutputConnectorMetadata:
     object_runs: list[str] | None = None
     object_writes: dict[str, list[AuxObject]] | None = None
     object_block_size: int = 0
+    object_windows: dict[str, tuple[int, int]] | None = None
 
 
 @dataclass(slots=True)
@@ -378,7 +380,9 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         for request_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
             self._sent_hash_counts.setdefault(request_id, 0)
             request = requests[request_id]
-            self._computed_from.setdefault(request_id, request.num_computed_tokens)
+            if request_id not in self._computed_from:
+                self._computed_from[request_id] = request.num_computed_tokens
+                self._mark_partial_block_rowless(request, request.num_computed_tokens)
             packed = self._take_new_hashes(
                 request, request.num_computed_tokens + num_tokens
             )
@@ -421,7 +425,8 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         self, request: Request, num_local: int, num_external: int
     ) -> int:
         num_hit = num_local + num_external
-        if num_hit <= self._emit_start(request):
+        # A whole-prompt load (P/D) still recomputes the last prompt token.
+        if min(num_hit, request.num_tokens - 1) <= self._emit_start(request):
             for block, keys in islice(
                 self._kv_blocks(request.block_hashes),
                 num_local // self._block_size,
@@ -473,6 +478,18 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
     def _gpu_cached(self, block_hash: BlockHash) -> bool:
         return self._kv_cache_manager.has_cached_block(block_hash, self._group_id)
 
+    def _mark_partial_block_rowless(self, request: Request, computed_from: int) -> None:
+        # A block started mid-block has no rows for its leading tokens.
+        index, offset = divmod(computed_from, self._block_size)
+        if not offset:
+            return
+        last = (index + 1) * (self._block_size // self._hash_block_size) - 1
+        if last < len(request.block_hashes):
+            block_hash = request.block_hashes[last]
+            block = maybe_convert_block_hash(block_hash)
+            if block not in self._kv_cached:
+                self._rowless[block] = block_hash
+
     def _kv_blocks(
         self, hashes: Sequence[BlockHash]
     ) -> Iterator[tuple[ExternalBlockHash, Sequence[BlockHash]]]:
@@ -487,19 +504,9 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
     ) -> np.ndarray | None:
         """Return the accepted R3 rows for one scheduled request."""
         request_id = request.request_id
-        # The block this request started mid-block has no rows here. Its hash
-        # exists only once its last token is known; record the block before
-        # the scheduler can cache it.
-        computed_from = self._computed_from.get(request_id, 0)
-        index, offset = divmod(computed_from, self._block_size)
-        last = (index + 1) * (self._block_size // self._hash_block_size) - 1
-        if offset and self._sent_hash_counts[request_id] <= last < len(
-            request.block_hashes
-        ):
-            block_hash = request.block_hashes[last]
-            block = maybe_convert_block_hash(block_hash)
-            if block not in self._kv_cached:
-                self._rowless[block] = block_hash
+        self._mark_partial_block_rowless(
+            request, self._computed_from.get(request_id, 0)
+        )
         assert output is not None and request_id in output, (
             f"auxiliary output worker output is missing {request_id}"
         )
@@ -596,6 +603,9 @@ class _ObjectRequest:
     computed: int = 0
     running: bool = False
     in_worker: bool = False
+    # Finite windows only: their end, and the private objects written so far.
+    emit_end: int | None = None
+    listing: list[AuxObject] = field(default_factory=list)
 
 
 class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
@@ -645,9 +655,13 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         size = self._object_size
         for state in self._requests.values():
             # Only settled steps publish; most steps complete no span.
+            target = state.written - state.written % size + size
+            if state.emit_end is not None:
+                target = min(target, state.emit_end)
             if (
                 state.running
-                and (settled := self._settled(state.request)) >= state.written + size
+                and state.written < target
+                and (settled := self._settled(state.request)) >= target
             ):
                 self._write_blocks(state, settled)
         metadata = self._take_metadata(
@@ -656,6 +670,12 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             object_runs=self._runs or None,
             object_writes=self._writes or None,
             object_block_size=size,
+            object_windows={
+                r: (state.prompt_start, state.emit_end)
+                for r in self._runs
+                if (state := self._requests[r]).emit_end is not None
+            }
+            or None,
         )
         self._runs, self._writes = [], {}
         return metadata
@@ -670,15 +690,24 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         the end of the hit, so that row is neither written nor listed."""
         state = self._requests.get(request.request_id)
         if state is None:
+            params = request.sampling_params
+            assert params is not None
             salt_dir = aux_salt_dir(client_cache_salt(request.cache_salt))
-            state = _ObjectRequest(request, salt_dir, self._emit_start(request))
+            start, end = aux_output_window(params) or (params.aux_output_start, None)
+            if start is None:
+                start = self._emit_start(request)
+            state = _ObjectRequest(request, salt_dir, start, emit_end=end)
             self._requests[request.request_id] = state
         if state.running:
             return
         state.running = state.in_worker = True
-        state.start = state.written = round_up(
-            request.num_computed_tokens, self._object_size
-        )
+        start = request.num_computed_tokens
+        if state.emit_end is None:
+            start = round_up(start, self._object_size)
+        else:
+            start = max(start, state.prompt_start)
+        state.start = state.written = start
+        state.listing.clear()
         self._runs.append(request.request_id)
 
     def _object_key(self, state: _ObjectRequest, start: int) -> str:
@@ -691,6 +720,12 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         """Write the full spans of the current run that end at `limit` or
         before and are hashed, whatever any KV cache group keeps: every span
         another request can hit was computed by a run that writes it."""
+        if state.emit_end is not None:
+            end = min(limit, state.request.num_tokens - 1, state.emit_end)
+            if end != state.emit_end:
+                end -= end % self._object_size
+            self._write_window(state, end)
+            return
         request, size = state.request, self._object_size
         end = min(limit, len(request.block_hashes) * self._hash_block_size)
         writes = [
@@ -705,6 +740,16 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
                     bytes.fromhex(key.rpartition("/")[2]) for key, _, _ in writes
                 )
 
+    def _write_window(self, state: _ObjectRequest, end: int) -> None:
+        size = self._object_size
+        while state.written < end:
+            stop = min(end, state.written - state.written % size + size)
+            key = f"{self._key_prefix}/{state.salt_dir}/tail-{uuid.uuid4().hex}"
+            span = (key, state.written, stop)
+            state.listing.append(span)
+            self._writes.setdefault(state.request.request_id, []).append(span)
+            state.written = stop
+
     def _end_run(
         self, state: _ObjectRequest, end: int, limit: int, tail: bool = True
     ) -> list[AuxObject]:
@@ -717,6 +762,16 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         tail."""
         request = state.request
         end = min(end, request.num_tokens - 1)
+        if state.emit_end is not None:
+            end = min(end, state.emit_end)
+            self._write_blocks(state, min(limit, end))
+            if tail:
+                self._write_window(state, end)
+            return [
+                (key, start, min(stop, end))
+                for key, start, stop in state.listing
+                if start < end
+            ]
         self._write_blocks(state, limit)
         size = self._object_size
         first = state.prompt_start - state.prompt_start % size
@@ -741,12 +796,22 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         return request.num_computed_tokens - in_flight
 
     def max_cache_hit(self, request: Request) -> int:
-        return min(self._before_dropped(request), request.num_tokens - 1)
+        window = aux_output_window(request.sampling_params)
+        if window is None:
+            limit = self._before_dropped(request)
+        else:
+            # A window computes its own rows; an empty one needs none.
+            limit = window[0] if window[0] < window[1] else request.num_tokens
+        return min(limit, request.num_tokens - 1)
 
     def cap_external_hit(
         self, request: Request, num_local: int, num_external: int
     ) -> int:
         num_hit = num_local + num_external
+        if aux_output_window(request.sampling_params) is not None:
+            # A whole-prompt load (P/D) still recomputes the last prompt token.
+            skipped = min(num_hit, request.num_tokens - 1)
+            return num_external if skipped <= self.max_cache_hit(request) else 0
         hashed = len(request.block_hashes) * self._hash_block_size
         usable = num_hit % self._object_size == 0 and num_hit <= min(
             hashed, self._before_dropped(request)
@@ -801,9 +866,11 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             return
         num_computed = request.num_computed_tokens
         if not request.is_finished():
-            self._write_blocks(state, num_computed)
-            state.running = False
-            state.computed = num_computed
+            # A preempted request that only loaded KV has no run to end.
+            if state.running:
+                self._write_blocks(state, num_computed)
+                state.running = False
+                state.computed = num_computed
             return
         del self._requests[request_id]
         if state.in_worker:

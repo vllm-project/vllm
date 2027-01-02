@@ -21,7 +21,7 @@ from vllm.distributed import (
 )
 from vllm.distributed import utils as dist_utils
 from vllm.inputs import MultiModalInput, mm_input
-from vllm.model_executor.layers.activation import SiluAndMulWithClamp
+from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
 from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.conv import Conv2dLayer, Conv3dLayer
 from vllm.model_executor.layers.fusion.mm_input_norm import IdentityInputNorm
@@ -95,7 +95,7 @@ class Glm5NextVisionMLP(nn.Module):
         self,
         in_features: int,
         hidden_features: int,
-        swiglu_limit: float,
+        swiglu_limit: float | None,
         bias: bool = True,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
@@ -118,8 +118,11 @@ class Glm5NextVisionMLP(nn.Module):
             prefix=f"{prefix}.down_proj",
             disable_tp=use_data_parallel,
         )
-        # GLM-5.3-Flash clamps the vision SwiGLU gate/up unlike GLM-OCR/GLM-4V.
-        self.act_fn = SiluAndMulWithClamp(swiglu_limit=swiglu_limit)
+        self.act_fn = (
+            SiluAndMul()
+            if swiglu_limit is None
+            else SiluAndMulWithClamp(swiglu_limit=swiglu_limit)
+        )
 
     def forward(self, x: torch.Tensor):
         x, _ = self.gate_up_proj(x)
@@ -246,7 +249,7 @@ class Glm5NextVisionBlock(nn.Module):
         dim: int,
         num_heads: int,
         mlp_hidden_dim: int,
-        swiglu_limit: float,
+        swiglu_limit: float | None,
         norm_layer: partial[nn.Module] | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
@@ -304,7 +307,7 @@ class Glm5NextPatchMerger(nn.Module):
         self,
         d_model: int,
         context_dim: int,
-        swiglu_limit: float,
+        swiglu_limit: float | None,
         quant_config: QuantizationConfig | None = None,
         bias: bool = False,
         prefix: str = "",
@@ -338,8 +341,11 @@ class Glm5NextPatchMerger(nn.Module):
             prefix=f"{prefix}.down_proj",
             disable_tp=use_data_parallel,
         )
-        # GLM-5.3-Flash also clamps the merger SwiGLU.
-        self.act_fn = SiluAndMulWithClamp(swiglu_limit=swiglu_limit)
+        self.act_fn = (
+            SiluAndMul()
+            if swiglu_limit is None
+            else SiluAndMulWithClamp(swiglu_limit=swiglu_limit)
+        )
         self.extra_activation_func = nn.GELU()
 
     def forward(self, x: torch.Tensor):
@@ -372,6 +378,8 @@ class Glm5NextVisionTransformer(nn.Module):
         input_norm: nn.Module | None = None,
         prefix: str = "",
         dequantize_quantized_weights: bool = False,
+        *,
+        use_swiglu_clamp: bool = True,
     ) -> None:
         super().__init__()
         # The tower is built in BF16; a ModelOpt mixed-precision checkpoint
@@ -396,12 +404,15 @@ class Glm5NextVisionTransformer(nn.Module):
         self.spatial_merge_size = vision_config.spatial_merge_size
         self.out_hidden_size = vision_config.out_hidden_size
 
-        swiglu_limit = vision_config.swiglu_limit
-        if swiglu_limit is None:
-            swiglu_limit = text_config.swiglu_limit
-        assert swiglu_limit is not None, (
-            "GLM-5.3-Flash vision requires swiglu_limit (vision_config or text_config)"
-        )
+        swiglu_limit = None
+        if use_swiglu_clamp:
+            swiglu_limit = vision_config.swiglu_limit
+            if swiglu_limit is None:
+                swiglu_limit = text_config.swiglu_limit
+            assert swiglu_limit is not None, (
+                "GLM-5.3-Flash vision requires swiglu_limit "
+                "(vision_config or text_config)"
+            )
 
         # Single construction pass — no abs-pos embeddings / post-conv norm (OCR delta).
         self.patch_embed = Glm5NextVisionPatchEmbed(
