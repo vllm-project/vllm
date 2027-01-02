@@ -16,6 +16,7 @@ from importlib.util import find_spec
 
 import torch
 
+from vllm.entrypoints.cli.registry import CLI_COMMANDS
 from vllm.entrypoints.cli.types import CLISubcommand
 from vllm.logger import init_logger
 
@@ -77,7 +78,7 @@ class DownloadKernelsSubcommand(CLISubcommand):
     ) -> FlexibleArgumentParser:
         parser = subparsers.add_parser(
             self.name,
-            help="Install precompiled kernels for faster startup.",
+            help=CLI_COMMANDS["download-kernels"].help,
             description=(
                 "Install the precompiled kernels that vLLM's dependencies would "
                 "otherwise download or compile at startup. Run it after "

@@ -8,6 +8,7 @@ import platform
 import typing
 from pathlib import Path
 
+from vllm.entrypoints.cli.registry import CLI_COMMANDS
 from vllm.entrypoints.cli.types import CLISubcommand
 
 if typing.TYPE_CHECKING:
@@ -113,7 +114,7 @@ class SnapshotSubcommand(CLISubcommand):
     ) -> FlexibleArgumentParser:
         parser = subparsers.add_parser(
             self.name,
-            help="Create, inspect, or restore an initialized vLLM snapshot.",
+            help=CLI_COMMANDS["snapshot"].help,
             usage="vllm snapshot <create|inspect|restore> [options]",
         )
         actions = parser.add_subparsers(required=True, dest="snapshot_action")

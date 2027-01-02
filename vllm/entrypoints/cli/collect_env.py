@@ -5,6 +5,7 @@ import argparse
 import typing
 
 from vllm.collect_env import main as collect_env_main
+from vllm.entrypoints.cli.registry import CLI_COMMANDS
 from vllm.entrypoints.cli.types import CLISubcommand
 
 if typing.TYPE_CHECKING:
@@ -28,8 +29,8 @@ class CollectEnvSubcommand(CLISubcommand):
     ) -> FlexibleArgumentParser:
         return subparsers.add_parser(
             "collect-env",
-            help="Start collecting environment information.",
-            description="Start collecting environment information.",
+            help=CLI_COMMANDS["collect-env"].help,
+            description=CLI_COMMANDS["collect-env"].help,
             usage="vllm collect-env",
         )
 
