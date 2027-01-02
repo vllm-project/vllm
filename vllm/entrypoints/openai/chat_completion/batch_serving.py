@@ -294,13 +294,14 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                 parser, chat_params = self.online_renderer.prepare_parser(request)
                 if parser is not None:
                     parser.set_prompt_token_ids(final_res.prompt_token_ids)
-                    reasoning, content, _ = parser.parse(
+                    reasoning, content, _ = await asyncio.to_thread(
+                        parser.parse,
                         output.text,
                         request=request,
                         model_output_token_ids=output.token_ids,
                     )
-                    total_reasoning_tokens += parser.count_reasoning_tokens(
-                        output.token_ids
+                    total_reasoning_tokens += await asyncio.to_thread(
+                        parser.count_reasoning_tokens, output.token_ids
                     )
                     if not request.include_reasoning:
                         reasoning = None
