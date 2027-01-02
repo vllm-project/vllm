@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
-from contextlib import nullcontext
 from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -158,29 +157,32 @@ def test_qwen4_exp_mtp_returns_sample_and_multi_streams(
     model.hc_count = 2
     model.hidden_size = 4
     model.num_mtp_layers = 1
-    if backend == "nvidia":
-        # The nvidia forward passes the norm weights to the fused Triton
-        # kernel (bypassed below): the norms only carry weights here.
-        class NormStub(torch.nn.Module):
-            def __init__(self, width: int) -> None:
-                super().__init__()
-                self.weight = torch.nn.Parameter(torch.zeros(width))
-                self.variance_epsilon = 1e-6
 
-        model.pre_fc_norm_embedding = NormStub(model.hidden_size)
-        model.pre_fc_norm_hidden = NormStub(model.hc_count * model.hidden_size)
-    else:
-        model.pre_fc_norm_embedding = torch.nn.Identity()
-        model.pre_fc_norm_hidden = torch.nn.Identity()
+    # The forward passes the norm weights to the fused Triton kernel (bypassed
+    # below): the norms only carry weights here.
+    class NormStub(torch.nn.Module):
+        def __init__(self, width: int) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(width))
+            self.variance_epsilon = 1e-6
+
+    model.pre_fc_norm_embedding = NormStub(model.hidden_size)
+    model.pre_fc_norm_hidden = NormStub(model.hc_count * model.hidden_size)
+    if backend == "amd":
+        model.unit_injection = torch.zeros(3, model.hc_count)
     model.fc_embedding = torch.nn.Identity()
     model.fc_hidden = torch.nn.Identity()
 
     def decoder(**kwargs):
         """Check that the embedding residual shares the hidden state's token slice."""
         hidden = kwargs["hidden_states"]
-        if backend == "nvidia":
-            prev_block_output = kwargs["prev_block_output"]
-            assert prev_block_output.shape == (hidden.shape[0], model.hidden_size)
+        prev_block_output = kwargs["prev_block_output"]
+        assert prev_block_output.shape == (hidden.shape[0], model.hidden_size)
+        if backend == "amd":
+            # Zero logits, i.e. unit weight, for every row and HC branch.
+            injection = kwargs["prev_injection"]
+            assert injection.shape == (hidden.shape[0], model.hc_count)
+            assert not injection.any()
         return hidden, hidden, torch.zeros(hidden.shape[0], model.hc_count)
 
     model.layers = [decoder]
@@ -204,13 +206,9 @@ def test_qwen4_exp_mtp_returns_sample_and_multi_streams(
         patch(f"{mtp_module}.sp_shard", side_effect=lambda x: x[:2]),
         patch(f"{mtp_module}.sp_all_gather", side_effect=gather),
         # The fused norm kernel is CUDA-only; it has dedicated kernel tests.
-        (
-            patch(
-                f"{mtp_module}.fused_pre_fc_norms_split",
-                side_effect=lambda embeds, hidden, *args: (embeds, hidden),
-            )
-            if backend == "nvidia"
-            else nullcontext()
+        patch(
+            f"{mtp_module}.fused_pre_fc_norms_split",
+            side_effect=lambda embeds, hidden, *args: (embeds, hidden),
         ),
     ):
         sample_hidden, returned_multi_hidden = model.forward(

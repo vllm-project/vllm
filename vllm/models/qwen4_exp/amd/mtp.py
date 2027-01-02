@@ -21,6 +21,7 @@ from torch import nn
 from transformers import Qwen4ExpTextConfig
 
 from vllm.config import VllmConfig, replace, set_current_vllm_config
+from vllm.kernels.triton.fused_pre_fc_norms import fused_pre_fc_norms_split
 from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ColumnParallelLinear
@@ -251,6 +252,16 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         self.pre_fc_norm_hidden = GemmaRMSNorm(
             self.hidden_size * self.hc_count, eps=config.rms_norm_eps
         )
+        # Zero injection logits weight a block output by 2 * sigmoid(0) = 1: the
+        # decoder layer's first combine then adds the embedding residual to every
+        # HC branch.
+        self.register_buffer(
+            "unit_injection",
+            torch.zeros(
+                vllm_config.scheduler_config.max_num_batched_tokens, self.hc_count
+            ),
+            persistent=False,
+        )
         # HC final mixer collapses the multi stream into [T, H] for the LM head.
         hc_config = HyperConnectionConfig(
             hc_count=config.hc_count,
@@ -268,6 +279,15 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states"], self.hidden_size * self.hc_count
         )
+
+    def process_weights_after_loading(self) -> None:
+        if self.unit_injection.is_meta:
+            device = next((p.device for p in self.parameters() if p.is_cuda), None)
+            if device is not None:
+                torch.utils.swap_tensors(
+                    self.unit_injection,
+                    torch.zeros_like(self.unit_injection, device=device),
+                )
 
     def _iter_qsa_attentions(self):
         """Yield MTP attention modules that own a QSA indexer."""
@@ -314,34 +334,38 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         if inputs_embeds is None:
             assert input_ids is not None
             inputs_embeds = self.embed_input_ids(input_ids)
+        # Both pre-FC norms in one launch.
+        num_tokens = hidden_states.shape[0]
+        inputs_embeds, hidden_states = fused_pre_fc_norms_split(
+            inputs_embeds,
+            hidden_states.view(num_tokens, hc_count * hidden_size),
+            self.pre_fc_norm_embedding.weight,
+            self.pre_fc_norm_hidden.weight,
+            self.pre_fc_norm_embedding.variance_epsilon,
+        )
         # Embedding branch: pre-norm -> fc_embedding -> [T, H].
-        inputs_embeds = self.pre_fc_norm_embedding(inputs_embeds)
         inputs_embeds = self.fc_embedding(inputs_embeds)
 
         # Backbone hidden is multi-stream [T, hc_count*H] (scheme A:
         # the main model truly emits the pre-final-mixer multi stream
         # on the first step; subsequent steps reuse the prior draft
         # step's multi stream).
-        num_tokens = hidden_states.shape[0]
         hidden_states = hidden_states.view(num_tokens, hc_count, hidden_size)
-        hidden_states = self.pre_fc_norm_hidden(hidden_states.flatten(-2)).view(
-            num_tokens, hc_count, hidden_size
-        )
-        hidden_states = self.fc_hidden(hidden_states)
-        # Add the embedding residual to every branch, then fold back
-        # to [T, hc_count*H] (HC outer, HS inner) for the HC decoder.
-        hidden_states = inputs_embeds.unsqueeze(-2) + hidden_states
-        hidden_states = hidden_states.flatten(-2)
+        # Fold back to [T, hc_count*H] (HC outer, HS inner) for the HC decoder,
+        # whose first combine adds the embedding residual to every branch.
+        hidden_states = self.fc_hidden(hidden_states).flatten(-2)
+        prev_block_output = inputs_embeds
 
         current_step_idx = spec_step_idx % self.num_mtp_layers
         full_num_tokens = positions.shape[-1]
         if self.use_hc_sequence_parallel:
             hidden_states = sp_shard(hidden_states)
+            prev_block_output = sp_shard(prev_block_output)
         layer = self.layers[current_step_idx]
         hidden_states, block_output, injection = layer(
             hidden_states=hidden_states,
-            prev_block_output=None,
-            prev_injection=None,
+            prev_block_output=prev_block_output,
+            prev_injection=self.unit_injection[: hidden_states.shape[0]],
             positions=positions,
             input_ids=None,
             query_start_loc=None,

@@ -144,6 +144,22 @@ def test_hc_combine(shape: Shape, num_tokens: int) -> None:
     )
 
 
+@pytest.mark.parametrize("num_tokens", NUM_TOKENS)
+def test_hc_combine_zero_injection_is_residual_add(
+    shape: Shape, num_tokens: int
+) -> None:
+    """The MTP drafter adds its embedding residual through zero injection logits."""
+    set_random_seed(0)
+    block_output = _randn(num_tokens, shape.hidden)
+    residual = _randn(num_tokens, shape.hyper)
+    injection = residual.new_zeros(num_tokens, HC)
+
+    actual = hc_combine(residual, block_output, injection, HC)
+
+    expected = residual.unflatten(-1, (HC, shape.hidden)) + block_output.unsqueeze(-2)
+    assert torch.equal(actual, expected.flatten(-2))
+
+
 @pytest.mark.parametrize("per_branch", [False, True])
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
 def test_hc_combine_norm(shape: Shape, num_tokens: int, per_branch: bool) -> None:
