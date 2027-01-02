@@ -344,11 +344,21 @@ def test_explicit_truncation_side_keeps_bos(truncation_side):
 
 
 def test_growing_chat_encodes_each_text_once(monkeypatch: pytest.MonkeyPatch):
-    """Every turn sends the whole chat again. Its ids equal those without the
-    cache, and the texts of earlier turns are not encoded again."""
+    """Every turn sends the whole chat again. With the cache the ids are the same,
+    and the texts of earlier turns are not encoded again."""
     model_id = "mistralai/Mistral-Small-3.1-24B-Instruct-2503"
+    # The engines of a process share the tokenizer, but not the cache.
+    tokenizer = MistralTokenizer.from_pretrained(model_id)
+    encode = tokenizer.tokenizer.encode
+    encoded: list[str] = []
 
-    def renderer(tokenizer: MistralTokenizer, max_tokens: int) -> MistralRenderer:
+    def recording_encode(s: str, bos: bool, eos: bool) -> list[int]:
+        encoded.append(s)
+        return encode(s, bos=bos, eos=eos)
+
+    monkeypatch.setattr(tokenizer.tokenizer, "encode", recording_encode)
+
+    def renderer(max_tokens: int) -> MistralRenderer:
         model_config = ModelConfig(
             model_id,
             tokenizer_mode="mistral",
@@ -359,31 +369,23 @@ def test_growing_chat_encodes_each_text_once(monkeypatch: pytest.MonkeyPatch):
         )
         return MistralRenderer(config, tokenizer)
 
-    encoded: list[str] = []
-    tokenizer = MistralTokenizer.from_pretrained(model_id)
-    encode = tokenizer.tokenizer.encode
+    def render_chat(renderer: MistralRenderer) -> tuple[list[Any], int]:
+        encoded.clear()
+        prompts: list[Any] = []
+        messages: list[Any] = []
+        for turn in range(4):
+            question = f"turn {turn}: 🙂 \ud800 " + "def f(x):\n\treturn x\n" * 40
+            messages.append({"role": "user", "content": question})
+            prompt = renderer.render_messages(messages, ChatParams())[1]
+            prompts.append(prompt.get("prompt_token_ids"))
+            messages.append({"role": "assistant", "content": f"ok {turn}"})
+        return prompts, sum(len(text) > 256 for text in encoded)
 
-    def recording_encode(s: str, bos: bool, eos: bool) -> list[int]:
-        encoded.append(s)
-        return encode(s, bos=bos, eos=eos)
-
-    monkeypatch.setattr(tokenizer.tokenizer, "encode", recording_encode)
-    cached = renderer(tokenizer, max_tokens=4096)
-    plain = renderer(MistralTokenizer.from_pretrained(model_id), max_tokens=0)
-
-    messages: list[Any] = []
-    for turn in range(4):
-        question = f"turn {turn}: 🙂 \ud800 " + "def f(x):\n\treturn x\n" * 40
-        messages.append({"role": "user", "content": question})
-        prompts = [
-            r.render_messages(messages, ChatParams())[1].get("prompt_token_ids")
-            for r in (cached, plain)
-        ]
-        assert prompts[0] == prompts[1]
-        messages.append({"role": "assistant", "content": f"ok {turn}"})
-
-    long_texts = [text for text in encoded if len(text) > 256]
-    assert len(long_texts) == len(set(long_texts)) == 4
+    cached, plain = renderer(4096), renderer(0)
+    cached_prompts, cached_count = render_chat(cached)
+    plain_prompts, plain_count = render_chat(plain)
+    assert cached_prompts == plain_prompts
+    assert (cached_count, plain_count) == (4, 10)
 
 
 @pytest.mark.asyncio

@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import copy
 import hashlib
 import threading
 from array import array
@@ -237,6 +236,13 @@ _TEMPLATE_ONLY_KWARGS = ("cohere_format", "enable_thinking")
 _MIN_CACHED_CHARS = 256
 
 
+def _shallow_copy(obj: Any) -> Any:
+    """`copy.copy` would load a mistral-common tokenizer from its file again."""
+    new = object.__new__(type(obj))
+    new.__dict__.update(obj.__dict__)
+    return new
+
+
 class MistralTokenizer(TokenizerLike, SupportsPromptOffsets):
     IS_MISTRAL_TOKENIZER = True  # used by vllm.utils.mistral
 
@@ -312,8 +318,8 @@ class MistralTokenizer(TokenizerLike, SupportsPromptOffsets):
             for i in all_special_ids
         ]
 
-    def cache_chat_tokens(self, max_tokens: int) -> None:
-        """Keep up to `max_tokens` ids of chat texts for the next turn.
+    def with_chat_cache(self, max_tokens: int) -> "MistralTokenizer":
+        """A copy that keeps up to `max_tokens` ids of chat texts for the next turn.
 
         Every turn sends the whole chat again. mistral-common encodes it text by
         text (a message, a tool result, the tool list), so the ids of a text do
@@ -338,9 +344,14 @@ class MistralTokenizer(TokenizerLike, SupportsPromptOffsets):
                         cache[key] = ids
             return ids.tolist()
 
-        # A copy, so that `self.tokenizer` stays as it is.
-        self.instruct.tokenizer = copy.copy(self.tokenizer)
-        self.instruct.tokenizer.encode = encode_once  # type: ignore[method-assign]
+        # The engines of a process share `self`, so copy what leads to `encode`.
+        new = _shallow_copy(self)
+        new.transformers_tokenizer = _shallow_copy(self.transformers_tokenizer)
+        new.mistral = new.transformers_tokenizer.tokenizer = _shallow_copy(self.mistral)
+        new.instruct = new.mistral.instruct_tokenizer = _shallow_copy(self.instruct)
+        new.instruct.tokenizer = _shallow_copy(self.tokenizer)
+        new.instruct.tokenizer.encode = encode_once  # type: ignore[method-assign]
+        return new
 
     def num_special_tokens_to_add(self) -> int:
         return len(self.encode(""))

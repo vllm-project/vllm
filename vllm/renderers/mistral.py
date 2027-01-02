@@ -76,11 +76,11 @@ class MistralRenderer(BaseHfRenderer[MistralTokenizer]):
         config: VllmConfig,
         tokenizer: MistralTokenizer | None,
     ) -> None:
-        super().__init__(config, tokenizer)
+        max_cached_tokens = config.model_config.renderer_prefix_token_cache_tokens
+        if tokenizer is not None and max_cached_tokens > 0:
+            tokenizer = tokenizer.with_chat_cache(max_cached_tokens)
 
-        max_cached_tokens = self.model_config.renderer_prefix_token_cache_tokens
-        if self.tokenizer is not None and max_cached_tokens > 0:
-            self.tokenizer.cache_chat_tokens(max_cached_tokens)
+        super().__init__(config, tokenizer)
 
         self._apply_chat_template_async = make_async(
             safe_apply_chat_template, executor=self._executor
