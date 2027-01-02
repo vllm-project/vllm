@@ -741,6 +741,25 @@ Supported models:
 * `Amazon-FMR/Ergo-bf16`
 
 The `ergo` parser defaults to `--tool-strict-level function` (see [Server-Side Strictness Floor](#server-side-strictness-floor)).
+At that level every call is `{"name": <declared tool>, "arguments": <JSON object>}` between the `<ctrl3>` and `<ctrl4>` tokens, but argument keys and values are free: a key with a broken closing quote can still be generated, and the grammar rejects it only when the call ends. Use `--tool-strict-level parameter`, or `strict: true` on the tools, to reject it where it breaks.
+
+The raw paths (`/v1/completions` and `/inference/v1/generate`) do not build a tool-call
+grammar, so the caller supplies it:
+
+* `/v1/chat/completions/render` (see [Renderer APIs](../serving/online_serving/renderer.md))
+  takes the chat request with its tools and returns the prompt token IDs, the tool-call
+  grammar in `sampling_params.structured_outputs`, and `reasoning_ended`. Forward the
+  rendered request unchanged to `/inference/v1/generate`: the grammar and `reasoning_ended`
+  belong together. For a prompt that ends inside the reasoning block, the Python frontend
+  returns `reasoning_ended: false` with a grammar for the output after the block, and the
+  Rust frontend returns `true` with a grammar that also covers the rest of the block.
+* On `/v1/completions`, a request's own `structural_tag` is passed on unchanged. It must
+  name `<ctrl3>` and `<ctrl4>` by token ID and describe the output after the reasoning
+  block. With `--reasoning-parser ergo` the reasoning stays free and the grammar starts
+  after `<ctrl2>`; without the flag it starts at the first token, so the reasoning text is
+  constrained as well. Send the prompt as token IDs, because text that spells a CONTROL
+  token does not encode to its ID, and set `skip_special_tokens` to `false` to keep
+  `<ctrl3>` and `<ctrl4>` in the returned text.
 
 Flags: `--enable-auto-tool-choice --tool-call-parser ergo --reasoning-parser ergo`
 
