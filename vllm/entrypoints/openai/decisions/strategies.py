@@ -299,9 +299,11 @@ class ReadStrategy(ABC):
 
 
 def prompt_tail(tokenizer: TokenizerLike, prompt_ids: Sequence[int]) -> list[int]:
-    """The prompt's ids after its last added token."""
-    added = set(tokenizer.get_added_vocab().values())
-    start = max((i + 1 for i, t in enumerate(prompt_ids) if t in added), default=0)
+    """The prompt's ids after its last added or special token."""
+    boundary = set(tokenizer.get_added_vocab().values()).union(
+        tokenizer.all_special_ids
+    )
+    start = max((i + 1 for i, t in enumerate(prompt_ids) if t in boundary), default=0)
     return list(prompt_ids[start:])
 
 
@@ -310,8 +312,8 @@ def reply_label_ids(
     prompt_ids: Sequence[int],
     labels: Sequence[str] = LABELS,
 ) -> tuple[list[int], list[int]]:
-    """The prompt's ids after its last added token, and the token each of
-    `labels` adds after them as the first token of the reply. Raises
+    """The prompt's ids after its last added or special token, and the token
+    each of `labels` adds after them as the first token of the reply. Raises
     ValueError if a label is not one distinct token there."""
     tail = prompt_tail(tokenizer, prompt_ids)
     text = tokenizer.decode(tail)
@@ -559,6 +561,43 @@ class NextTokenStrategy(ReadStrategy):
             self._question_read(r.result, groups, r.logprobs)
             for groups, r in zip(slots, label_reads)
         ]
+
+
+class Mistral5Strategy(NextTokenStrategy):
+    """Mistral 5 always reasons. A read prefills an empty thinking turn so the
+    label is the reply's first token."""
+
+    def __init__(self, context: ReadContext):
+        tokenizer = context.online_renderer.renderer.get_tokenizer()
+        special = dict(zip(tokenizer.all_special_tokens, tokenizer.all_special_ids))
+        try:
+            self.thought = [special["[THINK]"], special["[/THINK]"]]
+        except KeyError as e:
+            raise ValueError(
+                "Mistral 5 decisions need the [THINK] and [/THINK] tokens"
+            ) from e
+        self.max_model_len = context.engine_client.model_config.max_model_len
+        super().__init__(context)
+
+    def _generation_prompt(self) -> list[int]:
+        return [*super()._generation_prompt(), *self.thought]
+
+    def _read_input(
+        self, engine_input: EngineInput, prompt_ids: list[int]
+    ) -> EngineInput:
+        if len(prompt_ids) + len(self.thought) >= self.max_model_len:
+            raise StructuredDecisionError(
+                f"the prompt has {len(prompt_ids)} tokens and a read adds "
+                f"{len(self.thought)} thought tokens and the answer token, "
+                f"exceeding max_model_len={self.max_model_len}"
+            )
+        salt = engine_input.get("cache_salt")
+        ids = prompt_ids + self.thought
+        if engine_input["type"] != "multimodal":
+            return tokens_input(ids, cache_salt=salt if isinstance(salt, str) else None)
+        read_input: MultiModalInput = {**engine_input, "prompt_token_ids": ids}
+        read_input.pop("prompt", None)
+        return read_input
 
 
 class DiffusionGemmaCanvasStrategy(NextTokenStrategy):
@@ -3363,6 +3402,8 @@ READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
     "JevForAudioDecision": JevAudioStrategy,
     "KananaVDecideModel": KananaVDecideStrategy,
     "Lfm2VlForConditionalGeneration": LiquidStrategy,
+    "Mistral5ForCausalLM": Mistral5Strategy,
+    "Mistral5ForConditionalGeneration": Mistral5Strategy,
     "Qwen3ForCausalLM": NextTokenStrategy,
     "Qwen3_5ForConditionalGeneration": NextTokenStrategy,
     "Qwen3_5ForSlotDecision": SlotLMStrategy,

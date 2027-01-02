@@ -24,6 +24,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from starlette.datastructures import State
 
+from tests.config_utils import create_test_model_config
 from tests.multimodal.utils import create_long_gop_video
 from vllm.config import DeviceConfig, ModelConfig, ParallelConfig, VllmConfig
 from vllm.engine.protocol import EngineClient
@@ -65,11 +66,13 @@ from vllm.entrypoints.openai.decisions.strategies import (
     KananaVDecideStrategy,
     KnowLineStrategy,
     LiquidStrategy,
+    Mistral5Strategy,
     NemotronDecisionStrategy,
     NextTokenStrategy,
     ReadContext,
     cap_pixels,
     common_prefix_len,
+    prompt_tail,
     reply_label_ids,
     select_read_strategy,
     state_text,
@@ -144,6 +147,8 @@ def test_strategy_selection():
     )
     lfm = "Lfm2VlForConditionalGeneration"
     assert select_read_strategy(model(lfm), generate) is LiquidStrategy
+    for mistral5 in ("Mistral5ForCausalLM", "Mistral5ForConditionalGeneration"):
+        assert select_read_strategy(model(mistral5), generate) is Mistral5Strategy
     for gemma4 in (
         "Gemma4ForCausalLM",
         "Gemma4ForConditionalGeneration",
@@ -274,6 +279,60 @@ def test_unsupported_decisions_state_does_not_block_startup():
 
     assert strategy is None
     assert state.openai_serving_decisions is None
+
+
+def test_prompt_tail_stops_at_special_tokens():
+    tokenizer = SimpleNamespace(get_added_vocab=lambda: {}, all_special_ids=[4, 34, 35])
+    assert prompt_tail(tokenizer, [1, 3, 4, 10, 35]) == []
+    assert prompt_tail(tokenizer, [1, 3, 4, 10]) == [10]
+
+
+@pytest.fixture(scope="module")
+def mistral5_tokenizer():
+    return get_tokenizer(
+        "mistralai/NemoChonk-Nano-95B-A7B-Preview", tokenizer_mode="mistral"
+    )
+
+
+def _mistral5_strategy(tokenizer, max_model_len):
+    model_config = create_test_model_config(max_model_len=max_model_len)
+    online_renderer = SimpleNamespace(
+        model_config=model_config, renderer=_prompt_renderer(tokenizer)
+    )
+    return Mistral5Strategy(ReadContext(make_engine(online_renderer), online_renderer))
+
+
+@pytest.mark.parametrize("multimodal", [False, True], ids=["token", "multimodal"])
+def test_mistral5_prefills_empty_thought(mistral5_tokenizer, multimodal):
+    ids = [1, 7, 7, 2]
+    strategy = _mistral5_strategy(mistral5_tokenizer, max_model_len=7)
+    assert mistral5_tokenizer.decode(strategy.thought) == "[THINK][/THINK]"
+    if multimodal:
+        mm_kwargs: Any = object()
+        hashes = {"image": ["h"]}
+        placeholders = {"image": [PlaceholderRange(offset=1, length=2)]}
+        engine_input = mm_input(
+            ids, mm_kwargs, hashes, placeholders, prompt="text", cache_salt="salt"
+        )
+    else:
+        engine_input = {
+            "type": "token",
+            "prompt_token_ids": ids,
+            "cache_salt": "salt",
+        }
+    read = strategy._read_input(engine_input, ids)
+    expected = {**engine_input, "prompt_token_ids": [*ids, *strategy.thought]}
+    expected.pop("prompt", None)
+    assert read == expected
+    assert engine_input["prompt_token_ids"] == ids
+
+
+@pytest.mark.parametrize("limit", [5, 6], ids=["over_limit", "no_answer_room"])
+def test_mistral5_read_leaves_room_for_answer(mistral5_tokenizer, limit):
+    strategy = _mistral5_strategy(mistral5_tokenizer, max_model_len=limit)
+    ids = [1, 7, 7, 2]
+    with pytest.raises(StructuredDecisionError, match=f"max_model_len={limit}"):
+        strategy._read_input({"type": "token", "prompt_token_ids": ids}, ids)
 
 
 def test_labels_start_the_reply(qwen):
