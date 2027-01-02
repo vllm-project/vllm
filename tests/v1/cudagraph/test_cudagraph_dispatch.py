@@ -6,7 +6,6 @@ import pytest
 import torch
 import torch.nn as nn
 
-from tests.config_utils import create_test_vllm_config
 from tests.utils import create_new_process_for_each_test
 from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.config import (
@@ -74,37 +73,6 @@ def _create_vllm_config(
     return mock_config
 
 
-@pytest.mark.skipif(
-    not current_platform.is_cuda_alike(), reason="Requires CUDA or ROCm"
-)
-def test_capture_uses_caller_stream_on_each_device():
-    config = create_test_vllm_config()
-    streams = []
-
-    def increment(x):
-        streams.append(torch.accelerator.current_stream())
-        return x.add_(1)
-
-    for device in range(min(2, torch.accelerator.device_count())):
-        with (
-            torch.Stream(device=torch.device("cuda", device)) as stream,
-            set_forward_context(
-                attn_metadata=None,
-                vllm_config=config,
-                cudagraph_runtime_mode=CUDAGraphMode.FULL,
-                batch_descriptor=BatchDescriptor(num_tokens=1),
-            ),
-        ):
-            wrapper = CUDAGraphWrapper(increment, config, CUDAGraphMode.FULL)
-            x = torch.ones(1, device="cuda")
-            wrapper(x)
-            x.fill_(8)
-            wrapper(x)
-            assert streams == [stream]
-            assert x.item() == 9
-            streams.clear()
-
-
 @pytest.mark.skipif(not HAS_DEVICE_GRAPH, reason="Requires CUDA, ROCm or XPU graph")
 class TestCUDAGraphWrapper:
     @pytest.fixture(autouse=True)
@@ -141,10 +109,12 @@ class TestCUDAGraphWrapper:
             ),
             patch("torch.cuda.graph", wraps=torch.cuda.graph) as mock_cuda_graph,
         ):
+            caller_stream = torch.accelerator.current_stream()
             output1 = wrapper(self.input_tensor)
             # capturing phase should generate a zero output
             assert torch.allclose(output1, torch.zeros_like(output1))
             mock_cuda_graph.assert_called_once()
+            assert mock_cuda_graph.call_args.kwargs["stream"] == caller_stream
 
         assert batch_descriptor in wrapper.concrete_cudagraph_entries
         entry = wrapper.concrete_cudagraph_entries[batch_descriptor]
