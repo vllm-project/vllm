@@ -65,6 +65,46 @@ async def test_background(client: openai.AsyncOpenAI):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_background_requests_with_duplicate_request_id(
+    client: openai.AsyncOpenAI, stream: bool
+):
+    async def create_response(input_text: str):
+        result = await client.responses.create(
+            input=input_text,
+            background=True,
+            store=True,
+            stream=stream,
+            extra_body={"request_id": "duplicate-response-request-id"},
+        )
+        if not stream:
+            return result
+
+        events = [event async for event in result]
+        terminal_event = next(
+            event
+            for event in events
+            if event.type in {"response.completed", "response.incomplete"}
+        )
+        return terminal_event.response
+
+    responses = await asyncio.gather(
+        create_response("Reply with the single letter A."),
+        create_response("Reply with the single letter B."),
+    )
+
+    assert responses[0].id != responses[1].id
+    for response in responses:
+        for _ in range(20):
+            stored_response = await client.responses.retrieve(response.id)
+            if stored_response.status != "queued":
+                break
+            await asyncio.sleep(0.5)
+        assert stored_response.id == response.id
+        assert stored_response.status == "completed"
+
+
+@pytest.mark.asyncio
 async def test_background_error(client: openai.AsyncOpenAI):
     with pytest.raises(
         openai.BadRequestError, match="background can only be used when `store` is true"
