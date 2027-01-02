@@ -89,7 +89,7 @@ Use the same connector on both sides.
 | Connector | How embeddings reach P or PD | Configuration |
 | --- | --- | --- |
 | `ECExampleConnector` | E writes files and the consumer reads them. | Use a shared directory visible to both processes. See the [example scripts](../../examples/disaggregated/disaggregated_encoder/README.md). |
-| [ECCPUConnector](#eccpuconnector) | The consumer pulls from E's CPU cache into its own CPU cache. | Set `ec_enable_p2p` to `true` on both sides. Select `nixl` (default) or `moriio` (AMD MoRI-IO) with `ec_transport`. |
+| [ECCPUConnector](#eccpuconnector) | The consumer pulls from E's CPU cache into its own CPU cache. | Set `ec_enable_p2p` to `true` on both sides and list trusted producers in the consumer's `ec_allowed_peers`. Select `nixl` (default) or `moriio` (AMD MoRI-IO) with `ec_transport`. |
 | [ECMooncakeConnector](#ecmooncakeconnector) | E pushes embeddings to the selected consumer using Mooncake TransferEngine over TCP or RDMA. | For static E + PD routing, align `--ec-consumer-zmq-addrs` with `--decode-servers-urls`. For E + P + D, register `ec_zmq_addrs` on P through [dynamic registration](../../examples/disaggregated/disaggregated_encoder/README.md#dynamic-registration). |
 
 ### How connectors reuse registered memory
@@ -135,6 +135,7 @@ The loopback addresses assume all processes share a network namespace.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 VLLM_EC_SIDE_CHANNEL_HOST=127.0.0.1 \
+    VLLM_EC_SIDE_CHANNEL_PORT=5601 \
     vllm serve Qwen/Qwen2.5-VL-3B-Instruct \
     --host 127.0.0.1 --port 8001 --max-model-len 8192 \
     --ec-transfer-config '{
@@ -162,6 +163,7 @@ CUDA_VISIBLE_DEVICES=1 VLLM_EC_SIDE_CHANNEL_HOST=127.0.0.1 VLLM_LOGGING_LEVEL=DE
         "ec_connector_extra_config": {
             "ec_enable_p2p": true,
             "ec_transport": "nixl",
+            "ec_allowed_peers": ["127.0.0.1:5601"],
             "ec_cpu_bytes": 1073741824
         }
     }'
@@ -318,10 +320,15 @@ GPU↔CPU copies run on pooled CUDA streams via `swap_blocks_batch`, asynchronou
 
 Setting `ec_enable_p2p: true` in `ec_connector_extra_config` additionally enables peer-to-peer (P2P) transfer: a consumer instance pulls an encoding directly out of a producer instance's CPU tier over RDMA instead of recomputing it locally — for E/PD disaggregation or encoder/decoder-instance sharing.
 
-Two settings work together:
+Three settings control P2P transfers.
 
 - `ec_enable_p2p` is the **P2P on/off switch for every transport**. Its former name, `ec_enable_nixl`, is still accepted and used when `ec_enable_p2p` is absent.
 - `ec_transport` picks the **data plane** that moves the bytes: `"nixl"` (default) or `"moriio"` (AMD MoRI-IO). With `"moriio"` NIXL is neither needed nor loaded.
+- `ec_allowed_peers` lists the producer control endpoints each consumer can contact. For both transports, an empty list disables remote reads. The consumer can still encode locally if the request includes the input.
+
+Keep the producer hosts, DNS and inter-node network trusted and isolated.
+The list restricts destinations but does not authenticate peers or verify
+embedding contents.
 
 ### Prerequisites
 
@@ -361,12 +368,14 @@ The same EC configuration applies to a dedicated prefill worker in
 
 On AMD GPUs, use the same producer and consumer roles as in the
 [deployment guide](disagg_encoder.md#run-e-pd-with-nixl). Select the AMD devices
-for each worker and set the following `ec_connector_extra_config` on both:
+for each worker and set `ec_transport` to `"moriio"` on both. For the consumer,
+use the following `ec_connector_extra_config`:
 
 ```json
 {
   "ec_enable_p2p": true,
   "ec_transport": "moriio",
+  "ec_allowed_peers": ["127.0.0.1:5601"],
   "ec_cpu_bytes": 1073741824
 }
 ```
@@ -388,7 +397,7 @@ other's advertised address.
 
    The two halves are published together or not at all. An `mm_hash` the producer cannot serve — never saved because the region was full, or evicted since — is reported with empty `metadata` and no address, so an orchestrator leaves the media on the request and the consumer encodes it locally.
 2. The orchestrator issues a follow-up request with the same `mm_hash` to a consumer instance, passing the producer's `ec_transfer_params` through `SamplingParams.extra_args["ec_transfer_params"]`.
-3. On the consumer, `ECCPUScheduler.ensure_cache_available()` checks `request.ec_transfer_params`. A ready CPU-tier entry or a runner encoder-cache entry with a matching embedding count avoids a remote transfer. For each announced `mm_hash` without either cache hit, it opens a ZMQ session to `(peer_host, peer_port)`, sends an `XferReq`, and on an `OK` `XferAck` issues a READ that pulls the blocks straight from the producer's mmap into its own. The request is deferred until the READ completes.
+3. On the consumer, `ECCPUScheduler.ensure_cache_available()` checks `request.ec_transfer_params`. A ready CPU-tier entry or a runner encoder-cache entry with a matching embedding count avoids a remote transfer. For each announced `mm_hash` without either cache hit, it checks `ec_allowed_peers` before opening a ZMQ session to `(peer_host, peer_port)`. It sends an `XferReq` and on an `OK` `XferAck` issues a READ that pulls the blocks straight from the producer's mmap into its own. The request is deferred until the READ completes.
 4. A `NACK_NOT_READY` means the producer announced the encoding but its GPU→mmap save has not landed yet. The consumer releases the in-flight entry without recording a failure and re-requests the read on a later step, so a save that lands a few steps late costs latency rather than a recompute.
 5. On any other NACK (`NACK_MISSING`, `NACK_INCOMPAT`, `NACK_VERSION`, `NACK_INTERNAL`), ack timeout, read timeout, or peer disconnect, the consumer discards the in-flight entry and uses local input when available. A metadata-only request fails if the consumer has no usable local input.
 
@@ -451,6 +460,7 @@ EC transfer is configured via `--ec-transfer-config` (CLI) or the `ec_transfer_c
 | Key | Type | Required | Description |
 | --- | --- | --- | --- |
 | `ec_enable_p2p` | `bool` | No (default `false`) | Enables P2P transfer in addition to local CPU offload, whichever `ec_transport` is used. `ec_enable_nixl` is accepted as its former name and used when `ec_enable_p2p` is absent. Omitted or `false` imports no NIXL/MoRI-IO/ZMQ. Extra config is not type coerced, so a string value is parsed: `"true"`, `"1"`, `"yes"` enable it, anything else does not. |
+| `ec_allowed_peers` | `list[str]` | No (default `[]`) | Exact trusted producer `host:port` strings for P2P reads. An empty list denies all remote reads. |
 | `ec_transport` | `"nixl" \| "moriio"` | No (default `"nixl"`) | P2P data plane, used only when `ec_enable_p2p` is true. `"nixl"` needs the `nixl` package; `"moriio"` needs the `mori` package (AMD MoRI-IO) and RDMA devices in the container, and does not use NIXL. Any other value raises `ValueError`. Use the same value on producer and consumer. |
 | `consumer_ack_timeout_s` | `float` | No (default `30.0`, the producer's pin lease) | How long a consumer waits for an `XferAck` before giving up on a read. The producer answers `XferReq`s from its own scheduler step, so its reply latency scales with the encoder's `--max-num-batched-tokens`: a loaded encoder whose steps run longer than this makes consumers abandon reads the producer is about to grant. Raise it for large encoder batches. |
 | `ec_cpu_bytes` | `int` | Yes | Total size, in bytes, of the shared CPU mmap region. `ECCPUConnector` raises `ValueError` if unset. `block_size_bytes = model_config.get_inputs_embeds_size() * element_size`, the bytes of one LLM input-embedding row, where `element_size` is the model dtype's element size. Block count = `ec_cpu_bytes // block_size_bytes`. Encoder output rows can be wider than the LLM width — DeepStack concatenates several layers on the last dimension — so entries allocate `ceil(num_positions * encoder_width * element_size / block_size_bytes)` blocks; more than one block per position is possible. |
@@ -462,7 +472,7 @@ The control address uses vLLM's standard IP discovery. Set `VLLM_HOST_IP` to sel
 | `VLLM_EC_SIDE_CHANNEL_HOST` | Unset | Override the EC control host instead of using `get_ip()`. Must be reachable by consumers; wildcard addresses are rejected. |
 | `VLLM_EC_SIDE_CHANNEL_PORT` | `0` | `0` selects an OS-assigned port per producer. A nonzero value binds `base_port + data_parallel_index`; an occupied port fails startup. |
 
-For fixed ports, assign non-overlapping ranges to independent instances sharing a host. Consumers use the advertised address and do not need matching port configuration.
+For fixed ports, assign non-overlapping ranges to independent instances sharing a host. Include each advertised host and port in the consumer's `ec_allowed_peers`, accounting for each data-parallel rank's port offset.
 
 ### Monitoring
 

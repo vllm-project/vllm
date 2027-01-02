@@ -11,6 +11,7 @@ import json
 import os
 import uuid
 from pathlib import Path
+from typing import Any
 
 import aiohttp
 import msgspec
@@ -30,12 +31,21 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
 )
 from vllm.multimodal.utils import encode_image_url
 from vllm.platforms import current_platform
+from vllm.utils.network_utils import get_open_ports_list
 
 MODEL = os.environ.get("MODEL", "Qwen/Qwen2.5-VL-3B-Instruct")
 DEFAULT_EC_CPU_BYTES = 64 << 20
 
 
-def _server(role: str, cpu_bytes: int = DEFAULT_EC_CPU_BYTES) -> RemoteOpenAIServer:
+@pytest.fixture(scope="module")
+def peer_ports():
+    # Real encoder, approved NACK responder, unapproved responder.
+    return get_open_ports_list(3)
+
+
+def _server(
+    role: str, peer_ports: list[int], cpu_bytes: int = DEFAULT_EC_CPU_BYTES
+) -> RemoteOpenAIServer:
     env_var = current_platform.device_control_env_var
     devices = os.environ.get(env_var, "0,1").split(",")
     common = [
@@ -57,7 +67,8 @@ def _server(role: str, cpu_bytes: int = DEFAULT_EC_CPU_BYTES) -> RemoteOpenAISer
             "ec_connector": "ECCPUConnector",
             "ec_role": role,
             "ec_connector_extra_config": {
-                "ec_enable_nixl": True,
+                "ec_enable_p2p": True,
+                "ec_allowed_peers": [f"127.0.0.1:{port}" for port in peer_ports[:2]],
                 "ec_cpu_bytes": cpu_bytes,
             },
         }
@@ -71,35 +82,39 @@ def _server(role: str, cpu_bytes: int = DEFAULT_EC_CPU_BYTES) -> RemoteOpenAISer
     return RemoteOpenAIServer(
         MODEL,
         common + role_args + ["--ec-transfer-config", config],
-        env_dict={env_var: devices[0 if producer else 1]},
+        env_dict={
+            env_var: devices[0 if producer else 1],
+            "VLLM_EC_SIDE_CHANNEL_HOST": "127.0.0.1",
+            "VLLM_EC_SIDE_CHANNEL_PORT": str(peer_ports[0]) if producer else "0",
+        },
     )
 
 
 @pytest.fixture(scope="module")
-def encoder(request):
+def encoder(request, peer_ports):
     pytest.importorskip("nixl")
     if (
         not (current_platform.is_cuda() or current_platform.is_xpu())
         or current_platform.device_count() < 2
     ):
         pytest.skip("Requires two CUDA or XPU GPUs")
-    with _server("ec_producer") as probe:
+    with _server("ec_producer", peer_ports) as probe:
         if getattr(request, "param", None) != "eviction":
             yield probe
             return
         cpu_bytes = 2 * asyncio.run(_entry_size(probe))
 
-    with _server("ec_producer", cpu_bytes) as server:
+    with _server("ec_producer", peer_ports, cpu_bytes) as server:
         yield server
 
 
 @pytest.fixture(scope="module")
-def consumer(request, encoder):
+def consumer(request, encoder, peer_ports):
     cpu_bytes = DEFAULT_EC_CPU_BYTES
     if getattr(request, "param", None) == "eviction":
         cpu_bytes = 2 * asyncio.run(_entry_size(encoder))
 
-    with _server("ec_consumer", cpu_bytes) as server:
+    with _server("ec_consumer", peer_ports, cpu_bytes) as server:
         yield server
 
 
@@ -108,11 +123,11 @@ async def _post(session, server, body):
         return r.status, await r.json()
 
 
-async def _encode(session, encoder):
+async def _encode(session, encoder, *, use_uuid=True):
     image = Image.open(Path(__file__).with_name("hato.jpg")).convert("RGB")
     image.thumbnail((224, 224))
     item_uuid = uuid.uuid4().hex  # Avoid both EC and processor cache hits.
-    body = {
+    body: dict[str, Any] = {
         "model": MODEL,
         "messages": [
             {
@@ -131,6 +146,8 @@ async def _encode(session, encoder):
         "temperature": 0,
         "chat_template_kwargs": {"enable_thinking": False},
     }
+    if not use_uuid:
+        del body["messages"][0]["content"][0]["uuid"]
     status, result = await _post(session, encoder, body)
     assert status == 200, result
     params = result["ec_transfer_params"]
@@ -166,7 +183,7 @@ async def _entry_size(encoder) -> int:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("local_image", [False, True], ids=["metadata-only", "pixels"])
 async def test_missing_remote_encoding_is_request_scoped(
-    encoder, consumer, local_image
+    encoder, consumer, peer_ports, local_image
 ):
     """A terminal NACK must preserve local fallback and subsequent serving."""
     timeout = aiohttp.ClientTimeout(total=120)
@@ -179,7 +196,8 @@ async def test_missing_remote_encoding_is_request_scoped(
         # needed to make the consumer receive NACK_MISSING.
         with zmq.asyncio.Context() as ctx, ctx.socket(zmq.ROUTER) as router:
             router.setsockopt(zmq.LINGER, 0)
-            port = router.bind_to_random_port("tcp://127.0.0.1")
+            port = peer_ports[1]
+            router.bind(f"tcp://127.0.0.1:{port}")
             request["ec_transfer_params"][mm_hash].update(
                 peer_host="127.0.0.1", peer_port=port
             )
@@ -226,7 +244,9 @@ async def test_missing_remote_encoding_is_request_scoped(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("consumer", ["eviction"], indirect=True)
-async def test_runner_hit_survives_cpu_eviction_and_missing_producer(encoder, consumer):
+async def test_runner_hit_survives_cpu_eviction_and_missing_producer(
+    encoder, consumer, peer_ports
+):
     """A metadata-only repeat uses runner embeddings without a remote read."""
     timeout = aiohttp.ClientTimeout(total=120)
     async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -242,7 +262,8 @@ async def test_runner_hit_survives_cpu_eviction_and_missing_producer(encoder, co
 
         with zmq.asyncio.Context() as ctx, ctx.socket(zmq.ROUTER) as router:
             router.setsockopt(zmq.LINGER, 0)
-            port = router.bind_to_random_port("tcp://127.0.0.1")
+            port = peer_ports[1]
+            router.bind(f"tcp://127.0.0.1:{port}")
             request["ec_transfer_params"][mm_hash].update(
                 peer_host="127.0.0.1", peer_port=port
             )
@@ -295,3 +316,30 @@ async def test_producer_republishes_runner_hit_after_cpu_eviction(encoder, consu
         status, result = await _post(session, consumer, rewritten)
         assert status == 200, result
         assert result["choices"][0]["message"]["content"], result
+
+
+@pytest.mark.asyncio
+async def test_unapproved_producer_is_not_contacted(encoder, consumer, peer_ports):
+    """A valid image hash and tensor shape cannot authorize a new producer."""
+    timeout = aiohttp.ClientTimeout(total=120)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        original, rewritten, mm_hash = await _encode(session, encoder, use_uuid=False)
+        original["cache_salt"] = uuid.uuid4().hex
+        with zmq.Context() as ctx, ctx.socket(zmq.ROUTER) as router:
+            router.setsockopt(zmq.LINGER, 0)
+            port = peer_ports[2]
+            router.bind(f"tcp://127.0.0.1:{port}")
+            for request, expected_status in ((rewritten, 500), (original, 200)):
+                request["ec_transfer_params"][mm_hash].update(
+                    peer_host="127.0.0.1", peer_port=port
+                )
+                status, result = await _post(session, consumer, request)
+                assert status == expected_status, result
+                assert not router.getsockopt(zmq.EVENTS) & zmq.POLLIN
+
+        del original["ec_transfer_params"]
+        original["cache_salt"] = uuid.uuid4().hex
+        status, result = await _post(session, consumer, original)
+        assert status == 200, result
+        async with session.get(consumer.url_for("health")) as health:
+            assert health.status == 200
