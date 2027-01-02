@@ -4,6 +4,7 @@ import contextlib
 import ipaddress
 import os
 import socket
+import stat
 import sys
 import tempfile
 import warnings
@@ -13,6 +14,7 @@ from collections.abc import (
     Sequence,
 )
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -26,6 +28,35 @@ import vllm.envs as envs
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+
+class _IpcSocket(zmq.Socket):
+    """Remove the filesystem entry created by our bind when the socket closes."""
+
+    _ipc_file: tuple[int, Path, os.stat_result] | None = None
+
+    def close(self, linger: int | None = None) -> None:
+        super().close(linger=linger)
+        if self._ipc_file is None:
+            return
+        pid, path, bound = self._ipc_file
+        self._ipc_file = None
+        if pid != os.getpid():
+            return
+
+        # A different listener may have rebound the same name.
+        try:
+            current = path.lstat()
+            if stat.S_ISSOCK(current.st_mode) and os.path.samestat(bound, current):
+                path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            logger.warning("Failed to remove IPC socket %s: %s", path, exc)
+
+
+class _AsyncIpcSocket(_IpcSocket, zmq.asyncio.Socket):
+    pass
 
 
 @dataclass(slots=True)
@@ -326,28 +357,45 @@ def make_zmq_socket(
     heartbeat_ivl_ms: int | None = None,
     heartbeat_timeout_ms: int | None = None,
     before_connect: Callable[[zmq.Socket], None] | None = None,
+    sndhwm: int | None = None,
 ) -> zmq.Socket | zmq.asyncio.Socket:  # type: ignore[name-defined]
     """Make a ZMQ socket with the proper bind/connect semantics.
 
     When supplied, `listener` is detached and its fd moves to libzmq.
-    Heartbeat options are set here, before connecting: a connection keeps the
-    options it started with.
+    Direct binds to filesystem IPC paths are cleaned up on close.
+    Set socket options before binding or connecting, since a connection
+    keeps the options it started with.
     """
-    socket = ctx.socket(socket_type)
-    buf_size = _get_zmq_socket_buffer_size()
-
     if bind is None:
         bind = socket_type not in (zmq.PUSH, zmq.SUB, zmq.XSUB)
     if listener is not None and not bind:
         raise ValueError("An inherited ZMQ listener requires bind=True")
+
+    # The supervisor owns inherited listeners. Abstract and wildcard IPC
+    # endpoints have no caller-owned filesystem path.
+    if (
+        bind
+        and listener is None
+        and path.startswith("ipc://")
+        and not path.startswith(("ipc://@", "ipc://*"))
+    ):
+        cls = _AsyncIpcSocket if isinstance(ctx, zmq.asyncio.Context) else _IpcSocket
+        socket = ctx.socket(socket_type, socket_class=cls)
+    else:
+        socket = ctx.socket(socket_type)
+    buf_size = _get_zmq_socket_buffer_size()
 
     if socket_type in (zmq.PULL, zmq.DEALER, zmq.ROUTER):
         socket.setsockopt(zmq.RCVHWM, 0)
         socket.setsockopt(zmq.RCVBUF, buf_size)
 
     if socket_type in (zmq.PUSH, zmq.DEALER, zmq.ROUTER):
-        socket.setsockopt(zmq.SNDHWM, 0)
+        if sndhwm is None:
+            sndhwm = 0
         socket.setsockopt(zmq.SNDBUF, buf_size)
+
+    if sndhwm is not None:
+        socket.setsockopt(zmq.SNDHWM, sndhwm)
 
     if socket_type == zmq.ROUTER and router_handover:
         # Let a new connection take over an identity left behind by a dead one.
@@ -379,6 +427,15 @@ def make_zmq_socket(
 
     if bind:
         socket.bind(path)
+        if isinstance(socket, _IpcSocket):
+            filename = Path(path.removeprefix("ipc://")).absolute()
+            try:
+                bound = filename.lstat()
+            except OSError as exc:
+                logger.warning("Failed to track IPC socket %s: %s", filename, exc)
+            else:
+                if stat.S_ISSOCK(bound.st_mode):
+                    socket._ipc_file = (os.getpid(), filename, bound)
     else:
         if before_connect is not None:
             before_connect(socket)
