@@ -35,6 +35,7 @@ def chunk_gated_delta_rule_fwd(
     core_attn_out: torch.Tensor | None = None,
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
+    use_gfx950_small_bv: bool = False,
 ):
     g = chunk_local_cumsum(
         g, chunk_size=FLA_CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
@@ -72,6 +73,7 @@ def chunk_gated_delta_rule_fwd(
         chunk_offsets=chunk_offsets,
         checkpoint_state=checkpoint_state,
         checkpoint_offsets=checkpoint_offsets,
+        use_gfx950_small_bv=use_gfx950_small_bv,
     )
     o = chunk_fwd_o(
         q=q,
@@ -111,6 +113,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         core_attn_out: torch.Tensor | None = None,
         checkpoint_state: torch.Tensor | None = None,
         checkpoint_offsets: torch.Tensor | None = None,
+        use_gfx950_small_bv: bool = False,
     ):
         if use_qk_l2norm_in_kernel:
             q = l2norm_fwd(q)
@@ -131,6 +134,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             core_attn_out=core_attn_out,
             checkpoint_state=checkpoint_state,
             checkpoint_offsets=checkpoint_offsets,
+            use_gfx950_small_bv=use_gfx950_small_bv,
         )
         ctx.scale = scale
         ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
@@ -159,6 +163,8 @@ def chunk_gated_delta_rule(
     core_attn_out: torch.Tensor | None = None,
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
+    *,
+    use_gfx950_small_bv: bool = False,
 ):
     r"""
     Args:
@@ -190,6 +196,8 @@ def chunk_gated_delta_rule(
         checkpoint_offsets (Optional[torch.Tensor]):
             Token offsets of shape `[N]`, `0` for none. Only multiples of the 64-token
             chunk below the sequence length are stored.
+        use_gfx950_small_bv (bool):
+            Opt into smaller recurrent tiles on gfx950. Ignored in batch-invariant mode.
     Returns:
         o (torch.Tensor):
             Outputs of shape `[B, T, H, V]`.
@@ -277,5 +285,6 @@ def chunk_gated_delta_rule(
         core_attn_out,
         checkpoint_state,
         checkpoint_offsets,
+        use_gfx950_small_bv,
     )
     return o, final_state

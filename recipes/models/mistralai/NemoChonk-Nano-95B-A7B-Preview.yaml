@@ -17,6 +17,8 @@ meta:
     b300: verified
     dgx_spark_gb10: verified
     rtx_pro_6000: supported
+    mi350x: supported
+    mi355x: supported
 
 model:
   model_id: "mistralai/NemoChonk-Nano-95B-A7B-Preview"
@@ -24,6 +26,7 @@ model:
   nightly_required: true
   docker_image:
     nvidia: "vllm/vllm-openai:nightly"
+    amd: "vllm/vllm-openai-rocm:nightly"
   install:
     docker: {}
     pip: {}
@@ -62,6 +65,9 @@ features:
 
 opt_in_features:
   - text_only
+hardware_opt_in_features:
+  mi350x: [tool_calling]
+  mi355x: [tool_calling]
 
 variants:
   default:
@@ -74,7 +80,19 @@ variants:
       - arch:sm103
       - arch:sm120
       - dgx_spark_gb10
+      - mi350x
+      - mi355x
     description: "Official checkpoint: MXFP4 routed experts, MXFP8 dense layers and BF16 linear attention."
+    hardware_overrides:
+      mi350x: &gfx950
+        extra_args:
+          - "--load-format"
+          - "mistral"
+          - "--safetensors-load-strategy"
+          - "eager"
+        extra_env:
+          VLLM_ROCM_USE_AITER: "1"
+      mi355x: *gfx950
 
 compatible_strategies:
   - single_node_tp
@@ -100,6 +118,8 @@ strategy_overrides:
     tp:
       default: 1
       h100: 2
+      mi350x: 2
+      mi355x: 2
 
 troubleshooting:
   - title: "CUDA error: the provided PTX was compiled with an unsupported toolchain"
@@ -125,9 +145,11 @@ guide: |
 
   ## Prerequisites
 
-  - vLLM with [PR #75326](https://github.com/vllm-project/vllm/pull/75326)
+  - NVIDIA: vLLM with [PR #75326](https://github.com/vllm-project/vllm/pull/75326)
     (nightly until it is in a release).
   - One H200, B200, B300 or RTX PRO 6000, two H100s, or a DGX Spark.
+  - MI350X or MI355X: two GPUs and a ROCm nightly containing
+    [PR #75400](https://github.com/vllm-project/vllm/pull/75400).
 
   ## Tested configurations
 
@@ -157,6 +179,9 @@ guide: |
   output and MTP working, and [recall in prompts up to 256K
   tokens](https://github.com/vllm-project/vllm/pull/75326#issuecomment-7825685047)
   at the full 1M-token context with `--max-num-seqs 32`, which the command adds.
+
+  MI355X validation has covered text serving only, without filling the 1M-token
+  context.
 
   ## Client usage
 
