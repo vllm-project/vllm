@@ -465,10 +465,10 @@ impl GenerateOutputStream {
             && !rejected
         {
             self.request_metrics.record_finished(received_at, finish_reason.clone());
-            // Phase 2 suppresses all abort spans, including engine-reported ones.
-            if *finish_reason != FinishReason::Abort {
-                self.emit_trace(received_at);
-            }
+            // Python's `do_tracing` runs for every finish reason the engine
+            // reports, including engine-reported aborts; only a client abort
+            // (a dropped stream) stays untraced.
+            self.emit_trace(received_at);
         }
         let output = GenerateOutput {
             request_id: raw.request_id,

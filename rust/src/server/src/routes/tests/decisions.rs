@@ -733,6 +733,116 @@ async fn decision_reads_run_on_the_requested_data_parallel_rank() {
     .assert_debug_eq(&ranks);
 }
 
+/// Every read of a decision exports its `llm_request` span under the client's
+/// W3C trace context, on both routes, without forwarding the headers to the
+/// engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn decision_reads_trace_requests_under_client_trace_context() {
+    use opentelemetry::trace::TracerProvider as _;
+
+    let predicate = json!({"type": "predicate", "instructions": "Q?"});
+    for (uri, body) in [
+        (
+            "/v1/decisions",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "input": "x",
+                "questions": [predicate, predicate],
+            }),
+        ),
+        (
+            "/v1/systemone",
+            json!({
+                "state": "x",
+                "questions": {
+                    "a": {"type": "noul", "instructions": "A?"},
+                    "b": {"type": "noul", "instructions": "B?"},
+                },
+            }),
+        ),
+    ] {
+        let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let tracer = provider.tracer("test");
+        let requests = Arc::default();
+        let script = generative_scoring_script(vec![vec![-0.1, -2.5]; 2], Arc::clone(&requests));
+
+        let ipc = IpcNamespace::new().expect("create ipc namespace");
+        let handshake_address = ipc.handshake_endpoint();
+        let engine_task = MockEngineTask::new(spawn_mock_engine_task_with_ready(
+            handshake_address.clone(),
+            b"engine-decisions-trace".to_vec(),
+            default_ready_response(),
+            script,
+        ));
+        let client = EngineCoreClient::connect(
+            EngineCoreClientConfig::new_single(handshake_address)
+                .with_model_name("test-model")
+                .with_local_input_output_addresses(
+                    Some(ipc.input_endpoint()),
+                    Some(ipc.output_endpoint()),
+                ),
+        )
+        .await
+        .expect("connect client");
+        let llm = test_llm(client).with_tracer(Some(tracer));
+        let chat = ChatLlm::from_shared_backend(llm, chatml_backend(true));
+        let state = Arc::new(with_probed_decisions(
+            AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
+                .with_test_engine_core(|_| {}),
+        ));
+
+        let response = build_router(state)
+            .call(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .header(
+                        "traceparent",
+                        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                    )
+                    .header("tracestate", "vendor=value")
+                    .body(Body::from(body.to_string()))
+                    .expect("build request"),
+            )
+            .await
+            .expect("call app");
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{uri}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        engine_task.finish().await;
+
+        for request in requests.lock().unwrap().iter() {
+            assert_eq!(request.trace_headers, None, "{uri}");
+        }
+        let spans = exporter.get_finished_spans().unwrap();
+        assert_eq!(spans.len(), 2, "{uri}: {spans:?}");
+        for span in &spans {
+            assert_eq!(span.name, "llm_request", "{uri}");
+            assert_eq!(
+                span.span_context.trace_id().to_string(),
+                "4bf92f3577b34da6a3ce929d0e0e4736",
+                "{uri}"
+            );
+            assert_eq!(span.parent_span_id.to_string(), "00f067aa0ba902b7", "{uri}");
+            assert_eq!(
+                span.span_context.trace_state().header(),
+                "vendor=value",
+                "{uri}"
+            );
+        }
+    }
+}
+
 /// A decision read whose output stream fails after submission is classified
 /// like every other route's: a late rejection of the request is a 400, not a
 /// 500.

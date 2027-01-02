@@ -65,6 +65,7 @@ pub async fn decisions(
         priority: 0,
         cache_salt: request.cache_salt.clone(),
         data_parallel_rank: ctx.data_parallel_rank,
+        trace_headers: ctx.trace_headers,
     };
     let reads = (reads.read(&state.chat, &questions, None, &request.input.0, options))
         .instrument(span)
@@ -119,6 +120,7 @@ pub async fn systemone(
         priority: request.priority,
         cache_salt: request.cache_salt.clone(),
         data_parallel_rank: ctx.data_parallel_rank,
+        trace_headers: ctx.trace_headers,
     };
     let state_text = request.state_text();
     let instructions = request.instructions.as_deref();

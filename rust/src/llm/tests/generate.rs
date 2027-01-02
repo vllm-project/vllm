@@ -2021,10 +2021,10 @@ async fn dropped_streams_export_spans_only_for_stop_string_matches() {
     }
 }
 
-/// Phase 2 suppresses spans for engine-reported aborts while still recording
-/// the request metrics.
+/// An engine-reported abort is traced like Python's output processor traces
+/// every engine finish, while still recording the abort request metrics.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn engine_reported_abort_records_metrics_without_exporting_span() {
+async fn engine_reported_abort_records_metrics_and_exports_span() {
     let ipc = IpcNamespace::new().unwrap();
     let handshake_address = ipc.handshake_endpoint();
     let model_name = request_metrics_model_name("trace-abort-model");
@@ -2072,7 +2072,16 @@ async fn engine_reported_abort_records_metrics_without_exporting_span() {
     let _ = shutdown_tx.send(());
     engine_task.await.unwrap();
     llm.shutdown().await.unwrap();
-    assert!(exporter.get_finished_spans().unwrap().is_empty());
+    let spans = exporter.get_finished_spans().unwrap();
+    let [span] = spans.as_slice() else {
+        panic!("expected one span, got {spans:?}");
+    };
+    assert_eq!(span.name, "llm_request");
+    assert_eq!(
+        span.span_context.trace_id().to_string(),
+        "4bf92f3577b34da6a3ce929d0e0e4736"
+    );
+    assert_eq!(span.parent_span_id.to_string(), "00f067aa0ba902b7");
     let rendered = METRICS.render().unwrap();
     assert!(rendered.contains(&format!(
         "vllm:request_success_total{{model_name=\"{model_name}\",engine=\"0\",finished_reason=\"abort\"}} 1"

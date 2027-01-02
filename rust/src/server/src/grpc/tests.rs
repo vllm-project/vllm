@@ -2416,6 +2416,99 @@ async fn unary_generate_unconnected_data_parallel_rank_returns_invalid_argument(
     server_task.abort();
 }
 
+/// W3C trace headers sent as gRPC metadata parent the request's
+/// `llm_request` span, like HTTP trace headers, and are not forwarded to the
+/// engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn unary_generate_uses_trace_context_from_grpc_metadata() {
+    use opentelemetry::trace::TracerProvider as _;
+
+    let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    let tracer = provider.tracer("test");
+
+    let ipc = IpcNamespace::new().unwrap();
+    let handshake_address = ipc.handshake_endpoint();
+    let engine_task = MockEngineTask::new(spawn_mock_engine_task_with_ready(
+        handshake_address.clone(),
+        b"engine-grpc-trace".to_vec(),
+        default_ready_response(),
+        |dealer, push| {
+            boxed_test_future(async move {
+                let add = recv_engine_message(dealer).await;
+                let request = decode_add_request(&add);
+                assert_eq!(request.trace_headers, None);
+                send_outputs(
+                    push,
+                    engine_outputs_for_request(&request.request_id, default_stream_output_specs()),
+                )
+                .await;
+            })
+        },
+    ));
+
+    let client = EngineCoreClient::connect(
+        EngineCoreClientConfig::new_single(handshake_address)
+            .with_model_name("test-model")
+            .with_local_input_output_addresses(
+                Some(ipc.input_endpoint()),
+                Some(ipc.output_endpoint()),
+            ),
+    )
+    .await
+    .expect("connect client");
+    let llm = EngineCoreLlm::new(client).with_tracer(Some(tracer));
+    let engine_health = EngineHealth::subscribe(&llm);
+    let chat = ChatLlm::from_shared_backend(llm, Arc::new(FakeTextBackend::default()))
+        .with_served_model_name("test-model");
+    let state = Arc::new(AppState::new(vec!["test-model".to_string()], chat));
+    let (channel, server_task) = start_grpc_test_server(
+        InferenceServer::new(InferenceServiceImpl::new(state)),
+        None,
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+
+    let mut client = InferenceClient::new(channel);
+    let mut request = Request::new(pb::GenerateRequest {
+        request_id: "grpc-trace-req".to_string(),
+        model: "test-model".to_string(),
+        prompt: Some(pb::generate_request::Prompt::Text("hello".to_string())),
+        ..Default::default()
+    });
+    request.metadata_mut().insert(
+        "traceparent",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            .parse()
+            .expect("valid metadata value"),
+    );
+    request.metadata_mut().insert(
+        "tracestate",
+        "vendor=value".parse().expect("valid metadata value"),
+    );
+
+    let response = client.generate(request).await.expect("generate");
+    assert!(response.get_ref().outputs.is_some());
+    engine_task.await.expect("engine task");
+
+    let spans = exporter.get_finished_spans().unwrap();
+    let [span] = spans.as_slice() else {
+        panic!("expected one span, got {spans:?}");
+    };
+    assert_eq!(span.name, "llm_request");
+    assert_eq!(
+        span.span_context.trace_id().to_string(),
+        "4bf92f3577b34da6a3ce929d0e0e4736"
+    );
+    assert_eq!(span.parent_span_id.to_string(), "00f067aa0ba902b7");
+    assert_eq!(span.span_context.trace_state().header(), "vendor=value");
+    server_task.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn unary_generate_min_tokens_above_max_tokens_returns_invalid_argument() {
