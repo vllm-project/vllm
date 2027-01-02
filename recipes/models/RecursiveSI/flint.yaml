@@ -6,7 +6,7 @@ meta:
   provider: "RecursiveSI"
   description: "39.8B-parameter (2.5B active) MoE with hybrid sliding-window / full attention, reasoning and tool calling; BF16 and NVFP4 checkpoints on a single Blackwell GPU."
   date_added: 2026-10-18
-  date_updated: 2026-11-17
+  date_updated: 2026-12-15
   tasks:
     - text
   performance_headline: "Single GB200, NVFP4: ~2.0 ms per output token at batch 1 with 100K context"
@@ -14,6 +14,8 @@ meta:
   default_hardware: gb200
   hardware:
     gb200: verified
+    mi355x: verified
+    mi300x: verified
 
 model:
   model_id: "RecursiveSI/flint"
@@ -46,14 +48,24 @@ variants:
   nvfp4:
     model_id: "RecursiveSI/flint-nvfp4-gguf"
     precision: nvfp4
+    precision_hardware: {}
+    supported_hardware: ["arch:sm100", "arch:sm103", vr200, mi355x]
     vram_minimum_gb: 29
-    description: "NVFP4 GGUF served weight-only (W4A16); 23.5 GB resident after load (the LM head is dequantized to BF16). Config and tokenizer come from the BF16 repo."
+    description: "NVFP4 GGUF served weight-only (W4A16) on GB200 (23.5 GB resident) or online-requantized to MXFP8 on MI355X (38.9 GB resident). Config and tokenizer come from the BF16 repo."
     extra_args: ["--hf-config-path", "RecursiveSI/flint", "--tokenizer", "RecursiveSI/flint"]
+    hardware_overrides:
+      mi355x:
+        vram_minimum_gb: 48
+        extra_args: ["--quantization", "mxfp8"]
 
 compatible_strategies:
   - single_node_tp
 
-hardware_overrides: {}
+hardware_overrides:
+  amd:
+    extra_args: ["--kv-cache-dtype", "fp8"]
+    extra_env:
+      VLLM_ROCM_USE_AITER: "1"
 
 strategy_overrides:
   single_node_tp:
