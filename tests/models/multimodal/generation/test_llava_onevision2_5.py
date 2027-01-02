@@ -7,6 +7,7 @@ import pytest
 from transformers import AutoProcessor
 
 from vllm import SamplingParams
+from vllm.config import ECTransferConfig
 from vllm.multimodal.utils import encode_image_url
 from vllm.transformers_utils.repo_utils import get_non_weight_snapshot_path
 from vllm.transformers_utils.utils import maybe_model_redirect
@@ -90,4 +91,54 @@ def test_video_matches_hf(hf_runner, vllm_runner, video_assets, image_assets):
         ],
         name_0="hf",
         name_1="vllm",
+    )
+
+
+@pytest.mark.core_model
+def test_metadata_only_image_matches_raw_image(vllm_runner, image_assets, tmp_path):
+    """An EC consumer answers alike for an image and for its published metadata."""
+    model_info = HF_EXAMPLE_MODELS.get_hf_info(
+        "LlavaOnevision2_5ForConditionalGeneration"
+    )
+    url = encode_image_url(image_assets[0].pil_image)
+    params = SamplingParams(temperature=0, max_tokens=16, logprobs=5)
+    with vllm_runner(
+        maybe_model_redirect(model_info.default),
+        trust_remote_code=model_info.trust_remote_code,
+        enforce_eager=True,
+        enable_prefix_caching=False,
+        max_model_len=2048,
+        max_num_seqs=1,
+        gpu_memory_utilization=0.5,
+        limit_mm_per_prompt={"image": 1, "video": 0},
+        ec_transfer_config=ECTransferConfig(
+            ec_connector="ECExampleConnector",
+            ec_role="ec_both",
+            ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
+        ),
+    ) as runner:
+
+        def chat(image):
+            question = {"type": "text", "text": "Describe this briefly."}
+            content = [{**image, "uuid": "image"}, question]
+            messages = [{"role": "user", "content": content}]
+            return runner.llm.chat(messages, params, use_tqdm=False)[0]
+
+        raw = chat({"type": "image_url", "image_url": {"url": url}})
+        [published] = raw.ec_transfer_params.values()
+        # Leave the connector as the only source of the embedding.
+        runner.llm.reset_mm_cache()
+        runner.llm.reset_encoder_cache()
+        remote = chat({"type": "image_embeds", "image_embeds": published["metadata"]})
+
+    assert remote.prompt_token_ids == raw.prompt_token_ids
+    outputs = [
+        [(list(output.token_ids), output.text, output.logprobs)]
+        for output in (raw.outputs[0], remote.outputs[0])
+    ]
+    check_logprobs_close(
+        outputs_0_lst=outputs[0],
+        outputs_1_lst=outputs[1],
+        name_0="raw",
+        name_1="metadata",
     )

@@ -10,10 +10,15 @@ import numpy as np
 import pytest
 import regex as re
 import torch
+from PIL import Image
 from transformers import AutoProcessor, AutoTokenizer
 
 from tests.multimodal.utils import create_video_from_image
 from vllm.config import ModelConfig
+from vllm.distributed.ec_transfer.ec_connector.utils import (
+    PlaceholderMetadataResolver,
+    collect_ec_item_metadata,
+)
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.models.llava_onevision2 import prepare_codec_video_input
 from vllm.model_executor.models.llava_onevision2_5 import (
@@ -38,6 +43,7 @@ from vllm.multimodal.video import (
     VideoSourceMetadata,
     VideoTargetMetadata,
 )
+from vllm.renderers.chat_utils.item_tracker import _get_embeds_data
 from vllm.transformers_utils.repo_utils import get_non_weight_snapshot_path
 
 from ...registry import HF_EXAMPLE_MODELS
@@ -249,7 +255,9 @@ def test_video_preprocessing_budget(monkeypatch, count, budget, exceeds_budget):
         assert len(output["mm_placeholders"]["video"]) == 1
 
 
-def test_image_parser_accepts_pixels_and_rejects_embeddings():
+@pytest.mark.parametrize("ec_consumer", [False, True])
+@pytest.mark.parametrize("extra_field", ["image_embeds", "patch_positions"])
+def test_image_parser_accepts_pixels_and_rejects_embeddings(ec_consumer, extra_field):
     model = HF_EXAMPLE_MODELS.get_hf_info("LlavaOnevision2_5ForConditionalGeneration")
     model.check_available_online(on_fail="skip")
     config = ModelConfig(
@@ -258,15 +266,80 @@ def test_image_parser_accepts_pixels_and_rejects_embeddings():
         trust_remote_code=model.trust_remote_code,
         enable_mm_embeds=True,
     )
+    config.get_multimodal_config().allow_missing_mm_embeddings = ec_consumer
     info = MULTIMODAL_REGISTRY.get_processing_info(config)
     pixels = torch.zeros((96, 96, 3), dtype=torch.uint8)
     assert info.parse_mm_data({"image": pixels}).get_count("image") == 1
     data = {
-        "image_embeds": torch.zeros(4, config.get_hidden_size()),
+        extra_field: torch.zeros(4, config.get_hidden_size()),
         "image_grid_thw": torch.tensor([[1, 6, 6]]),
     }
     with pytest.raises(VLLMValidationError, match="precomputed image embeddings"):
         info.parse_mm_data({"image": data})
+
+
+def test_ec_consumer_rebuilds_images_from_published_metadata():
+    """What the encoder publishes gives the prompt and positions of the raw images."""
+    model = HF_EXAMPLE_MODELS.get_hf_info("LlavaOnevision2_5ForConditionalGeneration")
+    ctx = build_model_context(model.default, limit_mm_per_prompt={"image": 2})
+    mm_config = ctx.model_config.get_multimodal_config()
+    mm_config.enable_mm_embeds = True
+    encoder = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    prompt = encoder.dummy_inputs.get_dummy_text({"image": 2})
+    images = [Image.new("RGB", size) for size in ((96, 144), (240, 96))]
+    raw = encoder(prompt, mm_items=encoder.info.parse_mm_data({"image": images}))
+
+    def features(output):
+        items = zip(output["mm_kwargs"]["image"], output["mm_placeholders"]["image"])
+        return [
+            MultiModalFeatureSpec(
+                data=data, modality="image", identifier=str(idx), mm_position=position
+            )
+            for idx, (data, position) in enumerate(items)
+        ]
+
+    published = collect_ec_item_metadata(
+        features(raw), PlaceholderMetadataResolver(ctx.model_config)
+    )
+    metadata = [item["metadata"] for item in published.values()]
+    data = {"image": _get_embeds_data("image", metadata, encoder)}
+    with pytest.raises(VLLMValidationError, match="precomputed image embeddings"):
+        encoder.info.parse_mm_data(data)
+
+    mm_config.allow_missing_mm_embeddings = True
+    consumer = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    remote = consumer(prompt, mm_items=consumer.info.parse_mm_data(data))
+    assert remote["prompt_token_ids"] == raw["prompt_token_ids"]
+    assert remote["mm_placeholders"] == raw["mm_placeholders"]
+    expected, expected_delta = get_mrope_positions(
+        raw["prompt_token_ids"], features(raw), 3
+    )
+    positions, delta = get_mrope_positions(
+        remote["prompt_token_ids"], features(remote), 3
+    )
+    torch.testing.assert_close(positions, expected)
+    assert delta == expected_delta
+
+
+@pytest.mark.parametrize(
+    "grid",
+    [
+        [1, -18, -33],
+        [1, 1, 594],
+        [1, 594, 1],
+        [1, 51, 6510615555426900582],  # the int64 product wraps to 594
+        [1.0, 18.0, 33.0],
+    ],
+)
+def test_ec_consumer_rejects_malformed_image_grid(grid):
+    """A grid with the size of the valid [1, 18, 33] must not reach the engine."""
+    model = HF_EXAMPLE_MODELS.get_hf_info("LlavaOnevision2_5ForConditionalGeneration")
+    ctx = build_model_context(model.default)
+    mm_config = ctx.model_config.get_multimodal_config()
+    mm_config.enable_mm_embeds = mm_config.allow_missing_mm_embeddings = True
+    info = MULTIMODAL_REGISTRY.get_processing_info(ctx.model_config)
+    with pytest.raises(VLLMValidationError, match="image_grid_thw must contain"):
+        info.parse_mm_data({"image": {"image_grid_thw": torch.tensor([grid])}})
 
 
 def test_hf_processor_uses_engine_tokenizer():
