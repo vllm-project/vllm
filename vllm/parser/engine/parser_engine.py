@@ -552,10 +552,15 @@ class ParserEngine(Parser):
         tools = getattr(request, "tools", None)
         if tools:
             self._tools = tools
-        if not self.skip_tool_parsing and not self._suppress_tool_calls:
-            tool_choice = getattr(request, "tool_choice", None)
-            if tool_choice == "none" and tools:
-                self._suppress_tool_calls = True
+        tool_choice = getattr(request, "tool_choice", None)
+        self._engine.orphan_tool_errors_enabled = bool(tools) and tool_choice != "none"
+        if (
+            not self.skip_tool_parsing
+            and not self._suppress_tool_calls
+            and tool_choice == "none"
+            and tools
+        ):
+            self._suppress_tool_calls = True
 
     def _strip_content_whitespace(
         self,
@@ -710,6 +715,7 @@ class ParserEngine(Parser):
         self,
         content: str,
         request: ChatCompletionRequest,
+        content_token_ids: Sequence[int] = (),
     ) -> ExtractedToolCallInformation:
         """Extract tool calls from reasoning-stripped content.
 
@@ -720,7 +726,7 @@ class ParserEngine(Parser):
         self._check_skip_tool_parsing(request)
         _, parsed_content, tool_call_info = self._single_pass_parse(
             content,
-            [],
+            content_token_ids,
             initial_state=ParserState.CONTENT,
         )
         if parsed_content is not None and tool_call_info.content is None:

@@ -354,3 +354,25 @@ def test_named_tool_resolves_custom_choice():
         tool_choice={"type": "custom", "name": "emit_command"},
     )
     assert K2HorizonToolParser._named_tool(request) == "emit_command"
+
+
+def test_non_streaming_accepts_model_output_token_ids(tokenizer):
+    request = _request()
+    parser = K2HorizonToolParser(tokenizer, request.tools)
+    output = _group(_xml_call("ping", []))
+
+    without_ids = parser.extract_tool_calls(output, request)
+    with_ids = parser.extract_tool_calls(
+        output, request, model_output_token_ids=[1, 2, 3]
+    )
+
+    assert with_ids.tools_called
+    assert with_ids.tools_called == without_ids.tools_called
+    assert with_ids.content == without_ids.content
+    assert [
+        (call.function.name, json.loads(call.function.arguments))
+        for call in with_ids.tool_calls
+    ] == [
+        (call.function.name, json.loads(call.function.arguments))
+        for call in without_ids.tool_calls
+    ]

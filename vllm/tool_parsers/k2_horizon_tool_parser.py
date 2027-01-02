@@ -290,7 +290,10 @@ class K2HorizonToolParser(ToolParser):
         self,
         model_output: str,
         request: ToolParserRequest,
+        model_output_token_ids: Sequence[int] = (),
     ) -> ExtractedToolCallInformation:
+        # Accepted for the engine_based_streaming contract. This parser is
+        # text-only and does not consume token IDs.
         tool_format = self._request_tool_format(request)
         if request.tool_choice == "none":
             return self._no_tool_calls(model_output)
