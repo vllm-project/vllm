@@ -386,7 +386,9 @@ _skinny_guard_warned: set[tuple[tuple[int, ...], int]] = set()
 _SKINNY_GEMM_FALLBACK_WEIGHT_BYTES = 256 * 1024 * 1024
 
 
-def _amd_l3_cache_bytes(cache_info: list | None = None) -> int | None:
+def _amd_l3_cache_bytes(
+    cache_info: list | None = None, *, device: int | None = None
+) -> int | None:
     """The GPU's L3 (memory-side) cache size in bytes.
 
     Returns 0 when the hardware has no level-3 data cache, and None when
@@ -406,8 +408,19 @@ def _amd_l3_cache_bytes(cache_info: list | None = None) -> int | None:
 
             amdsmi.amdsmi_init()
             try:
-                handles = amdsmi.amdsmi_get_processor_handles()
-                cache_info = amdsmi.amdsmi_get_gpu_cache_info(handles[0])["cache"]
+                # HIP visibility and ordering can differ from amdsmi's.
+                props = torch.cuda.get_device_properties(device)
+                pci = (
+                    f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:"
+                    f"{props.pci_device_id:02x}"
+                )
+                # HIP omits the PCI function. Require a unique match.
+                (handle,) = (
+                    h
+                    for h in amdsmi.amdsmi_get_processor_handles()
+                    if amdsmi.amdsmi_get_gpu_device_bdf(h).lower().split(".")[0] == pci
+                )
+                cache_info = amdsmi.amdsmi_get_gpu_cache_info(handle)["cache"]
             finally:
                 amdsmi.amdsmi_shut_down()
         except Exception:  # noqa: BLE001 -- optional lib, any failure -> fallback
@@ -420,9 +433,9 @@ def _amd_l3_cache_bytes(cache_info: list | None = None) -> int | None:
     return 0
 
 
-@functools.lru_cache(maxsize=1)
-def _skinny_gemm_max_weight_bytes() -> int | None:
-    """Effective skinny-GEMM weight cap in bytes, evaluated once.
+@functools.cache
+def _skinny_gemm_max_weight_bytes(device: int | None) -> int | None:
+    """Effective skinny-GEMM weight cap in bytes, evaluated once per device.
 
     VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES > 0 overrides; 0 (the default)
     derives the cap from the hardware L3 (memory-side) cache size,
@@ -436,7 +449,7 @@ def _skinny_gemm_max_weight_bytes() -> int | None:
     env_bytes = envs.VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES
     if env_bytes > 0:
         return env_bytes
-    cache_bytes = _amd_l3_cache_bytes()
+    cache_bytes = _amd_l3_cache_bytes(device=device)
     if cache_bytes == 0:
         return None
     return cache_bytes or _SKINNY_GEMM_FALLBACK_WEIGHT_BYTES
@@ -466,7 +479,7 @@ def lmhead_skinny_guard_permits(weight: torch.Tensor, n: int) -> bool:
     """
     if n <= 1:
         return True
-    max_bytes = _skinny_gemm_max_weight_bytes()
+    max_bytes = _skinny_gemm_max_weight_bytes(weight.device.index)
     if max_bytes is None or weight.nbytes <= max_bytes:
         return True
     key = (tuple(weight.shape), n)
