@@ -319,12 +319,12 @@ class ConformerEncoder(nn.Module):
             block = RelPosEmbConformerBlock(d_model, n_head, kernel_size)
             self.layer_stack.append(block)
 
-    def forward(
+    def forward_frontend(
         self,
         padded_input: torch.Tensor,
         input_lengths: torch.Tensor,
         pad: bool = True,
-    ):
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if pad:
             padded_input = F.pad(
                 padded_input,
@@ -333,19 +333,30 @@ class ConformerEncoder(nn.Module):
                 0.0,
             )
         src_mask = self.padding_position_is_0(padded_input, input_lengths)
+        return self.input_preprocessor(padded_input, src_mask)
 
-        embed_output, input_lengths, src_mask = self.input_preprocessor(
-            padded_input, src_mask
-        )
-        enc_output = embed_output
-
-        pos_emb = self.positional_encoding(embed_output)
-
+    def forward_layers(
+        self,
+        hidden_states: torch.Tensor,
+        src_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        pos_emb = self.positional_encoding(hidden_states)
         for enc_layer in self.layer_stack:
-            enc_output = enc_layer(
-                enc_output, pos_emb, slf_attn_mask=src_mask, pad_mask=src_mask
+            hidden_states = enc_layer(
+                hidden_states, pos_emb, slf_attn_mask=src_mask, pad_mask=src_mask
             )
+        return hidden_states
 
+    def forward(
+        self,
+        padded_input: torch.Tensor,
+        input_lengths: torch.Tensor,
+        pad: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        embed_output, input_lengths, src_mask = self.forward_frontend(
+            padded_input, input_lengths, pad=pad
+        )
+        enc_output = self.forward_layers(embed_output, src_mask)
         return enc_output, input_lengths, src_mask
 
     def padding_position_is_0(
