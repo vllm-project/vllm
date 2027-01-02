@@ -1,25 +1,36 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import inspect
 import math
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import torch
 import torch.distributed as dist
 
 import vllm.envs as envs
+from vllm.logger import init_logger
 from vllm.model_executor.determinism.batch_invariant_configs import (
     _get_descriptor_matmul_config,
     _get_matmul_config,
+    _get_matmul_m_buckets,
     _get_matmul_split_k,
     resolve_tuned_matmul_configs,
+)
+from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    TritonWarmupTensor,
+    VllmTritonJitKernel,
+    compile_triton_warmup,
+    triton_scalar_specialization_rep,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.mem_utils import get_max_shared_memory_bytes
 from vllm.utils.nccl import pin_nccl_env
 from vllm.utils.platform_utils import num_compute_units
+
+logger = init_logger(__name__)
 
 
 def _matmul_launch_metadata(
@@ -29,7 +40,7 @@ def _matmul_launch_metadata(
     m, n, k = args["M"], args["N"], args["K"]
     ret["name"] = f"{kernel.name} [M={m}, N={n}, K={k}]"
 
-    bytes_per_elem = args["c_ptr"].element_size()
+    bytes_per_elem = args["c_ptr"].dtype.itemsize
     ret[f"flops{bytes_per_elem * 8}"] = 2.0 * m * n * k
     ret["bytes"] = bytes_per_elem * (m * k + n * k + m * n)
     return ret
@@ -363,6 +374,9 @@ def _split_k_reduce_kernel(
     tl.store(c_ptrs, total.to(c_ptr.dtype.element_ty), mask=mask)
 
 
+_SPLIT_K_REDUCE_BLOCK_N = 1024
+
+
 def _matmul_split_k_two_pass(a, b, c, bias, config, split_k):
     M, K = a.shape
     N = b.shape[1]
@@ -385,8 +399,7 @@ def _matmul_split_k_two_pass(a, b, c, bias, config, split_k):
         B_LARGE=b.numel() > 2**31,
         **config,
     )
-    reduce_block_n = 1024
-    _split_k_reduce_kernel[(M, triton.cdiv(N, reduce_block_n))](
+    _split_k_reduce_kernel[(M, triton.cdiv(N, _SPLIT_K_REDUCE_BLOCK_N))](
         ws,
         c,
         bias,
@@ -397,9 +410,41 @@ def _matmul_split_k_two_pass(a, b, c, bias, config, split_k):
         bias.stride(0) if bias is not None else 1,
         SPLIT_K=split_k,
         HAS_BIAS=bias is not None,
-        BLOCK_SIZE_N=reduce_block_n,
+        BLOCK_SIZE_N=_SPLIT_K_REDUCE_BLOCK_N,
     )
     return c
+
+
+_MATMUL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
+def _is_large_2d(rows: int, cols: int, s0: int, s1: int) -> bool:
+    if "_is_large_tensor" in globals():
+        return rows > 0 and cols > 0 and (rows - 1) * s0 + (cols - 1) * s1 >= 2**31
+    return rows * cols > 2**31
+
+
+def _uses_triton_aten_matmul() -> bool:
+    return current_platform.is_rocm() or current_platform.is_device_capability_family(
+        80
+    )
+
+
+def _default_matmul_config(dtype: torch.dtype, n: int) -> dict[str, int]:
+    if not _BLOCK_SIZES_RESOLVED:
+        _resolve_block_sizes()
+    if dtype not in _MATMUL_DTYPES:
+        raise KeyError(dtype)
+    fp32_n1 = dtype == torch.float32 and n == 1
+    bn = _fp16_block_size_n if dtype == torch.float16 else 128
+    return {
+        "BLOCK_SIZE_M": 128,
+        "BLOCK_SIZE_N": _fp32_block_size_n if fp32_n1 else bn,
+        "BLOCK_SIZE_K": 32 if dtype == torch.float32 else 64,
+        "GROUP_SIZE_M": 8,
+        "num_warps": 8,
+        "num_stages": _fp32_num_stages if fp32_n1 else 3,
+    }
 
 
 def matmul_persistent(
@@ -431,35 +476,7 @@ def matmul_persistent(
             ),
         )
 
-    if not _BLOCK_SIZES_RESOLVED:
-        _resolve_block_sizes()
-    configs = {
-        torch.bfloat16: {
-            "BLOCK_SIZE_M": 128,
-            "BLOCK_SIZE_N": 128,
-            "BLOCK_SIZE_K": 64,
-            "GROUP_SIZE_M": 8,
-            "num_stages": 3,
-            "num_warps": 8,
-        },
-        torch.float16: {
-            "BLOCK_SIZE_M": 128,
-            "BLOCK_SIZE_N": _fp16_block_size_n,
-            "BLOCK_SIZE_K": 64,
-            "GROUP_SIZE_M": 8,
-            "num_stages": 3,
-            "num_warps": 8,
-        },
-        torch.float32: {
-            "BLOCK_SIZE_M": 128,
-            "BLOCK_SIZE_N": _fp32_block_size_n if N == 1 else 128,
-            "BLOCK_SIZE_K": 32,
-            "GROUP_SIZE_M": 8,
-            "num_stages": _fp32_num_stages if N == 1 else 3,
-            "num_warps": 8,
-        },
-    }
-    config = _get_matmul_config(M, N, K, dtype, configs[dtype])
+    config = _get_matmul_config(M, N, K, dtype, _default_matmul_config(dtype, N))
     split_k, two_pass = _get_matmul_split_k(M, N, K, dtype)
     if two_pass:
         return _matmul_split_k_two_pass(a, b, c, bias, config, split_k)
@@ -487,6 +504,169 @@ def matmul_persistent(
         **config,
     )
     return c
+
+
+class BatchInvariantMatmulKernel(VllmTritonJitKernel[Any]):
+    kernel: Any = staticmethod(matmul_kernel_persistent)
+    _kernels: Any = {
+        "persistent": matmul_kernel_persistent,
+        "split_k": matmul_kernel_split_k,
+        "reduce": _split_k_reduce_kernel,
+    }
+    _params = {
+        k: tuple(getattr(fn, "arg_names", None) or inspect.signature(fn).parameters)
+        for k, fn in _kernels.items()
+    }
+    _pos = {k: ps[:n] for (k, ps), n in zip(_params.items(), (14, 10, 8))}
+    _sk_has_a = "A_LARGE" in _params["split_k"]
+
+    @property
+    def supports_parallel_compile(self) -> bool:
+        return False
+
+    def get_warmup_keys(self, shape, dtypes, max_num_tokens: int) -> list[Any]:
+        if max_num_tokens <= 0:
+            return []
+        n, k, sbk, sbn, sbias = shape
+        dtype, spec = dtypes[0], triton_scalar_specialization_rep
+        dcfg = _default_matmul_config(dtype, n)
+        b_l = _is_large_2d(k, n, sbk, sbn)
+        sms = 0
+        if current_platform.is_cuda():
+            sms = num_compute_units(torch.accelerator.current_device_index())
+        raw = (*_get_matmul_m_buckets(n, k, dtype), 2**31 // k, 2**31 // n)
+        cuts = [*sorted({c for c in raw if 1 <= c < max_num_tokens}), max_num_tokens]
+        keys: dict[Any, None] = {}
+        tail = tuple(spec(v) for v in (n, k, sbk, sbn, sbias))
+        lo = 1
+        for hi in cuts:
+            m_nd = max(lo, 2) + (max(lo, 2) % 16 == 0)
+            for m in ((1,) if lo == 1 else ()) + (m_nd, ((lo + 15) // 16) * 16):
+                if m <= hi:
+                    split_k, two_pass = _get_matmul_split_k(m, n, k, dtype)
+                    # Preserve _get_matmul_config key order (num_warps before
+                    # num_stages): Triton's compute_cache_key hashes str(options).
+                    c = tuple(_get_matmul_config(m, n, k, dtype, dcfg).items())
+                    sm, a_l = spec(m), _is_large_2d(m, k, k, 1)
+                    if two_pass:
+                        sk_d = (sm, *tail[:4])
+                        sk_a = a_l if self._sk_has_a else False
+                        keys[("split_k", dtype, sk_d, sk_a, b_l, split_k, c)] = None
+                        rd_d = (sm, tail[0], tail[4])
+                        keys[("reduce", dtypes[1:], rd_d, split_k)] = None
+                        continue
+                    lg = (a_l, b_l, _is_large_2d(m, n, n, 1))
+                    keys[(dtypes, (sm, *tail), lg, c, sms, split_k)] = None
+            lo = hi + 1
+        return list(keys)
+
+    def warmup_inputs(self, compile_key: Any) -> dict[str, Any]:
+        t = TritonWarmupTensor
+        if compile_key[0] == "split_k":
+            _, dt, (m, n, k, sbk, sbn), a_l, b_l, split_k, cfg = compile_key
+            vals = (t(dt), t(dt), t(torch.float32), m, n, k, k, 1, sbk, sbn)
+            kw: dict[str, Any] = {"SPLIT_K": split_k}
+            if self._sk_has_a:
+                kw["A_LARGE"] = a_l
+            kw["B_LARGE"] = b_l
+            return dict(zip(self._pos["split_k"], vals), **kw, **dict(cfg))
+        if compile_key[0] == "reduce":
+            _, (out_dt, b_dt), (m, n, sbias), split_k = compile_key
+            b_t = t(b_dt) if b_dt is not None else None
+            vals = (t(torch.float32), t(out_dt), b_t, m, n, n, 1, sbias)
+            kw = {"SPLIT_K": split_k, "HAS_BIAS": b_dt is not None}
+            return dict(
+                zip(self._pos["reduce"], vals),
+                **kw,
+                BLOCK_SIZE_N=_SPLIT_K_REDUCE_BLOCK_N,
+            )
+        (dt, out_dt, b_dt), dims, (a_l, b_l, c_l), cfg, sms, split_k = compile_key
+        m, n, k, sbk, sbn, sbias = dims
+        pos = (t(dt), t(dt), t(out_dt), t(b_dt) if b_dt is not None else None)
+        vals = (*pos, m, n, k, k, 1, sbk, sbn, n, 1, sbias)
+        kw = {
+            "NUM_SMS": sms,
+            "A_LARGE": a_l,
+            "B_LARGE": b_l,
+            "C_LARGE": c_l,
+            "HAS_BIAS": b_dt is not None,
+            "SEGMENTS": split_k,
+        }
+        return dict(zip(self._pos["persistent"], vals), **kw, **dict(cfg))
+
+    def compile(self, compile_key: Any) -> None:
+        tag = compile_key[0] if isinstance(compile_key[0], str) else "persistent"
+        grid = (1,) if tag == "persistent" else (1, 1)
+        fn = self._kernels[tag]
+        try:
+            fn.warmup(grid=grid, **self.warmup_inputs(compile_key))
+        except Exception:
+            name = getattr(fn, "name", None) or getattr(fn, "__name__", tag)
+            logger.warning(
+                "Batch-invariant matmul warmup failed for %s key %r.",
+                name,
+                compile_key,
+                exc_info=True,
+            )
+
+    def compile_many(self, compile_keys: Iterable[Any]) -> None:
+        if not (keys := list(compile_keys)):
+            return
+        fn = super().compile_many
+        if super().supports_parallel_compile:
+            try:
+                compile_triton_warmup(lambda: fn(keys), len(keys))
+                return
+            except Exception:
+                logger.warning(
+                    "Async batch-invariant matmul warmup failed; retrying %d keys.",
+                    len(keys),
+                    exc_info=True,
+                )
+        fn(keys)
+
+
+_MATMUL_PERSISTENT_KERNEL = BatchInvariantMatmulKernel()
+
+
+def register_batch_invariant_matmul_warmup(layer: torch.nn.Module) -> None:
+    if not (envs.VLLM_BATCH_INVARIANT and current_platform.is_cuda()):
+        return
+    w = getattr(layer, "weight", None)
+    if not isinstance(w, torch.Tensor) or w.ndim != 2 or w.dtype not in _MATMUL_DTYPES:
+        return
+    from vllm.config import get_current_vllm_config_or_none
+    from vllm.model_executor.layers import vocab_parallel_embedding as vpe
+    from vllm.model_executor.layers.linear import RowParallelLinear
+
+    vcfg = get_current_vllm_config_or_none()
+    max_tok = vcfg.scheduler_config.max_num_batched_tokens if vcfg else None
+    n, k = w.shape
+    if n <= 0 or k <= 0 or vcfg is None or not max_tok or max_tok <= 0:
+        return
+    b = getattr(layer, "bias", None)
+    skip = getattr(layer, "skip_bias_add", False) or (
+        isinstance(layer, RowParallelLinear) and layer.tp_rank > 0
+    )
+    if skip or not isinstance(b, torch.Tensor) or b.ndim != 1:
+        b = None
+    if b is not None and (b.shape[0] not in (1, n) or b.dtype not in _MATMUL_DTYPES):
+        b = None
+    sbk, sbn = w.stride(1), w.stride(0)
+    sbias = b.expand(n).stride(0) if b is not None else 1
+    variants = [((w.dtype, w.dtype, b.dtype if b is not None else None), sbias)]
+    if (
+        isinstance(layer, vpe.VocabParallelEmbedding)
+        and vcfg.model_config
+        and _uses_triton_aten_matmul()
+    ):
+        hd = vcfg.model_config.head_dtype
+        if hd == torch.float32 and w.dtype in (torch.bfloat16, torch.float16):
+            variants.append(((w.dtype, hd, None), 1))
+        elif hd in _MATMUL_DTYPES and hd != w.dtype:
+            variants.append(((hd, hd, hd if b is not None else None), sbias))
+    for dtypes, sb in variants:
+        _MATMUL_PERSISTENT_KERNEL.register_warmup((n, k, sbk, sbn, sb), dtypes, max_tok)
 
 
 @triton.jit
@@ -1633,9 +1813,7 @@ def enable_batch_invariant_mode():
 
     key = current_platform.dispatch_key
     if current_platform.is_cuda_alike():
-        if current_platform.is_rocm() or current_platform.is_device_capability_family(
-            80
-        ):
+        if _uses_triton_aten_matmul():
             # Neither cuBLASLt on SM80 (Ampere) nor hipBLASLt can be made batch
             # invariant; install the triton persistent matmul overrides for
             # mm/addmm/matmul/linear.
