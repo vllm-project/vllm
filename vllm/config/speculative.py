@@ -125,6 +125,7 @@ SpeculativeMethod = Literal[
     "ngram",
     "draft_model",
     "dfly",
+    "mamba_attn_hybrid",
     "suffix",
     EagleModelTypes,
     NgramGPUTypes,
