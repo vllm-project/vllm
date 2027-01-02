@@ -2191,6 +2191,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # This is useful for debugging and monitoring purposes.
     # The default value is "VLLM".
     "VLLM_PROCESS_NAME_PREFIX": lambda: os.getenv("VLLM_PROCESS_NAME_PREFIX", "VLLM"),
+    # Deprecated: enabled by default; use --disable-hybrid-kv-cache-manager
+    # to disable the hybrid KV cache manager instead.
+    # This environment variable will be removed in v0.38.0.
     # Allow chunked local attention with hybrid kv cache manager.
     # Enabled by default; set to 0 to disable chunked local attention when using
     # the hybrid KV cache manager.
@@ -2720,6 +2723,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS",
         "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",
         "VLLM_ALLOW_LONG_MAX_MODEL_LEN",
+        "VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE",
         "VLLM_IMAGE_FETCH_TIMEOUT",
         "VLLM_VIDEO_FETCH_TIMEOUT",
         "VLLM_AUDIO_FETCH_TIMEOUT",

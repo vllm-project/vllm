@@ -76,6 +76,18 @@ def test_log_model_inspection_is_not_compile_factor(
     assert "VLLM_LOG_MODEL_INSPECTION" not in envs.compile_factors()
 
 
+def test_allow_chunked_local_attn_with_hybrid_kv_cache_is_not_compile_factor(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # Matches SchedulerConfig ignoring disable_hybrid_kv_cache_manager.
+    monkeypatch.setenv("VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE", "0")
+
+    assert (
+        "VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE"
+        not in envs.compile_factors()
+    )
+
+
 def test_frontend_and_install_envs_are_not_compile_factors(
     monkeypatch: pytest.MonkeyPatch,
 ):
