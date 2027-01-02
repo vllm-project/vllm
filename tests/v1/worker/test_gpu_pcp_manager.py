@@ -18,7 +18,7 @@ from vllm.v1.worker.gpu import pcp_manager as pcp_manager_module
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers, set_dummy_context
-from vllm.v1.worker.gpu.pcp_manager import PCPManager
+from vllm.v1.worker.gpu.pcp_manager import PCPManager, maybe_build_pcp_manager
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 
@@ -37,12 +37,16 @@ def _make_config(cudagraph_mode: CUDAGraphMode):
             max_dcp_size=1,
             pipeline_parallel_size=1,
             dcp_comm_backend="ag_rs",
+            pcp_shard_decode_requests=True,
+            cp_kv_cache_interleave_size=1,
+            enable_expert_parallel=True,
         ),
         model_config=SimpleNamespace(
             use_mla=True,
             is_encoder_decoder=False,
             hf_text_config=SimpleNamespace(),
         ),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=16),
         lora_config=None,
         speculative_config=None,
         compilation_config=SimpleNamespace(cudagraph_mode=cudagraph_mode),
@@ -582,6 +586,131 @@ def test_dummy_context_updates_pcp_local_block_tables():
     assert torch.all(global_block_table == -1)
 
 
+@pytest.mark.parametrize(
+    ("hf_fields", "expected_topk"),
+    [
+        ({}, None),
+        ({"index_topk": 2048}, 2048),
+        ({"index_topk": 512, "compress_ratios": [0, 2]}, None),
+    ],
+)
+def test_maybe_build_pcp_manager_sets_uncompressed_index_topk(
+    monkeypatch, hf_fields, expected_topk
+):
+    monkeypatch.setattr(
+        pcp_manager_module, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=0)
+    )
+    config = _make_config(CUDAGraphMode.NONE)
+    config.model_config.hf_text_config = SimpleNamespace(**hf_fields)
+    manager = maybe_build_pcp_manager(config, torch.device("cpu"), False)
+    assert manager is not None and manager.index_topk == expected_topk
+
+
+@pytest.mark.parametrize(
+    ("total", "requests", "prefix", "dcp"),
+    [
+        # The longer request leaves padding on rank 0 before token 0's owner.
+        (3584 + 3585, 2, 0, 1),
+        (3584 + 3585, 2, 0, 2),
+        (3072 * 2, 2, 1024, 2),  # top-k boundary shifts with cached prefix
+        (3584 * 3, 3, 0, 1),  # odd count of equally skewed requests staggers
+        (4 + 4, 2, 2048, 1),  # short prefills spread across all PCP ranks
+    ],
+)
+def test_sparse_pcp_balances_visible_keys(monkeypatch, total, requests, prefix, dcp):
+    monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
+    device = torch.device("cpu")
+    batch = InputBatch.make_dummy(
+        requests, total, InputBuffers(requests, total, device), is_prefill=True
+    )
+    batch.input_ids.copy_(torch.arange(total))
+    batch.positions.add_(prefix)
+    batch.num_computed_tokens_np.fill(prefix)
+    batch.prefill_len_np += prefix
+    ids, work, sizes = [], [], []
+    for rank in range(8):
+        manager = PCPManager(
+            pcp_world_size=8,
+            pcp_rank=rank,
+            device=device,
+            shard_decode_requests=dcp == 1,
+            max_num_reqs=requests,
+            max_num_tokens=total,
+            dcp_world_size=dcp,
+            index_topk=2048,
+        )
+        peak = manager.get_num_tokens_for_dispatch(
+            batch.num_scheduled_tokens,
+            batch.is_prefilling_np,
+            batch.num_computed_tokens_np,
+        )
+        local = manager.partition_batch(
+            batch,
+            BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=peak, num_reqs=None
+            ),
+        )
+        assert local.num_reqs == (1 if total == 8 else 2 * requests)
+        ids.append(local.input_ids.masked_fill(local.is_padding, PAD_SLOT_ID))
+        sizes.append(local.num_tokens)
+        work.append((local.positions[: local.num_tokens] + 1).clamp(max=2048).sum())
+    assert max(sizes) == peak
+    assert sum(sizes) == total
+    gathered = torch.cat(ids)
+    group = SimpleNamespace(all_gather=lambda tensor, dim: gathered)
+    monkeypatch.setattr(pcp_manager_module, "get_pcp_group", lambda: group)
+    restored = manager.restore_hidden_states(ids[-1])
+    torch.testing.assert_close(restored, batch.input_ids)
+    slots = manager._convert_to_gathered_slot_mappings(batch.input_ids.long()[None, :])
+    torch.testing.assert_close(slots[0], gathered.long())
+    assert max(work) < 1.05 * sum(work) / 8
+
+
+def test_sparse_pcp_replans_continued_prefill_with_same_query_length():
+    """Continued chunked prefills recompute pairing once their prefix passes top-k."""
+    manager = PCPManager(
+        pcp_world_size=8,
+        pcp_rank=0,
+        device=torch.device("cpu"),
+        shard_decode_requests=True,
+        max_num_reqs=8,
+        index_topk=2048,
+    )
+    scheduled = np.array([1, 512, 4096, 4096], dtype=np.int32)
+    prefilling = np.array([False, True, True, True])
+    computed = np.array([100, 0, 0, 0], dtype=np.int32)
+    for prefix in (0, 4096):
+        computed[2:] = prefix
+        peak = manager.get_num_tokens_for_dispatch(scheduled, prefilling, computed)
+        segments = manager._partition_queries(scheduled, prefilling, computed)
+        for rank, local in enumerate(segments):
+            assert [s.request_index for s in local] == (
+                ([0] if rank == 0 else []) + [1, 1, 2, 2, 3, 3]
+            )
+            assert (local[-4].offset == local[-2].offset) == (prefix >= 2048)
+        assert peak == max(sum(s.length for s in local) for local in segments)
+    fresh = manager._partition_queries(scheduled, prefilling)
+    assert fresh[0][-4].offset != fresh[0][-2].offset
+
+
+@pytest.mark.parametrize(
+    ("scheduled", "decodes"),
+    [
+        ([4, 4, 12, 12, 8160], 0),
+        ([1, 1, 7, 10, 8160], 2),
+    ],
+)
+def test_sparse_pcp_caps_peak_rank_tokens(scheduled, decodes):
+    lens = np.array(scheduled, dtype=np.int32)
+    prefilling = np.arange(len(scheduled)) >= decodes
+    dense = PCPManager(8, 0, torch.device("cpu"), shard_decode_requests=True)
+    sparse = PCPManager(
+        8, 0, torch.device("cpu"), shard_decode_requests=True, index_topk=2048
+    )
+    cap = dense.get_num_tokens_for_dispatch(lens, prefilling)
+    assert sparse.get_num_tokens_for_dispatch(lens, prefilling) <= cap
+
+
 def _rank_request_ids(
     manager: PCPManager,
     rank: int,
@@ -849,8 +978,9 @@ def test_split_prefill_rows_repeat_the_request_and_its_full_extent():
 
 
 @pytest.mark.parametrize("query_len", [1, 2, 3, 5, 6, 9])
-def test_dcp_replicates_prefills_too_short_to_split(query_len):
+def test_dcp_replicates_prefills_too_short_to_split(monkeypatch, query_len):
     """A prefill that cannot fill 2*pcp chunks is replicated, not split."""
+    monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
     pcp_world_size = 2
     num_scheduled_tokens = np.array([query_len], dtype=np.int32)
     is_prefilling = np.ones(1, dtype=np.bool_)
@@ -865,12 +995,20 @@ def test_dcp_replicates_prefills_too_short_to_split(query_len):
             dcp_world_size=2,
         )
         assert manager.replicated_requests(num_scheduled_tokens, is_prefilling)[0]
-        segments_by_rank = manager._partition_queries(
-            num_scheduled_tokens, is_prefilling
+        segments_by_rank, _ = manager._build_batch_layout(
+            num_scheduled_tokens,
+            np.zeros_like(num_scheduled_tokens),
+            is_prefilling,
+            np.array([0, query_len], dtype=np.int32),
         )
         rows = segments_by_rank[rank]
         assert rows == [(0, 0, query_len)]
         rows_per_rank.append(rows)
+        # Both ranks compute the query, but only rank 0 writes its KV.
+        slots = torch.arange(query_len).view(1, -1)
+        gathered = manager._convert_to_gathered_slot_mappings(slots)
+        torch.testing.assert_close(gathered[:, :query_len], slots)
+        assert (gathered[:, query_len:] == PAD_SLOT_ID).all()
     assert rows_per_rank[0] == rows_per_rank[1]
 
 

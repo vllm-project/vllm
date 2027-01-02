@@ -10,11 +10,13 @@ from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.transformers_utils.deepseek_v4_utils import get_compress_ratios
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
 from vllm.v1.attention.ops.pcp import (
     QuerySegment,
     segment_token_ids,
+    sparse_zigzag_partition,
     zigzag_partition,
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
@@ -75,6 +77,7 @@ class PCPManager:
         dcp_rank: int = 0,
         cp_interleave: int = 1,
         moe_gathers_tokens: bool = False,
+        index_topk: int | None = None,
     ) -> None:
         self.pcp_world_size = pcp_world_size
         self.pcp_rank = pcp_rank
@@ -84,6 +87,7 @@ class PCPManager:
         self.cp_interleave = cp_interleave
         self.shard_decode_requests = shard_decode_requests
         self.moe_gathers_tokens = moe_gathers_tokens
+        self.index_topk = index_topk
 
         self._global_batch: InputBatch | None = None
         self._local_batch: InputBatch | None = None
@@ -238,7 +242,10 @@ class PCPManager:
         return replicated
 
     def _partition_queries(
-        self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
+        self,
+        num_scheduled_tokens: np.ndarray,
+        is_prefilling: np.ndarray,
+        num_computed_tokens: np.ndarray | None = None,
     ) -> list[list[QuerySegment]]:
         """Split the batch over the PCP ranks: decodes first, then prefills.
 
@@ -250,22 +257,36 @@ class PCPManager:
             for request, length in enumerate(num_decode_tokens.tolist())
             if length
         ]
-        prefills_by_rank = zigzag_partition(
-            num_scheduled_tokens - num_decode_tokens,
-            self.pcp_world_size,
-            # Equal first chunks let every rank derive the same DCP chunk plan.
-            distribute_evenly=False,
-            replicated_mask=self.replicated_requests(
-                num_scheduled_tokens, is_prefilling
-            ),
-        )
         # KV and hidden states are gathered back to every PCP rank, so decode
         # ownership does not need to persist across steps.
         num_owners = self.pcp_world_size if self.shard_decode_requests else 1
-        return [
-            decodes[rank % num_owners :: num_owners] + prefills
-            for rank, prefills in enumerate(prefills_by_rank)
+        decode_rows = [
+            decodes[rank % num_owners :: num_owners]
+            for rank in range(self.pcp_world_size)
         ]
+        prefill_lens = num_scheduled_tokens - num_decode_tokens
+        if not prefill_lens.any():
+            return decode_rows
+        replicated = self.replicated_requests(num_scheduled_tokens, is_prefilling)
+        if self.index_topk:
+            if num_computed_tokens is None:
+                num_computed_tokens = np.zeros_like(num_scheduled_tokens)
+            prefills_by_rank = sparse_zigzag_partition(
+                prefill_lens,
+                num_computed_tokens,
+                replicated,
+                np.array([sum(s.length for s in rows) for rows in decode_rows]),
+                self.index_topk,
+            )
+        else:
+            # Equal first chunks let every rank derive the same DCP chunk plan.
+            prefills_by_rank = zigzag_partition(
+                prefill_lens,
+                self.pcp_world_size,
+                distribute_evenly=False,
+                replicated_mask=replicated,
+            )
+        return [d + p for d, p in zip(decode_rows, prefills_by_rank)]
 
     def _build_batch_layout(
         self,
@@ -275,7 +296,9 @@ class PCPManager:
         query_start_loc_np: np.ndarray,
         padded_num_tokens: int | None = None,
     ) -> tuple[list[list[QuerySegment]], list[int]]:
-        segments_by_rank = self._partition_queries(num_scheduled_tokens, is_prefilling)
+        segments_by_rank = self._partition_queries(
+            num_scheduled_tokens, is_prefilling, num_computed_tokens
+        )
         per_rank_num_tokens = [
             sum(segment.length for segment in segments) for segments in segments_by_rank
         ]
@@ -299,17 +322,14 @@ class PCPManager:
         num_expanded_tokens = padded_num_tokens * self.pcp_world_size
         padded_gather_idx = np.zeros(num_expanded_tokens, dtype=np.int64)
         gathered_kv_write_mask = np.zeros(num_expanded_tokens, dtype=np.bool_)
-        for rank, segments in enumerate(segments_by_rank):
+        # Only real rows can restore tokens: padding also indexes token 0.
+        # Visit rank 0 last so it owns the KV write for replicated tokens.
+        for rank in reversed(range(self.pcp_world_size)):
             start = rank * padded_num_tokens
             end = start + per_rank_num_tokens[rank]
-            padded_gather_idx[start:end] = segment_token_ids(
-                segments, query_start_loc_np
-            )
-        # Replicated rows contain identical KV, so rank 0 is the canonical
-        # writer: assigning in reverse keeps each token's first occurrence.
-        hidden_restore_idx[padded_gather_idx[::-1]] = np.arange(
-            num_expanded_tokens, dtype=np.int64
-        )[::-1]
+            token_ids = segment_token_ids(segments_by_rank[rank], query_start_loc_np)
+            padded_gather_idx[start:end] = token_ids
+            hidden_restore_idx[token_ids] = np.arange(start, end, dtype=np.int64)
         gathered_kv_write_mask[hidden_restore_idx] = True
 
         self._hidden_restore_idx = async_tensor_h2d(
@@ -327,9 +347,12 @@ class PCPManager:
         self,
         num_scheduled_tokens: np.ndarray,
         is_prefilling: np.ndarray,
+        num_computed_tokens: np.ndarray | None = None,
     ) -> int:
         """Return the largest real rank-local batch before graph padding."""
-        segments_by_rank = self._partition_queries(num_scheduled_tokens, is_prefilling)
+        segments_by_rank = self._partition_queries(
+            num_scheduled_tokens, is_prefilling, num_computed_tokens
+        )
         return max(
             sum(segment.length for segment in segments) for segments in segments_by_rank
         )
@@ -818,6 +841,13 @@ def maybe_build_pcp_manager(
     dcp_size = parallel_config.max_dcp_size
     dcp_rank = get_dcp_group().rank_in_group if dcp_size > 1 else 0
 
+    hf_config = vllm_config.model_config.hf_text_config
+    # Compressed layers count keys in a different unit than query positions.
+    index_topk = (
+        None
+        if get_compress_ratios(hf_config)
+        else getattr(hf_config, "index_topk", None)
+    )
     return cls(
         pcp_world_size=pcp_size,
         pcp_rank=pcp_rank,
@@ -831,4 +861,5 @@ def maybe_build_pcp_manager(
         cp_interleave=parallel_config.cp_kv_cache_interleave_size,
         # Without EP all2all kernels, MoERunner all-gathers PCP tokens to route.
         moe_gathers_tokens=not parallel_config.enable_expert_parallel,
+        index_topk=index_topk,
     )
