@@ -151,6 +151,9 @@ class Mxfp4MoeBackend(Enum):
     # FlashInfer MoE-EP megakernels: routing outside, dispatch/GEMMs/combine fused.
     FLASHINFER_MOE_EP_CUTEDSL = "FLASHINFER_MOE_EP_CUTEDSL"
     FLASHINFER_MOE_EP_DEEP_GEMM = "FLASHINFER_MOE_EP_DEEP_GEMM"
+    # FlashInfer batch-invariant MXFP4 backends (W4A8 MXFP8, W4A4 MXFP4).
+    FLASHINFER_BATCH_INVARIANT_MXFP4_MXFP8 = "FLASHINFER_BATCH_INVARIANT_MXFP4_MXFP8"
+    FLASHINFER_BATCH_INVARIANT_MXFP4_MXFP4 = "FLASHINFER_BATCH_INVARIANT_MXFP4_MXFP4"
 
 
 # Backends that share the same TRTLLM weight format
@@ -190,6 +193,11 @@ B12X_BACKENDS = (
 FLASHINFER_MOE_EP_MXFP4_BACKENDS = (
     Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
     Mxfp4MoeBackend.FLASHINFER_MOE_EP_DEEP_GEMM,
+)
+
+FLASHINFER_BATCH_INVARIANT_MXFP4_BACKENDS = (
+    Mxfp4MoeBackend.FLASHINFER_BATCH_INVARIANT_MXFP4_MXFP8,
+    Mxfp4MoeBackend.FLASHINFER_BATCH_INVARIANT_MXFP4_MXFP4,
 )
 
 
@@ -387,6 +395,20 @@ def backend_to_kernel_cls(
 
         return [FlashInferMoeEpExperts]
 
+    elif backend == Mxfp4MoeBackend.FLASHINFER_BATCH_INVARIANT_MXFP4_MXFP8:
+        from vllm.model_executor.layers.fused_moe.experts.flashinfer_batch_invariant_moe import (  # noqa: E501
+            FlashInferBatchInvariantMxfp4Mxfp8Experts,
+        )
+
+        return [FlashInferBatchInvariantMxfp4Mxfp8Experts]
+
+    elif backend == Mxfp4MoeBackend.FLASHINFER_BATCH_INVARIANT_MXFP4_MXFP4:
+        from vllm.model_executor.layers.fused_moe.experts.flashinfer_batch_invariant_moe import (  # noqa: E501
+            FlashInferBatchInvariantMxfp4Mxfp4Experts,
+        )
+
+        return [FlashInferBatchInvariantMxfp4Mxfp4Experts]
+
     else:
         raise ValueError(f"Unknown MXFP4 MoE backend: {backend.value}")
 
@@ -412,6 +434,7 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
         ],
         "flashinfer_cutlass_afp8": [Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8],
         "flashinfer_cutedsl": [Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8],
+        "flashinfer_batch_invariant": list(FLASHINFER_BATCH_INVARIANT_MXFP4_BACKENDS),
         "flashinfer_moe_ep_cutedsl": [Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL],
         "flashinfer_moe_ep_mega_deep_gemm": [
             Mxfp4MoeBackend.FLASHINFER_MOE_EP_DEEP_GEMM
@@ -544,6 +567,7 @@ def _backend_activation_key(backend: Mxfp4MoeBackend) -> QuantKey | None:
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP8,
         Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
+        Mxfp4MoeBackend.FLASHINFER_BATCH_INVARIANT_MXFP4_MXFP8,
     ):
         return kMxfp8Dynamic
     if backend == Mxfp4MoeBackend.AITER_MXFP4_FP8:
@@ -552,6 +576,7 @@ def _backend_activation_key(backend: Mxfp4MoeBackend) -> QuantKey | None:
         Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4,
         Mxfp4MoeBackend.CUTLASS_MXFP4_MXFP4,
+        Mxfp4MoeBackend.FLASHINFER_BATCH_INVARIANT_MXFP4_MXFP4,
     ):
         return kMxfp4Dynamic
     if backend == Mxfp4MoeBackend.XPU and current_platform.is_xpu():
@@ -1058,6 +1083,9 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
     """Round up hidden_size and intermediate_size based on backend requirements."""
     if backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS:
         # The megakernel takes the model's dimensions and validates them itself.
+        return hidden_size, intermediate_size
+    if backend in FLASHINFER_BATCH_INVARIANT_MXFP4_BACKENDS:
+        # Batch-invariant classes validate exact alignment in is_supported_config.
         return hidden_size, intermediate_size
     if backend in B12X_BACKENDS:
         # b12x plans for the exact model dimensions. B12xExperts validates the
@@ -1791,6 +1819,20 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
             w13_bias,
             w2_bias,
         )
+    elif mxfp4_backend in FLASHINFER_BATCH_INVARIANT_MXFP4_BACKENDS:
+        experts_cls = backend_to_kernel_cls(mxfp4_backend)[0]
+        prepare = getattr(experts_cls, "prepare_mxfp4_weights", None)
+        assert prepare is not None
+        return prepare(
+            layer,
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+            w13_bias,
+            w2_bias,
+            _backend_activation_key(mxfp4_backend),
+        )
     else:
         raise ValueError(
             f"Unsupported mxfp4_backend: {mxfp4_backend}: "
@@ -1974,9 +2016,18 @@ def make_mxfp4_moe_quant_config(
     elif mxfp4_backend in (
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
         Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
+        Mxfp4MoeBackend.FLASHINFER_BATCH_INVARIANT_MXFP4_MXFP8,
     ):
         # These kernels expect non-swizzled mxfp8 activation scales.
-        is_trtllm = mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8
+        mx_alignment = (
+            256
+            if mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8
+            else (
+                128
+                if mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8
+                else 0
+            )
+        )
         return mxfp4_mxfp8_moe_quant_config(
             w1_bias=w1_bias,
             w2_bias=w2_bias,
@@ -1985,7 +2036,7 @@ def make_mxfp4_moe_quant_config(
             gemm1_alpha=gemm1_alpha,
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=swiglu_limit,
-            mx_alignment=256 if is_trtllm else 128,
+            mx_alignment=mx_alignment,
             is_scale_swizzled=False,
         )
     elif mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8:
@@ -2016,6 +2067,7 @@ def make_mxfp4_moe_quant_config(
         Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4,
         Mxfp4MoeBackend.CUTLASS_MXFP4_MXFP4,
+        Mxfp4MoeBackend.FLASHINFER_BATCH_INVARIANT_MXFP4_MXFP4,
     ):
         return ocp_mx_moe_quant_config(
             quant_dtype="mxfp4",

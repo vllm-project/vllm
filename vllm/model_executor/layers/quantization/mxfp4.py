@@ -26,6 +26,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+    FLASHINFER_BATCH_INVARIANT_MXFP4_BACKENDS,
     FLASHINFER_MOE_EP_MXFP4_BACKENDS,
     TRITON_BACKENDS,
     Mxfp4MoeBackend,
@@ -905,9 +906,13 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             return
 
         if is_weights_pre_processed():
-            if self.mxfp4_backend != Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8:
+            if (
+                self.mxfp4_backend != Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8
+                and self.mxfp4_backend not in FLASHINFER_BATCH_INVARIANT_MXFP4_BACKENDS
+            ):
                 raise RuntimeError(
                     "pre-processed weights require FLASHINFER_TRTLLM_MXFP4_MXFP8 "
+                    "or FLASHINFER_BATCH_INVARIANT "
                     f"moe backend, got {self.mxfp4_backend}"
                 )
             self._build_moe_kernel(layer)
