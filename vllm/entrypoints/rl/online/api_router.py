@@ -5,7 +5,7 @@ import json
 from http import HTTPStatus
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Body, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -16,6 +16,7 @@ from vllm.distributed.weight_transfer.base import (
 )
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.rl.online.metrics import weight_operation_metrics
+from vllm.entrypoints.serve.utils.api_utils import validate_json_request
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.weight_checksum import WeightCheckerModel
 from vllm.v1.engine import PauseMode
@@ -98,7 +99,7 @@ async def resume_generation(raw_request: Request) -> JSONResponse:
         )
 
 
-@router.post("/abort_requests")
+@router.post("/abort_requests", dependencies=[Depends(validate_json_request)])
 async def abort_requests(raw_request: Request) -> JSONResponse:
     """Abort in-flight requests without pausing the scheduler.
 
