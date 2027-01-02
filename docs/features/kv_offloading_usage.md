@@ -1030,6 +1030,33 @@ selects disk slots and is checked against `disk_capacity_bytes`. Omitting
 `num_cpu_blocks` preserves automatic per-worker sizing. This option applies
 to `SimpleCPUOffloadConnector`, separately from `OffloadingConnector` above.
 
+## Pageable host caches with `SimpleCPUOffloadConnector`
+
+By default the host cache uses pinned (registered) memory and the DMA copy
+backend where the platform supports it (CUDA, ROCm). Set
+`"pin_memory": false` in `kv_connector_extra_config` to keep host caches
+pageable instead: blocks then move through a generic torch copy backend
+with plain tensor copies, which needs no host registration. This applies
+to `kv_offload_backend="cpu"` only, is useful where registered memory is
+unavailable or undesirable (for example under memlock limits), and costs
+some transfer throughput versus DMA. Unset keeps the platform default.
+
+If a load transfer through the generic backend fails, what happens to
+the request follows the engine-wide `kv_load_failure_policy`: the
+default `'fail'` fails that request (the engine keeps serving others),
+while `'recompute'` truncates the loaded prefix and recomputes it. A
+transfer that fails partway is bisected down to single blocks, so
+only the blocks that still fail are dropped and the rest land: a
+load with dropped blocks still reports its requests as failed (and
+evicts the dropped CPU blocks from the prefix cache so they are
+never served again), while a store with any dropped block fails
+whole without caching its blocks. Non-OOM drops are per-transfer
+at any size — a transfer whose every block drops fails its
+requests (load) or fails whole (store) with the backend still
+alive and queued copies still running; only out of memory at the
+one-block floor, or a failure outside the copy range, escalates
+to a sticky backend error.
+
 ## Canonical KV with `SimpleCPUOffloadConnector`
 
 Set `"canonical_kv": true` in `kv_connector_extra_config` to declare that
