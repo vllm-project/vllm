@@ -9,8 +9,8 @@ use std::sync::Arc;
 use itertools::izip;
 use llm_multimodal::registry::ModelRegistryError;
 use llm_multimodal::{
-    ImageFetchConfig, ImageFrame, ImageSource, MediaConnector, MediaContentPart, Modality,
-    PreprocessedEncoderInputs, PromptReplacement, VisionPreprocessingContext,
+    EncoderDtype, ImageFetchConfig, ImageFrame, ImageSource, MediaConnector, MediaContentPart,
+    Modality, PreprocessedEncoderInputs, PromptReplacement, VisionPreprocessingContext,
 };
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_llm::EncodedImage;
@@ -69,8 +69,9 @@ impl MultimodalModelInfo {
                 };
                 let (mut replacements, mut items) = (Vec::new(), Vec::new());
                 for (frames, hashes) in frames.chunks(batch_size).zip(hashes.chunks(batch_size)) {
-                    let preprocessed =
-                        self.preprocess_images(support, frames, preprocessing_context).await?;
+                    let preprocessed = self
+                        .preprocess_images(support, frames, preprocessing_context, model_dtype)
+                        .await?;
                     let (batch_replacements, batch_items) = support.spec.build_batch(
                         &self.context,
                         preprocessed,
@@ -120,8 +121,14 @@ impl MultimodalModelInfo {
         support: &VisionModalitySupport,
         image_frames: &[Arc<ImageFrame>],
         preprocessing_context: VisionPreprocessingContext,
+        model_dtype: ModelDtype,
     ) -> Result<PreprocessedEncoderInputs> {
         let processor = Arc::clone(&support.processor);
+        let encoder_dtype = match model_dtype {
+            ModelDtype::Float16 => EncoderDtype::Float16,
+            ModelDtype::BFloat16 => EncoderDtype::BFloat16,
+            ModelDtype::Float32 => EncoderDtype::Float32,
+        };
         let image_frames = image_frames.to_vec();
 
         // TODO: is it still necessary given that we've already in a dedicated runtime?
@@ -131,7 +138,11 @@ impl MultimodalModelInfo {
                 .iter()
                 .map(|frame| frame.image())
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            Ok(processor.preprocess_with_context(&images, &preprocessing_context)?)
+            let preprocessed = match processor.preprocess_wire(&images, encoder_dtype) {
+                Some(result) => result?,
+                None => processor.preprocess_with_context(&images, &preprocessing_context)?,
+            };
+            Ok(preprocessed)
         })
         .await
         .map_err(|error| multimodal!("image preprocessing task failed: {error}"))?
