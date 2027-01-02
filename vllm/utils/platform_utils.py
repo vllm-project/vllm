@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import multiprocessing
+import os
 from collections.abc import Sequence
 from concurrent.futures.process import ProcessPoolExecutor
 from functools import cache
@@ -81,3 +82,29 @@ def get_device_name_as_file_name(device_id: int = 0) -> str:
     name = current_platform.get_device_name(device_id)
     name = re.sub(r"[\s/]+", "_", name)
     return name
+
+
+# ROCm reports some SKUs under a different name than the one bundled tuned configs
+# are keyed on (e.g. "AMD_Instinct_MI350X" vs "AMD_Instinct_MI350_OAM"). The
+# aliased SKUs share the same GPU architecture, so their configs are reusable.
+_ROCM_CONFIG_DEVICE_ALIASES: dict[str, tuple[str, ...]] = {
+    "AMD_Instinct_MI350X": ("AMD_Instinct_MI350_OAM",),
+}
+
+
+def resolve_rocm_device_config_file_path(config_file_path: str) -> str:
+    """Return `config_file_path`, or the same file under an aliased device name.
+
+    An exact match always wins; the alias is used only if the exact file is missing.
+    """
+    if os.path.exists(config_file_path):
+        return config_file_path
+    for name, aliases in _ROCM_CONFIG_DEVICE_ALIASES.items():
+        marker = f"device_name={name},"
+        if marker not in config_file_path:
+            continue
+        for alias in aliases:
+            candidate = config_file_path.replace(marker, f"device_name={alias},")
+            if os.path.exists(candidate):
+                return candidate
+    return config_file_path
