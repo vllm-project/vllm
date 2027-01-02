@@ -341,6 +341,53 @@ def test_profile_cudagraph_memory_redirects_wrapper_pools(monkeypatch):
     assert pools == [THROWAWAY_POOL, THROWAWAY_POOL, GLOBAL_POOL, GLOBAL_POOL]
 
 
+def test_release_graphs_clears_all_owners(monkeypatch):
+    """Wait for in-flight work before dropping any graph from the shared pool."""
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config import SpeculativeConfig
+    from vllm.v1.worker.gpu.spec_decode.standalone_ar.speculator import (
+        StandaloneARSpeculator,
+    )
+
+    _patch_module(monkeypatch)
+    runner = _make_profiling_runner(CUDAGraphMode.FULL)
+    config = create_test_vllm_config()
+    config.speculative_config = SpeculativeConfig(
+        method="draft_model",
+        model=config.model_config.model,
+        num_speculative_tokens=2,
+        target_model_config=config.model_config,
+        target_parallel_config=config.parallel_config,
+    )
+    runner.speculator = StandaloneARSpeculator(config, torch.device("cpu"))
+    prefill = _FakeCudaGraphManager(True, 1)
+    decode = _FakeCudaGraphManager(True, 1)
+    runner.speculator.prefill_cudagraph_manager = prefill
+    runner.speculator.decode_cudagraph_manager = decode
+
+    inner = [object()]
+    encoder = [object()]
+    runner.model_state.release_inner_cudagraphs = inner.clear
+    runner.model_state.supports_mm_inputs = True
+    runner.model_state.encoder_runner = encoder
+    managers = (runner.cudagraph_manager, prefill, decode)
+    for manager in managers:
+        manager.graphs[1] = object()
+
+    def synchronize():
+        assert inner and encoder and all(m.graphs for m in managers)
+        runner.events.append("sync")
+
+    monkeypatch.setattr(torch.accelerator, "synchronize", synchronize)
+    runner.release_graphs()
+
+    assert runner.events == ["sync"]
+    assert not inner and not encoder
+    for manager in managers:
+        assert not manager.graphs
+    assert cgu.current_platform.get_global_graph_pool() != GLOBAL_POOL
+
+
 def test_profile_cudagraph_memory_releases_speculator_graphs(monkeypatch):
     """The speculator must use the profiling pool and release its recordings."""
     _patch_module(monkeypatch)
