@@ -275,23 +275,23 @@ class CompressedTensorsConfig(QuantizationConfig):
           rules. Stacked fusion (q_proj -> qkv_proj) is not applied.
         """
 
-        def _map_target(target: str) -> str | None:
+        def _map_target(target: str) -> list[str]:
             if target.startswith("re:"):
                 mapped = _map_regex_target(
                     target.removeprefix("re:"), hf_to_vllm_mapper
                 )
                 if mapped is None:
-                    return None
-                return "re:" + mapped
+                    return []
+                return ["re:" + mapped]
             if "." in target:
-                return hf_to_vllm_mapper._map_name(target)
-            return target
+                return hf_to_vllm_mapper.map_module_name(target)
+            return [target]
 
         def _apply_dict(d: dict) -> dict:
-            return {k: v for t, v in d.items() if (k := _map_target(t)) is not None}
+            return {k: v for t, v in d.items() for k in _map_target(t)}
 
         def _apply_list(lst: list) -> list:
-            return [t for x in lst if (t := _map_target(x)) is not None]
+            return [t for x in lst for t in _map_target(x)]
 
         self.target_scheme_map = _apply_dict(self.target_scheme_map)
         self.ignore = _apply_list(self.ignore)

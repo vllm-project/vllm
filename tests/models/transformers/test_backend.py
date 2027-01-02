@@ -46,12 +46,15 @@ from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     ReplicatedLinear,
 )
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+    CompressedTensorsConfig,
+)
 from vllm.model_executor.model_loader.reload import (
     finish_reload,
     record_metadata_for_reloading,
     start_reload,
 )
-from vllm.model_executor.models.interfaces import SupportsMultiModal
+from vllm.model_executor.models.interfaces import SupportsMultiModal, SupportsQuant
 from vllm.model_executor.models.transformers import causal
 from vllm.model_executor.models.transformers.base import Base
 from vllm.model_executor.models.transformers.causal import (
@@ -1576,9 +1579,9 @@ def test_convert_weights_splits_fused_gqa_qkv(dist_init, default_vllm_config):
         orig_to_new_renaming=[
             WeightRenaming(r"^attention\.", "self_attn."),
             WeightRenaming(r"^vision_model\.", "vision_tower."),
-        ]
+        ],
+        orig_to_new_converters=[converter],
     )
-    model.weight_converters = [converter]
     fused = torch.arange(12 * 8, dtype=torch.float32).reshape(12, 8)
 
     weights = model._apply_conversion_mapping
@@ -1683,6 +1686,38 @@ def test_split_into_vllm_fused_qkv(lora, dist_init, default_vllm_config):
     assert torch.equal(qkv.weight, fused)
 
 
+@requires_split
+def test_quant_config_modules_are_mapped_like_their_weights():
+    """Quantization configs name modules as the checkpoint does, so they are renamed
+    and converted like their weights (Sarvam-MoE's `attention`, GraniteMoE's
+    `input_linear`)."""
+    stub = _stub_for(
+        nn.Module(),
+        WeightRenaming(r"\.attention\.", ".self_attn."),
+        WeightConverter(
+            source_patterns="query_key_value",
+            target_patterns=["q_proj", "k_proj", "v_proj"],
+            operations=[core_model_loading.Split(dim=0)],
+        ),
+        WeightRenaming(r"\.self_attn\.dense\.", ".self_attn.o_proj."),
+        WeightRenaming(r"moe\.input_linear\.weight", "moe.experts.gate_up_proj"),
+    )
+    names = ["attention.query_key_value", "attention.dense", "moe.input_linear"]
+    names = [f"model.layers.0.{name}" for name in names]
+    mapped = [f"model.layers.0.self_attn.{p}_proj" for p in "qkvo"]
+    mapped += ["model.layers.0.moe.experts"]
+    config = CompressedTensorsConfig(dict.fromkeys(names), names, "pack-quantized")
+    stub.quant_config = config
+
+    SupportsQuant._maybe_apply_model_mapping(stub)
+
+    assert config.ignore == list(config.target_scheme_map) == mapped
+    # The other configs' lists and dicts
+    mapper = stub.hf_to_vllm_mapper
+    assert mapper.apply_list(names) == mapped
+    assert list(mapper.apply_dict(dict.fromkeys(names))) == mapped
+
+
 def test_joining_into_a_quantized_module_is_rejected():
     """Converting into a quantized module by joining its sources (Molmo2's `wte`
     embeddings) is rejected, unless it quantizes online after loading."""
@@ -1745,8 +1780,7 @@ def _quantized_split_stub() -> _LoadPathStub:
     }
     stacked |= {"mlp.gate_proj": ("mlp.gate_up_proj", 0)}
     stacked |= {"mlp.up_proj": ("mlp.gate_up_proj", 1)}
-    model.hf_to_vllm_mapper = WeightsMapper(orig_to_new_stacked=stacked)
-    model.weight_converters = [
+    converters = [
         WeightConverter(
             source_patterns="att_proj",
             target_patterns=["q_proj", "k_proj", "v_proj"],
@@ -1758,6 +1792,9 @@ def _quantized_split_stub() -> _LoadPathStub:
             operations=[core_model_loading.Chunk(dim=0)],
         ),
     ]
+    model.hf_to_vllm_mapper = WeightsMapper(
+        orig_to_new_converters=converters, orig_to_new_stacked=stacked
+    )
     return model
 
 

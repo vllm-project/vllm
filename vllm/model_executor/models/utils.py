@@ -12,6 +12,7 @@ import regex as re
 import torch
 import torch.nn as nn
 from torch.nn.modules.module import register_module_module_registration_hook
+from transformers.core_model_loading import rename_source_key
 
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.distributed import (
@@ -35,7 +36,7 @@ from vllm.utils.torch_utils import (
 
 if TYPE_CHECKING:
     from transformers import PreTrainedConfig
-    from transformers.conversion_mapping import WeightRenaming
+    from transformers.conversion_mapping import WeightConverter, WeightRenaming
 
     from vllm.model_executor.layers.quantization import QuantizationConfig
 
@@ -65,6 +66,9 @@ class WeightsMapper:
 
     weights_transforms: list[WeightsTransformFn] = field(default_factory=list)
     orig_to_new_renaming: list["WeightRenaming"] = field(default_factory=list)
+    orig_to_new_converters: list["WeightConverter"] = field(default_factory=list)
+    """Applied by `map_module_name` only: the Transformers modeling backend converts
+    the weights themselves in its `weights_transforms`."""
     orig_to_new_regex: Mapping[re.Pattern, str | None] = field(default_factory=dict)
     orig_to_new_substr: Mapping[str, str | None] = field(default_factory=dict)
     orig_to_new_prefix: Mapping[str, str | None] = field(default_factory=dict)
@@ -80,6 +84,10 @@ class WeightsMapper:
             orig_to_new_renaming=[
                 *self.orig_to_new_renaming,
                 *other.orig_to_new_renaming,
+            ],
+            orig_to_new_converters=[
+                *self.orig_to_new_converters,
+                *other.orig_to_new_converters,
             ],
             orig_to_new_regex={**self.orig_to_new_regex, **other.orig_to_new_regex},
             orig_to_new_substr={**self.orig_to_new_substr, **other.orig_to_new_substr},
@@ -179,18 +187,36 @@ class WeightsMapper:
                 shard_data.shard_id = one_shard_id
                 yield out_name, shard_data
 
-    def apply_list(self, values: list[str]) -> list[str]:
+    def map_module_name(self, name: str) -> list[str]:
+        """Map a module's name, e.g. one in a quantization config's module list, to
+        the modules that load its weight.
+
+        Renamings and converters are written for weight names, so the module's weight
+        is renamed and converted as when it's loaded."""
+        converters = self.orig_to_new_converters
+        weight, pattern = rename_source_key(
+            f"{name}.weight", self.orig_to_new_renaming, converters
+        )
+        weights = [weight]
+        if pattern is not None:
+            converter = next(c for c in converters if pattern in c.source_patterns)
+            targets = converter.target_patterns
+            weights = [weight.replace(targets[0], target) for target in targets]
+        mapper = replace(self, orig_to_new_renaming=[], orig_to_new_converters=[])
         return [
             out_name
-            for name in values
-            if (out_name := self._map_name(name)) is not None
+            for weight in weights
+            if (out_name := mapper.map_name(weight.rpartition(".")[0])) is not None
         ]
+
+    def apply_list(self, values: list[str]) -> list[str]:
+        return [out_name for name in values for out_name in self.map_module_name(name)]
 
     def apply_dict(self, values: dict[str, Any]) -> dict[str, Any]:
         return {
             out_name: value
             for name, value in values.items()
-            if (out_name := self._map_name(name)) is not None
+            for out_name in self.map_module_name(name)
         }
 
     def get_rename_mapper(self) -> "WeightsMapper":
