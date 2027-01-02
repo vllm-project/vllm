@@ -20,6 +20,7 @@ from transformers import (
 from vllm.multimodal.video import sample_frames_from_video
 from vllm.platforms import current_platform
 from vllm.tokenizers.mistral import MistralTokenizer
+from vllm.transformers_utils.configs.hy_v4 import HYV4VLConfig
 from vllm.transformers_utils.configs.kimi_k3 import KimiK3Config
 from vllm.transformers_utils.configs.kimi_vl import KimiVLConfig
 
@@ -3050,6 +3051,57 @@ def test_kimi_capture_matches_budget(
             "pixel_values": torch.zeros_like(captured["pixel_values"]),
             "image_grid_hws": [grid_hw],
             "grid_thws": torch.tensor([[1, *grid_hw]]),
+        },
+        max_batch_size,
+        0,
+    ).values
+    assert not EncoderCudaGraphManager._replay_exceeds_capture(captured, replay)
+
+
+@pytest.mark.core_model
+@pytest.mark.parametrize(
+    ("token_budget", "max_batch_size", "grid_thw"),
+    [
+        # Fewer merge cells than item slots.
+        (64, 64, [[1, 8, 8]]),
+        (320, 64, [[1, 10, 16], [1, 10, 16]]),
+        # One row of 1280 patches would exceed the position table.
+        (1280, 1, [[1, 32, 40]]),
+    ],
+)
+def test_hy_v4_image_capture_matches_budget(
+    dist_init, token_budget, max_batch_size, grid_thw
+):
+    """Capture holds exactly the budget, and a batch that fills it replays."""
+    import torch
+
+    from vllm.model_executor.model_loader.utils import initialize_model
+    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
+
+    config = HYV4VLConfig(
+        architectures=["HYV4VLForConditionalGeneration"],
+        text_config=dict(hidden_size=64, num_hidden_layers=0),
+        vision_config=dict(
+            hidden_size=64,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            out_hidden_size=64,
+        ),
+    )
+    device = torch.device(current_platform.device_type)
+    model = initialize_model(create_test_vllm_config(config)).to(device)
+    captured = model.prepare_encoder_cudagraph_capture_inputs(
+        token_budget, max_batch_size, 0, device, torch.float32
+    ).values
+    assert captured["patches"].shape == (token_budget, 64)
+    # Baked into the graph, so it must cover one item using the full budget.
+    assert captured["max_seqlen"] == token_budget
+
+    replay = model.prepare_encoder_cudagraph_replay_buffers(
+        {
+            "pixel_values": torch.zeros(token_budget, 3 * 16 * 16, device=device),
+            "image_grid_thw": grid_thw,
         },
         max_batch_size,
         0,
