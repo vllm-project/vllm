@@ -5,7 +5,14 @@
 import pytest
 import torch
 
+from vllm.config.model import RunnerOption
+from vllm.multimodal.inputs import (
+    MultiModalFeatureSpec,
+    MultiModalKwargsItem,
+    PlaceholderRange,
+)
 from vllm.platforms import current_platform
+from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
@@ -14,6 +21,7 @@ from vllm.v1.core.sched.prefix_lm_scheduler import (
     PREFIX_LM_LEN,
     PrefixLMAsyncScheduler,
     PrefixLMScheduler,
+    prefix_lm_len,
     prefix_lm_salt,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -34,12 +42,19 @@ MAMBA = MambaManager.layer_config(
     prefill_checkpoint_alignment=16,
 )
 
+#: A sliding-window group next to the full-attention one, as in Gemma models.
+SLIDING_WINDOW = sliding_window_layer(
+    AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32),
+    sliding_window=32,
+)
+
 
 def make_scheduler(
     budget: int = 256,
     cls: type[Scheduler] = PrefixLMScheduler,
     layer: KVCacheLayerConfig = MAMBA,
     retention: int | None = None,
+    runner: RunnerOption = "auto",
 ):
     return create_scheduler(
         max_num_batched_tokens=budget,
@@ -50,22 +65,41 @@ def make_scheduler(
         mamba_layer_config=layer,
         scheduler_cls=cls,
         prefix_cache_retention_interval=retention,
+        runner=runner,
     )
 
 
-def make_request(req_id, prompt, prefix_len, salt="own", resumable=False):
-    """A PrefixLM request with the strategy's salt, or causal if prefix_len is None."""
+def make_request(
+    req_id,
+    prompt,
+    prefix_len,
+    salt="own",
+    resumable=False,
+    pooling=False,
+    mm_features=None,
+    prompt_embeds=None,
+    prompt_is_token_ids=None,
+):
+    """A PrefixLM request with the strategy's salt, or causal if prefix_len is None.
+    A pooling request sends the prefix length in `PoolingParams.extra_kwargs`."""
     if salt == "own":
         salt = None if prefix_len is None else prefix_lm_salt(prompt[:prefix_len], None)
-    extra_args = None if prefix_len is None else {PREFIX_LM_LEN: prefix_len}
-    params = SamplingParams(max_tokens=1, extra_args=extra_args)
-    params.update_from_generation_config({}, EOS_TOKEN_ID)
+    extra = None if prefix_len is None else {PREFIX_LM_LEN: prefix_len}
+    sampling_params = pooling_params = None
+    if pooling:
+        pooling_params = PoolingParams(task="classify", extra_kwargs=extra)
+    else:
+        sampling_params = SamplingParams(max_tokens=1, extra_args=extra)
+        sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
     init_none_hash(sha256)
     return Request(
         request_id=req_id,
         prompt_token_ids=prompt,
-        sampling_params=params,
-        pooling_params=None,
+        sampling_params=sampling_params,
+        pooling_params=pooling_params,
+        mm_features=mm_features,
+        prompt_embeds=prompt_embeds,
+        prompt_is_token_ids=prompt_is_token_ids,
         cache_salt=salt,
         resumable=resumable,
         block_hasher=get_request_block_hasher(16, sha256),
@@ -79,9 +113,14 @@ def step(scheduler: Scheduler, *requests: Request) -> dict[str, tuple[int, int]]
         scheduler.add_request(request)
     output = scheduler.schedule()
     ids = list(output.num_scheduled_tokens)
+    pooling = [scheduler.requests[i].pooling_params is not None for i in ids]
     scheduler.update_from_output(
         output,
-        ModelRunnerOutput(ids, [[0]] * len(ids)),
+        ModelRunnerOutput(
+            ids,
+            [[] if p else [0] for p in pooling],
+            pooler_output=[torch.zeros(1) if p else None for p in pooling],
+        ),
     )
     return {
         r.req_id: (r.num_computed_tokens, output.num_scheduled_tokens[r.req_id])
@@ -113,12 +152,12 @@ def test_hits_stop_at_the_prefix_and_prompts_prefill_whole(cls):
     ) == {"p48": (0, 70), "causal": (0, 70)}
 
 
-def test_hits_stop_at_the_prefix_with_sliding_window_layers():
-    sliding = sliding_window_layer(
-        AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32),
-        sliding_window=32,
-    )
-    scheduler = make_scheduler(layer=sliding, retention=0)
+@pytest.mark.parametrize("pooling", [False, True])
+def test_hits_stop_at_the_prefix_with_sliding_window_layers(pooling):
+    """Generate and classify requests without a salt get their prefix's salt,
+    and their hits stop at the last full block of the prefix."""
+    runner = "pooling" if pooling else "auto"
+    scheduler = make_scheduler(layer=SLIDING_WINDOW, retention=0, runner=runner)
     managers = [
         group.manager_config.manager_cls.__name__
         for group in scheduler.kv_cache_config.kv_cache_groups
@@ -128,9 +167,55 @@ def test_hits_stop_at_the_prefix_with_sliding_window_layers():
     # The questions share their first 24 tokens: blocks [0, 64) match.
     q1, q2 = (prefix + list(range(200, 224)) + [i] * 6 for i in (1, 2))
 
-    assert step(scheduler, make_request("q1", q1, 40)) == {"q1": (0, 70)}
+    r1 = make_request("q1", q1, 40, salt=None, pooling=pooling)
+    assert step(scheduler, r1) == {"q1": (0, 70)}
+    assert r1.cache_salt == prefix_lm_salt(prefix, None)
     # The hit stops at the last full block of the prefix, not at 64.
-    assert step(scheduler, make_request("q2", q2, 40)) == {"q2": (32, 38)}
+    r2 = make_request("q2", q2, 40, salt=None, pooling=pooling)
+    assert step(scheduler, r2) == {"q2": (32, 38)}
+
+
+@pytest.mark.parametrize("pooling", [False, True])
+@pytest.mark.parametrize(
+    "value,expected",
+    [(40, 40), (70, 70), (0, None), (71, None), (40.0, None), (True, None)],
+)
+def test_prefix_lm_len_reads_both_kinds_of_params(pooling, value, expected):
+    extra = {PREFIX_LM_LEN: value}
+    params = (
+        PoolingParams(task="classify", extra_kwargs=extra)
+        if pooling
+        else SamplingParams(extra_args=extra)
+    )
+    assert prefix_lm_len(params, list(range(70))) == expected
+
+
+@pytest.mark.parametrize("pooling", [False, True])
+def test_requests_with_prompt_embeds_read_no_cached_blocks(pooling):
+    """The prefix digest covers token ids, and an embedding's hash covers only
+    its own block, so two prefixes that differ in one embedding would share the
+    blocks before it although under the mask those blocks depend on it."""
+    runner = "pooling" if pooling else "auto"
+    scheduler = make_scheduler(layer=SLIDING_WINDOW, retention=0, runner=runner)
+    prompt = list(range(100, 170))
+    is_token_ids = [i != 36 for i in range(70)]
+
+    def read(req_id, value):
+        embeds = torch.zeros(70, 4)
+        embeds[36] = value
+        request = make_request(
+            req_id,
+            prompt,
+            40,
+            pooling=pooling,
+            prompt_embeds=embeds,
+            prompt_is_token_ids=is_token_ids,
+        )
+        return step(scheduler, request)
+
+    assert read("approved", 1.0) == {"approved": (0, 70)}
+    # Without the limit, this read hits blocks [0, 32) of the first.
+    assert read("denied", -1.0) == {"denied": (0, 70)}
 
 
 def test_waiting_prompt_holds_the_queue():
@@ -179,6 +264,28 @@ def test_streamed_requests_are_read_causally():
     step(make_scheduler(), request)
     assert PREFIX_LM_LEN not in (request.sampling_params.extra_args or {})
     assert request.cache_salt.startswith("causal:")
+
+
+@pytest.mark.parametrize("pooling", [False, True])
+def test_multimodal_requests_are_read_causally(pooling):
+    """The encoder budget can end a step inside a prompt with media, so the
+    scheduler drops the prefix length from both kinds of params."""
+    image = MultiModalFeatureSpec(
+        data=MultiModalKwargsItem.dummy(),
+        mm_position=PlaceholderRange(offset=8, length=16),
+        identifier="image",
+        modality="image",
+    )
+    prompt = list(range(70))
+    request = make_request("image", prompt, 40, pooling=pooling, mm_features=[image])
+    sent = request.sampling_params or request.pooling_params
+    make_scheduler().add_request(request)
+    assert (
+        prefix_lm_len(request.sampling_params or request.pooling_params, prompt) is None
+    )
+    assert request.cache_salt.startswith("causal:")
+    # The caller's params are copied, not changed.
+    assert prefix_lm_len(sent, prompt) == 40
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
