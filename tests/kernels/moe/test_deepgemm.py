@@ -28,6 +28,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.deep_gemm_utils import (
     deepgemm_moe_permute,
     ep_gather,
+    ep_scatter,
 )
 from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
     _fp8_workspace_shape,
@@ -36,6 +37,7 @@ from vllm.model_executor.layers.fused_moe.experts.triton_deep_gemm_moe import (
     TritonOrDeepGemmExperts,
 )
 from vllm.model_executor.layers.fused_moe.fused_moe import fused_experts
+from vllm.model_executor.layers.fused_moe.utils import count_expert_num_tokens
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
     silu_mul_quant_fp8_packed_triton,
@@ -153,6 +155,36 @@ def test_fp8_workspace_shape(workspace_dtype, num_columns):
 
     assert allocated_bytes >= required_bytes
     assert allocated_bytes - required_bytes < num_rows * workspace_dtype.itemsize
+
+
+def test_ep_scatter_strided_views():
+    """Count and scatter the same routes without touching adjacent columns."""
+    x = torch.arange(2 * 256, device="cuda").view(2, 256).float()[:, ::2]
+    ids = torch.tensor([[0, 2, 1, 2], [2, 2, 0, 2]], device="cuda")[:, ::2]
+    counts = count_expert_num_tokens(ids, 3, None)
+    torch.testing.assert_close(counts, counts.new_tensor([2, 1, 1]))
+    scales = torch.ones(2, 1, device="cuda")
+    out = x.new_full((3 * 128, 256), -1)
+    index = ids.new_full((2, 4), -1, dtype=torch.int32)
+    layout = counts.new_full((out.size(0),), -1)
+    ep_scatter(
+        recv_x=x,
+        recv_x_scale=scales,
+        recv_topk=ids,
+        num_recv_tokens_per_expert=counts,
+        expert_map=None,
+        expert_start_loc=torch.empty_like(counts),
+        output_tensor=out[:, ::2],
+        output_tensor_scale=scales.new_empty((out.size(0), 1)),
+        m_indices=layout,
+        output_index=index[:, ::2],
+    )
+    rows = index[:, ::2]
+    assert (rows >= 0).all()
+    torch.testing.assert_close(layout[rows], ids.int())
+    torch.testing.assert_close(out[rows, ::2], x[:, None].expand(-1, 2, -1))
+    assert (out[:, 1::2] == -1).all()
+    assert (index[:, 1::2] == -1).all()
 
 
 @pytest.mark.skipif(not is_deep_gemm_supported(), reason="Requires deep_gemm kernels")

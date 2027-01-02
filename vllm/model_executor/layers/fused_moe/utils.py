@@ -219,8 +219,9 @@ def count_expert_num_tokens(
 
     block_size = 2048 if n <= 2048 else 4096 if single else 256
     grid = 1 if single else triton.cdiv(n, block_size)
+    # The count kernel walks a flat array, unlike the strided scatter kernel.
     _count_expert_num_tokens[(grid,)](
-        topk_ids,
+        topk_ids.contiguous(),
         expert_num_tokens,
         num_local_experts,
         n,
