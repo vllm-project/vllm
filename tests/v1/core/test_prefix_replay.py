@@ -14,6 +14,11 @@ from tests.v1.kv_connector.unit.utils import (
     MockKVConnector,
     create_model_runner_output,
 )
+from vllm.v1.core.kv_cache_coordinator import (
+    KVCacheCoordinatorNoPrefixCache,
+    UnitaryKVCacheCoordinator,
+    get_kv_cache_coordinator,
+)
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
@@ -483,3 +488,72 @@ def test_kv_load_zeroing_respects_loaded_groups(is_async, loads_window):
             assert not new_ids & zeroed
         else:
             assert new_ids <= zeroed
+
+
+@pytest.mark.parametrize("num_groups", [1, 2])
+def test_get_kv_cache_coordinator_no_prefix_cacheable_groups(num_groups: int):
+    """When enable_caching=True but no KV cache group is prefix-cacheable,
+    get_kv_cache_coordinator should select KVCacheCoordinatorNoPrefixCache
+    for both single-group and multi-group layouts."""
+    spec = MLAAttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.bfloat16,
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                [f"swa_{i}"],
+                SlidingWindowManager.layer_config(
+                    spec, sliding_window=64, bounded_replay=True
+                ),
+            )
+            for i in range(num_groups)
+        ],
+    )
+    coordinator = get_kv_cache_coordinator(
+        kv_cache_config=kv_cache_config,
+        max_model_len=1024,
+        max_in_flight_tokens=64,
+        enable_caching=True,
+        enable_kv_cache_events=False,
+        dcp_world_size=1,
+        scheduler_block_size=BLOCK_SIZE,
+        hash_block_size=BLOCK_SIZE,
+    )
+    assert type(coordinator) is KVCacheCoordinatorNoPrefixCache
+    assert not coordinator.block_pool.enable_caching
+
+
+def test_get_kv_cache_coordinator_local_prefix_cache_without_kv_transfer():
+    """A prefix-cacheable group with enable_kv_transfer=False must still enable
+    local APC instead of falling back to KVCacheCoordinatorNoPrefixCache."""
+    spec = AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.bfloat16,
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["full"], spec, enable_kv_transfer=False),
+        ],
+    )
+    assert not kv_cache_config.prefix_cacheable_group_ids
+    coordinator = get_kv_cache_coordinator(
+        kv_cache_config=kv_cache_config,
+        max_model_len=1024,
+        max_in_flight_tokens=64,
+        enable_caching=True,
+        enable_kv_cache_events=False,
+        dcp_world_size=1,
+        scheduler_block_size=BLOCK_SIZE,
+        hash_block_size=BLOCK_SIZE,
+    )
+    assert type(coordinator) is UnitaryKVCacheCoordinator
+    assert coordinator.block_pool.enable_caching

@@ -981,7 +981,9 @@ def get_kv_cache_coordinator(
     num_hash_lookahead_tokens: int = 0,
     allow_partial_hash_hits: bool = True,
 ) -> KVCacheCoordinator:
-    if not enable_caching:
+    if not enable_caching or not any(
+        g.prefix_cacheable for g in kv_cache_config.kv_cache_groups
+    ):
         return KVCacheCoordinatorNoPrefixCache(
             kv_cache_config,
             max_model_len,
