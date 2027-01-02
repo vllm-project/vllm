@@ -67,7 +67,10 @@ pub use self::registry::{MultimodalOverrides, MultimodalRegistry};
 use self::timing::MM_STAGE_TARGET;
 pub use self::timing::{mm_request_span, mm_timing_layer};
 use self::tracker::{AsyncMultiModalTracker, RawMediaInput, TrackedRawMedia};
-pub use self::tracker::{MAX_SAMPLE_FPS, MIN_SAMPLE_FPS};
+pub use self::tracker::{
+    MAX_LONG_SIDE_PIXEL_FACTOR, MAX_SAMPLE_FPS, MAX_VIDEO_LONG_SIDE, MIN_SAMPLE_FPS,
+    MIN_VIDEO_LONG_SIDE, VIDEO_LONG_SIDE_FACTOR,
+};
 
 /// SHM sender with the prompt replacement owned by each cached media entry.
 pub type MmProcessorCache = MmProcessorShmCache<MmCacheItem>;
