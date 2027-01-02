@@ -6,8 +6,9 @@ Covers:
 
 * The optional-import guard: `attach_router` is a no-op when the
   `cohere` SDK isn't installed.
-* The env-var opt-in gate: `attach_router` is a no-op unless
-  `VLLM_ENABLE_COHERE_API=1` is set.
+* The opt-in gate: `attach_router` is a no-op unless
+  `--enable-cohere-api` (or the deprecated `VLLM_ENABLE_COHERE_API=1`
+  environment variable) is set.
 * The router wiring: response shapes (JSON + SSE), error translation,
   and the `cohere_serving_chat_v2 is None` fallback (501 Not
   Implemented).
@@ -20,6 +21,7 @@ import json
 from argparse import Namespace
 from collections.abc import AsyncGenerator
 from http import HTTPStatus
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -36,6 +38,7 @@ from vllm.entrypoints.cohere.serving import (
     _API_SERVER_ONLY_TEMPLATE_KWARGS,
     CohereServingChatV2,
 )
+from vllm.entrypoints.generate.api_router import init_generate_state
 from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
     GenerateRequest,
     ReasoningParserKwargs,
@@ -55,15 +58,14 @@ from vllm.sampling_params import SamplingParams
 
 
 @pytest.fixture(autouse=True)
-def _enable_cohere_api(monkeypatch):
-    """Auto-enable the Cohere API gate for every test in this module.
+def _clear_cohere_env(monkeypatch):
+    """Keep the deprecated env var from leaking into these tests.
 
-    The endpoint is opt-in in production (`VLLM_ENABLE_COHERE_API=1`);
-    every test in this file exercises the enabled path *except* the
-    dedicated gate test in `TestEnvVarGate`, which unsets the
-    flag inside the test body.
+    The endpoint is opt-in in production (`--enable-cohere-api`); the
+    helpers below enable it on `app.state.args`, and the gate tests in
+    `TestEnableCohereApiGate` set the deprecated env var themselves.
     """
-    monkeypatch.setenv("VLLM_ENABLE_COHERE_API", "1")
+    monkeypatch.delenv("VLLM_ENABLE_COHERE_API", raising=False)
 
 
 # ----------------------------------------------------------------------
@@ -143,7 +145,9 @@ def _generate_request() -> GenerateRequest:
 
 def _build_app(handler: _Handler | None, *, enable_scale_out: bool = True) -> FastAPI:
     app = FastAPI()
-    app.state.args = Namespace(enable_scale_out=enable_scale_out, tokens_only=False)
+    app.state.args = Namespace(
+        enable_cohere_api=True, enable_scale_out=enable_scale_out, tokens_only=False
+    )
     attach_router(app)
     app.state.cohere_serving_chat_v2 = handler
     return app
@@ -153,7 +157,9 @@ def _build_render_app(
     chat_handler, render_handler, *, enable_scale_out: bool = True
 ) -> FastAPI:
     app = FastAPI()
-    app.state.args = Namespace(enable_scale_out=enable_scale_out, tokens_only=False)
+    app.state.args = Namespace(
+        enable_cohere_api=True, enable_scale_out=enable_scale_out, tokens_only=False
+    )
     attach_router(app)
     app.state.cohere_serving_chat_v2 = chat_handler
     app.state.serving_render = render_handler
@@ -171,7 +177,10 @@ def _build_app_with_vllm_handlers(handler: _Handler | None) -> FastAPI:
     # ``validation_exception_handler`` reads ``req.app.state.args``; the
     # real cli builds this via argparse.
     app.state.args = Namespace(
-        log_error_stack=False, enable_scale_out=True, tokens_only=False
+        log_error_stack=False,
+        enable_cohere_api=True,
+        enable_scale_out=True,
+        tokens_only=False,
     )
     attach_router(app)
     app.state.cohere_serving_chat_v2 = handler
@@ -196,12 +205,12 @@ def _minimal_request_body() -> dict:
 class TestOptionalCohereImport:
     """`attach_router` probes for the SDK once at module load (because
     the route handler uses types imported from `cohere`) and stashes
-     the result in `_SDK_AVAILABLE`. Tests simulate the "SDK missing"
+    the result in `_SDK_AVAILABLE`. Tests simulate the "SDK missing"
     state by flipping that flag for the duration of the test.
 
-    `attach_router` checks the env-var gate before the SDK probe, so
+    `attach_router` checks the opt-in gate before the SDK probe, so
     the SDK-missing branch is only reachable when the operator opts in
-    via `VLLM_ENABLE_COHERE_API=1`. The flag-off-and-SDK-missing case
+    via `--enable-cohere-api`. The flag-off-and-SDK-missing case
     below exists to pin down that ordering — the flag-off short-circuits
     """
 
@@ -213,11 +222,11 @@ class TestOptionalCohereImport:
         for the endpoint, so surfacing the SDK gap is misleading noise.
         Only the flag-off DEBUG message should fire.
         """
-        monkeypatch.delenv("VLLM_ENABLE_COHERE_API", raising=False)
         monkeypatch.setattr(api_router_mod, "_SDK_AVAILABLE", False)
 
         with caplog.at_level("DEBUG", logger="vllm.entrypoints.cohere.api_router"):
             app = FastAPI()
+            app.state.args = Namespace(enable_cohere_api=False)
             attach_router(app)
 
         paths = [getattr(r, "path", None) for r in app.routes]
@@ -229,13 +238,13 @@ class TestOptionalCohereImport:
 
     def test_flag_on_but_sdk_missing_logs_warning(self, monkeypatch, caplog):
         """Misconfiguration path: the operator explicitly opted into the
-        endpoint via `VLLM_ENABLE_COHERE_API=1` (already set by the
-        autouse fixture) but forgot to install `cohere`.
+        endpoint via `--enable-cohere-api` but forgot to install `cohere`.
         """
         monkeypatch.setattr(api_router_mod, "_SDK_AVAILABLE", False)
 
         with caplog.at_level("DEBUG", logger="vllm.entrypoints.cohere.api_router"):
             app = FastAPI()
+            app.state.args = Namespace(enable_cohere_api=True)
             attach_router(app)
 
         paths = [getattr(r, "path", None) for r in app.routes]
@@ -243,7 +252,7 @@ class TestOptionalCohereImport:
         warn_sdk_records = [
             rec
             for rec in caplog.records
-            if "VLLM_ENABLE_COHERE_API=1" in rec.message
+            if "--enable-cohere-api" in rec.message
             and "SDK is not installed" in rec.message
         ]
         assert warn_sdk_records, (
@@ -259,50 +268,91 @@ class TestOptionalCohereImport:
 
 
 # ----------------------------------------------------------------------
-# VLLM_ENABLE_COHERE_API gate
+# --enable-cohere-api gate
 # ----------------------------------------------------------------------
 
 
-class TestEnvVarGate:
-    """The Cohere v2 endpoint is opt-in via `VLLM_ENABLE_COHERE_API`.
+def _attach(args: Namespace | None) -> FastAPI:
+    app = FastAPI()
+    if args is not None:
+        app.state.args = args
+    attach_router(app)
+    return app
 
-    Even with the SDK installed, `attach_router` must skip route
-    registration and middleware installation unless the env flag is
-    set. The autouse fixture on this module enables the flag by
-    default, so each test here explicitly disables it.
+
+def _has_chat_route(app: FastAPI) -> bool:
+    return "/cohere/v2/chat" in [getattr(r, "path", None) for r in app.routes]
+
+
+class TestEnableCohereApiGate:
+    """The Cohere v2 endpoint is opt-in via `--enable-cohere-api`.
+
+    The deprecated `VLLM_ENABLE_COHERE_API` env var keeps working as a
+    fallback; the flag wins when both are set.
     """
 
-    def test_attach_router_noop_when_flag_unset(self, monkeypatch, caplog):
-        monkeypatch.delenv("VLLM_ENABLE_COHERE_API", raising=False)
-
-        # The flag-off skip logs at DEBUG on purpose: this is the default
-        # state for every non-Cohere vLLM deployment, so an INFO log on
-        # every server startup would be pointless noise. The test raises
-        # caplog's level accordingly.
+    def test_attach_router_noop_when_flag_unset(self, caplog):
         with caplog.at_level("DEBUG", logger="vllm.entrypoints.cohere.api_router"):
-            app = FastAPI()
-            attach_router(app)
+            app = _attach(Namespace(enable_cohere_api=False))
 
-        paths = [getattr(r, "path", None) for r in app.routes]
-        assert "/cohere/v2/chat" not in paths
+        assert not _has_chat_route(app)
         debug_flag_records = [
             rec
             for rec in caplog.records
-            if "VLLM_ENABLE_COHERE_API is not set" in rec.message
+            if "--enable-cohere-api is not set" in rec.message
         ]
         assert debug_flag_records, (
             "expected a DEBUG message that the cohere flag is off"
         )
         assert all(rec.levelname == "DEBUG" for rec in debug_flag_records)
 
-    def test_attach_router_noop_when_flag_zero(self, monkeypatch):
+    def test_attach_router_noop_without_args(self):
+        assert not _has_chat_route(_attach(None))
+
+    def test_flag_registers_route(self):
+        assert _has_chat_route(_attach(Namespace(enable_cohere_api=True)))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("enabled", [True, False])
+    async def test_flag_creates_serving_handler(self, monkeypatch, enabled):
+        """Without a handler, the registered route answers 501."""
+        for target in (
+            "anthropic.serving.AnthropicServingMessages",
+            "cohere.serving.CohereServingChatV2",
+            "openai.chat_completion.batch_serving.OpenAIServingChatBatch",
+            "openai.chat_completion.serving.OpenAIServingChat",
+            "openai.completion.serving.OpenAIServingCompletion",
+            "openai.responses.serving.OpenAIServingResponses",
+            "generate.generative_scoring.serving.ServingGenerativeScoring",
+            "serve.utils.fingerprint.set_default_fingerprint_mode",
+        ):
+            monkeypatch.setattr(f"vllm.entrypoints.{target}", MagicMock())
+        state = MagicMock()
+
+        await init_generate_state(
+            MagicMock(),
+            state,
+            MagicMock(enable_cohere_api=enabled),
+            None,
+            ("generate",),
+        )
+
+        assert (state.cohere_serving_chat_v2 is not None) is enabled
+
+    def test_deprecated_env_var_still_enables(self, monkeypatch):
+        monkeypatch.setenv("VLLM_ENABLE_COHERE_API", "1")
+
+        assert _has_chat_route(_attach(Namespace(enable_cohere_api=False)))
+
+    def test_deprecated_env_var_zero_stays_disabled(self, monkeypatch):
         monkeypatch.setenv("VLLM_ENABLE_COHERE_API", "0")
 
-        app = FastAPI()
-        attach_router(app)
+        assert not _has_chat_route(_attach(Namespace(enable_cohere_api=False)))
 
-        paths = [getattr(r, "path", None) for r in app.routes]
-        assert "/cohere/v2/chat" not in paths
+    def test_flag_overrides_disabling_env_var(self, monkeypatch):
+        monkeypatch.setenv("VLLM_ENABLE_COHERE_API", "0")
+
+        assert _has_chat_route(_attach(Namespace(enable_cohere_api=True)))
 
 
 # ----------------------------------------------------------------------

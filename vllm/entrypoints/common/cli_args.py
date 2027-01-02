@@ -397,6 +397,11 @@ class FrontendArgs(BaseFrontendArgs):
     add it to the server using `app.add_middleware()`."""
     enable_request_id_headers: bool = False
     """If specified, API server will add X-Request-Id header to responses."""
+    enable_cohere_api: bool = False
+    """If set, expose the Cohere Chat v2 API at `POST /cohere/v2/chat` (and its
+    render endpoint at `POST /cohere/v2/chat/render` when `--enable-scale-out`
+    or `--tokens-only` is set). Replaces the deprecated
+    `VLLM_ENABLE_COHERE_API` environment variable."""
     disable_fastapi_docs: bool = False
     """Disable FastAPI's OpenAPI schema, Swagger UI, and ReDoc endpoint."""
     h11_max_incomplete_event_size: int = H11_MAX_INCOMPLETE_EVENT_SIZE_DEFAULT
@@ -482,6 +487,20 @@ def resolve_keep_alive_on_engine_death(value: bool) -> bool:
         field_name="--keep-alive-on-engine-death",
     ):
         return value or envs.VLLM_KEEP_ALIVE_ON_ENGINE_DEATH
+    return value
+
+
+def resolve_enable_cohere_api(value: bool) -> bool:
+    """Resolve `--enable-cohere-api`, including the deprecated env var.
+
+    The env var still enables the Cohere API when the flag is off.
+    """
+    if get_from_deprecated_env_if_set(
+        "VLLM_ENABLE_COHERE_API",
+        removal_version="v0.38.0",
+        field_name="--enable-cohere-api",
+    ):
+        return value or envs.VLLM_ENABLE_COHERE_API
     return value
 
 

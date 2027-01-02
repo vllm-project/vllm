@@ -2209,9 +2209,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ENABLE_RESPONSES_API_STORE": lambda: bool(
         int(os.getenv("VLLM_ENABLE_RESPONSES_API_STORE", "0"))
     ),
+    # Deprecated: use --enable-cohere-api instead.
     # If set to 1, expose the Cohere Chat v2 API at ``POST /cohere/v2/chat``
     # and its render endpoint at ``POST /cohere/v2/chat/render``.
-    # Default off
+    # This environment variable will be removed in v0.38.0. Default off.
     "VLLM_ENABLE_COHERE_API": lambda: bool(
         int(os.getenv("VLLM_ENABLE_COHERE_API", "0"))
     ),

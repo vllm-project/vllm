@@ -16,7 +16,8 @@ isn't installed, `attach_router` becomes a no-op (with an info
 log) and vLLM continues to boot normally.
 
 Even when the SDK is installed, `attach_router` also requires
-`VLLM_ENABLE_COHERE_API=1` in the environment before it will expose
+`--enable-cohere-api` (or the deprecated `VLLM_ENABLE_COHERE_API=1`
+environment variable) before it will expose
 the chat route. The render route additionally requires scale-out
 endpoints to be enabled, i.e. `--enable-scale-out` or
 `--tokens-only`. These gates keep unrelated deployments from
@@ -38,7 +39,7 @@ from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
-import vllm.envs as envs
+from vllm.entrypoints.common.cli_args import resolve_enable_cohere_api
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.exception_handling.error_response import (
     create_error_response,
@@ -280,35 +281,34 @@ def attach_router(app: FastAPI) -> None:
 
     No-op when either:
 
-    * the `VLLM_ENABLE_COHERE_API` env var isn't set to `1`. The
-      Cohere v2 endpoints are opt-in because they carry Cohere-specific
-      request/response semantics (grounding citations, tool_plan,
-      PLAN/THINKING_CONTENT blocks) that are only meaningful when
-      serving a Cohere Command-family model.
+    * `--enable-cohere-api` isn't set. The Cohere v2 endpoints are opt-in
+      because they carry Cohere-specific request/response semantics
+      (grounding citations, tool_plan, PLAN/THINKING_CONTENT blocks) that
+      are only meaningful when serving a Cohere Command-family model.
     * the optional `cohere` SDK isn't installed (the v2 protocol
       models live there)
 
     The two skip paths log at different levels: an operator who set
-    `VLLM_ENABLE_COHERE_API=1` but forgot to install `cohere` sees
+    `--enable-cohere-api` but forgot to install `cohere` sees
     a WARNING (they explicitly asked for the endpoints and they're
     silently absent), whereas the default-off skip logs at debug.
     """
-    enabled = envs.VLLM_ENABLE_COHERE_API
+    args = getattr(app.state, "args", None)
+    enabled = resolve_enable_cohere_api(getattr(args, "enable_cohere_api", False))
     if not enabled:
         logger.debug(
-            "VLLM_ENABLE_COHERE_API is not set; /cohere/v2/chat endpoints "
-            "disabled. Set VLLM_ENABLE_COHERE_API=1 to enable them."
+            "--enable-cohere-api is not set; /cohere/v2/chat endpoints "
+            "disabled. Pass --enable-cohere-api to enable them."
         )
         return
     if not _SDK_AVAILABLE:
         logger.warning(
-            "VLLM_ENABLE_COHERE_API=1 but the `cohere` SDK is not "
+            "--enable-cohere-api is set but the `cohere` SDK is not "
             "installed; /cohere/v2/chat will not be exposed. Install "
             "with `pip install cohere` to enable the endpoints."
         )
         return
     app.include_router(router)
-    args = getattr(app.state, "args", None)
     if getattr(args, "enable_scale_out", False) or getattr(args, "tokens_only", False):
         app.include_router(render_router)
     app.add_middleware(CohereErrorEnvelopeMiddleware)
