@@ -119,6 +119,8 @@ class RemoteAllocInfo:
     writes_done: int = 0
     writes_expected: int | None = None
     decode_dp_rank: int = 0
+    # Destination engine of the transfer, for recovering a failed peer.
+    dst_engine_id: str | None = None
     completion_request_id: str | None = None
     completion_notify_port: int | None = None
     completion_remote_ip: str | None = None
@@ -279,6 +281,19 @@ class TransferError(MoRIIOError):
     """Exception raised when transfer fails."""
 
     pass
+
+
+class FatalTransferError(TransferError):
+    """A transfer whose transport failed definitively.
+
+    Every posted work request of the batch reached a terminal error state --
+    for example a queue pair in the error state flushed them -- so no further
+    data will land in the destination blocks. The producer may tell the
+    consumer the transfer failed, and drop its cached transport state for the
+    peer. A plain :class:`TransferError` raised on a timeout keeps open the
+    possibility that a late write still completes and lands, so it must not
+    trigger either action.
+    """
 
 
 def get_moriio_mode(kv_transfer_config: KVTransferConfig) -> MoRIIOMode:

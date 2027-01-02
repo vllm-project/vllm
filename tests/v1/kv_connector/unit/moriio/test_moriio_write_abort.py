@@ -204,7 +204,7 @@ def test_empty_finalize_claim_keeps_abort_out():
     _run(h)
     reached, resume = threading.Event(), threading.Event()
 
-    def wait_for_transport(statuses):
+    def wait_for_transport(statuses, fail_fast=True):
         assert statuses == []
         reached.set()
         assert resume.wait(5)
