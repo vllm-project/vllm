@@ -641,6 +641,9 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
 
         assert vllm_config.kv_transfer_config.engine_id is not None
         self.engine_id: EngineId = vllm_config.kv_transfer_config.engine_id
+        self._uses_orphan_timeout = (
+            isinstance(self, MooncakeConnector) and not self.connector_config.layerwise
+        )
         self._pulls_mamba_state = (
             vllm_config.kv_transfer_config.kv_role == "kv_consumer"
             and any(
@@ -660,6 +663,7 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
                 self.engine_id,
                 kv_cache_config,
                 connector_config=self.connector_config,
+                register_on_admission=self._uses_orphan_timeout,
             )
 
     @classmethod
@@ -719,6 +723,12 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
     def on_new_request(self, request: "Request") -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.on_new_request(request)
+
+    def has_pending_push_work(self) -> bool:
+        return (
+            self.connector_scheduler is not None
+            and self.connector_scheduler.has_pending_push_work()
+        )
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         assert self.connector_scheduler is not None
@@ -862,6 +872,7 @@ class MooncakeConnector(MooncakeBaseConnector):
                 self.engine_id,
                 kv_cache_config,
                 connector_config=self.connector_config,
+                use_orphan_timeout=self._uses_orphan_timeout,
             )
 
 
@@ -883,6 +894,7 @@ class MooncakeConnectorScheduler:
         kv_cache_config: "KVCacheConfig",
         *,
         connector_config: MooncakeConnectorConfig,
+        register_on_admission: bool = False,
     ):
         self.connector_config = connector_config
         self.vllm_config = vllm_config
@@ -913,9 +925,8 @@ class MooncakeConnectorScheduler:
             kv_cache_config, vllm_config.num_reprefillable_tokens
         )
 
-        # Requests that need to start recv/send.
-        # New requests are added by update_state_after_alloc in
-        # the scheduler. Used to make metadata passed to Worker.
+        # A decoder can pull before a queued prefill gets its first allocation.
+        self._register_on_admission = register_on_admission and not self.is_kv_consumer
         self._reqs_need_recv: dict[ReqId, tuple[Request, list[list[int]], int]] = {}
         self._reqs_need_send: dict[ReqId, tuple[Request, list[list[int]]]] = {}
         # Reqs to remove from processed set because they're not to send after
@@ -991,6 +1002,8 @@ class MooncakeConnectorScheduler:
                 self.kv_cache_config.hash_block_size,
                 self.vllm_config.num_hash_lookahead_tokens,
             )
+            if self._register_on_admission and params.get("transfer_id"):
+                self._reqs_need_send[request.request_id] = (request, [])
 
         if (
             self._kv_lease_duration is not None
@@ -1121,9 +1134,15 @@ class MooncakeConnectorScheduler:
                     raise ValueError("Layerwise requires one P output token")
                 self._prefill_requests[request.request_id] = request
             else:
-                # Add an empty list to worker to create event.
-                self._reqs_need_send[request.request_id] = (request, [])
+                if not self._register_on_admission or self.far.enabled:
+                    self._reqs_need_send[request.request_id] = (request, [])
                 self.far.track(request)
+
+    def has_pending_push_work(self) -> bool:
+        # Flush queued registrations even when scheduling is paused.
+        return self._register_on_admission and bool(
+            self._reqs_need_send or self._reqs_not_processed or self._reqs_to_commit
+        )
 
     def build_connector_meta(
         self,
@@ -1219,6 +1238,8 @@ class MooncakeConnectorScheduler:
             assert not self.is_kv_producer
             self._reqs_need_recv[request.request_id] = (request, [], 0)
             params["do_remote_prefill"] = False
+            if self._register_on_admission and params.get("do_remote_decode"):
+                self._reqs_not_processed.add(params["transfer_id"])
             return False, None
 
         if not params.get("do_remote_decode"):
@@ -1227,7 +1248,9 @@ class MooncakeConnectorScheduler:
         assert not self.is_kv_consumer
 
         was_armed = self.far.finish(request)
-        if request.status != RequestStatus.FINISHED_LENGTH_CAPPED:
+        if request.status != RequestStatus.FINISHED_LENGTH_CAPPED or (
+            self._register_on_admission and not was_armed and not any(block_ids)
+        ):
             # Cancel the handoff; layerwise sends may still read these blocks.
             self._reqs_not_processed.add(params["transfer_id"])
             if (
@@ -1316,6 +1339,7 @@ class MooncakeConnectorScheduler:
 class MooncakeConnectorWorker:
     """Implementation of Worker side methods."""
 
+    _uses_orphan_timeout = False
     _uses_reader_pool_on_decode: ClassVar[bool] = False
 
     @property
@@ -1333,8 +1357,10 @@ class MooncakeConnectorWorker:
         kv_cache_config: "KVCacheConfig",
         *,
         connector_config: MooncakeConnectorConfig,
+        use_orphan_timeout: bool = False,
     ):
         self.connector_config = connector_config
+        self._uses_orphan_timeout = use_orphan_timeout
         logger.info("Initializing Mooncake Transfer Engine worker %s", engine_id)
 
         self.vllm_config = vllm_config
@@ -1858,7 +1884,7 @@ class MooncakeConnectorWorker:
             # Skip transfers not prefilled yet or already freed; a renewal
             # must not recreate them.
             send_meta = self.reqs_need_send.get(transfer_id)
-            if send_meta is not None:
+            if send_meta is not None and send_meta.p_req_id is not None:
                 send_meta.expire_time = max(send_meta.expire_time, new_expire_time)
         return MooncakeXferResponse(status=MooncakeXferResponseStatus.FINISH)
 
@@ -1948,6 +1974,9 @@ class MooncakeConnectorWorker:
                 await sock.send_multipart((identity, self._encoder.encode(response)))
                 return
         expired_reqs: list[ReqId] = []
+        registration_deadline = (
+            time.perf_counter() + self.worker_config.orphan_transfer_timeout
+        )
         release_only_reqs: list[tuple[ReqId, SendBlockMeta | None]] = []
         for d_req_id, (transfer_id, blocks) in meta.req_blocks.items():
             if not any(blocks):
@@ -1961,7 +1990,7 @@ class MooncakeConnectorWorker:
                 if send_meta is None:
                     if transfer_id not in self._expired_transfer_ids:
                         send_meta = SendBlockMeta(
-                            p_req_id="",
+                            p_req_id=None,
                             transfer_id=transfer_id,
                             local_block_ids=[],
                             ready=asyncio.Event(),
@@ -1969,7 +1998,7 @@ class MooncakeConnectorWorker:
                             + self.worker_config.abort_request_timeout,
                         )
                         self.reqs_need_send[transfer_id] = send_meta
-                elif not send_meta.p_req_id:
+                elif send_meta.p_req_id is None:
                     # Tighten an anonymous placeholder created by an earlier
                     # data pull so it cannot live forever.
                     send_meta.expire_time = min(
@@ -1999,7 +2028,7 @@ class MooncakeConnectorWorker:
                         # A release-only peer is served without a data transfer.
                         send_meta.sent += 1
                     if (
-                        send_meta.p_req_id
+                        send_meta.p_req_id is not None
                         and send_meta.ready.is_set()
                         and not send_meta.awaiting_commit
                         and send_meta.sending == 0
@@ -2023,12 +2052,16 @@ class MooncakeConnectorWorker:
                     continue
                 # This req is not enqueued in P side yet, create it here.
                 self.reqs_need_send[transfer_id] = SendBlockMeta(
-                    p_req_id="",
+                    p_req_id=None,
                     transfer_id=transfer_id,
                     local_block_ids=[],
                     ready=asyncio.Event(),
                 )
             send_meta = self.reqs_need_send[transfer_id]
+            if send_meta.p_req_id is None:
+                send_meta.expire_time = min(
+                    send_meta.expire_time, registration_deadline
+                )
             pending_reqs[d_req_id] = send_meta
 
         if release_only_reqs or expired_reqs:
@@ -2059,22 +2092,66 @@ class MooncakeConnectorWorker:
             )
             await sock.send_multipart((identity, self._encoder.encode(response)))
 
+        failures: dict[str, list[ReqId]] = defaultdict(list)
+
         async def wait_and_ret(
             d_req_id: ReqId, send_meta: SendBlockMeta
-        ) -> tuple[ReqId, SendBlockMeta]:
-            await send_meta.ready.wait()
-            return d_req_id, send_meta
+        ) -> tuple[ReqId, SendBlockMeta] | None:
+            if send_meta.p_req_id is None:
+                try:
+                    async with asyncio.timeout(
+                        send_meta.expire_time - time.perf_counter()
+                    ):
+                        await send_meta.ready.wait()
+                except TimeoutError:
+                    tid = send_meta.transfer_id
+                    if (
+                        send_meta.p_req_id is None
+                        and self.reqs_need_send.get(tid) is send_meta
+                    ):
+                        self._drop_transfer(tid, abort=True)
+            if send_meta.p_req_id is not None:
+                # Admission can claim a placeholder before its KV is ready.
+                await send_meta.ready.wait()
+                if send_meta.local_block_ids:
+                    return d_req_id, send_meta
+
+            # Batch failures from this loop turn without waiting for a sender slot.
+            reason = (
+                "Prefill cancelled before sending KV."
+                if send_meta.aborted.is_set() and send_meta.p_req_id is not None
+                else "Timeout waiting for P side registration."
+            )
+            failures[reason].append(d_req_id)
+            if len(failures[reason]) > 1:
+                return None
+            await asyncio.sleep(0)
+            failed = failures.pop(reason)
+            for req_id in failed:
+                del pending_reqs[req_id]
+            response = MooncakeXferResponse(
+                status=MooncakeXferResponseStatus.CONTINUE
+                if pending_reqs
+                else MooncakeXferResponseStatus.FINISH,
+                err_reqs=failed,
+                err_msg=reason,
+                layout_id=meta.layout_id,
+            )
+            await sock.send_multipart((identity, self._encoder.encode(response)))
+            return None
 
         wait_tasks = [
             asyncio.create_task(wait_and_ret(d_req_id, send_meta))
             for d_req_id, send_meta in pending_reqs.items()
         ]
 
+        ready_timeout = self.worker_config.abort_request_timeout
+        deadline = time.perf_counter() + ready_timeout
         try:
             while wait_tasks:
                 done, pending = await asyncio.wait(
                     wait_tasks,
-                    timeout=self.worker_config.abort_request_timeout,
+                    timeout=deadline - time.perf_counter(),
                     return_when=asyncio.FIRST_COMPLETED,
                 )
 
@@ -2100,16 +2177,11 @@ class MooncakeConnectorWorker:
                     break
 
                 wait_tasks = list(pending)
-                response_status = (
-                    MooncakeXferResponseStatus.CONTINUE
-                    if wait_tasks
-                    else MooncakeXferResponseStatus.FINISH
-                )
-                done_reqs: list[tuple[ReqId, SendBlockMeta]] = []
-                for task in done:
-                    d_req_id, send_meta = task.result()
-                    del pending_reqs[d_req_id]
-                    done_reqs.append((d_req_id, send_meta))
+                done_reqs = [
+                    pair for task in done if (pair := task.result()) is not None
+                ]
+                if not done_reqs:
+                    continue
 
                 async with self._sender_transfer_semaphore:
                     ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
@@ -2246,6 +2318,7 @@ class MooncakeConnectorWorker:
                             send_meta.sending -= 1
                             if send_meta.sending != 0:
                                 continue
+                            assert send_meta.p_req_id is not None
                             if send_meta.cancelled:
                                 if (
                                     self.reqs_need_send.get(send_meta.transfer_id)
@@ -2264,8 +2337,12 @@ class MooncakeConnectorWorker:
                             ):
                                 self.finished_sending_reqs.add(send_meta.p_req_id)
 
+                for d_req_id, _ in done_reqs:
+                    del pending_reqs[d_req_id]
                 response = MooncakeXferResponse(
-                    status=response_status,
+                    status=MooncakeXferResponseStatus.CONTINUE
+                    if pending_reqs
+                    else MooncakeXferResponseStatus.FINISH,
                     ok_reqs=[d_req_id for d_req_id, _ in ok_ready_reqs] or None,
                     err_reqs=err_reqs or None,
                     err_msg=err_msg,
@@ -2278,6 +2355,7 @@ class MooncakeConnectorWorker:
                     or None,
                 )
                 await sock.send_multipart((identity, self._encoder.encode(response)))
+                deadline = time.perf_counter() + ready_timeout
         finally:
             if wait_tasks:
                 for task in wait_tasks:
@@ -2583,6 +2661,13 @@ class MooncakeConnectorWorker:
             except Exception:
                 logger.exception("Expiring unsent requests failed")
 
+    def _is_placeholder(self, send_meta: SendBlockMeta) -> bool:
+        # Pull mode still uses "" for unclaimed transfers. In push mode it
+        # can be a real request ID when ID randomization is disabled.
+        return send_meta.p_req_id is None or (
+            not self._uses_orphan_timeout and send_meta.p_req_id == ""
+        )
+
     def _expire_sends(self) -> None:
         """Handle timeout to avoid stranding blocks on remote. Runs on sender_loop."""
         now = time.perf_counter()
@@ -2593,11 +2678,12 @@ class MooncakeConnectorWorker:
         for transfer_id, send_meta in self.reqs_need_send.items():
             if send_meta.expire_time >= now or not self._send_idle(transfer_id):
                 continue
-            if not send_meta.p_req_id:
+            if self._is_placeholder(send_meta):
                 # A decoder created this placeholder, but the prefiller never
                 # registered ready blocks for it.
                 orphan_transfer_ids.append(transfer_id)
                 continue
+            assert send_meta.p_req_id is not None
             if self._kv_lease_duration is None:
                 logger.warning(
                     "Request %s (transfer_id=%s) timed out after %d seconds "
@@ -3119,17 +3205,27 @@ class MooncakeConnectorWorker:
                     self._drop_transfer(transfer_id)
                     self.finished_sending_reqs.add(p_req_id)
                 continue
+            send_meta = self.reqs_need_send.get(transfer_id)
+            if (
+                send_meta is not None
+                and send_meta.p_req_id is None
+                and send_meta.expire_time <= time.perf_counter()
+            ):
+                # The deadline may have passed before the waiter ran.
+                self._drop_transfer(transfer_id, abort=True)
+                send_meta = None
+            if send_meta is None:
+                send_meta = self.reqs_need_send[transfer_id] = SendBlockMeta(
+                    p_req_id=p_req_id,
+                    transfer_id=transfer_id,
+                    local_block_ids=[],
+                    ready=asyncio.Event(),
+                )
+            elif not block_ids and self._is_placeholder(send_meta):
+                send_meta.p_req_id = p_req_id
+                send_meta.expire_time = float("inf")
             if block_ids:
                 # Already gone through request_finished()
-                send_meta = self.reqs_need_send.get(transfer_id)
-                if send_meta is None:
-                    send_meta = SendBlockMeta(
-                        p_req_id=p_req_id,
-                        transfer_id=transfer_id,
-                        local_block_ids=block_ids,
-                        ready=asyncio.Event(),
-                    )
-                    self.reqs_need_send[transfer_id] = send_meta
                 send_meta.p_req_id = p_req_id
                 send_meta.local_block_ids = block_ids
                 send_meta.kv_checksums = metadata.kv_checksums.get(p_req_id)
@@ -3146,26 +3242,9 @@ class MooncakeConnectorWorker:
                 ):
                     # Every expected consumer already acked release-only.
                     self.finished_sending_reqs.add(p_req_id)
-            else:
-                # From update_state_after_alloc(),
-                # but not reach request_finished() yet
-                # This may be already created by send_kv_to_decode()
-                # when D is sending MooncakeXferMetadata.
-                existing = self.reqs_need_send.get(transfer_id)
-                if existing is None:
-                    self.reqs_need_send[transfer_id] = SendBlockMeta(
-                        p_req_id=p_req_id,
-                        transfer_id=transfer_id,
-                        local_block_ids=[],
-                        ready=asyncio.Event(),
-                    )
-                elif not existing.p_req_id:
-                    # The prefiller now owns a placeholder a decoder may have
-                    # created before this request reached request_finished().
-                    existing.p_req_id = p_req_id
-                    existing.expire_time = float("inf")
         for transfer_id in metadata.reqs_to_commit:
             send_meta = self.reqs_need_send[transfer_id]
+            assert send_meta.p_req_id is not None
             send_meta.awaiting_commit = False
             if send_meta.cancelled:
                 self._drop_transfer(transfer_id, abort=True)
@@ -3195,6 +3274,7 @@ class MooncakeConnectorWorker:
                 self._drop_transfer(transfer_id, abort=True)
                 if not aborted_meta.sending and aborted_meta.awaiting_commit:
                     # Armed: the scheduler holds its blocks until reported.
+                    assert aborted_meta.p_req_id is not None
                     self.finished_sending_reqs.add(aborted_meta.p_req_id)
 
     async def _arm_send_reqs(
@@ -3235,6 +3315,7 @@ class MooncakeConnectorWorker:
                     continue
                 send_meta.cancelled = True
                 if not send_meta.awaiting_commit:
+                    assert send_meta.p_req_id is not None
                     self._drop_transfer(send_meta.transfer_id, abort=True)
                     if expired is not None:
                         expired[send_meta.transfer_id] = time.perf_counter()
@@ -3257,6 +3338,7 @@ class MooncakeConnectorWorker:
                         # Every expected consumer already acked (for example a
                         # release-only pull arrived after commit but before
                         # ready was observed).
+                        assert send_meta.p_req_id is not None
                         self.finished_sending_reqs.add(send_meta.p_req_id)
                     else:
                         send_meta.expire_time = time.perf_counter() + lease
