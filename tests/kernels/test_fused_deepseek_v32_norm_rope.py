@@ -24,6 +24,7 @@ outputs are checked within 1 representable-step (ULP); bf16 norm/RoPE outputs us
 rtol/atol=1e-2 (the tolerance the sibling deepseek_v4 fused-kernel test uses).
 """
 
+import sys
 from functools import partial
 from typing import NamedTuple
 
@@ -33,6 +34,7 @@ import torch
 from vllm.models.common.ops.fused_eh_norm import fused_eh_norm
 from vllm.models.deepseek_v32.common import kernels as K
 from vllm.platforms import current_platform
+from vllm.utils import import_utils
 from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
 
 FP8 = torch.float8_e4m3fn
@@ -1178,6 +1180,25 @@ def test_fused_q(num_tokens: int, index_interleave: bool, cfg: ModelConfig):
 @pytest.mark.parametrize("cfg", MODEL_CONFIGS, ids=MODEL_IDS)
 @pytest.mark.parametrize("num_tokens", [1, 17, 512])
 def test_fused_q_no_indexer(num_tokens: int, cfg: ModelConfig):
+    _check_fused_q_no_indexer(num_tokens, cfg)
+
+
+def test_fused_q_without_cutedsl(monkeypatch):
+    """A CUDA-compatible platform without CuTeDSL should still pack FP8 queries."""
+    monkeypatch.setitem(sys.modules, "cutlass", None)
+    monkeypatch.delitem(
+        sys.modules,
+        "vllm.models.deepseek_v32.nvidia.ops.fused_q_cutedsl",
+        raising=False,
+    )
+    import_utils._has_module.cache_clear()
+    try:
+        _check_fused_q_no_indexer(17, MODEL_CONFIGS[0])
+    finally:
+        import_utils._has_module.cache_clear()
+
+
+def _check_fused_q_no_indexer(num_tokens: int, cfg: ModelConfig):
     torch.manual_seed(3)
     dev = "cuda"
     max_pos = 8192

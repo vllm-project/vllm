@@ -7,6 +7,7 @@ import torch
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
+from vllm.utils.import_utils import has_cutedsl
 from vllm.v1.attention.ops.common import pack_ue8m0_x4
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
@@ -1146,10 +1147,9 @@ def fused_q(
     assert index_weights is not None
     num_index_q_heads = index_q.shape[1]
     index_q_head_dim = index_q.shape[2]
-    # fused_q is shared with the ROCm path, and the CuTeDSL module imports
-    # cutlass at module scope, so only reach for it on CUDA.
+    # The CuTeDSL implementation imports cutlass at module scope.
     cutedsl_kernel: Callable[..., None] | None = None
-    if current_platform.is_cuda() and not index_q_mxfp4:
+    if current_platform.is_cuda() and not index_q_mxfp4 and has_cutedsl():
         from vllm.models.deepseek_v32.nvidia.ops.fused_q_cutedsl import (
             fused_q_cutedsl,
             is_fused_q_cutedsl_supported,

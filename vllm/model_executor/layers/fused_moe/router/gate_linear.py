@@ -17,6 +17,7 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.utils import refill_derived
 from vllm.platforms import current_platform
+from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
@@ -155,6 +156,7 @@ class GateLinear(ReplicatedLinear):
             and current_platform.is_cuda()
             and (is_hopper or is_blackwell)
             and input_size % 8 == 0
+            and has_cutedsl()
         )
 
         # Fused bf16 x bf16 -> fp32 GEMM eligibility. torch.mm's out_dtype

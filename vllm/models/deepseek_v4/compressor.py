@@ -22,6 +22,7 @@ from vllm.models.deepseek_v4.common.ops.save_partial_states import (
     _SAVE_PARTIAL_STATES_KERNEL,
 )
 from vllm.platforms import current_platform
+from vllm.utils.import_utils import has_cutedsl
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -386,7 +387,7 @@ class DeepseekCompressor(nn.Module):
                 head_dim=self.head_dim,
                 compress_ratio=self.compress_ratio,
             )
-            if current_platform.is_cuda() and self.head_dim == 512:
+            if self._use_cutedsl_compressor():
                 from vllm.models.deepseek_v4.nvidia.ops.sparse_attn_compress_cutedsl import (  # noqa: E501
                     _SPARSE_ATTN_COMPRESS_C128_BLOCK8_KERNEL,
                     _SPARSE_ATTN_COMPRESS_NORM_ROPE_STORE_C4_KERNEL,
@@ -412,12 +413,15 @@ class DeepseekCompressor(nn.Module):
                             k_cache_prefix=self.k_cache_prefix,
                             compress_ratio=self.compress_ratio,
                         )
-            else:
+            elif self.head_dim == 128 or not current_platform.is_cuda():
                 from vllm.models.deepseek_v4.common.ops.fused_compress_quant_cache import (  # noqa: E501
                     _FUSED_KV_COMPRESS_NORM_ROPE_INSERT_INDEXER_TRITON_KERNEL,
                 )
 
                 _FUSED_KV_COMPRESS_NORM_ROPE_INSERT_INDEXER_TRITON_KERNEL.register_warmup()
+
+    def _use_cutedsl_compressor(self) -> bool:
+        return self.head_dim == 512 and current_platform.is_cuda() and has_cutedsl()
 
     def forward(
         self,
@@ -476,9 +480,8 @@ class DeepseekCompressor(nn.Module):
 
         # A captured graph would replay the capture batch's skip decision.
         if (
-            current_platform.is_cuda()
-            and self.head_dim == 512
-            and self.compress_ratio == 128
+            self.compress_ratio == 128
+            and self._use_cutedsl_compressor()
             and not torch.cuda.is_current_stream_capturing()
             and state_metadata.c128_boundary is False
         ):
@@ -537,19 +540,21 @@ class DeepseekCompressor(nn.Module):
         # cutedsl (head=512) accepts the full-cache flags; triton (indexer/AMD)
         # does not, so the two callables have different signatures.
         compress_norm_rope_store_fn: Any
-        if current_platform.is_cuda() and self.head_dim == 512:
+        if self._use_cutedsl_compressor():
             from .nvidia.ops.sparse_attn_compress_cutedsl import (
                 _SPARSE_ATTN_COMPRESSOR_CUTEDSL_KERNEL,
             )
 
-            # head=512 on CUDA always uses cutedsl, for both the fp8_ds_mla
-            # layout and the plain full-cache layout. The full-cache flags
-            # are consumed only here.
             compress_norm_rope_store_fn = _SPARSE_ATTN_COMPRESSOR_CUTEDSL_KERNEL
             extra_kwargs: dict[str, Any] = dict(
                 store_full_kv=store_full_kv,
                 store_full_fp8=store_full_fp8,
                 fp8_scale=fp8_scale,
+            )
+        elif current_platform.is_cuda() and store_full_kv and not store_full_fp8:
+            raise RuntimeError(
+                f"DeepSeek V4 compression with {kv_cache.dtype} KV cache requires "
+                "CuTeDSL on CUDA. Triton supports fp8_ds_mla or per-tensor FP8."
             )
         elif current_platform.is_xpu() and self.head_dim == 512:
             from .xpu.compress_insert_fp8mix import (
@@ -589,7 +594,6 @@ class DeepseekCompressor(nn.Module):
                 "fp8_scale": fp8_scale,
             }
         else:
-            # Indexer path (head_dim == 128) or non-CUDA GPUs (AMD, XPU, etc.).
             compress_norm_rope_store_fn = compress_norm_rope_store_triton
             extra_kwargs = {"fp8_scale": fp8_scale}
 
