@@ -1106,6 +1106,11 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         trust_remote_code=True,
     ),
     "InternVLForConditionalGeneration": _HfExamplesInfo("OpenGVLab/InternVL3-1B-hf"),
+    "JaisASRForConditionalGeneration": _HfExamplesInfo(
+        "IFM/Jais-ASR",
+        trust_remote_code=True,
+        max_model_len=4096,
+    ),
     "KananaVForConditionalGeneration": _HfExamplesInfo(
         "kakaocorp/kanana-1.5-v-3b-instruct",
         trust_remote_code=True,

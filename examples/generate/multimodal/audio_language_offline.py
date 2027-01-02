@@ -191,6 +191,25 @@ def run_granite_speech(question: str, audio_count: int) -> ModelRequestData:
     )
 
 
+# Jais-ASR
+def run_jais_asr(question: str, audio_count: int) -> ModelRequestData:
+    engine_args = EngineArgs(
+        model="IFM/Jais-ASR",
+        trust_remote_code=True,
+        max_model_len=4096,
+        max_num_seqs=5,
+        limit_mm_per_prompt={"audio": audio_count},
+    )
+
+    prompt = (
+        "<|ifm|im_start|>user\n"
+        f"{'<|ifm|audio|>' * audio_count}<|ifm|im_end|>"
+        "<|ifm|im_start|>assistant\n<ifm|think>\n</ifm|think>"
+    )
+
+    return ModelRequestData(engine_args=engine_args, prompt=prompt)
+
+
 # Kimi-Audio-7B-Instruct
 def run_kimi_audio(question: str, audio_count: int) -> ModelRequestData:
     """Kimi-Audio-7B-Instruct for audio transcription and understanding."""
@@ -519,6 +538,7 @@ model_example_map = {
     "gemma3n": run_gemma3n,
     "glmasr": run_glmasr,
     "granite_speech": run_granite_speech,
+    "jais_asr": run_jais_asr,
     "kimi_audio": run_kimi_audio,
     "midashenglm": run_midashenglm,
     "ming_v3_asr": run_ming_v3_asr,
