@@ -1351,6 +1351,12 @@ def native_layer_norm_batch_invariant(input, normalized_shape, weight, bias, eps
     return out.reshape(input.shape), mean.reshape(stat_shape), rstd.reshape(stat_shape)
 
 
+def rsqrt_batch_invariant(input):
+    if input.dtype in (torch.float16, torch.bfloat16):
+        return (1.0 / torch.sqrt(input.float())).to(input.dtype)
+    return 1.0 / torch.sqrt(input)
+
+
 def linear_batch_invariant(input, weight, bias=None):
     if bias is not None:
         bias = bias.expand(weight.shape[0])
@@ -1680,6 +1686,8 @@ def enable_batch_invariant_mode():
         _batch_invariant_LIB.impl(
             "aten::native_layer_norm", native_layer_norm_batch_invariant, key
         )
+        # Native XPU rsqrt varies across tensor sizes and alignments.
+        _batch_invariant_LIB.impl("aten::rsqrt", rsqrt_batch_invariant, key)
 
         _fp16_block_size_n = 128
 
