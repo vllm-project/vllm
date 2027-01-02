@@ -8899,6 +8899,64 @@ def test_waiting_encoder_stall_kv_holder_keeps_drain_priority():
 
 
 @pytest.mark.parametrize(
+    "long_prefill_token_threshold,encoder_cache_size,inputs",
+    [
+        # The image takes the room that the audio of the first clip needs.
+        pytest.param(0, 1000, [(100, 0), (600, 350), (250, 180)], id="rollback"),
+        pytest.param(100, 1000, [(100, 0), (600, 350), (250, 180)], id="threshold"),
+        # The first clip exceeds the encoder compute budget of 1000, so it must
+        # keep its video. The second one fits exactly, so it must release it.
+        pytest.param(100, 1400, [(600, 500), (600, 400)], id="mixed-budget"),
+    ],
+)
+def test_inputs_sharing_a_span_do_not_deadlock(
+    long_prefill_token_threshold, encoder_cache_size, inputs
+):
+    """Requests that hold the video of an audio-in-video span and wait for room
+    for its audio must not block each other (#79478)."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1000,
+        max_model_len=1600,
+        encoder_cache_size=encoder_cache_size,
+        long_prefill_token_threshold=long_prefill_token_threshold,
+    )
+    assert scheduler.max_num_encoder_input_tokens == 1000
+    for i, (num_video, num_audio) in enumerate(inputs):
+        length = num_video + num_audio
+        # Interleave the video and the audio in two halves.
+        is_video = torch.arange(length) % (length // 2) < num_video // 2
+        masks = [is_video, ~is_video] if num_audio else [None]
+        (request,) = create_requests(
+            num_requests=1,
+            num_tokens=length + 20,
+            max_tokens=1,
+            req_ids=[str(i)],
+            mm_positions=[[PlaceholderRange(10, length, mask) for mask in masks]],
+            mm_hashes_list=[[f"{i}-{j}" for j in range(len(masks))]],
+        )
+        scheduler.add_request(request)
+
+    for _ in range(50):
+        output = scheduler.schedule()
+        req_ids = list(output.num_scheduled_tokens)
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=req_ids,
+                sampled_token_ids=[
+                    []
+                    if scheduler.requests[req_id].num_computed_tokens
+                    < scheduler.requests[req_id].num_prompt_tokens
+                    else [0]
+                    for req_id in req_ids
+                ],
+            ),
+        )
+    assert not scheduler.requests
+
+
+@pytest.mark.parametrize(
     "kv_exhausted", [False, True], ids=["lookahead", "kv-exhausted"]
 )
 def test_running_skip_releases_only_new_encoder_cache_hits(kv_exhausted):

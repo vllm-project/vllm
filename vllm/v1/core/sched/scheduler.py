@@ -2666,6 +2666,24 @@ class Scheduler(SchedulerInterface):
                     # available. In this case, we can't schedule any token for
                     # the request in this step.
                     num_new_tokens = 0
+                    # Inputs on one span (audio in video) are freed together, so
+                    # holding some while waiting for the rest can deadlock.
+                    # Release them if they can all be encoded again in one step.
+                    held = [
+                        j
+                        for j in self.encoder_cache_manager.get_cached_input_ids(
+                            request
+                        )
+                        if not self.is_encoder_decoder
+                        and mm_features[j].mm_position.offset == start_pos
+                    ]
+                    if (
+                        sum(map(request.get_num_encoder_embeds, held))
+                        + num_encoder_embeds
+                        <= self.max_num_encoder_input_tokens
+                    ):
+                        for j in held:
+                            self.encoder_cache_manager.free_encoder_input(request, j)
                 break
 
             if load_from_connector:
