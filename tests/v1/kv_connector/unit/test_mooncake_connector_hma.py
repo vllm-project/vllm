@@ -31,6 +31,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     TransferRequest,
     plan_transfer_descriptors,
 )
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.hisparse import runtime as hisparse_runtime
 from vllm.v1.hisparse.backend import CUDAHiSparseBackend
 from vllm.v1.hisparse.binding import allocate_hisparse_kv_caches
@@ -137,8 +138,9 @@ def test_is_hma_required(swa_enabled, disable_hma, expected_is_hma):
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("mode", ["request", "layerwise"])
 @pytest.mark.parametrize("disable_hma", [False, True])
-def test_get_exchange_clipped_blocks(mode, disable_hma):
-    """Only layerwise D drops the previous Mamba state, even without scratch."""
+@pytest.mark.parametrize("num_spec_blocks", [0, 3])
+def test_get_exchange_clipped_blocks(mode, disable_hma, num_spec_blocks):
+    """Only the running state is shared, even when D reserves scratch slots."""
     block_size = 16
     vllm_config = create_vllm_config(
         kv_connector="MooncakeConnector",
@@ -150,6 +152,9 @@ def test_get_exchange_clipped_blocks(mode, disable_hma):
     # SW=128 tokens → 128/16 = 8 blocks + 1 = 9 blocks_per_sw
     kv_cache_config = make_kv_cache_config(
         block_size=block_size, swa_enabled=True, sw_size=128, mamba_enabled=True
+    )
+    kv_cache_config.kv_cache_groups[2].manager_config = MambaManager.config(
+        num_speculative_blocks=num_spec_blocks
     )
 
     assert vllm_config.kv_transfer_config is not None
@@ -164,14 +169,14 @@ def test_get_exchange_clipped_blocks(mode, disable_hma):
     # FA group: 20 blocks, SW group: 20 blocks (exceeds window)
     fa_blocks = list(range(20))
     sw_blocks = list(range(100, 120))
-    mamba_blocks = [120, 121]
+    mamba_blocks = [120, 121] + list(range(122, 122 + num_spec_blocks))
     block_ids = (fa_blocks, sw_blocks, mamba_blocks)
 
     clipped = scheduler.get_exchange_clipped_blocks(block_ids)
 
     assert clipped[0] == fa_blocks
     assert clipped[1] == (sw_blocks if disable_hma else sw_blocks[-9:])
-    assert clipped[2] == ([121] if mode == "layerwise" else mamba_blocks)
+    assert clipped[2] == [121]
 
 
 @pytest.mark.cpu_test

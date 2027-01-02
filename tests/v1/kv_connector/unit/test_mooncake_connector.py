@@ -5457,21 +5457,13 @@ def test_far_hybrid_mamba_arms_and_settles(
     assert len(metas) >= 2 and metas[0].reqs_to_send == {"id-4": ("xfer-4", [])}
     armed_xfer_id, armed_blocks = metas[-1].reqs_to_arm[req.request_id]
     assert armed_xfer_id == "xfer-4"
-    mamba_armed = armed_blocks[1]
-    assert mamba_armed[-1] != 0
-    if enable_prefix_caching:
-        assert mamba_armed[:-1] == [0] * (len(mamba_armed) - 1)
-    else:
-        assert len(mamba_armed) == 1
 
     sched.update_from_output(out, create_model_runner_output([req]))
-    post_finish_blocks = [
-        list(b)
-        for b in sched.kv_cache_manager.get_block_ids_for_computed_tokens(
-            req.request_id, req.num_prompt_tokens
-        )
-    ]
-    assert armed_blocks == post_finish_blocks
+    attention, mamba = sched.kv_cache_manager.get_block_ids_for_computed_tokens(
+        req.request_id, req.num_prompt_tokens
+    )
+    assert mamba[-1] != 0
+    assert armed_blocks == [attention, mamba[-1:]]
 
     meta = sched.schedule().kv_connector_metadata
     assert isinstance(meta, MooncakeConnectorMetadata)
