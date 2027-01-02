@@ -78,6 +78,67 @@ from vllm.v1.worker.worker_base import WorkerWrapperBase
 logger = init_logger(__name__)
 
 
+def _describe_exit_code(exitcode: int | None) -> str:
+    """Render a worker process exit status for logs.
+
+    ``multiprocessing.Process.exitcode`` is ``None`` until the child is reaped,
+    non-negative on a normal exit, and ``-signum`` when the child was killed by
+    a signal. Decoding the signal name turns an opaque negative number (or a
+    racy ``None``) into an actionable message, e.g. a worker aborted by the
+    device driver (SIGABRT/SIGSEGV) or killed by the OOM killer (SIGKILL).
+    """
+    if exitcode is None:
+        return "unknown"
+    if exitcode < 0:
+        signum = -exitcode
+        try:
+            return f"{exitcode} ({signal.Signals(signum).name})"
+        except ValueError:
+            return f"{exitcode} (signal {signum})"
+    return str(exitcode)
+
+
+def _describe_worker_death(name: str, device_info: str, exitcode: int | None) -> str:
+    """Render a worker death for logs, including its device binding.
+
+    ``device_info`` is captured by the worker after ``init_device()`` (see
+    ``_describe_worker_device``), so it reflects the real physical device even
+    when ranks are remapped per node or DP shard.
+    """
+    return (
+        f"{name} ({device_info}) died unexpectedly "
+        f"(exit code: {_describe_exit_code(exitcode)})"
+    )
+
+
+def _describe_worker_device(worker: Any) -> str:
+    """Describe the device a worker bound to, for the death log.
+
+    Runs inside the worker process after ``init_device()`` so the platform's
+    logical-to-physical mapping (including DP shard offsets and
+    ``assigned_physical_gpu_ids``) is valid. Best effort: never raise.
+    """
+    try:
+        local_rank = getattr(worker.worker, "local_rank", None)
+        device = getattr(worker.worker, "device", None)
+        parts = []
+        if local_rank is not None:
+            parts.append(f"local_rank={local_rank}")
+            try:
+                physical_device = current_platform.device_id_to_physical_device_id(
+                    local_rank
+                )
+            except Exception:
+                physical_device = None
+            if physical_device is not None:
+                parts.append(f"physical_device={physical_device}")
+        if device is not None:
+            parts.append(f"device={device}")
+        return " ".join(parts) if parts else "device=unknown"
+    except Exception:
+        return "device=unknown"
+
+
 class ExceptionWithKVConnectorOutput(Exception):
     """Carries a worker's KV connector output along with its failure."""
 
@@ -399,12 +460,19 @@ class MultiprocExecutor(Executor):
                 logger.debug("MultiprocWorkerMonitor: shutdown already initiated")
                 return
             _self.is_failed = True
-            proc = next(h.proc for h in workers if h.proc.sentinel == died[0])
+            handle = next(h for h in workers if h.proc.sentinel == died[0])
+            proc = handle.proc
+            # The sentinel can become readable a moment before the OS reaps the
+            # child, so ``proc.exitcode`` may still be ``None`` here. Reap the
+            # worker first so the reported status (e.g. the killing signal) is
+            # accurate instead of an opaque ``None``.
+            with suppress(AssertionError, ValueError):
+                proc.join(timeout=1.0)
             logger.error(
-                "Worker proc %s died unexpectedly (exit code: %s), "
-                "shutting down executor.",
-                proc.name,
-                proc.exitcode,
+                "Worker proc %s, shutting down executor.",
+                _describe_worker_death(
+                    proc.name, handle.device_info or "device=unknown", proc.exitcode
+                ),
             )
             _self.shutdown()
             callback = _self.failure_callback
@@ -761,6 +829,7 @@ class UnreadyWorkerProcHandle:
 class WorkerProcHandle:
     proc: BaseProcess
     rank: int
+    device_info: str | None
     # The worker process writes to this MQ in single-node mode
     worker_response_mq: MessageQueue | None
     # This is only non empty on driver node,
@@ -775,10 +844,12 @@ class WorkerProcHandle:
         unready_handle: UnreadyWorkerProcHandle,
         worker_response_mq: MessageQueue | None,
         peer_worker_response_mqs: list[MessageQueue | None],
+        device_info: str | None = None,
     ) -> "WorkerProcHandle":
         return cls(
             proc=unready_handle.proc,
             rank=unready_handle.rank,
+            device_info=device_info,
             worker_response_mq=worker_response_mq,
             peer_worker_response_mqs=peer_worker_response_mqs,
             death_writer=unready_handle.death_writer,
@@ -961,6 +1032,7 @@ class WorkerProc:
             proc_handle,
             worker_response_mq,
             peer_worker_response_mqs=peer_worker_response_mqs,
+            device_info=handles.get("device_info"),
         )
 
     @staticmethod
@@ -1128,6 +1200,7 @@ class WorkerProc:
                     "status": WorkerProc.READY_STR,
                     "handle": worker.worker_response_mq.export_handle(),
                     "peer_response_handles": worker.peer_response_handles,
+                    "device_info": _describe_worker_device(worker),
                 }
             )
 
