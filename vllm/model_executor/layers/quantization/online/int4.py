@@ -42,6 +42,7 @@ from vllm.model_executor.layers.quantization.online.moe_base import (
     OnlineMoEMethodBase,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
     kInt4Static32,
     kInt4Static32Asym,
     pack_quantized_values_into_int32,
@@ -186,17 +187,22 @@ class Int4PerGroup32OnlineMoEMethod(OnlineMoEMethodBase):
     on the WNA16 MoE oracle."""
 
     weight_format = WNA16WeightFormat(num_bits=4, group_size=32)
-    activation_quant_key = None
+    activation_quant_key: QuantKey | None = None
     experts_cls: "type[mk.FusedMoEExperts]"
 
-    def __init__(self, *, moe: FusedMoEConfig):
+    def __init__(
+        self,
+        *,
+        moe: FusedMoEConfig,
+        activation_quant_key: QuantKey | None = activation_quant_key,
+    ):
         # The CUDA WNA16 backends have not been validated with this method yet.
         if not current_platform.is_rocm():
             raise NotImplementedError(
                 "Online int4_per_group_32 MoE quantization is currently only "
                 "supported on ROCm."
             )
-        super().__init__(moe)
+        super().__init__(moe, activation_quant_key)
         self.wna16_backend, self.experts_cls = select_wna16_moe_backend(
             config=moe,
             weight_key=kInt4Static32,

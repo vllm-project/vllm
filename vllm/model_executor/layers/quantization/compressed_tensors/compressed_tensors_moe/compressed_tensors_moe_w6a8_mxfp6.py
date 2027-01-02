@@ -4,8 +4,6 @@
 import torch
 
 from vllm import envs
-from vllm.config import get_current_vllm_config_or_none
-from vllm.config.quantization import user_activation_override
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     FusedMoeWeightScaleSupported,
@@ -15,6 +13,10 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEQuantConfig,
+)
+from vllm.model_executor.layers.fused_moe.oracle.base import (
+    moe_activation_override,
+    resolve_moe_activation_key,
 )
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe import (  # noqa: E501
     CompressedTensorsMoEMethod,
@@ -73,11 +75,8 @@ class CompressedTensorsW6A8Mxfp6MoEMethod(CompressedTensorsMoEMethod):
             raise ValueError(
                 f"MXFP6 MoE runs only on Humming, got moe_backend={moe.moe_backend!r}."
             )
-        override, override_is_set = user_activation_override(
-            "moe", get_current_vllm_config_or_none()
-        )
-        if override_is_set:
-            activation_key = override
+        _, override_is_set = moe_activation_override()
+        activation_key = resolve_moe_activation_key(activation_key)
         if activation_key not in (None, kMxfp8Dynamic):
             raise ValueError(
                 f"MXFP6 MoE supports 16-bit or MXFP8 activations, got {activation_key}."

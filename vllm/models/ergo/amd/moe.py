@@ -39,8 +39,8 @@ from vllm.model_executor.layers.fused_moe.moe_output import (
     UnfinalizedMoEOutput,
     route_major_moe_output,
 )
-from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
-    resolve_default_moe_activation_key,
+from vllm.model_executor.layers.fused_moe.oracle.base import (
+    resolve_moe_activation_key,
 )
 from vllm.model_executor.layers.fused_moe.post_expert_norm import (
     fused_post_expert_finalize,
@@ -379,9 +379,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         routed_experts = self.experts.routed_experts
         # The amd_kernels MoE routes run MXFP8 activations.
         self.mxfp8_activations = (
-            resolve_default_moe_activation_key(
-                routed_experts.moe_config.qat_activation_key
-            )
+            resolve_moe_activation_key(routed_experts.moe_config.qat_activation_key)
             == kMxfp8Dynamic
         )
         quant_method = routed_experts.quant_method

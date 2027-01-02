@@ -18,8 +18,8 @@ from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.eplb_triton import eplb_map_and_record
-from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
-    resolve_default_moe_activation_key,
+from vllm.model_executor.layers.fused_moe.oracle.base import (
+    resolve_moe_activation_key,
 )
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.online.base import (
@@ -254,9 +254,7 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         # otherwise for the target model; a draft keeps them. MegaMoEV2
         # quantizes its BF16 input itself.
         activation = (
-            resolve_default_moe_activation_key(kMxfp8Dynamic)
-            if is_target
-            else kMxfp8Dynamic
+            resolve_moe_activation_key(kMxfp8Dynamic) if is_target else kMxfp8Dynamic
         )
         if activation not in _MEGA_MOE_QUANTS:
             raise ValueError(

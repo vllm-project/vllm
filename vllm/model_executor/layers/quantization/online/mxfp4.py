@@ -19,11 +19,11 @@ if TYPE_CHECKING:
 
 from vllm.model_executor.kernels.linear import init_mxfp4_linear_kernel
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
+from vllm.model_executor.layers.fused_moe.oracle.base import moe_activation_override
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     TRITON_BACKENDS,
     Mxfp4MoeBackend,
-    _backend_activation_key,
-    _user_moe_activation_override,
+    _reject_emulated_override,
     convert_weight_to_mxfp4_moe_kernel_format,
     make_mxfp4_moe_kernel,
     make_mxfp4_moe_quant_config,
@@ -159,19 +159,18 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
     mxfp4_backend: Mxfp4MoeBackend
     experts_cls: "type[mk.FusedMoEExperts] | None"
     activation_quant_key: "QuantKey | None" = kMxfp4Dynamic
-    accepts_activation_override = True
 
     def __init__(
         self,
         *,
         moe: FusedMoEConfig,
-        activation_quant_key: "QuantKey | None" = kMxfp4Dynamic,
+        activation_quant_key: "QuantKey | None" = activation_quant_key,
     ):
-        super().__init__(moe)
-        self.activation_quant_key = self.resolve_activation_quant_key(
-            activation_quant_key, explicit=True
-        )
-        self.moe_activation_override = _user_moe_activation_override()
+        super().__init__(moe, activation_quant_key)
+        # The activation the self-quantizing backends (Humming, emulation) run
+        # while their weights are converted: the user's override, or None to
+        # keep their default.
+        self.moe_activation_override, _ = moe_activation_override()
         self.weight_block_size: list[int] = [1, MXFP4_BLOCK_SIZE]
         self.weight_scale_name = "weight_scale"
         # Set in `_setup_kernel` for Triton backends.
@@ -181,21 +180,10 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
         self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(
             config=self.moe, activation_key=self.activation_quant_key
         )
-        # Validate against the oracle's selection tier; EMULATION computes MXFP4.
-        backend_key = (
-            kMxfp4Dynamic
-            if self.mxfp4_backend == Mxfp4MoeBackend.EMULATION
-            else _backend_activation_key(self.mxfp4_backend)
+        # Online EMULATION builds a `w_mxfp4_a_mxfp4` config whatever the request.
+        _reject_emulated_override(
+            self.mxfp4_backend, kMxfp4Dynamic, self.activation_quant_key
         )
-        if (
-            self.activation_quant_key != kMxfp4Dynamic
-            and self.activation_quant_key != backend_key
-        ):
-            raise NotImplementedError(
-                f"online MXFP4 MoE backend '{self.mxfp4_backend}' cannot honour "
-                f"activation={self.activation_quant_key}; it computes "
-                f"activation={backend_key}."
-            )
 
     def maybe_roundup_sizes(
         self,
