@@ -697,6 +697,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             and impl.use_shardq
         )
         impl.use_shardq = self.use_shardq
+        # Whether attention PCP also shards the step's decode tokens by token.
+        self.use_decode_pcp = self.use_shardq and impl.supports_decode_pcp
         # Indexer cache bytes per token, for DCP ShardQ (0: no indexer).
         self.shardq_index_entry_bytes = 0
         if self.use_shardq:

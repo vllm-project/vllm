@@ -66,6 +66,10 @@ class ShardQMetadata:
     rank_offsets: torch.Tensor
     local_token_ids: torch.Tensor
     local_token_ids_cpu: np.ndarray
+    # Number of the step's leading decode tokens that `token_ids` shards by
+    # token instead of leaving head-sharded. The indexer still writes their
+    # top-k at their batch rows, so `attn_metadata.topk_gather` selects them.
+    decode_prefix: int = 0
     # forward_mqa metadata of this rank's tokens, which run with all heads.
     attn_metadata: "SparseMLACommonMetadata" = field(init=False)
     # Under DCP, the gathered context this rank's tokens attend instead of the
@@ -73,11 +77,13 @@ class ShardQMetadata:
     gathered_context: "DcpShardQContext | None" = None
 
 
-def get_shardq_settings(layers: list[object]) -> tuple[bool, bool]:
-    """Any layer can enable ShardQ, but all must agree on local Q projection."""
+def get_shardq_settings(layers: list[object]) -> tuple[bool, bool, bool]:
+    """Any layer can enable ShardQ, but all must agree on local Q projection
+    and on token-sharding the decodes."""
     use_shardq = any(getattr(layer, "use_shardq", False) for layer in layers)
     use_q_proj_pcp = all(getattr(layer, "use_q_proj_pcp", False) for layer in layers)
-    return use_shardq, use_q_proj_pcp
+    use_decode_pcp = all(getattr(layer, "use_decode_pcp", False) for layer in layers)
+    return use_shardq, use_q_proj_pcp, use_decode_pcp
 
 
 def can_use_q_proj_pcp(
@@ -108,13 +114,70 @@ def can_use_q_proj_pcp(
     return -(-input_tokens // tp_size) == -(-num_tokens // tp_size)
 
 
+def _contiguous_counts(num_tokens: int, world: int) -> np.ndarray:
+    """Per-rank token counts of a contiguous, balanced deal of `num_tokens`.
+
+    Decode tokens attend independent contexts, so dealing them out in order
+    balances the ranks without the zigzag that causal prefill work needs.
+    """
+    return np.diff(np.arange(world + 1) * num_tokens // world)
+
+
+# A pure-decode step's exchange metadata is replayed inside FULL CUDA graphs,
+# so its tensors must stay alive at fixed addresses instead of being copied up
+# per step. Its token ids are the identity, so the prefixes of one buffer serve
+# every shape; only the rank offsets depend on the token count.
+_decode_token_ids: dict[torch.device, torch.Tensor] = {}
+_decode_rank_offsets: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+
+def _decode_split_tensors(
+    offsets: np.ndarray, max_tokens: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """This decode shape's persistent token ids and rank offsets."""
+    num_tokens = int(offsets[-1])
+    assert num_tokens <= max_tokens
+    token_ids = _decode_token_ids.get(device)
+    if token_ids is None:
+        token_ids = _decode_token_ids[device] = torch.arange(
+            max_tokens, dtype=torch.int64, device=device
+        )
+    key = (device, num_tokens)
+    rank_offsets = _decode_rank_offsets.get(key)
+    if rank_offsets is None:
+        rank_offsets = _decode_rank_offsets[key] = torch.tensor(
+            offsets, dtype=torch.int64, device=device
+        )
+    return token_ids[:num_tokens], rank_offsets
+
+
+def _below_min_avg_context(
+    common_attn_metadata: CommonAttentionMetadata,
+    reqs: slice,
+    min_avg_context: int | None,
+) -> bool:
+    """Whether these requests' mean context (sequence length, weighted by their
+    query tokens) is too short for the split's exchanges to pay for themselves,
+    as on a batch of many small prefills."""
+    if min_avg_context is None:
+        return False
+    seq_lens = common_attn_metadata.seq_lens_cpu_upper_bound
+    assert seq_lens is not None
+    query_lens = common_attn_metadata.query_start_loc_cpu.diff()[reqs].numpy()
+    query_lens = query_lens.astype(np.int64)
+    context = int((query_lens * seq_lens[reqs].numpy().astype(np.int64)).sum())
+    return context <= min_avg_context * int(query_lens.sum())
+
+
 def build_shardq_split(
     common_attn_metadata: CommonAttentionMetadata,
     vllm_config: "VllmConfig",
     q_proj_pcp: bool = False,
+    decode_pcp: bool = False,
 ) -> ShardQMetadata | None:
     """This step's split over the attention PCP ranks of the tokens after the
-    decodes (requests of at most `max_decode_query_len` tokens). None when
+    decodes (requests of at most `max_decode_query_len` tokens), and with
+    `decode_pcp` of the decode tokens too. None when
     too few tokens follow the decodes, none of their requests is longer than
     the top-k, their mean context is too short, a rank would own no tokens, or
     the decode boundary does not match the sparse-MLA metadata's.
@@ -136,8 +199,38 @@ def build_shardq_split(
             num_decode_tokens,
         ):
             return None
-    min_tokens = vllm_config.attention_config.sparse_mla_shard_q_min_tokens
-    if num_prefills == 0 or num_prefill_tokens < min_tokens:
+    attention_config = vllm_config.attention_config
+    group = get_pcp_group(ParallelGroup.ATTENTION)
+    world, rank = group.world_size, group.rank_in_group
+    device = common_attn_metadata.query_start_loc.device
+    # Below its threshold a decode step's exchanges cost more than the heads
+    # they save, and a rank without tokens has no kernel to run.
+    decode_pcp = decode_pcp and num_decode_tokens >= max(
+        attention_config.sparse_mla_shard_q_decode_min_tokens, world
+    )
+    min_avg_context = attention_config.sparse_mla_shard_q_min_avg_context
+    if num_prefills == 0:
+        if not decode_pcp or _below_min_avg_context(
+            common_attn_metadata, slice(0, num_decodes), min_avg_context
+        ):
+            return None
+        counts = _contiguous_counts(num_decode_tokens, world)
+        offsets = np.r_[0, np.cumsum(counts)]
+        token_ids, rank_offsets = _decode_split_tensors(
+            offsets, vllm_config.scheduler_config.max_num_batched_tokens, device
+        )
+        local = slice(offsets[rank], offsets[rank + 1])
+        return ShardQMetadata(
+            q_proj_pcp=False,
+            num_decode_tokens=0,
+            num_tokens_per_rank=counts.tolist(),
+            token_ids=token_ids,
+            rank_offsets=rank_offsets,
+            local_token_ids=token_ids[local],
+            local_token_ids_cpu=np.arange(local.start, local.stop),
+            decode_prefix=num_decode_tokens,
+        )
+    if num_prefill_tokens < attention_config.sparse_mla_shard_q_min_tokens:
         return None
     num_reqs = common_attn_metadata.num_reqs
     seq_lens = common_attn_metadata.seq_lens_cpu_upper_bound
@@ -149,21 +242,17 @@ def build_shardq_split(
     prefill_lens = query_lens[num_decodes:num_reqs].numpy()
     if prefill_lens.sum() != num_prefill_tokens:
         return None
-    min_avg_context = vllm_config.attention_config.sparse_mla_shard_q_min_avg_context
-    if min_avg_context is not None:
-        # avoid running shardq on a batch of many small prefills
-        prefill_seq_lens = seq_lens[num_decodes:num_reqs].numpy().astype(np.int64)
-        context = int((prefill_lens.astype(np.int64) * prefill_seq_lens).sum())
-        if context <= min_avg_context * num_prefill_tokens:
-            return None
-    group = get_pcp_group(ParallelGroup.ATTENTION)
-    world, rank = group.world_size, group.rank_in_group
+    if _below_min_avg_context(
+        common_attn_metadata, slice(num_decodes, num_reqs), min_avg_context
+    ):
+        return None
     q_proj_pcp = can_use_q_proj_pcp(
         q_proj_pcp,
         common_attn_metadata,
         vllm_config.compilation_config,
         world,
     )
+    decode_prefix = 0
     if q_proj_pcp:
         # Match sp_shard's contiguous, equally padded input shards. Include
         # decode rows so the local projections never need remote hidden states.
@@ -179,6 +268,17 @@ def build_shardq_split(
             segment_token_ids(segments, starts)
             for segments in zigzag_partition(prefill_lens, world)
         ]
+        if decode_pcp:
+            # The decode rows join this rank's shard at their batch positions,
+            # ahead of the prefill ids that shift past them.
+            bounds = np.r_[0, np.cumsum(_contiguous_counts(num_decode_tokens, world))]
+            rank_token_ids = [
+                np.concatenate(
+                    (np.arange(bounds[r], bounds[r + 1]), ids + num_decode_tokens)
+                )
+                for r, ids in enumerate(rank_token_ids)
+            ]
+            decode_prefix, num_decode_tokens = num_decode_tokens, 0
     num_tokens_per_rank = [len(ids) for ids in rank_token_ids]
     # A rank without tokens would run FlashMLA's kernel on an empty batch,
     # which it rejects. That takes every request here being shorter than
@@ -188,7 +288,6 @@ def build_shardq_split(
         return None
     rank_offsets = np.r_[0, np.cumsum(num_tokens_per_rank)]
     local = slice(rank_offsets[rank], rank_offsets[rank + 1])
-    device = common_attn_metadata.query_start_loc.device
     token_ids = async_tensor_h2d(np.concatenate(rank_token_ids), device=device)
     return ShardQMetadata(
         q_proj_pcp=q_proj_pcp,
@@ -198,6 +297,7 @@ def build_shardq_split(
         rank_offsets=async_tensor_h2d(rank_offsets, device=device),
         local_token_ids=token_ids[local],
         local_token_ids_cpu=rank_token_ids[rank],
+        decode_prefix=decode_prefix,
     )
 
 

@@ -1051,6 +1051,9 @@ class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
     supports_pcp: bool = True
     # Whether forward_mqa runs ShardQ metadata and is validated.
     supports_shardq: ClassVar[bool] = False
+    # Whether forward_mqa is validated to run a token-sharded pure-decode
+    # step, which lets attention PCP shard decode tokens by token too.
+    supports_decode_pcp: ClassVar[bool] = False
     use_shardq: bool = False
 
     def get_fp8_ds_mla_row_bytes(self) -> int:

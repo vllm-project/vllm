@@ -1066,7 +1066,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # (vllm.v1.attention.ops.dcp_shardq).
         context = self.vllm_config.compilation_config.static_forward_context
         layers = [context.get(name) for name in self.layer_names]
-        use_shardq, self.use_q_proj_pcp = get_shardq_settings(layers)
+        use_shardq, self.use_q_proj_pcp, _ = get_shardq_settings(layers)
         self.use_shardq = self.dcp_world_size == 1 and use_shardq
         # KV compression (DeepseekV4). Default to 1 for no compression.
         self.compress_ratio = 1
