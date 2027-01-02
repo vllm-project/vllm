@@ -206,7 +206,11 @@ def unsupported(vllm_config) -> list[str]:
             "adaptive verification",
         ),
         (
-            spec is not None and spec.uses_dynamic_speculative_decoding(),
+            spec is not None
+            and (
+                spec.uses_dynamic_speculative_decoding()
+                or spec.enable_realized_tau_fallback
+            ),
             "dynamic speculative decoding",
         ),
         # K1 keeps a BF16 conv state and an FP32 recurrent state in place; it

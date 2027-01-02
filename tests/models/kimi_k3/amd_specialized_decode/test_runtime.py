@@ -63,6 +63,7 @@ def _vllm_config(**over) -> SimpleNamespace:
     spec = SimpleNamespace(
         num_speculative_tokens=7,
         enable_adaptive_verification=False,
+        enable_realized_tau_fallback=False,
         dynamic=False,
     )
     spec.uses_dynamic_speculative_decoding = lambda: spec.dynamic
