@@ -65,6 +65,7 @@ def _layerwise_copy_worker(
     writes=None,
     spec=None,
     manager_config=None,
+    groups=None,
     array_api=False,
     before_copy=None,
     block_outer=False,
@@ -84,7 +85,8 @@ def _layerwise_copy_worker(
         dtype=torch.float16,
     )
     cache, kv_caches = _allocate_kv_caches(
-        [make_kv_cache_group(list(names), spec, manager_config=manager_config)],
+        groups
+        or [make_kv_cache_group(list(names), spec, manager_config=manager_config)],
         64,
         KVCacheLayout[config.cache_config.kv_cache_layout],
     )
@@ -304,6 +306,63 @@ async def test_layerwise_batch_copies_each_request_and_layer(
             assert torch.equal(destination[7:9], source[3:5])
             assert not torch.any(destination[:5])
             assert not torch.any(destination[9:])
+
+
+@pytest.mark.asyncio
+async def test_layerwise_shared_kv_source_defers_window_and_ring():
+    name = "model.layers.2.self_attn"
+    index = f"{name}.indexer.k_cache"
+    window = f"{name}.swa_cache"
+    ring = f"{name}.compressor"
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float16
+    )
+    groups = [
+        make_kv_cache_group([name, index], spec),
+        make_kv_cache_group(
+            [window],
+            spec,
+            manager_config=SlidingWindowManager.config(sliding_window=16),
+        ),
+        make_kv_cache_group(
+            [ring], spec, manager_config=CircularBufferManager.config()
+        ),
+    ]
+    with (
+        _layerwise_copy_worker(groups=groups) as worker,
+        _layerwise_copy_worker(groups=groups, kv_role="kv_consumer") as decoder,
+    ):
+        targets = decoder.device_kv_caches
+        for i, layer in enumerate((name, index, window, ring), start=1):
+            block = 1 + worker.get_group_from_layer_name(layer)
+            worker.device_kv_caches[layer][block].fill_(i)
+        size = worker.logical_block_size
+        pull = PullReqMeta(
+            d_req_id="a",
+            transfer_id="a",
+            local_block_ids=[[4], [5], [6]],
+            num_external_tokens=size,
+            remote_engine_id=worker.engine_id,
+            remote_bootstrap_addr="http://bootstrap:8998",
+        )
+        remote = decoder._build_pull_metadata({"a": pull}, include_layout=True)
+        await worker.send_kv_to_decode(b"decode", AsyncMock(), remote)
+        metadata = MooncakeConnectorMetadata()
+        metadata.requests = (
+            mooncake_connector.PushReqMeta("a", "a", ((1,), (2,), (3,)), size, size),
+        )
+        worker.start_load_kv(metadata)
+        worker.save_kv_layer(name, full_attention_only=True)
+        worker._finish_pending_send(wait=True)
+        assert torch.all(targets[name][4] == 1)
+        assert torch.all(targets[index][4] == 2)
+        assert not torch.any(targets[window][5])
+        assert not torch.any(targets[ring][6])
+
+        worker.wait_for_save()
+        worker._process_pending_transfers(wait=True)
+        assert torch.all(targets[window][5] == 3)
+        assert torch.all(targets[ring][6] == 4)
 
 
 @pytest.mark.asyncio
@@ -860,6 +919,40 @@ async def test_layerwise_ack_without_another_model_thread_poll(complete_before_s
             assert torch.all(destination[3] == 11)
         finally:
             release.set()
+
+
+@pytest.mark.asyncio
+async def test_layerwise_repeated_drain_after_partial_send_failure():
+    names = ("model.layers.0.self_attn", "model.layers.1.self_attn")
+    release = Event()
+
+    def before_copy(sources):
+        assert release.wait(10)
+        if int(sources[0]) == failed_address:
+            raise RuntimeError("transport fault")
+
+    with _layerwise_copy_worker(names=names, before_copy=before_copy) as worker:
+        sources = [worker.device_kv_caches[name] for name in names]
+        failed_address = sources[1][1].data_ptr()
+        destinations = [torch.zeros_like(source) for source in sources]
+        for src in sources:
+            src[1].fill_(7)
+        remote = _copy_destination_metadata(worker, destinations, {"a": (3,)})
+        await worker.send_kv_to_decode(b"decode", AsyncMock(), remote)
+        size = worker.logical_block_size
+        meta = MooncakeConnectorMetadata()
+        meta.requests = (mooncake_connector.PushReqMeta("a", "a", ((1,),), size, size),)
+        worker.start_load_kv(meta)
+        try:
+            for name in names:
+                worker.save_kv_layer(name)
+        finally:
+            release.set()
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="DMA drain is unconfirmed"):
+                worker._process_pending_transfers(wait=True)
+        assert torch.all(destinations[0][3] == 7)
+        assert not torch.any(destinations[1])
 
 
 @pytest.mark.asyncio

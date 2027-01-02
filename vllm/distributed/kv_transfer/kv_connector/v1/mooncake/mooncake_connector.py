@@ -345,6 +345,10 @@ class RequestState:
     cancel_ack: threading.Event = field(default_factory=threading.Event)
     deadline: float = float("inf")
     destinations: dict[WorkerKey, Destination] = field(default_factory=dict)
+    # One outstanding range per destination/cache, owned by the model thread.
+    in_flight: dict[WorkerKey, dict[str, tuple[int, Future["SendResult"]]]] = field(
+        default_factory=dict
+    )
 
     @property
     def is_final_chunk(self) -> bool:
@@ -795,7 +799,9 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         **kwargs: Any,
     ) -> None:
         assert self.connector_worker is not None
-        self.connector_worker.save_kv_layer(layer_name)
+        self.connector_worker.save_kv_layer(
+            layer_name, full_attention_only=kwargs.get("full_attention_only", False)
+        )
 
     def can_preempt(self, request_id: str) -> bool:
         return (
@@ -3439,6 +3445,7 @@ class MooncakeConnectorWorker:
         self._ready_event: torch.Event | None = None
         self.retired_transfer_expiry_times: dict[str, float] = {}
         self._layer_index_by_name: dict[str, int] = {}
+        self._full_attention_only_layers: set[int] = set()
         self._cache_specs: dict[str, str] = {}
         self._lease_renewals: SimpleQueue[tuple[TransferId, float]] = SimpleQueue()
 
@@ -3463,13 +3470,10 @@ class MooncakeConnectorWorker:
         # Sends may outlive the forward that submitted them. Only completed
         # transfers may publish progress or allow source blocks to be released.
         self._finish_pending_send()
-        pending_ids = {
-            task.transfer_id for tasks, _ in self._pending_sends for task in tasks
-        }
         now = time.monotonic()
         finished: set[str] = aborted_finished
         for transfer_id, state in list(self.requests_to_send.items()):
-            if transfer_id in pending_ids:
+            if state.in_flight:
                 continue
             if now >= state.deadline and state.error is None:
                 state.error = "P transfer expired"
@@ -3523,6 +3527,7 @@ class MooncakeConnectorWorker:
         # Normal prefill can advance while those source blocks remain retained.
         self._finish_pending_send()
         self._saved_layer_indices.clear()
+        self._full_attention_only_layers.clear()
         self.cached_block_slices.clear()
         self.process_decode_ready_requests()
         ids = tuple(request.transfer_id for request in metadata.requests)
@@ -3786,7 +3791,7 @@ class MooncakeConnectorWorker:
         self, *, wait: bool = False, aborted_transfer_ids: set[str] | None = None
     ) -> None:
         pending = []
-        for tasks, future in self._pending_sends:
+        for i, (tasks, future) in enumerate(self._pending_sends):
             aborted = aborted_transfer_ids is not None and any(
                 task.transfer_id in aborted_transfer_ids for task in tasks
             )
@@ -3798,56 +3803,67 @@ class MooncakeConnectorWorker:
             except Exception as exc:
                 # A failed API call is not proof that every issued DMA has
                 # stopped. Do not ACK or release pages on that assumption.
+                # A later drain must not retire completed ranges twice.
+                self._pending_sends = pending + self._pending_sends[i:]
                 raise RuntimeError(
                     "Layerwise send failed; DMA drain is unconfirmed"
                 ) from exc
             else:
                 for transfer_id, worker_key, layer_name, end in result.progress:
-                    self.requests_to_send[transfer_id].sent_tokens[
-                        worker_key, layer_name
-                    ] = end
+                    state = self.requests_to_send[transfer_id]
+                    state.sent_tokens[worker_key, layer_name] = end
+                    pending_layers = state.in_flight[worker_key]
+                    del pending_layers[layer_name]
+                    if not pending_layers:
+                        del state.in_flight[worker_key]
         self._pending_sends = pending
 
     def _build_layer_transfer_task(
-        self, state, destination, kv_cache_name, cached_block_slices
+        self, state, worker_key, destination, kv_cache_name, cached_block_slices
     ):
-        meta = destination.meta
-        local_group_index = self.get_group_from_layer_name(kv_cache_name)
-        remote_group_index = destination.layout.layers[kv_cache_name].remote_group
-        _, remote_block_ids = meta.req_blocks[destination.remote_req_id]
-        remote_group_block_ids = remote_block_ids[remote_group_index]
-        if not remote_group_block_ids:
-            return None
-        num_external_tokens = meta.req_num_external_tokens[destination.remote_req_id]
-        # P's prompt already reflects any Mamba/bounded-replay truncation.
-        token_start = state.num_prompt_tokens - num_external_tokens
-        spec = self._layer_specs[kv_cache_name]
-        group = self.kv_cache_config.transfer_groups[local_group_index]
-        block_size = spec.block_size
         layer_index = self._layer_index_by_name[kv_cache_name]
         available_tokens = state.available_tokens[layer_index]
+        sent_tokens = state.sent_tokens.get((worker_key, kv_cache_name))
+        if sent_tokens is not None and sent_tokens >= available_tokens:
+            return None
+        local_group_index = self.get_group_from_layer_name(kv_cache_name)
+        remote_group_index = destination.layout.layers[kv_cache_name].remote_group
         final_layer_ready = state.sealed or (
             state.is_final_chunk and available_tokens == state.scheduled_end_tokens
         )
-        sent_tokens = state.sent_tokens.get((meta.worker_key, kv_cache_name))
-        is_state = issubclass(group.manager_cls, (MambaManager, CircularBufferManager))
-        is_window = issubclass(group.manager_cls, SlidingWindowManager)
-        # State and window caches are sent once, when this layer's final KV is ready.
-        if (is_state or is_window) and (
-            not final_layer_ready or sent_tokens is not None
+        group = self.kv_cache_config.transfer_groups[local_group_index]
+        # A shared KV source can publish global and index K before the window
+        # and compressor state. Keep other groups behind the final fence.
+        if (
+            layer_index in self._full_attention_only_layers
+            and not state.sealed
+            and not issubclass(group.manager_cls, FullAttentionManager)
         ):
             return None
         slice_key = (
             state.transfer_id,
-            meta.worker_key,
+            worker_key,
             local_group_index,
             remote_group_index,
-            "state" if is_state else "window" if is_window else "attention",
             available_tokens,
             sent_tokens,
             final_layer_ready,
         )
         if slice_key not in cached_block_slices:
+            meta = destination.meta
+            _, remote_block_ids = meta.req_blocks[destination.remote_req_id]
+            remote_group_block_ids = remote_block_ids[remote_group_index]
+            if not remote_group_block_ids:
+                return None
+            is_state = issubclass(
+                group.manager_cls, (MambaManager, CircularBufferManager)
+            )
+            is_window = issubclass(group.manager_cls, SlidingWindowManager)
+            if (is_state or is_window) and (
+                not final_layer_ready or sent_tokens is not None
+            ):
+                return None
+            block_size = self._layer_specs[kv_cache_name].block_size
             block_mapping: _BlockSlice | None
             if is_state:
                 block_mapping = _build_state_block_slice(
@@ -3870,6 +3886,11 @@ class MooncakeConnectorWorker:
                     null_block=NULL_BLOCK_ID,
                 )
             else:
+                num_external_tokens = meta.req_num_external_tokens[
+                    destination.remote_req_id
+                ]
+                # P's prompt already reflects any Mamba/bounded-replay truncation.
+                token_start = state.num_prompt_tokens - num_external_tokens
                 block_mapping = _build_pending_block_slice(
                     state.block_ids[local_group_index],
                     remote_group_block_ids,
@@ -3890,11 +3911,6 @@ class MooncakeConnectorWorker:
         """Model thread: snapshot block ranges and retain their destination layouts."""
         # Serialize ranges only within one request/destination/cache region.
         # sent_tokens advances on completion, never on submission.
-        in_flight = {
-            (task.transfer_id, task.destination.meta.worker_key, task.kv_cache_name)
-            for tasks, _ in self._pending_sends
-            for task in tasks
-        }
         session_tasks: dict[str, list[SendTask]] = {}
         now = time.monotonic()
         for state in self.requests_to_send.values():
@@ -3912,14 +3928,15 @@ class MooncakeConnectorWorker:
                     continue
                 remote_kv_cache_names = destination.layout.remote_kv_cache_names
                 session = f"{meta.remote_hostname}:{meta.remote_port}"
+                in_flight = state.in_flight.get(worker_key, {})
                 try:
                     for layer_index in state.available_tokens:
                         for kv_cache_name in remote_kv_cache_names.get(layer_index, ()):
-                            key = (state.transfer_id, worker_key, kv_cache_name)
-                            if key in in_flight:
+                            if kv_cache_name in in_flight:
                                 continue
                             layer_transfer_task = self._build_layer_transfer_task(
                                 state,
+                                worker_key,
                                 destination,
                                 kv_cache_name,
                                 self.cached_block_slices,
@@ -3945,6 +3962,12 @@ class MooncakeConnectorWorker:
                     self._send_batch, session, task_snapshot, self._ready_event
                 )
                 self._pending_sends.append((task_snapshot, future))
+                for task in task_snapshot:
+                    state = self.requests_to_send[task.transfer_id]
+                    pending = state.in_flight.setdefault(
+                        task.destination.meta.worker_key, {}
+                    )
+                    pending[task.kv_cache_name] = (task.blocks.end_tokens, future)
 
     def _process_pending_transfers(self, wait: bool = False) -> None:
         self.process_decode_ready_requests()
@@ -3979,38 +4002,24 @@ class MooncakeConnectorWorker:
             if worker_key in state.ack_scheduled_workers and state.error is None:
                 continue
             required_layers = destination.required_layers
-            sends: list[Future[SendResult]] = []
+            sends: tuple[Future[SendResult], ...] = ()
             if state.error is None and required_layers:
                 if not state.sealed:
                     continue
-                submitted = {
-                    name: state.sent_tokens.get((worker_key, name), -1)
-                    for name in required_layers
-                }
-                for tasks, future in self._pending_sends:
-                    relevant = False
-                    for task in tasks:
-                        if (
-                            task.transfer_id == state.transfer_id
-                            and task.destination.meta.worker_key == worker_key
-                        ):
-                            submitted[task.kv_cache_name] = max(
-                                submitted.get(task.kv_cache_name, -1),
-                                task.blocks.end_tokens,
-                            )
-                            relevant = True
-                    if relevant:
-                        sends.append(future)
+                pending = state.in_flight.get(worker_key, {})
                 if any(
-                    submitted[name] < state.num_prompt_tokens
+                    (name not in pending or pending[name][0] < state.num_prompt_tokens)
+                    and state.sent_tokens.get((worker_key, name), -1)
+                    < state.num_prompt_tokens
                     for name in required_layers
                 ):
                     continue
+                sends = tuple(dict.fromkeys(future for _, future in pending.values()))
             self._layerwise_request_handler.schedule_completion_ack(
                 state.transfer_id,
                 worker_key,
                 state.error,
-                tuple(sends),
+                sends,
                 state.cancel_ack if state.error is None else None,
             )
             state.ack_scheduled_workers.add(worker_key)
@@ -4038,7 +4047,9 @@ class MooncakeConnectorWorker:
         event.record(stream)
         return event
 
-    def save_kv_layer(self, layer_name: str) -> None:
+    def save_kv_layer(
+        self, layer_name: str, *, full_attention_only: bool = False
+    ) -> None:
         if not self._layerwise:
             return
         if not self.is_kv_producer or not self.prefilling_transfer_ids:
@@ -4046,8 +4057,10 @@ class MooncakeConnectorWorker:
         layer_index = self._layer_index_by_name.get(layer_name)
         if layer_index is None:
             return
-        # The attention save hook must follow all KV writes for this transformer
-        # layer across groups, including an independent indexer.
+        if full_attention_only:
+            self._full_attention_only_layers.add(layer_index)
+        # The hook must follow all published writes at this transformer index,
+        # including an independent indexer.
         for transfer_id in self.prefilling_transfer_ids:
             state = self.requests_to_send[transfer_id]
             state.available_tokens[layer_index] = state.scheduled_end_tokens

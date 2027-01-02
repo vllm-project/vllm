@@ -42,3 +42,11 @@ def test_plan_block_descriptors_merges_and_normalizes_batches():
         6000 + 9 * 128,
     ]
     assert sizes.tolist() == [3 * 64, 32, 32, 32, 32]
+
+
+def test_plan_block_descriptors_keeps_strided_layers_in_copy_order():
+    copies = [BlockCopy(1000 + i, 2000 + i, 4 + i, 64, 96) for i in range(4)]
+    src, dst, sizes = plan_block_descriptors([(1, [1, 3], [7, 2], copies)])
+    assert src.tolist() == [c.src + b * 64 for c in copies for b in (1, 3)]
+    assert dst.tolist() == [c.dst + b * 96 for c in copies for b in (7, 2)]
+    assert sizes.tolist() == [c.size for c in copies for _ in range(2)]

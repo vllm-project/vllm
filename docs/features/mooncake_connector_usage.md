@@ -84,6 +84,11 @@ In both modes, D starts decoding after all required KV transfers finish, and P k
 
 At the start of each step, P can send complete cached-prefix blocks, including blocks from earlier prefill chunks, once D provides its destination buffers. This behavior is enabled by default for layers whose cache regions all use `FullAttentionManager` with one token per state, including ordinary MLA and indexer caches. Incomplete blocks wait for layer computation. Windowed and recurrent/ring states wait until their final state is ready.
 
+On NVIDIA DeepSeek-V4.1, the layerwise producer publishes shared global KV and
+indexer keys together at each KV source layer. Layers that reuse those caches
+do not trigger another send. Sliding-window and compressor state wait for the
+final prefill forward to finish. With microbatching, all groups use this fallback.
+
 ### Prefill context parallelism (PCP)
 
 Both `request` (the default) and `layerwise` transfer support
