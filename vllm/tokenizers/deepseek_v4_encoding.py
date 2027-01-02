@@ -234,6 +234,8 @@ def render_message(
     drop_thinking: bool = True,
     reasoning_effort: Optional[str] = None,
     last_user_idx: Optional[int] = None,
+    add_generation_prompt: bool = True,
+    continue_final_message: bool = False,
 ) -> str:
     """
     Render a single message at the given index into its encoded string form.
@@ -249,6 +251,11 @@ def render_message(
         reasoning_effort: Reasoning effort level, one of "low", "high", "max".
             None is treated as "low".
         last_user_idx: Cached index of the last user/developer message.
+        add_generation_prompt: Whether to append the trailing assistant
+            generation header on the final message.
+        continue_final_message: Whether to leave the final assistant message
+            open without EOS (and without closing </think> for reasoning-only
+            continuations).
 
     Returns:
         Encoded string for this message.
@@ -272,7 +279,8 @@ def render_message(
     response_format = msg.get("response_format")
     tool_calls = msg.get("tool_calls")
     reasoning = msg.get("reasoning")
-    wo_eos = msg.get("wo_eos", False)
+    is_last = index == len(messages) - 1
+    wo_eos = msg.get("wo_eos", False) or (is_last and continue_final_message)
 
     if tools:
         tools = tools_from_openai_format(tools)
@@ -373,6 +381,14 @@ def render_message(
         if thinking_mode == "thinking" and not prev_has_task:
             if not drop_thinking or index > last_user_idx:
                 thinking_part = thinking_template.format(reasoning=reasoning) + thinking_end_token
+                if (
+                    is_last
+                    and continue_final_message
+                    and reasoning
+                    and not summary_content
+                    and not tc_content
+                ):
+                    thinking_part = reasoning
             else:
                 thinking_part = ""
 
@@ -390,6 +406,10 @@ def render_message(
             )
     else:
         raise ValueError(f"Invalid role: {role}")
+
+    # Historical assistant separators are needed even without a generation prompt.
+    if is_last and not add_generation_prompt:
+        return prompt
 
     # Append transition tokens based on what follows
     if index + 1 < len(messages) and messages[index + 1].get("role") not in ["assistant", "latest_reminder"]:
@@ -415,12 +435,17 @@ def render_message(
 
     # A trailing system message opens generation, while a system message
     # followed by assistant opens that assistant history turn.
-    elif role in ["user", "developer"] or (
-        role == "system"
-        and (
-            index == len(messages) - 1
-            or messages[index + 1].get("role") == "assistant"
+    elif (
+        role in ["user", "developer"]
+        or (
+            role == "system"
+            and (
+                is_last
+                or messages[index + 1].get("role") == "assistant"
+            )
         )
+        # A final assistant message left open by wo_eos is not followed by a turn.
+        or (is_last and role == "assistant" and not wo_eos)
     ):
         # Normal generation: append Assistant + thinking token
         prompt += ASSISTANT_SP_TOKEN
@@ -552,6 +577,8 @@ def encode_messages(
     drop_thinking: bool = True,
     add_default_bos_token: bool = True,
     reasoning_effort: Optional[str] = None,
+    add_generation_prompt: bool = True,
+    continue_final_message: bool = False,
 ) -> str:
     """
     Encode a list of messages into the DeepSeek-V4 prompt format.
@@ -571,10 +598,21 @@ def encode_messages(
         add_default_bos_token: Whether to prepend BOS token at conversation start.
         reasoning_effort: Reasoning effort level, one of "low", "high", "max".
             Only takes effect in thinking mode. None is treated as "low".
+        add_generation_prompt: Whether to append the trailing assistant
+            generation header on the final message.
+        continue_final_message: Whether to continue the final assistant message
+            without EOS (implies add_generation_prompt=False).
 
     Returns:
         The encoded prompt string.
     """
+    if continue_final_message:
+        if not messages or messages[-1].get("role") != "assistant":
+            raise ValueError(
+                "continue_final_message requires a final assistant message"
+            )
+        add_generation_prompt = False
+
     context = context if context else []
 
     # Preprocess: merge tool messages and sort tool results
@@ -613,6 +651,8 @@ def encode_messages(
             drop_thinking=effective_drop_thinking,
             reasoning_effort=reasoning_effort,
             last_user_idx=last_user_idx,
+            add_generation_prompt=add_generation_prompt,
+            continue_final_message=continue_final_message,
         )
 
     return prompt
