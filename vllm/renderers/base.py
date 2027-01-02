@@ -422,7 +422,7 @@ class BaseRenderer(ABC, Generic[_T]):
         """Parse chat messages with this renderer's multi-modal processor.
 
         Renderers should call this instead of `parse_chat_messages`, which
-        builds a new processor when it is not given one.
+        rejects media when it is not given a processor.
         """
         from .chat_utils import parse_chat_messages
 

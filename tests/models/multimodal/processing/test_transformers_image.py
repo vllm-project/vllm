@@ -354,9 +354,11 @@ def test_nested_image_fields_split_per_image():
 def test_placeholder_str(model_id, modality, placeholder):
     """With string content, the chat frontend writes this placeholder into the
     prompt text, so the prompt replacement must find it there."""
-    tracker = MultiModalItemTracker(
-        ModelConfig(model=model_id, model_impl="transformers", enable_mm_embeds=True)
+    model_config = ModelConfig(
+        model=model_id, model_impl="transformers", enable_mm_embeds=True
     )
+    mm_processor = MULTIMODAL_REGISTRY.create_processor(model_config)
+    tracker = MultiModalItemTracker(model_config, mm_processor=mm_processor)
     assert tracker.add(modality, (None, None)) == placeholder
 
 

@@ -990,6 +990,7 @@ def _call_score_data_to_prompts(
         role,
         processor.model_config,
         media_io_kwargs=merged_media_io_kwargs,
+        mm_processor=processor.renderer.mm_processor,
     )
 
 

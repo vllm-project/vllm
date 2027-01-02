@@ -75,8 +75,7 @@ async def test_resolve_items_runs_modalities_concurrently_and_preserves_order():
         finally:
             active_fetches -= 1
 
-    tracker = AsyncMultiModalItemTracker(MagicMock(is_multimodal_model=True))
-    tracker.__dict__["mm_processor"] = MagicMock()
+    tracker = AsyncMultiModalItemTracker(MagicMock())
     tracker._items_by_modality["video"] = [
         lambda: _fetch("video-0", 0.02),
         lambda: _fetch("video-1", 0.01),
@@ -155,14 +154,12 @@ async def test_resolve_items_breaks_parser_reference_cycle():
 
     async def _run() -> tuple[weakref.ref, weakref.ref]:
         model_config = MagicMock(
-            is_multimodal_model=True,
             allowed_local_media_path=None,
             allowed_media_domains=None,
             multimodal_config=None,
         )
         model_config.hf_config.use_unified_vision_chunk = False
-        tracker = AsyncMultiModalItemTracker(model_config)
-        tracker.__dict__["mm_processor"] = MagicMock()
+        tracker = AsyncMultiModalItemTracker(model_config, mm_processor=MagicMock())
         tracker.__dict__["model_cls"] = MagicMock()
         parser = tracker.create_parser()
         parser.parse_video(None, uuid="video-0")

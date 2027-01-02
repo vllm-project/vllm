@@ -1,66 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Mapping
-from typing import Literal
-
-from vllm.inputs import MultiModalDataDict, MultiModalUUIDDict
-
-ModalityType = Literal["image", "video", "audio"]
-MultiModalDataCounts = Mapping[ModalityType, int]
+from vllm.inputs import MultiModalDataDict
 
 
-def assert_mm_uuids(
-    mm_uuids: MultiModalUUIDDict | None,
-    media_count: int,
-    expected_uuids: list[str | None],
-    modality: str = "image",
-) -> None:
-    if len(expected_uuids) > 0:
-        assert mm_uuids is not None
-        assert modality in mm_uuids
-
-        image_uuids = mm_uuids.get(modality)
-        assert image_uuids is not None
-
-        assert isinstance(image_uuids, list) and len(image_uuids) == media_count
-
-        assert image_uuids == expected_uuids
-    else:
-        assert mm_uuids is None
+def media_part(part_type: str, value: object, uuid: str | None = None) -> dict:
+    """Build a content part, e.g. `media_part("image_url", {"url": url}, "id")`."""
+    part = {"type": part_type, part_type: value}
+    return part if uuid is None else {**part, "uuid": uuid}
 
 
 def assert_mm_data_inputs(
-    mm_data: MultiModalDataDict | None,
-    data_count: MultiModalDataCounts,
-    skipped_media_indices: dict[str, list] | None = None,  # modality -> list[int]
+    mm_data: MultiModalDataDict, data_count: dict[str, int]
 ) -> None:
-    assert mm_data is not None
-    assert set(data_count.keys()) == (set(mm_data.keys()))
-
-    for modality, n in data_count.items():
-        modality_data = mm_data.get(modality)
-        assert modality_data is not None
-        assert isinstance(modality_data, list) and len(modality_data) == n
-
-        if skipped_media_indices is not None:
-            skipped_media_indices_for_modality = skipped_media_indices.get(modality)
-            assert skipped_media_indices_for_modality is not None
-            for i in skipped_media_indices_for_modality:
-                assert modality_data[i] is None
-
-
-def assert_mm_data_is_image_input(
-    mm_data: MultiModalDataDict | None,
-    image_count: int,
-    skipped_image_indices: list | None = None,
-) -> None:
-    assert mm_data is not None
-    assert set(mm_data.keys()) == {"image"}
-
-    image_data = mm_data.get("image")
-    assert image_data is not None
-
-    assert isinstance(image_data, list) and len(image_data) == image_count
-    if skipped_image_indices is not None:
-        for i in skipped_image_indices:
-            assert image_data[i] is None
+    """Check that `mm_data` has this many items per modality and none is `None`."""
+    assert {modality: len(items) for modality, items in mm_data.items()} == data_count
+    for items in mm_data.values():
+        assert isinstance(items, list)
+        assert all(item is not None for item in items)

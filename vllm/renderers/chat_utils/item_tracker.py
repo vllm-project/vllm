@@ -12,7 +12,6 @@ from itertools import accumulate
 from typing import (
     TYPE_CHECKING,
     Any,
-    Final,
     Generic,
     TypeAlias,
     TypeVar,
@@ -24,7 +23,6 @@ from vllm.exceptions import VLLMValidationError
 from vllm.inputs import MultiModalDataDict, MultiModalUUIDDict
 from vllm.logger import init_logger
 from vllm.model_executor.models import SupportsMultiModal
-from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalBatchedField,
     MultiModalFlatField,
@@ -83,12 +81,6 @@ else:
     torch = LazyLoader("torch", globals(), "torch")
 
 logger = init_logger(__name__)
-
-
-_REQUIRE_MM_PROCESSOR_ERROR: Final[str] = (
-    "Resolving modality {modality!r} requires a multimodal processor "
-    "but none is available."
-)
 
 
 # Backward compatibility for single item input
@@ -257,7 +249,7 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
 
         self._model_config = model_config
         self._media_io_kwargs = media_io_kwargs
-        self._mm_processor = mm_processor
+        self.mm_processor = mm_processor
 
         self._items_by_modality = defaultdict[str, list[_T]](list)
         # Track original modality for each vision_chunk item (image or video)
@@ -293,8 +285,7 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
     def video_io_defaults(self) -> dict[str, Any]:
         """The HF video processor's frame caps, applied unless `media_io_kwargs`
         overrides them. Read only when a request carries a video."""
-        if not self._model_config.is_multimodal_model:
-            return {}
+        assert self.mm_processor is not None
         return self.mm_processor.info.get_video_frame_limits()
 
     @property
@@ -304,17 +295,6 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
     @property
     def allowed_media_domains(self):
         return self._model_config.allowed_media_domains
-
-    @property
-    def mm_registry(self):
-        return MULTIMODAL_REGISTRY
-
-    @cached_property
-    def mm_processor(self) -> BaseMultiModalProcessor:
-        # Renderers pass their own processor so that none is built for each request
-        if self._mm_processor is not None:
-            return self._mm_processor
-        return self.mm_registry.create_processor(self.model_config)
 
     @property
     def video_processor_name(self) -> str | None:
@@ -350,6 +330,7 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
 
         placeholder = self.model_cls.get_placeholder_str(modality, num_items)
         if placeholder is None:
+            assert self.mm_processor is not None
             placeholder = self.mm_processor.info.get_placeholder_str(
                 modality, num_items
             )
@@ -359,6 +340,13 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
         """Validate that one more item of the modality can be tracked."""
         if modality == "prompt_embeds":
             return None
+        if self.mm_processor is None:
+            raise VLLMValidationError(
+                f"`{modality}` inputs need a multi-modal processor, but there is "
+                "none: the model is text-only, all multi-modal limits are 0, or "
+                "the chat parser was called without `mm_processor`.",
+                parameter=modality,
+            )
 
         input_modality = modality.replace("_embeds", "")
         original_modality = modality
@@ -475,9 +463,7 @@ def _resolve_items(
     """Materialize the tracker's per-modality items into `mm_data` / `mm_uuids`.
 
     Note:
-        `mm_processor` is `None` for text-only models (no registered HF
-        processor) whose only modality is `prompt_embeds`. Every other
-        modality requires a processor, enforced by the guard below.
+        `mm_processor` can only be `None` if the only modality is `prompt_embeds`.
 
     """
     if "image" in items_by_modality and "image_embeds" in items_by_modality:
@@ -494,12 +480,6 @@ def _resolve_items(
         raise VLLMValidationError(
             "Mixing raw video and embedding inputs is not allowed",
             parameter="video_embeds",
-        )
-    # `prompt_embeds` bypasses HF MM processors. Every other modality requires one.
-    processor_modalities = items_by_modality.keys() - {"prompt_embeds"}
-    if processor_modalities and mm_processor is None:
-        raise RuntimeError(
-            _REQUIRE_MM_PROCESSOR_ERROR.format(modality=processor_modalities)
         )
 
     mm_data = {}
@@ -563,15 +543,9 @@ class MultiModalItemTracker(BaseMultiModalItemTracker[tuple[object, str | None]]
         if not self._items_by_modality:
             return None, None
 
-        # Text-only models (`is_multimodal_model=False`) with inputs of
-        # modality `prompt_embeds` have no MM processor since `prompt_embeds` are
-        # pre-computed and require no processing, so we pass `None`.
-        mm_processor = (
-            self.mm_processor if self._model_config.is_multimodal_model else None
-        )
         return _resolve_items(
             dict(self._items_by_modality),
-            mm_processor,
+            self.mm_processor,
             self._modality_order,
         )
 
@@ -615,12 +589,9 @@ class AsyncMultiModalItemTracker(BaseMultiModalItemTracker[_AsyncMultiModalItem]
             resolved_items_by_modality[modality] = results[result_idx:next_result_idx]
             result_idx = next_result_idx
 
-        mm_processor = (
-            self.mm_processor if self._model_config.is_multimodal_model else None
-        )
         return _resolve_items(
             resolved_items_by_modality,
-            mm_processor,
+            self.mm_processor,
             self._modality_order,
         )
 
