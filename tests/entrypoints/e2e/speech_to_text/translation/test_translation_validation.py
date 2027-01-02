@@ -349,6 +349,9 @@ async def test_long_audio_request(foscolo, client_and_model):
     )
     out = json.loads(translation)["text"].strip().lower()
     assert out.count("greek sea") == 2
+    # Chunks are joined with a single space; chunk texts already start with
+    # one, so a doubled space here means the join added another.
+    assert "  " not in out
 
 
 @pytest.mark.asyncio
