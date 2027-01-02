@@ -32,6 +32,22 @@ def _rms_norm_tolerance(dtype: torch.dtype) -> dict[str, float]:
     return ir.ops.rms_norm.get_tolerance(dtype)
 
 
+def _rms_norm_reference(
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    epsilon: float,
+    variance_size: int | None = None,
+) -> torch.Tensor:
+    orig_dtype = x.dtype
+    x = x.float()
+    x_var = x if variance_size is None else x[..., :variance_size]
+    variance = x_var.pow(2).mean(dim=-1, keepdim=True)
+    x = x * torch.rsqrt(variance + epsilon)
+    if weight is not None:
+        x = x.to(weight.dtype) * weight
+    return x.to(orig_dtype)
+
+
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
 @pytest.mark.parametrize("hidden_size", HIDDEN_SIZES)
 @pytest.mark.parametrize("add_residual", ADD_RESIDUAL)
@@ -129,6 +145,88 @@ def test_rms_norm_weightless(
             torch.ops._C.rms_norm,
             (out, x, None, layer.variance_epsilon),
         )
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("has_weight", [True, False])
+@torch.inference_mode()
+def test_rms_norm_eager_uses_fused_cuda_kernel(
+    default_vllm_config, monkeypatch, dtype, has_weight
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    device = CUDA_DEVICES[0]
+    hidden_size = 5120
+    layer = RMSNorm(hidden_size, eps=1e-5, has_weight=has_weight).to(
+        device=device, dtype=dtype
+    )
+    if has_weight:
+        layer.weight.data.normal_(mean=1.0, std=0.1)
+    # Non-contiguous input exercises the layout handling of the CUDA kernel.
+    x = torch.randn(7, 2 * hidden_size, dtype=dtype, device=device)[..., :hidden_size]
+
+    calls = []
+    orig_rms_norm = torch.ops._C.rms_norm
+
+    def spy(out, inp, weight, eps):
+        calls.append(tuple(inp.shape))
+        return orig_rms_norm(out, inp, weight, eps)
+
+    monkeypatch.setattr(torch.ops._C, "rms_norm", spy)
+    with ir.ops.rms_norm.set_priority(["native"]):
+        out = layer(x)
+
+    assert calls == [(7, hidden_size)]
+    ref = _rms_norm_reference(
+        x, layer.weight.data if has_weight else None, layer.variance_epsilon
+    )
+    torch.testing.assert_close(out, ref, **_rms_norm_tolerance(dtype))
+
+
+@pytest.mark.parametrize("case", ["weight_dtype", "variance_size", "rank"])
+@torch.inference_mode()
+def test_rms_norm_eager_falls_back_to_reference(
+    default_vllm_config, monkeypatch, case
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    device = CUDA_DEVICES[0]
+    hidden_size = 1024
+    if case == "weight_dtype":
+        layer = RMSNorm(hidden_size, dtype=torch.float32).to(device=device)
+        x = torch.randn(4, hidden_size, dtype=torch.bfloat16, device=device)
+    elif case == "variance_size":
+        layer = RMSNorm(hidden_size, var_hidden_size=4).to(
+            device=device, dtype=torch.bfloat16
+        )
+        x = torch.randn(4, hidden_size, dtype=torch.bfloat16, device=device)
+    else:
+        layer = RMSNorm(hidden_size).to(device=device, dtype=torch.bfloat16)
+        x = torch.randn(2, 2, 3, 1, hidden_size, dtype=torch.bfloat16, device=device)
+
+    def fail(*args, **kwargs):
+        raise AssertionError("fused rms_norm should not run")
+
+    monkeypatch.setattr(torch.ops._C, "rms_norm", fail)
+    with ir.ops.rms_norm.set_priority(["native"]):
+        out = layer(x)
+
+    ref = _rms_norm_reference(
+        x,
+        layer.weight.data,
+        layer.variance_epsilon,
+        layer.variance_size_override,
+    )
+    torch.testing.assert_close(out, ref, **_rms_norm_tolerance(x.dtype))
+
+
+@torch.inference_mode()
+def test_rms_norm_cpu_uses_reference(default_vllm_config) -> None:
+    layer = RMSNorm(64, eps=1e-5, dtype=torch.bfloat16).to(device="cpu")
+    x = torch.randn(3, 64, dtype=torch.bfloat16, device="cpu")
+    out = layer(x)
+    ref = _rms_norm_reference(x, layer.weight.data, layer.variance_epsilon)
+    torch.testing.assert_close(out, ref, **_rms_norm_tolerance(x.dtype))
 
 
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
