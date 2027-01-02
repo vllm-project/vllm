@@ -291,6 +291,56 @@ def test_omp_manager_binds_each_dp_rank_to_its_assigned_node(monkeypatch):
     assert rank1 <= set(range(8, 16))
 
 
+@pytest.mark.parametrize("threads_per_core", [1, 2], ids=["smt1", "smt2"])
+def test_omp_manager_reserves_whole_physical_cores_on_arm(
+    monkeypatch, threads_per_core
+):
+    """ARM auto-binding keeps SMT siblings of reserved cores off workers."""
+    cpus = [
+        cru.LogicalCPUInfo(
+            id=numa_node * 3 * threads_per_core + core * threads_per_core + thread,
+            physical_core=core,
+            numa_node=numa_node,
+        )
+        for numa_node in range(4)
+        for core in range(3)
+        for thread in range(threads_per_core)
+    ]
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(cru, "get_allowed_cpu_list", lambda: cpus)
+    monkeypatch.setattr(cru, "get_visible_memory_node", lambda _: [0, 1, 2, 3])
+    monkeypatch.setattr(
+        omp,
+        "current_platform",
+        SimpleNamespace(
+            is_cpu=lambda: True, get_cpu_architecture=lambda: CpuArchEnum.ARM
+        ),
+    )
+    monkeypatch.setenv("VLLM_CPU_OMP_THREADS_BIND", "auto")
+    monkeypatch.setenv("VLLM_CPU_NUM_OF_RESERVED_CPU", "4")
+    monkeypatch.delenv("VLLM_CPU_SIM_MULTI_NUMA", raising=False)
+    monkeypatch.delenv(cru.DEVICE_CONTROL_ENV_VAR, raising=False)
+
+    parallel_config = SimpleNamespace(
+        local_world_size=4,
+        data_parallel_rank_local=None,
+        _api_process_count=1,
+        assigned_physical_gpu_ids=None,
+    )
+    manager = omp.OMPProcessManager(
+        SimpleNamespace(parallel_config=parallel_config, kv_transfer_config=None)
+    )
+
+    cpu_by_id = {cpu.id: cpu for cpu in cpus}
+    core = lambda cpu_id: (cpu_by_id[cpu_id].numa_node, cpu_by_id[cpu_id].physical_core)
+    workers = {core(cpu) for group in manager.cpu_lists for cpu in group}
+    reserved = {core(cpu) for cpu in manager.reserved_cpu_list}
+
+    assert list(map(len, manager.cpu_lists)) == [2, 2, 2, 2]
+    assert len(manager.reserved_cpu_list) == 4
+    assert not workers & reserved
+
+
 def test_omp_manager_sim_multi_numa_requires_auto_binding(monkeypatch):
     """Explicit binds with VLLM_CPU_SIM_MULTI_NUMA stop with a message, not a
     bare AssertionError."""
