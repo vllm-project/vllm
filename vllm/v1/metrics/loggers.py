@@ -53,6 +53,18 @@ AggregateStatLoggerFactory = type["AggregateStatLoggerBase"]
 StatLoggerFactory = AggregateStatLoggerFactory | PerEngineStatLoggerFactory
 
 
+def validate_stat_logger_config(vllm_config: VllmConfig) -> None:
+    if (
+        vllm_config.observability_config.ttft_uncached_prompt_token_bounds
+        and vllm_config.kv_transfer_config is not None
+        and vllm_config.kv_transfer_config.is_kv_transfer_instance
+    ):
+        raise ValueError(
+            "--ttft-uncached-prompt-token-bounds requires a deployment "
+            "without a KV connector"
+        )
+
+
 class StatLoggerBase(ABC):
     """Interface for logging metrics.
 
@@ -499,19 +511,11 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         if engine_indexes is None:
             engine_indexes = [0]
 
+        validate_stat_logger_config(vllm_config)
         self.engine_indexes = engine_indexes
         self.uncached_prompt_token_bounds = tuple(
             vllm_config.observability_config.ttft_uncached_prompt_token_bounds or ()
         )
-        if (
-            self.uncached_prompt_token_bounds
-            and vllm_config.kv_transfer_config is not None
-            and vllm_config.kv_transfer_config.is_kv_transfer_instance
-        ):
-            raise ValueError(
-                "--ttft-uncached-prompt-token-bounds requires a deployment "
-                "without a KV connector"
-            )
 
         unregister_vllm_metrics()
         self.vllm_config = vllm_config

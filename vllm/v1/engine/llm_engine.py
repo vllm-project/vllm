@@ -42,7 +42,11 @@ from vllm.v1.engine.output_processor import OutputProcessor
 from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.executor import Executor
 from vllm.v1.kv_hints import KvHintsEnvelope
-from vllm.v1.metrics.loggers import StatLoggerFactory, StatLoggerManager
+from vllm.v1.metrics.loggers import (
+    StatLoggerFactory,
+    StatLoggerManager,
+    validate_stat_logger_config,
+)
 from vllm.v1.metrics.reader import Metric, get_metrics_snapshot
 from vllm.v1.metrics.stats import IterationStats
 from vllm.v1.utils import record_function_or_nullcontext
@@ -90,6 +94,8 @@ class LLMEngine:
             init_tracer("vllm.llm_engine", tracing_endpoint)
 
         self.log_stats = log_stats
+        if self.log_stats:
+            validate_stat_logger_config(vllm_config)
         # Tracing reads the collected stats without enabling stat logging.
         self.collect_stats = log_stats or tracing_endpoint is not None
         self.track_uncached_prompt_ttft = bool(

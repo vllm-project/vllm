@@ -6,10 +6,14 @@ from unittest.mock import MagicMock, call
 
 import pytest
 
+from tests.config_utils import create_test_vllm_config
 from vllm import LLM, TokensPrompt
+from vllm.config import KVTransferConfig, ObservabilityConfig
 from vllm.exceptions import ProfilerAlreadyActiveError
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
+from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.llm_engine import LLMEngine
+from vllm.v1.executor import Executor
 from vllm.v1.metrics.reader import Counter, Gauge, Histogram, Metric, Vector
 
 if TYPE_CHECKING:
@@ -83,6 +87,18 @@ def test_dp_step_runs_dummy_batch_when_no_forward(model_executed: bool):
     assert engine.engine_core.execute_dummy_batch.call_count == (
         0 if model_executed else 1
     )
+
+
+@pytest.mark.parametrize("engine_class", [AsyncLLM, LLMEngine])
+def test_ttft_metric_rejects_kv_connector_before_engine_start(engine_class):
+    config = create_test_vllm_config(
+        observability_config=ObservabilityConfig(ttft_uncached_prompt_token_bounds=[8])
+    )
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlConnector", kv_role="kv_consumer"
+    )
+    with pytest.raises(ValueError, match="without a KV connector"):
+        engine_class(config, Executor, log_stats=True)
 
 
 def test_checkpoint_prepare_on_startup_requires_engine_core_process():

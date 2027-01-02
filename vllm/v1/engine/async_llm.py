@@ -87,6 +87,7 @@ from vllm.v1.metrics.loggers import (
     StatLoggerFactory,
     StatLoggerManager,
     load_stat_logger_plugin_factories,
+    validate_stat_logger_config,
 )
 from vllm.v1.metrics.prometheus import shutdown_prometheus
 from vllm.v1.metrics.stats import IterationStats
@@ -175,6 +176,8 @@ class AsyncLLM(EngineClient):
 
         has_custom_loggers = bool(custom_stat_loggers)
         self.log_stats = log_stats or has_custom_loggers
+        if self.log_stats:
+            validate_stat_logger_config(vllm_config)
         # Tracing reads the collected stats without enabling stat logging.
         self.collect_stats = self.log_stats or tracing_endpoint is not None
         if not log_stats and has_custom_loggers:
