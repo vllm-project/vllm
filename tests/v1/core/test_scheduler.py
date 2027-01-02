@@ -71,6 +71,7 @@ from vllm.outputs import RequestError
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.utils.hashing import sha256
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
@@ -10000,10 +10001,7 @@ def test_external_hit_rejected_by_replay_preserves_local_mamba_state(matched_tok
     # The local tail has a checkpoint at 144. A host offer from 128 through
     # 192 needs routing rows beyond 144 and cannot replace that checkpoint.
     assert scheduled.num_computed_tokens == 144
-    assert (
-        scheduled.block_ids[1][(144 - 1) // 64]
-        != manager.block_pool.null_block.block_id
-    )
+    assert scheduled.block_ids[1][(144 - 1) // 64] != NULL_BLOCK_ID
 
 
 @pytest.mark.parametrize(

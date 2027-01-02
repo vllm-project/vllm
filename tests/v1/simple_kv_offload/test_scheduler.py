@@ -362,7 +362,10 @@ def test_lookahead_mamba_partial_tail_survives_finish(
     assert isinstance(final, SimpleCPUOffloadMetadata)
     assert final.store_event >= 0
     simulate_store_completion(sched, final.store_event)
-    assert all(b.ref_cnt == 0 for b in engine.kv_cache_manager.block_pool.blocks)
+    assert all(
+        engine.kv_cache_manager.get_block_ref_count(bid) == 0
+        for bid in range(engine.kv_cache_manager.kv_cache_config.num_blocks)
+    )
     query = Request(
         "partial-reload",
         list(range(prompt_len)),
@@ -3271,9 +3274,7 @@ def test_abort_during_cpu_load_does_not_publish_decode_checkpoint() -> None:
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     boundary_hash = request.block_hashes[128 // (BLOCK_SIZE // 4) - 1]
     engine.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
-    assert (
-        engine.kv_cache_manager.block_pool.get_cached_block(boundary_hash, [0]) is None
-    )
+    assert engine.kv_cache_manager.get_cached_block_id(boundary_hash, 0) is None
 
 
 def test_hybrid_store_uses_resolved_group_block_sizes() -> None:

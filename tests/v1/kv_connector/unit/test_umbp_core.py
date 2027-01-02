@@ -35,6 +35,7 @@ from tests.v1.kv_connector.unit.utils import (
     as_single_stage,
     create_vllm_config,
     make_stage_configs,
+    occupy_free_blocks,
     set_mtp_config,
 )
 from vllm import SamplingParams
@@ -86,7 +87,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.worker import (
 from vllm.platforms import current_platform
 from vllm.utils.hashing import sha256
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import (
     get_request_block_hasher,
     init_none_hash,
@@ -141,10 +141,9 @@ def test_lookahead_finish_saves_only_computed_kv(scheduled_compute, preempted):
     kv_cache_manager = make_kv_cache_manager(
         kv_config, num_gpu_blocks=8, hash_block_size=16, enable_kv_cache_events=False
     )
-    pool = kv_cache_manager.block_pool
     scheduler.bind_kv_cache_manager(kv_cache_manager)
-    blocks = pool.get_new_blocks(2)
-    block_ids = ([block.block_id for block in blocks],)
+    reserved = occupy_free_blocks(kv_cache_manager, 2)
+    block_ids = (reserved,)
     init_none_hash(sha256)
     request = Request(
         "r",
@@ -153,7 +152,9 @@ def test_lookahead_finish_saves_only_computed_kv(scheduled_compute, preempted):
         None,
         block_hasher=get_request_block_hasher(16, sha256, 1),
     )
-    scheduler.update_state_after_alloc(request, KVCacheBlocks((blocks,)), 0)
+    scheduler.update_state_after_alloc(
+        request, SimpleNamespace(get_block_ids=lambda group_ids: block_ids), 0
+    )
     if scheduled_compute:
         output = SchedulerOutput.make_empty()
         output.scheduled_new_reqs = [
@@ -177,10 +178,10 @@ def test_lookahead_finish_saves_only_computed_kv(scheduled_compute, preempted):
     if scheduled_compute and not preempted:
         assert [plan.block_hash for plan in plans] == [request.block_hashes[1]]
         assert plans[0].token_ids == tuple(range(16, 33))
-        assert blocks[1].ref_cnt == 2
+        assert kv_cache_manager.get_block_ref_count(reserved[1]) == 2
     else:
         assert plans == []
-        assert blocks[1].ref_cnt == 1
+        assert kv_cache_manager.get_block_ref_count(reserved[1]) == 1
     scheduler.close()
 
 
@@ -1583,7 +1584,6 @@ def test_store_event_owns_refs_until_all_ranks_finish():
         RankTopology(tp_size=2),
     )
     kv_cache_manager = make_kv_cache_manager(num_gpu_blocks=8)
-    block = kv_cache_manager.block_pool.blocks[4]
     scheduler.bind_kv_cache_manager(kv_cache_manager)
     request = make_request(
         "store-refs",
@@ -1597,7 +1597,7 @@ def test_store_event_owns_refs_until_all_ranks_finish():
     metadata = scheduler.build_connector_meta(
         make_scheduler_output(new_reqs=[request], scheduled_tokens={request.req_id: 16})
     )
-    assert block.ref_cnt == 1
+    assert kv_cache_manager.get_block_ref_count(4) == 1
     one_rank = SimpleNamespace(
         kv_connector_worker_meta=UMBPConnectorWorkerMetadata(
             store_events={metadata.store_event: StoreEventResult(1)}
@@ -1605,17 +1605,17 @@ def test_store_event_owns_refs_until_all_ranks_finish():
     )
 
     scheduler.update_connector_output(one_rank)
-    assert block.ref_cnt == 1
+    assert kv_cache_manager.get_block_ref_count(4) == 1
     assert scheduler.has_pending_push_work()
     assert not scheduler.reset_store()
 
     scheduler.update_connector_output(one_rank)
-    assert block.ref_cnt == 0
+    assert kv_cache_manager.get_block_ref_count(4) == 0
     assert not scheduler.has_pending_push_work()
     assert scheduler.reset_store()
     # A late report for a finished event releases nothing twice.
     scheduler.update_connector_output(one_rank)
-    assert block.ref_cnt == 0
+    assert kv_cache_manager.get_block_ref_count(4) == 0
 
 
 def test_store_events_deduplicate_in_flight_shared_prefix_objects():
@@ -1626,7 +1626,6 @@ def test_store_events_deduplicate_in_flight_shared_prefix_objects():
         BlockIdentityCodec(UMBPNamespace("event-refs")),
     )
     kv_cache_manager = make_kv_cache_manager(num_gpu_blocks=8)
-    block = kv_cache_manager.block_pool.blocks[4]
     scheduler.bind_kv_cache_manager(kv_cache_manager)
     events = []
     for request_id in ("first", "second"):
@@ -1645,7 +1644,7 @@ def test_store_events_deduplicate_in_flight_shared_prefix_objects():
             make_scheduler_output(new_reqs=[request], scheduled_tokens={request_id: 16})
         )
         events.append(metadata.store_event)
-    assert block.ref_cnt == 1
+    assert kv_cache_manager.get_block_ref_count(4) == 1
     assert events == [0, -1]
 
     for event_id in (-1, 0):
@@ -1656,7 +1655,7 @@ def test_store_events_deduplicate_in_flight_shared_prefix_objects():
                 ),
             )
         )
-        assert block.ref_cnt == (0 if event_id == 0 else 1)
+        assert kv_cache_manager.get_block_ref_count(4) == (0 if event_id == 0 else 1)
         assert scheduler.has_pending_push_work() == (event_id != 0)
 
 
