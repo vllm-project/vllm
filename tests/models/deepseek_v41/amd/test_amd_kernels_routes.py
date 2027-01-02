@@ -151,6 +151,147 @@ def test_indexer_route_skip_decode_ends_with_its_call(monkeypatch):
     assert seen == [True] and not op.skip_decode
 
 
+def _prefill_chunk(rows: int, width: int, k: int = 512):
+    """A `_dense_prefill` call on CPU stand-ins: the scorer writes a fixed
+    pattern; `prefill_topk` and the stock `_topk` are the callers' fakes."""
+    layer = types.SimpleNamespace(
+        q=torch.zeros(rows, 1),
+        q_scale=torch.zeros(rows, 1),
+        kv=None,
+        weights=torch.zeros(rows, 1),
+        block=64,
+        candidates=None,
+        topk_buffer=torch.full((rows, k + 8), -7, dtype=torch.int32),
+        topk_tokens=k,
+    )
+    chunk = types.SimpleNamespace(token_start=0, token_end=rows, block_table=None)
+    plan = types.SimpleNamespace(
+        width=width,
+        row_ends=torch.full((rows,), width, dtype=torch.int32),
+        context_lens=None,
+        query_start_loc=None,
+        block_ends=None,
+    )
+    return layer, chunk, plan
+
+
+@pytest.mark.parametrize("served", [True, False])
+def test_prefill_topk_route_hook(monkeypatch, served):
+    """`_dense_prefill` hands the chunk's logits, row ends and top-k rows to
+    `prefill_topk` (rows 16-byte aligned) and runs the stock top-k only where
+    it declines."""
+    from vllm.v1.attention.ops import rocm_paged_mxfp4_indexer as ops
+
+    rows, width = 4, 1001
+    layer, chunk, plan = _prefill_chunk(rows, width)
+
+    def scorer(*args, out_logits, **kwargs):
+        out_logits.copy_(torch.arange(width, dtype=torch.float32).expand(rows, -1))
+
+    monkeypatch.setattr(
+        ops, "_aiter", lambda: types.SimpleNamespace(paged_mxfp4_mqa_logits=scorer)
+    )
+    stock, calls = [], []
+    monkeypatch.setattr(
+        ops, "_topk", lambda logits, ends, out, k: stock.append((out, k))
+    )
+
+    def prefill_topk(logits, row_ends, out):
+        calls.append((logits, row_ends, out))
+        if served:
+            out.copy_(torch.topk(logits, out.shape[1]).indices.sort(dim=1).values)
+        return served
+
+    ops._dense_prefill(layer, chunk, plan, False, prefill_topk)
+    ((logits, row_ends, out),) = calls
+    assert logits.shape == (rows, width) and logits.stride(0) % 4 == 0
+    assert row_ends is plan.row_ends and out.shape == (rows, 512)
+    assert out.data_ptr() == layer.topk_buffer.data_ptr()
+    if served:
+        assert not stock
+        assert torch.equal(
+            out, torch.arange(width - 512, width, dtype=torch.int32).expand(rows, -1)
+        )
+    else:
+        assert (
+            len(stock) == 1
+            and stock[0][0].data_ptr() == out.data_ptr()
+            and stock[0][1] == 512
+        )
+    assert bool((layer.topk_buffer[:, 512:] == -7).all())
+
+
+def test_prefill_topk_declines_off_range_calls(monkeypatch):
+    """`PrefillTopk` serves chunks of `PREFILL_TOPK_MIN_ROWS`+ rows over
+    `PREFILL_TOPK_MIN_ENTRIES`+ entries at k = 512 that the entry's blocker
+    accepts; everything else returns False for the stock top-k."""
+    served = []
+    fake = types.ModuleType("amd_kernels.indexer")
+    vars(fake).update(
+        mxfp4_prefill_topk_blocker=lambda logits, ks, ke, out: (
+            "no kernel" if logits.dtype != torch.float32 else None
+        ),
+        mxfp4_prefill_topk=lambda logits, ks, ke, out: served.append(ks.clone()),
+    )
+    monkeypatch.setitem(sys.modules, "amd_kernels", types.ModuleType("amd_kernels"))
+    monkeypatch.setitem(sys.modules, "amd_kernels.indexer", fake)
+    topk = akr_indexer.PrefillTopk(torch.device("cpu"))
+    rows, width = akr_routes.PREFILL_TOPK_MIN_ROWS, akr_routes.PREFILL_TOPK_MIN_ENTRIES
+
+    def call(r=rows, w=width, k=512, dtype=torch.float32):
+        ends = torch.full((r,), w, dtype=torch.int32)
+        return topk(
+            torch.zeros(r, w, dtype=dtype), ends, torch.zeros(r, k, dtype=torch.int32)
+        )
+
+    assert not call(r=rows - 1) and not call(w=width - 1) and not call(k=256)
+    assert not call(dtype=torch.float64)
+    assert not served
+    assert call() and call(r=2 * rows)
+    assert [len(ks) for ks in served] == [rows, 2 * rows]
+    assert all(int(ks.abs().sum()) == 0 for ks in served)
+
+
+def test_prefill_topk_binds_without_attention_routes(monkeypatch):
+    """Route `prefill_topk` binds the ROCm MXFP4 top-512 index layers on its
+    own: it needs none of the attention routes' per-layer state (`akr`, None
+    while those routes are off)."""
+    fake = types.ModuleType("amd_kernels.indexer")
+    vars(fake).update(mxfp4_prefill_topk_shapes=lambda: frozenset({(512,)}))
+    monkeypatch.setitem(sys.modules, "amd_kernels", types.ModuleType("amd_kernels"))
+    monkeypatch.setitem(sys.modules, "amd_kernels.indexer", fake)
+
+    def attn(prefix, mxfp4=True, indexer=True):
+        layer = DeepseekV41ROCMAiterMLAAttention.__new__(
+            DeepseekV41ROCMAiterMLAAttention
+        )
+        torch.nn.Module.__init__(layer)
+        layer.prefix, layer.akr = prefix, None
+        layer.topk_indices_buffer = torch.zeros(1, 512, dtype=torch.int32)
+        op = types.SimpleNamespace(prefill_topk=None, topk_tokens=512)
+        layer.indexer = (
+            types.SimpleNamespace(
+                k_cache=types.SimpleNamespace(rocm_mxfp4=mxfp4),
+                use_fp4_kv=True,
+                indexer_op=op,
+            )
+            if indexer
+            else None
+        )
+        return layer, op
+
+    (a, op_a), (b, op_b), (c, _) = (
+        attn("l2"),
+        attn("l3", mxfp4=False),
+        attn("l4", indexer=False),
+    )
+    akr_indexer.post_load_prefill_topk(
+        types.SimpleNamespace(modules=lambda: [a, b, c]), False
+    )
+    assert isinstance(op_a.prefill_topk, akr_indexer.PrefillTopk)
+    assert op_b.prefill_topk is None
+
+
 # ---------------------------------------------------------------- GPU
 
 
@@ -304,6 +445,91 @@ def test_dense_mxfp8_matches_stock(vllm_config, prefix, n, k, codes, m):
     if out is not None:
         ref, _ = linear(x)
         assert cos(out, ref) > 0.99999
+
+
+def _e4m3_steps(a: torch.Tensor, b: torch.Tensor) -> int:
+    """The largest distance between two e4m3 tensors in representable values
+    (+0 and -0 being one)."""
+    a, b = (t.view(torch.uint8).int() for t in (a, b))
+    a, b = (torch.where(t >= 128, 128 - t, t) for t in (a, b))
+    return int((a - b).abs().max())
+
+
+@pytest.mark.parametrize("m", [79, 80, 260, 666])
+def test_wq_b_rope_matches_stock(vllm_config, m):
+    """`wq_b_rope` on `norm_dual`'s rows against the stock wq_b on them, then
+    the stock q RoPE + fp8 cast and KV insert: with amd_kernels on (route
+    `rope_insert`), the same fp8 q and KV cache bytes; with it off (the `_C`
+    op), the same bytes but in the RoPE dims, which that op rounds in another
+    fp32 order (one e4m3 value apart at most). None, having launched nothing,
+    at the rows the entry declines (below 80 and 257-287) and on rows without
+    the shuffled scales. The handoff from `norm_dual` under graph replay."""
+    from vllm.models.deepseek_v41.amd import akr_attn
+    from vllm.models.deepseek_v41.attention import DeepseekV4Attention
+
+    gen = torch.Generator(device="cuda").manual_seed(m)
+
+    def randn(*shape):
+        return torch.randn(*shape, device="cuda", generator=gen)
+
+    cache = torch.zeros(m // 32 + 4, 32, 512, dtype=torch.float8_e4m3fn, device="cuda")
+    layer = types.SimpleNamespace(
+        wq_b=_mxfp8_linear(vllm_config, 32768, 1280, "model.layers.0.attn.wq_b", 3),
+        indexer=None,
+        q_lora_rank=1280,
+        n_local_heads=64,
+        head_dim=512,
+        eps=1e-6,
+        q_norm=types.SimpleNamespace(weight=(1 + 0.1 * randn(1280)).bfloat16()),
+        kv_norm=types.SimpleNamespace(weight=(1 + 0.1 * randn(512)).bfloat16()),
+        accepts_unnormed_unroped_query=False,
+        rotary_emb=types.SimpleNamespace(cos_sin_cache=randn(4096, 64)),
+        swa_cache_layer=types.SimpleNamespace(prefix="swa", kv_cache=cache),
+        _flashinfer_fp8_kv_scale=torch.ones(1, device="cuda"),
+        _flashinfer_fp8_q_scale_inv=torch.ones(1, device="cuda"),
+    )
+    handle = akr_attn._prepare_wq_b_rope(layer)
+    assert not isinstance(handle, str), handle
+    layer.akr = types.SimpleNamespace(
+        norm_dual=None, wq_b_rope=handle, rope_insert=True
+    )
+    x = randn(m, 1280 + 512).bfloat16()
+    qr, kv = akr_attn.norm_dual(layer, x)
+    positions = torch.randint(0, 4096, (m,), device="cuda", generator=gen)
+    slots = torch.randperm(cache.shape[0] * 32, device="cuda", generator=gen)[:m]
+    md = {
+        "swa": types.SimpleNamespace(
+            slot_mapping=slots, block_size=32, pcp_partitioned=False
+        )
+    }
+    plain = akr_routes.quant_activation(qr.data, qr.scale, qr.orig_dtype)
+    assert akr_attn.wq_b_rope_insert(layer, plain, kv, positions, md) is None
+    q_fp8 = akr_attn.wq_b_rope_insert(layer, qr, kv, positions, md)
+    assert (q_fp8 is not None) == (80 <= m <= 256 or m >= 288)
+    if q_fp8 is None:
+        return
+    q = layer.wq_b(qr)[0].view(m, 64, 512)
+    got = (q_fp8, cache.clone())
+    cache.zero_()
+    ref = (akr_attn.rope_insert(layer, q, kv, positions, md), cache.clone())
+    for a, b in zip(got, ref):
+        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+    cache.zero_()
+    ref = (
+        DeepseekV4Attention._fused_qnorm_rope_kv_insert(layer, q, kv, positions, md),
+        cache,
+    )
+    for a, b in zip(got, ref):
+        assert torch.equal(
+            a[..., :448].view(torch.uint8), b[..., :448].view(torch.uint8)
+        )
+        assert _e4m3_steps(a[..., 448:], b[..., 448:]) <= 1
+    _check_replay(
+        lambda: akr_attn.wq_b_rope_insert(
+            layer, *akr_attn.norm_dual(layer, x), positions, md
+        ).view(torch.uint8),
+        x.normal_,
+    )
 
 
 def _attn(vllm_config, seed):
@@ -638,3 +864,69 @@ def test_mhc_seam_extra_outputs(seam, m):
     if m <= 384:
         codes = seam.mhc.quant_output(torch.bfloat16)
         assert codes is not None and codes.data.shape == (m, H)
+
+
+def test_prefill_topk_matches_stock_as_sets():
+    """Route `prefill_topk` against the stock top-k (`_topk`) on a prefill
+    chunk's logits: the same set of columns per row (the route's order is
+    ascending, the stock kernel's unspecified)."""
+    if not current_platform.is_rocm():
+        pytest.skip("ROCm only")
+    from vllm.platforms.rocm import on_gfx950
+
+    if not on_gfx950():
+        pytest.skip("gfx950 only")
+    try:
+        from amd_kernels.indexer import mxfp4_prefill_topk_shapes
+    except ImportError:
+        pytest.skip("amd_kernels not installed")
+    if (512,) not in mxfp4_prefill_topk_shapes():
+        pytest.skip("amd_kernels without the prefill top-512")
+    from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import _topk
+
+    topk = akr_indexer.PrefillTopk(torch.device("cuda"))
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    for rows, width in ((128, 16384), (1859, 72256), (300, 70001)):
+        pitch = (width + 3) // 4 * 4
+        logits = torch.relu(torch.randn(rows, pitch, device="cuda", generator=gen))[
+            :, :width
+        ]
+        ends = (width - rows + 1 + torch.arange(rows, device="cuda")).to(torch.int32)
+        ours = torch.full((rows, 512), -7, dtype=torch.int32, device="cuda")
+        stock = torch.full((rows, 512), -7, dtype=torch.int32, device="cuda")
+        assert topk(logits, ends, ours)
+        _topk(logits, ends, stock, 512)
+        assert torch.equal(ours.sort(dim=1).values, stock.sort(dim=1).values)
+        assert bool((ours[:, 1:] > ours[:, :-1]).all())
+    small = torch.randn(64, 20000, device="cuda")
+    assert not topk(
+        small,
+        torch.full((64,), 20000, dtype=torch.int32, device="cuda"),
+        torch.empty(64, 512, dtype=torch.int32, device="cuda"),
+    )
+
+
+def test_prefill_topk_skips_candidate_masked_rows(monkeypatch):
+    """A candidate consumer's dense walk masks its logits to the source's pool
+    (mostly -inf rows): the stock top-k runs, `prefill_topk` is not asked."""
+    from vllm.v1.attention.ops import rocm_paged_mxfp4_indexer as ops
+
+    rows, width = 4, 1000
+    layer, chunk, plan = _prefill_chunk(rows, width)
+    layer.candidates = torch.zeros(rows, 8, dtype=torch.int32)
+    monkeypatch.setattr(
+        ops,
+        "_aiter",
+        lambda: types.SimpleNamespace(paged_mxfp4_mqa_logits=lambda *a, **k: None),
+    )
+    masked, stock = [], []
+    monkeypatch.setattr(
+        ops, "apply_candidate_mask", lambda *args: masked.append(args[0])
+    )
+    monkeypatch.setattr(ops, "_topk", lambda logits, ends, out, k: stock.append(out))
+
+    def prefill_topk(logits, row_ends, out):
+        raise AssertionError("asked on masked rows")
+
+    ops._dense_prefill(layer, chunk, plan, False, prefill_topk)
+    assert len(masked) == 1 and len(stock) == 1

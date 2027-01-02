@@ -46,6 +46,7 @@ def run_post_load(model: torch.nn.Module) -> None:
         (akr_moe.post_load, ("router", "draft_router", "shared_expert")),
         (akr_attn.post_load, akr_attn.INPUT_ROUTES),
         (akr_indexer.post_load, ("indexer",)),
+        (akr_indexer.post_load_prefill_topk, ("prefill_topk",)),
         (akr_mla.post_load, ("sparse_mla", "wo_a", "wo_b")),
         (akr_experts.post_load, ("fused_ep8",)),
         (akr_mhc.post_load, akr_mhc.MHC_ROUTES),
