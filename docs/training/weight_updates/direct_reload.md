@@ -133,6 +133,7 @@ Some layers refuse weight updates themselves.
 | - | - | - |
 | Specialized decode (`decode_backend=latency_specialized`) of Kimi-K3, Mistral Large 4 and Qwen3.5; `--kernel-config.monokernel` of Muse Spark | AMD | Error at startup with `--weight-transfer-config` |
 | Qwen3.5 specialized decode | XPU | Error at startup with `--weight-transfer-config` |
+| Qwen3.8-Flash-Next `--kernel-config.monokernel` | AMD | Error at startup with `--weight-transfer-config`; other reloads raise before any weight is written |
 | MiniMax-M3 `--kernel-config.monokernel` (mono and specialized decode) | AMD | Error at startup with `--weight-transfer-config`. The DSpark drafter kernels alone are not checked and start |
 | DeepSeek-V4.1 specialized decode (`decode_backend=latency_specialized`) | NVIDIA | Error at startup with `--weight-transfer-config` |
 | Muse Spark and its DSpark draft, specialized decode | NVIDIA | Starts; every reload raises in post-load processing |

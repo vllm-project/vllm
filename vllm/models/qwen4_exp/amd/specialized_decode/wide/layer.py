@@ -1,0 +1,648 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""The wide decode's launches, one a GDN layer and two a QSA layer:
+
+    gdn        attn mix -> GDN -> out_proj -> TP exchange -> attn combine
+               -> mlp mix -> MoE -> TP exchange -> mlp combine
+    qsa_front  attn mix -> x -> qkv_proj + index_qk_proj
+               (vLLM's QSA attention follows)
+    qsa_back   o_proj (gated) -> TP exchange -> attn combine -> the MLP half
+
+Grid barriers separate the phases; an exchange's readers wait on its line flags. Up
+to `tiled.RESIDENT_MAX` rows, a mix is one phase and so is GDN proj -> attn combine:
+they hand over tagged pairs (`stages.tagged`).
+
+A launch updates the multi-stream state (`state`, [rows, HC * HIDDEN] bf16) in place
+and leaves its `rrms` for the next launch's mix. `stats` computes them first when
+the state comes from vLLM (layer 0, after a PLE layer).
+"""
+
+from dataclasses import dataclass
+
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+from flydsl.expr import const_expr
+from flydsl.expr.typing import Int32, Int64
+
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.abi import (
+    LAUNCH_KINDS,
+    launch_id,
+)
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.grid import (
+    Grid,
+    TraceInvariant,
+    grid_sync,
+    prologue,
+)
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.ops import (
+    ld,
+    ld_ptr64,
+)
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.plan import (
+    KernelAbi,
+    key_tuple,
+)
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
+    BLOCKS,
+    FLASH_NEXT,
+    HC,
+    MAX_TOKENS,
+    THREADS,
+    shard,
+)
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import exchange as ex_
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import (
+    gdn,
+    hc,
+    moe,
+    tagged,
+    tiled,
+)
+from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import qsa as qsa_
+
+KINDS = tuple(k for k in LAUNCH_KINDS if k != "one")
+ATTN, MLP = 0, 1  # a layer's two exchanges
+
+
+@dataclass(frozen=True)
+class LayerBuild:
+    kind: str
+    tokens: int
+    tp: int
+    stats: bool = False  # the input state came from vLLM: compute its rrms first
+    qkvz_shuffled: bool = False  # an MXFP4 in_proj_qkvz on AITER's ASM GEMM layout
+    out_shuffled: bool = False  # out_proj likewise
+    rip: int = 640  # the experts' padded intermediate rows a rank
+    hc_eps: float = 1e-6
+    gdn_eps: float = 1e-6
+    model: str = FLASH_NEXT  # the sizes (``layout.MODELS``)
+
+    def __post_init__(self):
+        if self.kind not in KINDS:
+            raise ValueError(f"layer kind {self.kind!r}")
+        cap = shard(self.tp, self.model).MAX_TOKENS
+        if not 1 <= self.tokens <= cap:
+            raise ValueError(f"{self.tokens} rows at TP{self.tp}: 1 to {cap}")
+
+
+ABI = KernelAbi(
+    (
+        "state",
+        "x",
+        "scratch",
+        "a_norm",
+        "a_di",
+        "a_up",
+        "m_norm",
+        "m_di",
+        "m_up",
+        "w_qkvz",
+        "w_qkvz_s",
+        "w_ba",
+        "w_conv",
+        "a_log",
+        "dt_bias",
+        "gdn_norm",
+        "w_out",
+        "w_out_s",
+        "conv_state",
+        "conv_stride",
+        "ssm",
+        "ssm_stride",
+        "st_idx",
+        "attn",
+        "gate",
+        "w_gate",
+        "w13",
+        "w13s",
+        "w2",
+        "w2s",
+        "peers",
+        "rank",
+        "epoch",
+        "layer",
+        "sync",
+        "sync_next",
+        "folds",
+        "health",
+        "w_qkv",
+        "w_ix",
+        "qkv_out",
+        "ix_out",
+    )
+)
+# --------------------------------------------------------------------------
+# scratch: a width's intermediate buffers at static offsets
+# --------------------------------------------------------------------------
+
+
+def _part_words(sh, rows: int) -> int:
+    plans = [
+        hc.down_plan(sh, rows),
+        gdn.proj_plan(sh),
+        gdn.out_plan(sh, sh.VALUE_DIM),
+        gdn.out_plan(sh, sh.QSA_CORE),
+        moe.router_plan(sh),
+    ]
+    return max(p.partial_words(rows) for p in plans)
+
+
+def _resident_chunks(sh) -> int:
+    """K chunks of the longest GEMM unit, which a resident stage holds."""
+    plans = [
+        hc.down_plan(sh, 1),
+        gdn.proj_plan(sh),
+        gdn.ba_plan(sh),
+        gdn.out_plan(sh, sh.VALUE_DIM),
+        gdn.out_plan(sh, sh.QSA_CORE),
+        moe.router_plan(sh),
+        qsa_.qkv_plan(sh),
+        qsa_.ix_plan(sh),
+    ]
+    return max([p.per for p in plans] + [hc.up_chunks(sh)])
+
+
+def _handoff_bytes(sh, rows: int) -> dict[str, int]:
+    """The buffers that hold tagged pairs at the resident widths."""
+    qkv, ba, core = gdn.handoff_words(sh, rows)
+    mixp, mixd = hc.mix_words(sh, rows)
+    words = dict(qkv=qkv, ba=ba, core=core, mixp=mixp, mixd=mixd)
+    return {name: n * 4 for name, n in words.items()}
+
+
+def scratch_layout(sh, rows: int) -> dict[str, tuple[int, int]]:
+    """Name -> (byte offset, bytes) of a width's scratch, 256-byte aligned.
+    What a kernel compares with a tag comes first, at the same place for every
+    width and sized for the widest: `split` (the MoE's split-unit marks) and the
+    resident widths' tagged pairs. Nothing else writes there, so a tag word only
+    ever holds an older tag, never another width's data."""
+    resident = range(1, tiled.RESIDENT_MAX + 1)
+    tagged_max = {
+        name: max(_handoff_bytes(sh, r)[name] for r in resident)
+        for name in _handoff_bytes(sh, 1)
+    }
+    fixed = {"split": MAX_TOKENS * sh.SLOTS * 4} | tagged_max
+    sizes = {
+        "rrms": rows * HC * 4,
+        "inj_a": rows * HC * 4,
+        "inj_m": rows * HC * 4,
+        "down": rows * sh.LOWRANK * 2,
+        "z": rows * sh.VALUE_DIM * 2,
+        "part": _part_words(sh, rows) * 4,
+        # out_proj's partials where it shares a phase with the projection
+        "opart": gdn.out_plan(sh, sh.VALUE_DIM).partial_words(rows) * 4
+        if tiled.resident(rows)
+        else 0,
+        "route": 2 * rows * sh.SLOTS * 4,
+        "x4": rows * sh.HIDDEN // 8 * 4,
+        "x4s": rows * sh.HIDDEN // 32 * 4,
+        "mpart": rows * sh.SLOTS * sh.HIDDEN * 4,
+        "mpart2": rows * sh.SLOTS * sh.HIDDEN * 4,
+    }
+    if not tiled.resident(rows):
+        sizes |= _handoff_bytes(sh, rows)  # plain data: outside the tagged area
+    return place(*fixed.items(), *sizes.items())
+
+
+def place(*sizes: tuple[str, int]) -> dict[str, tuple[int, int]]:
+    """Name -> (byte offset, bytes) of buffers behind each other, 256-byte
+    aligned; a name given twice is at its last place."""
+    out, off = {}, 0
+    for name, n in sizes:
+        out[name] = (off, n)
+        off = (off + n + 255) // 256 * 256
+    return out
+
+
+def scratch_bytes(sh, widths) -> int:
+    """Bytes that hold the scratch of any of `widths`."""
+    return max(o + n for w in widths for o, n in scratch_layout(sh, w).values())
+
+
+class Scratch(TraceInvariant):
+    """A width's scratch buffers (`scratch_layout`) as byte addresses."""
+
+    rrms: fx.Int64
+    inj_a: fx.Int64
+    inj_m: fx.Int64
+    down: fx.Int64
+    qkv: fx.Int64
+    z: fx.Int64
+    ba: fx.Int64
+    core: fx.Int64
+    part: fx.Int64
+    opart: fx.Int64
+    route: fx.Int64
+    x4: fx.Int64
+    x4s: fx.Int64
+    mpart: fx.Int64
+    mpart2: fx.Int64
+    split: fx.Int64
+    mixp: fx.Int64
+    mixd: fx.Int64
+
+    def __init__(self, base, sh, rows: int):
+        for name, (off, _) in scratch_layout(sh, rows).items():
+            setattr(self, name, fx.Int64(base) + fx.Int64(off))
+
+
+# --------------------------------------------------------------------------
+# the kernels
+# --------------------------------------------------------------------------
+
+_BUILDS: dict = {}
+_STREAM = fx.Stream(None)
+
+
+def build(key: LayerBuild):
+    if key in _BUILDS:
+        return _BUILDS[key]
+    S, tp = key.tokens, key.tp
+    sh = shard(tp, key.model)
+    shape = moe.Shape(S, key.rip, sh)
+    MoeLds = moe.lds_struct(shape)
+    aux_words = max(hc.up_lds_words(S), ex_.GroupTile.words(S), gdn.recur_lds_words(sh))
+    chunks = _resident_chunks(sh)
+
+    @fx.struct
+    class GemmLds:
+        stage: fx.Array[fx.Int32, tiled.stage_words(S, chunks), 16]
+        aux: fx.Array[fx.Int32, aux_words, 16]
+
+    @fx.union
+    class PhaseLds:
+        gemm: GemmLds
+        moe: MoeLds  # type: ignore[valid-type]
+
+    @fx.struct
+    class Smem:
+        word: fx.Array[fx.Int32, 4, 16]
+
+    if key.kind == "qsa_front":
+        part_bytes = scratch_layout(sh, S)["part"][1]
+        assert qsa_.partial_words(sh, S) * 4 <= part_bytes, "qsa_proj partials"
+    keyed = key_tuple(key)
+    name = f"q4w_{key.kind}_s{S}_tp{tp}" + ("_st" if key.stats else "")
+
+    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
+    def kernel(
+        state: Int64,
+        x: Int64,
+        scratch: Int64,
+        a_norm: Int64,
+        a_di: Int64,
+        a_up: Int64,
+        m_norm: Int64,
+        m_di: Int64,
+        m_up: Int64,
+        w_qkvz: Int64,
+        w_qkvz_s: Int64,
+        w_ba: Int64,
+        w_conv: Int64,
+        a_log: Int64,
+        dt_bias: Int64,
+        gdn_norm: Int64,
+        w_out: Int64,
+        w_out_s: Int64,
+        conv_state: Int64,
+        conv_stride: Int64,
+        ssm: Int64,
+        ssm_stride: Int64,
+        st_idx: Int64,
+        attn: Int64,
+        gate: Int64,
+        w_gate: Int64,
+        w13: Int64,
+        w13s: Int64,
+        w2: Int64,
+        w2s: Int64,
+        peers: Int64,
+        rank: Int32,
+        epoch: Int64,
+        layer: Int32,
+        sync: Int64,
+        sync_next: Int64,
+        folds: Int64,
+        health: Int64,
+        w_qkv: Int64,
+        w_ix: Int64,
+        qkv_out: Int64,
+        ix_out: Int64,
+    ):
+        _ = keyed
+        tid = fx.thread_idx.x
+        bid = fx.block_idx.x
+        alloc = fx.SharedAllocator()
+        sm = alloc.allocate(Smem).peek()
+        ph = alloc.allocate(PhaseLds)
+        gl, ml = ph.gemm.peek(), ph.moe.peek()
+        g = Grid(
+            tid,
+            bid,
+            sync,
+            sync_next,
+            folds,
+            health,
+            sm.word.ptr,
+            layer,
+            launch_id(key.kind, S),
+            sh,
+        )
+        prologue(g)
+        scr = Scratch(scratch, sh, S)
+        aux_f32 = fx.recast_iter(fx.Float32, gl.aux.ptr)
+        gemm = tiled.Gemm(gl.stage.ptr, S, tid, chunks=chunks)
+        up_gemm = tiled.Gemm(gl.stage.ptr, S, tid, k_total=sh.LOWRANK, chunks=chunks)
+        bases = [ld_ptr64(peers, r) for r in range(tp)]
+        own = bases[0]
+        for r in fx.range_constexpr(1, tp):
+            own = (rank == r).select(bases[r], own)
+        ep = ld(epoch, 0, fx.Int32)
+
+        def end_phase(issue=None):
+            """The phase's grid barrier; at resident widths `issue()` (the
+            next phase's first weights, or the small MoE path's
+            `stage_rows`) runs inside it, its result returned."""
+            return grid_sync(g, issue if tiled.resident(S) else None)
+
+        def exchange(kind: int):
+            slot = (layer % 2) * 2 + kind
+            # repeats after 2^25 steps, days of decoding: only a flag or split mark
+            # not written since could then pass for this step's
+            tag = ep * 128 + layer * 2 + kind + 1
+            return ex_.Exchange(bases, own, rank, sh, slot, tag, S)
+
+        # Up to ``tiled.PRELOAD_ROWS`` a GEMM phase's weights are issued in an
+        # earlier phase, to land while the grid waits (``tiled.unit_preload``),
+        # and reach the GEMM as its ``pending``.
+        early = tiled.RESIDENT_MAX < S <= tiled.PRELOAD_ROWS
+
+        def ahead(weights, plan):
+            return tiled.unit_preload(gemm, weights, plan, g.bid) if early else None
+
+        def mix(kind, norm, di, up, inj, pending=None, then=None, nxt=None):
+            """`pending`: the down GEMM's first weights in flight, at the
+            resident widths `hc.mix_issue`'s, else `ahead`'s. The next
+            GEMM's are issued by `then()` inside the last barrier at the
+            resident widths, by `ahead(*nxt)` as mix_reduce starts at the
+            others, and returned."""
+            if const_expr(tiled.resident(S)):
+                hc.mix_resident(
+                    g,
+                    gemm,
+                    up_gemm,
+                    aux_f32,
+                    state,
+                    scr.rrms,
+                    norm,
+                    di,
+                    up,
+                    x,
+                    inj,
+                    (scr.mixp, scr.mixd),
+                    ep * 128 + layer * 2 + kind + 1,
+                    S,
+                    pending,
+                )
+                return end_phase(then)
+            if const_expr(early):
+                pre = hc.UpLoads(g, up_gemm, up, state, scr.rrms, norm, S)
+            hc.mix_down(g, gemm, state, scr.rrms, norm, di, scr.part, pending)
+            end_phase()
+            pre_next = None if nxt is None else ahead(*nxt)
+            if const_expr(not early):
+                pre = hc.UpLoads(g, up_gemm, up, state, scr.rrms, norm, S)
+            hc.mix_reduce(g, scr.part, scr.down, inj, S, True)
+            end_phase()
+            hc.mix_up(g, up_gemm, aux_f32, scr.down, up, x, S, pre)
+            end_phase()
+            return pre_next
+
+        def back(
+            weights,
+            source,
+            k,
+            pending=None,
+            part=scr.part,
+            fold0=0,
+        ):
+            xch = exchange(ATTN)
+            tile = ex_.GroupTile(gl.aux.ptr, S)
+            gdn.out(g, gemm, weights, source, part, tile, xch, k, fold0, pending)
+            pre_down = ahead(hc.down_weights(sh, m_di), hc.down_plan(sh, S))
+            hc.combine(g, xch, state, scr.inj_a, scr.rrms, S, key.hc_eps)
+            issued = end_phase(lambda: hc.mix_issue(g, m_di, m_up, S))
+            return issued if tiled.resident(S) else pre_down
+
+        def mlp_half(pending):
+            mw = moe.Weights(w_gate, w13, w13s, w2, w2s)
+            pre = moe.prefetch(g, shape, mw)  # in flight through the mix
+            router_w = (moe.router_weights(sh, w_gate), moe.router_plan(sh))
+            routed = mix(MLP, m_norm, m_di, m_up, scr.inj_m, pending, nxt=router_w)
+            xch = exchange(MLP)
+            moe.mlp(
+                g,
+                shape,
+                gemm,
+                ml,
+                x,
+                mw,
+                moe.Bufs(
+                    scr.part,
+                    scr.route,
+                    scr.x4,
+                    scr.x4s,
+                    scr.mpart,
+                    scr.mpart2,
+                    scr.split,
+                ),
+                xch,
+                end_phase,
+                pre if moe.small(S) else routed,
+            )
+            hc.combine(g, xch, state, scr.inj_m, scr.rrms, S, key.hc_eps)
+
+        down_w = None
+        if const_expr(key.stats):
+            pre_attn = ahead(hc.down_weights(sh, a_di), hc.down_plan(sh, S))
+            hc.stats(g, state, scr.rrms, S, key.hc_eps)
+            issued = end_phase(lambda: hc.mix_issue(g, a_di, a_up, S))
+            down_w = issued if tiled.resident(S) else pre_attn
+        if const_expr(key.kind == "qsa_front"):
+            mix(ATTN, a_norm, a_di, a_up, scr.inj_a, down_w)
+            qsa_.proj(g, gemm, sh, w_qkv, w_ix, x, qkv_out, ix_out, scr.part, S)
+        if const_expr(key.kind == "gdn"):
+            w = gdn.Bufs(
+                **sh._asdict(),
+                qkvz=w_qkvz,
+                qkvz_s=w_qkvz_s,
+                shuffled=key.qkvz_shuffled,
+                ba=w_ba,
+                conv=w_conv,
+                a_log=a_log,
+                dt_bias=dt_bias,
+                norm=gdn_norm,
+            )
+            b = gdn.Bufs(
+                **sh._asdict(),
+                x=x,
+                qkv=scr.qkv,
+                z=scr.z,
+                ba=scr.ba,
+                core=scr.core,
+                part=scr.part,
+                st_idx=st_idx,
+                conv_state=conv_state,
+                conv_stride=conv_stride,
+                ssm=ssm,
+                ssm_stride=ssm_stride,
+            )
+            proj_w = mix(
+                ATTN,
+                a_norm,
+                a_di,
+                a_up,
+                scr.inj_a,
+                down_w,
+                lambda: gdn.proj_issue(g, w),
+                (gdn.proj_weights(w), gdn.proj_plan(sh)),
+            )
+            out_w = gdn.out_weights(sh, w_out, w_out_s, key.out_shuffled)
+            if const_expr(tiled.resident(S)):
+                # one phase: the recurrence polls the projection's tagged
+                # outputs, out_proj the recurrence's (its weights issued
+                # before the recurrence, to land under it)
+                gtag = ep * 128 + layer * 2 + 1
+                gdn.proj(g, gemm, w, b, S, 0, proj_w, gtag)
+                pending = tiled.issue_unit(
+                    bid, tid, out_w, gdn.out_plan(sh, sh.VALUE_DIM)
+                )
+                gdn.recur(g, w, b, aux_f32, S, key.gdn_eps, None, gtag)
+                source = tagged.Pairs(g, scr.core, sh.VALUE_DIM, gtag)
+                # no grid barrier separates the two folds: counters and
+                # partials of their own
+                part, fold0 = scr.opart, gdn.proj_plan(sh).groups
+            else:
+                gdn.proj(g, gemm, w, b, S, 0, proj_w)
+                end_phase()
+                # lands under the recurrence
+                pending = ahead(out_w, gdn.out_plan(sh, sh.VALUE_DIM))
+                gdn.recur(g, w, b, aux_f32, S, key.gdn_eps)
+                end_phase()
+                source = tiled.Source(scr.core, sh.VALUE_DIM)  # type: ignore[assignment]
+                part, fold0 = scr.part, 0
+            mlp_half(back(out_w, source, sh.VALUE_DIM, pending, part, fold0))
+        if const_expr(key.kind == "qsa_back"):
+            pending = back(
+                tiled.Bf16Weights(w_out, sh.HIDDEN, sh.QSA_CORE),
+                gdn.GatedCore(attn, gate, sh.QSA_CORE),
+                sh.QSA_CORE,
+            )
+            mlp_half(pending)
+
+    @flyc.jit
+    def launch(
+        state: Int64,
+        x: Int64,
+        scratch: Int64,
+        a_norm: Int64,
+        a_di: Int64,
+        a_up: Int64,
+        m_norm: Int64,
+        m_di: Int64,
+        m_up: Int64,
+        w_qkvz: Int64,
+        w_qkvz_s: Int64,
+        w_ba: Int64,
+        w_conv: Int64,
+        a_log: Int64,
+        dt_bias: Int64,
+        gdn_norm: Int64,
+        w_out: Int64,
+        w_out_s: Int64,
+        conv_state: Int64,
+        conv_stride: Int64,
+        ssm: Int64,
+        ssm_stride: Int64,
+        st_idx: Int64,
+        attn: Int64,
+        gate: Int64,
+        w_gate: Int64,
+        w13: Int64,
+        w13s: Int64,
+        w2: Int64,
+        w2s: Int64,
+        peers: Int64,
+        rank: Int32,
+        epoch: Int64,
+        layer: Int32,
+        sync: Int64,
+        sync_next: Int64,
+        folds: Int64,
+        health: Int64,
+        w_qkv: Int64,
+        w_ix: Int64,
+        qkv_out: Int64,
+        ix_out: Int64,
+        stream: fx.Stream = _STREAM,
+    ):
+        _ = keyed
+        kernel(
+            state,
+            x,
+            scratch,
+            a_norm,
+            a_di,
+            a_up,
+            m_norm,
+            m_di,
+            m_up,
+            w_qkvz,
+            w_qkvz_s,
+            w_ba,
+            w_conv,
+            a_log,
+            dt_bias,
+            gdn_norm,
+            w_out,
+            w_out_s,
+            conv_state,
+            conv_stride,
+            ssm,
+            ssm_stride,
+            st_idx,
+            attn,
+            gate,
+            w_gate,
+            w13,
+            w13s,
+            w2,
+            w2s,
+            peers,
+            rank,
+            epoch,
+            layer,
+            sync,
+            sync_next,
+            folds,
+            health,
+            w_qkv,
+            w_ix,
+            qkv_out,
+            ix_out,
+        ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
+
+    ABI.check(kernel, launch)
+    _BUILDS[key] = launch
+    return launch
+
+
+def run(key: LayerBuild, args: dict) -> None:
+    """Launch `key`'s kernel on the current stream; `args`: every ABI name
+    (tensors by data pointer, ints as is)."""
+    ABI.run(build(key), args)
+
+
+def compile_only(key: LayerBuild) -> None:
+    """Compile `key`'s kernel without launching it."""
+    ABI.compile_only(build(key))

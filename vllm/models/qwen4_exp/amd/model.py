@@ -4,6 +4,7 @@
 
 from collections.abc import Iterable
 from itertools import islice
+from typing import cast
 
 import torch
 from torch import nn
@@ -91,7 +92,9 @@ from .hyperconnection import GatedResidual, HyperConnectionConfig
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
 from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention
+from .specialized_decode.hooks import SpecializedDecodeMixin
 from .specialized_decode.runtime import build_specialized_decode
+from .specialized_decode.wide.runtime import serves_wide
 
 
 def without_modelopt_fp4(
@@ -499,7 +502,11 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
             self._mtp_hidden_buffer = None
         # --monokernel: the GDN layers of decode / MTP verify steps as persistent
         # launches (specialized_decode); None runs the stock forward only
-        self.mono = build_specialized_decode(self, vllm_config)
+        self.mono = (
+            None
+            if serves_wide(vllm_config)
+            else build_specialized_decode(self, vllm_config)
+        )
 
     def process_weights_after_loading(self) -> None:
         buffer = self._mtp_hidden_buffer
@@ -727,6 +734,7 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
 
 class Qwen4ExpForCausalLM(
     nn.Module,
+    SpecializedDecodeMixin,
     HasInnerState,
     SupportsHCSP,
     SupportsLoRA,
@@ -767,6 +775,7 @@ class Qwen4ExpForCausalLM(
         self.quant_config = vllm_config.quant_config
         self.config = config
         self.scheduler_config = vllm_config.scheduler_config
+        self.init_specialized_decode(vllm_config)
         self.model = Qwen4ExpModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
@@ -801,6 +810,13 @@ class Qwen4ExpForCausalLM(
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors:
+        step = self.plan_specialized_decode(input_ids, positions, intermediate_tensors)
+        if step is not None:
+            hidden_states = self.run_specialized_decode(
+                step, input_ids, positions, inputs_embeds, kwargs
+            )
+            if hidden_states is not None:
+                return hidden_states
         hidden_states = self.model.mono_forward(
             input_ids,
             positions,
@@ -963,6 +979,7 @@ class Qwen4ExpForCausalLM(
         return positions.unsqueeze(0).expand(3, -1), 0
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        self.validate_weight_reload()
         mapper = self.hf_to_vllm_mapper | WeightsMapper(
             orig_to_new_substr={"mtp.": None}
         )
@@ -1144,6 +1161,14 @@ class Qwen4ExpForConditionalGeneration(
     ) -> torch.Tensor | IntermediateTensors:
         if intermediate_tensors is not None:
             inputs_embeds = None
+        lm = cast(Qwen4ExpForCausalLM, self.language_model)
+        step = lm.plan_specialized_decode(input_ids, positions, intermediate_tensors)
+        if step is not None:
+            hidden_states = lm.run_specialized_decode(
+                step, input_ids, positions, inputs_embeds, kwargs
+            )
+            if hidden_states is not None:
+                return hidden_states
         hidden_states = self.language_model.model.mono_forward(
             input_ids,
             positions,
