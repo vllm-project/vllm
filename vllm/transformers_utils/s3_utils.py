@@ -4,14 +4,19 @@
 import fnmatch
 from typing import TYPE_CHECKING
 
+from vllm.logger import init_logger
 from vllm.utils.import_utils import PlaceholderModule
+
+logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from botocore.client import BaseClient
 
 try:
     import boto3
-except ImportError:
+except Exception as exc:
+    if not isinstance(exc, ImportError):
+        logger.warning("boto3 failed to import", exc_info=True)
     boto3 = PlaceholderModule("boto3")  # type: ignore[assignment]
 
 
