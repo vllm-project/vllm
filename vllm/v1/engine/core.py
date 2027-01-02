@@ -960,9 +960,17 @@ class EngineCore:
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False
     ) -> bool:
-        return self.scheduler.reset_prefix_cache(
-            reset_running_requests, reset_connector
-        )
+        reset_successful = False
+        try:
+            reset_successful = self.scheduler.reset_prefix_cache(
+                reset_running_requests, reset_connector
+            )
+            return reset_successful
+        finally:
+            if reset_running_requests and not reset_successful:
+                # A failed reset strands preempted requests' terminal events;
+                # deliver them before the requests run again.
+                self._flush_aux_output()
 
     def reset_encoder_cache(self) -> None:
         """Reset the encoder cache to invalidate all cached encoder outputs.
@@ -1039,10 +1047,7 @@ class EngineCore:
                     reset_connector=reset_connector, reset_mm_cache=reset_mm_cache
                 )
                 self._set_kv_cache_reclaimable(True)
-            if self.vllm_config.aux_output_config.enabled:
-                aux_connector = self.scheduler.aux_output_connector  # type: ignore
-                if (metadata := aux_connector.flush_metadata()) is not None:
-                    self.collective_rpc("flush_aux_output", args=(metadata,))
+            self._flush_aux_output()
             if preparing:
                 checkpoint_resources.prepare(self, self._checkpoint_release_weights)
                 self._checkpoint_state = CheckpointState.PREPARED
@@ -1050,6 +1055,12 @@ class EngineCore:
             if not preparing:
                 raise
             self._fail_checkpoint(e)
+
+    def _flush_aux_output(self) -> None:
+        if self.vllm_config.aux_output_config.enabled:
+            aux_connector = self.scheduler.aux_output_connector  # type: ignore
+            if (metadata := aux_connector.flush_metadata()) is not None:
+                self.collective_rpc("flush_aux_output", args=(metadata,))
 
     def pause_scheduler(
         self,

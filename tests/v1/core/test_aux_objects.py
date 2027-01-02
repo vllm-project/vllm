@@ -5,7 +5,7 @@ import queue
 import threading
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -13,7 +13,7 @@ import regex as re
 import torch
 from safetensors.numpy import save
 
-from tests.config_utils import create_test_vllm_config
+from tests.config_utils import create_test_model_config, create_test_vllm_config
 from tests.distributed.aux_output_connector.utils import fake_store, wait_for_writer
 from tests.v1.core.test_async_scheduler import PipelinedEngine
 from tests.v1.core.utils import (
@@ -45,6 +45,8 @@ from vllm.distributed.aux_output_connector.params import (
     aux_output_window,
     prepare_object_request,
 )
+from vllm.distributed.aux_output_connector.routed_experts import RoutedExpertsBuffer
+from vllm.distributed.aux_output_connector.store import BlockObjectStore
 from vllm.distributed.aux_output_connector.worker import (
     InlineAuxOutputWorkerConnector,
     ObjectAuxOutputWorkerConnector,
@@ -586,6 +588,95 @@ def test_prefix_cache_reset_and_pause_flush_writes():
     assert done.is_set() and not err
     assert set(_keys(engine, "r")) <= set(engine.client.objects)
     engine.worker.close()
+
+
+def _inline_worker(manager) -> InlineAuxOutputWorkerConnector:
+    block_size = manager.hash_block_size
+    worker = object.__new__(InlineAuxOutputWorkerConnector)
+    worker._store = BlockObjectStore(
+        max_bytes=1 << 20, object_nbytes=block_size * 3 * 2
+    )
+    worker._buffer = RoutedExpertsBuffer(
+        np.dtype("uint8"), (3, 2), block_size, 16, 16 * block_size, 2
+    )
+    worker._requests = {}
+    worker._generation = 0
+    worker._step_metadata = None
+    worker._pending_outputs = []
+    worker._lock = threading.Lock()
+    worker._max_concurrent_batches = 2
+    worker._capturer = Mock()
+    return worker
+
+
+def _inline_step(scheduler, worker, out, sampled):
+    worker.begin_step(out.aux_output_connector_metadata)
+    ids, starts, counts = [], [], []
+    for request_id, num_tokens in out.num_scheduled_tokens.items():
+        ids.append(request_id)
+        starts.append(scheduler.requests[request_id].num_computed_tokens - num_tokens)
+        counts.append(num_tokens)
+    worker._capturer.snapshot_routing_data.return_value = torch.zeros(
+        (sum(counts), 3, 2), dtype=torch.uint8
+    )
+    pending = worker.prepare_output(_input_batch(ids, starts, counts))
+    assert pending is not None
+    pending.enqueue_cpu_copy(
+        np.array([len(sampled.get(r, [])) for r in ids]),
+        np.zeros(len(ids), dtype=np.int64),
+    )
+    scheduler.update_from_output(
+        out, _async_output(_model_output(out, sampled), pending)
+    )
+
+
+@pytest.mark.parametrize("entry", ["reset_prefix_cache", "pause_keep"])
+def test_failed_reset_delivers_inline_terminal_events(entry):
+    """A reset that fails after preempting running requests must deliver
+    their terminal events before they run again, not in the same step."""
+    scheduler = create_scheduler(
+        model=create_test_model_config().model,
+        skip_tokenizer_init=True,
+        max_num_batched_tokens=512,
+        enable_prefix_caching=True,
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+    )
+    manager = scheduler.kv_cache_manager
+    scheduler.aux_output_connector = InlineAuxOutputSchedulerConnector(manager, 64)
+    worker = _inline_worker(manager)
+    core = _engine_core(SimpleNamespace(scheduler=scheduler, worker=worker))
+    core.model_executor.is_sleeping = False
+
+    (req,) = _requests(["r"], 33, 5)
+    scheduler.add_request(req)
+    _inline_step(scheduler, worker, scheduler.schedule(), {"r": [0]})
+    _inline_step(scheduler, worker, scheduler.schedule(), {"r": [0]})
+
+    # An async KV load holds blocks, so the reset below fails after
+    # preempting the running request.
+    (importer,) = _requests(["imp"], 33, 5, prompt_start=33, token=1)
+    scheduler.add_request(importer)
+    with patch.object(
+        scheduler.connector,
+        "get_num_new_matched_tokens",
+        return_value=(2 * scheduler.block_size, True),
+    ):
+        out = scheduler.schedule()
+    assert importer.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    _inline_step(scheduler, worker, out, {"r": [0]})
+
+    if entry == "reset_prefix_cache":
+        with pytest.raises(RuntimeError, match="Failed to reset KV cache"):
+            core.reset_prefix_cache(reset_running_requests=True)
+    else:
+        with pytest.raises(RuntimeError, match="Failed to reset KV cache"):
+            core.pause_scheduler(mode="keep", clear_cache=True)
+        core.resume_scheduler()
+
+    out = scheduler.schedule()
+    assert req.request_id in out.num_scheduled_tokens
+    worker.begin_step(out.aux_output_connector_metadata)
+    worker.close()
 
 
 def test_prefix_cache_reset_after_kv_load_writes_no_unheld_rows():
