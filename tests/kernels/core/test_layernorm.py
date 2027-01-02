@@ -88,6 +88,32 @@ def test_rms_norm(
         )
 
 
+@pytest.mark.parametrize("transpose_input", [True, False])
+def test_fused_add_rms_norm_rejects_transposed_rows(transpose_input: bool) -> None:
+    # Pad the storage so a regression cannot access unallocated memory.
+    transposed = torch.ones(4, 2, 8, device="cuda")[:2].transpose(0, 1)
+    dense = transposed.contiguous()
+    x, residual = (transposed, dense) if transpose_input else (dense, transposed)
+
+    with pytest.raises(RuntimeError, match="stride"):
+        torch.ops._C.fused_add_rms_norm(x, residual, None, 1e-5)
+    assert torch.all(x == 1)
+    assert torch.all(residual == 1)
+
+
+def test_fused_add_rms_norm_padded_rows() -> None:
+    # The singleton axis has stride 8, but successive rows are 16 elements apart.
+    x = torch.arange(64, dtype=torch.float32, device="cuda").view(2, 2, 16)
+    x = x[..., :8].unsqueeze(-2)
+    residual = torch.ones(x.shape, device="cuda")
+    ref_x, ref_residual = x.contiguous(), residual.clone()
+
+    torch.ops._C.fused_add_rms_norm(ref_x, ref_residual, None, 1e-5)
+    torch.ops._C.fused_add_rms_norm(x, residual, None, 1e-5)
+    assert torch.equal(x, ref_x)
+    assert torch.equal(residual, ref_residual)
+
+
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
 @pytest.mark.parametrize("hidden_size", HIDDEN_SIZES)
 @pytest.mark.parametrize("add_residual", ADD_RESIDUAL)

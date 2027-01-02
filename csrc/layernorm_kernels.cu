@@ -329,8 +329,14 @@ void fused_add_rms_norm(torch::stable::Tensor& input,     // [..., hidden_size]
                     "weight must have shape [", hidden_size, "], got ",
                     dims_str(weight->sizes()));
   }
-  int64_t input_stride = input.stride(-2);
-  int64_t residual_stride = residual.stride(-2);
+  // Each block advances by one token row. A view gives the row stride even
+  // with singleton dimensions and rejects layouts that would require a copy.
+  auto row_stride = [](const torch::stable::Tensor& t) {
+    if (t.dim() <= 2) return t.stride(-2);
+    return torch::stable::view(t, {-1, t.size(-1)}).stride(0);
+  };
+  int64_t input_stride = row_stride(input);
+  int64_t residual_stride = row_stride(residual);
   int num_tokens = input.numel() / hidden_size;
 
   dim3 grid(num_tokens);
