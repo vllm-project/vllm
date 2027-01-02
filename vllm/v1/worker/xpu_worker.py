@@ -6,6 +6,7 @@ import torch
 
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.logger import init_logger
+from vllm.model_executor.model_loader import get_model_loader
 from vllm.platforms import current_platform
 from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.utils.mem_utils import MemorySnapshot, format_gib
@@ -212,12 +213,20 @@ class XPUWorker(Worker):
         # Now take memory snapshot after NCCL is initialized
         torch.accelerator.empty_cache()
 
-        # take current memory snapshot
+        # Weights from external model loader process
+        with self._external_weight_charges.track():
+            external_weight_memory = get_model_loader(
+                self.load_config
+            ).get_external_weight_memory(self.vllm_config)
+
+        # take current memory snapshot after external weights are ready
         self.init_snapshot = init_snapshot = MemorySnapshot(device=self.device)
         if self.cache_config.enable_extensible_kv_cache:
             # Read as the final sizing reads the free memory it compares.
             self.init_free_memory = current_platform.free_device_memory(self.device)
-        self.requested_memory = request_memory(init_snapshot, self.cache_config)
+        self.requested_memory = request_memory(
+            init_snapshot, self.cache_config, external_weight_memory
+        )
         logger.debug("worker init memory snapshot: %r", self.init_snapshot)
         logger.debug(
             "worker requested memory: %sGiB", format_gib(self.requested_memory)

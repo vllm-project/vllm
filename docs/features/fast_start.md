@@ -11,7 +11,7 @@ vLLM speeds up engine startup along two complementary axes by reusing post-proce
 
 ## Same-Host IPC Restart (`WeightVault`)
 
-`vllm preload` launches a single-process, **zero-CUDA** `WeightVault` server that holds exported CUDA/HIP VMM (GPU) and Linux memfd (pinned CPU) file descriptors across engine restarts.
+`vllm preload` launches a single-process, **zero-CUDA** `WeightVault` server that holds exported CUDA/HIP/Level Zero VMM (GPU) and Linux memfd (pinned CPU) file descriptors across engine restarts.
 
 - **One-time cold deposit**: on a cache miss, the engine loads and post-processes weights from disk, rebinds them into VMM/memfd storages in place, and sends the FDs to `WeightVault` once (`put`).
 - **Repeatable zero-copy restarts**: on every subsequent restart (even after a crash), the engine validates `WeightCacheKey`, accounts for externally held weight memory in its GPU budget, and maps the resident FDs directly (`get`).
@@ -104,7 +104,7 @@ vllm serve Qwen/Qwen4-35B-A3B \
 
 ## Requirements and Limitations
 
-- **Platforms**: CUDA and ROCm on Linux (VMM and memfd support required).
+- **Platforms**: CUDA, ROCm and XPU on Linux (VMM and memfd support required).
 - **Parallelism**: supports TP, PP, DP, and EP; speculative EAGLE draft models are supported as a separate `WeightVault` role (`draft`).
 - **Fingerprint matching**: `WeightCacheKey` must match across checkpoint metadata, parallelism, dtype, quantization, kernel backends, and vLLM version.
 - **Unsupported features**: EPLB, elastic EP, Engram `peer_group_size > 0`, quantization methods without `supports_pre_processed_weights`, and sleep mode (with `model_share` export).

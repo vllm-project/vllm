@@ -42,9 +42,11 @@ from vllm.utils.import_utils import has_mooncake
 from vllm.utils.network_utils import get_open_port
 
 pytestmark = pytest.mark.skipif(
-    not current_platform.is_cuda_alike(),
-    reason="Weight cache IPC sharing requires CUDA or ROCm",
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="Weight cache IPC sharing requires CUDA, ROCm or XPU",
 )
+
+_DEVICE_TYPE = current_platform.device_type
 
 
 def _state_for_model(model, backend_name):
@@ -65,16 +67,17 @@ def _export_vmm_test_model(connection):
     from vllm.preload.ipc_backends import serial_utils
 
     with connection:
+        device = torch.device(_DEVICE_TYPE, 0)
         model = torch.nn.Module()
-        storage = torch.arange(48, dtype=torch.float32, device="cuda:0").reshape(6, 8)
-        other = torch.arange(1024, dtype=torch.float32, device="cuda:0").reshape(32, 32)
+        storage = torch.arange(48, dtype=torch.float32, device=device).reshape(6, 8)
+        other = torch.arange(1024, dtype=torch.float32, device=device).reshape(32, 32)
         model.register_parameter("weight", torch.nn.Parameter(storage))
         model.register_parameter("tied", model.weight)
         model.register_buffer("transposed", storage.T)
         model.register_buffer("offset", storage[1:5, ::2])
         model.register_buffer("bytes_view", storage.view(torch.uint8))
         model.register_buffer("host_table", torch.arange(3))
-        model.register_buffer("empty", torch.empty(0, device="cuda:0"))
+        model.register_buffer("empty", torch.empty(0, device=device))
         model.register_buffer("other", other)
         model.register_buffer("other_view", other[2:5, ::3])
         state, backend = _state_for_model(model, "vmm_ipc")
@@ -90,9 +93,6 @@ def _export_vmm_test_model(connection):
 
 
 @create_new_process_for_each_test()
-@pytest.mark.skipif(
-    not current_platform.is_cuda_alike(), reason="VMM backend requires CUDA or ROCm"
-)
 def test_vmm_weights_survive_producer_exit_and_preserve_views():
     """Packed FD imports share one owner while logical tensor views stay independent."""
     from vllm.preload.ipc_backends import serial_utils
@@ -141,6 +141,7 @@ def test_vmm_weights_survive_producer_exit_and_preserve_views():
         assert views["offset"].storage_offset() == 8
         assert views["offset"].stride() == (8, 2)
         assert views["empty"].shape == (0,)
+        assert views["empty"].device == torch.device(_DEVICE_TYPE, 0)
         del payload, state, records, entries, buffers
         del weight_record, other_record
         gc.collect()
@@ -165,9 +166,6 @@ def test_vmm_weights_survive_producer_exit_and_preserve_views():
 
 @create_new_process_for_each_test()
 @pytest.mark.distributed(num_gpus=2)
-@pytest.mark.skipif(
-    not current_platform.is_cuda_alike(), reason="VMM backend requires CUDA or ROCm"
-)
 def test_vmm_peer_copy_preserves_views_and_current_device():
     """VMM sources can seed a different GPU without redirecting its stream sync."""
     from vllm.preload.ipc_backends import serial_utils
@@ -175,7 +173,9 @@ def test_vmm_peer_copy_preserves_views_and_current_device():
     from vllm.preload.weight_seed.peer_ipc import PeerIpcMover
 
     model = torch.nn.Module()
-    model.register_buffer("weight", torch.arange(48, device="cuda:0").reshape(6, 8))
+    model.register_buffer(
+        "weight", torch.arange(48, device=torch.device(_DEVICE_TYPE, 0)).reshape(6, 8)
+    )
     model.register_buffer("view", model.weight[1:5, ::2])
     state, backend = _state_for_model(model, "vmm_ipc")
     source = PeerIpcMover(0, backend)
@@ -186,7 +186,7 @@ def test_vmm_peer_copy_preserves_views_and_current_device():
         seed = serial_utils.recv_msg(client)
     with torch.accelerator.device_index(1):
         copied = get_mover("peer_ipc").fill(
-            state.manifest, seed, torch.device("cuda", 1)
+            state.manifest, seed, torch.device(_DEVICE_TYPE, 1)
         )
         assert torch.accelerator.current_device_index() == 1
         assert torch.equal(copied["weight"].cpu(), model.weight.cpu())
@@ -398,7 +398,7 @@ def test_ipc_cache_tiny_qwen4_exp_ple_restart(enable_pickle, dp_shared_memory):
                 lambda m: m.get_submodule(table_path).weight.device.type,
             )
         )
-        assert baseline_checked == ["cuda"]
+        assert baseline_checked == [_DEVICE_TYPE]
         assert len(baseline[0][0]) == 4
 
     with WeightVaultProcess() as vault:
@@ -1575,9 +1575,6 @@ def test_ipc_cache_key_tracks_skipped_mm_components(
 
 
 @create_new_process_for_each_test()
-@pytest.mark.skipif(
-    not current_platform.is_cuda_alike(), reason="VMM backend requires CUDA or ROCm"
-)
 def test_vmm_materialize_separates_deferrable_groups():
     """Deferrable weights pack separately from non-deferrable weights so
     ModelShareEngine preserves fill_async overlap."""
@@ -1586,12 +1583,13 @@ def test_vmm_materialize_separates_deferrable_groups():
     from vllm.preload.weight_seed.core import SYNC_STORAGE_MAX_BYTES, partition_storages
     from vllm.preload.weight_seed.utils import build_manifest
 
+    device = torch.device(_DEVICE_TYPE, 0)
     model = torch.nn.Module()
     # Non-deferrable buffer + deferrable parameter (> SYNC_STORAGE_MAX_BYTES).
-    model.register_buffer("norm", torch.ones(16, dtype=torch.float32, device="cuda:0"))
+    model.register_buffer("norm", torch.ones(16, dtype=torch.float32, device=device))
     big = torch.nn.Parameter(
         torch.ones(
-            SYNC_STORAGE_MAX_BYTES // 4 + 1024, dtype=torch.float32, device="cuda:0"
+            SYNC_STORAGE_MAX_BYTES // 4 + 1024, dtype=torch.float32, device=device
         )
     )
     model.register_parameter("linear", big)
@@ -1623,7 +1621,7 @@ def test_vmm_materialize_separates_deferrable_groups():
         re_tensors, re_kinds, _ = collect_tensors(model)
         re_kinds["linear"] = "deferrable_param"
         re_manifest, _ = build_manifest(re_tensors, re_kinds)
-        sync_ids, async_ids = partition_storages(re_manifest, torch.device("cuda:0"))
+        sync_ids, async_ids = partition_storages(re_manifest, device)
         assert re_manifest["tensors"]["norm"]["storage"] in sync_ids
         assert re_manifest["tensors"]["linear"]["storage"] in async_ids
     finally:

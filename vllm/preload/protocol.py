@@ -70,22 +70,22 @@ class UnsupportedPlatformForIPCError(Exception):
 
 
 def check_ipc_platform_support() -> None:
-    """Hard-error unless the current platform can share CUDA IPC handles.
+    """Hard-error unless the current platform can share device memory.
 
-    Only CUDA/ROCm storages get a real IPC handle from `TensorEntry`; other
-    platforms (e.g. XPU) would silently ship every storage by value instead.
+    The weight vault stores VMM/memfd file descriptors, which CUDA, ROCm and
+    XPU (Level Zero) can all export and map.
 
     Raises:
         UnsupportedPlatformForIPCError: If the current platform is not
-            CUDA/ROCm.
+            CUDA/ROCm/XPU.
 
     """
-    if current_platform.is_cuda_alike():
+    if current_platform.is_cuda_alike() or current_platform.is_xpu():
         return
     raise UnsupportedPlatformForIPCError(
-        f"platform {current_platform.device_name!r} does not support CUDA IPC "
-        "weight sharing; only CUDA and ROCm are supported. Use the default "
-        "--load-format for this platform."
+        f"platform {current_platform.device_name!r} does not support IPC "
+        "weight sharing; only CUDA, ROCm and XPU are supported. Use the "
+        "default --load-format for this platform."
     )
 
 
