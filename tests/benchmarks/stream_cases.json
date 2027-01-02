@@ -357,15 +357,6 @@
    "text": "aa",
    "output_tokens": 2,
    "prompt_len": 7
-  },
-  "known_gap": {
-   "python": {
-    "pr": "#67618",
-    "got": {
-     "output_tokens": 0,
-     "prompt_len": 100
-    }
-   }
   }
  },
  {
@@ -809,15 +800,6 @@
    "text": "aa",
    "output_tokens": 2,
    "prompt_len": 7
-  },
-  "known_gap": {
-   "python": {
-    "pr": "#67618",
-    "got": {
-     "output_tokens": 0,
-     "prompt_len": 100
-    }
-   }
   }
  },
  {
