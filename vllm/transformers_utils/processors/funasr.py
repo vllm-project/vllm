@@ -258,6 +258,8 @@ class FunASRFeatureExtractor(SequenceFeatureExtractor):
                 data_len.append(data_i.shape[0])
             data = pad_sequence(data_list, batch_first=True)
 
+        if frontend is None:
+            raise ValueError("A frontend is required to extract features")
         data, data_len = frontend(data, data_len, **kwargs)
 
         if isinstance(data_len, (list, tuple)):

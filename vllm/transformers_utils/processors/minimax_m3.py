@@ -575,6 +575,8 @@ class MiniMaxVLProcessor(ProcessorMixin):
     def __init__(
         self, image_processor=None, tokenizer=None, video_processor=None, **kwargs
     ):
+        if tokenizer is None:
+            raise ValueError("`tokenizer` is required for this processor")
         self.image_token_id = tokenizer.convert_tokens_to_ids(self.IMAGE_TOKEN)
         self.video_token_id = tokenizer.convert_tokens_to_ids(self.VIDEO_TOKEN)
         super().__init__(image_processor, tokenizer, video_processor)
@@ -621,6 +623,8 @@ class MiniMaxVLProcessor(ProcessorMixin):
             video_inputs = {}
             video_grid_thw = None
 
+        if text is None:
+            raise ValueError("`text` is required")
         if not isinstance(text, list):
             text = [text]
         text = text.copy()

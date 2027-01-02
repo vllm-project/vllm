@@ -333,6 +333,8 @@ class HYV4VLVideoProcessor(BaseVideoProcessor):
         return_tensors=None,
         **kwargs,
     ):
+        if size is None:
+            raise ValueError("`size` is required to preprocess videos")
         pixels, grids = [], []
         for video in videos:
             t, _, h, w = video.shape

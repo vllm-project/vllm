@@ -430,6 +430,11 @@ class MiMoVLProcessor:
             if original_sr not in self._resamplers:
                 if len(self._resamplers) >= self._resamplers_max:
                     self._resamplers.popitem(last=False)
+                if torchaudio is None:
+                    raise RuntimeError(
+                        "torchaudio is required for audio. "
+                        "Install with: pip install torchaudio"
+                    )
                 self._resamplers[original_sr] = torchaudio.transforms.Resample(
                     orig_freq=original_sr, new_freq=self.audio_sampling_rate
                 )
@@ -590,8 +595,8 @@ class MiMoVLProcessor:
     def process(
         self, contents: list[Content], verbose: bool = False
     ) -> MiMoVLInputSample:
-        input_ids: list[int] = []
-        labels: list[int] = []
+        input_ids: list[int | None] = []
+        labels: list[int | None] = []
         img_pv: list[torch.Tensor] = []
         img_grids: list[torch.Tensor] = []
         vid_pv: list[torch.Tensor] = []
@@ -627,8 +632,8 @@ class MiMoVLProcessor:
                     vid_results[idx] = self.process_video(vi)
 
         for ci, content in enumerate(contents):
-            _ids: list[int] = []
-            _lbls: list[int] | None = None
+            _ids: list[int | None] = []
+            _lbls: list[int | None] | None = None
 
             if content.type == "text":
                 _ids = (
@@ -776,7 +781,7 @@ class MiMoVLProcessor:
                 _ids = [self.video_start_token_id]
                 for group in groups:
                     _ids += group[0][1][2]  # first-unit timestamp token ids
-                    _vid_tok: list[int] = []
+                    _vid_tok: list[int | None] = []
                     _aud_tok: list[int] = []
                     for _, u in group:
                         _, _, _, vid_n, seg_n, seg_audio = u
@@ -800,6 +805,11 @@ class MiMoVLProcessor:
             input_ids.extend(_ids)
             labels.extend(
                 _lbls if _lbls is not None else [self.pad_token_id] * len(_ids)
+            )
+
+        if self.pad_token_id is None or None in input_ids or None in labels:
+            raise ValueError(
+                "The processor is missing a special token ID needed for this input"
             )
 
         ids_t = torch.tensor(input_ids)
