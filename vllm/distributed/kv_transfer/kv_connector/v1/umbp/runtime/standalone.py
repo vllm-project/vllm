@@ -32,6 +32,7 @@ from ..data import (
     BlockTransferPlan,
     KVLayoutDescriptor,
     RankTopology,
+    TransferFailureReason,
     TransferJobState,
     TransferJobStatus,
 )
@@ -410,8 +411,11 @@ class _SharedPoolWorkerHandle(_MoriWorkerHandle):
         with self._job_lock:
             future = self._futures.get(id(job))
         if future is not None and not future.done():
-            if self._recent_blocked_transfers() and self._fail_if_queued(job):
-                return job
+            if self._recent_blocked_transfers():
+                if self._fail_if_queued(job):
+                    return job
+                if not job.deadline_observed and self._past_deadline(job):
+                    job.deadline_observed = True
             return None
         return super().poll(job)
 
@@ -435,6 +439,7 @@ class _SharedPoolWorkerHandle(_MoriWorkerHandle):
             job.keys,
             f"{TRANSFER_NOT_ATTEMPTED}: queued behind a blocked UMBP {self.mode} "
             "transfer",
+            TransferFailureReason.NOT_ATTEMPTED,
         )
         return True
 
@@ -467,6 +472,7 @@ class _SharedPoolWorkerHandle(_MoriWorkerHandle):
             job.keys,
             f"{TRANSFER_NOT_ATTEMPTED}: an earlier UMBP {self.mode} transfer "
             "is still blocked",
+            TransferFailureReason.NOT_ATTEMPTED,
         )
         now = time.monotonic()
         if now - self._last_refusal_log >= _FAILURE_LOG_INTERVAL_S:
