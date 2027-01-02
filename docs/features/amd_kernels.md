@@ -38,15 +38,16 @@ listed at the end.
 ## Routes
 
 A route serves a call when it is on, the call's token count `m` (the static,
-padded row count, so a captured CUDA graph takes one branch) is at most 1024,
-and the amd-kernels entry's blocker accepts the call; the entries hold the row
-counts where each kernel measured faster than the stock path (the column below,
-for the pinned `AMD_KERNELS_TAG`). `fused_ep8` decides on the maximum `m` over
-the DP group, so all EP ranks take the same branch. Where a route declines a
-call (rows, shape, cache layout, feature such as prefill context parallelism),
-the stock path runs and the reason is logged once. The route declarations are
-in `vllm/models/deepseek_v41/amd/akr_routes.py`; every call site names its
-route and amd-kernels entry.
+padded row count, so a captured CUDA graph takes one branch) is in the route's
+rows below (at most 1024 for most routes), and the amd-kernels entry's blocker
+accepts the call; the entries hold the row counts where each kernel measured
+faster than the stock path (the column below, for the pinned
+`AMD_KERNELS_TAG`). `fused_ep8` decides on the maximum `m` over the DP group,
+so all EP ranks take the same branch. Where a route declines a call (rows,
+shape, cache layout, feature such as prefill context parallelism), the stock
+path runs and the reason is logged once. The route declarations are in
+`vllm/models/deepseek_v41/amd/akr_routes.py`; every call site names its route
+and amd-kernels entry.
 
 | Route | Replaces | Rows `m` | Needs |
 | --- | --- | --- | --- |
@@ -63,11 +64,12 @@ route and amd-kernels entry.
 | `router` | backbone router (384 experts, top 6) | 1-1024 | |
 | `shared_expert` | shared expert `gate_up` + clamped SiLU-mul for `mhc_ffn` | 1-192 | |
 | `fused_ep8` | MegaMoE's routed experts (backbone and DSpark draft layers): dispatch, both GEMMs, combine in one launch | 1-1024 per rank | |
-| `mhc_seam` | AITER mHC seam (post-mix, pre-mix, Sinkhorn, RMSNorm), MXFP8 output | 1-288, 513-720 | |
+| `mhc_seam` | AITER mHC seam (post-mix, pre-mix, Sinkhorn, RMSNorm), MXFP8 output | 1-384, 513-720 (1-4096 when it also emits DSpark's auxiliary state) | |
 | `mhc_tail` | last post-mix, collapse and final RMSNorm | 1-1024 | |
 | `mhc_wo_b` | `wo_b` with the attention post-mix as epilogue | 1-64 | `mhc_seam`, `wo_a` |
 | `mhc_ffn` | shared-expert down + routed add with the FFN post-mix as epilogue | 1-192 | `mhc_seam`, `shared_expert` |
-| `lm_head` | bf16 `lm_head` GEMM | 113-128, 496-512 | |
+| `lm_head` | bf16 `lm_head` GEMM; with `target_lm_head_mxfp8`, the GEMM on the MXFP8 copy of the head | 113-128, 496-512 (bf16); 1-1024 (MXFP8) | |
+| `draft_lm_head` | with `draft_lm_head_mxfp8`: DSpark draft head norm + MXFP8 quant in one launch, then the `lm_head` GEMM on an MXFP8 copy of the shared head | 1-1024 | |
 | `main_proj` | DSpark draft input projection (MXFP8) | 640-1024 | |
 | `draft_router` | DSpark draft router (128 experts, top 3) | 1-1024 | |
 | `markov` | DSpark's sequential Markov draft steps in one launch | 1-160 requests | |
@@ -84,6 +86,8 @@ shared expert after the routed experts on one stream.
 | `enabled` | `true` | Use the routes where `amd-kernels` is installed and the shapes fit. |
 | `serving_transient_gib` | `null` | Torch memory growth (GiB) the KV cache sizing keeps free for serving transients while routes are on, when the extensible KV cache is off (e.g. with a KV connector such as UMBP); the extensible KV cache measures this growth after warmup instead. `null` takes the largest a model with routes on declares (DeepSeek-V4.1: 20). |
 | `disabled_routes` | `[]` | Routes that keep the stock kernels. A route whose prerequisite is disabled is off too. |
+| `target_lm_head_mxfp8` | `false` | DeepSeek-V4.1: the target's logits on the same MXFP8 copy of the `lm_head` (route `lm_head`); changes the logits every token is verified and sampled with. |
+| `draft_lm_head_mxfp8` | `false` | DeepSeek-V4.1 with DSpark: an MXFP8 copy of the shared `lm_head` (+0.66 GiB per GPU) for the draft's logits (`draft_lm_head`); the target verifies with its bf16 head, so only the acceptance length can change. |
 | `indexer_max_ctx` | `0` | Longest indexer row (compressed entries) the `indexer` kernel is sized for; 0 derives it from `--max-model-len` and each layer's compress ratio. A layer whose bound exceeds the kernel's limit stays on the stock indexer. |
 | `ergo_replicated_vocab_table` | `false` | Ergo: keep the whole fp32 vocabulary table on every rank (+7.5 GiB per GPU at TP8) for `ergo_vocab_embed`. |
 | `ergo_attn_proj_dual_weights` | `false` | Ergo: keep the row-major `wqkv` / `wo` next to the packed copies of `attn_qkv_fused` / `attn_wo_skinny` (+2.4 GiB per GPU at TP8). Off: weights are packed in place; `wo` rows above the skinny kernel's range run AITER's preshuffled-weight GEMM on them, `wqkv` rows above 512 unpack into a shared scratch. |

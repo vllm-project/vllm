@@ -43,6 +43,7 @@ ROUTES = AmdKernelsRoutes(
         "mhc_wo_b",
         "mhc_ffn",
         "lm_head",
+        "draft_lm_head",
         "main_proj",
         "markov",
     ),
