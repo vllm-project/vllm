@@ -4,7 +4,7 @@
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import Any, ClassVar, NamedTuple
 
@@ -150,6 +150,12 @@ class FlexAttentionBackend(AttentionBackend):
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
         return [MultipleOf(16)]
+
+    @classmethod
+    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        # The kernel reads slots past a sequence's end and multiplies them into
+        # the output with weight 0, so they must hold 0.
+        return replace(spec, needs_zeroed_blocks=True)
 
 
 # @torch.compile(fullgraph=True, mode="reduce-overhead")
