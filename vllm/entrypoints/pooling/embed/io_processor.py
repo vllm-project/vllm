@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, replace
 from typing import Any, Literal, cast
 
 import torch
@@ -67,6 +67,43 @@ class _ChunkedPromptAggregator:
     all_chunks_l2_normalized: bool = True
 
 
+def _chunk_prompt_tokens(
+    token_ids: list[int], added_mask: list[int] | None, max_model_len: int
+) -> Iterator[list[int]]:
+    if (
+        len(token_ids) <= max_model_len
+        or added_mask is None
+        or len(added_mask) != len(token_ids)
+        or not any(added_mask)
+    ):
+        yield from chunk_list(token_ids, max_model_len)
+        return
+
+    prefix_len = added_mask.index(0) if 0 in added_mask else len(added_mask)
+    suffix_len = next(
+        (i for i, added in enumerate(reversed(added_mask)) if not added),
+        len(added_mask),
+    )
+    capacity = max_model_len - prefix_len - suffix_len
+    if capacity <= 0:
+        raise VLLMValidationError(
+            "Chunked embedding processing has no room for text after adding "
+            "the tokenizer's special tokens."
+        )
+
+    if sum(added_mask) != prefix_len + suffix_len:
+        # An interior marker cannot be reconstructed from boundary tokens.
+        yield from chunk_list(token_ids, max_model_len)
+        return
+
+    content_end = len(token_ids) - suffix_len
+
+    prefix = token_ids[:prefix_len]
+    suffix = token_ids[content_end:]
+    for chunk in chunk_list(token_ids[prefix_len:content_end], capacity):
+        yield prefix + chunk + suffix
+
+
 class EmbedIOProcessor(PoolingIOProcessor):
     name = "embed"
 
@@ -104,6 +141,21 @@ class EmbedIOProcessor(PoolingIOProcessor):
             requests = self._get_request_factory_chat_input_online(ctx)
         else:
             requests = super().get_request_factory_online(ctx)
+
+        if self.enable_chunked_processing and isinstance(
+            ctx.request,
+            (
+                CohereEmbedRequest,
+                EmbeddingCompletionRequest,
+                EmbeddingChatRequest,
+                EmbeddingBatchChatRequest,
+            ),
+        ):
+            for request in requests:
+                if request["tok_params"].add_special_tokens:
+                    request["tok_params"] = replace(
+                        request["tok_params"], retain_added_token_mask=True
+                    )
 
         return requests
 
@@ -160,8 +212,11 @@ class EmbedIOProcessor(PoolingIOProcessor):
             prompt_token_ids = cast(list[int], token_ids)
             cache_salt = cast(str | None, engine_input["prompts"].get("cache_salt"))
 
+            added_mask = cast(
+                list[int] | None, engine_input["prompts"].get("prompt_added_token_mask")
+            )
             for chunk_idx, chunk_tokens in enumerate(
-                chunk_list(prompt_token_ids, max_model_len)
+                _chunk_prompt_tokens(prompt_token_ids, added_mask, max_model_len)
             ):
                 chunked_engine_inputs.append(
                     PoolingEngineInput(

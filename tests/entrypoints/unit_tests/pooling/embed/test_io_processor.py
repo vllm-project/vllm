@@ -8,8 +8,10 @@ import pytest
 import torch
 from PIL import Image
 from pydantic import TypeAdapter, ValidationError
+from transformers import AutoTokenizer
 
 from vllm import PoolingParams
+from vllm.config import ModelConfig, PoolerConfig, VllmConfig
 from vllm.entrypoints.pooling.embed.io_processor import EmbedIOProcessor
 from vllm.entrypoints.pooling.embed.protocol import (
     CohereEmbedRequest,
@@ -29,6 +31,8 @@ from vllm.inputs import mm_input, tokens_input
 from vllm.multimodal.inputs import MultiModalKwargsItems, PlaceholderRange
 from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import PoolingOutput, PoolingRequestOutput
+from vllm.renderers.hf import HfRenderer
+from vllm.tokenizers.hf import get_cached_tokenizer
 
 
 class TestEmbeddingRequestParsing:
@@ -597,6 +601,78 @@ class TestChunkedEmbeddingProcessing:
             ctx.final_res_batch[1].outputs.data,
             torch.tensor([9.0, 9.0]),
         )
+
+
+@pytest.mark.parametrize(
+    "model", ["BAAI/bge-small-en-v1.5", "Qwen/Qwen3-Embedding-0.6B"]
+)
+@pytest.mark.parametrize("input_kind", ["wrapped_text", "raw_text", "token_ids"])
+def test_chunked_text_preserves_tokenizer_boundaries(model, input_kind):
+    max_model_len = 16
+    text = "A retrieval system embeds documents and compares them with a query. " * 3
+    tokenizer = AutoTokenizer.from_pretrained(model)
+    if model.startswith("BAAI/"):
+        prefix, suffix = [tokenizer.cls_token_id], [tokenizer.sep_token_id]
+    else:
+        prefix, suffix = [], [tokenizer.convert_tokens_to_ids("<|endoftext|>")]
+        text += "<|endoftext|> is a literal marker in this document."
+    content = tokenizer.encode(text, add_special_tokens=False)
+    wrapped = [*prefix, *content, *suffix]
+    assert tokenizer.encode(text) == wrapped
+    request = EmbeddingCompletionRequest(
+        model=model,
+        input=wrapped if input_kind == "token_ids" else text,
+        add_special_tokens=input_kind != "raw_text",
+    )
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=model,
+            runner="pooling",
+            max_model_len=max_model_len,
+            dtype="float32",
+            pooler_config=PoolerConfig(
+                enable_chunked_processing=True, max_embed_len=128
+            ),
+        ),
+    )
+    renderer = HfRenderer(config, get_cached_tokenizer(tokenizer))
+    try:
+        processor = EmbedIOProcessor(config, renderer, None)
+        ctx = PoolingServeContext(
+            request=request,
+            model_name=model,
+            request_id="chunked-boundaries",
+            pooling_params=request.to_pooling_params(),
+            lora_request=None,
+            priorities=0,
+            prompt_extras=None,
+        )
+        ctx.engine_inputs = [
+            processor.render(params)
+            for params in processor.get_request_factory_online(ctx)
+        ]
+        processor.maybe_pre_process_chunked(ctx)
+        assert ctx.engine_inputs is not None
+        actual = []
+        for item in ctx.engine_inputs:
+            prompt = item["prompts"]
+            assert prompt["type"] == "token"
+            actual.append(prompt["prompt_token_ids"])
+    finally:
+        renderer.shutdown()
+
+    if input_kind == "wrapped_text":
+        capacity = max_model_len - len(prefix) - len(suffix)
+        expected = [
+            [*prefix, *content[i : i + capacity], *suffix]
+            for i in range(0, len(content), capacity)
+        ]
+    else:
+        ids = wrapped if input_kind == "token_ids" else content
+        expected = [
+            ids[i : i + max_model_len] for i in range(0, len(ids), max_model_len)
+        ]
+    assert actual == expected
 
 
 # =============================================================================

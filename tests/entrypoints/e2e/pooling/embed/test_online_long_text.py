@@ -14,6 +14,7 @@ import pytest
 import pytest_asyncio
 import requests
 import torch
+from transformers import AutoTokenizer
 
 from tests.utils import RemoteOpenAIServer
 from vllm.entrypoints.pooling.embed.protocol import EmbeddingResponse
@@ -496,3 +497,54 @@ async def test_truncate_prompt_tokens_above_max_model_len(
     )
 
     assert embedding_response.usage.prompt_tokens == 600
+
+
+def test_chunked_cls_embedding_matches_independent_chunks():
+    model = "BAAI/bge-small-en-v1.5"
+    max_model_len = 16
+    text = (
+        "A retrieval system embeds documents and compares them with a query vector. "
+        "The highest scoring documents supply context to the language model. "
+        "Independent chunks let the encoder handle documents larger than its context."
+    )
+    tokenizer = AutoTokenizer.from_pretrained(model)
+    content = tokenizer.encode(text, add_special_tokens=False)
+    capacity = max_model_len - 2
+    chunks = [
+        [tokenizer.cls_token_id, *content[i : i + capacity], tokenizer.sep_token_id]
+        for i in range(0, len(content), capacity)
+    ]
+    args = [
+        "--runner",
+        "pooling",
+        "--dtype",
+        "float32",
+        "--enforce-eager",
+        "--max-model-len",
+        str(max_model_len),
+        "--pooler-config",
+        '{"enable_chunked_processing": true, "max_embed_len": 128}',
+        "--gpu-memory-utilization",
+        "0.2",
+    ]
+    with RemoteOpenAIServer(model, args) as server:
+        url = server.url_for("v1/embeddings")
+
+        def embed(inputs):
+            response = requests.post(
+                url, json={"model": model, "input": inputs, "encoding_format": "float"}
+            )
+            response.raise_for_status()
+            return response.json()
+
+        document = embed(text)
+        separate = embed(chunks)
+
+    vectors = torch.tensor([item["embedding"] for item in separate["data"]])
+    weights = torch.tensor([len(chunk) for chunk in chunks])
+    expected = torch.nn.functional.normalize(
+        (vectors * weights.unsqueeze(1)).sum(dim=0), dim=0
+    )
+    actual = torch.tensor(document["data"][0]["embedding"])
+    assert torch.nn.functional.cosine_similarity(actual, expected, dim=0) > 0.9999
+    assert document["usage"]["prompt_tokens"] == len(content) + 2
