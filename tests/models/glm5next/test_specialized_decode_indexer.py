@@ -82,11 +82,9 @@ def test_query_epilogue_matches_unfused(tokens):
     torch.testing.assert_close(key, ref_key.bfloat16(), atol=2**-7, rtol=2**-7)
 
 
-@pytest.mark.parametrize("tokens", [1, 16])
+@pytest.mark.parametrize("tokens", [1, 6, 16])
 def test_fused_query_matches_pair(tokens):
-    """The projection kernel with the query epilogue inside writes what the
-    projection and `indexer_query` write; repeated calls advance its grid
-    barrier."""
+    """Replay the selected query path, including a six-row MTP5 verify step."""
     from vllm.models.glm5next.nvidia.specialized_decode.indexer import (
         IndexerProjection,
     )
@@ -113,12 +111,18 @@ def test_fused_query_matches_pair(tokens):
         eps=1e-6,
     )
     scale = DIM**-0.5 * HEADS**-0.5
+    x = torch.zeros(tokens, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    q = torch.zeros(tokens, HEADS * DIM, device="cuda", dtype=torch.bfloat16)
+    projection.fused(x, q, norm, scale, 32)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        q_fp8, weights, key, fused_gate = projection.fused(x, q, norm, scale, 32)
     for _ in range(3):
-        x = torch.randn(tokens, HIDDEN, generator=g, device="cuda").bfloat16()
-        q = torch.randn(tokens, HEADS * DIM, generator=g, device="cuda").bfloat16()
+        x.normal_(generator=g)
+        q.normal_(generator=g)
         k, w, gate_score = projection(x)
         ref_q, ref_w, ref_key = indexer_query(q, k, w, norm, scale, 32)
-        q_fp8, weights, key, fused_gate = projection.fused(x, q, norm, scale, 32)
+        graph.replay()
         assert torch.equal(q_fp8.view(torch.uint8), ref_q.view(torch.uint8))
         assert torch.equal(weights, ref_w)
         assert torch.equal(fused_gate, gate_score)
