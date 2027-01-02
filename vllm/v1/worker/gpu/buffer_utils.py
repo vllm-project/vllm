@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import array
+import contextvars
+import threading
+import weakref
 from collections.abc import Collection, Sequence
+from contextlib import contextmanager
 from functools import partial
 from typing import Any, TypeAlias
 
@@ -11,6 +15,7 @@ import torch
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.platform_utils import is_pin_memory_available, is_uva_available
 from vllm.utils.torch_utils import (
     TORCH_DTYPE_TO_ARRAY_TYPECODE,
@@ -29,6 +34,49 @@ _WRITE_BLOCK_SIZE = 1024
 # Staged by reference rather than copied; see StagedWriteTensor.stage_write.
 _BUFFER_TYPES = (np.ndarray, array.array)
 _Chunk: TypeAlias = "np.ndarray | array.array[Any]"
+
+_COMPLETION_EVENTS_SUPPORTED = not current_platform.is_cpu()
+_CAPTURE_DEPTH: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "vllm_uva_pool_capture_depth", default=0
+)
+_ALL_POOLS: weakref.WeakSet[Any] = weakref.WeakSet()
+_PERSISTENT_POOLS: weakref.WeakSet[Any] = weakref.WeakSet()
+_PENDING_POOLS: weakref.WeakSet[Any] = weakref.WeakSet()
+_POOLS_LOCK = threading.Lock()
+
+
+def _is_capturing() -> bool:
+    if _CAPTURE_DEPTH.get() > 0:
+        return True
+    try:
+        return bool(current_platform.is_current_stream_capturing())
+    except Exception:
+        return False
+
+
+@contextmanager
+def uva_pool_capture_guard():
+    token = _CAPTURE_DEPTH.set(_CAPTURE_DEPTH.get() + 1)
+    try:
+        yield
+    finally:
+        _CAPTURE_DEPTH.reset(token)
+
+
+class _SlotCompletion:
+    __slots__ = ("event",)
+
+    def __init__(self, stream: torch.Stream | None = None):
+        self.event = torch.Event(blocking=True)
+        if stream is None:
+            self.event.record()
+        else:
+            self.event.record(stream)
+
+    def wait(self) -> None:
+        if not self.event.query():
+            with gpu_sync_allowed():
+                self.event.synchronize()
 
 
 def set_default_max_concurrency(n: int) -> None:
@@ -89,7 +137,10 @@ class NonUvaBuffer:
 class UvaBufferPool:
     """Preallocate each slot at size, growing its first dimension as needed.
 
-    Callers must retire a slot's GPU readers before reuse, including growth.
+    Each slot records the completion event of the step that last read it.
+    Model runners call `record_uva_pool_step_completion` after all device work
+    for a step has been enqueued, and this pool retires a slot before reusing
+    or growing it.
     """
 
     def __init__(
@@ -97,6 +148,7 @@ class UvaBufferPool:
         size: int | Sequence[int],
         dtype: torch.dtype,
         max_concurrency: int | None = None,
+        persistent_reads: bool = False,
     ):
         if max_concurrency is None:
             max_concurrency = _DEFAULT_MAX_CONCURRENCY
@@ -109,15 +161,64 @@ class UvaBufferPool:
         self._uva_bufs = [self._buffer_cls(size, dtype) for _ in range(max_concurrency)]
         # Current buffer index
         self._curr = 0
+        self._slot_completions: list[_SlotCompletion | None] = [None] * max_concurrency
+        self._pending_slots: set[int] = set()
+        self._last_slot: int | None = None
+        # Keep old storage alive when a captured graph still points to it.
+        self._retired_buffers: list[UvaBuffer | NonUvaBuffer] = []
+        with _POOLS_LOCK:
+            _ALL_POOLS.add(self)
+            if persistent_reads:
+                _PERSISTENT_POOLS.add(self)
+
+    def _retire_slot(self, idx: int) -> None:
+        completion = self._slot_completions[idx]
+        if completion is not None:
+            self._slot_completions[idx] = None
+            if not _is_capturing():
+                completion.wait()
+        self._pending_slots.discard(idx)
+
+    def _mark_pending(self, idx: int) -> None:
+        if not _COMPLETION_EVENTS_SUPPORTED:
+            return
+        self._pending_slots.add(idx)
+        self._last_slot = idx
+        with _POOLS_LOCK:
+            _PENDING_POOLS.add(self)
+
+    def _attach_current_completion(self, completion: _SlotCompletion) -> None:
+        if self._last_slot is not None:
+            self._slot_completions[self._last_slot] = completion
+
+    def _attach_pending_completion(self, completion: _SlotCompletion) -> None:
+        for idx in self._pending_slots:
+            self._slot_completions[idx] = completion
+        self._pending_slots.clear()
+
+    def _retire_all(self) -> None:
+        for idx, completion in enumerate(self._slot_completions):
+            if completion is not None:
+                if not _is_capturing():
+                    completion.wait()
+                self._slot_completions[idx] = None
+        self._pending_slots.clear()
+        with _POOLS_LOCK:
+            _PENDING_POOLS.discard(self)
 
     def _next_buf(self, n: int) -> UvaBuffer | NonUvaBuffer:
         # Round robin to the next buffer.
         self._curr = (self._curr + 1) % self.max_concurrency
-        buf = self._uva_bufs[self._curr]
-        if n > buf.cpu.shape[0]:
+        idx = self._curr
+        buf = self._uva_bufs[idx]
+        growing = n > buf.cpu.shape[0]
+        self._retire_slot(idx)
+        if growing:
             capacity = 1 << (n - 1).bit_length()
+            self._retired_buffers.append(buf)
             buf = self._buffer_cls((capacity, *buf.cpu.shape[1:]), self.dtype)
-            self._uva_bufs[self._curr] = buf
+            self._uva_bufs[idx] = buf
+        self._mark_pending(idx)
         return buf
 
     def copy_to_uva(self, x: torch.Tensor | np.ndarray | list) -> torch.Tensor:
@@ -157,13 +258,38 @@ class UvaBackedTensor:
         self.np = self.cpu.numpy()
 
         # Buffers for concurrency
-        self.pool = UvaBufferPool(size, dtype, max_concurrency)
+        self.pool = UvaBufferPool(size, dtype, max_concurrency, persistent_reads=True)
         self.gpu = self.pool.copy_to_uva(self.np)
 
     def copy_to_uva(self, n: int | None = None) -> torch.Tensor:
         # CPU-to-CPU copy
         self.gpu = self.pool.copy_to_uva(self.np[:n] if n is not None else self.np)
         return self.gpu
+
+
+def record_uva_pool_step_completion(stream: torch.Stream | None = None) -> None:
+    if not _COMPLETION_EVENTS_SUPPORTED or _is_capturing():
+        return
+    with _POOLS_LOCK:
+        persistent = list(_PERSISTENT_POOLS)
+        pending = list(_PENDING_POOLS)
+        _PENDING_POOLS.clear()
+    if not persistent and not pending:
+        return
+    completion = _SlotCompletion(stream)
+    for pool in persistent:
+        pool._attach_current_completion(completion)
+    for pool in pending:
+        pool._attach_pending_completion(completion)
+
+
+def synchronize_uva_pool_completions() -> None:
+    if not _COMPLETION_EVENTS_SUPPORTED or _is_capturing():
+        return
+    with _POOLS_LOCK:
+        pools = list(_ALL_POOLS)
+    for pool in pools:
+        pool._retire_all()
 
 
 class StagedWriteTensor:

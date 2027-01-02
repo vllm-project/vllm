@@ -125,7 +125,12 @@ from vllm.v1.worker.gpu.attn_utils import (
     warn_if_kv_cache_dtype_recipe_unused,
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
-from vllm.v1.worker.gpu.buffer_utils import set_default_max_concurrency
+from vllm.v1.worker.gpu.buffer_utils import (
+    record_uva_pool_step_completion,
+    set_default_max_concurrency,
+    synchronize_uva_pool_completions,
+    uva_pool_capture_guard,
+)
 from vllm.v1.worker.gpu.cp_utils import (
     check_attention_cp_compatibility,
     prepare_dcp_local_seq_lens,
@@ -1070,6 +1075,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Non-last PP ranks don't produce output for sampling.
         if not self.is_last_pp_rank:
+            record_uva_pool_step_completion()
             return None, None
 
         assert self.execute_model_state is not None
@@ -1143,6 +1149,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         assert hidden_states is not None  # Last PP rank always has hidden_states
         sample_hidden_states = hidden_states[input_batch.logits_indices]
+        record_uva_pool_step_completion()
         return hidden_states, sample_hidden_states
 
     @torch.inference_mode()
@@ -1162,6 +1169,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Default pass: compiles the kernels the first real step uses (logits in
         # the model dtype, no per-request processing).
         self.sampler(logits, dummy_input_batch)
+        record_uva_pool_step_completion()
         if current_platform.is_cpu():
             # The CPU worker sizes the KV cache from process RSS, which would
             # keep the extra pass's buffers, and has no warmup OOM to prevent.
@@ -1283,7 +1291,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         compilation_counter.num_gpu_runner_capture_triggers += 1
 
         start_time = time.perf_counter()
-        with freeze_gc_for_cudagraph_capture():
+        synchronize_uva_pool_completions()
+        with freeze_gc_for_cudagraph_capture(), uva_pool_capture_guard():
             torch.accelerator.empty_cache()
             start_free_gpu_memory = torch.accelerator.get_memory_info()[0]
 
@@ -2015,7 +2024,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 output = self._merge_ec_connector_no_forward(
                     scheduler_output, empty_output
                 )
-                return self.kv_connector.add_kv_checksums(output)
+                output = self.kv_connector.add_kv_checksums(output)
+                record_uva_pool_step_completion()
+                return output
 
         # Get batch descriptor and sync across DP ranks.
         num_reqs = len(scheduler_output.num_scheduled_tokens)
@@ -2071,7 +2082,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # All DP ranks have zero tokens to run.
             empty_output = self.kv_connector.no_forward(scheduler_output)
             output = self._merge_ec_connector_no_forward(scheduler_output, empty_output)
-            return self.kv_connector.add_kv_checksums(output)
+            output = self.kv_connector.add_kv_checksums(output)
+            record_uva_pool_step_completion()
+            return output
 
         cudagraph_stats = None
         if not dummy_run:
@@ -2478,7 +2491,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # The first PP rank holds the encoder cache, so pass its EC output on.
             output = ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
             output = ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
-            return self.kv_connector.add_kv_checksums(output)
+            output = self.kv_connector.add_kv_checksums(output)
+            record_uva_pool_step_completion()
+            return output
 
         # Last rank: sample tokens
         assert hidden_states is not None
@@ -2659,7 +2674,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # The output copy was enqueued before postprocess and drafter KV writes.
             async_output.wait_for_stream(self.main_stream)
 
-        return self.kv_connector.add_kv_checksums(async_output)
+        output = self.kv_connector.add_kv_checksums(async_output)
+        record_uva_pool_step_completion()
+        return output
 
     def _get_num_drafted_and_verified(
         self, input_batch: InputBatch, num_sampled: torch.Tensor
@@ -2714,7 +2731,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.postprocess_num_computed_tokens(input_batch)
             output = ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
             output = ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
-            return self.kv_connector.add_kv_checksums(output)
+            output = self.kv_connector.add_kv_checksums(output)
+            record_uva_pool_step_completion()
+            return output
 
         assert self.pooling_runner is not None
         pooler_output, finished_mask = self.pooling_runner.pool(
@@ -2737,7 +2756,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
         self.postprocess_num_computed_tokens(input_batch)
-        return self.kv_connector.add_kv_checksums(async_output)
+        output = self.kv_connector.add_kv_checksums(async_output)
+        record_uva_pool_step_completion()
+        return output
 
     def postprocess_num_computed_tokens(self, input_batch: InputBatch) -> None:
         # Update the number of computed tokens.
