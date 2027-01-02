@@ -4255,8 +4255,11 @@ def _can_use_aiter_sparse_prefill_opus(
         and q.shape[0] >= _GFX950_AITER_SPARSE_PREFILL_OPUS_MIN_QUERIES
         and q.is_cuda
         and output.shape == q.shape
+        # The only head width OPUS is compiled for.
+        and q.shape[-1] == 512
         and kv.shape[-1] == q.shape[-1]
-        and q.dtype in (torch.bfloat16, torch.float16)
+        # AITER raises for fp16 since v0.1.30.
+        and q.dtype == torch.bfloat16
         and kv.dtype == q.dtype
         and output.dtype == q.dtype
         and kv.device == q.device
@@ -4264,10 +4267,14 @@ def _can_use_aiter_sparse_prefill_opus(
         and q.stride(-1) == 1
         and kv.stride(-1) == 1
         and output.stride() == q.stride()
-        and attn_sink is not None
-        and attn_sink.shape == (q.shape[1],)
-        and attn_sink.dtype == torch.float32
-        and attn_sink.device == q.device
+        and (
+            attn_sink is None
+            or (
+                attn_sink.shape == (q.shape[1],)
+                and attn_sink.dtype == torch.float32
+                and attn_sink.device == q.device
+            )
+        )
     )
 
 
@@ -4277,12 +4284,17 @@ def _rocm_sparse_attn_prefill_ragged_aiter_opus(
     indices: torch.Tensor,
     indptr: torch.Tensor,
     scale: float,
-    attn_sink: torch.Tensor,
+    attn_sink: torch.Tensor | None,
     output: torch.Tensor,
 ) -> bool:
     pa_sparse_prefill_opus = _get_aiter_sparse_prefill_opus()
     if pa_sparse_prefill_opus is None:
         return False
+    if attn_sink is None:
+        # exp(-1e30 - max) is 0, so this sink adds nothing to the denominator.
+        # attn_sink=None can give wrong output at up to 32 heads: -ffast-math drops
+        # the kernels' -inf for a missing sink (ROCm/aiter#10334 fixes it).
+        attn_sink = q.new_full((q.shape[1],), -1e30, dtype=torch.float32)
 
     indices = _as_int32_contiguous_1d(indices)
     indptr = _as_int32_contiguous_1d(indptr)
@@ -5102,7 +5114,6 @@ def rocm_sparse_attn_prefill(
                 else (indices_2d >= 0).sum(dim=-1, dtype=torch.int32),
                 num_rows=kv.shape[0],
             )
-        assert opus_attn_sink is not None
         if _rocm_sparse_attn_prefill_ragged_aiter_opus(
             q=q,
             kv=kv.squeeze(1),
