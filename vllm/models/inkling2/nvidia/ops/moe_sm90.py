@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 _DEFAULT_BLOCK_M = 64
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T"])
 def _select_kernel(
     Partials,
     Bias,
