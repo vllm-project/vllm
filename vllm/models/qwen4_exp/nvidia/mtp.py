@@ -22,6 +22,7 @@ from transformers import Qwen4ExpTextConfig
 
 from vllm import envs
 from vllm.config import VllmConfig, replace, set_current_vllm_config
+from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.kernels.triton.fused_pre_fc_norms import fused_pre_fc_norms_split
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
@@ -181,6 +182,26 @@ def _make_draft_vllm_config(
     return draft_vllm_config
 
 
+def _gather_mtp_projections(
+    inputs_embeds: torch.Tensor, hidden_states: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if inputs_embeds.dtype != hidden_states.dtype:
+        # Preserve the output dtype of each projection.
+        return (
+            tensor_model_parallel_all_gather(inputs_embeds),
+            tensor_model_parallel_all_gather(hidden_states),
+        )
+
+    num_tokens, hc_count, _ = hidden_states.shape
+    # Stack rows, not channels, so each row gathers its own TP shards in
+    # rank order. Both resulting slices are contiguous.
+    packed = torch.cat((inputs_embeds, hidden_states.flatten(0, 1)), dim=0)
+    packed = tensor_model_parallel_all_gather(packed)
+    return packed[:num_tokens], packed[num_tokens:].view(
+        num_tokens, hc_count, packed.shape[-1]
+    )
+
+
 class Qwen4ExpMultiTokenPredictor(nn.Module):
     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
 
@@ -240,7 +261,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             self.fc_embedding = ColumnParallelLinear(
                 self.hidden_size,
                 self.hidden_size,
-                gather_output=True,
+                gather_output=False,
                 bias=False,
                 return_bias=False,
                 quant_config=draft_vllm_config.quant_config,
@@ -249,7 +270,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             self.fc_hidden = ColumnParallelLinear(
                 self.hidden_size,
                 self.hidden_size,
-                gather_output=True,
+                gather_output=False,
                 bias=False,
                 return_bias=False,
                 quant_config=draft_vllm_config.quant_config,
@@ -363,7 +384,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             self.pre_fc_norm_hidden.weight,
             self.pre_fc_norm_embedding.variance_epsilon,
         )
-        # Embedding branch: pre-norm -> fc_embedding -> [T, H].
+        # Keep both projections local until they can share a TP all-gather.
         inputs_embeds = self.fc_embedding(inputs_embeds)
 
         # Backbone hidden is multi-stream [T, hc_count*H] (scheme A:
@@ -372,6 +393,10 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         # step's multi stream).
         hidden_states = hidden_states.view(num_tokens, hc_count, hidden_size)
         hidden_states = self.fc_hidden(hidden_states)
+        if self.fc_embedding.tp_size > 1:
+            inputs_embeds, hidden_states = _gather_mtp_projections(
+                inputs_embeds, hidden_states
+            )
         hidden_states = hidden_states.flatten(-2)
         prev_block_output = inputs_embeds
 
