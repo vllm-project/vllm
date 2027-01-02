@@ -6,10 +6,18 @@ and idempotent close().  Tests use mock to replace real I/O operations
 Requires hf3fs_fuse.io to be installed; skipped otherwise.
 """
 
+from contextlib import closing
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
+
+from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs import hf3fs_client
+from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.hf3fs_client import (
+    Hf3fsClient,
+)
+from vllm.utils import host_memory
 
 HF3FS_AVAILABLE = True
 try:
@@ -20,10 +28,6 @@ try:
         make_iovec,
         register_fd,
     )
-
-    from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.hf3fs_client import (
-        Hf3fsClient,
-    )
 except Exception:
     HF3FS_AVAILABLE = False
 
@@ -31,6 +35,92 @@ requires_hf3fs = pytest.mark.skipif(
     not HF3FS_AVAILABLE,
     reason="hf3fs_fuse.io is not available on this machine",
 )
+
+
+@pytest.fixture
+def mock_hf3fs(monkeypatch):
+    monkeypatch.setattr(hf3fs_client, "HF3FS_AVAILABLE", True)
+    for name in (
+        "register_fd",
+        "deregister_fd",
+        "extract_mount_point",
+        "make_ioring",
+        "make_iovec",
+    ):
+        monkeypatch.setattr(hf3fs_client, name, MagicMock(), raising=False)
+
+
+@pytest.fixture
+def cuda_runtime(mock_hf3fs):
+    with (
+        patch.object(hf3fs_client.current_platform, "is_cuda", return_value=True),
+        patch.object(hf3fs_client, "_load_cuda_shm_ops"),
+        patch("torch.cuda.Stream"),
+        patch.object(host_memory, "_cudart") as cudart,
+    ):
+        runtime = cudart.return_value
+        runtime.cudaHostUnregister.return_value = 0
+        yield runtime
+
+
+def test_register_shm_and_fall_back_per_direction(tmp_path, cuda_runtime):
+    cuda_runtime.cudaHostRegister.side_effect = [0, 2]
+    staging = torch.zeros(1024, dtype=torch.uint8)
+    with patch("torch.empty", return_value=staging) as allocate:
+        client = Hf3fsClient(str(tmp_path / "data"), 1024, 256, 4)
+    try:
+        ptr = client.shm_r_tensor.data_ptr()
+        assert client.r_pinned.data_ptr() == ptr
+        assert client.w_pinned is staging
+        assert allocate.call_count == 1
+    finally:
+        client.close()
+    client.close()
+    cuda_runtime.cudaHostUnregister.assert_called_once_with(ptr)
+
+
+def test_bad_batch_closes_client_and_unpins_shm(tmp_path, cuda_runtime):
+    cuda_runtime.cudaHostRegister.return_value = 0
+    with closing(Hf3fsClient(str(tmp_path / "data"), 1024, 256, 4)) as client:
+        ptrs = {client.shm_r_tensor.data_ptr(), client.shm_w_tensor.data_ptr()}
+        with pytest.raises(ValueError):
+            client.batch_read([-1], [torch.zeros(1)])
+        assert client.file is None
+        assert cuda_runtime.cudaHostUnregister.call_count == 2
+    assert {c.args[0] for c in cuda_runtime.cudaHostUnregister.call_args_list} == ptrs
+
+
+def test_constructor_failure_unpins_registered_shm(tmp_path, cuda_runtime):
+    cuda_runtime.cudaHostRegister.side_effect = [0, 2]
+    with (
+        patch("torch.empty", side_effect=RuntimeError("allocation failed")),
+        pytest.raises(RuntimeError, match="allocation failed"),
+    ):
+        Hf3fsClient(str(tmp_path / "data"), 1024, 256, 4)
+    ptr = cuda_runtime.cudaHostRegister.call_args_list[0].args[0]
+    cuda_runtime.cudaHostUnregister.assert_called_once_with(ptr)
+
+
+@pytest.mark.skipif(
+    not hf3fs_client.current_platform.is_cuda(), reason="CUDA extension"
+)
+@pytest.mark.parametrize("direct", [True, False])
+def test_cuda_partial_batch_round_trip(tmp_path, direct, monkeypatch, mock_hf3fs):
+    if not direct:
+        monkeypatch.setattr(host_memory._cudart(), "cudaHostRegister", lambda *_: 2)
+    with closing(Hf3fsClient(str(tmp_path / "data"), 4096, 1024, 4)) as client:
+        assert (client.r_pinned is client.shm_r_tensor) == direct
+        assert (client.w_pinned is client.shm_w_tensor) == direct
+        src = torch.arange(128, device="cuda", dtype=torch.int32)
+        dst = torch.empty_like(src)
+        event = torch.cuda.Event()
+        event.record()
+        client.batch_write([0, 1024], list(src.split(64)), event)
+        assert torch.equal(client.shm_w_tensor[:512], src.cpu().view(torch.uint8))
+
+        client.shm_r_tensor.copy_(client.shm_w_tensor)
+        client.batch_read([0, 1024], list(dst.split(64)))
+        assert torch.equal(dst, src)
 
 
 # ---------------------------------------------------------------------------
