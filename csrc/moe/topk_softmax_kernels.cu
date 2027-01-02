@@ -16,6 +16,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <cmath>
 #include <type_traits>
 
 #include <cuda_runtime.h>
@@ -281,6 +282,8 @@ __launch_bounds__(TPB) __global__ void moeTopK(
   #define VLLM_TOPK_HAS_WARP_REDUX 0
 #endif
 
+constexpr float kClearedChoice = -10000.f;
+
 #if VLLM_TOPK_HAS_WARP_REDUX
 // The selections of one row that one full warp owns. Lane i holds selection i.
 struct FullWarpTopk
@@ -290,16 +293,12 @@ struct FullWarpTopk
     float selected_sum; // Sum of the k selected scores in selection order; the same on all lanes.
 };
 
-/*
-  Top-k selection for a row that one full warp owns, without a correction bias. The result is bitwise identical
-  to the shuffle butterfly in topkGating: scores are >= +0 after the NaN/Inf clamp, so their bits order like the
-  values, and ties go to the lowest expert. Each round is two redux.sync ops (max key, then min expert among the
-  lanes that hold it), and only the lane that owned the winner rescans its slots. The selections stay in
-  registers, so the caller writes the row once. Needs k <= WARP_SIZE_PARAM and all lanes of the warp active.
-*/
-template <int VPT, int ELTS_PER_LDG, int WARP_SIZE_PARAM>
-__device__ __forceinline__ FullWarpTopk selectTopkFullWarp(
-    const float (&scores)[VPT], const int lane, const int first_col, const int k)
+// One full warp owns the row. Reduce the largest key, then the lowest expert
+// holding it. Only the winning lane rescans its slots.
+template <int VPT, int ELTS_PER_LDG, int WARP_SIZE_PARAM, bool UNBIASED, bool PADDED>
+__device__ __forceinline__ bool selectTopkFullWarp(
+    const float (&scores)[VPT], const int lane, const int first_col, const int k,
+    const float* bias, const int ncols, FullWarpTopk& out)
 {
     static_assert(WARP_SIZE_PARAM == 32, "redux.sync reduces a 32-lane warp");
     constexpr uint32_t kFullWarpMask = 0xffffffffu;
@@ -307,25 +306,47 @@ __device__ __forceinline__ FullWarpTopk selectTopkFullWarp(
     constexpr uint32_t kNoCandidate = 0xffffffffu;
     constexpr int COLS_PER_GROUP_LDG = ELTS_PER_LDG * WARP_SIZE_PARAM;
 
-    // A finite score >= +0 has bits <= 0x7f7fffff, so the +1 cannot overflow and keeps a +0 score above
-    // kSelectedKey.
     uint32_t keys[VPT];
+    bool needs_butterfly = false;
 #pragma unroll
     for (int slot = 0; slot < VPT; ++slot) {
-        keys[slot] = __float_as_uint(scores[slot]) + 1u;
+        if constexpr (UNBIASED) {
+            // Clamped scores are nonnegative. Reserve zero for cleared slots.
+            keys[slot] = __float_as_uint(scores[slot]) + 1u;
+        } else {
+            const int col = first_col + (slot / ELTS_PER_LDG) * COLS_PER_GROUP_LDG + slot % ELTS_PER_LDG;
+            if (PADDED && col >= ncols) {
+                keys[slot] = kSelectedKey;
+                continue;
+            }
+            const float val = bias ? scores[slot] + bias[col] : scores[slot];
+            // A NaN or a choice at/below the butterfly's clear value can
+            // change which expert wins a later round.
+            if (!(val > kClearedChoice)) needs_butterfly = true;
+            const uint32_t bits = __float_as_uint(val == 0.f ? 0.f : val);
+            keys[slot] = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+        }
+    }
+    if constexpr (!UNBIASED) {
+        if (bias && __any_sync(kFullWarpMask, needs_butterfly)) {
+            return false;
+        }
     }
 
     // Slots are scanned in increasing expert order and only a larger key replaces, so ties keep the lowest expert.
     uint32_t best_key;
+    float best_score;
     int best_slot;
     uint32_t best_expert;
     const auto scan_lane = [&]() {
         best_key = keys[0];
+        if constexpr (!UNBIASED) best_score = scores[0];
         best_slot = 0;
 #pragma unroll
         for (int slot = 1; slot < VPT; ++slot) {
             if (keys[slot] > best_key) {
                 best_key = keys[slot];
+                if constexpr (!UNBIASED) best_score = scores[slot];
                 best_slot = slot;
             }
         }
@@ -337,7 +358,13 @@ __device__ __forceinline__ FullWarpTopk selectTopkFullWarp(
     for (int k_idx = 0; k_idx < k; ++k_idx) {
         const uint32_t max_key = __reduce_max_sync(kFullWarpMask, best_key);
         const uint32_t expert = __reduce_min_sync(kFullWarpMask, best_key == max_key ? best_expert : kNoCandidate);
-        const float score = __uint_as_float(max_key - 1u);
+        float score;
+        if constexpr (UNBIASED) {
+            score = __uint_as_float(max_key - 1u);
+        } else {
+            const int winning_lane = (expert / ELTS_PER_LDG) % WARP_SIZE_PARAM;
+            score = __shfl_sync(kFullWarpMask, best_score, winning_lane);
+        }
         result.selected_sum += score;
         if (lane == k_idx) {
             result.score = score;
@@ -345,6 +372,10 @@ __device__ __forceinline__ FullWarpTopk selectTopkFullWarp(
         }
         // Each expert belongs to one lane, so only the owner of the winner matches.
         if (best_expert == expert) {
+            if constexpr (!UNBIASED) {
+                // Recover the slot from the winner to shorten its live range.
+                best_slot = (expert / COLS_PER_GROUP_LDG) * ELTS_PER_LDG + expert % ELTS_PER_LDG;
+            }
 #pragma unroll
             for (int slot = 0; slot < VPT; ++slot) {
                 keys[slot] = slot == best_slot ? kSelectedKey : keys[slot];
@@ -352,14 +383,20 @@ __device__ __forceinline__ FullWarpTopk selectTopkFullWarp(
             scan_lane();
         }
     }
-    return result;
+    out = result;
+    return true;
 }
 #endif
 
-// PADDED rows have fewer than NUM_EXPERTS columns or a padded row stride: each thread loads its columns one at a
-// time and the missing ones score -FLT_MAX, so they are never selected.
+template <int THREADS_PER_ROW, int ELTS_PER_LDG, int VPT, typename IndType>
+__device__ __forceinline__ void selectTopkButterfly(
+    const float (&row_chunk)[VPT], int thread_group_idx, int thread_row, bool row_is_active,
+    float* output, int num_rows, IndType* indices, int* source_rows, int k, int start_expert, int end_expert,
+    bool renormalize, const float* bias, double routed_scaling_factor, const bool* is_padding, int ncols, float masked_bias);
+
+// PADDED rows use scalar loads and fill missing logits with -FLT_MAX.
 template <int VPT, int NUM_EXPERTS, int WARPS_PER_CTA, int BYTES_PER_LDG, int WARP_SIZE_PARAM, typename IndType,
-          typename InputType = float, ScoringFunc SF, bool FULL_WARP_SELECT = false, bool PADDED = false>
+          typename InputType = float, ScoringFunc SF, bool UNBIASED_FULL_WARP = false, bool PADDED = false>
 __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
     void topkGating(const InputType* input, const bool* finished, float* output, const int num_rows, IndType* indices,
         int* source_rows, const int k, const int start_expert, const int end_expert, const bool renormalize,
@@ -578,14 +615,10 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
       }
     }
 
-    static constexpr int COLS_PER_GROUP_LDG = ELTS_PER_LDG * THREADS_PER_ROW;
-
+    static constexpr bool FULL_WARP_SELECT = VLLM_TOPK_HAS_WARP_REDUX && THREADS_PER_ROW == WARP_SIZE_PARAM;
+    const bool fits_warp = k <= WARP_SIZE_PARAM && k <= ncols;
 #if VLLM_TOPK_HAS_WARP_REDUX
-    // The launcher sets FULL_WARP_SELECT only for full-warp rows without a bias and with k <= WARP_SIZE_PARAM.
-    if constexpr (FULL_WARP_SELECT) {
-      static_assert(THREADS_PER_ROW == WARP_SIZE_PARAM, "FULL_WARP_SELECT needs one row per warp");
-      const FullWarpTopk selection = selectTopkFullWarp<VPT, ELTS_PER_LDG, WARP_SIZE_PARAM>(
-          row_chunk, thread_group_idx, first_elt_read_by_thread, k);
+    const auto write_selection = [&](const FullWarpTopk selection) {
       if (thread_group_idx < k) {
         // Same weight arithmetic as the loop below: score * (routed_scaling_factor / renormalization sum).
         float scale = static_cast<float>(routed_scaling_factor);
@@ -603,9 +636,39 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
                                    : (should_process_row ? (selection.expert - start_expert) : ncols);
         source_rows[idx] = thread_group_idx * num_rows + thread_row;
       }
+    };
+    FullWarpTopk selection;
+    if constexpr (UNBIASED_FULL_WARP) {
+      static_assert(FULL_WARP_SELECT && !PADDED);
+      selectTopkFullWarp<VPT, ELTS_PER_LDG, WARP_SIZE_PARAM, true, false>(
+          row_chunk, thread_group_idx, first_elt_read_by_thread, k, nullptr, ncols, selection);
+      write_selection(selection);
       return;
+    } else if constexpr (FULL_WARP_SELECT) {
+      if (fits_warp && selectTopkFullWarp<VPT, ELTS_PER_LDG, WARP_SIZE_PARAM, false, PADDED>(
+              row_chunk, thread_group_idx, first_elt_read_by_thread, k, bias, ncols, selection)) {
+        write_selection(selection);
+        return;
+      }
     }
 #endif
+    if constexpr (!(FULL_WARP_SELECT && UNBIASED_FULL_WARP)) {
+      selectTopkButterfly<THREADS_PER_ROW, ELTS_PER_LDG>(
+          row_chunk, thread_group_idx, thread_row, row_is_active, output, num_rows, indices, source_rows, k,
+          start_expert, end_expert, renormalize, bias, routed_scaling_factor, is_padding, ncols,
+          FULL_WARP_SELECT && fits_warp ? -INFINITY : -FLT_MAX);
+    }
+}
+
+template <int THREADS_PER_ROW, int ELTS_PER_LDG, int VPT, typename IndType>
+__device__ __forceinline__ void selectTopkButterfly(
+    const float (&row_chunk)[VPT], int thread_group_idx, int thread_row, bool row_is_active,
+    float* output, int num_rows, IndType* indices, int* source_rows, int k, int start_expert, int end_expert,
+    bool renormalize, const float* bias, double routed_scaling_factor, const bool* is_padding, int ncols, float masked_bias)
+{
+    static constexpr int LDG_PER_THREAD = VPT / ELTS_PER_LDG;
+    static constexpr int COLS_PER_GROUP_LDG = ELTS_PER_LDG * THREADS_PER_ROW;
+    const int first_elt_read_by_thread = thread_group_idx * ELTS_PER_LDG;
 
     // If bias is not null, use biased value for selection
     float row_chunk_for_choice[VPT];
@@ -617,7 +680,7 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
         for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
           const int expert = first_elt_read_by_thread + ldg * COLS_PER_GROUP_LDG + ii;
           // A masked column must lose even to a negatively biased expert.
-          float bias_val = expert < ncols ? bias[expert] : -FLT_MAX;
+          float bias_val = expert < ncols ? bias[expert] : masked_bias;
           row_chunk_for_choice[ldg * ELTS_PER_LDG + ii] = row_chunk[ldg * ELTS_PER_LDG + ii] + bias_val;
         }
       }
@@ -708,8 +771,7 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
             if (thread_group_idx == thread_to_clear_in_group)
             {
                 const int offset_for_expert = expert % ELTS_PER_LDG;
-                // Safe to set to any negative value since row_chunk values must be between 0 and 1.
-                row_chunk_for_choice[ldg_group_for_expert * ELTS_PER_LDG + offset_for_expert] = -10000.f;
+                row_chunk_for_choice[ldg_group_for_expert * ELTS_PER_LDG + offset_for_expert] = kClearedChoice;
             }
         }
     }
@@ -770,9 +832,8 @@ void topkGatingLauncherHelper(const InputType* input, const bool* finished, floa
     attr.val.programmaticStreamSerializationAllowed = 1;
     config.attrs = &attr;
     config.numAttrs = use_pdl ? 1 : 0;
-    // A separate instantiation for the full-warp redux.sync selection leaves the code generation of the existing
-    // loop (used with a bias, k > WARP_SIZE_PARAM, sub-warp or masked rows) unchanged. Before SM80 the device code
-    // of this instantiation is the existing loop.
+    // Keep packed unbiased rows in a separate kernel so they need only keys,
+    // without the live scores and fallback loop of the general kernel.
     auto kernel =
         topkGating<VPT, EXPERTS, WARPS_PER_TB, BYTES_PER_LDG, WARP_SIZE_PARAM, IndType, InputType, SF, false, PADDED>;
     if constexpr (!PADDED && Constants::THREADS_PER_ROW == WARP_SIZE_PARAM) {

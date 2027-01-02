@@ -512,6 +512,102 @@ def _tie_heavy_logits(
     return logits
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA full-warp selection")
+@pytest.mark.parametrize("num_experts", [60, 100, 160, 200, 256, 300, 384, 400, 512])
+@pytest.mark.parametrize("scoring_func", ["softmax", "sigmoid"])
+@pytest.mark.parametrize(
+    "dtype,indices_type,renormalize",
+    [
+        (torch.float16, torch.int32, False),
+        (torch.bfloat16, torch.int64, True),
+        (torch.float32, torch.int32, True),
+    ],
+)
+def test_topk_full_warp_matches_butterfly(
+    num_experts, scoring_func, dtype, indices_type, renormalize
+):
+    """k=33 forces the butterfly for the same scores and expert layout."""
+    torch.manual_seed(0)
+    logits = _tie_heavy_logits(9, num_experts, dtype)
+    mask = torch.arange(9, device="cuda") % 5 == 4
+    bias = torch.full((num_experts,), -3.0, device="cuda")
+    bias[::3] = -2.0
+    bias[-2:] = float("inf")
+    scale = 2.5 if scoring_func == "sigmoid" else 1.0
+
+    def run(k, correction, normalize=False, factor=1.0):
+        weights = torch.empty((9, k), device="cuda")
+        ids = torch.empty_like(weights, dtype=indices_type)
+        rows = torch.empty_like(weights, dtype=torch.int32)
+        args = (weights, ids, rows, logits, normalize, correction)
+        if scoring_func == "sigmoid":
+            ops.topk_sigmoid(*args, factor, mask)
+        else:
+            ops.topk_softmax(*args, mask)
+        return weights, ids, rows
+
+    for correction in (None, bias):
+        expected, ids, rows = (t[:, :8] for t in run(33, correction))
+        if renormalize:
+            total = sum(expected.unbind(1))
+            denom = torch.where(total > 0, total, 1.0)
+            expected = expected * (torch.full_like(total, scale) / denom)[:, None]
+        else:
+            expected = expected * scale
+        actual = run(8, correction, renormalize, scale)
+        if num_experts in (160, 256) and correction is not None:
+            torch.accelerator.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                actual = run(8, correction, renormalize, scale)
+            for tensor in actual:
+                tensor.fill_(-2)
+            graph.replay()
+        for out, ref in zip(actual, (expected, ids, rows)):
+            torch.testing.assert_close(out, ref, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA full-warp selection")
+@pytest.mark.parametrize(
+    "experts,k,value",
+    [(17, 20, None), (60, 8, -10000.0), (256, 8, -1e30), (160, 8, torch.nan)],
+)
+def test_topk_full_warp_fallback(experts, k, value):
+    """Oversized k and exceptional choices must match the butterfly prefix."""
+    # Zero sigmoid scores exercise the exact -10000 clearing threshold.
+    logits = torch.full((1, experts), -torch.inf, device="cuda")
+    bias = None if value is None else torch.full_like(logits[0], value)
+
+    def run(width):
+        weights = torch.empty((1, width), device="cuda")
+        ids = torch.empty_like(weights, dtype=torch.int32)
+        rows = torch.empty_like(ids)
+        ops.topk_sigmoid(weights, ids, rows, logits, False, bias)
+        return weights, ids, rows
+
+    for actual, ref in zip(run(k), run(33)):
+        torch.testing.assert_close(actual, ref[:, :k], atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.has_device_capability(80),
+    reason="SM80+ full-warp selection",
+)
+def test_topk_full_warp_excludes_padded_columns():
+    """A masked -FLT_MAX column must lose even to real -inf logits or bias."""
+    logits = torch.full((1, 60), -torch.inf, device="cuda")
+    weights = torch.empty((1, 1), device="cuda")
+    ids = torch.empty_like(weights, dtype=torch.int32)
+    rows = torch.empty_like(ids)
+    for bias in (None, logits[0]):
+        ops.topk_softmax(weights, ids, rows, logits, False, bias)
+        assert ids.item() == 0
+        assert weights.item() == 0
+    ops.topk_sigmoid(weights, ids, rows, torch.zeros_like(logits), False, logits[0])
+    assert ids.item() == 0
+    assert weights.item() == 0.5
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike(),
     reason="This test is skipped on non-CUDA platform.",
@@ -532,12 +628,7 @@ def test_topk_without_bias_matches_zero_bias(
     dtype: torch.dtype,
     ties: bool,
 ):
-    """Without a correction bias, rows that one full warp owns select with
-    redux.sync on SM80+. An all-zero bias gives the same choice scores but
-    keeps the original selection loop, so both launches must match bit for
-    bit: weights, expert ids and token_expert_indices, including the
-    lowest-index tie rule, NaN/Inf rows, padding rows and the scaling.
-    """
+    """Zero bias must match the packed unbiased specialization bit for bit."""
     torch.manual_seed(0)
     if ties:
         gating_output = _tie_heavy_logits(num_tokens, num_experts, dtype)
