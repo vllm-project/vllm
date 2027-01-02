@@ -13,6 +13,8 @@ from tests.tool_parsers.utils import (
     run_tool_extraction,
     run_tool_extraction_nonstreaming,
 )
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.parser.parser_manager import ParserManager
 from vllm.tokenizers import TokenizerLike, get_tokenizer
 
 
@@ -155,3 +157,53 @@ class TestDeepSeekV3ToolParser(ToolParserTests):
         assert extracted.tools_called is False
         assert extracted.tool_calls == []
         assert extracted.content == malformed_input
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_r1_reasoning_then_tool_call(streaming: bool):
+    """DeepSeek-R1-0528 pairs this parser with the `deepseek_r1` reasoning parser."""
+    tokenizer = get_tokenizer("deepseek-ai/DeepSeek-R1-0528")
+    output = (
+        "<think>\nI need the weather.\n</think>\n\n"
+        "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n"
+        '```json\n{"city": "Tokyo"}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>'
+    )
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "hi"}],
+        tools=[{"type": "function", "function": {"name": "get_weather"}}],
+    )
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="deepseek_v3",
+        reasoning_parser_name="deepseek_r1",
+        enable_auto_tools=True,
+    )
+    assert parser_cls is not None
+    parser = parser_cls(tokenizer, request.tools)
+    token_ids = tokenizer.encode(output, add_special_tokens=False)
+
+    if streaming:
+        deltas = [
+            parser.parse_delta(
+                tokenizer.decode([token_id]),
+                [token_id],
+                request,
+                prompt_token_ids=[],
+                finished=i == len(token_ids) - 1,
+            )
+            for i, token_id in enumerate(token_ids)
+        ]
+        reasoning = "".join(d.reasoning or "" for d in deltas if d)
+        calls = [c.function for d in deltas if d for c in d.tool_calls or []]
+        name = "".join(c.name or "" for c in calls)
+        arguments = "".join(c.arguments or "" for c in calls)
+    else:
+        reasoning, _, tool_calls = parser.parse(
+            output, request, enable_auto_tools=True, model_output_token_ids=token_ids
+        )
+        assert tool_calls is not None
+        (call,) = tool_calls
+        name, arguments = call.name, call.arguments
+
+    assert reasoning == "\nI need the weather.\n"
+    assert name == "get_weather"
+    assert json.loads(arguments) == {"city": "Tokyo"}
