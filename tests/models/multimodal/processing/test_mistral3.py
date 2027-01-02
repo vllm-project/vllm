@@ -9,6 +9,7 @@ from PIL import Image
 from transformers import AutoProcessor, BatchFeature, PreTrainedConfig
 from transformers.models.pixtral import PixtralProcessor
 
+from vllm.config import DeviceConfig, ModelConfig, VllmConfig
 from vllm.model_executor.layers.fusion.mm_input_norm import (
     FusedMMInputNorm,
     IdentityInputNorm,
@@ -18,14 +19,21 @@ from vllm.model_executor.models.lightonocr import (
     LightOnOCRForConditionalGeneration,
     LightOnOCRProcessingInfo,
 )
-from vllm.model_executor.models.mistral3 import Mistral3HFEncoderInfo
+from vllm.model_executor.models.mistral3 import (
+    Mistral3HFEncoderInfo,
+    Mistral3ProcessingInfo,
+)
 from vllm.model_executor.models.pixtral import (
     PixtralHFEncoderInfo,
     pixtral_patch_embed,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import MultiModalKwargsItems
+from vllm.multimodal.processing import InputProcessingContext
 from vllm.platforms import current_platform
+from vllm.tokenizers import cached_tokenizer_from_config
+from vllm.tokenizers.mistral import MistralTokenizer
 from vllm.triton_utils import HAS_TRITON
 
 from ...utils import build_model_context
@@ -330,6 +338,52 @@ def test_mm_device_do_normalize():
         torch.testing.assert_close(
             output, pack_patches(normalized).to(device), rtol=1e-5, atol=1e-6
         )
+
+
+def test_mistral_tokenizer_dummy_image_inputs_cover_encoder_profile():
+    """Dummy image prompts use the model token with the native tokenizer."""
+    model_config = ModelConfig(
+        model=_MODEL_ID,
+        tokenizer=_MODEL_ID,
+        tokenizer_mode="mistral",
+        runner="generate",
+        config_format="hf",
+        limit_mm_per_prompt={"image": 1},
+    )
+    ctx = InputProcessingContext(
+        model_config,
+        tokenizer=cached_tokenizer_from_config(model_config),
+    )
+    assert isinstance(ctx.tokenizer, MistralTokenizer)
+
+    processor = MULTIMODAL_REGISTRY.create_processor(model_config)
+    processing_info = processor.info
+    assert isinstance(processing_info, Mistral3ProcessingInfo)
+
+    dummy_inputs = processor.get_dummy_mm_inputs({"image": 1})
+    image_placeholders = dummy_inputs["mm_placeholders"]["image"]
+    image_size = processing_info.get_image_size_with_most_features()
+    expected_tokens = processing_info.get_num_image_tokens(
+        image_width=image_size.width,
+        image_height=image_size.height,
+    )
+    assert len(image_placeholders) == 1
+    assert image_placeholders[0].get_num_embeds() == expected_tokens
+
+    budget = MultiModalBudget(
+        VllmConfig(
+            model_config=model_config,
+            device_config=DeviceConfig(device="cpu"),
+        ),
+        MULTIMODAL_REGISTRY,
+        enable_cache=False,
+    )
+    profile_inputs = budget.get_dummy_encoder_profile_inputs("image", 1)
+    assert len(profile_inputs) == 1
+    modality, image_input = profile_inputs[0]
+    assert modality == "image"
+    pixel_values = image_input.get_data()["pixel_values"]
+    assert tuple(pixel_values.shape) == (3, image_size.height, image_size.width)
 
 
 def test_scoped_request_size_overrides_configured_flat_size():

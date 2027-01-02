@@ -159,6 +159,17 @@ steps:
       tests/models/multimodal/processing
       --ignore tests/models/multimodal/processing/test_tensor_schema.py
 
+- label: ":nvidia: (H100) [Nightly] Mistral3 HF config with native tokenizer"
+  key: multi-modal-mistral3-hf-config-mistral-tokenizer
+  device: h100
+  optional: true
+  timeout_in_minutes: 90
+  source_file_dependencies:
+  - vllm/model_executor/models/mistral3.py
+  - tests/models/multimodal/generation/test_pixtral.py
+  commands:
+    - pytest -v -s models/multimodal/generation/test_pixtral.py::test_chat_hf_config_mistral_tokenizer
+
 - label: ":nvidia: (H200 MIG 18GB) Multimodal Processor"
   key: multi-modal-processor
   automatic_shard: true
