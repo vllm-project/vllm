@@ -762,6 +762,37 @@ class SingleTypeKVCacheManager(ABC):
         """Cache blocks retained until the request stops computing."""
         return None
 
+    def free_blocks_from(self, request_id: str, start_token: int) -> None:
+        """Free and detach blocks starting at block-aligned `start_token`.
+
+        `start_token` must be a non-negative multiple of `self.block_size` so
+        partially valid blocks are never freed. On multi-group (hybrid)
+        layouts, callers must go through `KVCacheCoordinator.free_blocks_from`
+        with `start_token` aligned to every group's `block_size`.
+        """
+        if start_token < 0 or start_token % self.block_size != 0:
+            raise ValueError(
+                f"free_blocks_from requires non-negative block-aligned "
+                f"start_token (got start_token={start_token}, "
+                f"block_size={self.block_size})."
+            )
+        blocks = self.req_to_blocks.get(request_id)
+        if not blocks:
+            return
+        start_idx = start_token // self.block_size
+        if start_idx >= len(blocks):
+            return
+        tail = blocks[start_idx:]
+        del blocks[start_idx:]
+        if request_id in self.num_cached_block:
+            self.num_cached_block[request_id] = min(
+                self.num_cached_block[request_id], start_idx
+            )
+        partial = self._partial_hit_reqs.get(request_id)
+        if partial is not None and partial[0] >= start_idx:
+            self._partial_hit_reqs.pop(request_id)
+        self.block_pool.free_blocks(reversed(tail))
+
     def cache_blocks_on_free(self, request: Request) -> None:
         """Cache blocks that are only retained once the request is freed."""
         return None
