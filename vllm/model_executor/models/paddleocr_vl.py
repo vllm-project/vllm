@@ -39,6 +39,7 @@ from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.distributed import parallel_state
 from vllm.distributed import utils as dist_utils
 from vllm.inputs import MultiModalDataDict
+from vllm.model_executor.layers import vocab_parallel_embedding as vocab
 from vllm.model_executor.layers.attention import (
     MMEncoderAttention,
 )
@@ -83,6 +84,7 @@ from vllm.v1.worker.encoder_cudagraph_defs import (
     EncoderCudaGraphConfig,
     EncoderCudaGraphReplayBuffers,
 )
+from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 from .encoder_cudagraph_utils import Qwen2VLEncoderCudaGraphMixin
 from .interfaces import (
@@ -94,6 +96,7 @@ from .interfaces import (
 from .kimi_k25_vit import build_image_merge_gather_idx
 from .module_mapping import MultiModelKeys
 from .siglip import SiglipMLP
+from .transformers import TransformersForCausalLM
 from .utils import (
     AutoWeightsLoader,
     WeightsMapper,
@@ -1020,6 +1023,20 @@ class PaddleOCRVLForConditionalGeneration(
                 prefix=maybe_prefix(prefix, "language_model"),
             )
 
+        if (
+            current_platform.is_cuda()
+            and type(self) is PaddleOCRVLForConditionalGeneration
+            and type(self.language_model) is TransformersForCausalLM
+            and vllm_config.parallel_config.world_size_across_dp == 1
+            and vllm_config.model_config.dtype == torch.bfloat16
+            and not vllm_config.model_config.enable_prompt_embeds
+            and quant_config is None
+            and not (vllm_config.lora_config or vllm_config.speculative_config)
+            and not vllm_config.offload_config.uva.cpu_offload_gb
+            and not vllm_config.offload_config.prefetch.offload_group_size
+        ):
+            self.get_model_state_cls = lambda: PaddleOCRModelState
+
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
         )
@@ -1373,3 +1390,42 @@ class PaddleOCRVLForConditionalGeneration(
         # the connector forward when spatial_merge_size changes.
         merge_size = self.mlp_AR.merge_kernel_size[0]
         return num_mm_embeds * merge_size**2, num_mm_embeds
+
+
+def _lookup(emb: nn.Module, ids, out, n: int) -> torch.Tensor | None:
+    if (
+        type(emb) is vocab.VocabParallelEmbedding
+        and emb.tp_size == 1
+        and type(method := emb.quant_method) is vocab.UnquantizedEmbeddingMethod
+        and "forward" not in emb.__dict__
+        and "embedding" not in method.__dict__
+        and emb._compiled_call_impl is None
+        and not (emb._forward_hooks or nn.modules.module._global_forward_hooks)
+        and not (emb._forward_pre_hooks or nn.modules.module._global_forward_pre_hooks)
+        and isinstance(weight := emb._parameters.get("weight"), torch.Tensor)
+        and (weight.dtype, weight.device) == (out.dtype, out.device)
+        and weight.shape[1:] == out.shape[1:]
+    ):
+        if n != ids.numel():
+            ids, out = ids[:n], out[:n]
+        return torch.index_select(weight, 0, ids, out=out)
+    return None
+
+
+class PaddleOCRModelState(DefaultModelState):
+    def prepare_inputs_embeds(self, scheduled_encoder_inputs, input_batch, req_states):
+        n, ids = input_batch.num_tokens, input_batch.input_ids
+        out = self.encoder_runner.inputs_embeds[: input_batch.num_tokens_after_padding]
+        if not hasattr(self, "_lm"):
+            self._lm = self.model.get_language_model()
+        if (
+            not (scheduled_encoder_inputs or input_batch.has_prefill)
+            and 0 < n == input_batch.num_reqs
+            and "embed_input_ids" not in self.model.__dict__
+            and "embed_input_ids" not in self._lm.__dict__
+            and _lookup(self._lm.model.get_input_embeddings(), ids, out, n) is not None
+        ):
+            return out
+        return super().prepare_inputs_embeds(
+            scheduled_encoder_inputs, input_batch, req_states
+        )

@@ -6,9 +6,11 @@ import pytest
 import torch
 from transformers import SiglipVisionConfig
 
+from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.models.paddleocr_vl import (
     PaddleOCRVLForConditionalGeneration,
     SiglipVisionTransformer,
+    _lookup,
 )
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
@@ -252,3 +254,14 @@ def test_paddleocr_vision_rope(default_vllm_config, dist_init):
         torch.testing.assert_close(actual[key], ref[key], atol=2e-7, rtol=2e-7)
         if current_platform.is_cuda():
             assert actual[key].stride(1) == 3 * config.hidden_size
+
+
+def test_paddleocr_decode_embeddings(default_vllm_config):
+    layer = VocabParallelEmbedding(64, 8, torch.bfloat16, disable_tp=True)
+    layer.weight.copy_(torch.arange(512).view(64, 8))
+    ids = torch.tensor([63, 0, -1, -1], dtype=torch.int32)
+    out = torch.full((4, 8), -1, dtype=torch.bfloat16)
+    assert _lookup(layer, ids, out, 2) is not None
+    assert torch.equal(out[:2], layer(ids[:2])) and torch.all(out[2:] == -1)
+    with layer.register_forward_hook(lambda m, args, x: x + 1):
+        assert _lookup(layer, ids, out, 2) is None
