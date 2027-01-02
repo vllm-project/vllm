@@ -810,5 +810,157 @@ def test_tp_shared_layout_handles_kernel_blocked_compressed_states():
     layout.register_kv_caches([cache], num_blocks=2)
     addrs, sizes, _ = layout.prepare_values([(0, 16)], [0], [0])
 
-    assert sizes == [[8, 8, 8, 8]]
+    assert sizes == [[32]]
     assert _read_segments(addrs[0], sizes[0]) == bytes(range(32))
+
+
+def _make_attn_layout(
+    layout_cls, num_layers, block_size, num_heads, tp_size=1, range_objects=None
+):
+    kwargs = {"range_objects": range_objects} if range_objects is not None else {}
+    return layout_cls(
+        KeyMetadata("test-model", 0, 0, 0, (0, num_layers)),
+        block_size=block_size,
+        hash_block_size=block_size,
+        local_tp_size=tp_size,
+        store_tp_size=tp_size,
+        tp_rank=0,
+        layer_specs=_attention_specs(num_layers, block_size, num_heads, 4),
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("layout_cls", [HeadMajorStoreLayout, TokenMajorStoreLayout])
+@pytest.mark.parametrize("padded", [False, True], ids=["dense", "padded"])
+def test_attention_store_layout_coalesces_dense_but_not_padded_kernel_blocks(
+    layout_cls, padded: bool
+):
+    num_blocks, kblocks, states, content = 2, 4, 4, 4
+    block_size = kblocks * states
+    head_major = layout_cls is HeadMajorStoreLayout
+    heads = 1 if head_major else 2
+    unit = heads * states * content
+    stride = unit + ((4 if head_major else 8) if padded else 0)
+    raw = torch.arange(num_blocks * kblocks * stride, dtype=torch.float16)
+    inner = (unit, content) if head_major else (content, heads * content)
+    cache = raw.as_strided(
+        (num_blocks * kblocks, heads, states, content), (stride, *inner, 1)
+    )
+    expected = cache[kblocks:] if head_major else cache[kblocks:].transpose(1, 2)
+    unit_bytes = unit * cache.element_size()
+
+    layout = _make_attn_layout(layout_cls, 1, block_size, heads)
+    layout.register_kv_caches([cache], num_blocks=num_blocks)
+    addrs, sizes, _ = layout.prepare_values([(0, block_size)], [1], [0])
+    assert sizes == [[unit_bytes] * kblocks if padded else [unit_bytes * kblocks]]
+    assert _read_segments(addrs[0], sizes[0]) == expected.contiguous().numpy().tobytes()
+
+
+@pytest.mark.parametrize("num_blocks", [1, 3])
+@pytest.mark.parametrize(
+    ("cache_layout", "layout_cls", "expected_segments"),
+    [
+        (KVCacheLayout.LBNHC, TokenMajorStoreLayout, 2),
+        (KVCacheLayout.LBHNC, HeadMajorStoreLayout, 2),
+        (KVCacheLayout.BLNHC, TokenMajorStoreLayout, 1),
+        (KVCacheLayout.BLHNC, HeadMajorStoreLayout, 1),
+    ],
+)
+def test_attention_store_layout_block_stride_guardrail(
+    num_blocks: int, cache_layout: KVCacheLayout, layout_cls, expected_segments: int
+):
+    num_layers, num_heads, block_size, content = 2, 2, 16, 4
+    _, layers = _physical_layer_views(
+        cache_layout, num_layers, num_blocks, num_heads, block_size, content
+    )
+    for idx, layer in enumerate(layers):
+        layer.copy_(
+            torch.arange(layer.numel(), dtype=torch.float16).view_as(layer) + idx * 512
+        )
+
+    layout = _make_attn_layout(layout_cls, num_layers, block_size, num_heads)
+    layout.register_kv_caches(layers, num_blocks=num_blocks)
+    block_id = num_blocks - 1
+    addrs, sizes, _ = layout.prepare_values([(0, block_size)], [block_id], [0])
+
+    total_bytes = num_layers * num_heads * block_size * content * 2
+    assert sizes == [[total_bytes // expected_segments] * expected_segments]
+    expected_payload = b"".join(
+        (
+            layer[block_id].transpose(0, 1)
+            if layout_cls is TokenMajorStoreLayout
+            else layer[block_id]
+        )
+        .contiguous()
+        .numpy()
+        .tobytes()
+        for layer in layers
+    )
+    assert _read_segments(addrs[0], sizes[0]) == expected_payload
+
+
+def test_attention_store_layout_does_not_coalesce_separate_storages():
+    from types import SimpleNamespace
+
+    _, layers = _physical_layer_views(KVCacheLayout.BLNHC, 2, 2, 2, 16, 4)
+    layer_bytes = 2 * 16 * 4 * layers[0].element_size()
+
+    same = _make_attn_layout(TokenMajorStoreLayout, 2, 16, 2)
+    same.register_kv_caches(layers, num_blocks=2)
+    assert same.prepare_values([(0, 16)], [1], [0])[1] == [[2 * layer_bytes]]
+
+    t1 = layers[1].unsqueeze(1)
+    fake_storage = SimpleNamespace(
+        data_ptr=lambda: layers[1].untyped_storage().data_ptr() + 1
+    )
+    wrapped = SimpleNamespace(
+        ndim=t1.ndim,
+        shape=t1.shape,
+        element_size=t1.element_size,
+        stride=t1.stride,
+        data_ptr=t1.data_ptr,
+        untyped_storage=lambda: fake_storage,
+    )
+    distinct = _make_attn_layout(TokenMajorStoreLayout, 2, 16, 2)
+    distinct.register_kv_caches([layers[0], wrapped], num_blocks=2)  # type: ignore[list-item]
+    addrs, sizes, _ = distinct.prepare_values([(0, 16)], [1], [0])
+    assert sizes == [[layer_bytes, layer_bytes]]
+    assert addrs == [[layers[0][1].data_ptr(), layers[1][1].data_ptr()]]
+
+
+@pytest.mark.parametrize("num_entries", [4, 24], ids=["small_batch", "vectorized"])
+def test_tp_shared_prepare_values_isolates_returned_size_lists(num_entries: int):
+    _, layers = _physical_layer_views(KVCacheLayout.LBHNC, 3, 2, 2, 16, 4)
+    names = _layer_names(range(3))
+    layout = _make_attn_layout(
+        HeadMajorStoreLayout,
+        3,
+        16,
+        2,
+        tp_size=2,
+        range_objects=_range_objects(
+            KeyMetadata("test-model", 0, 0, 0, (0, 3)),
+            ((0, 1), (1, 3)),
+            dict(zip(names, [0, 1, 1])),
+        ),
+    )
+    layout.register_kv_caches(layers, 2, layer_names=names)
+
+    shards = [
+        layout.local_shard_ids[i % len(layout.local_shard_ids)]
+        for i in range(num_entries)
+    ]
+    addrs1, sizes1, blocks1 = layout.prepare_values(
+        [(0, 16)] * num_entries, [1], shards
+    )
+    expected = [list(s) for s in sizes1]
+    assert sizes1[0] is not sizes1[2]
+
+    sizes1[0][0] = -1
+    sizes1[0].append(9999)
+    sizes1[-1].clear()
+    assert layout.prepare_values([(0, 16)] * num_entries, [1], shards) == (
+        addrs1,
+        expected,
+        blocks1,
+    )
