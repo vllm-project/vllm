@@ -369,6 +369,8 @@ class ParallelConfig:
     """Enable sequence parallelism for HyperConnection (HC) computation.
     Currently supported by Qwen4Exp on CUDA/ROCm with TP>1 and PP=1 (ignored when TP=1).
     Does not change MoE parallelism. MoE SP may enable HC SP independently of this flag.
+    On ROCm, steps of fewer than `VLLM_RESIDUAL_SP_MIN_TOKENS` tokens (4096 if unset)
+    run without HC SP unless MoE SP is on.
     """
     enable_expert_parallel: bool = False
     """Use expert parallelism instead of tensor parallelism for MoE layers."""

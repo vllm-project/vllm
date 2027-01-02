@@ -20,6 +20,7 @@ from vllm.model_executor.model_loader.utils import get_model_architecture
 from vllm.model_executor.models.config import (
     Qwen4ExpForConditionalGenerationConfig,
 )
+from vllm.models.qwen4_exp.amd.hyperconnection import hc_sp_min_tokens
 from vllm.models.qwen4_exp.amd.model_state import (
     Qwen4ExpModelState as AmdQwen4ExpModelState,
 )
@@ -143,6 +144,22 @@ def test_moe_sp_rejects_pipeline_parallel() -> None:
         Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(config)
 
 
+@pytest.mark.parametrize(
+    "moe_sp, env, expected",
+    [(False, None, 4096), (False, "512", 512), (True, "512", 0)],
+)
+def test_amd_hc_sp_min_tokens(
+    monkeypatch: pytest.MonkeyPatch, moe_sp: bool, env: str | None, expected: int
+) -> None:
+    """MoE SP takes token shards at every step, so no step may stay replicated."""
+    monkeypatch.delenv("VLLM_RESIDUAL_SP_MIN_TOKENS", raising=False)
+    if env is not None:
+        monkeypatch.setenv("VLLM_RESIDUAL_SP_MIN_TOKENS", env)
+    parallel_config = SimpleNamespace(use_sequence_parallel_moe=moe_sp)
+    config = SimpleNamespace(parallel_config=parallel_config)
+    assert hc_sp_min_tokens(config) == expected
+
+
 @spawn_new_process_for_each_test
 @pytest.mark.parametrize("backend", ["amd", "nvidia"])
 @pytest.mark.parametrize("use_sp", [False, True])
@@ -153,6 +170,7 @@ def test_qwen4_exp_mtp_returns_sample_and_multi_streams(
     mtp_module = f"vllm.models.qwen4_exp.{backend}.mtp"
     model = object.__new__(import_module(mtp_module).Qwen4ExpMultiTokenPredictor)
     model.use_hc_sequence_parallel = use_sp
+    model.hc_sp_min_tokens = 0
     model.use_sequence_parallel = False
     torch.nn.Module.__init__(model)
     model.hc_count = 2
