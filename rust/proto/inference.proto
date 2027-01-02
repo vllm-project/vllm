@@ -440,6 +440,9 @@ message MediaItem {
   }
   string mime_type = 5;
   string uuid = 6;
+  // OpenAI image `detail`: `auto`, `low`, `high`, or `original`. Empty means
+  // omitted. Valid only on image media. `original` is applied as `high`.
+  optional string detail = 9;
 }
 
 // Engine-ready multimodal features produced by a version-compatible frontend.
