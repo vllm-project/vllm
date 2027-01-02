@@ -977,16 +977,23 @@ class ParserEngine(Parser):
         if len(tool_call_deltas) > 1:
             tool_call_deltas = self._coalesce_tool_call_deltas(tool_call_deltas)
 
-        if self._deferred_content and (not seen_tool_event or not tool_call_deltas):
-            # Deferred content carried in from a previous delta precedes this
-            # delta's content; content deferred during this call (text after
-            # an unpromoted tool event) follows it.
+        if self._deferred_content:
             deferred_now = self._deferred_content[len(carried_deferred) :]
-            if carried_deferred:
+            if not seen_tool_event or not tool_call_deltas:
+                # Deferred content carried in from a previous delta precedes this
+                # delta's content; content deferred during this call (text after
+                # an unpromoted tool event) follows it.
+                if carried_deferred:
+                    content_parts.insert(0, carried_deferred)
+                if deferred_now:
+                    content_parts.append(deferred_now)
+                self._deferred_content = ""
+            elif carried_deferred and content_parts:
+                # Text carried in from a previous delta is older than the text
+                # collected in this delta, so emit it ahead of that text instead
+                # of leaving it queued behind it.
                 content_parts.insert(0, carried_deferred)
-            if deferred_now:
-                content_parts.append(deferred_now)
-            self._deferred_content = ""
+                self._deferred_content = deferred_now
 
         content_str = "".join(content_parts)
 
