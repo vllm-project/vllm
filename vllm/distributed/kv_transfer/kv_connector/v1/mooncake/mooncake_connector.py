@@ -1521,7 +1521,9 @@ class MooncakeConnectorWorker:
                     external_address=cfg.bootstrap_server_address,
                     embedded_port=cfg.bootstrap_port,
                 )
-                self.bootstrap_server = MooncakeBootstrapServer("0.0.0.0", port)
+                self.bootstrap_server = MooncakeBootstrapServer(
+                    cfg.bootstrap_server_bind_host, port
+                )
                 self.bootstrap_server.start()
 
         if not self.is_kv_producer:
