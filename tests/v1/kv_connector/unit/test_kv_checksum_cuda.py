@@ -61,19 +61,47 @@ def test_triton_kernel_matches_definition(token_major, kernel_split):
     np.testing.assert_array_equal(group.values[:, 0], _reference(layers))
 
 
-def test_triton_kernel_tiles_large_single_head_blocks():
-    """One head of 32 tokens x 36 pieces is more than one 1024-piece tile and
-    not a power of two (as MLA-like caches are), so the kernel's tiling and
-    tail mask matter."""
-    head_size, block_size = 72, 32  # K + V of 72 bf16 = 288 bytes = 36 pieces.
-    logical = _logical_kv(heads=1, tokens=block_size, cell_bytes=4 * head_size)
-    caches = {_name(0): _cache(logical)}
-    spec = _spec(1, block_size=block_size, head_size=head_size)
-    worker = _worker(_config(_group(spec)), caches, uniform_kv_heads=1)
-    # 40 tokens: the second block is partial, the third empty.
-    blocks = KVChecksumBlocks(num_tokens=40, groups={0: (0, [3, 1, 4])})
+@pytest.mark.parametrize(
+    "heads,head_size,kernel_split,token_major,valid",
+    [
+        (1, 72, 1, False, 8),
+        (3, 72, 2, False, 8),
+        (3, 72, 2, True, 40),
+        (11, 6, 2, True, 40),
+        (9, 8, 2, False, 40),
+    ],
+)
+def test_triton_kernel_masks_partial_tiles(
+    heads, head_size, kernel_split, token_major, valid
+):
+    """A 1,024-piece tile can end inside a long head or span several short
+    heads. The valid prefix can end in either half of a split block."""
+    block_size = 32 * kernel_split
+    logical = _logical_kv(heads=heads, tokens=block_size, cell_bytes=4 * head_size)
+    cache = _cache(logical, token_major=token_major, kernel_split=kernel_split)
+    spec = _spec(heads, block_size=block_size, head_size=head_size)
+    worker = _worker(_config(_group(spec)), {_name(0): cache}, uniform_kv_heads=heads)
+    blocks = KVChecksumBlocks(num_tokens=block_size + valid, groups={0: (0, [3, 1, 4])})
     [group] = _send(worker, blocks).values()
     np.testing.assert_array_equal(group.values[:, 0], _reference({0: logical}, blocks))
+
+
+@pytest.mark.parametrize("size", [3, 127, 128, 129])
+def test_triton_kernel_weights_unsigned_state_pieces(size):
+    """A partial tile of state channels must preserve both weights."""
+    heads = 1025
+    values = np.arange(heads * size, dtype=np.uint16).reshape(heads, size)
+    values[0, 0] = values[-1, -1] = 0xFFFF
+    pieces = torch.from_numpy(values.view(np.int16)).cuda().view(1, 1, heads, 1, size)
+    view = checksum_worker._LayerView(pieces, first_slice=0, replica_key=(1, 0))
+    launch = checksum_worker._FusedLayers([view], [0], checksum_worker._NO_DCP)
+    ids = torch.zeros(1, dtype=torch.int64, device="cuda")
+    out = torch.zeros(1, 1, dtype=torch.int64, device="cuda")
+    launch.accumulate(ids, ids + 7, ids + 1, out)
+
+    head_weights = 2 * np.arange(heads, dtype=np.uint64) + 1
+    piece_weights = 2 * (7 * size + np.arange(size, dtype=np.uint64)) + 1
+    assert out.item() == (values * head_weights[:, None] * piece_weights).sum()
 
 
 def test_triton_kernel_accumulates_into_each_layers_column():

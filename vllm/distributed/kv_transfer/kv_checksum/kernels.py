@@ -10,9 +10,6 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import dcp_local_to_global_index
 
-# Pieces one program sums.
-_CHUNK = 16 * 1024
-
 
 class DCPLayout(NamedTuple):
     """Token distribution within a KV cache block."""
@@ -27,10 +24,10 @@ class DCPLayout(NamedTuple):
 def _layers_checksum_kernel(
     pieces_ptr,  # int [num_blocks, kernel_blocks, heads, tokens, pieces]
     stride_block,
-    stride_kernel_block,
-    stride_head,
-    stride_token,
-    stride_piece,
+    stride_kernel_block: tl.constexpr,
+    stride_head: tl.constexpr,
+    stride_token: tl.constexpr,
+    stride_piece: tl.constexpr,
     layers_ptr,  # int64 [num_layers, 3]: base address, first slice, column
     block_ids_ptr,  # int64 [num_rows]
     first_tokens_ptr,  # int64 [num_rows]
@@ -45,71 +42,107 @@ def _layers_checksum_kernel(
     CP_SIZE: tl.constexpr,
     CP_INTERLEAVE: tl.constexpr,
     PIECE_BITS: tl.constexpr,
-    CHUNK: tl.constexpr,
+    TILES_PER_BLOCK: tl.constexpr,
+    WIDTH: tl.constexpr,
+    CHANNELS: tl.constexpr,
     BLOCK: tl.constexpr,
-    SINGLE_LAYER: tl.constexpr,
     ALIGNED: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    chunk = tl.program_id(1)
-    layer = tl.program_id(2)
-    if SINGLE_LAYER:
-        # The cache's own pointer, whose alignment Triton knows: up to a third
-        # faster than one loaded from the table.
-        layer_ptr = pieces_ptr
-    else:
-        layer_ptr = tl.load(layers_ptr + 3 * layer).to(
-            tl.pointer_type(pieces_ptr.dtype.element_ty)
-        )
-        if ALIGNED:
-            layer_ptr = tl.multiple_of(layer_ptr, 16)
+    tile = tl.program_id(0)
+    layer = tl.program_id(1)
+    kernel_block = tile // TILES_PER_BLOCK % kernel_blocks
+    row = tile // (TILES_PER_BLOCK * kernel_blocks)
+    layer_ptr = tl.load(layers_ptr + 3 * layer).to(
+        tl.pointer_type(pieces_ptr.dtype.element_ty)
+    )
+    if ALIGNED:
+        layer_ptr = tl.multiple_of(layer_ptr, 16)
     first_slice = tl.load(layers_ptr + 3 * layer + 1).to(tl.uint64)
     column = tl.load(layers_ptr + 3 * layer + 2)
     block_id = tl.load(block_ids_ptr + row)
     first_token = tl.load(first_tokens_ptr + row).to(tl.uint64)
     valid_tokens = tl.load(valid_tokens_ptr + row)
-    block_ptr = layer_ptr + block_id * stride_block
-    slice_size = tokens * num_pieces
-    num_pieces_in_block = kernel_blocks * heads * slice_size
-    # uint64 arithmetic wraps around: mod 2**64.
-    acc = tl.zeros((BLOCK,), dtype=tl.uint64)
-    chunk_start = chunk * CHUNK
-    chunk_end = tl.minimum(chunk_start + CHUNK, num_pieces_in_block)
-    for start in range(chunk_start, chunk_end, BLOCK):
-        # One flat index over [kernel_block, head, token, piece].
-        offsets = start + tl.arange(0, BLOCK)
-        piece = offsets % num_pieces
-        token = offsets // num_pieces % tokens
-        head = offsets // slice_size % heads
-        kernel_block = offsets // (heads * slice_size)
-        token_index = kernel_block * tokens + token
+    tile_in_block = tile % TILES_PER_BLOCK
+    start = kernel_block * tokens
+    base = (first_token + start.to(tl.uint64)) * num_pieces
+    ptr = layer_ptr + block_id * stride_block
+    ptr += kernel_block.to(tl.int64) * stride_kernel_block
+    lane = tl.arange(0, BLOCK)
+    if TILES_PER_BLOCK * BLOCK > 2**31:
+        tile_in_block = tile_in_block.to(tl.int64)
+    flat = tile_in_block * BLOCK + lane
+
+    if CHANNELS:
+        head = flat
+        mask = (head < heads) & (start < valid_tokens)
+        ptr += head.to(tl.int64) * stride_head
+        # Up to four unsigned 16-bit values and their first moment fit in int32.
+        values = tl.zeros((BLOCK,), dtype=tl.int32)
+        moments = tl.zeros((BLOCK,), dtype=tl.int32)
+        for p in tl.static_range(num_pieces):
+            x = tl.load(ptr + p * stride_piece, mask=mask, other=0)
+            val = x.to(tl.int32) & 0xFFFF
+            values += val
+            moments += val * p
+        weighted = (2 * base + 1) * values.to(tl.uint64) + 2 * moments.to(tl.uint64)
+    else:
+        # Each tile spans BLOCK // WIDTH heads and WIDTH pieces per head.
+        stripes: tl.constexpr = tl.cdiv(tokens * num_pieces, WIDTH)
+        head = tile_in_block // stripes * (BLOCK // WIDTH)
+        if WIDTH != BLOCK:
+            head += lane // WIDTH
+        offsets = tile_in_block % stripes * WIDTH + lane % WIDTH
+        flat_load: tl.constexpr = (
+            tokens == 1
+            and num_pieces == WIDTH
+            and stride_piece == 1
+            and stride_head == WIDTH
+        )
+        if flat_load:
+            ptr += flat.to(tl.int64)
+        else:
+            ptr += head.to(tl.int64) * stride_head
+            ptr += (offsets // num_pieces).to(tl.int64) * stride_token
+            ptr += (offsets % num_pieces).to(tl.int64) * stride_piece
+
         if CP_SIZE > 1:
-            token_index = dcp_local_to_global_index(
-                token_index, cp_rank, CP_SIZE, CP_INTERLEAVE
+            # Cache addresses are local. The valid prefix and weights are global.
+            token = dcp_local_to_global_index(
+                start + offsets // num_pieces, cp_rank, CP_SIZE, CP_INTERLEAVE
             )
-        mask = (offsets < chunk_end) & (token_index < valid_tokens)
+            mask = (head < heads) & (offsets < tokens * num_pieces)
+            mask &= token < valid_tokens
+            position = (first_token + token.to(tl.uint64)) * num_pieces
+            position += (offsets % num_pieces).to(tl.uint64)
+        else:
+            position = base + offsets.to(tl.uint64)
+            if flat_load:
+                mask = (flat < heads * WIDTH) & (start < valid_tokens)
+            else:
+                limit = tl.minimum(tokens, valid_tokens - start) * num_pieces
+                mask = (offsets < limit) & (head < heads)
         x = tl.load(
-            block_ptr
-            + kernel_block.to(tl.int64) * stride_kernel_block
-            + head.to(tl.int64) * stride_head
-            + token.to(tl.int64) * stride_token
-            + piece.to(tl.int64) * stride_piece,
+            ptr,
             mask=mask,
             other=0,
-        )
-        slice_weight = 2 * (first_slice + head.to(tl.uint64)) + 1
-        position = (first_token + token_index.to(tl.uint64)) * num_pieces + piece.to(
-            tl.uint64
+            eviction_policy="evict_first" if PIECE_BITS == 64 else "",
         )
         # Pieces narrower than 64 bits count as unsigned.
         x = x.to(tl.int64)
         if PIECE_BITS < 64:
             x = x & ((1 << PIECE_BITS) - 1)
-        x = x.to(tl.uint64, bitcast=True)
-        acc += x * (slice_weight * (2 * position + 1))
-    # Chunks and layers add up in any order: integer addition is exact.
+        weighted = x.to(tl.uint64, bitcast=True) * (2 * position + 1)
+
+    slice_weight = 2 * (first_slice + head.to(tl.uint64)) + 1
+    if WIDTH == BLOCK and not CHANNELS:
+        total = tl.sum(weighted) * slice_weight
+    else:
+        total = tl.sum(weighted * slice_weight)
+    # Tiles and layers add up in any order modulo 2**64.
     tl.atomic_add(
-        out_ptr + row * out_stride + column, tl.sum(acc).to(tl.int64, bitcast=True)
+        out_ptr + row * out_stride + column,
+        total.to(tl.int64, bitcast=True),
+        sem="relaxed",
     )
 
 
@@ -143,8 +176,31 @@ def layers_checksum(
 
     """
     _, kernel_blocks, heads, tokens, num_pieces = pieces.shape
-    num_pieces_in_block = kernel_blocks * heads * tokens * num_pieces
-    grid = (block_ids.shape[0], triton.cdiv(num_pieces_in_block, _CHUNK), len(layers))
+    bits = pieces.element_size() * 8
+    # One lane per short convolution channel, otherwise one lane per piece.
+    channels = dcp.size == 1 and tokens == 1 and bits == 16 and num_pieces <= 4
+    size = 1 if channels else tokens * num_pieces
+    cap = 1024 if bits == 64 or channels else 4096
+    block = min(triton.next_power_of_2(heads * size), cap)
+
+    # Tile whole heads when they fit evenly. Otherwise use short contiguous
+    # runs so the last partial tile does not waste a program per head.
+    width = block
+    if heads > 1:
+        if pieces.stride(2) == 1:
+            width = 1
+        elif block % size == 0:
+            width = size
+        elif size % block:
+            # Scale the run length with the head size to limit padding.
+            width = triton.next_power_of_2(triton.cdiv(size, 8))
+            width = min(width, 64 if bits == 64 else 16)
+        width = max(width, block // triton.next_power_of_2(heads))
+    tiles_per_block = triton.cdiv(heads, block // width) * triton.cdiv(size, width)
+    warps = 4 if block > 1024 else 2
+    if bits == 64 and heads == 1:
+        warps = 1
+    grid = (block_ids.shape[0] * kernel_blocks * tiles_per_block, len(layers))
     _layers_checksum_kernel[grid](
         pieces,
         *pieces.stride(),
@@ -161,9 +217,11 @@ def layers_checksum(
         num_pieces,
         CP_SIZE=dcp.size,
         CP_INTERLEAVE=dcp.interleave,
-        PIECE_BITS=8 * pieces.element_size(),
-        CHUNK=_CHUNK,
-        BLOCK=min(triton.next_power_of_2(num_pieces_in_block), 1024),
-        SINGLE_LAYER=len(layers) == 1,
+        PIECE_BITS=bits,
+        TILES_PER_BLOCK=tiles_per_block,
+        WIDTH=width,
+        CHANNELS=channels,
+        BLOCK=block,
         ALIGNED=aligned,
+        num_warps=warps,
     )
