@@ -278,7 +278,9 @@ def create_scheduler(
         block_size=block_size,
         hash_block_size=hash_block_size,
         collect_stats=True,
-        structured_output_manager=StructuredOutputManager(vllm_config),
+        structured_output_manager=StructuredOutputManager(
+            vllm_config, collect_stats=True
+        ),
     )
     return scheduler
 

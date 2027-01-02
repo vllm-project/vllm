@@ -19,6 +19,7 @@ from vllm.v1.metrics.buckets import (
 )
 from vllm.v1.metrics.loggers import PrometheusStatLogger
 from vllm.v1.metrics.prometheus import unregister_vllm_metrics
+from vllm.v1.metrics.stats import SchedulerStats
 
 pytestmark = pytest.mark.cpu_test
 
@@ -139,6 +140,8 @@ METRIC_FAMILIES: dict[str, str] = {
     "vllm:request_inference_time_seconds": "request_latency",
     "vllm:request_prefill_time_seconds": "request_latency",
     "vllm:request_decode_time_seconds": "request_latency",
+    "vllm:grammar_queue_time_seconds": "time_to_first_token",
+    "vllm:grammar_compile_time_seconds": "time_to_first_token",
     "vllm:time_to_first_token_seconds": "time_to_first_token",
     "vllm:inter_token_latency_seconds": "inter_token_latency",
     "vllm:request_time_per_output_token_seconds": "inter_token_latency",
@@ -330,5 +333,21 @@ def test_watermark_requests_counter_registration(with_config: bool):
         PrometheusStatLogger(config)
         names = {m.name for m in prometheus_client.REGISTRY.collect()}
         assert ("vllm:watermark_requests" in names) == with_config
+    finally:
+        unregister_vllm_metrics()
+
+
+def test_grammar_metrics_omit_sync_queue_time():
+    config = build_logger_config(ObservabilityConfig())
+    try:
+        logger = PrometheusStatLogger(config, engine_indexes=[0, 1])
+        stats = SchedulerStats(grammar_timings=[(0.25, 0.5), (None, 1.0)])
+        logger.record(stats, None, engine_idx=1)
+        labels = {"model_name": config.model_config.served_model_name, "engine": "1"}
+        sample = prometheus_client.REGISTRY.get_sample_value
+        assert sample("vllm:grammar_queue_time_seconds_count", labels) == 1
+        assert sample("vllm:grammar_queue_time_seconds_sum", labels) == 0.25
+        assert sample("vllm:grammar_compile_time_seconds_count", labels) == 2
+        assert sample("vllm:grammar_compile_time_seconds_sum", labels) == 1.5
     finally:
         unregister_vllm_metrics()
