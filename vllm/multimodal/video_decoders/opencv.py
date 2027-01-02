@@ -182,8 +182,9 @@ class OpenCVVideoBackendMixin:
         return cap
 
     @classmethod
-    def demux_count_frames(cls, data: bytes) -> int:
-        """Count frames with OpenCV's demuxer-only mode."""
+    def demux_video_metadata(
+        cls, data: bytes, fps: float, *, use_timestamps: bool
+    ) -> VideoSourceMetadata:
         # NOTE: buf must stay referenced until after release().
         # OpenCV's Python stream binding does not safely own the stream object
         buf = BytesIO(data)
@@ -191,12 +192,21 @@ class OpenCVVideoBackendMixin:
             buf, cls.get_cv2_video_api(), [cv2.CAP_PROP_FORMAT, -1]
         )
         count = 0
+        first_msec = float("inf")
+        last_msec = float("-inf")
         while demux_cap.grab():
             count += 1
+            if use_timestamps:
+                msec = demux_cap.get(cv2.CAP_PROP_POS_MSEC)
+                first_msec = min(first_msec, msec)
+                last_msec = max(last_msec, msec)
         demux_cap.release()
         if count == 0:
             raise ValueError("Could not determine the number of video frames")
-        return count
+        if count > 1 and last_msec > first_msec:
+            fps = (count - 1) * 1000 / (last_msec - first_msec)
+        duration = count / fps if fps > 0 else 0
+        return VideoSourceMetadata(count, fps, duration)
 
     @staticmethod
     def get_video_metadata(
@@ -206,12 +216,18 @@ class OpenCVVideoBackendMixin:
             cap = OpenCVVideoBackendMixin.open_video_capture(data)
         total_frames_num = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         original_fps = cap.get(cv2.CAP_PROP_FPS)
-        if total_frames_num <= 0:
-            # Streamed WebM/MKV and raw H.264 miss frame count in headers;
-            # We need to use demux frames count for retrieval
-            total_frames_num = OpenCVVideoBackendMixin.demux_count_frames(data)
-            duration = total_frames_num / original_fps if original_fps > 0 else 0
-            return VideoSourceMetadata(total_frames_num, original_fps, duration)
+        # For WebM recordings, FFmpeg can guess the wrong rate and use it to
+        # estimate the frame count even when the container has a duration.
+        is_ebml = data.startswith(b"\x1a\x45\xdf\xa3")
+        use_timestamps = is_ebml and cap.get(cv2.CAP_PROP_FOURCC) in (
+            cv2.VideoWriter_fourcc(*"VP80"),
+            cv2.VideoWriter_fourcc(*"VP90"),
+            cv2.VideoWriter_fourcc(*"AV01"),
+        )
+        if total_frames_num <= 0 or use_timestamps:
+            return OpenCVVideoBackendMixin.demux_video_metadata(
+                data, original_fps, use_timestamps=use_timestamps
+            )
         # CAP_PROP_FRAME_COUNT counts every physical sample in the container,
         # overstating the presentable frames when an mp4 edit list hides the
         # decode lead-in (e.g. a lossless `ffmpeg -ss ... -c copy` trim).

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import io
+from fractions import Fraction
 
 import cv2
 import numpy as np
@@ -105,35 +106,46 @@ def create_long_gop_video(
     return buf.getvalue()
 
 
-def create_live_webm_video(
+def create_webm_video(
     num_frames: int = 20,
     fps: int = 10,
     width: int = 64,
     height: int = 64,
+    *,
+    live: bool = True,
+    variable_fps: bool = False,
+    codec: str = "libvpx",
 ) -> bytes:
-    """Encode a WebM stream without container duration or frame-count metadata.
-
-    The `live` muxing option mimics writing to a pipe: the Segment size is
-    unknown and no Duration or Cues elements are written, so decoder backends
-    cannot learn the frame count from the header.
-    """
+    """Encode WebM, optionally without Duration/Cues or DefaultDuration."""
     import av
 
     buf = io.BytesIO()
-    with av.open(buf, mode="w", format="webm", options={"live": "1"}) as container:
-        stream = container.add_stream("libvpx", rate=fps)
+    options = {"live": "1"} if live else {}
+    with av.open(buf, mode="w", format="webm", options=options) as container:
+        stream = container.add_stream(codec, rate=fps)
         stream.width = width
         stream.height = height
         stream.pix_fmt = "yuv420p"
+        if variable_fps:
+            stream.codec_context.time_base = Fraction(1, 1000)
         for i in range(num_frames):
             img = np.zeros((height, width, 3), dtype=np.uint8)
             img[:, :, 1] = i % 256
             frame = av.VideoFrame.from_ndarray(img, format="rgb24")
+            if variable_fps:
+                frame.time_base = Fraction(1, 1000)
+                frame.pts = i * 1000 // fps + (i % 3) * 7
             for packet in stream.encode(frame):
                 container.mux(packet)
         for packet in stream.encode():
             container.mux(packet)
-    return buf.getvalue()
+    data = buf.getvalue()
+    if variable_fps:
+        # Replace DefaultDuration with a same-size EBML Void, keeping offsets.
+        default_duration = b"\x23\xe3\x83\x84" + (10**9 // fps).to_bytes(4, "big")
+        assert default_duration in data
+        data = data.replace(default_duration, b"\xec\x86" + bytes(6), 1)
+    return data
 
 
 def create_raw_h264_video(
