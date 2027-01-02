@@ -1394,6 +1394,204 @@ def test_partial_tail_supported_with_mixed_block_sizes_under_dcp():
     ).config.supports_partial_tail
 
 
+def _dflash_tail_scheduler(window: int):
+    """A scheduler with one full-attention, one Mamba and one DFlash group.
+
+    Returns it with functions to run a request and to make a prompt, and the
+    (group, block index) cells of each stored CPU chunk and of all loads.
+    """
+    config = create_vllm_config(
+        block_size=32,
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 256 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+        },
+        disable_hybrid_kv_cache_manager=False,
+    )
+    config.scheduler_config.async_scheduling = False
+    config.cache_config.prefix_match_unit = 4
+    spec = AttentionSpec(
+        block_size=32, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    cache = KVCacheConfig(
+        num_blocks=20,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(["full"], spec),
+            make_kv_cache_group(
+                ["mamba"],
+                mamba_layer(
+                    block_size=8,
+                    shapes=((1,),),
+                    dtypes=(torch.float32,),
+                    enable_prefix_caching=True,
+                ),
+            ),
+            make_kv_cache_group(
+                ["draft"],
+                DFlashSlidingWindowManager.layer_config(
+                    replace(spec, block_size=8), sliding_window=window
+                ),
+            ),
+        ],
+        hash_block_size=4,
+        cache_hit_alignment_tokens=4,
+    )
+    scheduler = create_scheduler(
+        config, kv_cache_config=cache, hash_block_size=4, scheduler_block_size=32
+    )
+    connector = scheduler.connector
+    assert isinstance(connector, OffloadingConnector)
+    offloading = connector.scheduler
+    assert offloading.config.supports_partial_tail
+    # A DFlash group turns range loads off, so every load starts at the local hit.
+    assert not connector.supports_load_range
+
+    # CPU chunk -> the (group, block index) stored in it.
+    stored: dict[int, tuple[int, int]] = {}
+    loaded: list[tuple[int, int]] = []
+
+    def cells(gpu_spec: GPULoadStoreSpec) -> list[tuple[int, int]]:
+        return [
+            (group, first + i)
+            for group, (size, first) in enumerate(
+                zip(gpu_spec.group_sizes, gpu_spec.block_indices)
+            )
+            for i in range(size)
+        ]
+
+    def run(request: Request) -> int:
+        """Run the request to its end and return the tokens of its cache hit."""
+        hit = None
+        scheduler.add_request(request)
+        for _ in range(30):
+            if not (scheduler.requests or scheduler.has_finished_requests()):
+                assert hit is not None
+                return hit
+            output = scheduler.schedule()
+            metadata = output.kv_connector_metadata
+            assert isinstance(metadata, OffloadingConnectorMetadata)
+            for job in metadata.store_jobs.values():
+                assert isinstance(job.dst_spec, CPULoadStoreSpec)
+                stored.update(
+                    zip(map(int, job.dst_spec.block_ids), cells(job.src_spec))
+                )
+            for job in metadata.load_jobs.values():
+                assert isinstance(job.src_spec, CPULoadStoreSpec)
+                targets = cells(job.dst_spec)
+                sources = [stored[int(i)] for i in job.src_spec.block_ids]
+                assert sources == targets
+                loaded.extend(targets)
+            receiving = {
+                req_id
+                for req_id, req in scheduler.requests.items()
+                if req.status is RequestStatus.WAITING_FOR_REMOTE_KVS
+            }
+            req_ids = list(output.num_scheduled_tokens)
+            if hit is None and req_ids:
+                num_scheduled = output.num_scheduled_tokens[request.request_id]
+                hit = request.num_computed_tokens - num_scheduled
+            scheduler.update_from_output(
+                output,
+                ModelRunnerOutput(
+                    req_ids=req_ids,
+                    sampled_token_ids=[
+                        [5] if req.num_computed_tokens >= req.num_prompt_tokens else []
+                        for req in (scheduler.requests[i] for i in req_ids)
+                    ],
+                    kv_connector_output=KVConnectorOutput(
+                        finished_recving=receiving or None,
+                        kv_connector_worker_meta=OffloadingWorkerMetadata(
+                            completed_jobs=dict.fromkeys(
+                                [*metadata.store_jobs, *metadata.load_jobs], 1
+                            )
+                        ),
+                    ),
+                ),
+            )
+        raise AssertionError("the request did not finish")
+
+    def make_prompt(first_token: int, num_tokens: int) -> Request:
+        request = create_request(
+            num_tokens=num_tokens, max_tokens=1, block_size=4, common_prefix_len=0
+        )
+        params = SamplingParams(max_tokens=1, ignore_eos=True)
+        params.update_from_generation_config({}, 1)
+        return Request(
+            request_id=f"{request.request_id}-{first_token}",
+            prompt_token_ids=list(range(first_token, first_token + num_tokens)),
+            sampling_params=params,
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(4, sha256),
+        )
+
+    return scheduler, run, make_prompt, stored, loaded
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("num_tokens", "window", "num_new_tokens", "boundary", "draft_blocks"),
+    [
+        pytest.param(50, 6, 0, 48, [5], id="window-in-tail-block"),
+        pytest.param(46, 12, 2, 44, [4, 5], id="window-spans-two-blocks"),
+        # The drafter reads only near the end of the request, past the hit.
+        pytest.param(46, 6, 10, 44, [], id="window-after-the-hit"),
+    ],
+)
+def test_partial_tail_round_trip_with_dflash_window(
+    num_tokens: int,
+    window: int,
+    num_new_tokens: int,
+    boundary: int,
+    draft_blocks: list[int],
+):
+    """An evicted prompt whose last state lies inside a full-attention block
+    returns from the CPU tier together with its DFlash drafter window."""
+    scheduler, run, make_prompt, _, loaded = _dflash_tail_scheduler(window)
+    run(make_prompt(1000, num_tokens))
+    for filler in range(4):
+        run(make_prompt(2000 + 100 * filler, num_tokens))
+    replay = make_prompt(1000, num_tokens + num_new_tokens)
+    # The drafter group also counts tokens that need none of its blocks.
+    gpu_hits = scheduler.kv_cache_manager.get_num_cached_tokens_per_group(replay)
+    assert gpu_hits[:2] == (0, 0)
+    loaded.clear()
+    run(replay)
+
+    draft_cells = [(2, block_idx) for block_idx in draft_blocks]
+    assert loaded == [(0, 0), (0, 1), (1, (boundary - 1) // 8), *draft_cells]
+
+
+@pytest.mark.cpu_test
+def test_dflash_tail_moves_forward_in_short_turns():
+    """A hit on a tail also copies the start of its drafter block, so the next
+    turn can store that block, even if it adds less than the window."""
+    scheduler, run, make_prompt, _, _ = _dflash_tail_scheduler(20)
+    hits = []
+    for num_tokens in range(39, 80, 5):
+        hits.append(run(make_prompt(1000, num_tokens)))
+        assert scheduler.kv_cache_manager.reset_prefix_cache()
+    assert hits == [0, 36, 40, 48, 52, 56, 64, 68, 72]
+
+
+@pytest.mark.cpu_test
+def test_dflash_blocks_before_the_loaded_window_are_not_stored():
+    """A load fills only the drafter blocks that the request reads. A block
+    before them can be allocated, but does not hold the tokens of its key."""
+    scheduler, run, make_prompt, stored, loaded = _dflash_tail_scheduler(7)
+    run(make_prompt(1000, 41))
+    assert scheduler.kv_cache_manager.reset_prefix_cache()
+    before = set(stored)
+    loaded.clear()
+    # The first draft reads from token 32, the start of block 4.
+    assert run(make_prompt(1000, 38)) == 32
+    assert loaded == [(0, 0), (1, 3)]
+    new_cells = [stored[chunk] for chunk in stored.keys() - before]
+    assert (2, 4) in new_cells
+    assert (2, 3) not in new_cells
+
+
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("with_swa_group", [False, True])
 def test_handoff_partial_tail_excludes_sliding_window_groups(with_swa_group: bool):

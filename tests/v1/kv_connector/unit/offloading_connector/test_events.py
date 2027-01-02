@@ -1523,7 +1523,7 @@ def test_partial_tail_pending_promotion_captures_payload_before_inventory(
         _events_tracker=tracker,
     )
     # A present chunk counts as a hit even before it is readable.
-    keys_for_boundary = [(group, key)]
+    keys_for_boundary = [(group, boundary, key)]
     assert OffloadingConnectorScheduler._apply_partial_tail_candidate(
         scheduler,
         req_status,
@@ -1610,7 +1610,7 @@ def test_partial_tail_lookup_retry_does_not_record_metadata():
         scheduler,
         req_status,
         boundary=28,
-        keys_for_boundary=[(group, key)],
+        keys_for_boundary=[(group, 28, key)],
         results=[LookupResult.RETRY],
         bridge_pending=False,
         probe=_LookupProbe(),
@@ -1793,7 +1793,7 @@ def test_partial_tail_multigroup_hit_pending_before_miss_captures_payload():
         scheduler,
         req_status,
         boundary=boundary,
-        keys_for_boundary=[(group0, key0), (group1, key1)],
+        keys_for_boundary=[(group0, boundary, key0), (group1, boundary, key1)],
         results=primary.lookup([key0, key1], ctx),
         bridge_pending=False,
         probe=_LookupProbe(),
