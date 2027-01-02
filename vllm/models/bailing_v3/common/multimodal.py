@@ -185,6 +185,22 @@ class BailingMoeV3VLDummyInputsBuilder(Qwen2_5_VLDummyInputsBuilder):
 
 
 class BailingMoeV3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen2VLProcessingInfo]):
+    def _prepare_vision_kwargs(
+        self, kwargs: Mapping[str, object], image_processor: Any
+    ) -> dict[str, object]:
+        resolved = dict(kwargs)
+        # Direct image_processor calls below always pass return_tensors="pt".
+        resolved.pop("return_tensors", None)
+        # The remote image processor rejects a `size` without both edges.
+        if any(
+            resolved.get(key) is not None
+            for key in ("size", "min_pixels", "max_pixels")
+        ):
+            resolved["size"] = self.info._get_vision_size(
+                resolved, default_size=image_processor.size
+            )
+        return resolved
+
     def _apply_hf_processor_main(
         self,
         mm_items: MultiModalDataItems,
@@ -201,10 +217,12 @@ class BailingMoeV3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen2VLProcessin
 
         # Call the image processor directly because the remote processor's
         # `__call__` is incompatible with Transformers v5.23.
+        merged_kwargs = self.info._merge_and_resolve_mm_processor_kwargs(hf_kwargs)
         result = BatchFeature()
         if images := hf_data.get("images"):
-            merged_kwargs = self.info._merge_and_resolve_mm_processor_kwargs(hf_kwargs)
-            images_kwargs = merged_kwargs.get("images_kwargs", {})
+            images_kwargs = self._prepare_vision_kwargs(
+                merged_kwargs.get("images_kwargs", {}), image_processor
+            )
             result.update(
                 image_processor(
                     images=images, videos=None, return_tensors="pt", **images_kwargs
@@ -221,8 +239,8 @@ class BailingMoeV3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen2VLProcessin
                 "Bailing video inputs require interleaved frame timestamps"
             )
         metadata = mm_items.get_items("video", VideoProcessorItems).metadata
-        video_kwargs = dict(
-            cast(Mapping[str, object], hf_kwargs.get("videos_kwargs", {}))
+        video_kwargs = self._prepare_vision_kwargs(
+            merged_kwargs.get("videos_kwargs", {}), image_processor
         )
         pixels, grids, prompts = [], [], []
         assert isinstance(videos, list)
