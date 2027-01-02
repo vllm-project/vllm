@@ -740,6 +740,7 @@ class ServerRole:
                     LookupRespMsg.KV_REQUEST_ID: lookup.kv_request_id,
                     LookupRespMsg.KEYS: list(lookup.keys),
                     LookupRespMsg.HITS: hits,
+                    LookupRespMsg.ROUND_SEQ: lookup.round_seq,
                 }
             )
         parent.on_request_finished(lookup.ctx)

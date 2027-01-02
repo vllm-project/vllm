@@ -608,12 +608,14 @@ class ClientRole:
         kv_request_id: str,
         keys: Sequence[bytes],
         hits: Sequence[bool],
+        round_seq: int | None = None,
     ) -> None:
         """Apply per-pair hit/miss results from a peer.
 
         Pairs that don't match a known entry (already cancelled or
         never asked) are silently dropped — the producer is free to
-        split or coalesce responses.
+        split or coalesce responses. So is an answer for a closed round:
+        its keys are probed again under the current one.
         """
         n_hit = sum(1 for hit in hits if hit)
         logger.debug(
@@ -626,7 +628,7 @@ class ClientRole:
             len(hits) - n_hit,
         )
         st = self._requests.get(kv_request_id)
-        if st is None:
+        if st is None or round_seq not in (None, st.round_seq):
             return
         progressed = False
         for h, hit in zip(keys, hits):

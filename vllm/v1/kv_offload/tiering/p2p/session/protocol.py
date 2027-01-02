@@ -273,12 +273,14 @@ class LookupRespMsg:
         KEYS: List of block keys answered by this message.
         HITS: Parallel list of bools — True if the producer holds the
             corresponding block, False otherwise.
+        ROUND_SEQ: Lookup round of the answered LookupMsg. Older peers omit it.
     """
 
     TYPE = "lookup_resp"
     KV_REQUEST_ID = "kv_request_id"
     KEYS = "keys"
     HITS = "hits"
+    ROUND_SEQ = "round_seq"
 
     @staticmethod
     def validate(msg: dict) -> None:
@@ -293,6 +295,8 @@ class LookupRespMsg:
         for hit in hits:
             if not isinstance(hit, bool):
                 raise ValueError(f"hits: invalid value {hit!r}")
+        if LookupRespMsg.ROUND_SEQ in msg:
+            _require_non_neg_int(msg, LookupRespMsg.ROUND_SEQ)
 
 
 class TransferDoneMsg:
