@@ -4,9 +4,9 @@
 import pytest
 
 from tests.config_utils import create_test_model_config
-from tests.v1.core.test_prefix_caching import (
+from tests.v1.core.kv_cache_test_utils import (
     _make_hybrid_kv_cache_config,
-    make_kv_cache_manager,
+    make_python_manager,
     make_request,
 )
 from vllm.config import SpeculativeConfig, VllmConfig
@@ -154,7 +154,7 @@ def prompt_cache(manager, interval=None, lookback=None):
             layer, VllmConfig(additional_config=extra)
         ).manager_config
     config.kv_cache_groups[1].manager_config = policy
-    return make_kv_cache_manager(
+    return make_python_manager(
         config,
         max_model_len=4096,
         enable_caching=True,

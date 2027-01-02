@@ -14,9 +14,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.v1.core.test_prefix_caching import (
+from tests.v1.core.kv_cache_test_utils import (
     _make_hybrid_kv_cache_config,
-    make_kv_cache_manager,
+    make_python_manager,
     make_request,
 )
 from vllm.utils.hashing import sha256
@@ -36,7 +36,7 @@ def _manager(
 ):
     init_none_hash(sha256)
     config = _make_hybrid_kv_cache_config(block_size, num_blocks, ["full", "mamba"])
-    return make_kv_cache_manager(
+    return make_python_manager(
         kv_cache_config=config,
         max_model_len=1 << 20,
         enable_caching=True,

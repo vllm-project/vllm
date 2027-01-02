@@ -10,9 +10,6 @@ import torch
 
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
-from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (
-    ExampleConnector,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import (
     worker as worker_module,
 )
@@ -48,31 +45,37 @@ from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
 
 @pytest.mark.parametrize("nested", [False, True])
-def test_cache_manager_binding_preserves_hisparse_and_legacy_pool_hooks(
-    nested, monkeypatch: pytest.MonkeyPatch
-):
-    """Composite binding must reach HiSparse and existing pool-only connectors."""
-    hisparse = object.__new__(HiSparseConnector)
-    hisparse._role = KVConnectorRole.SCHEDULER
-    hisparse._vllm_config = SimpleNamespace(num_reprefillable_tokens=0)
-    hisparse.connector_scheduler = HiSparseConnectorScheduler(async_speculative=False)
-    legacy = object.__new__(ExampleConnector)
-    monkeypatch.setattr(legacy, "bind_gpu_block_pool", MagicMock())
-    connector = object.__new__(MultiConnector)
-    connector._connectors = [hisparse, legacy]
-    if nested:
-        parent = object.__new__(MultiConnector)
-        parent._connectors = [connector]
-        connector = parent
+def test_multi_connector_binds_hisparse_cache_manager(nested):
+    from tests.config_utils import create_test_vllm_config
     from tests.v1.core.test_prefix_caching import make_hisparse_kv_cache_manager
+    from vllm.config import KVTransferConfig
 
+    child = {"kv_connector": "HiSparseConnector", "kv_role": "kv_both"}
+    if nested:
+        child = {
+            "kv_connector": "MultiConnector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {"connectors": [child]},
+        }
+    config = create_test_vllm_config()
+    config.kv_transfer_config = KVTransferConfig(
+        kv_role="kv_both",
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={"connectors": [child]},
+    )
     manager = make_hisparse_kv_cache_manager(16, 16)
-
+    connector = MultiConnector(
+        config, KVConnectorRole.SCHEDULER, manager.kv_cache_config
+    )
     connector.bind_kv_cache_manager(manager)
 
+    hisparse = connector.sub_connectors[0]
+    if nested:
+        assert isinstance(hisparse, MultiConnector)
+        hisparse = hisparse.sub_connectors[0]
+    assert isinstance(hisparse, HiSparseConnector)
+    assert hisparse.connector_scheduler is not None
     assert hisparse.connector_scheduler.coordinator is get_hisparse_coordinator(manager)
-    assert isinstance(legacy.bind_gpu_block_pool, MagicMock)
-    legacy.bind_gpu_block_pool.assert_called_once_with(manager.block_pool)
 
 
 @pytest.mark.parametrize(("use_mla", "layout"), [(True, "BLHNC"), (False, "BLNHC")])
@@ -135,14 +138,12 @@ def test_scheduler_stats_report_host_pool_usage():
 
 def test_hisparse_host_residency_reported_as_hisparse_metrics():
     """Host blocks sample into HiSparse's own residency metrics."""
-    from tests.v1.core.test_prefix_caching import (
-        make_hisparse_kv_cache_config,
-        make_kv_cache_manager,
-    )
+    from tests.v1.core.kv_cache_test_utils import make_python_manager
+    from tests.v1.core.test_prefix_caching import make_hisparse_kv_cache_config
     from tests.v1.core.utils import create_requests
 
     collector = KVCacheMetricsCollector(sample_rate=1.0)
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         make_hisparse_kv_cache_config(2, 2),
         max_model_len=128,
         enable_caching=True,

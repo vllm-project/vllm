@@ -683,10 +683,10 @@ class TestExampleConnector(ExampleConnector):
 
                 # Include args that we're interested in
                 to_log = [name]
-                for arg in args:
+                for i, arg in enumerate(args):
                     if isinstance(arg, int):
                         to_log.append(str(arg))
-                    elif isinstance(arg, KVCacheBlocks):
+                    elif i == 1 and name.startswith("update_state_after_alloc"):
                         to_log.append(
                             f"num_blocks={[len(b) for b in arg.get_block_ids()]}"
                         )
