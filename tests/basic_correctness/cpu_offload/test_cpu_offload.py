@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from operator import attrgetter
 
 import pytest
@@ -17,8 +18,9 @@ from vllm.model_executor.offloader import (
 from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
+from ...conftest import VllmRunner
 from ...models.utils import check_logprobs_close
-from ...utils import compare_two_settings
+from ...utils import compare_two_settings, create_new_process_for_each_test
 
 
 @pytest.mark.parametrize("disable_pin_memory", [False, True])
@@ -199,15 +201,14 @@ def test_uva_fallback_stages_shared_weights(uva_fallback):
         ),
     ],
 )
-def test_mrv2_weight_offloading(
-    vllm_runner, monkeypatch, offload_kwargs, offloader_type
-):
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+@create_new_process_for_each_test("spawn")
+def test_mrv2_weight_offloading(offload_kwargs, offloader_type):
+    os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
     envs.disable_envs_cache()
     original_offloader = get_offloader()
 
     try:
-        with vllm_runner(
+        with VllmRunner(
             "vllm/tiny-random-LlamaForCausalLM",
             enforce_eager=True,
             gpu_memory_utilization=0.03,
@@ -244,23 +245,22 @@ def _is_offloaded(p: nn.Parameter) -> bool:
     ],
 )
 @pytest.mark.parametrize("disable_uva", [False, True])
-def test_tower_weight_offloading(
-    vllm_runner, monkeypatch, model, model_impl, tower_name, disable_uva
-):
+@create_new_process_for_each_test("spawn")
+def test_tower_weight_offloading(model, model_impl, tower_name, disable_uva):
     """`cpu_offload_params` segments must reach towers built outside make_layers.
 
     Regression test: `wrap_modules` was only called from `make_layers`, so a
     directly-constructed vision tower never reached the offloader and segments
     targeting it silently matched nothing.
     """
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
     if disable_uva:
-        monkeypatch.setenv("VLLM_WEIGHT_OFFLOADING_DISABLE_UVA", "1")
+        os.environ["VLLM_WEIGHT_OFFLOADING_DISABLE_UVA"] = "1"
     envs.disable_envs_cache()
     original_offloader = get_offloader()
 
     try:
-        with vllm_runner(
+        with VllmRunner(
             model,
             model_impl=model_impl,
             enforce_eager=True,
@@ -308,12 +308,13 @@ def test_tower_weight_offloading(
     ("model", "tied"),
     [("vllm/tiny-random-LlamaForCausalLM", False), ("Qwen/Qwen3.5-0.8B", True)],
 )
-def test_embedding_weight_offloading(vllm_runner, monkeypatch, model, tied):
+@create_new_process_for_each_test("spawn")
+def test_embedding_weight_offloading(model, tied):
     """`cpu_offload_params` segments must reach token embeddings built outside
     make_layers. A tied output head shares the offloaded table; an untied one
     stays resident.
     """
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
     envs.disable_envs_cache()
     original_offloader = get_offloader()
     prompts = ["The capital of France is"]
@@ -326,12 +327,12 @@ def test_embedding_weight_offloading(vllm_runner, monkeypatch, model, tied):
     )
 
     try:
-        with vllm_runner(model, **kwargs) as vllm_model:
+        with VllmRunner(model, **kwargs) as vllm_model:
             expected = vllm_model.generate_greedy_logprobs(
                 prompts, max_tokens=8, num_logprobs=5
             )
 
-        with vllm_runner(
+        with VllmRunner(
             model, cpu_offload_gb=1, cpu_offload_params={"embed_tokens"}, **kwargs
         ) as vllm_model:
             engine_core = vllm_model.llm.llm_engine.engine_core.engine_core
@@ -368,10 +369,11 @@ def test_embedding_weight_offloading(vllm_runner, monkeypatch, model, tied):
 @pytest.mark.parametrize(
     "model", ["vllm/tiny-random-LlamaForCausalLM", "TitanML/tiny-mixtral"]
 )
-def test_transformers_backend_weight_offloading(vllm_runner, monkeypatch, model):
+@create_new_process_for_each_test("spawn")
+def test_transformers_backend_weight_offloading(model):
     """Transformers backend decoder layers (including MoE experts) are offloaded as
     each one is built."""
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
     envs.disable_envs_cache()
     original_offloader = get_offloader()
     original_wrap_modules = UVAOffloader.wrap_modules
@@ -394,11 +396,11 @@ def test_transformers_backend_weight_offloading(vllm_runner, monkeypatch, model)
         after_offload.append(torch.accelerator.memory_allocated())
         return modules
 
-    monkeypatch.setattr(UVAOffloader, "wrap_modules", wrap_modules)
+    UVAOffloader.wrap_modules = wrap_modules
     num_layers = 8
 
     try:
-        with vllm_runner(
+        with VllmRunner(
             model,
             model_impl="transformers",
             # Random weights, so the layers can be made large enough to measure
@@ -420,6 +422,7 @@ def test_transformers_backend_weight_offloading(vllm_runner, monkeypatch, model)
             layers = model_runner.get_model().model.get_decoder().layers
             assert all(_is_offloaded(p) for p in layers.parameters())
     finally:
+        UVAOffloader.wrap_modules = original_wrap_modules
         set_offloader(original_offloader)
         envs.disable_envs_cache()
 
