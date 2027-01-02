@@ -210,6 +210,14 @@ requiring `--save-detailed`. `unknown` means the client recorded no HTTP status,
 for example after a connection error or an invalid stream. Readiness checks,
 warmups, and probes are excluded. The field is omitted if all requests succeed.
 
+#### Speculative Decoding Counters
+
+The Python `vllm bench serve` client compares two `/metrics` snapshots.
+The client warns and omits the speculative decoding summary if a counter
+decreases, accepted tokens exceed drafted tokens overall or at a draft
+position, or new draft tokens appear without any new drafts. Request
+throughput and latency remain available. Use the same server for both snapshots.
+
 #### Understanding the Latency Metrics
 
 `vllm bench serve` measures latency at the benchmark client:
