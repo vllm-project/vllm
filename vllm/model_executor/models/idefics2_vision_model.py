@@ -108,13 +108,6 @@ class Idefics2VisionEmbeddings(nn.Module):
     ) -> torch.Tensor:
         batch_size = patch_attention_mask.shape[0]
         device = patch_attention_mask.device
-        boundaries = torch.arange(
-            1 / self.num_patches_per_side,
-            1.0,
-            1 / self.num_patches_per_side,
-            device=device,
-        )
-
         flat_patch_attention_mask = patch_attention_mask.view(batch_size, -1)
         max_patches = flat_patch_attention_mask.shape[-1]
 
@@ -147,11 +140,8 @@ class Idefics2VisionEmbeddings(nn.Module):
         h_idx = i.unsqueeze(0) // stride_w
         w_idx = i.unsqueeze(0) % stride_w
 
-        fractional_h = h_idx / nb_h
-        fractional_w = w_idx / nb_w
-
-        bucket_h = torch.bucketize(fractional_h, boundaries, right=True)
-        bucket_w = torch.bucketize(fractional_w, boundaries, right=True)
+        bucket_h = h_idx * self.num_patches_per_side // nb_h
+        bucket_w = w_idx * self.num_patches_per_side // nb_w
 
         pos_ids = bucket_h * self.num_patches_per_side + bucket_w
 
