@@ -1062,6 +1062,148 @@ class TestInlineSystemMessageInMessagesArray:
         assert result.messages[1]["content"] == "Real system content."
 
 
+class TestInlineSystemMessageMerge:
+    def test_leading_system_stays_in_system_prompt(self):
+        request = _make_request(
+            [
+                {"role": "system", "content": "Instructions."},
+                {"role": "user", "content": "Question"},
+            ],
+            system="Preamble. ",
+        )
+        assert _convert(request, merge_inline_system=True).messages == [
+            {"role": "system", "content": "Preamble. Instructions."},
+            {"role": "user", "content": "Question"},
+        ]
+
+    @pytest.mark.parametrize(
+        ("result", "before", "expected"),
+        [
+            ("File", False, "File\n\nReminder\n\nNext"),
+            ("", False, "Reminder\n\nNext"),
+            ("File", True, "Reminder\n\nNext\n\nFile"),
+        ],
+    )
+    def test_reminders_keep_tool_call_and_result_adjacent(
+        self, result, before, expected
+    ):
+        call = {"type": "tool_use", "id": "call", "name": "read", "input": {}}
+        reply = {"type": "tool_result", "tool_use_id": "call", "content": result}
+        reminders = [
+            {"role": "system", "content": "x-anthropic-billing-header: hash"},
+            {"role": "system", "content": "Reminder"},
+            {"role": "system", "content": "Next"},
+        ]
+        tool_result = {"role": "user", "content": [reply]}
+        request = _make_request(
+            [
+                {"role": "user", "content": "Question"},
+                {"role": "assistant", "content": [call]},
+                *([*reminders, tool_result] if before else [tool_result, *reminders]),
+            ]
+        )
+        messages = _convert(request, merge_inline_system=True).messages
+        assert [m["role"] for m in messages] == ["user", "assistant", "tool"]
+        assert messages[2] == {
+            "role": "tool",
+            "tool_call_id": "call",
+            "content": expected,
+        }
+
+    def test_reminder_preserves_structured_tool_result(self):
+        reply = {
+            "type": "tool_result",
+            "tool_use_id": "call",
+            "content": [{"type": "tool_reference", "tool_name": "read"}],
+        }
+        request = _make_request(
+            [
+                {"role": "user", "content": [reply]},
+                {"role": "system", "content": "Reminder"},
+            ]
+        )
+        messages = _convert(request, merge_inline_system=True).messages
+        assert messages[0] == {
+            "role": "tool",
+            "tool_call_id": "call",
+            "content": [{"type": "tool_reference", "name": "read"}],
+        }
+        assert messages[1] == {
+            "role": "user",
+            "content": [{"type": "text", "text": "Reminder"}],
+        }
+
+    def test_inline_system_is_folded_into_user_turns(self):
+        request = _make_request(
+            [
+                {"role": "user", "content": "Q"},
+                {"role": "system", "content": "LATESYS"},
+                {"role": "user", "content": "Q2"},
+            ]
+        )
+
+        result = _convert(request, merge_inline_system=True)
+
+        assert result.messages == [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Q"},
+                    {"type": "text", "text": "LATESYS"},
+                    {"type": "text", "text": "Q2"},
+                ],
+            }
+        ]
+
+    def test_inline_system_with_top_level_system_stays_after_prefix(self):
+        request = _make_request(
+            [
+                {"role": "user", "content": "Hello"},
+                {"role": "system", "content": "Be concise."},
+            ],
+            system="Top-level prompt.",
+        )
+
+        result = _convert(request, merge_inline_system=True)
+
+        assert result.messages == [
+            {"role": "system", "content": "Top-level prompt."},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Hello"},
+                    {"type": "text", "text": "Be concise."},
+                ],
+            },
+        ]
+
+    def test_inline_system_block_content_is_converted_to_user_text(self):
+        request = _make_request(
+            [
+                {"role": "user", "content": "Hello"},
+                {
+                    "role": "system",
+                    "content": [
+                        {"type": "text", "text": "Part one. "},
+                        {"type": "text", "text": "Part two."},
+                    ],
+                },
+            ]
+        )
+
+        result = _convert(request, merge_inline_system=True)
+
+        assert result.messages == [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Hello"},
+                    {"type": "text", "text": "Part one. Part two."},
+                ],
+            }
+        ]
+
+
 # ======================================================================
 # Streaming conversion: message_stream_converter
 # ======================================================================
@@ -1561,7 +1703,7 @@ class TestDetectMergeInlineSystem:
         _, (prompt,) = result
         assert prompt["type"] == "token"
         assert prompt["prompt_token_ids"] == tokenizer.encode(
-            "system user user done", add_special_tokens=False
+            "user done", add_special_tokens=False
         )
 
     def test_qwen_template_requires_merge(self):

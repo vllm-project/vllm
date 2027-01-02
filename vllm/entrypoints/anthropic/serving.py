@@ -336,16 +336,15 @@ class AnthropicServingMessages(OpenAIServingChat):
         if merge:
             hint = (
                 " Pass a --chat-template that accepts non-leading system "
-                "messages to avoid this."
+                "messages to preserve their system role."
                 if isinstance(renderer, HfRenderer)
                 else ""
             )
             logger.warning_once(
                 "The chat template requires system-first ordering, so inline "
                 "system messages in /v1/messages requests (e.g. Claude Code's "
-                "per-turn reminders) are merged into the leading system prompt. "
-                "Each new one changes the prompt prefix, so the rest of the "
-                "conversation misses the prefix cache." + hint
+                "per-turn reminders) are folded into user or tool content "
+                "instead of changing the leading system prompt." + hint
             )
         return merge
 
@@ -354,8 +353,8 @@ class AnthropicServingMessages(OpenAIServingChat):
         """Auto-detect whether the chat template requires system-first ordering.
 
         Renders a [system, user, system, user] conversation against the
-        template; if it raises (e.g. Qwen's `loop.first` guard), the
-        model needs inline system messages merged into the leading block.
+        template. If it raises (e.g. Qwen's `loop.first` guard), fold inline
+        system messages into neighboring content before rendering.
         """
         if not chat_template:
             return True
@@ -465,11 +464,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         """Convert Anthropic message format to OpenAI format."""
         openai_messages: list[dict[str, Any]] = []
 
-        cls._convert_system_message(
-            anthropic_request,
-            openai_messages,
-            merge_inline_system=merge_inline_system,
-        )
+        cls._convert_system_message(anthropic_request, openai_messages)
         cls._convert_messages(
             anthropic_request.messages,
             openai_messages,
@@ -488,8 +483,6 @@ class AnthropicServingMessages(OpenAIServingChat):
         cls,
         anthropic_request: AnthropicMessagesRequest | AnthropicCountTokensRequest,
         openai_messages: list[dict[str, Any]],
-        *,
-        merge_inline_system: bool = False,
     ) -> None:
         """Convert Anthropic system message to OpenAI format."""
         system_parts: list[str] = []
@@ -506,17 +499,6 @@ class AnthropicServingMessages(OpenAIServingChat):
                         if block.text.startswith("x-anthropic-billing-header"):
                             continue
                         system_parts.append(block.text)
-
-        # When the template requires system-first ordering, extract inline
-        # system messages from the messages array and merge them into the
-        # top-level block so the template doesn't reject them.
-        if merge_inline_system:
-            for msg in anthropic_request.messages:
-                if msg.role != "system":
-                    continue
-                text = cls._extract_system_text(msg)
-                if text:
-                    system_parts.append(text)
 
         if system_parts:
             openai_messages.append({"role": "system", "content": "".join(system_parts)})
@@ -547,21 +529,13 @@ class AnthropicServingMessages(OpenAIServingChat):
     ) -> None:
         """Convert Anthropic messages to OpenAI format."""
         for msg in messages:
-            # Handle system messages in-place: extract text, strip billing
-            # headers, and only emit if there is real content.  This avoids
-            # going through _convert_block / _convert_message_content which
-            # doesn't strip billing headers and may produce messages with
-            # no "content" key.
             if msg.role == "system":
-                if merge_inline_system:
-                    continue  # already merged into top-level by _convert_system_message
                 text = cls._extract_system_text(msg)
                 if text:
                     openai_messages.append({"role": "system", "content": text})
                 continue
 
             openai_msg: dict[str, Any] = {"role": msg.role}
-
             if isinstance(msg.content, str):
                 openai_msg["content"] = msg.content
             else:
@@ -569,6 +543,87 @@ class AnthropicServingMessages(OpenAIServingChat):
 
             if not (msg.role == "user" and "content" not in openai_msg):
                 openai_messages.append(openai_msg)
+
+        if merge_inline_system and any(msg.role == "system" for msg in messages):
+            cls._fold_inline_system(openai_messages)
+
+    @classmethod
+    def _fold_inline_system(cls, messages: list[dict[str, Any]]) -> None:
+        """Keep reminders out of the prefix and avoid starting a new tool turn."""
+        folded: list[dict[str, Any]] = []
+        reminders: list[str] = []
+        for message in messages:
+            if message["role"] == "system":
+                reminders.append(message["content"])
+                continue
+
+            if reminders:
+                cls._place_reminders(folded, reminders, message)
+                reminders.clear()
+                if message["role"] == "user":
+                    cls._append_user_message(folded, message)
+                    continue
+            folded.append(message)
+
+        if reminders:
+            cls._place_reminders(folded, reminders, None)
+        messages[:] = folded
+
+    @classmethod
+    def _place_reminders(
+        cls,
+        folded: list[dict[str, Any]],
+        reminders: list[str],
+        following: dict[str, Any] | None,
+    ) -> None:
+        # A new user turn after a tool result makes Qwen3.5 drop prior thinking.
+        # Only fold into plain text: tool references must keep their structure.
+        if not folded:
+            folded.append({"role": "system", "content": "".join(reminders)})
+            return
+
+        previous = folded[-1]
+        if previous["role"] == "tool" and isinstance(previous["content"], str):
+            previous["content"] = "\n\n".join(
+                filter(None, [previous["content"], *reminders])
+            )
+        elif (
+            following is not None
+            and following["role"] == "tool"
+            and isinstance(following["content"], str)
+        ):
+            following["content"] = "\n\n".join(
+                filter(None, [*reminders, following["content"]])
+            )
+        else:
+            cls._append_user_message(
+                folded,
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": text} for text in reminders],
+                },
+            )
+
+    @classmethod
+    def _append_user_message(
+        cls,
+        openai_messages: list[dict[str, Any]],
+        message: dict[str, Any],
+    ) -> None:
+        """Append a user message, merging it with an adjacent user turn."""
+        if openai_messages and openai_messages[-1]["role"] == "user":
+            previous = openai_messages[-1]
+            previous_content = previous["content"]
+            message_content = message["content"]
+            if isinstance(previous_content, str):
+                previous_content = [{"type": "text", "text": previous_content}]
+            if isinstance(message_content, str):
+                message_content = [{"type": "text", "text": message_content}]
+            previous_content.extend(message_content)
+            previous["content"] = previous_content
+            return
+
+        openai_messages.append(message)
 
     @classmethod
     def _convert_message_content(

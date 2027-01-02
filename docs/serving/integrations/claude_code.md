@@ -73,6 +73,20 @@ If the model responds correctly, your setup is working. You can now use Claude C
 
 ## Troubleshooting
 
+### Inline system messages and prefix caching
+
+The Anthropic frontend probes the model's chat template at startup. If the
+template rejects inline system messages, vLLM keeps the leading system prompt
+stable for [prefix caching](../../design/prefix_caching.md) and folds later
+reminders into nearby user or tool content. For example, a reminder after a
+text tool result stays in that result so Qwen3.5 can retain the preceding
+thinking. Structured tool references stay intact.
+
+Folded reminders take the role of the surrounding message and lose system
+instruction priority. A template that silently drops inline system messages
+can pass the probe. For such templates, use `--chat-template` with a template
+that preserves inline system messages.
+
 **Connection refused**: Ensure vLLM is running and accessible at the specified URL. Check that the port matches.
 
 **Tool calls not working**: Verify that your model supports tool calling and that you've enabled it with the correct `--tool-call-parser` flag. See [Tool Calling](../../features/tool_calling.md).
