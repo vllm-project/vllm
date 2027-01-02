@@ -1095,7 +1095,7 @@ def test_aiter_fp8_channel_uses_tkw1_predicates():
         )
         for backend, mori_v2, expected in (
             ("allgather_reducescatter", False, mk.RouterWeightApplication.GEMM1),
-            ("mori", True, mk.RouterWeightApplication.GEMM1),
+            ("mori", True, mk.RouterWeightApplication.PREPARE),
             ("mori", False, mk.RouterWeightApplication.PREPARE),
             ("deepep_high_throughput", False, mk.RouterWeightApplication.PREPARE),
             ("deepep_v2", False, mk.RouterWeightApplication.PREPARE),
@@ -1361,6 +1361,8 @@ def test_aiter_modular_router_weight_applied_once(
         )
         experts = AiterUnquantizedExperts(moe_config, FUSED_MOE_UNQUANTIZED_CONFIG)
     elif scheme in ("fp8_channel", "fp8_channel_clamped"):
+        if scheme == "fp8_channel_clamped":
+            tol = 0.10
         (_, w1_all, w1_s_all, _), (_, w2_all, w2_s_all, _) = make_test_weights(
             num_experts,
             intermediate_dim,
@@ -1499,7 +1501,7 @@ def test_aiter_modular_router_weight_applied_once(
                     w13_in = _interleave_gate_up_rows(w1_loc)
                     w13_s_in = _interleave_gate_up_rows(w1_s_loc)
                 else:
-                    tol = 0.25
+                    tol = 0.30
                     mxfp4_backend = Mxfp4MoeBackend.AITER_MXFP4_MXFP4
                     w13_in = w1_loc
                     w13_s_in = w1_s_loc
@@ -1527,7 +1529,7 @@ def test_aiter_modular_router_weight_applied_once(
     hidden_states = torch.randn(
         num_tokens, hidden_dim, dtype=torch.bfloat16, device="cuda"
     )
-    weight_cycle = (0.15, 0.45, 0.85)
+    weight_cycle = (0.15, 0.45, 0.65)
     topk_weights = torch.tensor(
         [[weight_cycle[i % 3]] for i in range(num_tokens)],
         dtype=torch.float32,

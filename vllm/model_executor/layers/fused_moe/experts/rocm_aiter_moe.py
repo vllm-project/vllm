@@ -821,9 +821,7 @@ class AiterFp8ChannelExperts(AiterExperts):
         cfg = self.moe_config
         par = cfg.moe_parallel_config
         count_free_unquant_dispatch = (
-            not par.use_all2all_kernels
-            or par.use_ag_rs_all2all_kernels
-            or par.use_mori_epv2_kernels
+            not par.use_all2all_kernels or par.use_ag_rs_all2all_kernels
         )
         return (
             get_cdna_version() in (3, 4)
