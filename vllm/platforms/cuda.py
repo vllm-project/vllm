@@ -6,9 +6,11 @@ pynvml. However, it should not initialize cuda context.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import platform
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Generator
 from datetime import timedelta
 from functools import cache, lru_cache, wraps
 from typing import TYPE_CHECKING, NamedTuple, TypeVar
@@ -47,9 +49,9 @@ _R = TypeVar("_R")
 
 pynvml = import_pynvml()
 
-# pytorch 2.5 uses cudnn sdpa by default, which will cause crash on some models
-# see https://github.com/huggingface/diffusers/issues/9704 for details
-torch.backends.cuda.enable_cudnn_sdp(False)
+_cudnn_sdp_lock = threading.Lock()
+_cudnn_sdp_depth = 0
+_cudnn_sdp_saved = True
 
 
 @lru_cache(maxsize=8)
@@ -282,6 +284,29 @@ class CudaPlatformBase(Platform):
     @classmethod
     def is_confidential_compute(cls) -> bool:
         return _detect_confidential_compute()
+
+    @classmethod
+    @contextlib.contextmanager
+    def worker_call_context(cls) -> Generator[None]:
+        # pytorch 2.5 uses cudnn sdpa by default, which will cause crash on
+        # some models (see huggingface/diffusers#9704). The flag is
+        # process-wide, so keep it off only while a worker call is running and
+        # restore the caller's setting afterwards. Entries can overlap (nested
+        # calls or concurrent threads), so refcount and save/restore only at
+        # the outermost boundary.
+        global _cudnn_sdp_depth, _cudnn_sdp_saved
+        with _cudnn_sdp_lock:
+            if _cudnn_sdp_depth == 0:
+                _cudnn_sdp_saved = torch.backends.cuda.cudnn_sdp_enabled()
+                torch.backends.cuda.enable_cudnn_sdp(False)
+            _cudnn_sdp_depth += 1
+        try:
+            yield
+        finally:
+            with _cudnn_sdp_lock:
+                _cudnn_sdp_depth -= 1
+                if _cudnn_sdp_depth == 0:
+                    torch.backends.cuda.enable_cudnn_sdp(_cudnn_sdp_saved)
 
     @classmethod
     def check_runner_kv_caches_multi_layer(cls) -> None:
