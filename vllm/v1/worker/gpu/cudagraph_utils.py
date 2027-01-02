@@ -499,6 +499,15 @@ class CudaGraphManager:
         """Run the prepared forward eagerly before capturing this descriptor."""
         forward_fn(CUDAGraphMode.NONE)
 
+    def planned_token_counts(self) -> set[int]:
+        if self.plan is not None:
+            return {
+                d.num_tokens
+                for descs in self.plan.capture_descs.values()
+                for d in descs
+            }
+        return {d.num_tokens for d in self._capture_descriptors()}
+
     def _capture_stream(self, desc: BatchExecutionDescriptor) -> torch.cuda.Stream:
         """Capture on the stream used by the microbatch threads."""
         if desc.num_ubatches > 1:
@@ -757,11 +766,8 @@ class ModelCudaGraphManager(CudaGraphManager):
 
         # The first output stored (of the widest PIECEWISE graph) may be narrower
         # than the widest decode graph, so size the buffers for the widest.
-        plan = self.prepare_capture()
-        max_tokens = max(
-            (d.num_tokens for descs in plan.capture_descs.values() for d in descs),
-            default=0,
-        )
+        self.prepare_capture()
+        max_tokens = max(self.planned_token_counts(), default=0)
         model_config = self.vllm_config.model_config
         uses_inputs_embeds = (
             model_config.supports_multimodal_inputs or model_config.enable_prompt_embeds
