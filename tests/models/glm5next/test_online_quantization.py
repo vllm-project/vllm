@@ -12,6 +12,9 @@ from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     UnquantizedLinearMethod,
 )
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+    CompressedTensorsConfig,
+)
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
 from vllm.model_executor.layers.quantization.online.base import (
@@ -78,6 +81,52 @@ def test_fp8_checkpoint_keeps_kda_projections_bf16(
     assert type(layer.quant_method) is method_cls
     # Online quantization starts from the BF16 weight, not from an FP8 checkpoint.
     assert getattr(layer.quant_method, "requantization_source", None) is None
+
+
+def test_compressed_tensors_ignore_names_forget_gate(default_vllm_config, dist_init):
+    """RedHatAI/GLM-5.3-Flash-NVFP4 ignores f_a_proj as
+    `self_attn.forget_gate.f_a_proj`, which must still match its shard of the
+    fused input projection."""
+    default_vllm_config.model_config = ModelConfig(dtype="bfloat16")
+    nvfp4 = {
+        "num_bits": 4,
+        "type": "float",
+        "strategy": "tensor_group",
+        "group_size": 16,
+        "symmetric": True,
+    }
+    quant_config = CompressedTensorsConfig.from_config(
+        {
+            "quant_method": "compressed-tensors",
+            "format": "mixed-precision",
+            "config_groups": {
+                "group_0": {
+                    "format": "nvfp4-pack-quantized",
+                    "targets": [r"re:.*\.mlp\.experts\..*(gate|up|down)_proj$"],
+                    "weights": {**nvfp4, "dynamic": False},
+                    "input_activations": {**nvfp4, "dynamic": "local"},
+                }
+            },
+            "ignore": [
+                f"model.language_model.layers.0.self_attn.{name}"
+                for name in ("q_proj", "k_proj", "v_proj", "b_proj", "g_a_proj")
+                + ("forget_gate.f_a_proj", "forget_gate.f_b_proj")
+            ],
+        }
+    )
+    configure_quant_config(quant_config, Glm5NextForConditionalGeneration)
+
+    layer = ColumnParallelLinear(
+        input_size=256,
+        output_size=256,
+        bias=False,
+        params_dtype=torch.bfloat16,
+        quant_config=quant_config,
+        prefix=f"{KDA}.in_proj_qkvbfg_a",
+        disable_tp=True,
+    )
+
+    assert type(layer.quant_method) is UnquantizedLinearMethod
 
 
 def test_nvfp4_checkpoint_keeps_mtp_layer_bf16(default_vllm_config, dist_init):
