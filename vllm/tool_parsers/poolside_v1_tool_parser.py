@@ -41,7 +41,11 @@ from vllm.tool_parsers.abstract_tool_parser import (
     Tool,
     ToolParser,
 )
-from vllm.tool_parsers.schema_types import ParameterTypesCache, convert_value
+from vllm.tool_parsers.schema_types import (
+    AllowedTypes,
+    ParameterTypesCache,
+    convert_value,
+)
 from vllm.tool_parsers.utils import safe_literal_eval
 
 logger = init_logger(__name__)
@@ -132,7 +136,7 @@ class PoolsideV1ToolParser(ToolParser):
 
     def _allowed_types(
         self, tool_name: str, arg_name: str, tools: list[Tool] | None
-    ) -> set[str] | None:
+    ) -> AllowedTypes:
         """JSON types the argument's schema admits; `None` if unconstrained."""
         tool_types = self._parameter_types_cache.for_tools(tools)
         props, extra = tool_types.get(tool_name, ({}, None))
@@ -567,7 +571,7 @@ class PoolsideV1ToolParser(ToolParser):
         *,
         key: str,
         raw_val: str,
-        allowed: set[str] | None,
+        allowed: AllowedTypes,
     ) -> str | None:
         key = key.strip()
         if not key:
