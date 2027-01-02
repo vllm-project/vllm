@@ -201,3 +201,79 @@ def test_fused_qk_norm_rope_large_num_tokens(token_heads_per_warp: int):
     run(expected, positions[rows])
     run(qkv, positions)
     torch.testing.assert_close(qkv[rows], expected, atol=0, rtol=0)
+
+
+def _fused_qk_norm_rope(qkv, weight, cos_sin_cache, positions, token_heads_per_warp):
+    """The fused op on 4 Q, 1 K and 1 V heads that share one norm weight."""
+    torch.ops._C.fused_qk_norm_rope(
+        qkv,
+        4,
+        1,
+        1,
+        weight.numel(),
+        1e-6,
+        weight,
+        weight,
+        cos_sin_cache,
+        True,
+        positions,
+        token_heads_per_warp,
+    )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="fused_qk_norm_rope custom op requires cuda and rocm platform",
+)
+@pytest.mark.parametrize(
+    "rope,token_heads_per_warp", [(False, 1), (True, 1), (True, 4)]
+)
+@torch.inference_mode()
+def test_fused_qk_norm_rope_empty_batch(rope: bool, token_heads_per_warp: int):
+    """An empty batch must not leave a launch error for the next kernel."""
+    torch.set_default_device("cuda:0")
+    qkv = torch.empty(0, 6 * 128, dtype=torch.bfloat16)
+    weight = torch.ones(128, dtype=torch.bfloat16)
+    cos_sin_cache = torch.ones(16, 128) if rope else None
+    positions = torch.empty(0, dtype=torch.long) if rope else None
+    _fused_qk_norm_rope(qkv, weight, cos_sin_cache, positions, token_heads_per_warp)
+    # A pending launch error is raised by the next kernel launch.
+    assert torch.ones(1).item() == 1
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="fused_qk_norm_rope custom op requires cuda and rocm platform",
+)
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+@torch.inference_mode()
+def test_fused_qk_norm_rope_rejects_misaligned_qkv(head_dim: int):
+    """Each lane moves its elements of a head as one vector, so a contiguous
+    view that starts off that alignment must be rejected instead of faulting."""
+    torch.set_default_device("cuda:0")
+    row = 6 * head_dim
+    qkv = torch.randn(2 * row + 1, dtype=torch.bfloat16)[1:].view(2, row)
+    weight = torch.ones(head_dim, dtype=torch.bfloat16)
+    cos_sin_cache = torch.ones(16, head_dim)
+    with pytest.raises(RuntimeError, match=f"must be {head_dim // 16}-byte aligned"):
+        _fused_qk_norm_rope(qkv, weight, cos_sin_cache, torch.arange(2), -1)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="fused_qk_norm_rope custom op requires cuda and rocm platform",
+)
+@torch.inference_mode()
+def test_fused_qk_norm_rope_misaligned_cos_sin_cache():
+    """The multi-head kernel copies cos/sin rows in 16-byte chunks, so a cache
+    off that alignment must fall back to the one-head kernel."""
+    torch.set_default_device("cuda:0")
+    set_random_seed(13)
+    qkv = torch.randn(8, 6 * 128, dtype=torch.bfloat16)
+    weight = torch.rand(128, dtype=torch.bfloat16) + 0.5
+    cos_sin_cache = torch.randn(16 * 128 + 1)[1:].view(16, 128)
+    positions = torch.arange(8)
+    expected = qkv.clone()
+    _fused_qk_norm_rope(expected, weight, cos_sin_cache, positions, 1)
+    _fused_qk_norm_rope(qkv, weight, cos_sin_cache, positions, 4)
+    torch.testing.assert_close(qkv, expected, atol=0, rtol=0)
