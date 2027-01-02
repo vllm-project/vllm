@@ -12,7 +12,10 @@ from transformers import PreTrainedConfig
 
 from vllm import ir
 from vllm.config import VllmConfig
-from vllm.distributed import get_tp_group
+from vllm.distributed import (
+    get_tp_group,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
     _AR_RESIDUAL_RMS_NORM,
     _can_use_flashinfer,
@@ -29,7 +32,13 @@ from vllm.model_executor.layers.fused_moe.router.base_router import (
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kMxfp8Dynamic,
+)
 from vllm.models.mistral.mistral5.nvidia.mlp import ClampedReLU2FeedForward
+from vllm.models.mistral.mistral5.nvidia.routed_moe_overlap import (
+    RoutedMoEOverlap,
+)
 from vllm.models.mistral.mistral5.nvidia.sp_residual import local_router_logits
 from vllm.models.mistral.mistral5.nvidia.wide_residual import WideResidualReadout
 from vllm.triton_utils import tl, triton
@@ -245,11 +254,13 @@ class MistralLatentMoE(nn.Module):
         reduce_results: bool = True,
         has_shortcut: bool = True,
         uses_wide_residual: bool = True,
+        routed_moe_stream: torch.cuda.Stream | None = None,
     ) -> None:
         super().__init__()
         quant_config = vllm_config.quant_config
         hidden_size = config.hidden_size
         latent_size = config.moe_latent_size
+        self.latent_size = latent_size
         num_experts = config.n_routed_experts
         num_shared = config.n_shared_experts
         clamp_scale = config.activation_tanh_clamp_scale
@@ -334,14 +345,90 @@ class MistralLatentMoE(nn.Module):
             router_logits_dtype=torch.float32,
             reduce_results=not self.fuse_routed_ar_norm,
         )
+        self.routed_moe_overlap: RoutedMoEOverlap | None = None
+        if routed_moe_stream is not None:
+            assert uses_wide_residual, "Only wide-residual blocks overlap"
+            self.routed_moe_overlap = RoutedMoEOverlap.register(
+                self.experts,
+                routed_moe_stream,
+                prefix,
+                vllm_config.compilation_config,
+                prologue=self.routed_prologue,
+                epilogue=self.routed_epilogue,
+                latent_size=latent_size,
+            )
+        if self.routed_moe_overlap is not None:
+            # The prologue runs eagerly inside the fork op; disable small-M
+            # gate GEMM tiers so on/off routing matches compiled graphs.
+            if not getattr(self.gate, "ll_bf16_dispatch_op", False):
+                self.gate.allow_ll_bf16_gemm = False
+            self.gate.allow_ll_fp32w_gemm = False
         self.shared_experts = ClampedReLU2FeedForward(
             hidden_size=hidden_size,
             intermediate_size=config.moe_intermediate_size * num_shared,
             clamp_scale=clamp_scale,
             quant_config=quant_config,
             prefix=f"{prefix}.shared_experts",
-            reduce_results=reduce_results,
+            reduce_results=reduce_results and self.routed_moe_overlap is None,
         )
+
+    def routed_prologue(
+        self,
+        shortcut: torch.Tensor,
+        quantized: tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gate on the normed shortcut and down-project (reusing MXFP8
+        quantization from the fused read, if any)."""
+        router_logits, _ = self.gate(shortcut)
+        down_proj_input: torch.Tensor | QuantizedActivation = shortcut
+        if quantized is not None:
+            data, scale = quantized
+            down_proj_input = QuantizedActivation(
+                data=data,
+                scale=scale,
+                orig_dtype=shortcut.dtype,
+                orig_shape=data.shape,
+                quant_key=kMxfp8Dynamic,
+            )
+        routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+        return routed_input, router_logits
+
+    def sp_routed_prologue(
+        self,
+        shortcut: torch.Tensor,
+        gather: Callable[[torch.Tensor], torch.Tensor],
+        local_moe: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`routed_prologue` for SP residual steps from this rank's rows:
+        all gathers stay on the main stream so the side stream runs experts
+        alone."""
+        if local_moe:
+            router_logits = gather(local_router_logits(self.gate, shortcut))
+            routed_input = gather(self.routed_expert_down_proj(shortcut)[0])
+            return routed_input, router_logits
+        shortcut = gather(shortcut)
+        router_logits, _ = self.gate(shortcut)
+        routed_input, _ = self.routed_expert_down_proj(shortcut)
+        return routed_input, router_logits
+
+    def routed_epilogue(
+        self, routed_output: torch.Tensor, reduced: bool
+    ) -> torch.Tensor:
+        """All-reduce (unless `reduced`), norm, and up-project routed output."""
+        if reduced:
+            routed_output = self.routed_expert_norm(routed_output)
+        elif self.fuse_routed_ar_norm:
+            routed_output = torch.ops.vllm.mistral5_allreduce_rms_norm(
+                routed_output,
+                torch.zeros_like(routed_output),
+                self.routed_expert_norm.weight,
+                self.routed_expert_norm.variance_epsilon,
+            )
+        else:
+            routed_output = tensor_model_parallel_all_reduce(routed_output)
+            routed_output = self.routed_expert_norm(routed_output)
+        routed_output, _ = self.routed_expert_up_proj(routed_output)
+        return routed_output
 
     def forward(
         self,
@@ -362,15 +449,10 @@ class MistralLatentMoE(nn.Module):
         routed_output = self.experts(routed_input, router_logits)
         if scatter is not None:
             routed_output = self.routed_expert_norm(scatter(routed_output))
-        elif self.fuse_routed_ar_norm:
-            routed_output = torch.ops.vllm.mistral5_allreduce_rms_norm(
-                routed_output,
-                torch.zeros_like(routed_output),
-                self.routed_expert_norm.weight,
-                self.routed_expert_norm.variance_epsilon,
-            )
+            routed_output, _ = self.routed_expert_up_proj(routed_output)
         else:
-            routed_output = self.routed_expert_norm(routed_output)
-        routed_output, _ = self.routed_expert_up_proj(routed_output)
+            routed_output = self.routed_epilogue(
+                routed_output, reduced=not self.fuse_routed_ar_norm
+            )
         shared_output = self.shared_experts(ffn_input)
         return routed_output, shared_output

@@ -294,7 +294,10 @@ def _partial_sum_switches(
                 if layer.spec.is_moe
                 else ("mlp", layer.mlp)
             )
-        deferred_ar = getattr(layer, "fuse_wide_ar", False)
+        # The routed overlap's blocks all-reduce their mixer and shared experts
+        # themselves, and its routed experts return partial sums.
+        overlap = getattr(layer, "routed_moe_overlap", None) is not None
+        deferred_ar = getattr(layer, "fuse_wide_ar", False) or overlap
         for what, module in sublayers:
             linear = _reducing_linear(
                 module,
@@ -308,7 +311,7 @@ def _partial_sum_switches(
             moe_config = layer.mlp.experts.moe_config
             if moe_config.is_sequence_parallel:
                 return f"layer {layer.layer_idx} experts use sequence parallel"
-            if getattr(layer.mlp, "fuse_routed_ar_norm", False):
+            if getattr(layer.mlp, "fuse_routed_ar_norm", False) or overlap:
                 # Experts already skip the final all-reduce and return partial sums.
                 continue
             if moe_config.skip_final_all_reduce:

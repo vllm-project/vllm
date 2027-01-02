@@ -14,10 +14,13 @@ token count in one of three ways:
 - Off, with no table for the shape: FlashInfer's default tactic (`-1`).
 """
 
+import contextlib
+import contextvars
 import functools
 import json
+import sys
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Generator, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +44,69 @@ DEFAULT_TACTIC = -1
 
 # Warmed-up problems: CuTe-DSL kernels are cached per process.
 _WARMED: set[tuple] = set()
+
+_CLC_OVERRIDE: contextvars.ContextVar[bool | None] = contextvars.ContextVar(
+    "cute_dsl_moe_clc_override", default=None
+)
+
+_SM_COUNT: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "cute_dsl_moe_sm_count", default=None
+)
+
+# (sm_count, min_tokens, clc_min_tokens) of each green side stream the routed
+# MoE overlap runs experts on, from `min_tokens` up, with the scheduler forced
+# on from `clc_min_tokens` up (sys.maxsize for a None policy: never).
+_GREEN_STREAMS: set[tuple[int, int, int]] = set()
+
+# `clc_min_tokens` of each routed MoE overlap: below it, the overlap runs the
+# experts with the scheduler forced off, on all SMs outside a green side stream
+# (sys.maxsize for a None policy: at every size).
+_OVERLAP_CLC_MIN_TOKENS: set[int] = set()
+
+
+def register_green_stream(
+    sm_count: int, min_tokens: int, clc_min_tokens: int | None
+) -> None:
+    """Make the warm-up also compile the kernels of a green side stream."""
+    clc_min = sys.maxsize if clc_min_tokens is None else clc_min_tokens
+    _GREEN_STREAMS.add((sm_count, min_tokens, clc_min))
+
+
+def register_overlap(clc_min_tokens: int | None) -> None:
+    """Make the warm-up also compile the dynamic-scheduler-off variants an
+    overlap forces."""
+    _OVERLAP_CLC_MIN_TOKENS.add(
+        sys.maxsize if clc_min_tokens is None else clc_min_tokens
+    )
+
+
+@contextlib.contextmanager
+def override_clc(mode: bool | None) -> Generator[None]:
+    """Override the table's dynamic scheduler flag: `True` requests FlashInfer's
+    dynamic scheduler, `False` forces the static one, and `None` keeps the
+    table's own pick."""
+    tok = _CLC_OVERRIDE.set(mode)
+    try:
+        yield
+    finally:
+        _CLC_OVERRIDE.reset(tok)
+
+
+@contextlib.contextmanager
+def override_sm_count(sm_count: int | None) -> Generator[None]:
+    """Run the experts on `sm_count` SMs (a green context), or on all of them
+    (`None`)."""
+    tok = _SM_COUNT.set(sm_count)
+    try:
+        yield
+    finally:
+        _SM_COUNT.reset(tok)
+
+
+def sm_count_kwargs() -> dict[str, int]:
+    """`cute_dsl_fused_moe`'s `sm_count` under `override_sm_count`."""
+    sm_count = _SM_COUNT.get()
+    return {} if sm_count is None else {"sm_count": sm_count}
 
 
 def autotune_enabled() -> bool:
@@ -107,7 +173,12 @@ def pick_tactic(tactics: dict[int, tuple] | None, num_tokens: int) -> Any:
     if not tactics:
         return DEFAULT_TACTIC
     bucket = min((b for b in tactics if b >= num_tokens), default=max(tactics))
-    return tactics[bucket]
+    tactic = tactics[bucket]
+    clc = _CLC_OVERRIDE.get()
+    if clc is not None:
+        # (tile, gemm1, gemm2, cluster, use_clc)
+        return (*tactic[:-1], clc)
+    return tactic
 
 
 def warm_up_cute_moe(
@@ -118,10 +189,24 @@ def warm_up_cute_moe(
     tactics: dict[int, tuple] | None,
     min_tokens: int = 1,
     boundaries: Iterable[int] = (),
+    clc_off_max_tokens: int = 0,
+    supports_sm_count: bool = True,
 ) -> None:
     """Compile every kernel served in [min, max] tokens, tuning first (or
     loading the picks) when `tactics` is None."""
-    warmed = (quant_mode, *key, min_tokens, max_tokens, tactics is None)
+    green_streams = sorted(_GREEN_STREAMS) if supports_sm_count else []
+    clc_off_max_tokens = max(
+        [clc_off_max_tokens, *(m - 1 for m in _OVERLAP_CLC_MIN_TOKENS)]
+    )
+    warmed = (
+        quant_mode,
+        *key,
+        min_tokens,
+        max_tokens,
+        tactics is None,
+        clc_off_max_tokens,
+        *green_streams,
+    )
     if warmed in _WARMED:
         return
     if torch.cuda.is_current_stream_capturing():
@@ -143,8 +228,25 @@ def warm_up_cute_moe(
     previous = min_tokens - 1
     for bucket in buckets:
         for num_tokens in (previous + 1, bucket):
-            run(num_tokens)
+            with override_clc(None), override_sm_count(None):
+                run(num_tokens)
+                tactic = pick_tactic(tactics, num_tokens)
+            if isinstance(tactic, tuple) and (
+                not tactic[-1] or num_tokens <= clc_off_max_tokens
+            ):
+                with override_clc(not tactic[-1]), override_sm_count(None):
+                    run(num_tokens)
         previous = bucket
+    for sm_count, green_min, clc_min in green_streams:
+        previous = min_tokens - 1
+        for cut in sorted({*buckets, clc_min - 1}):
+            if cut > max_tokens:
+                break
+            lo = max(previous + 1, green_min)
+            for num_tokens in (lo, cut) if lo <= cut else ():
+                with override_sm_count(sm_count), override_clc(num_tokens >= clc_min):
+                    run(num_tokens)
+            previous = max(previous, cut)
     torch.accelerator.synchronize()
     logger.info(
         "CuTe-DSL %s MoE warm-up: %s %d buckets in %.1f s",
