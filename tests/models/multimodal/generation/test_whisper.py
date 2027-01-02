@@ -300,15 +300,15 @@ def test_parse_language_detection_output():
     )
 
     # Unsupported language code
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError):
         cls.parse_language_detection_output([99999], make_tokenizer("<|xx|>"))
 
     # No special token format
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError):
         cls.parse_language_detection_output([1], make_tokenizer("hello"))
 
     # Empty token_ids
-    with pytest.raises((AssertionError, IndexError)):
+    with pytest.raises(ValueError):
         cls.parse_language_detection_output([], make_tokenizer("anything"))
 
 
