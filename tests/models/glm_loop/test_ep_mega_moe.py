@@ -291,19 +291,24 @@ def test_ep_mega_moe_nvfp4_error_within_nvfp4(dist_init, seed, fuse_shared, num_
         ("deep_gemm_mega_moe", 1, 1, [1, 32], ValueError),
         ("auto", 8, 1, None, False),
         ("deep_gemm_mega_moe", 8, 1, None, ValueError),
+        ("auto", 8, 1, [128, 128], False),  # FP32 block scales
+        ("deep_gemm_mega_moe", 8, 1, [128, 128], ValueError),
     ],
 )
-def test_ep_mega_moe_selection(tmp_path, backend, dp, pcp, block_size, expected):
+@pytest.mark.parametrize("resolved", [False, True])
+def test_ep_mega_moe_selection(
+    tmp_path, backend, dp, pcp, block_size, expected, resolved
+):
     """`auto` and `--moe-backend deep_gemm_mega_moe` pick MegaMoE on a DP/PCP +
     EP instance; an explicit request it cannot serve fails."""
-    from vllm.config import KernelConfig, ModelConfig, ParallelConfig
+    from vllm.config import KernelConfig, LoadConfig, ModelConfig, ParallelConfig
     from vllm.models.glm_loop.nvidia.ep_mega_moe import (
         ep_mega_moe_enabled,
         stock_moe_backend,
     )
     from vllm.transformers_utils.configs.glm_loop import GlmLoopConfig
 
-    metadata = {"quant_method": "mxfp8"}
+    metadata = {"quant_method": "fp8" if block_size == [128, 128] else "mxfp8"}
     if block_size is not None:
         metadata.update(weight_block_size=block_size, activation_scheme="dynamic")
     GlmLoopConfig(
@@ -320,8 +325,13 @@ def test_ep_mega_moe_selection(tmp_path, backend, dp, pcp, block_size, expected)
         prefill_context_parallel_size=pcp,
         distributed_executor_backend="mp",
     )
+    if resolved:  # as in a worker: the block size is only on `quant_config`
+        config.quant_config = VllmConfig._get_quantization_config(
+            config.model_config, LoadConfig()
+        )
+        config.model_config.model_arch_config.quantization_config = None
     if expected is ValueError:
-        reason = "expert weights" if block_size is None else "expert parallel"
+        reason = "expert parallel" if block_size == [1, 32] else "expert weights"
         with pytest.raises(ValueError, match=reason):
             ep_mega_moe_enabled(config)
         return

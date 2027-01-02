@@ -64,6 +64,15 @@ def ep_mega_moe_enabled(vllm_config: VllmConfig) -> bool:
     if backend not in ("auto", MEGA_MOE_BACKEND):
         return False
     parallel = vllm_config.parallel_config
+    # A 128x128 block-FP8 checkpoint also reports `fp8`, and MegaMoE would read
+    # its FP32 block scales as powers of two. Workers keep the block size only on
+    # `quant_config`, which is not resolved yet when selection first runs.
+    model_config = vllm_config.model_config
+    if vllm_config.quant_config is None:
+        quant_cfg = model_config.model_arch_config.quantization_config or {}
+        weight_block_size = quant_cfg.get("weight_block_size")
+    else:
+        weight_block_size = getattr(vllm_config.quant_config, "weight_block_size", None)
     missing = [
         need
         for need, ok in {
@@ -79,7 +88,10 @@ def ep_mega_moe_enabled(vllm_config: VllmConfig) -> bool:
             ),
             "VLLM_BATCH_INVARIANT unset": not envs.VLLM_BATCH_INVARIANT,
             "1x32 block-FP8 or compressed-tensors NVFP4 expert weights": (
-                vllm_config.model_config.quantization not in ("mxfp8", "modelopt_mxfp8")
+                model_config.quantization not in ("mxfp8", "modelopt_mxfp8")
+                and not (
+                    model_config.quantization == "fp8" and weight_block_size != [1, 32]
+                )
             ),
         }.items()
         if not ok
