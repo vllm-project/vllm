@@ -106,6 +106,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
+    get_kv_quant_mode,
     prefix_lookup_groups,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -2698,3 +2699,97 @@ def test_null_head_len():
         assert null_head_len(table) == expected
     blocks = KVCacheBlocks(([null] * 4 + real, [null] + real[:1] + [null]))
     assert blocks.get_unhashed_block_ids_all_groups() == [[1, 2, 3], [1]]
+
+
+def test_kv_quant_mode_distinguishes_builtin_encodings():
+    assert get_kv_quant_mode("fp8") == KVQuantMode.FP8_PER_TENSOR
+    assert get_kv_quant_mode("fp8_e4m3") == KVQuantMode.FP8_PER_TENSOR
+    assert get_kv_quant_mode("fp8_e5m2") == KVQuantMode.FP8_E5M2
+    assert get_kv_quant_mode("fp8_inc") == KVQuantMode.FP8_INC
+    assert get_kv_quant_mode("fp8_ds_mla") == KVQuantMode.FP8_DS_MLA
+    assert get_kv_quant_mode("nvfp4") == KVQuantMode.NVFP4
+    assert get_kv_quant_mode("nvfp4_4over6") == KVQuantMode.NVFP4_4OVER6
+    assert get_kv_quant_mode("nvfp4_ds_mla") == KVQuantMode.NVFP4_DS_MLA
+
+    # Preserve numeric values for existing members (0..15).
+    assert int(KVQuantMode.FP8_PER_TENSOR) == 1
+    assert int(KVQuantMode.NVFP4) == 5
+    assert int(KVQuantMode.CUSTOM) == 15
+
+    # Per-tensor FP8 helper covers E4M3, E5M2, and INC, but not packed/other modes.
+    for mode in (KVQuantMode.FP8_PER_TENSOR, KVQuantMode.FP8_E5M2, KVQuantMode.FP8_INC):
+        assert mode.is_fp8_per_tensor is True
+    for mode in (
+        KVQuantMode.NONE,
+        KVQuantMode.FP8_PER_TOKEN_HEAD,
+        KVQuantMode.FP8_DS_MLA,
+        KVQuantMode.NVFP4,
+        KVQuantMode.NVFP4_4OVER6,
+        KVQuantMode.CUSTOM,
+    ):
+        assert mode.is_fp8_per_tensor is False
+
+    # NVFP4 helper covers both scale-search variants, but not opaque DS-MLA.
+    assert KVQuantMode.NVFP4.is_nvfp4 is True
+    assert KVQuantMode.NVFP4_4OVER6.is_nvfp4 is True
+    assert KVQuantMode.NVFP4_DS_MLA.is_nvfp4 is False
+    assert KVQuantMode.FP8_PER_TENSOR.is_nvfp4 is False
+    assert KVQuantMode.CUSTOM.is_nvfp4 is False
+
+
+def test_attention_spec_distinguishes_same_storage_encodings():
+    fp8 = new_kv_cache_spec(dtype=torch.uint8, kv_quant_mode=get_kv_quant_mode("fp8"))
+    fp8_e4m3 = new_kv_cache_spec(
+        dtype=torch.uint8, kv_quant_mode=get_kv_quant_mode("fp8_e4m3")
+    )
+    fp8_e5m2 = new_kv_cache_spec(
+        dtype=torch.uint8, kv_quant_mode=get_kv_quant_mode("fp8_e5m2")
+    )
+    nvfp4 = new_kv_cache_spec(
+        dtype=torch.uint8, kv_quant_mode=get_kv_quant_mode("nvfp4")
+    )
+    nvfp4_4over6 = new_kv_cache_spec(
+        dtype=torch.uint8, kv_quant_mode=get_kv_quant_mode("nvfp4_4over6")
+    )
+
+    assert fp8 == fp8_e4m3
+    assert fp8_e4m3 != fp8_e5m2
+    assert nvfp4 != nvfp4_4over6
+
+    resized = fp8_e5m2.copy_with_new_block_size(32)
+    assert resized.block_size == 32
+    assert resized.kv_quant_mode == KVQuantMode.FP8_E5M2
+
+    mixed_fp8 = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers({"l0": full_layer(fp8_e4m3)}),
+            KVCacheGroup.from_layers({"l1": full_layer(fp8_e5m2)}),
+        ],
+    )
+    assert mixed_fp8.has_mixed_precision_kv_cache is True
+
+    mixed_nvfp4 = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers({"l0": full_layer(nvfp4)}),
+            KVCacheGroup.from_layers({"l1": full_layer(nvfp4_4over6)}),
+        ],
+    )
+    assert mixed_nvfp4.has_mixed_precision_kv_cache is True
+
+
+def test_triton_unified_attention_normalizes_fp8_per_tensor_quant_mode():
+    triton_unified_attention = pytest.importorskip(
+        "vllm.v1.attention.ops.triton_unified_attention"
+    )
+    normalize = triton_unified_attention._normalize_kernel_kv_quant_mode
+
+    assert normalize(KVQuantMode.FP8_PER_TENSOR) == 1
+    assert normalize(KVQuantMode.FP8_E5M2) == 1
+    assert normalize(KVQuantMode.FP8_INC) == 1
+    assert normalize(KVQuantMode.NONE) == 0
+    assert normalize(KVQuantMode.INT8_PER_TOKEN_HEAD) == 2
+    assert normalize(KVQuantMode.FP8_PER_TOKEN_HEAD) == 3

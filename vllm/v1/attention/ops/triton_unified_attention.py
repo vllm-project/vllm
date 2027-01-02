@@ -1164,6 +1164,18 @@ def _select_gemma_cuda_hd512_config(
     return _GemmaLaunchConfig()
 
 
+def _normalize_kernel_kv_quant_mode(kv_quant_mode: KVQuantMode | int) -> int:
+    """Map KVQuantMode variants to the constexpr mode expected by the kernel.
+
+    All per-tensor FP8 encodings (E4M3, E5M2, INC) share the same dequant path
+    inside `kernel_unified_attention` (`KV_QUANT_MODE == 1`).
+    """
+    mode = KVQuantMode(kv_quant_mode)
+    if mode.is_fp8_per_tensor:
+        return int(KVQuantMode.FP8_PER_TENSOR)
+    return int(mode)
+
+
 def unified_attention(
     q,
     k,
@@ -1614,7 +1626,7 @@ def unified_attention(
                         total_num_q_blocks = q.shape[0] // BLOCK_Q + num_seqs
                 else:
                     # an fp8 KV tile needs TILE_SIZE >= 32
-                    fp8_kv = kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
+                    fp8_kv = KVQuantMode(kv_quant_mode).is_fp8_per_tensor
                     config = _decode_2d_config(
                         _GFX1100_2D_DECODE_CONFIGS,
                         head_size_padded,
@@ -1779,7 +1791,7 @@ def unified_attention(
         NUM_SEGMENTS_PER_SEQ=num_segments,
         USE_FP8=output_scale is not None,
         IS_3D=use_3d,
-        KV_QUANT_MODE=kv_quant_mode,
+        KV_QUANT_MODE=_normalize_kernel_kv_quant_mode(kv_quant_mode),
         Q_IS_FP8=(q.dtype == current_platform.fp8_dtype()),
         CHUNK_LOOKBACK=chunk_lookback,
         CHUNK_SIZE=chunk_size,

@@ -223,7 +223,7 @@ def test_masked_mha_routing_is_dimension_specific():
     ("cache_dtype", "expected_quant_mode"),
     [
         ("auto", KVQuantMode.NONE),
-        ("fp8_ds_mla", KVQuantMode.FP8_PER_TENSOR),
+        ("fp8_ds_mla", KVQuantMode.FP8_DS_MLA),
         ("nvfp4", KVQuantMode.NVFP4),
     ],
 )

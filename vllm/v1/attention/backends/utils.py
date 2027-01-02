@@ -512,9 +512,9 @@ def get_kv_cache_dtype_from_layers(
 ) -> str | None:
     """Resolve the KV read encoding shared by an attention group.
 
-    Attention groups are split by spec, which separates quantization modes but
-    not encodings that share a storage layout (e.g. fp8_e4m3 vs fp8_e5m2).
-    Those must not be mixed within one group.
+    Attention groups are split by spec, which separates built-in encodings via
+    `KVQuantMode`, though layers sharing `KVQuantMode.CUSTOM` must still not
+    be mixed within one group.
     """
     layers = get_layers_from_vllm_config(
         vllm_config,

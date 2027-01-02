@@ -976,7 +976,7 @@ def _fill_single_block(cache_dtype, spec_dtype, kv_quant_mode, cache, fill_std=0
             KVQuantMode.FP8_PER_TENSOR,
             current_platform.fp8_dtype(),
         ),
-        ("fp8_e5m2", torch.uint8, KVQuantMode.FP8_PER_TENSOR, torch.float8_e5m2),
+        ("fp8_e5m2", torch.uint8, KVQuantMode.FP8_E5M2, torch.float8_e5m2),
         ("auto", torch.float8_e4m3fn, KVQuantMode.NONE, torch.float8_e4m3fn),
     ],
 )

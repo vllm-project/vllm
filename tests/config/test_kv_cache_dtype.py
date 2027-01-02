@@ -169,6 +169,7 @@ def test_backend_sentinel_properties():
     """CUSTOM reads as quantized but matches no generic kernel mode."""
     mode = KVQuantMode.CUSTOM
     assert mode != KVQuantMode.NONE
+    assert mode.is_fp8_per_tensor is False
     assert mode.is_per_token_head is False
     assert mode.is_nvfp4 is False
     assert mode.is_octave is False

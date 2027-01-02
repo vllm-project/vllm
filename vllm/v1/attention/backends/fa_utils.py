@@ -6,7 +6,7 @@ from typing import Any
 import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.v1.kv_cache_interface import KVQuantMode, get_kv_quant_mode
+from vllm.v1.kv_cache_interface import get_kv_quant_mode
 
 logger = init_logger(__name__)
 
@@ -246,7 +246,7 @@ def flash_attn_supports_kv_cache_dtype(
         head_size=head_size,
         head_size_v=head_size_v,
         has_sinks=has_sinks,
-        fp8_kv_cache=get_kv_quant_mode(kv_cache_dtype) == KVQuantMode.FP8_PER_TENSOR,
+        fp8_kv_cache=get_kv_quant_mode(kv_cache_dtype).is_fp8_per_tensor,
     )
     is_sm90 = current_platform.is_device_capability_family(90)
     sm90_fp8_kv_supported = fa_version == 3 or (
