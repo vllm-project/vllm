@@ -244,7 +244,9 @@ def _relu_squared_nvfp4_quant_supported(
 # for producers whose supported inputs are narrower than their registry key.
 _FUSED_ACT_QUANT_SUPPORT: dict[
     tuple[type, QuantKey], Callable[[torch.nn.Module, torch.Tensor, LinearBase], bool]
-] = {}
+] = {
+    (SiluAndMul, kFp8StaticTensorSym): lambda act_fn, x, linear: x.is_cuda,
+}
 
 # This path is validated on SM90 and newer CUDA devices.
 if current_platform.is_cuda() and current_platform.has_device_capability(90):

@@ -8,6 +8,7 @@ from dataclasses import replace
 import pytest
 import torch
 
+from tests.config_utils import create_test_model_config
 from vllm.model_executor.kernels.linear import (
     _POSSIBLE_FP8_BLOCK_KERNELS,
     _POSSIBLE_FP8_KERNELS,
@@ -34,6 +35,7 @@ from vllm.model_executor.kernels.linear.fp8.flashinfer import (
     FlashInferFp8LinearKernel,
     FlashInferTrtllmFp8BlockLinearKernel,
 )
+from vllm.model_executor.kernels.linear.fp8.marlin import MarlinFp8LinearKernel
 from vllm.model_executor.kernels.linear.fp8.pytorch import (
     PerTensorTorchFp8LinearKernel,
     RowWiseTorchFp8LinearKernel,
@@ -89,6 +91,7 @@ from vllm.model_executor.layers.fusion.quant_activation import (
     get_input_quant_key,
     get_input_scale_layout,
 )
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from vllm.model_executor.layers.quantization.inc.schemes.inc_mxfp8_linear import (
     INCMxfp8LinearScheme,
 )
@@ -603,3 +606,61 @@ def test_as_quantized_activation_validates_key():
         with pytest.raises(AssertionError):
             as_quantized_activation(row_major, key)
         assert as_quantized_activation(row_major, key, ScaleLayout.ROW_MAJOR)
+
+
+@pytest.mark.parametrize("batch_invariant", [False, True])
+@pytest.mark.parametrize(
+    "online, kernel_cls, expected",
+    [
+        (False, CutlassFp8LinearKernel, kFp8DynamicTokenSym),
+        (True, CutlassFp8LinearKernel, kFp8DynamicTokenSym),
+        (False, MarlinFp8LinearKernel, None),
+    ],
+)
+def test_fp8_preprocessed_input_quant_key(
+    default_vllm_config, monkeypatch, batch_invariant, online, kernel_cls, expected
+):
+    from vllm.model_executor.layers.quantization.online.fp8 import (
+        Fp8PerTensorOnlineLinearMethod,
+    )
+    from vllm.model_executor.utils import weights_already_processed
+
+    default_vllm_config.model_config = create_test_model_config()
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", str(int(batch_invariant)))
+    method = (
+        Fp8PerTensorOnlineLinearMethod() if online else Fp8LinearMethod(Fp8Config())
+    )
+    method.fp8_linear = _probe(kernel_cls)
+    method.fp8_linear.config.activation_quant_key = kFp8DynamicTokenSym
+    method.use_marlin = kernel_cls is MarlinFp8LinearKernel
+    layer = torch.nn.Module()
+    with weights_already_processed():
+        method.process_weights_after_loading(layer)
+    assert get_input_quant_key(layer) == expected
+
+
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_fp8_static_input_quant_key(default_vllm_config, monkeypatch, batch_invariant):
+    default_vllm_config.model_config = create_test_model_config()
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", str(int(batch_invariant)))
+    method = Fp8LinearMethod(Fp8Config(activation_scheme="static"))
+    method.fp8_linear = _probe(PerTensorTorchFp8LinearKernel)
+    layer = torch.nn.Module()
+    layer.logical_widths = [16]
+    layer.weight = torch.zeros(16, 16, dtype=torch.float8_e4m3fn)
+    layer.weight_scale = torch.ones(())
+    layer.input_scale = torch.ones(())
+    method.process_weights_after_loading(layer)
+    # This backend falls back to a BF16 linear in batch-invariant mode.
+    expected = None if batch_invariant else kFp8StaticTensorSym
+    assert get_input_quant_key(layer) == expected
+
+
+def test_silu_and_mul_static_fp8_falls_back_on_cpu(default_vllm_config):
+    default_vllm_config.compilation_config.custom_ops = ["none"]
+    act_fn = SiluAndMul(compile_native=False)
+    linear = torch.nn.Module()
+    linear.input_scale = torch.ones((), device="cpu")
+    expose_input_quant_key(linear, _probe(PerTensorTorchFp8LinearKernel))
+    x = torch.randn(4, 16, dtype=torch.bfloat16, device="cpu")
+    torch.testing.assert_close(maybe_fused_act_quant(act_fn, x, linear), act_fn(x))

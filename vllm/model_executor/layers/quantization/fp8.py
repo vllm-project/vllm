@@ -439,6 +439,13 @@ class Fp8LinearMethod(LinearMethodBase):
             expose_input_quant_key(layer, self.fp8_linear)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        # A BF16 fallback in apply() needs the original activation.
+        if not self.block_quant and (
+            not envs.VLLM_BATCH_INVARIANT
+            or fp8_scaled_mm_is_batch_invariant(self.fp8_linear)
+        ):
+            expose_input_quant_key(layer, self.fp8_linear)
+
         if is_weights_pre_processed():
             # Weights are already in runtime format; the only state tensor
             # export cannot carry is the `input_scale = None` stamp that dynamic
