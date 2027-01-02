@@ -1631,6 +1631,8 @@ package_data = {
         "models/nemotron_shortcut/nvidia/cake_ffi_checks.h",
         # ZAYA1 gfx950 kernels, compiled at first use
         "models/zaya/amd/*.hip",
+        # MiniMax-M3 gfx1250 LM-head kernel, compiled at first use
+        "models/minimax_m3/amd/gfx1250_mono/kernels/*.hip",
         # Built-in multimodal chat template fallbacks (registry.py)
         "transformers_utils/chat_templates/*.jinja",
         # numa_utils.py execs NUMA-bound workers through this wrapper (default

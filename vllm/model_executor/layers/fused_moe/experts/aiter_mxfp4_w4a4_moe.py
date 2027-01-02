@@ -594,6 +594,40 @@ class AiterW4A4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             preshuffle_weights=self.preshuffle_weights,
         )
 
+    def apply_routes(
+        self,
+        x_q: torch.Tensor,
+        x_scale: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        expert_map: torch.Tensor,
+        activation: MoEActivation,
+    ) -> torch.Tensor:
+        """`apply` on routes already chosen (global expert ids, fp32 weights)
+        and an input already quantized by `mxfp4_quant`."""
+        assert self.moe_config.intermediate_size_per_partition_unpadded is not None
+        num_experts = _aiter_raw(w1).shape[0]
+        routing_data, gather_idx, scatter_idx, gate_valid = _aiter_ep_sort(
+            topk_weights, topk_ids, expert_map, num_experts, num_experts, None
+        )
+        return _aiter_w4a4_gemms(
+            x_q,
+            x_scale,
+            w1,
+            w2,
+            routing_data,
+            gather_idx,
+            scatter_idx,
+            gate_valid,
+            activation,
+            self.quant_config,
+            False,
+            self.moe_config.intermediate_size_per_partition_unpadded * 2,
+            self.preshuffle_weights,
+        )
+
 
 class AiterW4A4Experts(mk.FusedMoEExpertsModular):
     """Modular MXFP4 W4A4 experts on the AITER Triton/Gluon kernels (gfx1250).

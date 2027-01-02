@@ -18,7 +18,10 @@ from vllm import _custom_ops as ops
 from vllm.config import CacheConfig, VllmConfig
 from vllm.model_executor.layers.activation import SiluAndMulWithClamp
 from vllm.model_executor.layers.attention.attention import get_attention_context
-from vllm.model_executor.layers.fusion.quant_activation import get_input_quant_key
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+    get_input_quant_key,
+)
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
@@ -194,7 +197,7 @@ class MiniMaxM3DSparkAttention(DFlashQwen3Attention):
     def forward(
         self,
         positions: torch.Tensor,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | QuantizedActivation,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         # The target's fused per-head Gemma QK-norm + partial NeoX RoPE on q/k,
@@ -226,9 +229,14 @@ class MiniMaxM3DSparkAttention(DFlashQwen3Attention):
         )
         q = qkv[:, : self.q_size] if q_fp8 is None else q_fp8
         # output_dtype must be stated: it otherwise follows the query, which
-        # may be FP8.
+        # may be FP8. The input may be an MXFP8 `QuantizedActivation`.
+        in_dtype = (
+            hidden_states.orig_dtype
+            if isinstance(hidden_states, QuantizedActivation)
+            else hidden_states.dtype
+        )
         attn_output = self.attn(
-            q, None, None, output_dtype=self._attn_output_dtype or hidden_states.dtype
+            q, None, None, output_dtype=self._attn_output_dtype or in_dtype
         )
         output, _ = self.o_proj(attn_output)
         return output
@@ -264,8 +272,17 @@ class MiniMaxM3DSparkMLP(nn.Module):
             alpha=config.swiglu_alpha,
             beta=1.0,
         )
+        self.fused_swiglu = False
+        if current_platform.is_rocm():
+            from vllm.models.minimax_m3.amd import dspark_gfx1250
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+            dspark_gfx1250.setup_mlp(self)
+
+    def forward(self, x: torch.Tensor | QuantizedActivation) -> torch.Tensor:
+        if self.fused_swiglu:
+            from vllm.models.minimax_m3.amd import dspark_gfx1250
+
+            return dspark_gfx1250.mlp_forward(self, x)
         gate_up, _ = self.gate_up_proj(x)
         x, _ = self.down_proj(self.act_fn(gate_up))
         return x
@@ -303,6 +320,25 @@ class MiniMaxM3DSparkDecoderLayer(DFlashQwen3DecoderLayer):
         hidden_size, eps = config.hidden_size, config.rms_norm_eps
         self.input_layernorm = _gemma_rms_norm(hidden_size, eps=eps)
         self.post_attention_layernorm = _gemma_rms_norm(hidden_size, eps=eps)
+        self.fused_norm = False
+        if current_platform.is_rocm():
+            from vllm.models.minimax_m3.amd import dspark_gfx1250
+
+            dspark_gfx1250.setup_layer(self)
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.fused_norm:
+            from vllm.models.minimax_m3.amd import dspark_gfx1250
+
+            return dspark_gfx1250.layer_forward(
+                self, positions, hidden_states, residual
+            )
+        return super().forward(positions, hidden_states, residual)
 
 
 class MiniMaxM3DSparkModel(Qwen3DSparkModel):
@@ -345,6 +381,26 @@ class MiniMaxM3DSparkModel(Qwen3DSparkModel):
             if out is not None:
                 return out
         return super().__call__(*args, **kwargs)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        input_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if not self.layers[0].fused_norm:
+            return super().forward(input_ids, positions, input_embeds)
+        # The layers return TP-partial outputs; the final norm reduces the last.
+        from vllm.models.minimax_m3.amd import dspark_gfx1250
+
+        if input_embeds is None:
+            input_embeds = self.embed_input_ids(input_ids)
+        hidden_states, residual = input_embeds, None
+        for layer in self.layers:
+            hidden_states, residual = layer(
+                positions=positions, hidden_states=hidden_states, residual=residual
+            )
+        return dspark_gfx1250.final_norm(self.norm, hidden_states, residual)
 
     def _normalize_context_states(self, context_states: torch.Tensor) -> torch.Tensor:
         return self.hidden_norm(context_states)
