@@ -1137,16 +1137,14 @@ class TieringOffloadingManager(OffloadingManager):
         start_time = time.monotonic()
         results = tier.lookup(keys, req_context)
         assert len(results) == len(keys)
-        per_key_duration = (time.monotonic() - start_time) / max(1, len(keys))
-        for key, result in zip(keys, results):
-            self._metrics.on_lookup(
-                req_context,
-                key,
-                label,
-                result,
-                per_key_duration,
-                record_sync=record_sync,
-            )
+        self._metrics.on_lookup(
+            req_context,
+            keys,
+            label,
+            results,
+            time.monotonic() - start_time,
+            record_sync=record_sync,
+        )
         return results
 
     def _lookup_secondary(

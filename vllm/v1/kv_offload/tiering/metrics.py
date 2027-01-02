@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import functools
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
@@ -90,13 +91,15 @@ class TieringMetricsTracker:
     def on_lookup(
         self,
         req_context: ReqContext,
-        key: OffloadKey,
+        keys: Sequence[OffloadKey],
         tier_label: TierLabel,
-        result: LookupResult,
+        results: Sequence[LookupResult],
         lookup_duration: float,
         *,
         record_sync: bool = True,
     ) -> None:
+        if not keys:
+            return
         # Every scheduler-blocking lookup call counts, whatever its result.
         if record_sync:
             self._stats.increase_counter(
@@ -106,6 +109,7 @@ class TieringMetricsTracker:
             )
             self._stats.increase_counter(
                 TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED,
+                len(keys),
                 labelvalues=tier_label,
             )
 
@@ -113,24 +117,50 @@ class TieringMetricsTracker:
         if state is None:
             state = _RequestMetricsState()
             self._request_states[req_context.req_id] = state
+        if state.observed_lookups is None:
+            return
 
-        if state.observed_lookups is not None and result in (
-            LookupResult.HIT,
-            LookupResult.MISS,
-        ):
-            observed = state.observed_lookups.setdefault(tier_label, {})
-            start_time = observed.get(key)
-            if key not in observed or start_time is not None:
-                observed[key] = None
-                self._observe_resolved_lookup(
-                    tier_label,
-                    result,
-                    lookup_duration,
-                    start_time,
-                )
-        elif result is LookupResult.RETRY and state.observed_lookups is not None:
-            observed = state.observed_lookups.setdefault(tier_label, {})
-            observed.setdefault(key, time.monotonic() - lookup_duration)
+        observed = state.observed_lookups.setdefault(tier_label, {})
+        per_key_duration = lookup_duration / len(keys)
+        now = time.monotonic()
+        num_resolved = num_hits = 0
+        async_delays: list[float] = []
+        for key, result in zip(keys, results):
+            if result in (LookupResult.HIT, LookupResult.MISS):
+                start_time = observed.get(key)
+                if key not in observed or start_time is not None:
+                    observed[key] = None
+                    num_resolved += 1
+                    if result is LookupResult.HIT:
+                        num_hits += 1
+                    if start_time is not None:
+                        async_delays.append(now - start_time)
+            elif result is LookupResult.RETRY:
+                observed.setdefault(key, now - per_key_duration)
+
+        if not num_resolved:
+            return
+        self._stats.increase_counter(
+            TieringOffloadingMetrics.CHUNK_QUERIES,
+            num_resolved,
+            labelvalues=tier_label,
+        )
+        if num_hits:
+            self._stats.increase_counter(
+                TieringOffloadingMetrics.CHUNK_HITS,
+                num_hits,
+                labelvalues=tier_label,
+            )
+        self._stats.observe_histogram_batch(
+            TieringOffloadingMetrics.LOOKUP_SYNC_DELAY,
+            [per_key_duration] * num_resolved,
+            tier_label,
+        )
+        self._stats.observe_histogram_batch(
+            TieringOffloadingMetrics.LOOKUP_ASYNC_DELAY,
+            async_delays,
+            tier_label,
+        )
 
     def on_job_registered(self, job_metadata: _JobMetadataLike) -> None:
         transfer_job = job_metadata.transfer_job
@@ -412,32 +442,4 @@ class TieringMetricsTracker:
                 TieringOffloadingMetrics.DEFERRED_RELEASE_CHUNKS,
                 state.deferred_release_chunk_count,
                 labelvalues,
-            )
-
-    def _observe_resolved_lookup(
-        self,
-        tier_label: TierLabel,
-        result: LookupResult,
-        lookup_duration: float,
-        async_start_time: float | None,
-    ) -> None:
-        self._stats.increase_counter(
-            TieringOffloadingMetrics.CHUNK_QUERIES,
-            labelvalues=tier_label,
-        )
-        if result is LookupResult.HIT:
-            self._stats.increase_counter(
-                TieringOffloadingMetrics.CHUNK_HITS,
-                labelvalues=tier_label,
-            )
-        self._stats.observe_histogram(
-            TieringOffloadingMetrics.LOOKUP_SYNC_DELAY,
-            lookup_duration,
-            tier_label,
-        )
-        if async_start_time is not None:
-            self._stats.observe_histogram(
-                TieringOffloadingMetrics.LOOKUP_ASYNC_DELAY,
-                time.monotonic() - async_start_time,
-                tier_label,
             )
