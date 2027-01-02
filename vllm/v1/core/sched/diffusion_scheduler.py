@@ -111,10 +111,7 @@ class DiffusionAsyncScheduler(DiffusionScheduler, AsyncScheduler):
                 request.spec_token_ids = request.spec_token_ids[:width]
             if _read_in_flight(request, width):
                 # Scheduler.schedule()'s max_tokens guard cannot be reached
-                # from a subclass. schedule() advances current_step before it
-                # checks decode eligibility, so current_step + 2 skips this
-                # call alone. max keeps a longer pipeline-parallel wait.
-                request.next_decode_eligible_step = max(
-                    request.next_decode_eligible_step, self.current_step + 2
-                )
+                # from a subclass. Skip this call alone; a longer
+                # pipeline-parallel wait stands.
+                self.defer_decode(request)
         return super().schedule(throttle_prefills)
