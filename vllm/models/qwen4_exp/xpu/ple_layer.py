@@ -407,7 +407,9 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         embeddings = self._dequantize_embeddings(embeddings, hidden_states.dtype)
         kv, _ = self.kv_proj(embeddings)
         key, value = kv.split(self.kv_proj.output_sizes, dim=-1)
-        gated_output, conv_input = ple_gate(
+        from . import optimized_ops
+
+        optimized = optimized_ops.ple_gate(
             key,
             value,
             hidden_states,
@@ -416,6 +418,18 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             self.norm_conv.weight,
             self.norm_key.variance_epsilon,
         )
+        if optimized is not None:
+            gated_output, conv_input = optimized
+        else:
+            gated_output, conv_input = ple_gate(
+                key,
+                value,
+                hidden_states,
+                self.norm_key.weight,
+                self.norm_query.weight,
+                self.norm_conv.weight,
+                self.norm_key.variance_epsilon,
+            )
         if self.use_sequence_parallel:
             # Only convolution needs full tokens. Add residuals on local shards.
             conv_input = sp_all_gather(conv_input)[: input_ids.shape[0]]

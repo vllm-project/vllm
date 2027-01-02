@@ -69,6 +69,11 @@ def _grouped_gemma_rmsnorm_kernel(
 def grouped_gemma_rmsnorm(
     x: torch.Tensor, weight: torch.Tensor, eps: float, num_groups: int
 ) -> torch.Tensor:
+    from .. import optimized_ops
+
+    optimized = optimized_ops.grouped_gemma_rmsnorm(x, weight, eps, num_groups)
+    if optimized is not None:
+        return optimized
     N, DIM = x.shape
     assert x.stride(1) == 1, "grouped Gemma RMSNorm requires unit inner stride"
     assert weight.is_contiguous(), "grouped Gemma RMSNorm weight must be contiguous"
@@ -120,6 +125,11 @@ def _hc_silu_kernel(
 
 
 def hc_silu(x: torch.Tensor, hc_count: int) -> torch.Tensor:
+    from .. import optimized_ops
+
+    optimized = optimized_ops.hc_silu(x, hc_count)
+    if optimized is not None:
+        return optimized
     num_tokens, DIM = x.shape
     assert x.stride(1) == 1
 
@@ -175,6 +185,11 @@ def _hc_gate_mix_kernel(
 
 
 def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Tensor:
+    from .. import optimized_ops
+
+    optimized = optimized_ops.hc_gate_mix(x, gate, hc_count)
+    if optimized is not None:
+        return optimized
     N, DIM = gate.shape
     assert x.shape == gate.shape
     assert DIM % hc_count == 0
@@ -279,6 +294,14 @@ def hc_combine(
     hc_count: int,
 ) -> torch.Tensor:
     block_output, shared, shared_gate, stride_shared = _split_block_output(block_output)
+    if shared is None:
+        from .. import optimized_ops
+
+        optimized = optimized_ops.hc_combine(
+            residual, block_output, injection_logits, hc_count
+        )
+        if optimized is not None:
+            return optimized
     N, DIM = residual.shape
     assert DIM % hc_count == 0
     hc_dim = DIM // hc_count
@@ -407,6 +430,14 @@ def hc_combine_norm(
     hc_count: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     block_output, shared, shared_gate, stride_shared = _split_block_output(block_output)
+    if shared is None:
+        from .. import optimized_ops
+
+        optimized = optimized_ops.hc_combine_norm(
+            residual, block_output, injection_logits, norm_weight, eps, hc_count
+        )
+        if optimized is not None:
+            return optimized
     N, DIM = residual.shape
     assert DIM % hc_count == 0
     hc_dim = DIM // hc_count

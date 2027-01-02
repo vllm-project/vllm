@@ -475,6 +475,10 @@ def _topk(
     visible_blocks: torch.Tensor,
     block_indices: torch.Tensor,
 ) -> None:
+    from .. import optimized_ops
+
+    if optimized_ops.qsa_topk_blocks(logits, visible_blocks, block_indices) is not None:
+        return
     ops.top_k_per_row_decode(
         logits,
         1,
@@ -526,6 +530,31 @@ def qsa_select_paged_decode(
     assert visible_blocks.shape == (q.shape[0],)
 
     columns = page_table.shape[1] * k_cache.shape[1]
+    from .. import optimized_ops
+
+    if optimized_ops.has_qsa_mqa_paged():
+        token_to_request = torch.arange(
+            num_requests, dtype=torch.int32, device=q.device
+        ).repeat_interleave(decode_query_len)
+        query_start_loc = (
+            torch.arange(num_requests + 1, dtype=torch.int32, device=q.device)
+            * decode_query_len
+        )
+        optimized_logits = optimized_ops.qsa_mqa_paged(
+            q,
+            k_cache,
+            page_table,
+            token_to_request,
+            visible_blocks,
+            columns,
+            1.0,
+            query_start_loc=query_start_loc,
+            max_query_len=decode_query_len,
+        )
+        if optimized_logits is not None:
+            _topk(optimized_logits, visible_blocks, block_indices)
+            return
+
     logits = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
     tiles_per_program = _decode_tiles_per_program(num_requests, columns)
     use_pdl = _use_decode_pdl(num_requests, columns, tiles_per_program)
@@ -605,21 +634,52 @@ def qsa_select_paged_prefill(
     budget_bytes = max(max_logits_bytes, page_table.shape[1] * k_cache.shape[1] * 4)
     logits_workspace = q.new_empty(budget_bytes // 4, dtype=torch.float32)
 
+    from .. import optimized_ops
+
+    use_optimized_mqa = optimized_ops.has_qsa_mqa_paged()
+    local_query_start_loc = (
+        query_start_loc - query_start_loc[0] if use_optimized_mqa else None
+    )
+
     for query_start in range(0, rows, rows_per_chunk):
         query_end = min(query_start + rows_per_chunk, rows)
         query_slice = slice(query_start, query_end)
-        logits = _prefill_logits(
-            q,
-            k_cache,
-            page_table,
-            query_start_loc,
-            visible_blocks,
-            logits_workspace,
-            max_query_len,
-            logits_width,
-            query_offset=query_start,
-            num_queries=query_end - query_start,
-        )
+        optimized_logits: torch.Tensor | None = None
+        if use_optimized_mqa:
+            assert local_query_start_loc is not None
+            chunk_rows = query_end - query_start
+            chunk_qsl = (local_query_start_loc - query_start).clamp(0, chunk_rows)
+            chunk_token_to_req = torch.repeat_interleave(
+                torch.arange(page_table.shape[0], dtype=torch.int32, device=q.device),
+                chunk_qsl[1:] - chunk_qsl[:-1],
+                output_size=chunk_rows,
+            )
+            optimized_logits = optimized_ops.qsa_mqa_paged(
+                q[query_slice],
+                k_cache,
+                page_table,
+                chunk_token_to_req,
+                visible_blocks[query_slice],
+                logits_width,
+                1.0,
+                query_start_loc=chunk_qsl,
+                max_query_len=min(max_query_len, chunk_rows),
+            )
+        if optimized_logits is not None:
+            logits = optimized_logits
+        else:
+            logits = _prefill_logits(
+                q,
+                k_cache,
+                page_table,
+                query_start_loc,
+                visible_blocks,
+                logits_workspace,
+                max_query_len,
+                logits_width,
+                query_offset=query_start,
+                num_queries=query_end - query_start,
+            )
         _topk(
             logits,
             visible_blocks[query_slice],
