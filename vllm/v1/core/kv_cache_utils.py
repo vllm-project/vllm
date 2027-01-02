@@ -80,10 +80,27 @@ def get_group_id(key: BlockHashWithGroupId) -> int:
     return int.from_bytes(key[-4:], "big", signed=False)
 
 
+def _convert_block_hash_to_int(hash_bytes: BlockHash) -> int:
+    return int.from_bytes(hash_bytes[-8:], byteorder="big")
+
+
+def _identity_block_hash(hash_bytes: BlockHash) -> BlockHash:
+    return hash_bytes
+
+
+def get_block_hash_converter() -> Callable[[BlockHash], ExternalBlockHash]:
+    """Return the active KV-event block-hash converter.
+
+    Resolve once per event batch rather than per block so hot loops avoid
+    repeatedly reading `envs.VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES`.
+    """
+    if envs.VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES:
+        return _convert_block_hash_to_int
+    return _identity_block_hash
+
+
 def maybe_convert_block_hash(hash_bytes: BlockHash) -> ExternalBlockHash:
-    if not envs.VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES:
-        return hash_bytes
-    return int.from_bytes(hash_bytes, byteorder="big") & ((1 << 64) - 1)
+    return get_block_hash_converter()(hash_bytes)
 
 
 logger = init_logger(__name__)

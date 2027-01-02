@@ -2698,3 +2698,92 @@ def test_null_head_len():
         assert null_head_len(table) == expected
     blocks = KVCacheBlocks(([null] * 4 + real, [null] + real[:1] + [null]))
     assert blocks.get_unhashed_block_ids_all_groups() == [[1, 2, 3], [1]]
+
+
+def test_kv_events_block_hash_conversion_reads_env_once_per_batch(monkeypatch):
+    from vllm import envs
+    from vllm.v1.core.block_pool import BlockPool, build_block_stored_event
+
+    orig_getter = envs.environment_variables["VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES"]
+    env_reads = 0
+
+    def counting_getter():
+        nonlocal env_reads
+        env_reads += 1
+        return orig_getter()
+
+    monkeypatch.setitem(
+        envs.environment_variables,
+        "VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES",
+        counting_getter,
+    )
+
+    sample_hashes = [
+        BlockHash(b""),
+        BlockHash(b"\x01\x02\x03"),
+        BlockHash(bytes(range(8))),
+        BlockHash(hashlib.sha256(b"block-hash").digest()),
+    ]
+    for env_val, expected_type in (("1", int), ("0", bytes)):
+        monkeypatch.setenv("VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES", env_val)
+        for h in sample_hashes:
+            converted = kv_cache_utils.maybe_convert_block_hash(h)
+            assert isinstance(converted, expected_type)
+            if env_val == "1":
+                assert converted == (int.from_bytes(h, "big") & ((1 << 64) - 1))
+            else:
+                assert converted == h
+
+    block_size = 4
+    num_blocks = 8
+    block_hashes = [
+        BlockHash(hashlib.sha256(f"blk-{i}".encode()).digest())
+        for i in range(num_blocks)
+    ]
+    req = Request(
+        request_id="req-events-batch",
+        prompt_token_ids=list(range(num_blocks * block_size)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hashes=block_hashes,
+    )
+
+    for env_val in ("1", "0"):
+        monkeypatch.setenv("VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES", env_val)
+        env_reads = 0
+        event = build_block_stored_event(
+            req,
+            block_size=block_size,
+            kv_cache_group_id=0,
+            start_block=1,
+            end_block=num_blocks,
+            hash_block_size=block_size,
+            num_hash_lookahead_tokens=0,
+        )
+        assert env_reads == 1
+        assert event.parent_block_hash == kv_cache_utils.maybe_convert_block_hash(
+            block_hashes[0]
+        )
+        assert event.block_hashes == [
+            kv_cache_utils.maybe_convert_block_hash(h) for h in block_hashes[1:]
+        ]
+
+    # Verify BlockPool eviction honors runtime env toggles and emits matching hashes.
+    pool = BlockPool(
+        num_gpu_blocks=3,
+        enable_caching=True,
+        hash_block_size=block_size,
+        enable_kv_cache_events=True,
+    )
+    monkeypatch.setenv("VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES", "1")
+    blocks = pool.get_new_blocks(2)
+    pool.cache_full_blocks(req, blocks, 0, 2, block_size, 0)
+    pool.free_blocks(blocks)
+    pool.take_events()
+    monkeypatch.setenv("VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES", "0")
+    pool.get_new_blocks(2)
+    removed_events = [e for e in pool.take_events() if isinstance(e, BlockRemoved)]
+    assert [e.block_hashes for e in removed_events] == [
+        [block_hashes[0]],
+        [block_hashes[1]],
+    ]

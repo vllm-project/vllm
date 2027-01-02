@@ -2324,3 +2324,75 @@ def test_lookahead_events_match_gpu(partial, mamba, source):
     assert cpu_event.lookahead_token_ids == [
         expected[block_hash][1] for block_hash in cpu_event.block_hashes
     ]
+
+
+def test_take_events_reads_int_hash_env_once_per_batch(monkeypatch):
+    from vllm import envs
+
+    orig_getter = envs.environment_variables["VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES"]
+    env_reads = 0
+
+    def counting_getter():
+        nonlocal env_reads
+        env_reads += 1
+        return orig_getter()
+
+    monkeypatch.setitem(
+        envs.environment_variables,
+        "VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES",
+        counting_getter,
+    )
+
+    tracker = _tracker()
+    group = _group_config(block_size=4, blocks_per_chunk=4, tokens_per_hash=4)
+    block_hashes = [
+        BlockHash(hashlib.sha256(f"offload-blk-{i}".encode()).digest())
+        for i in range(8)
+    ]
+    req = _request(block_hashes=block_hashes, token_count=32, req_id="req-batch")
+    tracker.on_new_request(req, (group,))
+
+    key0 = make_offload_key(block_hashes[3], 0)
+    key1 = make_offload_key(block_hashes[7], 0)
+    orphan_key = make_offload_key(BlockHash(hashlib.sha256(b"orphan").digest()), 0)
+
+    for env_val in ("1", "0"):
+        monkeypatch.setenv("VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES", env_val)
+        batch = [
+            OffloadingEvent(
+                keys=[key0, key1],
+                medium=Medium.CPU,
+                removed=False,
+                req_id=req.request_id,
+                positions=[16, 32],
+                removal_expected=True,
+            ),
+            OffloadingEvent(
+                keys=[orphan_key],
+                medium=Medium.CPU,
+                removed=False,
+            ),
+            OffloadingEvent(
+                keys=[key0, key1, orphan_key],
+                medium=Medium.CPU,
+                removed=True,
+            ),
+        ]
+        env_reads = 0
+        emitted = list(tracker.take_events(batch))
+        assert env_reads == 1
+
+        stored_described = emitted[0]
+        stored_placeholder = emitted[1]
+        removed = emitted[2]
+        assert isinstance(stored_described, BlockStored)
+        assert isinstance(stored_placeholder, BlockStored)
+        assert isinstance(removed, BlockRemoved)
+        assert stored_described.block_hashes == [_wire_hash(h) for h in block_hashes]
+        assert stored_placeholder.block_hashes == [
+            _wire_hash(BlockHash(hashlib.sha256(b"orphan").digest()))
+        ]
+        assert removed.block_hashes == [
+            *(_wire_hash(h) for h in block_hashes),
+            _wire_hash(BlockHash(hashlib.sha256(b"orphan").digest())),
+        ]
