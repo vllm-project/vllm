@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING
 
 import torch
@@ -27,11 +27,15 @@ from vllm.model_executor.models.llama import (
 from vllm.model_executor.models.llama import (
     LlamaDecoderLayer as BaseLlamaDecoderLayer,
 )
-from vllm.multimodal.inputs import NestedTensors
 
+from .interfaces import (
+    MultiModalEmbeddings,
+    _require_is_multimodal,
+)
 from .utils import (
     AutoWeightsLoader,
     WeightsMapper,
+    _merge_multimodal_embeddings,
     get_draft_quant_config,
     maybe_prefix,
     process_eagle_weight,
@@ -304,11 +308,22 @@ class LlamaModel(nn.Module):
 
 
 class Eagle3LlamaForCausalLM(_Eagle3LlamaForCausalLMBase):
+    supports_multimodal_embeddings: bool = False
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         nn.Module.__init__(self)
         speculative_config = vllm_config.speculative_config
         assert speculative_config is not None
         self.config = speculative_config.draft_model_config.hf_config
+        eagle_config = getattr(self.config, "eagle_config", None)
+        use_mm_embeds = (
+            eagle_config.get("use_multimodal_embeddings")
+            if isinstance(eagle_config, Mapping)
+            else None
+        )
+        if use_mm_embeds is None:
+            use_mm_embeds = getattr(self.config, "use_multimodal_embeddings", False)
+        self.supports_multimodal_embeddings = bool(use_mm_embeds)
         # Ensure draft_vocab_size is set
         # default to the base vocab size when absent
         if getattr(self.config, "draft_vocab_size", None) is None:
@@ -347,10 +362,21 @@ class Eagle3LlamaForCausalLM(_Eagle3LlamaForCausalLMBase):
     def embed_input_ids(
         self,
         input_ids: torch.Tensor,
-        multimodal_embeddings: NestedTensors | None = None,
+        multimodal_embeddings: MultiModalEmbeddings | None = None,
         is_multimodal: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return self.model.embed_input_ids(input_ids)
+        inputs_embeds = self.model.embed_input_ids(input_ids)
+        if (
+            not self.supports_multimodal_embeddings
+            or multimodal_embeddings is None
+            or len(multimodal_embeddings) == 0
+        ):
+            return inputs_embeds
+        return _merge_multimodal_embeddings(
+            inputs_embeds=inputs_embeds,
+            multimodal_embeddings=multimodal_embeddings,
+            is_multimodal=_require_is_multimodal(is_multimodal),
+        )
 
     def forward(
         self,
