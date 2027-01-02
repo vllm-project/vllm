@@ -9,14 +9,13 @@ timings over the TP group, so every rank makes the same calls in the same
 order.
 """
 
-from collections.abc import Generator, Sequence
-from contextlib import contextmanager, nullcontext
+from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 
 import torch
 
 import vllm.utils.flashinfer as fi_utils
 from vllm.config import VllmConfig
-from vllm.distributed import get_tp_group
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
 
@@ -41,10 +40,8 @@ def warm_up(
     decode: SpecializedDecode,
     vllm_config: VllmConfig,
     drafts: Sequence[DraftDecode] = (),
-) -> None:
-    """Tune (unless FlashInfer autotuning is off) and compile the GEMMs of the
-    executor and of the DSpark draft's (`drafts`) for every row count they
-    run them at."""
+) -> Callable[[], None] | None:
+    """Warm up for memory profiling and return the tuner for kernel warmup."""
     steps = [plan.attention for plan in decode.plans]
     steps += [plan.attention for draft in drafts for plan in draft.plans]
     linears = shape_representatives(
@@ -52,24 +49,20 @@ def warm_up(
         for step in steps
         for linear in (step.attn.fused_wqa_wkv, step.attn.wq_b, step.attn.wo_b)
     )
+    if decode.config.autotune:
+        # DSpark projects short prefill tails outside the captured decode graph.
+        linears += shape_representatives(
+            proj
+            for draft in drafts
+            for proj in (draft.backbone.main_proj, draft.backbone.context_wkv_proj)
+        )
     rows = min(vllm_config.scheduler_config.max_num_batched_tokens, FUSED_MHC_MAX_ROWS)
-    with torch.inference_mode():
-        if decode.config.autotune:
-            with _tuning():
-                with pinned_tactics():
-                    for linear in linears:
-                        run_zeros(linear, LOW_BATCH_MAX_ROWS)
-                autotune_low_batch_lm_head(decode.lm_head)
-                _deferred_moe(decode, vllm_config, rows, tune=True)
-        else:
-            _deferred_moe(decode, vllm_config, rows, tune=False)
 
+    def compile_gemms() -> None:
         for linear in linears:
             for m in range(1, LOW_BATCH_MAX_ROWS + 1):
                 run_zeros(linear, m)
-            compile_pinned(linear)
-        # The publishing wo_b compiles the tactics selected above; one layer
-        # per shape compiles every layer's kernels.
+        # The publishing wo_b compiles the currently selected tactic per shape.
         publishing = {
             tuple(step.attn.wo_b.weight.shape): step
             for step in steps
@@ -79,8 +72,16 @@ def warm_up(
             assert step.publisher is not None
             for m in range(1, LOW_BATCH_MAX_ROWS + 1):
                 step.publisher.precompile(step.attn.wo_b, m)
-        warmup_aux_projection_gemms(_aux_weights(steps))
         warmup_low_batch_lm_head(decode.lm_head)
+
+    with torch.inference_mode():
+        # FlashInfer caches the runner and its tactic selector on first use.
+        with pinned_tactics() if decode.config.autotune else nullcontext():
+            compile_gemms()
+        _deferred_moe(decode, vllm_config, rows, tune=False)
+        for linear in linears:
+            compile_pinned(linear)
+        warmup_aux_projection_gemms(_aux_weights(steps))
         device = torch.accelerator.current_device_index()
         for has_sinks in {step.attn.attn_sink is not None for step in steps}:
             sparse_mla_cute.precompile(device, has_sinks)
@@ -96,6 +97,22 @@ def warm_up(
             precompile_dsv41_o_proj_early_trigger(attn, WIDE_LOW_LATENCY_MAX_ROWS)
     if decode.config.jit_warmup:
         _warm_up_mhc(decode, vllm_config, rows)
+
+    if not decode.config.autotune:
+        return None
+
+    @torch.inference_mode()
+    def autotune() -> None:
+        with fi_utils.autotune(tune_mode=True):
+            with pinned_tactics():
+                for linear in linears:
+                    run_zeros(linear, LOW_BATCH_MAX_ROWS)
+            autotune_low_batch_lm_head(decode.lm_head)
+            _deferred_moe(decode, vllm_config, rows, tune=True)
+        # The saved or newly tuned tactics may differ from the profiling defaults.
+        compile_gemms()
+
+    return autotune
 
 
 def _decode_topk_variants(
@@ -115,20 +132,6 @@ def _decode_topk_variants(
             # The selection deferred to the candidate stream runs without PDL.
             variants.add((op.max_model_len, k, True, False))
     return variants
-
-
-@contextmanager
-def _tuning() -> Generator[None]:
-    """FlashInfer's tuning context, its timings reduced over the TP group."""
-    from flashinfer.autotuner import set_autotune_process_group
-
-    group = get_tp_group()
-    set_autotune_process_group(group.cpu_group if group.world_size > 1 else None)
-    try:
-        with fi_utils.autotune(tune_mode=True):
-            yield
-    finally:
-        set_autotune_process_group(None)
 
 
 def _aux_weights(steps: list[AttentionStep]) -> list[torch.Tensor]:

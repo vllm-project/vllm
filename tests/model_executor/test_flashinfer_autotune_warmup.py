@@ -174,10 +174,11 @@ def _make_moe(*, max_deferred_tokens: int = 128, enabled: bool = True):
     return moe
 
 
-def _make_runner(modules, *, max_tokens: int = 8192):
+def _make_runner(modules, *, max_tokens: int = 8192, model_state=None):
     """Create a runner carrying only the state used by FlashInfer warmup."""
     parallel_config = ParallelConfig()
     return SimpleNamespace(
+        model_state=model_state,
         parallel_config=parallel_config,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=max_tokens),
         vllm_config=SimpleNamespace(
@@ -654,11 +655,11 @@ class _AutotuneRun:
         if self.pp > 1 and self.rank // self.tp == 0:
             self.tuners[self.rank].profile("pp0_extra_gemm")
 
-    def execute(self):
+    def execute(self, model_state=None):
         for rank in range(self.pp * self.tp):
             self.rank = rank
             self.tuners[rank] = _AutotuneTuner(self)
-            runner = _make_runner([])
+            runner = _make_runner([], model_state=model_state)
             runner.vllm_config.parallel_config.pipeline_parallel_size = self.pp
             flashinfer_autotune(runner)
         return self
@@ -757,6 +758,32 @@ def test_pp1_tunes_world_group_and_saves_per_rank(autotune_run):
         (rank, run.cache_path(rank)) for rank in range(4)
     ]
     assert all(groups == [(0, 1, 2, 3)] for groups in run.profile_groups.values())
+
+
+def test_decode_autotune_fills_only_missing_cache_entries(autotune_run):
+    """A generic cache hit can still lack the specialized decode's GEMMs."""
+
+    def decode_run():
+        run = autotune_run(pp=1)
+
+        class DecodeState:
+            def autotune_flashinfer(self):
+                run.tuners[run.rank].profile("decode_gemm")
+
+        return run.execute(DecodeState())
+
+    autotune_run(pp=1).execute()
+    partial = decode_run()
+    partial.assert_collectives_match()
+    assert len(partial.saves) == partial.tp
+    assert all(groups == [(0, 1, 2, 3)] for groups in partial.profile_groups.values())
+    assert all(
+        cache == {"shared_gemm": 0, "decode_gemm": 0} for _, _, cache in partial.saves
+    )
+
+    warm = decode_run()
+    warm.assert_collectives_match()
+    assert not warm.profile_groups and not warm.saves
 
 
 def test_mismatched_rank_caches_are_ignored_by_every_rank(autotune_run):

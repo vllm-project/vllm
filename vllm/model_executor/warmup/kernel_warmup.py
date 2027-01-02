@@ -709,6 +709,10 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
     group = tune_group.cpu_group if tune_group.world_size > 1 else None
     set_autotune_process_group(group)
     try:
+        # Decode-only shapes can be missing even when the dummy sweep is cached.
+        tune_model = getattr(runner.model_state, "autotune_flashinfer", None)
+        if tune_model is not None:
+            tune_model()
         with torch.inference_mode(), autotune_context:
             hisparse_enabled = (
                 runner.vllm_config.attention_config.hisparse_config is not None
