@@ -1097,7 +1097,8 @@ class ROCMAiterMLASparseMetadataBuilder(
         The key only sees seq_lens and context lens clamped to
         `topk_tokens`. The upper bound is exact without spec decode. With
         it, every live request's context must be at least `topk_tokens`
-        after accounting for in-flight drafts. Rows without queries do not
+        after accounting for in-flight drafts, unless the batch says its host
+        lengths are exact (dummy batches). Rows without queries do not
         affect the work metadata and are normalized to zero.
         """
         num_reqs = len(query_lens)
@@ -1110,6 +1111,7 @@ class ROCMAiterMLASparseMetadataBuilder(
             min_context = int((seq_lens_ub - query_lens)[live].min())
             if (
                 self._seq_lens_ub_slack == 0
+                or common_attn_metadata.seq_lens_cpu_exact
                 or min_context - self._seq_lens_ub_slack >= self.topk_tokens
             ):
                 return seq_lens_ub

@@ -470,22 +470,24 @@ def test_sparse_persistent_metadata_recomputes_without_host_sync(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "slack,ub_offset,expect_sync",
+    "slack,ub_offset,cpu_exact,expect_sync",
     [
         # No spec decode: the upper bound is exact.
-        (0, 0, False),
+        (0, 0, False, False),
         # Spec decode, context upper bounds (17, 9) minus slack are >= topk (4).
-        (2, 2, False),
+        (2, 2, False, False),
         # Spec decode, context upper bound 7 minus slack 8 < topk: needs exact.
-        (8, 0, True),
+        (8, 0, False, True),
+        # The same lengths, known to be exact (dummy batch).
+        (8, 0, True, False),
         # The lower bound reaches topk exactly, even with in-flight batches.
-        (8, 5, False),
-        (8, 4, True),
+        (8, 5, False, False),
+        (8, 4, False, True),
     ],
 )
 @pytest.mark.parametrize("padded", [False, True])
 def test_persistent_metadata_key_from_upper_bound(
-    monkeypatch, slack, ub_offset, expect_sync, padded
+    monkeypatch, slack, ub_offset, cpu_exact, expect_sync, padded
 ):
     """The metadata key skips the seq_lens D2H copy when the host upper bound
     provably gives the same key, and matches the exact key either way."""
@@ -526,7 +528,9 @@ def test_persistent_metadata_key_from_upper_bound(
     builder.build(
         common_prefix_len=0,
         common_attn_metadata=replace(
-            common_metadata, seq_lens_cpu_upper_bound=upper_bound
+            common_metadata,
+            seq_lens_cpu_upper_bound=upper_bound,
+            seq_lens_cpu_exact=cpu_exact,
         ),
     )
 
