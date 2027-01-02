@@ -41,7 +41,7 @@ def weight_reasons(model) -> list[str]:
     """`model`: the loaded `KimiLinearModel`; every kernel layer's weights as
     K1 and K2 read them, and the MoE backend that lays them out. The MLA layers'
     attention is `mla_weight_reasons`'."""
-    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import AITER_SITUV2_BACKENDS
     from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import back, kda
     from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
 
@@ -66,10 +66,8 @@ def weight_reasons(model) -> list[str]:
         qm = getattr(ex, "quant_method", None)
         if getattr(
             qm, "mxfp4_backend", None
-        ) != Mxfp4MoeBackend.AITER_MXFP4_BF16 or not getattr(
-            qm, "is_k3_situ_aiter", False
-        ):
-            reasons.append(f"{p}: MoE backend must be AITER_MXFP4_BF16 (K3 SiTU)")
+        ) not in AITER_SITUV2_BACKENDS or not getattr(qm, "is_k3_situ_aiter", False):
+            reasons.append(f"{p}: MoE backend must be native AITER MXFP4 (K3 SiTU)")
             continue
         H, LAT, E = moe.HIDDEN, moe.LAT, moe.E
         need(f"{p} gate", m.gate.weight, (E, H), bf)

@@ -79,8 +79,9 @@ If you request the specialized decode for anything else, startup fails with one
   adaptive verification, dynamic speculative decoding, ReplaySSM / RecoverSSM,
   `STOCK_TORCH_COMPILE`, another model's shapes, another GPU.
 - **Loaded weights, when the model state builds the executor:** each kernel
-  layer's weight shapes and dtypes and the MoE backend (`AITER_MXFP4_BF16`, K3
-  SiTU). Each MLA layer's attention backend, shapes, gate, DCP setup, fp8 E4M3
+  layer's weight shapes and dtypes and the native AITER MXFP4 backend for K3
+  SiTU (BF16, MXFP4, or MXFP8). Each MLA layer's attention backend, shapes,
+  gate, DCP setup, fp8 E4M3
   cache and bmm weights decide M1 or vLLM's ops (not a refusal for ordinary
   decode or at DCP8).
 - **KV caches, at every bind:** the KDA state dtypes and layout, and with M1 the

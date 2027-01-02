@@ -13,6 +13,7 @@ from tests.kernels.moe.modular_kernel_tools.parallel_utils import (
 from tests.kernels.moe.utils import make_dummy_moe_config, make_test_weights
 from tests.kernels.utils import torch_experts
 from tests.utils import multi_gpu_test
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import ParallelConfig, SchedulerConfig, VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -22,6 +23,15 @@ from vllm.model_executor.layers.fused_moe.all2all_utils import (
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
+)
+from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+    AiterExperts,
+    AiterFp8ChannelExperts,
+    AiterMxfp4Experts,
+    AiterUnquantizedExperts,
+    aiter_mxfp4_extra_kwargs,
+    derive_aiter_quant_type,
+    rocm_aiter_fused_experts,
 )
 from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEKernel
 from vllm.platforms import current_platform
@@ -64,16 +74,6 @@ def _mxfp4_aiter_weights(w1, w2, start, end):
 
 
 def _mori_worker(pgi, vllm_config, cpu_group, m, n, k, scheme, graph):
-    from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
-        AiterExperts,
-        AiterFp8ChannelExperts,
-        AiterMxfp4Experts,
-        AiterUnquantizedExperts,
-        derive_aiter_quant_type,
-        mxfp4_w4a16_extra_kwargs,
-        rocm_aiter_fused_experts,
-    )
     from vllm.model_executor.layers.fused_moe.prepare_finalize.mori import (
         MoriPrepareAndFinalize,
     )
@@ -161,7 +161,7 @@ def _mori_worker(pgi, vllm_config, cpu_group, m, n, k, scheme, graph):
                 config,
                 quant_config=ref_quant,
                 quant_type=derive_aiter_quant_type(ref_quant),
-                **mxfp4_w4a16_extra_kwargs(ref_quant, config),
+                **aiter_mxfp4_extra_kwargs(ref_quant, config),
             )
         return torch_experts(
             x,

@@ -12,7 +12,9 @@ import torch
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
     AiterMxfp4Experts,
 )
-from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+    AITER_SEPARATED_MXFP4_BACKENDS,
+)
 
 HIDDEN = 6144
 QKV_ROWS = 2560
@@ -32,6 +34,9 @@ def effective_activation_mode(experts) -> EffectiveActivationMode:
     moe_kernel = getattr(quant_method, "moe_kernel", None)
     fused_experts = getattr(moe_kernel, "fused_experts", None)
     if not isinstance(fused_experts, AiterMxfp4Experts):
+        return EffectiveActivationMode.UNSUPPORTED
+    if fused_experts.q_dtype_a is not None:
+        # This BF16-only path must not replace a fixed expert dtype.
         return EffectiveActivationMode.UNSUPPORTED
     if not fused_experts.expects_unquantized_inputs:
         return EffectiveActivationMode.MXFP4
@@ -113,10 +118,10 @@ class MonoLayerWeights:
             f"layer {layer_id} requires top-4 routing",
         )
         # the kernel reads e8m0_shuffle scales and (16, 16) shuffle_weight
-        # weights, which only this backend's post-load conversion produces
+        # weights, which both native separated MXFP4 backends produce.
         _require(
             getattr(experts.quant_method, "mxfp4_backend", None)
-            is Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
+            in AITER_SEPARATED_MXFP4_BACKENDS,
             f"layer {layer_id} requires the AITER_MXFP4_MXFP4 expert layout",
         )
         _require(
