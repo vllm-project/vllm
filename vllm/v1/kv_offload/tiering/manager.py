@@ -371,8 +371,13 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
             )
             self._policy.remove(key)
             self._retention.on_chunk_evicted(key)
-            self._deferred_release_chunk_ids.add(chunk.chunk_id)
-            chunk_ids.append(chunk.chunk_id)
+            slots = (
+                self._chunk_slots.pop(chunk.chunk_id, (chunk.chunk_id,))
+                if chunk.num_slots > 1
+                else (chunk.chunk_id,)
+            )
+            self._deferred_release_chunk_ids.update(slots)
+            chunk_ids.extend(slots)
         if chunk_ids and self.events is not None:
             self.events.append(
                 OffloadingEvent(

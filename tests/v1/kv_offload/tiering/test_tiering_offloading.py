@@ -31,6 +31,7 @@ from tests.v1.kv_offload.conftest import (
     make_offloading_config,
     positions_for,
 )
+from tests.v1.kv_offload.cpu.helpers import slot_layouts
 from tests.v1.kv_offload.tiering.test_obj_tier import MockNixlAgent, _make_tier
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state import (
     _parse_tier_filter,
@@ -2314,6 +2315,32 @@ class TestTieringOffloadingManager:
             self.primary_tier.defer_write_release(chunk)
         with pytest.raises(AssertionError, match="is not a pending write"):
             self.primary_tier.defer_write_release(to_keys([6]))
+
+    def test_defer_write_release_handles_multislot_chunks(self):
+        """Deferred release holds and returns every physical slot of a
+        multi-slot chunk, keeping `_chunk_slots` and write-pending counts exact."""
+        primary = CPUPrimaryTierOffloadingManager(
+            num_chunks=8,
+            mmap_region=None,
+            group_slot_layouts=slot_layouts({0: 2}),
+        )
+        key = to_keys([11])
+        output = primary.prepare_write(key, {key[0]: 16}, _CTX)
+        assert output is not None
+        assert primary._num_write_pending_chunks == 2
+        assert primary._get_num_free_chunks() == 6
+
+        held_slots = primary.defer_write_release(key)
+        assert len(held_slots) == 2
+        assert primary.num_deferred_release_chunks == 2
+        assert primary._chunk_slots == {}
+        assert primary._num_write_pending_chunks == 2
+        assert primary._get_num_free_chunks() == 6
+
+        primary.release_deferred_write(held_slots)
+        assert primary.num_deferred_release_chunks == 0
+        assert primary._num_write_pending_chunks == 0
+        assert primary._get_num_free_chunks() == 8
 
     def test_reset_after_deferred_release_succeeds(self, manager_setup, monkeypatch):
         """drain_jobs() completing the deferred release lets reset_cache proceed."""
