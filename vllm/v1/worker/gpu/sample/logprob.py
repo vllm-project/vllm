@@ -28,6 +28,10 @@ def _topk_log_softmax_kernel(
     TOPK_BLOCK_SIZE: tl.constexpr,
 ):
     req_idx = tl.program_id(0).to(tl.int64)
+    if TOPK_BLOCK_SIZE == 1:  # noqa: SIM102 (skip the load for wider rows)
+        if tl.load(topk_ids_ptr + req_idx * topk_ids_stride) < 0:
+            tl.store(output_ptr + req_idx, 0.0)
+            return
     row_ptr = logits_ptr + req_idx * logits_stride
 
     max_val = float("-inf")
@@ -73,6 +77,9 @@ def _ranks_kernel(
     row_ptr = logits_ptr + req_idx * logits_stride
 
     token_id = tl.load(token_ids_ptr + req_idx)
+    if token_id < 0:
+        tl.store(output_ptr + req_idx, 0)
+        return
     x = tl.load(row_ptr + token_id)
 
     n = 0
