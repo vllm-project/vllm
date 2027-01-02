@@ -56,6 +56,7 @@ from vllm.utils.torch_utils import _encode_layer_name, kv_cache_dtype_str_to_dty
 from vllm.v1.attention.backends.rocm_aiter_unified_attn import (
     RocmAiterUnifiedAttentionBackend,
 )
+from vllm.v1.kv_cache_interface import KVCacheSpecKind
 
 from ..common.config import get_step5_sparse_config
 from ..common.csa_tail_ring import Step5CSATailRing
@@ -411,8 +412,17 @@ class Step5Attention(nn.Module):
             per_layer_sliding_window=getattr(config, "sliding_window", None)
             if layer_type == "sliding_attention"
             else None,
-            # The CSA kernels read this backend's paged K/V layout.
-            attn_backend=RocmAiterUnifiedAttentionBackend if sparse else None,
+            # The CSA kernels read this backend's K/V layout. Sliding-window layers
+            # use it too unless the user chose a backend; it reads only the window.
+            attn_backend=RocmAiterUnifiedAttentionBackend
+            if sparse
+            or (
+                layer_type == "sliding_attention"
+                and vllm_config.attention_config.backend is None
+                and KVCacheSpecKind.SLIDING_WINDOW.value
+                not in vllm_config.attention_config.backend_per_kind
+            )
+            else None,
         )
 
         self.indexer = None
