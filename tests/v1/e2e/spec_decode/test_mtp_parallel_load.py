@@ -106,6 +106,14 @@ def _inline_kwargs(config: InlineConfig, *, with_spec: bool) -> dict[str, Any]:
     return kwargs
 
 
+def _draft_expert_samples(worker) -> list[list[float]]:
+    draft = worker.get_draft_model()
+    assert draft is not None and draft.num_redundant_experts == 2
+    # Linear EP2 puts replicas of experts 0 and 1 at the end of rank 1.
+    rows = slice(0, 2) if worker.rank == 0 else slice(-2, None)
+    return draft.expert_weights[0][0][rows, :64].tolist()
+
+
 def _generate_token_ids_inline(llm: LLM) -> tuple[int, ...]:
     outputs = llm.generate(
         [PROMPT],
@@ -150,6 +158,7 @@ def test_deepseek_mtp_load_inline(
     monkeypatch: pytest.MonkeyPatch,
     config: InlineConfig,
     vllm_runner,
+    enable_pickle,
 ):
     """MTP loads and drafts under TP/EP/EPLB; spec output matches no-spec greedy."""
     if config.skip_reason is not None:
@@ -168,6 +177,11 @@ def test_deepseek_mtp_load_inline(
         compilation_config=CompilationConfig(),
         **spec_kwargs,
     ) as spec_runner:
+        if config.enable_eplb:
+            # Check the checkpoint layout before generation can rebalance it.
+            primary, replicas = spec_runner.collective_rpc(_draft_expert_samples)
+            assert primary[0] != primary[1]
+            assert replicas == primary
         spec_tokens = _generate_token_ids_inline(spec_runner.llm)
         n_drafts = _spec_decode_num_drafts(spec_runner.llm.get_metrics())
 
