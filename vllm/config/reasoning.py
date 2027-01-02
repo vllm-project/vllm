@@ -5,8 +5,11 @@ from dataclasses import field
 
 from vllm.config.model import ModelConfig
 from vllm.config.utils import config
+from vllm.logger import init_logger
 from vllm.reasoning import ReasoningParserManager
 from vllm.tokenizers import cached_tokenizer_from_config
+
+logger = init_logger(__name__)
 
 
 @config
@@ -77,6 +80,13 @@ class ReasoningConfig:
             return  # Already initialized
 
         tokenizer = cached_tokenizer_from_config(model_config=model_config)
+        if tokenizer is None:
+            # --skip-tokenizer-init / --tokens-only: nothing to tokenize with.
+            logger.warning_once(
+                "Tokenizer initialization is skipped, so reasoning token IDs "
+                "cannot be derived and thinking_token_budget is unavailable."
+            )
+            return
         reasoning_start_str = self.reasoning_start_str
         reasoning_end_str = self.reasoning_end_str
         natural_reasoning_end_str = ""

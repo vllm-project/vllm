@@ -57,6 +57,7 @@ from vllm.config.mamba import MambaBackendEnum
 from vllm.config.parallel import GroupParallelConfig
 from vllm.config.profiler import ProfilerConfig
 from vllm.config.quantization import QuantizationConfigArgs
+from vllm.config.reasoning import ReasoningConfig
 from vllm.config.speculative import _validate_qwen3_omni_dspark
 from vllm.config.utils import get_field, hash_config, is_runtime_default
 from vllm.config.vllm import OPTIMIZATION_LEVEL_TO_CONFIG, OptimizationLevel
@@ -7508,3 +7509,21 @@ def test_mamba_config_restricts_prefix_cache_retention_interval(
     else:
         with pytest.raises(ValueError, match="must be 0 or None"):
             VllmConfig(model_config=model_config, cache_config=cache_config)
+
+
+@pytest.mark.parametrize(
+    "reasoning_kwargs",
+    [
+        {"reasoning_parser": "qwen3"},
+        {"reasoning_start_str": "<think>", "reasoning_end_str": "</think>"},
+    ],
+)
+def test_reasoning_config_with_skip_tokenizer_init(reasoning_kwargs):
+    """There is no tokenizer to derive token IDs from, so startup must not crash."""
+    model_config = ModelConfig("Qwen/Qwen3-0.6B", skip_tokenizer_init=True)
+    reasoning_config = ReasoningConfig(**reasoning_kwargs)
+
+    reasoning_config.initialize_token_ids(model_config)
+
+    assert not reasoning_config.enabled
+    assert reasoning_config.reasoning_end_token_ids is None

@@ -698,3 +698,18 @@ def test_bad_words_total_token_limit_enforced_in_frontend():
 
     with pytest.raises(VLLMValidationError, match="Too many total bad word tokens"):
         params.update_from_tokenizer(tokenizer)
+
+
+@pytest.mark.parametrize(
+    ("skip_tokenizer_init", "message"),
+    [(True, "tokenizer initialization is skipped"), (False, "--reasoning-parser")],
+)
+def test_thinking_token_budget_error_names_the_cause(
+    prompt_embeds_processor, skip_tokenizer_init, message
+):
+    prompt_embeds_processor.model_config.skip_tokenizer_init = skip_tokenizer_init
+    prompt_embeds_processor.vllm_config.reasoning_config = None
+    params = SamplingParams(max_tokens=1, detokenize=False, thinking_token_budget=5)
+
+    with pytest.raises(VLLMValidationError, match=message):
+        prompt_embeds_processor._validate_params(params, ("generate",))

@@ -221,6 +221,12 @@ class InputProcessor:
                 self.vllm_config.reasoning_config is None
                 or not self.vllm_config.reasoning_config.enabled
             ):
+                if self.vllm_config.model_config.skip_tokenizer_init:
+                    raise VLLMValidationError(
+                        "thinking_token_budget is not available when tokenizer "
+                        "initialization is skipped (--skip-tokenizer-init or "
+                        "--tokens-only)."
+                    )
                 raise VLLMValidationError(
                     "thinking_token_budget is set but reasoning_config is "
                     "not configured. Please set --reasoning-parser "
