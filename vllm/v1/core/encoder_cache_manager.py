@@ -28,7 +28,7 @@ logger = init_logger(__name__)
 @dataclass(eq=False)
 class _EncoderLoadReservation:
     request: Request
-    inputs: dict[str, int]
+    inputs: dict[str, list[int]]
     remaining: set[str]
     active: bool = True
 
@@ -404,10 +404,19 @@ class EncoderCacheManager:
         only after the worker's GPU output is ready; False permits local fallback.
         Request cancellation releases user references, but not in-flight I/O holds.
         """
-        inputs = {request.mm_features[i].identifier: i for i in input_ids}
+        inputs: dict[str, list[int]] = {}
+        sizes: dict[str, int] = {}
+        for i in input_ids:
+            key = request.mm_features[i].identifier
+            size = request.get_num_encoder_embeds(i)
+            if key in sizes and sizes[key] != size:
+                return None
+            sizes[key] = size
+            ids = inputs.setdefault(key, [])
+            if i not in ids:
+                ids.append(i)
         if not inputs:
             return {}
-        sizes = {key: request.get_num_encoder_embeds(i) for key, i in inputs.items()}
         if any(
             key in self.num_embeds_by_hash and self.num_embeds_by_hash[key] != size
             for key, size in sizes.items()
@@ -422,9 +431,9 @@ class EncoderCacheManager:
             if key in self.freeable:
                 self.num_freeable_slots -= self.freeable.pop(key)
             self._load_holds[key] = self._load_holds.get(key, 0) + 1
-        for key, i in inputs.items():
+        for key, ids in inputs.items():
             if key not in self.cached:
-                available = self.can_allocate(request, i, sizes[key], 0)
+                available = self.can_allocate(request, ids[0], sizes[key], 0)
                 assert available
                 self.cached[key] = set()
                 self.num_embeds_by_hash[key] = sizes[key]
@@ -448,7 +457,8 @@ class EncoderCacheManager:
                 self._pending.remove(key)
                 self._record_event(ECStored([key], MEDIUM_GPU))
             if reservation.active and not request.is_finished():
-                self.check_and_update_cache(request, reservation.inputs[key])
+                for input_id in reservation.inputs[key]:
+                    self.check_and_update_cache(request, input_id)
         if reservation.remaining:
             return
         reservations.remove(reservation)

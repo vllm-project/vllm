@@ -64,12 +64,15 @@ class ECAsyncLoadScheduler:
             request.mm_features[blocked_input_id].identifier in self._entries
         ):
             input_ids = [*input_ids, blocked_input_id]
-        inputs = {
-            request.mm_features[i].identifier: i
-            for i in input_ids
-            if request.mm_features[i].identifier in self._entries
-            or self._query(request, i) != request.get_num_encoder_embeds(i)
-        }
+        inputs: dict[str, list[int]] = {}
+        for i in input_ids:
+            key = request.mm_features[i].identifier
+            if key in self._entries or (
+                self._query(request, i) != request.get_num_encoder_embeds(i)
+            ):
+                ids = inputs.setdefault(key, [])
+                if i not in ids:
+                    ids.append(i)
         if not inputs:
             return True
         tried = self._tried.setdefault(request.request_id, set())
@@ -98,7 +101,8 @@ class ECAsyncLoadScheduler:
         if new or shared:
             selected = new | shared
             releases = reserve(
-                request, [i for key, i in inputs.items() if key in selected]
+                request,
+                [i for key, ids in inputs.items() if key in selected for i in ids],
             )
             if releases is None:
                 for key in new:
