@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import websockets
-from fastapi import FastAPI
+from fastapi import FastAPI, WebSocket
 
 from vllm.entrypoints.launchers.launcher import create_server_socket, serve_http
 from vllm.entrypoints.speech_to_text.realtime.api_router import (
@@ -128,6 +128,38 @@ class _RealtimeServing:
     ):
         async for chunk in audio_stream:
             yield chunk
+
+
+@pytest.mark.asyncio
+@pytest.mark.skip_global_cleanup
+async def test_realtime_binary_frame_is_rejected_without_closing_session():
+    """A binary frame gets an invalid_frame error and the session keeps
+    handling events, instead of receive_text() raising KeyError and tearing
+    the session down without telling the client."""
+    incoming = iter(
+        [
+            {"type": "websocket.connect"},
+            {"type": "websocket.receive", "bytes": b"\x00\x01\x02\x03"},
+            {"type": "websocket.receive", "text": '{"type": "not.an.event"}'},
+            {"type": "websocket.disconnect", "code": 1000},
+        ]
+    )
+    sent: list[dict] = []
+
+    async def receive():
+        return next(incoming)
+
+    async def send(message):
+        sent.append(message)
+
+    websocket = WebSocket({"type": "websocket", "headers": []}, receive, send)
+    connection = RealtimeConnection(websocket, _RealtimeServing(engine_client=None))
+
+    await connection.handle_connection()
+
+    events = [json.loads(m["text"]) for m in sent if m["type"] == "websocket.send"]
+    assert [e["type"] for e in events] == ["session.created", "error", "error"]
+    assert [e["code"] for e in events[1:]] == ["invalid_frame", "unknown_event"]
 
 
 async def _wait_for(condition, timeout: float = 10.0) -> None:
