@@ -36,6 +36,8 @@ else:
 
 logger = init_logger(__name__)
 
+TURBOQUANT_LAYOUT_REASON = "no KV cache layout in common with TURBOQUANT"
+
 _assigned_physical_gpu_ids: list[int] | None = None
 _assigned_visible_device_ids: list[int] | None = None
 _remapped_visible_to_physical_gpu_ids: dict[int, int] | None = None
@@ -86,6 +88,32 @@ def remap_assigned_physical_gpu_ids(ids: list[int], visible_ids: list[int]) -> N
 def in_wsl() -> bool:
     # Reference: https://github.com/microsoft/WSL/issues/4071
     return "microsoft" in " ".join(platform.uname()).lower()
+
+
+def uses_turboquant(vllm_config: "VllmConfig | None") -> bool:
+    """Whether the run's KV cache dtype is one of the turboquant_* presets."""
+    cache_config = getattr(vllm_config, "cache_config", None)
+    return cache_config is not None and str(cache_config.cache_dtype).startswith(
+        "turboquant_"
+    )
+
+
+def shares_layout_with_turboquant(backend_class: type["AttentionBackend"]) -> bool:
+    """Whether this backend reads a KV cache layout TURBOQUANT reads too.
+
+    A turboquant_* run keeps its boundary layers at the native dtype (see
+    TurboQuantConfig.get_boundary_skip_layers), so those layers pick a backend of
+    their own while every other layer picks TURBOQUANT. One layout has to serve
+    the whole worker, and get_supported_kv_cache_layouts() turns an empty
+    intersection into a hard error at engine startup.
+    """
+    layouts = backend_class.supported_kv_cache_layouts()
+    turboquant_layouts = (
+        AttentionBackendEnum.TURBOQUANT.get_class().supported_kv_cache_layouts()
+    )
+    if layouts is None or turboquant_layouts is None:
+        return True
+    return not set(layouts).isdisjoint(turboquant_layouts)
 
 
 class PlatformEnum(enum.Enum):
