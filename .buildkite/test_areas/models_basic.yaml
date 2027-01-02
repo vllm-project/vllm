@@ -120,6 +120,7 @@ steps:
   - tests/models/test_deepseek_v41_replay_start.py
   - tests/models/test_muse_spark_rocm_loading.py
   - tests/models/test_muse_spark_nvidia_shared_rope.py
+  - tests/models/test_muse_spark_prepare_megamoe_nvfp4.py
   - tests/models/test_muse_spark_logits_local.py
   - tests/models/test_muse_spark_rocm_shared_rope.py
   - tests/models/test_muse_spark_rocm_fused_markov_sampling.py
@@ -153,6 +154,7 @@ steps:
       tests/models/deepseek_v41/nvidia/test_fused_markov.py
       tests/models/test_muse_spark_rocm_loading.py
       tests/models/test_muse_spark_nvidia_shared_rope.py
+      tests/models/test_muse_spark_prepare_megamoe_nvfp4.py
       tests/models/test_muse_spark_logits_local.py
       tests/models/test_muse_spark_rocm_shared_rope.py
       tests/models/test_muse_spark_rocm_fused_markov_sampling.py
