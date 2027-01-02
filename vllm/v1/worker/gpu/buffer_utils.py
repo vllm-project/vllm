@@ -43,6 +43,7 @@ _CAPTURE_DEPTH: contextvars.ContextVar[int] = contextvars.ContextVar(
 class _UvaPoolRegistry:
     def __init__(self) -> None:
         self.pools: weakref.WeakSet[Any] = weakref.WeakSet()
+        self.same_step_retired_pools: weakref.WeakSet[Any] = weakref.WeakSet()
         self.latest_completion: Any = None
 
 
@@ -212,9 +213,18 @@ class UvaBufferPool:
         self._curr = 0
         self._slot_completions: list[_SlotCompletion | None] = [None] * max_concurrency
         self._pending_slots: set[int] = set()
+        # Bind the pool to the registry at construction. A pool may be used by
+        # a host-write callback running in another thread after construction,
+        # where ContextVar state is not inherited.
+        self._registry = _pool_registry()
+        self._step_marker: Any = object()
+        self._step_used_slots: set[int] = set()
+        self._same_step_retired: list[
+            tuple[UvaBuffer | NonUvaBuffer, _SlotCompletion | None]
+        ] = []
         # Keep old storage alive when a captured graph still points to it.
         self._retired_buffers: list[UvaBuffer | NonUvaBuffer] = []
-        _pool_registry().pools.add(self)
+        self._registry.pools.add(self)
 
     def _retire_slot(self, idx: int) -> None:
         completion = self._slot_completions[idx]
@@ -237,25 +247,74 @@ class UvaBufferPool:
                 self._slot_completions[idx] = None
         self._pending_slots.clear()
 
+    def _reap_same_step_retired(self, completion: _SlotCompletion | None) -> None:
+        if not self._same_step_retired:
+            return
+        retained: list[tuple[UvaBuffer | NonUvaBuffer, _SlotCompletion | None]] = []
+        for buf, event in self._same_step_retired:
+            if event is None:
+                event = completion
+            if event is None or not event.event.query():
+                retained.append((buf, event))
+        self._same_step_retired = retained
+        if not retained:
+            self._registry.same_step_retired_pools.discard(self)
+
+    def _new_buffer(self, buf: UvaBuffer | NonUvaBuffer, n: int):
+        if n <= buf.cpu.shape[0]:
+            size = buf.cpu.shape
+        else:
+            capacity = 1 << (n - 1).bit_length()
+            size = (capacity, *buf.cpu.shape[1:])
+        return self._buffer_cls(size, self.dtype)
+
     def _next_buf(self, n: int) -> UvaBuffer | NonUvaBuffer:
         # Round robin to the next buffer.
         self._curr = (self._curr + 1) % self.max_concurrency
         idx = self._curr
         buf = self._uva_bufs[idx]
-        growing = n > buf.cpu.shape[0]
+        registry = self._registry
+        completion = registry.latest_completion
+        new_step = completion is not self._step_marker
+        if new_step:
+            self._reap_same_step_retired(completion)
+            self._step_marker = completion
+            self._step_used_slots.clear()
+        slot_used_in_step = idx in self._step_used_slots
+        capturing = _is_capturing()
         # The completion event is published once per step. Bind it lazily to
         # the slot when that slot is about to be reused. This avoids walking
         # every pool on the step tail while still protecting read-only pools
         # whose current slot was consumed without a host write in this step.
-        completion = _pool_registry().latest_completion
-        if completion is not None:
+        if completion is not None and not capturing and not slot_used_in_step:
             self._slot_completions[idx] = completion
-        self._retire_slot(idx)
-        if growing:
-            capacity = 1 << (n - 1).bit_length()
-            self._retired_buffers.append(buf)
-            buf = self._buffer_cls((capacity, *buf.cpu.shape[1:]), self.dtype)
+        if slot_used_in_step:
+            # A ring wrap inside one engine step has no completion event yet.
+            # Allocate a private generation instead of overwriting a buffer
+            # that the same step may still be reading.
+            replacement = self._new_buffer(buf, n)
+            if capturing:
+                self._retired_buffers.append(buf)
+            else:
+                self._same_step_retired.append((buf, None))
+                self._registry.same_step_retired_pools.add(self)
+            buf = replacement
             self._uva_bufs[idx] = buf
+        elif capturing and self._slot_completions[idx] is not None:
+            # Direct pool use inside capture must also avoid query/synchronize.
+            # Preserve the old generation and capture a fresh address.
+            replacement = self._new_buffer(buf, n)
+            self._retired_buffers.append(buf)
+            buf = replacement
+            self._uva_bufs[idx] = buf
+            self._slot_completions[idx] = None
+        else:
+            self._retire_slot(idx)
+            if n > buf.cpu.shape[0]:
+                self._retired_buffers.append(buf)
+                buf = self._new_buffer(buf, n)
+                self._uva_bufs[idx] = buf
+        self._step_used_slots.add(idx)
         self._mark_pending(idx)
         return buf
 
@@ -311,7 +370,10 @@ def record_uva_pool_step_completion(stream: torch.Stream | None = None) -> None:
     registry = _ACTIVE_POOL_REGISTRY.get()
     if registry is None or not registry.pools:
         return
-    registry.latest_completion = _SlotCompletion(stream)
+    completion = _SlotCompletion(stream)
+    registry.latest_completion = completion
+    for pool in list(registry.same_step_retired_pools):
+        pool._reap_same_step_retired(completion)
 
 
 def synchronize_uva_pool_completions() -> None:
@@ -325,6 +387,8 @@ def synchronize_uva_pool_completions() -> None:
         completion.wait()
     for pool in list(registry.pools):
         pool._retire_all()
+        pool._same_step_retired.clear()
+        registry.same_step_retired_pools.discard(pool)
 
 
 def clear_uva_pool_retired_buffers() -> None:
@@ -339,6 +403,8 @@ def clear_uva_pool_retired_buffers() -> None:
         return
     for pool in list(registry.pools):
         pool._retired_buffers.clear()
+        pool._same_step_retired.clear()
+        registry.same_step_retired_pools.discard(pool)
 
 
 class StagedWriteTensor:
