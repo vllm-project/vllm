@@ -263,6 +263,17 @@ indices are interpreted in **checkpoint/Hugging Face coordinates**. Every
 inference rank receives the same checkpoint-global patch, then the model's native
 `load_weights()` maps it to rank-local TP/EP and packed runtime parameters.
 
+Without a load plan, Qwen3, Qwen3-MoE and LFM2-MoE can skip temporary
+checkpoint tensors for missing pipeline layers and non-local expert projections.
+Each receiver still receives and validates every patch in the wire batch.
+An instance-specific `load_weights` override disables filtering, even when
+vLLM tracks the parameters it loads. Tracking the standard loader is supported.
+The optimization applies to unquantized 2D floating-point weights without
+LoRA, EPLB or elastic EP. Expert filtering uses the layer's current expert map
+and keeps fused weights, scales and ambiguous names. It does not reduce
+network traffic or filter individual TP indices. Other models retain the
+original loader path.
+
 Tensor parallelism is supported and does not have to match the trainer's layout.
 Pipeline-parallel behavior is not covered by the current sparse NCCL GPU test.
 

@@ -239,6 +239,17 @@ class SparseNCCLWeightTransferEngine(
         finalize_model_weights(self.model)
         maybe_rewrap_lora(self.model)
 
+    def _can_filter_sparse_weights(self) -> bool:
+        parallel = self.parallel_config
+        return (
+            self.model is self._default_model
+            and self.vllm_config.quant_config is None
+            and self.vllm_config.lora_config is None
+            and not parallel.enable_eplb
+            and not parallel.enable_elastic_ep
+            and (parallel.enable_expert_parallel or parallel.pipeline_parallel_size > 1)
+        )
+
     def receive_weights(self, update_info: SparseNCCLWeightTransferUpdateInfo) -> None:
         """Receive sparse flat-index patches from the trainer and apply them."""
         if self.model_update_group is None:
@@ -313,7 +324,11 @@ class SparseNCCLWeightTransferEngine(
                         )
                     ]
                     if plan is None:
-                        load_checkpoint_weight_patches(self.model, patches)
+                        load_checkpoint_weight_patches(
+                            self.model,
+                            patches,
+                            filter_non_local=self._can_filter_sparse_weights(),
+                        )
                     else:
                         numels = [math.prod(p.shape) for p in patches]
                         validate_sparse_batch(indices, received, counts, numels)

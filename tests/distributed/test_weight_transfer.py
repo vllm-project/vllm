@@ -16,7 +16,7 @@ import runpy
 import threading
 import time
 from contextlib import ExitStack, nullcontext
-from functools import cached_property
+from functools import cached_property, wraps
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock
@@ -1353,7 +1353,9 @@ def _sparse_test_patch(name, indices, values, dtype, full_shape=(4,)):
     )
 
 
-def _replay_sparse_patches(monkeypatch, patches, batch_bytes, use_load_plan=False):
+def _replay_sparse_patches(
+    monkeypatch, patches, batch_bytes, use_load_plan=False, *, target=None
+):
     """Send patches over a fake wire. Returns the receiving toy model, the wire, the
     tensors received, the number received at each load, and the receive call."""
     monkeypatch.setattr(
@@ -1375,12 +1377,6 @@ def _replay_sparse_patches(monkeypatch, patches, batch_bytes, use_load_plan=Fals
     )
     sender.send_weights(patches)
 
-    model = torch.nn.Module()
-    model.a = torch.nn.Parameter(
-        torch.full((4,), -1.0, dtype=torch.bfloat16), requires_grad=False
-    )
-    model.b = torch.nn.Parameter(torch.full((2, 2), -1.0), requires_grad=False)
-
     received: list[torch.Tensor] = []
     loads: list[int] = []
 
@@ -1394,10 +1390,19 @@ def _replay_sparse_patches(monkeypatch, patches, batch_bytes, use_load_plan=Fals
         tensor.copy_(wire[len(received)])
         received.append(tensor)
 
-    model.load_weights = load_weights
+    if target is None:
+        model = torch.nn.Module()
+        model.a = torch.nn.Parameter(
+            torch.full((4,), -1.0, dtype=torch.bfloat16), requires_grad=False
+        )
+        model.b = torch.nn.Parameter(torch.full((2, 2), -1.0), requires_grad=False)
+        model.load_weights = load_weights
+        config = create_mock_vllm_config()
+    else:
+        model, config = target
     receiver = SparseNCCLWeightTransferEngine(
         WeightTransferConfig(backend="sparse_nccl"),
-        create_mock_vllm_config(),
+        config,
         torch.device("cpu"),
         model,
     )
@@ -1419,6 +1424,159 @@ def _replay_sparse_patches(monkeypatch, patches, batch_bytes, use_load_plan=Fals
         loads.clear()
     info = SparseNCCLWeightTransferUpdateInfo(**client.last_update_info)
     return model, wire, received, loads, lambda: receiver.receive_weights(info)
+
+
+def _sparse_filter_model(layer, *, opt_in=True):
+    """One local layer, one remote layer and a remote-looking alias for layer 0."""
+    from vllm.model_executor.models.utils import (
+        AutoWeightsLoader,
+        PPMissingLayer,
+        WeightsMapper,
+    )
+
+    class Backbone(torch.nn.Module):
+        hf_to_vllm_mapper = WeightsMapper(
+            orig_to_new_substr={"layers.2.": "layers.0.", "experts.3.": "experts.0."}
+        )
+
+        def load_weights(self, weights):
+            return AutoWeightsLoader(self).load_weights(
+                weights, mapper=self.hf_to_vllm_mapper
+            )
+
+    class Model(torch.nn.Module):
+        sparse_weight_filter_backbone = Backbone
+
+        def load_weights(self, weights):
+            staged.extend(name for name, _ in weights)
+            return AutoWeightsLoader(self).load_weights(weights)
+
+    class OtherModel(Model):
+        pass  # subclasses must opt in independently
+
+    staged = []
+    model = Model() if opt_in else OtherModel()
+    model.model = Backbone()
+    model.model.layers = torch.nn.ModuleList(
+        [layer, PPMissingLayer(), PPMissingLayer()]
+    )
+    return model, staged
+
+
+@pytest.mark.parametrize(
+    "loader", ["native", "subclass", "remap_then_track", "track_then_remap"]
+)
+def test_sparse_nccl_only_stages_local_projections_cpu(
+    monkeypatch, default_vllm_config, loader
+):
+    """A non-local name can still write locally after checkpoint renaming."""
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.expert_map_manager import (
+        ExpertMapManager,
+    )
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+    from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
+        FusedTopKRouter,
+    )
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+    from vllm.model_executor.model_loader.reload.direct import track_loaded_params
+
+    config = make_dummy_moe_config(
+        num_experts=4, num_local_experts=2, hidden_dim=128, intermediate_size=128
+    )
+    config.moe_parallel_config = dataclasses.replace(
+        config.moe_parallel_config, use_ep=True, ep_size=2
+    )
+    manager = ExpertMapManager(
+        max_num_batched_tokens=1,
+        top_k=1,
+        global_num_experts=4,
+        num_redundant_experts=0,
+        num_expert_group=None,
+        moe_parallel_config=config.moe_parallel_config,
+        placement_strategy="linear",
+        enable_eplb=False,
+    )
+    prefix = "model.layers.0.mlp.experts"
+    routed = RoutedExperts(prefix, torch.bfloat16, config, None, manager)
+    layer = torch.nn.Module()
+    layer.mlp = torch.nn.Module()
+    layer.mlp.experts = MoERunner(prefix, config, FusedTopKRouter(1, 4), routed)
+    gate_up = routed.get_parameter("w13_weight").detach()
+    gate_up.fill_(-1)
+
+    model, staged = _sparse_filter_model(layer, opt_in=loader != "subclass")
+    default_vllm_config.parallel_config.enable_expert_parallel = True
+    names = [
+        f"model.layers.{i}.mlp.experts.{e}.gate_proj.weight"
+        for i, e in [(0, 0), (0, 2), (1, 0), (2, 0), (0, 3), (0, 0)]
+    ]
+    expected = [1, -1, -1, 4, 5, 6]
+    expected_staged = names[:1] + names[3:] if loader == "native" else names
+    if loader in ("remap_then_track", "track_then_remap"):
+        # Redirect both a remote expert and a missing layer to the local projection.
+        if loader == "track_then_remap":
+            track_loaded_params(model)
+        original = model.load_weights
+        aliases = {names[1]: names[0], names[2]: names[0]}
+
+        @wraps(original)
+        def remap(weights):
+            return original([(aliases.get(n, n), w) for n, w in weights])
+
+        model.load_weights = remap
+        if loader == "remap_then_track":
+            track_loaded_params(model)
+        expected = [1, 2, 3, 4, 5, 6]
+        expected_staged = [aliases.get(n, n) for n in names]
+
+    patches = [
+        _sparse_test_patch(name, [i], [i + 1], torch.bfloat16, (128, 128))
+        for i, name in enumerate(names)
+    ]
+    _, wire, received, _, receive = _replay_sparse_patches(
+        monkeypatch, patches, 1 << 20, target=(model, default_vllm_config)
+    )
+    receive()
+    assert len(received) == len(wire)
+    assert gate_up[0, 0, :6].tolist() == expected
+    assert (gate_up != -1).sum() == sum(v != -1 for v in expected)
+    assert staged == expected_staged
+
+    # Even a patch skipped here must be validated before the first local write.
+    staged.clear()
+    patches[1].indices.fill_(128 * 128)
+    _, _, _, _, receive = _replay_sparse_patches(
+        monkeypatch, patches, 1 << 20, target=(model, default_vllm_config)
+    )
+    with pytest.raises(ValueError, match="out-of-range"):
+        receive()
+    assert not staged
+
+
+def test_sparse_nccl_pp_only_with_tracked_loader_cpu(monkeypatch, default_vllm_config):
+    """The native tracker must still allow PP filtering when EP is disabled."""
+    from vllm.model_executor.model_loader.reload.direct import track_loaded_params
+
+    local = torch.nn.Linear(2, 2, bias=False)
+    local.weight.detach().fill_(-1)
+    model, staged = _sparse_filter_model(local)
+    track_loaded_params(model)
+    parallel = default_vllm_config.parallel_config
+    parallel.enable_expert_parallel = False
+    parallel.pipeline_parallel_size = 2
+    patches = [
+        _sparse_test_patch(
+            f"model.layers.{i}.weight", [i], [i + 1], torch.float32, (2, 2)
+        )
+        for i in range(3)
+    ]
+    _, _, _, _, receive = _replay_sparse_patches(
+        monkeypatch, patches, 1 << 20, target=(model, default_vllm_config)
+    )
+    receive()
+    assert staged == [patches[0].name, patches[2].name]
+    assert local.weight.flatten().tolist() == [1, -1, 3, -1]
 
 
 @pytest.mark.parametrize("use_load_plan", [False, True])
