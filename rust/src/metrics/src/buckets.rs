@@ -160,6 +160,10 @@ impl MetricConstructor<Histogram> for FamilyHistogram {
 
 /// Build a 1-2-5 series of buckets capped at `max_value`, like Python's
 /// `build_1_2_5_buckets`: `100` gives `[1, 2, 5, 10, 20, 50, 100]`.
+///
+/// When `max_value` is not itself a 1-2-5 value it is appended as the
+/// final bucket so that every value in `[1, max_value]` has a finite
+/// bucket boundary.
 fn build_1_2_5_buckets(max_value: u32) -> Vec<f64> {
     let max_value = u64::from(max_value);
     let mut buckets = Vec::new();
@@ -168,6 +172,9 @@ fn build_1_2_5_buckets(max_value: u32) -> Vec<f64> {
         for mantissa in [1_u64, 2, 5] {
             let value = mantissa * 10_u64.pow(exponent);
             if value > max_value {
+                if buckets.is_empty() || buckets.last() != Some(&(max_value as f64)) {
+                    buckets.push(max_value as f64);
+                }
                 return buckets;
             }
             buckets.push(value as f64);
