@@ -33,7 +33,10 @@ from vllm.entrypoints.generate.base.serving import (
 )
 from vllm.entrypoints.mcp.tool_server import ToolServer
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
-from vllm.entrypoints.openai.parser.harmony_utils import get_encoding
+from vllm.entrypoints.openai.parser.harmony_utils import (
+    HarmonyPromptSizeError,
+    get_encoding,
+)
 from vllm.entrypoints.openai.responses.context import (
     ConversationContext,
     HarmonyContext,
@@ -637,7 +640,6 @@ class OpenAIServingResponses(GenerateBaseServing):
             context.request_metrics_cover_all_generation_turns = False
             tool_output = await context.call_tool()
             num_tool_calls += 1
-            context.append_tool_output(tool_output)
 
             # TODO: uncomment this and enable tool output streaming
             # yield context
@@ -645,11 +647,18 @@ class OpenAIServingResponses(GenerateBaseServing):
             # Create inputs for the next turn.
             # Render the next prompt token ids and update sampling_params.
             if isinstance(context, HarmonyContext):
-                engine_input = self.online_renderer.render_responses_harmony_messages(
-                    context.messages,
-                    cache_salt=cache_salt,
-                    tok_params=tok_params,
-                )
+                try:
+                    engine_input = (
+                        self.online_renderer.render_responses_harmony_messages(
+                            context.messages + tool_output,
+                            cache_salt=cache_salt,
+                            tok_params=tok_params,
+                        )
+                    )
+                except HarmonyPromptSizeError:
+                    context.prompt_size_limit_reached = True
+                    break
+                context.append_tool_output(tool_output)
 
                 sampling_params.max_tokens = get_max_tokens(
                     max_model_len,
@@ -659,6 +668,7 @@ class OpenAIServingResponses(GenerateBaseServing):
                     self.override_max_tokens,
                 )
             elif isinstance(context, ParsableContext):
+                context.append_tool_output(tool_output)
                 (engine_input,) = await self._render_next_turn(
                     context.request,
                     context.response_messages,
@@ -727,6 +737,9 @@ class OpenAIServingResponses(GenerateBaseServing):
         # we guarantee that if the status is not "completed", it is accurate.
         # "completed" is implemented as the "catch-all" for now.
         status: ResponseStatus = "completed"
+        prompt_size_limit_reached = (
+            isinstance(context, HarmonyContext) and context.prompt_size_limit_reached
+        )
 
         input_messages: ResponseInputOutputMessage | None = None
         output_messages: ResponseInputOutputMessage | None = None
@@ -759,7 +772,9 @@ class OpenAIServingResponses(GenerateBaseServing):
                 input_messages = context.messages[: context.num_init_messages]
                 output_messages = context.messages[context.num_init_messages :]
             num_tool_output_tokens = context.num_tool_output_tokens
-            if len(output) > 0:
+            if prompt_size_limit_reached:
+                status = "incomplete"
+            elif len(output) > 0:
                 if context.finish_reason == "length":
                     status = "incomplete"
                 elif context.finish_reason == "abort":
@@ -883,6 +898,8 @@ class OpenAIServingResponses(GenerateBaseServing):
             kv_transfer_params=context.kv_transfer_params,
             ec_transfer_params=context.ec_transfer_params,
         )
+        if prompt_size_limit_reached:
+            response.incomplete_details = None
 
         if request.store:
             async with self.response_store_lock:

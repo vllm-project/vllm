@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import datetime
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import Any
 
 from openai.types.responses.tool import Tool
@@ -21,6 +21,7 @@ from openai_harmony import (
     ToolDescription,
     load_harmony_encoding,
 )
+from pydantic import BaseModel
 
 from vllm import envs
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionToolsParam
@@ -443,7 +444,58 @@ def parse_chat_input_to_harmony_message(
     return msgs
 
 
-def render_for_completion(messages: list[Message]) -> list[int]:
+class HarmonyPromptSizeError(VLLMValidationError):
+    """The conversation exceeded the work limit for Harmony encoding."""
+
+
+class HarmonyPromptBudget:
+    """Bound the input Harmony can materialize and encode for a request."""
+
+    def __init__(self, max_input_tokens: int | None = None) -> None:
+        # Harmony uses o200k, whose longest token is 128 bytes.
+        self.limit = 1024**2
+        if max_input_tokens is not None:
+            self.limit = min(self.limit, max_input_tokens * 128)
+        self.remaining = self.limit
+
+    def consume(self, messages: list[Message]) -> None:
+        # Walk the models and JSON values without constructing a serialized copy.
+        # Charge each node so empty messages, parts, and schema items also count.
+        remaining = self.remaining
+        stack: list[Iterator[object]] = [iter(messages)]
+        while stack:
+            for value in stack[-1]:
+                remaining -= 1
+                if isinstance(value, str):
+                    remaining -= len(value)
+                elif isinstance(value, int):
+                    remaining -= (value.bit_length() + 2) // 3
+                elif isinstance(value, float):
+                    remaining -= len(str(value))
+
+                if remaining < 0:
+                    raise HarmonyPromptSizeError(
+                        f"Harmony prompt exceeds the pre-tokenization size limit "
+                        f"of {self.limit}. Please reduce the input size.",
+                        parameter="input",
+                    )
+                if isinstance(value, (list, tuple, BaseModel)):
+                    stack.append(iter(value))
+                    break
+                if isinstance(value, dict):
+                    stack.append(iter(value.items()))
+                    break
+            else:
+                stack.pop()
+        self.remaining = remaining
+
+
+def render_for_completion(
+    messages: list[Message], *, budget: HarmonyPromptBudget | None = None
+) -> list[int]:
+    if budget is None:
+        budget = HarmonyPromptBudget()
+    budget.consume(messages)
     messages = auto_drop_analysis_messages(messages)
     conversation = Conversation.from_messages(messages)
     encoding = get_encoding()
