@@ -10,10 +10,12 @@ import regex as re
 from openai import BadRequestError
 
 from tests.utils import RemoteOpenAIServer
+from vllm import envs
 from vllm.tokenizers import get_tokenizer
 
 # any model with a chat template should work here
 MODEL_NAME = "Qwen/Qwen3-0.6B"
+MAX_MODEL_LEN = 2048
 
 
 @pytest.fixture(scope="module")
@@ -22,7 +24,7 @@ def default_server_args():
         "--dtype",
         "float32",
         "--max-model-len",
-        "2048",
+        str(MAX_MODEL_LEN),
         "--max-num-seqs",
         "128",
         "--enforce-eager",
@@ -115,6 +117,23 @@ async def test_completion_truncation_side_controls_prompt_truncation(
         },
     )
     assert left_completion.choices[0].prompt_token_ids == prompt_token_ids[-4:]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skip_rust_frontend("Only Python enforces the prompt character limit")
+async def test_default_truncation_rejects_oversized_text(client: openai.AsyncOpenAI):
+    max_chars = max(
+        envs.VLLM_MIN_TRUNCATION_CHAR_LIMIT,
+        MAX_MODEL_LEN * get_tokenizer(MODEL_NAME).max_chars_per_token,
+    )
+    with pytest.raises(BadRequestError, match="characters"):
+        await client.completions.create(
+            model=MODEL_NAME,
+            prompt="x" * (max_chars + 1),
+            max_tokens=1,
+            echo=True,
+            extra_body={"truncate_prompt_tokens": 4},
+        )
 
 
 @pytest.mark.asyncio
