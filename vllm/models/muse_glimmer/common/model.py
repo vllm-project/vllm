@@ -103,6 +103,7 @@ from vllm.model_executor.models.vision import (
     get_fp8_padded_hidden_size,
     is_vit_use_data_parallel,
 )
+from vllm.model_executor.parameter import BasevLLMParameter
 from vllm.models.muse_glimmer.common.kernels import (
     apply_packed_gate,
     fused_sandwich_norm,
@@ -1549,12 +1550,25 @@ _QKVG_MAPPER = WeightsMapper(
         for idx, name in enumerate(_QKVG_PROJS)
     }
 )
+_GATE_MAPPER = WeightsMapper(
+    orig_to_new_stacked={
+        ".self_attn.output_gate_proj.": (".self_attn.qkv_proj.", "gate")
+    }
+)
 
 
 def _can_pack_output_gate(vllm_config: VllmConfig, prefix: str) -> bool:
     if current_platform.is_rocm():
-        from vllm.platforms.rocm import on_gfx950
+        from vllm.platforms.rocm import on_gfx950, on_rdna
 
+        if on_rdna():
+            # Packs only with TP, through MuseGlimmerQKVGateParallelLinear.
+            return (
+                vllm_config.parallel_config.tensor_parallel_size > 1
+                and vllm_config.quant_config is None
+                and vllm_config.lora_config is None
+                and vllm_config.model_config.dtype == torch.bfloat16
+            )
         if not on_gfx950():
             return False
     elif not current_platform.is_cuda():
@@ -1584,6 +1598,66 @@ def _can_pack_output_gate(vllm_config: VllmConfig, prefix: str) -> bool:
         for i in range(config.num_hidden_layers)
         for name in _QKVG_PROJS
     )
+
+
+class MuseGlimmerQKVGateParallelLinear(QKVParallelLinear):
+    """QKV projection with the output gate packed in front, for unquantized TP.
+
+    The gate is sharded like Q, so the parent is built with twice the query heads.
+    Each rank holds `[gate | q | k | v]`, with the parent's K/V offsets and KV-head
+    replication.
+    """
+
+    shard_ids = ("gate", "q", "k", "v")
+
+    def __init__(
+        self,
+        hidden_size: int,
+        head_size: int,
+        total_num_heads: int,
+        total_num_kv_heads: int,
+        prefix: str = "",
+    ) -> None:
+        super().__init__(
+            hidden_size,
+            head_size,
+            2 * total_num_heads,
+            total_num_kv_heads,
+            bias=False,
+            prefix=prefix,
+        )
+
+    def _get_shard_offset_mapping(self, loaded_shard_id: str) -> int | None:
+        if loaded_shard_id == "gate":
+            return 0
+        if loaded_shard_id == "q":
+            return self._get_shard_size_mapping("gate")
+        return super()._get_shard_offset_mapping(loaded_shard_id)
+
+    def _get_shard_size_mapping(self, loaded_shard_id: str) -> int | None:
+        if loaded_shard_id in ("gate", "q"):
+            return self.num_heads // 2 * self.head_size
+        return super()._get_shard_size_mapping(loaded_shard_id)
+
+    def weight_loader_v2(
+        self,
+        param: BasevLLMParameter,
+        loaded_weight: torch.Tensor,
+        loaded_shard_id: str | None = None,
+    ) -> None:
+        assert loaded_shard_id is not None, "QKV and the gate are never fused on disk"
+        if loaded_shard_id != "gate":
+            super().weight_loader_v2(param, loaded_weight, loaded_shard_id)
+            return
+        self.validate_shard_id(loaded_shard_id, param)
+        # num_heads=1: the gate is split over the ranks, not replicated like K/V.
+        param.load_qkv_weight(
+            loaded_weight,
+            num_heads=1,
+            shard_id=loaded_shard_id,
+            shard_offset=self._get_shard_offset_mapping(loaded_shard_id),
+            shard_size=self._get_shard_size_mapping(loaded_shard_id),
+        )
 
 
 class MuseGlimmerAttention(nn.Module):
@@ -1625,7 +1699,16 @@ class MuseGlimmerAttention(nn.Module):
         self.qk_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps, has_weight=False)
         self.scale_query_by = config.qk_scale_factor
 
-        if pack_output_gate:
+        if pack_output_gate and tp_size > 1:
+            self.qkv_proj = MuseGlimmerQKVGateParallelLinear(
+                self.hidden_size,
+                self.head_dim,
+                self.total_num_heads,
+                self.total_num_kv_heads,
+                prefix=f"{prefix}.qkv_proj",
+            )
+            self.output_gate_proj = None
+        elif pack_output_gate:
             self.qkv_proj = MergedColumnParallelLinear(
                 self.hidden_size,
                 [self.q_size, self.kv_size, self.kv_size, self.q_size],
@@ -1707,7 +1790,9 @@ class MuseGlimmerAttention(nn.Module):
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         gate = None
-        if self.output_gate_proj is None:
+        if isinstance(self.qkv_proj, MuseGlimmerQKVGateParallelLinear):
+            gate, qkv = qkv.split([self.q_size, self.q_size + 2 * self.kv_size], dim=-1)
+        elif self.output_gate_proj is None:
             qkv, gate = qkv.split([self.q_size + 2 * self.kv_size, self.q_size], dim=-1)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
@@ -2198,7 +2283,8 @@ class MuseGlimmerForCausalLM(
         mapper = self.hf_to_vllm_mapper
         if self.model.pack_output_gate:
             # Route the text attention shards before generic QKV / MLP rules.
-            mapper = _QKVG_MAPPER | mapper
+            tp_size = get_tensor_model_parallel_world_size()
+            mapper = (_GATE_MAPPER if tp_size > 1 else _QKVG_MAPPER) | mapper
         return loader.load_weights(weights, mapper=mapper)
 
     def get_mm_mapping(self) -> MultiModelKeys:
