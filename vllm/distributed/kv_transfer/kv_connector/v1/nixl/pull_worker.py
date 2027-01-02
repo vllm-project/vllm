@@ -11,6 +11,7 @@ import numpy as np
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
+    _BlockCountMismatch,
     _LocalDescs,
     _RemoteStage,
 )
@@ -167,6 +168,21 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         return lapsed
 
     def _read_blocks_for_req(self, req_id: str, meta: ReqMeta):
+        try:
+            self._start_read(req_id, meta)
+        except _BlockCountMismatch as e:
+            self._log_failure(
+                failure_type="block_validation_failed",
+                req_id=req_id,
+                error=e,
+                meta=meta,
+            )
+            # A request-specific mismatch does not invalidate the remote engine.
+            self._handle_failed_transfer(
+                req_id, None, self._recv_failures, record_failed_transfer=False
+            )
+
+    def _start_read(self, req_id: str, meta: ReqMeta):
         assert meta.remote is not None and self.transfer_topo is not None
         engine_id = meta.remote.engine_id
         if engine_id in self._invalid_remote_engines:
