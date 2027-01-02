@@ -353,18 +353,18 @@ Two per-request timers are armed on the scheduler:
   future's done-callback logs ``push_handshake_failed`` and drops the
   request without re-queuing. It deliberately does *not* call
   ``_handle_failed_transfer`` (there is no ``_recving_metadata`` entry to
-  invalidate on the producer side, same reasoning as the WRITE-submission
-  failure below). P's blocks are reclaimed by the ``_kv_lease_duration``
-  lease and D's stale registration by its watchdog.
-* **P-side WRITE submission failure** — the WRITE handle (if any) is
-  released and ``xfer_stats.record_failed_transfer()`` bumps the
-  failure counter. We deliberately do not call
-  ``_handle_failed_transfer`` here: ``req_id`` on the P side has no
-  entry in ``_recving_metadata`` (P is not the receiver), so the
-  helper would put a P-local request id into ``_failed_recv_reqs``
-  and trip the assertion in the base worker's ``get_finished``. The
-  outbound WRITE is dropped on the floor; D's lease watchdog handles
-  the missing completion.
+  invalidate on the producer side). P's blocks are reclaimed by the
+  ``_kv_lease_duration`` lease and D's stale registration by its watchdog.
+* **P-side WRITE submission failure** — ``_handle_failed_transfer``
+  releases the WRITE handle (if any) and bumps the failure counter. The
+  request is not reported as a failed recv, since P is not the receiver;
+  D's lease watchdog handles the missing completion.
+* **Lost connection to D** — once a WRITE fails with NIXL's remote
+  disconnect error, P holds new pushes to that D. When the running WRITEs
+  have ended, P handshakes again and sends the held pushes. The failed
+  WRITE itself is not retried.
+* **Restarted peer** — a handshake that finds a new engine at a known
+  address releases the state of the old one once nothing uses it.
 
 ## Summary
 

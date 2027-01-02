@@ -768,9 +768,10 @@ class NixlBaseConnectorWorker:
         self._remote_agents: dict[EngineId, dict[tuple[int, int], str]] = defaultdict(
             dict
         )
-        # Failed reads need a local metadata probe; invalid peers wait for drain.
+        # Push: guarded by `_sending_transfers_lock`, taken before `_handshake_lock`.
+        # Failed transfers need a local metadata probe; invalid peers wait for drain.
         self._failed_remote_engines: set[EngineId] = set()
-        # Failed reads that NIXL reported as a lost connection. Their metadata
+        # Failed transfers that NIXL reported as a lost connection. Their metadata
         # can still be loaded, so they are invalidated without the probe.
         self._disconnected_remote_engines: set[EngineId] = set()
         self._invalid_remote_engines: set[EngineId] = set()
@@ -991,7 +992,7 @@ class NixlBaseConnectorWorker:
         self._engine_ttl: float = vllm_config.kv_transfer_config.get_from_extra_config(
             "engine_ttl", 3600.0
         )
-        # Map of pull peer (host, port) -> engine_id currently serving it.
+        # Map of peer (host, port) -> engine_id currently serving it.
         self._engine_by_address: dict[tuple[str, int], EngineId] = {}
 
         self.model_config = vllm_config.model_config
@@ -2821,19 +2822,20 @@ class NixlBaseConnectorWorker:
         """
         if record_failed_transfer:
             self.xfer_stats.record_failed_transfer()
-            if (
-                self._TRANSFER_MODE == "pull"
-                and (meta := self._recving_metadata.get(req_id)) is not None
-                and meta.remote is not None
-            ):
-                self._failed_remote_engines.add(meta.remote.engine_id)
+            if (engine_id := self._transfer_peer(req_id)) is not None:
+                self._failed_remote_engines.add(engine_id)
                 if nixlRemoteDisconnectError is not None and isinstance(
                     error, nixlRemoteDisconnectError
                 ):
-                    self._disconnected_remote_engines.add(meta.remote.engine_id)
+                    self._disconnected_remote_engines.add(engine_id)
         if failed_req_ids is not None:
             failed_req_ids.add(req_id)
         return handle is None or self._try_release_xfer_handle(req_id, handle)
+
+    def _transfer_peer(self, req_id: ReqId) -> EngineId | None:
+        """Remote engine of a request's outstanding transfers."""
+        meta = self._recving_metadata.get(req_id)
+        return meta.remote.engine_id if meta and meta.remote else None
 
     def _send_pending_recv_notifs(self, req_id: str) -> None:
         """Send notifications deferred by split DRAM/VRAM reads."""
@@ -3195,10 +3197,7 @@ class NixlBaseConnectorWorker:
     def _track_remote_engine_replacement(
         self, engine_id: EngineId, host: str, port: int
     ) -> None:
-        """Record the engine currently serving a pull peer address."""
-        # TODO: Also handle push mode, which handshakes in both directions.
-        if self._TRANSFER_MODE != "pull":
-            return
+        """Record the engine currently serving a peer address."""
         previous = self._engine_by_address.get((host, port))
         self._engine_by_address[(host, port)] = engine_id
         if previous is None or previous == engine_id:
@@ -3212,10 +3211,7 @@ class NixlBaseConnectorWorker:
         )
 
     def _cleanup_remote_engines(self) -> None:
-        """Release replaced or locally invalid pull peers after their reads drain."""
-        # TODO: Also handle push mode, which handshakes in both directions.
-        if self._TRANSFER_MODE != "pull":
-            return
+        """Release replaced or locally invalid peers after their transfers drain."""
         # A background handshake may be loading native metadata with the GIL
         # released. Defer both probing and cleanup until it has finished.
         with self._handshake_lock:
@@ -3260,10 +3256,10 @@ class NixlBaseConnectorWorker:
             for meta in self._recving_metadata.values()
             if meta.remote is not None
         }
-        # Replaced peers can still serve queued requests. Invalid peers reject
-        # new reads, but must retain descriptors until outstanding handles end.
-        invalid -= self._engines_with_inflight_transfers()
-        for engine_id in (replaced - busy) | invalid:
+        # Replaced peers can still serve queued requests. Invalid peers get no
+        # new transfers, but must retain descriptors until outstanding handles end.
+        inflight = self._engines_with_inflight_transfers()
+        for engine_id in ((replaced - busy) | invalid) - inflight:
             self._cleanup_remote_engine(engine_id, log_eviction=False)
             logger.info(
                 "Released NIXL state for replaced or locally invalid remote engine %s.",
@@ -3273,9 +3269,10 @@ class NixlBaseConnectorWorker:
     def _mark_remote_engine_invalid(self, engine_id: EngineId, now: float) -> None:
         """Schedule release of an engine whose local NIXL metadata is gone.
 
-        The first invalidation is released as soon as reads drain. Repeats
+        The first invalidation is released as soon as transfers drain. Repeats
         before the peer has stayed healthy for the max backoff double the
-        delay, during which reads fail fast instead of re-handshaking.
+        delay, during which reads fail fast and pushes wait instead of
+        re-handshaking.
         """
         # Forget engines that have stayed healthy long enough.
         for eid, (_, release_at) in list(self._invalid_engine_backoff.items()):
@@ -3292,7 +3289,7 @@ class NixlBaseConnectorWorker:
         self._invalid_remote_engines.add(engine_id)
         logger.warning(
             "Local NIXL metadata for remote engine %s was invalidated; "
-            "re-handshaking after reads drain%s.",
+            "re-handshaking after transfers drain%s.",
             engine_id,
             f" and a {backoff:.0f}s backoff" if backoff else "",
         )

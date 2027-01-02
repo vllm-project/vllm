@@ -26,6 +26,7 @@ import threading
 import time
 from collections import defaultdict
 from concurrent.futures import Future
+from functools import partial
 from types import SimpleNamespace
 from typing import Any, Self
 from unittest.mock import MagicMock, patch
@@ -43,6 +44,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlPushConnector,
+    base_worker,
     push_scheduler,
     push_worker,
 )
@@ -485,6 +487,8 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._failed_remote_engines = set()
         w._disconnected_remote_engines = set()
         w._invalid_remote_engines = set()
+        w._invalid_engine_backoff = {}
+        w._handshake_futures = {}
         w._handshake_lock = threading.RLock()
         w._physical_blocks_per_logical_kv_block = 1
         w.region_group_ids = [0]
@@ -1491,6 +1495,14 @@ class TestPushSchedulerNegative:
         assert sched._push_pending_registrations == {}
         assert sched._push_registration_deadlines == {}
 
+    def test_unregistered_request_expects_no_receive(self):
+        """P never writes for a request D did not register, so a receive would
+        never end and keep the state of a restarted P."""
+        sched = make_nixl_push_scheduler()
+        request = _make_request(request_id="req")
+        assert sched.request_finished(request, ([1],)) == (False, None)
+        assert sched._reqs_need_recv == {}
+
     def test_request_finished_unfinished_status_does_not_stage(self):
         """If a request is still RUNNING, request_finished must not stash
         blocks for the worker (no push needed)."""
@@ -1941,10 +1953,24 @@ class TestPushPrefixCaching:
         w.transfer_topo.tp_ratio.return_value = 1
         assert isinstance(w.transfer_topo, MagicMock)
         w.transfer_topo.block_size_ratio.return_value = 1
-        w.source_ranks = {engine_id: [(0,)]}
-        w._remote_physical_blocks_per_group = {engine_id: [1]}
+        w.source_ranks = {}
+        TestPushPrefixCaching._add_engine(w, engine_id)
+
+        # Stub only the NIXL WRITE; kernel expansion, prefix-cache trim, desc
+        # computation and count assertions all run for real.
+        w.nixl_wrapper = MagicMock()
+        w.nixl_wrapper.make_prepped_xfer.return_value = 7
+        w._remote_agents[engine_id] = {(0, 0): f"agent-{engine_id}"}
+        monkeypatch.setattr(w, "_logical_to_kernel_block_ids", lambda x, ratio: x)
+        return w, engine_id
+
+    @staticmethod
+    def _add_engine(w, engine_id: str) -> None:
+        """Record what a handshake with a D engine learns."""
+        w.source_ranks[engine_id] = [(0,)]
+        w._remote_physical_blocks_per_group[engine_id] = [1]
+        w.remote_group_ids[engine_id] = [0]
         stage = remote_stage(w, engine_id)
-        w.remote_group_ids = {engine_id: [0]}
         stage.pairs = region_pairs_by_index(1)
         stage.xfer_side_handles = {0: 5000}
         # One whole-block desc per block on both sides, so desc ids are the
@@ -1958,14 +1984,6 @@ class TestPushPrefixCaching:
             }
         }
         stage.local_descs = MagicMock(handle=2000)
-
-        # Stub only the NIXL WRITE; kernel expansion, prefix-cache trim, desc
-        # computation and count assertions all run for real.
-        w.nixl_wrapper = MagicMock()
-        w.nixl_wrapper.make_prepped_xfer.return_value = 7
-        monkeypatch.setattr(w, "_ensure_handshake", lambda *a, **k: None)
-        monkeypatch.setattr(w, "_logical_to_kernel_block_ids", lambda x, ratio: x)
-        return w, engine_id
 
     @staticmethod
     def _written_block_ids(w) -> tuple[list[int], list[int]]:
@@ -2028,6 +2046,166 @@ class TestPushPrefixCaching:
         local, remote = self._written_block_ids(w)
         assert local == [10, 11]
         assert remote == [500, 501]
+
+
+class _LostConnection(RuntimeError):
+    """Stands in for `nixlRemoteDisconnectError`."""
+
+
+class TestPushPeerRecovery:
+    """Push replaces a peer it lost or that restarted, as pull does
+    (`TestPeerReplacement`), without writing from released blocks.
+
+    The engine and writer threads take turns; only NIXL and the handshake's
+    network exchange are faked.
+    """
+
+    @pytest.fixture(autouse=True)
+    def setup(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(base_worker, "nixlRemoteDisconnectError", _LostConnection)
+        w, _ = TestPushPrefixCaching._worker_driving_xfer(monkeypatch)
+        monkeypatch.setattr(
+            w,
+            "_do_start_push_kv",
+            partial(NixlPushConnectorWorker._do_start_push_kv, w),
+        )
+        w._remote_agents.clear()
+        w._handshake_initiation_executor = MagicMock()
+        w._handshake_initiation_executor.submit = lambda *args: Future()
+        w._engine_clock_offset = {}
+        w.kv_caches_base_addr = {}
+        w.dst_num_blocks = {}
+        w.expected_consumer_notifications_by_req = {}
+        w.use_host_buffer = False
+        w.enable_permute_local_kv = False
+        w.enable_heterogeneous_attn_post_process = False
+
+        # NIXL handles are the D request ids; `states` holds how each ends.
+        self.states: dict[str, str | Exception] = defaultdict(lambda: "PROC")
+        self.written: list[str] = []
+
+        def state(handle):
+            if isinstance(state := self.states[handle], Exception):
+                raise state
+            return state
+
+        w.nixl_wrapper.make_prepped_xfer.side_effect = lambda *args, notif_msg: (
+            notif_msg.decode().split(":")[0]
+        )
+        w.nixl_wrapper.transfer.side_effect = self.written.append
+        w.nixl_wrapper.check_xfer_state.side_effect = state
+        self.w = w
+
+    def _connect(self, engine_id: str = "decode-engine") -> None:
+        reg = _registration_data("", decode_engine_id=engine_id)
+        self.w._ensure_handshake(engine_id, reg["decode_host"], reg["decode_port"], 1)
+        TestPushPrefixCaching._add_engine(self.w, engine_id)
+        self.w._handshake_futures[engine_id].set_result(({(0, 0): engine_id}, 0.0))
+
+    def _push_metadata(
+        self, req_id: str, engine_id: str = "decode-engine"
+    ) -> NixlConnectorMetadata:
+        """Metadata of a P request that D has already registered for."""
+        self.w._pending_d_registrations[req_id] = _registration_data(
+            req_id, decode_engine_id=engine_id, local_block_ids=([500],)
+        )
+        meta = NixlConnectorMetadata()
+        meta.reqs_in_batch = {req_id}
+        meta.reqs_to_send[req_id] = time.perf_counter() + 60
+        meta.push_finished_blocks[req_id] = (([1],), req_id)
+        return meta
+
+    def _step(self, meta: NixlConnectorMetadata | None = None):
+        """An engine step, then one pass of the writer thread."""
+        meta = meta or NixlConnectorMetadata()
+        self.w.start_load_kv(meta)
+        self.w.wait_for_save(meta)
+        results = self.w.get_transfer_results()
+        self._writer_pass()
+        return results
+
+    def _writer_pass(self) -> None:
+        # The writer parks on the wake event after each pass: stop it there.
+        stop = self.w._push_writer_stop
+        with patch.object(self.w._push_writer_wake, "wait", stop.set):
+            self.w._push_writer_loop()
+        stop.clear()
+
+    def _lose_connection(self, at_post: bool = False) -> None:
+        """Fail a WRITE to the peer while another one is still running."""
+        self._connect()
+        self._step(self._push_metadata("running"))
+        meta = self._push_metadata("lost")
+        if at_post:
+            self.w.nixl_wrapper.transfer.side_effect = _LostConnection
+            self._step(meta)
+            self.w.nixl_wrapper.transfer.side_effect = self.written.append
+        else:
+            self._step(meta)
+            self.states["lost"] = _LostConnection()
+        self.written.clear()
+
+    @pytest.mark.parametrize("at_post", [False, True], ids=["completion", "post"])
+    def test_lost_peer_is_replaced_and_held_push_is_written(self, at_post):
+        """P reconnects only once the running WRITEs have ended."""
+        self._lose_connection(at_post)
+        self._step(self._push_metadata("held"))
+        assert self.written == []
+        self.w.nixl_wrapper.remove_remote_agent.assert_not_called()
+
+        self.states["running"] = "DONE"
+        assert self._step().finished_sending == {"running"}
+        self._step()
+        self.w.nixl_wrapper.remove_remote_agent.assert_called_once_with("decode-engine")
+        assert self.written == []
+
+        self._connect()
+        self._writer_pass()
+        assert self.written == ["held"]
+        self.states["held"] = "DONE"
+        assert self._step().finished_sending == {"held"}
+
+    def test_held_push_is_dropped_once_released(self):
+        self._lose_connection()
+        self._step(self._push_metadata("held"))
+        self.w._reqs_to_send["held"] = time.perf_counter() - 1
+        assert self._step().finished_sending == {"held"}
+
+        self.states["running"] = "DONE"
+        self._step()
+        self._step()
+        assert not self.w._remote_agents
+        assert not self.w._handshake_futures
+        assert self.w._deferred_push_inbox.empty()
+        assert self.written == []
+
+    def test_restarted_decoder_is_released_after_its_writes(self):
+        self._connect()
+        self._step(self._push_metadata("running"))
+        self._connect("restarted-engine")
+        self._step(self._push_metadata("new", engine_id="restarted-engine"))
+        assert self.written == ["running", "new"]
+        assert self.w._remote_agents.keys() == {"decode-engine", "restarted-engine"}
+
+        self.states["running"] = "DONE"
+        self._step()
+        self._step()
+        assert self.w._remote_agents.keys() == {"restarted-engine"}
+
+    def test_restarted_prefiller_is_released_after_its_receives(self):
+        """D needs the old peer's sender count to tell when a receive is
+        complete."""
+        self._connect("prefill-engine")
+        self.w._push_senders["prefill-engine"] = {0: 2}
+        self._step(_recv_metadata("prefill-engine"))
+        self._connect("restarted-engine")
+
+        self.w._pending_completion_notifs.put(b"req:2")
+        assert not self._step().finished_recving
+        self.w._pending_completion_notifs.put(b"req:2")
+        assert self._step().finished_recving == {"req"}
+        self._step()
+        assert self.w._remote_agents.keys() == {"restarted-engine"}
 
 
 def _agent_metadata(
