@@ -381,6 +381,66 @@ def test_gfx1151_bf16_decode_tile_selection(M, K, N, G, expected):
     assert tile == expected
 
 
+@pytest.mark.parametrize(
+    "M,K,N,G,dtype,has_zp,expected",
+    [
+        (129, 5120, 5120, 128, torch.bfloat16, False, True),
+        (256, 5120, 14336, 128, torch.bfloat16, False, True),
+        (512, 17408, 5120, 128, torch.bfloat16, False, True),
+        (64, 5120, 5120, 128, torch.bfloat16, False, False),
+        (128, 5120, 34816, 128, torch.bfloat16, False, False),
+        (129, 5120, 1536, 128, torch.bfloat16, False, True),
+        (129, 5120, 1528, 128, torch.bfloat16, False, False),
+        (2048, 17408, 1024, 128, torch.bfloat16, False, False),
+        (256, 5120, 5120, 128, torch.float16, False, False),
+        (256, 5120, 5120, 128, torch.bfloat16, True, False),
+        (256, 5120, 5120, 64, torch.bfloat16, False, False),
+        (256, 5120, 5120, 32, torch.bfloat16, False, False),
+    ],
+)
+def test_gfx1151_bf16_prefill_zr_selection(M, K, N, G, dtype, has_zp, expected):
+    """Symmetric bf16 g128 prefill (M > 128, wide N) selects prefill_zr."""
+    assert (
+        hybrid_module._use_gfx1151_bf16_prefill_zr(M, N, K, G, dtype, has_zp)
+        == expected
+    )
+
+
+@pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    "M,K,N",
+    [
+        (130, 5120, 1544),  # non-multiple M and N
+        (256, 5120, 5120),
+        (512, 17408, 1536),
+    ],
+)
+def test_gfx1151_bf16_prefill_zr_matches_reference(dtype, M, K, N):
+    """prefill_zr (bf16) and fp16 fallback match fp32 reference on prefill M."""
+    set_random_seed(0)
+    G = 128
+    x, w_int4, b_q, scales, zp_raw, zp_packed = _make_prefill_case(
+        M, K, N, G, dtype, has_zp=False
+    )
+    # Include an exact zero in group 0 and a tiny sub-threshold scale (2e-38)
+    # in group 2 after a non-zero group 1 so the running partial sum exceeds
+    # fp32_max * 2e-38 ≈ 6.8 and would overflow without the abs(sc) < eps guard.
+    if dtype == torch.bfloat16 and M == 256:
+        scales[:, 0] = 0
+        scales[:, 1] = 1.0
+        scales[:, 2] = 2e-38
+    x_pad = torch.zeros((M, K + 64), device=device, dtype=dtype)[:, :K]
+    x_pad.copy_(x)
+    b_pad = torch.zeros((N, K // 8 + 32), device=device, dtype=b_q.dtype)[:, : K // 8]
+    b_pad.copy_(b_q)
+    out = triton_w4a16_skinny_fmt_gemm(
+        a=x_pad, b_q=b_pad, scales=scales, group_size=G, zp=zp_packed
+    )
+    ref = _rdna_hybrid_w4a16_reference(x, w_int4, scales, zp_raw, G, bias=None)
+    torch.testing.assert_close(out, ref, rtol=1e-2, atol=5e-2)
+
+
 # ---------------------------------------------------------------------------
 # pack_int4_exllama_shuffle round-trips correctly
 # ---------------------------------------------------------------------------
