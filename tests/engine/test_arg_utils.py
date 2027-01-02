@@ -16,6 +16,8 @@ from vllm.config import (
     CompilationConfig,
     LoggingConfig,
     ModelConfig,
+    ReasoningConfig,
+    StructuredOutputsConfig,
     config,
 )
 from vllm.config.utils import is_runtime_default
@@ -1266,6 +1268,34 @@ class TestDpDeviceIdSharding:
             get_physical_gpu_ids_for_local_dp_rank(
                 evar, local_dp_rank=2, world_size=2, user_assigned_gpu_ids=[4, 5, 6, 7]
             )
+
+
+@pytest.mark.parametrize("reasoning_parser", [None, "deepseek_r1"])
+def test_reasoning_config_dict_is_coerced(reasoning_parser):
+    """A dict reasoning_config (e.g. from LLM(**kwargs)) must be converted to
+    ReasoningConfig like other nested configs, before reasoning_parser is
+    applied or VllmConfig initializes reasoning token IDs."""
+    args = EngineArgs(
+        reasoning_config={"reasoning_end_str": "</think>"},
+        reasoning_parser=reasoning_parser,
+    )
+    assert isinstance(args.reasoning_config, ReasoningConfig)
+    assert args.reasoning_config.reasoning_end_str == "</think>"
+
+    args._set_default_reasoning_config_args()
+    assert args.reasoning_config.reasoning_parser == (reasoning_parser or "")
+
+
+@pytest.mark.parametrize("reasoning_parser", [None, "deepseek_r1"])
+def test_structured_outputs_config_dict_is_coerced(reasoning_parser):
+    args = EngineArgs(
+        structured_outputs_config={"enable_in_reasoning": True},
+        reasoning_parser=reasoning_parser,
+    )
+    config = args.create_structured_outputs_config()
+    assert isinstance(config, StructuredOutputsConfig)
+    assert config.enable_in_reasoning is True
+    assert config.reasoning_parser == (reasoning_parser or "")
 
 
 @pytest.mark.parametrize(
