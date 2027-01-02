@@ -1534,3 +1534,1011 @@ def test_mimo_preserves_verbatim_parameter_values(
     )
     assert collect_function_name(results) == "run"
     assert json.loads(collect_tool_arguments(results)) == {"text": value}
+
+
+class TestEmbeddedClosingTags:
+    """Regression tests for #74094: embedded XML closing tags inside parameter
+    values must not truncate arguments or leak residue into streaming content,
+    and batch/streaming outputs must match for both Qwen3 and Qwen4 tool
+    parsers.
+    """
+
+    @staticmethod
+    def _tokenize_with_special_ids(
+        text: str,
+        vocab: dict[str, int],
+        *,
+        piece_size: int = 3,
+    ) -> list[tuple[str, list[int]]]:
+        """Simulate HF BPE encode(add_special_tokens=False): every literal
+        `<tool_call>` / `</tool_call>` becomes its special token ID while all
+        other text is split into `piece_size`-char chunks with ordinary IDs.
+        """
+        import regex as re
+
+        parts = re.split(r"(<tool_call>|</tool_call>)", text)
+        chunks: list[tuple[str, list[int]]] = []
+        next_id = 1000
+        for part in parts:
+            if not part:
+                continue
+            if part in vocab:
+                chunks.append((part, [vocab[part]]))
+            else:
+                for i in range(0, len(part), piece_size):
+                    chunks.append((part[i : i + piece_size], [next_id]))
+                    next_id += 1
+        return chunks
+
+    @staticmethod
+    def _stream_chunks(
+        parser,
+        request,
+        chunks: list[tuple[str, list[int]]],
+        *,
+        finish: bool = False,
+    ) -> tuple[str, list[tuple[str, dict]]]:
+        prev_text = ""
+        prev_ids: list[int] = []
+        content_parts: list[str] = []
+        calls: dict[int, dict[str, str]] = {}
+
+        def _consume(delta) -> None:
+            if delta is None:
+                return
+            if delta.content:
+                content_parts.append(delta.content)
+            if delta.tool_calls:
+                for tc in delta.tool_calls:
+                    entry = calls.setdefault(tc.index, {"name": "", "arguments": ""})
+                    if tc.function is not None:
+                        if tc.function.name:
+                            entry["name"] += tc.function.name
+                        if tc.function.arguments:
+                            entry["arguments"] += tc.function.arguments
+
+        for delta_text, delta_ids in chunks:
+            curr_text = prev_text + delta_text
+            curr_ids = prev_ids + delta_ids
+            _consume(
+                parser.extract_tool_calls_streaming(
+                    prev_text,
+                    curr_text,
+                    delta_text,
+                    prev_ids,
+                    curr_ids,
+                    delta_ids,
+                    request,
+                )
+            )
+            prev_text = curr_text
+            prev_ids = curr_ids
+
+        # Tool call arguments must already be complete JSON before finish().
+        ordered = [
+            (calls[idx]["name"], json.loads(calls[idx]["arguments"]))
+            for idx in sorted(calls)
+        ]
+        if finish:
+            _consume(parser.finish_streaming())
+            ordered = [
+                (calls[idx]["name"], json.loads(calls[idx]["arguments"]))
+                for idx in sorted(calls)
+            ]
+        return "".join(content_parts), ordered
+
+    @staticmethod
+    def _run_batch_and_stream_parity(
+        parser_cls,
+        tokenizer,
+        request,
+        text: str,
+        *,
+        expected_content: str | None,
+        expected_calls: list[tuple[str, dict]],
+        tools=None,
+    ) -> None:
+        vocab = tokenizer.get_vocab()
+
+        batch_parser = parser_cls(tokenizer, tools=tools)
+        batch_res = batch_parser.extract_tool_calls(text, request)
+        assert batch_res.tools_called is bool(expected_calls)
+        assert batch_res.content == expected_content
+        batch_calls = [
+            (tc.function.name, json.loads(tc.function.arguments))
+            for tc in batch_res.tool_calls
+        ]
+        assert batch_calls == expected_calls
+
+        expected_stream_content = expected_content or ""
+
+        # 1. Special token IDs for every <tool_call> / </tool_call> (HF BPE)
+        for piece_size in (1, 3, 4, 7, 16):
+            sp = parser_cls(tokenizer, tools=tools)
+            chunks = TestEmbeddedClosingTags._tokenize_with_special_ids(
+                text, vocab, piece_size=piece_size
+            )
+            stream_content, stream_calls = TestEmbeddedClosingTags._stream_chunks(
+                sp, request, chunks
+            )
+            assert stream_content == expected_stream_content
+            assert stream_calls == expected_calls
+
+        # 2. Pure char-by-char and multi-char chunking without token IDs
+        for chunk_size in (1, 4, 5, 16):
+            sp = parser_cls(tokenizer, tools=tools)
+            chunks = [
+                (text[i : i + chunk_size], []) for i in range(0, len(text), chunk_size)
+            ]
+            # Multi-char chunks can land `</tool_call>` and trailing text in
+            # the same delta, where ParserEngine defers post-tool content until
+            # the next delta or finish_streaming().
+            stream_content, stream_calls = TestEmbeddedClosingTags._stream_chunks(
+                sp, request, chunks, finish=chunk_size > 1
+            )
+            assert stream_content == expected_stream_content
+            assert stream_calls == expected_calls
+
+    @pytest.mark.parametrize("parser_name", ["qwen3", "qwen4"])
+    def test_issue_74094_embedded_closing_tags(
+        self, mock_tokenizer, mock_request, parser_name
+    ):
+        """Exact #74094 reproducer: print("</parameter></function></tool_call>")."""
+        from vllm.tool_parsers.qwen3_engine_tool_parser import Qwen3EngineToolParser
+        from vllm.tool_parsers.qwen4_engine_tool_parser import Qwen4EngineToolParser
+
+        parser_cls = (
+            Qwen3EngineToolParser if parser_name == "qwen3" else Qwen4EngineToolParser
+        )
+        text = (
+            "<tool_call>\n"
+            "<function=run_code>\n"
+            "<parameter=code>\n"
+            'print("</parameter></function></tool_call>")\n'
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call>"
+        )
+        self._run_batch_and_stream_parity(
+            parser_cls,
+            mock_tokenizer,
+            mock_request,
+            text,
+            expected_content=None,
+            expected_calls=[
+                ("run_code", {"code": 'print("</parameter></function></tool_call>")'})
+            ],
+        )
+
+    @pytest.mark.parametrize("parser_name", ["qwen3", "qwen4"])
+    @pytest.mark.parametrize(
+        "name,text,expected_calls",
+        [
+            (
+                "embedded_param_end_followed_by_text",
+                (
+                    "<tool_call>\n"
+                    "<function=run_code>\n"
+                    "<parameter=code>\n"
+                    'print("</parameter>")\n'
+                    "</parameter>\n"
+                    "</function>\n"
+                    "</tool_call>"
+                ),
+                [("run_code", {"code": 'print("</parameter>")'})],
+            ),
+            (
+                "embedded_param_end_multiline_and_next_param",
+                (
+                    "<tool_call>\n"
+                    "<function=run_code>\n"
+                    "<parameter=code>\n"
+                    's = """\n'
+                    "</parameter>\n"
+                    '"""\n'
+                    "</parameter>\n"
+                    "<parameter=lang>python</parameter>\n"
+                    "</function>\n"
+                    "</tool_call>"
+                ),
+                [
+                    (
+                        "run_code",
+                        {"code": 's = """\n</parameter>\n"""', "lang": "python"},
+                    )
+                ],
+            ),
+            (
+                "embedded_param_and_func_end_multiline",
+                (
+                    "<tool_call>\n"
+                    "<function=run_code>\n"
+                    "<parameter=code>\n"
+                    's = """\n'
+                    "</parameter>\n"
+                    "</function>\n"
+                    '"""\n'
+                    "</parameter>\n"
+                    "</function>\n"
+                    "</tool_call>"
+                ),
+                [("run_code", {"code": 's = """\n</parameter>\n</function>\n"""'})],
+            ),
+            (
+                "embedded_func_end_only",
+                (
+                    "<tool_call>\n"
+                    "<function=run_code>\n"
+                    "<parameter=code>\n"
+                    'print("</function>")\n'
+                    "</parameter>\n"
+                    "</function>\n"
+                    "</tool_call>"
+                ),
+                [("run_code", {"code": 'print("</function>")'})],
+            ),
+            (
+                "embedded_func_and_tool_end_without_param_end",
+                (
+                    "<tool_call>\n"
+                    "<function=run_code>\n"
+                    "<parameter=code>\n"
+                    'print("</function></tool_call>")\n'
+                    "</parameter>\n"
+                    "</function>\n"
+                    "</tool_call>"
+                ),
+                [("run_code", {"code": 'print("</function></tool_call>")'})],
+            ),
+            (
+                "embedded_all_three_with_internal_newlines",
+                (
+                    "<tool_call>\n"
+                    "<function=run_code>\n"
+                    "<parameter=code>\n"
+                    'print("</parameter>\n</function>\n</tool_call>")\n'
+                    "</parameter>\n"
+                    "</function>\n"
+                    "</tool_call>"
+                ),
+                [
+                    (
+                        "run_code",
+                        {"code": 'print("</parameter>\n</function>\n</tool_call>")'},
+                    )
+                ],
+            ),
+            (
+                "embedded_all_three_inline_param",
+                (
+                    "<tool_call>\n"
+                    "<function=run_code>\n"
+                    '<parameter=code>print("</parameter></function></tool_call>")'
+                    "</parameter>\n"
+                    "</function>\n"
+                    "</tool_call>"
+                ),
+                [
+                    (
+                        "run_code",
+                        {"code": 'print("</parameter></function></tool_call>")'},
+                    )
+                ],
+            ),
+            (
+                "embedded_double_param_end_and_false_opener_prefix",
+                (
+                    "<tool_call>\n"
+                    "<function=run_code>\n"
+                    "<parameter=code>\n"
+                    'a = "</parameter></parameter>"\n'
+                    'b = "</parameter>\n<params>"\n'
+                    "</parameter>\n"
+                    "</function>\n"
+                    "</tool_call>"
+                ),
+                [
+                    (
+                        "run_code",
+                        {
+                            "code": (
+                                'a = "</parameter></parameter>"\n'
+                                'b = "</parameter>\n<params>"'
+                            )
+                        },
+                    )
+                ],
+            ),
+            (
+                "literal_param_end_as_entire_value",
+                (
+                    "<tool_call>\n"
+                    "<function=run_code>\n"
+                    "<parameter=code>\n"
+                    "</parameter>\n"
+                    "</parameter>\n"
+                    "</function>\n"
+                    "</tool_call>"
+                ),
+                [("run_code", {"code": "</parameter>"})],
+            ),
+            (
+                "multiple_embedded_sequences_and_multiple_calls",
+                (
+                    "<tool_call>\n"
+                    "<function=run_code>\n"
+                    "<parameter=code>\n"
+                    'a = "</parameter></function></tool_call>"\n'
+                    'b = "</parameter></function></tool_call>"\n'
+                    "</parameter>\n"
+                    "<parameter=lang>\n"
+                    "python\n"
+                    "</parameter>\n"
+                    "</function>\n"
+                    "</tool_call>\n"
+                    "<tool_call>\n"
+                    "<function=run_code>\n"
+                    "<parameter=code>\n"
+                    'print("</parameter>")\n'
+                    "</parameter>\n"
+                    "</function>\n"
+                    "</tool_call>"
+                ),
+                [
+                    (
+                        "run_code",
+                        {
+                            "code": (
+                                'a = "</parameter></function></tool_call>"\n'
+                                'b = "</parameter></function></tool_call>"'
+                            ),
+                            "lang": "python",
+                        },
+                    ),
+                    ("run_code", {"code": 'print("</parameter>")'}),
+                ],
+            ),
+            (
+                "empty_params_remain_supported",
+                (
+                    "<tool_call>\n"
+                    "<function=run_code>\n"
+                    "<parameter=a></parameter>\n"
+                    "<parameter=b>\n\n</parameter>\n"
+                    "</function>\n"
+                    "</tool_call>"
+                ),
+                [("run_code", {"a": "", "b": ""})],
+            ),
+        ],
+        ids=lambda v: v if isinstance(v, str) and "\n" not in v else "",
+    )
+    def test_embedded_closing_tag_variants(
+        self, mock_tokenizer, mock_request, parser_name, name, text, expected_calls
+    ):
+        from vllm.tool_parsers.qwen3_engine_tool_parser import Qwen3EngineToolParser
+        from vllm.tool_parsers.qwen4_engine_tool_parser import Qwen4EngineToolParser
+
+        parser_cls = (
+            Qwen3EngineToolParser if parser_name == "qwen3" else Qwen4EngineToolParser
+        )
+        self._run_batch_and_stream_parity(
+            parser_cls,
+            mock_tokenizer,
+            mock_request,
+            text,
+            expected_content=None,
+            expected_calls=expected_calls,
+        )
+
+    @pytest.mark.parametrize("parser_name", ["qwen3", "qwen4"])
+    def test_embedded_tags_with_typed_schema_params(
+        self, mock_tokenizer, mock_request, parser_name
+    ):
+        """Non-string JSON schema parameters coerce cleanly alongside embedded
+        XML tags in string parameters."""
+        from vllm.entrypoints.openai.chat_completion.protocol import (
+            ChatCompletionToolsParam,
+        )
+        from vllm.tool_parsers.qwen3_engine_tool_parser import Qwen3EngineToolParser
+        from vllm.tool_parsers.qwen4_engine_tool_parser import Qwen4EngineToolParser
+
+        tools = [
+            ChatCompletionToolsParam(
+                type="function",
+                function={
+                    "name": "run_code",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "timeout": {"type": "integer"},
+                            "code": {"type": "string"},
+                            "debug": {"type": "boolean"},
+                            "meta": {"type": "object"},
+                            "tags": {"type": "array", "items": {"type": "string"}},
+                        },
+                    },
+                },
+            )
+        ]
+        mock_request.tools = tools
+        parser_cls = (
+            Qwen3EngineToolParser if parser_name == "qwen3" else Qwen4EngineToolParser
+        )
+        text = (
+            "<tool_call>\n"
+            "<function=run_code>\n"
+            "<parameter=timeout>30</parameter>\n"
+            "<parameter=code>\n"
+            'print("</parameter></function></tool_call>")\n'
+            "</parameter>\n"
+            "<parameter=debug>true</parameter>\n"
+            '<parameter=meta>{"env": "test"}</parameter>\n'
+            '<parameter=tags>["a", "b"]</parameter>\n'
+            "</function>\n"
+            "</tool_call>"
+        )
+        self._run_batch_and_stream_parity(
+            parser_cls,
+            mock_tokenizer,
+            mock_request,
+            text,
+            expected_content=None,
+            expected_calls=[
+                (
+                    "run_code",
+                    {
+                        "timeout": 30,
+                        "code": 'print("</parameter></function></tool_call>")',
+                        "debug": True,
+                        "meta": {"env": "test"},
+                        "tags": ["a", "b"],
+                    },
+                )
+            ],
+            tools=tools,
+        )
+
+    @pytest.mark.parametrize("parser_name", ["qwen3", "qwen4"])
+    def test_surrounding_text_before_and_after_tool_calls(
+        self, mock_tokenizer, mock_request, parser_name
+    ):
+        """Genuine user-facing text before and after `</tool_call>` is still
+        emitted cleanly in both batch and streaming modes."""
+        from vllm.tool_parsers.qwen3_engine_tool_parser import Qwen3EngineToolParser
+        from vllm.tool_parsers.qwen4_engine_tool_parser import Qwen4EngineToolParser
+
+        parser_cls = (
+            Qwen3EngineToolParser if parser_name == "qwen3" else Qwen4EngineToolParser
+        )
+        text = (
+            "Running the snippet now.\n"
+            "<tool_call>\n"
+            "<function=run_code>\n"
+            "<parameter=code>\n"
+            'print("</parameter></function></tool_call>")\n'
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call>\n"
+            "Execution complete."
+        )
+        self._run_batch_and_stream_parity(
+            parser_cls,
+            mock_tokenizer,
+            mock_request,
+            text,
+            expected_content="Running the snippet now.\n\nExecution complete.",
+            expected_calls=[
+                ("run_code", {"code": 'print("</parameter></function></tool_call>")'})
+            ],
+        )
+
+        # Also verify post-tool text alone (without pre-tool text) across
+        # closing-tag layouts both with and without newlines between tags.
+        for post_only in (
+            (
+                "<tool_call>\n"
+                "<function=get_weather>\n"
+                "<parameter=city>Tokyo</parameter>\n"
+                "</function>\n"
+                "</tool_call>Done!"
+            ),
+            (
+                "<tool_call>\n"
+                "<function=get_weather>\n"
+                "<parameter=city>Tokyo</parameter>\n"
+                "</function></tool_call>Done!"
+            ),
+            (
+                "<tool_call>\n"
+                "<function=get_weather>\n"
+                "<parameter=city>\nTokyo\n</parameter>\n"
+                "</function></tool_call>Done!"
+            ),
+            (
+                "<tool_call>\n"
+                "<function=get_weather>\n"
+                "<parameter=city>Tokyo</parameter>"
+                "</function></tool_call>Done!"
+            ),
+            (
+                "<tool_call>\n"
+                "<function=get_weather>\n"
+                "<parameter=city>\nTokyo\n</parameter>"
+                "</function></tool_call>Done!"
+            ),
+            (
+                "<tool_call>\n"
+                "<function=get_weather>\n"
+                "<parameter=city>Tokyo</parameter>"
+                "</function>\n</tool_call>Done!"
+            ),
+        ):
+            self._run_batch_and_stream_parity(
+                parser_cls,
+                mock_tokenizer,
+                mock_request,
+                post_only,
+                expected_content="Done!",
+                expected_calls=[("get_weather", {"city": "Tokyo"})],
+            )
+
+        # Also verify `</function></tool_call>\nDone!` (newline before post text).
+        post_nl_done = (
+            "<tool_call>\n"
+            "<function=get_weather>\n"
+            "<parameter=city>Tokyo</parameter>\n"
+            "</function></tool_call>\nDone!"
+        )
+        batch_res = parser_cls(mock_tokenizer).extract_tool_calls(
+            post_nl_done, mock_request
+        )
+        assert batch_res.tools_called is True
+        assert batch_res.content == "Done!"
+        assert [
+            (tc.function.name, json.loads(tc.function.arguments))
+            for tc in batch_res.tool_calls
+        ] == [("get_weather", {"city": "Tokyo"})]
+        vocab = mock_tokenizer.get_vocab()
+        for piece_size in (1, 4, 16):
+            sp = parser_cls(mock_tokenizer)
+            chunks = self._tokenize_with_special_ids(
+                post_nl_done, vocab, piece_size=piece_size
+            )
+            sc, scalls = self._stream_chunks(sp, mock_request, chunks)
+            assert sc.strip() == "Done!"
+            assert scalls == [("get_weather", {"city": "Tokyo"})]
+
+    @pytest.mark.parametrize("parser_name", ["qwen3", "qwen4"])
+    @pytest.mark.parametrize(
+        "name,text,expected_content,expected_calls",
+        [
+            (
+                "no_nl_func_tool_at_eof",
+                (
+                    "<tool_call>\n"
+                    "<function=get_weather>\n"
+                    "<parameter=city>Tokyo</parameter>\n"
+                    "</function></tool_call>"
+                ),
+                None,
+                [("get_weather", {"city": "Tokyo"})],
+            ),
+            (
+                "compact_all_closers_at_eof",
+                (
+                    "<tool_call>\n"
+                    "<function=get_weather>\n"
+                    "<parameter=city>Tokyo</parameter>"
+                    "</function></tool_call>"
+                ),
+                None,
+                [("get_weather", {"city": "Tokyo"})],
+            ),
+            (
+                "spaces_between_closers",
+                (
+                    "<tool_call>\n"
+                    "<function=get_weather>\n"
+                    "<parameter=city>Tokyo</parameter> </function> </tool_call>Done!"
+                ),
+                "Done!",
+                [("get_weather", {"city": "Tokyo"})],
+            ),
+            (
+                "no_param_no_nl_func_tool",
+                "<tool_call>\n<function=refresh>\n</function></tool_call>Done!",
+                "Done!",
+                [("refresh", {})],
+            ),
+            (
+                "no_param_compact_closers",
+                "<tool_call>\n<function=refresh></function></tool_call>Done!",
+                "Done!",
+                [("refresh", {})],
+            ),
+            (
+                "compact_closers_with_apostrophe_and_quotes",
+                (
+                    "<tool_call>\n"
+                    "<function=say>\n"
+                    "<parameter=a>It's Tokyo</parameter>\n"
+                    '<parameter=b>5" pipe</parameter>\n'
+                    '<parameter=c>He said "hi"</parameter>'
+                    "</function></tool_call>Done!"
+                ),
+                "Done!",
+                [("say", {"a": "It's Tokyo", "b": '5" pipe', "c": 'He said "hi"'})],
+            ),
+            (
+                "embedded_tags_inside_no_nl_func_tool",
+                (
+                    "<tool_call>\n"
+                    "<function=run_code>\n"
+                    "<parameter=code>\n"
+                    'print("</parameter></function></tool_call>")\n'
+                    "</parameter>\n"
+                    "</function></tool_call>Done!"
+                ),
+                "Done!",
+                [
+                    (
+                        "run_code",
+                        {"code": 'print("</parameter></function></tool_call>")'},
+                    )
+                ],
+            ),
+            (
+                "embedded_tags_inside_compact_closers",
+                (
+                    "<tool_call>\n"
+                    "<function=run_code>\n"
+                    "<parameter=code>\n"
+                    'print("</parameter></function></tool_call>")\n'
+                    "</parameter></function></tool_call>Done!"
+                ),
+                "Done!",
+                [
+                    (
+                        "run_code",
+                        {"code": 'print("</parameter></function></tool_call>")'},
+                    )
+                ],
+            ),
+            (
+                "embedded_tags_in_compact_inline_call",
+                (
+                    "<tool_call><function=run_code>"
+                    '<parameter=code>print("</parameter></function></tool_call>")'
+                    "</parameter></function></tool_call>Done!"
+                ),
+                "Done!",
+                [
+                    (
+                        "run_code",
+                        {"code": 'print("</parameter></function></tool_call>")'},
+                    )
+                ],
+            ),
+            (
+                "embedded_triple_quoted_multiline_tags_with_special_ids",
+                (
+                    "<tool_call>\n"
+                    "<function=run_code>\n"
+                    "<parameter=code>\n"
+                    's = """\n'
+                    "</parameter>\n"
+                    "</function>\n"
+                    "</tool_call>\n"
+                    '"""\n'
+                    "</parameter>\n"
+                    "</function></tool_call>Done!"
+                ),
+                "Done!",
+                [
+                    (
+                        "run_code",
+                        {
+                            "code": (
+                                's = """\n</parameter>\n</function>\n</tool_call>\n"""'
+                            )
+                        },
+                    )
+                ],
+            ),
+        ],
+        ids=lambda v: v if isinstance(v, str) and "\n" not in v else "",
+    )
+    def test_closing_tag_whitespace_layouts(
+        self,
+        mock_tokenizer,
+        mock_request,
+        parser_name,
+        name,
+        text,
+        expected_content,
+        expected_calls,
+    ):
+        """Structural closing tags must work with or without intervening
+        whitespace/newlines while preserving embedded closing tags inside
+        parameter values."""
+        from vllm.tool_parsers.qwen3_engine_tool_parser import Qwen3EngineToolParser
+        from vllm.tool_parsers.qwen4_engine_tool_parser import Qwen4EngineToolParser
+
+        parser_cls = (
+            Qwen3EngineToolParser if parser_name == "qwen3" else Qwen4EngineToolParser
+        )
+        self._run_batch_and_stream_parity(
+            parser_cls,
+            mock_tokenizer,
+            mock_request,
+            text,
+            expected_content=expected_content,
+            expected_calls=expected_calls,
+        )
+
+    @pytest.mark.parametrize("parser_name", ["qwen3", "qwen4"])
+    @pytest.mark.parametrize("tokens_per_chunk", [1, 4, 16])
+    @pytest.mark.parametrize(
+        "text,expected_content,expected_calls",
+        [
+            (
+                (
+                    "<tool_call>\n"
+                    "<function=get_weather>\n"
+                    "<parameter=city>Tokyo</parameter>\n"
+                    "</function>\n"
+                    "</tool_call>Done!"
+                ),
+                "Done!",
+                [("get_weather", {"city": "Tokyo"})],
+            ),
+            (
+                (
+                    "<tool_call>\n"
+                    "<function=get_weather>\n"
+                    "<parameter=city>Tokyo</parameter>\n"
+                    "</function></tool_call>Done!"
+                ),
+                "Done!",
+                [("get_weather", {"city": "Tokyo"})],
+            ),
+            (
+                (
+                    "<tool_call>\n"
+                    "<function=get_weather>\n"
+                    "<parameter=city>\nTokyo\n</parameter>\n"
+                    "</function></tool_call>Done!"
+                ),
+                "Done!",
+                [("get_weather", {"city": "Tokyo"})],
+            ),
+            (
+                (
+                    "<tool_call>\n"
+                    "<function=get_weather>\n"
+                    "<parameter=city>Tokyo</parameter>"
+                    "</function></tool_call>Done!"
+                ),
+                "Done!",
+                [("get_weather", {"city": "Tokyo"})],
+            ),
+            (
+                (
+                    "<tool_call>\n"
+                    "<function=run_code>\n"
+                    "<parameter=code>\n"
+                    'print("</parameter></function></tool_call>")\n'
+                    "</parameter>\n"
+                    "</function></tool_call>Done!"
+                ),
+                "Done!",
+                [
+                    (
+                        "run_code",
+                        {"code": 'print("</parameter></function></tool_call>")'},
+                    )
+                ],
+            ),
+        ],
+    )
+    def test_multi_token_chunk_streaming_closing_layouts(
+        self,
+        mock_request,
+        parser_name,
+        tokens_per_chunk,
+        text,
+        expected_content,
+        expected_calls,
+    ):
+        """Grouped 1-/4-/16-token chunks (including special `<tool_call>` /
+        `</tool_call>` token IDs mixed with ordinary tokens in the same delta)
+        must parse both closing-tag layouts cleanly."""
+        import regex as re
+
+        from vllm.tool_parsers.qwen3_engine_tool_parser import Qwen3EngineToolParser
+        from vllm.tool_parsers.qwen4_engine_tool_parser import Qwen4EngineToolParser
+
+        parser_cls = (
+            Qwen3EngineToolParser if parser_name == "qwen3" else Qwen4EngineToolParser
+        )
+
+        # Build a self-consistent token vocabulary with special tool tokens.
+        vocab: dict[str, int] = {TOOL_CALL_START: 151657, TOOL_CALL_END: 151658}
+        id_to_text: dict[int, str] = {
+            151657: TOOL_CALL_START,
+            151658: TOOL_CALL_END,
+        }
+        parts = re.split(
+            r"(<tool_call>|</tool_call>|\n|</function>|</parameter>"
+            r"|<function=|<parameter=|>|Done|!|Tokyo|city|get_weather"
+            r"|run_code|code|print)",
+            text,
+        )
+        encoded: list[tuple[str, int]] = []
+        next_id = 1000
+        for part in parts:
+            if not part:
+                continue
+            if part in vocab:
+                encoded.append((part, vocab[part]))
+            else:
+                for i in range(0, len(part), 2):
+                    piece = part[i : i + 2]
+                    if piece not in vocab:
+                        vocab[piece] = next_id
+                        id_to_text[next_id] = piece
+                        next_id += 1
+                    encoded.append((piece, vocab[piece]))
+
+        tok = make_mock_tokenizer(
+            vocab, special_tokens=[TOOL_CALL_START, TOOL_CALL_END]
+        )
+        tok.decode.side_effect = lambda ids: "".join(id_to_text[i] for i in ids)
+
+        chunks = [
+            (
+                "".join(t for t, _ in encoded[i : i + tokens_per_chunk]),
+                [tid for _, tid in encoded[i : i + tokens_per_chunk]],
+            )
+            for i in range(0, len(encoded), tokens_per_chunk)
+        ]
+
+        sp = parser_cls(tok)
+        stream_content, stream_calls = self._stream_chunks(
+            sp, mock_request, chunks, finish=True
+        )
+        assert stream_content == expected_content
+        assert stream_calls == expected_calls
+
+    @pytest.mark.parametrize("parser_name", ["qwen3", "qwen4"])
+    def test_subword_inner_tool_end_preserves_multiline_embedded_tags(
+        self, mock_tokenizer, mock_request, parser_name
+    ):
+        """When inner `</tool_call>` arrives as ordinary subword tokens (not
+        the special `</tool_call>` control ID), even multiline embedded
+        `</parameter>\\n</function>\\n</tool_call>` stays inside the value."""
+        from vllm.tool_parsers.qwen3_engine_tool_parser import Qwen3EngineToolParser
+        from vllm.tool_parsers.qwen4_engine_tool_parser import Qwen4EngineToolParser
+
+        parser_cls = (
+            Qwen3EngineToolParser if parser_name == "qwen3" else Qwen4EngineToolParser
+        )
+        vocab = mock_tokenizer.get_vocab()
+        chunks = [
+            ("<tool_call>", [vocab[TOOL_CALL_START]]),
+            ("\n<function=run_code>\n<parameter=code>\n", [10]),
+            ('s = """\n', [11]),
+            ("</param", [12]),
+            ("eter>\n", [13]),
+            ("</function>\n", [14]),
+            ("</tool_call>\n", [15]),  # ordinary subword token ID, not TOOL_END
+            ('"""\n', [16]),
+            ("</parameter>\n", [17]),
+            ("</function>\n", [18]),
+            ("</tool_call>", [vocab[TOOL_CALL_END]]),
+        ]
+        sp = parser_cls(mock_tokenizer)
+        stream_content, stream_calls = self._stream_chunks(sp, mock_request, chunks)
+        assert stream_content == ""
+        assert stream_calls == [
+            (
+                "run_code",
+                {"code": 's = """\n</parameter>\n</function>\n</tool_call>\n"""'},
+            )
+        ]
+
+    @pytest.mark.parametrize("parser_name", ["qwen3", "qwen4"])
+    def test_parser_reuse_does_not_leak_closed_param_cache(
+        self, mock_tokenizer, mock_request, parser_name
+    ):
+        """Reusing one parser instance across calls whose raw args share a
+        prefix up to an earlier `</parameter>` must not reuse a stale cache."""
+        from vllm.tool_parsers.qwen3_engine_tool_parser import Qwen3EngineToolParser
+        from vllm.tool_parsers.qwen4_engine_tool_parser import Qwen4EngineToolParser
+
+        parser_cls = (
+            Qwen3EngineToolParser if parser_name == "qwen3" else Qwen4EngineToolParser
+        )
+        p = parser_cls(mock_tokenizer)
+        first = (
+            "<tool_call>\n<function=run_code>\n"
+            '<parameter=code>\nprint("\n</parameter>\n'
+            "</function>\n</tool_call>"
+        )
+        second = (
+            "<tool_call>\n<function=run_code>\n"
+            '<parameter=code>\nprint("\n</parameter>\n")\n</parameter>\n'
+            "</function>\n</tool_call>"
+        )
+        res1 = p.extract_tool_calls(first, mock_request)
+        res2 = p.extract_tool_calls(second, mock_request)
+        assert json.loads(res1.tool_calls[0].function.arguments) == {"code": 'print("'}
+        assert json.loads(res2.tool_calls[0].function.arguments) == {
+            "code": 'print("\n</parameter>\n")'
+        }
+
+    @pytest.mark.parametrize(
+        "text,expected_content,expected_args",
+        [
+            (
+                (
+                    "<tool_call><function=run>"
+                    '<parameter=text>print("</parameter>")</parameter>'
+                    "</function></tool_call>"
+                ),
+                None,
+                {"text": 'print("</parameter>")'},
+            ),
+            (
+                (
+                    "<tool_call><function=run>"
+                    '<parameter=text>print("</parameter></function></tool_call>")'
+                    "</parameter></function></tool_call>Done!"
+                ),
+                "Done!",
+                {"text": 'print("</parameter></function></tool_call>")'},
+            ),
+            (
+                (
+                    "<tool_call>\n<function=run>\n"
+                    "<parameter=text>Tokyo</parameter>\n"
+                    "</function></tool_call>Done!"
+                ),
+                "Done!",
+                {"text": "Tokyo"},
+            ),
+        ],
+    )
+    def test_mimo_embedded_param_end(
+        self, mock_tokenizer, mock_request, text, expected_content, expected_args
+    ):
+        from vllm.parser.mimo import MiMoParser
+
+        batch_res = MiMoParser(
+            mock_tokenizer, chat_template_kwargs={"enable_thinking": False}
+        ).extract_tool_calls(text, mock_request)
+        assert batch_res.content == expected_content
+        assert json.loads(batch_res.tool_calls[0].function.arguments) == expected_args
+        vocab = mock_tokenizer.get_vocab()
+        for piece_size in (1, 4, 16):
+            sp = MiMoParser(
+                mock_tokenizer, chat_template_kwargs={"enable_thinking": False}
+            )
+            chunks = self._tokenize_with_special_ids(text, vocab, piece_size=piece_size)
+            stream_content, stream_calls = self._stream_chunks(sp, mock_request, chunks)
+            assert stream_content == (expected_content or "")
+            assert stream_calls == [("run", expected_args)]
+
+        for chunk_size in (1, 4, 16):
+            sp = MiMoParser(
+                mock_tokenizer, chat_template_kwargs={"enable_thinking": False}
+            )
+            chunks = [
+                (text[i : i + chunk_size], []) for i in range(0, len(text), chunk_size)
+            ]
+            stream_content, stream_calls = self._stream_chunks(
+                sp, mock_request, chunks, finish=chunk_size > 1
+            )
+            assert stream_content == (expected_content or "")
+            assert stream_calls == [("run", expected_args)]
