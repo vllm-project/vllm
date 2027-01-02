@@ -17,7 +17,7 @@ from .tilelang import (
     mhc_post_tilelang,
     mhc_pre_tilelang,
 )
-from .torch import mhc_post_torch, mhc_pre_delayed_torch, mhc_pre_torch
+from .torch import hc_head_torch, mhc_post_torch, mhc_pre_delayed_torch, mhc_pre_torch
 from .triton import mhc_pre_mix_triton
 
 __all__ = [
@@ -37,5 +37,6 @@ __all__ = [
     "mhc_pre_delayed_torch",
     "mhc_pre_torch",
     "mhc_post_torch",
+    "hc_head_torch",
     "mhc_pre_mix_triton",
 ]

@@ -145,3 +145,21 @@ def mhc_post_torch(
     )
     post_term = post_layer_mix.to(torch.float32) * x.unsqueeze(-2).to(torch.float32)
     return (mixed_residual + post_term).to(residual.dtype)
+
+
+def hc_head_torch(
+    hidden_states: torch.Tensor,
+    hc_fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    rms_norm_eps: float,
+    hc_eps: float,
+) -> torch.Tensor:
+    """Reference for the HC head: collapses the hc_mult streams of
+    `hidden_states` (..., hc_mult, hidden_size) to (..., hidden_size)."""
+    x = hidden_states.float()
+    flat = x.flatten(-2)
+    rsqrt = torch.rsqrt(flat.square().mean(-1, keepdim=True) + rms_norm_eps)
+    pre = torch.sigmoid((flat @ hc_fn.t()) * rsqrt * hc_scale + hc_base) + hc_eps
+    out = (pre.unsqueeze(-1) * x).sum(dim=-2)
+    return out.to(hidden_states.dtype)
