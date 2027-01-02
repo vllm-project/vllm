@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
 import gc
+import pickle
 from array import array
 
 import torch
@@ -14,9 +15,12 @@ from vllm.multimodal.inputs import (
     PlaceholderRange,
 )
 from vllm.multimodal.utils import strip_covered_mm_data
+from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.request import Request
+from vllm.v1.token_buffer import TokenBuffer
+from vllm.v1.worker.cpu.states import CPURequestState
 
 
 def _create_new_requests_data(prompt_embeds: torch.Tensor | None) -> NewRequestData:
@@ -225,3 +229,238 @@ def test_from_request_keeps_computed_prompt_embeds_unless_stripped() -> None:
     new_req, request = _embeds_new_request_data(4, strip=False)
     assert new_req.prompt_embeds_offset == 0
     assert new_req.prompt_embeds is request.prompt_embeds
+
+
+def test_from_request_trims_prompt_tail() -> None:
+    prompt = list(range(100, 300))
+    request = Request(
+        request_id="test_tail",
+        prompt_token_ids=prompt,
+        sampling_params=SamplingParams(),
+        pooling_params=None,
+    )
+    request.num_computed_tokens = 180
+    new_req = NewRequestData.from_request(
+        request,
+        (array("i"),),
+        request.prefill_token_ids,
+        prompt_tail_window=64,
+    )
+    assert new_req.prompt_token_ids_offset == 116
+    assert isinstance(new_req.prompt_token_ids, TokenBuffer)
+    assert new_req.prompt_token_ids == prompt[116:]
+    assert new_req.prefill_token_ids is new_req.prompt_token_ids
+    assert new_req.prompt_len == 200
+
+    # Original TokenBuffer must remain resizable (no dangling memoryview).
+    assert isinstance(request.prompt_token_ids, TokenBuffer)
+    request.prompt_token_ids.append(999)
+    request.prompt_token_ids.pop()
+
+    # Pickle protocol 5 should send the trimmed TokenBuffer out-of-band once.
+    buffers: list[pickle.PickleBuffer] = []
+    payload = pickle.dumps(new_req, protocol=5, buffer_callback=buffers.append)
+    assert len(buffers) == 1
+    unpickled = pickle.loads(payload, buffers=buffers)
+    assert isinstance(unpickled.prompt_token_ids, TokenBuffer)
+    assert unpickled.prefill_token_ids is unpickled.prompt_token_ids
+    assert unpickled.prompt_token_ids == prompt[116:]
+    assert unpickled.prompt_token_ids_offset == 116
+    assert unpickled.prompt_len == 200
+
+    # Trimming to an empty tail still preserves TokenBuffer.
+    request.num_computed_tokens = len(prompt) + 64
+    new_empty = NewRequestData.from_request(
+        request,
+        (array("i"),),
+        request.prefill_token_ids,
+        prompt_tail_window=64,
+    )
+    assert new_empty.prompt_token_ids_offset == len(prompt)
+    assert isinstance(new_empty.prompt_token_ids, TokenBuffer)
+    assert len(new_empty.prompt_token_ids) == 0
+    assert new_empty.prompt_len == len(prompt)
+
+
+def test_from_request_keeps_full_prompt_when_ineligible() -> None:
+    prompt = list(range(100, 300))
+    # Default prompt_tail_window=0 keeps full prompt.
+    req_default = Request(
+        request_id="test_default",
+        prompt_token_ids=prompt,
+        sampling_params=SamplingParams(),
+        pooling_params=None,
+    )
+    req_default.num_computed_tokens = 180
+    new_default = NewRequestData.from_request(
+        req_default, (array("i"),), req_default.prefill_token_ids
+    )
+    assert new_default.prompt_token_ids_offset == 0
+    assert new_default.prompt_token_ids is req_default.prompt_token_ids
+
+    # Presence penalty needs full prompt history.
+    req_pen = Request(
+        request_id="test_pen",
+        prompt_token_ids=prompt,
+        sampling_params=SamplingParams(presence_penalty=0.5),
+        pooling_params=None,
+    )
+    req_pen.num_computed_tokens = 180
+    new_pen = NewRequestData.from_request(
+        req_pen,
+        (array("i"),),
+        req_pen.prefill_token_ids,
+        prompt_tail_window=64,
+    )
+    assert new_pen.prompt_token_ids_offset == 0
+    assert new_pen.prompt_token_ids is req_pen.prompt_token_ids
+
+    # M-RoPE position initialization needs the full prompt.
+    req_mrope = Request(
+        request_id="test_mrope",
+        prompt_token_ids=prompt,
+        sampling_params=SamplingParams(),
+        pooling_params=None,
+    )
+    req_mrope.num_computed_tokens = 180
+    new_mrope = NewRequestData.from_request(
+        req_mrope,
+        (array("i"),),
+        req_mrope.prefill_token_ids,
+        uses_mrope=True,
+        prompt_tail_window=64,
+    )
+    assert new_mrope.prompt_token_ids_offset == 0
+    assert new_mrope.prompt_token_ids is req_mrope.prompt_token_ids
+
+    # Distinct prefill_token_ids of equal length must not be discarded.
+    custom_prefill = [t + 1000 for t in prompt]
+    new_custom = NewRequestData.from_request(
+        req_mrope,
+        (array("i"),),
+        custom_prefill,
+        prompt_tail_window=64,
+    )
+    assert new_custom.prompt_token_ids_offset == 0
+    assert new_custom.prompt_token_ids is req_mrope.prompt_token_ids
+    assert new_custom.prefill_token_ids is custom_prefill
+
+    # Watermarking needs full prompt token history.
+    req_wm = Request(
+        request_id="test_wm",
+        prompt_token_ids=prompt,
+        sampling_params=SamplingParams(watermarking=True),
+        pooling_params=None,
+    )
+    req_wm.num_computed_tokens = 180
+    new_wm = NewRequestData.from_request(
+        req_wm,
+        (array("i"),),
+        req_wm.prefill_token_ids,
+        prompt_tail_window=64,
+    )
+    assert new_wm.prompt_token_ids_offset == 0
+    assert new_wm.prompt_token_ids is req_wm.prompt_token_ids
+
+    # Targeted prompt_logprob_token_ids needs full prompt tokens.
+    req_plp_ids = Request(
+        request_id="test_plp_ids",
+        prompt_token_ids=prompt,
+        sampling_params=SamplingParams(prompt_logprob_token_ids=[[1]]),
+        pooling_params=None,
+    )
+    req_plp_ids.num_computed_tokens = 180
+    new_plp_ids = NewRequestData.from_request(
+        req_plp_ids,
+        (array("i"),),
+        req_plp_ids.prefill_token_ids,
+        prompt_tail_window=64,
+    )
+    assert new_plp_ids.prompt_token_ids_offset == 0
+    assert new_plp_ids.prompt_token_ids is req_plp_ids.prompt_token_ids
+
+    # Pooling requests must keep full prompt tokens even if sampling_params is set.
+    req_pool = Request(
+        request_id="test_pool",
+        prompt_token_ids=prompt,
+        sampling_params=SamplingParams(),
+        pooling_params=PoolingParams(),
+    )
+    req_pool.num_computed_tokens = 180
+    new_pool = NewRequestData.from_request(
+        req_pool,
+        (array("i"),),
+        req_pool.prefill_token_ids,
+        prompt_tail_window=64,
+    )
+    assert new_pool.prompt_token_ids_offset == 0
+    assert new_pool.prompt_token_ids is req_pool.prompt_token_ids
+
+    # P/D requests carrying kv_transfer_params in extra_args remain eligible.
+    req_pd = Request(
+        request_id="test_pd",
+        prompt_token_ids=prompt,
+        sampling_params=SamplingParams(
+            extra_args={"kv_transfer_params": {"do_remote_decode": True}}
+        ),
+        pooling_params=None,
+    )
+    req_pd.num_computed_tokens = 180
+    new_pd = NewRequestData.from_request(
+        req_pd,
+        (array("i"),),
+        req_pd.prefill_token_ids,
+        prompt_tail_window=64,
+    )
+    assert new_pd.prompt_token_ids_offset == 116
+    assert new_pd.prompt_token_ids == prompt[116:]
+    assert new_pd.prompt_len == 200
+
+
+def test_cpu_request_state_add_request_with_token_ids_offset() -> None:
+    states = CPURequestState(
+        max_num_reqs=1,
+        max_model_len=256,
+        max_num_batched_tokens=256,
+        vocab_size=1024,
+        device=torch.device("cpu"),
+    )
+    # Fill and release the single slot to verify offset writes on slot reuse.
+    states.add_request(
+        req_id="req_old",
+        prompt_len=200,
+        all_token_ids=list(range(1, 201)),
+        num_computed_tokens=0,
+        max_tokens=16,
+    )
+    states.remove_request("req_old")
+
+    prompt = list(range(100, 300))
+    request = Request(
+        request_id="req_trimmed",
+        prompt_token_ids=prompt,
+        sampling_params=SamplingParams(max_tokens=16),
+        pooling_params=None,
+    )
+    request.num_computed_tokens = 180
+    new_req = NewRequestData.from_request(
+        request,
+        (array("i"),),
+        request.prefill_token_ids,
+        prompt_tail_window=64,
+    )
+    assert new_req.prompt_token_ids_offset == 116
+
+    states.add_request(
+        req_id=new_req.req_id,
+        prompt_len=new_req.prompt_len,
+        all_token_ids=new_req.prefill_token_ids,
+        num_computed_tokens=new_req.num_computed_tokens,
+        max_tokens=16,
+        token_ids_offset=new_req.prompt_token_ids_offset,
+    )
+    req_idx = states.req_id_to_index[new_req.req_id]
+    assert states.prompt_len_np[req_idx] == 200
+    assert states.prefill_len_np[req_idx] == 200
+    assert int(states.total_len[req_idx]) == 200
+    assert states.all_token_ids[req_idx, 116:200].tolist() == prompt[116:]
