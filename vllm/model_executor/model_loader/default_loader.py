@@ -7,6 +7,7 @@ import glob
 import os
 import time
 from collections.abc import Callable, Generator, Iterable
+from fnmatch import fnmatch
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -87,6 +88,25 @@ class DefaultModelLoader(BaseModelLoader):
         is_unused_weight: Callable[[str], bool] | None = None
         """If defined, safetensors shards holding only weights whose checkpoint
         name (before *prefix*) it accepts are not read."""
+
+        ignore_patterns: tuple[str, ...] = ()
+        """Weight files whose name matches one of these are not read."""
+
+        def is_ignored(self, path: str) -> bool:
+            return any(fnmatch(os.path.basename(path), p) for p in self.ignore_patterns)
+
+    @staticmethod
+    def claimed_patterns(
+        model_or_path: str, sources: Iterable[Source]
+    ) -> tuple[str, ...]:
+        """The files that `sources` name in the root of `model_or_path`, such as
+        a head beside the backbone shards, which the backbone must not read."""
+        return tuple(
+            pattern
+            for source in sources
+            if source.model_or_path == model_or_path and source.subfolder is None
+            for pattern in source.allow_patterns_overrides or ()
+        )
 
     counter_before_loading_weights: float = 0.0
     counter_after_loading_weights: float = 0.0
@@ -313,6 +333,7 @@ class DefaultModelLoader(BaseModelLoader):
                 source.allow_patterns_overrides,
             )
         )
+        hf_weights_files = [f for f in hf_weights_files if not source.is_ignored(f)]
         if (
             self._encoder_only_lm_prefixes is not None
             and use_safetensors
@@ -420,6 +441,10 @@ class DefaultModelLoader(BaseModelLoader):
         model_config: ModelConfig,
         model: nn.Module,
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
+        secondary_weights = cast(
+            Iterable[DefaultModelLoader.Source],
+            getattr(model, "secondary_weights", ()),
+        )
         primary_weights = DefaultModelLoader.Source(
             model_config.model,
             model_config.revision,
@@ -427,13 +452,12 @@ class DefaultModelLoader(BaseModelLoader):
             fall_back_to_pt=getattr(model, "fall_back_to_pt_during_load", True),
             allow_patterns_overrides=getattr(model, "allow_patterns_overrides", None),
             is_unused_weight=getattr(model, "is_unused_checkpoint_weight", None),
+            ignore_patterns=self.claimed_patterns(
+                model_config.model, secondary_weights
+            ),
         )
         yield from self._get_weights_iterator(primary_weights)
 
-        secondary_weights = cast(
-            Iterable[DefaultModelLoader.Source],
-            getattr(model, "secondary_weights", ()),
-        )
         for source in secondary_weights:
             yield from self._get_weights_iterator(source)
 

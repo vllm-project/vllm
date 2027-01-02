@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import dataclasses
 import json
 import os
 import posixpath
 import tempfile
 from collections.abc import Callable, Generator
+from fnmatch import fnmatch
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -17,6 +19,7 @@ from vllm.config.load import LoadConfig
 from vllm.distributed import get_world_group, in_single_pp_stage
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
+from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.weight_utils import (
     download_safetensors_index_file_from_hf,
     download_weights_from_hf,
@@ -179,14 +182,18 @@ class RunaiModelStreamerLoader(BaseModelLoader):
                 os.environ["RUNAI_STREAMER_S3_ENDPOINT"] = aws_endpoint_url
 
     def _prepare_weights(
-        self, model_name_or_path: str, revision: str | None
+        self,
+        model_name_or_path: str,
+        revision: str | None,
+        subfolder: str | None = None,
+        allow_patterns: list[str] | None = None,
     ) -> list[str]:
         """Prepare weights for the model.
 
         If the model is not local, it will be downloaded."""
         is_object_storage_path = is_runai_obj_uri(model_name_or_path)
         is_local = os.path.isdir(model_name_or_path)
-        safetensors_pattern = "*.safetensors"
+        patterns = allow_patterns or ["*.safetensors"]
         index_file = SAFE_WEIGHTS_INDEX_NAME
 
         if not is_local and not is_object_storage_path:
@@ -200,14 +207,21 @@ class RunaiModelStreamerLoader(BaseModelLoader):
             else download_weights_from_hf(
                 model_name_or_path,
                 self.load_config.download_dir,
-                [safetensors_pattern],
+                patterns,
                 revision,
+                subfolder=subfolder,
                 ignore_patterns=self.load_config.ignore_patterns,
             )
         )
-        hf_weights_files = list_safetensors(path=hf_folder)
+        if subfolder is not None:
+            hf_folder = os.path.join(hf_folder, subfolder)
+        hf_weights_files = [
+            path
+            for path in list_safetensors(path=hf_folder)
+            if any(fnmatch(os.path.basename(path), p) for p in patterns)
+        ]
 
-        if not is_local and not is_object_storage_path:
+        if not is_local and not is_object_storage_path and allow_patterns is None:
             download_safetensors_index_file_from_hf(
                 model_name_or_path,
                 index_file,
@@ -223,13 +237,21 @@ class RunaiModelStreamerLoader(BaseModelLoader):
         return hf_weights_files
 
     def _get_weights_iterator(
-        self,
-        model_or_path: str,
-        revision: str | None,
-        is_unused_weight: Callable[[str], bool] | None = None,
+        self, source: DefaultModelLoader.Source
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
-        hf_weights_files = self._prepare_weights(model_or_path, revision)
+        model_or_path = source.model_or_path
+        is_unused_weight = source.is_unused_weight
+        hf_weights_files = [
+            path
+            for path in self._prepare_weights(
+                model_or_path,
+                source.revision,
+                source.subfolder,
+                source.allow_patterns_overrides,
+            )
+            if not source.is_ignored(path)
+        ]
         selected_files = hf_weights_files
         # Other pipeline stages do not load a model built as a single stage, so
         # collectives that include their ranks would hang.
@@ -273,11 +295,25 @@ class RunaiModelStreamerLoader(BaseModelLoader):
         model_weights = model_config.model
         if model_weights_override := model_config.model_weights:
             model_weights = model_weights_override
-        yield from self._get_weights_iterator(
+        # Object storage streams the served model from `model_weights`, not `model`.
+        secondary_weights = [
+            dataclasses.replace(source, model_or_path=model_weights)
+            if source.model_or_path == model_config.model
+            else source
+            for source in getattr(model, "secondary_weights", ())
+        ]
+        primary_weights = DefaultModelLoader.Source(
             model_weights,
             model_config.revision,
-            getattr(model, "is_unused_checkpoint_weight", None),
+            is_unused_weight=getattr(model, "is_unused_checkpoint_weight", None),
+            ignore_patterns=DefaultModelLoader.claimed_patterns(
+                model_weights, secondary_weights
+            ),
         )
+        yield from self._get_weights_iterator(primary_weights)
+        for source in secondary_weights:
+            for name, tensor in self._get_weights_iterator(source):
+                yield source.prefix + name, tensor
 
     def load_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
         """Load weights into a model."""

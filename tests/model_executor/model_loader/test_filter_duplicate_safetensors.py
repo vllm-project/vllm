@@ -190,6 +190,32 @@ def test_secondary_source_with_explicit_patterns_skips_backbone_index(tmp_path):
     assert [n for n, _ in loader._get_weights_iterator(primary)] == ["backbone.weight"]
 
 
+def test_unindexed_backbone_leaves_secondary_files_to_their_source(tmp_path):
+    """Without an index, the backbone must not read a head file that a secondary
+    source names, which would load it without the source's prefix."""
+    save_file({"backbone.weight": torch.zeros(1)}, tmp_path / "model.safetensors")
+    save_file({"head.weight": torch.zeros(1)}, tmp_path / "joint_head.safetensors")
+    model = torch.nn.Module()
+    model.secondary_weights = [
+        DefaultModelLoader.Source(
+            model_or_path=str(tmp_path),
+            revision=None,
+            prefix="pooler.head.",
+            allow_patterns_overrides=["joint_head.safetensors"],
+        )
+    ]
+    model_config = SimpleNamespace(model=str(tmp_path), revision=None)
+
+    names = [
+        n
+        for n, _ in DefaultModelLoader(LoadConfig()).get_all_weights(
+            model_config, model
+        )
+    ]
+
+    assert sorted(names) == ["backbone.weight", "pooler.head.head.weight"]
+
+
 @pytest.mark.parametrize(
     ("shard_names", "is_local"),
     [

@@ -17,6 +17,7 @@ from vllm import SamplingParams
 from vllm.config.load import LoadConfig
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader import runai_streamer_loader as rsl
+from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.utils.mem_constants import GiB_bytes
 
 load_format = "runai_streamer"
@@ -273,8 +274,8 @@ def test_runai_invalid_extra_config_leaves_environ_untouched():
 )
 def test_runai_get_all_weights_resolves_source(model_config, expected_source):
     fake_self = types.SimpleNamespace(
-        _get_weights_iterator=lambda path, revision, is_unused_weight=None: iter(
-            [(f"{path}@{revision}", None)]
+        _get_weights_iterator=lambda source: iter(
+            [(f"{source.model_or_path}@{source.revision}", None)]
         )
     )
 
@@ -285,6 +286,28 @@ def test_runai_get_all_weights_resolves_source(model_config, expected_source):
     )
 
     assert weights == [(f"{expected_source}@myrev", None)]
+
+
+def test_runai_loads_secondary_weights_next_to_backbone(tmp_path):
+    """A head file beside the backbone shards (Clef, D3) loads under its
+    secondary source's prefix and not as a backbone weight."""
+    save_file({"backbone.weight": torch.zeros(1)}, tmp_path / "model.safetensors")
+    save_file({"head.weight": torch.ones(1)}, tmp_path / "joint_head.safetensors")
+    model = torch.nn.Module()
+    model.secondary_weights = [
+        DefaultModelLoader.Source(
+            model_or_path=str(tmp_path),
+            revision=None,
+            prefix="pooler.head.",
+            allow_patterns_overrides=["joint_head.safetensors"],
+        )
+    ]
+    config = types.SimpleNamespace(model=str(tmp_path), model_weights="", revision=None)
+
+    loaded = dict(_runai_loader({}).get_all_weights(config, model))
+
+    assert set(loaded) == {"backbone.weight", "pooler.head.head.weight"}
+    torch.testing.assert_close(loaded["pooler.head.head.weight"], torch.ones(1))
 
 
 @pytest.mark.parametrize("selection", ["draft", "unadapted", "reject_all"])
