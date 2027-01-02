@@ -872,6 +872,12 @@ class TieringOffloadingManager(OffloadingManager):
             self._pin_for_plans(successful_keys)
         if not failed_keys:
             assert completed_job.deferred_release is None
+            assert not completed_job.quarantine
+        elif completed_job.quarantine:
+            # The writer cannot confirm its I/O has stopped. Hold the chunks
+            # for the process lifetime instead of a deferred release.
+            assert completed_job.deferred_release is None
+            self.primary_tier.quarantine_store(failed_keys)
         elif completed_job.deferred_release is not None:
             chunk_ids = self.primary_tier.defer_write_release(failed_keys)
             self._deferred_releases[completed_job.job_id] = _DeferredRelease(
@@ -947,6 +953,9 @@ class TieringOffloadingManager(OffloadingManager):
                 assert (
                     transfer_job.is_promotion or completed_job.deferred_release is None
                 )
+                assert not completed_job.quarantine or (
+                    not completed_job.success and completed_job.deferred_release is None
+                )
                 self._metrics.on_job_finished(job_metadata, completed_job)
 
                 if transfer_job.is_promotion:
@@ -955,10 +964,14 @@ class TieringOffloadingManager(OffloadingManager):
                     self._complete_promotion(job_metadata, completed_job)
                 else:
                     # primary→secondary transfer completed.
-                    # Decrement ref_cnt on primary chunks.
-                    self.primary_tier.complete_read(
-                        transfer_job.keys, transfer_job.req_context
-                    )
+                    # A quarantined store keeps its read pin so the source
+                    # chunk stays non-evictable. Other jobs drop the pin.
+                    if completed_job.quarantine:
+                        self.primary_tier.quarantine_read(transfer_job.keys)
+                    else:
+                        self.primary_tier.complete_read(
+                            transfer_job.keys, transfer_job.req_context
+                        )
                     if transfer_job.kind is JobKind.STORE:
                         self._update_backpressure(tier, job_metadata, completed_job)
             if self._deferred_releases:
@@ -2429,10 +2442,10 @@ class TieringOffloadingManager(OffloadingManager):
         """Reset transfer bookkeeping and primary-tier cache.
 
         Called during sleep, weight update, or resume. Each secondary tier
-        drains its in-flight transfers via drain_jobs() so no tier I/O is
-        touching primary memory before the primary tier is reset. A stuck
-        tier will block here visibly — preferable to silent corruption
-        from reusing primary slots while a transfer is mid-copy.
+        drains its in-flight transfers via drain_jobs() so reusable primary
+        slots are not reset while a transfer is mid-copy. A stuck tier will
+        block here visibly. Chunks a failed transfer may still touch are
+        quarantined and stay out of the free pool across the reset.
 
         Secondary tiers are intentionally not reset: persistent stores
         (FS, network) keep their data across resets. Active request state is

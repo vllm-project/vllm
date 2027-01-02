@@ -125,6 +125,9 @@ class CPUOffloadingManager(OffloadingManager):
         # Chunks a fatal store may still write to. They are out of the pool and
         # never reused; a cache reset must not recycle their ids.
         self._quarantined_chunk_ids: set[int] = set()
+        # Quarantined slots whose chunks are still in the cache. Stats subtract
+        # only quarantined slots that have already left the cache.
+        self._cached_quarantined_slots: int = 0
         # Chunks of transfers still in flight at a cache reset, grouped by
         # reset_id and mapped from physical chunk_id to OffloadKey so
         # on_reset_flushed() quarantines only fatal keys from that reset.
@@ -1021,6 +1024,11 @@ class CPUOffloadingManager(OffloadingManager):
                 chunk = self._policy.get(key)
                 assert chunk is not None, f"Flushed chunk {key!r} not found"
                 for slot_id in self._chunk_slots.get(chunk.chunk_id, (chunk.chunk_id,)):
+                    # A quarantined slot stays out of the pool for the process
+                    # lifetime. Do not also hold it for this reset, or
+                    # on_reset_flushed() would return it to the pool.
+                    if slot_id in self._quarantined_chunk_ids:
+                        continue
                     held_for_reset[slot_id] = key
             self._reset_held_chunks[reset_id] = held_for_reset
 
@@ -1041,6 +1049,8 @@ class CPUOffloadingManager(OffloadingManager):
         self._retention.reset_cache()
         self._num_evictable_cache_chunks = 0
         self._num_write_pending_chunks = 0
+        # The cache is gone, so quarantined slots are no longer resident.
+        self._cached_quarantined_slots = 0
 
         # Quarantined and reset-held slots stay out of the pool until safe.
         self._chunk_slots.clear()
@@ -1095,6 +1105,21 @@ class CPUOffloadingManager(OffloadingManager):
                 )
             )
 
+    def quarantine_read(self, keys: Collection[OffloadKey]) -> None:
+        """Keep slots of chunks a failed reader may still touch.
+
+        The caller keeps the read pin, so a ready chunk stays non-evictable.
+        Its slots join `_quarantined_chunk_ids` and are never reused.
+        """
+        for key in keys:
+            chunk = self._policy.get(key)
+            if chunk is None:
+                continue
+            for slot in self._chunk_slots.get(chunk.chunk_id, (chunk.chunk_id,)):
+                if slot not in self._quarantined_chunk_ids:
+                    self._quarantined_chunk_ids.add(slot)
+                    self._cached_quarantined_slots += 1
+
     @override
     def on_step_end(self, context: StepEndContext) -> StepResult:
         for transfer in context.transfers:
@@ -1142,7 +1167,7 @@ class CPUOffloadingManager(OffloadingManager):
         resident = (
             self._num_allocated_chunks
             - len(self._free_list)
-            - len(self._quarantined_chunk_ids)
+            - (len(self._quarantined_chunk_ids) - self._cached_quarantined_slots)
             - num_reset_held
         )
         # Compute cache usage.

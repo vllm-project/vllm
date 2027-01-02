@@ -181,6 +181,10 @@ class JobResult:
     # I/O can no longer touch those chunks; the manager applies the release on
     # its own polling path.
     deferred_release: threading.Event | None = None
+    # Set when the tier's I/O may still touch primary chunks and the tier
+    # cannot confirm that access has stopped. The manager quarantines those
+    # chunks until process exit. Mutually exclusive with deferred_release.
+    quarantine: bool = False
 
 
 @dataclass(frozen=True)
@@ -617,11 +621,13 @@ class SecondaryTierManager(ABC):
     def drain_jobs(self) -> None:
         """Block until every submitted load/store job has completed or failed.
 
-        After this returns, no tier I/O is touching the primary memoryview,
-        and every submitted job's result is available from `get_finished_jobs()`
-        (yielded by a prior call or queued for the next one). Used by
-        `TieringOffloadingManager.reset_cache` to release primary slots
-        without racing with in-flight transfers.
+        After this returns, every submitted job's result is available from
+        `get_finished_jobs()` (yielded by a prior call or queued for the next
+        one). In-flight I/O that can still finish has stopped. A failed job
+        whose I/O cannot be confirmed stopped is reported with
+        `JobResult.quarantine`, and the manager keeps those primary chunks
+        out of the free pool. The tier keeps its primary mapping while that
+        I/O may still run. Used by `TieringOffloadingManager.reset_cache`.
 
         Implementations must not abort a mid-flight transfer: a partial copy
         would corrupt either the primary memoryview or the secondary backing

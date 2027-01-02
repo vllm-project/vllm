@@ -13,7 +13,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
@@ -384,7 +384,10 @@ def make_tier(request):
 
     yield create_tier
     for tier in reversed(tiers):
-        tier.shutdown()
+        # A failed transfer may still touch primary memory. Shutdown raises
+        # so the parent keeps the mapping.
+        with suppress(TimeoutError):
+            tier.shutdown()
 
 
 def drain(
@@ -578,6 +581,8 @@ class TestMockObjTierBasic:
         results = drain(self.tier)
         assert len(results) == 1
         assert not results[0].success
+        assert results[0].quarantine
+        assert results[0].deferred_release is None
 
     def test_failed_load_marks_verdict_negative(self):
         """Regression for the failed-load livelock on the obj tier: a
@@ -706,7 +711,6 @@ class TestMockObjTierFailures:
             ("register_memory", None, 0),
             ("prep_xfer_dlist", None, 1),
             ("make_prepped_xfer", None, 2),
-            ("transfer", "ERR", 3),
         ],
     )
     def test_submission_failure_releases_acquired_handles(
@@ -726,10 +730,6 @@ class TestMockObjTierFailures:
             setup[failed_step].return_value = sentinel
 
         cleanup = MagicMock()
-        if failed_step == "transfer" and raises:
-            cleanup.release_xfer_handle.side_effect = RuntimeError("release failed")
-            cleanup.release_dlist_handle.side_effect = RuntimeError("release failed")
-            cleanup.deregister_memory.side_effect = RuntimeError("deregister failed")
         with patch.multiple(
             agent,
             **setup,
@@ -752,6 +752,40 @@ class TestMockObjTierFailures:
             call.release_xfer_handle(xfer_handle),
         ]
         assert cleanup.mock_calls == expected_cleanup[:acquired][::-1]
+
+    @pytest.mark.parametrize("submit_method", ["submit_store", "submit_load"])
+    @pytest.mark.parametrize("raises", [False, True], ids=["err", "exception"])
+    def test_submission_failure_with_handle_is_retained(
+        self, make_tier, submit_method, raises
+    ):
+        tier, agent = make_tier(num_blocks=4)
+        release_xfer = MagicMock(return_value=None)
+        release_dlist = MagicMock()
+        deregister = MagicMock()
+        transfer = (
+            MagicMock(side_effect=RuntimeError("backend error"))
+            if raises
+            else MagicMock(return_value="ERR")
+        )
+        with patch.multiple(
+            agent,
+            transfer=transfer,
+            release_xfer_handle=release_xfer,
+            release_dlist_handle=release_dlist,
+            deregister_memory=deregister,
+        ):
+            getattr(tier, submit_method)(make_job(1, [key(1)], [0]))
+            results = list(tier.get_finished_jobs())
+
+        assert len(results) == 1
+        assert not results[0].success
+        assert results[0].quarantine
+        assert results[0].deferred_release is None
+        assert tier._transfers == {}
+        assert len(tier._retained_transfers) == 1
+        assert release_xfer.call_count == 0
+        assert release_dlist.call_count == 0
+        assert deregister.call_count == 0
 
     def test_failure_and_success_both_returned_by_get_finished(self, make_tier):
         # One job fails at submission, another succeeds in flight.
@@ -785,20 +819,17 @@ class TestMockObjTierFailures:
 
         tier.submit_store(make_job(1, [key(1)], [0]))
 
-        # The transfer handle could not be released safely, so the job must
-        # remain tracked and must not be finalized yet.
-        assert list(tier.get_finished_jobs()) == []
-        assert 1 in tier._transfers
-
-        # Cleanup is retried without polling again or changing the failure
-        # verdict. The completion is then returned exactly once.
+        # A poll error means NIXL may still touch primary memory. Report the
+        # failure for quarantine and keep the handle; do not treat a later
+        # release as proof that the IO stopped.
         results = list(tier.get_finished_jobs())
         assert len(results) == 1
         assert results[0].job_id == 1
         assert not results[0].success
-        assert agent.check_xfer_state.call_count == 2
-        assert release_xfer.call_count == 2
+        assert results[0].quarantine
+        assert release_xfer.call_count == 0
         assert not tier._transfers
+        assert len(tier._retained_transfers) == 1
         assert list(tier.get_finished_jobs()) == []
 
     @pytest.mark.parametrize(
@@ -864,7 +895,7 @@ class TestMockObjTierFailures:
         )
         return manager, obj_tier, agent
 
-    def test_submission_exception_releases_primary_pin(self, tiering_manager):
+    def test_submission_exception_keeps_primary_pin(self, tiering_manager):
         manager, obj_tier, agent = tiering_manager
         keys = [key(1)]
         schedule_context = ScheduleEndContext(
@@ -886,13 +917,135 @@ class TestMockObjTierFailures:
 
         manager.on_schedule_end(schedule_context)
 
-        assert block.ref_cnt == 0
-        assert manager._transfer_jobs == {}
+        assert block.ref_cnt == 1
+        assert manager._jobs == {}
         assert obj_tier._transfers == {}
         assert obj_tier._store_jobs == {}
         assert not manager.has_pending_work()
+        # transfer() failed after a handle existed, so the source chunk
+        # keeps its read pin and stays out of the pool.
+        assert block.chunk_id in manager.primary_tier._quarantined_chunk_ids
 
-    def test_xfer_cleanup_retry_finalizes_parent_job_and_primary_pin(
+        manager.reset_cache()
+        assert block.chunk_id in manager.primary_tier._quarantined_chunk_ids
+        replacement = manager.primary_tier.prepare_store(
+            [key(2)], [16], _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert replacement is not None
+        assert block.chunk_id not in manager.primary_tier._free_list
+        assert manager.primary_tier._policy.get(key(2)).chunk_id != block.chunk_id
+
+    def test_failed_store_does_not_make_a_full_pool_evict_a_dead_slot(
+        self, tiering_manager
+    ):
+        """A failed store must not leave its chunk evictable.
+
+        Evicting a read-quarantined chunk frees no slot. Once the pool is
+        full, storing enough new keys to reclaim every evictable chunk then
+        trips the free-list assertion in `_allocate_chunks`.
+        """
+        manager, obj_tier, agent = tiering_manager
+        schedule_context = ScheduleEndContext(
+            new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=()
+        )
+        manager.on_new_request(_CTX)
+
+        def store_one(n: int, position: int) -> None:
+            keys = [key(n)]
+            assert manager.prepare_store(
+                keys, [position], _CTX, trigger=StoreTrigger.ON_COMPUTE
+            )
+            manager.on_schedule_end(schedule_context)
+            manager.complete_store(
+                keys, [position], _CTX, trigger=StoreTrigger.ON_COMPUTE
+            )
+            manager.on_schedule_end(schedule_context)
+
+        for n, position in ((1, 16), (2, 32), (3, 48)):
+            store_one(n, position)
+
+        filled = [key(4)]
+        assert manager.prepare_store(
+            filled, [64], _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
+        manager.on_schedule_end(schedule_context)
+        with patch.object(
+            agent, "transfer", side_effect=RuntimeError("transfer failed")
+        ):
+            manager.complete_store(filled, [64], _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        manager.on_schedule_end(schedule_context)
+
+        failed = manager.primary_tier._policy.get(filled[0])
+        assert failed is not None
+        # The store pin stays, so the chunk is not reclaimable.
+        assert failed.ref_cnt > 0
+        assert failed.chunk_id in manager.primary_tier._quarantined_chunk_ids
+        assert manager.primary_tier.lookup(filled, _CTX)[0] is LookupResult.HIT
+        available = manager.primary_tier.get_num_available_chunks()
+        assert available == 3
+
+        new_keys = [key(n) for n in range(5, 5 + available)]
+        positions = [16 * n for n in range(5, 5 + available)]
+        stored = manager.prepare_store(
+            new_keys, positions, _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert stored is not None and stored.keys_to_store == new_keys
+        for new_key in new_keys:
+            chunk = manager.primary_tier._policy.get(new_key)
+            assert chunk is not None
+            assert chunk.chunk_id != failed.chunk_id
+        assert failed.chunk_id not in manager.primary_tier._free_list
+        assert manager.primary_tier._policy.get(filled[0]) is failed
+
+        manager.reset_cache()
+        assert failed.chunk_id in manager.primary_tier._quarantined_chunk_ids
+        replacement = manager.primary_tier.prepare_store(
+            [key(8)], [128], _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert replacement is not None
+        assert manager.primary_tier._policy.get(key(8)).chunk_id != failed.chunk_id
+        assert failed.chunk_id not in manager.primary_tier._free_list
+
+    def test_failed_promotion_quarantines_primary_chunks(self, tiering_manager):
+        manager, obj_tier, agent = tiering_manager
+        keys = [key(1)]
+        manager.on_new_request(_CTX)
+        job = TieringTransferJob(
+            job_id=manager._next_job_id(),
+            keys=keys,
+            req_context=_CTX,
+            kind=JobKind.PROMOTION,
+            alloc_fn=lambda requested, positions, ctx: manager._promotion_allocation(
+                0, requested, positions, ctx
+            ),
+        )
+        manager._register_job(job, 0)
+        with patch.object(
+            agent, "transfer", side_effect=RuntimeError("transfer failed")
+        ):
+            obj_tier.submit_load(job)
+        chunk_id = manager.primary_tier._policy.get(keys[0]).chunk_id
+
+        manager.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=()
+            )
+        )
+
+        assert manager._jobs == {}
+        assert manager._deferred_releases == {}
+        assert manager.primary_tier.lookup(keys, _CTX)[0] is LookupResult.MISS
+        assert chunk_id in manager.primary_tier._quarantined_chunk_ids
+        assert not manager.has_pending_work()
+
+        manager.reset_cache()
+        replacement = manager.primary_tier.prepare_store(
+            [key(2)], [16], _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert replacement is not None
+        assert manager.primary_tier._policy.get(key(2)).chunk_id != chunk_id
+
+    def test_xfer_cleanup_retry_finalizes_parent_job_and_keeps_primary_pin(
         self, monkeypatch, tiering_manager
     ):
         manager, obj_tier, agent = tiering_manager
@@ -925,19 +1078,14 @@ class TestMockObjTierFailures:
 
         manager.on_schedule_end(schedule_context)
 
-        assert len(manager._transfer_jobs) == 1
+        assert manager._jobs == {}
         assert block.ref_cnt == 1
-        assert len(obj_tier._transfers) == 1
-        assert manager.has_pending_work()
-
-        manager.on_schedule_end(schedule_context)
-
-        assert manager._transfer_jobs == {}
-        assert block.ref_cnt == 0
         assert obj_tier._transfers == {}
+        assert len(obj_tier._retained_transfers) == 1
+        assert block.chunk_id in primary_tier._quarantined_chunk_ids
         assert not manager.has_pending_work()
-        assert agent.check_xfer_state.call_count == 2
-        assert release_xfer.call_count == 2
+        assert agent.check_xfer_state.call_count == 1
+        assert release_xfer.call_count == 0
 
     def test_shutdown_keeps_primary_memory_until_transfers_finish(
         self, monkeypatch, tiering_manager
@@ -981,6 +1129,59 @@ class TestMockObjTierShutdown:
         tier, _ = make_tier(num_blocks=4)
         tier.shutdown()
         tier.shutdown()  # must not raise
+
+    def test_failed_transfer_drain_returns_and_keeps_the_handle(
+        self, monkeypatch, make_tier
+    ):
+        tier, agent = make_tier(num_blocks=4)
+        release_xfer = MagicMock(return_value=None)
+        monkeypatch.setattr(agent, "release_xfer_handle", release_xfer)
+        agent.check_xfer_state = lambda h: "ERR"
+        tier.submit_store(make_job(1, [key(1)], [0]))
+
+        tier.drain_jobs()
+
+        results = list(tier.get_finished_jobs())
+        assert len(results) == 1
+        assert not results[0].success
+        assert results[0].quarantine
+        assert results[0].deferred_release is None
+        assert tier._transfers == {}
+        assert tier._store_jobs == {}
+        assert release_xfer.call_count == 0
+
+    def test_shutdown_keeps_primary_after_a_failed_transfer(
+        self, monkeypatch, make_tier
+    ):
+        tier, agent = make_tier(num_blocks=4)
+        release_xfer = MagicMock(return_value=None)
+        deregister = MagicMock()
+        monkeypatch.setattr(agent, "release_xfer_handle", release_xfer)
+        monkeypatch.setattr(agent, "deregister_memory", deregister)
+        monkeypatch.setattr(
+            agent, "transfer", MagicMock(side_effect=RuntimeError("transfer failed"))
+        )
+        tier.submit_store(make_job(1, [key(1)], [0]))
+        primary_reg = tier._primary_reg
+        dram_handle = tier._dram_prepped_handle
+        assert primary_reg is not None
+
+        with pytest.raises(TimeoutError, match="may still access"):
+            tier.shutdown()
+
+        assert tier._primary_reg is primary_reg
+        assert tier._dram_prepped_handle is dram_handle
+        assert release_xfer.call_count == 0
+        assert deregister.call_count == 0
+        from vllm.v1.kv_offload.tiering.obj import manager as obj_manager
+
+        assert any(
+            item is primary_reg for item in obj_manager._RETAINED_NATIVE_RESOURCES
+        )
+        with pytest.raises(TimeoutError, match="may still access"):
+            tier.shutdown()
+        assert deregister.call_count == 0
+        assert tier._primary_reg is primary_reg
 
 
 class TestObjTierKVEvents:
