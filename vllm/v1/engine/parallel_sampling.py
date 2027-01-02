@@ -85,8 +85,16 @@ class ParentRequest:
             # Cache child sampling_params for later reuse
             self.cached_child_sampling_params = child_sampling_params
         else:
-            # Each child gets a clone with a unique seed
-            child_sampling_params.seed = seed + index
+            # Each child gets a clone with a unique seed.
+            # Skip -1 because SamplingParams.__post_init__ treats
+            # seed == -1 as "no seed" (converts it to None).
+            # When seed + index lands on -1, remap to seed - n
+            # which cannot collide with any other child's
+            # seed + i (for 0 <= i < n) since seed - n < seed.
+            child_seed = seed + index
+            if child_seed == -1:
+                child_seed = seed - self.sampling_params.n
+            child_sampling_params.seed = child_seed
         return child_sampling_params
 
     def get_child_info(self, index: int) -> tuple[str, SamplingParams]:
