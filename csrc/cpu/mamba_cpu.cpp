@@ -187,17 +187,108 @@ void selective_state_update_cpu_impl(
   int64_t stride_out_n = out.stride(0);
   int64_t stride_out_h = out.stride(1);
 
-  // Optional index pointers
-  auto get_int32_ptr =
-      [](const c10::optional<at::Tensor>& opt) -> const int32_t* {
-    return (opt.has_value() && opt.value().defined())
-               ? opt.value().data_ptr<int32_t>()
-               : nullptr;
-  };
-  const int32_t* sbi_ptr = get_int32_ptr(state_batch_indices);
-  const int32_t* dsbi_ptr = get_int32_ptr(dst_state_batch_indices);
-  const int32_t* nat_ptr = get_int32_ptr(num_accepted_tokens);
-  const int32_t* csl_ptr = get_int32_ptr(cu_seqlens);
+  // Optional index tensors and strides
+  at::Tensor csl_t, sbi_t, dsbi_t, nat_t;
+  const int32_t* csl_ptr = nullptr;
+  if (cu_seqlens.has_value() && cu_seqlens->defined()) {
+    csl_t = cu_seqlens->is_contiguous() ? cu_seqlens.value()
+                                        : cu_seqlens->contiguous();
+    TORCH_CHECK(csl_t.dim() == 1 && csl_t.size(0) >= 1,
+                "selective_state_update_cpu: cu_seqlens must be non-empty 1D");
+    csl_ptr = csl_t.data_ptr<int32_t>();
+  }
+
+  const int32_t* sbi_ptr = nullptr;
+  int64_t stride_sbi_n = 0;
+  int64_t stride_sbi_t = 0;
+  bool sbi_is_2d = false;
+  int64_t sbi_cols = 1;
+  if (state_batch_indices.has_value() && state_batch_indices->defined()) {
+    sbi_t = state_batch_indices.value();
+    TORCH_CHECK(
+        sbi_t.dim() == 1 || sbi_t.dim() == 2,
+        "selective_state_update_cpu: state_batch_indices must be 1D or 2D");
+    TORCH_CHECK(sbi_t.size(0) >= N,
+                "selective_state_update_cpu: state_batch_indices size(0) < N");
+    sbi_ptr = sbi_t.data_ptr<int32_t>();
+    stride_sbi_n = sbi_t.stride(0);
+    if (sbi_t.dim() == 2) {
+      sbi_is_2d = true;
+      stride_sbi_t = sbi_t.stride(1);
+      sbi_cols = sbi_t.size(1);
+      TORCH_CHECK(sbi_cols >= 1,
+                  "selective_state_update_cpu: state_batch_indices size(1) "
+                  "must be >= 1");
+    }
+  }
+
+  const int32_t* nat_ptr = nullptr;
+  if (num_accepted_tokens.has_value() && num_accepted_tokens->defined()) {
+    nat_t = num_accepted_tokens->is_contiguous()
+                ? num_accepted_tokens.value()
+                : num_accepted_tokens->contiguous();
+    TORCH_CHECK(
+        nat_t.dim() == 1 && nat_t.size(0) >= N,
+        "selective_state_update_cpu: num_accepted_tokens must be 1D with "
+        "size >= N");
+    nat_ptr = nat_t.data_ptr<int32_t>();
+  }
+
+  const int32_t* dsbi_ptr = nullptr;
+  int64_t stride_dsbi_n = 0;
+  int64_t stride_dsbi_t = 0;
+  bool dsbi_is_2d = false;
+  int64_t dsbi_cols = 1;
+  if (dst_state_batch_indices.has_value() &&
+      dst_state_batch_indices->defined()) {
+    dsbi_t = dst_state_batch_indices.value();
+    TORCH_CHECK(
+        dsbi_t.dim() == 1 || dsbi_t.dim() == 2,
+        "selective_state_update_cpu: dst_state_batch_indices must be 1D or 2D");
+    dsbi_ptr = dsbi_t.data_ptr<int32_t>();
+    stride_dsbi_n = dsbi_t.stride(0);
+    if (dsbi_t.dim() == 2) {
+      dsbi_is_2d = true;
+      stride_dsbi_t = dsbi_t.stride(1);
+      dsbi_cols = dsbi_t.size(1);
+      TORCH_CHECK(
+          dsbi_t.size(0) >= N,
+          "selective_state_update_cpu: dst_state_batch_indices size(0) < N");
+      TORCH_CHECK(dsbi_cols >= 1,
+                  "selective_state_update_cpu: dst_state_batch_indices size(1) "
+                  "must be >= 1");
+    } else if (nat_ptr == nullptr) {
+      TORCH_CHECK(
+          dsbi_t.size(0) >= N,
+          "selective_state_update_cpu: dst_state_batch_indices size(0) < N");
+    }
+  }
+
+  if (sbi_ptr != nullptr && sbi_is_2d && nat_ptr != nullptr) {
+    for (int64_t seq_idx = 0; seq_idx < N; ++seq_idx) {
+      const int64_t init_t =
+          std::max<int64_t>(static_cast<int64_t>(nat_ptr[seq_idx]) - 1, 0);
+      TORCH_CHECK(
+          init_t < sbi_cols,
+          "selective_state_update_cpu: num_accepted_tokens index out of range");
+    }
+  }
+  if (dsbi_ptr != nullptr && nat_ptr != nullptr) {
+    for (int64_t seq_idx = 0; seq_idx < N; ++seq_idx) {
+      const int64_t bos = (csl_ptr != nullptr) ? csl_ptr[seq_idx] : seq_idx;
+      const int64_t seq_len =
+          (csl_ptr != nullptr) ? (csl_ptr[seq_idx + 1] - bos) : 1;
+      if (dsbi_is_2d) {
+        TORCH_CHECK(seq_len >= 0 && seq_len <= dsbi_cols,
+                    "selective_state_update_cpu: sequence length exceeds "
+                    "dst_state_batch_indices size(1)");
+      } else {
+        TORCH_CHECK(bos >= 0 && seq_len >= 0 && bos + seq_len <= dsbi_t.size(0),
+                    "selective_state_update_cpu: token index exceeds 1D "
+                    "dst_state_batch_indices size");
+      }
+    }
+  }
 
   TORCH_CHECK(dstate <= mamba_cpu::kSSUMaxDstate,
               "selective_state_update_cpu: dstate > ", mamba_cpu::kSSUMaxDstate,
@@ -231,8 +322,10 @@ void selective_state_update_cpu_impl(
             z_in.defined() ? z_in.data_ptr<input_t>() : nullptr,
             dt_bias_f32.defined() ? dt_bias_f32.data_ptr<float>() : nullptr,
             out.data_ptr<out_t>(), stride_out_n, stride_out_h, sbi_ptr,
-            dsbi_ptr, static_cast<int32_t>(null_block_id), nat_ptr, csl_ptr, N,
-            nheads, ngroups, dim, dstate, dt_softplus, rows_per_task);
+            stride_sbi_n, stride_sbi_t, sbi_is_2d, dsbi_ptr, stride_dsbi_n,
+            stride_dsbi_t, dsbi_is_2d, static_cast<int32_t>(null_block_id),
+            nat_ptr, csl_ptr, N, nheads, ngroups, dim, dstate, dt_softplus,
+            rows_per_task);
       });
     });
   });

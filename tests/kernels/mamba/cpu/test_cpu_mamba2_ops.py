@@ -530,3 +530,108 @@ def test_ssu_spec_decode_writes_each_token_state():
 
     _assert_close_rel(out, expected_out, 1e-2)
     _assert_close_rel(state, expected_state, 2e-3)
+
+
+@torch.inference_mode()
+def test_ssu_spec_decode_ragged_and_2d_indices():
+    """Ragged spec-decode sequences honor 2D state_batch_indices (indexed by
+    num_accepted_tokens - 1) and both 2D and packed 1D dst_state_batch_indices."""
+    set_random_seed(0)
+    seq_lens = [3, 1]
+    total_tokens = sum(seq_lens)
+    x, B, C, dt = _ssd_inputs(total_tokens)
+    A, D, dt_bias = _ssu_params()
+    state = torch.randn(12, NHEADS, HEADDIM, DSTATE)
+    num_accepted = torch.tensor([2, 1], dtype=torch.int32)
+    src = torch.tensor([[0, 1, 0], [2, 0, 0]], dtype=torch.int32)
+    dst_2d = torch.tensor([[5, 6, 7], [8, 0, 0]], dtype=torch.int32)
+    cu_seqlens = torch.tensor([0, 3, 4], dtype=torch.int32)
+
+    expected_state = state.clone()
+    expected_out = torch.empty(total_tokens, NHEADS, HEADDIM)
+    init_slots = [1, 2]
+    for b, slen in enumerate(seq_lens):
+        s = state[init_slots[b]]
+        bos = int(cu_seqlens[b])
+        for t in range(slen):
+            s, expected_out[bos + t] = _ssu_reference(
+                s, x[bos + t], dt[bos + t], A, B[bos + t], C[bos + t], D, dt_bias
+            )
+            expected_state[dst_2d[b, t]] = s
+        expected_state[init_slots[b]] = s
+
+    out_2d = torch.empty(total_tokens, NHEADS, HEADDIM, dtype=torch.bfloat16)
+    state_2d = state.clone()
+    _ssu_call(
+        state_2d,
+        x,
+        dt,
+        A,
+        B,
+        C,
+        D,
+        dt_bias,
+        out_2d,
+        state_batch_indices=src,
+        dst_state_batch_indices=dst_2d,
+        num_accepted_tokens=num_accepted,
+        cu_seqlens=cu_seqlens,
+    )
+    _assert_close_rel(out_2d, expected_out, 1e-2)
+    _assert_close_rel(state_2d, expected_state, 2e-3)
+
+    dst_1d = torch.tensor([5, 6, 7, 8], dtype=torch.int32)
+    out_1d = torch.empty(total_tokens, NHEADS, HEADDIM, dtype=torch.bfloat16)
+    state_1d = state.clone()
+    _ssu_call(
+        state_1d,
+        x,
+        dt,
+        A,
+        B,
+        C,
+        D,
+        dt_bias,
+        out_1d,
+        state_batch_indices=src,
+        dst_state_batch_indices=dst_1d,
+        num_accepted_tokens=num_accepted,
+        cu_seqlens=cu_seqlens,
+    )
+    _assert_close_rel(out_1d, expected_out, 1e-2)
+    _assert_close_rel(state_1d, expected_state, 2e-3)
+
+
+@torch.inference_mode()
+def test_ssu_strided_state_copy_preserves_layout():
+    """Copying updated rows across slots respects non-contiguous state dim-2
+    strides without overflowing or corrupting adjacent heads."""
+    set_random_seed(0)
+    x, B, C, dt = _ssd_inputs(1)
+    A, D, dt_bias = _ssu_params()
+    base = torch.randn(4, HEADDIM, NHEADS, DSTATE)
+    state = base.transpose(1, 2)  # (4, NHEADS, HEADDIM, DSTATE), stride(2) != DSTATE
+    expected_state = state.clone()
+    new_state, expected_out = _ssu_reference(
+        state[1], x[0], dt[0], A, B[0], C[0], D, dt_bias
+    )
+    expected_state[1] = new_state
+    expected_state[2] = new_state
+
+    out = torch.empty(1, NHEADS, HEADDIM, dtype=torch.bfloat16)
+    _ssu_call(
+        state,
+        x,
+        dt,
+        A,
+        B,
+        C,
+        D,
+        dt_bias,
+        out,
+        state_batch_indices=torch.tensor([1], dtype=torch.int32),
+        dst_state_batch_indices=torch.tensor([2], dtype=torch.int32),
+    )
+
+    _assert_close_rel(out[0], expected_out, 1e-2)
+    _assert_close_rel(state, expected_state, 2e-3)
