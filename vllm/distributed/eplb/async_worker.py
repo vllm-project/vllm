@@ -15,7 +15,7 @@ from vllm.logger import init_logger
 from .eplb_utils import CpuGpuEvent, device_stream
 from .migration_scheduler import schedule_migration_batches_for_layers
 from .policy import PhasedEplbStats
-from .policy_process import EplbPolicyProcess, EplbPolicyProcessError
+from .policy_process import EplbPolicyProcessError
 from .rebalance_execute import AsyncEplbLayerResult, transfer_layer
 
 if TYPE_CHECKING:
@@ -32,8 +32,7 @@ def start_async_worker(
     device_index = state.device_index
     assert state.is_async
 
-    policy_process = EplbPolicyProcess(state.policy) if not is_profile else None
-    state.policy_process = policy_process
+    policy_process = None if is_profile else state.prepare_policy_process()
 
     def thread_target() -> None:
         try:
