@@ -348,3 +348,150 @@ def test_markov_select(tp):
     """One sharded Markov step's token: the first largest maximum over
     (rank, program), as the replicated select picks it."""
     _run(_markov_select, tp)
+
+
+def _draft_sampler(rank, dev):
+    from types import SimpleNamespace
+
+    from vllm.models.ergo.nvidia.specialized_decode.drafter.markov import (
+        MarkovSampler,
+    )
+    from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+
+    k, vs = MarkovSampler.STEPS, MarkovSampler.VOCAB_SHARD
+    stride = k + 1
+    g = torch.Generator(device=dev).manual_seed(0)
+
+    def ints(low, high, *shape):  # sums of small integers are exact
+        return torch.randint(low, high, shape, generator=g, device=dev)
+
+    w1, w2 = (ints(-2, 3, 8 * vs, MarkovSampler.MARKOV_RANK).bfloat16() for _ in "12")
+    cache = SimpleNamespace(values=torch.zeros(6, k, 8 * vs, device=dev))
+    comm = SimpleNamespace(rank=rank, tp=8, group=dist.group.WORLD)
+    sharded = SimpleNamespace(comm=comm, device=dev, vs=vs)
+    sampler = MarkovSampler(sharded, cache, k)
+    # Reuse slots after shorter batches, including both kernel variants.
+    steps = torch.arange(k, device=dev)
+    for reqs in (2, 8, 1, 19, 5, 19, 3, 48):
+        base = ints(0, 100, reqs, k, 8 * vs).float()
+        spec = SimpleNamespace(
+            input_buffers=SimpleNamespace(
+                input_ids=ints(0, 8 * vs, reqs * stride).int()
+            ),
+            sample_idx_mapping=torch.arange(reqs, device=dev).repeat_interleave(k),
+            sample_pos=torch.arange(1, reqs * k + 1, device=dev),
+            temperature=torch.zeros(reqs, device=dev),
+            seeds=ints(1, 2**31, reqs),
+            draft_tokens=torch.zeros(reqs, k, dtype=torch.int64, device=dev),
+            num_query_per_req=stride,
+        )
+        # Exact binary scaling keeps logits comparable and makes noise count.
+        if reqs in (3, 48):
+            spec.temperature.fill_(0.5)
+            base.div_(32)
+            embed = w1 / 32
+        else:
+            embed = w1
+        shard = base[..., rank * vs :][..., :vs].contiguous()
+        sampler.run(spec, shard, embed, w2)
+        prev = spec.input_buffers.input_ids[::stride]
+        logits = torch.empty_like(base)
+        for step in range(k):
+            scores = base[:, step] + embed[prev].float() @ w2.float().T
+            prev = gumbel_sample(
+                scores,
+                spec.sample_idx_mapping[step::k],
+                spec.temperature,
+                spec.seeds,
+                spec.sample_pos[step::k] - 1,
+                apply_temperature=True,
+                is_drafting=True,
+                logits_cache=logits,
+                logits_cache_col=steps[step],
+            )
+            assert torch.equal(spec.draft_tokens[:, step], prev)
+        torch.accelerator.synchronize(dev)
+        dist.barrier()  # the peers have stored their logits
+        own = logits[rank::8]
+        assert torch.equal(cache.values[: len(own)], own)
+        dist.barrier()  # the next call overwrites them
+
+
+def test_draft_sampler():
+    """The fused sampler's greedy and sampled tokens, and the logits on the rank that
+    verifies each request, over calls with different request counts."""
+    _run(_draft_sampler, 8)
+
+
+def _drafter_comm(rank, dev):
+    from types import SimpleNamespace
+
+    from vllm.models.ergo.nvidia.specialized_decode.drafter import comm as dc
+
+    tp, eps = dist.get_world_size(), 1e-6
+    comm = dc.DrafterComm(
+        dist.group.WORLD, dev, tp, rank, H, vocab_shard=H, logits_dtype=torch.float32
+    )
+    comm.warmup((1, 9, 27), {(H, 1024)})
+    g = torch.Generator(device=dev).manual_seed(0)
+
+    for rows in (9, 81, dc.CONTEXT_ROWS_CAP):
+        full = torch.randn(rows, H, device=dev, generator=g).bfloat16()
+        shard = full.chunk(tp, 1)[rank].contiguous()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            in_graph = comm.gather_context(shard)
+        for _ in range(3):  # the end of a prompt: an eager gather, then the graph's
+            full.neg_()
+            shard.neg_()
+            eager = comm.gather_context(shard)
+            graph.replay()
+            assert torch.equal(eager, full)
+            assert torch.equal(in_graph, full)
+
+    # First use is a capture, even when the largest graph bypasses the gather.
+    logits = torch.randn(8, tp * H, device=dev, generator=g)
+    local = logits.chunk(tp, 1)[rank].contiguous()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gathered = comm.gather_logits(local)
+    graph.replay()
+    assert torch.equal(gathered, logits)
+
+    weight = (torch.rand(H, device=dev, generator=g) + 0.5).bfloat16()
+    norm = SimpleNamespace(weight=weight, variance_epsilon=eps)
+    for rows in (1, 8, 16, 64):
+        partials = torch.randint(-3, 4, (tp, rows, H), device=dev, generator=g)
+        partials = partials.bfloat16()  # small integers sum exactly
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out, residual = comm.embedding_ar_norm(partials[rank], norm)
+        graph.replay()
+        ref = partials.float().sum(0)
+        assert torch.equal(residual, ref.bfloat16())
+        ref = ref * torch.rsqrt(ref.pow(2).mean(-1, keepdim=True) + eps) * weight
+        torch.testing.assert_close(out.float(), ref, rtol=1e-2, atol=1e-6)
+
+    # The projection's own all-reduce, through more replays than mailbox stages.
+    proj = torch.randint(-1, 2, (H, 1024), device=dev, generator=g).bfloat16()
+    for rows in (1, 9, 27):
+        x = torch.randint(-1, 2, (tp, rows, 1024), device=dev, generator=g).bfloat16()
+        old = torch.randint(-3, 4, (rows, H), device=dev, generator=g).bfloat16()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out, residual = comm.project_ar_norm(x[rank], proj, old, norm)
+        for _ in range(5):
+            x.copy_(x.roll(1, 1))
+            old.neg_()
+            graph.replay()
+            partials = (x.float() @ proj.float().t()).bfloat16().float()
+            ref = partials.sum(0).bfloat16().float() + old.float()
+            assert torch.equal(residual, ref.bfloat16())
+            ref = residual.float()
+            ref = ref * torch.rsqrt(ref.pow(2).mean(-1, keepdim=True) + eps) * weight
+            torch.testing.assert_close(out.float(), ref, rtol=1e-2, atol=1e-6)
+
+
+def test_drafter_comm():
+    """The drafter's context gathers and its all-reduce + RMSNorm."""
+    _run(_drafter_comm, 8)

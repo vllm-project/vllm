@@ -150,8 +150,9 @@ class QkvSwapAB:
     """One cluster per head and token tile; A = the head's weight rows (M = 128),
     B = the token tile (N = mma_n)."""
 
-    def __init__(self, cfg: tuple[int, int, int], kv_fp8: bool):
+    def __init__(self, cfg: tuple[int, int, int], kv_fp8: bool, neox: bool):
         self.mma_n, self.split_k, self.stages = cfg
+        self.neox = neox
         self.kv_fp8 = kv_fp8
 
         # Split-K partials move in packs of consecutive tokens. Four-token packs
@@ -223,15 +224,26 @@ class QkvSwapAB:
     @cute.jit
     def _rotate(self, vals: cute.Tensor, cos_sin: cute.Tensor, lane: Int32) -> None:
         """Rotate a lane's four channels in place."""
-        cos = cute.local_tile(cos_sin, (2,), (lane,)).load()
-        sin = cute.local_tile(cos_sin, (2,), (lane + HEAD_DIM // 4,)).load()
-        pair = cute.make_rmem_tensor((2, 2), Float32)
-        pair.store(vals.load().reshape((2, 2)))
-        even = pair[0, None].load()
-        odd = pair[1, None].load()
-        pair[0, None].store(even * cos - odd * sin)
-        pair[1, None].store(odd * cos + even * sin)
-        vals.store(pair.load().reshape((4,)))
+        if const_expr(self.neox):
+            # Channel c pairs with c + HEAD_DIM / 2, held by lane ^ 16.
+            vec = lane % 16
+            cos = cute.local_tile(cos_sin, (4,), (vec,)).load().to(Float32)
+            sin = cute.local_tile(cos_sin, (4,), (vec + 16,)).load().to(Float32)
+            other = cute.make_rmem_tensor(4, Float32)
+            for c in cutlass.range_constexpr(4):
+                other[c] = cute.arch.shuffle_sync_bfly(vals[c], 16)
+            sign = cutlass.select_(lane < 16, Float32(-1.0), Float32(1.0))
+            vals.store(vals.load() * cos + other.load() * sin * sign)
+        else:
+            cos = cute.local_tile(cos_sin, (2,), (lane,)).load()
+            sin = cute.local_tile(cos_sin, (2,), (lane + HEAD_DIM // 4,)).load()
+            pair = cute.make_rmem_tensor((2, 2), Float32)
+            pair.store(vals.load().reshape((2, 2)))
+            even = pair[0, None].load()
+            odd = pair[1, None].load()
+            pair[0, None].store(even * cos - odd * sin)
+            pair[1, None].store(odd * cos + even * sin)
+            vals.store(pair.load().reshape((4,)))
 
     @cute.kernel
     def kernel(
@@ -699,10 +711,13 @@ class QkvJit(VllmCuTeDSLJitKernel["QkvJit.CompileKey"]):
         hidden: int
         kv_fp8: bool
         rope: bool
+        # The drafter's RoPE: halves instead of neighbours paired, BF16 table
+        # (FP32 would take 512 MB for its 1M positions).
+        neox: bool = False
 
     @staticmethod
     def kernel(key: CompileKey) -> QkvSwapAB:
-        return QkvSwapAB(key.cfg, key.kv_fp8)
+        return QkvSwapAB(key.cfg, key.kv_fp8, key.neox)
 
     def get_warmup_keys(
         self,
@@ -711,10 +726,11 @@ class QkvJit(VllmCuTeDSLJitKernel["QkvJit.CompileKey"]):
         hidden: int,
         kv_fp8: bool,
         rope: bool,
+        neox: bool = False,
     ) -> list[CompileKey]:
         sm_count = num_compute_units(torch.accelerator.current_device_index())
         cfgs = dict.fromkeys(pick_cfg(m, num_heads, sm_count) for m in rows)
-        return [self.CompileKey(cfg, hidden, kv_fp8, rope) for cfg in cfgs]
+        return [self.CompileKey(cfg, hidden, kv_fp8, rope, neox) for cfg in cfgs]
 
     def warmup_inputs(self, compile_key: CompileKey) -> tuple[Any, ...]:
         rows, q_cols = cute.sym_int32(), cute.sym_int32()
@@ -757,7 +773,7 @@ class QkvJit(VllmCuTeDSLJitKernel["QkvJit.CompileKey"]):
         cos_sin = None
         if compile_key.rope:
             cos_sin = make_fake_tensor(
-                Float32,
+                BFloat16 if compile_key.neox else Float32,
                 (cute.sym_int32(), HEAD_DIM),
                 (HEAD_DIM, 1),
                 assumed_align=16,
@@ -797,6 +813,7 @@ def fused_ergo_qkv(
     inv_k_scale: float = 1.0,
     inv_v_scale: float = 1.0,
     cfg: tuple[int, int, int] | None = None,
+    neox: bool = False,
 ) -> torch.Tensor:
     m = x.shape[0]
     assert slot_mapping.numel() >= m and positions.numel() >= m
@@ -812,7 +829,7 @@ def fused_ergo_qkv(
     if kv_fp8:
         kv_cache = kv_cache.view(torch.uint8)
     rope = cos_sin_cache is not None
-    key = QKV_JIT.CompileKey(cfg, x.shape[1], kv_fp8, rope)
+    key = QKV_JIT.CompileKey(cfg, x.shape[1], kv_fp8, rope, neox)
     QKV_JIT._get_or_compile(key)(
         x,
         w,
@@ -860,3 +877,9 @@ def unsupported(
     if 2 * num_heads > num_compute_units(torch.accelerator.current_device_index()):
         return f"{num_heads} heads need more than half the SMs"
     return None
+
+
+def max_rows(num_heads: int) -> int:
+    # Beyond small decodes, keep at least two K splits per tile in one wave.
+    sm_count = num_compute_units(torch.accelerator.current_device_index())
+    return max(SINGLE_TILE_ROWS, sm_count // (2 * num_heads) * HEAD_DIM)

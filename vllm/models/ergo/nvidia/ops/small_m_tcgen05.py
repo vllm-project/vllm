@@ -9,6 +9,8 @@ sums for the whole tile. They are combined by a reduce-scatter: CTAs own tokens
 in round-robin order, every CTA sends each token's partial to its owner over
 DSMEM, and each owner sums them in rank order and stores its BF16 rows. The
 receive buffer reuses both operand rings after the last MMA.
+
+With `swiglu`, w = [gate; up] and the output is silu(x @ gate.T) * (x @ up.T).
 """
 
 from collections.abc import Iterable
@@ -66,8 +68,12 @@ class SmallMTcgen05:
         split_k: int,
         tiles: int,
         mailbox: MailboxKey | None,
+        swiglu: bool = False,
     ):
-        self.tiles = tiles
+        assert not (swiglu and mailbox)
+        self.tiles, self.swiglu = tiles, swiglu
+        # A swiglu block holds 64 gate rows, then the up rows they pair with.
+        self.w_boxes = 2 if swiglu else 1
         self.mma_n, self.split_k, self.mailbox = mma_n, split_k, mailbox
 
     @cute.jit
@@ -81,7 +87,7 @@ class SmallMTcgen05:
     ) -> None:
         m = x.shape[0]
         n, k = w.shape
-        tm_w = tensor_map(w.iterator.toint(), k, n, BM)
+        tm_w = tensor_map(w.iterator.toint(), k, n, BM // self.w_boxes)
         # For multiple tiles TMA zero-fills the tail of the last box.
         box_rows = m if const_expr(self.tiles == 1) else self.mma_n
         tm_x = tensor_map(x.iterator.toint(), k, m, box_rows)
@@ -123,8 +129,9 @@ class SmallMTcgen05:
         WARP_LOAD_W = DRAIN_WARPS
         WARP_LOAD_X = WARP_LOAD_W + 1
         WARP_MMA = WARP_LOAD_X + 1
-        # Triggering dependents early only pays off for narrow tiles.
-        early_pdl = mma_n <= 16
+        # Triggering dependents early only pays off for narrow tiles, or when the
+        # next kernel is known to start with its own weights (swiglu).
+        early_pdl = self.swiglu or mma_n <= 16
         WARP_PDL = WARP_MMA + 1
         NUM_WARPS = WARP_PDL + 1
         BAR_DRAIN = 1  # drain warps are done with TMEM
@@ -202,14 +209,17 @@ class SmallMTcgen05:
                 with cute.arch.elect_one():
                     bar = tma_full + stage
                     cute.arch.mbarrier_arrive_and_expect_tx(bar, Int32(W_STAGE_BYTES))
-                    _tma_g2s_2d(
-                        s_w_addr + stage * W_STAGE_BYTES,
-                        tmap_ptr,
-                        (k_begin + i) * BK,
-                        block * BM,
-                        bar,
-                        Int64(EVICT_FIRST),
-                    )
+                    for box in cutlass.range_constexpr(self.w_boxes):
+                        _tma_g2s_2d(
+                            s_w_addr
+                            + stage * W_STAGE_BYTES
+                            + box * (W_STAGE_BYTES // self.w_boxes),
+                            tmap_ptr,
+                            (k_begin + i) * BK,
+                            block * (BM // self.w_boxes) + box * (n // self.w_boxes),
+                            bar,
+                            Int64(EVICT_FIRST),
+                        )
                 stage = (stage + 1) % stages
                 if stage == 0:
                     parity ^= 1
@@ -282,7 +292,7 @@ class SmallMTcgen05:
             _tcgen05.commit(tmem_full)
 
         elif warp == WARP_PDL:
-            # The preceding boundary advances the mailbox stage.
+            # The last receiver of this mailbox advances its stage.
             cute.arch.griddepcontrol_wait()
             if const_expr(early_pdl):
                 cute.arch.griddepcontrol_launch_dependents()
@@ -349,9 +359,10 @@ class SmallMTcgen05:
         cute.arch.cluster_arrive_relaxed()
 
         # Reduce: sum the owned tokens' partials in rank order. Two rows per warp
-        # give each lane a full 16-byte store.
+        # (four of the half as wide swiglu output) give each lane a full 16-byte
+        # store.
         s_rows = cute.logical_divide(s_partials, (8, None, None))
-        vecs = 16
+        vecs = 16 // self.w_boxes
         warp_rows = 32 // vecs
         col = block * (8 * vecs) + 8 * (lane % vecs)
         for group in cutlass.range(
@@ -363,6 +374,18 @@ class SmallMTcgen05:
                 acc = s_rows[vec, row, 0].load()
                 for r in cutlass.range_constexpr(1, split_k):
                     acc = acc + s_rows[vec, row, r].load()
+                if const_expr(self.swiglu):
+                    vec = (None, lane % vecs + vecs)
+                    up = s_rows[vec, row, 0].load()
+                    for r in cutlass.range_constexpr(1, split_k):
+                        up = up + s_rows[vec, row, r].load()
+                    denom = 1.0 + cute.math.exp(-acc, fastmath=True)
+                    # cute.math.rcp has a slow path even with fastmath.
+                    sigmoid = cutlass.Vector.from_elements(
+                        tuple(cute.arch.rcp_approx(denom[i]) for i in range(8)),
+                        Float32,
+                    )
+                    acc = acc * cute.TensorSSA(sigmoid, 8, Float32) * up
                 values = acc.to(BFloat16)
                 token = first + rank + row * split_k
                 if const_expr(g_out is not None):
@@ -402,10 +425,11 @@ class SmallMTcgen05Jit(VllmCuTeDSLJitKernel["SmallMTcgen05Jit.CompileKey"]):
         k: int
         mailbox: MailboxKey | None
         scatter: bool = False
+        swiglu: bool = False
 
     @staticmethod
     def kernel(key: CompileKey) -> SmallMTcgen05:
-        return SmallMTcgen05(key.mma_n, key.split_k, key.tiles, key.mailbox)
+        return SmallMTcgen05(key.mma_n, key.split_k, key.tiles, key.mailbox, key.swiglu)
 
     def get_warmup_keys(
         self,
@@ -415,10 +439,11 @@ class SmallMTcgen05Jit(VllmCuTeDSLJitKernel["SmallMTcgen05Jit.CompileKey"]):
         sms: int,
         mailbox: MailboxKey | None,
         scatter: bool = False,
+        swiglu: bool = False,
     ) -> list[CompileKey]:
         assert n % BM == 0 and k % BK == 0 and k // BK >= 8
         return [
-            self.CompileKey(*pick_cfg(m, n // BM, sms), n, k, mailbox, scatter)
+            self.CompileKey(*pick_cfg(m, n // BM, sms), n, k, mailbox, scatter, swiglu)
             for m in rows
         ]
 
@@ -428,6 +453,8 @@ class SmallMTcgen05Jit(VllmCuTeDSLJitKernel["SmallMTcgen05Jit.CompileKey"]):
         x = make_fake_tensor(BFloat16, (m, k), (k, 1), assumed_align=16)
         w = make_fake_tensor(BFloat16, (n, k), (k, 1), assumed_align=16)
         if compile_key.mailbox is None:
+            if compile_key.swiglu:
+                n //= 2
             out = make_fake_tensor(BFloat16, (m, n), (n, 1), assumed_align=16)
             return x, w, out, None
         state = make_fake_tensor(Int32, (2,), (1,), assumed_align=4)
@@ -442,10 +469,11 @@ class SmallMTcgen05Jit(VllmCuTeDSLJitKernel["SmallMTcgen05Jit.CompileKey"]):
         mailbox_args: tuple[Any, ...] | None,
         mailbox: MailboxKey | None,
         sms: int,
+        swiglu: bool = False,
     ) -> None:
         scatter = mailbox_args is not None and len(mailbox_args) > 2
         (compile_key,) = self.get_warmup_keys(
-            (x.shape[0],), *w.shape, sms, mailbox, scatter
+            (x.shape[0],), *w.shape, sms, mailbox, scatter, swiglu
         )
         self._get_or_compile(compile_key)(x, w, out, mailbox_args)
 

@@ -290,6 +290,8 @@ def test_router(b, layout, scores):
         ],
         *[(m, 8, 1, "random", True, 148, False) for m in (9, 64, 200, 324)],
         (128, 8, 1, "saturation", True, None, False),
+        # The drafter's RoPE, over every tile width it uses.
+        *[(m, 8, 1, "random", "neox", 148, False) for m in (1, 16, 64, 65, 224, 896)],
         # Several KV heads, where the two cache layouts differ.
         *[
             (*case, nhd)
@@ -306,6 +308,7 @@ def test_qkv_tcgen05(m, hq, hkv, kind, rope, sms, nhd):
     """Check FP32 projection, normalization, rotation and paged cache writes."""
     from vllm.models.ergo.nvidia.ops import qkv_tcgen05 as qkv
 
+    neox = rope == "neox"
     d, eps, page = 128, 1e-6, 16 if m % 2 else 64
     with torch.device("cuda"):
         g = torch.Generator("cuda").manual_seed(0)
@@ -315,6 +318,7 @@ def test_qkv_tcgen05(m, hq, hkv, kind, rope, sms, nhd):
                 torch.arange(4096), 10000.0 ** (-torch.arange(0, d, 2) / d)
             )
             table = torch.cat([freqs.cos(), freqs.sin()], dim=-1)
+            table = table.bfloat16() if neox else table
         qw, kw = torch.rand(d, generator=g) + 0.5, torch.rand(d, generator=g) + 0.5
         shape = ((hq + 2 * hkv) * d, H)
         if kind in ("random", "saturation"):
@@ -345,6 +349,7 @@ def test_qkv_tcgen05(m, hq, hkv, kind, rope, sms, nhd):
         1 / scale[0] if fp8 else 1.0,
         1 / scale[1] if fp8 else 1.0,
         cfg=cfg if sms else None,
+        neox=neox,
     )
 
     # Use the same K partitions to isolate epilogue error near cancellation.
@@ -363,6 +368,9 @@ def test_qkv_tcgen05(m, hq, hkv, kind, rope, sms, nhd):
         if table is None:
             return t
         c, sn = table[pos, None].float().chunk(2, dim=-1)
+        if neox:
+            a, b = t.chunk(2, dim=-1)
+            return torch.cat((a * c - b * sn, b * c + a * sn), -1)
         even, odd = t[..., ::2], t[..., 1::2]
         return torch.stack((even * c - odd * sn, odd * c + even * sn), -1).flatten(-2)
 
@@ -513,6 +521,68 @@ def test_swa_attention(requests, m, page):
         assert rel.item() < 5e-3, (
             f"request={r} seq_len={seq_len} rel_err={rel.item():.5f}"
         )
+
+
+@pytest.mark.parametrize(
+    "seq_lens,m,page",
+    [
+        ((1,), 8, 64),
+        ((40000,), 9, 128),
+        # Around the window, a tile and a page, with empty (padding) requests.
+        ((0, 7, 127, 128, 129, 513, 32767, 32768, 32769, 32904, 0, 40000), 9, 64),
+        ((0, 0, 0), 8, 128),
+        # Several requests per CTA.
+        (tuple(128 + (i * 257) % 1024 for i in range(160)), 8, 128),
+    ],
+)
+def test_split_swa_attention(seq_lens, m, page):
+    """The drafter's kernel vs FP32, replayed as the lengths change in place."""
+    from vllm.models.ergo.nvidia.specialized_decode import global_attention as ga
+    from vllm.models.ergo.nvidia.specialized_decode import swa_attention as swa
+
+    scale, window = 128.0**-0.5, 32768
+    q, kv, bt, kv_seq = _swa_batch(m, seq_lens, page, 300 + m)
+    lens = torch.tensor(seq_lens, dtype=torch.int32, device=q.device)
+    out = torch.empty_like(q).contiguous()
+
+    def run():
+        plan = None
+        if len(seq_lens) > 1:
+            plan = ga.ergo_global_attn_plan(lens, bt, window=window, q_tokens=m)
+        swa.ergo_split_swa(q, kv, bt, lens, out, scale, window, plan=plan)
+
+    # Warmup alone must cover the capture, which can't compile.
+    for key in swa.SPLIT_SWA_JIT.get_warmup_keys(m, window, page):
+        swa.SPLIT_SWA_JIT.compile(key)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for cut in (0, 1, 200):
+        now = [max(n - cut, min(n, 1)) for n in seq_lens]
+        lens.copy_(torch.tensor(now, dtype=torch.int32))
+        out.fill_(float("nan"))
+        graph.replay()
+        for r, n in enumerate(now):
+            rows = out[r * m : (r + 1) * m]
+            if n == 0:
+                assert not rows.any()
+                continue
+            k, v = kv_seq[r, 0].bfloat16().split(128, dim=-1)
+            ref = _fp32_decode_attn_ref(q[r * m : (r + 1) * m], k, v, n, scale, window)
+            _check_global(rows, ref.nan_to_num(), n)
+
+
+def test_split_swa_large_values():
+    """The drafter's V goes past the FP16 range."""
+    from vllm.models.ergo.nvidia.specialized_decode import swa_attention as swa
+
+    q, kv, bt, _ = _swa_batch(8, [256], 64, 42)
+    q.zero_()
+    kv[..., 128:] = 73728
+    lens = torch.tensor([256], dtype=torch.int32, device=q.device)
+    out = torch.empty_like(q).contiguous()
+    swa.ergo_split_swa(q, kv, bt, lens, out, 128**-0.5, 32768)
+    torch.testing.assert_close(out, torch.full_like(out, 73728), rtol=5e-3, atol=0)
 
 
 def _global_case(m, seq_len, seed, page=128):
@@ -823,3 +893,19 @@ def test_shared_mxfp8(k, n, backend, tmp_path, default_vllm_config, dist_init):
                     QuantizedActivation(q, swizzled, y.dtype, y.shape, kMxfp8Dynamic),
                 )
                 assert torch.equal(actual, linear.quant_method.apply(linear, y))
+
+
+def test_swiglu_gemm():
+    """Each size at which the kernel, its tactic or its tile count changes."""
+    from vllm.models.ergo.nvidia.specialized_decode.drafter.gqa import SwigluGemm
+
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    weight = torch.randn(4096, 8192, device="cuda", generator=gen) * 0.02
+    weight = weight.bfloat16()
+    gemm = SwigluGemm(weight, range(0))
+    for m in (1, 8, 16, 17, 256, 257, 448):
+        x = torch.randn(m, 8192, device="cuda", generator=gen).bfloat16()
+        gate, up = (x.double() @ weight.double().t()).chunk(2, dim=-1)
+        ref = torch.nn.functional.silu(gate) * up
+        err = gemm(x).double() - ref
+        assert err.norm() < 3e-3 * ref.norm(), m

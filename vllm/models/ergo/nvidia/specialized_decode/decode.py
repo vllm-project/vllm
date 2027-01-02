@@ -39,6 +39,7 @@ from vllm.distributed import get_tp_group
 from vllm.distributed.device_communicators.custom_all_reduce import _all_ranks_true
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.linear import FlashInferCutedslMxfp8LinearKernel
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
 from vllm.model_executor.layers.fused_moe.experts.trtllm_mxfp4_moe import (
@@ -403,10 +404,32 @@ class SpecializedDecode:
         local = EXPERTS if config.tp_experts else EXPERTS // self.tp
         offset = 0 if config.tp_experts else self.rank * local
         wide_from = WIDE_TILE_FROM_ROWS[config.tp_experts]
-        if any(uses_shared_mxfp8(f) for f in ffns if isinstance(f, ErgoMoE)):
-            # Compile both variants now: decode runs them only under capture.
-            for k, relu2 in ((H, False), (shared, True)):
-                mxfp8_quantize(self.ffn_input.new_zeros(1, k), relu2=relu2)
+        warmed = set()
+        for ffn in ffns:
+            if not isinstance(ffn, ErgoMoE) or not uses_shared_mxfp8(ffn):
+                continue
+            expert = ffn.shared_expert
+            for proj, k, relu2 in (
+                (expert.up_proj, H, False),
+                (expert.down_proj, shared, True),
+            ):
+                kernel = proj.quant_method.kernel
+                key = (type(kernel), relu2)
+                if key in warmed:
+                    continue
+                warmed.add(key)
+                if not isinstance(kernel, FlashInferCutedslMxfp8LinearKernel):
+                    mxfp8_quantize(self.ffn_input.new_zeros(1, k), relu2=relu2)
+                    continue
+                # FlashInfer uses narrow tiles through 8, 16 and 32 rows,
+                # then a persistent GEMM. A large warmup misses all three.
+                for m in (8, 16, 32, 64):
+                    x = self.ffn_input.new_zeros(m, k)
+                    q, _, swizzled = mxfp8_quantize(x, relu2=relu2)
+                    activation = QuantizedActivation(
+                        q, swizzled, x.dtype, x.shape, kMxfp8Dynamic
+                    )
+                    proj.quant_method.apply(proj, activation)
         if self.use_persistent_moe:
             compiled_moe()
 
