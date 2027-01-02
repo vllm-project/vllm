@@ -126,6 +126,7 @@ from .pipeline import PipelineBoundary, PipelineRelay, get_pipeline_boundaries
 from .specialized_decode import specialized_decode_config
 
 if typing.TYPE_CHECKING:
+    from vllm.distributed.eplb import initial_placement as placement
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
 
     from .specialized_decode.runtime.decode import DecodeStep, SpecializedDecode
@@ -799,6 +800,8 @@ class DeepseekV4DecoderLayer(nn.Module):
 
 
 class DeepseekV4Model(nn.Module, EagleModelMixin):
+    ep_weight_plan: "placement.EpWeightPlan | None" = None
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
 
@@ -1559,6 +1562,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             and not self.use_sequence_parallel
         )
 
+        if self.ep_weight_plan is not None:
+            weights = self.ep_weight_plan.permute_moe_weights(weights)
         for name, loaded_weight in weights:
             if name.startswith(("vision.", "aligner.", "image_")):
                 # Vision weights are loaded by the outer multimodal wrapper.
@@ -1913,6 +1918,19 @@ class DeepseekV41LLMForCausalLM(
         hc_mult * hidden_size) for the MTP draft model. Populated by
         forward(); valid after each target step."""
         return getattr(self.model, "_mtp_hidden_buffer", None)
+
+    def get_expert_layout(self, ep_size: int) -> "placement.ExpertLayout":
+        from vllm.distributed.eplb import initial_placement as placement
+
+        return placement.ExpertLayout(
+            owner=self.model,
+            layer_ids=list(range(self.config.num_hidden_layers)),
+            rank_capacities=placement.linear_rank_capacities(
+                self.config.n_routed_experts, ep_size
+            ),
+            raw_prefixes=("layers.{}.ffn",),
+            num_expert_groups=self.num_expert_groups,
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)

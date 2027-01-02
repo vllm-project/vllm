@@ -571,7 +571,7 @@ class EplbState:
         initial_map = _initial_physical_to_logical_map(model)
         if (
             initial_map is None
-            and eplb_config.initial_placement is not None
+            and eplb_config.initial_placement_path is not None
             and not is_draft
         ):
             raise ValueError(

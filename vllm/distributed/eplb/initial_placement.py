@@ -13,14 +13,24 @@ several slots (replicas). Keys:
 Other arrays (e.g. a draft model's `draft_phys2log`) are ignored.
 """
 
+from __future__ import annotations
+
 import functools
 import hashlib
 import os
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from vllm.logger import init_logger
+
+if TYPE_CHECKING:
+    import torch
+    from torch import nn
+
+    from vllm.config import ParallelConfig, VllmConfig
 
 logger = init_logger(__name__)
 
@@ -134,3 +144,146 @@ class InitialPlacement:
 @functools.cache
 def load(path: str) -> InitialPlacement:
     return InitialPlacement(path)
+
+
+def linear_rank_capacities(num_experts: int, ep_size: int) -> tuple[int, ...]:
+    """Count usable slots in each rank's contiguous expert shard."""
+    base, extra = divmod(num_experts, ep_size)
+    return tuple(base + (r < extra) for r in range(ep_size))
+
+
+@dataclass
+class ExpertLayout:
+    """Routed slots and checkpoint names. The first prefix is the normalized name."""
+
+    owner: nn.Module
+    layer_ids: list[int]
+    rank_capacities: tuple[int, ...]
+    raw_prefixes: tuple[str, ...]
+    num_expert_groups: int = 1
+
+    @property
+    def num_routed_experts(self) -> int:
+        return sum(self.rank_capacities)
+
+
+class EpWeightPlan:
+    """A CPU permutation per layer, in sorted layer order."""
+
+    def __init__(self, table: torch.Tensor, layout: ExpertLayout):
+        ids = sorted(layout.layer_ids)
+        rows = table.long()
+        self.rank_capacities = layout.rank_capacities
+        self.raw_prefixes = layout.raw_prefixes
+        self.new_to_old = dict(zip(ids, rows))
+        self.old_to_new = dict(zip(ids, rows.argsort()))
+
+    def by_prefix(self, *, inverse: bool = False) -> dict[str, torch.Tensor]:
+        orders = self.old_to_new if inverse else self.new_to_old
+        return {self.raw_prefixes[0].format(i): row for i, row in orders.items()}
+
+    def local_expert_ids(self, ep_rank: int) -> dict[str, set[int]]:
+        caps = self.rank_capacities
+        start = sum(caps[:ep_rank])
+        stop = start + caps[ep_rank]
+        return {
+            prefix.format(layer): set(order[start:stop].tolist())
+            for layer, order in self.new_to_old.items()
+            for prefix in self.raw_prefixes
+        }
+
+    def permute_moe_weights(
+        self, weights: Iterable[tuple[str, torch.Tensor]]
+    ) -> Iterator[tuple[str, torch.Tensor]]:
+        """Rename experts and gather the routed rows of each gate and bias."""
+        gate_attrs = ("weight", "bias", "e_score_correction_bias", "bias_vl")
+        gates = self.by_prefix()
+        experts = self.by_prefix(inverse=True)
+        for name, weight in weights:
+            prefix, sep, tail = name.partition(".experts.")
+            if sep and prefix in experts:
+                expert, suffix = tail.split(".", 1)
+                new_id = int(experts[prefix][int(expert)])
+                name = f"{prefix}.experts.{new_id}.{suffix}"
+            elif ".gate." in name:
+                prefix, attr = name.rsplit(".gate.", 1)
+                if prefix in gates and attr in gate_attrs:
+                    order = gates[prefix].to(weight.device)
+                    routed = weight.index_select(0, order)
+                    if len(weight) == len(order):
+                        weight = routed
+                    else:
+                        weight = weight.clone()
+                        weight[: len(order)] = routed
+            yield name, weight
+
+
+def configure_placement(pc: ParallelConfig) -> None:
+    """Validate the requested initial placement before allocating expert slots."""
+    if pc.eplb_config.use_covariance_placement:
+        if not pc.enable_expert_parallel:
+            raise ValueError("Covariance requires enable_expert_parallel=True.")
+        if pc.enable_elastic_ep:
+            raise ValueError("Elastic EP does not support covariance placement.")
+        if pc.eplb_config.num_redundant_experts not in (None, 0):
+            raise ValueError("Covariance requires num_redundant_experts=0.")
+        pc.eplb_config.num_redundant_experts = 0
+    elif not pc.enable_eplb:
+        raise ValueError(
+            "EPLB initial_placement is set but EPLB is not enabled; "
+            "enable EPLB (with rebalance=False for a static placement)."
+        )
+    ep_size = (
+        pc.tensor_parallel_size
+        * pc.prefill_context_parallel_size
+        * pc.data_parallel_size
+    )
+    if ep_size > 1 and pc.expert_placement_strategy != "linear":
+        raise ValueError(
+            "EPLB initial_placement sets the expert placement; it "
+            "cannot be combined with expert_placement_strategy="
+            f"{pc.expert_placement_strategy!r}."
+        )
+
+
+def verify_covariance_config(config: VllmConfig) -> None:
+    """Validate the loader and target-only outputs for static and online EP."""
+    from vllm.model_executor.model_loader import (
+        DefaultModelLoader,
+        get_model_loader_cls,
+    )
+
+    if config.aux_output_config.enable_return_routed_experts and (
+        config.model_config is None or config.model_config.runner_type != "draft"
+    ):
+        raise ValueError(
+            "--enable-return-routed-experts is incompatible with covariance "
+            "initial placement because it renumbers experts."
+        )
+    load = config.load_config
+    if load.load_format in ("pt", "npcache") or not issubclass(
+        get_model_loader_cls(load), DefaultModelLoader
+    ):
+        raise ValueError(
+            "Covariance initial placement requires a safetensors checkpoint "
+            f"with the default loader, got {load.load_format!r}."
+        )
+
+
+def get_expert_layout(model: nn.Module, vllm_config: VllmConfig) -> ExpertLayout | None:
+    """Resolve the target model's layout before the first expert is filtered."""
+    pc = vllm_config.parallel_config
+    if vllm_config.is_mm_encoder_only:
+        return None
+    tp = pc.tensor_parallel_size
+    ep_size = tp * pc.prefill_context_parallel_size * pc.data_parallel_size
+    if ep_size <= 1:
+        return None
+    layout = model.get_expert_layout(ep_size)
+    if layout is None or not layout.layer_ids:
+        return None
+    if vllm_config.lora_config is not None:
+        raise ValueError("LoRA requires the original expert IDs")
+    if layout.num_expert_groups != 1:
+        raise ValueError("Covariance initial placement requires a single expert group")
+    return layout
