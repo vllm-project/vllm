@@ -14,6 +14,7 @@ from transformers import TokenizersBackend
 from xgrammar import Grammar, StructuralTag
 from xgrammar.testing import _is_grammar_accept_string
 
+import vllm.envs as envs
 from tests.parser.engine.conftest import make_mock_tokenizer
 from vllm.config import StructuredOutputsConfig, VllmConfig
 from vllm.entrypoints.openai.chat_completion.protocol import (
@@ -424,6 +425,33 @@ class TestStream:
         result, _ = stream(make_parser(tokenizer), ids(*COMPLETION), request)
         assert result == expected
 
+    def test_tool_call_with_text_held_back(self, tokenizer):
+        # With stop strings the text lags the token IDs; here by 2
+        # characters, 3 tokens per delta. One delta holds `</｜content｜>`,
+        # `</｜arg｜>`, `</｜content｜>` and only part of the last tag's text.
+        token_ids = ids(*tool_call("get_weather", city="Lisbon, Portugal"), RETURN)
+        request = make_request(stop=["END"])
+        parser = make_parser(tokenizer)
+        calls: dict[int, tuple[str, str]] = {}
+        emitted = 0
+        for start in range(0, len(token_ids), 3):
+            chunk = token_ids[start : start + 3]
+            finished = start + 3 >= len(token_ids)
+            text = text_of(parser, token_ids[: start + 3], stop_text=False)
+            end = len(text) if finished else max(emitted, len(text) - 2)
+            delta = parser.parse_delta(
+                text[emitted:end], chunk, request, finished=finished
+            )
+            emitted = end
+            for call in delta.tool_calls if delta else []:
+                name, arguments = calls.get(call.index, ("", ""))
+                calls[call.index] = (
+                    name + (call.function.name or ""),
+                    arguments + (call.function.arguments or ""),
+                )
+        parsed = [(name, json.loads(arguments)) for name, arguments in calls.values()]
+        assert parsed == [("get_weather", {"city": "Lisbon, Portugal"})]
+
 
 class TestLiteralTags:
     """A tag spelled out as text is text: only the tag's token is the tag.
@@ -746,6 +774,93 @@ class TestConstrainedOutput:
         once = parser.adjust_request(make_request(response_format=JSON_ANSWER))
         first = once.structured_outputs.structural_tag
         assert parser.adjust_request(once).structured_outputs.structural_tag == first
+
+
+THERMOSTAT = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["mode", "temperature"],
+    "properties": {
+        "mode": {"type": "string", "enum": ["heat", "cool", "off"]},
+        "temperature": {"type": "integer"},
+    },
+}
+SET = tool_call("set_thermostat", mode="heat", temperature="21")
+
+
+def thermostat(strict: bool | None) -> list[dict]:
+    """One tool in its JSON form, which named tool choice validation reads."""
+    tool = ChatCompletionToolsParam(
+        function=FunctionDefinition(
+            name="set_thermostat", parameters=THERMOSTAT, strict=strict
+        )
+    )
+    return [tool.model_dump()]
+
+
+def holds_to_schema(constrained: Grammar) -> bool:
+    out_of_enum = tool_call("set_thermostat", mode="eco", temperature="21")
+    not_integer = tool_call("set_thermostat", mode="heat", temperature="21.5")
+    return not accepts(constrained, *out_of_enum) and not accepts(
+        constrained, *not_integer
+    )
+
+
+class TestStrictToolCallingSwitch:
+    """`VLLM_ENFORCE_STRICT_TOOL_CALLING`, on by default, lets `auto` hold
+    calls to a grammar. Off, a forced choice keeps its grammar, the only way
+    to force a call in this format."""
+
+    @pytest.mark.parametrize("on", [True, False])
+    def test_auto_holds_a_strict_tool_to_its_schema_only_when_on(
+        self, parser, monkeypatch, on
+    ):
+        monkeypatch.setattr(envs, "VLLM_ENFORCE_STRICT_TOOL_CALLING", on)
+        constrained = grammar(parser, tools=thermostat(True))
+        if not on:
+            assert constrained is None
+            return
+        assert accepts(constrained, "free text", *SET, RETURN)
+        assert holds_to_schema(constrained)
+
+    @pytest.mark.parametrize("on", [True, False])
+    @pytest.mark.parametrize("strict", [None, False])
+    def test_auto_without_a_strict_tool_is_free_either_way(
+        self, parser, monkeypatch, on, strict
+    ):
+        monkeypatch.setattr(envs, "VLLM_ENFORCE_STRICT_TOOL_CALLING", on)
+        assert grammar(parser, tools=thermostat(strict)) is None
+
+    @pytest.mark.parametrize("on", [True, False])
+    @pytest.mark.parametrize("strict", [True, None, False])
+    @pytest.mark.parametrize(
+        "tool_choice",
+        ["required", {"type": "function", "function": {"name": "set_thermostat"}}],
+    )
+    def test_a_forced_choice_is_constrained_either_way(
+        self, parser, monkeypatch, on, strict, tool_choice
+    ):
+        monkeypatch.setattr(envs, "VLLM_ENFORCE_STRICT_TOOL_CALLING", on)
+        constrained = grammar(parser, tools=thermostat(strict), tool_choice=tool_choice)
+        assert accepts(constrained, *SET, RETURN)
+        assert not accepts(constrained, *user_message("no"))
+        assert not accepts(constrained, *tool_call("get_weather", city="Paris"))
+        # Only a strict tool holds its arguments to the schema.
+        assert holds_to_schema(constrained) == (strict is True)
+
+    @pytest.mark.parametrize("on", [True, False])
+    def test_the_server_strict_level_needs_the_switch_for_auto(
+        self, parser, monkeypatch, on
+    ):
+        monkeypatch.setattr(envs, "VLLM_ENFORCE_STRICT_TOOL_CALLING", on)
+        parser.tool_strict_level = ToolStrictLevel.PARAMETER
+        constrained = grammar(parser, tools=thermostat(None))
+        if not on:
+            # Off, the switch wins over the server level.
+            assert constrained is None
+            return
+        assert accepts(constrained, "free text", *SET, RETURN)
+        assert holds_to_schema(constrained)
 
 
 class TestReasoningGate:
