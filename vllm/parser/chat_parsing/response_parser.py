@@ -249,6 +249,11 @@ class ResponseParser:
                 else:  # "close" (always the implicit region's close here,
                     #   since explicit regions only expose their own close)
                     had_content = self._opened
+                    close_captures = {k: v for k, v in m.groupdict().items() if v is not None}
+                    if close_captures:
+                        # Rebind instead of mutating in place so emitted region_open captures stay intact,
+                        # and keep opener captures taking precedence on duplicate group names.
+                        self._captures = {**close_captures, **self._captures}
                     self._close_current(events, m.start(), m.end())
                     # Zero-width close on an already-empty region would just
                     # re-fire next iteration -- bail out to make progress.
