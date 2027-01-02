@@ -23,6 +23,7 @@ from vllm.config import (
     AttentionConfig,
     CacheConfig,
     CUDAGraphMode,
+    KVTransferConfig,
     LoRAConfig,
     ModelConfig,
     ParallelConfig,
@@ -366,6 +367,22 @@ def test_deployment_guard_accepts_only_tep8_with_dspark(checkpoints) -> None:
         "weight transfer on",
         "kv_cache_dtype=fp8_e5m2 (kernel: bf16, fp8_e4m3)",
     ]
+
+
+@pytest.mark.parametrize(
+    "connector, reasons",
+    [("UMBPStoreConnector", []), ("ExampleConnector", ["KV connector on"])],
+)
+def test_deployment_guard_accepts_only_canonical_kv_connectors(
+    checkpoints, connector, reasons
+) -> None:
+    """A connector that restores only blocks this cache layout stored keeps the
+    monokernel; one that may load foreign bytes is refused."""
+    config = _vllm_config(checkpoints / "tiny", checkpoints / "dspark", tp=8)
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector=connector, kv_role="kv_both"
+    )
+    assert deployment_refusals(config, 3, 8, _moe_parallel()) == reasons
 
 
 # ------------------------------------------------- the tiny model on one GPU
