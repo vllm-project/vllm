@@ -73,6 +73,7 @@ def _apply(
     logits: torch.Tensor,
     input_ids: list[int],
     local_pos: list[int],
+    **kwargs,
 ) -> torch.Tensor:
     idx_mapping = torch.tensor([3], dtype=torch.int32, device=DEVICE)
     expanded_idx_mapping = torch.tensor(
@@ -92,6 +93,7 @@ def _apply(
             pos=torch.zeros(len(input_ids), dtype=torch.int32, device=DEVICE),
             seq_lens_upper_bound_np=np.full(1, len(input_ids), dtype=np.int64),
         ),
+        **kwargs,
     )
     return logits.cpu()
 
@@ -151,6 +153,33 @@ def test_v2_thinking_budget_continues_multi_token_end_marker():
 
     assert out[0, END_A] == pytest.approx(1.0e9)
     assert out[1, END_B] == pytest.approx(1.0e9)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("width", [32, 93])
+def test_v2_thinking_budget_on_vocab_shards(width, dtype):
+    """Forcing on a column shard of the vocabulary (vocab-sharded verification,
+    in the model's logits dtype) gives the shard's columns of the full rows,
+    also when the end marker's tokens fall in different shards, and leaves the
+    shard's padding alone. The forced logit stays finite."""
+    req_states = _make_req_states([1, START, 10, 11, 12], prompt_len=1)
+    state = ThinkingBudgetState(req_states, MockMultiTokenEndReasoningConfig())
+    state.add_request(3, SamplingParams(thinking_token_budget=3))
+    state.apply_staged_writes()
+
+    logits = torch.randn((2, VOCAB_SIZE), device=DEVICE).to(dtype)
+    rows = {"input_ids": [12, END_A], "local_pos": [0, 1]}
+    full = _apply(state, logits.clone(), **rows)
+    forced = min(1.0e9, torch.finfo(dtype).max)
+    assert full[0, END_A].item() == pytest.approx(forced, rel=1e-2)
+    assert full[1, END_B].item() == pytest.approx(forced, rel=1e-2)
+    for start in range(0, VOCAB_SIZE, width):
+        size = min(width, VOCAB_SIZE - start)
+        shard = torch.full((2, width + 8), float("nan"), dtype=dtype, device=DEVICE)
+        shard[:, :size] = logits[:, start : start + size]
+        out = _apply(state, shard, **rows, vocab_start=start, vocab_size=size)
+        torch.testing.assert_close(out[:, :size], full[:, start : start + size])
+        assert out[:, size:].isnan().all()
 
 
 def test_v2_thinking_budget_uses_distinct_forced_end_marker():

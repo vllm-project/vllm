@@ -129,6 +129,8 @@ steps:
   - vllm/entrypoints/serve/instrumentator/health.py
   - tests/entrypoints/e2e/launchers/api_server/test_multi_api_servers.py
   - tests/v1/e2e/general/test_sharded_sampling.py
+  - vllm/model_executor/models/deepseek_v2.py
+  - vllm/model_executor/models/qwen3_moe.py
   - tests/v1/e2e/spec_decode/mtp/qwen3_5/test_mtp.py
   - tests/v1/e2e/spec_decode/test_sharded_sampling.py
   - tests/v1/e2e/spec_decode/utils.py
@@ -172,6 +174,8 @@ steps:
       - tests/v1/distributed
       - tests/entrypoints/e2e/launchers/api_server/test_multi_api_servers.py
       - tests/v1/e2e/general/test_sharded_sampling.py
+      - vllm/model_executor/models/deepseek_v2.py
+      - vllm/model_executor/models/qwen3_moe.py
       - tests/models/inkling2/test_model.py
       - vllm/models/inkling2/
       - vllm/models/inkling/
