@@ -418,7 +418,8 @@ The runner saves per-candidate YAML, server and benchmark logs,
 `context-length-results.json`, and `context-length-config.yml`. With `--apply`,
 it updates `parallel-layout-config.yml` and creates a `.before-context-sweep`
 backup. Without that flag, it leaves the selected configuration unchanged.
-Failed starts or missing required P99 metrics cannot qualify as passing.
+A candidate is ineligible if startup fails, any benchmark request fails,
+or required P99 metrics are missing.
 This optional stage does not change the default full-sweep workflow.
 
 #### B70 hardware-validation workflow
