@@ -635,7 +635,10 @@ class SpeculativeConfig:
     probability calibrated to synthetic_acceptance_rate. 'block' uses block
     verification (Sun et al.), which jointly verifies the draft tokens as a
     block instead of one at a time. 'fly' applies FLy's lossy, entropy-gated
-    deferred window to the native per-token acceptance decisions."""
+    deferred window to the native per-token acceptance decisions. 'fly' and
+    'synthetic' can accept draft tokens that the target model rejects, so they
+    are not allowed with method="suffix" while its cross-request corpus is
+    enabled."""
 
     synthetic_acceptance_rates: list[float] | None = None
     """Per-position *unconditional* acceptance rates for synthetic rejection
