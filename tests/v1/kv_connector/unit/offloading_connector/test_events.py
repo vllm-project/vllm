@@ -11,13 +11,19 @@ import msgspec
 import pytest
 import torch
 
-from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
+from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    create_worker_offload_region,
+    make_kv_cache_group,
+    release_worker_region_on_shutdown,
+)
 from tests.v1.kv_connector.unit.utils import as_single_stage, create_vllm_config
 from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm import SamplingParams
 from vllm.config import KVEventsConfig, KVTransferConfig
 from vllm.distributed.kv_events import (
     MEDIUM_CPU,
+    MEDIUM_STORAGE,
+    AllBlocksCleared,
     BlockRemoved,
     BlockStored,
 )
@@ -68,6 +74,7 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 from vllm.v1.request import Request
@@ -2324,3 +2331,241 @@ def test_lookahead_events_match_gpu(partial, mamba, source):
     assert cpu_event.lookahead_token_ids == [
         expected[block_hash][1] for block_hash in cpu_event.block_hashes
     ]
+
+
+def test_primary_reset_preserves_kvcr_cpu_removal_hashes():
+    tracker = _tracker()
+    group = _group_config(block_size=4, blocks_per_chunk=2)
+    req = _request(block_hashes=[_hash(0), _hash(1)], token_count=8)
+    [key] = _record_chunks(tracker, req, group, num_chunks=1)
+    [stored] = tracker.take_events(
+        [_stored_event([key], ownership="kvcr", removal_expected=True)]
+    )
+    tracker.reset()
+    cleared, removed = tracker.take_events(
+        [
+            OffloadingEvent(keys=[], medium=Medium.CPU, removed=True, cleared=True),
+            _removed_event([key], ownership="kvcr"),
+        ]
+    )
+    assert cleared == AllBlocksCleared(medium=MEDIUM_CPU)
+    assert removed.ownership == "kvcr"
+    assert (
+        removed.block_hashes
+        == stored.block_hashes
+        == [_wire_hash(_hash(0)), _wire_hash(_hash(1))]
+    )
+
+
+def test_tracker_cleared_event_drops_only_matching_residency():
+    tracker = _tracker()
+    group = _group_config()
+    req = _request(block_hashes=[_hash(0)], token_count=4)
+    key = _record_chunks(tracker, req, group, num_chunks=1)[0]
+    secondary_store = _stored_event(
+        [key],
+        medium=Medium.STORAGE,
+        locality=Locality.REMOTE,
+        ownership="fs",
+        removal_expected=True,
+    )
+    list(
+        tracker.take_events([_stored_event([key], medium=Medium.CPU), secondary_store])
+    )
+    assert key in tracker._pending_event_metadata
+
+    cleared_cpu = OffloadingEvent(
+        keys=[], medium=Medium.CPU, removed=True, cleared=True
+    )
+    assert list(tracker.take_events([cleared_cpu])) == [
+        AllBlocksCleared(medium=MEDIUM_CPU)
+    ]
+    # A different location with the same medium and owner must survive.
+    cleared_local = OffloadingEvent(
+        keys=[],
+        medium=Medium.STORAGE,
+        removed=True,
+        cleared=True,
+        locality=Locality.LOCAL,
+        ownership="fs",
+    )
+    assert list(tracker.take_events([cleared_local])) == [
+        AllBlocksCleared(medium=MEDIUM_STORAGE, locality="LOCAL", ownership="fs")
+    ]
+    assert key in tracker._pending_event_metadata
+
+    cleared_storage = OffloadingEvent(
+        keys=[],
+        medium=Medium.STORAGE,
+        removed=True,
+        cleared=True,
+        locality=Locality.REMOTE,
+        ownership="fs",
+    )
+    assert list(tracker.take_events([cleared_storage])) == [
+        AllBlocksCleared(medium=MEDIUM_STORAGE, locality="REMOTE", ownership="fs")
+    ]
+    assert not tracker._pending_event_metadata
+
+    # A secondary store after a primary clear in the same batch retains metadata.
+    tracker.record_store(req, group, chunk_idx=0, offload_key=key)
+    events = list(tracker.take_events([cleared_cpu, secondary_store]))
+    assert events[0] == AllBlocksCleared(medium=MEDIUM_CPU)
+    assert isinstance(events[1], BlockStored)
+    assert events[1].medium == MEDIUM_STORAGE
+    assert key in tracker._pending_event_metadata
+
+
+@pytest.mark.parametrize("tiered", [False, True])
+def test_offloading_scheduler_reset_cache_emits_cpu_clear(
+    tiered: bool, monkeypatch: pytest.MonkeyPatch, tmp_path
+):
+    monkeypatch.setattr(
+        "vllm.v1.kv_offload.cpu.shared_offload_region.SHM_PATH", str(tmp_path)
+    )
+    vllm_config = create_vllm_config(
+        block_size=4,
+        max_num_batched_tokens=16,
+        disable_hybrid_kv_cache_manager=False,
+    )
+    extra_config = {
+        "cpu_bytes_to_use": 1 << 20,
+    }
+    if tiered:
+        extra_config["spec_name"] = "TieringOffloadingSpec"
+        extra_config["secondary_tiers"] = [{"type": "example"}]
+    vllm_config.kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config=extra_config,
+    )
+    vllm_config.kv_events_config = KVEventsConfig(
+        enable_kv_cache_events=True,
+        publisher="null",
+    )
+    raw_kv_cache_config = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["layer"],
+                AttentionSpec(
+                    block_size=4,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            )
+        ],
+    )
+    worker_region = (
+        create_worker_offload_region(vllm_config, raw_kv_cache_config)
+        if tiered
+        else None
+    )
+    kv_cache_config = as_single_stage(raw_kv_cache_config)
+    offload_config = build_offloading_config(vllm_config, kv_cache_config)
+    spec = (
+        TieringOffloadingSpec(offload_config)
+        if tiered
+        else CPUOffloadingSpec(offload_config)
+    )
+    try:
+        scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+    except Exception:
+        if worker_region is not None:
+            worker_region.cleanup()
+        raise
+    if worker_region is not None:
+        release_worker_region_on_shutdown(scheduler, worker_region)
+    try:
+        scheduler.reset_cache()
+        assert list(scheduler.take_events()) == [AllBlocksCleared(medium=MEDIUM_CPU)]
+    finally:
+        scheduler.shutdown()
+
+
+def test_offloading_scheduler_reset_cache_preserves_drained_kvcr_store_and_removal(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Secondary stores drained during reset_cache() keep chunk metadata."""
+    vllm_config = create_vllm_config(
+        block_size=4,
+        max_num_batched_tokens=16,
+        disable_hybrid_kv_cache_manager=False,
+    )
+    vllm_config.kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 1 << 20,
+            "block_size": 8,
+            "self_describing_kv_events": True,
+        },
+    )
+    vllm_config.kv_events_config = KVEventsConfig(
+        enable_kv_cache_events=True,
+        publisher="null",
+    )
+    raw_kv_cache_config = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["layer"],
+                AttentionSpec(
+                    block_size=4,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            )
+        ],
+    )
+    kv_cache_config = as_single_stage(raw_kv_cache_config)
+    offload_config = build_offloading_config(vllm_config, kv_cache_config)
+    spec = CPUOffloadingSpec(offload_config)
+    scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+    try:
+        group = scheduler.config.kv_group_configs[0]
+        req = _request(block_hashes=[_hash(0), _hash(1)], token_count=8)
+        [key] = _record_chunks(scheduler._events_tracker, req, group, num_chunks=1)
+
+        # Simulate TieringOffloadingManager.reset_cache() draining an in-flight
+        # KVCR inventory event (no req_id/positions) alongside the primary clear.
+        kvcr_events = [
+            _stored_event([key], ownership="kvcr", removal_expected=True),
+        ]
+        orig_on_step_end = scheduler.manager.on_step_end
+
+        def on_step_end(context):
+            result = orig_on_step_end(context)
+            if kvcr_events:
+                result.events.extend(kvcr_events)
+                kvcr_events.clear()
+            return result
+
+        monkeypatch.setattr(scheduler.manager, "on_step_end", on_step_end)
+
+        scheduler.reset_cache()
+        # A post-reset primary store recorded before take_events() must survive.
+        req2 = _request(block_hashes=[_hash(2), _hash(3)], token_count=8, req_id="r2")
+        [post_key] = _record_chunks(
+            scheduler._events_tracker, req2, group, num_chunks=1
+        )
+
+        cleared, stored = list(scheduler.take_events())
+        assert cleared == AllBlocksCleared(medium=MEDIUM_CPU)
+        assert isinstance(stored, BlockStored)
+        assert stored.ownership == "kvcr"
+        assert stored.block_hashes == [_wire_hash(_hash(0)), _wire_hash(_hash(1))]
+        assert stored.token_ids == list(req.all_token_ids)
+        assert post_key in scheduler._events_tracker._pending_event_metadata
+
+        kvcr_events.append(_removed_event([key], ownership="kvcr"))
+        [removed] = list(scheduler.take_events())
+        assert isinstance(removed, BlockRemoved)
+        assert removed.ownership == "kvcr"
+        assert removed.block_hashes == [_wire_hash(_hash(0)), _wire_hash(_hash(1))]
+    finally:
+        scheduler.shutdown()

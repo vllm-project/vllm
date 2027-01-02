@@ -429,7 +429,12 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def reset_cache(self) -> bool | None:
         if self.connector_scheduler is None:
             return None
-        return self.connector_scheduler.reset_store()
+        if not self.connector_scheduler.reset_store():
+            return False
+        # Publish the clear even if there is no subsequent worker output.
+        events = self.connector_scheduler.take_events()
+        self._kv_cache_events = UMBPStoreKVEvents(events) if events else None
+        return True
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         assert self.connector_worker is not None

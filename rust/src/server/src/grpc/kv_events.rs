@@ -123,7 +123,11 @@ fn event_to_proto(event: KvCacheEvent) -> pb::KvCacheEvent {
     let event = match event {
         KvCacheEvent::BlockStored(stored) => Event::BlockStored(stored_to_proto(stored)),
         KvCacheEvent::BlockRemoved(removed) => Event::BlockRemoved(removed_to_proto(removed)),
-        KvCacheEvent::AllBlocksCleared => Event::AllBlocksCleared(pb::AllBlocksCleared {}),
+        KvCacheEvent::AllBlocksCleared(cleared) => Event::AllBlocksCleared(pb::AllBlocksCleared {
+            medium: cleared.medium,
+            locality: cleared.locality,
+            ownership: cleared.ownership,
+        }),
     };
     pb::KvCacheEvent { event: Some(event) }
 }

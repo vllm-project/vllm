@@ -95,7 +95,13 @@ message BlockRemoved {
   optional string ownership = 5;
 }
 
-message AllBlocksCleared {}
+// Absent medium clears all blocks. Otherwise match the exact store scope,
+// including absent locality and ownership (the primary has no owner).
+message AllBlocksCleared {
+  optional string medium = 1;
+  optional string locality = 2;
+  optional string ownership = 3;
+}
 
 // The untagged keys of one block, as published: the LoRA name,
 // `(mm_identifier, offset)` pairs, the cache salt and prompt embedding digests.

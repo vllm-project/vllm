@@ -161,7 +161,12 @@ class KVCacheSnapshot:
                 for h in event.block_hashes:
                     self._remove((scope, self._hash(h)))
             elif isinstance(event, AllBlocksCleared):
-                for key in [k for k in self._live if k[0][0] in (MEDIUM_GPU, None)]:
+                cleared = (event.medium, event.locality, event.ownership)
+                for key in [
+                    (scope, h)
+                    for scope, h in self._live
+                    if event.medium is None or (scope[0], scope[2], scope[3]) == cleared
+                ]:
                     count = self._live.pop(key)
                     self._references -= count
                     self._release_live(key[1], count)

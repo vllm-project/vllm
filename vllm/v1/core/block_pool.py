@@ -840,7 +840,7 @@ class BlockPool:
         logger.info("Successfully reset prefix cache")
 
         if self.enable_kv_cache_events:
-            self.kv_event_queue.append(AllBlocksCleared())
+            self.kv_event_queue.append(AllBlocksCleared(medium=self.medium))
 
     def reset_prefix_cache(self) -> bool:
         """Reset this pool's prefix cache if all non-null blocks are free."""

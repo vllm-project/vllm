@@ -1053,6 +1053,17 @@ class CPUOffloadingManager(OffloadingManager):
             if chunk_id not in held
         ]
 
+        if self.events is not None:
+            # Pre-reset primary events are superseded by the clear.
+            self.events = [
+                OffloadingEvent(
+                    keys=[],
+                    medium=self.medium,
+                    removed=True,
+                    cleared=True,
+                )
+            ]
+
     @override
     def on_reset_flushed(
         self, fatal_keys: Collection[OffloadKey] = (), *, reset_id: int = 0

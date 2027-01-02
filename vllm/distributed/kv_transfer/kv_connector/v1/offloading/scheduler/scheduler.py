@@ -504,6 +504,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             },
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
         )
+        self._pending_kv_events: list[KVCacheEvent] = []
 
         handler_classes: list[type[StoreTriggerHandler]] = []
         if store_handoffs:
@@ -3157,10 +3158,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
         placeholder payload so consumers can ignore it.
 
         Yields:
-            `BlockStored` or `BlockRemoved` events corresponding to
-            the underlying `OffloadingEvent` stream.
+            `BlockStored`, `BlockRemoved`, or `AllBlocksCleared` events
+            corresponding to the underlying `OffloadingEvent` stream.
 
         """
+        if self._pending_kv_events:
+            pending, self._pending_kv_events = self._pending_kv_events, []
+            yield from pending
         if self._manager_results.events_stale:
             self._poll_manager_results()
         manager_events = self._manager_results.take_events()
@@ -3290,10 +3294,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
         for handler in self._store_handlers.values():
             handler.reset()
 
-        # The manager pool is empty; pending event payloads and announced
-        # reference counts are stale.
-        self._events_tracker.reset()
-
         # Note: _current_batch_jobs_to_flush is intentionally NOT cleared.
         # The load flush IDs collected above must be delivered to workers.
         if self._chunks_being_loaded is not None:
@@ -3301,7 +3301,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         # The reset can end the manager's pending work, e.g. by draining the
         # cascades in flight, so refresh the flag has_pending_push_work() reads.
+        # Translate drained events before resetting the tracker so secondary
+        # stores completed during drain keep their chunk metadata.
         self._manager_results.add(self.manager.on_step_end(StepEndContext()))
+        if self._manager_results.events:
+            drained, self._manager_results.events = self._manager_results.events, []
+            self._pending_kv_events.extend(self._events_tracker.take_events(drained))
+
+        self._events_tracker.reset()
 
     def shutdown(self) -> None:
         self.manager.shutdown()

@@ -13,6 +13,7 @@ from vllm.config import VllmConfig
 from vllm.distributed.kv_events import (
     MEDIUM_CPU,
     MEDIUM_STORAGE,
+    AllBlocksCleared,
     BlockRemoved,
     BlockStored,
     KVCacheEvent,
@@ -226,6 +227,7 @@ class SimpleCPUOffloadScheduler:
         self.fa_block_size: int = self.group_block_sizes[self.fa_gidx]
         assert self.block_size % self.fa_block_size == 0
         self.cpu_block_pool: BlockPool = self.cpu_coordinator.block_pool
+        self.cpu_block_pool.medium = self.kv_event_medium
         # GPU KV cache manager reference - bound after scheduler builds it
         self._kv_cache_manager: KVCacheManager | None = None
 
@@ -1463,7 +1465,7 @@ class SimpleCPUOffloadScheduler:
     def take_events(self) -> Iterable[KVCacheEvent]:
         events = self.cpu_block_pool.take_events()
         for event in events:
-            if isinstance(event, BlockRemoved):
+            if isinstance(event, (BlockRemoved, AllBlocksCleared)):
                 event.medium = self.kv_event_medium
                 event.locality = "LOCAL"
         return events

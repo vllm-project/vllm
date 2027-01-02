@@ -100,7 +100,7 @@ def test_sparse_store_alone_is_left_out():
 def test_reset_keeps_cpu_dependencies():
     snap = KVCacheSnapshot()
     snap.apply([store([1]), store([1], medium="CPU", tokens=[])])
-    snap.apply([AllBlocksCleared()])
+    snap.apply([AllBlocksCleared(medium="GPU")])
     assert consume(wire(snap.export())) == Counter({("CPU", None, 1): 1})
 
 
