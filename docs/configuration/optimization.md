@@ -129,6 +129,42 @@ llm = LLM(model="meta-llama/Llama-3.1-8B-Instruct", max_num_batched_tokens=16384
 
 See related papers for more details (<https://arxiv.org/pdf/2401.08671> or <https://arxiv.org/pdf/2308.16369>).
 
+## Per-request latency tiers
+
+For colocated autoregressive generation, use
+`--scheduler-cls vllm.v1.core.sched.latency_tiers.LatencyTierScheduler`
+to let requests specify separate targets for time to first token
+(`ttft_tier`) and time per output token (`tpot_tier`). The default scheduler
+ignores both hints. With the Python OpenAI server, pass them to Chat Completions
+or Completions through the client's `extra_body` argument.
+
+```python
+extra_body = {"vllm_xargs": {"ttft_tier": "ultra_fast", "tpot_tier": "normal"}}
+```
+
+Each tier accepts `slow`, `normal`, `fast`, or `ultra_fast`. Missing or
+unrecognized values in valid `vllm_xargs` entries count as `normal`.
+For offline inference, set the same two keys in `SamplingParams.extra_args`.
+
+The scheduler may move one of the first seven waiting requests to the front
+per step. It weighs both tiers against prompt length and the requested output
+limit. When running decodes request faster streaming, it favors shorter prompts
+to reduce interference. Before promoting a request, the scheduler reserves
+running work, including draft tokens and any extra drafting slots. With
+chunked prefill disabled, the full prompt must fit before prefix cache lookup.
+A one-token cache miss can require speculative padding even with chunked
+prefill, so promotion waits until a full draft group fits.
+
+Each waiter can be passed at most six times by this policy. The hints provide
+no deadline guarantee, and other requests may wait longer. On a shared service,
+enforce tier entitlements at the gateway.
+
+An all-normal candidate prefix keeps its order. Priority scheduling,
+cache-aware admission, cross-rank prefill hold, a prefill interval above one,
+pipeline microbatch caps, and KV or encoder cache connectors retain their
+existing admission order. The policy stops scanning at multimodal, LoRA,
+streaming-input, or previously started requests.
+
 ## Prefill Progress
 
 `--enable-prefill-progress` makes the engine report, per request, how much prefill work it has left, so a router can price a running request by what remains instead of by what it estimated at admission. It is off by default and requires the Rust frontend: the value travels on the request's gRPC stream, which the Python OpenAI server does not serve.

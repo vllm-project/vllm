@@ -6,10 +6,16 @@ from unittest.mock import Mock
 
 import pytest
 
+from tests.config_utils import create_test_model_config
+from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.latency_tiers import (
+    LatencyTierAsyncScheduler,
+    LatencyTierScheduler,
+)
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputGrammar
 from vllm.v1.utils import ConstantList
@@ -37,6 +43,167 @@ def _make_model_runner_output(
         prompt_logprobs_dict={},
         pooler_output=[],
     )
+
+
+@pytest.mark.parametrize(
+    ("policy", "hint"), [("fcfs", ["fast"]), ("fcfs", "normal"), ("priority", "fast")]
+)
+def test_latency_tiers_preserve_native_order(policy, hint):
+    scheduler = create_scheduler(
+        model=create_test_model_config().model,
+        skip_tokenizer_init=True,
+        scheduler_cls=LatencyTierScheduler,
+        scheduling_policy=policy,
+        max_num_active_seqs=1,
+    )
+    (ordinary,) = create_requests(1, num_tokens=32, req_ids=["ordinary"])
+    (short,) = create_requests(
+        1,
+        num_tokens=4,
+        sampling_params=SamplingParams(max_tokens=1, extra_args={"ttft_tier": hint}),
+    )
+    scheduler.add_request(ordinary)
+    scheduler.add_request(short)
+    assert list(scheduler.schedule().num_scheduled_tokens) == ["ordinary"]
+
+
+@pytest.mark.parametrize(
+    ("running", "chunked", "expected"),
+    [
+        (3, False, {"ordinary": 4}),
+        (2, False, {"urgent": 30}),
+        (3, True, {"urgent": 29}),
+    ],
+)
+def test_latency_tiers_account_for_decode_budget(
+    running: int, chunked: bool, expected: dict[str, int]
+):
+    scheduler = create_scheduler(
+        model=create_test_model_config().model,
+        skip_tokenizer_init=True,
+        scheduler_cls=LatencyTierScheduler,
+        async_scheduling=True,
+        max_num_batched_tokens=32,
+        max_model_len=32,
+        enable_chunked_prefill=chunked,
+    )
+    for req in create_requests(running, num_tokens=4):
+        scheduler.add_request(req)
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, _make_model_runner_output(output))
+
+    (ordinary,) = create_requests(1, num_tokens=4, req_ids=["ordinary"])
+    (urgent,) = create_requests(
+        1,
+        num_tokens=30,
+        req_ids=["urgent"],
+        sampling_params=SamplingParams(max_tokens=1, extra_args={"ttft_tier": "fast"}),
+    )
+    scheduler.add_request(ordinary)
+    scheduler.add_request(urgent)
+    output = scheduler.schedule()
+    decodes = {str(i): 1 for i in range(running)}
+    assert output.num_scheduled_tokens == decodes | expected
+
+
+@pytest.mark.parametrize(
+    ("chunked", "drafts", "prompt", "expected"),
+    [
+        (False, 2, 3, {"ordinary": 2}),
+        (False, 1, 3, {"urgent": 3}),
+        (False, 0, 3, {"urgent": 3}),
+        (True, 2, 1, {"ordinary": 2}),
+        (True, 1, 1, {"urgent": 3}),
+    ],
+)
+def test_latency_tiers_reserve_speculative_work(
+    chunked: bool, drafts: int, prompt: int, expected: dict[str, int]
+):
+    """Neither an unsplittable prompt nor a padded decode may strand a waiter."""
+    scheduler = create_scheduler(
+        model=create_test_model_config().model,
+        skip_tokenizer_init=True,
+        scheduler_cls=LatencyTierScheduler,
+        max_num_seqs=3,
+        max_num_batched_tokens=5,
+        max_model_len=5,
+        num_speculative_tokens=2,
+        enable_chunked_prefill=chunked,
+    )
+    (running,) = create_requests(1, num_tokens=1)
+    scheduler.add_request(running)
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, _make_model_runner_output(output))
+    scheduler.update_draft_token_ids(DraftTokenIds(["0"], [list(range(drafts))]))
+
+    (ordinary,) = create_requests(1, num_tokens=2, req_ids=["ordinary"], max_tokens=1)
+    (urgent,) = create_requests(
+        1,
+        num_tokens=prompt,
+        req_ids=["urgent"],
+        sampling_params=SamplingParams(max_tokens=1, extra_args={"ttft_tier": "fast"}),
+    )
+    scheduler.add_request(ordinary)
+    scheduler.add_request(urgent)
+    assert scheduler.schedule().num_scheduled_tokens == {"0": 1 + drafts} | expected
+
+
+def test_latency_tiers_bound_bypasses_across_admissions():
+    scheduler = create_scheduler(
+        model=create_test_model_config().model,
+        skip_tokenizer_init=True,
+        async_scheduling=True,
+        scheduler_cls=LatencyTierAsyncScheduler,
+        max_num_active_seqs=1,
+    )
+    (ordinary,) = create_requests(1, max_tokens=1, req_ids=["ordinary"])
+    scheduler.add_request(ordinary)
+    urgent = create_requests(
+        8,
+        sampling_params=SamplingParams(max_tokens=1, extra_args={"ttft_tier": "fast"}),
+    )
+    order = []
+    for req in urgent:
+        scheduler.add_request(req)
+        output = scheduler.schedule()
+        order.extend(output.num_scheduled_tokens)
+        scheduler.update_from_output(output, _make_model_runner_output(output))
+
+    assert order == ["0", "1", "2", "3", "4", "5", "ordinary", "6"]
+    assert list(scheduler.waiting) == [urgent[-1]]
+
+
+@pytest.mark.parametrize(
+    ("tier", "first"), [("normal", "long"), ("ultra_fast", "short")]
+)
+def test_latency_tiers_account_for_running_decodes(tier: str, first: str):
+    scheduler = create_scheduler(
+        model=create_test_model_config().model,
+        skip_tokenizer_init=True,
+        async_scheduling=True,
+        scheduler_cls=LatencyTierScheduler,
+        max_num_active_seqs=2,
+    )
+    (running,) = create_requests(
+        1, sampling_params=SamplingParams(extra_args={"tpot_tier": tier})
+    )
+    scheduler.add_request(running)
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, _make_model_runner_output(output))
+
+    for name, length, cap in [("long", 32, 4), ("short", 4, 32)]:
+        (request,) = create_requests(
+            1,
+            num_tokens=length,
+            req_ids=[name],
+            sampling_params=SamplingParams(
+                max_tokens=cap, extra_args={"ttft_tier": "fast"}
+            ),
+        )
+        scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == [first]
 
 
 @pytest.mark.parametrize("max_tokens", [1, 2, 3, 5])
