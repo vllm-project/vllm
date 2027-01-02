@@ -97,7 +97,8 @@ void moe_gptq_gemm_rdna3(
     torch::stable::Tensor b_qzeros, torch::stable::Tensor topk_weights,
     torch::stable::Tensor sorted_token_ids, torch::stable::Tensor expert_ids,
     torch::stable::Tensor num_tokens_post_padded, int64_t top_k,
-    int64_t block_size_m, bool mul_topk_weight, int64_t output_topk);
+    int64_t block_size_m, bool mul_topk_weight, int64_t output_topk,
+    bool use_v2_format);
 
 void moe_q4_wmma_gemm_rdna3(
     torch::stable::Tensor a, torch::stable::Tensor c, torch::stable::Tensor w,
