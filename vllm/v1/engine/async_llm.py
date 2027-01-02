@@ -441,6 +441,9 @@ class AsyncLLM(EngineClient):
 
         return self._supported_tasks
 
+    def get_ec_mooncake_consumers(self) -> list[dict[str, str | int]]:
+        return self.engine_core.get_ec_mooncake_consumers()
+
     def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
         return self.engine_core.get_kv_cache_group_metadata()
 

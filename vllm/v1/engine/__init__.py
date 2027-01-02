@@ -149,6 +149,9 @@ class EngineCoreReadyResponse:
     instance_id: str
     supports_lora: bool
     max_loras: int
+    # First Mooncake EC control shard, when this engine consumes pushed embeddings.
+    ec_mooncake_control_addr: str | None = None
+    ec_mooncake_instance_id: str | None = None
     mamba_block_size: int | None = None
     # KV cache capacity (None for encoder-only/attention-free models).
     kv_cache_size_tokens: int | None = None

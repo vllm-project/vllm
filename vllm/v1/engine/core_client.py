@@ -197,6 +197,9 @@ class EngineCoreClient(ABC):
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         raise NotImplementedError
 
+    def get_ec_mooncake_consumers(self) -> list[dict[str, str | int]]:
+        return []
+
     def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
         raise NotImplementedError
 
@@ -694,6 +697,7 @@ class MPClient(EngineCoreClient):
         self._renderer: BaseRenderer | None = renderer
         self._effective_attention_block_sizes: set[int | None] = set()
         self._kv_event_sources: dict[int, KVEventsConfig] = {}
+        self._ec_mooncake_consumers: dict[int, EngineCoreReadyResponse] = {}
         self._kv_cache_groups: list[KVCacheGroupMetadata] = []
 
         # ZMQ setup.
@@ -932,6 +936,22 @@ class MPClient(EngineCoreClient):
     def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
         return self._kv_cache_groups
 
+    def get_ec_mooncake_consumers(self) -> list[dict[str, str | int]]:
+        live_ranks = {
+            int.from_bytes(identity, "little") for identity in self.core_engines
+        }
+        return [
+            {
+                "control_address": ready.ec_mooncake_control_addr,
+                "data_parallel_rank": rank,
+                "instance_id": ready.ec_mooncake_instance_id,
+            }
+            for rank, ready in sorted(self._ec_mooncake_consumers.items())
+            if rank in live_ranks
+            and ready.ec_mooncake_control_addr is not None
+            and ready.ec_mooncake_instance_id is not None
+        ]
+
     def _apply_ready_response(self, payload: bytes) -> None:
         """Decode an EngineCoreReadyResponse and sync any post-initialization
         config changes (e.g. auto-fitted max_model_len) back to the frontend."""
@@ -950,6 +970,10 @@ class MPClient(EngineCoreClient):
         )
         if response is None:
             return
+        if response.ec_mooncake_control_addr:
+            self._ec_mooncake_consumers[response.data_parallel_rank] = response
+        else:
+            self._ec_mooncake_consumers.pop(response.data_parallel_rank, None)
         if groups := response.kv_cache_groups:
             if not self._kv_cache_groups:
                 self._kv_cache_groups = groups

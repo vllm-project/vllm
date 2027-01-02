@@ -227,6 +227,15 @@ impl pb::control_server::Control for ControlServiceImpl {
             rl_capabilities: Some(self.rl_capabilities()),
             proto_version: pb::VERSION.to_string(),
             effective_attention_block_size: self.client().effective_attention_block_size(),
+            ec_mooncake_consumers: crate::server_info::ec_mooncake_consumers(self.client())
+                .map(
+                    |(control_address, data_parallel_rank, instance_id)| pb::MooncakeEcConsumer {
+                        control_address: control_address.to_string(),
+                        data_parallel_rank,
+                        instance_id: instance_id.to_string(),
+                    },
+                )
+                .collect(),
             num_hash_lookahead_tokens: self.client().num_hash_lookahead_tokens(),
         }))
     }

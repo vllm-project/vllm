@@ -306,6 +306,10 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
 
     if has_engine_core {
         router = router.route("/kv_event_sources", get(kv_event_sources::kv_event_sources));
+        router = router.route(
+            "/v1/ec_mooncake_consumers",
+            get(health::ec_mooncake_consumers),
+        );
     }
 
     if let Some(profiler) = state.profiler() {

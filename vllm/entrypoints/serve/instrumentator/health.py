@@ -18,6 +18,19 @@ def engine_client(request: Request) -> EngineClient:
     return request.app.state.engine_client
 
 
+@router.get("/v1/ec_mooncake_consumers")
+async def ec_mooncake_consumers(raw_request: Request) -> JSONResponse:
+    """List healthy Mooncake EC consumer replicas for this frontend."""
+    client = engine_client(raw_request)
+    if client is None:
+        return JSONResponse({"ec_mooncake_consumers": []})
+    try:
+        await client.check_health()
+    except EngineDeadError:
+        return JSONResponse({"ec_mooncake_consumers": []}, status_code=503)
+    return JSONResponse({"ec_mooncake_consumers": client.get_ec_mooncake_consumers()})
+
+
 @router.get("/health", response_class=Response)
 async def health(raw_request: Request) -> Response:
     """Health check."""

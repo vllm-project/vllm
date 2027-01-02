@@ -335,6 +335,10 @@ class EngineClient(ABC):
         """Get supported tasks."""
         raise NotImplementedError
 
+    def get_ec_mooncake_consumers(self) -> list[dict[str, str | int]]:
+        """List the Mooncake EC consumer replicas served by this frontend."""
+        return []
+
     def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
         """Get the engine's KV cache group layout."""
         raise NotImplementedError
