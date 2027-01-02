@@ -562,6 +562,14 @@ class EngineCoreSentinel:
                     local_error = exc
                 success.zero_()
         if success.item():
+            if (
+                self._initial_dp_size > 1
+                and self.parallel_config.cpu_distributed_timeout is not None
+            ):
+                set_gloo_backend_timeout(
+                    cast("DPEngineCoreProc", engine).dp_group,
+                    self.parallel_config.cpu_distributed_timeout,
+                )
             return
 
         if terminal:
@@ -606,9 +614,12 @@ class EngineCoreSentinel:
         engine = cast("DPEngineCoreProc", self.engine)
 
         prefix_store = PrefixStore(f"ft_engine_dp_{recovery_round}", engine.dp_store)
-        timeout = self.parallel_config.cpu_distributed_timeout
-        if timeout is None:
-            timeout = _get_default_timeout(Backend.GLOO)
+        cpu_timeout = self.parallel_config.cpu_distributed_timeout
+        timeout = (
+            _get_default_timeout(Backend.GLOO)
+            if cpu_timeout is None
+            else max(cpu_timeout, timedelta(seconds=self.engine_recovery_timeout_sec))
+        )
         new_group = init_gloo_process_group(
             prefix_store=prefix_store,
             group_rank=dense_rank,
