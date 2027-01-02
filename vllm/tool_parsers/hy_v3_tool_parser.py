@@ -296,10 +296,6 @@ class HYV3ToolParser(ToolParser):
             re.DOTALL,
         )
 
-        self.tool_call_portion_regex = re.compile(
-            rf"{self.tool_call_start_token}(.*?){self.tool_sep_token}(.*)", re.DOTALL
-        )
-
         self.func_args_regex = re.compile(
             rf"{self.arg_key_start_token}(.*?){self.arg_key_end_token}\s*"
             rf"{self.arg_value_start_token}(.*?){self.arg_value_end_token}",
@@ -333,21 +329,10 @@ class HYV3ToolParser(ToolParser):
         request: ChatCompletionRequest,
     ) -> list[ToolCall]:
         try:
-            function_call_tuples = []
-            # start_token{name}sep_token{args}end_token...
-            function_calls = self.tool_call_regex.findall(model_output)
-            if function_calls:
-                function_call_tuples.extend(function_calls)
-                remaining = model_output.split(self.tool_call_end_token)[-1]
-                function_calls = self.tool_call_portion_regex.findall(remaining)
-                function_call_tuples += function_calls
-            else:
-                function_calls = self.tool_call_portion_regex.findall(model_output)
-                if function_calls:
-                    function_call_tuples.extend(function_calls)
             tool_calls = []
-            for match in function_call_tuples:
-                function_name, function_args = match
+            for function_name, function_args in self.tool_call_regex.findall(
+                model_output
+            ):
                 function_name = function_name.strip()
                 function_args = function_args.strip()
 
@@ -389,9 +374,10 @@ class HYV3ToolParser(ToolParser):
                 s_index = model_output.find(self.tool_calls_start_token)
                 content = model_output[:s_index] if s_index != -1 else model_output
                 return ExtractedToolCallInformation(
-                    tools_called=True,
+                    tools_called=bool(tool_calls),
                     tool_calls=tool_calls,
-                    content=content if content else None,
+                    content=content or None,
+                    content_is_final=True,
                 )
 
             except Exception:

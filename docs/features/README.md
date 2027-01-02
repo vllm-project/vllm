@@ -5,6 +5,10 @@
 - [OffloadingConnector](kv_offloading_usage.md)
 - [UMBPStoreConnector](umbp_store_connector_usage.md)
 
+## Tool Calling
+
+- [Truncated tool calls](tool_calling.md#truncated-tool-calls)
+
 ## Compatibility Matrix
 
 The tables below show mutually exclusive features and the support on some hardware.

@@ -724,11 +724,7 @@ class ParserEngine(Parser):
             initial_state=ParserState.CONTENT,
         )
         if parsed_content is not None and tool_call_info.content is None:
-            tool_call_info = ExtractedToolCallInformation(
-                tools_called=tool_call_info.tools_called,
-                tool_calls=tool_call_info.tool_calls,
-                content=parsed_content,
-            )
+            tool_call_info.content = parsed_content
         return tool_call_info
 
     def extract_tool_calls_streaming(
@@ -885,6 +881,8 @@ class ParserEngine(Parser):
         finally:
             self._emit_arg_deltas = True
         tool_call_info = self._build_extracted_result()
+        if events and events[-1].type == EventType.TOOL_CALL_INCOMPLETE:
+            tool_call_info.content_is_final = True
 
         reasoning = delta.reasoning if delta else None
         if reasoning and self._strip_trailing_reasoning_ws:
@@ -971,6 +969,13 @@ class ParserEngine(Parser):
                     if not suppress:
                         seen_tool_event = True
                         self._handle_tool_end(event, tool_call_deltas)
+                case EventType.TOOL_CALL_INCOMPLETE:
+                    if not suppress:
+                        # Finish deltas already in flight, but never return the
+                        # unfinished call in the non-streaming result.
+                        if self._tool_slots[event.tool_index].name_sent:
+                            self._handle_tool_end(event, tool_call_deltas)
+                        self._tool_slots.pop()
                 case EventType.REASONING_START:
                     pass  # no delta-level effect
 

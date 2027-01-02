@@ -34,6 +34,7 @@ from vllm.parser.engine.parser_engine_config import (
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
+    from vllm.entrypoints.generate.base.protocol import ExtractedToolCallInformation
     from vllm.tokenizers import TokenizerLike
     from vllm.tool_parsers.abstract_tool_parser import Tool
 
@@ -295,6 +296,7 @@ def glm47_moe_config(thinking: bool = True) -> ParserEngineConfig:
         stream_arg_deltas=True,
         tool_args_json=False,
         validate_tool_names=True,
+        require_tool_call_end=True,
     )
 
 
@@ -348,6 +350,26 @@ class Glm47MoeParser(ParserEngine):
         if 0 <= idx < len(self._tool_slots):
             self._tool_slots[idx].name = self._tool_slots[idx].name.strip()
         super()._handle_tool_end(event, deltas)
+
+    def extract_tool_calls_from_content(
+        self, content: str, request: ChatCompletionRequest
+    ) -> ExtractedToolCallInformation:
+        result = super().extract_tool_calls_from_content(content, request)
+        if (
+            result.content_is_final
+            and isinstance(request, ChatCompletionRequest)
+            and request.tools
+        ):
+            # GLM has no name delimiter. Only discard a possible tool name.
+            tail = content.rpartition(TOOL_CALL_START)[2].lstrip()
+            name, marker, _ = tail.partition("<")
+            result.content_is_final = any(
+                tool.function.name == name.rstrip()
+                if marker
+                else tool.function.name.startswith(name)
+                for tool in request.tools
+            )
+        return result
 
     def extract_reasoning(
         self,
