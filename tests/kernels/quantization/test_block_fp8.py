@@ -3,7 +3,6 @@
 
 # Adapted from https://github.com/sgl-project/sglang/pull/2575
 import itertools
-import types
 
 import pytest
 import torch
@@ -290,17 +289,18 @@ def test_w8a8_block_fp8_cutlass_matmul(M):
     not (current_platform.is_cuda() and current_platform.has_device_capability(90)),
     reason="torch._scaled_mm DeepSeek-style block scaling only supports SM90.",
 )
-def test_w8a8_block_fp8_torch_scaled_mm_matmul():
-    # BlockWiseTorchFp8LinearKernel: 1x128 activation + 128x128 weight
-    # block scaling routed through torch._scaled_mm. M=83 is not a multiple of
-    # 4 so this also exercises the M-padding path.
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("K", [128, 2304, 7168])
+@torch.inference_mode()
+def test_w8a8_block_fp8_torch_scaled_mm_matmul(K, compiled, default_vllm_config):
+    # M=83 and the 1 and 18 blocks of K are not multiples of 4, which
+    # cuBLASLt requires of the scale strides.
     from vllm.model_executor.kernels.linear.fp8.pytorch import (
         BlockWiseTorchFp8LinearKernel,
     )
 
     M = 83
     N = 576
-    K = 7168
     block_size = [128, 128]
     out_dtype = torch.bfloat16
     seed = 0
@@ -330,11 +330,35 @@ def test_w8a8_block_fp8_torch_scaled_mm_matmul():
         A_fp32, block_size[1], column_major_scales=True
     )
 
-    stub = BlockWiseTorchFp8LinearKernel.__new__(BlockWiseTorchFp8LinearKernel)
-    stub.config = types.SimpleNamespace(out_dtype=out_dtype)
-    out = stub.apply_block_scaled_mm(
-        A_fp8_cuda.cuda(), B_fp8.cuda(), As_cuda.cuda(), Bs.cuda()
+    kernel = BlockWiseTorchFp8LinearKernel(
+        Fp8LinearLayerConfig(
+            weight_quant_key=kFp8Static128BlockSym,
+            activation_quant_key=kFp8Dynamic128Sym,
+            weight_shape=(N, K),
+            input_dtype=out_dtype,
+            out_dtype=out_dtype,
+        )
     )
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(B_fp8.cuda(), requires_grad=False)
+    layer.weight_scale_inv = torch.nn.Parameter(Bs.cuda(), requires_grad=False)
+    kernel.process_weights_after_loading(layer)
+
+    fn = kernel.apply_block_scaled_mm
+    if compiled:
+        # As in vLLM: compile once, here at an aligned M, and drop the guards.
+        fn = torch.compile(
+            fn,
+            fullgraph=True,
+            options={"guard_filter_fn": torch.compiler.skip_all_guards_unsafe},
+        )
+        A_trace, As_trace = per_token_group_quant_fp8(
+            A_fp32[:8], block_size[1], column_major_scales=True
+        )
+        torch._dynamo.mark_dynamic(A_trace, 0)
+        torch._dynamo.mark_dynamic(As_trace, 0)
+        fn(A_trace, layer.weight, As_trace, layer.weight_scale_inv)
+    out = fn(A_fp8_cuda, layer.weight, As_cuda, layer.weight_scale_inv)
 
     ref_out = ref_out.cuda()
     rel_diff = torch.mean(

@@ -16,6 +16,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import round_up
 
 from .base import (
     Fp8LinearKernel,
@@ -423,6 +424,25 @@ class BlockWiseTorchFp8LinearKernel(Fp8BlockLinearKernel):
             )
         return True, None
 
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        super().process_weights_after_loading(layer)
+        if not current_platform.is_cuda():
+            return
+        # cuBLASLt needs 16-byte aligned columns in both scales, and
+        # torch._scaled_mm only takes packed ones, so pad K to 4 blocks.
+        params = self._get_layer_params(layer)
+        weight, scale = params.weight.data, params.block_scale.data
+        N, K = weight.shape
+        K_padded = round_up(K, 4 * 128)
+        if K_padded == K:
+            return
+        weight_padded = weight.new_zeros((N, K_padded))
+        weight_padded[:, :K] = weight
+        scale_padded = scale.new_ones((scale.shape[0], K_padded // 128))
+        scale_padded[:, : scale.shape[1]] = scale
+        replace_parameter(layer, params.WEIGHT, weight_padded)
+        replace_parameter(layer, params.block_scale_attr, scale_padded)
+
     def apply_block_scaled_mm(
         self,
         A: torch.Tensor,
@@ -430,21 +450,16 @@ class BlockWiseTorchFp8LinearKernel(Fp8BlockLinearKernel):
         As: torch.Tensor,
         Bs: torch.Tensor,
     ) -> torch.Tensor:
-        # torch._scaled_mm implemented by cuBLASLt requires the M dimension to be a
-        # multiple of 4; pad A (and its column-major scale) up and slice back.
-        # https://docs.nvidia.com/cuda/cublas/index.html?highlight=128%2520element%25201D%2520and%2520128x128%25202D#scaling-factors-layouts
-        M = A.shape[0]
-        pad = (-M) % 4 if current_platform.is_cuda() else 0
-        if pad:
-            Ap = A.new_empty((M + pad, A.shape[1]))
-            Ap[:M] = A
-            A = Ap
-            # As is column-major [M, ceil(K/128)] (stride (1, M)); build a padded
-            # column-major buffer and copy only the valid rows. Padded rows are left
-            # uninitialized — they don't affect the sliced-back output.
-            Asp = As.new_empty((As.shape[1], M + pad)).t()
-            Asp[:M] = As
-            As = Asp
+        M, K = A.shape
+        if current_platform.is_cuda():
+            # Likewise pad M to a multiple of 4, and K to the weight. Always add
+            # rows: compiled at an aligned M, `[:M]` would be kept as a no-op.
+            M_padded = (M // 4 + 1) * 4
+            A_padded = A.new_zeros((M_padded, B.shape[1]))
+            A_padded[:M, :K] = A
+            As_padded = As.new_ones((Bs.shape[1], M_padded)).t()
+            As_padded[:M, : As.shape[1]] = As
+            A, As = A_padded, As_padded
 
         output = torch._scaled_mm(
             A,
@@ -455,6 +470,4 @@ class BlockWiseTorchFp8LinearKernel(Fp8BlockLinearKernel):
         )
         if type(output) is tuple and len(output) == 2:
             output = output[0]
-        if pad:
-            output = output[:M, :]
-        return output
+        return output[:M]
