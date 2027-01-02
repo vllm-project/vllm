@@ -80,7 +80,8 @@ def test_preprocess_error_handling(monkeypatch: pytest.MonkeyPatch):
 
 
 def _malformed_request(n: int) -> EngineCoreRequest:
-    """A request whose placeholder range vLLM's frontends would never build."""
+    """The placeholder range would fail validation on any vLLM frontend: its
+    `is_embed` mask is empty, but its `length` is 2."""
     empty_mask = torch.zeros(0, dtype=torch.bool)
     feature = MultiModalFeatureSpec(
         data=None,
