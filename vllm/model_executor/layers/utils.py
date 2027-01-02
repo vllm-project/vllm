@@ -495,7 +495,14 @@ def rocm_unquantized_gemm_impl(
 
         return linear_batch_invariant(x, weight, bias)
 
-    from vllm.platforms.rocm import on_gfx1x, on_gfx9, on_gfx11, on_gfx950, on_rdna4
+    from vllm.platforms.rocm import (
+        on_gfx1x,
+        on_gfx9,
+        on_gfx11,
+        on_gfx950,
+        on_gfx1201,
+        on_rdna4,
+    )
 
     n = x.numel() // x.size(-1)
     m = weight.shape[0]
@@ -602,6 +609,15 @@ def rocm_unquantized_gemm_impl(
         x_view = x.reshape(-1, x.size(-1)).contiguous()
         out = ops.LLMM1(weight, x_view, 4)
         return out.reshape(*x.shape[:-1], weight.shape[0])
+
+    if on_gfx1201():
+        from vllm.model_executor.kernels.linear.gfx1201_prefill_gemm import (
+            gfx1201_prefill_gemm,
+            use_gfx1201_prefill_gemm,
+        )
+
+        if use_gfx1201_prefill_gemm(x, weight, bias):
+            return gfx1201_prefill_gemm(x, weight)
 
     # AITER's gfx950 FlyDSL A16W16 kernel addresses C with int32 offsets and
     # reads A/B through 4 GiB buffer descriptors (ROCm/aiter#6853).

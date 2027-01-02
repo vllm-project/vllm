@@ -14,6 +14,7 @@ if current_platform.is_cuda():
         allow_module_level=True,
     )
 
+from vllm.model_executor.kernels.linear import gfx1201_prefill_gemm
 from vllm.model_executor.layers import utils
 
 
@@ -24,6 +25,15 @@ def _on_gfx11() -> bool:
     from vllm.platforms.rocm import on_gfx11
 
     return on_gfx11()
+
+
+def _on_gfx1201() -> bool:
+    """gfx1201 check that is safe to evaluate at collection time on any platform."""
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx1201
+
+    return on_gfx1201()
 
 
 @pytest.mark.parametrize("m", [1, 128])
@@ -435,3 +445,68 @@ def test_rocm_unquantized_gemm_gfx950_wvsplitkrc_fits_reported_cus(
     grids = [call.args[2] for call in wvsplitkrc_mock.call_args_list]
     assert grids == ([cu_count] if takes_wvsplitkrc else [])
     assert torch.equal(out, ref)
+
+
+@pytest.mark.skipif(not _on_gfx1201(), reason="the prefill GEMM is for gfx1201")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    ("m", "n", "k"),
+    [
+        (257, 5120, 3584),
+        (384, 6144, 4096),
+        (320, 5200, 3648),  # partial M and N tiles
+    ],
+)
+def test_gfx1201_prefill_gemm(monkeypatch, dtype, m, n, k) -> None:
+    monkeypatch.setattr(utils.envs, "VLLM_ROCM_USE_SKINNY_GEMM", True)
+    spy = MagicMock(side_effect=gfx1201_prefill_gemm.gfx1201_prefill_gemm)
+    monkeypatch.setattr(gfx1201_prefill_gemm, "gfx1201_prefill_gemm", spy)
+
+    torch.manual_seed(0)
+    x = torch.randn((m, k), device="cuda", dtype=dtype) * 0.25
+    w = torch.randn((n, k), device="cuda", dtype=dtype) * 0.05
+    out = utils.rocm_unquantized_gemm_impl(x, w, None)
+
+    spy.assert_called_once()
+    # The kernel accumulates in fp32, so only the output rounding differs.
+    ref = x.float() @ w.float().t()
+    torch.testing.assert_close(out.float(), ref, atol=1e-4, rtol=torch.finfo(dtype).eps)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm dispatch only")
+def test_gfx1201_prefill_gemm_not_used_on_other_gpus(monkeypatch) -> None:
+    monkeypatch.setattr(utils.envs, "VLLM_ROCM_USE_SKINNY_GEMM", True)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1201", lambda: False)
+    kernel = MagicMock()
+    monkeypatch.setattr(gfx1201_prefill_gemm, "gfx1201_prefill_gemm", kernel)
+
+    x = torch.zeros((257, 3584), device="cuda", dtype=torch.bfloat16)
+    w = torch.zeros((5120, 3584), device="cuda", dtype=torch.bfloat16)
+    assert gfx1201_prefill_gemm.use_gfx1201_prefill_gemm(x, w, None)
+    utils.rocm_unquantized_gemm_impl(x, w, None)
+    kernel.assert_not_called()
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm dispatch only")
+def test_gfx1201_prefill_gemm_window(monkeypatch) -> None:
+    monkeypatch.setattr(utils.envs, "VLLM_ROCM_USE_SKINNY_GEMM", True)
+
+    def takes(m, n, k, *, x_k=None, bias=None) -> bool:
+        x = torch.empty((m, x_k or k), dtype=torch.bfloat16, device="meta")
+        w = torch.empty((n, k), dtype=torch.bfloat16, device="meta")
+        return gfx1201_prefill_gemm.use_gfx1201_prefill_gemm(x, w, bias)
+
+    assert takes(257, 5120, 3584)
+    assert takes(384, 32768, 4096)
+    assert not takes(256, 6144, 4096)
+    assert not takes(385, 6144, 4096)
+    assert not takes(384, 5119, 4096)
+    assert not takes(384, 32769, 4096)
+    assert not takes(384, 6144, 3520)
+    assert not takes(384, 6144, 4100)
+    assert not takes(384, 6144, 8192)
+    assert not takes(384, 6144, 4096, x_k=2048)
+    assert not takes(384, 6144, 4096, bias=torch.empty(6144, device="meta"))
+
+    monkeypatch.setattr(utils.envs, "VLLM_ROCM_USE_SKINNY_GEMM", False)
+    assert not takes(384, 6144, 4096)
