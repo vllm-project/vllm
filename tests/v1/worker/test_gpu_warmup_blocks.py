@@ -927,3 +927,82 @@ def test_kernel_warmup_uses_the_null_block_while_writes_go_there(monkeypatch):
     device_ids, host_ids = _block_ids_per_group(outputs, num_groups=2)
     assert device_ids and host_ids and set(device_ids + host_ids) == {0}
     assert cache.commits == []
+
+
+def test_mixed_warmup_runs_full_budget_with_null_block_writes(monkeypatch):
+    """Null-block writes commit no KV blocks, so a small cache must not skip
+    the mixed warmup whose activation peak the sizing step measures."""
+    runner = _make_runner([_attention_group()], num_lookahead_tokens=0)
+    cache = _StubExtensibleCache(2)
+    runner.extensible_kv_cache = cache
+    runner.block_tables.redirect_writes_to_null_block = True
+    outputs: list[SchedulerOutput] = []
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+
+    assert run_mixed_prefill_decode_warmup(
+        runner, outputs.append, lambda grammar_output: None, num_tokens=128
+    )
+
+    assert outputs[1].total_num_scheduled_tokens == 128
+    assert set(_block_ids_per_group(outputs, num_groups=1)[0]) == {0}
+    assert cache.commits == []
+
+
+def test_context_warmup_runs_with_null_block_writes(monkeypatch):
+    """A context prefill warmup needs its full request count to measure the
+    chunked-context workspace even when no physical KV blocks are available."""
+    runner = _make_runner(
+        [_attention_group()], num_lookahead_tokens=0, num_spec_steps=0
+    )
+    cache = _StubExtensibleCache(2)
+    runner.extensible_kv_cache = cache
+    runner.block_tables.redirect_writes_to_null_block = True
+    outputs: list[SchedulerOutput] = []
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+
+    assert run_context_prefill_warmup(
+        runner,
+        outputs.append,
+        lambda grammar_output: None,
+        num_context_tokens=4 * MAX_MODEL_LEN,
+    )
+
+    assert len(outputs[0].scheduled_new_reqs) == 4
+    assert set(_block_ids_per_group(outputs, num_groups=1)[0]) == {0}
+    assert cache.commits == []
+
+
+def test_sizing_warmup_measures_prompt_logprobs_with_null_block_writes(monkeypatch):
+    """Prompt logprobs need the full-budget prefill to measure their transient
+    peak; with null-block writes, low KV capacity must not skip that step."""
+    runner = _make_runner(
+        [_attention_group()], num_lookahead_tokens=0, num_spec_steps=0
+    )
+    runner.model_config = SimpleNamespace(
+        get_vocab_size=lambda: 64, max_logprobs=5, use_mla=False
+    )
+    cache = _StubExtensibleCache(2)
+    runner.extensible_kv_cache = cache
+    runner.block_tables.redirect_writes_to_null_block = True
+    monkeypatch.setattr(
+        warmup, "_measure_sizing_step", lambda runner: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    outputs: list[SchedulerOutput] = []
+
+    warmup.run_kv_cache_sizing_warmup(
+        runner, outputs.append, lambda grammar_output: None
+    )
+
+    logprob_steps = [
+        output
+        for output in outputs
+        if any(
+            request.sampling_params is not None
+            and request.sampling_params.prompt_logprobs == 5
+            for request in output.scheduled_new_reqs
+        )
+    ]
+    assert logprob_steps
+    assert logprob_steps[0].total_num_scheduled_tokens == MAX_MODEL_LEN
+    assert cache.commits == []

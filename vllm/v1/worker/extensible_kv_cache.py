@@ -388,7 +388,7 @@ class ExtensibleKVCache:
         the cap (None). At the cap it releases cached segments before growing,
         rather than taking memory other allocations need.
 
-        On ROCm, torch allocates from expandable segments while capped, whose
+        On CUDA and ROCm, torch allocates from expandable segments while capped, whose
         free memory it can release in 20 MiB chunks. Otherwise a small tensor
         placed in a cached block keeps the rest of the block reserved, and a
         larger request fails at the cap with that memory free. An
@@ -401,8 +401,21 @@ class ExtensibleKVCache:
         torch.get_device_module(self.buffer.device).set_per_process_memory_fraction(
             fraction, self.buffer.device
         )
-        if current_platform.is_rocm():
+        if current_platform.is_cuda_alike():
             self._set_expandable_segments(num_bytes is not None)
+
+    @contextmanager
+    def expandable_torch_segments(self) -> Generator[None]:
+        """Use the same expandable-segments setting in the sizing steps as
+        serving does under the torch memory cap."""
+        if not current_platform.is_cuda_alike():
+            yield
+            return
+        self._set_expandable_segments(True)
+        try:
+            yield
+        finally:
+            self._set_expandable_segments(False)
 
     @staticmethod
     def _set_expandable_segments(enabled: bool) -> None:

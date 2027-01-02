@@ -1260,7 +1260,10 @@ class Worker(WorkerBase):
             kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
             # Blocks committed for the steps' prompts would take the memory they
             # measure, so their KV goes to the null block.
-            with preserve_serving_state(self.model_runner):
+            with (
+                preserve_serving_state(self.model_runner),
+                kv_cache.expandable_torch_segments(),
+            ):
                 run_kv_cache_sizing_warmup(
                     self.model_runner, self.execute_model, self.sample_tokens
                 )

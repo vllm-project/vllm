@@ -191,7 +191,12 @@ class _WarmupBlockIds:
         return per_pool
 
     def num_reqs_fitting(self, block_counts: Sequence[int]) -> int:
-        """Requests holding `block_counts` blocks that every pool can hold."""
+        """Requests holding `block_counts` blocks that every pool can hold.
+
+        Redirected writes use only the null block, so they need no pool capacity.
+        """
+        if self.writes_to_null_block:
+            return sys.maxsize
         return min(
             (
                 (capacity - 1) // num_blocks
