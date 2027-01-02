@@ -2,6 +2,19 @@ group: Benchmarks
 depends_on: 
   - image-build
 steps:
+- label: ":computer: (CPU) Benchmark Sizing Report"
+  key: benchmark-sizing-report
+  depends_on:
+  - image-build-cpu
+  device: cpu-small
+  timeout_in_minutes: 10
+  source_file_dependencies:
+  - .buildkite/performance-benchmarks/scripts/compare-json-results.py
+  - .buildkite/performance-benchmarks/tests/test_sizing_report.py
+  working_dir: "/vllm-workspace/"
+  commands:
+  - pytest -v -s .buildkite/performance-benchmarks/tests/test_sizing_report.py
+
 - label: ":nvidia: (H200 MIG 18GB) Benchmarks CLI"
   key: benchmarks-cli-test
   automatic_shard: true
