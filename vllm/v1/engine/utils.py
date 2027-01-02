@@ -53,11 +53,12 @@ def get_engine_process_shutdown_timeout(
     `VllmConfig.shutdown_timeout` controls how long in-flight requests may
     drain. A value of zero therefore tells EngineCore to abort requests as soon
     as it receives SIGTERM. The parent process manager still needs a separate
-    window in which the EngineCore can release device resources before it is
-    force-killed. An explicitly set `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS`
-    sets that window on every platform. Otherwise ROCm gets a fixed window:
-    its teardown can take longer than the generic best-effort window, and
-    force-killing during teardown can leave VRAM resident.
+    window in which the EngineCore can release shared and device resources
+    before it is force-killed. An explicitly set
+    `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS` sets that window on every platform.
+    Otherwise ROCm gets a 15s window (its teardown can take longer, and
+    force-killing during teardown can leave VRAM resident), and other platforms
+    get the default `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS` (5s).
 
     `process_timeout` may be a remaining budget computed by an outer process
     manager. A zero remaining budget for a positive request timeout must not
@@ -66,10 +67,11 @@ def get_engine_process_shutdown_timeout(
     budget was given, so it receives the same cleanup window as zero.
     """
     if request_timeout == 0 and process_timeout in (0, None):
-        if envs.is_set("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS"):
-            return float(envs.VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS)
-        if current_platform.is_rocm():
+        if current_platform.is_rocm() and not envs.is_set(
+            "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS"
+        ):
             return ROCM_ENGINE_PROCESS_SHUTDOWN_TIMEOUT_S
+        return float(envs.VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS)
     return process_timeout
 
 

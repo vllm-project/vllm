@@ -2,10 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+import select
+import signal
 import threading
+import time
+import weakref
 from contextlib import nullcontext
 from multiprocessing import connection
 from multiprocessing.process import BaseProcess
+from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -18,6 +23,7 @@ import zmq
 from vllm.config import ParallelConfig, WatchdogConfig
 from vllm.config.utils import hash_config
 from vllm.utils import torch_utils
+from vllm.utils.system_utils import get_mp_context
 from vllm.v1.engine import EngineCoreReadyResponse
 from vllm.v1.engine import coordinator as coordinator_module
 from vllm.v1.engine import core as core_module
@@ -193,10 +199,12 @@ def test_engine_core_startup_threads_are_scoped_to_launch(
         (True, None, 0, 0, 15.0),
         (True, None, 0, 7, 7),
         (True, None, 0, None, 15.0),
-        (False, None, 0, None, None),
+        (False, None, 0, None, 5.0),
         (True, None, 7, None, None),
-        (False, None, 0, 0, 0),
+        (False, None, 0, 0, 5.0),
         (True, None, 7, 0, 0),
+        (False, "0", 0, 0, 0.0),
+        (True, "0", 0, 0, 0.0),
         (False, "30", 0, 0, 30.0),
         (False, "30", 7, 0, 0),
         (False, "30", 0, None, 30.0),
@@ -238,6 +246,69 @@ def test_engine_core_process_shutdown_timeout(
 
     assert manager.manager_stopped.is_set()
     assert shutdown_calls == [(manager.processes, process_timeout)]
+
+
+def _engine_cleanup_worker(backing_file: str, ready_event) -> None:
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(write_fd, False)
+    signal.set_wakeup_fd(write_fd)
+    signal.signal(signal.SIGTERM, lambda _signum, _frame: None)
+    Path(backing_file).write_bytes(b"ec")
+    ready_event.set()
+    try:
+        select.select([read_fd], [], [], 10.0)
+    finally:
+        # Simulate brief step/executor teardown before resource unlink.
+        time.sleep(0.05)
+        signal.set_wakeup_fd(-1)
+        os.close(read_fd)
+        os.close(write_fd)
+        Path(backing_file).unlink(missing_ok=True)
+
+
+def test_zero_request_timeout_allows_sigterm_cleanup_on_non_rocm(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    """Default shutdown_timeout=0 must still give EngineCore a cleanup grace
+    window on non-ROCm platforms so SIGTERM handlers can unlink resources."""
+    monkeypatch.delenv("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    monkeypatch.setattr(
+        engine_utils,
+        "current_platform",
+        SimpleNamespace(is_rocm=lambda: False),
+    )
+
+    ctx = get_mp_context()
+    ready = ctx.Event()
+    backing_file = tmp_path / "vllm_ec_test.mmap"
+    proc = ctx.Process(
+        target=_engine_cleanup_worker,
+        args=(str(backing_file), ready),
+    )
+    proc.start()
+    try:
+        assert ready.wait(timeout=10)
+        assert backing_file.exists()
+
+        manager = object.__new__(CoreEngineProcManager)
+        manager._request_shutdown_timeout = 0
+        manager.manager_stopped = Event()
+        manager.processes = [proc]
+        manager._finalizer = weakref.finalize(
+            manager, engine_utils.shutdown, manager.processes
+        )
+
+        manager.shutdown(timeout=0)
+
+        assert not backing_file.exists()
+        assert proc.exitcode == 0
+    finally:
+        if proc.is_alive():
+            proc.kill()
+            proc.join(timeout=5)
+        backing_file.unlink(missing_ok=True)
 
 
 @pytest.mark.parametrize(
