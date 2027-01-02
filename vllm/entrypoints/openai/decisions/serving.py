@@ -90,7 +90,7 @@ class OpenAIServingDecisions(BaseServingDecisions):
                 if raw_request is None
                 else await self._get_trace_headers(raw_request.headers)
             )
-            text = input_text(request.input)
+            text = self.strategy.render_state(input_text(request.input))
             self._log_inputs(request_id, text, None, lora_request)
             read_fn = self.strategy.read_joint if joint else self.strategy.read
             reads = await read_fn(
