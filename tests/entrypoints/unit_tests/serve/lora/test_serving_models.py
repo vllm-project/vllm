@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
 from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -22,6 +23,7 @@ from vllm.entrypoints.serve.lora.protocol import (
 )
 from vllm.exceptions import VLLMNotFoundError
 from vllm.lora.request import LoRARequest
+from vllm.lora.resolver import LoRAResolver
 
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 BASE_MODEL_PATHS = [BaseModelPath(name=MODEL_NAME, model_path=MODEL_NAME)]
@@ -159,6 +161,55 @@ async def test_unload_lora_adapter_not_found():
     assert isinstance(response, ErrorResponse)
     assert response.error.type == "NotFoundError"
     assert response.error.code == HTTPStatus.NOT_FOUND
+
+
+@pytest.mark.asyncio
+async def test_finished_lora_operations_release_their_locks():
+    """The per-name lock registry must not grow with the names ever seen."""
+    serving_models = await _async_serving_models_init()
+    for i in range(3):
+        name = f"adapter-{i}"
+        await serving_models.resolve_lora(name)
+        await serving_models.unload_lora_adapter(
+            UnloadLoRAAdapterRequest(lora_name=name)
+        )
+        await serving_models.load_lora_adapter(
+            LoadLoRAAdapterRequest(lora_name=name, lora_path="/path/to/adapter")
+        )
+    assert len(serving_models.lora_requests) == 3
+    assert len(serving_models.lora_resolver_lock) == 0
+
+
+class _BlockingResolver(LoRAResolver):
+    def __init__(self):
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.active = self.max_active = 0
+
+    async def resolve_lora(self, base_model_name, lora_name):
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        self.entered.set()
+        await self.release.wait()
+        self.active -= 1
+        return None
+
+
+@pytest.mark.asyncio
+async def test_same_name_lora_operations_share_lock_while_pending():
+    """A lock is kept while awaited, so same-name operations stay serialized."""
+    serving_models = await _async_serving_models_init()
+    resolver = _BlockingResolver()
+    serving_models.lora_resolvers = [resolver]
+    tasks = [
+        asyncio.create_task(serving_models.resolve_lora("adapter")) for _ in range(2)
+    ]
+    await asyncio.wait_for(resolver.entered.wait(), 5)
+    assert len(serving_models.lora_resolver_lock) == 1
+    resolver.release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 5)
+    assert resolver.max_active == 1
+    assert len(serving_models.lora_resolver_lock) == 0
 
 
 class _ConcretePoolingServing(PoolingBaseServing):
