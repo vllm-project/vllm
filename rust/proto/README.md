@@ -43,9 +43,14 @@ schema, generated Rust API, or dependencies require a new version. Review both
 Rust API and protobuf wire compatibility when choosing the version bump;
 a wire-compatible schema addition can still break Rust callers.
 
-On pull requests and releases, `cargo-semver-checks` compares the crate with its
-latest published version. Include any required version bump in the protocol
-change PR. This check becomes available after the first manual publication.
+Each PR that changes the protobuf schema must bump the crate version, even
+if the current version is unpublished. A compatible addition needs at least
+a patch bump. Changes that `buf breaking` reports against the PR base or the
+latest published crate need at least a minor bump relative to that baseline.
+This includes changing a field from implicit to explicit presence (for
+example, `float` to `optional float`). Comments and formatting alone do not
+require a bump. On pull requests and releases, `cargo-semver-checks` also
+compares the Rust API with the latest published version.
 
 1. Update the crate version in `rust/proto/Cargo.toml` and update `rust/Cargo.lock`.
 2. Run `cargo publish --manifest-path rust/proto/Cargo.toml --locked --dry-run`
