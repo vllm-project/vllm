@@ -59,11 +59,25 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
         self.supports_mm_inputs = False
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
-        # The expanded prefill adds a correction token to each request.
+        from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
+
+        # A standalone draft adds a correction token beyond the GDN
+        # verification width. Keep FULL graphs for single-token decode.
+        prefill_mode = cudagraph_mode
+        if cudagraph_mode.has_full_cudagraphs() and any(
+            group.backend.get_builder_cls() is GDNAttentionMetadataBuilder
+            for groups in self.attn_groups
+            for group in groups
+        ):
+            prefill_mode = (
+                CUDAGraphMode.PIECEWISE
+                if cudagraph_mode.has_piecewise_cudagraphs()
+                else CUDAGraphMode.NONE
+            )
         self.prefill_cudagraph_manager = SpeculatorCudaGraphManager(
             self.vllm_config,
             self.device,
-            cudagraph_mode,
+            prefill_mode,
             self.vllm_config.get_decode_cudagraph_query_lens(
                 self.vllm_config.uniform_decode_query_len + 1
             ),
