@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! Request-side xgrammar handling mirrored from Python's xgrammar backend.
+//! JSON schema support checks ported from Python's xgrammar backend.
 
 use serde_json::{Map, Value};
 

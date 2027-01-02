@@ -427,8 +427,8 @@ pub struct ServerArgs {
     #[serde(default)]
     pub enforce_strict_tool_calling: Option<Fixed<true>>,
     /// Structured outputs configuration as a JSON object. The Rust frontend
-    /// reads `backend`, which compiles every constraint (default xgrammar);
-    /// the other fields configure the engine.
+    /// reads `backend` to decide whether parser-built output grammars can be
+    /// applied.
     #[arg(long, value_parser = parse_json::<StructuredOutputsConfig>, value_name = "JSON")]
     #[serde(default)]
     pub structured_outputs_config: Option<StructuredOutputsConfig>,
@@ -912,7 +912,7 @@ impl ServerArgs {
             .map_or(DEFAULT_KEEP_ALIVE_TIMEOUT, Duration::from_secs)
     }
 
-    /// Return the backend that compiles every structured-output constraint.
+    /// Return the configured structured-output backend.
     fn structured_outputs_backend(&self) -> StructuredOutputBackend {
         self.structured_outputs_config
             .as_ref()
@@ -1144,7 +1144,7 @@ fn default_py_bootstrap_parser_selection() -> ParserSelection {
 /// engine: `vllm-rs serve` forwards them to the Python one.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct StructuredOutputsConfig {
-    /// Backend that compiles every structured-output constraint.
+    /// Configured backend, resolved by EngineCore when it compiles a request.
     #[serde(default)]
     pub backend: StructuredOutputBackend,
     /// The other fields as given, unchecked.

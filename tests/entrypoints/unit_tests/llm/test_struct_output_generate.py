@@ -13,7 +13,6 @@ from pydantic import BaseModel
 
 from tests.reasoning.utils import run_reasoning_extraction
 from vllm.config import StructuredOutputsConfig
-from vllm.exceptions import VLLMValidationError
 from vllm.outputs import RequestOutput
 from vllm.platforms import current_platform
 from vllm.reasoning.abs_reasoning_parsers import ReasoningParserManager
@@ -297,22 +296,22 @@ def test_structured_output(
             max_tokens=4096,
             structured_outputs=StructuredOutputsParams(json=unsupported_json_schema),
         )
-        if backend.startswith("xgrammar"):
-            with pytest.raises(
-                VLLMValidationError,
-                match="The provided JSON schema contains features "
-                "not supported by xgrammar.",
-            ):
-                prompt = (
-                    f"Give an example JSON for an employee profile that "
-                    f"fits this schema: {unsupported_json_schema}. "
-                    f"Make the response as short as possible."
-                )
-                runner.llm.generate(
-                    [prompt] * 2,
-                    sampling_params=sampling_params,
-                    use_tqdm=True,
-                )
+        if backend == "xgrammar":
+            prompt = (
+                f"Give an example JSON for an employee profile that "
+                f"fits this schema: {unsupported_json_schema}. "
+                f"Make the response as short as possible."
+            )
+            outputs = runner.llm.generate(
+                [prompt] * 2,
+                sampling_params=sampling_params,
+                use_tqdm=True,
+            )
+            assert outputs is not None
+            for output in outputs:
+                assert isinstance(output, RequestOutput)
+                assert output.finished
+                assert output.outputs[0].finish_reason == "error"
         else:
             prompt = (
                 f"Give an example JSON object for a grade that "
@@ -426,18 +425,22 @@ def test_structured_output(
                 max_tokens=1000,
                 structured_outputs=StructuredOutputsParams(grammar="not a grammar"),
             )
-            with pytest.raises(
-                VLLMValidationError, match="Invalid grammar specification"
-            ):
-                runner.llm.generate(
-                    (
-                        "Generate a sql statement that selects col_1 from "
-                        "table_1 where it is equal to 1. Make the response as short "
-                        "as possible."
-                    ),
-                    sampling_params=sampling_params,
-                    use_tqdm=True,
-                )
+            outputs = runner.llm.generate(
+                (
+                    "Generate a sql statement that selects col_1 from "
+                    "table_1 where it is equal to 1. Make the response as short "
+                    "as possible."
+                ),
+                sampling_params=sampling_params,
+                use_tqdm=True,
+            )
+            # Backend-specific validation runs in EngineCore, so the request
+            # fails asynchronously instead of raising at admission.
+            assert outputs is not None
+            for output in outputs:
+                assert isinstance(output, RequestOutput)
+                assert output.finished
+                assert output.outputs[0].finish_reason == "error"
 
         #
         # Test 7: Generate text based on a regex pattern

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import logging
 import multiprocessing
+import threading
 from collections.abc import Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from itertools import chain
@@ -9,16 +11,20 @@ from typing import TYPE_CHECKING, NamedTuple
 import numpy as np
 
 from vllm.config import VllmConfig
+from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.reasoning import ReasoningParserManager
 from vllm.tokenizers import cached_tokenizer_from_config
 from vllm.utils.import_utils import LazyLoader
-from vllm.v1.structured_output.backend_guidance import GuidanceBackend
+from vllm.v1.structured_output.backend_selection import (
+    BackendName,
+    compile_structured_output,
+    create_structured_output_backend,
+)
 from vllm.v1.structured_output.backend_types import (
     StructuredOutputBackend,
     StructuredOutputGrammar,
 )
-from vllm.v1.structured_output.backend_xgrammar import XgrammarBackend
 from vllm.v1.structured_output.utils import (
     allocate_token_bitmask,
     strip_speculative_padding,
@@ -30,6 +36,7 @@ if TYPE_CHECKING:
     import torch
 
     from vllm.reasoning import ReasoningParser
+    from vllm.tokenizers import TokenizerLike
     from vllm.v1.request import Request
 else:
     torch = LazyLoader("torch", globals(), "torch")
@@ -53,7 +60,10 @@ class StructuredOutputManager:
     """Engine-level manager for structured output requests."""
 
     def __init__(self, vllm_config: VllmConfig):
-        self.backends: dict[str, StructuredOutputBackend] = {}
+        self.backends: dict[BackendName, StructuredOutputBackend] = {}
+        # Guards lazy backend creation and teardown.
+        self._backend_lock = threading.Lock()
+        self.tokenizer: TokenizerLike | None = None
         # We only store the class of the reasoner in the manager.
         # The parser instance is request-scoped because some reasoning parsers
         # depend on per-request chat-template kwargs.
@@ -85,13 +95,16 @@ class StructuredOutputManager:
             self.executor_for_fillmask = ThreadPoolExecutor(max_workers=max_workers)
 
         if not self.vllm_config.model_config.skip_tokenizer_init:
-            # The default max_workers if not specified is the number of
-            # CPUs * 5, which is way too high since these tasks are CPU-bound,
-            # not I/O bound. We also know we would never dominate CPU usage
-            # with just grammar compilation, so we set it to half the number
-            # of CPUs.
-            max_workers = max(1, (multiprocessing.cpu_count() + 1) // 2)
+            # Compilation is CPU-bound: cached constraints favor 1-2 workers,
+            # unique ones ~16-32. Cap the general pool to avoid GIL contention.
+            max_workers = max(1, min(16, multiprocessing.cpu_count()))
             self.executor = ThreadPoolExecutor(max_workers=max_workers)
+            # Each regex compile also spawns a timeout thread; serialize
+            # regex work so a burst cannot create two threads per request.
+            self.regex_executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="regex-grammar",
+            )
             self.tokenizer = cached_tokenizer_from_config(
                 model_config=self.vllm_config.model_config
             )
@@ -122,87 +135,80 @@ class StructuredOutputManager:
             # Lazily build the request-local parser so the structured-output
             # gate observes the same template kwargs used by the frontend.
             parser_kwargs = structured_req.reasoning_parser_kwargs or {}
+            assert self.tokenizer is not None
             structured_req.reasoner = self.reasoner_cls(
                 tokenizer=self.tokenizer,
                 **parser_kwargs,
             )
         return structured_req.reasoner
 
-    def _get_backend(self, backend_name: str) -> StructuredOutputBackend:
-        backend = self.backends.get(backend_name)
-        if backend is not None:
-            return backend
-
-        vocab_size = self.vllm_config.model_config.get_vocab_size()
-        if backend_name == "xgrammar":
-            backend = XgrammarBackend(
-                self.vllm_config,
-                tokenizer=self.tokenizer,
-                vocab_size=vocab_size,
-            )
-        elif backend_name == "guidance":
-            backend = GuidanceBackend(
-                self.vllm_config,
-                tokenizer=self.tokenizer,
-                vocab_size=vocab_size,
-            )
-        elif backend_name == "outlines":
-            from vllm.v1.structured_output.backend_outlines import OutlinesBackend
-
-            backend = OutlinesBackend(
-                self.vllm_config,
-                tokenizer=self.tokenizer,
-                vocab_size=vocab_size,
-            )
-        else:
-            raise ValueError(f"Unsupported structured output backend: {backend_name}")
-
-        self.backends[backend_name] = backend
-        return backend
-
     def grammar_init(self, request: "Request") -> None:
         if request.structured_output_request is None:
             return
 
-        sampling_params = request.sampling_params
-        assert sampling_params is not None
-        structured_outputs = sampling_params.structured_outputs
-        assert structured_outputs is not None
-        request_backend = structured_outputs._backend
-        assert request_backend is not None
-        backend = self._get_backend(request_backend)
-
         grammar: Future[StructuredOutputGrammar] | StructuredOutputGrammar
-        if self._use_async_grammar_compilation:
-            grammar = self.executor.submit(self._create_grammar, request, backend)
-        else:
-            try:
-                grammar = self._create_grammar(request, backend)
-            except Exception as e:
-                grammar = Future()
-                grammar.set_exception(e)
+        try:
+            if self._use_async_grammar_compilation:
+                sampling_params = request.sampling_params
+                assert sampling_params is not None
+                structured_outputs = sampling_params.structured_outputs
+                assert structured_outputs is not None
+                executor = (
+                    self.regex_executor
+                    if structured_outputs.regex is not None
+                    else self.executor
+                )
+                grammar = executor.submit(self._create_grammar, request)
+            else:
+                grammar = self._create_grammar(request)
+        except Exception as e:
+            grammar = Future()
+            grammar.set_exception(e)
         request.structured_output_request.grammar = grammar
 
-    @staticmethod
-    def _create_grammar(
-        request: "Request", backend: StructuredOutputBackend
-    ) -> StructuredOutputGrammar:
-        struct_request = request.structured_output_request
-        assert struct_request is not None
-        # Note that the request was validated in the engine core client,
-        # so at this point we know it is a supported type of request. Grammar
-        # compilation may still fail; the Future carries that error to the
+    def _get_backend(self, backend_name: BackendName) -> StructuredOutputBackend:
+        backend = self.backends.get(backend_name)
+        if backend is None:
+            with self._backend_lock:
+                backend = self.backends.get(backend_name)
+                if backend is None:
+                    tokenizer = self.tokenizer
+                    assert tokenizer is not None
+                    backend = create_structured_output_backend(
+                        backend_name,
+                        self.vllm_config,
+                        tokenizer,
+                        self.vllm_config.model_config.get_vocab_size(),
+                    )
+                    self.backends[backend_name] = backend
+        return backend
+
+    def _create_grammar(self, request: "Request") -> StructuredOutputGrammar:
+        """Select a backend and compile this request's grammar.
+        Can run on a worker thread, so it must be thread-safe.
+        """
+        sampling_params = request.sampling_params
+        assert sampling_params is not None
+        tokenizer = self.tokenizer
+        assert tokenizer is not None
+
+        # Grammar compilation may fail; the Future carries that error to the
         # scheduler so it can fail only this request.
         try:
-            request_type, grammar_spec = struct_request.structured_output_key
-            stop_token_ids = (
-                request.sampling_params.all_stop_token_ids
-                if request.sampling_params is not None
-                else None
+            return compile_structured_output(
+                sampling_params,
+                self.vllm_config.structured_outputs_config.backend,
+                tokenizer,
+                self._get_backend,
+            ).grammar
+        except VLLMValidationError as e:
+            logger.warning(
+                "Failed to compile grammar for request %s: %s",
+                request.request_id,
+                e,
+                exc_info=logger.isEnabledFor(logging.DEBUG),
             )
-            return backend.compile_grammar(
-                request_type, grammar_spec, stop_token_ids=stop_token_ids
-            )
+            raise
         except Exception:
             logger.exception(
                 "Failed to compile grammar for request %s", request.request_id
@@ -509,11 +515,13 @@ class StructuredOutputManager:
         # Finish tasks that can still use the backend before releasing it.
         if not self.vllm_config.model_config.skip_tokenizer_init:
             self.executor.shutdown(wait=True, cancel_futures=True)
+            self.regex_executor.shutdown(wait=True, cancel_futures=True)
         if (
             self.fill_bitmask_parallel_threshold
             < self.vllm_config.scheduler_config.max_num_seqs
         ):
             self.executor_for_fillmask.shutdown(wait=True, cancel_futures=True)
-        for backend in self.backends.values():
-            backend.destroy()
-        self.backends.clear()
+        with self._backend_lock:
+            for backend in self.backends.values():
+                backend.destroy()
+            self.backends.clear()

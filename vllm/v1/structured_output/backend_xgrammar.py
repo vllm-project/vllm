@@ -9,7 +9,6 @@ import torch
 
 import vllm.envs
 from vllm.exceptions import VLLMValidationError
-from vllm.logger import init_logger
 from vllm.sampling_params import SamplingParams, check_json_nesting
 from vllm.utils.import_utils import LazyLoader
 from vllm.utils.mistral import is_mistral_tokenizer
@@ -30,8 +29,6 @@ if TYPE_CHECKING:
     from vllm.tokenizers import TokenizerLike
 else:
     xgr = LazyLoader("xgr", globals(), "xgrammar")
-
-logger = init_logger(__name__)
 
 
 @dataclass
@@ -138,6 +135,15 @@ class XgrammarBackend(StructuredOutputBackend):
         # This is a requirement of xgrammar's API, so we must comply with it.
         separators = (",", ":") if self.disable_any_whitespace else None
         if request_type == StructuredOutputOptions.JSON:
+            try:
+                schema = json.loads(grammar_spec)
+            except json.JSONDecodeError as e:
+                raise VLLMValidationError("Invalid JSON grammar specification.") from e
+            if has_xgrammar_unsupported_json_features(schema):
+                raise VLLMValidationError(
+                    "The provided JSON schema contains features not supported "
+                    "by xgrammar."
+                )
             ctx = self.compiler.compile_json_schema(
                 grammar_spec,
                 any_whitespace=not self.disable_any_whitespace,
@@ -160,8 +166,7 @@ class XgrammarBackend(StructuredOutputBackend):
                 grammar_spec,
             )
         elif request_type == StructuredOutputOptions.CHOICE:
-            # xgrammar has no choice type. Python request validation rewrites
-            # `choice` into this grammar, but other frontends send it as is.
+            # xgrammar has no choice type, so compile the choices as EBNF.
             ctx = self.compiler.compile_grammar(
                 choice_as_grammar(json.loads(grammar_spec))
             )
@@ -183,9 +188,6 @@ class XgrammarBackend(StructuredOutputBackend):
             else:
                 ctx = self.full_vocab_compiler.compile_structural_tag(grammar_spec)
         else:
-            logger.error(
-                "Validation should have already occurred. Please file an issue."
-            )
             raise ValueError(
                 f"grammar is not of valid supported types. ({request_type!s})"
             )
@@ -506,8 +508,6 @@ def validate_xgrammar_grammar(sampling_params: SamplingParams) -> None:
             raise VLLMValidationError(
                 f"Failed to transform choices into a grammar: {err}"
             ) from err
-        so_params.choice = None
-        so_params.grammar = choice_grammar
         return
 
     if so_params.json is not None:

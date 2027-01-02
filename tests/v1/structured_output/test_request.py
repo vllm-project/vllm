@@ -1,15 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Unit tests for StructuredOutputRequest grammar-future polling."""
+"""Unit tests for `StructuredOutputRequest` and structured-output request keys."""
 
 from concurrent.futures import Future
 
+import pytest
+
 from vllm.sampling_params import StructuredOutputsParams
-from vllm.v1.structured_output.request import StructuredOutputRequest
+from vllm.v1.structured_output.backend_types import StructuredOutputOptions
+from vllm.v1.structured_output.request import (
+    StructuredOutputRequest,
+    get_structured_output_key,
+)
 
 
 def _request_with_future(fut: Future) -> StructuredOutputRequest:
-    req = StructuredOutputRequest(params=StructuredOutputsParams(regex="a+"))
+    req = StructuredOutputRequest()
     req.grammar = fut
     return req
 
@@ -28,3 +34,23 @@ def test_grammar_compile_raising_timeout_error_is_a_failure():
     req = _request_with_future(fut)
     assert req.is_grammar_ready
     assert isinstance(req.grammar, TimeoutError)
+
+
+@pytest.mark.parametrize(
+    "params, expected",
+    [
+        pytest.param(
+            StructuredOutputsParams(json={}),
+            (StructuredOutputOptions.JSON, "{}"),
+            id="empty-schema",
+        ),
+        pytest.param(
+            StructuredOutputsParams(regex=""),
+            (StructuredOutputOptions.REGEX, ""),
+            id="empty-regex",
+        ),
+    ],
+)
+def test_empty_specs_still_have_a_key(params, expected):
+    """Regex="" and json={} are falsy but valid constraints."""
+    assert get_structured_output_key(params) == expected

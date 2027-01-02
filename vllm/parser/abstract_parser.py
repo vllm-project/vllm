@@ -5,7 +5,7 @@ import contextlib
 import json
 from abc import abstractmethod
 from collections.abc import Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 
 from openai.types.responses import ToolChoiceCustom, ToolChoiceFunction
 from pydantic import TypeAdapter, ValidationError
@@ -335,10 +335,7 @@ def _xgrammar_supports(structured_outputs: StructuredOutputsParams) -> bool:
     from vllm.v1.structured_output.backend_xgrammar import validate_xgrammar_grammar
 
     try:
-        # validate_xgrammar_grammar rewrites `choice` into `grammar` in place.
-        validate_xgrammar_grammar(
-            SamplingParams(structured_outputs=replace(structured_outputs))
-        )
+        validate_xgrammar_grammar(SamplingParams(structured_outputs=structured_outputs))
     except (TypeError, ValueError, VLLMValidationError):
         return False
     return True

@@ -312,6 +312,7 @@ def _wait_for_grammar(request: Request) -> None:
 
 def _create_manager(
     *,
+    backend: StructuredOutputsBackend = "auto",
     enable_in_reasoning: bool = False,
     num_spec_tokens: int = NUM_SPEC_TOKENS,
     skip_verification: bool = False,
@@ -321,7 +322,7 @@ def _create_manager(
         model_config=ModelConfig(tokenizer=TOKENIZER),
         device_config=DeviceConfig(device="cpu"),
         structured_outputs_config=StructuredOutputsConfig(
-            backend="auto",
+            backend=backend,
             enable_in_reasoning=enable_in_reasoning,
         ),
         speculative_config=SpeculativeConfig(
@@ -350,7 +351,6 @@ def _build_request(
     tokenizer,
     *,
     request_id: str,
-    backend: StructuredOutputsBackend,
     prefix: str = "",
     reasoning_ended: bool | None = None,
     reasoning_parser_kwargs: dict | None = None,
@@ -360,8 +360,6 @@ def _build_request(
         structured_outputs=structured_outputs
         or StructuredOutputsParams(json=JSON_SCHEMA)
     )
-    assert sampling_params.structured_outputs is not None
-    sampling_params.structured_outputs._backend = backend
     sampling_params.update_from_generation_config({}, tokenizer.eos_token_id)
 
     prompt_ids = tokenizer.encode(prefix) if prefix else []
@@ -391,7 +389,7 @@ def _build_request(
 
 def _build_harness(
     tokenizer,
-    backend: StructuredOutputsBackend,
+    backend: StructuredOutputsBackend = "auto",
     prefix: str = "",
     use_reasoner: bool = True,
     reasoning_ended: bool | None = None,
@@ -402,6 +400,7 @@ def _build_harness(
     skip_verification: bool = False,
 ) -> tuple[StructuredOutputManager, Request]:
     manager = _create_manager(
+        backend=backend,
         enable_in_reasoning=enable_in_reasoning,
         num_spec_tokens=num_spec_tokens,
         skip_verification=skip_verification,
@@ -411,7 +410,6 @@ def _build_harness(
         manager,
         tokenizer,
         request_id=f"{backend}-flow",
-        backend=backend,
         prefix=prefix,
         reasoning_ended=reasoning_ended,
         reasoning_parser_kwargs=reasoning_parser_kwargs,
@@ -862,13 +860,7 @@ def test_initial_constraint_activation(
         assert structured_req.reasoner is None
 
 
-@pytest.fixture
-def manager():
-    manager = _create_manager(use_reasoner=False)
-    yield manager
-    manager.clear_backend()
-
-
+@pytest.mark.parametrize("backend", REGEX_BACKENDS)
 @pytest.mark.parametrize(
     ("raw_drafts", "expected_validated", "expected_row_pattern", "terminated"),
     [
@@ -879,38 +871,70 @@ def manager():
         pytest.param((EOS, "1"), (), "CUU", False, id="early_eos"),
     ],
 )
-def test_mixed_backend_flows(
+def test_regex_flows(
     tokenizer,
-    manager,
+    backend: StructuredOutputsBackend,
     raw_drafts: tuple[str, ...],
     expected_validated: tuple[str, ...] | None,
     expected_row_pattern: str,
     terminated: bool,
 ):
+    manager, request = _build_harness(
+        tokenizer,
+        backend,
+        use_reasoner=False,
+        structured_outputs=StructuredOutputsParams(regex=DIGITS_REGEX),
+    )
     validated = _to_token_ids(
         tokenizer, raw_drafts if expected_validated is None else expected_validated
     )
-    requests = [
-        _build_request(
+    _run_real_flow(
+        manager,
+        request,
+        raw_drafts=_to_token_ids(tokenizer, raw_drafts),
+        expected_validated=validated,
+        expected_row_pattern=expected_row_pattern,
+        # accept_tokens() latches reasoning_ended once it accepts any token.
+        expected_reasoning=True if validated else None,
+        expect_terminated=terminated,
+    )
+
+
+def test_mixed_backend_flows(tokenizer):
+    """One auto manager runs flows compiled by different backends."""
+    manager = _create_manager(use_reasoner=False)
+    cases = [
+        (
+            "xgrammar",
+            StructuredOutputsParams(regex=DIGITS_REGEX),
+            tokenizer.encode("1"),
+        ),
+        (
+            "guidance",
+            StructuredOutputsParams(json={"type": "integer", "multipleOf": 2}),
+            tokenizer.encode("2"),
+        ),
+    ]
+
+    for backend, structured_outputs, prefix_ids in cases:
+        request = _build_request(
             manager,
             tokenizer,
-            request_id=f"regex-{backend}",
-            backend=backend,
-            structured_outputs=StructuredOutputsParams(regex=DIGITS_REGEX),
+            request_id=f"auto-{backend}",
+            structured_outputs=structured_outputs,
         )
-        for backend in REGEX_BACKENDS
-    ]
-    for request in requests:
+        raw_drafts = [*prefix_ids, tokenizer.eos_token_id]
         _run_real_flow(
             manager,
             request,
-            raw_drafts=_to_token_ids(tokenizer, raw_drafts),
-            expected_validated=validated,
-            expected_row_pattern=expected_row_pattern,
-            # accept_tokens() latches reasoning_ended once it accepts any token.
-            expected_reasoning=True if validated else None,
-            expect_terminated=terminated,
+            raw_drafts=raw_drafts,
+            expected_validated=raw_drafts,
+            expected_row_pattern="C" * len(raw_drafts) + "U",
+            expected_reasoning=True,
+            expect_terminated=True,
         )
+
+    assert set(manager.backends) == {backend for backend, _, _ in cases}
 
 
 def test_outlines_termination(tokenizer):
@@ -960,7 +984,7 @@ def test_outlines_choice_with_non_bmp_characters(tokenizer):
 
 
 def test_xgrammar_compiles_choice_without_rewrite(tokenizer):
-    """Frontends that skip Python request validation send `choice` as is."""
+    """Request params keep `choice`; the backend converts it at compile time."""
     choices = ["yes", "no\nplease"]
     backend = XgrammarBackend(
         VllmConfig(), tokenizer=tokenizer, vocab_size=len(tokenizer)
@@ -1046,6 +1070,7 @@ def test_clear_backend_without_grammar(skip_tokenizer_init, max_num_seqs):
     executors = []
     if not skip_tokenizer_init:
         executors.append(manager.executor)
+        executors.append(manager.regex_executor)
     if max_num_seqs > manager.fill_bitmask_parallel_threshold:
         executors.append(manager.executor_for_fillmask)
     for executor in executors:
