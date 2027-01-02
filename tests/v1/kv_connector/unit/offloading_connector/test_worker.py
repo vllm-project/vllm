@@ -1831,3 +1831,172 @@ def test_register_packed_canonical_layout_boundaries():
     assert (
         _validate_tiering_canonical(register(KVCacheLayout.LBNHC, mla, 1, [2])) is True
     )
+
+
+@pytest.mark.parametrize(
+    "layout", [KVCacheLayout.BLHNC, KVCacheLayout.BLNHC, KVCacheLayout.BHLNC]
+)
+def test_register_packed_direct_uses_group_prefix_length(layout: KVCacheLayout):
+    """Direct packed registration sizes each group's copy to its own prefix of
+    the block slot, omits trailing alignment padding, and emits no copy for a
+    group with no layers on this pipeline stage."""
+    from vllm.v1.kv_cache_interface import compute_layout_strides
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    spec_big = AttentionSpec(
+        block_size=4, num_kv_heads=2, head_size=64, dtype=torch.int8
+    )
+    spec_small = AttentionSpec(
+        block_size=4, num_kv_heads=2, head_size=32, dtype=torch.int8
+    )
+    page_big = spec_big.page_size_bytes
+    page_small = spec_small.page_size_bytes
+    stride = 2 * page_big + 64  # trailing block-stride alignment padding
+
+    def _tensor(spec: AttentionSpec, layers: list[str]) -> KVCacheTensor:
+        layer_stride, block_stride, *_ = compute_layout_strides(
+            spec,
+            NUM_BLOCKS,
+            len(layers),
+            layout,
+            fixed_strides=(None, stride, None, None, None),
+        )
+        return KVCacheTensor(
+            size=stride * NUM_BLOCKS,
+            layers=layers,
+            layer_stride=layer_stride,
+            block_stride=block_stride,
+        )
+
+    kv_cache_config = KVCacheConfig(
+        num_blocks=NUM_BLOCKS,
+        kv_cache_tensors=[
+            _tensor(spec_big, ["g0_l0", "g0_l1"]),
+            _tensor(spec_small, ["g1_l0"]),
+        ],
+        kv_cache_groups=[
+            make_kv_cache_group(["g0_l0", "g0_l1"], spec_big),
+            make_kv_cache_group(["g1_l0"], spec_small),
+            make_kv_cache_group(["g2_l0"], spec_small).for_layers(()),
+        ],
+    )
+    kv_caches = allocate_kv_cache(kv_cache_config, torch.device("cpu"), layout)
+    worker, spec = _make_worker(kv_cache_config)
+    worker.register_kv_caches(kv_caches)
+
+    canonical = spec.get_worker.call_args[0][0]
+    assert len(canonical.tensors) == 1
+    assert canonical.tensors[0].page_size_bytes == stride
+    assert canonical.group_data_refs == [
+        [CanonicalKVCacheRef(0, 2 * page_big)],
+        [CanonicalKVCacheRef(0, page_small)],
+        [],
+    ]
+
+
+@pytest.mark.parametrize("blocks_per_chunk", [1, 2])
+def test_packed_direct_shorter_group_roundtrip_copies_prefix_only(
+    dist_init, blocks_per_chunk: int
+):
+    """Store/load of a smaller packed group transfers only its own bytes and
+    leaves the unused tail of the destination block untouched."""
+    from tests.v1.kv_connector.unit.utils import as_single_stage, create_vllm_config
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+        build_offloading_config,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+        OffloadingConnectorWorker,
+    )
+    from vllm.v1.kv_cache_interface import compute_layout_strides
+    from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+    from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    layout = KVCacheLayout.BLHNC
+    spec_big = AttentionSpec(block_size=16, num_kv_heads=2, head_size=64, dtype=DTYPE)
+    spec_small = AttentionSpec(block_size=16, num_kv_heads=1, head_size=32, dtype=DTYPE)
+    page_big = spec_big.page_size_bytes
+    page_small = spec_small.page_size_bytes
+    stride = 2 * page_big
+    num_blocks = 2 * blocks_per_chunk
+
+    def _tensor(spec: AttentionSpec, layers: list[str]) -> KVCacheTensor:
+        layer_stride, block_stride, *_ = compute_layout_strides(
+            spec,
+            num_blocks,
+            len(layers),
+            layout,
+            fixed_strides=(None, stride, None, None, None),
+        )
+        return KVCacheTensor(
+            size=stride * num_blocks,
+            layers=layers,
+            layer_stride=layer_stride,
+            block_stride=block_stride,
+        )
+
+    cache = as_single_stage(
+        KVCacheConfig(
+            num_blocks=num_blocks,
+            kv_cache_tensors=[
+                _tensor(spec_big, ["g0_l0", "g0_l1"]),
+                _tensor(spec_small, ["g1_l0"]),
+            ],
+            kv_cache_groups=[
+                make_kv_cache_group(["g0_l0", "g0_l1"], spec_big),
+                make_kv_cache_group(["g1_l0"], spec_small),
+            ],
+        )
+    )
+    config = create_vllm_config(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 1 << 20,
+            "blocks_per_chunk": blocks_per_chunk,
+        },
+    )
+    backend = CPUOffloadingSpec(build_offloading_config(config, cache))
+    worker = OffloadingConnectorWorker(backend, config, cache)
+    views = allocate_kv_cache(cache, torch.device(DEVICE_TYPE), layout)
+    data = views.memory.base_tensors[0].view(num_blocks, stride)
+    src_ids = list(range(blocks_per_chunk))
+    dst_ids = list(range(blocks_per_chunk, num_blocks))
+    for blk in range(num_blocks):
+        data[blk].fill_(blk + 1)
+    # Give the shorter group distinct bytes in [0, page_small) on src blocks,
+    # and sentinel bytes in the unused tail [page_small, stride) on dst blocks.
+    for blk in src_ids:
+        data[blk, :page_small].fill_(40 + blk)
+    for blk in dst_ids:
+        data[blk, page_small:].fill_(99)
+    expected = data.clone()
+    for s_blk, d_blk in zip(src_ids, dst_ids):
+        expected[d_blk, :page_small] = data[s_blk, :page_small]
+
+    worker.register_kv_caches(views)
+    try:
+        src = GPULoadStoreSpec(src_ids, [0, blocks_per_chunk], [0, 0])
+        dst = GPULoadStoreSpec(dst_ids, [0, blocks_per_chunk], [0, 0])
+        slot = CPULoadStoreSpec([0])
+        worker.prepare_store_kv(
+            OffloadingConnectorMetadata({}, {1: TransferJob("req", src, slot)})
+        )
+        worker.start_kv_transfers(_empty_metadata())
+        assert worker.worker is not None
+        worker.worker.wait({1})
+        [store_res] = worker.worker.get_finished()
+        assert store_res.success
+        assert store_res.transfer_size == blocks_per_chunk * page_small
+
+        worker.start_kv_transfers(
+            OffloadingConnectorMetadata(
+                {2: TransferJob("req", slot, dst, sync=True)}, {}
+            )
+        )
+        [load_res] = worker.worker.get_finished()
+        assert load_res.success
+        assert load_res.transfer_size == blocks_per_chunk * page_small
+        torch.testing.assert_close(data, expected)
+    finally:
+        worker.shutdown()

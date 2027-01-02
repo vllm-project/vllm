@@ -172,10 +172,10 @@ class OffloadingConnectorWorker:
                 unpadded_page_size_bytes[layer_name] = unpadded // len(spans)
 
         # Packed layouts (e.g. DSv4) place several layers' pages in the block
-        # slots of the only segment. In direct mode, offload the whole slot as
-        # one transfer region, unless groups need separate CPU offsets;
-        # canonical mode keeps per-layer refs so each layer maps into its own
-        # canonical page.
+        # slots of the only segment. In direct mode, offload each group's
+        # prefix of the block slot as one transfer region, unless groups need
+        # separate CPU offsets; canonical mode keeps per-layer refs so each
+        # layer maps into its own canonical page.
         canonical_layout = self.spec.config.canonical_layout
         per_group_layout = (
             self.spec.replicated_layout and not self.spec.config.replicated_layout
@@ -189,10 +189,28 @@ class OffloadingConnectorWorker:
             packed = memory.span_view(
                 segment, kv_cache_config.pool_num_blocks(segment.pool)
             )
+            packed_group_refs: list[list[CanonicalKVCacheRef]] = []
+            for group_id in selected_group_ids:
+                end = max(
+                    (
+                        span.offset
+                        - segment.offset
+                        + unpadded_page_size_bytes[layer_name]
+                        for layer_name in kv_cache_config.kv_cache_groups[
+                            group_id
+                        ].layer_names
+                        for span in memory.layer_spans[layer_name]
+                    ),
+                    default=0,
+                )
+                assert 0 <= end <= stride
+                packed_group_refs.append(
+                    [CanonicalKVCacheRef(0, end)] if end > 0 else []
+                )
             self._init_worker(
                 CanonicalKVCaches(
                     [CanonicalKVCacheTensor(packed, stride)],
-                    [[CanonicalKVCacheRef(0, stride)] for _ in selected_group_ids],
+                    packed_group_refs,
                 )
             )
             return
