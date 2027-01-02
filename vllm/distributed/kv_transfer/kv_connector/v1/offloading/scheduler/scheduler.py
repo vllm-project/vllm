@@ -1659,12 +1659,16 @@ class OffloadingConnectorScheduler(OffloadingParent):
         for batch in batches:
             self.manager.on_request_keys(*batch, req_context)
 
-    def _release_plan(self, req_status: RequestOffloadState) -> None:
-        """Release any prior committed load plan for this request."""
+    def _release_commit(self, req_status: RequestOffloadState) -> None:
+        """Release the request's committed keys, keeping its partial-tail boundary."""
         if req_status.load_sources:
             self.manager.commit_hits((), (), req_status.make_req_context())
             self._set_load_sources(req_status, {})
         req_status.committed_plan = None
+
+    def _release_plan(self, req_status: RequestOffloadState) -> None:
+        """Release any prior committed load plan for this request."""
+        self._release_commit(req_status)
         req_status.partial_tail_boundary = None
 
     def _plan_load(
@@ -1704,9 +1708,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             and batch.keys
             and probe.readable_keys.issuperset(batch.keys)
         ):
-            # A plan that became readable is not committed again, so its
-            # pins go at the end of the step.
-            req_status.committed_plan = None
+            # prepare_load() pins the hit once its GPU blocks are allocated.
+            self._release_commit(req_status)
             return num_hit_tokens
         if inputs is None:
             inputs = req_status.load_plan_inputs(max_num_new_tokens)
@@ -2217,9 +2220,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
             self._release_plan(req_status)
             return
 
-        # prepare_load() below pins keys that get_num_new_matched_tokens()
-        # already saw as HIT, so both must sit inside the same region.
-
         sync_load = request.request_id in self._current_batch_sync_loads
         block_ids = blocks.get_block_ids()
         unhashed = None if sync_load else blocks.get_unhashed_block_mask()
@@ -2350,13 +2350,16 @@ class OffloadingConnectorScheduler(OffloadingParent):
         req_context = req_status.make_req_context()
         if not keys_to_load:
             self._release_plan(req_status)
-        elif req_status.committed_plan is None:
+        elif not req_status.load_sources:
             # The hit was returned uncommitted. Commit it for its sources; the
             # load below takes over the pins.
             self._report_request_keys(req_status)
             committed = self.manager.commit_hits(keys_to_load, positions, req_context)
             assert committed is not None
             self._set_load_sources(req_status, dict(committed.sources))
+        else:
+            # Invalidation can hide a pinned key from new commits.
+            assert all(key in req_status.load_sources for key in keys_to_load)
         src_spec = self.manager.prepare_load(keys_to_load, positions, req_context)
         dst_spec = GPULoadStoreSpec(
             dst_block_ids, group_sizes=group_sizes, block_indices=block_indices

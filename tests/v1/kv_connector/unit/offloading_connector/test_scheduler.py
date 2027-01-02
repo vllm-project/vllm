@@ -3304,6 +3304,89 @@ def test_deferred_load_keeps_its_plan_live():
     assert scheduler._live_plan_req_ids(output) == {"req"}
 
 
+def _setup_retained_cpu_hits():
+    manager, new_scheduler = _chunked_local_tier(
+        num_cpu_chunks=2, groups=_chunked_local_groups()[:1]
+    )
+    scheduler = new_scheduler()
+    request, keys, _ = _chunked_local_request(scheduler, 32)
+
+    retain = KvHintAction("a", "cpu.retain", "1.0", {"lease_id": "lease"})
+    producer = ReqContext(
+        "producer", kv_hints=KvHintsEnvelope("0.1", "retain", [retain])
+    )
+    manager.on_new_request(producer)
+    trigger = StoreTrigger.ON_COMPUTE
+    stored = manager.prepare_store(keys, [16, 32], producer, trigger=trigger)
+    assert stored is not None and stored.keys_to_store == keys
+    assert isinstance(stored.store_spec, CPULoadStoreSpec)
+    chunk_ids = stored.store_spec.chunk_ids.tolist()
+    manager.complete_store(keys, [16, 32], producer, trigger=trigger)
+    manager.on_request_finished(producer)
+    return manager, scheduler, request, keys, chunk_ids
+
+
+def _run_two_chunk_load(manager, scheduler, request, expected_chunk_ids):
+    blocks = KVCacheBlocks(([KVCacheBlock(1), KVCacheBlock(2)],))
+    scheduler.update_state_after_alloc(request, blocks, 32)
+    assert scheduler.get_external_cache_hit_sources(request, 32) == {
+        CacheHitSource.HOST: 32
+    }
+    meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    [(job_id, job)] = meta.load_jobs.items()
+    assert job.req_id == request.request_id
+    assert isinstance(job.src_spec, CPULoadStoreSpec)
+    assert job.src_spec.chunk_ids.tolist() == expected_chunk_ids
+    assert manager.get_num_available_chunks() == 0
+
+    worker = OffloadingWorkerMetadata(completed_jobs={job_id: 1})
+    scheduler.update_connector_output(
+        KVConnectorOutput(kv_connector_worker_meta=worker)
+    )
+    assert manager.get_num_available_chunks() == 2
+
+
+@pytest.mark.cpu_test
+def test_accepted_deferred_load_survives_cpu_invalidation():
+    """An accepted deferred load keeps its pinned CPU chunks after cpu.invalidate."""
+    manager, scheduler, request, keys, chunk_ids = _setup_retained_cpu_hits()
+    assert scheduler.get_num_new_matched_tokens(
+        request, 0, commit_readable_hits=True
+    ) == (32, True)
+    request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    assert manager.get_num_available_chunks() == 0
+
+    invalidate = KvHintAction("a", "cpu.invalidate", "1.0", {"lease_id": "lease"})
+    other = create_request()
+    other.kv_hints = KvHintsEnvelope("0.1", "invalidate", [invalidate])
+    scheduler.on_new_request(other)
+    assert manager.lookup(keys, ReqContext("lookup")) == [LookupResult.MISS] * 2
+    assert all(manager.is_invalidated(key) for key in keys)
+
+    _run_two_chunk_load(manager, scheduler, request, chunk_ids)
+    assert all(manager.is_evictable(key) is None for key in keys)
+
+
+@pytest.mark.cpu_test
+def test_uncommitted_hit_after_prior_commit_recommits_on_alloc():
+    """An uncommitted hit releases a prior commit and its sources so
+    allocation commits the full load."""
+    manager, scheduler, request, _, chunk_ids = _setup_retained_cpu_hits()
+    assert scheduler.get_num_new_matched_tokens(request, 0, max_num_new_tokens=16) == (
+        16,
+        True,
+    )
+    assert manager.get_num_available_chunks() == 1
+
+    assert scheduler.get_num_new_matched_tokens(
+        request, 0, commit_readable_hits=False
+    ) == (32, True)
+    assert manager.get_num_available_chunks() == 2
+    _run_two_chunk_load(manager, scheduler, request, chunk_ids)
+
+
 @pytest.mark.cpu_test
 def test_commit_map_becomes_the_load_sources():
     """The hit-source metrics read the provenance the commit returned."""
