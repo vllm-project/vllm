@@ -21,10 +21,13 @@
 //!   alternative, so a syntax can keep a value's type label consistent with
 //!   the value.
 //! - Additional-property keys are not required to differ from declared keys.
-//! - String `format` and length constraints are not enforced. `pattern` is.
+//! - String `format` and length constraints are not enforced; `pattern` is
+//!   enforced for raw strings only when anchored at both ends (unanchored
+//!   patterns are not enforced).
 //! - `minProperties` and `maxProperties` are not enforced.
 //! - `allOf` with more than one schema accepts any value.
 
+use regex_syntax::hir::Look;
 use serde_json::{Value, json};
 use xgrammar_structural_tag::format::{EndBoundary, Format, JsonSchemaFormat, TokenFormat};
 
@@ -136,12 +139,23 @@ impl ValueOption<'_> {
             }
             OptionSource::Literal(_) => unreachable!("literal options are typed by their value"),
             OptionSource::Schema(schema) => match schema.get("pattern").and_then(Value::as_str) {
-                Some(pattern) => Format::regex(pattern),
-                None => text(),
+                Some(pattern) if is_anchored_pattern(pattern) => Format::regex(pattern),
+                _ => text(),
             },
             OptionSource::Any => text(),
         })
     }
+}
+
+/// Whether every match of `pattern` is anchored at both the start and end of
+/// the string, so XGrammar's full-match [`Format::regex`] preserves JSON
+/// Schema's search semantics.
+fn is_anchored_pattern(pattern: &str) -> bool {
+    regex_syntax::parse(pattern).is_ok_and(|hir| {
+        let properties = hir.properties();
+        properties.look_set_prefix().contains(Look::Start)
+            && properties.look_set_suffix().contains(Look::End)
+    })
 }
 
 /// A value whose text carries no type marker: string options as raw text that
@@ -585,7 +599,7 @@ mod tests {
                 "properties": {
                     "id": { "type": ["integer", "string", "null"] },
                     "mode": { "enum": ["fast", 1] },
-                    "q": { "anyOf": [{ "type": "string", "pattern": "[a-z]+" }, { "type": "array", "items": { "type": "string" } }] }
+                    "q": { "anyOf": [{ "type": "string", "pattern": "^[a-z]+$" }, { "type": "array", "items": { "type": "string" } }] }
                 },
                 "required": ["q"]
             }),
@@ -602,7 +616,7 @@ mod tests {
                       tag `<arg key="mode" type="string">` `fast` `</arg>`
                       tag `<arg key="mode" type="integer">` json(1) `</arg>`
                   or
-                    tag `<arg key="q" type="string">` /[a-z]+/ `</arg>`
+                    tag `<arg key="q" type="string">` /^[a-z]+$/ `</arg>`
                     tag `<arg key="q" type="array">` json(string[]) `</arg>`
             "#]],
         );
@@ -914,6 +928,41 @@ mod tests {
             },
             expect![[r#"
                 tag `<arg key="tag" type="string">` `ok` `</arg>`
+            "#]],
+        );
+    }
+
+    #[test]
+    fn raw_string_enforces_only_fully_anchored_patterns() {
+        check(
+            json!({
+                "type": "object",
+                "properties": {
+                    "anchored": { "type": "string", "pattern": "^[a-z]+$" },
+                    "alternation": { "type": "string", "pattern": "^a$|^b$" },
+                    "partial": { "type": "string", "pattern": "^a|b$" },
+                    "unanchored": { "type": "string", "pattern": "foo" },
+                    "multiline": { "type": "string", "pattern": "(?m)^a$" },
+                    "invalid": { "type": "string", "pattern": "(" }
+                },
+                "required": [
+                    "anchored",
+                    "alternation",
+                    "partial",
+                    "unanchored",
+                    "multiline",
+                    "invalid"
+                ]
+            }),
+            &Typed,
+            expect![[r#"
+                sequence
+                  tag `<arg key="anchored" type="string">` /^[a-z]+$/ `</arg>`
+                  tag `<arg key="alternation" type="string">` /^a$|^b$/ `</arg>`
+                  tag `<arg key="partial" type="string">` text excluding [`</arg>`] `</arg>`
+                  tag `<arg key="unanchored" type="string">` text excluding [`</arg>`] `</arg>`
+                  tag `<arg key="multiline" type="string">` text excluding [`</arg>`] `</arg>`
+                  tag `<arg key="invalid" type="string">` text excluding [`</arg>`] `</arg>`
             "#]],
         );
     }
