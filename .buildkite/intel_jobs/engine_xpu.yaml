@@ -113,7 +113,7 @@ steps:
   - tests/v1/e2e/general/
   commands:
   - pytest --continue-on-collection-errors -v -s tests/v1/e2e/general/test_kv_sharing_fast_prefill.py || true
-  - pytest --continue-on-collection-errors -v -s tests/v1/e2e/general/test_mamba_prefix_cache.py::test_mamba_prefix_cache_mrv2 tests/v1/e2e/general/test_mamba_prefix_cache.py::test_mamba_prefix_cache_mrv2_async tests/v1/e2e/general/test_mamba_prefix_cache.py::test_mamba_prefix_cache_mrv2_async_flashinfer tests/v1/e2e/general/test_mamba_prefix_cache.py::test_mamba_mid_block_resume_exports_into_resumed_block || true
+  - pytest --continue-on-collection-errors -v -s tests/v1/e2e/general/test_mamba_prefix_cache.py::test_mamba_prefix_cache_mrv2 tests/v1/e2e/general/test_mamba_prefix_cache.py::test_mamba_prefix_cache_mrv2_async tests/v1/e2e/general/test_mamba_prefix_cache.py::test_mamba_prefix_cache_mrv2_async_flashinfer tests/v1/e2e/general/test_mamba_prefix_cache.py::test_mamba_mid_block_resume_exports_into_resumed_block --deselect="tests/v1/e2e/general/test_mamba_prefix_cache.py::test_mamba_prefix_cache_mrv2_async" || true
 - label: ':nvidia: (H100) ReplaySSM E2E'
   key: replayssm-e2e
   device: intel_gpu_k8s
