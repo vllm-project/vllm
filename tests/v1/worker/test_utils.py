@@ -1813,3 +1813,43 @@ def test_request_memory_charges_external_weights():
         request_memory(
             _memory_snapshot(total_gib=100, free_gib=10), cache_config, 70 * GiB_bytes
         )
+
+
+def test_request_memory_kv_cache_memory_bytes_ignores_utilization():
+    """Explicit kv_cache_memory_bytes ignores gpu_memory_utilization and
+    validates only against free memory (unless host-pinned)."""
+    # 5 GiB free on a 6 GiB device is below the 0.92 default utilization
+    # (5.52 GiB), yet a 1 GiB explicit KV cache fits.
+    snapshot = _memory_snapshot(total_gib=6, free_gib=5)
+    cache_config = CacheConfig(
+        kv_cache_memory_bytes=1 * GiB_bytes,
+        enable_extensible_kv_cache=False,
+    )
+    assert request_memory(snapshot, cache_config) == 1 * GiB_bytes
+
+    # Also ignores an explicit gpu_memory_utilization and external weight
+    # budgets derived from it.
+    explicit_util_config = CacheConfig(
+        gpu_memory_utilization=0.95,
+        kv_cache_memory_bytes=1 * GiB_bytes,
+        enable_extensible_kv_cache=False,
+    )
+    assert (
+        request_memory(snapshot, explicit_util_config, 6 * GiB_bytes) == 1 * GiB_bytes
+    )
+
+    # Fails fast when explicit device KV cache exceeds free memory.
+    too_large_config = CacheConfig(
+        kv_cache_memory_bytes=6 * GiB_bytes,
+        enable_extensible_kv_cache=False,
+    )
+    with pytest.raises(ValueError, match="requested KV cache memory"):
+        request_memory(snapshot, too_large_config)
+
+    # Host-pinned KV cache is not backed by device memory.
+    host_pinned_config = CacheConfig(
+        kv_cache_memory_bytes=6 * GiB_bytes,
+        kv_cache_host_pinned=True,
+        enable_extensible_kv_cache=False,
+    )
+    assert request_memory(snapshot, host_pinned_config) == 6 * GiB_bytes
