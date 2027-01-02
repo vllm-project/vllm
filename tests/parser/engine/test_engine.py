@@ -1031,3 +1031,17 @@ def test_drop_info_is_built_once_across_requests():
     second = StreamingParserEngine(config, tokenizer).parse_complete(text)
     assert first == second
     assert "".join(e.value for e in first) == "Hello world"
+
+
+def test_unresolved_token_id_terminal_logs_warning(monkeypatch):
+    warnings: list[tuple] = []
+    monkeypatch.setattr(
+        "vllm.parser.engine.streaming_parser_engine.logger.warning",
+        lambda msg, *args: warnings.append((msg, args)),
+    )
+    tokenizer = make_mock_tokenizer({"<tool_call>": 10})
+    engine = StreamingParserEngine(_hermes_config(), tokenizer)
+
+    assert engine._token_id_terminal_names == frozenset({"TOOL_START"})
+    assert len(warnings) == 1
+    assert warnings[0][1] == ("TOOL_END", "</tool_call>")
