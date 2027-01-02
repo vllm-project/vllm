@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Sequence, Set
 from copy import copy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NamedTuple, TypeAlias
@@ -244,6 +244,11 @@ class SamplerOutput:
     logprobs_tensors: LogprobsTensors | None
 
 
+# Single-group connectors report block IDs, multi-group connectors report
+# (KV cache group ID, block ID) pairs.
+InvalidBlockIds: TypeAlias = Set[int | tuple[int, int]]
+
+
 @dataclass(slots=True)
 class KVConnectorOutput:
     # [req_ids]
@@ -254,7 +259,7 @@ class KVConnectorOutput:
     kv_connector_worker_meta: KVConnectorWorkerMetadata | None = None
     # IDs of externally computed KV blocks that failed to load.
     # Requests referencing these blocks should be rescheduled to recompute them
-    invalid_block_ids: set[int] = field(default_factory=set)
+    invalid_block_ids: InvalidBlockIds = field(default_factory=set)
     # Receive failures keyed by request identity. This remains unambiguous for
     # hybrid/multi-pool cache layouts where numeric block IDs overlap.
     failed_recving: set[str] = field(default_factory=set)

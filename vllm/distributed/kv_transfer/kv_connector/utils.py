@@ -29,7 +29,7 @@ from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.kv_cache_layout import _LAYER_DIM_H, _LAYER_DIM_N
-from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
+from vllm.v1.outputs import InvalidBlockIds, KVConnectorOutput, ModelRunnerOutput
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_checksum.checksum import KVChecksumRecord
@@ -372,7 +372,7 @@ class KVOutputAggregator:
         aggregated_kv_connector_worker_meta = None
         aggregated_kv_checksums: list[KVChecksumRecord] = []
         combined_kv_cache_events = None
-        invalid_block_ids = set[int]()
+        invalid_block_ids: InvalidBlockIds = set()
         mrope_position_deltas: dict[str, int] = {}
         failed_sync_recving = set[str]()
 

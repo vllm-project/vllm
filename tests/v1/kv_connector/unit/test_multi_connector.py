@@ -1481,9 +1481,10 @@ def test_range_lookup_repolls_all_sources_after_step_changes(change):
 
 
 @pytest.mark.cpu_test
-def test_range_load_errors_are_unioned():
-    connector = _range_connector([{"load_errors": [1, 2]}, {"load_errors": [2, 3]}])
-    assert connector.get_block_ids_with_load_errors() == {1, 2, 3}
+@pytest.mark.parametrize("ids", [(1, 2, 3), ((0, 3), (1, 3), (1, 4))])
+def test_range_load_errors_are_unioned(ids):
+    connector = _range_connector([{"load_errors": ids[:2]}, {"load_errors": ids[1:]}])
+    assert connector.get_block_ids_with_load_errors() == set(ids)
 
 
 @pytest.mark.parametrize("alignment", [0, -1])

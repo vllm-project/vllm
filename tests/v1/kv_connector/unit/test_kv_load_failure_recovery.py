@@ -28,6 +28,7 @@ from vllm.v1.core.kv_cache_utils import (
     init_none_hash,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 
 from .utils import (
@@ -584,12 +585,8 @@ def test_async_progressive_load_failure(
 
 
 @pytest.mark.cpu_test
-def test_block_level_load_failure_fails_closed_with_multiple_groups():
-    """Block-level invalid-block reporting is rejected on multi-group layouts.
-
-    Block IDs are only unique within a group, so the scheduler cannot map
-    them back to requests; connectors must report failed_recving instead.
-    """
+def test_multi_group_rejects_flat_invalid_block_ids():
+    """Block IDs are only unique within a single KV cache group."""
     vllm_config = create_vllm_config()
     scheduler = create_scheduler(
         vllm_config,
@@ -815,6 +812,39 @@ def test_failed_sync_recving_ignores_requests_without_a_sync_load():
 
     assert failed.status == RequestStatus.RUNNING
     assert other.status == RequestStatus.RUNNING
+
+
+@pytest.mark.parametrize("policy", ["recompute", "fail"])
+def test_multi_group_block_level_load_failure(policy: str):
+    """Requests sharing a failed block are recomputed or failed,
+    while unrelated requests remain unaffected."""
+    loader = create_request(num_tokens=64, common_prefix_len=48)
+    reader = create_request(num_tokens=80, common_prefix_len=48)
+    other = create_request(num_tokens=64)
+    requests = [loader, reader, other]
+    scheduler = _multi_group_sync_load_scheduler(policy, *requests)
+    first = scheduler.schedule()
+    scheduler.update_from_output(first, create_model_runner_output(requests))
+
+    step = scheduler.schedule()
+    assert not step.has_sync_kv_loads
+    blocks = scheduler.kv_cache_manager.get_block_ids(loader.request_id)
+    shared = scheduler.kv_cache_manager.get_block_ids(reader.request_id)
+    bad = blocks[1][1]
+    assert bad == shared[1][1]
+    output = create_model_runner_output(requests, use_eos=True)
+    output.kv_connector_output = KVConnectorOutput(invalid_block_ids={(1, bad)})
+    scheduler.update_from_output(step, output)
+
+    assert other.status == RequestStatus.FINISHED_STOPPED
+    for table in (blocks, shared):
+        assert not _cached(scheduler, tuple(ids[1:] for ids in table))
+    assert loader.num_output_tokens == reader.num_output_tokens == 1
+    if policy == "fail":
+        assert loader.status == reader.status == RequestStatus.FINISHED_ERROR
+    elif policy == "recompute":
+        assert loader.status == reader.status == RequestStatus.PREEMPTED
+        assert scheduler.schedule().scheduled_new_reqs[0].num_computed_tokens == 16
 
 
 def test_failed_sync_recving_ignores_a_load_whose_output_was_processed():

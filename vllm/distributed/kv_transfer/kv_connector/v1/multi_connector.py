@@ -41,7 +41,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SlidingWindowManager,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
-from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.outputs import InvalidBlockIds, KVConnectorOutput
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVCacheEvent
@@ -598,8 +598,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             del self._async_load_progress[req_id]
         return results
 
-    def get_block_ids_with_load_errors(self) -> set[int]:
-        agg_block_ids: set[int] = set()
+    def get_block_ids_with_load_errors(self) -> InvalidBlockIds:
+        agg_block_ids: InvalidBlockIds = set()
         for c in self._connectors:
             agg_block_ids |= c.get_block_ids_with_load_errors()
         return agg_block_ids
