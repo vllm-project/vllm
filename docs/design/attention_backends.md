@@ -132,6 +132,10 @@ When no backend is specified (the default):
 4. If no backend is compatible, an error is raised listing all backends and
    their incompatibility reasons
 
+## Offline Tuning for Triton Attention
+
+--8<-- "vllm/v1/attention/ops/configs/unified_attention/README.md:offline-tuning"
+
 ## Backend Priority (CUDA)
 
 When no backend is explicitly selected, vLLM chooses the first
