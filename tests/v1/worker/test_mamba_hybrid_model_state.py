@@ -313,6 +313,64 @@ def test_prepare_attn_forwards_positions(monkeypatch: pytest.MonkeyPatch) -> Non
     assert build_attn_metadata.call_args.kwargs["positions"] is positions
 
 
+@pytest.mark.parametrize("cudagraph_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
+def test_prepare_attn_cuts_query_start_loc_to_the_built_request_count(
+    monkeypatch: pytest.MonkeyPatch, cudagraph_mode: CUDAGraphMode
+) -> None:
+    """A FULL decode graph pads the batch; eager callers (e.g. DMTP's native
+    MTP layer) build metadata with CUDAGraphMode.NONE on the real requests.
+    Attention backends derive the batch size from query_start_loc, so a padded
+    query_start_loc with real seq_lens fails the `seqused_k` shape check."""
+    state = object.__new__(MambaHybridModelState)
+    state.num_speculative_tokens = 0
+    state.model_config = SimpleNamespace(max_model_len=8192)
+    state.prefix_caching = False
+    state._use_replayssm_trackers = False
+    state.recoverssm = None
+
+    # 2 real requests of 8 tokens each, padded to 4 requests / 32 tokens.
+    query_start_loc_np = np.array([0, 8, 16, 16, 16], dtype=np.int32)
+    input_batch = SimpleNamespace(
+        num_reqs=2,
+        num_tokens=16,
+        num_reqs_after_padding=4,
+        num_tokens_after_padding=32,
+        query_start_loc_np=query_start_loc_np,
+        query_start_loc=torch.from_numpy(query_start_loc_np),
+        num_scheduled_tokens=np.array([8, 8], dtype=np.int32),
+        max_query_len=None,
+        seq_lens_cpu_upper_bound=torch.tensor([40, 40, 0, 0], dtype=torch.int32),
+        seq_lens=torch.tensor([40, 40, 0, 0], dtype=torch.int32),
+        is_prefilling_np=np.array([False, False]),
+        prefill_runs_as_decode_np=None,
+        dcp_local_seq_lens=None,
+        positions=torch.zeros(32, dtype=torch.int64),
+        prompt_lens=None,
+        pcp=None,
+        mamba_prefill_checkpoints=None,
+    )
+    build_attn_metadata = Mock(return_value={})
+    monkeypatch.setattr(mamba_hybrid, "build_attn_metadata", build_attn_metadata)
+
+    state.prepare_attn(
+        input_batch=input_batch,
+        cudagraph_mode=cudagraph_mode,
+        block_tables=(torch.zeros(4, 8, dtype=torch.int32),),
+        slot_mappings=torch.zeros(1, 32, dtype=torch.int64),
+        attn_groups=[],
+        kv_cache_config=Mock(),
+    )
+
+    kwargs = build_attn_metadata.call_args.kwargs
+    expected_reqs = 4 if cudagraph_mode == CUDAGraphMode.FULL else 2
+    assert kwargs["num_reqs"] == expected_reqs
+    assert kwargs["query_start_loc_gpu"].shape == (expected_reqs + 1,)
+    assert kwargs["query_start_loc_cpu"].shape == (expected_reqs + 1,)
+    # build_attn_metadata cuts seq_lens to num_reqs itself; the eager call
+    # must hand it a query_start_loc whose batch size matches that cut.
+    assert kwargs["seq_lens"][:expected_reqs].shape == (expected_reqs,)
+
+
 def test_add_request_seeds_state_idx_in_mamba_blocks() -> None:
     """A drafter group can lower cache_config.block_size below the mamba
     block size; the seeded column must still be in mamba blocks."""

@@ -265,7 +265,13 @@ class MambaHybridModelState(DefaultModelState):
         else:
             num_reqs = input_batch.num_reqs
             num_tokens = input_batch.num_tokens
-        query_start_loc_cpu = torch.from_numpy(input_batch.query_start_loc_np)
+        # Cut any FULL-graph padding: eager callers (e.g. an eager forward on a
+        # padded batch) use the real request count, and attention backends
+        # derive the batch size from query_start_loc.
+        query_start_loc_cpu = torch.from_numpy(
+            input_batch.query_start_loc_np[: num_reqs + 1]
+        )
+        query_start_loc_gpu = input_batch.query_start_loc[: num_reqs + 1]
         # Prefer the promised bound: a capture dummy's measured max is its even
         # split, not the length the graph must replay.
         max_query_len = input_batch.max_query_len
@@ -356,7 +362,7 @@ class MambaHybridModelState(DefaultModelState):
             attn_groups=attn_groups,
             num_reqs=num_reqs,
             num_tokens=num_tokens,
-            query_start_loc_gpu=input_batch.query_start_loc,
+            query_start_loc_gpu=query_start_loc_gpu,
             query_start_loc_cpu=query_start_loc_cpu,
             max_query_len=max_query_len,
             seq_lens=input_batch.seq_lens,

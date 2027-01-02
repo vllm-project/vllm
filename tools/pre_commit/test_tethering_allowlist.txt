@@ -39,6 +39,9 @@ tests/kernels/test_shuffle_rows.py  # explicitly --ignore'd in kernels.yaml with
 tests/lora/test_deepseekv2_tp.py  # --ignore'd from sharded LoRA run; no dedicated *_tp job
 tests/lora/test_qwen3moe_tp.py  # --ignore'd from sharded LoRA run; no dedicated *_tp job
 
+# tests/v1/
+tests/v1/e2e/spec_decode/test_dmtp.py  # needs the DMTP draft (Piggy12/Qwen3.6-27B-DMTP), not yet in the vllm-project HF org; skipped unless DMTP_TARGET/DMTP_DRAFT are set
+
 # tests/platforms/
 tests/platforms/test_cpu.py  # CPU-only unit test; no job targets tests/platforms/
 
