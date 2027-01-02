@@ -19,9 +19,11 @@ from huggingface_hub import HfApi, try_to_load_from_cache
 from huggingface_hub.utils import (
     EntryNotFoundError,
     HfHubHTTPError,
+    HFValidationError,
     LocalEntryNotFoundError,
     RepositoryNotFoundError,
     RevisionNotFoundError,
+    validate_repo_id,
 )
 
 from vllm import envs
@@ -103,6 +105,18 @@ def hf_fs() -> "huggingface_hub.HfFileSystem":
         library_name="vllm",
         library_version=VLLM_VERSION,
     )
+
+
+def is_remote_model_id(model_id: object) -> bool:
+    """Check that a Hub ID from model metadata cannot resolve to a local path."""
+    if not isinstance(model_id, str):
+        return False
+    try:
+        validate_repo_id(model_id)
+    except HFValidationError:
+        return False
+    path = Path(model_id)
+    return not path.exists() and not path.is_symlink()
 
 
 def resolve_revision(

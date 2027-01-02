@@ -15,7 +15,6 @@ import torch
 import transformers
 import transformers.configuration_utils as hf_configuration_utils
 from huggingface_hub import constants
-from huggingface_hub.utils import HFValidationError, validate_repo_id
 from safetensors.torch import _TYPES as _SAFETENSORS_TO_TORCH_DTYPE
 from transformers import GenerationConfig, PreTrainedConfig
 from transformers.configuration_utils import ALLOWED_LAYER_TYPES
@@ -40,6 +39,7 @@ from .repo_utils import (
     file_or_path_exists,
     get_hf_file_to_dict,
     hf_api,
+    is_remote_model_id,
     list_repo_files,
     maybe_download_from_modelscope,
     try_get_local_file,
@@ -984,19 +984,11 @@ def maybe_override_with_speculators(
 
     # Override model and tokenizer with the verifier model from config
     verifier_model = speculators_config["verifier"]["name_or_path"]
-    verifier_error = (
-        "Speculators verifier must name a remote model repository. "
-        "Select local verifiers explicitly with --model and --speculative-config."
-    )
-    if not isinstance(verifier_model, str):
-        raise ValueError(verifier_error)
-    try:
-        validate_repo_id(verifier_model)
-    except HFValidationError as exc:
-        raise ValueError(verifier_error) from exc
-    verifier_path = Path(verifier_model)
-    if verifier_path.exists() or verifier_path.is_symlink():
-        raise ValueError(verifier_error)
+    if not is_remote_model_id(verifier_model):
+        raise ValueError(
+            "Speculators verifier must name a remote model repository. "
+            "Select local verifiers explicitly with --model and --speculative-config."
+        )
     model = tokenizer = verifier_model
 
     return model, tokenizer, speculative_config
