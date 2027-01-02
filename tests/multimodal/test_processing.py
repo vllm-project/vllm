@@ -1231,6 +1231,29 @@ def test_apply_prompt_updates_falls_back_to_text_matching():
     assert [p.tokens for p in placeholders["image"]] == [[200, 201]]
 
 
+def test_apply_prompt_updates_falls_back_with_out_of_order_items():
+    """Placeholders found in text are indexed by item, not by position."""
+    processor = _text_fallback_processor()
+
+    new_token_ids, placeholders = processor._apply_prompt_updates(
+        [1000, ord("1")],  # "food1"
+        {
+            "image": [
+                [PromptReplacement("image", [ord("1")], [200]).resolve(0)],
+                [PromptReplacement("image", [101, 111, 111], [200, 200]).resolve(1)],
+            ]
+        },
+    )
+
+    assert new_token_ids == [200, 200, ord("d"), 200]
+    assert placeholders == {
+        "image": [
+            _placeholder("image", 0, 3, [200]),
+            _placeholder("image", 1, 0, [200, 200]),
+        ]
+    }
+
+
 def test_apply_prompt_updates_falls_back_with_prefix_target():
     """Test that `PromptIndexTargets.prefix` targets are resolved against the
     decoded text in the fallback path of `_apply_prompt_updates`.
