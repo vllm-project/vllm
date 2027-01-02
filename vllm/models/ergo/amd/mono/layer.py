@@ -52,6 +52,7 @@ from vllm.models.ergo.amd.mono.stages import boundary as B
 from vllm.models.ergo.amd.mono.stages import experts as E
 from vllm.models.ergo.amd.mono.stages import front as F
 from vllm.models.ergo.amd.mono.stages import gemv
+from vllm.models.ergo.amd.mono.stages import ring as RG
 from vllm.models.ergo.amd.mono.stages import route as R
 from vllm.models.ergo.amd.mono.stages import shared as SH
 from vllm.models.ergo.amd.mono.stages import tpx as TX
@@ -82,12 +83,16 @@ class LayerBuild(msgspec.Struct, frozen=True):
     # w_o / w_qkv hold `gemv.pack_weight`'s layout, not row-major
     wo_packed: bool = False
     wqkv_packed: bool = False
+    # the ring placement (`stages.ring`): w13 / w13s / w2 / w2s / enorm hold
+    # this many copy slots past the rank's own experts (0: EP only)
+    ring: int = 0
 
 
 ABI = (
     "core",
     "residual",
     "w_o",
+    "w_o_next",
     "post_attn_w",
     "attn_bc",
     "attn_rc",
@@ -124,6 +129,7 @@ ABI = (
     "peers",
     "rank",
     "epoch",
+    "ring_tables",
     "layer",
     "front",
     "rope",
@@ -168,6 +174,8 @@ def scratch_layout(s: int, tp: int = L.TP) -> dict:
         ("hs", s * si * 2),
         ("inter", picks * L.INTER),
         ("inters", picks * E.INTERS_WORDS * 4),
+        # a word a CTA that `touch_next_wo`'s loads feed (never written in practice)
+        ("wsink", BLOCKS * 8),
     ):
         lay |= pair_layout([(name, nbytes // 8)], 16, scratch_bytes(lay))
     # the ready flags, `common.copies` copies each
@@ -180,7 +188,7 @@ def scratch_layout(s: int, tp: int = L.TP) -> dict:
 MAILBOXES = (
     "stat1", "stat2", "rpart", "rlog", "spart", "ssqe", "rstd", "fpart",
 )  # fmt: skip
-BUFFERS = ("res1", "xbuf", "xq", "xqs", "hs", "inter", "inters")
+BUFFERS = ("res1", "xbuf", "xq", "xqs", "hs", "inter", "inters", "wsink")
 
 
 def scratch_bytes(layout: dict) -> int:
@@ -238,13 +246,33 @@ def arm_peer_regions(peer) -> None:
     peer.bytes[guard.FLAG_BYTES :].fill_(255)
 
 
-def _peers(peers, own, epoch, tp: int):
+class _LazyPeers(dict):
+    """`_peers` whose region addresses are derived at each use from the rank
+    bases, so only the bases and the parity half stay live across the
+    launch."""
+
+    def __init__(self, bases, own, ph, play, offs):
+        super().__init__(par_half=ph, offs=offs)
+        self._bases, self._own, self._ph, self._play = bases, own, ph, play
+
+    def __missing__(self, key):
+        if key.endswith("_own"):
+            r = key[: -len("_own")]
+            return shift(preg(self._own, self._play[r][0], r), self._ph)
+        off = self._play[key][0]
+        return [shift(preg(b, off, key), self._ph) for b in self._bases]
+
+
+def _peers(peers, own, epoch, tp: int, lazy: bool = False):
     """This step's parity half of the peer regions: every rank's and this
-    rank's own (`<region>_own`)."""
+    rank's own (`<region>_own`). `lazy`: derived at each use."""
     play = peer_layout(tp)
     half = _half_bytes(tp)
     par = uniform(ld_i32(epoch, 0)) & 1  # signed `% 2` is -1 once it wraps
     bases = peer_bases(peers, tp)
+    if lazy:
+        offs = {region: play[region][0] for region in TPX_REGIONS}
+        return _LazyPeers(bases, own, fx.Int64(par) * half, play, offs)
     out = {}
     for region in PEER_REGIONS + TPX_REGIONS:
         off = play[region][0]
@@ -283,7 +311,12 @@ def build_layer(key: LayerBuild):
     tpx = key.tpx
     if tpx:
         L.need(s <= L.TPX_MAX_TOKENS, f"TPX takes <= {L.TPX_MAX_TOKENS} rows")
-    nexp = L.EXPERTS if tpx else local  # route flag entries
+    ring = key.ring
+    if ring:
+        L.need(not tpx and tp == 8 and ring <= local, "the ring runs EP at TP8")
+    # route flag entries (ring: every expert's, then each tensor row's union
+    # slot, then each of rank r - 1's experts' copy row)
+    nexp = L.EXPERTS if tpx else (L.EXPERTS + 2 * local + ring if ring else local)
     nslot = TX.slots_max(s) if tpx else local  # union slots
     ylocal = TX.slots_cta(s, tp) if tpx else local  # a CTA's down slots
 
@@ -326,12 +359,14 @@ def build_layer(key: LayerBuild):
     name += "_mxsd" if key.shared_down_mxfp8 else ""
     name += "_pko" if key.wo_packed else ""
     name += "_pkq" if key.wqkv_packed else ""
+    name += f"_ring{ring}" if ring else ""
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def klayer(
         core: Int64,
         residual: Int64,
         w_o: Int64,
+        w_o_next: Int64,
         post_attn_w: Int64,
         attn_bc: Int64,
         attn_rc: Int64,
@@ -368,6 +403,7 @@ def build_layer(key: LayerBuild):
         peers: Int64,
         rank: Int32,
         epoch: Int64,
+        ring_tables: Int64,
         layer: Int32,
         front: Int32,
         rope: Int32,
@@ -400,6 +436,9 @@ def build_layer(key: LayerBuild):
                 "core": core_k,
                 "local": local,
                 "slots": nslot,
+                "ring": ring,
+                "ring_tables": ring_tables,
+                "layer": layer,
                 "inter_cm": CM_SYS if tpx else CM_DEV,
                 "si": si,
                 "kv_bs": key.kv_block_size,
@@ -431,7 +470,8 @@ def build_layer(key: LayerBuild):
                     "kof": lds.kof.ptr,
                     "scan": lds.scan.ptr,
                 },
-                "peer": _peers(peers, own, epoch, tp),
+                # the wider builds hold the peer bases only (SGPR pressure)
+                "peer": _peers(peers, own, epoch, tp, lazy=s > 8 and not tpx),
                 "args": {
                     "core": core,
                     "residual": residual,
@@ -470,6 +510,7 @@ def build_layer(key: LayerBuild):
                     "k_scale": k_scale,
                     "v_scale": v_scale,
                     "kv": kv,
+                    "w_o_next": w_o_next,
                 },
             }
             for region in MAILBOXES:
@@ -514,13 +555,15 @@ def build_layer(key: LayerBuild):
                 B.run_oproj(c, B.o_issue(c))
             if bid < NRED:
                 B.stage_attn_boundary(c, bid)
+            if const_expr(ring):
+                c["ring_pre"] = RG.table_loads(c)
             # ---- the route and routed experts start immediately without
             # waiting for shared_up (CTAs 0..127 overlap ug with 128..255's
             # shared_up); shared_down runs after run_down / stage_enorm so
             # wait_hs is free, rstd hand-off is hidden, and AR2 overlaps combine.
             B.wait_x(c)
             R.local_route(c)
-            nu = R.load_union(c, tpx)
+            nu = RG.load_union(c) if const_expr(ring) else R.load_union(c, tpx)
             X = TX if tpx else E
             w0 = X.run_ug(c, nu)
             # the shared down's weights (EP: in flight under the last
@@ -544,6 +587,10 @@ def build_layer(key: LayerBuild):
                 B.stage_ffn_boundary(c, bid)
                 # OUTF: for the next layer's front and the INTER re-arm
                 CP.publish(c, "outf", bid)
+            # the next layer's wo into the L2 of the XCDs that stream it first
+            if const_expr(not tpx):  # noqa: SIM102
+                if (front != 0) & (bid >= BLOCKS - B.WO_TOUCH_CTAS):
+                    B.touch_next_wo(c)
             # ---- the next layer's attention front (`front` != 0)
             if front != 0:
                 if (bid >= F.F0) & (bid < F.N0):
@@ -568,6 +615,7 @@ def build_layer(key: LayerBuild):
         core: Int64,
         residual: Int64,
         w_o: Int64,
+        w_o_next: Int64,
         post_attn_w: Int64,
         attn_bc: Int64,
         attn_rc: Int64,
@@ -604,6 +652,7 @@ def build_layer(key: LayerBuild):
         peers: Int64,
         rank: Int32,
         epoch: Int64,
+        ring_tables: Int64,
         layer: Int32,
         front: Int32,
         rope: Int32,
@@ -615,6 +664,7 @@ def build_layer(key: LayerBuild):
             core,
             residual,
             w_o,
+            w_o_next,
             post_attn_w,
             attn_bc,
             attn_rc,
@@ -651,6 +701,7 @@ def build_layer(key: LayerBuild):
             peers,
             rank,
             epoch,
+            ring_tables,
             layer,
             front,
             rope,
@@ -671,6 +722,8 @@ def run_layer(
     sliding-window next layer; `kv` 1 (bf16) / 2 (fp8): also k, v into the
     next layer's `kv_cache` at `slot_mapping` (0: the attention does it)."""
     vals = {n: t.data_ptr() for n, t in tensors.items()}
+    vals.setdefault("ring_tables", epoch.data_ptr())  # unread without the ring
+    vals.setdefault("w_o_next", vals["w_o"])  # read only with a next layer
     vals |= {
         "scratch": scratch.data_ptr(),
         "peers": peers.data_ptr(),

@@ -23,7 +23,7 @@ from flydsl.expr import math as fmath
 from flydsl.expr.typing import T
 
 from vllm.models.ergo.amd.mono import layout as L
-from vllm.models.ergo.amd.mono.base import WAVES, row_sum
+from vllm.models.ergo.amd.mono.base import BLOCKS, THREADS, WAVES, row_sum
 from vllm.models.ergo.amd.mono.common import copies as CP
 from vllm.models.ergo.amd.mono.ops import (
     CM_DEV,
@@ -157,6 +157,45 @@ def o_issue(c):
     else:
         core = []
     return core, [o_loads(c, c["bid"] + 256 * j) for j in range(2)]
+
+
+# the CTAs that touch the next layer's wo: the highest ones, which poll nothing
+# between their combine and the end of the launch
+WO_TOUCH_CTAS = 32
+LINE = 128  # an L2 line: one dword a line fills it
+
+
+@traced
+def touch_next_wo(c):
+    """Load one dword of every L2 line of the next layer's wo slices that the
+    CTAs on this CTA's XCD (`bid % 8` under round-robin dispatch) stream first
+    in the next launch, so `o_issue` there reads them from L2. The XCD's
+    `WO_TOUCH_CTAS / 8` touchers share its 32 slices; slice cc is wo rows
+    16 (cc + 256 j) .., one contiguous span in the row-major and packed
+    layouts alike."""
+    bid, tid = c["bid"], c["tid"]
+    per_xcd = WO_TOUCH_CTAS // 8
+    each = BLOCKS // 8 // per_xcd
+    k = (bid - (BLOCKS - WO_TOUCH_CTAS)) // 8
+    row_bytes = c["core"] * 2
+    lines = 16 * row_bytes // LINE
+    acc = fx.Int32(0)
+    for i in range_constexpr(each):
+        cc = bid % 8 + 8 * (each * k + i)
+        for j in range_constexpr(2):
+            for q in range_constexpr(-(-lines // THREADS)):
+                at = (
+                    16 * (cc + 256 * j) * row_bytes
+                    + fx.min(tid + THREADS * q, lines - 1) * LINE
+                )
+                acc = acc + ld(c["args"]["w_o_next"], at // 4)
+    # keep the loads: a store that depends on them (to this CTA's sink word)
+    if acc == fx.Int32(0x5EED5EED):
+        ptr = fx.inttoptr(
+            fx.Pointer[fx.Int32, fx.AddressSpace.Global, 4].ir_type,
+            c["wsink"] + fx.Int64(bid) * fx.Int64(8),
+        )
+        fx.generic_store(ptr, acc)
 
 
 @traced
