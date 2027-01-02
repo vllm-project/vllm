@@ -617,6 +617,87 @@ class HYV4ToolExtractor:
                 "start/end tokens in the tokenizer!"
             )
 
+    def _find_outside_arg_value(
+        self,
+        text: str,
+        marker: str,
+        start: int = 0,
+        end: int | None = None,
+    ) -> int:
+        """Return first ``marker`` index in ``text[start:end]`` outside arg value."""
+        limit = len(text) if end is None else min(end, len(text))
+        idx = start
+        while idx <= limit:
+            marker_pos = text.find(marker, idx, limit)
+            if marker_pos == -1:
+                return -1
+            open_pos = text.find(self.arg_value_start_token, idx, limit)
+            if open_pos == -1 or marker_pos < open_pos:
+                return marker_pos
+
+            val_body = open_pos + len(self.arg_value_start_token)
+            close_pos = text.find(self.arg_value_end_token, val_body, limit)
+            next_key = text.find(self.arg_key_start_token, val_body, limit)
+            next_val = text.find(self.arg_value_start_token, val_body, limit)
+            reopen_pos = -1
+            for cand in (next_key, next_val):
+                if cand != -1 and (reopen_pos == -1 or cand < reopen_pos):
+                    reopen_pos = cand
+
+            # If another <arg_key> or <arg_value> opens before </arg_value>,
+            # the current <arg_value> omitted its closing tag.
+            if reopen_pos != -1 and (close_pos == -1 or reopen_pos < close_pos):
+                if marker_pos < reopen_pos:
+                    return marker_pos
+                idx = reopen_pos
+                continue
+
+            if close_pos == -1:
+                after = text[marker_pos + len(marker) : limit].lstrip()
+                if after.startswith(self.tool_call_start_token) and (
+                    self.tool_call_end_token in after[len(self.tool_call_start_token) :]
+                ):
+                    return marker_pos
+                return -1
+
+            idx = close_pos + len(self.arg_value_end_token)
+        return -1
+
+    def _extract_tool_call_bodies(self, text: str, *, strict: bool) -> list[str]:
+        """Extract ``<tool_call>`` bodies ignoring tags inside ``<arg_value>``."""
+        bodies: list[str] = []
+        cursor = 0
+        while cursor <= len(text):
+            call_start = self._find_outside_arg_value(
+                text, self.tool_call_start_token, cursor
+            )
+            scan_end = call_start if call_start != -1 else len(text)
+            if strict:
+                stray_end = self._find_outside_arg_value(
+                    text, self.tool_call_end_token, cursor, scan_end
+                )
+                if stray_end != -1:
+                    raise ValueError("Malformed tool_call wrapper count.")
+            if call_start == -1:
+                break
+            body_start = call_start + len(self.tool_call_start_token)
+            call_end = self._find_outside_arg_value(
+                text, self.tool_call_end_token, body_start
+            )
+            if call_end == -1:
+                if strict:
+                    raise ValueError("Malformed tool_call wrapper count.")
+                break
+            if strict:
+                nested_start = self._find_outside_arg_value(
+                    text, self.tool_call_start_token, body_start, call_end
+                )
+                if nested_start != -1:
+                    raise ValueError("Malformed tool_call body.")
+            bodies.append(text[body_start:call_end])
+            cursor = call_end + len(self.tool_call_end_token)
+        return bodies
+
     def _extract_tool_calls(
         self,
         model_output: str,
@@ -624,7 +705,7 @@ class HYV4ToolExtractor:
     ) -> list[ToolCallDict]:
         try:
             tool_calls: list[ToolCallDict] = []
-            function_calls = self.tool_call_regex.findall(model_output)
+            function_calls = self._extract_tool_call_bodies(model_output, strict=False)
             for tool_call_body in function_calls:
                 arg_start = tool_call_body.find(self.arg_key_start_token)
                 if arg_start == -1:
@@ -655,22 +736,24 @@ class HYV4ToolExtractor:
         tools: list[ToolSchema] | None,
     ) -> list[ToolCallDict]:
         start_idx = model_output.find(self.tool_calls_start_token)
-        end_idx = model_output.find(self.tool_calls_end_token)
+        end_idx = (
+            self._find_outside_arg_value(
+                model_output,
+                self.tool_calls_end_token,
+                start_idx + len(self.tool_calls_start_token),
+            )
+            if start_idx != -1
+            else -1
+        )
         if start_idx == -1 or end_idx == -1 or end_idx < start_idx:
             raise ValueError("Malformed tool block wrapper.")
 
         tool_block = model_output[
             start_idx + len(self.tool_calls_start_token) : end_idx
         ]
-        if tool_block.count(self.tool_call_start_token) != tool_block.count(
-            self.tool_call_end_token
-        ):
-            raise ValueError("Malformed tool_call wrapper count.")
 
         tool_calls: list[ToolCallDict] = []
-        function_calls = self.tool_call_regex.findall(tool_block)
-        if tool_block.count(self.tool_call_start_token) != len(function_calls):
-            raise ValueError("Malformed tool_call body.")
+        function_calls = self._extract_tool_call_bodies(tool_block, strict=True)
 
         for tool_call_body in function_calls:
             arg_start = tool_call_body.find(self.arg_key_start_token)
@@ -725,7 +808,14 @@ class HYV4ToolExtractor:
             start = bare_start
             # Recover only the outer envelope; validate the inner tags as usual.
             parse_output = self.tool_calls_start_token + model_output[start:]
-            if self.tool_calls_end_token not in parse_output:
+            if (
+                self._find_outside_arg_value(
+                    parse_output,
+                    self.tool_calls_end_token,
+                    len(self.tool_calls_start_token),
+                )
+                == -1
+            ):
                 parse_output += self.tool_calls_end_token
         elif start == -1:
             return ExtractResult(
@@ -880,20 +970,26 @@ class HYV4ToolExtractor:
                         content_delta = before
                 else:
                     self._buffer += delta_text
-            elif self.tool_calls_start_token in delta_text:
-                text_parts = delta_text.split(self.tool_calls_start_token)
-                self._buffer += text_parts[-1]
-                if text_parts[0]:
-                    content_delta = text_parts[0]
+            elif (
+                self.tool_calls_start_token_id not in previous_token_ids
+                and self.tool_calls_start_token in delta_text
+            ):
+                before, _, rest = delta_text.partition(self.tool_calls_start_token)
+                self._buffer += rest
+                if before:
+                    content_delta = before
             else:
                 self._buffer += delta_text
 
         # Encountered finish, extract valid arguments
         if (
             not self._bare_tool_call
-            and current_text.find(self.tool_call_end_token + self.tool_calls_end_token)
+            and self._find_outside_arg_value(
+                current_text, self.tool_call_end_token + self.tool_calls_end_token
+            )
             != -1
-            and self._buffer.find(self.tool_call_end_token) == -1
+            and self._find_outside_arg_value(self._buffer, self.tool_call_end_token)
+            == -1
         ):
             self._buffer += self.tool_call_end_token + self.tool_calls_end_token
 
@@ -918,7 +1014,9 @@ class HYV4ToolExtractor:
             name_new = False
             pending_name: str | None = None
             if self._streaming_tool_name is None:
-                end_idx = cur_text.find(self.tool_call_end_token, start_idx)
+                end_idx = self._find_outside_arg_value(
+                    cur_text, self.tool_call_end_token, start_idx
+                )
                 # A later call's arguments must not delimit this call's name.
                 arg_idx = cur_text.find(
                     self.arg_key_start_token,
@@ -949,7 +1047,10 @@ class HYV4ToolExtractor:
 
                 # Check if buffer already has complete arguments
                 # (all-in-one-delta); otherwise only the name is ready now.
-                if self.tool_call_end_token not in self._buffer:
+                if (
+                    self._find_outside_arg_value(self._buffer, self.tool_call_end_token)
+                    == -1
+                ):
                     tool_calls.append(
                         StreamToolCall(
                             index=self.current_tool_id,
@@ -1022,10 +1123,10 @@ class HYV4ToolExtractor:
         produces incompatible prefixes (e.g. `""}` vs `"Hello"}`).
         """
         buf = self._buffer
-        is_complete = self.tool_call_end_token in buf
+        end_idx = self._find_outside_arg_value(buf, self.tool_call_end_token)
+        is_complete = end_idx != -1
 
         if is_complete:
-            end_idx = buf.find(self.tool_call_end_token)
             args_text = buf[:end_idx]
             remaining = buf[end_idx + len(self.tool_call_end_token) :]
         else:
@@ -1071,12 +1172,27 @@ class HYV4ToolExtractor:
                     val_content_start = av_start + len(self.arg_value_start_token)
                     if self._current_arg_is_string:
                         raw_value = tail[val_content_start:]
-                        # Guided decoding can split ``</arg_value>`` across
-                        # deltas; hold back a partial closing tag so it is not
-                        # streamed as part of the value.
-                        keep = len(raw_value) - partial_tag_overlap(
-                            raw_value, self.arg_value_end_token
+                        # Guided decoding can split closing tags across deltas;
+                        # also hold back a trailing </tool_call> until following
+                        # tokens show whether it is literal text inside the
+                        # argument or the end of a call missing </arg_value>.
+                        keep = min(
+                            len(raw_value)
+                            - partial_tag_overlap(raw_value, self.arg_value_end_token),
+                            len(raw_value)
+                            - partial_tag_overlap(raw_value, self.tool_call_end_token),
                         )
+                        tc_pos = raw_value.find(self.tool_call_end_token)
+                        if tc_pos != -1:
+                            after_tc = raw_value[
+                                tc_pos + len(self.tool_call_end_token) :
+                            ].lstrip()
+                            if (
+                                not after_tc
+                                or self.tool_call_start_token.startswith(after_tc)
+                                or after_tc.startswith(self.tool_call_start_token)
+                            ):
+                                keep = min(keep, tc_pos)
                         partial_value = raw_value[:keep]
             else:
                 # key not yet closed
@@ -1109,17 +1225,22 @@ class HYV4ToolExtractor:
 
         if is_complete:
             # Tool call finished - send everything remaining.
-            # Preserve duplicate occurrences; JSON consumers use the last value.
+            # If an unclosed <arg_value> remained at </tool_call>, leave its
+            # JSON string unterminated (matching token streaming on malformed
+            # output) rather than silently dropping it or merging the next call.
             final_args = dict(self._completed_args)
-            final_json = (
-                "{"
-                + ", ".join(
-                    f"{json.dumps(k, ensure_ascii=False)}: "
-                    f"{json.dumps(v, ensure_ascii=False)}"
-                    for k, v in self._completed_arg_pairs
+            if partial_key is not None and partial_value is not None:
+                final_json = snapshot[:-1]
+            else:
+                final_json = (
+                    "{"
+                    + ", ".join(
+                        f"{json.dumps(k, ensure_ascii=False)}: "
+                        f"{json.dumps(v, ensure_ascii=False)}"
+                        for k, v in self._completed_arg_pairs
+                    )
+                    + "}"
                 )
-                + "}"
-            )
             if self._streamed_json_len < len(final_json):
                 argument_diff = final_json[self._streamed_json_len :]
             self._streamed_json_len = len(final_json)

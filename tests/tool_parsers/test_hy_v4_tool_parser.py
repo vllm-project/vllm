@@ -187,3 +187,181 @@ def test_whitespace_argument_state_resets_between_calls(suffix, chunking):
         suffix,
         chunking,
     )
+
+
+@pytest.mark.parametrize("chunking", ["whole", "tokens", "characters"])
+@pytest.mark.parametrize(
+    "marker_template",
+    [
+        "</tool_call{suffix}>",
+        "</tool_calls{suffix}>",
+        "<tool_call{suffix}>",
+        "<tool_calls{suffix}>",
+        "</tool_call{suffix}></tool_calls{suffix}>",
+    ],
+)
+def test_structural_markers_inside_string_arg_value(suffix, chunking, marker_template):
+    marker = marker_template.format(suffix=suffix)
+    text_val = f"The call ends with {marker} and then stops."
+    _assert_streaming_matches(
+        {"path": {"type": "string"}, "text": {"type": "string"}},
+        [[("path", "notes.txt"), ("text", text_val)]],
+        [{"path": "notes.txt", "text": text_val}],
+        suffix,
+        chunking,
+    )
+
+
+@pytest.mark.parametrize("chunking", ["whole", "tokens", "characters"])
+def test_structural_markers_inside_multiple_calls(suffix, chunking):
+    first = f"First contains </tool_call{suffix}> and <tool_call{suffix}>."
+    second = f"Second contains </tool_calls{suffix}> and <tool_calls{suffix}>."
+    _assert_streaming_matches(
+        {"path": {"type": "string"}, "text": {"type": "string"}},
+        [
+            [("path", "a.txt"), ("text", first)],
+            [("path", "b.txt"), ("text", second)],
+        ],
+        [
+            {"path": "a.txt", "text": first},
+            {"path": "b.txt", "text": second},
+        ],
+        suffix,
+        chunking,
+    )
+
+
+def test_structural_markers_inside_bare_tool_call(suffix):
+    tokenizer = _StubTokenizer(suffix)
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[],
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "record",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"text": {"type": "string"}},
+                    },
+                },
+            }
+        ],
+    )
+    parser = HYV4ToolParser(tokenizer, tools=request.tools)
+    val = f"Has </tool_calls{suffix}> and </tool_call{suffix}>."
+    bare = _tool_call([("text", val)], suffix)
+    res = parser.extract_tool_calls(bare, request)
+    assert res.tools_called
+    assert len(res.tool_calls) == 1
+    assert json.loads(res.tool_calls[0].function.arguments) == {"text": val}
+
+
+@pytest.mark.parametrize(
+    "malformed_template",
+    [
+        "<tool_calls{s}><tool_call{s}>record<arg_key{s}>text</arg_key{s}><arg_value{s}>ok</arg_value{s}></tool_calls{s}>",
+        "<tool_calls{s}><tool_call{s}>record</tool_call{s}></tool_call{s}></tool_calls{s}>",
+        "<tool_calls{s}><tool_call{s}><tool_call{s}>record</tool_call{s}></tool_calls{s}>",
+        "<tool_calls{s}><tool_call{s}>record<arg_key{s}>text</arg_key{s}><arg_value{s}>unclosed</tool_call{s}></tool_calls{s}>",
+    ],
+)
+def test_strict_rejects_malformed_tags_outside_arg_value(suffix, malformed_template):
+    tokenizer = _StubTokenizer(suffix)
+    request = ChatCompletionRequest(model="test-model", messages=[], tools=[])
+    parser = HYV4ToolParser(tokenizer, tools=request.tools)
+    raw = malformed_template.format(s=suffix)
+    res = parser.extract_tool_calls(raw, request)
+    assert not res.tools_called
+    assert res.tool_calls == []
+    assert res.content == raw
+
+
+@pytest.mark.parametrize("chunking", ["whole", "tokens", "characters"])
+def test_streaming_missing_arg_value_close_isolates_broken_first_call(suffix, chunking):
+    tokenizer = _StubTokenizer(suffix)
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[],
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "text": {"type": "string"},
+                        },
+                    },
+                },
+            }
+        ],
+    )
+    output = (
+        f"<tool_calls{suffix}>"
+        f"<tool_call{suffix}>write_file"
+        f"<arg_key{suffix}>path</arg_key{suffix}>"
+        f"<arg_value{suffix}>a.txt</arg_value{suffix}>"
+        f"<arg_key{suffix}>text</arg_key{suffix}>"
+        f"<arg_value{suffix}>hello</tool_call{suffix}>"
+        f"<tool_call{suffix}>write_file"
+        f"<arg_key{suffix}>path</arg_key{suffix}>"
+        f"<arg_value{suffix}>b.txt</arg_value{suffix}>"
+        f"<arg_key{suffix}>text</arg_key{suffix}>"
+        f"<arg_value{suffix}>bye</arg_value{suffix}>"
+        f"</tool_call{suffix}></tool_calls{suffix}>"
+    )
+
+    # Non-streaming strict mode rejects the malformed block to content.
+    ns = HYV4ToolParser(tokenizer, tools=request.tools).extract_tool_calls(
+        output, request
+    )
+    assert not ns.tools_called
+    assert ns.content == output
+
+    parser = HYV4ToolParser(tokenizer, tools=request.tools)
+    if chunking == "whole":
+        chunks = [output]
+    elif chunking == "tokens":
+        chunks = tokenizer.pieces(output)
+    else:
+        request.tool_choice = "required"
+        tag = get_model_structural_tag(
+            "hy_v4", request.tools, "required", False, token_suffix=suffix
+        )
+        assert tag is not None
+        request.structured_outputs = StructuredOutputsParams(
+            structural_tag=tag.model_dump_json()
+        )
+        chunks = list(output)
+
+    by_index: dict[int, str] = {}
+    names: dict[int, str] = {}
+    prev_text = ""
+    prev_ids: list[int] = []
+    for chunk in chunks:
+        delta_ids = tokenizer.encode(chunk)
+        cur_ids = prev_ids + delta_ids
+        cur_text = prev_text + chunk
+        delta = parser.extract_tool_calls_streaming(
+            prev_text, cur_text, chunk, prev_ids, cur_ids, delta_ids, request
+        )
+        prev_text, prev_ids = cur_text, cur_ids
+        if delta is None:
+            continue
+        for tc in delta.tool_calls or []:
+            assert tc.function is not None
+            if tc.function.name is not None:
+                names[tc.index] = tc.function.name
+            by_index[tc.index] = by_index.get(tc.index, "") + (
+                tc.function.arguments or ""
+            )
+
+    assert names == {0: "write_file", 1: "write_file"}
+    # First call stays visibly incomplete JSON; second call parses intact.
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(by_index[0])
+    assert json.loads(by_index[1]) == {"path": "b.txt", "text": "bye"}
