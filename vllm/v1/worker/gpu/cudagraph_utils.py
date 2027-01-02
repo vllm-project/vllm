@@ -11,6 +11,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from tqdm import tqdm
 
@@ -32,9 +33,12 @@ from vllm.config.compilation import (
     decode_cudagraph_capture_shapes,
 )
 from vllm.distributed.parallel_state import (
+    get_pcp_group,
     get_pp_group,
+    get_tp_group,
     graph_capture,
     is_global_first_rank,
+    model_parallel_is_initialized,
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
@@ -320,6 +324,7 @@ class CudaGraphManager:
         self.breakable_cg_runner: BreakableCUDAGraphWrapper | None = None
 
         self.plan: CudaGraphPlan | None = None
+        self._verify_capture_consistency()
 
     def _build_lora_dispatch_map(self) -> tuple[dict[int, int], int]:
         """Precompute the smallest captured case for each active-LoRA count."""
@@ -468,10 +473,56 @@ class CudaGraphManager:
             if ubatch_desc is not None:
                 descs.append(ubatch_desc)
 
-        self.plan = CudaGraphPlan(
-            decode_descs, token_keyed_descs, self.lora_capture_cases
-        )
+        plan = CudaGraphPlan(decode_descs, token_keyed_descs, self.lora_capture_cases)
+        self._verify_capture_consistency(plan)
+        self.plan = plan
         return self.plan
+
+    def _verify_capture_consistency(self, plan: CudaGraphPlan | None = None) -> None:
+        """Fail fast if TP/PCP ranks resolved different capture plans, which
+        would deadlock collectives during CUDA graph capture."""
+        if not model_parallel_is_initialized():
+            return
+
+        groups = [("tp", get_tp_group())]
+        if self.vllm_config.parallel_config.prefill_context_parallel_size > 1:
+            groups.append(("pcp", get_pcp_group()))
+        groups = [(name, g) for name, g in groups if g.world_size > 1]
+        if not groups:
+            return
+
+        local_plan: tuple[Any, ...] = (self.cudagraph_mode.name,)
+        if plan is not None:
+            local_plan = (
+                self.cudagraph_mode.name,
+                tuple(
+                    (mode.name, descs)
+                    for mode, descs in sorted(
+                        plan.capture_descs.items(), key=lambda kv: kv[0].name
+                    )
+                ),
+            )
+        for group_name, group in groups:
+            gathered: list[Any] = [None] * group.world_size
+            dist.all_gather_object(gathered, local_plan, group=group.cpu_group)
+            if len(set(gathered)) > 1:
+                parts = []
+                for rank, entry in enumerate(gathered):
+                    mode = entry[0]
+                    if len(entry) == 1:
+                        parts.append(f"{group_name}_rank {rank}: {mode}")
+                    else:
+                        sizes = ", ".join(
+                            f"{m}:{[d.num_tokens for d in ds]}" for m, ds in entry[1]
+                        )
+                        parts.append(
+                            f"{group_name}_rank {rank}: {mode} ({sizes or 'none'})"
+                        )
+                raise RuntimeError(
+                    "Inconsistent CUDA graph capture plans across "
+                    f"{group_name.upper()} ranks for {type(self).__name__}: "
+                    f"[{'; '.join(parts)}]"
+                )
 
     @property
     def dp_size(self) -> int:
