@@ -1021,7 +1021,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   if(VLLM_OCTAVE_RDNA4_ARCHES)
     # Compile the native HIP kernels only for RDNA4 in multi-arch builds.
     add_library(octave_rdna4 OBJECT
-      "csrc/attention/octave_rdna4/geometry.hip"
+      "csrc/attention/octave_rdna4/geometry_128.hip"
+      "csrc/attention/octave_rdna4/geometry_256.hip"
       "csrc/attention/octave_rdna4/decode.hip"
       "csrc/attention/octave_rdna4/prefill.hip"
       "csrc/attention/octave_rdna4/prefix.hip")

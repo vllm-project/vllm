@@ -334,17 +334,23 @@ def test_segmented_attention_rejects_mm_prefix_at_selection(monkeypatch):
         )
 
 
-def test_rdna4_octave_advertises_only_the_supported_head_size(monkeypatch):
+@pytest.mark.parametrize("rdna4", [True, False])
+def test_octave_dense_capabilities(monkeypatch, rdna4):
     from vllm.platforms import rocm
     from vllm.v1.attention.backends.rocm_octave_attn import (
         RocmOctaveAttentionBackend,
     )
 
-    monkeypatch.setattr(rocm, "on_rdna4", lambda: True)
-    assert RocmOctaveAttentionBackend.get_supported_head_sizes() == [256]
+    monkeypatch.setattr(rocm, "on_rdna4", lambda: rdna4)
+    expected = [128, 256] if rdna4 else [256]
+    assert RocmOctaveAttentionBackend.get_supported_head_sizes() == expected
+    assert RocmOctaveAttentionBackend.supports_sliding_window() is rdna4
+    assert RocmOctaveAttentionBackend.supports_non_causal() is rdna4
 
 
-@pytest.mark.parametrize("head_dim,rope_dim", [(128, 32), (256, 32), (256, 128)])
+@pytest.mark.parametrize(
+    "head_dim,rope_dim", [(128, 32), (128, 128), (256, 32), (256, 128)]
+)
 def test_qsa_octave_spec_selection_rejects_unsupported_geometry(
     monkeypatch, head_dim, rope_dim
 ):

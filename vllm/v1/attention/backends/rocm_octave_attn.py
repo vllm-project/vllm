@@ -141,7 +141,15 @@ class RocmOctaveAttentionBackend(AttentionBackend):
 
     @classmethod
     def get_supported_head_sizes(cls) -> list[int]:
-        return [_KERNEL_HEAD_SIZE]
+        return [128, _KERNEL_HEAD_SIZE] if _on_rdna4() else [_KERNEL_HEAD_SIZE]
+
+    @classmethod
+    def supports_sliding_window(cls) -> bool:
+        return _on_rdna4()
+
+    @classmethod
+    def supports_non_causal(cls) -> bool:
+        return _on_rdna4()
 
     @classmethod
     def supports_attn_type(cls, attn_type: str) -> bool:
@@ -194,6 +202,7 @@ class RocmOctaveMetadata:
     q_to_klen: torch.Tensor
     max_seq_len: int = 0
     uniform_prefill_prefix: int = 0
+    causal: bool = True
 
 
 class RocmOctaveMetadataBuilder(AttentionMetadataBuilder[RocmOctaveMetadata]):
