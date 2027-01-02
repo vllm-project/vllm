@@ -114,7 +114,14 @@ def _config(**over):
 def refusals(monkeypatch):
     # the GPU and FlyDSL checks: test_mono_launch.py runs on the device
     monkeypatch.setattr(runtime, "_device_refusals", lambda: [])
-    return lambda **over: runtime.config_refusals(_config(**over))
+
+    def run(gfx942=False, tp_experts=False, **over):
+        monkeypatch.setattr(runtime, "on_gfx942", lambda: gfx942)
+        config = _config(**over)
+        config.kernel_config.monokernel_tp_experts = tp_experts
+        return runtime.config_refusals(config)
+
+    return run
 
 
 @pytest.mark.parametrize(
@@ -147,6 +154,16 @@ def test_the_recipe_is_served(refusals, over):
 def test_unservable_deployments_are_refused(refusals, over, reason):
     got = refusals(**over)
     assert len(got) == 1 and reason in got[0], got
+
+
+def test_gfx942_takes_tp8_with_whole_experts(refusals):
+    """A gfx942 CTA has 64 KB of LDS: a TP8 rank's experts, not TP-sharded."""
+    assert refusals(gfx942=True) == []
+    got = refusals(gfx942=True, tensor_parallel_size=4)
+    assert got == ["needs TP in (8,) with expert parallelism"], got
+    got = refusals(gfx942=True, tp_experts=True)
+    assert got == ["monokernel_tp_experts is not supported on gfx942"], got
+    assert refusals(tp_experts=True) == []
 
 
 def test_every_reason_is_reported(refusals, monkeypatch):
@@ -275,8 +292,12 @@ def test_weight_reload_is_refused():
 # ---------------------------------------------------------------- weights
 
 
-def _weights(rank=0, tp=8, **over):
-    """One MoE layer's weights as the recipe loads them (meta tensors)."""
+def _weights(rank=0, tp=8, gfx942=False, **over):
+    """One MoE layer's weights as the recipe loads them (meta tensors; on
+    gfx942 the checkpoint-layout experts, whose scales the launch checks)."""
+    from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_moe import (
+        AiterW4A16Experts,
+    )
     from vllm.models.ergo.amd.moe import ErgoAiterMxfp4Experts, ErgoMoE
 
     meta = dict(device="meta")
@@ -284,15 +305,24 @@ def _weights(rank=0, tp=8, **over):
     expert_map = [-1] * L.EXPERTS
     expert_map[rank * local : (rank + 1) * local] = range(local)
     t = lambda *shape, dtype=torch.bfloat16: torch.empty(*shape, dtype=dtype, **meta)  # noqa: E731
-    experts = ErgoAiterMxfp4Experts.__new__(ErgoAiterMxfp4Experts)
-    experts.quant_config = SimpleNamespace(w1_scale=t(1), w2_scale=t(1))
+    if gfx942:
+        experts = AiterW4A16Experts.__new__(AiterW4A16Experts)
+        scales = (
+            torch.full((local, L.INTER, L.HIDDEN // 32), 120, dtype=torch.uint8),
+            torch.full((local, L.HIDDEN, L.INTER // 32), 120, dtype=torch.uint8),
+        )
+        scales = over.pop("scales", scales)
+        experts.quant_config = SimpleNamespace(w1_scale=scales[0], w2_scale=scales[1])
+    else:
+        experts = ErgoAiterMxfp4Experts.__new__(ErgoAiterMxfp4Experts)
+        experts.quant_config = SimpleNamespace(w1_scale=t(1), w2_scale=t(1))
     routed = SimpleNamespace(
         _expert_map=torch.tensor(over.pop("expert_map", expert_map)),
         quant_method=SimpleNamespace(
             moe_kernel=SimpleNamespace(fused_experts=over.pop("experts", experts))
         ),
         w13_weight=over.pop("w13", t(local * L.w1_expert_bytes(), dtype=torch.uint8)),
-        w2_weight=t(1),
+        w2_weight=over.pop("w2", t(local * L.w2_expert_bytes(), dtype=torch.uint8)),
         expert_output_norm_scale=t(1),
     )
     moe = ErgoMoE.__new__(ErgoMoE)
@@ -317,11 +347,12 @@ def _weights(rank=0, tp=8, **over):
 
 @pytest.fixture
 def weight_refusals(monkeypatch):
-    def run(rank=0, tp=8, mx=(False, False), **over):
+    def run(rank=0, tp=8, mx=(False, False), gfx942=False, **over):
         monkeypatch.setattr(
             runtime, "get_tp_group", lambda: SimpleNamespace(rank_in_group=rank)
         )
-        return runtime._weight_refusals(_weights(rank, tp, **over), tp, mx)
+        monkeypatch.setattr(runtime, "on_gfx942", lambda: gfx942)
+        return runtime._weight_refusals(_weights(rank, tp, gfx942, **over), tp, mx)
 
     return run
 
@@ -329,6 +360,26 @@ def weight_refusals(monkeypatch):
 @pytest.mark.parametrize("rank, tp", [(0, 8), (5, 8), (3, 4)])
 def test_the_recipes_weights_are_taken(weight_refusals, rank, tp):
     assert weight_refusals(rank, tp) == []
+
+
+def test_gfx942_takes_the_checkpoint_layout_experts(weight_refusals):
+    """gfx942 reads `AiterW4A16Experts`: the e8m0 codes in place (row-major,
+    no code past 254), not AITER's shuffled experts."""
+    from vllm.models.ergo.amd.moe import ErgoAiterMxfp4Experts
+
+    assert weight_refusals(gfx942=True) == []
+    shuffled = ErgoAiterMxfp4Experts.__new__(ErgoAiterMxfp4Experts)
+    shuffled.quant_config = SimpleNamespace(w1_scale=None, w2_scale=None)
+    got = weight_refusals(gfx942=True, experts=shuffled)
+    assert len(got) == 1 and "not AiterW4A16Experts" in got[0], got
+    local = L.local(8)
+    w1s = torch.full((local, L.INTER, L.HIDDEN // 32), 120, dtype=torch.uint8)
+    w2s = torch.full((local, L.HIDDEN, L.INTER // 32), 120, dtype=torch.uint8)
+    got = weight_refusals(gfx942=True, scales=(w1s.flatten(1), w2s))
+    assert len(got) == 1 and "w13s: MXFP4 scales" in got[0], got
+    w2s[3, 5, 7] = 255
+    got = weight_refusals(gfx942=True, scales=(w1s, w2s))
+    assert len(got) == 1 and "w2s: an MXFP4 scale code past 254" in got[0], got
 
 
 def test_mxfp8_shared_expert_weights_are_taken(weight_refusals):
@@ -349,9 +400,10 @@ def test_mxfp8_shared_expert_weights_are_taken(weight_refusals):
                     quant_config=SimpleNamespace(w1_scale=None, w2_scale=None)
                 )
             },
-            "not AITER's MXFP4 experts",
+            "not ErgoAiterMxfp4Experts",
         ),
-        ({"w13": torch.empty(7, dtype=torch.uint8, device="meta")}, "MXFP4 experts"),
+        ({"w13": torch.empty(7, dtype=torch.uint8, device="meta")}, "Mxfp4Experts"),
+        ({"w2": torch.empty(7, dtype=torch.uint8, device="meta")}, "Mxfp4Experts"),
         (
             {"w_o": torch.empty(1, dtype=torch.float8_e4m3fn, device="meta")},
             "wo and the shared expert must be bf16",
@@ -450,12 +502,18 @@ def test_unbuildable_launches_are_refused(over, what):
     ],
 )
 def test_launch_compiles(key, monkeypatch):
-    """The builds the recipe and its options take compile for gfx950 (no
-    launch: the GPU tests run them), on any host: FlyDSL's own target
-    override."""
+    """The builds the recipe and its options take compile (no launch: the GPU
+    tests run them): for gfx950 on any host but a gfx942 one (FlyDSL's own
+    target override), which compiles its own paths (`common.arch`) for the
+    builds it takes (TP8, whole experts)."""
     flyc = pytest.importorskip("flydsl.compiler")
+    from vllm.models.ergo.amd.mono.common.arch import GFX942
     from vllm.models.ergo.amd.mono.layer import ABI, LayerBuild, build_layer
 
-    monkeypatch.setenv("FLYDSL_GPU_ARCH", "gfx950")
+    if GFX942 and (key.get("tpx") or key.get("tp", 8) != 8):
+        with pytest.raises(ValueError, match="gfx942"):
+            build_layer(LayerBuild(**{"kv_block_size": 64, "eps": 1e-12, **key}))
+        return
+    monkeypatch.setenv("FLYDSL_GPU_ARCH", "gfx942" if GFX942 else "gfx950")
     launch = build_layer(LayerBuild(**{"kv_block_size": 64, "eps": 1e-12, **key}))
     flyc.compile(launch, *[0] * len(ABI), compile_only=True)

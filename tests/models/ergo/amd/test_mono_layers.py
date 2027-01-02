@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The Ergo mono decode path through the model at TP8 on CDNA4: a four-layer
+"""The Ergo mono decode path through the model at TP8 on CDNA4 / CDNA3: a four-layer
 Ergo (the dense layer 0, MoE layers 1-3) on random real-shape weights, one
 decode or verify step of `ErgoModel.forward` with the launch serving it -- the
 embedding and the dense layer on vLLM's modules, every MoE layer's attention
@@ -28,6 +28,7 @@ import torch
 
 from tests.models.ergo.amd import mono_reference as M
 from tests.utils import multi_process_parallel
+from vllm.platforms import current_platform
 
 TP = 8
 ROWS = (1, 7, 14, 16)
@@ -196,7 +197,9 @@ def _step(tp: int, rank: int, device, tpx: bool) -> None:
                 ref = torch.zeros_like(cache)
                 M.insert_kv(ref, *ref_kv[name], slots, mode == 2, ks, vs)
                 a, b = (
-                    c.view(torch.float8_e4m3fn).float() if mode == 2 else c.float()
+                    c.view(current_platform.fp8_dtype()).float()
+                    if mode == 2
+                    else c.float()
                     for c in (cache, ref)
                 )
                 assert M.rel(a, b) < (5e-2 if mode == 2 else 2e-2), (tag, name)
@@ -215,9 +218,13 @@ def _remote(tpx: bool):
     return worker
 
 
-@pytest.mark.skipif(not M.on_gfx950(), reason="the launch targets gfx950")
+@pytest.mark.skipif(
+    not (M.on_gfx950() or M.on_gfx942()), reason="the launch targets gfx950 / gfx942"
+)
 @pytest.mark.parametrize("tpx", [False, True], ids=["ep", "tp_experts"])
 def test_mono_step_matches_the_model(monkeypatch: pytest.MonkeyPatch, tpx: bool):
+    if tpx and M.on_gfx942():
+        pytest.skip("gfx942 has no TP-sharded experts")
     if torch.accelerator.device_count() < TP:
         pytest.skip(f"needs {TP} GPUs")
     pytest.importorskip("flydsl")

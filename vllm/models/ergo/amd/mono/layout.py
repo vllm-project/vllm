@@ -106,6 +106,14 @@ def fp4_tile_dword(rg, k, st, lane):
     return (rg * fp4_group_bytes(k) + st * 1024 + lane * 16) // 4
 
 
+def fp4_row_dword(row, k, st, b, g):
+    """gfx942 (the checkpoint's row-major `[N, K / 2]`, two fp4 a byte, the
+    lower K in the low nibble): the dword of row `row` (of one expert's weight,
+    K = `k`) that holds K 32 b + 8 g .. + 8 of K step `st`, the 8 values lane
+    group `g` gives the FP8 MFMA of block `b`."""
+    return (row * (k // 2) + st * 64 + 16 * b + 4 * g) // 4
+
+
 def w1_expert_bytes():
     return INTER * HIDDEN // 2
 
