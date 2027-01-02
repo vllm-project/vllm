@@ -10,7 +10,12 @@ import torch
 from vllm.config import VllmConfig
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import DraftTokenIds
-from vllm.v1.worker.gpu.async_utils import async_copy_to_np, new_d2h_stream, stream
+from vllm.v1.worker.gpu.async_utils import (
+    async_copy_to_np,
+    new_d2h_event,
+    new_d2h_stream,
+    stream,
+)
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
 
@@ -106,8 +111,7 @@ class DraftTokensHandler:
 
         # For spec decoding + structured outputs, we must transfer the
         # draft tokens back to the scheduler for grammar validation.
-        # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
-        copy_event = torch.Event(blocking=True)
+        copy_event = new_d2h_event(self.copy_stream.device)
         current_stream = torch.accelerator.current_stream(self.device)
         self.copy_stream.wait_stream(current_stream)
         with stream(self.copy_stream, current_stream):
@@ -116,7 +120,7 @@ class DraftTokensHandler:
             # copy_stream; without record_stream, the caching allocator may reuse its
             # memory before the async copy executes.
             draft_tokens.record_stream(self.copy_stream)
-            copy_event.record()
+            copy_event.record(self.copy_stream)
 
         copy = _PendingCopy(copy_event)
         for req_id, row in zip(input_batch.req_ids, draft_tokens_np):

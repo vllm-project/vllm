@@ -18,7 +18,12 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.utils import CpuGpuBuffer
-from vllm.v1.worker.gpu.async_utils import StepTimingSample, new_d2h_stream, stream
+from vllm.v1.worker.gpu.async_utils import (
+    StepTimingSample,
+    new_d2h_event,
+    new_d2h_stream,
+    stream,
+)
 from vllm.v1.worker.gpu.attn_utils import (
     get_query_lens_mismatch_unsupported_backend,
     get_varlen_cudagraph_unsupported_backend,
@@ -393,7 +398,7 @@ class AdaptiveVerificationManager:
             self._admitted_drafts_cpu = torch.empty(
                 max_num_reqs, dtype=torch.int32, pin_memory=True
             )
-            self._admitted_drafts_event = torch.Event(blocking=True, device=device)
+            self._admitted_drafts_event = new_d2h_event(self._copy_stream.device)
 
         # A ring of D2H slots, one per in-flight step, preserves stale inputs for
         # budget selection; budgets read the oldest, so its copy rarely blocks.
@@ -408,7 +413,7 @@ class AdaptiveVerificationManager:
             for _ in range(num_slots)
         ]
         self._copy_events = [
-            torch.Event(blocking=True, device=device) for _ in range(num_slots)
+            new_d2h_event(self._copy_stream.device) for _ in range(num_slots)
         ]
         # Per slot, rows of requests added since its last copy was issued.
         self._pending_resets: list[list[int]] = [[] for _ in range(num_slots)]
@@ -586,7 +591,7 @@ class AdaptiveVerificationManager:
             write_slot.copy_to_cpu()
             if self._early_exit is not None:
                 self._stale_num_drafted[write_idx].copy_to_cpu()
-            self._copy_events[write_idx].record()
+            self._copy_events[write_idx].record(self._copy_stream)
 
     def get_num_tokens(
         self,
@@ -786,7 +791,7 @@ class AdaptiveVerificationManager:
             self._copy_stream.wait_stream(current_stream)
             with stream(self._copy_stream, current_stream):
                 admitted_cpu.copy_(capacities, non_blocking=True)
-                self._admitted_drafts_event.record()
+                self._admitted_drafts_event.record(self._copy_stream)
             admitted_drafts = AdmittedDraftCounts(
                 admitted_cpu, self._admitted_drafts_event
             )
