@@ -282,6 +282,38 @@ def test_parallel_sampling_num_cached_tokens(vllm_runner) -> None:
     assert warm.num_cached_tokens == warm_n1.num_cached_tokens
 
 
+def test_duplicate_prefix_does_not_delay_admission(vllm_runner, monkeypatch):
+    # Submit all requests before the first step.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    with vllm_runner(
+        "vllm/tiny-random-LlamaForCausalLM",
+        block_size=32,
+        num_gpu_blocks_override=5,  # Four usable blocks.
+        max_model_len=128,
+        max_num_seqs=2,
+        enable_prefix_caching=True,
+        async_scheduling=False,
+        enforce_eager=True,
+    ) as model:
+        engine = model.llm.llm_engine
+        prompt = TokensPrompt(prompt_token_ids=[42] * 33)
+        single = SamplingParams(max_tokens=1)
+        engine.add_request("A", prompt, single)
+        engine.add_request(
+            "B",
+            prompt,
+            SamplingParams(
+                max_tokens=2, ignore_eos=True, skip_reading_prefix_cache=True
+            ),
+        )
+        engine.add_request("C", TokensPrompt(prompt_token_ids=[42] * 65), single)
+
+        # A finishes, leaving two free blocks. C needs both for its suffix.
+        engine.step()
+        finished = {out.request_id for out in engine.step() if out.finished}
+        assert finished == {"B", "C"}
+
+
 def test_engine_metrics(vllm_runner, example_prompts):
     max_tokens = 100
     # Use spec decoding to test num_accepted_tokens_per_pos
