@@ -6,11 +6,14 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.core.utils import new_kv_cache_group
 from vllm.config import VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.worker.gpu import cp_utils
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
@@ -44,6 +47,53 @@ def test_dummy_profile_context_preserves_padded_rows():
     assert batch.seq_lens_cpu_upper_bound.tolist() == [19, 19, 0, 0, 0, 0, 0, 0]
     assert batch.positions.tolist() == [16, 17, 18, 16, 17, 18, 0, 0]
     assert tables[0][batch.num_reqs :].eq(0).all()
+
+
+@pytest.mark.parametrize("num_reqs,num_blocks", [(1, 5), (2, 7), (2, 2)])
+def test_dummy_profile_isolates_ring_blocks(num_reqs, num_blocks):
+    """Each writable ring needs its own non-null block, even when KV reads wrap."""
+    device = torch.device(DEVICE)
+    spec = AttentionSpec(
+        block_size=8, num_kv_heads=1, head_size=64, dtype=torch.float32
+    )
+    ring = CircularBufferManager.layer_config(spec)
+    config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["kv"], spec),
+            new_kv_cache_group(["state"], ring),
+            new_kv_cache_group(["host"], spec, host_resident=True),
+            new_kv_cache_group(["other_state"], ring),
+        ],
+        hisparse_host_num_blocks=4,
+    )
+    buffers = InputBuffers(4, 4, device)
+    batch = InputBatch.make_dummy(4, 4, buffers, uniform_token_count=4 // num_reqs)
+    blocks = BlockTables([8] * 4, 4, 4, [4, 1, 4, 1], device)
+    tables = blocks.get_dummy_block_tables(4)
+    set_dummy_context(
+        batch,
+        blocks,
+        context_len=24,
+        num_kv_blocks_per_group=config.num_blocks_per_group(num_blocks),
+        max_model_len=32,
+        input_block_tables=tables,
+        kv_cache_config=config,
+    )
+    kv, state, host, other_state = tables
+    assert host[0].tolist() == [0, 1, 2, 3]
+    states = torch.cat((state, other_state), dim=1)
+    assert states[num_reqs:].eq(0).all()
+    if num_blocks <= num_reqs:
+        assert states.eq(0).all()
+        assert kv[0].tolist() == [0, 1, 0, 1]
+    else:
+        state_ids = set(states[:num_reqs].flatten().tolist())
+        assert len(state_ids) == 2 * num_reqs
+        assert all(0 < block < num_blocks for block in state_ids)
+        assert state_ids.isdisjoint(kv.flatten().tolist())
+        assert kv[0].tolist() == [0, 1, 2, 0]
 
 
 @pytest.mark.parametrize("physical_tokens,query_len", [(4, 4), (8, 3)])
