@@ -14,6 +14,7 @@ use serde::Serialize;
 use thiserror_ext::AsReport as _;
 use tokio::sync::{Notify, OnceCell};
 use tracing::warn;
+use vllm_tokenizer::read_checkpoint_json;
 
 use super::HfOverrides;
 use super::config::{HfTokenizerConfig, load_tokenizer_config};
@@ -178,7 +179,7 @@ impl ResolvedModelFiles {
         };
         let config_files = config_files.as_ref().unwrap_or(&model_files);
 
-        let config_path = config_files.get_required("config.json").await?;
+        let mut config_path = config_files.get_required("config.json").await?;
         if config_path.is_none()
             && let Some(source) = hf_config
         {
@@ -192,6 +193,17 @@ impl ResolvedModelFiles {
             )));
         }
 
+        let mut config_temp_path = None;
+        if config_path.is_none()
+            && hf_config.is_none()
+            && let Some(params_path) = model_files.get_required("params.json").await?
+        {
+            let temp = materialize_mistral_config(&params_path)
+                .map_err(|error| Error::Tokenizer(error.as_report().to_string()))?;
+            config_path = Some(temp.to_path_buf());
+            config_temp_path = Some(Arc::new(temp));
+        }
+
         Ok(Self {
             tokenizer,
             tokenizer_config_path,
@@ -203,7 +215,7 @@ impl ResolvedModelFiles {
             processor_config_path: model_files.get_optional("processor_config.json").await?,
             chat_template_path,
             config_path,
-            config_temp_path: None,
+            config_temp_path,
         })
     }
 }
@@ -226,14 +238,28 @@ fn materialize_config(
         None => serde_json::json!({}),
     };
     overrides.apply(&mut config);
+    write_temp_config(&config)
+}
+
+/// Write the `config.json` fields this frontend reads, from a Mistral `params.json`.
+fn materialize_mistral_config(params_path: &Path) -> anyhow::Result<tempfile::TempPath> {
+    let params: serde_json::Value = read_checkpoint_json(params_path)?;
+    write_temp_config(&serde_json::json!({
+        "model_type": "mistral",
+        "vocab_size": params["vocab_size"],
+        "num_local_experts": params["moe"]["num_experts"],
+    }))
+}
+
+fn write_temp_config(config: &serde_json::Value) -> anyhow::Result<tempfile::TempPath> {
     let file = tempfile::Builder::new()
         .prefix("vllm-rs-hf-config-")
         .suffix(".json")
         .tempfile()
-        .context("failed to create the patched HF model config")?;
-    serde_json::to_writer(file.as_file(), &config).with_context(|| {
+        .context("failed to create the HF model config")?;
+    serde_json::to_writer(file.as_file(), config).with_context(|| {
         format!(
-            "failed to write the patched HF model config {}",
+            "failed to write the HF model config {}",
             file.path().display()
         )
     })?;
@@ -253,7 +279,7 @@ impl std::fmt::Display for RequiredFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Tokenizer => "supported tokenizer",
-            Self::Config => "config.json",
+            Self::Config => "config.json or params.json",
             Self::Nothing => "snapshot",
         })
     }
@@ -394,7 +420,10 @@ impl SourceFiles {
     async fn contains(&self, required: RequiredFile) -> Result<bool> {
         Ok(match required {
             RequiredFile::Tokenizer => self.tokenizer_file().await?.is_some(),
-            RequiredFile::Config => self.get_required("config.json").await?.is_some(),
+            RequiredFile::Config => {
+                self.get_required("config.json").await?.is_some()
+                    || self.get_required("params.json").await?.is_some()
+            }
             RequiredFile::Nothing => true,
         })
     }

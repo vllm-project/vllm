@@ -38,6 +38,7 @@ use vllm_tokenizer::Tokenizer;
 
 const TEXT_COMPLETION_CHUNK_CHARS: usize = 7;
 const TOKEN_COMPLETION_CHUNK_TOKENS: usize = 1;
+const MISTRAL5_FLASH: &str = "mistralai/NemoChonk-Flash-422B-A24B-Preview";
 
 /// One model/parser configuration used to run the fixed roundtrip fixtures.
 #[derive(Clone)]
@@ -670,6 +671,21 @@ impl RoundtripCase {
             with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
+
+    /// Mistral checkpoint without a chat template, rendered by `mistral`.
+    fn mistral5_flash() -> Self {
+        Self {
+            model_id: MISTRAL5_FLASH,
+            ..Self::mistral_large4()
+        }
+    }
+
+    fn renderer(&self) -> RendererSelection {
+        match self.model_id {
+            MISTRAL5_FLASH => RendererSelection::Explicit("mistral".to_owned()),
+            _ => RendererSelection::Auto,
+        }
+    }
 }
 
 macro_rules! roundtrip_tests {
@@ -723,6 +739,7 @@ roundtrip_tests! {
     inkling => [reasoning_and_content, tool_call_mix],
     ergo => [reasoning_and_content, continue_final_message, tool_call_mix],
     mistral_large4 => [reasoning_and_content, continue_final_message, tool_call_mix],
+    mistral5_flash => [reasoning_and_content, continue_final_message, tool_call_mix],
 }
 
 /// The registry with the model families built into `vllm-chat`.
@@ -1086,7 +1103,7 @@ async fn load_roundtrip_backends(case: &RoundtripCase) -> Result<vllm_chat::Load
     load_model_backends(
         case.model_id,
         LoadModelBackendsOptions {
-            renderer: RendererSelection::Auto,
+            renderer: case.renderer(),
             tool_call_parser: case.tool_call_parser.clone(),
             reasoning_parser: case.reasoning_parser.clone(),
             // Roundtrips render and parse text only; some cases are multimodal
@@ -1406,6 +1423,15 @@ enum CompletionBody<'a> {
     TokenIds(&'a [u32]),
 }
 
+/// Token IDs of the stop suffix. Some tokenizers encode a control-token
+/// spelling as plain text, so a single token is looked up first.
+fn stop_suffix_ids(tokenizer: &dyn Tokenizer, suffix: &str) -> Result<Vec<u32>> {
+    match tokenizer.token_to_id(suffix) {
+        Some(id) => Ok(vec![id]),
+        None => tokenizer.encode(suffix, false).context("failed to encode the stop suffix"),
+    }
+}
+
 /// Strip the rendered stop suffix from a closed assistant completion.
 fn completion_body<'a>(
     tokenizer: &dyn Tokenizer,
@@ -1426,9 +1452,7 @@ fn completion_body<'a>(
             let body = if assistant_stop_suffix.is_empty() {
                 token_ids.as_slice()
             } else {
-                let stop_token_ids = tokenizer
-                    .encode(assistant_stop_suffix, false)
-                    .context("failed to encode token-id completion stop suffix")?;
+                let stop_token_ids = stop_suffix_ids(tokenizer, assistant_stop_suffix)?;
                 token_ids.strip_suffix(stop_token_ids.as_slice()).with_context(|| {
                     format!(
                         "token-id completion did not end with {:?}: {:?}",
@@ -1590,7 +1614,7 @@ fn check_grammar_replay_file(
     let stop_token_id = if case.assistant_stop_suffix.is_empty() {
         hints.primary_eos_token_id.context("model has no primary EOS token")?
     } else {
-        tokenizer.encode(case.assistant_stop_suffix, false)?[0]
+        stop_suffix_ids(tokenizer.as_ref(), case.assistant_stop_suffix)?[0]
     };
     ensure!(
         all_stop_token_ids.contains(&stop_token_id),

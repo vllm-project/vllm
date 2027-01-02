@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    AddedTokens, DecodedText, EncodingWithSpecialTokensMask, IncrementalDecoder, Result, Tokenizer,
+    AddedTokens, DecodedText, EncodingWithSpecialTokensMask, IncrementalDecoder, ModelSettings,
+    Result, Tokenizer,
 };
 
 const FIRST_CONFIGURED_TOKEN_ID: u32 = 256;
@@ -75,6 +76,7 @@ pub struct TestTokenizer {
     unknown_decode: UnknownDecode,
     vocab_size: Option<usize>,
     bos_token_id: Option<u32>,
+    model_settings: Option<ModelSettings>,
 }
 
 impl Default for TestTokenizer {
@@ -93,6 +95,7 @@ impl TestTokenizer {
             unknown_decode: UnknownDecode::Error,
             vocab_size: None,
             bos_token_id: None,
+            model_settings: None,
         }
     }
 
@@ -138,6 +141,12 @@ impl TestTokenizer {
     /// from the highest configured token id plus one.
     pub fn with_vocab_size(mut self, vocab_size: usize) -> Self {
         self.vocab_size = Some(vocab_size);
+        self
+    }
+
+    /// Set the model settings the tokenizer file would declare.
+    pub fn with_model_settings(mut self, settings: ModelSettings) -> Self {
+        self.model_settings = Some(settings);
         self
     }
 
@@ -210,6 +219,10 @@ impl TestTokenizer {
 }
 
 impl Tokenizer for TestTokenizer {
+    fn model_settings(&self) -> Option<&ModelSettings> {
+        self.model_settings.as_ref()
+    }
+
     fn encode_with(
         &self,
         text: &str,

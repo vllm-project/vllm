@@ -320,7 +320,10 @@ async fn offline_resolution_uses_hub_cache_and_reports_cache_misses() {
         .await
         .unwrap_err();
         let message = thiserror_ext::AsReport::as_report(&error).to_string();
-        assert!(message.contains("has no config.json in cache"), "{message}");
+        assert!(
+            message.contains("has no config.json or params.json in cache"),
+            "{message}"
+        );
         return;
     }
 

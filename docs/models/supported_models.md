@@ -924,6 +924,12 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     for these checkpoints. Audio inputs need the Python frontend.
 
 !!! note
+    The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) serves text input for Mistral
+    checkpoints with a v15 `tekken.json` and no `tokenizer.json`, such as
+    `mistralai/NemoChonk-Flash-422B-A24B-Preview`, with `--tokenizer-mode mistral`.
+    Image inputs need the Python frontend.
+
+!!! note
     On ROCm, `Step5ForConditionalGeneration` requires CDNA3 or newer (MI300 series
     or later) and runs its MoE layers on Triton. With
     `VLLM_ROCM_USE_AITER=1`, also pass `--moe-backend triton`: AITER's MoE does not

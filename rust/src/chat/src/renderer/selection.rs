@@ -14,7 +14,7 @@ use vllm_text::tokenizer::DynTokenizer;
 use super::{
     DeepSeekV4ChatRenderer, DeepSeekV32ChatRenderer, DeepSeekV41ChatRenderer, DynChatRenderer,
     ErgoChatRenderer, Glm5NextChatRenderer, HarmonyChatRenderer, InklingChatRenderer,
-    KimiK3ChatRenderer, Qwen4ChatRenderer,
+    KimiK3ChatRenderer, MistralChatRenderer, Qwen4ChatRenderer,
 };
 use crate::error::{Error, Result};
 use crate::registry::{ModelRegistry, Registry};
@@ -79,6 +79,7 @@ pub mod names {
     pub const HARMONY: &str = "harmony";
     pub const INKLING: &str = "inkling";
     pub const KIMI_K3: &str = "kimi_k3";
+    pub const MISTRAL: &str = "mistral";
     pub const QWEN4: &str = "qwen4";
 }
 
@@ -176,6 +177,8 @@ pub(crate) fn register_builtin(registry: &mut RendererRegistry) {
         .register(names::GLM5_NEXT, Glm5NextChatRenderer::create)
         .auto_by_model_type(super::glm5_next::GLM5_NEXT_MODEL_TYPE, names::GLM5_NEXT)
         .auto_by_model_type(super::glm5_next::GLM_LOOP_MODEL_TYPE, names::GLM5_NEXT)
+        // Not auto-selected: checkpoints with a chat template share the `model_type`.
+        .register(names::MISTRAL, MistralChatRenderer::create)
         .register(names::QWEN4, Qwen4ChatRenderer::create)
         .auto_by_model_type("qwen4_moe", names::QWEN4)
         .register(names::ERGO, ErgoChatRenderer::create)
