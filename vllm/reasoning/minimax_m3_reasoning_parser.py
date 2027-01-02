@@ -155,9 +155,14 @@ class MiniMaxM3ReasoningParser(BaseThinkingReasoningParser):
             reasoning = self._strip_partial_marker_suffix(reasoning, self.end_token)
             return reasoning or None, None
 
-        if self.start_token not in text:
-            content = self._strip_partial_marker_suffix(text, self.start_token)
-            return None, content or None
+        # Only a leading start marker opens reasoning. Hold text back only
+        # while the reply is still a prefix of that marker; once the first
+        # characters rule the marker out, a `<` in the content is literal and
+        # is emitted right away, so a tool call split after `<` is not lost.
+        if not text.startswith(self.start_token):
+            if self.start_token.startswith(text):
+                return None, None
+            return None, text
 
         content_before, _, after_start = text.partition(self.start_token)
         reasoning, end, content_after = after_start.partition(self.end_token)
