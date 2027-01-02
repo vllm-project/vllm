@@ -15,6 +15,14 @@ Follow these steps to run the script:
 
 1. Construct the base command to `vllm serve`, and pass it to the `--serve-cmd` option.
 2. Construct the base command to `vllm bench serve`, and pass it to the `--bench-cmd` option.
+
+    The sweep runner automatically sets `--save-result`, `--result-dir`,
+    and `--result-filename` for each benchmark run.
+
+    Do not specify these options in `--bench-cmd` or `--bench-params`.
+    Any values provided for these options will be ignored. Use
+    `--output-dir` and `--experiment-name` to configure the sweep output location.
+
 3. (Optional) If you would like to vary the settings of `vllm serve`, create a new JSON file and populate it with the parameter combinations you want to test. Pass the file path to `--serve-params`.
 
     - Example: Tuning `--max-num-seqs` and `--max-num-batched-tokens`:

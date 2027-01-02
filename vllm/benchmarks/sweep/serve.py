@@ -64,6 +64,87 @@ def _update_run_data(
     return run_data
 
 
+_SWEEP_MANAGED_OUTPUT_OPTIONS = {
+    "--save-result": False,
+    "--save_result": False,
+    "--no-save-result": False,
+    "--no_save_result": False,
+    "--result-dir": True,
+    "--result_dir": True,
+    "--result-filename": True,
+    "--result_filename": True,
+}
+
+
+def _strip_sweep_managed_output_args(cmd: list[str]) -> list[str]:
+    """Remove output options managed by the sweep runner.
+
+    The sweep runner controls the output path for each benchmark run.
+    User-provided values must be removed so they cannot override or
+    conflict with the sweep-generated result path.
+    """
+    stripped = []
+    i = 0
+
+    while i < len(cmd):
+        arg = cmd[i]
+
+        # Do not interpret positional arguments after "--" as options.
+        if arg == "--":
+            stripped.extend(cmd[i:])
+            break
+
+        option = arg.split("=", maxsplit=1)[0]
+        takes_value = _SWEEP_MANAGED_OUTPUT_OPTIONS.get(option)
+
+        if takes_value is not None:
+            # "--option=value" is a single argument.
+            if "=" in arg or not takes_value:
+                i += 1
+            else:
+                # Consume the following value only when it is not another
+                # option. A missing value is left for the CLI parser to report.
+                i += 1
+                if i < len(cmd) and not cmd[i].startswith("-"):
+                    i += 1
+            continue
+
+        stripped.append(arg)
+        i += 1
+
+    return stripped
+
+
+def _split_double_dash(cmd: list[str]) -> tuple[list[str], list[str]]:
+    try:
+        idx = cmd.index("--")
+    except ValueError:
+        return list(cmd), []
+    return cmd[:idx], cmd[idx:]
+
+
+def _build_benchmark_cmd(
+    bench_cmd: list[str],
+    bench_overrides: ParameterSweepItem,
+    output_path: Path,
+) -> list[str]:
+    head, tail = _split_double_dash(bench_cmd)
+    cmd = bench_overrides.apply_to_cmd(head)
+    cmd = _strip_sweep_managed_output_args(cmd)
+
+    return [
+        *cmd,
+        "--percentile-metrics",
+        "ttft,tpot,itl,e2el",
+        "--save-result",
+        "--result-dir",
+        str(output_path.parent),
+        "--result-filename",
+        output_path.name,
+        *tail,
+    ]
+
+
 def run_benchmark(
     server: ServerProcess | None,
     bench_cmd: list[str],
@@ -74,16 +155,7 @@ def run_benchmark(
     output_path: Path,
     dry_run: bool,
 ):
-    benchmark_cmd = [
-        *bench_overrides.apply_to_cmd(bench_cmd),
-        "--percentile-metrics",
-        "ttft,tpot,itl,e2el",
-        "--save-result",
-        "--result-dir",
-        str(output_path.parent),
-        "--result-filename",
-        output_path.name,
-    ]
+    benchmark_cmd = _build_benchmark_cmd(bench_cmd, bench_overrides, output_path)
 
     print("[BEGIN BENCHMARK]")
     print(f"Benchmark overrides: {bench_overrides}")
