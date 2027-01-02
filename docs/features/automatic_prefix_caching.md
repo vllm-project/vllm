@@ -31,6 +31,30 @@ vllm serve <hybrid-model> \
 
 Choose a value that divides the block size of every prefix-cacheable KV cache group, matches the block size of any group that requires block-aligned lookups (such as sliding-window attention), and is a multiple of the per-state compression ratio for models that use one, such as sparse MLA. vLLM validates these at startup and fails if an explicit value would disable partial cache hits. Read the served block size from the startup log. 64 is a reasonable starting point.
 
+### Declaring a shared prefix
+
+By default, Mamba and sliding-window layers keep their state only near the end of a prompt and where a prompt leaves an earlier one. Two kinds of traffic lose reuse that way:
+
+- After a new system prompt, every request goes on differently, so the second one finds no state in the shared part. It computes that part again and stores the state where the two prompts part. The third request is the first to hit.
+- Reasoning templates end a prompt with a generation prompt such as `<think>\n`, which the next turn's history renders differently. If the last state covers one of these tokens, the next turn finds none that it can use.
+
+A request can say with `shared_prefix_tokens` how much of its prompt later requests repeat:
+
+```bash
+curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/json" -d '{
+    "model": "<model>",
+    "messages": [
+        {"role": "system", "content": "<system prompt that later requests share>"},
+        {"role": "user", "content": "Hello"}
+    ],
+    "vllm_xargs": {"shared_prefix_tokens": 4096}
+}'
+```
+
+A positive value counts tokens from the start of the prompt. To get the length of a system prompt, send it to `/tokenize` with `"add_generation_prompt": false`. A negative value leaves out that many tokens at the end. It depends only on the chat template, so a gateway can set it once per model: `-1` for a template whose `<think>\n` becomes `<think>\n\n</think>` in the next turn.
+
+vLLM keeps the state at the last block boundary in that prefix, or at the last multiple of the prefix match unit with `--enable-mamba-shared-prefix-checkpoint`. A shared prefix that vLLM finds itself goes first. The value is a hint: a wrong one can cost reuse or one more prefill step, but does not change the output. Models with only full attention ignore it.
+
 ### Decode checkpoint alignment
 
 Under sparse retention, a finished request retains its latest decode checkpoint on the common block grid of all KV cache groups. With DCP, attention blocks are larger than Mamba blocks, so a follow-up turn resumes from that boundary and reprocesses at most one common block of old tokens.

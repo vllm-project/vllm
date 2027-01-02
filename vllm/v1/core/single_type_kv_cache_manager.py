@@ -1015,12 +1015,12 @@ class FullAttentionManager(SingleTypeKVCacheManager):
     ) -> None:
         """Cache the prompt tail when it ends inside a cache block.
 
-        Only the final prompt hash boundary is registered as a partial
-        prefix-cache entry; intermediate hash boundaries inside the same cache
-        block are intentionally skipped.
+        Only the final prompt hash boundary and a shared-prefix junction are
+        registered as partial prefix-cache entries; other hash boundaries inside
+        a cache block are intentionally skipped.
         """
         hash_block_size = self.block_pool.hash_block_size
-        boundary_tokens = min(
+        prompt_boundary = min(
             get_reusable_prefix_length(
                 request.num_prompt_tokens,
                 num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
@@ -1028,22 +1028,26 @@ class FullAttentionManager(SingleTypeKVCacheManager):
             ),
             len(request.block_hashes) * hash_block_size,
         )
-        if boundary_tokens <= 0 or boundary_tokens > num_tokens:
-            return
-        if boundary_tokens % self.block_size == 0:
+        if prompt_boundary <= 0 or prompt_boundary > num_tokens:
             return
 
         blocks = self.req_to_blocks[request.request_id]
-        block_idx = boundary_tokens // self.block_size
-        if block_idx >= len(blocks):
-            return
-        self.block_pool.cache_partial_block(
-            request=request,
-            block=blocks[block_idx],
-            num_tokens=boundary_tokens,
-            kv_cache_group_id=self.kv_cache_group_id,
-            block_size=self.block_size,
-        )
+        for boundary_tokens in (prompt_boundary, request.shared_prefix_boundary):
+            block_idx = boundary_tokens // self.block_size
+            if (
+                # A resumed request can have a junction in its output tokens.
+                boundary_tokens > prompt_boundary
+                or boundary_tokens % self.block_size == 0
+                or block_idx >= len(blocks)
+            ):
+                continue
+            self.block_pool.cache_partial_block(
+                request=request,
+                block=blocks[block_idx],
+                num_tokens=boundary_tokens,
+                kv_cache_group_id=self.kv_cache_group_id,
+                block_size=self.block_size,
+            )
 
 
 class RSWAManager(FullAttentionManager):

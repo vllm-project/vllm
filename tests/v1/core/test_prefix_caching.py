@@ -7672,6 +7672,63 @@ def test_swa_shared_prefix_reuse_under_zero_retention():
     assert last_req_hit(retention=0, pin=True) == expected
 
 
+@pytest.mark.parametrize(
+    ("group", "num_shared", "hash_block_size", "lookahead", "expected"),
+    [
+        ("sliding_window", 64, 16, 0, 64),
+        # The hash of the block that ends at 64 also covers the next token.
+        ("sliding_window", 64, 16, 1, 48),
+        # Sliding-window groups are hit on the block grid only.
+        ("sliding_window", 70, 2, 0, 64),
+        ("mamba", 70, 2, 0, 70),
+        ("mamba", 70, 2, 1, 68),
+    ],
+)
+def test_declared_shared_prefix_boundary(
+    group, num_shared, hash_block_size, lookahead, expected
+):
+    """`shared_prefix_tokens` pins the last boundary in the declared prefix at
+    which a request that shares it can hit."""
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(16, 200, ["full", group]),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=hash_block_size,
+        retention_interval=0,
+        num_hash_lookahead_tokens=lookahead,
+        enable_mamba_shared_prefix_checkpoint=True,
+    )
+
+    def make(request_id: str, tail: int) -> Request:
+        return make_request(
+            request_id,
+            [7] * num_shared + [tail] * 64,
+            hash_block_size,
+            sha256,
+            num_hash_lookahead_tokens=lookahead,
+            sampling_params=SamplingParams(
+                max_tokens=1, extra_args={"shared_prefix_tokens": num_shared}
+            ),
+        )
+
+    first = make("0", 50)
+    blocks, num_hit, _ = manager.get_computed_blocks(first)
+    boundary = manager.get_declared_prefix_boundary(first, num_hit)
+    assert (num_hit, boundary) == (0, expected)
+    first.shared_prefix_boundary = boundary
+    # The scheduler ends a chunk at the boundary.
+    assert manager.allocate_slots(first, boundary, num_hit, blocks) is not None
+    first.num_computed_tokens = boundary
+    manager.new_step_starts()
+    assert manager.allocate_slots(first, first.num_tokens - boundary) is not None
+
+    # The hit covers the declared prefix, so there is nothing left to pin.
+    second = make("1", 60)
+    _, num_hit, detected = manager.get_computed_blocks(second)
+    assert (num_hit, detected) == (expected, 0)
+    assert manager.get_declared_prefix_boundary(second, num_hit) == 0
+
+
 def test_device_eviction_keeps_host_prefix():
     """Device eviction must not target a same-numbered host block."""
     manager = make_hisparse_kv_cache_manager(32, 16, enable_caching=True)

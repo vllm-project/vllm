@@ -751,8 +751,12 @@ class Scheduler(SchedulerInterface):
             if last_cache_position < tail_boundary < request.num_prompt_tokens
             else 0,
             # Marconi shared-prefix junction: cache its state so sibling
-            # requests sharing the prefix can reuse it.
-            junction_stop if start < junction < end else 0,
+            # requests sharing the prefix can reuse it. The backend may already
+            # save it internally as the prompt checkpoint.
+            junction_stop
+            if start < junction < end
+            and not (use_internal_checkpoint and junction == checkpoint_position)
+            else 0,
         )
         # Stop at the earliest mandatory position strictly inside the chunk.
         end = min((s for s in stops if start < s < end), default=end)
@@ -1401,6 +1405,15 @@ class Scheduler(SchedulerInterface):
                         num_new_local_computed_tokens + num_external_computed_tokens
                     )
                     assert num_computed_tokens <= request.num_tokens
+                    if not request.shared_prefix_boundary:
+                        # A prefix that the local cache or the connector found
+                        # goes first: a declared one that ends near the end of
+                        # every prompt would keep it from ever being pinned.
+                        request.shared_prefix_boundary = (
+                            self.kv_cache_manager.get_declared_prefix_boundary(
+                                request, num_computed_tokens
+                            )
+                        )
                     # DSV41 SWA bounded replay: a KV load that carries the
                     # window is taken as is; any other hit no longer than the
                     # replayed window would be recomputed in full and save

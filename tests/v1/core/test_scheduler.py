@@ -94,6 +94,7 @@ from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheLayerConfig,
     MambaSpec,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -1881,6 +1882,146 @@ def test_short_conv_same_step_hit_admits_independent_request(async_scheduling: b
     )
     assert [o.finish_reason for o in engine_outputs[0].outputs] == [FinishReason.LENGTH]
     assert scheduler.get_request_counts() == (0, 0)
+
+
+def _hybrid_scheduler(
+    second_layer: KVCacheLayerConfig, block_size: int, hash_block_size: int
+) -> Scheduler:
+    return create_scheduler(
+        enable_prefix_caching=True,
+        block_size=block_size,
+        hash_block_size=hash_block_size,
+        mamba_layer_config=second_layer,
+        prefix_cache_retention_interval=0,
+        enable_mamba_shared_prefix_checkpoint=True,
+    )
+
+
+def _reusable_mamba_layer(block_size: int) -> KVCacheLayerConfig:
+    return MambaManager.layer_config(
+        MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,)),
+        enable_prefix_caching=True,
+    )
+
+
+def _prefix_hit_when_served_alone(
+    scheduler: Scheduler,
+    request_id: str,
+    prompt: list[int],
+    hash_block_size: int,
+    shared_prefix_tokens: int | str | None = None,
+) -> int:
+    request = Request(
+        request_id=request_id,
+        prompt_token_ids=prompt,
+        sampling_params=SamplingParams(
+            max_tokens=1, extra_args={"shared_prefix_tokens": shared_prefix_tokens}
+        ),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(hash_block_size, sha256),
+    )
+    scheduler.add_request(request)
+    num_hit_tokens = None
+    while not request.is_finished():
+        output = scheduler.schedule()
+        if num_hit_tokens is None:
+            (new_request,) = output.scheduled_new_reqs
+            num_hit_tokens = new_request.num_computed_tokens
+        sampled = [0] if request.num_computed_tokens == len(prompt) else []
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(req_ids=[request_id], sampled_token_ids=[sampled]),
+        )
+    assert num_hit_tokens is not None
+    return num_hit_tokens
+
+
+@pytest.mark.parametrize(
+    ("sparse_group", "hash_block_size"),
+    [("sliding_window", 16), ("mamba", 16), ("mamba", 4)],
+)
+@pytest.mark.parametrize(
+    ("shared_prefix_tokens", "num_declared"),
+    [
+        (None, 0),
+        (70, 70),
+        (40, 40),
+        # All but the last 40 of the first prompt's 110 tokens.
+        (-40, 70),
+        # Values that name no part of the prompt.
+        (1000, 0),
+        (-1000, 0),
+        ("70", 0),
+    ],
+)
+def test_declared_shared_prefix_is_reused_by_the_next_request(
+    sparse_group: str,
+    hash_block_size: int,
+    shared_prefix_tokens: int | str | None,
+    num_declared: int,
+):
+    """Sparse retention keeps no state where two prompts part until a second
+    request shows that point. `shared_prefix_tokens` lets the first one name it."""
+    block_size = 16
+    layer = (
+        SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
+            sliding_window=2 * block_size,
+        )
+        if sparse_group == "sliding_window"
+        else _reusable_mamba_layer(block_size)
+    )
+    scheduler = _hybrid_scheduler(layer, block_size, hash_block_size)
+    init_none_hash(sha256)
+    shared = [1] * 70
+    first = shared + [2] * 40
+    assert not _prefix_hit_when_served_alone(
+        scheduler, "first", first, hash_block_size, shared_prefix_tokens
+    )
+    assert (
+        _prefix_hit_when_served_alone(
+            scheduler, "next", shared + [3] * 40, hash_block_size
+        )
+        == num_declared // hash_block_size * hash_block_size
+    )
+
+
+@pytest.mark.parametrize("shared_prefix_tokens", [None, -1])
+def test_declared_prefix_does_not_hide_a_detected_one(
+    shared_prefix_tokens: int | None,
+):
+    """The second request shows where the system prompt ends. Its state is kept
+    there, also if every request declares all of its own prompt but the last token."""
+    scheduler = _hybrid_scheduler(_reusable_mamba_layer(16), 16, hash_block_size=4)
+    init_none_hash(sha256)
+    hits = [
+        _prefix_hit_when_served_alone(
+            scheduler, f"user{user}", [1] * 160 + [user] * 57, 4, shared_prefix_tokens
+        )
+        for user in (2, 3, 4)
+    ]
+    assert hits == [0, 0, 160]
+
+
+@pytest.mark.parametrize(
+    ("shared_prefix_tokens", "num_hit_tokens"), [(None, 0), (-2, 108)]
+)
+def test_next_turn_reuses_a_prompt_whose_end_changes(
+    shared_prefix_tokens: int | None, num_hit_tokens: int
+):
+    """The next turn drops the last two tokens (a generation prompt), and the
+    only state near the end, at 112, covers one of them."""
+    scheduler = _hybrid_scheduler(_reusable_mamba_layer(16), 16, hash_block_size=4)
+    init_none_hash(sha256)
+    kept = [1] * 111
+    first = kept + [2] * 2
+    _prefix_hit_when_served_alone(scheduler, "turn1", first, 4, shared_prefix_tokens)
+    hit = _prefix_hit_when_served_alone(scheduler, "turn2", kept + [3] * 40, 4)
+    assert hit == num_hit_tokens
+    # A resend of the first turn still finds the state at its end.
+    assert _prefix_hit_when_served_alone(scheduler, "resend", first, 4) == 112
 
 
 def _setup_remote_kv_resume(num_prompt_tokens: int, matched_tokens: int):

@@ -220,10 +220,18 @@ class Request:
         # True if this request is scheduled as a non-final prefill chunk.
         self.is_prefill_chunk = False
 
-        # Block-aligned token position of a proven shared prefix worth pinning
-        # in the (sparse) prefix cache; 0 means none. Set at admission for
-        # hybrid/Mamba models when a shared prefix is detected (Marconi-style).
+        # Block-aligned token position of a shared prefix worth pinning in the
+        # (sparse) prefix cache; 0 means none. Set at admission for
+        # hybrid/Mamba models when a shared prefix is detected (Marconi-style)
+        # or declared by `shared_prefix_tokens`.
         self.shared_prefix_boundary = 0
+        # Leading prompt tokens that later requests repeat, as the client expects;
+        # negative: all but that many at the end. A hint that the frontends pass
+        # through unchecked, so a value of another type counts as not set.
+        num_shared = None
+        if sampling_params is not None and sampling_params.extra_args:
+            num_shared = sampling_params.extra_args.get("shared_prefix_tokens")
+        self.shared_prefix_tokens = num_shared if isinstance(num_shared, int) else 0
         # DeepSeek-V4.1 only: SWA bounded replay. The request holds no
         # sliding-window KV below this position; 0 when nothing replays.
         self.replay_start = 0
