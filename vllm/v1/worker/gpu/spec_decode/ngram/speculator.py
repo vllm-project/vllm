@@ -13,6 +13,7 @@ from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
 
 if TYPE_CHECKING:
     from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.core.sched.output import NewRequestData
     from vllm.v1.worker.gpu.dp_utils import DPSyncState
     from vllm.v1.worker.gpu.states import RequestState
 
@@ -153,6 +154,8 @@ def _ngram_finalize_kernel(
 class NgramGPUSpeculator(BaseSpeculator):
     """V2-compatible GPU n-gram speculator."""
 
+    num_drafted_per_req: torch.Tensor
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -207,6 +210,10 @@ class NgramGPUSpeculator(BaseSpeculator):
         self.num_drafted_per_req = torch.zeros(
             self.max_num_reqs, dtype=torch.int32, device=device
         )
+
+    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        # A prefix cache hit can expose the count before the first proposal.
+        self.num_drafted_per_req[req_index].zero_()
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         del cudagraph_mode
