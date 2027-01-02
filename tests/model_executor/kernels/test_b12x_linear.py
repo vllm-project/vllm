@@ -676,6 +676,31 @@ def test_b12x_block_fp8_apply_uses_b12x_recipe_api(monkeypatch) -> None:
     torch.testing.assert_close(output, torch.full_like(output, 13.0))
 
 
+@pytest.mark.parametrize("available", [False, True])
+def test_b12x_mxfp4_requires_flashinfer_cutedsl(monkeypatch, available: bool) -> None:
+    import vllm.model_executor.kernels.linear.mxfp4.b12x as b12x_mod
+    import vllm.utils.flashinfer as flashinfer_utils
+
+    monkeypatch.setattr(b12x_mod.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        b12x_mod.current_platform,
+        "is_device_capability_family",
+        lambda family: family == 120,
+    )
+    blockscaled = types.SimpleNamespace(is_supported=lambda: True)
+    monkeypatch.setattr(b12x_mod, "_import_b12x_blockscaled", lambda: blockscaled)
+    monkeypatch.setattr(b12x_mod, "_import_b12x_intrinsics", object)
+    monkeypatch.setattr(flashinfer_utils, "has_flashinfer_cutedsl", lambda: available)
+
+    supported, reason = B12xMxFp4LinearKernel.is_supported()
+
+    assert supported is available
+    if available:
+        assert reason is None
+    else:
+        assert reason == "B12X MXFP4 quantization requires FlashInfer CuTe-DSL"
+
+
 def test_b12x_mxfp4_requires_dynamic_activations() -> None:
     config = types.SimpleNamespace(activation_quant_key=kMxfp4Dynamic)
     can_implement, reason = B12xMxFp4LinearKernel.can_implement(config)
