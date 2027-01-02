@@ -116,6 +116,11 @@ class _FakeScheduler(moriio_connector.MoRIIOConnectorScheduler):  # type: ignore
             hash_block_size=16,
         )
         self.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
+        self._num_scheduled_steps = 0
+        self._write_heartbeat_reqs: dict[str, str] = {}
+        self._write_heartbeat_deadlines: dict[str, float] = {}
+        self._write_heartbeat_start: dict[str, tuple[list[str], int]] = {}
+        self._write_heartbeat_stop: set[str] = set()
         for k, v in attrs.items():
             setattr(self, k, v)
 
@@ -1804,6 +1809,7 @@ def _mixed_precision_read_step(scheduler, local_block_ids):
 
 def _report_read_result(scheduler, meta, dst_block_ids, read_failed):
     worker = _FakeWorker(
+        mode=MoRIIOMode.READ,
         _has_mamba=False,
         _single_kv_cache_group=True,
         _recving_local_blocks={"req": dst_block_ids},

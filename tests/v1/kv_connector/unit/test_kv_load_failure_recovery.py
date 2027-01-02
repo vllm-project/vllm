@@ -675,6 +675,7 @@ def _multi_group_sync_load_scheduler(policy: str, *requests: Request) -> Schedul
     for request in requests:
         scheduler.add_request(request=request)
     scheduler.connector = _HMAMockConnector()
+    scheduler.connector.take_unavailable_requests.return_value = set()
     scheduler.connector.get_external_cache_hit_sources.side_effect = (
         create_mock_connector().get_external_cache_hit_sources.side_effect
     )

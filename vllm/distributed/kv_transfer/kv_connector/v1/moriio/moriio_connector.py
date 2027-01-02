@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+import errno
 import functools
+import ipaddress
 import logging
 import math
 import os
 import queue
+import select
+import socket
 import threading
 import time
 from collections import OrderedDict, defaultdict
@@ -59,6 +63,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     TransferId,
     WriteTask,
     WriteTransferState,
+    _positive_finite_timeout,
     fill_remote_pod_from_config,
     fold_local_rank,
     get_moriio_mode,
@@ -74,8 +79,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     zmq_ctx,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_engine import (
+    _MAX_HEARTBEAT_IDS_PER_MESSAGE,
     MoRIIOWrapper,
     MoRIIOWriter,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_engine import (
+    _MAX_TERMINAL_TRANSFER_IDS as _MAX_HEARTBEAT_OFFERS,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_heartbeat import (
     MoRIIOHeartbeat,
@@ -165,6 +174,62 @@ _MAX_LOCAL_MAMBA_TAIL_BLOCKS = 1
 # see the request would otherwise keep its transfer id forever.
 _MAX_UNMATCHED_WRITE_FAILURES = 4096
 _MAX_FINISHED_TRANSFER_IDS = 4096
+
+
+class _PrefillProbe:
+    """A non-blocking TCP connect to a prefill's notify port.
+
+    An accepted connection only shows that a process listens there: the
+    kernel accepts for a stopped or busy prefill too. It proves nothing about
+    writes, so a receive's blocks are never freed on its result. Anything but
+    a numeric address, or any socket error, counts as not accepted.
+    """
+
+    def __init__(self, host: str, port: int, timeout: float):
+        self._sock: socket.socket | None = None
+        self._deadline = time.monotonic() + timeout
+        self.accepted: bool | None = None
+        self.done_at = 0.0
+        try:
+            family = (
+                socket.AF_INET6
+                if ipaddress.ip_address(host).version == 6
+                else socket.AF_INET
+            )
+            self._sock = socket.socket(family, socket.SOCK_STREAM)
+            self._sock.setblocking(False)
+            self._poller = select.poll()
+            self._poller.register(self._sock, select.POLLOUT)
+            err = self._sock.connect_ex((host, port))
+        except (OSError, ValueError, OverflowError):
+            err = errno.EINVAL
+        if err not in (0, errno.EINPROGRESS, errno.EINTR):
+            self._finish(False)
+
+    def poll(self) -> bool | None:
+        """Whether the connection was accepted; None while undecided."""
+        if self._sock is not None:
+            try:
+                if self._poller.poll(0):
+                    err = self._sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    self._finish(err == 0)
+                elif time.monotonic() >= self._deadline:
+                    self._finish(False)
+            except OSError:
+                self._finish(False)
+        return self.accepted
+
+    def close(self) -> None:
+        if self._sock is not None:
+            self._finish(False)
+
+    def _finish(self, accepted: bool) -> None:
+        if self._sock is not None:
+            with contextlib.suppress(OSError):
+                self._sock.close()
+            self._sock = None
+        self.accepted = accepted
+        self.done_at = time.monotonic()
 
 
 try:
@@ -545,7 +610,13 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
         block_ids: list[int],
     ) -> tuple[bool, dict[str, Any] | None]:
         assert self.connector_scheduler is not None
-        return self.connector_scheduler.request_finished(request, (block_ids,))
+        delay_free, params = self.connector_scheduler.request_finished(
+            request, (block_ids,)
+        )
+        self.connector_scheduler.write_heartbeat_on_finished(
+            request.request_id, delay_free
+        )
+        return delay_free, params
 
     def request_finished_all_groups(
         self,
@@ -563,12 +634,22 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
             delay_free, params = self.connector_scheduler.request_finished(
                 request, attn_block_ids, mamba_block_groups
             )
-            return delay_free, params
-        return self.connector_scheduler.request_finished(request, block_ids)
+        else:
+            delay_free, params = self.connector_scheduler.request_finished(
+                request, block_ids
+            )
+        self.connector_scheduler.write_heartbeat_on_finished(
+            request.request_id, delay_free
+        )
+        return delay_free, params
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.update_connector_output(connector_output)
+
+    def take_unavailable_requests(self) -> set[str]:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.take_unavailable_requests()
 
     ############################################################
     # Worker Side Methods
@@ -647,7 +728,11 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
         return (
             self.mode == MoRIIOMode.WRITE
             and self.connector_scheduler is not None
-            and bool(self.connector_scheduler._deferred_send_deadlines)
+            and bool(
+                self.connector_scheduler._deferred_send_deadlines
+                # Steps renew the transfers of finished requests.
+                or self.connector_scheduler._write_heartbeat_deadlines
+            )
         )
 
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
@@ -1050,10 +1135,55 @@ class MoRIIOConnectorScheduler:
         self.transfer_id_to_request_id: dict[TransferId, ReqId] = {}
         self.request_id_to_transfer_id: dict[ReqId, TransferId] = {}
         # WRITE consumer: requests whose producer push has not been reported
-        # in finished_recving yet, mapped to whether the request already
-        # finished (e.g. aborted). A finished one keeps its transfer_id mapping
-        # so the late write_done can still release its delayed-free blocks.
-        self._write_recvs_in_flight: dict[ReqId, bool] = {}
+        # in finished_recving yet, mapped to their write_recv_timeout deadline,
+        # or None once the request finished (e.g. aborted or timed out). A
+        # finished one keeps its transfer_id mapping so the late write_done can
+        # still release its delayed-free blocks.
+        self._write_recvs_in_flight: dict[ReqId, float | None] = {}
+        self._write_recv_timeout = _positive_finite_timeout(
+            "kv_connector_extra_config.write_recv_timeout",
+            self.kv_transfer_config.kv_connector_extra_config.get(
+                "write_recv_timeout", MoRIIOConstants.DEFAULT_WRITE_RECV_TIMEOUT
+            ),
+        )
+        # WRITE lease (P -> D, docs/design/nixl_kv_cache_lease.md reversed).
+        # D: a renewed receive fails once silent for 2/3 of the lease; until
+        # the first renewal, write_recv_timeout applies (older producers never
+        # renew).
+        self._kv_lease_duration = _positive_finite_timeout(
+            "kv_connector_extra_config.kv_lease_duration",
+            self.kv_transfer_config.kv_connector_extra_config.get(
+                "kv_lease_duration", MoRIIOConstants.DEFAULT_KV_LEASE_DURATION
+            ),
+        )
+        # Receives P renewed or a decode rank's writers reported -> whether a
+        # heartbeat may shorten the deadline (False once writers reported).
+        self._write_recvs_renewed: dict[ReqId, bool] = {}
+        # Renewed receives past their deadline -> (steps scheduled, time) when
+        # this side first saw it.
+        self._write_recv_expired_at: dict[ReqId, tuple[int, float]] = {}
+        self._num_scheduled_steps = 0
+        self._num_outputs = 0
+        # A renewed receive whose lease runs out is kept while its prefill's
+        # first notify port still accepts connections (a stopped or long step),
+        # up to write_recv_timeout after its last heartbeat. Blocks are never
+        # freed on a probe: a closed port does not prove that writes stopped.
+        self._write_recv_peers: dict[ReqId, tuple[str, int]] = {}
+        self._write_recv_heard: dict[ReqId, float] = {}
+        self._write_probes: dict[tuple[str, int], _PrefillProbe] = {}
+        # P: transfers renewed from admission (on_new_request) until their
+        # ACK. After the request finished, renewal stops at the latest when the
+        # writer's own bounds (defer_timeout + transfer_timeout) have passed,
+        # so a stuck writer cannot hold the decode forever.
+        self._write_heartbeat_reqs: dict[ReqId, TransferId] = {}
+        self._write_heartbeat_deadlines: dict[ReqId, float] = {}
+        self._write_heartbeat_start: dict[TransferId, tuple[list[str], int]] = {}
+        self._write_heartbeat_stop: set[TransferId] = set()
+        self._write_heartbeat_after_finish = self._defer_timeout + float(
+            self.kv_transfer_config.kv_connector_extra_config.get(
+                "transfer_timeout", MoRIIOConstants.DEFAULT_TRANSFER_TIMEOUT
+            )
+        )
 
     @property
     def write_completes_divergent_hits(self) -> bool:
@@ -1212,11 +1342,53 @@ class MoRIIOConnectorScheduler:
         the full length. On a full hit that leaves `num_computed_tokens ==
         num_tokens` and trips the scheduler's `num_new_tokens > 0` assert.
         """
-        if not (self.is_producer and self._has_mamba):
-            return
         params = request.kv_transfer_params
-        if params is not None and params.get("do_remote_decode"):
+        if not (self.is_producer and params and params.get("do_remote_decode")):
+            return
+        if self.mode == MoRIIOMode.WRITE:
+            self._start_write_heartbeat(request.request_id, params)
+        if self._has_mamba:
             self._truncate_mamba_request_for_prefill(request)
+
+    def _start_write_heartbeat(self, request_id: ReqId, params: dict[str, Any]) -> None:
+        """Renew this WRITE transfer on its decode while the request is here,
+        queued or not. Heartbeats go only to the request's decode hosts."""
+        transfer_id = params.get("transfer_id") or f"sidecar-{request_id}"
+        params = dict(params)
+        fill_remote_pod_from_config(
+            params, self.kv_transfer_config.kv_connector_extra_config, True
+        )
+        peer_zmq = get_peer_zmq_from_request_id(request_id, is_producer=True)
+        host = (
+            parse_moriio_zmq_address(peer_zmq)[0]
+            if peer_zmq is not None
+            else params.get("remote_host")
+        )
+        hosts = params.get("remote_hosts") or [host]
+        hosts = [str(h) for h in (hosts if isinstance(hosts, list) else [hosts]) if h]
+        dp_local = int(params.get("remote_dp_size_local") or 0)
+        if not hosts or transfer_id in self._write_heartbeat_reqs.values():
+            return
+        self._write_heartbeat_reqs[request_id] = transfer_id
+        self._write_heartbeat_start[transfer_id] = (hosts, dp_local)
+
+    def _write_stop_heartbeat(self, request_id: ReqId) -> None:
+        transfer_id = self._write_heartbeat_reqs.pop(request_id, None)
+        self._write_heartbeat_deadlines.pop(request_id, None)
+        if transfer_id is not None:
+            # Also drops an offer the worker already holds.
+            self._write_heartbeat_start.pop(transfer_id, None)
+            self._write_heartbeat_stop.add(transfer_id)
+
+    def write_heartbeat_on_finished(self, request_id: ReqId, delay_free: bool) -> None:
+        if request_id not in self._write_heartbeat_reqs:
+            return
+        if not delay_free:
+            self._write_stop_heartbeat(request_id)
+        else:
+            self._write_heartbeat_deadlines.setdefault(
+                request_id, time.monotonic() + self._write_heartbeat_after_finish
+            )
 
     def _truncate_mamba_request_for_prefill(self, request: "Request") -> None:
         """P-side only: drop the last prompt token so the prefiller computes
@@ -1278,6 +1450,10 @@ class MoRIIOConnectorScheduler:
             # local == global.
             "decode_rank": self._global_dp_rank,
             "type": "remote_blocks",
+            # Opt in to heartbeats on this DP rank's TP rank 0 notify port.
+            "heartbeat_port": int(self.side_notify_port)
+            + get_port_offset(self.dp_rank, 0, self.tp_size),
+            "kv_lease_duration": self._kv_lease_duration,
         }
         if isinstance(num_skip_blocks, list):
             # An older P reads only the int key and writes every block.
@@ -1420,7 +1596,9 @@ class MoRIIOConnectorScheduler:
             and params.get("do_remote_prefill")
             and expects_write
         ):
-            self._write_recvs_in_flight.setdefault(request_id, False)
+            self._write_recvs_in_flight.setdefault(
+                request_id, time.monotonic() + self._write_recv_timeout
+            )
         if params.get("do_remote_decode") and self.mode == MoRIIOMode.WRITE:
             local_block_ids: BlockIds = blocks.get_block_ids()
             self._reqs_need_save[request.request_id] = (request, local_block_ids)
@@ -1719,6 +1897,12 @@ class MoRIIOConnectorScheduler:
                         target_port = remote_notify_port + get_port_offset(
                             _remote_dp_rank_for_port, tp_index, peer_tp_size
                         )
+                        if tp_index == 0 and request_id in self._write_recvs_in_flight:
+                            # Probed when the receive's lease runs out.
+                            self._write_recv_peers[request_id] = (
+                                _notify_host,
+                                target_port,
+                            )
 
                         self.send_notify_block(
                             req_id=request.request_id,
@@ -2090,6 +2274,25 @@ class MoRIIOConnectorScheduler:
         self._reqs_need_save.clear()
         self._reqs_need_send = {}
 
+        if not self.is_producer:
+            self._num_scheduled_steps += 1
+            return meta
+        now = time.monotonic()
+        for req_id, deadline in list(self._write_heartbeat_deadlines.items()):
+            if now < deadline:
+                break  # Same bound for all: insertion order.
+            logger.warning(
+                "MoRI-IO WRITE: request %s finished %.0fs ago and its transfer "
+                "is still not acknowledged; no longer renewing it on the decode.",
+                req_id,
+                self._write_heartbeat_after_finish,
+            )
+            self._write_stop_heartbeat(req_id)
+        meta.heartbeat_start = self._write_heartbeat_start
+        meta.heartbeat_stop = self._write_heartbeat_stop
+        self._write_heartbeat_start = {}
+        self._write_heartbeat_stop = set()
+
         return meta
 
     def shutdown(self):
@@ -2100,6 +2303,9 @@ class MoRIIOConnectorScheduler:
             except Exception as e:
                 logger.warning("Error closing ZMQ socket for path %s: %s", path, e)
         self.paths.clear()
+        for probe in self._write_probes.values():
+            probe.close()
+        self._write_probes.clear()
 
     def split_block_groups(
         self,
@@ -2261,7 +2467,7 @@ class MoRIIOConnectorScheduler:
                 # Rejection cleanup must not unmap or release an active receive.
                 return False, None
             if request_id in self._write_recvs_in_flight:
-                self._write_recvs_in_flight[request_id] = True
+                self._write_recvs_in_flight[request_id] = None
             else:
                 self.unmap_request_id(request_id, transfer_id=transfer_id)
         else:
@@ -2428,6 +2634,99 @@ class MoRIIOConnectorScheduler:
             transfer_id=params["transfer_id"],
         )
 
+    def take_unavailable_requests(self) -> set[ReqId]:
+        """The WRITE receives past their deadline: write_recv_timeout after
+        allocation, or 2/3 kv_lease_duration after the producer's last
+        heartbeat.
+
+        This runs before the step's update_connector_output, so a renewed
+        receive is reported only once the output of a step scheduled after its
+        expiry was seen brought no heartbeat: a long step here does not fail
+        it. write_recv_timeout bounds that wait.
+        """
+        now = time.monotonic()
+        interval = self._kv_lease_duration / 6
+        for peer, probe in list(self._write_probes.items()):
+            # Poll undecided probes, drop results no longer current.
+            if probe.poll() is not None and now - probe.done_at >= interval:
+                del self._write_probes[peer]
+        expired: set[ReqId] = set()
+        for req_id, deadline in self._write_recvs_in_flight.items():
+            if deadline is None or now < deadline:
+                continue
+            if req_id in self._write_recvs_renewed:
+                step, seen = self._write_recv_expired_at.setdefault(
+                    req_id, (self._num_scheduled_steps, now)
+                )
+                if self._num_outputs <= step and now < seen + self._write_recv_timeout:
+                    continue
+                still_there = self._prefill_still_there(req_id)
+                if still_there is None:
+                    continue
+                del self._write_recv_expired_at[req_id]
+                if still_there:
+                    continue
+            expired.add(req_id)
+            logger.warning(
+                "MoRI-IO WRITE: no write_done for request %s by its deadline "
+                "(write_recv_timeout, or kv_lease_duration since the producer's "
+                "last heartbeat). Its blocks stay allocated because the "
+                "producer may still write them.",
+                req_id,
+            )
+        return expired
+
+    def _prefill_still_there(self, req_id: ReqId) -> bool | None:
+        """Whether the prefill of a renewed receive past its lease still
+        listens (None: not known yet). If it does, within write_recv_timeout
+        of the last heartbeat, the receive waits another 2/3 lease."""
+        peer = self._write_recv_peers.get(req_id)
+        heard = self._write_recv_heard.get(req_id)
+        now = time.monotonic()
+        # Only receives P still renews: a written one is on its own deadline.
+        if not self._write_recvs_renewed[req_id] or peer is None or heard is None:
+            return False
+        cap = heard + self._write_recv_timeout
+        if now >= cap:
+            return False
+        if (probe := self._write_probes.get(peer)) is None:
+            probe = self._write_probes[peer] = _PrefillProbe(
+                *peer, self._kv_lease_duration / 6
+            )
+        if (accepted := probe.poll()) is not None and accepted:
+            self._write_recvs_in_flight[req_id] = min(
+                now + self._kv_lease_duration * 2 / 3, cap
+            )
+        return accepted
+
+    def _renew_write_recvs(self, meta: MoRIIOConnectorWorkerMetadata) -> None:
+        """A heartbeat moves its receive's deadline to 2/3 of a lease from now.
+
+        Once the writers of one decode rank reported, the receive may still
+        wait on other ranks or another connector, which P no longer renews:
+        its deadline is then at least write_recv_timeout away, and heartbeats
+        only extend it. A finished receive (None) stays finished, and an
+        unknown id is ignored.
+        """
+        now = time.monotonic()
+        lease = self._kv_lease_duration * 2 / 3
+        written = meta.written_transfer_ids
+        for transfer_id in meta.heartbeat_transfer_ids | written:
+            req_id = self.transfer_id_to_request_id.get(transfer_id)
+            deadline = self._write_recvs_in_flight.get(req_id) if req_id else None
+            if req_id is None or deadline is None:
+                continue
+            if transfer_id in written:
+                self._write_recvs_renewed[req_id] = False
+                deadline = max(deadline, now + max(self._write_recv_timeout, lease))
+            elif self._write_recvs_renewed.setdefault(req_id, True):
+                self._write_recv_heard[req_id] = now
+                deadline = now + lease
+            else:
+                deadline = max(deadline, now + lease)
+            self._write_recvs_in_flight[req_id] = deadline
+            self._write_recv_expired_at.pop(req_id, None)
+
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         """Reconcile worker finished_sending ACKs with the producer lifecycle.
 
@@ -2461,13 +2760,19 @@ class MoRIIOConnectorScheduler:
         step zeroes them.
         """
         if not self.is_producer:
+            self._num_outputs += 1
             for req_id in connector_output.finished_recving or ():
-                if self._write_recvs_in_flight.pop(req_id, False):
+                self._write_recvs_renewed.pop(req_id, None)
+                self._write_recv_peers.pop(req_id, None)
+                self._write_recv_heard.pop(req_id, None)
+                self._write_recv_expired_at.pop(req_id, None)
+                if self._write_recvs_in_flight.pop(req_id, 0.0) is None:
                     self.unmap_request_id(req_id)
             worker_meta = connector_output.kv_connector_worker_meta
             if worker_meta is not None:
                 assert isinstance(worker_meta, MoRIIOConnectorWorkerMetadata)
                 self._failed_read_block_ids_to_zero |= worker_meta.blocks_to_zero
+                self._renew_write_recvs(worker_meta)
             return
 
         if self._wait_for_decode_alloc:
@@ -2478,6 +2783,8 @@ class MoRIIOConnectorScheduler:
                     - self._finished_transfer_ids.keys()
                 )
         incoming = set(connector_output.finished_sending or ())
+        for req_id in incoming:
+            self._write_stop_heartbeat(req_id)
         now = time.monotonic()
 
         # Surface ACKs whose request is already finished (blocks held for
@@ -2697,6 +3004,15 @@ class MoRIIOConnectorWorker:
         )
         if self._wait_for_decode_alloc:
             self.moriio_wrapper.new_allocated_transfer_ids = []
+        # One heartbeat sender per WRITE producer engine.
+        self._sends_write_heartbeats = (
+            self.is_producer
+            and self.mode == MoRIIOMode.WRITE
+            and self.tp_rank == 0
+            and self.pp_rank == 0
+        )
+        if self._sends_write_heartbeats:
+            self.moriio_wrapper.new_heartbeat_offers = []
         # The decode notifies the first stage only, as it would a pipeline-free
         # producer, and the first stage hands each message to the later ones.
         self.moriio_wrapper.stage_notify_ports = (
@@ -2772,6 +3088,19 @@ class MoRIIOConnectorWorker:
         self._failed_sync_recving: set[ReqId] = set()
         self._unzeroed_read_block_ids: set[int] = set()
         self._failed_read_block_ids_to_zero: set[int] = set()
+        # WRITE producer, first worker only: renewed transfer -> decode hosts,
+        # per-pod DP size, and (zmq path, interval) once the decode offered
+        # heartbeats; offers that arrived before their transfer was renewed.
+        self._write_heartbeats: dict[
+            TransferId, tuple[list[str], int, tuple[str, float] | None]
+        ] = {}
+        self._write_heartbeat_offers: OrderedDict[
+            TransferId, tuple[int, tuple[int, float]]
+        ] = OrderedDict()
+        # WRITE consumer: transfers whose writers all reported since last step.
+        self._written_transfer_ids: set[TransferId] = set()
+        self._write_heartbeat_due: dict[str, float] = {}
+        self._write_heartbeat_socks: dict[str, zmq.Socket] = {}
         # This step's posted reads, awaited in start_load_kv before the forward.
         self._reads_issued_this_step: list = []
 
@@ -2971,6 +3300,9 @@ class MoRIIOConnectorWorker:
 
         if hasattr(self, "moriio_wrapper") and self.moriio_wrapper:
             self.moriio_wrapper.shutdown()
+
+        for sock in getattr(self, "_write_heartbeat_socks", {}).values():
+            sock.close(linger=0)
 
         if hasattr(self, "_handshake_initiation_executor"):
             self._handshake_initiation_executor.shutdown(wait=False)
@@ -3792,6 +4124,7 @@ class MoRIIOConnectorWorker:
         else:
             if self.mode == MoRIIOMode.WRITE:
                 fresh = self.moriio_wrapper.pop_finished_write_req_ids()
+                self._written_transfer_ids |= fresh
                 # Accumulate with any completions that arrived before their
                 # transfer_id was registered in transfer_id_to_request_id.
                 self._unmatched_write_completions |= fresh
@@ -3827,6 +4160,7 @@ class MoRIIOConnectorWorker:
             mapping = self.transfer_id_to_request_id
             for transfer_id in self.moriio_wrapper.pop_failed_write_req_ids():
                 pending[transfer_id] = None
+                self._written_transfer_ids.add(transfer_id)
             for transfer_id in [t for t in pending if t in mapping]:
                 del pending[transfer_id]
                 failed_recving.add(mapping[transfer_id])
@@ -4034,11 +4368,80 @@ class MoRIIOConnectorWorker:
             with wrapper.lock:
                 allocated = set(wrapper.new_allocated_transfer_ids or ())
                 wrapper.new_allocated_transfer_ids = []
-        if not self._failed_read_block_ids_to_zero and not allocated:
+        renewed: set[TransferId] = set()
+        written: set[TransferId] = set()
+        if self.mode == MoRIIOMode.WRITE and not self.is_producer:
+            renewed = self.moriio_wrapper.pop_heartbeat_transfer_ids()
+            written, self._written_transfer_ids = self._written_transfer_ids, set()
+        if not (self._failed_read_block_ids_to_zero or allocated or renewed or written):
             return None
         blocks_to_zero = self._failed_read_block_ids_to_zero
         self._failed_read_block_ids_to_zero = set()
-        return MoRIIOConnectorWorkerMetadata(blocks_to_zero, allocated)
+        return MoRIIOConnectorWorkerMetadata(
+            blocks_to_zero, allocated, renewed, written
+        )
+
+    def _send_write_heartbeats(self, metadata: MoRIIOConnectorMetadata) -> None:
+        """Renew this engine's WRITE transfers on their decodes: one message
+        per decode endpoint every lease/6, and newly offered transfers at once.
+
+        Sends never block and never raise: an unreachable decode loses them.
+        """
+        heartbeats, offers = self._write_heartbeats, self._write_heartbeat_offers
+        for transfer_id, dp_rank, offer in self.moriio_wrapper.pop_heartbeat_offers():
+            offers[transfer_id] = (dp_rank, offer)
+            if len(offers) > _MAX_HEARTBEAT_OFFERS:
+                offers.popitem(last=False)
+        for transfer_id in metadata.heartbeat_stop:
+            heartbeats.pop(transfer_id, None)
+            offers.pop(transfer_id, None)
+        for transfer_id, (hosts, dp_local) in metadata.heartbeat_start.items():
+            heartbeats[transfer_id] = (hosts, dp_local, None)
+        batches: dict[str, tuple[float, list[TransferId]]] = {}
+        new: dict[str, list[TransferId]] = defaultdict(list)
+        for transfer_id, (hosts, dp_local, target) in heartbeats.items():
+            if target is None:
+                if (offered := offers.pop(transfer_id, None)) is None:
+                    continue
+                dp_rank, (port, lease) = offered
+                pod = pod_index(dp_rank, dp_local)
+                host = hosts[pod] if 0 <= pod < len(hosts) else hosts[0]
+                target = (make_zmq_path("tcp", host, port), lease / 6)
+                heartbeats[transfer_id] = (hosts, dp_local, target)
+                new[target[0]].append(transfer_id)
+            batches.setdefault(target[0], (target[1], []))[1].append(transfer_id)
+        for path in self._write_heartbeat_socks.keys() - batches.keys():
+            self._write_heartbeat_socks.pop(path).close(linger=0)
+            self._write_heartbeat_due.pop(path, None)
+        now = time.monotonic()
+        for path, (interval, transfer_ids) in batches.items():
+            if now >= self._write_heartbeat_due.get(path, 0.0):
+                self._write_heartbeat_due[path] = now + interval
+            elif path in new:
+                transfer_ids = new[path]
+            else:
+                continue
+            sock = self._write_heartbeat_socks.get(path)
+            try:
+                if sock is None:
+                    # Bounded queue, set before connecting.
+                    sock = zmq.Context.instance().socket(zmq.DEALER)
+                    sock.setsockopt(zmq.SNDHWM, 8)
+                    sock.setsockopt(zmq.LINGER, 0)
+                    sock.connect(path)
+                    self._write_heartbeat_socks[path] = sock
+                for i in range(0, len(transfer_ids), _MAX_HEARTBEAT_IDS_PER_MESSAGE):
+                    batch = transfer_ids[i : i + _MAX_HEARTBEAT_IDS_PER_MESSAGE]
+                    msg = {"type": "heartbeat", "transfer_ids": batch}
+                    sock.send(msgpack.dumps(msg), zmq.NOBLOCK)
+            except zmq.Again:
+                pass
+            except zmq.ZMQError as e:
+                if path not in self._write_heartbeat_socks:
+                    if sock is not None:
+                        sock.close(linger=0)
+                    self._write_heartbeat_due.pop(path, None)
+                logger.warning("MoRI-IO WRITE: heartbeat to %s failed: %s", path, e)
 
     def save_kv_layer(
         self,
@@ -4326,6 +4729,8 @@ class MoRIIOConnectorWorker:
                 )
                 for request_id, meta in metadata.reqs_to_abort.items():
                     self._writer.abort_before_write(request_id, meta)
+                if self._sends_write_heartbeats:
+                    self._send_write_heartbeats(metadata)
             live_transfer_ids = set(self.transfer_id_to_request_id)
             self._consumer_notification_counts = {
                 transfer_id: count

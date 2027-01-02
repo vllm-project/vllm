@@ -82,6 +82,30 @@ except ImportError:
 
 
 _MAX_TERMINAL_TRANSFER_IDS = 4096
+# Bounds on WRITE heartbeats: ids per message (also what a producer sends at
+# most), and ids a consumer keeps between two steps.
+_MAX_HEARTBEAT_IDS_PER_MESSAGE = 1024
+_MAX_PENDING_HEARTBEATS = 65536
+
+
+def _heartbeat_offer(data: dict) -> tuple[int, float] | None:
+    """The decode's heartbeat port and lease from its allocation message.
+
+    Older decodes send neither and get no heartbeats: their notify listener
+    stops on a message type it does not know.
+    """
+    port = data.get("heartbeat_port")
+    lease = data.get("kv_lease_duration")
+    if (
+        not isinstance(port, int)
+        or not 0 < port < 65536
+        or not isinstance(lease, (int, float))
+        or not 0 < lease < float("inf")
+    ):
+        return None
+    return port, float(lease)
+
+
 _NATIVE_WAIT_SLICE_S = 0.01
 
 
@@ -1005,6 +1029,9 @@ class MoRIIOWrapper:
     # prefill_admission="after_decode_alloc": transfers the decode allocated or
     # released since the worker last reported them. None otherwise.
     new_allocated_transfer_ids: list[TransferId] | None = None
+    # WRITE producer, heartbeat sender only: (transfer, decode DP rank, offer)
+    # of the allocations received since it last looked. None otherwise.
+    new_heartbeat_offers: list[tuple[TransferId, int, tuple[int, float]]] | None = None
 
     def __init__(
         self,
@@ -1031,6 +1058,8 @@ class MoRIIOWrapper:
         self.done_remote_allocate_req_dict: dict[TransferId, RemoteAllocInfo] = {}
         self.done_write_cache_req_ids: list[str] = []
         self.failed_write_cache_req_ids: list[str] = []
+        # WRITE consumer: transfers a prefill renewed since the last step.
+        self.heartbeat_transfer_ids: set[TransferId] = set()
         # Writers that reported, per transfer whose writers are not all in, and
         # whether one of them failed.
         self._write_done_senders: dict[TransferId, tuple[set[Any], bool]] = {}
@@ -1367,6 +1396,8 @@ class MoRIIOWrapper:
             self._handle_write_failed_message(data)
         elif message_type == "release":
             self._handle_release_message(data)
+        elif message_type == "heartbeat":
+            self._handle_heartbeat_message(data)
         else:
             raise MoRIIOError(f"Unhandled structured message type: {message_type}")
 
@@ -1398,6 +1429,13 @@ class MoRIIOWrapper:
                 ),
                 decode_dp_rank=decode_dp_rank,
             )
+            # Kept apart from the allocation, which this rank drops on its own
+            # completion while other writers may still be writing.
+            offer = _heartbeat_offer(data)
+            if offer is not None and self.new_heartbeat_offers is not None:
+                self.new_heartbeat_offers.append(
+                    (transfer_id, int(decode_dp_rank), offer)
+                )
             if self.new_allocated_transfer_ids is not None:
                 self.new_allocated_transfer_ids.append(transfer_id)
 
@@ -1434,6 +1472,31 @@ class MoRIIOWrapper:
                 self.failed_write_cache_req_ids.append(transfer_id)
             else:
                 self.done_write_cache_req_ids.append(transfer_id)
+
+    def _handle_heartbeat_message(self, data: dict) -> None:
+        # Only a decode asks for heartbeats; drop malformed ones instead of
+        # killing the listener.
+        transfer_ids = data.get("transfer_ids")
+        if get_role() == ROLE.PRODUCER or not isinstance(transfer_ids, list):
+            return
+        with self.lock:
+            for transfer_id in transfer_ids[:_MAX_HEARTBEAT_IDS_PER_MESSAGE]:
+                if len(self.heartbeat_transfer_ids) >= _MAX_PENDING_HEARTBEATS:
+                    break
+                if isinstance(transfer_id, str):
+                    self.heartbeat_transfer_ids.add(transfer_id)
+
+    def pop_heartbeat_offers(self) -> list[tuple[TransferId, int, tuple[int, float]]]:
+        with self.lock:
+            offers = self.new_heartbeat_offers or []
+            self.new_heartbeat_offers = []
+        return offers
+
+    def pop_heartbeat_transfer_ids(self) -> set[TransferId]:
+        with self.lock:
+            renewed = self.heartbeat_transfer_ids
+            self.heartbeat_transfer_ids = set()
+        return renewed
 
     def _handle_release_message(self, data: dict):
         assert get_role() == ROLE.PRODUCER, (
