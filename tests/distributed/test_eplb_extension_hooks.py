@@ -257,9 +257,7 @@ def _make_model_state(cpu_group, mapping):
         logical_to_physical_map=logical,
         logical_replica_count=replicas,
         expert_load_pass=loads,
-        expert_load_pass_buffer=loads,
         expert_load_window=torch.zeros(4, 1, 4, dtype=torch.int64),
-        last_expert_load=torch.ones(1, 4, dtype=torch.int64),
         model_name="expert-test",
         model=model,
         expert_buffer=[torch.empty_like(model.weight)],
@@ -531,7 +529,7 @@ def test_shutdown_cancels_inflight_and_idle_rebalance(cpu_group, in_flight):
     worker.start()
     try:
         if in_flight:
-            state.rearrange(use_last_expert_load=True)
+            state.rearrange()
             deadline = time.monotonic() + 10
             while model.pending_result is None:
                 assert time.monotonic() < deadline
