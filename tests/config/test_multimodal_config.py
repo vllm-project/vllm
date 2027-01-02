@@ -9,11 +9,12 @@ import torch
 from transformers import PreTrainedConfig
 
 from tests.models.utils import build_model_context
+from vllm.config.cache import CacheConfig
 from vllm.config.ec_transfer import ECRole, ECTransferConfig
 from vllm.config.kv_transfer import KVTransferConfig
 from vllm.config.model import ModelConfig
 from vllm.config.multimodal import MultiModalConfig
-from vllm.config.utils import hash_config
+from vllm.config.utils import hash_config, replace
 from vllm.config.vllm import VllmConfig
 from vllm.transformers_utils.model_arch_config_convertor import (
     ModelArchConfigConvertorBase,
@@ -710,6 +711,21 @@ def test_consumer_resolves_mm_embedding_inputs(
 
     assert mm_config.allow_missing_mm_embeddings is expected
     assert mm_config.enable_mm_embeds is expected
+
+
+def test_kv_offloading_keeps_multimodal_support_stable():
+    """Rebuilding the config, as workers do, must not change the shared model config."""
+    model_config = ModelConfig(
+        "Qwen/Qwen2.5-VL-3B-Instruct", limit_mm_per_prompt={"image": 0, "video": 0}
+    )
+    vllm_config = VllmConfig(
+        model_config=model_config, cache_config=CacheConfig(kv_offloading_size=1)
+    )
+    supports_mm_inputs = model_config.supports_multimodal_inputs
+
+    replace(vllm_config)
+
+    assert model_config.supports_multimodal_inputs is supports_mm_inputs
 
 
 def test_mm_embeds_disabled_per_modality():
