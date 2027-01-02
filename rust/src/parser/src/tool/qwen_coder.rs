@@ -117,6 +117,7 @@ enum QwenCoderEvent {
         name: String,
         raw_params: Vec<(String, String)>,
     },
+    EmptyToolCall,
 }
 
 /// Tool parser for Qwen Coder XML-style tool calls.
@@ -212,6 +213,9 @@ impl Qwen3CoderToolParser {
                     arguments,
                 });
                 self.emitted_tool_count += 1;
+            }
+            QwenCoderEvent::EmptyToolCall => {
+                self.mode = QwenCoderMode::Text;
             }
         }
         Ok(())
@@ -387,7 +391,10 @@ fn parse_tool_call_body(body: &str, trim_parameter_newlines: bool) -> ModalResul
     let mut input = body;
     delimited(
         ws0,
-        |input: &mut &str| function_event(input, trim_parameter_newlines),
+        alt((
+            |input: &mut &str| function_event(input, trim_parameter_newlines),
+            eof.value(QwenCoderEvent::EmptyToolCall),
+        )),
         (ws0, eof),
     )
     .parse_next(&mut input)
@@ -1154,6 +1161,57 @@ mod tests {
             tokenizer(),
             "\n\n",
             "<tool_call>\n<function=get_weather>\n</function>\n</tool_call>",
+        );
+    }
+
+    #[test]
+    fn qwen_coder_ignores_empty_tool_call_block_after_valid_call() {
+        let call = build_tool_call("get_weather", &[("location", "SF")]);
+        let ids = [dedicated(&call), dedicated("\n<tool_call>\n</tool_call>")].concat();
+
+        let whole = collect_ids(&ids);
+        assert!(whole.normal_text().is_empty());
+        assert_eq!(whole.calls().len(), 1);
+        assert_eq!(whole.calls()[0].name.as_deref(), Some("get_weather"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&whole.calls()[0].arguments).unwrap(),
+            json!({ "location": "SF" })
+        );
+
+        let tok = tokenizer();
+        let mut p = parser();
+        let mut streamed = ToolParserOutput::default();
+        for &id in &ids {
+            p.parse_into(decode_ids(&tok, &[id]), &mut streamed).unwrap();
+        }
+        streamed.append(p.finish().unwrap());
+        assert!(streamed.normal_text().is_empty());
+        assert_eq!(streamed.calls().len(), 1);
+        assert_eq!(streamed.calls()[0].name.as_deref(), Some("get_weather"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&streamed.calls()[0].arguments).unwrap(),
+            json!({ "location": "SF" })
+        );
+    }
+
+    #[test]
+    fn qwen_coder_ignores_empty_tool_call_block_before_later_call_and_text() {
+        let call = build_tool_call("get_weather", &[("location", "NYC")]);
+        let ids = [
+            dedicated("<tool_call></tool_call>"),
+            dedicated("<tool_call>\n  \n</tool_call>"),
+            dedicated(&call),
+            dedicated(" done"),
+        ]
+        .concat();
+
+        let output = collect_ids(&ids);
+        assert_eq!(output.normal_text(), " done");
+        assert_eq!(output.calls().len(), 1);
+        assert_eq!(output.calls()[0].name.as_deref(), Some("get_weather"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&output.calls()[0].arguments).unwrap(),
+            json!({ "location": "NYC" })
         );
     }
 }
