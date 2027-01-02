@@ -758,13 +758,15 @@ def fused_moe_kernel(
                     a_scale_ptrs + offs_ks * stride_ask, mask=token_mask, other=0.0
                 )
                 b_scale = tl.load(b_scale_ptrs + offs_ks * stride_bsk)
+                # Scale by a_scale first with and without SWAP_AB: the order changes
+                # rounding, and batch-invariant configs switch BLOCK_SIZE_M with M.
                 if group_n >= BLOCK_SIZE_N and group_n % BLOCK_SIZE_N == 0:
                     if SWAP_AB:
-                        accumulator += tl.dot(b, a) * b_scale * a_scale[None, :]
+                        accumulator += tl.dot(b, a) * a_scale[None, :] * b_scale
                     else:
                         accumulator += tl.dot(a, b) * a_scale[:, None] * b_scale
                 elif SWAP_AB:
-                    accumulator += tl.dot(b, a) * b_scale[:, None] * a_scale[None, :]
+                    accumulator += tl.dot(b, a) * a_scale[None, :] * b_scale[:, None]
                 else:
                     accumulator += tl.dot(a, b) * a_scale[:, None] * b_scale[None, :]
             else:
@@ -1748,7 +1750,7 @@ def get_default_config(
     has_zp: bool = False,
 ) -> dict[str, int]:
     if envs.VLLM_BATCH_INVARIANT:
-        return get_batch_invariant_moe_config(E, N, K, dtype, block_shape)
+        return get_batch_invariant_moe_config(M, E, N, K, dtype, block_shape)
 
     # num_stages can cause triton.runtime.errors.OutOfResources on ROCm.
     num_stages_rocm = 2

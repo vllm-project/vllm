@@ -1481,11 +1481,14 @@ class _MoEConfig(NamedTuple):
     num_stages: int
 
 
-# One fused MoE config per expert shape, used for every M under
-# VLLM_BATCH_INVARIANT=1. Key: (arch family, dtype, block_shape, E, N, K) with
-# N and K as seen by the kernel (per-rank w2 shape[2] and w1 shape[2]).
+# Fused MoE configs under VLLM_BATCH_INVARIANT=1. Key: (arch family, dtype,
+# block_shape, E, N, K) with N and K as seen by the kernel (per-rank w2 shape[2]
+# and w1 shape[2]). A _MoEConfig is used for every M. A _MatmulShapeConfig picks
+# the tile by M with a fixed BLOCK_K (its split_k and m_split are not used here).
+# Validate that with the needle test on each arch: it failed on Blackwell (#63627).
 _BATCH_INVARIANT_MOE_CONFIGS: dict[
-    tuple[str, str | None, tuple[int, ...] | None, int, int, int], _MoEConfig
+    tuple[str, str | None, tuple[int, ...] | None, int, int, int],
+    _MoEConfig | _MatmulShapeConfig,
 ] = {
     # Qwen3-235B-A22B-FP8, TP=4
     ("blackwell", "fp8_w8a8", (128, 128), 128, 384, 4096): _MoEConfig(
@@ -1506,6 +1509,15 @@ _BATCH_INVARIANT_MOE_CONFIGS: dict[
         64, 128, 128, 4, 4
     ),
     ("hopper", "fp8_w8a8", (128, 128), 128, 768, 2048): _MoEConfig(64, 128, 128, 4, 3),
+    # Qwen3.6-35B-A3B-FP8, TP=1
+    ("hopper", "fp8_w8a8", (128, 128), 256, 512, 2048): _MatmulShapeConfig(
+        block_k=128,
+        m_buckets=(
+            (512, _MatmulMConfig(16, 128, 4, 3)),
+            (1024, _MatmulMConfig(32, 128, 4, 3)),
+            (8192, _MatmulMConfig(64, 128, 4, 3)),
+        ),
+    ),
 }
 
 # Shapes without a tuned entry keep this fixed config.
@@ -1555,6 +1567,23 @@ def resolve_tuned_matmul_configs() -> None:
     _TUNED_MATMUL_CONFIGS_RESOLVED = True
 
 
+def _select_m_config(shape_config: _MatmulShapeConfig, M: int) -> dict[str, int]:
+    # Values above the tuned range reuse the largest bucket.
+    m_config = shape_config.m_buckets[-1][1]
+    for max_m, bucket_config in shape_config.m_buckets:
+        if max_m >= M:
+            m_config = bucket_config
+            break
+    return {
+        "BLOCK_SIZE_M": m_config.block_m,
+        "BLOCK_SIZE_N": m_config.block_n,
+        "BLOCK_SIZE_K": shape_config.block_k,
+        "GROUP_SIZE_M": m_config.group_m,
+        "num_warps": m_config.num_warps,
+        "num_stages": m_config.num_stages,
+    }
+
+
 def _get_matmul_config(
     M: int,
     N: int,
@@ -1575,21 +1604,8 @@ def _get_matmul_config(
             shape_config = _HOPPER_GENERIC_MATMUL_CONFIG
         else:
             return default
-    # Values above the tuned range reuse the largest bucket;
-    # shape-wide BLOCK_K keeps this batch-invariant.
-    m_config = shape_config.m_buckets[-1][1]
-    for max_m, bucket_config in shape_config.m_buckets:
-        if max_m >= M:
-            m_config = bucket_config
-            break
-    return {
-        "BLOCK_SIZE_M": m_config.block_m,
-        "BLOCK_SIZE_N": m_config.block_n,
-        "BLOCK_SIZE_K": shape_config.block_k,
-        "GROUP_SIZE_M": m_config.group_m,
-        "num_warps": m_config.num_warps,
-        "num_stages": m_config.num_stages,
-    }
+    # Shape-wide BLOCK_K keeps this batch-invariant.
+    return _select_m_config(shape_config, M)
 
 
 def _get_matmul_split_k(M: int, N: int, K: int, dtype: torch.dtype) -> tuple[int, bool]:
@@ -1655,6 +1671,7 @@ def _get_descriptor_matmul_config(
 
 
 def get_batch_invariant_moe_config(
+    M: int,
     E: int,
     N: int,
     K: int,
@@ -1671,6 +1688,8 @@ def get_batch_invariant_moe_config(
         config = _BATCH_INVARIANT_MOE_CONFIGS.get(key)
         if config is not None:
             logger.info_once("Using tuned batch-invariant fused MoE config for %s", key)
+            if isinstance(config, _MatmulShapeConfig):
+                return {**_select_m_config(config, M), "SPLIT_K": 1}
             return {
                 "BLOCK_SIZE_M": config.block_m,
                 "BLOCK_SIZE_N": config.block_n,
