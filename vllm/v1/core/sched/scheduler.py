@@ -65,6 +65,7 @@ from vllm.v1.core.sched.request_queue import (
     SchedulingPolicy,
     create_request_queue,
 )
+from vllm.v1.core.sched.uniboost import GammaAdaController, uniboost_score
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.engine import (
@@ -459,6 +460,19 @@ class Scheduler(SchedulerInterface):
             if self.policy == SchedulingPolicy.FCFS
             and self.cache_config.enable_prefix_caching
             else 0
+        )
+        if (
+            self.scheduler_config.uniboost_gamma is not None
+            and self.cache_aware_window < 2
+        ):
+            raise ValueError(
+                "UniBoost requires FCFS, prefix caching and "
+                "cache_aware_admission_window >= 2."
+            )
+        self.uniboost_gamma_ada = (
+            GammaAdaController(self.scheduler_config.uniboost_gamma)
+            if self.scheduler_config.enable_uniboost_gamma_ada
+            else None
         )
         self.cache_aware_threshold = (
             self.scheduler_config.cache_aware_admission_threshold
@@ -3296,7 +3310,7 @@ class Scheduler(SchedulerInterface):
             self.waiting.add_request(request)
 
     def _reorder_waiting_by_cached_prefix(self) -> None:
-        """Move waiting requests with a cached prefix to the front of the window.
+        """Rank eligible requests within the cache-aware admission window.
 
         Reordering is confined to the slots held by plain waiting requests, so a
         request in a blocked status or one already partially computed keeps its
@@ -3319,10 +3333,21 @@ class Scheduler(SchedulerInterface):
         if len(slots) < 2:
             return
 
-        # Deepest cached prefix first, arrival order breaking ties.
-        get_num_cached = self.kv_cache_manager.get_num_cached_tokens
-        cached = {i: get_num_cached(head[i]) for i in slots}
-        order = sorted(slots, key=lambda i: (-cached[i], i))
+        gamma = self.scheduler_config.uniboost_gamma
+        if gamma is None:
+            get_num_cached = self.kv_cache_manager.get_num_cached_tokens
+            order = sorted(slots, key=lambda i: -get_num_cached(head[i]))
+        else:
+            if self.uniboost_gamma_ada is not None:
+                gamma = self.uniboost_gamma_ada.gamma
+            # Prefix hits can change while a request waits. Refresh on every pass.
+            get_work = self.prefill_estimator.num_prefill_tokens
+            order = sorted(
+                slots,
+                key=lambda i: uniboost_score(
+                    head[i].arrival_time, get_work(head[i]), gamma
+                ),
+            )
         if order == slots:
             return
 
@@ -3695,6 +3720,8 @@ class Scheduler(SchedulerInterface):
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         assert request.is_finished()
 
+        if self.uniboost_gamma_ada is not None:
+            self.uniboost_gamma_ada.record_finish(request)
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
         self._inflight_prefills.discard(request)

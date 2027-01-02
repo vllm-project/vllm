@@ -755,6 +755,8 @@ class EngineArgs:
     cache_aware_admission_threshold: float = (
         SchedulerConfig.cache_aware_admission_threshold
     )
+    uniboost_gamma: float | None = SchedulerConfig.uniboost_gamma
+    enable_uniboost_gamma_ada: bool = SchedulerConfig.enable_uniboost_gamma_ada
 
     watermark: float = SchedulerConfig.watermark
 
@@ -1958,6 +1960,13 @@ class EngineArgs:
             **scheduler_kwargs["cache_aware_admission_threshold"],
         )
         scheduler_group.add_argument(
+            "--uniboost-gamma", **scheduler_kwargs["uniboost_gamma"]
+        )
+        scheduler_group.add_argument(
+            "--enable-uniboost-gamma-ada",
+            **scheduler_kwargs["enable_uniboost_gamma_ada"],
+        )
+        scheduler_group.add_argument(
             "--disable-hybrid-kv-cache-manager",
             **scheduler_kwargs["disable_hybrid_kv_cache_manager"],
         )
@@ -2937,6 +2946,8 @@ class EngineArgs:
             prefill_hold_max_wait=self.prefill_hold_max_wait,
             cache_aware_admission_window=self.cache_aware_admission_window,
             cache_aware_admission_threshold=self.cache_aware_admission_threshold,
+            uniboost_gamma=self.uniboost_gamma,
+            enable_uniboost_gamma_ada=self.enable_uniboost_gamma_ada,
             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,
             async_scheduling=self.async_scheduling,
             async_scheduling_depth=self.async_scheduling_depth,

@@ -82,6 +82,12 @@ from vllm.v1.core.sched.diffusion_scheduler import (
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.sched.uniboost import (
+    GAMMA_ADA_MAX,
+    GAMMA_ADA_MIN,
+    GAMMA_ADA_REFIT_EVERY,
+    GammaAdaController,
+)
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     MambaManager,
@@ -1626,6 +1632,269 @@ def _setup_cache_aware(num_tokens: int = 48, **kwargs):
     assert scheduler.kv_cache_manager.get_num_cached_tokens(warm) > 0
     assert scheduler.kv_cache_manager.get_num_cached_tokens(cold) == 0
     return scheduler, warm, cold
+
+
+@pytest.mark.parametrize(
+    ("gamma", "gap", "expected"),
+    [(None, 0, "warm"), (10, 0, "short"), (10, 0.1, "warm"), (100, 0.01, "warm")],
+)
+def test_uniboost_trades_remaining_work_against_age(gamma, gap, expected):
+    """A cold 8-token prompt can beat a 48-token prompt with 32 cached tokens."""
+    scheduler, warm, _ = _setup_cache_aware(
+        cache_aware_admission_window=4, uniboost_gamma=gamma
+    )
+    short = create_requests(2, num_tokens=8, req_ids=["unused", "short"])[1]
+    short.arrival_time = warm.arrival_time + gap
+    scheduler.add_request(warm)
+    scheduler.add_request(short)
+    assert scheduler.schedule().scheduled_new_reqs[0].req_id == expected
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_uniboost_refreshes_waiting_work_after_prefix_fill(async_scheduling):
+    """A queued prompt becomes cheaper when the previous batch fills its prefix."""
+    scheduler = create_scheduler(
+        max_num_seqs=1,
+        enable_prefix_caching=True,
+        cache_aware_admission_window=3,
+        cache_aware_admission_threshold=0,
+        uniboost_gamma=10,
+        async_scheduling=async_scheduling,
+    )
+    seed, warm = create_requests(
+        2, num_tokens=48, same_prompt=True, req_ids=["seed", "warm"]
+    )
+    cold = create_requests(2, num_tokens=32, req_ids=["unused", "cold"])[1]
+    cold.arrival_time = warm.arrival_time = seed.arrival_time + 1
+    for req in (seed, warm, cold):
+        scheduler.add_request(req)
+    first = scheduler.schedule()
+    assert list(first.num_scheduled_tokens) == ["seed"]
+    assert [r.request_id for r in scheduler.waiting] == ["cold", "warm"]
+
+    _model_output(scheduler, first, [[0]])
+    scheduler.finish_requests("seed", RequestStatus.FINISHED_ABORTED)
+    assert scheduler.schedule().num_scheduled_tokens == {"warm": 16}
+
+
+def test_uniboost_recomputes_work_after_prefix_eviction():
+    """Evicting the counted prefix while a request waits must raise its work.
+
+    The estimator memoizes the cached prefix; it has to notice the counted
+    blocks being evicted, not just more blocks being cached. Otherwise W keeps
+    scoring as nearly free after other traffic takes its blocks.
+    """
+    scheduler, warm, _ = _setup_cache_aware(
+        num_tokens=48,
+        num_blocks=5,
+        block_size=16,
+        cache_aware_admission_window=4,
+        uniboost_gamma=10,
+    )
+    short = create_requests(2, num_tokens=32, req_ids=["unused", "short"])[1]
+    short.arrival_time = warm.arrival_time
+
+    # A pass while W's prefix is cached remembers the hit: 32 of 48 tokens
+    # cached, so 16 tokens of work.
+    assert scheduler.kv_cache_manager.get_num_cached_tokens(warm) == 32
+    assert scheduler.prefill_estimator.num_prefill_tokens(warm) == 16
+
+    # A 64-token cold prompt takes all four usable blocks and evicts W's.
+    evictor = create_requests(2, num_tokens=64, req_ids=["unused2", "evictor"])[1]
+    scheduler.add_request(evictor)
+    output = scheduler.schedule()
+    assert "evictor" in output.num_scheduled_tokens
+    assert scheduler.kv_cache_manager.get_num_cached_tokens(warm) == 0
+    scheduler.finish_requests("evictor", RequestStatus.FINISHED_LENGTH_CAPPED)
+
+    # The memoized hit is gone: W now has 48 tokens of work vs S's 32.
+    assert scheduler.prefill_estimator.num_prefill_tokens(warm) == 48
+
+    # So S is admitted first. With the stale hit W (16 < 32) would have won.
+    scheduler.add_request(warm)
+    scheduler.add_request(short)
+    assert scheduler.schedule().scheduled_new_reqs[0].req_id == "short"
+
+
+def test_uniboost_recomputes_work_after_hybrid_group_eviction():
+    """Hybrid models: evicting a non-full-attention group must refresh the hit.
+
+    The last-block probe only covers full-attention groups, so a hybrid model
+    whose sliding-window blocks are evicted while the full-attention blocks
+    stay cached would otherwise keep the memoized hit.
+    """
+    block_size = 16
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        block_size=block_size,
+        cache_aware_admission_window=4,
+        cache_aware_admission_threshold=0,
+        uniboost_gamma=10,
+        mamba_layer_config=SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=block_size,
+                num_kv_heads=1,
+                head_size=1,
+                dtype=torch.float32,
+            ),
+            sliding_window=2 * block_size,
+        ),
+    )
+    mgr = scheduler.kv_cache_manager
+    assert mgr.num_kv_cache_groups == 2
+    seed, warm = create_requests(
+        2,
+        num_tokens=48,
+        block_size=block_size,
+        same_prompt=True,
+        req_ids=["seed", "warm"],
+    )
+    scheduler.add_request(seed)
+    output = scheduler.schedule()
+    _model_output(scheduler, output, [[0]])
+    seed_blocks = mgr.get_block_ids("seed")
+    scheduler.finish_requests("seed", RequestStatus.FINISHED_ABORTED)
+
+    # Both groups hit: 32 of 48 tokens cached, 16 tokens of work.
+    assert mgr.get_num_cached_tokens(warm) == 32
+    assert scheduler.prefill_estimator.num_prefill_tokens(warm) == 16
+
+    # Evict only the sliding-window group's blocks; full attention stays cached.
+    swa_ids = {bid for bid in seed_blocks[1] if bid != 0}
+    assert swa_ids
+    mgr.block_pool.evict_blocks(swa_ids)
+    assert mgr.get_num_cached_tokens(warm) == 0
+    assert scheduler.prefill_estimator.num_prefill_tokens(warm) == 48
+
+    # The 32-token cold request now has less work than W and is admitted first.
+    short = create_requests(
+        2, num_tokens=32, block_size=block_size, req_ids=["unused", "short"]
+    )[1]
+    short.arrival_time = warm.arrival_time
+    scheduler.add_request(warm)
+    scheduler.add_request(short)
+    assert scheduler.schedule().scheduled_new_reqs[0].req_id == "short"
+
+
+@pytest.mark.parametrize("gamma", [0, -1, float("nan"), float("inf")])
+def test_uniboost_rejects_invalid_gamma(gamma):
+    with pytest.raises(ValueError, match="uniboost_gamma"):
+        SchedulerConfig(
+            max_model_len=128, is_encoder_decoder=False, uniboost_gamma=gamma
+        )
+
+
+def test_uniboost_gamma_ada_requires_gamma_and_fcfs():
+    with pytest.raises(ValueError, match="uniboost_gamma"):
+        SchedulerConfig(
+            max_model_len=128, is_encoder_decoder=False, enable_uniboost_gamma_ada=True
+        )
+    with pytest.raises(ValueError, match="fcfs"):
+        SchedulerConfig(
+            max_model_len=128,
+            is_encoder_decoder=False,
+            policy="priority",
+            uniboost_gamma=10,
+            enable_uniboost_gamma_ada=True,
+        )
+
+
+def test_uniboost_gamma_ada_moves_with_the_tail_within_bounds():
+    now = 1000.0
+    req = create_requests(num_requests=1)[0]
+    req.status = RequestStatus.FINISHED_STOPPED
+
+    def finish(controller, latencies):
+        for latency in latencies:
+            req.arrival_time = now - latency
+            controller.record_finish(req)
+
+    heavy = GammaAdaController(100.0, clock=lambda: now)
+    # 6 of 256 latencies (2%) sit between p95 and p99: a heavy tail pulls gamma down.
+    finish(heavy, [1.0] * 250 + [50.0] * 6)
+    assert heavy.refit_count == 1
+    assert GAMMA_ADA_MIN <= heavy.gamma < 100.0
+
+    flat = GammaAdaController(10.0, clock=lambda: now)
+    finish(flat, [1.0] * GAMMA_ADA_REFIT_EVERY)
+    assert flat.refit_count == 1
+    assert 10.0 < flat.gamma <= GAMMA_ADA_MAX
+
+    for _ in range(16):
+        finish(heavy, [1.0] * 250 + [1e6] * 6)
+        finish(flat, [1.0] * GAMMA_ADA_REFIT_EVERY)
+    for ctl in (heavy, flat) + tuple(
+        GammaAdaController(g, clock=lambda: now) for g in (1e-9, 1e9)
+    ):
+        assert GAMMA_ADA_MIN <= ctl.gamma <= GAMMA_ADA_MAX
+
+
+def test_uniboost_gamma_ada_ignores_aborted_finishes():
+    controller = GammaAdaController(10.0, clock=lambda: 2.0)
+    request = create_requests(num_requests=1)[0]
+    request.status = RequestStatus.FINISHED_ABORTED
+    request.arrival_time = 1.0
+    controller.record_finish(request)
+    assert controller.num_samples == 0
+
+
+def test_uniboost_gamma_ada_adapts_gamma_from_finished_requests():
+    """The adaptive controller feeds its current gamma into the prefill score."""
+    scheduler, warm, _ = _setup_cache_aware(
+        cache_aware_admission_window=4,
+        uniboost_gamma=10,
+        enable_uniboost_gamma_ada=True,
+    )
+    assert scheduler.uniboost_gamma_ada is not None
+    assert scheduler.uniboost_gamma_ada.gamma == 10.0
+
+    # Pretend refits moved gamma to a large value; the scheduler must use it.
+    scheduler.uniboost_gamma_ada.gamma = 100.0
+    short = create_requests(2, num_tokens=8, req_ids=["unused", "short"])[1]
+    short.arrival_time = warm.arrival_time + 0.01
+    scheduler.add_request(warm)
+    scheduler.add_request(short)
+    assert scheduler.schedule().scheduled_new_reqs[0].req_id == "warm"
+
+    # With a refit back down, the same pair favors the short prompt.
+    scheduler.uniboost_gamma_ada.gamma = 10.0
+    scheduler2, warm2, _ = _setup_cache_aware(
+        cache_aware_admission_window=4,
+        uniboost_gamma=10,
+        enable_uniboost_gamma_ada=True,
+    )
+    short2 = create_requests(2, num_tokens=8, req_ids=["unused", "short2"])[1]
+    short2.arrival_time = warm2.arrival_time
+    scheduler2.add_request(warm2)
+    scheduler2.add_request(short2)
+    assert scheduler2.schedule().scheduled_new_reqs[0].req_id == "short2"
+
+
+def test_uniboost_gamma_ada_records_finished_request_latency():
+    scheduler = create_scheduler(
+        max_num_seqs=1,
+        enable_prefix_caching=True,
+        cache_aware_admission_window=3,
+        cache_aware_admission_threshold=0,
+        uniboost_gamma=10,
+        enable_uniboost_gamma_ada=True,
+    )
+    request = create_requests(num_requests=1, num_tokens=8)[0]
+    request.arrival_time = 10.0
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    _model_output(scheduler, output, [[0]])
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    # Aborted finishes are not latency samples.
+    assert scheduler.uniboost_gamma_ada.num_samples == 0
+
+    request2 = create_requests(num_requests=1, num_tokens=8)[0]
+    request2.arrival_time = 10.0
+    scheduler.add_request(request2)
+    output = scheduler.schedule()
+    _model_output(scheduler, output, [[0]])
+    scheduler.finish_requests(request2.request_id, RequestStatus.FINISHED_LENGTH_CAPPED)
+    assert scheduler.uniboost_gamma_ada.num_samples == 1
 
 
 def test_cache_aware_admission_prefers_cached_prefix():

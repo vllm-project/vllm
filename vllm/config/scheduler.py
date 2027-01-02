@@ -303,6 +303,17 @@ class SchedulerConfig:
     no benefit. It also means the per-request cache probe is skipped entirely
     while the cache is roomy. Set to 0.0 to reorder on every step."""
 
+    uniboost_gamma: float | None = Field(default=None, ge=1e-6, allow_inf_nan=False)
+    """Optional UniBoost decay rate in inverse seconds. Within the cache-aware
+    admission window, give requests with less remaining prefill work a bounded
+    head start. Larger values approach arrival order. Omit to keep the default
+    deepest-prefix ranking. Requires FCFS, prefix caching and a window >= 2."""
+
+    enable_uniboost_gamma_ada: bool = False
+    """Adapt `uniboost_gamma` online to the observed latency tail (gamma-Ada):
+    a heavy tail lowers gamma, a flat tail raises it. Uses `uniboost_gamma` as
+    the starting value. Requires `uniboost_gamma` and the "fcfs" policy."""
+
     async_scheduling: bool | None = None
     """If set to False, disable async scheduling. Async scheduling helps to
     avoid gaps in GPU utilization, leading to better latency and throughput.
@@ -400,6 +411,8 @@ class SchedulerConfig:
             "enable_prefill_hold",
             "prefill_hold_ttft_weight",
             "prefill_hold_max_wait",
+            "uniboost_gamma",
+            "enable_uniboost_gamma_ada",
             "async_scheduling",
             "stream_interval",
         }
@@ -437,6 +450,16 @@ class SchedulerConfig:
                 "enable_prefill_hold cannot be combined with "
                 "prefill_schedule_interval > 1."
             )
+
+        if self.enable_uniboost_gamma_ada:
+            if self.uniboost_gamma is None:
+                raise ValueError(
+                    "enable_uniboost_gamma_ada requires uniboost_gamma to be set."
+                )
+            if self.policy != "fcfs":
+                raise ValueError(
+                    "enable_uniboost_gamma_ada requires the fcfs scheduling policy."
+                )
 
         self.verify_max_model_len(max_model_len)
 
