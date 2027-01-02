@@ -132,7 +132,7 @@ def test_checkpoint_rotation_is_checked_and_dropped():
 
     method.process_weights_after_loading(layer)
 
-    assert not hasattr(layer, "input_rotation")
+    assert getattr(layer.input_rotation, "retired", False)
     torch.testing.assert_close(method.apply(layer, x), x @ w.T, rtol=1e-4, atol=1e-4)
 
 
@@ -182,7 +182,10 @@ def test_layerwise_reload(rotate_weight: bool, default_vllm_config):
     finalize_layerwise_reload(model, default_vllm_config.model_config)
 
     assert layer.weight is weight
-    assert not hasattr(layer, "input_rotation")
+    if rotate_weight:
+        assert not hasattr(layer, "input_rotation")
+    else:
+        assert getattr(layer.input_rotation, "retired", False)
     torch.testing.assert_close(layer.weight, block_hadamard_rotate(w, h))
     torch.testing.assert_close(method.apply(layer, x), x @ w.T, rtol=1e-4, atol=1e-4)
 
