@@ -130,6 +130,8 @@ To be used with a particular `FusedMoEPrepareAndFinalizeModular` subclass, MoE k
     6. Only handled by or supported when used with modular kernels.
     7. Supported activations depend on the quantization format and FlashInfer version. NVFP4 supports `swiglustep`.
 
+CPU MoE grouped top-k and sigmoid routing accept empty token batches.
+
 ## Modular Kernel "families"
 
 The following table shows "families" of modular kernels that are intended to work together. There are some combinations which may work but have not yet been tested, e.g. flashinfer with other fp8 experts.
