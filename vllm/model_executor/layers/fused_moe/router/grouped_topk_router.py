@@ -126,7 +126,7 @@ def grouped_topk(
     if scoring_func == "softmax":
         scores = torch.softmax(gating_output, dim=-1)
     elif scoring_func == "sigmoid":
-        scores = gating_output.sigmoid()
+        scores = gating_output.float().sigmoid()
     else:
         raise ValueError(f"Unsupported scoring function: {scoring_func}")
 
@@ -168,7 +168,10 @@ def grouped_topk(
         )
 
     if renormalize:
-        topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
+        denom = topk_weights.sum(dim=-1, keepdim=True)
+        if scoring_func == "sigmoid":
+            denom = denom + 1e-20
+        topk_weights = topk_weights / denom
 
     if routed_scaling_factor != 1.0:
         topk_weights = topk_weights * routed_scaling_factor
