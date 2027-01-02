@@ -93,7 +93,7 @@ def test_dspark_parallel_config_preserves_eplb_for_dsv4_and_dsv41(
     assert draft_config.tensor_parallel_size == 4
     assert draft_config.enable_eplb
     assert draft_config.eplb_config.num_redundant_experts == 32
-    assert not draft_config.enable_elastic_ep
+    assert draft_config.enable_elastic_ep
     assert draft_config.eplb_config is target_config.eplb_config
 
 
