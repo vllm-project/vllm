@@ -25,9 +25,12 @@ def stable_topk_from_pingpong_candidates_cutedsl(
     use_pdl: bool,
     score_bits: int = 32,
     id_bits: int = 32,
+    kth_keys: torch.Tensor | None = None,
 ) -> None:
     """`score_bits`: high score-key bits that rank (16 for upcast BF16 scores).
-    `id_bits`: low bits that hold every token id."""
+    `id_bits`: low bits that hold every token id. When `kth_keys` ([max_rows, 2]
+    int32) is passed, exports each row's lower bound on its selected keys
+    (`(score key << 32) | token id key`, 0 when every candidate is selected)."""
     StableTopKFromPingPongCandidatesKernel.compile(
         topk,
         inboxes.shape[2],
@@ -35,7 +38,8 @@ def stable_topk_from_pingpong_candidates_cutedsl(
         use_pdl,
         score_bits,
         id_bits,
-    )(inboxes, write_seq, out)
+        kth_keys is not None,
+    )(inboxes, write_seq, out, kth_keys)
 
 
 @cute.jit
@@ -315,7 +319,8 @@ class StableTopKFromPingPongCandidatesKernel:
         tid: Int32,
         use_token_id_key: bool,
         score_threshold: Uint32,
-    ):
+    ) -> Uint32:
+        """Returns a lower bound on the keys selected by these passes."""
         step = Int32(0)
         finished = Int32(0)
         radix_passes, final_radix_bits = self.score_passes, self.score_final_bits
@@ -336,7 +341,11 @@ class StableTopKFromPingPongCandidatesKernel:
             )
             step += Int32(1)
 
+        last_shift = Int32(self.key_bits) - step * Int32(self.radix_bits)
         if finished == Int32(0):
+            last_shift = Int32(self.key_bits) - Int32(
+                self.radix_bits * (radix_passes - 1) + final_radix_bits
+            )
             self._radix_pass(
                 score_keys,
                 token_ids,
@@ -349,12 +358,19 @@ class StableTopKFromPingPongCandidatesKernel:
                 use_token_id_key,
                 score_threshold,
             )
+        # The prefix holds the bits resolved before the last pass (and its bin
+        # too after a tie break); the last pass selected its bins at or above
+        # `threshold_bin`.
+        return storage.prefix_s.data_ptr().load() | (
+            Uint32(storage.threshold_bin.data_ptr().load()) << Uint32(last_shift)
+        )
 
     @cute.jit
     def _select_row(
         self,
         input_row: cute.Tensor,
         output_row: cute.Tensor,
+        kth_row: cute.Tensor | None,
         tid: Int32,
     ):
         score_keys = cute.make_rmem_tensor((self.keys_per_thread,), Uint32)
@@ -397,6 +413,12 @@ class StableTopKFromPingPongCandidatesKernel:
         cute.arch.sync_threads()
 
         total_valid = running_count_smem.load()
+        # Every thread must read the total before thread 0 reuses the slot as
+        # the first radix pass's running count, else a lagging warp takes the
+        # copy branch and its keys miss the histogram.
+        cute.arch.sync_threads()
+        kth_hi = Uint32(0)
+        kth_lo = Uint32(0)
         if total_valid <= Int32(self.topk):
             if total_valid < Int32(self.topk):
                 for i in range(tid, self.topk, self.tb_size):
@@ -414,7 +436,7 @@ class StableTopKFromPingPongCandidatesKernel:
                 score = Float32(input_row[col, 0])
                 score_keys[key_idx] = self._score_key(score, token_ids[key_idx])
 
-            self._run_radix_passes(
+            kth_hi = self._run_radix_passes(
                 score_keys,
                 token_ids,
                 output_row,
@@ -433,7 +455,7 @@ class StableTopKFromPingPongCandidatesKernel:
                     prefix_smem.store(Uint32(0))
                 cute.arch.sync_threads()
 
-                self._run_radix_passes(
+                kth_lo = self._run_radix_passes(
                     score_keys,
                     token_ids,
                     output_row,
@@ -442,6 +464,10 @@ class StableTopKFromPingPongCandidatesKernel:
                     True,
                     score_threshold,
                 )
+        if cutlass.const_expr(kth_row is not None):  # noqa: SIM102
+            if tid == Int32(0):
+                kth_row[0] = recast_val(kth_lo, Int32)
+                kth_row[1] = recast_val(kth_hi, Int32)
 
     @cute.jit
     def __call__(
@@ -449,10 +475,11 @@ class StableTopKFromPingPongCandidatesKernel:
         inboxes: cute.Tensor,
         write_seq: cute.Tensor,
         out: cute.Tensor,
+        kth_keys: cute.Tensor | None,
         stream: CUstream,
     ):
         grid = (out.shape[0], 1, 1)
-        self.kernel(inboxes, write_seq, out).launch(
+        self.kernel(inboxes, write_seq, out, kth_keys).launch(
             grid=grid,
             block=(self.tb_size, 1, 1),
             stream=stream,
@@ -465,6 +492,7 @@ class StableTopKFromPingPongCandidatesKernel:
         inboxes: cute.Tensor,
         write_seq: cute.Tensor,
         out: cute.Tensor,
+        kth_keys: cute.Tensor | None,
     ):
         row, _, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
@@ -475,7 +503,10 @@ class StableTopKFromPingPongCandidatesKernel:
         slot = (epoch - Int32(1)) & Int32(1)
         input_row = inboxes[slot, row, None, None]
         output_row = out[row, None]
-        self._select_row(input_row, output_row, tid)
+        kth_row = None
+        if cutlass.const_expr(kth_keys is not None):
+            kth_row = kth_keys[row, None]
+        self._select_row(input_row, output_row, kth_row, tid)
 
     @cache
     @staticmethod
@@ -486,6 +517,7 @@ class StableTopKFromPingPongCandidatesKernel:
         use_pdl: bool,
         score_bits: int = 32,
         id_bits: int = 32,
+        export_kth: bool = False,
     ):
         num_rows = cute.sym_int()
         inboxes = cute.runtime.make_fake_tensor(
@@ -501,6 +533,11 @@ class StableTopKFromPingPongCandidatesKernel:
         )
         write_seq = make_fake_tensor(Int64, (1,), divisibility=1)
         out = make_fake_tensor(Int32, (num_rows, topk), divisibility=1)
+        kth_keys = (
+            make_fake_tensor(Int32, (max_rows, 2), divisibility=1)
+            if export_kth
+            else None
+        )
 
         kernel = StableTopKFromPingPongCandidatesKernel(
             topk, num_candidates, use_pdl, score_bits, id_bits
@@ -511,6 +548,7 @@ class StableTopKFromPingPongCandidatesKernel:
             inboxes,
             write_seq,
             out,
+            kth_keys,
             stream,
             options="--enable-tvm-ffi",
         )

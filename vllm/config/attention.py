@@ -164,6 +164,24 @@ class AttentionConfig:
     MQA-logits path (`indexer_sparse_logits`) emits BF16 on SM100 and FP32
     on SM90 and ROCm, independently of this setting."""
 
+    indexer_dcp_topk_candidates: int | None = Field(default=None, ge=0)
+    """Under DCP, candidates each rank sends in the symmetric-memory top-k
+    merge of the sparse-attention indexer (decode-sized batches). Below
+    `index_topk`, each rank sends only its best candidates, every row is
+    certified exact on device, and rows that fail the certificate re-merge
+    the full candidate lists. Must then be a power of two whose product with
+    the DCP size exceeds `index_topk`. 0 sends all `index_topk` candidates.
+    None (default) picks 512 at DCP 8 or more with
+    `cp_kv_cache_interleave_size` 1, and 0 otherwise."""
+
+    indexer_dcp_threshold_merge_min_rows: int | None = Field(default=None, ge=1)
+    """Under DCP on CUDA, merge sparse-attention indexer top-k batches of at
+    least this many rows by a distributed radix search for the global
+    threshold (all-reduces of score histograms) instead of an all-gather of
+    every rank's candidates. Each rank then keeps only the global top-k tokens
+    it owns. It pays off from about 3072 rows at DCP 8 and 4096 rows at DCP 4.
+    None (default) disables it."""
+
     sparse_mla_shard_q: bool | None = None
     """Deprecated. Use `-pcp.attention` instead. Removed in v0.38.0."""
     sparse_mla_shard_q_mode: Literal["default", "fuse_sp"] | None = None

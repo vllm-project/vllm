@@ -40,6 +40,7 @@ from vllm.v1.attention.ops.cp_common import (
     direct_cp_enabled,
     direct_cp_multicast_enabled,
 )
+from vllm.v1.attention.ops.dcp_empty_shard_mask import mask_dcp_empty_shards_triton_
 from vllm.v1.attention.ops.flashinfer_dcp import (
     FlashInferDCPWorkspace,
     get_flashinfer_dcp_workspace,
@@ -95,17 +96,7 @@ def mask_dcp_empty_shards_(
     if seq_lens.shape[0] == 0:
         lse.fill_(float("-inf"))
         return
-
-    row_indices = torch.arange(
-        lse.shape[0], device=lse.device, dtype=query_start_loc.dtype
-    )
-    sequence_indices = torch.searchsorted(
-        query_start_loc[1:], row_indices, right=True
-    ).clamp_max(seq_lens.shape[0] - 1)
-    empty_rows = (row_indices >= query_start_loc[-1]) | (
-        seq_lens[sequence_indices] == 0
-    )
-    lse.masked_fill_(empty_rows[:, None], float("-inf"))
+    mask_dcp_empty_shards_triton_(lse, seq_lens, query_start_loc)
 
 
 # AG + RS/AR implementation

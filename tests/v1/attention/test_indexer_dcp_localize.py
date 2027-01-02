@@ -1313,30 +1313,17 @@ def _merge_rocm_dcp_topk(
     return run()
 
 
-@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm indexer merge")
-@pytest.mark.parametrize("world", [2, 4])
-@pytest.mark.parametrize("interleave", [1, 16])
-@pytest.mark.parametrize("use_row_starts", [False, True])
-def test_rocm_dcp_topk_merge_matches_global_topk(
-    monkeypatch, world, interleave, use_row_starts
-):
-    """Every rank's merged top-k must be the global top-k, including ranks that
-    own none of a request's tokens."""
-    set_random_seed(0)
-    topk = 128
-    seq_lens = [3, 100, 3000]
+def _shard_dcp_topk_inputs(logits, seq_lens, world, interleave, topk, shift):
+    """Each rank's local logits, local top-k and row starts for `logits`.
+    Row `r` reads its local logits from column `r * shift`, like a prefill
+    chunk."""
     num_rows = len(seq_lens)
-    # Integer scores make ties common, so the tie rule is tested too.
-    logits = torch.randint(-20, 20, (num_rows, max(seq_lens)), device="cuda").float()
-    shift = 5 if use_row_starts else 0
-
     local_logits, local_topks, row_starts = [], [], []
     for rank in range(world):
         owned = [
             [t for t in range(n) if (t // interleave) % world == rank] for n in seq_lens
         ]
         width = max(len(o) for o in owned)
-        # Row `r` reads its logits from column `r * shift`, like a prefill chunk.
         rank_logits = torch.full(
             (num_rows, width + shift * num_rows), 99.0, device="cuda"
         )
@@ -1351,9 +1338,31 @@ def test_rocm_dcp_topk_merge_matches_global_topk(
         local_topks.append(rank_topk)
         row_starts.append(
             torch.arange(num_rows, dtype=torch.int32, device="cuda") * shift
-            if use_row_starts
+            if shift
             else None
         )
+    return local_logits, local_topks, row_starts
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm indexer merge")
+@pytest.mark.parametrize("world", [2, 4])
+@pytest.mark.parametrize("interleave", [1, 16])
+@pytest.mark.parametrize("use_row_starts", [False, True])
+def test_rocm_dcp_topk_merge_matches_global_topk(
+    monkeypatch, world, interleave, use_row_starts
+):
+    """Every rank's merged top-k must be the global top-k, including ranks that
+    own none of a request's tokens."""
+    set_random_seed(0)
+    topk = 128
+    seq_lens = [3, 100, 3000]
+    # Integer scores make ties common, so the tie rule is tested too.
+    logits = torch.randint(
+        -20, 20, (len(seq_lens), max(seq_lens)), device="cuda"
+    ).float()
+    local_logits, local_topks, row_starts = _shard_dcp_topk_inputs(
+        logits, seq_lens, world, interleave, topk, 5 if use_row_starts else 0
+    )
 
     merged = _merge_rocm_dcp_topk(
         monkeypatch, local_logits, local_topks, row_starts, world, interleave, topk
@@ -1364,6 +1373,64 @@ def test_rocm_dcp_topk_merge_matches_global_topk(
             got = rank_merged[row]
             assert set(got[got >= 0].tolist()) == expected
             assert int((got >= 0).sum()) == len(expected)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA indexer merge")
+@pytest.mark.parametrize("world", [2, 4])
+@pytest.mark.parametrize("interleave", [1, 16])
+@pytest.mark.parametrize("use_row_starts", [False, True])
+def test_dcp_topk_threshold_merge_selects_owned_global_topk(
+    world, interleave, use_row_starts
+):
+    """Ranks stepped in lockstep, with the histograms summed in place, each
+    keep exactly their own members of the stable global top-k."""
+    from vllm.model_executor.kernels.attention.dsa.dcp_topk_threshold import (
+        DCPTopKThresholdMerge,
+    )
+
+    set_random_seed(0)
+    topk = 128
+    seq_lens = [3, 100, 3000]
+    # Integer scores make ties common, so the tie rule is tested too.
+    logits = torch.randint(
+        -20, 20, (len(seq_lens), max(seq_lens)), device="cuda"
+    ).float()
+    local_logits, local_topks, row_starts = _shard_dcp_topk_inputs(
+        logits, seq_lens, world, interleave, topk, 5 if use_row_starts else 0
+    )
+
+    merges = [
+        DCPTopKThresholdMerge.create(
+            local_logits[rank],
+            local_topks[rank],
+            row_starts[rank],
+            rank,
+            world,
+            interleave,
+            max(seq_lens),
+        )
+        for rank in range(world)
+    ]
+    for merge in merges:
+        merge.build_keys()
+    for round_idx in range(merges[0].num_rounds):
+        hists = [merge.histogram(round_idx) for merge in merges]
+        total = torch.stack(hists).sum(dim=0)
+        for hist in hists:
+            hist.copy_(total)
+    for merge in merges:
+        merge.select()
+
+    for row, n in enumerate(seq_lens):
+        expected = set(_stable_topk_ids(logits[row, :n], topk).tolist())
+        union: set[int] = set()
+        for rank, merge in enumerate(merges):
+            got = merge.topk_indices[row]
+            ids = got[got >= 0].tolist()
+            assert len(set(ids)) == len(ids)
+            assert all((t // interleave) % world == rank for t in ids)
+            union.update(ids)
+        assert union == expected
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm sparse MLA")

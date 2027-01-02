@@ -1426,6 +1426,7 @@ def _distributed_direct_dcp_topk_worker(env: dict[str, str]) -> None:
     )
 
     update_environment_variables(env)
+    send_k = int(env["TEST_SEND_K"])
     local_rank = int(env["LOCAL_RANK"])
     device = torch.device(f"cuda:{local_rank}")
     torch.accelerator.set_device_index(local_rank)
@@ -1434,14 +1435,24 @@ def _distributed_direct_dcp_topk_worker(env: dict[str, str]) -> None:
         rank = dist.get_rank()
         world_size = dist.get_world_size()
         topk, max_rows, local_len = 2048, 64, 3000
-        workspace = DirectDCPTopKWorkspace(dist.group.WORLD, device, max_rows, topk)
+        workspace = DirectDCPTopKWorkspace(
+            dist.group.WORLD, device, max_rows, topk, send_k=send_k
+        )
 
-        def make_inputs(rows: int, seed: int, valid: int):
+        def make_inputs(rows: int, seed: int, valid: int, skew: bool = False):
             generator = torch.Generator(device=device)
             generator.manual_seed(seed * 101 + rank)
-            logits = torch.randn(
-                rows, local_len, device=device, generator=generator
-            ).round_(decimals=1)
+            # BF16-representable scores rank the same under every key layout.
+            logits = (
+                torch.randn(rows, local_len, device=device, generator=generator)
+                .round_(decimals=1)
+                .bfloat16()
+                .float()
+            )
+            if skew and rank == 0:
+                # Rank 0 holds the whole global top-k: its shrunk send fails
+                # the certificate and the rows take the exact fallback.
+                logits += 10
             local = logits.topk(topk, dim=1).indices.to(torch.int32)
             local[:, valid:] = -1
             return logits, local
@@ -1467,16 +1478,25 @@ def _distributed_direct_dcp_topk_worker(env: dict[str, str]) -> None:
             for peer in peers:
                 assert torch.equal(peer.sort(dim=1).values, actual.sort(dim=1).values)
 
-        # An odd number of exchanges covers both ping-pong inboxes; the
-        # rounded scores create top-k boundary ties; valid=200 fits in topk.
-        for it, (rows, valid) in enumerate(
-            ((1, topk), (64, topk), (17, topk), (3, 200), (64, 1000))
-        ):
-            logits, local = make_inputs(rows, it, valid)
-            expected = reference(logits, local)
-            actual = local.clone()
-            workspace.merge(logits, actual, 1, None)
-            check(actual, expected)
+        # An odd number of exchanges per key layout covers both ping-pong
+        # inboxes; the rounded scores create top-k boundary ties; valid=200
+        # fits in topk. (16, 20) leaves id bits past the folded ones.
+        cases = ((1, topk), (64, topk), (17, topk), (3, 200), (64, 1000))
+        for score_bits, id_bits in ((32, 32), (16, 14), (16, 20)):
+            for it, (rows, valid) in enumerate(cases):
+                logits, local = make_inputs(rows, it, valid)
+                expected = reference(logits, local)
+                actual = local.clone()
+                workspace.merge(logits, actual, 1, None, score_bits, id_bits)
+                check(actual, expected)
+
+        logits, local = make_inputs(17, 50, topk, skew=True)
+        expected = reference(logits, local)
+        actual = local.clone()
+        workspace.merge(logits, actual, 1, None)
+        check(actual, expected)
+        if send_k:
+            assert workspace.stats[1].item() > 0
 
         rows = 17
         static_logits, static_local = make_inputs(rows, 100, topk)
@@ -1500,8 +1520,13 @@ def _distributed_direct_dcp_topk_worker(env: dict[str, str]) -> None:
     torch.accelerator.device_count() < 4 or not torch.cuda.is_available(),
     reason="Need 4 GPUs.",
 )
-def test_distributed_direct_dcp_topk_matches_all_gather():
-    _distributed_run(_distributed_direct_dcp_topk_worker, world_size=4, extra_env={})
+@pytest.mark.parametrize("send_k", [0, 1024])
+def test_distributed_direct_dcp_topk_matches_all_gather(send_k: int):
+    _distributed_run(
+        _distributed_direct_dcp_topk_worker,
+        world_size=4,
+        extra_env={"TEST_SEND_K": str(send_k)},
+    )
 
 
 if __name__ == "__main__":
