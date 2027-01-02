@@ -17,7 +17,10 @@ import torch
 from PIL import Image
 
 from vllm.engine.protocol import EngineClient
-from vllm.entrypoints.openai.decisions.kanana_images import kanana_fit_image
+from vllm.entrypoints.openai.decisions.kanana_images import (
+    kanana_fit_image,
+    kanana_smart_resize,
+)
 from vllm.entrypoints.openai.decisions.question_types import (
     StructuredDecisionError,
     build_question,
@@ -383,6 +386,20 @@ def test_fit_image_follows_the_checkpoint():
         assert kanana_fit_image(Image.new("RGB", size)).size == fitted
     clear = kanana_fit_image(Image.new("RGBA", (300, 300), (0, 0, 0, 0)))
     assert clear.mode == "RGB" and clear.getpixel((0, 0)) == (255, 255, 255)
+
+
+def test_smart_resize_keeps_both_sides_at_least_factor():
+    # Scaling down a very wide image must not round its short side to zero,
+    # as the checkpoint's smart_resize does with max(factor, ...).
+    h, w = kanana_smart_resize(32, 100000, 4 * 32**2, 1638400)
+    assert h >= 32 and w >= 32
+    assert (h, w) == (32, 71552)
+
+
+def test_fit_image_resize_of_an_extreme_aspect_ratio_keeps_both_sides():
+    fitted = kanana_fit_image(Image.new("RGB", (100000, 32)))
+    assert fitted.mode == "RGB"
+    assert min(fitted.size) > 0
 
 
 def unit(*values: float) -> torch.Tensor:
