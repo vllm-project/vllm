@@ -146,71 +146,9 @@ def _libc_madvise() -> Callable[[int, int, int], int]:
     return madvise_fn
 
 
-def _layer_major_slabs_end(
-    start_offset: int,
-    num_chunks: int,
-    tensor_page_sizes: Sequence[int],
-    page_size: int = mmap.PAGESIZE,
-) -> int:
-    """Exclusive end byte offset for one worker's layer-major slabs with each
-    slab aligned to `gcd(page_size, tensor_page_size)` so interior page-aligned
-    cuts exist."""
-    offset = start_offset
-    for tensor_page_size in tensor_page_sizes:
-        if tensor_page_size > 0:
-            offset = (
-                round_up(offset, math.gcd(page_size, tensor_page_size))
-                + num_chunks * tensor_page_size
-            )
-    return offset
-
-
-def _layer_major_worker_area_end(
-    num_chunks: int,
-    row_stride: int,
-    cpu_page_size: int,
-    rank: int,
-    *,
-    private: bool,
-) -> int:
-    """Exclusive byte bound for `rank`'s slabs in a layer-major region."""
-    if private or (rank == 0 and row_stride < 2 * cpu_page_size):
-        return num_chunks * row_stride
-    return (rank + 1) * num_chunks * cpu_page_size
-
-
-def _layer_major_fits_region(
-    num_chunks: int,
-    row_stride: int,
-    cpu_page_size: int,
-    rank: int,
-    tensor_page_sizes: Sequence[int] | None,
-    page_size: int,
-    *,
-    private: bool,
-) -> bool:
-    """Return True if aligned layer-major slabs fit safely without cross-rank
-    layout divergence.
-
-    In a multi-slot shared region (`not private` with room for multiple ranks),
-    peers cannot verify one another's `tensor_page_sizes` locally (or whether a
-    peer passed them at all), so every rank falls back to chunk-major together.
-    """
-    if not (private or (rank == 0 and row_stride < 2 * cpu_page_size)):
-        return False
-    total_size = num_chunks * row_stride
-    worker_start = rank * num_chunks * cpu_page_size
-    worker_end = _layer_major_worker_area_end(
-        num_chunks, row_stride, cpu_page_size, rank, private=private
-    )
-    if worker_end > total_size:
-        return False
-    if tensor_page_sizes is None:
-        return True
-    return (
-        _layer_major_slabs_end(worker_start, num_chunks, tensor_page_sizes, page_size)
-        <= worker_end
-    )
+def _slab_start(offset: int, block_bytes: int, page_size: int) -> int:
+    # This alignment allows a block boundary to coincide with a host page.
+    return round_up(offset, math.gcd(page_size, block_bytes)) if block_bytes else offset
 
 
 def _find_layer_major_pin_cut(
@@ -349,48 +287,21 @@ class SharedOffloadRegion:
         self._views: list[torch.Tensor] = []
         self.is_pinned = False
         self.pinned_addresses: list[int] = []
+        self.layer_major = layer_major
         if rank is not None:
+            self._worker_offset = rank * cpu_page_size
+            self._worker_area_end = (rank + 1) * cpu_page_size
             if layer_major:
-                # Worker owns one contiguous slab holding all tensor slabs:
-                # [tensor0 (num_chunks * t0_size) | tensor1 (...) | ...]
-                worker_bytes = self.num_chunks * cpu_page_size
-                worker_start = rank * worker_bytes
-                worker_area_end = _layer_major_worker_area_end(
-                    self.num_chunks,
-                    self._row_stride,
-                    cpu_page_size,
-                    rank,
-                    private=private,
-                )
-                if not _layer_major_fits_region(
-                    self.num_chunks,
-                    self._row_stride,
-                    cpu_page_size,
-                    rank,
-                    tensor_page_sizes,
-                    self.page_size,
-                    private=private,
-                ):
+                start = self._worker_offset * num_chunks
+                if self._layer_major_fits(start, tensor_page_sizes, private=private):
+                    self._worker_offset = start
+                    self._worker_area_end = self.total_size_bytes
+                else:
+                    self.layer_major = False
                     logger.info(
                         "Falling back to chunk-major CPU offload layout: "
                         "layer-major slabs do not fit safely in this region"
                     )
-                    layer_major = False
-            self.layer_major = layer_major
-            if self.layer_major:
-                self._worker_offset = worker_start
-                self._worker_area_end = worker_area_end
-                assert self._worker_area_end <= self.total_size_bytes, (
-                    f"Layer-major worker area end {self._worker_area_end} "
-                    f"exceeds total region size {self.total_size_bytes}"
-                )
-            else:
-                # byte offset to this worker's first slot within each chunk row
-                self._worker_offset = rank * cpu_page_size
-                # exclusive upper bound for this worker's area within each row
-                self._worker_area_end = (rank + 1) * cpu_page_size
-        else:
-            self.layer_major = layer_major
         created_path = False
         barriers_remaining = 2 if populate_shard is not None else 1
         try:
@@ -533,6 +444,22 @@ class SharedOffloadRegion:
                 self._mmap_view = None
             self.abort_startup_cleanup()
             raise
+
+    def _layer_major_fits(
+        self, start: int, tensor_page_sizes: Sequence[int] | None, *, private: bool
+    ) -> bool:
+        # Multi-slot peers cannot verify each other's slab sizes. All ranks
+        # must agree to use chunk-major in that case.
+        if not private and (
+            self.rank != 0 or self._row_stride >= 2 * self.cpu_page_size
+        ):
+            return False
+        if tensor_page_sizes is None:
+            return True
+        end = start
+        for size in tensor_page_sizes:
+            end = _slab_start(end, size, self.page_size) + self.num_chunks * size
+        return end <= self.total_size_bytes
 
     def _initialize_buffer(self, rank: int | None, cpu_page_size: int) -> None:
         assert self.mmap_obj is not None
@@ -681,11 +608,7 @@ class SharedOffloadRegion:
                     yield pos, end - pos
                     break
                 target = pos + chunk_limit
-                cut = (
-                    _find_layer_major_pin_cut(pos, target, end, self.page_size, slabs)
-                    if slabs
-                    else target
-                )
+                cut = _find_layer_major_pin_cut(pos, target, end, self.page_size, slabs)
                 yield pos, cut - pos
                 pos = cut
 
@@ -738,12 +661,9 @@ class SharedOffloadRegion:
         assert self.rank is not None
         if self.layer_major:
             assert offset is None
-            align = (
-                math.gcd(self.page_size, tensor_page_size)
-                if tensor_page_size > 0
-                else 1
+            start_offset = _slab_start(
+                self._worker_offset, tensor_page_size, self.page_size
             )
-            start_offset = round_up(self._worker_offset, align)
             advance = self.num_chunks * tensor_page_size
         else:
             if offset is None:

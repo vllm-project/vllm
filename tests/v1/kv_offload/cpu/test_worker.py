@@ -15,6 +15,7 @@ import pytest
 import torch
 
 from tests.v1.kv_offload.conftest import make_offloading_config
+from tests.v1.kv_offload.cpu.helpers import PAGE_SIZE
 from vllm import _custom_ops as ops
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
@@ -46,7 +47,10 @@ from vllm.v1.kv_offload.cpu.platforms.base import RuntimeCapabilities
 from vllm.v1.kv_offload.cpu.platforms.cuda import CudaRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.platforms.rocm import RocmRuntime
-from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.cpu.shared_offload_region import (
+    HostRegistrar,
+    SharedOffloadRegion,
+)
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.cpu.worker import (
     CPUOffloadingWorker,
@@ -1448,10 +1452,12 @@ def test_device_fault_does_not_fail_the_next_kernel_launch(
 @pytest.mark.parametrize(
     ("tensor_page_sizes", "num_chunks", "max_chunk_bytes"),
     [
-        ((4096, 4096), 64, 32 * 4096),
-        ((3 * 4096, 3 * 4096), 32, 10 * 4096),
-        ((512, 512, 512, 512), 19, 4 * 4096),
-        ((300, 300), 40, 2 * 4096),
+        ((PAGE_SIZE, PAGE_SIZE), 64, 32 * PAGE_SIZE),
+        ((3 * PAGE_SIZE, 3 * PAGE_SIZE), 32, 10 * PAGE_SIZE),
+        ((512, 512, 512, 512), 19, 4 * PAGE_SIZE),
+        ((300, 300), 40, 2 * PAGE_SIZE),
+        # An odd half-page slab needs padding before the four-page blocks.
+        ((PAGE_SIZE // 2, 4 * PAGE_SIZE, PAGE_SIZE // 4), 65, 8 * PAGE_SIZE),
     ],
 )
 def test_layer_major_pin_mmap_region_never_splits_blocks(
@@ -1461,19 +1467,11 @@ def test_layer_major_pin_mmap_region_never_splits_blocks(
 ) -> None:
     """Multi-chunk pinning of a layer-major region must stay page-aligned and
     never cut across any individual tensor block."""
-    page = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    page = PAGE_SIZE
     cpu_page_size = sum(tensor_page_sizes)
     row_stride = round_up(cpu_page_size, page)
-    registered: list[tuple[int, int]] = []
-
-    class RecordingRegistrar:
-        def register_host(self, ptr: int, num_bytes: int) -> bool:
-            registered.append((ptr, num_bytes))
-            return True
-
-        def unregister_host(self, ptr: int) -> None:
-            pass
-
+    registrar = MagicMock(spec=HostRegistrar)
+    registrar.register_host.return_value = True
     region = SharedOffloadRegion(
         engine_id=f"test_lm_pin_{uuid.uuid4().hex[:8]}",
         num_chunks=num_chunks,
@@ -1482,14 +1480,15 @@ def test_layer_major_pin_mmap_region_never_splits_blocks(
         cpu_page_size=cpu_page_size,
         private=True,
         unlink_owner=True,
-        registrar=RecordingRegistrar(),
+        registrar=registrar,
         layer_major=True,
     )
     try:
         views = [region.create_next_worker_view(sz) for sz in tensor_page_sizes]
         pin_mmap_region(region, worker_slot_only=True, max_chunk_bytes=max_chunk_bytes)
         assert region.is_pinned
-        base = region._base.data_ptr()
+        registered = [call.args for call in registrar.register_host.call_args_list]
+        base = region.base_tensor.data_ptr()
         # Every registration must be page-aligned and cover [0, total_size).
         cursor = base
         boundaries: list[int] = []
@@ -1502,67 +1501,17 @@ def test_layer_major_pin_mmap_region_never_splits_blocks(
             cursor += length
         assert cursor == base + region.total_size_bytes
 
+        if all(page % sz == 0 or sz % page == 0 for sz in tensor_page_sizes):
+            assert all(length <= max_chunk_bytes for _, length in registered)
+
         # No single tensor block may straddle any interior registration cut.
         for view in views:
             v_start = view.storage_offset()
             block_bytes = view.shape[1]
             v_end = v_start + view.shape[0] * block_bytes
-            for cut in boundaries:
-                if v_start < cut < v_end:
-                    assert (cut - v_start) % block_bytes == 0
-    finally:
-        region.cleanup()
-
-
-def test_layer_major_aligns_slab_starts_for_bounded_pin_chunks() -> None:
-    """Aligning each slab start to gcd(page_size, tensor_page_size) keeps a
-    page-multiple slab (e.g. 16 KiB after an odd number of 2 KiB blocks)
-    splittable within max_chunk_bytes instead of registering the whole slab."""
-    page = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
-    tensor_page_sizes = (page // 2, 4 * page, page // 4)
-    num_chunks = 65
-    max_chunk_bytes = 8 * page
-    cpu_page_size = sum(tensor_page_sizes)
-    row_stride = round_up(cpu_page_size, page)
-    registered: list[tuple[int, int]] = []
-
-    class RecordingRegistrar:
-        def register_host(self, ptr: int, num_bytes: int) -> bool:
-            registered.append((ptr, num_bytes))
-            return True
-
-        def unregister_host(self, ptr: int) -> None:
-            pass
-
-    region = SharedOffloadRegion(
-        engine_id=f"test_lm_align_{uuid.uuid4().hex[:8]}",
-        num_chunks=num_chunks,
-        rank=0,
-        kv_bytes_per_chunk=row_stride,
-        cpu_page_size=cpu_page_size,
-        private=True,
-        unlink_owner=True,
-        registrar=RecordingRegistrar(),
-        layer_major=True,
-    )
-    try:
-        views = [region.create_next_worker_view(sz) for sz in tensor_page_sizes]
-        # Slab 0 ends halfway into a page; slab 1 (4 * page) must be page-aligned.
-        assert (num_chunks * tensor_page_sizes[0]) % page != 0
-        assert views[1].storage_offset() % page == 0
-
-        pin_mmap_region(region, worker_slot_only=True, max_chunk_bytes=max_chunk_bytes)
-        assert region.is_pinned
-        assert all(length <= max_chunk_bytes for _, length in registered)
-
-        base = region._base.data_ptr()
-        pinned_end = registered[-1][0] + registered[-1][1] - base
-        boundaries = [ptr - base for ptr, _ in registered[1:]]
-        for view in views:
-            v_start = view.storage_offset()
-            block_bytes = view.shape[1]
-            v_end = v_start + view.shape[0] * block_bytes
-            assert v_end <= pinned_end
+            assert v_end <= cursor - base
+            if block_bytes % page == 0:
+                assert v_start % page == 0
             for cut in boundaries:
                 if v_start < cut < v_end:
                     assert (cut - v_start) % block_bytes == 0
