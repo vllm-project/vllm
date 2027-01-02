@@ -717,43 +717,47 @@ class BenchmarkWorker:
             # Ray restricts each worker to one GPU; use local index 0
             torch.accelerator.device_index(0) if need_device_guard else nullcontext()
         ):
-            for idx, config in enumerate(tqdm(search_space)):
-                try:
-                    kernel_time = benchmark_config(
-                        config,
-                        num_tokens,
-                        num_experts,
-                        shard_intermediate_size,
-                        hidden_size,
-                        topk,
-                        dtype,
-                        use_fp8_w8a8,
-                        use_int8_w8a16,
-                        use_int4_w4a16,
-                        num_iters=20,
-                        block_quant_shape=block_quant_shape,
-                        use_deep_gemm=use_deep_gemm,
-                        per_act_token_quant=per_act_token_quant,
-                    )
-                except triton.runtime.autotuner.OutOfResources:
-                    # Some configurations may be invalid and fail to compile.
-                    continue
-                except RuntimeError as e:
-                    logger.warning("Skipping config %s: %s", config, e)
-                    continue
+            pbar = tqdm(search_space)
+            try:
+                for idx, config in enumerate(pbar):
+                    try:
+                        kernel_time = benchmark_config(
+                            config,
+                            num_tokens,
+                            num_experts,
+                            shard_intermediate_size,
+                            hidden_size,
+                            topk,
+                            dtype,
+                            use_fp8_w8a8,
+                            use_int8_w8a16,
+                            use_int4_w4a16,
+                            num_iters=20,
+                            block_quant_shape=block_quant_shape,
+                            use_deep_gemm=use_deep_gemm,
+                            per_act_token_quant=per_act_token_quant,
+                        )
+                    except triton.runtime.autotuner.OutOfResources:
+                        # Some configurations may be invalid and fail to compile.
+                        continue
+                    except RuntimeError as e:
+                        logger.warning("Skipping config %s: %s", config, e)
+                        continue
 
-                if kernel_time < best_time:
-                    best_time = kernel_time
-                    best_config = config
+                    if kernel_time < best_time:
+                        best_time = kernel_time
+                        best_config = config
 
-                # Periodically clear Triton JIT cache to prevent OOM
-                # This is especially important for large models with many experts
-                if (
-                    TRITON_CACHE_CLEAR_INTERVAL > 0
-                    and idx > 0
-                    and idx % TRITON_CACHE_CLEAR_INTERVAL == 0
-                ):
-                    clear_triton_cache()
+                    # Periodically clear Triton JIT cache to prevent OOM
+                    # This is especially important for large models with many experts
+                    if (
+                        TRITON_CACHE_CLEAR_INTERVAL > 0
+                        and idx > 0
+                        and idx % TRITON_CACHE_CLEAR_INTERVAL == 0
+                    ):
+                        clear_triton_cache()
+            finally:
+                pbar.close()
 
         # Final cleanup after tuning completes
         clear_triton_cache()
