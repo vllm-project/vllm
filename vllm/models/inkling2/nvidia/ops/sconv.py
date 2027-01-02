@@ -301,7 +301,8 @@ def _conv(
     return (acc + cur.to(tl.float32)) * scale
 
 
-@triton.jit
+# `T` (the batch's tokens) only bounds the rows.
+@triton.jit(do_not_specialize=["T"])
 def _sconv_kernel(
     x_ptr,
     cache_ptr,

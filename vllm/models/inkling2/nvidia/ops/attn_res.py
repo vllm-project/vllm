@@ -55,7 +55,8 @@ def _mix(
     return acc
 
 
-@triton.jit
+# `T` (the batch's tokens) only offsets each query's output rows.
+@triton.jit(do_not_specialize=["T"])
 def _attn_res_kernel(
     Stack,
     Last,

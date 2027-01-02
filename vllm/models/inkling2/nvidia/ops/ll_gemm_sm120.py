@@ -18,7 +18,7 @@ _MP = 16
 _MAX_TILES = 4096
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M"])
 def _ll_gemm_kernel(
     X,
     W,

@@ -16,7 +16,8 @@ from vllm.triton_utils import tl, tldevice, triton
 from .norm import rsqrt
 
 
-@triton.jit
+# `T` (the batch's tokens) only locates rows.
+@triton.jit(do_not_specialize=["T"])
 def _pair_rms_norm_kernel(
     Dest,
     Message,
@@ -72,7 +73,7 @@ def _blend(Dest, Message, GainForget, cols, D: tl.constexpr):
     return (1.0 - forget) * dest + gain * tl.load(Message + cols, mask, other=0)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T"])
 def _blend_rms_norm_kernel(
     Dest,
     Message,
