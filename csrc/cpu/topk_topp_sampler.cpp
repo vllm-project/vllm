@@ -4,6 +4,8 @@
 #include "cpu_types.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -20,7 +22,6 @@ constexpr float kBoundaryTol = 1e-5f;       // tie tolerance for top-p cut
 constexpr int kMeanStdSampleN = 8192;       // mean/std sample cap
 constexpr int kBsearchMaxIters = 32;        // binary-search iteration cap
 constexpr int kTernarySearchMaxIters = 18;  // matches Triton
-constexpr float kKDuplicateTol = 1e-9f;     // tie tolerance for top-k (Triton)
 #if defined(__powerpc__) || defined(__s390x__)
 constexpr bool kTrimIdleWork = true;  // skip the team and unused dup counts
 #else
@@ -90,8 +91,16 @@ namespace {
 // FP32 accumulation over 128K elements loses ~3 ULP; FP64 avoids this.
 #if defined(CPU_CAPABILITY_SVE128) || defined(CPU_CAPABILITY_SVE256)
 using ExpAccumulator = topk_topp_sve::ExpAccumulator;
+static inline vec_op::FP32Vec16 zero_pad_lanes(const vec_op::FP32Vec16& v,
+                                               const vec_op::FP32Vec16& e) {
+  return topk_topp_sve::zero_pad_lanes(v, e, kPadSentinel);
+}
 #elif defined(__aarch64__)
 using ExpAccumulator = topk_topp_neon::ExpAccumulator;
+static inline vec_op::FP32Vec16 zero_pad_lanes(const vec_op::FP32Vec16& v,
+                                               const vec_op::FP32Vec16& e) {
+  return topk_topp_neon::zero_pad_lanes(v, e, kPadSentinel);
+}
 #elif defined(__powerpc__) || defined(__s390x__)
 using vf32 = __vector float;
 using vi32 = __vector signed int;
@@ -202,37 +211,42 @@ FORCE_INLINE static void mask_write_below(float* row, int V, float threshold,
     if (!(row[i] > threshold)) row[i] = fill;
 }
 
-// Vectorised max/min/finite-count over row[0..V). PAD lanes (<= pad_sentinel)
-// are blended to +inf so they don't corrupt reduce_min. Returns SIMD tail
-// start in *tail_i_out; caller handles remaining elements and clamps min<=max.
+// Vectorised max/min/finite-count over row[0..V). Non-finite/PAD lanes
+// (<= pad_sentinel or NaN) are blended to -inf/+inf so they don't corrupt
+// reduce_max or reduce_min. Returns SIMD tail start in *tail_i_out; caller
+// handles remaining elements and clamps min<=max.
 FORCE_INLINE static void vec_max_min_with_pad_blend(
     const float* row, int V, float pad_sentinel, float* max_out, float* min_out,
     int* n_finite_out, int* tail_i_out) {
   int i = 0;
-  float max_l = -1e38f, min_l = 1e38f;
+  float max_l = -std::numeric_limits<float>::infinity();
+  float min_l = std::numeric_limits<float>::infinity();
   int n_finite = 0;
 #if defined(__aarch64__)
   topk_topp_neon::vec_max_min_with_pad_blend(row, V, pad_sentinel, max_l, min_l,
                                              n_finite, i);
 #elif defined(__powerpc__) || defined(__s390x__)
   {
+    const float neg_inf_val = -std::numeric_limits<float>::infinity();
     const float pos_inf_val = std::numeric_limits<float>::infinity();
     const vf32 pad = vec_splats(pad_sentinel);
+    const vf32 neg_inf = vec_splats(neg_inf_val);
     const vf32 pos_inf = vec_splats(pos_inf_val);
-    vec_op::FP32Vec16 maxv(row[0]);
+    vec_op::FP32Vec16 maxv(neg_inf_val);
     vec_op::FP32Vec16 minv(pos_inf_val);
     vi32 cnt = vec_splats(0);
     for (; i + 16 <= V; i += 16) {
       vec_op::FP32Vec16 v16(row + i);
-      maxv = maxv.max(v16);
-      vec_op::f32x4x4_t safe_raw;
+      vec_op::f32x4x4_t safe_max_raw, safe_min_raw;
       for (int r = 0; r < 4; ++r) {
         const vf32 x = v16.reg.val[r];
         const auto fin = vec_cmpgt(x, pad);
         cnt -= (vi32)fin;
-        safe_raw.val[r] = vec_sel(pos_inf, x, fin);
+        safe_max_raw.val[r] = vec_sel(neg_inf, x, fin);
+        safe_min_raw.val[r] = vec_sel(pos_inf, x, fin);
       }
-      minv = minv.min(vec_op::FP32Vec16(safe_raw));
+      maxv = maxv.max(vec_op::FP32Vec16(safe_max_raw));
+      minv = minv.min(vec_op::FP32Vec16(safe_min_raw));
     }
     n_finite = hsum_i32(cnt);
     max_l = maxv.reduce_max();
@@ -293,13 +307,33 @@ static inline void apply_boundary_tie_loop(float* row, int V, float pivot,
   for (int i = 0; i < V; ++i) {
     float v = row[i];
     bool keep = v > pivot;
-    if (!keep && fabsf(v - dup_value) < tol &&
+    if (!keep &&
+        (v == dup_value || (tol > 0.0f && fabsf(v - dup_value) < tol)) &&
         kept_boundary < n_keep_at_boundary) {
       keep = true;
       ++kept_boundary;
     }
     if (!keep) row[i] = neg_inf;
   }
+}
+
+// Order-preserving bijection from IEEE-754 float (with -0.0f normalized to
+// +0.0f) to contiguous uint32_t in [0x00800000, 0xFF800000].
+static inline uint32_t float_to_ordered_u32(float f) {
+  if (f == 0.0f) f = 0.0f;
+  uint32_t bits;
+  std::memcpy(&bits, &f, sizeof(bits));
+  if (bits & 0x80000000u) {
+    return ~bits + 1u;
+  }
+  return bits ^ 0x80000000u;
+}
+
+static inline float ordered_u32_to_float(uint32_t o) {
+  uint32_t bits = (o & 0x80000000u) ? (o ^ 0x80000000u) : ~(o - 1u);
+  float f;
+  std::memcpy(&f, &bits, sizeof(f));
+  return f;
 }
 
 }  // namespace
@@ -319,9 +353,9 @@ static inline void compute_row_stats(const float* row, int V, RowStats* st) {
                              &st->n_finite, &tail_i);
   for (int i = tail_i; i < V; ++i) {
     float v = row[i];
-    if (v > st->max_l) st->max_l = v;
     if (v > kPadSentinel) {
       ++st->n_finite;
+      if (v > st->max_l) st->max_l = v;
       if (v < st->min_l) st->min_l = v;
     }
   }
@@ -370,7 +404,15 @@ static float binary_search_buffer(const float* buf, int n, float p_val,
   return hi;
 }
 
-static void scan_pivot_stats(const float* buf, int n, float pivot, float tol,
+FORCE_INLINE static int count_eq(const float* buf, int n, float value) {
+  int cnt = 0;
+  for (int i = 0; i < n; ++i) {
+    if (buf[i] == value) ++cnt;
+  }
+  return cnt;
+}
+
+static void scan_pivot_stats(const float* buf, int n, float pivot,
                              int min_above_for_dups, int* num_above,
                              float* min_above, int* num_at_min) {
   float ma = std::numeric_limits<float>::infinity();
@@ -404,35 +446,66 @@ static void scan_pivot_stats(const float* buf, int n, float pivot, float tol,
   }
   *num_above = na;
   *min_above = ma;
-  // count_within_tol runs over the full buf; elements below pivot are all
-  // < min_above, so only ULP-equal values fall within kKDuplicateTol and
-  // are legitimately counted as boundary duplicates.
-  *num_at_min = (kTrimIdleWork && na < min_above_for_dups)
-                    ? 0
-                    : count_within_tol(buf, n, ma, tol);
+  // Every element > pivot is >= ma, so count_eq(buf, n, ma) equals the exact
+  // boundary tie count with zero false matches from elements <= pivot or
+  // distinct neighbors within an epsilon tolerance.
+  *num_at_min =
+      (kTrimIdleWork && na < min_above_for_dups) ? 0 : count_eq(buf, n, ma);
+}
+
+static int count_gt(const float* buf, int n, float pivot) {
+  int na = 0;
+  for (int i = 0; i < n; ++i) {
+    if (buf[i] > pivot) ++na;
+  }
+  return na;
 }
 
 static float ternary_search_topk(const float* buf, int n, int k, float lo,
                                  float hi, float* dup_value_out,
                                  int* num_dup_out, int* num_above_out) {
-  float final_pivot = (lo + hi) * 0.5f;
+  float final_pivot = lo;
   float dup_value = std::numeric_limits<float>::infinity();
   int num_dup = 0, num_above = 0;
+  bool converged = false;
+
   for (int iter = 0; iter < kTernarySearchMaxIters; ++iter) {
-    float p0 = lo + (hi - lo) * (1.0f / 3.0f);
-    float p1 = lo + (hi - lo) * (2.0f / 3.0f);
+    double dlo = static_cast<double>(lo);
+    double dhi = static_cast<double>(hi);
+    float p0 = static_cast<float>(dlo + (dhi - dlo) * (1.0 / 3.0));
+    float p1 = static_cast<float>(dlo + (dhi - dlo) * (2.0 / 3.0));
+    if (!(p0 > lo && p1 < hi && p0 < p1)) break;
+
     int na0, na1, nd0, nd1;
     float mn0, mn1;
-    scan_pivot_stats(buf, n, p0, kKDuplicateTol, k, &na0, &mn0, &nd0);
-    scan_pivot_stats(buf, n, p1, kKDuplicateTol, k, &na1, &mn1, &nd1);
+    scan_pivot_stats(buf, n, p0, k, &na0, &mn0, &nd0);
+    scan_pivot_stats(buf, n, p1, k, &na1, &mn1, &nd1);
 
-    bool found0 = (na0 >= k) && (na0 - nd0 < k);
-    bool found1 = (na1 >= k) && (na1 - nd1 < k);
+    if (na1 == k) {
+      final_pivot = p1;
+      dup_value = mn1;
+      num_dup = 0;
+      num_above = na1;
+      converged = true;
+      break;
+    }
+    if (na0 == k) {
+      final_pivot = p0;
+      dup_value = mn0;
+      num_dup = 0;
+      num_above = na0;
+      converged = true;
+      break;
+    }
+
+    bool found1 = (na1 > k) && (na1 - nd1 < k);
+    bool found0 = (na0 > k) && (na0 - nd0 < k);
     if (found1) {
       final_pivot = p1;
       dup_value = mn1;
       num_dup = nd1;
       num_above = na1;
+      converged = true;
       break;
     }
     if (found0) {
@@ -440,6 +513,7 @@ static float ternary_search_topk(const float* buf, int n, int k, float lo,
       dup_value = mn0;
       num_dup = nd0;
       num_above = na0;
+      converged = true;
       break;
     }
     if (na1 > k)
@@ -450,14 +524,30 @@ static float ternary_search_topk(const float* buf, int n, int k, float lo,
       hi = p0;
     else if (na1 < k)
       hi = p1;
-
-    if (hi - lo < kKDuplicateTol) {
-      final_pivot = (lo + hi) * 0.5f;
-      scan_pivot_stats(buf, n, final_pivot, kKDuplicateTol, 0, &num_above,
-                       &dup_value, &num_dup);
-      break;
-    }
   }
+
+  // Exact IEEE-754 ordered-uint32 fallback guarantees convergence to adjacent
+  // ULPs in <= 32 iterations for arbitrary FP32 dynamic ranges and gaps.
+  if (!converged) {
+    uint32_t ulo = float_to_ordered_u32(lo);
+    uint32_t uhi = float_to_ordered_u32(hi);
+    while (uhi - ulo > 1u) {
+      uint32_t umid = ulo + ((uhi - ulo) >> 1);
+      float mid = ordered_u32_to_float(umid);
+      if (count_gt(buf, n, mid) >= k) {
+        ulo = umid;
+      } else {
+        uhi = umid;
+      }
+    }
+    final_pivot = ordered_u32_to_float(ulo);
+    dup_value = ordered_u32_to_float(uhi);
+    int na_lo = count_gt(buf, n, final_pivot);
+    int na_hi = count_gt(buf, n, dup_value);
+    num_above = na_lo;
+    num_dup = (na_lo == k) ? 0 : (na_lo - na_hi);
+  }
+
   *dup_value_out = dup_value;
   *num_dup_out = num_dup;
   *num_above_out = num_above;
@@ -469,6 +559,53 @@ static float ternary_search_topk(const float* buf, int n, int k, float lo,
 static void _top_k_row_core(float* __restrict__ row, int V, int k_val,
                             const RowStats& st,
                             float* __restrict__ outlier_buf) {
+  if (st.n_finite <= k_val) return;
+
+  const float neg_inf = -std::numeric_limits<float>::infinity();
+
+  float search_hi = st.max_l;
+  int n_posinf = 0;
+  if (std::isinf(st.max_l) && st.max_l > 0.0f) {
+    float max_finite = neg_inf;
+    for (int i = 0; i < V; ++i) {
+      float v = row[i];
+      if (std::isinf(v) && v > 0.0f) {
+        ++n_posinf;
+      } else if (v > kPadSentinel && v > max_finite) {
+        max_finite = v;
+      }
+    }
+    if (n_posinf >= k_val) {
+      int kept = 0;
+      for (int i = 0; i < V; ++i) {
+        if (std::isinf(row[i]) && row[i] > 0.0f && kept < k_val) {
+          ++kept;
+        } else {
+          row[i] = neg_inf;
+        }
+      }
+      return;
+    }
+    search_hi = max_finite;
+  }
+
+  // Degenerate-flat: all non-+inf finite values are equal.
+  if (search_hi <= st.min_l) {
+    int kept_finite = 0;
+    const int finite_budget = k_val - n_posinf;
+    for (int i = 0; i < V; ++i) {
+      float v = row[i];
+      if (std::isinf(v) && v > 0.0f) {
+        continue;
+      } else if (v > kPadSentinel && kept_finite < finite_budget) {
+        ++kept_finite;
+      } else {
+        row[i] = neg_inf;
+      }
+    }
+    return;
+  }
+
   int tidx = (int)((double)k_val / V * 200);
   if (tidx < 0) tidx = 0;
   if (tidx > 199) tidx = 199;
@@ -476,24 +613,9 @@ static void _top_k_row_core(float* __restrict__ row, int V, int k_val,
   sigma = sigma + fabsf(sigma) * -0.15f;
   float outlier_logit = st.avg + st.std_v * sigma;
 
-  int n_outliers = gather_outliers(row, V, outlier_logit, outlier_buf, nullptr);
-
-  if (st.n_finite <= k_val) return;
-
-  const float neg_inf = -std::numeric_limits<float>::infinity();
-
-  // Degenerate-flat: ternary search is unstable when all values are equal.
-  if (st.max_l - st.min_l < kKDuplicateTol) {
-    int kept = 0;
-    for (int i = 0; i < V; ++i) {
-      if (row[i] > kPadSentinel) {
-        if (kept < k_val)
-          ++kept;
-        else
-          row[i] = neg_inf;
-      }
-    }
-    return;
+  int n_outliers = 0;
+  if (std::isfinite(outlier_logit) && outlier_logit < search_hi) {
+    n_outliers = gather_outliers(row, V, outlier_logit, outlier_buf, nullptr);
   }
 
   float final_pivot, dup_value;
@@ -501,9 +623,10 @@ static void _top_k_row_core(float* __restrict__ row, int V, int k_val,
   if (n_outliers > k_val) {
     final_pivot =
         ternary_search_topk(outlier_buf, n_outliers, k_val, outlier_logit,
-                            st.max_l, &dup_value, &n_dup, &n_above);
+                            search_hi, &dup_value, &n_dup, &n_above);
   } else {
-    final_pivot = ternary_search_topk(row, V, k_val, st.min_l, st.max_l,
+    float search_lo = std::nextafter(st.min_l, neg_inf);
+    final_pivot = ternary_search_topk(row, V, k_val, search_lo, search_hi,
                                       &dup_value, &n_dup, &n_above);
   }
 
@@ -514,7 +637,7 @@ static void _top_k_row_core(float* __restrict__ row, int V, int k_val,
   if (n_keep_at_boundary == 0) {
     mask_write_below(row, V, final_pivot, neg_inf);
   } else {
-    apply_boundary_tie_loop(row, V, dup_value, dup_value, kKDuplicateTol,
+    apply_boundary_tie_loop(row, V, dup_value, dup_value, 0.0f,
                             n_keep_at_boundary);
   }
 }
@@ -523,9 +646,32 @@ static void _top_k_row_core(float* __restrict__ row, int V, int k_val,
 static void _top_p_row_core(float* __restrict__ row, int V, float p_val,
                             const RowStats& st, float* __restrict__ scratch,
                             float* __restrict__ outlier_buf) {
-  if (p_val >= 1.0f) return;
+  if (p_val >= 1.0f || st.n_finite == 0) return;
 
   const float neg_inf = -std::numeric_limits<float>::infinity();
+  if (std::isinf(st.max_l) && st.max_l > 0.0f) {
+    int n_posinf = 0;
+    for (int i = 0; i < V; ++i) {
+      if (std::isinf(row[i]) && row[i] > 0.0f) ++n_posinf;
+    }
+    int keep = n_posinf;
+    if (p_val > 0.0f) {
+      double needed = ceil((double)p_val * n_posinf);
+      keep = needed >= (double)n_posinf ? n_posinf
+             : needed > 1.0             ? (int)needed
+                                        : 1;
+    }
+    int kept = 0;
+    for (int i = 0; i < V; ++i) {
+      if (std::isinf(row[i]) && row[i] > 0.0f && kept < keep) {
+        ++kept;
+      } else {
+        row[i] = neg_inf;
+      }
+    }
+    return;
+  }
+
   if (p_val <= 0.0f) {
     mask_write_below(row, V, st.max_l - kBoundaryTol, neg_inf);
     return;
@@ -549,15 +695,14 @@ static void _top_p_row_core(float* __restrict__ row, int V, float p_val,
     ExpAccumulator acc;
     for (; i + 16 <= V; i += 16) {
       vec_op::FP32Vec16 v16(row + i);
-      vec_op::FP32Vec16 e16 = fast_exp(v16 - base16);
-  #if defined(__powerpc__) || defined(__s390x__)
-      e16 = zero_pad_lanes(v16, e16);
-  #endif
+      vec_op::FP32Vec16 e16 = zero_pad_lanes(v16, fast_exp(v16 - base16));
       acc.add(e16);
     }
     sum_exp_d += acc.reduce();
 #endif
-    for (; i < V; ++i) sum_exp_d += (double)expf(row[i] - st.max_l);
+    for (; i < V; ++i) {
+      if (row[i] > kPadSentinel) sum_exp_d += (double)expf(row[i] - st.max_l);
+    }
   }
   float sum_exp = (float)sum_exp_d;
 
@@ -573,14 +718,15 @@ static void _top_p_row_core(float* __restrict__ row, int V, float p_val,
     vec_op::FP32Vec16 isum16(inv_sum);
     for (; i + 16 <= V; i += 16) {
       vec_op::FP32Vec16 v16(row + i);
-      vec_op::FP32Vec16 p16 = fast_exp(v16 - base16) * isum16;
-  #if defined(__powerpc__) || defined(__s390x__)
-      p16 = zero_pad_lanes(v16, p16);
-  #endif
+      vec_op::FP32Vec16 p16 =
+          zero_pad_lanes(v16, fast_exp(v16 - base16) * isum16);
       p16.save(scratch + i);
     }
 #endif
-    for (; i < V; ++i) scratch[i] = expf(row[i] - st.max_l) * inv_sum;
+    for (; i < V; ++i) {
+      scratch[i] =
+          row[i] > kPadSentinel ? expf(row[i] - st.max_l) * inv_sum : 0.0f;
+    }
   }
   int n_out =
       gather_outliers(scratch, V, outlier_prob, outlier_buf, &sum_out_d);

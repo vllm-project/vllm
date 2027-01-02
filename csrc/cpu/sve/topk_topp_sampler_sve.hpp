@@ -37,5 +37,20 @@ struct ExpAccumulator {
   }
 };
 
+inline vec_op::FP32Vec16 zero_pad_lanes(const vec_op::FP32Vec16& v,
+                                        const vec_op::FP32Vec16& e,
+                                        float pad_sentinel) {
+  const svbool_t pg = svptrue_b32();
+  const svfloat32_t zero = svdup_n_f32(0.0f);
+  vec_op::FP32Vec16 out(vec_op::uninit);
+  for (int i = 0; i < vec_op::FP32Vec16::VEC_REG_NUM; ++i) {
+    const auto xv = static_cast<svfloat32_t>(v.reg.val[i]);
+    const auto xe = static_cast<svfloat32_t>(e.reg.val[i]);
+    const svbool_t keep = svcmpgt_n_f32(pg, xv, pad_sentinel);
+    out.reg.val[i] = vec_op::FP32Vec16::VectorizedT(svsel_f32(keep, xe, zero));
+  }
+  return out;
+}
+
 }  // namespace
 }  // namespace topk_topp_sve
