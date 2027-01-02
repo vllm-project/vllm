@@ -119,6 +119,12 @@ def find_last_user_index(messages: list[dict[str, Any]]) -> int:
     return last_user_index
 
 
+def render_transition(opens_thinking: bool) -> str:
+    return "<｜Assistant｜>" + (
+        thinking_start_token if opens_thinking else thinking_end_token
+    )
+
+
 def render_message(
     index: int,
     messages: list[dict[str, Any]],
@@ -127,7 +133,8 @@ def render_message(
     last_assistant_idx: int | None = None,
     add_generation_prompt: bool = True,
     continue_final_message: bool = False,
-) -> str:
+) -> tuple[str, str]:
+    """Render one message and the transition to the turn that follows it."""
     if not (0 <= index < len(messages)):
         raise ValueError(
             f"Index {index} out of range for messages list of length {len(messages)}"
@@ -140,6 +147,7 @@ def render_message(
     )
 
     prompt = ""
+    transition = ""
     msg = messages[index]
 
     role = msg.get("role")
@@ -181,21 +189,15 @@ def render_message(
 
         prompt += user_msg_template.format(content=content_developer)
         if add_generation_prompt:
-            prompt += "<｜Assistant｜>"
-            if index == last_user_idx and thinking_mode == "thinking":
-                prompt += thinking_start_token
-            else:
-                prompt += thinking_end_token
+            opens_thinking = index == last_user_idx and thinking_mode == "thinking"
+            transition = render_transition(opens_thinking)
 
     elif role == "user":
         prompt += user_msg_template.format(content=content)
 
         if add_generation_prompt:
-            prompt += "<｜Assistant｜>"
-            if index == last_user_idx and thinking_mode == "thinking":
-                prompt += thinking_start_token
-            else:
-                prompt += thinking_end_token
+            opens_thinking = index == last_user_idx and thinking_mode == "thinking"
+            transition = render_transition(opens_thinking)
 
     elif role == "tool":
         if last_assistant_idx is not None:
@@ -229,9 +231,9 @@ def render_message(
             prompt += "\n</function_results>"
 
             if index >= last_user_idx and thinking_mode == "thinking":
-                prompt += "\n\n" + thinking_start_token
+                transition = "\n\n" + thinking_start_token
             else:
-                prompt += "\n\n" + thinking_end_token
+                transition = "\n\n" + thinking_end_token
 
     elif role == "assistant":
         prev_assistant_idx = index
@@ -281,17 +283,17 @@ def render_message(
                 content=summary_content,
                 tool_calls=tool_calls_content,
             )
-        if add_generation_prompt and index == len(messages) - 1:
-            prompt += "<｜Assistant｜>"
-            prompt += (
-                thinking_start_token
-                if thinking_mode == "thinking"
-                else thinking_end_token
-            )
     else:
         raise ValueError(f"Invalid role: {role}")
 
-    return prompt
+    if (
+        role in ("system", "assistant")
+        and add_generation_prompt
+        and index == len(messages) - 1
+    ):
+        transition = render_transition(thinking_mode == "thinking")
+
+    return prompt, transition
 
 
 def drop_thinking_messages(
@@ -340,23 +342,36 @@ def encode_messages(
 
     last_user_idx = find_last_user_index(full_messages)
 
+    last_turn_idx = max(
+        (i for i, msg in enumerate(full_messages) if msg.get("role") != "system"),
+        default=-1,
+    )
     last_assistant_idx: int | None = None
+    transition = ""
     for idx in range(len(messages)):
         message_idx = idx + len(context)
-        if full_messages[message_idx].get("role") == "assistant":
+        role = full_messages[message_idx].get("role")
+        if role == "assistant":
             last_assistant_idx = message_idx
-        prompt += render_message(
+        message_prompt, message_transition = render_message(
             message_idx,
             full_messages,
             thinking_mode=thinking_mode,
             last_user_idx=last_user_idx,
             last_assistant_idx=last_assistant_idx,
             add_generation_prompt=(
-                message_idx + 1 < len(full_messages) or add_generation_prompt
+                message_idx < last_turn_idx or add_generation_prompt
             ),
             continue_final_message=(
                 continue_final_message and message_idx + 1 == len(full_messages)
             ),
         )
+        # A system turn stays on the input side of the pending transition.
+        if role == "system":
+            prompt += message_prompt
+            transition = transition or message_transition
+        else:
+            prompt += transition + message_prompt
+            transition = message_transition
 
-    return prompt
+    return prompt + transition
