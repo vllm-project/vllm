@@ -8,6 +8,7 @@ from transformers import PreTrainedTokenizerBase
 
 from vllm.entrypoints.generate.base.protocol import DeltaMessage
 from vllm.reasoning.basic_parsers import BaseThinkingReasoningParser
+from vllm.v1.token_buffer import rfind_tokens
 
 if TYPE_CHECKING:
     from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
@@ -49,6 +50,17 @@ class Ernie45ReasoningParser(BaseThinkingReasoningParser):
         self.newline_token_id = self.vocab.get(self.newline_token)
 
         self.parser_token_ids = [self.end_token_id, self.response_end_token_id]
+        self.reasoning_boundary_ids = (
+            self.start_token_id,
+            self.end_token_id,
+            self.vocab.get("<|im_start|>"),
+            self.vocab.get("<|im_end|>"),
+        )
+
+    def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
+        # ERNIE can start a new assistant turn without an explicit <think>.
+        index = rfind_tokens(input_ids, self.reasoning_boundary_ids)
+        return index >= 0 and input_ids[index] == self.end_token_id
 
     def extract_reasoning_streaming(
         self,
