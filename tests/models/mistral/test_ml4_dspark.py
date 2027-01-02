@@ -12,13 +12,20 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from compressed_tensors.quantization import QuantizationArgs
 from torch import nn
+from transformers import PreTrainedConfig
 
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+    CompressedTensorsConfig,
+)
 from vllm.platforms import current_platform
+from vllm.transformers_utils.configs.mistral import get_mistral_large_4_dspark_config
 
 if current_platform.is_rocm():
     from vllm.models.mistral.mistral_large4.amd.dspark import (
         MistralLarge4DSparkModel,
+        _map_draft_quant_config,
         _to_draft_weight_name,
         draft_attention_windows,
     )
@@ -26,6 +33,7 @@ if current_platform.is_rocm():
 else:
     from vllm.models.mistral.mistral_large4.nvidia.dspark import (
         MistralLarge4DSparkModel,
+        _map_draft_quant_config,
         _to_draft_weight_name,
         draft_attention_windows,
     )
@@ -74,6 +82,159 @@ else:
 )
 def test_checkpoint_weight_mapping(checkpoint_name: str, runtime_name: str):
     assert _to_draft_weight_name(checkpoint_name) == runtime_name
+
+
+def _compressed_tensors(groups: dict[str, list[str]], ignore=()) -> dict:
+    """A compressed-tensors config; group `fp8` is FP8 block, `fp4` MXFP4."""
+    bits = {"fp8": (8, "float-quantized"), "fp4": (4, "mxfp4-pack-quantized")}
+    return {
+        "quant_method": "compressed-tensors",
+        "format": "mixed-precision",
+        "config_groups": {
+            group: {
+                "targets": targets,
+                "format": bits[group][1],
+                "weights": {
+                    "num_bits": bits[group][0],
+                    "type": "float",
+                    "strategy": "block" if group == "fp8" else "group",
+                    "block_structure": [128, 128] if group == "fp8" else None,
+                    "group_size": None if group == "fp8" else 32,
+                    "symmetric": True,
+                    "dynamic": False,
+                },
+            }
+            for group, targets in groups.items()
+        },
+        "ignore": list(ignore),
+        "kv_cache_scheme": None,
+    }
+
+
+# The draft-related part of RedHatAI/Mistral-Large-4-1T-A52B-MXFP4xFP8: targets
+# in runtime module names, `ignore` in Mistral checkpoint names.
+_REDHAT_TARGETS = {
+    "fp8": [
+        r"re:model\.layers\.\d+\.self_attn\.q_proj$",
+        r"re:model\.layers\.\d+\.self_attn\.o_proj$",
+        r"re:model\.joint_proj$",
+        r"re:model\.target_projection$",
+    ],
+    "fp4": [
+        r"re:model\.layers\.\d+\.mlp\.gate_up_proj$",
+        r"re:model\.layers\.\d+\.mlp\.down_proj$",
+    ],
+}
+_REDHAT_IGNORE = [
+    "tok_embeddings",
+    "output",
+    r"re:.*\.gate$",
+    r"re:.*\.wkv_b$",
+    r"re:.*\.wkv_a_with_mqa$",
+    r"re:mtp_dspark\.autoregressive_head\.(embedding|output)$",
+]
+
+
+@pytest.mark.parametrize(
+    ("quantization", "kept"),
+    [
+        ({"quant_method": "fp8", "weight_block_size": [128, 128]}, False),
+        ({"quant_method": "modelopt", "quant_algo": "FP8"}, False),
+        (_compressed_tensors(_REDHAT_TARGETS, _REDHAT_IGNORE), True),
+        (_compressed_tensors({"fp8": [r"re:mtp_dspark\..*\.attention\.wq$"]}), True),
+        # llm-compressor defaults: class-name targets also match a BF16 draft.
+        (_compressed_tensors({"fp8": ["Linear"]}, ["lm_head"]), False),
+    ],
+)
+def test_draft_quantization_config(quantization: dict, kept: bool):
+    target = PreTrainedConfig(
+        hidden_size=64,
+        vocab_size=128,
+        quantization_config=quantization,
+        mtp_config={
+            "n_layers": 1,
+            "depth": 3,
+            "target_activation_layers": "0,1",
+            "dspark": {"markov_rank": 16},
+        },
+    )
+    draft = get_mistral_large_4_dspark_config(target)
+    assert draft.quantization_config == (quantization if kept else None)
+    assert draft.quantization_config is not target.quantization_config
+
+
+def _draft_weight_bits(quantization: dict) -> dict[str, int | None]:
+    """Weight bits per draft linear module of a 3-layer draft after 4 target
+    layers, or None for an unquantized module."""
+    config = CompressedTensorsConfig.from_config(quantization)
+    _map_draft_quant_config(config, "model", start_layer_id=4, n_layers=3)
+    modules = [
+        "model.joint_proj",
+        "model.target_projection",
+        "model.markov_head.markov_w2",
+    ]
+    for i in range(4, 7):
+        modules += [
+            f"model.layers.{i}.self_attn.{proj}"
+            for proj in ("q_proj", "kv_a_proj_with_mqa", "kv_b_proj", "o_proj")
+        ]
+        modules += [
+            f"model.layers.{i}.mlp.{proj}" for proj in ("gate_up_proj", "down_proj")
+        ]
+    bits: dict[str, int | None] = dict.fromkeys(modules)
+    for module in modules:
+        if scheme := config.get_scheme_dict(nn.Module(), module):
+            assert isinstance(weights := scheme["weights"], QuantizationArgs)
+            bits[module] = weights.num_bits
+    return bits
+
+
+def test_draft_quantization_redhat_layout():
+    bits = _draft_weight_bits(_compressed_tensors(_REDHAT_TARGETS, _REDHAT_IGNORE))
+    fp8 = [m for m, b in bits.items() if b == 8]
+    fp4 = [m for m, b in bits.items() if b == 4]
+    assert len(fp8) == 8
+    assert {"model.joint_proj", "model.target_projection"} <= set(fp8)
+    assert len(fp4) == 6 and all(".mlp." in m for m in fp4)
+    assert sorted(m for m, b in bits.items() if b is None) == sorted(
+        [
+            "model.markov_head.markov_w2",
+            *(f"model.layers.{i}.self_attn.kv_a_proj_with_mqa" for i in range(4, 7)),
+            *(f"model.layers.{i}.self_attn.kv_b_proj" for i in range(4, 7)),
+        ]
+    )
+
+
+def test_draft_quantization_checkpoint_names():
+    """Entries in Mistral checkpoint names reach the draft modules; entries for
+    target layer `i` do not reach draft layer `i`."""
+    bits = _draft_weight_bits(
+        _compressed_tensors(
+            {
+                "fp8": [
+                    r"re:mtp_dspark\.backbone\.layers\.\d+\.attention\.wo$",
+                    "mtp_dspark.autoregressive_head.joint_proj",
+                ],
+                "fp4": [
+                    r"re:mtp_dspark\.backbone\.layers\.\d+\.feed_forward\.w1$",
+                    r"re:mtp_dspark\.backbone\.layers\.\d+\.feed_forward\.w2$",
+                    r"re:mtp_dspark\.backbone\.layers\.\d+\.feed_forward\.w3$",
+                ],
+            },
+            ignore=[
+                r"re:mtp_dspark\.backbone\.layers\.0\.attention\.wo$",
+                r"re:model\.layers\.0\..*",
+            ],
+        )
+    )
+    assert bits["model.joint_proj"] == 8
+    assert bits["model.layers.4.self_attn.o_proj"] is None
+    assert bits["model.layers.5.self_attn.o_proj"] == 8
+    assert bits["model.layers.6.self_attn.o_proj"] == 8
+    for i in range(4, 7):
+        assert bits[f"model.layers.{i}.mlp.gate_up_proj"] == 4
+        assert bits[f"model.layers.{i}.mlp.down_proj"] == 4
+        assert bits[f"model.layers.{i}.self_attn.q_proj"] is None
 
 
 def _trainer_rnn_logits(
