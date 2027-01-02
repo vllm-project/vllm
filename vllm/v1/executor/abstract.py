@@ -404,8 +404,16 @@ class Executor(ABC):
         )
         return all(worker_support)
 
+    def _ensure_weights_awake(self, operation: str) -> None:
+        if "weights" in self.sleeping_tags:
+            raise RuntimeError(
+                f"Cannot {operation} while model weights are asleep. "
+                "Call wake_up() (or wake_up(tags=['weights'])) first."
+            )
+
     def add_lora(self, lora_request: LoRARequest) -> bool:
         assert lora_request.lora_int_id > 0, "lora_id must be greater than 0."
+        self._ensure_weights_awake("load LoRA adapter")
         return all(self.collective_rpc("add_lora", args=(lora_request,)))
 
     def remove_lora(self, lora_id: int) -> bool:
@@ -414,6 +422,7 @@ class Executor(ABC):
 
     def pin_lora(self, lora_id: int) -> bool:
         assert lora_id > 0, "lora_id must be greater than 0."
+        self._ensure_weights_awake("pin LoRA adapter")
         return all(self.collective_rpc("pin_lora", args=(lora_id,)))
 
     def list_loras(self) -> set[int]:
