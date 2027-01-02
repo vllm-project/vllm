@@ -338,6 +338,7 @@ class OnlineRenderer:
         request: ChatCompletionRequest,
         *,
         skip_mm_cache: bool = False,
+        mm_metadata_only: bool = False,
         tok_params: TokenizeParams | None = None,
     ) -> tuple[list[ConversationMessage], list[EngineInput]] | ErrorResponse:
         """Core preprocessing logic for chat requests (no model/engine check).
@@ -409,6 +410,7 @@ class OnlineRenderer:
                 request.messages,
                 tool_dicts=tool_dicts,
                 skip_mm_cache=skip_mm_cache,
+                mm_metadata_only=mm_metadata_only,
                 tok_params=tok_params,
             )
         else:
@@ -435,6 +437,7 @@ class OnlineRenderer:
         previous_response_outputs: list[ResponseOutputItem] | None = None,
         tool_server: "ToolServer | None" = None,
         skip_mm_cache: bool = False,
+        mm_metadata_only: bool = False,
     ) -> ResponsesRenderResult | ErrorResponse:
         """Render a Responses request using only explicitly supplied history."""
         template_error = self.validate_chat_template(
@@ -481,7 +484,11 @@ class OnlineRenderer:
             ),
         )
         _, engine_inputs = await self._preprocess_chat(
-            request, messages, chat_params, skip_mm_cache=skip_mm_cache
+            request,
+            messages,
+            chat_params,
+            skip_mm_cache=skip_mm_cache,
+            mm_metadata_only=mm_metadata_only,
         )
         return self._responses_render_result(messages, engine_inputs)
 
@@ -899,6 +906,7 @@ class OnlineRenderer:
         tool_dicts: list[dict[str, Any]] | None = None,
         *,
         skip_mm_cache: bool = False,
+        mm_metadata_only: bool = False,
         tok_params: TokenizeParams | None = None,
     ) -> tuple[list[ConversationMessage], list[EngineInput]]:
         chat_params = self._validate_and_resolve_chat_params(request, tool_dicts)
@@ -907,6 +915,7 @@ class OnlineRenderer:
             messages,
             chat_params,
             skip_mm_cache=skip_mm_cache,
+            mm_metadata_only=mm_metadata_only,
             tok_params=tok_params,
         )
 
@@ -917,6 +926,7 @@ class OnlineRenderer:
         chat_params: ChatParams,
         *,
         skip_mm_cache: bool,
+        mm_metadata_only: bool,
         tok_params: TokenizeParams | None = None,
     ) -> tuple[list[ConversationMessage], list[EngineInput]]:
         """Render messages and apply parser adjustments to generation requests."""
@@ -947,6 +957,7 @@ class OnlineRenderer:
                     {"cache_salt": cache_salt} if cache_salt is not None else None
                 ),
                 skip_mm_cache=skip_mm_cache,
+                mm_metadata_only=mm_metadata_only,
             )
 
         parser = self.parser
