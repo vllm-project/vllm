@@ -74,8 +74,15 @@ class RequestOutputCollector:
 
         self._input_stream_task: asyncio.Task | None = None
 
-    def put(self, output: RequestOutput | PoolingRequestOutput | Exception) -> None:
+    def put(
+        self,
+        output: RequestOutput | PoolingRequestOutput | Exception,
+        *,
+        aggregate: bool | None = None,
+    ) -> None:
         """Non-blocking put operation."""
+        if aggregate is not None:
+            self.aggregate = aggregate
         if isinstance(output, Exception):
             self.error = output
             self.ready.set()
@@ -144,7 +151,14 @@ class StreamingInputOutputCollector(RequestOutputCollector):
         super().__init__(output_kind, request_id)
         self._backlog: deque[RequestOutput] = deque()
 
-    def put(self, output: RequestOutput | PoolingRequestOutput | Exception) -> None:
+    def put(
+        self,
+        output: RequestOutput | PoolingRequestOutput | Exception,
+        *,
+        aggregate: bool | None = None,
+    ) -> None:
+        if aggregate is not None:
+            self.aggregate = aggregate
         if not isinstance(output, Exception) and (
             self._backlog or _is_chunk_boundary(self.output)
         ):
@@ -182,9 +196,14 @@ class StreamingUpdate:
     prompt_token_ids: list[int] | None
     arrival_time: float
     final: bool = False
+    output_kind: RequestOutputKind | None = None
 
 
 class RequestState:
+    # Default turn offsets for tests that construct RequestState via __new__.
+    streaming_output_start: int = 0
+    _streaming_text_start: int = 0
+
     def __init__(
         self,
         request_id: str,
@@ -257,11 +276,34 @@ class RequestState:
         self.streaming_input = stream_input
         # Output tokens before this offset belong to earlier input chunks.
         self.streaming_output_start = 0
-        self._previous_prompt: tuple[str | None, list[int] | None, int] | None = None
+        self._streaming_text_start = 0
+        self._previous_prompt: (
+            tuple[
+                str | None,
+                list[int] | None,
+                int,
+                int,
+                RequestOutputKind,
+                int,
+            ]
+            | None
+        ) = None
         self._restart_detokenizer = False
         self.input_chunk_queue: deque[StreamingUpdate] | None = (
             deque() if stream_input else None
         )
+
+    def put_output(self, output: RequestOutput | PoolingRequestOutput) -> None:
+        """Deliver a request output to the collector with the active chunk's
+        aggregation mode."""
+        if self.queue is None:
+            return
+        if isinstance(output, RequestOutput):
+            self.queue.put(
+                output, aggregate=self.output_kind == RequestOutputKind.DELTA
+            )
+        else:
+            self.queue.put(output)
 
     def apply_streaming_update(self, update: StreamingUpdate) -> None:
         # Keep the previous prompt until the scheduler accepts this turn.
@@ -269,8 +311,13 @@ class RequestState:
             self.prompt,
             self.prompt_token_ids,
             self.streaming_output_start,
+            self._streaming_text_start,
+            self.output_kind,
+            self.sent_tokens_offset,
         )
         self.streaming_input = not update.final
+        if update.output_kind is not None:
+            self.output_kind = update.output_kind
         if update.prompt:
             self.prompt = (
                 (self.prompt + update.prompt) if self.prompt else update.prompt
@@ -290,6 +337,8 @@ class RequestState:
         # context as the detokenizer already has it.
         self._restart_detokenizer = update.prompt_token_ids != output_token_ids[-1:]
         self.streaming_output_start = len(output_token_ids)
+        self._streaming_text_start = self.detokenizer.mark_turn_boundary()
+        self.sent_tokens_offset = self.streaming_output_start
         self.prompt_len = len(self.prompt_token_ids)
         if self.stats is not None:
             self.stats.arrival_time = update.arrival_time
@@ -299,9 +348,14 @@ class RequestState:
         if self._previous_prompt is not None:
             # The scheduler ends a dropped update with an empty LENGTH output.
             if output.finish_reason == FinishReason.LENGTH and not output.new_token_ids:
-                self.prompt, self.prompt_token_ids, self.streaming_output_start = (
-                    self._previous_prompt
-                )
+                (
+                    self.prompt,
+                    self.prompt_token_ids,
+                    self.streaming_output_start,
+                    self._streaming_text_start,
+                    self.output_kind,
+                    self.sent_tokens_offset,
+                ) = self._previous_prompt
                 self.prompt_len = len(self.prompt_token_ids or ())
             elif self._restart_detokenizer:
                 assert self.detokenizer is not None
@@ -445,7 +499,7 @@ class RequestState:
             if not (
                 finished
                 or flush
-                or self.sent_tokens_offset == 0
+                or self.sent_tokens_offset == self.streaming_output_start
                 or self.detokenizer.num_output_tokens() - self.sent_tokens_offset
                 >= self.stream_interval
             ):
@@ -565,9 +619,16 @@ class RequestState:
         delta = self.output_kind == RequestOutputKind.DELTA
 
         # Prepare text and token_ids, based on delta mode
-        text = self.detokenizer.get_next_output_text(finished, delta)
+        text = self.detokenizer.get_next_output_text(
+            finished, delta, start_offset=self._streaming_text_start
+        )
         if not delta:
-            token_ids = self.detokenizer.output_token_ids
+            if self.streaming_output_start:
+                token_ids = self.detokenizer.output_token_ids[
+                    self.streaming_output_start :
+                ]
+            else:
+                token_ids = self.detokenizer.output_token_ids
 
         # Prepare logprobs, based on delta mode
         logprobs = self.logprobs_processor.logprobs
@@ -577,6 +638,8 @@ class RequestState:
             # delta contains no new token IDs. [:0] preserves the concrete
             # list or FlatLogprobs representation while returning no entries.
             logprobs = logprobs[-num_new_tokens:] if num_new_tokens else logprobs[:0]
+        elif not delta and self.streaming_output_start and logprobs:
+            logprobs = logprobs[self.streaming_output_start :]
 
         sampling_mask = None
         if (delta or finished) and self.sampling_mask_chunks:
@@ -731,7 +794,7 @@ class OutputProcessor:
                         ec_transfer_params=None,
                     )
                 ):
-                    req_state.queue.put(request_output)
+                    req_state.put_output(request_output)
             elif parent := self.parent_requests.get(request_id):
                 # Abort children prior to removing the parent.
                 if parent.child_requests:
@@ -797,6 +860,11 @@ class OutputProcessor:
             prompt=prompt,
             prompt_token_ids=request.prompt_token_ids,
             arrival_time=request.arrival_time,
+            output_kind=(
+                request.sampling_params.output_kind
+                if request.sampling_params is not None
+                else None
+            ),
         )
 
         # Apply request updates now if the last input already completed.
@@ -851,7 +919,7 @@ class OutputProcessor:
             if error is not None and req_state.queue is not None:
                 # Rejected on arrival or, at the shutdown deadline, cut off.
                 if held_output := req_state.flush_held_tokens():
-                    req_state.queue.put(held_output)
+                    req_state.put_output(held_output)
                 req_state.queue.put(error.to_exception())
                 self._finish_request(req_state)
                 if req_state.streaming_input:
@@ -963,7 +1031,7 @@ class OutputProcessor:
 
                 if req_state.queue is not None:
                     # AsyncLLM: put into queue for handling by generate().
-                    req_state.queue.put(request_output)
+                    req_state.put_output(request_output)
                 else:
                     # LLMEngine: return list of RequestOutputs.
                     request_outputs.append(request_output)
