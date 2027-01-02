@@ -9,6 +9,7 @@ import pytest
 import pytest_asyncio
 
 from tests.conftest import VideoTestAssets
+from tests.multimodal.media.test_audio import _wav_without_decoder
 from tests.utils import ROCM_EXTRA_ARGS, RemoteOpenAIServer
 
 pytestmark = pytest.mark.skip_rust_frontend(
@@ -190,4 +191,31 @@ async def test_online_audio_in_video_interleaved(
                     "use_audio_in_video": True,
                 }
             },
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.skip_rust_frontend("rejects per-request media_io_kwargs")
+async def test_pyav_audio_without_decoder_returns_400(client: openai.AsyncOpenAI):
+    """Audio that PyAV can open but not decode is a 400, not a 500."""
+    audio_base64 = base64.b64encode(_wav_without_decoder()).decode("utf-8")
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "What's in this audio?"},
+                {
+                    "type": "audio_url",
+                    "audio_url": {"url": f"data:audio/wav;base64,{audio_base64}"},
+                },
+            ],
+        }
+    ]
+    with pytest.raises(openai.BadRequestError, match="no decoder"):
+        await client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=messages,
+            max_tokens=1,
+            temperature=0.0,
+            extra_body={"media_io_kwargs": {"audio": {"audio_backend": "pyav"}}},
         )
