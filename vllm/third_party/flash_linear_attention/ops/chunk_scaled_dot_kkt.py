@@ -10,11 +10,13 @@
 
 import torch
 
+from vllm.model_executor.layers.mamba.ops import gdn_chunk
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices
 from .op import exp
-from .utils import FLA_CHUNK_SIZE, is_cdna3
+from .utils import FLA_CHUNK_SIZE, is_cdna3, is_low_shared_mem
 
 _KKT_STOCK = [
     triton.Config({"BK": BK}, num_warps=num_warps, num_stages=num_stages)
@@ -35,6 +37,34 @@ _KKT_CONFIGS = (
 )
 
 
+def _tensor_device_index(named_args) -> int:
+    for value in named_args.values():
+        if isinstance(value, torch.Tensor) and value.is_cuda:
+            return value.get_device()
+    return 0
+
+
+def _prune_configs(configs, named_args, **kwargs):
+    args = {**named_args, **kwargs}
+    # On low-smem devices the autotuner picks the T=64 warmup optimum and its
+    # key omits T. BK=32 with 8 warps is faster for Qwen4 prefill lengths;
+    # keep the stock search for other shapes and devices.
+    low_smem = (
+        not torch.version.hip
+        and current_platform.is_cuda()
+        and args.get("K") == 128
+        and args.get("BT") == 64
+        and is_low_shared_mem(tensor_idx=_tensor_device_index(args))
+    )
+    if low_smem:
+        return [
+            c
+            for c in configs
+            if c.kwargs["BK"] == 32 and c.num_warps == 8 and c.num_stages == 2
+        ]
+    return configs
+
+
 @triton.heuristics(
     {
         "USE_G": lambda args: args["g"] is not None,
@@ -43,9 +73,10 @@ _KKT_CONFIGS = (
 )
 @triton.autotune(
     configs=_KKT_CONFIGS,
-    key=["H", "K", "BT", "IS_VARLEN"],
+    key=["H", "K", "BT", "IS_VARLEN", "DEVICE_INDEX"],
+    prune_configs_by={"early_config_prune": _prune_configs},
 )
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "DEVICE_INDEX"])
 def chunk_scaled_dot_kkt_fwd_kernel(
     k,
     beta,
@@ -54,6 +85,7 @@ def chunk_scaled_dot_kkt_fwd_kernel(
     cu_seqlens,
     chunk_indices,
     T,
+    DEVICE_INDEX,
     H: tl.constexpr,
     Hg: tl.constexpr,
     K: tl.constexpr,
@@ -151,6 +183,9 @@ def chunk_scaled_dot_kkt_fwd(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
     A = torch.empty(B, T, H, BT, device=k.device, dtype=output_dtype)
+    if gdn_chunk.kkt_supported(k, beta, g, A, cu_seqlens, chunk_indices):
+        gdn_chunk.kkt(k, beta, g, A, cu_seqlens, chunk_indices)
+        return A
     chunk_scaled_dot_kkt_fwd_kernel[(NT, B * H)](
         k=k,
         g=g,
@@ -159,6 +194,7 @@ def chunk_scaled_dot_kkt_fwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         T=T,
+        DEVICE_INDEX=k.get_device() if k.is_cuda else 0,
         H=H,
         Hg=Hg,
         K=K,
