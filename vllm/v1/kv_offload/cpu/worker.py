@@ -20,6 +20,8 @@ from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
     BlockIDsLoadStoreSpec,
     CanonicalKVCacheRef,
+    CanonicalPageMapping,
+    CopyRun,
     DevicePointers,
     LoadStoreSpec,
     OffloadingWorker,
@@ -74,6 +76,48 @@ def _build_copy_plan(ref: CanonicalKVCacheRef, device_to_cpu: bool) -> CopyPlan:
         frag_offsets_dst=np.asarray(dst, dtype=np.uint64),
         frag_sizes=np.asarray(sizes, dtype=np.int64),
     )
+
+
+class _CanonicalPlanRun(NamedTuple):
+    """Contiguous slice of layer refs sharing a CopyPlan and writer rotation."""
+
+    start: int
+    stop: int
+    plan: CopyPlan
+    writer_mapping: CanonicalPageMapping | None
+    bytes_per_block: int
+
+
+def _build_canonical_plan_runs(
+    layer_refs: list[CanonicalKVCacheRef],
+    device_to_cpu: bool,
+) -> list[_CanonicalPlanRun]:
+    """Group adjacent layer refs with identical mapped runs and writer rotation
+    into contiguous runs so `_fill_canonical_ops` can broadcast across layers.
+    """
+    runs: list[_CanonicalPlanRun] = []
+    prev_key: tuple[tuple[CopyRun, ...], tuple[int, int] | None] | None = None
+    for idx, ref in enumerate(layer_refs):
+        mapping = ref.mapping
+        assert mapping is not None
+        if not any(r.num_fragments > 0 for r in mapping.runs):
+            # Break the run so empty-plan refs are never included in a slice.
+            prev_key = None
+            continue
+        writer = mapping if device_to_cpu and mapping.num_writers > 1 else None
+        key = (
+            mapping.runs,
+            (writer.num_writers, writer.writer_index) if writer else None,
+        )
+        if key == prev_key:
+            runs[-1] = runs[-1]._replace(stop=idx + 1)
+            continue
+        plan = _build_copy_plan(ref, device_to_cpu)
+        runs.append(
+            _CanonicalPlanRun(idx, idx + 1, plan, writer, int(plan.frag_sizes.sum()))
+        )
+        prev_key = key
+    return runs
 
 
 @dataclass(slots=True)
@@ -145,14 +189,22 @@ class CopyPlanner:
             rows[[ref.tensor_idx for ref in layer_refs]].T[:, :, None]
             for layer_refs in layer_refs_per_group
         ]
-        # Per (group, ref) static copy plans for the canonical layout
-        self._canonical_copy_plans: list[list[CopyPlan]] | None = (
+        # Per-group contiguous runs of layer refs sharing a canonical CopyPlan
+        self._canonical_plan_runs: list[list[_CanonicalPlanRun]] | None = (
             [
-                [_build_copy_plan(ref, device_to_cpu) for ref in layer_refs]
+                _build_canonical_plan_runs(layer_refs, device_to_cpu)
                 for layer_refs in layer_refs_per_group
             ]
             if canonical_layout
             else None
+        )
+        self._group_max_ops_per_block: list[int] = (
+            [len(layer_refs) for layer_refs in layer_refs_per_group]
+            if self._canonical_plan_runs is None
+            else [
+                sum(run.plan.num_frags * (run.stop - run.start) for run in group_runs)
+                for group_runs in self._canonical_plan_runs
+            ]
         )
         self._coalesce = coalesce
         self._direct_group_bytes: list[int] = (
@@ -170,17 +222,10 @@ class CopyPlanner:
         Direct transfers may fill fewer when contiguous runs are coalesced;
         canonical transfers may fill fewer when writer rotation drops blocks
         this rank does not write."""
-        num_copy_ops = 0
-        for g_idx, (group_size, layer_refs) in enumerate(
-            zip(group_sizes, self.layer_refs_per_group)
-        ):
-            if self._canonical_copy_plans is None:
-                num_copy_ops += group_size * len(layer_refs)
-            else:
-                num_copy_ops += group_size * sum(
-                    plan.num_frags for plan in self._canonical_copy_plans[g_idx]
-                )
-        return num_copy_ops
+        return sum(
+            group_size * max_ops
+            for group_size, max_ops in zip(group_sizes, self._group_max_ops_per_block)
+        )
 
     def _fill_canonical_ops(
         self,
@@ -192,52 +237,71 @@ class CopyPlanner:
         all_dst: np.ndarray,
         all_sizes: np.ndarray,
         op_idx: int,
-    ) -> int:
+    ) -> tuple[int, int]:
         """Fill one group's copy descriptors for the canonical layout:
-        scatter each block through the ref's precomputed CopyPlan, keeping
-        only the blocks this rank writes.
+        broadcast each homogeneous layer run through its precomputed CopyPlan,
+        keeping only the blocks this rank writes.
 
-        Returns op_idx past the filled descriptors."""
-        assert self._canonical_copy_plans is not None
+        Returns (op_idx past the filled descriptors, bytes copied)."""
+        assert self._canonical_plan_runs is not None
 
-        for plan, data_ref, block_bases_src, block_bases_dst in zip(
-            self._canonical_copy_plans[g_idx],
-            self.layer_refs_per_group[g_idx],
-            src_ptrs,
-            dst_ptrs,
-        ):
-            if plan.num_frags == 0:
-                continue
+        num_blocks = len(page_ids)
+        num_bytes = 0
+        cached_writer_key: tuple[int, int] | None = None
+        cached_filtered: tuple[np.ndarray, np.ndarray, int] | None = None
+        for run in self._canonical_plan_runs[g_idx]:
+            # 1. On store, keep only the blocks this rank is elected to write,
+            #    reusing filtered pointers across runs sharing a writer rotation
+            if run.writer_mapping is None:
+                run_src, run_dst, num_active_blocks = src_ptrs, dst_ptrs, num_blocks
+            else:
+                writer_key = (
+                    run.writer_mapping.num_writers,
+                    run.writer_mapping.writer_index,
+                )
+                if writer_key != cached_writer_key:
+                    writer_mask = run.writer_mapping.is_writer(page_ids)
+                    num_active_blocks = int(np.count_nonzero(writer_mask))
+                    if num_active_blocks == 0:
+                        cached_filtered = None
+                    elif num_active_blocks == num_blocks:
+                        cached_filtered = (src_ptrs, dst_ptrs, num_blocks)
+                    else:
+                        cached_filtered = (
+                            src_ptrs[:, writer_mask],
+                            dst_ptrs[:, writer_mask],
+                            num_active_blocks,
+                        )
+                    cached_writer_key = writer_key
+                if cached_filtered is None:
+                    continue
+                run_src, run_dst, num_active_blocks = cached_filtered
 
-            # 1. On store, keep only the blocks this rank is elected to write
-            mapping = data_ref.mapping
-            assert mapping is not None
-            if self.device_to_cpu and mapping.num_writers > 1:
-                writer_mask = mapping.is_writer(page_ids)
-                block_bases_src = block_bases_src[writer_mask]
-                block_bases_dst = block_bases_dst[writer_mask]
-            num_active_blocks = len(block_bases_src)
+            src_slice = run_src[run.start : run.stop]
+            dst_slice = run_dst[run.start : run.stop]
 
-            # 2. Expand (block base + fragment offset) into one descriptor
-            #    per (block, fragment), writing straight into the descriptor
-            #    buffers: reshaping a contiguous 1D slice is a view, so the
-            #    broadcasts below allocate nothing
-            end_idx = op_idx + num_active_blocks * plan.num_frags
+            # 2. Expand (block base + fragment offset) across all layers in the
+            #    run in (layer, block, fragment) order, writing straight into
+            #    the descriptor buffers: reshaping a contiguous 1D slice is a
+            #    view, so the broadcasts below allocate nothing
+            num_layers = run.stop - run.start
+            num_frags = run.plan.num_frags
+            end_idx = op_idx + num_layers * num_active_blocks * num_frags
+            shape = (num_layers, num_active_blocks, num_frags)
             np.add(
-                block_bases_src[:, None],
-                plan.frag_offsets_src[None, :],
-                out=all_src[op_idx:end_idx].reshape(num_active_blocks, plan.num_frags),
+                src_slice[:, :, None],
+                run.plan.frag_offsets_src,
+                out=all_src[op_idx:end_idx].reshape(shape),
             )
             np.add(
-                block_bases_dst[:, None],
-                plan.frag_offsets_dst[None, :],
-                out=all_dst[op_idx:end_idx].reshape(num_active_blocks, plan.num_frags),
+                dst_slice[:, :, None],
+                run.plan.frag_offsets_dst,
+                out=all_dst[op_idx:end_idx].reshape(shape),
             )
-            all_sizes[op_idx:end_idx].reshape(num_active_blocks, plan.num_frags)[:] = (
-                plan.frag_sizes
-            )
+            all_sizes[op_idx:end_idx].reshape(shape)[:] = run.plan.frag_sizes
             op_idx = end_idx
-        return op_idx
+            num_bytes += num_layers * num_active_blocks * run.bytes_per_block
+        return op_idx, num_bytes
 
     def _fill_ops(
         self,
@@ -261,7 +325,7 @@ class CopyPlanner:
 
         cpu_offset = 0
         op_idx = 0
-        num_direct_bytes = 0
+        num_bytes = 0
         out_direct = (
             (all_src, all_dst, all_sizes)
             if self.device_to_cpu
@@ -286,7 +350,7 @@ class CopyPlanner:
                 cpu_ptrs += pages * page_size
             dev_ops = slice(g.dev_ptr_offset, g.dev_ptr_offset + cpu_ptrs.size)
             dev_ptrs = device_ptrs.ptrs[dev_ops].reshape(cpu_ptrs.shape)
-            if self._canonical_copy_plans is None:
+            if self._canonical_plan_runs is None:
                 op_idx = fill_direct_group(
                     dev_ptrs,
                     cpu_ptrs,
@@ -296,7 +360,7 @@ class CopyPlanner:
                     out_direct,
                     op_idx,
                 )
-                num_direct_bytes += g.group_size * self._direct_group_bytes[g.group_idx]
+                num_bytes += g.group_size * self._direct_group_bytes[g.group_idx]
             else:
                 src, dst = (
                     (dev_ptrs, cpu_ptrs) if self.device_to_cpu else (cpu_ptrs, dev_ptrs)
@@ -307,18 +371,14 @@ class CopyPlanner:
                     if pages is None
                     else chunk_ids * self.blocks_per_chunk + pages
                 )
-                op_idx = self._fill_canonical_ops(
+                op_idx, group_bytes = self._fill_canonical_ops(
                     g.group_idx, src, dst, page_ids, all_src, all_dst, all_sizes, op_idx
                 )
+                num_bytes += group_bytes
             cpu_offset = cpu_end_offset
 
         assert cpu_offset == num_cpu_blocks
         assert op_idx <= len(all_sizes)
-        num_bytes = (
-            num_direct_bytes
-            if self._canonical_copy_plans is None
-            else int(all_sizes[:op_idx].sum())
-        )
         return op_idx, num_bytes
 
 

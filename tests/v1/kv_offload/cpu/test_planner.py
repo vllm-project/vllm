@@ -2,10 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for the CPU offload copy planner."""
 
+from unittest.mock import patch
+
 import numpy as np
 import pytest
 import torch
 
+from tests.v1.kv_offload.cpu.helpers import _ref
 from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
@@ -471,3 +474,107 @@ def test_direct_coalescing_across_multiple_groups_and_partial_page() -> None:
         dst, [0x1000 + PAGE, 0x4000 + 8 * PAGE, 0x1000 + 4 * PAGE, 0x1000 + 5 * PAGE]
     )
     np.testing.assert_array_equal(sizes, [3 * PAGE, 4 * PAGE, PAGE - 16, PAGE - 16])
+
+
+@pytest.mark.parametrize("device_to_cpu", [True, False])
+def test_canonical_plan_runs_and_writer_masks(device_to_cpu: bool) -> None:
+    """Identical adjacent layers coalesce across empty/full/partial writer
+    masks; zero-frag plans, distinct plans, and store writer rotation split runs."""
+    plan_a = (
+        CopyRun(0x00, 0x08, 0x10, 1, 0x10, 0x10),
+        CopyRun(0x20, 0x18, 0x20, 1, 0x20, 0x20),
+    )
+    plan_b = (CopyRun(0x08, 0x10, 0x18, 1, 0x18, 0x18),)
+    stride = 0x40
+    rows = [
+        TensorRows(base=0x1000 + i * 0x400, stride=stride, size=stride)
+        for i in range(7)
+    ]
+
+    def mk(
+        i: int, runs: tuple[CopyRun, ...], wi: int = 0, nw: int = 2
+    ) -> CanonicalKVCacheRef:
+        return _ref(CanonicalPageMapping(stride, stride, runs, nw, wi, True), i)
+
+    def check(
+        refs: list[CanonicalKVCacheRef],
+        block_ids: list[int],
+        expected_runs: list[tuple[int, int]],
+        *,
+        empty_prefix: bool = False,
+        expected_mask_calls: int | None = None,
+    ) -> None:
+        groups = [[], refs] if empty_prefix else [refs]
+        planner = CopyPlanner(rows, 1, groups, device_to_cpu, canonical_layout=True)
+        assert planner._canonical_plan_runs is not None
+        assert [
+            (r.start, r.stop) for r in planner._canonical_plan_runs[-1]
+        ] == expected_runs
+        dev_bases = [0x8000 + i * 0x400 for i in range(len(refs))]
+        ptrs = np.array(
+            [b + j * stride for b in dev_bases for j in range(len(block_ids))],
+            dtype=np.uint64,
+        )
+        dev_ptrs = DevicePointers(
+            ptrs=ptrs,
+            sizes=np.full(len(ptrs), stride, dtype=np.uint64),
+            group_block_counts=(1, len(block_ids))
+            if empty_prefix
+            else (len(block_ids),),
+            group_data_ref_counts=(0, len(refs)) if empty_prefix else (len(refs),),
+            block_indices=(0, 0) if empty_prefix else (0,),
+        )
+        with patch.object(
+            CanonicalPageMapping,
+            "is_writer",
+            autospec=True,
+            wraps=CanonicalPageMapping.is_writer,
+        ) as is_writer_spy:
+            src, dst, sizes = _plan(
+                planner,
+                dev_ptrs,
+                CPULoadStoreSpec([9, *block_ids] if empty_prefix else block_ids),
+            )
+        if expected_mask_calls is not None:
+            assert is_writer_spy.call_count == expected_mask_calls
+        expected = [
+            (
+                (dev_b + j * stride + r.local_offset)
+                if device_to_cpu
+                else (rows[ref.tensor_idx].base + pid * stride + r.canonical_offset),
+                (rows[ref.tensor_idx].base + pid * stride + r.canonical_offset)
+                if device_to_cpu
+                else (dev_b + j * stride + r.local_offset),
+                r.fragment_size,
+            )
+            for ref, dev_b in zip(refs, dev_bases)
+            for j, pid in enumerate(block_ids)
+            if ref.mapping is not None
+            and (not device_to_cpu or ref.mapping.is_writer(pid))
+            for r in ref.mapping.runs
+        ]
+        assert list(zip(src.tolist(), dst.tolist(), sizes.tolist())) == expected
+
+    uniform_refs = [mk(i, plan_a, 1) for i in range(4)]
+    for block_ids in ([0, 2], [1, 3], [0, 1, 2, 3]):
+        check(uniform_refs, block_ids, [(0, 4)])
+
+    mixed_refs = [
+        mk(0, plan_a, 0),
+        mk(1, plan_a, 0),
+        mk(2, (), 0),
+        mk(3, plan_a, 0),
+        mk(4, plan_b, 0, nw=1),
+        mk(5, plan_a, 0),
+        mk(6, plan_a, 1),
+    ]
+    for block_ids in ([0, 1, 2], [1, 3], [0, 2]):
+        check(
+            mixed_refs,
+            block_ids,
+            [(0, 2), (3, 4), (4, 5), (5, 6), (6, 7)]
+            if device_to_cpu
+            else [(0, 2), (3, 4), (4, 5), (5, 7)],
+            empty_prefix=True,
+            expected_mask_calls=2 if device_to_cpu else 0,
+        )
