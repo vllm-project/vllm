@@ -128,6 +128,7 @@ Batch invariance has been tested and verified on the following models:
 - **Qwen3 (MoE)**: `Qwen/Qwen3-30B-A3B`, `Qwen/Qwen3-30B-A3B-Thinking-2507-FP8`
 - **Qwen3-VL (Vision-Language)**: `Qwen/Qwen3-VL-2B-Instruct`, `Qwen/Qwen3-VL-4B-Instruct`, `Qwen/Qwen3-VL-8B-Instruct` (single image and video inputs)
 - **Qwen3.5 / Qwen3.6 (GatedDeltaNet hybrid)**: `Qwen/Qwen3.5-0.8B`, `Qwen/Qwen3.5-4B` (text, single image, and video inputs), `Qwen/Qwen3.6-35B-A3B-FP8` (CUDA only)
+- **Kimi Linear (KDA hybrid)**: the first 8 layers of `moonshotai/Kimi-Linear-48B-A3B-Instruct` on one Hopper GPU (prefix caching is turned off; set `--max-num-batched-tokens` to 512 or less, see [#72489](https://github.com/vllm-project/vllm/issues/72489)). Other CUDA GPUs run the MLA layers with `TRITON_MLA`, whose split prefills are not batch invariant yet ([#60007](https://github.com/vllm-project/vllm/issues/60007))
 - **Qwen2.5**: `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen2.5-1.5B-Instruct`, `Qwen/Qwen2.5-3B-Instruct`, `Qwen/Qwen2.5-7B-Instruct`, `Qwen/Qwen2.5-14B-Instruct`, `Qwen/Qwen2.5-32B-Instruct`, `Qwen/Qwen2.5-Coder-7B-Instruct`
 - **Llama 3**: Llama3.1 and 3.2 series, `meta-llama/Llama-3.2-1B-Instruct`, `meta-llama/Llama-3.2-3B-Instruct` for example
 - **GPT-OSS**: `openai/gpt-oss-20b`, `openai/gpt-oss-120b`

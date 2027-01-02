@@ -1264,6 +1264,18 @@ class ErgoForCausalLMConfig(VerifyAndUpdateConfig):
             model_config.logits_processors = [*processors, ERGO_STRICT_THINKING]
 
 
+class KimiLinearForCausalLMConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        cache_config = vllm_config.cache_config
+        if envs.VLLM_BATCH_INVARIANT and cache_config.enable_prefix_caching:
+            logger.warning(
+                "Disabling prefix caching for Kimi Linear, which does not support "
+                "it with VLLM_BATCH_INVARIANT=1."
+            )
+            cache_config.enable_prefix_caching = False
+
+
 class KimiK3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
     """Route MXFP4-checkpointed Kimi-K3 MoE experts to the MXFP4 interface.
 
@@ -2591,6 +2603,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "KimiK3ForConditionalGeneration": KimiK3ForConditionalGenerationConfig,
     "KimiK3MTPModel": KimiK3ForConditionalGenerationConfig,
     "KimiK31ForConditionalGeneration": KimiK3ForConditionalGenerationConfig,
+    "KimiLinearForCausalLM": KimiLinearForCausalLMConfig,
     "Lfm3VlForConditionalGeneration": Lfm3VlForConditionalGenerationConfig,
     "LlamaBidirectionalForSequenceClassification": LlamaBidirectionalConfig,
     "LlamaBidirectionalModel": LlamaBidirectionalConfig,
