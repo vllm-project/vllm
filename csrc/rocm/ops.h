@@ -154,3 +154,11 @@ void rdna35_gdn_chunked(torch::stable::Tensor& q, torch::stable::Tensor& k,
                         torch::stable::Tensor& cu_seqlens,
                         torch::stable::Tensor& out,
                         torch::stable::Tensor& final_state, double scale);
+
+// RDNA3.5 only: W4A16 MoE prefill WMMA GEMM (GEMM1, top_k == 8).
+// Mutates `c` in place.
+void fused_moe_wmma_int4_gemm(
+    torch::stable::Tensor& a, torch::stable::Tensor& w,
+    torch::stable::Tensor& scales, torch::stable::Tensor& c,
+    torch::stable::Tensor& sorted_token_ids, torch::stable::Tensor& expert_ids,
+    int64_t n_valid_tokens, int64_t top_k, int64_t block_size_m);
