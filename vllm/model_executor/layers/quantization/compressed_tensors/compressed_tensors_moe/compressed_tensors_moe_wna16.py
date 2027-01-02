@@ -160,9 +160,11 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
             "w2_scale": (num_experts, hidden_size, num_groups_w2),
             "w2_zp": (num_experts, hidden_size // pf, num_groups_w2),
         }
-        shape = shape_map[weight_name]
-        assert isinstance(shape, tuple) and all(isinstance(d, int) for d in shape)
-        return shape  # type: ignore[return-value]
+        num_experts_dim, n_dim, k_dim = shape_map[weight_name]
+        assert isinstance(num_experts_dim, int)
+        assert isinstance(n_dim, int)
+        assert isinstance(k_dim, int)
+        return (num_experts_dim, n_dim, k_dim)
 
     def create_weights(
         self,

@@ -210,14 +210,11 @@ class CompressedTensorsWNA16(CompressedTensorsScheme):
         }
 
         packed_output_dim = math.ceil(output_size_per_partition * self.num_bits / 32)
-        zeros_args = {
-            "weight_loader": weight_loader,
-            "data": torch.zeros(
-                packed_output_dim,
-                scales_and_zp_size,
-                dtype=torch.int32,
-            ),
-        }
+        zero_points = torch.zeros(
+            packed_output_dim,
+            scales_and_zp_size,
+            dtype=torch.int32,
+        )
 
         if not partition_scales:
             weight_scale = ChannelQuantScaleParameter(output_dim=0, **weight_scale_args)
@@ -227,7 +224,8 @@ class CompressedTensorsWNA16(CompressedTensorsScheme):
                     output_dim=0,
                     packed_dim=0,
                     packed_factor=self.pack_factor,
-                    **zeros_args,
+                    weight_loader=weight_loader,
+                    data=zero_points,
                 )
         else:
             weight_scale = GroupQuantScaleParameter(
@@ -239,7 +237,8 @@ class CompressedTensorsWNA16(CompressedTensorsScheme):
                     output_dim=0,
                     packed_dim=0,
                     packed_factor=self.pack_factor,
-                    **zeros_args,
+                    weight_loader=weight_loader,
+                    data=zero_points,
                 )
 
         # A 2D array defining the original shape of the weights
