@@ -2283,3 +2283,25 @@ def test_nan_draft_logits_rejected_and_resampled_from_target(
     else:
         assert num_sampled.tolist() == [1] * num_trials
         assert set(sampled[:, 0].tolist()) == {tok_tile0, tok_tile1}
+
+
+@pytest.mark.parametrize("with_draft_counts", [False, True])
+def test_gather_draft_sampled_strided_inputs(with_draft_counts):
+    def column(values, stride):
+        storage = torch.zeros((len(values), stride), device=DEVICE, dtype=torch.int32)
+        storage[:, 1] = torch.tensor(values, device=DEVICE)
+        return storage[:, 1]
+
+    # Request 1 starts in prefill. Request 2 has only one real draft
+    # when the drafter supplies its early-exit counts.
+    sampled, positions = gather_draft_sampled(
+        input_ids=column([10, 11, 12, 13, 14, 15], 2),
+        positions=column([2, 3, 4, 6, 7, 8], 3),
+        logits_indices=column([1, 2, 3, 4, 5], 4),
+        expanded_idx_mapping=column([1, 1, 2, 2, 2], 5),
+        expanded_local_pos=column([0, 1, 0, 1, 2], 6),
+        prefill_len=column([0, 4, 2], 7),
+        num_drafts=column([0, 2, 1], 8) if with_draft_counts else None,
+    )
+    assert sampled.tolist() == [11, -1, 13, 14, -1 if with_draft_counts else 15]
+    assert positions.tolist() == [3, 4, 6, 7, 8]

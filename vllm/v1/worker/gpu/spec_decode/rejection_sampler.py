@@ -105,18 +105,31 @@ def _gather_draft_sampled_kernel(
     prefill_len_ptr,
     # [max_num_reqs]
     num_drafts_ptr,
+    input_ids_stride,
+    positions_stride,
+    logits_indices_stride,
+    expanded_idx_mapping_stride,
+    expanded_local_pos_stride,
+    prefill_len_stride,
+    num_drafts_stride,
     num_logits,
     HAS_NUM_DRAFTS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     block = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = block < num_logits
-    token_idx = tl.load(logits_indices_ptr + block, mask=mask)
-    token_id = tl.load(input_ids_ptr + token_idx, mask=mask)
-    pos = tl.load(positions_ptr + token_idx, mask=mask)
-    req_state_idx = tl.load(expanded_idx_mapping_ptr + block, mask=mask)
-    local_pos = tl.load(expanded_local_pos_ptr + block, mask=mask)
-    prefill_len = tl.load(prefill_len_ptr + req_state_idx, mask=mask)
+    token_idx = tl.load(logits_indices_ptr + block * logits_indices_stride, mask=mask)
+    token_id = tl.load(input_ids_ptr + token_idx * input_ids_stride, mask=mask)
+    pos = tl.load(positions_ptr + token_idx * positions_stride, mask=mask)
+    req_state_idx = tl.load(
+        expanded_idx_mapping_ptr + block * expanded_idx_mapping_stride, mask=mask
+    )
+    local_pos = tl.load(
+        expanded_local_pos_ptr + block * expanded_local_pos_stride, mask=mask
+    )
+    prefill_len = tl.load(
+        prefill_len_ptr + req_state_idx * prefill_len_stride, mask=mask
+    )
     # Drafts are only proposed after sampling past the prefill, so any draft
     # slots in a step starting within the prefill are placeholders (e.g. the
     # padded first step after a P/D remote KV load).
@@ -124,7 +137,9 @@ def _gather_draft_sampled_kernel(
     if HAS_NUM_DRAFTS:
         # So are the slots past the drafts a drafter that stopped early made:
         # draft i sits at local position i + 1.
-        num_drafts = tl.load(num_drafts_ptr + req_state_idx, mask=mask)
+        num_drafts = tl.load(
+            num_drafts_ptr + req_state_idx * num_drafts_stride, mask=mask
+        )
         is_placeholder |= local_pos > num_drafts
     token_id = tl.where(is_placeholder, -1, token_id)
     tl.store(draft_sampled_ptr + block, token_id, mask=mask)
@@ -160,6 +175,13 @@ def gather_draft_sampled(
         expanded_local_pos,
         prefill_len,
         num_drafts if num_drafts is not None else prefill_len,
+        input_ids.stride(0),
+        positions.stride(0),
+        logits_indices.stride(0),
+        expanded_idx_mapping.stride(0),
+        expanded_local_pos.stride(0),
+        prefill_len.stride(0),
+        num_drafts.stride(0) if num_drafts is not None else 1,
         num_logits,
         HAS_NUM_DRAFTS=num_drafts is not None,
         BLOCK_SIZE=BLOCK_SIZE,
