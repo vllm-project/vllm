@@ -615,6 +615,29 @@ class TestPostToolContentDeferral:
         assert deferred.content == "\nHere is the result"
         assert not deferred.tool_calls
 
+    def test_fragmented_text_after_tool_does_not_recopy_each_prefix(self):
+        copied = 0
+
+        class Fragment(str):
+            def __radd__(self, prefix: str) -> str:
+                nonlocal copied
+                copied += len(prefix)
+                return prefix + str(self)
+
+        engine = _make_engine()
+        text = "after the tool"
+        events = [
+            SemanticEvent(EventType.TOOL_CALL_START, tool_index=0),
+            SemanticEvent(EventType.TOOL_NAME, "f", tool_index=0),
+            SemanticEvent(EventType.TOOL_CALL_END, tool_index=0),
+        ]
+        events.extend(SemanticEvent(EventType.TEXT_CHUNK, Fragment(c)) for c in text)
+        delta = engine._events_to_delta(events)
+        assert delta is not None and delta.tool_calls and delta.content is None
+        deferred = engine.finish_streaming()
+        assert deferred is not None and deferred.content == text
+        assert copied <= len(text)
+
     def test_text_after_tool_deferred_even_when_finished(self):
         engine = _make_engine()
         events = [
