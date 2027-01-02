@@ -42,6 +42,7 @@ from vllm.model_executor.layers.fused_moe.config import (
     int4_w4a16_moe_quant_config,
     int8_w8a16_moe_quant_config,
 )
+from vllm.model_executor.layers.fused_moe.experts import gfx12x_int4_moe
 from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
     batched_fused_marlin_moe,
     fused_marlin_moe,
@@ -1354,6 +1355,183 @@ def test_wna16_triton_launcher_td_gate(
         num_input_tokens=num_input_tokens,
     )
     assert captured["USE_TD"] is (expected and not batch_invariant)
+
+
+def _on_gfx12x() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx12x
+
+    return on_gfx12x()
+
+
+@pytest.mark.skipif(not _on_gfx12x(), reason="Gfx12xInt4Experts runs on gfx12x")
+@pytest.mark.parametrize(
+    "m,e,n,k,group_size,expert0_rows,ep_size,tiles",
+    [
+        # Few rows per expert: 256 deep, and 64 wide from K = 1024.
+        (1, 8, 256, 1024, 128, None, 1, [(64, 256), (128, 256)]),
+        (32, 64, 256, 512, 64, None, 1, [(128, 256), (128, 256)]),
+        # Many rows per expert: the full row tile, and the quarter one for the rest.
+        (222, 8, 256, 512, 128, None, 1, [(128, 128), (128, 128)]),
+        # K is not a multiple of 128, and N tail in the down projection.
+        (222, 8, 320, 448, 64, None, 1, [(128, 64), (128, 64)]),
+        # 24 rows in a block of 64: the half row tile.
+        (64, 8, 256, 512, 128, 24, 1, [(128, 128), (128, 128)]),
+        # Half of the experts are on another rank.
+        (64, 8, 256, 512, 128, None, 2, [(128, 128), (128, 128)]),
+    ],
+)
+def test_gfx12x_int4_experts(
+    m: int,
+    e: int,
+    n: int,
+    k: int,
+    group_size: int,
+    expert0_rows: int | None,
+    ep_size: int,
+    tiles: list[tuple[int, int]],
+    monkeypatch,
+    workspace_init,
+):
+    topk, dtype = 2, torch.bfloat16
+    a = torch.randn((m, k), device=DEVICE_TYPE, dtype=dtype) / 10
+    score = torch.randn((m, e), device=DEVICE_TYPE, dtype=dtype)
+    if expert0_rows is not None:
+        score[:expert0_rows, 0] = 10
+        score[expert0_rows:, 0] = -10
+    w1_ref, w2_ref, w1_qweight, w2_qweight, w1_scales, w2_scales, _, _ = (
+        _make_wn16_weights(e, n, k, group_size, False, 4, dtype)
+    )
+    expert_map = None
+    if ep_size > 1:
+        local = torch.arange(0, e, ep_size, device=DEVICE_TYPE)
+        expert_map = torch.full((e,), -1, device=DEVICE_TYPE, dtype=torch.int32)
+        expert_map[local] = torch.arange(
+            len(local), device=DEVICE_TYPE, dtype=torch.int32
+        )
+        w1_ref, w2_ref = w1_ref[local], w2_ref[local]
+        w1_qweight, w2_qweight = w1_qweight[local], w2_qweight[local]
+        w1_scales, w2_scales = w1_scales[local], w2_scales[local]
+    quant_config = int4_w4a16_moe_quant_config(
+        w1_scale=w1_scales,
+        w2_scale=w2_scales,
+        w1_zp=None,
+        w2_zp=None,
+        block_shape=[0, group_size],
+    )
+    moe_fn = modular_triton_fused_moe(
+        make_dummy_moe_config(),
+        quant_config,
+        experts_cls=gfx12x_int4_moe.Gfx12xInt4Experts,
+    )
+    topk_weights, topk_ids, _ = fused_topk(a, score.float(), topk, False)
+
+    kernel = gfx12x_int4_moe.fused_moe_kernel_gptq_int4_adaptive
+    launches: list[tuple[int, int]] = []
+
+    class Spy:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launches.append((kwargs["BLOCK_SIZE_N"], kwargs["BLOCK_SIZE_K"]))
+                args[2].fill_(float("nan"))  # the kernel must write every row
+                return kernel[grid](*args, **kwargs)
+
+            return launch
+
+    monkeypatch.setattr(gfx12x_int4_moe, "fused_moe_kernel_gptq_int4_adaptive", Spy())
+    with set_current_vllm_config(vllm_config):
+        output = moe_fn.apply(
+            a,
+            w1_qweight,
+            w2_qweight,
+            topk_weights,
+            topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=e,
+            expert_map=expert_map,
+            apply_router_weight_on_input=False,
+        )
+        ref = torch_moe(
+            a.float(),
+            w1_ref.float(),
+            w2_ref.float(),
+            score,
+            topk,
+            expert_map=expert_map,
+        )
+
+    assert launches == tiles
+    # The largest error over 120 seeds is 1.6e-3, for outputs up to ~0.2.
+    torch.testing.assert_close(
+        output.float(), ref, atol=0.5 * torch.finfo(dtype).eps, rtol=0
+    )
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm launch logic only")
+@pytest.mark.parametrize(
+    "case,launched",
+    [
+        ("default", True),
+        ("zero_points", False),
+        ("fp16", False),
+        ("group_32", False),
+        ("tuned_tiles", False),
+        ("tuned_warps", False),
+    ],
+)
+def test_gfx12x_int4_experts_launch_gate(case: str, launched: bool, monkeypatch):
+    launches = []
+
+    class FakeKernel:
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: launches.append("gfx12x")
+
+    monkeypatch.setattr(
+        gfx12x_int4_moe, "fused_moe_kernel_gptq_int4_adaptive", FakeKernel()
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.fused_moe.experts.triton_moe."
+        "invoke_fused_moe_wna16_triton_kernel",
+        lambda *args, **kwargs: launches.append("generic"),
+    )
+
+    m, e, n, k = 32, 4, 128, 256
+    group_size = 32 if case == "group_32" else 128
+    dtype = torch.float16 if case == "fp16" else torch.bfloat16
+    config = {"BLOCK_SIZE_M": 32, "GROUP_SIZE_M": 1, "SPLIT_K": 1}
+    if case == "tuned_tiles":
+        config |= {"BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64}
+    elif case == "tuned_warps":
+        config |= {"num_warps": 8}
+    zp = torch.empty((e, n // 2, k // group_size), dtype=torch.uint8)
+    scale = torch.empty((e, n, k // group_size), dtype=dtype)
+    experts = gfx12x_int4_moe.Gfx12xInt4Experts(
+        make_dummy_moe_config(),
+        int4_w4a16_moe_quant_config(
+            w1_scale=scale,
+            w2_scale=scale,
+            w1_zp=None,
+            w2_zp=None,
+            block_shape=[0, group_size],
+        ),
+    )
+    experts._invoke_gemm(
+        A=torch.empty((m, k), dtype=dtype),
+        B=torch.empty((e, n, k // 2), dtype=torch.uint8),
+        C=torch.empty((m, 1, n), dtype=dtype),
+        B_scale=scale,
+        B_zp=zp if case == "zero_points" else None,
+        topk_weights=None,
+        sorted_token_ids=torch.zeros(32, dtype=torch.int32),
+        expert_ids=torch.zeros(1, dtype=torch.int32),
+        num_tokens_post_padded=torch.ones(1, dtype=torch.int32),
+        mul_routed_weight=False,
+        top_k=1,
+        config=config,
+        compute_type=tl.float16 if case == "fp16" else tl.bfloat16,
+    )
+    assert launches == ["gfx12x" if launched else "generic"]
 
 
 def _on_awq_fast_path_gpu() -> bool:

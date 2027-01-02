@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Triton-based MoE expert implementations."""
 
+from typing import Any
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -765,6 +767,45 @@ class TritonWNA16Experts(TritonExperts):
             or moe_parallel_config.use_fi_nvl_one_sided_kernels
         )
 
+    def _invoke_gemm(
+        self,
+        A: torch.Tensor,
+        B: torch.Tensor,
+        C: torch.Tensor,
+        B_scale: torch.Tensor,
+        B_zp: torch.Tensor | None,
+        topk_weights: torch.Tensor | None,
+        sorted_token_ids: torch.Tensor,
+        expert_ids: torch.Tensor,
+        num_tokens_post_padded: torch.Tensor,
+        mul_routed_weight: bool,
+        top_k: int,
+        config: dict[str, Any],
+        compute_type: tl.dtype,
+        num_input_tokens: int | None = None,
+    ) -> None:
+        """Run one of the two GEMMs. Subclasses override this to use their own
+        kernel."""
+        invoke_fused_moe_wna16_triton_kernel(
+            A,
+            B,
+            C,
+            B_scale,
+            B_zp,
+            topk_weights,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            mul_routed_weight,
+            top_k,
+            config,
+            compute_type=compute_type,
+            use_int8_w8a16=self.quant_config.use_int8_w8a16,
+            use_int4_w4a16=self.quant_config.use_int4_w4a16,
+            block_shape=self.block_shape,
+            num_input_tokens=num_input_tokens,
+        )
+
     def apply(
         self,
         output: torch.Tensor,
@@ -850,7 +891,7 @@ class TritonWNA16Experts(TritonExperts):
             topk_ids, config["BLOCK_SIZE_M"], num_align_experts, expert_map
         )
 
-        invoke_fused_moe_wna16_triton_kernel(
+        self._invoke_gemm(
             hidden_states,
             w1,
             intermediate_cache1,
@@ -863,10 +904,7 @@ class TritonWNA16Experts(TritonExperts):
             False,  # mul_routed_weights
             top_k_num,
             config,
-            compute_type=compute_type,
-            use_int8_w8a16=self.quant_config.use_int8_w8a16,
-            use_int4_w4a16=self.quant_config.use_int4_w4a16,
-            block_shape=self.block_shape,
+            compute_type,
         )
 
         lora_context = self._lora_context
@@ -896,7 +934,7 @@ class TritonWNA16Experts(TritonExperts):
             self.block_shape,
         )
 
-        invoke_fused_moe_wna16_triton_kernel(
+        self._invoke_gemm(
             qintermediate_cache2,
             w2,
             intermediate_cache3,
@@ -909,10 +947,7 @@ class TritonWNA16Experts(TritonExperts):
             not apply_router_weight_on_input,
             1,
             config,
-            compute_type=compute_type,
-            use_int8_w8a16=self.quant_config.use_int8_w8a16,
-            use_int4_w4a16=self.quant_config.use_int4_w4a16,
-            block_shape=self.block_shape,
+            compute_type,
             num_input_tokens=num_tokens,
         )
 
