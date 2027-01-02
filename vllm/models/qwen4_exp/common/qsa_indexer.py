@@ -5,14 +5,15 @@
 Each QSA layer keeps a fixed circular buffer of raw index keys (the
 compressor state) and one compressed key. MRoPE models pack exact three-axis
 positions beside the raw keys; text models derive group positions from
-logical positions. The compressor state uses one block per request, while
+logical positions. The compressor state uses one block per request, or one
+positional state of all layers in a Mamba state group (`QSARawKeyRings`), while
     the compressed owner uses `MLAAttentionSpec.tokens_per_state` so its block
 table follows the main KV-cache lifecycle. Their physical tensor storage is
 shared by the generic cache-layout planner.
 """
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from functools import cache
 from typing import ClassVar
 
@@ -27,6 +28,7 @@ from vllm.config import (
 )
 from vllm.config.cache import CacheDType
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.math_utils import cdiv, next_power_of_2, round_up
@@ -38,6 +40,7 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
     MultipleOf,
 )
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import (
     PAD_SLOT_ID,
     split_decodes_and_prefills,
@@ -48,10 +51,13 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    ComponentSpec,
     KVCacheLayerConfig,
     KVCacheLayout,
     KVCacheSpec,
+    MambaSpec,
     MLAAttentionSpec,
+    MultiComponentSpec,
     SparseCacheRole,
 )
 
@@ -224,8 +230,11 @@ def _build_qsa_metadata_kernel(
     visible_blocks_ptr,
     slot_mapping_ptr,
     k_work_metadata_ptr,
+    ring_block_table_ptr,
+    ring_slot_mapping_ptr,
     block_table_stride_0: tl.constexpr,
     block_table_stride_1: tl.constexpr,
+    ring_block_table_stride: tl.constexpr,
     num_reqs,
     num_tokens,
     max_num_work,
@@ -234,6 +243,7 @@ def _build_qsa_metadata_kernel(
     storage_block_size: tl.constexpr,
     compress_ratio: tl.constexpr,
     circular_buffer_size: tl.constexpr,
+    ring_size: tl.constexpr,
     num_block_table_columns: tl.constexpr,
     launch_pdl: tl.constexpr,
     TOKEN_BLOCK_SIZE: tl.constexpr,
@@ -287,6 +297,8 @@ def _build_qsa_metadata_kernel(
         ),
     ).to(tl.int32)
     tl.store(visible_blocks_ptr + token_idx, visible_blocks, mask=store_mask)
+    # Dummy and padding tokens store no KV.
+    stored = tl.load(common_slot_mapping_ptr + token_idx, mask=mapped, other=-1) >= 0
 
     # circular_buffer_size is constexpr, so each builder instance compiles out
     # the other QSA cache owner's slot-mapping rule.
@@ -323,10 +335,7 @@ def _build_qsa_metadata_kernel(
             mask=valid,
             other=-1,
         )
-        valid &= physical_block >= 0
-        valid &= (
-            tl.load(common_slot_mapping_ptr + token_idx, mask=mapped, other=-1) >= 0
-        )
+        valid &= (physical_block >= 0) & stored
         slot = physical_block * storage_block_size + (
             compressed_position % storage_block_size
         )
@@ -334,6 +343,27 @@ def _build_qsa_metadata_kernel(
         tl.store(
             slot_mapping_ptr + token_idx,
             tl.where(valid, slot, -1),
+            mask=store_mask,
+        )
+    if ring_block_table_ptr is not None:
+        # The raw-key rings ride in each request's running Mamba state block.
+        # A dummy batch may name live blocks, so only tokens storing KV write.
+        ring_block = tl.load(
+            ring_block_table_ptr + request_idx * ring_block_table_stride,
+            mask=mapped,
+            other=0,
+        ).to(tl.int64)
+        ring_valid = (
+            stored
+            & (logical_position >= 0)
+            & (token_idx + ring_size >= query_end)
+            & (ring_block > 0)
+        )
+        tl.store(
+            ring_slot_mapping_ptr + token_idx,
+            tl.where(
+                ring_valid, ring_block * ring_size + logical_position % ring_size, -1
+            ),
             mask=store_mask,
         )
     work_tile_start = pid * WORK_BLOCK_SIZE
@@ -410,8 +440,15 @@ def build_qsa_metadata_triton(
     circular_buffer_size: int = 0,
     k_work_metadata_buffer: torch.Tensor | None = None,
     request_capacity: int | None = None,
+    ring_block_table: torch.Tensor | None = None,
+    ring_slot_mapping: torch.Tensor | None = None,
+    ring_size: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build QSA indexer cache and optional pre-indexer work metadata."""
+    """Build QSA indexer cache and optional pre-indexer work metadata.
+
+    With `ring_block_table` (each request's ring block in column 0), also fill
+    `ring_slot_mapping` for rings of `ring_size` rows.
+    """
     num_tokens = common_attn_metadata.num_actual_tokens
     token_to_req = token_to_req_buffer[:num_tokens]
     logical_positions = logical_positions_buffer[:num_tokens]
@@ -433,6 +470,9 @@ def build_qsa_metadata_triton(
         compress_ratio=compress_ratio,
         circular_buffer_size=circular_buffer_size,
         request_capacity=request_capacity,
+        ring_block_table=ring_block_table,
+        ring_slot_mapping=ring_slot_mapping,
+        ring_size=ring_size,
     )
     if circular_buffer_size == 0 and compress_ratio == 1:
         slot_mapping = common_attn_metadata.slot_mapping[:num_tokens]
@@ -454,6 +494,9 @@ def _launch_qsa_metadata_kernel(
     compress_ratio: int,
     circular_buffer_size: int,
     request_capacity: int | None,
+    ring_block_table: torch.Tensor | None = None,
+    ring_slot_mapping: torch.Tensor | None = None,
+    ring_size: int = 0,
 ) -> None:
     """Fill QSA metadata in place; capture-safe given fixed shapes and scalars."""
     num_tokens = token_to_req.shape[0]
@@ -488,8 +531,11 @@ def _launch_qsa_metadata_kernel(
         visible_blocks,
         slot_mapping,
         k_work_metadata_buffer,
+        ring_block_table,
+        ring_slot_mapping,
         block_table.stride(0),
         block_table.stride(1),
+        0 if ring_block_table is None else ring_block_table.stride(0),
         num_reqs,
         num_tokens,
         max_num_work,
@@ -498,6 +544,7 @@ def _launch_qsa_metadata_kernel(
         storage_block_size,
         compress_ratio,
         circular_buffer_size,
+        ring_size,
         block_table.shape[1],
         launch_pdl=_metadata_launch_pdl(),
         TOKEN_BLOCK_SIZE=128,
@@ -519,6 +566,9 @@ def _build_qsa_metadata_torch(
     circular_buffer_size: int = 0,
     k_work_metadata_buffer: torch.Tensor | None = None,
     request_capacity: int | None = None,
+    ring_block_table: torch.Tensor | None = None,
+    ring_slot_mapping: torch.Tensor | None = None,
+    ring_size: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     del request_capacity
     num_tokens = common_attn_metadata.num_actual_tokens
@@ -571,6 +621,16 @@ def _build_qsa_metadata_torch(
         slot_mapping.masked_fill_(
             common_attn_metadata.slot_mapping[:num_tokens] < 0, -1
         )
+    if ring_block_table is not None:
+        assert ring_slot_mapping is not None
+        circular_qsa_slot_mapping(
+            ring_block_table,
+            token_to_req,
+            logical_positions,
+            ring_size,
+            query_start_loc=common_attn_metadata.query_start_loc,
+            out=ring_slot_mapping,
+        ).masked_fill_(common_attn_metadata.slot_mapping[:num_tokens] < 0, -1)
     if k_work_metadata_buffer is not None:
         query_lens = (
             common_attn_metadata.query_start_loc[1:]
@@ -644,6 +704,9 @@ class QSAIndexerMetadata(AttentionMetadata):
     # Key rows per physical cache block.
     storage_block_size: int
     compress_ratio: int
+    # The raw-key rings' metadata when they ride in a Mamba state group, built
+    # with the compressed cache's.
+    ring: "QSAIndexerMetadata | None" = field(default=None, kw_only=True)
 
 
 class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
@@ -651,6 +714,9 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
 
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
     supports_draft_decode_metadata_update = HAS_TRITON
+    # Rings riding in a Mamba state group, which the compressed caches'
+    # builders (for target and draft layers) map.
+    rings: "QSARawKeyRings | None" = None
 
     @property
     def _build_k_work(self) -> bool:
@@ -707,6 +773,12 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
             self.k_work_metadata_buffer = torch.empty(
                 0, 2, dtype=torch.int32, device=device
             )
+        rings = get_layers_from_vllm_config(vllm_config, QSARawKeyRings)
+        self.rings = next(iter(rings.values()), None)
+        if self.rings is not None:
+            self.ring_slot_mapping_buffer = torch.empty(
+                max_tokens, dtype=torch.int64, device=device
+            )
 
     def build(
         self,
@@ -746,6 +818,11 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
                 num_tokens + (self.compress_ratio - 1) * num_requests
             ) // self.compress_ratio
             k_work_metadata = self.k_work_metadata_buffer[:max_num_work]
+        rings = self.rings
+        ring_block_table = ring_slot_mapping = None
+        if rings is not None:
+            ring_block_table = rings.block_table[: common_attn_metadata.num_reqs]
+            ring_slot_mapping = self.ring_slot_mapping_buffer[:num_tokens]
         token_to_req, logical_positions, visible_blocks, slot_mapping = (
             build_qsa_metadata(
                 common_attn_metadata,
@@ -760,9 +837,12 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
                 ),
                 k_work_metadata_buffer=k_work_metadata if build_k_work else None,
                 request_capacity=request_capacity,
+                ring_block_table=ring_block_table,
+                ring_slot_mapping=ring_slot_mapping,
+                ring_size=0 if rings is None else rings.ring_size,
             )
         )
-        return QSAIndexerMetadata(
+        metadata = QSAIndexerMetadata(
             block_table=common_attn_metadata.block_table_tensor,
             slot_mapping=slot_mapping,
             seq_lens=common_attn_metadata.seq_lens,
@@ -783,11 +863,21 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
             storage_block_size=self.storage_block_size,
             compress_ratio=self.compress_ratio,
         )
+        if rings is not None:
+            metadata.ring = replace(
+                metadata,
+                block_table=ring_block_table,
+                slot_mapping=ring_slot_mapping,
+                storage_block_size=rings.ring_size,
+                compress_ratio=1,
+            )
+        return metadata
 
     def update_draft_decode_metadata(self, metadata: QSAIndexerMetadata) -> None:
         if metadata.num_actual_tokens == 0:
             return
         build_k_work = self._build_k_work
+        ring = metadata.ring
         _launch_qsa_metadata_kernel(
             metadata.query_start_loc,
             metadata.seq_lens,
@@ -804,6 +894,9 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
                 self.kv_cache_spec.block_size if self.is_circular_buffer else 0
             ),
             request_capacity=self.request_capacity if build_k_work else None,
+            ring_block_table=None if ring is None else ring.block_table,
+            ring_slot_mapping=None if ring is None else ring.slot_mapping,
+            ring_size=0 if ring is None else ring.storage_block_size,
         )
 
 
@@ -948,7 +1041,10 @@ class QSARawKeyCache(_QSAIndexerCache):
         """Round the span up to a power of two for the attention block-size LCM."""
         return next_power_of_2(self.compress_ratio + vllm_config.num_speculative_tokens)
 
-    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
+        if get_layers_from_vllm_config(vllm_config, QSARawKeyRings):
+            # `QSARawKeyRings` holds every layer's ring.
+            return None
         # Hold the open group's committed keys plus every row a speculative
         # step stores before acceptance is known, rounded up to a power of two so
         # the ring divides the attention block size (it joins the LCM that sets
@@ -986,10 +1082,135 @@ class QSACompressedKeyCache(_QSAIndexerCache):
         return FullAttentionManager.layer_config(spec)
 
 
+class QSARawKeyRingsMetadataBuilder(AttentionMetadataBuilder[AttentionMetadata]):
+    """Builds nothing: the compressed-key caches' builders map the rings."""
+
+    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
+    # Declared so that the model state refreshes the state indices the rings are
+    # mapped with, even on a rank without other Mamba layers.
+    mamba_aligned_state_indices: torch.Tensor | None = None
+
+    def __init__(
+        self,
+        kv_cache_spec: KVCacheSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+    ) -> AttentionMetadata:
+        return AttentionMetadata()
+
+
+class QSARawKeyRingsBackend(AttentionBackend):
+    @staticmethod
+    def get_name() -> str:
+        return "QWEN4_EXP_QSA_RINGS"
+
+    @staticmethod
+    def get_builder_cls() -> type[QSARawKeyRingsMetadataBuilder]:
+        return QSARawKeyRingsMetadataBuilder
+
+    @classmethod
+    def is_ssm(cls) -> bool:
+        return True
+
+    @classmethod
+    def supports_device_cpu_query_lens_mismatch(cls) -> bool:
+        return True
+
+
+class QSARawKeyRings(nn.Module, MambaBase):
+    """The raw-key rings of every QSA layer as one positional Mamba state.
+
+    A ring holds only the open compression group, which is empty on every
+    block boundary, so a request's rings ride in its running block of a Mamba
+    state group: they move with its other states between blocks, and KV
+    transfers carry them. The layers read and write their rings through views
+    of this state; the compressed-key caches' builders map them.
+    """
+
+    # Each batch row's running state block in column 0, kept current by the
+    # model runner.
+    block_table: torch.Tensor
+
+    def __init__(self, layers: list[QSARawKeyCache], vllm_config: VllmConfig) -> None:
+        super().__init__()
+        layer = layers[0]
+        self.layers = layers
+        self.ring_size = layer.get_block_size_alignment(vllm_config)
+        self.compress_ratio = layer.compress_ratio
+        self.state_shape = (len(layers), self.ring_size, layer.head_size)
+        self.dtype = layer.dtype
+        assert all(
+            (other.compress_ratio, other.head_size, other.dtype)
+            == (self.compress_ratio, layer.head_size, self.dtype)
+            for other in layers
+        )
+        self.kv_cache = (torch.tensor([]),)
+        # One layer number, as connectors that parse layer names expect.
+        self.prefix = f"{layer.prefix}.rings"
+        static_context = vllm_config.compilation_config.static_forward_context
+        if self.prefix in static_context:
+            raise ValueError(f"Duplicate layer name: {self.prefix}")
+        static_context[self.prefix] = self
+
+    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        super().bind_kv_cache(kv_cache)
+        for i, layer in enumerate(self.layers):
+            layer.kv_cache = self.kv_cache[0][:, i].unsqueeze(2)
+
+    def get_state_shape(self) -> tuple[tuple[int, ...]]:
+        return (self.state_shape,)
+
+    def get_state_dtype(self) -> tuple[torch.dtype]:
+        return (self.dtype,)
+
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
+        """The state's spec, with each layer's ring named as a component."""
+        spec = super().get_kv_cache_spec(vllm_config)
+        ring_bytes = math.prod(self.state_shape[1:]) * self.dtype.itemsize
+        rings = MultiComponentSpec(
+            block_size=spec.block_size,
+            component_specs=tuple(
+                (
+                    layer.prefix,
+                    ComponentSpec(
+                        block_size=spec.block_size,
+                        state_content_bytes=ring_bytes,
+                        num_token_rows=self.ring_size,
+                        is_draft=layer.is_draft_layer,
+                    ),
+                )
+                for layer in self.layers
+            ),
+        )
+        return replace(spec, component_specs=(("rings", rings),))
+
+    @property
+    def mamba_type(self) -> MambaAttentionBackendEnum:
+        return MambaAttentionBackendEnum.QWEN4_EXP_QSA_RINGS
+
+    @property
+    def is_kv_cache_tp_replicated(self) -> bool:
+        return True
+
+    def get_cache_checkpoint_alignment(self) -> int:
+        # A checkpoint on a group boundary holds no ring row anyone reads.
+        return self.compress_ratio
+
+
 __all__ = [
     "QSACompressedKeyCache",
     "QSAIndexerMetadata",
     "QSARawKeyCache",
+    "QSARawKeyRings",
     "QSAIndexerMetadataBuilder",
     "QSAIndexerBackend",
     "canonical_qsa_rope_positions",

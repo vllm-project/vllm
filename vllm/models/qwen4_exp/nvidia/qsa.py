@@ -883,7 +883,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         num_tokens = main_metadata.num_actual_tokens
         indexer_metadata = cast(
             QSAIndexerMetadata,
-            metadata[self.indexer.raw_key_cache.prefix],
+            metadata[self.indexer.compressed_key_cache.prefix],
         )
         main_kv_cache = self.kv_cache
         slot_mapping = main_metadata.slot_mapping

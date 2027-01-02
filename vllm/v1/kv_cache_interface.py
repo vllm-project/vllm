@@ -320,6 +320,12 @@ class ComponentSpec(KVCacheSpec):
     max_tp_shards: int | None = None
     """Distinct shards this component splits into across TP; consecutive TP
     ranks hold replicas when TP exceeds this. None: not replicated."""
+    num_token_rows: int = 1
+    """Equal rows that a request's first tokens fill in order, e.g. of a token
+    ring; a request with fewer tokens leaves the rest unwritten. 1: a state
+    that is always valid whole."""
+    is_draft: bool = False
+    """Whether the speculative decoding draft model writes it."""
 
     def get_num_kernel_states(self, kernel_block_size: int) -> int:
         return self.num_kernel_states

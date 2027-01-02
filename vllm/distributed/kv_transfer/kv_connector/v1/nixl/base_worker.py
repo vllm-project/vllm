@@ -694,9 +694,14 @@ class NixlBaseConnectorWorker:
             isinstance(spec, MambaSpec) for spec in self._layer_specs.values()
         )
         assert not self._has_mamba or self._is_hma_required
+        # The ring of a compressed sparse attention's raw index keys has a cache
+        # group of its own or, next to linear attention, may be a Mamba state.
         self._is_csa_linear = any(
             issubclass(group.manager_cls, CircularBufferManager)
             for group in kv_cache_config.kv_cache_groups
+        ) or (
+            self._has_mamba
+            and any(spec.tokens_per_state > 1 for spec in self._layer_specs.values())
         )
 
         # Agent.

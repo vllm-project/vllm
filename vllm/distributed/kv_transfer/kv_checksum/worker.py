@@ -324,16 +324,19 @@ def _mamba_caches(
     caches: list[_LayerCache] = []
     first_head = 0
     views = spec.slice_for_tp_transfer(cache.view(torch.uint8)).values()
-    for (_, _, dtype, replicas), view in zip(
+    for (_, part, dtype, replicas), view in zip(
         _mamba_components(spec, tp_size), views, strict=True
     ):
+        if part.is_draft:
+            continue
         piece_dtype = _MAMBA_PIECE_DTYPES.get(dtype.itemsize)
         if piece_dtype is None:
             raise _UnsupportedGroupError(f"its {dtype} states are not 2 or 4 bytes")
         heads = view.shape[1]
         try:
-            # One token per block: a state is never partially valid.
-            pieces = view.view(piece_dtype).view(num_blocks, 1, heads, 1, -1)
+            pieces = view.view(piece_dtype).view(
+                num_blocks, 1, heads, part.num_token_rows, -1
+            )
         except RuntimeError as e:
             raise _UnsupportedGroupError("its states cannot be viewed by heads") from e
         caches.append(_LayerCache(number, pieces, replicas, heads, first_head))

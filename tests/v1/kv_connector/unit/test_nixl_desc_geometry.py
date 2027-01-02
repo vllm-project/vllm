@@ -1934,11 +1934,14 @@ def test_dcp_rejects_different_logical_block_sizes():
 
 
 def _make_csa_linear_ple_worker(
-    scratch_aliases: str = "compressed", ple_page_size: int = 256
+    scratch_aliases: str | None = "compressed",
+    ple_page_size: int = 256,
+    kv_buffer_device: str = "cuda",
 ):
-    """`scratch_aliases` selects which pages the compressor ring overlays;
-    `ple_page_size` widens the PLE page beyond the page it shares a region
-    with (block-outer layout: both start at byte 0 of the block)."""
+    """`scratch_aliases` selects which pages the compressor ring overlays (None:
+    the ring has no cache group of its own); `ple_page_size` widens the PLE page
+    beyond the page it shares a region with (block-outer layout: both start at
+    byte 0 of the block)."""
     from unittest.mock import MagicMock
 
     from vllm.config import set_current_vllm_config
@@ -2018,6 +2021,14 @@ def _make_csa_linear_ple_worker(
             ("compressed.0", "compressor_state.0"),
             ("compressed.1", "compressor_state.1"),
         )
+    elif scratch_aliases is None:
+        compressor_state_specs = {}
+        tensor_regions = (
+            ("main_kv.0", "mamba.sharded", "mamba.ple"),
+            ("main_kv.1",),
+            ("compressed.0",),
+            ("compressed.1",),
+        )
     else:
         assert scratch_aliases == "main_kv"
         tensor_regions = (
@@ -2048,7 +2059,11 @@ def _make_csa_linear_ple_worker(
         ],
         kv_cache_groups=[
             group(compressed_sparse_specs),
-            group(compressor_state_specs),
+            *(
+                [group(compressor_state_specs, CircularBufferManager)]
+                if compressor_state_specs
+                else []
+            ),
             KVCacheGroupSpec(["mamba.sharded"], sharded_mamba_spec),
             KVCacheGroupSpec(["mamba.ple"], ple_spec),
         ],
@@ -2057,7 +2072,7 @@ def _make_csa_linear_ple_worker(
     vllm_config = create_vllm_config(block_size=4)
     vllm_config.cache_config.enable_prefix_caching = False
     assert vllm_config.kv_transfer_config is not None
-    vllm_config.kv_transfer_config.kv_buffer_device = "cuda"
+    vllm_config.kv_transfer_config.kv_buffer_device = kv_buffer_device
     fake_backend = MagicMock()
     fake_backend.get_supported_kernel_block_sizes.return_value = [4]
     fake_backend.get_name.return_value = "TEST_ATTN"
@@ -2120,6 +2135,15 @@ def test_csa_linear_scratch_follows_the_pages_it_overlays(scratch_aliases):
     ]
     assert regions[2] == [_region_of(worker, "mamba.sharded")]
     assert regions[3] == [_region_of(worker, "mamba.ple")]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("scratch_aliases", ["compressed", None])
+def test_csa_linear_rejects_host_staging(scratch_aliases):
+    """Host staging corrupts these models' KV, whether the scratch ring has a
+    cache group of its own or is part of a Mamba state (Qwen4Exp on NVIDIA)."""
+    with pytest.raises(NotImplementedError, match="host staging"):
+        _make_csa_linear_ple_worker(scratch_aliases, kv_buffer_device="cpu")
 
 
 @pytest.mark.cpu_test

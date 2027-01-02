@@ -1,18 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Model-runner state for Qwen4Exp PLE inputs."""
+"""Model-runner state for Qwen4Exp PLE inputs and QSA raw-key rings."""
 
 from typing import Any
 
 import torch
 import torch.nn as nn
 
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_layers_from_vllm_config
+from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.states import RequestState
 
+from ..common.qsa_indexer import QSARawKeyCache, QSARawKeyRings
 from .ngram_embedding import (
     Qwen4ExpNGramEmbedding,
     Qwen4ExpPLEHostStagedEmbedding,
@@ -21,7 +24,8 @@ from .ngram_embedding import (
 
 
 class Qwen4ExpModelState(MambaHybridModelState):
-    """Add rollback-safe PLE n-gram context to the model inputs."""
+    """Add rollback-safe PLE n-gram context to the model inputs, and keep the
+    QSA raw-key rings of the target and draft layers in a Mamba state group."""
 
     def __init__(
         self,
@@ -31,6 +35,13 @@ class Qwen4ExpModelState(MambaHybridModelState):
         device: torch.device,
     ) -> None:
         super().__init__(vllm_config, model, encoder_cache, device)
+        # Built after the drafter is loaded and before the KV cache is planned.
+        raw_caches = get_layers_from_vllm_config(vllm_config, QSARawKeyCache)
+        self.qsa_rings = (
+            QSARawKeyRings(list(raw_caches.values()), vllm_config)
+            if raw_caches
+            else None
+        )
         config = self.model_config.hf_text_config
         self.uses_ngram_embedding = bool(config.ple_layer_ids)
         if not self.uses_ngram_embedding:
@@ -67,6 +78,27 @@ class Qwen4ExpModelState(MambaHybridModelState):
             if isinstance(module, Qwen4ExpNGramEmbedding)
             and isinstance(module.ngram_embedding, Qwen4ExpPLEHostStagedEmbedding)
         ]
+
+    def initialize_kv_cache(
+        self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
+    ) -> None:
+        super().initialize_kv_cache(kv_cache_config, block_tables)
+        if self.qsa_rings is None:
+            return
+        group_id = next(
+            i
+            for i, group in enumerate(kv_cache_config.kv_cache_groups)
+            if self.qsa_rings.prefix in group.layer_names
+        )
+        # The state indices the group's Mamba layers read: column 0 is each
+        # batch row's running block, refreshed before metadata is built.
+        if self.prefix_caching:
+            ctx = self._mamba_ctx
+            assert ctx is not None and ctx.aligned_state_indices is not None
+            block_table = ctx.aligned_state_indices[ctx.mamba_group_ids.index(group_id)]
+        else:
+            block_table = block_tables.input_block_tables[group_id]
+        self.qsa_rings.block_table = block_table
 
     def _prepare_ngram_context(
         self,

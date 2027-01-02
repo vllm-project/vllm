@@ -308,6 +308,10 @@ class MambaAttentionBackendEnum(Enum, metaclass=_AttentionBackendEnumMeta):
     SHORT_CONV = "vllm.v1.attention.backends.short_conv_attn.ShortConvAttentionBackend"
     LINEAR = "vllm.v1.attention.backends.linear_attn.LinearAttentionBackend"
     GDN_ATTN = "vllm.v1.attention.backends.gdn_attn.GDNAttentionBackend"
+    # Qwen4Exp's QSA raw-key rings (model-driven, a state in a GDN state group).
+    QWEN4_EXP_QSA_RINGS = (
+        "vllm.models.qwen4_exp.common.qsa_indexer.QSARawKeyRingsBackend"
+    )
     # Placeholder for third-party/custom backends - must be registered before use
     # set to None to avoid alias with other backend, whose value is an empty string
     CUSTOM = None

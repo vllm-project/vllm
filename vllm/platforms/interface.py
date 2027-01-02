@@ -1294,17 +1294,12 @@ class Platform:
         if packed_block_size is not None:
             return
 
-        # Pad mamba page size to exactly match attention page size
+        # Pad mamba page size to exactly match attention page size. If the largest
+        # state fills the page, a model's smaller ones still need the padding.
         attn_page_size = cache_config.block_size * attn_page_size_1_token
         assert attn_page_size >= mamba_page_size
 
-        if attn_page_size == mamba_page_size:
-            return
-
-        if (
-            cache_config.mamba_page_size_padded is None
-            or cache_config.mamba_page_size_padded != attn_page_size
-        ):
+        if cache_config.mamba_page_size_padded != attn_page_size:
             cache_config.mamba_page_size_padded = attn_page_size
             mamba_padding_pct = (
                 100 * (attn_page_size - mamba_page_size) / mamba_page_size

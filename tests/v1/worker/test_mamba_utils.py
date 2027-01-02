@@ -942,6 +942,69 @@ def test_mamba_groups_support_mixed_specs_in_uniform_group():
     assert ctx.state_conv_widths.tolist() == [4, 0, 4, 0, 12]
 
 
+def test_replayssm_groups_use_their_tracker_layers_spec():
+    """A conv-only layer without trackers may lead a ReplaySSM group (Qwen4Exp's
+    PLE rides in a GDN group); every group must still hand the ReplaySSM
+    context its tracker layers' spec, which all groups share."""
+    conv_shape = (8, 6) if is_conv_state_dim_first() else (6, 8)
+    bf16, fp32 = torch.bfloat16, torch.float32
+    # 16-byte aligned SSM state and rings, as FlashInfer ReplaySSM requires.
+    mixer_spec = MambaSpec(
+        block_size=16,
+        shapes=(conv_shape, (1, 4, 4), (1, 20, 4), (1, 20, 4), (1, 20), (2,)),
+        dtypes=(bf16, fp32, bf16, bf16, fp32, torch.int32),
+        page_size_padded=576,
+    )
+
+    class AlignedReplaySSMMixer(_TestReplaySSMMixer):
+        def get_state_shape(self) -> tuple[tuple[int, ...], ...]:
+            return mixer_spec.shapes
+
+        def get_state_dtype(self) -> tuple[torch.dtype, ...]:
+            return mixer_spec.dtypes
+
+    mixers = {f"layers.{i}.mixer": AlignedReplaySSMMixer() for i in range(2)}
+    for mixer in mixers.values():
+        mixer.bind_kv_cache(torch.zeros((4, 1, 1, 576), dtype=torch.int8))
+        mixer.A = -torch.ones(1)
+        mixer.replayssm_buffer_len = 16
+    conv_spec = MambaSpec(
+        block_size=16,
+        shapes=((12, 8),),
+        dtypes=(torch.float16,),
+        page_size_padded=576,
+        mamba_type=MambaAttentionBackendEnum.SHORT_CONV,
+    )
+    config = MambaManager.config(enable_prefix_caching=True)
+    kv_cache_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers(
+                {
+                    "layers.0.ple": KVCacheLayerConfig(config, conv_spec),
+                    "layers.0.mixer": KVCacheLayerConfig(config, mixer_spec),
+                }
+            ),
+            KVCacheGroup.from_layers(
+                {"layers.1.mixer": KVCacheLayerConfig(config, mixer_spec)}
+            ),
+        ],
+    )
+    ple = MagicMock(kv_cache=(torch.empty(4, 12, 8, dtype=torch.float16),))
+    forward_context = {"layers.0.ple": ple, **mixers}
+    ctx = _make_gpu_ctx(
+        _TestConfig(), kv_cache_config, torch.device("cpu"), forward_context
+    )
+    block_tables = [torch.zeros(4, 8, dtype=torch.int32)] * 2
+    ctx.initialize_from_forward_context(
+        kv_cache_config, forward_context, _COPY_FUNCS, block_tables
+    )
+
+    assert ctx.replayssm is not None
+    assert ctx.replayssm.mixers == list(mixers.values())
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
 def test_v2_align_ctx_binds_request_slot_tables_for_state_copies():
     """V2 state copies may run steps after their batch (PP), so they must read
