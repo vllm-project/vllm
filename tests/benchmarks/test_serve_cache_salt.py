@@ -94,7 +94,16 @@ def test_rejected_cache_salt_falls_back_despite_transient_error():
     assert salted == [True, False, True, True, False, False, False]
 
 
-def test_rejected_cache_salt_falls_back_to_unsalted():
+def test_rejected_cache_salt_falls_back_to_unsalted(
+    capsys: pytest.CaptureFixture[str],
+):
     salted = asyncio.run(_salted_requests(lambda _, has_salt: 400 if has_salt else 200))
     # ready check (400) + unsalted, 2 warmups (400) + 2 unsalted, measured request
     assert salted == [True, False, True, True, False, False, False]
+    assert "warmup requests succeeded" not in capsys.readouterr().out
+
+
+def test_failed_warmups_are_reported(capsys: pytest.CaptureFixture[str]):
+    # ready check, 2 warmups (503, 200), measured request
+    asyncio.run(_salted_requests(lambda n, _: 503 if n == 2 else 200))
+    assert "WARNING: 1 of 2 warmup requests succeeded" in capsys.readouterr().out

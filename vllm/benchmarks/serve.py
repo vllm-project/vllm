@@ -1050,12 +1050,18 @@ async def benchmark(
             )
             if warmup_pbar is not None:
                 warmup_pbar.reset()
-            await asyncio.gather(
+            warmup_outputs = await asyncio.gather(
                 *(warmup_limited_request_func(salted=False) for _ in range(num_warmups))
             )
 
         if warmup_pbar is not None:
             warmup_pbar.close()
+        num_succeeded = sum(output.success for output in warmup_outputs)
+        if num_succeeded < num_warmups:
+            print(
+                f"WARNING: {num_succeeded} of {num_warmups} warmup requests "
+                "succeeded; the measured run may include cold-start effects."
+            )
         print("Warmup run completed.")
 
     print("Starting main benchmark run...")
