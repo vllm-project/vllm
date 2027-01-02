@@ -178,6 +178,26 @@ steps:
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
 
+- label: ":computer: (CPU) Model Share Deferrable"
+  key: model-share-deferrable-cpu
+  automatic_shard: true
+  depends_on:
+  - image-build-cpu
+  timeout_in_minutes: 15
+  device: cpu-small
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - vllm/model_executor/layers/fused_moe/router/gate_linear.py
+  - vllm/model_executor/model_loader/ipc_weight_cache_loader.py
+  - vllm/model_executor/model_loader/utils.py
+  - vllm/model_executor/model_loader/weight_utils.py
+  - vllm/preload/
+  - vllm/v1/worker/gpu/model_runner.py
+  - vllm/v1/worker/gpu_worker.py
+  - tests/model_executor/model_loader/test_model_share_deferrable.py
+  commands:
+  - pytest -v -s tests/model_executor/model_loader/test_model_share_deferrable.py
+
 - label: ":nvidia: (B200) [Nightly] Weight Reload Refit Extra Cases"
   device: b200-k8s
   key: weight-reload-refit-nightly

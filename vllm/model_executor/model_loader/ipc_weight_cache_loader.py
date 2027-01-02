@@ -36,6 +36,7 @@ from vllm.preload.utils import (
     is_draft_model_cacheable,
     record_external_weight_charge,
     record_external_weight_fallback,
+    track_post_load_param_access,
 )
 from vllm.preload.weight_seed.utils import rebuild_tensors
 from vllm.tracing import instrument
@@ -114,7 +115,10 @@ class IpcWeightCacheLoader(BaseModelLoader):
                 raise
             logger.warning("Weight vault miss/unusable (%s); loading from disk", e)
             record_external_weight_fallback(self.charge_key)
-            model = self._default_loader().load_model(vllm_config, model_config, prefix)
+            with track_post_load_param_access():
+                model = self._default_loader().load_model(
+                    vllm_config, model_config, prefix
+                )
             deposit_to_vault(
                 model,
                 VaultTarget(

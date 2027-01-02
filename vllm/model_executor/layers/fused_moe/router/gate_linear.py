@@ -15,7 +15,7 @@ from vllm.model_executor.layers.linear import (
     UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.utils import refill_derived
+from vllm.model_executor.utils import is_weights_pre_processed, refill_derived
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -476,6 +476,8 @@ class _GateLinearMethod(UnquantizedLinearMethod):
         # CPU.
         super().process_weights_after_loading(layer)
         if not layer.allow_rocm_bf16x3_router_gemm:
+            return
+        if is_weights_pre_processed() and layer._bf16x3_weight is not None:
             return
         try:
             from vllm.model_executor.layers.fused_moe.router import (

@@ -82,6 +82,7 @@ from vllm.multimodal.encoder_budget import (
     MultiModalBudget,
 )
 from vllm.platforms import current_platform
+from vllm.preload.model_share import guard_pending_async_model_load
 from vllm.sampling_params import SamplingParams
 from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
@@ -504,9 +505,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         eplb_models_added: bool,
         load_dummy_weights: bool,
     ) -> None:
-        self.model_state = init_model_state(
-            self.vllm_config, self.model, self.encoder_cache, self.device
-        )
+        with guard_pending_async_model_load(self.model):
+            self.model_state = init_model_state(
+                self.vllm_config, self.model, self.encoder_cache, self.device
+            )
         if self.pp_handler is not None:
             self.pp_handler.relay_positions = (
                 self.model_state.positions_depend_on_encoder
