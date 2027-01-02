@@ -941,6 +941,9 @@ request's output length or at EOS, whichever comes first; finished sequences
 remain padded in the static batch. Models without an EOS stopping condition
 are batched only with requests of the same output length.
 
+The HF benchmark counts each prompt once, even with `--n` greater than one.
+Prompt counts include special tokens added by the tokenizer and exclude batch padding.
+
 With `--backend hf`, output token counts include every sequence generated for
 each prompt with `--n`. The count includes the end-of-sequence token and excludes
 batch padding after EOS or the request's output length.
