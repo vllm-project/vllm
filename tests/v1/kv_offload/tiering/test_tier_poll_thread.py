@@ -677,7 +677,7 @@ def test_failure_burst_does_not_stop_the_thread(manager_and_tier):
     """
     manager, tier = manager_and_tier
     assert tier.served.wait(_SETTLE_S)
-    tier.served.clear()
+    recovered = threading.Event()
     failures_left = 300
 
     def flaky(parent):
@@ -685,10 +685,11 @@ def test_failure_burst_does_not_stop_the_thread(manager_and_tier):
         if failures_left > 0:
             failures_left -= 1
             raise RuntimeError("transient")
+        recovered.set()
 
     tier.on_serve = flaky
 
-    assert tier.served.wait(_SETTLE_S * 10), "thread did not recover"
+    assert recovered.wait(_SETTLE_S * 10), "thread did not recover"
     assert failures_left == 0
     assert _live_control_threads()
 
