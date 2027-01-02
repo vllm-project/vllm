@@ -29,7 +29,7 @@ class VocabParallelEmbeddingWithLoRA(BaseLayerWithLoRA):
         lora_config: LoRAConfig,
         model_config: PreTrainedConfig | None = None,
     ) -> None:
-        device = _get_lora_device(self.base_layer)
+        device = self._lora_device or _get_lora_device(self.base_layer)
         self.lora_a_stacked = torch.zeros(
             (
                 max_loras,

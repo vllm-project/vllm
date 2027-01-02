@@ -10,6 +10,7 @@ import torch
 from safetensors.torch import load_file
 from torch import nn
 
+from tests.config_utils import create_test_vllm_config
 from tests.kernels.moe.utils import make_dummy_moe_config
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.lora import LoRAConfig
@@ -35,7 +36,16 @@ from vllm.lora.peft_helper import PEFTHelper
 from vllm.lora.request import LoRARequest
 from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager, WorkerLoRAManager
 from vllm.model_executor.layers.fused_moe import GateLinear
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.linear import (
+    MergedColumnParallelLinear,
+    ReplicatedLinear,
+)
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    VocabParallelEmbedding,
+)
+from vllm.model_executor.models.interfaces import SupportsLoRA
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.platforms import current_platform
 
@@ -711,6 +721,63 @@ def test_dummy_3d_moe_lora_is_sized_by_global_experts(ep_size):
 
     assert dummy.loras["experts"].lora_a.shape[0] == rank * global_experts
     assert dummy.loras["experts.base_layer"].lora_a.shape[0] == rank * global_experts
+
+
+def test_lora_manager_allocates_adapters_on_execution_device(
+    default_vllm_config, dist_init
+):
+    """Adapter placement must not depend on the base weight storage device."""
+    device = torch.device(DEVICES[0])
+    # On CPU, meta weights exercise allocation independently of storage.
+    storage_device = torch.device("meta" if device.type == "cpu" else "cpu")
+    vllm_config = create_test_vllm_config()
+    assert vllm_config.model_config is not None
+    hf_config = vllm_config.model_config.hf_config
+    dtype = vllm_config.model_config.dtype
+
+    class AllocationModel(nn.Module, SupportsLoRA):
+        embedding_modules = {"embed_tokens": "input_embeddings", "lm_head": "lm_head"}
+        packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+
+        def __init__(self):
+            super().__init__()
+            self.config = hf_config
+            self.proj = ReplicatedLinear(16, 16, bias=False, params_dtype=dtype)
+            self.gate_up_proj = MergedColumnParallelLinear(
+                16, [16, 16], bias=False, params_dtype=dtype
+            )
+            self.embed_tokens = VocabParallelEmbedding(64, 16, params_dtype=dtype)
+            self.lm_head = ParallelLMHead(64, 16, params_dtype=dtype)
+            self.logits_processor = LogitsProcessor(64)
+
+    with torch.device(storage_device):
+        model = AllocationModel()
+    base_weights = (
+        model.proj.weight,
+        model.gate_up_proj.weight,
+        model.embed_tokens.weight,
+        model.lm_head.weight,
+    )
+    manager = LoRAModelManager(
+        model,
+        2,
+        8,
+        64,
+        LoRAConfig(
+            max_loras=1,
+            max_lora_rank=8,
+            lora_dtype=dtype,
+            enable_embedding_modules=True,
+        ),
+        device=device,
+        vllm_config=vllm_config,
+    )
+    assert set(manager.modules) == {"proj", "gate_up_proj", "embed_tokens", "lm_head"}
+    assert all(weight.device == storage_device for weight in base_weights)
+    for layer in manager.modules.values():
+        for stacked in (layer.lora_a_stacked, layer.lora_b_stacked):
+            weights = (stacked,) if isinstance(stacked, torch.Tensor) else stacked
+            assert weights and all(weight.device == device for weight in weights)
 
 
 @pytest.mark.parametrize("device", DEVICES)

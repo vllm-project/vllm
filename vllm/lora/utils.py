@@ -4,6 +4,7 @@
 import os
 from typing import TYPE_CHECKING
 
+import torch
 from huggingface_hub.utils import HfHubHTTPError, HFValidationError
 from torch import nn
 from transformers import PreTrainedConfig
@@ -129,6 +130,8 @@ def from_layer(
     lora_config: LoRAConfig,
     packed_modules_list: list,
     model_config: PreTrainedConfig | None = None,
+    *,
+    device: torch.device | None = None,
 ) -> nn.Module:
     for lora_cls in _all_lora_classes:
         # specifying kwargs so they can be easily accessed in decorator
@@ -139,6 +142,8 @@ def from_layer(
             model_config=model_config,
         ):
             instance_layer = lora_cls(layer)
+            if device is not None:
+                instance_layer.set_lora_device(device)
             instance_layer.create_lora_weights(max_loras, lora_config, model_config)
             return instance_layer
     return layer
@@ -150,12 +155,14 @@ def from_layer_logits_processor(
     max_loras: int,
     lora_config: LoRAConfig,
     model_config: PreTrainedConfig | None = None,
+    *,
+    device: torch.device | None = None,
 ) -> LogitsProcessorWithLoRA:
     ret = LogitsProcessorWithLoRA(
         layer,
         lm_head.embedding_dim,
         lm_head.weight.dtype,
-        lm_head.weight.device,
+        device if device is not None else lm_head.weight.device,
         lm_head.get_sharded_to_full_mapping(),
     )
     ret.create_lora_weights(max_loras, lora_config, model_config)
@@ -169,6 +176,7 @@ def from_layer_classification(
     model_config: PreTrainedConfig | None = None,
     *,
     is_token_level: bool = False,
+    device: torch.device | None = None,
 ) -> BaseClassificationHeadWithLoRA:
     head_cls = (
         TokenClassificationHeadWithLoRA
@@ -176,6 +184,8 @@ def from_layer_classification(
         else ClassificationHeadWithLoRA
     )
     instance_layer = head_cls(layer)
+    if device is not None:
+        instance_layer.set_lora_device(device)
     instance_layer.create_lora_weights(max_loras, lora_config, model_config)
     return instance_layer
 

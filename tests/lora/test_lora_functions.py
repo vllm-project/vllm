@@ -16,8 +16,11 @@ from vllm.entrypoints.launchers.api_server.entry import (
 )
 from vllm.exceptions import VLLMValidationError
 from vllm.lora.request import LoRARequest, _TensorLoRARequest
+from vllm.platforms import current_platform
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.worker.worker_base import WorkerBase
+
+from ..models.utils import check_logprobs_close
 
 MODEL_PATH = "Qwen/Qwen3-0.6B"
 LORA_MODULE_PATH = "vllm/self_cognition_Alice"
@@ -27,6 +30,51 @@ LORA_RANK = 8
 def make_lora_request(lora_id: int):
     return LoRARequest(
         lora_name=f"{lora_id}", lora_int_id=lora_id, lora_path=LORA_MODULE_PATH
+    )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="Prefetch offload requires CUDA or ROCm",
+)
+def test_lora_with_prefetch_offload(vllm_runner):
+    """Prefetch offloading must preserve LoRA startup and adapter outputs."""
+
+    def run(offload_group_size: int):
+        with vllm_runner(
+            MODEL_PATH,
+            enable_lora=True,
+            max_loras=1,
+            max_lora_rank=LORA_RANK,
+            max_model_len=128,
+            gpu_memory_utilization=0.45,
+            enforce_eager=True,
+            offload_group_size=offload_group_size,
+            offload_num_in_group=1,
+            offload_prefetch_step=1,
+        ) as runner:
+            prompt = runner.llm.llm_engine.get_tokenizer().apply_chat_template(
+                [{"role": "user", "content": "Who are you?"}],
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+            outputs = runner.generate_greedy_logprobs(
+                [prompt],
+                max_tokens=16,
+                num_logprobs=5,
+                lora_request=make_lora_request(1),
+            )
+            assert "Alice" in outputs[0][1]
+            return outputs
+
+    resident = run(0)
+    prefetched = run(1)
+    check_logprobs_close(
+        outputs_0_lst=resident,
+        outputs_1_lst=prefetched,
+        name_0="resident",
+        name_1="prefetched",
     )
 
 
