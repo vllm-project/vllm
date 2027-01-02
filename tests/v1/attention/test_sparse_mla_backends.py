@@ -4004,10 +4004,13 @@ def test_hisparse_resolve_residency_preserves_rows_across_eviction(row_width, kv
     [
         (1, 32, False),
         (8, 576, True),
+        (32, 32, False),
+        (33, 576, True),
         (63, 32, False),
         (64, 576, True),
         (65, 32, False),
         (129, 576, True),
+        (513, 32, False),
     ],
 )
 @pytest.mark.parametrize("use_graph", [False, True])
@@ -4067,7 +4070,8 @@ def test_hisparse_compact_gather_preserves_strided_payload(
         graph.replay()
     torch.testing.assert_close(backing.cpu(), expected, rtol=0, atol=0)
 
-    # Replay must consume fresh miss counts, including a completely empty plan.
+    # Replay must consume fresh miss counts, including a completely empty plan
+    # and a skewed plan with misses concentrated in the last row.
     backing.fill_(sentinel)
     counts_gpu.zero_()
     if graph is not None:
@@ -4077,6 +4081,23 @@ def test_hisparse_compact_gather_preserves_strided_payload(
     torch.testing.assert_close(
         backing.cpu(), torch.full(shape, sentinel, dtype=torch.uint8), rtol=0, atol=0
     )
+
+    backing.fill_(sentinel)
+    counts_gpu[-1] = top_k
+    if graph is not None:
+        graph.replay()
+    else:
+        run()
+    last_active = torch.zeros((num_rows, top_k), dtype=torch.bool)
+    last_active[-1] = True
+    last_active &= (source >= 0) & (destination >= 0) & (destination < hot_rows)
+    expected_last = torch.full(shape, sentinel, dtype=torch.uint8)
+    for copy_from_host in (False, True):
+        selected = last_active & ((source < host_rows) == copy_from_host)
+        slots = destination[selected].to(torch.long)
+        payload = host[source[selected].to(torch.long)] if copy_from_host else 0
+        expected_last[slots // block_size, slots % block_size] = payload
+    torch.testing.assert_close(backing.cpu(), expected_last, rtol=0, atol=0)
 
 
 @requires_hisparse_ops
