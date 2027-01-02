@@ -10,6 +10,7 @@ import torch
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
+    from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAAttention
     from vllm.v1.worker.gpu_worker import Worker
 
 logger = init_logger(__name__)
@@ -24,7 +25,7 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         return
     indexer = None
     # First owner per KV dtype: `--kv-cache-dtype-skip-layers` can mix them.
-    owners: dict[bool, torch.nn.Module] = {}
+    owners: dict[bool, Qwen4ExpQSAAttention] = {}
     for layer in worker.get_model().modules():
         if indexer is None and isinstance(layer, qsa_module.QSAIndexer):
             indexer = layer
@@ -140,6 +141,26 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         "Warmed up Qwen4Exp QSA sparse attention kernels: %s.",
         attention_profiles,
     )
+    sharding = owner.impl.prefill_sharding
+    limits = owner.auto_prefill_min_rows
+    if sharding is not None and limits is not None:
+        assert sharding.peer is not None
+        sharding.peer.warmup()
+        # Compile both transports when long batches can exceed the striped buffer.
+        outputs: list[tuple[torch.Tensor, ...] | None] = [None]
+        if sharding.striped is not None:
+            sharding.striped.warmup()
+            outputs.append(sharding.striped.outputs)
+        for peer_outputs in outputs:
+            warmup_qsa_sparse_paged_attention(
+                kv_cache,
+                block_table_for(owner.layer_name),
+                num_query_heads=owner.num_heads * sharding.replicas,
+                block_topk=indexer.block_topk,
+                compress_ratio=indexer.compress_ratio,
+                prefill_min_rows=limits.long_context,
+                peer_outputs=peer_outputs,
+            )
     if owner.index_group is not None:
         hot_profiles = warmup_qsa_sparse_paged_attention(
             *hisparse_decode_paged_cache(owner),
