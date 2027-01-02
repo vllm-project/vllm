@@ -1103,8 +1103,12 @@ def init_mxfp6_linear_kernel(
     )
 
     platform = current_platform._enum
+    possible = list(_POSSIBLE_MXFP6_KERNELS.get(platform, []))
+    if envs.VLLM_BATCH_INVARIANT and platform is PlatformEnum.CUDA:
+        possible = [k for k in possible if k.supports_batch_invariance()]
+
     possible = _resolve_backend_kernels(
-        _POSSIBLE_MXFP6_KERNELS.get(platform, []),
+        possible,
         "MXFP6",
         quantization="mxfp6",
     )
@@ -1206,8 +1210,8 @@ def init_nvfp4_linear_kernel(
     )
 
     # VLLM_BATCH_INVARIANT forces deterministic execution: Humming for W4A16,
-    # otherwise CUTLASS, or emulation where CUTLASS is unsupported. It
-    # overrides --linear-backend.
+    # otherwise CUTLASS on SM100+, Humming where supported (SM75+), or emulation
+    # as a last resort. It overrides --linear-backend.
     force_kernel: type[NvFp4LinearKernel] | None = None
     quantization = "nvfp4_w4a16" if use_a16 else "nvfp4_w4a4"
     linear_backend = _get_linear_backend(quantization=quantization)
@@ -1218,6 +1222,22 @@ def init_nvfp4_linear_kernel(
             cutlass_supported, reason = CutlassNvFp4LinearKernel.is_supported()
             if cutlass_supported:
                 force_kernel, bi_backend = CutlassNvFp4LinearKernel, "cutlass"
+            elif (
+                _first_usable_kernel(
+                    [HummingNvFp4LinearKernel],
+                    config,
+                    kNvfp4Static,
+                    activation_quant_key,
+                )[0]
+                is not None
+            ):
+                logger.info_once(
+                    "VLLM_BATCH_INVARIANT is set but CUTLASS NVFP4 is not "
+                    "supported on this platform (%s); using Humming for "
+                    "deterministic execution.",
+                    reason,
+                )
+                force_kernel, bi_backend = HummingNvFp4LinearKernel, "humming"
             else:
                 logger.info_once(
                     "VLLM_BATCH_INVARIANT is set but the batch-invariant NVFP4 "

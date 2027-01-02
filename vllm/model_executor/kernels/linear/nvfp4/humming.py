@@ -57,6 +57,10 @@ class HummingNvFp4LinearKernel(NvFp4LinearKernel):
         return True, None
 
     @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
+
+    @classmethod
     def can_implement(cls, config: NvFp4LinearLayerConfig) -> tuple[bool, str | None]:
         return True, None
 

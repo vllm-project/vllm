@@ -285,3 +285,105 @@ def test_humming_hadamard_follows_null_override(override_is_set):
         quant_scheme = CompressedTensorsW4A4Fp4()
         eligible = is_humming_hadamard_fp4_scheme(quant_scheme, input_tfms, {})
     assert eligible is not override_is_set
+
+
+def test_batch_invariant_pre_blackwell_prefers_humming_over_emulation():
+    """On pre-Blackwell CUDA GPUs (e.g. SM80 A100), VLLM_BATCH_INVARIANT=1
+    should select HummingNvFp4LinearKernel rather than EmulationNvFp4LinearKernel
+    when Humming is available."""
+    from vllm.model_executor.kernels.linear.nvfp4.emulation import (
+        EmulationNvFp4LinearKernel,
+    )
+
+    with (
+        _cuda_selection(capability=80),
+        patch("vllm.envs.VLLM_BATCH_INVARIANT", True),
+        patch.object(
+            CutlassNvFp4LinearKernel,
+            "is_supported",
+            return_value=(False, "requires SM100+"),
+        ),
+        patch.object(
+            HummingNvFp4LinearKernel, "is_supported", return_value=(True, None)
+        ),
+        patch.object(
+            HummingNvFp4LinearKernel,
+            "executed_activation_key",
+            return_value=None,
+        ),
+    ):
+        kernel = init_nvfp4_linear_kernel(activation_quant_key=kNvfp4Dynamic)
+    assert isinstance(kernel, HummingNvFp4LinearKernel)
+
+    # When VLLM_STRICT_QUANT_SCHEME=1 forbids Humming W4A16 fallback for W4A4,
+    # fall back to EmulationNvFp4LinearKernel.
+    with (
+        _cuda_selection(capability=80),
+        patch("vllm.envs.VLLM_BATCH_INVARIANT", True),
+        patch("vllm.envs.VLLM_STRICT_QUANT_SCHEME", True),
+        patch.object(
+            CutlassNvFp4LinearKernel,
+            "is_supported",
+            return_value=(False, "requires SM100+"),
+        ),
+        patch.object(
+            HummingNvFp4LinearKernel, "is_supported", return_value=(True, None)
+        ),
+        patch.object(
+            HummingNvFp4LinearKernel,
+            "executed_activation_key",
+            return_value=None,
+        ),
+    ):
+        kernel = init_nvfp4_linear_kernel(activation_quant_key=kNvfp4Dynamic)
+    assert isinstance(kernel, EmulationNvFp4LinearKernel)
+
+    # When Humming is unavailable, fall back to EmulationNvFp4LinearKernel.
+    with (
+        _cuda_selection(capability=80),
+        patch("vllm.envs.VLLM_BATCH_INVARIANT", True),
+        patch.object(
+            CutlassNvFp4LinearKernel,
+            "is_supported",
+            return_value=(False, "requires SM100+"),
+        ),
+        patch.object(
+            HummingNvFp4LinearKernel,
+            "is_supported",
+            return_value=(False, "Humming is not installed"),
+        ),
+    ):
+        kernel = init_nvfp4_linear_kernel(activation_quant_key=kNvfp4Dynamic)
+    assert isinstance(kernel, EmulationNvFp4LinearKernel)
+
+
+def test_humming_linear_kernels_declare_batch_invariance():
+    """All Humming linear kernels run with use_batch_invariant=VLLM_BATCH_INVARIANT
+    and should advertise supports_batch_invariance()."""
+    from vllm.model_executor.kernels.linear.fp8.humming import HummingFp8LinearKernel
+    from vllm.model_executor.kernels.linear.int8.humming import HummingInt8LinearKernel
+    from vllm.model_executor.kernels.linear.mixed_precision.humming import (
+        HummingLinearKernel,
+    )
+    from vllm.model_executor.kernels.linear.mxfp4.humming import (
+        HummingMxFp4LinearKernel,
+    )
+    from vllm.model_executor.kernels.linear.mxfp6.humming import (
+        HummingMxFp6LinearKernel,
+    )
+    from vllm.model_executor.kernels.linear.mxfp8.humming import (
+        HummingMxfp8LinearKernel,
+    )
+
+    for kernel_cls in (
+        HummingFp8LinearKernel,
+        HummingInt8LinearKernel,
+        HummingLinearKernel,
+        HummingMxFp4LinearKernel,
+        HummingMxFp6LinearKernel,
+        HummingMxfp8LinearKernel,
+        HummingNvFp4LinearKernel,
+    ):
+        assert kernel_cls.supports_batch_invariance(), (
+            f"{kernel_cls.__name__} should declare supports_batch_invariance() -> True"
+        )

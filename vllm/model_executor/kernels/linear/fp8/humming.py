@@ -38,6 +38,10 @@ class HummingFp8LinearKernel(Fp8LinearKernel):
         return True, None
 
     @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
+
+    @classmethod
     def executed_activation_key(
         cls, activation_quant_key: QuantKey | None
     ) -> QuantKey | None:
