@@ -582,10 +582,12 @@ class DefaultModelLoader(BaseModelLoader):
             "Loading weights took %.2f seconds",
             self.counter_after_loading_weights - self.counter_before_loading_weights,
         )
-        # We only enable strict check for non-quantized models
-        # that have loaded weights tracking by default.
-        default_enable_weights_track = (
-            model_config.quantization is None and loaded_weights is not None
+        # By default the check runs for unquantized models, and for draft models
+        # also on a quantized checkpoint: a draft that got none of its weights
+        # must not load. Quantized layers are checked only on explicit request.
+        quantized = model_config.quantization is not None
+        default_enable_weights_track = loaded_weights is not None and (
+            not quantized or model_config.runner_type == "draft"
         )
         enable_weights_track = (
             self.enable_weights_track
@@ -594,7 +596,9 @@ class DefaultModelLoader(BaseModelLoader):
         )
         if enable_weights_track:
             self.track_weights_loading(
-                model, loaded_weights, quantized=model_config.quantization is not None
+                model,
+                loaded_weights,
+                quantized=quantized and self.enable_weights_track is not None,
             )
 
     def track_weights_loading(

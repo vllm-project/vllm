@@ -1,17 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 import random
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 import pytest
 import torch
+from safetensors import safe_open
+from safetensors.torch import save_file
 
 from tests.evals.gsm8k.gsm8k_eval import _build_gsm8k_prompts, evaluate_gsm8k_offline
 from vllm import LLM, SamplingParams
 from vllm.assets.base import VLLM_S3_BUCKET_URL
 from vllm.assets.image import VLM_IMAGES_DIR
+from vllm.model_executor.model_loader.weight_utils import download_weights_from_hf
 from vllm.outputs import RequestOutput
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.metrics.reader import Counter, Gauge, Metric
@@ -191,6 +196,25 @@ def assert_request_outputs_match(
         f"required at least {required_matches}. First mismatches:\n"
         f"{mismatch_summary}"
     )
+
+
+def copy_checkpoint_without(model_name: str, path: Path, prefix: str) -> Path:
+    """Copy of `model_name` without the tensors whose name starts with `prefix`."""
+    src = Path(download_weights_from_hf(model_name, None, allow_patterns=["*"]))
+    index = json.loads((src / "model.safetensors.index.json").read_text())
+    weight_map = index["weight_map"]
+    kept = {n: s for n, s in weight_map.items() if not n.startswith(prefix)}
+    changed = {s for n, s in weight_map.items() if n.startswith(prefix)}
+    for file in src.iterdir():
+        if file.name not in changed | {"model.safetensors.index.json"}:
+            (path / file.name).symlink_to(file)
+    for shard in changed & set(kept.values()):
+        with safe_open(src / shard, framework="pt") as f:
+            tensors = {n: f.get_tensor(n) for n, s in kept.items() if s == shard}
+        save_file(tensors, path / shard, metadata={"format": "pt"})
+    index["weight_map"] = kept
+    (path / "model.safetensors.index.json").write_text(json.dumps(index))
+    return path
 
 
 def get_spec_decode_metric_value(metrics: Sequence[Metric], metric_name: str) -> float:
