@@ -79,8 +79,9 @@ KV_CHECKSUM_NOTIF_PREFIX = b"KV_CHECKSUM:"
 #  19: Require transfer_id in kv_transfer_params and PUSH_REG for push mode
 #  20: Push WRITE completion notifs can carry KV checksums
 #  21: Both peers stop before the recomputed sliding-window token
+#  22: Push mode pairs parallel sampling child `i > 0` by its own transfer id
 #
-NIXL_CONNECTOR_VERSION: int = 21
+NIXL_CONNECTOR_VERSION: int = 22
 
 
 @dataclass(slots=True)
