@@ -1515,3 +1515,72 @@ def test_rdna_hybrid_w4a16_prefill_dequant_fp8_e2e(has_zp, dist_init):
             out.float().flatten(), ref.float().flatten(), dim=0
         ).item()
         assert cos > 0.998, f"M={M} cosine similarity too low: {cos:.6f}"
+
+
+@pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "M,has_fp8,is_gfx12,expected_path",
+    [
+        (1, True, True, "hip"),
+        (MIN_FP8_M - 1, True, True, "triton"),
+        (MIN_FP8_M, True, True, "fp8"),
+        (MIN_FP8_M, False, True, "triton"),
+        (MIN_FP8_M, True, False, "triton"),
+    ],
+    ids=[
+        "decode_stays_hip",
+        "below_fp8_threshold",
+        "at_fp8_threshold",
+        "fp8_off",
+        "non_gfx12x_fallback",
+    ],
+)
+def test_rdna_hybrid_w4a16_fp8_dispatch(
+    dtype, M, has_fp8, is_gfx12, expected_path, monkeypatch
+):
+    """Verify FP8 prefill dispatch boundaries without relying only on accuracy.
+
+    Decode (M=1) must stay on HIP skinny, M < MIN_FP8_M must stay on Triton
+    W4A16, M >= MIN_FP8_M must route to FP8 on gfx12x, and non-gfx12x or
+    disabled FP8 scales must fall back to Triton.
+    """
+    import vllm._custom_ops as ops
+
+    N, K, G = 64, 512, 128
+    x_mk = torch.empty((M, K), dtype=dtype)
+    w_q = torch.empty((N, K // 2), dtype=torch.int8)
+    scales = torch.empty((N, K // G), dtype=dtype)
+    w_fp8_scale = torch.empty((1, N), dtype=torch.float32) if has_fp8 else None
+    w_fp8_inv_scale = torch.empty((N,), dtype=torch.float32) if has_fp8 else None
+    called = []
+
+    def fake(path):
+        def record(*args, **kwargs):
+            called.append(path)
+            return torch.empty((M, N), dtype=x_mk.dtype)
+
+        return record
+
+    monkeypatch.setattr(ops, "wvSplitK_int4_g", fake("hip"))
+    monkeypatch.setattr(hybrid_module, "triton_w4a16_skinny_fmt_gemm", fake("triton"))
+    monkeypatch.setattr(hybrid_module, "rocm_unquantized_gemm_impl", fake("dense"))
+    monkeypatch.setattr(hybrid_module, "rdna4_w4a16_fp8_prefill_gemm", fake("fp8"))
+    monkeypatch.setattr(hybrid_module, "_on_gfx12x", lambda: is_gfx12)
+    monkeypatch.setattr(hybrid_module, "_on_gfx115x", lambda: False)
+
+    hybrid_module._rdna_hybrid_w4a16_apply_impl(
+        x_mk,
+        w_q,
+        scales,
+        None,
+        None,
+        40,
+        G,
+        None,
+        None,
+        w_fp8_scale,
+        w_fp8_inv_scale,
+    )
+
+    assert called == [expected_path]
