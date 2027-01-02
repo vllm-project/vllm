@@ -1493,6 +1493,87 @@ def test_lazy_walk_does_not_offload_past_eviction_window() -> None:
     gpu_pool.free_blocks(fillers)
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("capacity", [4, 8])
+def test_lazy_small_cpu_tier_settles(capacity: int) -> None:
+    """Count CPU hits even when part of the lazy window is still in flight."""
+    fix = make_scheduler(num_cpu_blocks=capacity + 1, num_gpu_blocks=13, lazy=True)
+    sched, pool = fix.scheduler, fix.gpu_block_pool
+    active = make_scheduler_output({"req": 64})
+    idle = make_scheduler_output({})
+
+    # Four uncached blocks precede four cached ones in the eight-block window.
+    blocks = _allocate_gpu_blocks(pool, make_request(8), 8)
+    pool.free_blocks(blocks[:4])
+    first = sched.build_connector_meta(active)
+    assert len(first.store_gpu_blocks) == 4
+
+    # Fill the remaining CPU slots before the first completion arrives.
+    last = _allocate_gpu_blocks(pool, make_request(4), 4)
+    pool.free_blocks(blocks[4:] + last)
+    second = sched.build_connector_meta(active)
+    assert len(second.store_gpu_blocks) == capacity - 4
+    simulate_store_completion(sched, first.store_event)
+
+    # The only allocatable CPU blocks now hold the first four hits.
+    assert not sched.build_connector_meta(idle).store_gpu_blocks
+    if second.store_event >= 0:
+        simulate_store_completion(sched, second.store_event)
+    assert not sched.build_connector_meta(idle).store_gpu_blocks
+    assert not sched.has_pending_stores()
+    assert pool.get_num_free_blocks() == 12
+    assert get_cpu_free_blocks(sched) == capacity
+
+
+@pytest.mark.cpu_test
+def test_lazy_idle_drains_after_one_block_prefills() -> None:
+    """A one-step store delay must not keep the scheduler alive after prefill."""
+    config = _make_vllm_config()
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.kv_connector_extra_config = {
+        "num_cpu_blocks": 3,  # Two usable CPU blocks.
+        "lazy_offload": True,
+    }
+    engine = create_scheduler(
+        config, num_blocks=9, kv_cache_config=_make_kv_cache_config(9)
+    )
+    assert isinstance(engine.connector, SimpleCPUOffloadConnector)
+    sched = engine.connector.scheduler_manager
+    assert sched is not None
+
+    def step(completed: int) -> int:
+        output = engine.schedule()
+        ids = list(output.num_scheduled_tokens)
+        engine.update_from_output(
+            output,
+            ModelRunnerOutput(req_ids=ids, sampled_token_ids=[[99] for _ in ids]),
+        )
+        if completed >= 0:
+            simulate_store_completion(sched, completed)
+        meta = output.kv_connector_metadata
+        assert isinstance(meta, SimpleCPUOffloadMetadata)
+        return meta.store_event
+
+    # Fill all eight GPU blocks without draining stores between requests.
+    event = -1
+    issued_store = False
+    for _ in range(8):
+        req = make_request(1, extra_tokens=0)
+        engine.add_request(req)
+        event = step(event)
+        issued_store |= event >= 0
+        assert req.is_finished()
+    assert issued_store
+
+    for _ in range(200):
+        if not engine.has_requests():
+            break
+        event = step(event)
+    assert not engine.has_requests()
+    assert get_cpu_free_blocks(sched) == 2
+    assert engine.kv_cache_manager.get_num_free_blocks() == 8
+
+
 # ---------------------------------------------------------------------------
 # Test 3: LRU eviction order
 # ---------------------------------------------------------------------------
