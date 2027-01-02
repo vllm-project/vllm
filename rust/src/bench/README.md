@@ -778,6 +778,8 @@ The `date` field uses the same local `{timestamp}` (`%Y%m%d-%H%M%S`) as Python.
 
 Use `--append-result` to append multiple runs to the same file in JSONL format. `latencies` and `queue_times` are always included; `--save-detailed` adds the other per-request arrays (input/output lengths, ITLs, generated text, errors).
 
+For single-turn benchmarks, `--save-detailed` also saves [server-side timings](../../../docs/benchmarking/cli.md#saving-server-side-per-request-metrics) in seconds when available (`server_queue_times`, `server_ttfts`, and `server_first_content_token_times`).
+
 Sweeps and `--num-runs` save one result per point or run. With an explicit `--result-filename`, each file gets a `-<point>` suffix (`out-concurrency8.json`, `out-run2.json`); with `--append-result`, all points go to the same file.
 
 ## Architecture

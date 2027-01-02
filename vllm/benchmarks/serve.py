@@ -463,16 +463,18 @@ class EmbedBenchmarkMetrics:
 def _get_server_metrics_results(
     outputs: list[RequestFuncOutput],
 ) -> dict[str, list[float | None]]:
-    if not any(
+    results: dict[str, list[float | None]] = {}
+    if any(
         output.server_queue_time is not None or output.server_ttft is not None
         for output in outputs
     ):
-        return {}
-
-    return {
-        "server_queue_times": [output.server_queue_time for output in outputs],
-        "server_ttfts": [output.server_ttft for output in outputs],
-    }
+        results["server_queue_times"] = [output.server_queue_time for output in outputs]
+        results["server_ttfts"] = [output.server_ttft for output in outputs]
+    if any(output.server_first_content_token_time is not None for output in outputs):
+        results["server_first_content_token_times"] = [
+            output.server_first_content_token_time for output in outputs
+        ]
+    return results
 
 
 def _get_current_request_rate(
@@ -1723,6 +1725,7 @@ def save_to_pytorch_benchmark_format(
         "errors",
         "server_queue_times",
         "server_ttfts",
+        "server_first_content_token_times",
     ]
     pt_records = convert_to_pytorch_benchmark_format(
         args=redact_sensitive_namespace(args, _SENSITIVE_ARG_FIELDS),
@@ -2613,6 +2616,7 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
             "errors",
             "server_queue_times",
             "server_ttfts",
+            "server_first_content_token_times",
         ]:
             if field in result_json:
                 del result_json[field]

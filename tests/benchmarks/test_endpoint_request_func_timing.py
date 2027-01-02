@@ -271,7 +271,7 @@ def _run(
     STREAMING_ENDPOINTS[:2],
     ids=[e[0] for e in STREAMING_ENDPOINTS[:2]],
 )
-def test_openai_request_preserves_server_queue_time_and_ttft(
+def test_openai_request_preserves_server_metrics(
     monkeypatch: pytest.MonkeyPatch,
     endpoint_id: str,
     request_func,
@@ -283,12 +283,19 @@ def test_openai_request_preserves_server_queue_time_and_ttft(
     chunks = _build_stream(
         1,
         chat=chat,
-        metrics={"queue_time_ms": 0, "time_to_first_token_ms": 1250.0},
+        metrics={
+            "queue_time_ms": 0,
+            "time_to_first_token_ms": 1250.0,
+            "time_to_first_content_token_ms": 1750.0,
+        },
     )
     output = _run(request_func, api_url, endpoint_id, chunks, 1)
 
-    assert output.server_queue_time == 0.0
-    assert output.server_ttft == pytest.approx(1.25)
+    assert _get_server_metrics_results([output]) == {
+        "server_queue_times": [0.0],
+        "server_ttfts": [1.25],
+        "server_first_content_token_times": [1.75],
+    }
     assert output.ttft == pytest.approx(1.0)
     assert output.latency == pytest.approx(1.0)
 
@@ -298,6 +305,8 @@ def test_openai_request_preserves_server_queue_time_and_ttft(
     [
         {"metrics": None},
         {"metrics": {"queue_time_ms": None}},
+        {"metrics": {"time_to_first_content_token_ms": None}},
+        {"metrics": {"time_to_first_content_token_ms": False}},
         {"metrics": "invalid"},
         {},
         {"metrics": {"queue_time_ms": True, "time_to_first_token_ms": False}},
@@ -311,18 +320,20 @@ def test_server_metrics_tolerate_unavailable_values(data: dict[str, Any]) -> Non
 
     assert output.server_queue_time is None
     assert output.server_ttft is None
+    assert output.server_first_content_token_time is None
 
 
 def test_server_metrics_results_preserve_alignment() -> None:
     outputs = [
         RequestFuncOutput(server_queue_time=0.1, server_ttft=0.2),
         RequestFuncOutput(),
-        RequestFuncOutput(server_ttft=0.3),
+        RequestFuncOutput(server_ttft=0.3, server_first_content_token_time=0.5),
     ]
 
     assert _get_server_metrics_results(outputs) == {
         "server_queue_times": [0.1, None, None],
         "server_ttfts": [0.2, None, 0.3],
+        "server_first_content_token_times": [None, None, 0.5],
     }
     assert _get_server_metrics_results([RequestFuncOutput(server_queue_time=0.0)]) == {
         "server_queue_times": [0.0],
@@ -332,6 +343,9 @@ def test_server_metrics_results_preserve_alignment() -> None:
         "server_queue_times": [None],
         "server_ttfts": [0.0],
     }
+    assert _get_server_metrics_results(
+        [RequestFuncOutput(server_first_content_token_time=0.0)]
+    ) == {"server_first_content_token_times": [0.0]}
     assert _get_server_metrics_results([RequestFuncOutput()]) == {}
 
 

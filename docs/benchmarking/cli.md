@@ -265,9 +265,8 @@ per-output token counts.
 
 When the server is started with
 [`--enable-per-request-metrics`](../features/per_request_metrics.md#enabling),
-`vllm bench serve` can preserve the server-side queue time and TTFT for each
-request. These fields are populated only by the `openai`, `vllm`, and
-`openai-chat` backends.
+`vllm bench serve` can save server-side timings for each request with the
+`openai`, `vllm`, and `openai-chat` backends.
 
 Start the server:
 
@@ -287,14 +286,18 @@ vllm bench serve \
   --save-detailed
 ```
 
-The detailed result includes `server_queue_times` and `server_ttfts`, in
-seconds, when at least one request has an available server queue time or
-TTFT. Their indices align with the other per-request arrays, with unavailable
-values represented as `null`. Both arrays are omitted when neither metric is
-available for any request.
+The detailed result stores server timings in seconds, aligned with the other
+per-request arrays. Missing values appear as `null`.
 
-`server_queue_times` measures server scheduler waiting time, while
-`server_ttfts` measures time from scheduling to first token generation.
+- `server_queue_times` and `server_ttfts` measure scheduler wait time and time
+  from scheduling to the first generated token. Both arrays are included when
+  at least one request reports either metric.
+- `server_first_content_token_times` measures time from scheduling to the first
+  engine output batch that produces non-empty text. For chat completions,
+  only `delta.content` counts, so reasoning and tool calls returned in separate
+  fields are excluded. The array is included only when at least one request
+  reports `time_to_first_content_token_ms`.
+
 Client-side `ttfts` measures time from sending a request until receiving its
 first streamed token. Approximately, for each request:
 
