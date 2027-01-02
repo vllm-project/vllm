@@ -447,10 +447,9 @@ def generate_conversations(
     common_prefix_text = ""
     common_prefix_tokens: int = args.input_common_prefix_num_tokens.sample(1)[0]
     if common_prefix_tokens > 0:
-        # Using "." at the end to separate sentences
-        common_prefix_text = (
-            tokenizer.decode(list_of_tokens[: common_prefix_tokens - 2]) + "."
-        )
+        # Keep the separator without letting a one-token prefix slice from the end.
+        prefix_len = max(0, common_prefix_tokens - 2)
+        common_prefix_text = tokenizer.decode(list_of_tokens[:prefix_len]) + "."
         base_offset += common_prefix_tokens
 
     for conv_id in tqdm(
