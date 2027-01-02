@@ -44,6 +44,7 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
     from vllm.models.deepseek_v4.nvidia.model import DeepseekV4MoE
+    from vllm.models.ergo.nvidia.mega_moe import ErgoMegaMoE
     from vllm.models.glm5next.common.model import Glm5NextMoE
     from vllm.models.inkling2.nvidia.moe import Inkling2MoE
     from vllm.models.kimi_k3.nvidia.model import KimiMoE
@@ -57,6 +58,7 @@ if TYPE_CHECKING:
         | Qwen4ExpMegaMoeBlock
         | Glm5NextMoE
         | Inkling2MoE
+        | ErgoMegaMoE
     )
 
 
@@ -181,6 +183,11 @@ def _mega_moe_uses_mega_gate(module: torch.nn.Module) -> "TypeGuard[DeepseekV4Mo
     return dsv4 is not None and isinstance(module, dsv4.DeepseekV4MoE)
 
 
+def _is_ergo_mega_moe(module: torch.nn.Module) -> "TypeGuard[ErgoMegaMoE]":
+    ergo = sys.modules.get("vllm.models.ergo.nvidia.mega_moe")
+    return ergo is not None and isinstance(module, ergo.ErgoMegaMoE)
+
+
 def _mega_moe_may_use_deep_gemm(
     module: torch.nn.Module,
 ) -> "TypeGuard[MegaMoEModule]":
@@ -188,6 +195,8 @@ def _mega_moe_may_use_deep_gemm(
         return module.use_native_mega_moe
     qwen4_exp = sys.modules.get("vllm.models.qwen4_exp.nvidia.mega_moe")
     if qwen4_exp is not None and isinstance(module, qwen4_exp.Qwen4ExpMegaMoeBlock):
+        return True
+    if _is_ergo_mega_moe(module):
         return True
     kimi = sys.modules.get("vllm.models.kimi_k3.nvidia.model")
     minimax = sys.modules.get("vllm.models.minimax_m3.nvidia.model")
@@ -536,7 +545,10 @@ def _get_fp8_fp4_mega_moe_m_values(
     dg = _import_deep_gemm()
     gate, experts = module.gate, getattr(module.experts, "mega", None) or module.experts
     uses_mega_gate = _mega_moe_uses_mega_gate(module) and module.use_mega_gate
-    if module.use_sequence_parallel:
+    if _is_ergo_mega_moe(module):
+        # Ergo's buffer also covers small replicated steps.
+        max_tokens = experts.max_num_tokens
+    elif module.use_sequence_parallel:
         max_tokens = cdiv(max_tokens, module.tp_size)
 
     m_values: dict[tuple, int] = {}

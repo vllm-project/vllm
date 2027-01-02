@@ -339,6 +339,26 @@ class TestReloadEqualsColdStart:
 
 
 class TestUnsent:
+    def test_prepare_receives_delivered_alias(self):
+        class Packed(_Layer):
+            def prepare_direct_reload(self, loaded, first):
+                self.quant_method.fn = _pack if "weight" in loaded else lambda _: None
+
+        class Tied(torch.nn.ModuleDict):
+            def load_weights(self, weights):
+                ((key, weight),) = weights
+                self.alias.weight.data.copy_(weight)
+                return {key}
+
+        layer = Packed(lambda _: None)
+        layer.weight = torch.nn.Parameter(torch.ones(2, 2), requires_grad=False)
+        model = Tied({"canonical": layer, "alias": layer})
+        track_loaded_params(model)
+        model.load_weights([("canonical.weight", torch.ones_like(layer.weight))])
+        record_checkpoint_layout(model)
+        _reload(model, {"alias.weight": torch.full_like(layer.weight, 3)})
+        assert torch.equal(layer.weight, torch.full_like(layer.weight, 6))
+
     def test_draft_update_only_requires_its_own_parameters(self):
         target = _cold_start(_checkpoint())
         draft = _cold_start(_checkpoint())
