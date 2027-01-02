@@ -379,7 +379,6 @@ class Attention(nn.Module, AttentionLayerBase):
         self.layer_name = prefix
 
         self.num_heads = num_heads
-        self.num_output_heads = num_output_heads or num_heads
         self.head_size = head_size
         self.head_size_v = self.head_size if head_size_v is None else head_size_v
         self.num_kv_heads = num_kv_heads
@@ -418,6 +417,9 @@ class Attention(nn.Module, AttentionLayerBase):
         backend = self.attn_backend.get_name()
         if self.replicates_q and (num_output_heads is None or backend != "FLASH_ATTN"):
             raise ValueError(f"-tp.q_proj is not supported by this model on {backend}.")
+        self.num_output_heads = (
+            (num_output_heads or num_heads) if self.replicates_q else num_heads
+        )
         backend_supports_alibi_sqrt = self.attn_backend.supports_alibi_sqrt()
         use_alibi_sqrt = use_alibi_sqrt if use_alibi_sqrt else False
         if use_alibi_sqrt and not backend_supports_alibi_sqrt:
