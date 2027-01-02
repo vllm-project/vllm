@@ -751,9 +751,11 @@ async def test_request_reaching_draining_engine_is_retryable():
 
 
 @pytest.mark.asyncio
-async def test_renderer_stays_open_during_drain():
+@pytest.mark.parametrize("api_server_count", [1, 2])
+async def test_requests_during_drain(api_server_count):
     """Building an echo response with logprobs uses the renderer after generation
-    ends, so a request in flight at SIGTERM needs it until the drain is over."""
+    ends, so a request in flight at SIGTERM needs it until the drain is over.
+    A new stream is rejected before its response starts, not inside a 200."""
     server_args = [
         "--dtype",
         "bfloat16",
@@ -766,9 +768,11 @@ async def test_renderer_stays_open_during_drain():
         "4",
         "--shutdown-timeout",
         "60",
+        "--api-server-count",
+        str(api_server_count),
     ]
 
-    with RemoteOpenAIServer(MODEL_NAME, server_args) as remote_server:
+    with RemoteOpenAIServer(MODEL_NAME, server_args, auto_port=True) as remote_server:
         client = remote_server.get_async_client(timeout=60)
         inflight_request = asyncio.create_task(
             client.completions.create(
@@ -782,6 +786,22 @@ async def test_renderer_stays_open_during_drain():
         )
         await _wait_for_running_request(remote_server.url_for("metrics"))
         remote_server.proc.send_signal(signal.SIGTERM)
+
+        await asyncio.sleep(1)  # until every API server has the signal
+        new_streams = await asyncio.gather(
+            *(
+                client.completions.create(model=MODEL_NAME, prompt="Hi", stream=True)
+                for _ in range(8)
+            ),
+            return_exceptions=True,
+        )
+        assert not inflight_request.done()
+        # The Rust frontend refuses the connection instead.
+        assert all(
+            isinstance(r, openai.APIConnectionError)
+            or getattr(r, "status_code", None) == 503
+            for r in new_streams
+        ), new_streams
 
         response = await inflight_request
         assert response.choices[0].finish_reason == "length"

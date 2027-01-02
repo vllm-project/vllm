@@ -411,6 +411,10 @@ readinessProbe:
 
 Set `timeoutSeconds` above the `timeout_s` query parameter (20 s by default); the Kubernetes default of 1 s can be shorter than an idle GPU probe. Don't use `/health_generate` for the liveness probe: it returns 503 while the engine sleeps, so the container would be restarted during a weight sync.
 
+## Requests during shutdown
+
+After `SIGTERM`, `vllm serve` lets in-flight requests finish for up to `--shutdown-timeout` seconds; the default `0` aborts them. Set the pod's `terminationGracePeriodSeconds` higher than this. New generation requests get HTTP 503 during this time, including streaming requests, so a gateway can retry them on another replica. The Rust frontend closes its listener instead, so new connections are refused.
+
 ## Serving with gRPC
 
 vLLM can serve models over gRPC instead of HTTP by passing the `--grpc` flag. This requires the optional gRPC dependencies:

@@ -49,6 +49,9 @@ class StreamingInput:
 class EngineClient(ABC):
     """Protocol class for Clients to Engine."""
 
+    draining: bool = False
+    """Whether shutdown has started, so new requests are rejected."""
+
     vllm_config: VllmConfig
     model_config: ModelConfig
     renderer: BaseRenderer
@@ -81,7 +84,8 @@ class EngineClient(ABC):
     def check_admission(  # noqa: B027
         self, n: int = 1, request_id: str | None = None
     ) -> None:
-        """Reject the request up front if it would exceed queue limits.
+        """Reject the request up front if the server is shutting down or it
+        would exceed queue limits.
 
         Called before a response is started so that overload rejections can
         carry an HTTP status, which is not possible once a streaming response
@@ -93,6 +97,7 @@ class EngineClient(ABC):
 
         Raises:
             GracefulHTTPError: If the request cannot be admitted.
+            RetryableRequestError: If the server is shutting down.
 
         """
 
