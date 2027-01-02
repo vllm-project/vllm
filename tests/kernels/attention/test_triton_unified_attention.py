@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import itertools
 from unittest.mock import MagicMock
 
 import pytest
@@ -867,6 +868,89 @@ def test_triton_unified_attn_clamped_mm_matches_dense_reference() -> None:
 
     torch.testing.assert_close(actual.float(), expected.float(), atol=2e-2, rtol=2e-2)
     assert not torch.allclose(expected, chunk_only, atol=2e-2, rtol=2e-2)
+
+
+@torch.inference_mode()
+def test_triton_unified_attn_qq_bias_masks_query_keys_only() -> None:
+    """A query-to-query bias applies to the keys of the scheduled queries, not
+    to the context: here each 32-query block of a non-causal chunk attends to
+    the context and its own block, as Basil's candidate canvases do, a short
+    chunk without context attends to itself, and a chunk longer than the bias
+    leaves its later queries and keys unbiased."""
+    set_random_seed(0)
+    query_lens, context_lens = [256, 20, 300], [70, 0, 10]
+    kv_lens_list = [q + c for q, c in zip(query_lens, context_lens)]
+    num_heads, head_size, block_size = 4, 64, 16
+    scale = head_size**-0.5
+    canvas = torch.arange(256, device=DEVICE_TYPE) // 32
+    qq_bias = torch.zeros(256, 256, device=DEVICE_TYPE).masked_fill(
+        canvas[:, None] != canvas, float("-inf")
+    )
+
+    query = torch.randn(
+        sum(query_lens), num_heads, head_size, dtype=torch.bfloat16, device=DEVICE_TYPE
+    )
+    num_blocks_per_req = [-(-kv_len // block_size) for kv_len in kv_lens_list]
+    key_cache = torch.randn(
+        sum(num_blocks_per_req),
+        block_size,
+        num_heads,
+        head_size,
+        dtype=torch.bfloat16,
+        device=DEVICE_TYPE,
+    )
+    value_cache = torch.randn_like(key_cache)
+    block_tables = torch.zeros(
+        len(query_lens), max(num_blocks_per_req), dtype=torch.int32
+    )
+    first_block = 0
+    for req, num_blocks in enumerate(num_blocks_per_req):
+        block_tables[req, :num_blocks] = torch.arange(num_blocks) + first_block
+        first_block += num_blocks
+    block_tables = block_tables.to(DEVICE_TYPE)
+    actual = torch.empty_like(query)
+
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=actual,
+        cu_seqlens_q=torch.tensor(
+            [0, *itertools.accumulate(query_lens)],
+            dtype=torch.int32,
+            device=DEVICE_TYPE,
+        ),
+        max_seqlen_q=max(query_lens),
+        seqused_k=torch.tensor(kv_lens_list, dtype=torch.int32, device=DEVICE_TYPE),
+        max_seqlen_k=max(kv_lens_list),
+        softmax_scale=scale,
+        causal=False,
+        window_size=(-1, -1),
+        block_table=block_tables,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        qq_bias=qq_bias,
+    )
+
+    expected = []
+    query_start = 0
+    for req, (query_len, kv_len) in enumerate(zip(query_lens, kv_lens_list)):
+        q = query[query_start : query_start + query_len].float()
+        blocks = block_tables[req, : num_blocks_per_req[req]]
+        k = key_cache[blocks].flatten(0, 1)[:kv_len].float()
+        v = value_cache[blocks].flatten(0, 1)[:kv_len].float()
+        bias = torch.zeros(query_len, kv_len, device=DEVICE_TYPE)
+        n = min(query_len, len(qq_bias))
+        bias[:n, context_lens[req] : context_lens[req] + n] = qq_bias[:n, :n]
+        scores = torch.einsum("qhd,khd->hqk", q, k) * scale + bias
+        expected.append(torch.einsum("hqk,khd->qhd", scores.softmax(-1), v))
+        query_start += query_len
+
+    torch.testing.assert_close(
+        actual.float(), torch.cat(expected), atol=2e-2, rtol=2e-2
+    )
 
 
 @pytest.mark.parametrize(

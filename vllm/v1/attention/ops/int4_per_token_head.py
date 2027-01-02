@@ -567,7 +567,7 @@ def _attn_packed(
 
         if USE_QQ_BIAS:
             S += load_qq_bias_tile(
-                qq_bias_row_ptrs, seq_offset, context_len, qq_bias_stride_0
+                qq_bias_row_ptrs, query_pos, seq_offset, context_len, qq_bias_stride_0
             )
 
         M, L, P, alpha = softmax_step(S, M, L)

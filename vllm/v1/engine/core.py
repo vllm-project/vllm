@@ -55,6 +55,7 @@ from vllm.tasks import POOLING_TASKS, SupportedTask
 from vllm.tracing import instrument, maybe_init_worker_tracer
 from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
 from vllm.utils import numa_utils
+from vllm.utils.diffusion import prepare_diffusion_request
 from vllm.utils.gc_utils import (
     freeze_gc_heap,
     maybe_attach_gc_debug_callback,
@@ -1352,6 +1353,8 @@ class EngineCore:
                 warn_watermarking_override()
             params.watermarking = True
 
+        if self.vllm_config.diffusion_config is not None:
+            prepare_diffusion_request(self.vllm_config, request)
         prepare_object_request(self.vllm_config, request)
         frontend_hashes = frontend_block_hashes(request, self.prefix_hash_config)
         req = Request.from_engine_core_request(

@@ -2,13 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
 import os
-from typing import TYPE_CHECKING, Literal, TypeVar
+from typing import TYPE_CHECKING, ClassVar, Literal, TypeVar
 
 from pydantic import Field
 
 from vllm import envs
 from vllm.config import utils as config_utils
 from vllm.config.diffusion import DiffusionConfig, DiffusionModelOptions
+from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
@@ -16,8 +17,9 @@ from vllm.utils.math_utils import round_up
 if TYPE_CHECKING:
     from transformers import PreTrainedConfig
 
-    from vllm.config import CacheConfig, ModelConfig, VllmConfig
+    from vllm.config import CacheConfig, CompilationConfig, ModelConfig, VllmConfig
     from vllm.config.cache import MambaDType
+    from vllm.sampling_params import SamplingParams
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 
@@ -123,6 +125,60 @@ def _parse_diffusion_model_options(
         )
     diffusion_config.model_options = options
     return options
+
+
+def _cudagraph_sizes_unset(compilation_config: "CompilationConfig") -> bool:
+    """Whether the user left every CUDA graph capture size at its default."""
+    return all(
+        getattr(compilation_config, name) is None
+        for name in (
+            "cudagraph_capture_sizes",
+            "max_cudagraph_capture_size",
+            "prefill_cudagraph_capture_token_sizes",
+            "max_prefill_cudagraph_capture_tokens",
+            "decode_cudagraph_capture_request_sizes",
+            "max_decode_cudagraph_capture_requests",
+        )
+    )
+
+
+def _require_fa4(vllm_config: "VllmConfig", model: str) -> None:
+    """Pin FA4, the FlashAttention version with per-sequence causal flags."""
+    attention_config = vllm_config.attention_config
+    if attention_config.flash_attn_version not in (None, 4):
+        raise ValueError(
+            f"{model} requires FA4 for per-sequence causal attention; use FA4 "
+            "or TRITON_ATTN."
+        )
+    attention_config.flash_attn_version = 4
+
+
+def _require_trtllm_context(vllm_config: "VllmConfig", model: str) -> None:
+    """Force FlashInfer's TRTLLM-Gen context kernel, the only FlashInfer kernel
+    with mixed causal/bidirectional attention, and reject what it lacks."""
+    from vllm.utils.flashinfer import has_flashinfer, supports_trtllm_attention
+    from vllm.v1.kv_cache_interface import get_kv_quant_mode
+
+    attention_config = vllm_config.attention_config
+    if attention_config.use_trtllm_attention is False or not (
+        has_flashinfer() and supports_trtllm_attention(is_prefill=True)
+    ):
+        raise ValueError(
+            f"{model} on FlashInfer requires the TRTLLM-Gen context kernel "
+            "(SM100-family GPUs). Use another --attention-backend instead."
+        )
+    if get_kv_quant_mode(vllm_config.cache_config.cache_dtype).is_nvfp4:
+        raise ValueError(f"{model} on FlashInfer does not support an NVFP4 KV cache.")
+    if vllm_config.compilation_config.pass_config.fuse_attn_quant:
+        raise ValueError(
+            f"{model} on FlashInfer does not support quantized attention output "
+            "(fuse_attn_quant)."
+        )
+    if vllm_config.parallel_config.decode_context_parallel_size > 1:
+        raise ValueError(
+            f"{model} on FlashInfer does not support decode context parallelism."
+        )
+    attention_config.use_trtllm_attention = True
 
 
 class DeepseekV32ForCausalLM(VerifyAndUpdateConfig):
@@ -982,32 +1038,7 @@ class DiffusionGemmaModelForBlockDiffusionConfig(VerifyAndUpdateConfig):
         Gemma4Config.verify_and_update_config(vllm_config)
 
         if attention_config.backend == AttentionBackendEnum.FLASHINFER:
-            from vllm.v1.kv_cache_interface import get_kv_quant_mode
-
-            if attention_config.use_trtllm_attention is False or not (
-                has_flashinfer() and supports_trtllm_attention(is_prefill=True)
-            ):
-                raise ValueError(
-                    "DiffusionGemma on FlashInfer requires the TRTLLM-Gen context "
-                    "kernel. Use --attention-backend TRITON_ATTN (or FLASH_ATTN on "
-                    "Hopper) instead."
-                )
-            if get_kv_quant_mode(vllm_config.cache_config.cache_dtype).is_nvfp4:
-                raise ValueError(
-                    "DiffusionGemma on FlashInfer does not support an NVFP4 KV "
-                    "cache yet."
-                )
-            if vllm_config.compilation_config.pass_config.fuse_attn_quant:
-                raise ValueError(
-                    "DiffusionGemma on FlashInfer does not support quantized "
-                    "attention output (fuse_attn_quant) yet."
-                )
-            if vllm_config.parallel_config.decode_context_parallel_size > 1:
-                raise ValueError(
-                    "DiffusionGemma on FlashInfer does not support decode context "
-                    "parallelism yet."
-                )
-            attention_config.use_trtllm_attention = True
+            _require_trtllm_context(vllm_config, "DiffusionGemma")
 
         if attention_config.backend is None and not attention_config.use_non_causal:
             # Only the sm_100 default backend order reads this flag (it puts
@@ -1168,12 +1199,7 @@ class NemotronLabsDiffusionForBlockDiffusionConfig(VerifyAndUpdateConfig):
             attention_config.backend = AttentionBackendEnum.TRITON_ATTN
             logger.info("Nemotron Labs Diffusion defaults to TRITON_ATTN.")
         elif attention_config.backend == AttentionBackendEnum.FLASH_ATTN:
-            if attention_config.flash_attn_version not in (None, 4):
-                raise ValueError(
-                    "Nemotron Labs Diffusion requires FA4 for per-sequence "
-                    "causal attention; use FA4 or TRITON_ATTN."
-                )
-            attention_config.flash_attn_version = 4
+            _require_fa4(vllm_config, "Nemotron Labs Diffusion")
 
         # Auto-create DiffusionConfig from HF config if not provided; a
         # user config passed just to set e.g. temperature backfills
@@ -1210,6 +1236,139 @@ class NemotronLabsDiffusionForBlockDiffusionConfig(VerifyAndUpdateConfig):
         model_config = vllm_config.model_config
         if "max_new_tokens" not in model_config.override_generation_config:
             model_config.override_generation_config["max_new_tokens"] = None
+
+
+@config_utils.config
+class BasilDiffusionOptions(DiffusionModelOptions):
+    """Basil `DiffusionConfig.model_options`."""
+
+    mode: Literal["stepwise", "lossless", "eb_t030"] = "stepwise"
+    """Decoding mode, named as in the reference's `--mode` and `--batched-mode`.
+    `stepwise` freezes one position per denoising pass. `lossless` also guesses
+    the next four and checks them in the same pass on seven more canvases,
+    keeping the guesses the pass confirms; it runs on TRITON_ATTN. `eb_t030`
+    freezes up to eight positions per pass, all but the most likely one only if
+    their entropy is at most 0.30: about half the passes, but other answers."""
+
+    supports_seed: ClassVar[bool] = True
+
+    def validate_request(self, params: "SamplingParams") -> None:
+        unsupported = {
+            "logprobs": params.logprobs is not None,
+            "prompt_logprobs": params.prompt_logprobs is not None,
+            "logprob_token_ids": params.logprob_token_ids is not None,
+            "prompt_logprob_token_ids": params.prompt_logprob_token_ids is not None,
+            "structured_outputs": params.structured_outputs is not None,
+            "extra_args": any(
+                key.startswith("diffusion_") for key in params.extra_args or {}
+            ),
+        }
+        if names := [name for name, used in unsupported.items() if used]:
+            raise VLLMValidationError(
+                f"Basil does not support {', '.join(names)} yet.",
+                parameter=names[0],
+            )
+
+    def prompt_pads(self, prompt_len: int, hf_config: "PreTrainedConfig") -> list[int]:
+        """Left-pad to whole blocks, as in the reference; the pads are attended."""
+        return [hf_config.pad_token_id] * (-prompt_len % hf_config.block_size)
+
+
+class BasilForBlockDiffusionConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.config.scheduler import SchedulerConfig
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        if vllm_config.parallel_config.pipeline_parallel_size > 1:
+            raise ValueError("Basil does not support pipeline parallelism.")
+        if vllm_config.model_config.enable_prompt_embeds:
+            raise ValueError("Basil does not support prompt embeds.")
+        block_size = vllm_config.model_config.hf_config.block_size
+        if vllm_config.diffusion_config is None:
+            vllm_config.diffusion_config = DiffusionConfig()
+        diffusion_config = vllm_config.diffusion_config
+        options = _parse_diffusion_model_options(vllm_config, BasilDiffusionOptions)
+        lossless = options.mode == "lossless"
+        # Lossless runs the denoised canvas, four chained guesses and three
+        # swapped ones side by side.
+        width = block_size * (8 if lossless else 1)
+        if diffusion_config.canvas_length not in (None, width) or (
+            diffusion_config.max_denoising_steps not in (None, block_size)
+        ):
+            raise ValueError(
+                f"Basil decodes {block_size}-token blocks in {block_size} steps; "
+                "leave canvas_length and max_denoising_steps unset."
+            )
+        diffusion_config.canvas_length = width
+
+        # The reference also compiles for the exact size of one request's pass.
+        # It does not speed up lossless passes.
+        compilation_config = vllm_config.compilation_config
+        if compilation_config.compile_sizes is None and not lossless:
+            compilation_config.compile_sizes = [width]
+        # The platform's 512-token cap holds 15 requests. Past 64 the GPU is the
+        # limit with or without graphs. SM100 defaults are already wider.
+        if (
+            not lossless
+            and _cudagraph_sizes_unset(compilation_config)
+            and not current_platform.is_device_capability_family(100)
+        ):
+            compilation_config.max_decode_cudagraph_capture_requests = 64
+            compilation_config.max_prefill_cudagraph_capture_tokens = 4096
+
+        attention_config = vllm_config.attention_config
+        if lossless:
+            backend = attention_config.backend
+            if backend not in (None, AttentionBackendEnum.TRITON_ATTN):
+                logger.warning(
+                    "Basil's lossless mode runs on TRITON_ATTN, not %s: only "
+                    "Triton masks its canvases from each other.",
+                    backend.name,
+                )
+            attention_config.backend = AttentionBackendEnum.TRITON_ATTN
+        elif attention_config.backend is None:
+            from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
+
+            # FA4 is Basil's fastest backend, most of all on long prompts.
+            fa4 = attention_config.flash_attn_version in (None, 4)
+            attention_config.backend = (
+                AttentionBackendEnum.FLASH_ATTN
+                if fa4 and is_fa_version_supported(4)
+                else AttentionBackendEnum.TRITON_ATTN
+            )
+        backend = attention_config.backend
+        if backend == AttentionBackendEnum.FLASH_ATTN:
+            _require_fa4(vllm_config, "Basil")
+        elif backend == AttentionBackendEnum.FLASHINFER:
+            _require_trtllm_context(vllm_config, "Basil")
+        elif backend != AttentionBackendEnum.TRITON_ATTN:
+            raise ValueError(
+                "Basil supports the TRITON_ATTN, FLASH_ATTN (FA4) and FLASHINFER "
+                f"(TRTLLM-Gen) attention backends, not {backend.name}."
+            )
+        _prefill_prompts_whole(vllm_config)
+
+        # A step that cut a running request's canvas short would break it.
+        sc = vllm_config.scheduler_config
+        budget = sc.max_num_scheduled_tokens or sc.max_num_batched_tokens
+        max_num_seqs = max(1, budget // width)
+        if sc.max_num_seqs > max_num_seqs:
+            # As for DiffusionGemma, a value at least the default was not chosen.
+            if sc.max_num_seqs < SchedulerConfig.DEFAULT_MAX_NUM_SEQS:
+                raise ValueError(
+                    f"Basil schedules {width} tokens for each running request: "
+                    f"--max-num-seqs {sc.max_num_seqs} needs "
+                    f"--max-num-batched-tokens {sc.max_num_seqs * width}."
+                )
+            logger.info(
+                "Basil: lowering max_num_seqs from %d to %d, the requests whose "
+                "%d-token canvases fit in one step.",
+                sc.max_num_seqs,
+                max_num_seqs,
+                width,
+            )
+            sc.max_num_seqs = max_num_seqs
 
 
 class DeepseekV4ForCausalLMConfig(VerifyAndUpdateConfig):
@@ -1357,29 +1516,35 @@ class Inkling2Config(VerifyAndUpdateConfig):
         load_inkling2_quant_config(model_config)
 
 
+def _prefill_prompts_whole(vllm_config: "VllmConfig") -> None:
+    """Prefill each prompt in one uncached step, for models whose prompt
+    attends bidirectionally: its KV is not a causal function of the prefix."""
+    arch = vllm_config.model_config.architecture
+    scheduler_config = vllm_config.scheduler_config
+    if scheduler_config.enable_chunked_prefill:
+        logger.info("%s: disabling chunked prefill (non-causal prefill).", arch)
+        scheduler_config.enable_chunked_prefill = False
+    # As EngineArgs does with chunked prefill off, raise the step budget to
+    # --max-model-len so a full prompt fits in one step.
+    max_model_len = vllm_config.model_config.max_model_len
+    if scheduler_config.max_num_batched_tokens < max_model_len:
+        logger.info(
+            "%s: raising max_num_batched_tokens from %d to %d: each "
+            "prompt is prefilled in one step.",
+            arch,
+            scheduler_config.max_num_batched_tokens,
+            max_model_len,
+        )
+        scheduler_config.max_num_batched_tokens = max_model_len
+    if vllm_config.cache_config.enable_prefix_caching:
+        logger.info("%s: disabling prefix caching (non-causal prefill).", arch)
+        vllm_config.cache_config.enable_prefix_caching = False
+
+
 class HrmTextForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
-        # The prompt attends bidirectionally during prefill, so its KV is not a
-        # causal function of the prefix.
-        scheduler_config = vllm_config.scheduler_config
-        if scheduler_config.enable_chunked_prefill:
-            logger.info("HRM-Text: disabling chunked prefill (non-causal prefill).")
-            scheduler_config.enable_chunked_prefill = False
-        # As EngineArgs does with chunked prefill off, raise the step budget to
-        # --max-model-len so a full prompt fits in one step.
-        max_model_len = vllm_config.model_config.max_model_len
-        if scheduler_config.max_num_batched_tokens < max_model_len:
-            logger.info(
-                "HRM-Text: raising max_num_batched_tokens from %d to %d: each "
-                "prompt is prefilled in one step.",
-                scheduler_config.max_num_batched_tokens,
-                max_model_len,
-            )
-            scheduler_config.max_num_batched_tokens = max_model_len
-        if vllm_config.cache_config.enable_prefix_caching:
-            logger.info("HRM-Text: disabling prefix caching (non-causal prefill).")
-            vllm_config.cache_config.enable_prefix_caching = False
+        _prefill_prompts_whole(vllm_config)
 
 
 class GptOssForCausalLMConfig(VerifyAndUpdateConfig):
@@ -1414,16 +1579,8 @@ class GptOssForCausalLMConfig(VerifyAndUpdateConfig):
         compilation_config = vllm_config.compilation_config
         # Only override when the user has not set any capture size, and not on
         # SM100, whose defaults are already wider.
-        if all(
-            getattr(compilation_config, name) is None
-            for name in (
-                "cudagraph_capture_sizes",
-                "max_cudagraph_capture_size",
-                "prefill_cudagraph_capture_token_sizes",
-                "max_prefill_cudagraph_capture_tokens",
-                "decode_cudagraph_capture_request_sizes",
-                "max_decode_cudagraph_capture_requests",
-            )
+        if _cudagraph_sizes_unset(
+            compilation_config
         ) and not current_platform.is_device_capability_family(100):
             # Cover every target decode query length as the legacy 1024-token cap
             # does. Data parallelism turns dynamic speculative decoding off later.
@@ -2525,17 +2682,7 @@ class ZayaForCausalLMConfig(VerifyAndUpdateConfig):
         ):
             # The ROCm canvas and joint kernels run inside the decode graphs.
             compilation.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
-        if all(
-            getattr(compilation, name) is None
-            for name in (
-                "cudagraph_capture_sizes",
-                "max_cudagraph_capture_size",
-                "prefill_cudagraph_capture_token_sizes",
-                "max_prefill_cudagraph_capture_tokens",
-                "decode_cudagraph_capture_request_sizes",
-                "max_decode_cudagraph_capture_requests",
-            )
-        ):
+        if _cudagraph_sizes_unset(compilation):
             # Graphs for every scheduled step size: steps past the platform's
             # prefill cap (8,192 or 512 tokens) run eagerly, far slower here.
             compilation.max_prefill_cudagraph_capture_tokens = (
@@ -2553,6 +2700,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "AliceAIForCausalLM": AliceAIForCausalLMConfig,
     "BailingMoeV3ForCausalLM": BailingModelConfig,
     "BailingMoeV3VLForConditionalGeneration": BailingModelConfig,
+    "BasilForBlockDiffusion": BasilForBlockDiffusionConfig,
     "ClefFlashForJointSchema": Qwen3_5ForConditionalGenerationConfig,
     "ColBERTJinaRobertaModel": JinaRobertaModelConfig,
     "ColQwen3_5": ColQwen3_5Config,

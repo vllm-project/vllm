@@ -4,17 +4,54 @@
 
 from typing import TYPE_CHECKING
 
+from vllm.config.diffusion import DiffusionConfig, DiffusionModelOptions
 from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import _SAMPLING_EPS
+from vllm.utils.collection_utils import as_list
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
     from vllm.sampling_params import SamplingParams
+    from vllm.v1.engine import EngineCoreRequest
+
+
+def _model_options(diffusion_config: DiffusionConfig | None) -> DiffusionModelOptions:
+    """The model's parsed options, or the defaults if it has none."""
+    options = diffusion_config.model_options if diffusion_config else None
+    if isinstance(options, DiffusionModelOptions):
+        return options
+    return DiffusionModelOptions()
+
+
+def prepare_diffusion_request(
+    vllm_config: "VllmConfig", request: "EngineCoreRequest"
+) -> None:
+    """Validate a request in the engine, as the Rust frontend does not, and pad
+    its prompt as the model's options ask."""
+    config, model_config = vllm_config.diffusion_config, vllm_config.model_config
+    params, prompt = request.sampling_params, request.prompt_token_ids
+    if params is None or prompt is None:
+        return
+    vocab_size = model_config.get_vocab_size()
+    validate_diffusion_sampling_params(params, config, vocab_size=vocab_size)
+    pads = _model_options(config).prompt_pads(len(prompt), model_config.hf_config)
+    if not pads:
+        return
+    request.prompt_token_ids = pads + as_list(prompt)
+    request.block_hashes = None
+    padded_len = len(request.prompt_token_ids)
+    if padded_len >= model_config.max_model_len:
+        raise VLLMValidationError(
+            f"The prompt takes {padded_len} tokens once padded, which leaves no room "
+            f"for output in the context length of {model_config.max_model_len} tokens.",
+            parameter="prompt",
+        )
 
 
 def validate_diffusion_sampling_params(
     params: "SamplingParams",
+    diffusion_config: DiffusionConfig | None,
     *,
-    canvas_length: int | None,
     vocab_size: int,
 ) -> None:
     """Validate request options and normalize one-canvas reads at admission.
@@ -23,9 +60,10 @@ def validate_diffusion_sampling_params(
     sampling parameters are not supported. Models whose sampler ignores the
     request temperature or penalties warn about it.
     """
+    options = _model_options(diffusion_config)
     if (
         params.min_p > _SAMPLING_EPS
-        or params.seed is not None
+        or (params.seed is not None and not options.supports_seed)
         or params.min_tokens > 0
         or params.logit_bias
         or params.bad_words
@@ -36,6 +74,8 @@ def validate_diffusion_sampling_params(
             "bad_words, and allowed_token_ids sampling parameters "
             "are not yet supported with diffusion models."
         )
+    options.validate_request(params)
+    canvas_length = diffusion_config.canvas_length if diffusion_config else None
 
     extra = params.extra_args
     if not extra:

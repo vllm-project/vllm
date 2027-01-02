@@ -2,16 +2,31 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Configuration for discrete diffusion (dLLM) models."""
 
-from typing import Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from pydantic import Field
 
 from vllm.config.utils import config
 
+if TYPE_CHECKING:
+    from transformers import PreTrainedConfig
+
+    from vllm.sampling_params import SamplingParams
+
 
 @config
 class DiffusionModelOptions:
     """Base class for model-specific `DiffusionConfig.model_options`."""
+
+    supports_seed: ClassVar[bool] = False
+    """Whether the model draws a request's noise from `SamplingParams.seed`."""
+
+    def validate_request(self, params: "SamplingParams") -> None:
+        """Reject request options the model's sampler does not support."""
+
+    def prompt_pads(self, prompt_len: int, hf_config: "PreTrainedConfig") -> list[int]:
+        """The tokens the engine puts before a prompt, as the model was trained."""
+        return []
 
 
 @config
