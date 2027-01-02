@@ -4,8 +4,8 @@
 weight views, the launch plan and the forward of a planned step.
 
 A step takes the kernels when it is a pure uniform MTP verify (R requests x
-num_speculative_tokens + 1 rows) or a pure decode step (R x 1) of at most
-`MAX_ROWS` rows, eager or captured as a FULL CUDA graph. Its decoder layers then
+num_speculative_tokens + 1 rows) or a pure decode step (R x 1) of `request_range`
+requests, eager or captured as a FULL CUDA graph. Its decoder layers then
 run as persistent launches (`mono`), one per run of consecutive GDN layers. A
 launch also takes the halves of the QSA layers around its run that need no KV
 cache: it opens with the previous QSA layer's output gate, o_proj, combine, MLP
@@ -294,6 +294,15 @@ MAX_ROWS = 16
 MAX_ROWS_FULL = 20
 
 
+def request_range(verify: int, moe_fmt: str) -> tuple[int, int]:
+    """The fewest and the most requests of a step of the split plan, at `verify` rows
+    a request. With one row a request the stock path measured faster at 10, 12 and
+    16 requests, and with MXFP4 experts at 1."""
+    if verify > 1:
+        return 1, MAX_ROWS // verify
+    return 2 if moe_fmt == "mxfp4" else 1, 8
+
+
 class MonoDecode:
     """The specialized decode of one Qwen4ExpModel."""
 
@@ -304,7 +313,7 @@ class MonoDecode:
         t = vllm_config.model_config.hf_text_config
         spec = vllm_config.speculative_config
         self.L = 1 if spec is None else spec.num_speculative_tokens + 1
-        self.max_reqs = min(C.MAX_R, C.MAX_T // self.L)
+        self.min_reqs, self.max_reqs = 1, min(C.MAX_R, C.MAX_T // self.L)
         ple = {i - 1 for i in (t.ple_layer_ids or [])}  # 1-based ids
         self.groups = gdn_groups(list(t.layer_types), ple)
         self.in_group = {i for g in self.groups for i in g}
@@ -367,7 +376,7 @@ class MonoDecode:
                 + "; ".join(reasons or [str(fmts)])
             )
         self.moe_fmt = cast(str, fmts.pop())
-        self.max_reqs = min(self.max_reqs, MAX_ROWS // self.L)
+        self.min_reqs, self.max_reqs = request_range(self.L, self.moe_fmt)
         for i in sorted(self.in_group):
             self.views[i] = _Views.build(layers[i], self.moe_fmt)
         C = mono.config
@@ -405,10 +414,11 @@ class MonoDecode:
         )
         logger.info(
             "Qwen4 monokernel: %d launches (QSA layer's MLP half, GDN layers) %s, %s "
-            "experts, steps of 1-%d requests x %d rows, %.2f GB of packed views",
+            "experts, steps of %d-%d requests x %d rows, %.2f GB of packed views",
             len(self.launches),
             self.launches,
             self.moe_fmt,
+            self.min_reqs,
             self.max_reqs,
             self.L,
             nbytes / 2**30,
@@ -518,7 +528,9 @@ class MonoDecode:
         # every width's launches, compiled in parallel processes (FlyDSL's disk
         # cache); the eager warmup of each graph then only loads them
         precompile(
-            k for R in range(1, self.max_reqs + 1) for k in self._keys(R, caches)
+            k
+            for R in range(self.min_reqs, self.max_reqs + 1)
+            for k in self._keys(R, caches)
         )
 
     # ---- steps
@@ -557,7 +569,7 @@ class MonoDecode:
         # R: the requests of the step, with a FULL graph's pad requests (their state
         # indices NULL_BLOCK_ID: the kernels skip their states)
         R = rows // self.L
-        if not 1 <= R <= self.max_reqs:
+        if not self.min_reqs <= R <= self.max_reqs:
             return None
         if self.L > 1:
             si, acc = m.spec_state_indices_tensor, m.num_accepted_tokens

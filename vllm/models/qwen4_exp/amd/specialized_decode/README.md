@@ -1,9 +1,9 @@
 # Qwen4-35B-A3B specialized decode (MI355X, `--monokernel`)
 
 An opt-in decode path for Qwen4-35B-A3B (Qwen4Exp) at TP1 on MI355X (gfx950). A step that is a
-pure uniform MTP verify (R requests x num_speculative_tokens + 1 rows) or a pure decode step
-(R x 1) of at most 16 rows, eager or replayed from a FULL CUDA graph, runs its decoder layers as
-persistent FlyDSL launches. Each launch is 256 CTAs x 512 threads, one per CU.
+pure uniform MTP verify (R requests x num_speculative_tokens + 1 rows, at most 16) or a pure
+decode step (R x 1, at most 8), eager or replayed from a FULL CUDA graph, runs its decoder layers
+as persistent FlyDSL launches. Each launch is 256 CTAs x 512 threads, one per CU.
 Each run of consecutive GDN layers is one launch. A launch also takes the halves of the QSA
 layers around its run that touch no KV cache: it opens with the previous QSA layer's output
 gate, o_proj, combine, MLP mix, router and MoE, and closes with the next QSA layer's attention
@@ -36,8 +36,10 @@ VLLM_ROCM_USE_AITER=1 vllm serve <Qwen4-35B-A3B> --monokernel \
   [--quantization mxfp4 --quantization-config '{"linear":{"weight":null,"activation":null}}']
 ```
 
-A step serves at most 16 rows (`MAX_ROWS` in `runtime.py`): 16 requests without MTP, 4 with
-3 draft tokens. At 32 rows (8 requests under MTP3) the stock path measured faster.
+With MTP a step serves at most 16 rows (the full mode 20), 4 requests with 3 draft tokens; without
+MTP 1 to 8 requests, or 2 to 8 with MXFP4 experts (`request_range` in `runtime.py`). Outside these
+limits the stock path measured faster: at 32 rows (8 requests under MTP3), at 10 to 16 requests
+without MTP, and at 1 with MXFP4 experts.
 
 Unsupported deployments fail at startup and list every reason (`runtime.unsupported`):
 
