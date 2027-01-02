@@ -229,6 +229,12 @@ class DeferredBlockRelease:
         return done
 
 
+def _is_remote_disconnect(error: BaseException | None) -> bool:
+    return nixlRemoteDisconnectError is not None and isinstance(
+        error, nixlRemoteDisconnectError
+    )
+
+
 class NixlBaseConnectorWorker:
     """Base implementation of Worker side methods shared by pull and push."""
 
@@ -777,6 +783,10 @@ class NixlBaseConnectorWorker:
         # Invalid engine -> (backoff, earliest release time). Kept across release
         # so that repeat invalidations back off.
         self._invalid_engine_backoff: dict[EngineId, tuple[float, float]] = {}
+        # Push decode side: peers to reconnect to -> their agents whose connection
+        # NIXL lost, until the handshake thread removes them. `_handshake_lock`
+        # guards the peers and writes to the backoff.
+        self._lost_agents: dict[EngineId, set[str]] = {}
         # Map of engine_id -> clock offset.
         self._engine_clock_offset: dict[EngineId, float] = {}
         # (remote engine, remote req id) -> lease deadline renewed by our heartbeats.
@@ -1139,6 +1149,10 @@ class NixlBaseConnectorWorker:
         p_remote_ranks = self.transfer_topo.handshake_target_ranks(
             remote_tp_size, remote_dcp_size
         )
+        # NIXL would keep the lost connection of an agent that it still knows.
+        lost_agents = self._lost_agents.get(expected_engine_id)
+        while lost_agents:
+            self.nixl_wrapper.remove_remote_agent(lost_agents.pop())
         remote_rank_to_agent_name: dict[tuple[int, int], str] = {}
         path = make_zmq_path("tcp", host, port)
         # Clock offset to the peer, estimated from the handshake round-trip.
@@ -1430,16 +1444,23 @@ class NixlBaseConnectorWorker:
         Returns the `Future` if a handshake is pending (or was just
         started), or `None` if the handshake already completed
         successfully.  Callers can attach per-request callbacks to the
-        returned future.
+        returned future.  A peer in `_lost_agents` gets a new handshake once its
+        backoff has elapsed and no other lost peer has one, and `None` until then.
         Failures to handshake are logged and the request is marked as failed.
         """
         self._evict_stale_engines()
         with self._handshake_lock:
-            if engine_id in self._remote_agents:
-                return None
             fut = self._handshake_futures.get(engine_id)
             if fut is not None:
                 return fut
+            # One at a time: a dead peer blocks the handshake thread until it times out.
+            backoff_end = self._invalid_engine_backoff.get(engine_id, (0.0, 0.0))[1]
+            if engine_id in self._remote_agents and (
+                engine_id not in self._lost_agents
+                or self._lost_agents.keys() & self._handshake_futures.keys()
+                or time.perf_counter() < backoff_end
+            ):
+                return None
             fut = self._handshake_initiation_executor.submit(
                 self._nixl_handshake,
                 host,
@@ -1461,6 +1482,7 @@ class NixlBaseConnectorWorker:
                     try:
                         remote_agents, clock_offset = f.result()
                         self._remote_agents[eid] = remote_agents
+                        self._lost_agents.pop(eid, None)
                         self._engine_clock_offset[eid] = clock_offset
                         # Exported lease deadlines are rebased with this offset.
                         logger.info(
@@ -1477,6 +1499,8 @@ class NixlBaseConnectorWorker:
                         )
                         # Count once per handshake, regardless of waiting requests.
                         self.xfer_stats.record_failed_handshake()
+                        if eid in self._lost_agents:
+                            self._start_backoff(eid, time.perf_counter())
 
             fut.add_done_callback(done_callback)
             return fut
@@ -2827,13 +2851,17 @@ class NixlBaseConnectorWorker:
                 and meta.remote is not None
             ):
                 self._failed_remote_engines.add(meta.remote.engine_id)
-                if nixlRemoteDisconnectError is not None and isinstance(
-                    error, nixlRemoteDisconnectError
-                ):
+                if _is_remote_disconnect(error):
                     self._disconnected_remote_engines.add(meta.remote.engine_id)
         if failed_req_ids is not None:
             failed_req_ids.add(req_id)
         return handle is None or self._try_release_xfer_handle(req_id, handle)
+
+    def _handle_failed_notif(
+        self, engine_id: EngineId, agent_name: str, error: Exception
+    ) -> bool:
+        """Return whether the peer is waiting for a new connection."""
+        return False
 
     def _send_pending_recv_notifs(self, req_id: str) -> None:
         """Send notifications deferred by split DRAM/VRAM reads."""
@@ -2879,8 +2907,9 @@ class NixlBaseConnectorWorker:
             for agent_name in self._remote_agents[engine_id].values():
                 try:
                     self.nixl_wrapper.send_notif(agent_name, notif_msg=hb_msg)
-                except Exception:
+                except Exception as e:
                     all_sent = False
+                    self._handle_failed_notif(engine_id, agent_name, e)
                     logger.debug(
                         "Failed to send heartbeat to engine %s",
                         engine_id,
@@ -3155,7 +3184,8 @@ class NixlBaseConnectorWorker:
           stamp is not refreshed while the read runs.
         - Heartbeats stamp it too, so an engine stays registered while this
           instance holds requests waiting on it.
-        - Pending handshakes don't have an _engine_last_active entry yet
+        - Pending handshakes don't have an _engine_last_active entry yet, except
+          for reconnects, which are held back explicitly
         """
         # NOTE (NickLucche): This does NOT currently prevent OOMing if a huge number
         # of remote engines is registered all at once (adding a background cleanup
@@ -3172,7 +3202,7 @@ class NixlBaseConnectorWorker:
         ]
         if not stale:
             return
-        busy = self._engines_with_inflight_transfers()
+        busy = self._engines_with_inflight_transfers() | self._handshake_futures.keys()
         for eid in stale:
             if eid not in busy:
                 self._cleanup_remote_engine(eid)
@@ -3277,6 +3307,18 @@ class NixlBaseConnectorWorker:
         before the peer has stayed healthy for the max backoff double the
         delay, during which reads fail fast instead of re-handshaking.
         """
+        with self._handshake_lock:
+            backoff = self._start_backoff(engine_id, now)
+        self._invalid_remote_engines.add(engine_id)
+        logger.warning(
+            "Local NIXL metadata for remote engine %s was invalidated; "
+            "re-handshaking after transfers drain%s.",
+            engine_id,
+            f" and a {backoff:.0f}s backoff" if backoff else "",
+        )
+
+    def _start_backoff(self, engine_id: EngineId, now: float) -> float:
+        """Delay the engine's next handshake, under `_handshake_lock`."""
         # Forget engines that have stayed healthy long enough.
         for eid, (_, release_at) in list(self._invalid_engine_backoff.items()):
             if now - release_at > _INVALID_PEER_MAX_BACKOFF_S:
@@ -3289,13 +3331,7 @@ class NixlBaseConnectorWorker:
                 _INVALID_PEER_MAX_BACKOFF_S,
             )
         self._invalid_engine_backoff[engine_id] = (backoff, now + backoff)
-        self._invalid_remote_engines.add(engine_id)
-        logger.warning(
-            "Local NIXL metadata for remote engine %s was invalidated; "
-            "re-handshaking after reads drain%s.",
-            engine_id,
-            f" and a {backoff:.0f}s backoff" if backoff else "",
-        )
+        return backoff
 
     def _cleanup_remote_engine(
         self, engine_id: EngineId, *, log_eviction: bool = True
@@ -3315,6 +3351,7 @@ class NixlBaseConnectorWorker:
         # Pop under the handshake lock; NIXL teardown stays outside it.
         with self._handshake_lock:
             agents = self._remote_agents.pop(engine_id)
+            self._lost_agents.pop(engine_id, None)
             for address, eid in list(self._engine_by_address.items()):
                 if eid == engine_id:
                     del self._engine_by_address[address]

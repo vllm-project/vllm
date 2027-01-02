@@ -347,8 +347,8 @@ Two per-request timers are armed on the scheduler:
   ``_failed_recv_reqs`` so the next ``get_finished`` reports the
   request as a failed recv. Same recv-side accounting as pull mode.
 * **D-side ``send_notif`` failure when shipping the PUSH_REG to P** —
-  identical handling: ``_handle_failed_transfer`` marks the recv as
-  failed.
+  the request keeps waiting, since P may know it from another
+  registration and write to D's blocks.
 * **P-side handshake failure (P→D handshake before a WRITE)** — the
   future's done-callback logs ``push_handshake_failed`` and drops the
   request without re-queuing. It deliberately does *not* call
@@ -365,6 +365,10 @@ Two per-request timers are armed on the scheduler:
   and trip the assertion in the base worker's ``get_finished``. The
   outbound WRITE is dropped on the floor; D's lease watchdog handles
   the missing completion.
+* **Lost connection to P** — once a ``PUSH_REG`` or heartbeat fails with
+  NIXL's remote disconnect error, D holds new registrations, handshakes
+  again with a backoff and then sends them. It keeps the rest of its state
+  for P, since requests may still wait for WRITEs.
 
 ## Summary
 

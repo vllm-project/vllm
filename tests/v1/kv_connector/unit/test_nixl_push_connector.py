@@ -43,11 +43,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlPushConnector,
+    base_worker,
     push_scheduler,
     push_worker,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     PUSH_REG_NOTIF_PREFIX,
+    HeartbeatInfo,
     NixlAgentMetadata,
     NixlConnectorMetadata,
 )
@@ -443,6 +445,8 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._armed_pushes = {}
         w._kv_ready_events = {}
         w._reg_send_inbox = queue.Queue()
+        w._push_registration_timeout = 480.0
+        w._report_invalid_block_ids = False
         w._finished_blocks_inbox = queue.Queue()
         w._pending_completion_notifs = queue.Queue()
         w._evict_finished_inbox = queue.Queue()
@@ -470,6 +474,8 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._remote_physical_blocks_per_group = {}
         w._remote_block_splits = {}
         w._push_senders = defaultdict(dict)
+        w._hb_handshake_notif_only = True
+        w._remote_leases = {}
         w._expired_send_reqs = set()
         w.consumer_notification_counts_by_req = defaultdict(int)
         w.tp_rank = 0
@@ -485,6 +491,9 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._failed_remote_engines = set()
         w._disconnected_remote_engines = set()
         w._invalid_remote_engines = set()
+        w._invalid_engine_backoff = {}
+        w._lost_agents = {}
+        w._handshake_futures = {}
         w._handshake_lock = threading.RLock()
         w._physical_blocks_per_logical_kv_block = 1
         w.region_group_ids = [0]
@@ -566,7 +575,7 @@ class TestPushWriterRegSend:
         w._remote_agents["prefill-engine"] = {(0, 0): "agent-0", (0, 1): "agent-1"}
         rd = _registration_data("req-1")
 
-        w._do_send_reg_notif("req-1", rd)
+        w._do_send_reg_notif("req-1", rd, set())
 
         assert failures == []
         calls = w.nixl_wrapper.send_notif.call_args_list
@@ -589,7 +598,7 @@ class TestPushWriterRegSend:
     ):
         w, failures = self._reg_send_worker(monkeypatch=monkeypatch)
 
-        w._do_send_reg_notif("req-1", _registration_data("req-1"))
+        w._do_send_reg_notif("req-1", _registration_data("req-1"), set())
 
         assert failures == []
         assert w._failed_recv_reqs.get_nowait() == "req-1"
@@ -612,7 +621,7 @@ class TestPushWriterRegSend:
 
         def _send():
             try:
-                w._do_send_reg_notif("req-1", rd)
+                w._do_send_reg_notif("req-1", rd, set())
             except BaseException as e:  # pragma: no cover
                 errors.append(e)
             finally:
@@ -1026,26 +1035,33 @@ def test_active_push_refreshes_engine_last_active(monkeypatch: pytest.MonkeyPatc
     assert w.writes == ["req"]
 
 
-@pytest.mark.parametrize("inflight", [False, True])
+@pytest.mark.parametrize("inflight", [None, "push", "receive", "handshake"])
 def test_stale_engine_evicted_on_push(inflight, monkeypatch: pytest.MonkeyPatch):
     """A push drives `_ensure_handshake` -> `_evict_stale_engines`, so a D
     engine silent past its TTL is reaped -- no _remote_agents / NIXL agent leak
-    across D scale up/down (S1) -- unless WRITEs to it are still in flight."""
+    across D scale up/down (S1) -- unless WRITEs to or from it are still in
+    flight or it is being reconnected."""
     w = _eviction_worker(engine_ttl=30.0, monkeypatch=monkeypatch)
     w._remote_agents["D-old"] = {(0, 0): "agent-D-old"}
+    w._lost_agents["D-old"] = set()
     w._engine_last_active["D-old"] = time.perf_counter() - 10_000.0
-    if inflight:
+    if inflight == "push":
         w._sending_transfers["req-old"] = [7]
         w._inflight_pushes["req-old"] = "D-old"
+    elif inflight == "receive":
+        w._recving_metadata |= _recv_metadata("D-old").reqs_to_recv
+    elif inflight == "handshake":
+        w._handshake_futures["D-old"] = Future()
     # The engine being pushed to is already connected.
     w._remote_agents["decode-engine"] = {(0, 0): "agent-decode"}
 
     _real_do_start_push_kv(w, "req", ([1, 2, 3],), _registration_data("req"))
 
     assert w.writes == ["req"]
-    assert ("D-old" in w._remote_agents) is inflight
-    assert ("D-old" in w._engine_last_active) is inflight
-    assert w.nixl_wrapper.remove_remote_agent.call_count == (not inflight)
+    assert ("D-old" in w._remote_agents) is (inflight is not None)
+    assert ("D-old" in w._lost_agents) is (inflight is not None)
+    assert ("D-old" in w._engine_last_active) is (inflight is not None)
+    assert w.nixl_wrapper.remove_remote_agent.call_count == (inflight is None)
 
 
 def test_cleanup_remote_engine_pops_under_handshake_lock(
@@ -1490,6 +1506,14 @@ class TestPushSchedulerNegative:
 
         assert sched._push_pending_registrations == {}
         assert sched._push_registration_deadlines == {}
+
+    def test_unregistered_request_expects_no_receive(self):
+        """P never writes for a request D did not register, so a receive would
+        never end and keep the state of a restarted P."""
+        sched = make_nixl_push_scheduler()
+        request = _make_request(request_id="req")
+        assert sched.request_finished(request, ([1],)) == (False, None)
+        assert sched._reqs_need_recv == {}
 
     def test_request_finished_unfinished_status_does_not_stage(self):
         """If a request is still RUNNING, request_finished must not stash
@@ -1941,10 +1965,24 @@ class TestPushPrefixCaching:
         w.transfer_topo.tp_ratio.return_value = 1
         assert isinstance(w.transfer_topo, MagicMock)
         w.transfer_topo.block_size_ratio.return_value = 1
-        w.source_ranks = {engine_id: [(0,)]}
-        w._remote_physical_blocks_per_group = {engine_id: [1]}
+        w.source_ranks = {}
+        TestPushPrefixCaching._add_engine(w, engine_id)
+
+        # Stub only the NIXL WRITE; kernel expansion, prefix-cache trim, desc
+        # computation and count assertions all run for real.
+        w.nixl_wrapper = MagicMock()
+        w.nixl_wrapper.make_prepped_xfer.return_value = 7
+        w._remote_agents[engine_id] = {(0, 0): f"agent-{engine_id}"}
+        monkeypatch.setattr(w, "_logical_to_kernel_block_ids", lambda x, ratio: x)
+        return w, engine_id
+
+    @staticmethod
+    def _add_engine(w, engine_id: str) -> None:
+        """Record what a handshake with a D engine learns."""
+        w.source_ranks[engine_id] = [(0,)]
+        w._remote_physical_blocks_per_group[engine_id] = [1]
+        w.remote_group_ids[engine_id] = [0]
         stage = remote_stage(w, engine_id)
-        w.remote_group_ids = {engine_id: [0]}
         stage.pairs = region_pairs_by_index(1)
         stage.xfer_side_handles = {0: 5000}
         # One whole-block desc per block on both sides, so desc ids are the
@@ -1958,14 +1996,6 @@ class TestPushPrefixCaching:
             }
         }
         stage.local_descs = MagicMock(handle=2000)
-
-        # Stub only the NIXL WRITE; kernel expansion, prefix-cache trim, desc
-        # computation and count assertions all run for real.
-        w.nixl_wrapper = MagicMock()
-        w.nixl_wrapper.make_prepped_xfer.return_value = 7
-        monkeypatch.setattr(w, "_ensure_handshake", lambda *a, **k: None)
-        monkeypatch.setattr(w, "_logical_to_kernel_block_ids", lambda x, ratio: x)
-        return w, engine_id
 
     @staticmethod
     def _written_block_ids(w) -> tuple[list[int], list[int]]:
@@ -2028,6 +2058,246 @@ class TestPushPrefixCaching:
         local, remote = self._written_block_ids(w)
         assert local == [10, 11]
         assert remote == [500, 501]
+
+
+class _LostConnection(RuntimeError):
+    """Stands in for `nixlRemoteDisconnectError`."""
+
+
+class TestPushPeerRecovery:
+    """D reconnects to a P whose connection NIXL lost.
+
+    The engine and writer threads take turns; only NIXL and the handshake's
+    network exchange are faked.
+    """
+
+    @pytest.fixture(autouse=True)
+    def setup(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(base_worker, "nixlRemoteDisconnectError", _LostConnection)
+        w, _ = TestPushPrefixCaching._worker_driving_xfer(monkeypatch)
+        w._remote_agents.clear()
+
+        def submit(handshake, *args):
+            with pytest.raises(ConnectionError):
+                handshake(*args)
+            return Future()
+
+        w._handshake_initiation_executor = MagicMock()
+        w._handshake_initiation_executor.submit = submit
+        monkeypatch.setattr(
+            base_worker, "zmq_ctx", MagicMock(side_effect=ConnectionError)
+        )
+        monkeypatch.setattr(base_worker, "current_platform", MagicMock())
+        w.device_id = 0
+        w._is_csa_linear = False
+        w._engine_clock_offset = {}
+        w.kv_caches_base_addr = {}
+        w.dst_num_blocks = {}
+        w.expected_consumer_notifications_by_req = {}
+        w.use_host_buffer = False
+        w.enable_permute_local_kv = False
+        w.enable_heterogeneous_attn_post_process = False
+
+        # Agents that NIXL knows -> whether their connection works.
+        self.links: dict[str, bool] = {}
+        self.registered: list[tuple[str, str]] = []
+
+        def send_notif(agent, notif_msg):
+            if not self.links[agent]:
+                raise _LostConnection
+            if notif_msg.startswith(PUSH_REG_NOTIF_PREFIX):
+                reg = msgspec.msgpack.decode(notif_msg[len(PUSH_REG_NOTIF_PREFIX) :])
+                self.registered.append((agent, reg["request_id"]))
+
+        w.nixl_wrapper.send_notif.side_effect = send_notif
+        w.nixl_wrapper.remove_remote_agent.side_effect = lambda agent: self.links.pop(
+            agent, None
+        )
+        self.w = w
+
+    def _connect(self, engine_id: str = "decode-engine") -> None:
+        reg = _registration_data("", decode_engine_id=engine_id)
+        self.w._ensure_handshake(engine_id, reg["decode_host"], reg["decode_port"], 1)
+        TestPushPrefixCaching._add_engine(self.w, engine_id)
+        self.w._handshake_futures[engine_id].set_result(({(0, 0): engine_id}, 0.0))
+
+    def _step(self, meta: NixlConnectorMetadata | None = None):
+        """An engine step, then one pass of the writer thread."""
+        meta = meta or NixlConnectorMetadata()
+        self.w.start_load_kv(meta)
+        self.w.wait_for_save(meta)
+        results = self.w.get_transfer_results()
+        self._writer_pass()
+        return results
+
+    def _writer_pass(self) -> None:
+        # The writer parks on the wake event after each pass: stop it there.
+        stop = self.w._push_writer_stop
+        with patch.object(self.w._push_writer_wake, "wait", stop.set):
+            self.w._push_writer_loop()
+        stop.clear()
+
+    def _receive_metadata(self, req_id: str) -> NixlConnectorMetadata:
+        meta = _recv_metadata("prefill-engine", req_id)
+        meta.push_registrations[req_id] = _registration_data(req_id)
+        return meta
+
+    def _heartbeat(self) -> NixlConnectorMetadata:
+        meta = NixlConnectorMetadata()
+        reg = _registration_data("")
+        meta.heartbeat_by_engine["prefill-engine"] = HeartbeatInfo(
+            {"p-req"}, reg["remote_host"], reg["remote_port"], reg["remote_tp_size"]
+        )
+        return meta
+
+    def _finish_prefiller_handshake(self) -> None:
+        """Connect D to both ranks of P. NIXL keeps the connection of an agent
+        that it already knows."""
+        for agent in ("p0", "p1"):
+            self.links.setdefault(agent, True)
+        self.w._push_senders["prefill-engine"] = {0: 2}
+        self.w._handshake_futures["prefill-engine"].set_result(
+            ({(0, 0): "p0", (0, 1): "p1"}, 0.0)
+        )
+
+    def _fail_prefiller_handshake(self) -> None:
+        self.w._handshake_futures["prefill-engine"].set_exception(_LostConnection())
+
+    def _lose_prefiller(self) -> None:
+        """Lose one of D's connections to P while a request waits for both ranks."""
+        self._step(self._receive_metadata("waiting"))
+        self._finish_prefiller_handshake()
+        self._writer_pass()
+        assert self.registered == [("p0", "waiting"), ("p1", "waiting")]
+        self.registered.clear()
+        self.links["p0"] = False
+
+    def test_missed_registration_is_sent_after_reconnect(self):
+        """Only the lost connection is replaced: P may be writing over the other."""
+        self._lose_prefiller()
+        self._step(self._receive_metadata("missed"))
+        assert self.registered == [("p1", "missed")]
+
+        self._step(self._receive_metadata("held"))
+        assert self.registered == [("p1", "missed")]
+        self._finish_prefiller_handshake()
+        self._writer_pass()
+        assert self.registered[1:] == [
+            ("p0", "missed"),
+            ("p0", "held"),
+            ("p1", "held"),
+        ]
+        self.w.nixl_wrapper.remove_remote_agent.assert_called_once_with("p0")
+
+    def test_failed_reconnect_keeps_new_connections(self):
+        """NIXL connects rank 0 and finds the new connection of rank 1 lost too.
+        The next handshake adds rank 1 only."""
+        self._lose_prefiller()
+        self.links["p1"] = False
+        self._step(self._receive_metadata("missed"))
+        self._step()
+        assert self.links == {}
+
+        self.links["p0"] = True
+        self._fail_prefiller_handshake()
+        self.w._invalid_engine_backoff["prefill-engine"] = (1.0, 0.0)
+        assert not self._step().finished_recving
+        assert self.links == {"p0": True}
+        self._finish_prefiller_handshake()
+        self._writer_pass()
+        assert self.registered == [("p0", "missed"), ("p1", "missed")]
+
+    def test_failed_first_handshake_fails_the_receive(self):
+        """P cannot know the request yet."""
+        self._step(self._receive_metadata("first"))
+        self._fail_prefiller_handshake()
+        assert self._step().failed_recving == {"first"}
+
+    def test_reconnects_to_one_peer_at_a_time(self):
+        self._lose_prefiller()
+        self._connect("other-prefiller")
+        self.w._lost_agents["other-prefiller"] = set()
+        self._step(self._receive_metadata("missed"))
+        futures = self.w._handshake_futures
+        self.w._ensure_handshake("other-prefiller", "10.0.0.2", 5601, 1)
+        assert futures.keys() == {"other-prefiller"}
+        self._step(self._heartbeat())
+        self.w._ensure_handshake("new-prefiller", "10.0.0.3", 5601, 1)
+        assert futures.keys() == {"other-prefiller", "new-prefiller"}
+
+        futures["other-prefiller"].set_exception(TimeoutError())
+        self._step()
+        assert futures.keys() == {"new-prefiller", "prefill-engine"}
+
+    def test_failed_heartbeat_reconnects_without_completing_receives(self):
+        """A receive still needs the notif of every rank of P."""
+        self._lose_prefiller()
+        self._step(self._heartbeat())
+        self.w._pending_completion_notifs.put(b"waiting:2")
+        assert not self._step(self._heartbeat()).finished_recving
+
+        self._finish_prefiller_handshake()
+        assert not self._step(self._heartbeat()).finished_recving
+        assert self.links == {"p0": True, "p1": True}
+        self.w._pending_completion_notifs.put(b"waiting:2")
+        assert self._step().finished_recving == {"waiting"}
+        assert self.registered == []
+
+    def test_other_failed_heartbeats_do_not_reconnect(self):
+        self._lose_prefiller()
+        self.w.nixl_wrapper.send_notif.side_effect = RuntimeError
+        for _ in range(2):
+            self._step(self._heartbeat())
+        assert not self.w._handshake_futures
+
+    def test_missed_registration_of_ended_receive_is_dropped(self):
+        """P already wrote the KV if another rank of D registered the request."""
+        self._lose_prefiller()
+        self._step(self._receive_metadata("missed"))
+        self.w._pending_completion_notifs.put(b"missed:2")
+        self.w._pending_completion_notifs.put(b"missed:2")
+        assert self._step(self._receive_metadata("next")).finished_recving == {"missed"}
+
+        self._finish_prefiller_handshake()
+        self._writer_pass()
+        assert self.registered[1:] == [("p0", "next"), ("p1", "next")]
+
+    def test_failed_reconnects_back_off(self, monkeypatch: pytest.MonkeyPatch):
+        """The receive is not failed meanwhile, as P may be writing to it."""
+        now = 1000.0
+        monkeypatch.setattr(time, "perf_counter", lambda: now)
+        self._lose_prefiller()
+        self._step(self._receive_metadata("missed"))
+        self.w.nixl_wrapper.send_notif.reset_mock()
+        for backoff in (0, 1, 2, 4):
+            now += backoff - 0.1
+            self._step()
+            assert not backoff or not self.w._handshake_futures
+            now += 0.1
+            self._step()
+            if backoff < 4:
+                self._fail_prefiller_handshake()
+            assert not self._step().finished_recving
+        self.w.nixl_wrapper.send_notif.assert_not_called()
+
+        self._finish_prefiller_handshake()
+        self._writer_pass()
+        assert self.registered[1:] == [("p0", "missed")]
+
+    def test_missed_registration_times_out(self, monkeypatch: pytest.MonkeyPatch):
+        """D stops reconnecting, but P may still be writing to the receive."""
+        now = 1000.0
+        monkeypatch.setattr(time, "perf_counter", lambda: now)
+        self._lose_prefiller()
+        self._step(self._receive_metadata("missed"))
+        self._step()
+        self._fail_prefiller_handshake()
+        for wait in (0.5, self.w._push_registration_timeout - 0.4):
+            now += wait
+            self._step()
+        assert not self.w._handshake_futures
+        assert not self._step().finished_recving
+        assert self.w._recving_metadata.keys() == {"waiting", "missed"}
 
 
 def _agent_metadata(
