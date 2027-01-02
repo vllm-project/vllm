@@ -416,6 +416,7 @@ class TritonAttentionImpl(AttentionImpl):
     # Per-token-head quant: scale views carved from inline head padding.
     _k_scale_cache: torch.Tensor | None = None
     _v_scale_cache: torch.Tensor | None = None
+    _scale_cache_key: tuple[int, torch.Size, tuple[int, ...], torch.dtype] | None = None
 
     def _ensure_scale_caches(self, kv_cache: torch.Tensor) -> None:
         """Extract per-head scale views from the padded content dimension.
@@ -431,7 +432,17 @@ class TritonAttentionImpl(AttentionImpl):
 
         Scale shape: `(num_blocks, block_size, num_kv_heads)`
         """
-        if self._k_scale_cache is not None:
+        cache_key = (
+            kv_cache.data_ptr(),
+            kv_cache.shape,
+            kv_cache.stride(),
+            kv_cache.dtype,
+        )
+        if (
+            self._k_scale_cache is not None
+            and self._v_scale_cache is not None
+            and self._scale_cache_key == cache_key
+        ):
             return
         from vllm.utils.torch_utils import get_dtype_size
 
@@ -466,7 +477,7 @@ class TritonAttentionImpl(AttentionImpl):
         # unmasked read, and an extensible KV cache backs only a prefix of
         # num_blocks during warmup.
         # K scales (first content half)
-        self._k_scale_cache = torch.as_strided(
+        k_scale_cache = torch.as_strided(
             base_f32,
             size=(num_blocks, block_size, nkv),
             stride=(block_f32, slot_f32, head_f32),
@@ -474,14 +485,17 @@ class TritonAttentionImpl(AttentionImpl):
         )
 
         # V scales (second content half)
-        self._v_scale_cache = torch.as_strided(
+        v_scale_cache = torch.as_strided(
             base_f32,
             size=(num_blocks, block_size, nkv),
             stride=(block_f32, slot_f32, head_f32),
             storage_offset=v_scale_off_f32,
         )
         if self._set_kv_ptr_range:
-            set_triton_ptr_range(kv_cache, self._k_scale_cache, self._v_scale_cache)
+            set_triton_ptr_range(kv_cache, k_scale_cache, v_scale_cache)
+        self._k_scale_cache = k_scale_cache
+        self._v_scale_cache = v_scale_cache
+        self._scale_cache_key = cache_key
 
     def fused_output_quant_supported(self, quant_key: QuantKey):
         return quant_key == kFp8StaticTensorSym
