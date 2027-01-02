@@ -8,6 +8,7 @@ from pathlib import Path
 
 import httpx
 import numpy as np
+import pybase64 as base64
 import pytest
 import pytest_asyncio
 from tokenizers import Tokenizer
@@ -54,6 +55,27 @@ def local_chat_model(tmp_path):
     )
     tokenizer.save_pretrained(tmp_path)
     return str(tmp_path)
+
+
+def test_kimi_audio_renders_both_turns(local_chat_model):
+    (Path(local_chat_model) / "tiktoken.model").write_text(
+        "".join(f"{base64.b64encode(bytes([i])).decode()} {i}\n" for i in range(256))
+    )
+    template = "{% for message in messages %}{{ message.content }}{% endfor %}"
+    args = ["--tokenizer-mode", "kimi_audio", "--chat-template", template]
+    with RemoteLaunchRenderServer(local_chat_model, args) as server:
+        response = httpx.post(
+            server.url_for("v1/chat/completions/render"),
+            json={
+                "messages": [
+                    {"role": "user", "content": "a"},
+                    {"role": "assistant", "content": "b"},
+                ]
+            },
+            timeout=10,
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["token_ids"] == [ord("a"), ord("b")]
 
 
 def test_chat_render_reserves_deepseek_tokenizer_options(local_chat_model):
