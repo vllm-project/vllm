@@ -586,6 +586,24 @@ def test_modelopt_nvfp4_leaves_excluded_parallel_lm_head_unquantized():
     assert isinstance(method, UnquantizedLinearMethod)
 
 
+def test_modelopt_mixed_reads_kv_cache_quant_algo_from_config_json():
+    """Without the FP8 KV method, attention layers drop the checkpoint's KV scales."""
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptMixedPrecisionConfig,
+    )
+
+    config = ModelOptMixedPrecisionConfig.from_config(
+        {
+            "quant_method": "modelopt",
+            "quant_algo": "MIXED_PRECISION",
+            "kv_cache_quant_algo": "FP8",
+            "quantized_layers": {"model.layers.0.mlp.down_proj": {"quant_algo": "FP8"}},
+        }
+    )
+    assert isinstance(config, ModelOptMixedPrecisionConfig)
+    assert config.kv_cache_quant_method == "FP8"
+
+
 def test_modelopt_nvfp4_reads_exclude_modules_from_config_json():
     config = ModelOptNvFp4Config.from_config(
         {
