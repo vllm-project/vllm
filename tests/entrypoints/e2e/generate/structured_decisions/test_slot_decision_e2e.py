@@ -14,6 +14,7 @@ from tests.models.language.generation.test_block_bidirectional import (
 )
 from tests.utils import RemoteOpenAIServer
 from vllm.platforms import current_platform
+from vllm.tokenizers import get_tokenizer
 
 pytestmark = [
     pytest.mark.skipif(
@@ -25,6 +26,7 @@ pytestmark = [
 ]
 
 MODEL_NAME = "tiny-slot-decision"
+MAX_MODEL_LEN = 2048
 # Long enough for the strategy to prefill the shared state once before the reads.
 STATE = {
     "ticket": "My card was charged twice for the same order. " * 20,
@@ -50,16 +52,21 @@ QUESTIONS = {
     params=[build_tiny_checkpoint, partial(build_tiny_gemma4_checkpoint, moe=True)],
     ids=["qwen3_5", "gemma4-moe"],
 )
-def server(request, tmp_path_factory):
+def checkpoint(request, tmp_path_factory):
     checkpoint = str(tmp_path_factory.mktemp("slot-decision"))
     request.param(checkpoint)
+    return checkpoint
+
+
+@pytest.fixture(scope="module")
+def server(checkpoint):
     args = [
         "--dtype",
         "bfloat16",
         "--served-model-name",
         MODEL_NAME,
         "--max-model-len",
-        "2048",
+        str(MAX_MODEL_LEN),
         "--max-num-seqs",
         "8",
         "--enforce-eager",
@@ -124,6 +131,21 @@ def test_systemone_refusals(server, extra, match):
     response = systemone(server, **extra)
     assert response.status_code == 400
     assert match in response.json()["error"]["message"]
+
+
+def test_decisions_checks_combined_message_length(server, checkpoint):
+    limit = (MAX_MODEL_LEN - 1) * get_tokenizer(checkpoint).max_chars_per_token
+    message = {"role": "user", "content": "a" * (limit // 2 + 1)}
+    response = requests.post(
+        server.url_for("v1/decisions"),
+        json={
+            "model": MODEL_NAME,
+            "input": [message, message],
+            "questions": [{"type": "predicate", "instructions": "Is it valid?"}],
+        },
+    )
+    assert response.status_code == 400
+    assert "characters" in response.json()["error"]["message"]
 
 
 def test_decisions(server):
