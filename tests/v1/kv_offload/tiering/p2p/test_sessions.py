@@ -555,15 +555,91 @@ class TestConnectHandshake:
 
         assert not conn.alive
 
-    def test_duplicate_connect_during_registration_is_rejected(self):
-        """A second ConnectMsg mid-registration is a protocol violation."""
-        transport = FakeDataTransport(defer_registration=True)
+    def test_duplicate_connect_replaces_stale_registration(self):
+        """A stale ConnectMsg's registration is discarded for the real one."""
+        class TrackingTransport(FakeDataTransport):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.removed: list[str] = []
+
+            def remove_remote_peer(self, peer_id: str) -> None:
+                self.removed.append(peer_id)
+                super().remove_remote_peer(peer_id)
+
+        transport = TrackingTransport(defer_registration=True)
         session, conn, _ = _make_session(transport=transport)
+        stale = _peer_connect_msg()
+        stale[ConnectMsg.AGENT_METADATA] = b"stale"
+        conn.enqueue(stale)
+        session.poll()
+        assert conn.alive
+
+        live = _peer_connect_msg()
+        live[ConnectMsg.AGENT_METADATA] = b"live"
+        conn.enqueue(live)
+        session.poll()
+        assert conn.alive
+        assert transport.removed == ["peer:8000"]
+
+        transport.complete_registrations()
+        session.poll()
+        assert transport._remote_peers["peer:8000"][ConnectMsg.AGENT_METADATA] == (
+            b"live"
+        )
+        acks = [m for m in conn._sent if m[TYPE_KEY] == ConnectAckMsg.TYPE]
+        assert len(acks) == 1
+        assert session.alive
+
+    def test_connect_after_stale_ack_is_processed(self):
+        """A stale ConnectAck cannot make the following ConnectMsg a duplicate."""
+        session, conn, transport = _make_session()
+        conn.enqueue(
+            {TYPE_KEY: ConnectAckMsg.TYPE, ConnectAckMsg.PEER_ID: "peer:8000"}
+        )
+        session.poll()
+        assert session.ready
+
         conn.enqueue(_peer_connect_msg())
         session.poll()
-        conn.enqueue(_peer_connect_msg())
+        assert conn.alive
+        assert "peer:8000" in transport._remote_peers
+        assert not session.ready
+        acks = [m for m in conn._sent if m[TYPE_KEY] == ConnectAckMsg.TYPE]
+        assert len(acks) == 1
+
+        conn.enqueue(
+            {TYPE_KEY: ConnectAckMsg.TYPE, ConnectAckMsg.PEER_ID: "peer:8000"}
+        )
         session.poll()
-        assert not conn.alive
+        assert session.ready
+
+    def test_replacement_connect_clears_stale_ready(self):
+        """A live replacement ConnectMsg resets ready until the live ack."""
+        session, conn, transport = _make_session()
+        stale = _peer_connect_msg()
+        stale[ConnectMsg.AGENT_METADATA] = b"stale"
+        conn.enqueue(stale)
+        conn.enqueue(
+            {TYPE_KEY: ConnectAckMsg.TYPE, ConnectAckMsg.PEER_ID: "peer:8000"}
+        )
+        session.poll()
+        assert session.ready
+
+        live = _peer_connect_msg()
+        live[ConnectMsg.AGENT_METADATA] = b"live"
+        conn.enqueue(live)
+        session.poll()
+        assert conn.alive
+        assert not session.ready
+        assert transport._remote_peers["peer:8000"][ConnectMsg.AGENT_METADATA] == (
+            b"live"
+        )
+
+        conn.enqueue(
+            {TYPE_KEY: ConnectAckMsg.TYPE, ConnectAckMsg.PEER_ID: "peer:8000"}
+        )
+        session.poll()
+        assert session.ready
 
     def test_connect_ack_makes_session_ready(self):
         """Session.ready becomes True after ConnectAckMsg."""

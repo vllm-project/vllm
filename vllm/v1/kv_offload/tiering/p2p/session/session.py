@@ -175,6 +175,7 @@ class P2PSession:
         # peer it may start sending, and nothing may be served before the
         # peer's blocks are registered here.
         self._pending_registration: Future[None] | None = None
+        self._peer_registered = False
 
         self._client = ClientRole(peer_id=peer_id, send=self._send)
         self._server = ServerRole(
@@ -671,13 +672,15 @@ class P2PSession:
         # Validation failures here mean an incompatible or malicious peer.
         # Disconnect so the manager reaps the session and the peer learns at
         # once; don't call add_remote_peer or send connect_ack.
-        if self._send_ready or self._pending_registration is not None:
-            # Either the handshake completed (we hold the peer's ack) or a
-            # registration for this peer is already in flight. A second
-            # connect either way is a protocol violation — re-registering
-            # would corrupt transport state.
-            self._protocol_error("duplicate connect after handshake")
-            return
+        if (
+            self._send_ready
+            or self._pending_registration is not None
+            or self._peer_registered
+        ):
+            # A stale opener can reach us before the transport replaces its
+            # pairing with the peer's real reply. Discard that superseded
+            # registration and accept this connect as the current one.
+            self._discard_peer_registration()
         try:
             ConnectMsg.validate(msg)
             if msg[ConnectMsg.BLOCK_LEN] != self._local_block_len:
@@ -774,6 +777,7 @@ class P2PSession:
             self._registration_fault = f"peer registration failed: {exc}"
             self._disconnect(self._registration_fault)
             return
+        self._peer_registered = True
         if self._conn is not None and self._conn.alive:
             self._do_send(
                 {
@@ -781,6 +785,17 @@ class P2PSession:
                     ConnectAckMsg.PEER_ID: self._local_id,
                 }
             )
+
+    def _discard_peer_registration(self) -> None:
+        """Drop a registration that belonged to a superseded pairing."""
+        had_registration = (
+            self._pending_registration is not None or self._peer_registered
+        )
+        if had_registration:
+            self._transport.remove_remote_peer(self.peer_id)
+        self._pending_registration = None
+        self._peer_registered = False
+        self._send_ready = False
 
     def _on_connect_ack(self) -> None:
         if self._queued:

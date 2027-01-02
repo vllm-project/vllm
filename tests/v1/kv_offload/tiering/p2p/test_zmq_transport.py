@@ -138,6 +138,22 @@ def _fake_peer(ctx: zmq.Context, port: int):
     return peer_id, dealer, listener
 
 
+def _reply_dealer(
+    ctx: zmq.Context,
+    peer_id: str,
+    port: int,
+    incarnation: int,
+    seq: int,
+    answers: tuple[int, int],
+) -> zmq.Socket:
+    """A fake peer's DEALER that answers the transport's DEALER `answers`."""
+    sock = ctx.socket(zmq.DEALER)
+    sock.identity = f"{peer_id}#{incarnation}.{seq}>{answers[0]}.{answers[1]}".encode()
+    sock.setsockopt(zmq.LINGER, 0)
+    sock.connect(f"tcp://127.0.0.1:{port}")
+    return sock
+
+
 def _send(sock: zmq.Socket, n: int) -> None:
     sock.send(msgspec.msgpack.encode({"n": n}))
 
@@ -821,6 +837,107 @@ class TestZmqReconnect:
         finally:
             transport_a.close()
             transport_b.close()
+
+    def test_leftover_from_a_retired_dealer_does_not_pin_a_new_connection(self):
+        """A retired DEALER's leftover cannot claim a new outbound connection.
+
+        A closed DEALER keeps flushing its queued frames for its linger, so one
+        can land after the peer has opened a new connection. The connection
+        waiting for the peer's reply must not stay pinned to that stale sender:
+        the peer's real reply names this connection's own DEALER, and from then
+        on the stale sender feeds nothing.
+        """
+        transport_b, port_b = _make_transport()
+        ctx = zmq.Context()
+        peer_a, dealer_a, listener_a = _fake_peer(ctx, port_b)
+        peer_c, _, listener_c = _fake_peer(ctx, port_b)
+        try:
+            conn_a = transport_b.connect(peer_a)
+            conn_c = transport_b.connect(peer_c)
+
+            stale = dealer_a(1, 0)
+            _send(stale, 1)
+            assert _wait_for_messages(transport_b, conn_a, 1) == [{"n": 1}]
+            assert not conn_c.recv()
+
+            # Each peer's real answer names its own connection's DEALER.
+            live_a = _reply_dealer(ctx, peer_a, port_b, 1, 1, conn_a._own_dealer)
+            live_c = _reply_dealer(ctx, peer_c, port_b, 1, 1, conn_c._own_dealer)
+            _send(live_a, 2)
+            _send(live_c, 3)
+            assert _wait_for_messages(transport_b, conn_a, 1) == [{"n": 2}]
+            assert _wait_for_messages(transport_b, conn_c, 1) == [{"n": 3}]
+            assert conn_a._peer_dealer.replies_to == conn_a._own_dealer
+            assert conn_c._peer_dealer.replies_to == conn_c._own_dealer
+
+            # The stale sender no longer feeds the connection it pinned.
+            _send(stale, 4)
+            poller = zmq.Poller()
+            poller.register(transport_b._router, zmq.POLLIN)
+            assert poller.poll(2000), "stale frame never reached the ROUTER"
+            transport_b.poll()
+            assert not conn_a.recv()
+        finally:
+            transport_b.close()
+            ctx.destroy(linger=0)
+
+    def test_late_older_reply_does_not_replace_a_newer_opener(self):
+        """A delayed older reply cannot take over from a newer opener."""
+        transport_b, port_b = _make_transport()
+        ctx = zmq.Context()
+        peer_a, dealer, listener = _fake_peer(ctx, port_b)
+        poller = zmq.Poller()
+        poller.register(transport_b._router, zmq.POLLIN)
+        try:
+            conn = transport_b.connect(peer_a)
+            newer_opener = dealer(1, 8)
+            _send(newer_opener, 1)
+            assert _wait_for_messages(transport_b, conn, 1) == [{"n": 1}]
+            assert conn._peer_dealer is not None
+            assert conn._peer_dealer.nonce == (1, 8)
+            assert not conn._peer_dealer_confirmed
+
+            older_reply = _reply_dealer(ctx, peer_a, port_b, 1, 7, conn._own_dealer)
+            _send(older_reply, 2)
+            assert poller.poll(2000), "older reply never reached the ROUTER"
+            transport_b.poll()
+            assert not conn.recv()
+            assert conn._peer_dealer.nonce == (1, 8)
+
+            newer_reply = _reply_dealer(ctx, peer_a, port_b, 1, 9, conn._own_dealer)
+            _send(newer_reply, 3)
+            assert _wait_for_messages(transport_b, conn, 1) == [{"n": 3}]
+            assert conn._peer_dealer.nonce == (1, 9)
+            assert conn._peer_dealer_confirmed
+        finally:
+            transport_b.close()
+            ctx.destroy(linger=0)
+
+    def test_takeover_discards_stale_frames_queued_in_inbox(self):
+        """A stale opener's queued frames are dropped when a reply takes over."""
+        transport_b, port_b = _make_transport()
+        ctx = zmq.Context()
+        peer_a, dealer, listener = _fake_peer(ctx, port_b)
+        try:
+            conn = transport_b.connect(peer_a)
+            stale = dealer(1, 0)
+            _send(stale, 1)
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and not conn._inbox:
+                transport_b.poll()
+                time.sleep(0.005)
+            assert conn._inbox == [{"n": 1}], "stale opener never reached the inbox"
+
+            live = _reply_dealer(ctx, peer_a, port_b, 1, 1, conn._own_dealer)
+            _send(live, 2)
+            poller = zmq.Poller()
+            poller.register(transport_b._router, zmq.POLLIN)
+            assert poller.poll(2000), "reply never reached the ROUTER"
+            transport_b.poll()
+            assert conn.recv() == [{"n": 2}]
+        finally:
+            transport_b.close()
+            ctx.destroy(linger=0)
 
     def test_unparsable_routing_id_is_dropped(self):
         """A sender whose routing id is not a transport's cannot break poll()."""

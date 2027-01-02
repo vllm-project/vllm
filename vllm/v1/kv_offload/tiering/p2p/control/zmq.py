@@ -143,6 +143,11 @@ class ZmqConnection(ControlConnection):
         # The peer DEALER whose messages this connection receives; set by
         # ZmqTransport. None on an outbound connection until the peer answers.
         self._peer_dealer: _RoutingId | None = None
+        # True once _peer_dealer is proven to answer this connection's DEALER.
+        # A DEALER that opens a connection binds a waiting connection on
+        # arrival alone, which a retired DEALER's leftover can win, so that
+        # pairing stays replaceable until a reply names this DEALER.
+        self._peer_dealer_confirmed = False
         # (incarnation, seq) of this side's DEALER; set by ZmqTransport.
         self._own_dealer: tuple[int, int] = (0, 0)
         # _dead: the peer is gone. _closed: the sockets have been released.
@@ -199,6 +204,10 @@ class ZmqConnection(ControlConnection):
     def enqueue(self, msg: dict) -> None:
         """Buffer an incoming message."""
         self._inbox.append(msg)
+
+    def discard_incoming(self) -> None:
+        """Drop messages buffered from a superseded pairing."""
+        self._inbox.clear()
 
     def mark_dead(self) -> None:
         """Mark connection as disconnected.
@@ -317,6 +326,7 @@ class ZmqTransport(ControlTransport):
                 )
                 continue
             conn._peer_dealer = routing_id
+            conn._peer_dealer_confirmed = True
             for msg in msgs:
                 conn.enqueue(msg)
             if new_connections is None:
@@ -474,22 +484,44 @@ class ZmqTransport(ControlTransport):
         """Deliver a message to the connection its DEALER feeds.
 
         Each peer DEALER feeds exactly one connection, and its traffic ends
-        with that connection. A reply feeds only the connection it answers. A
-        DEALER that opens a connection and is newer than every one seen from
-        the peer means the peer reconnected: it binds a connection still
-        waiting for the peer's reply, or else replaces the peer's connection.
+        with that connection. A reply feeds only the connection it answers, and
+        takes over a pairing no reply has confirmed. A DEALER that opens a
+        connection and is newer than every one seen from the peer means the
+        peer reconnected: it binds a connection still waiting for the peer's
+        reply, or else replaces the peer's connection.
         """
         peer_id = routing_id.peer_id
         conn = self._connections.get(peer_id)
         if routing_id.replies_to is not None:
-            # A late reply to a released connection cannot bind its retry.
+            # A late reply to a released connection cannot bind its retry. A
+            # reply that names this connection's DEALER is the peer it waits
+            # for, so it also takes over a pairing no reply has confirmed.
+            peer_dealer = conn._peer_dealer if conn is not None else None
             if (
                 conn is not None
                 and conn._own_dealer == routing_id.replies_to
-                and conn._peer_dealer in (None, routing_id)
+                and (
+                    peer_dealer is None
+                    or peer_dealer == routing_id
+                    or (
+                        not conn._peer_dealer_confirmed
+                        and routing_id.nonce > peer_dealer.nonce
+                    )
+                )
             ):
+                if peer_dealer is not None and peer_dealer != routing_id:
+                    conn.discard_incoming()
                 conn._peer_dealer = routing_id
+                conn._peer_dealer_confirmed = True
                 conn.enqueue(msg)
+            elif conn is not None and conn._own_dealer == routing_id.replies_to:
+                logger.warning(
+                    "ZmqTransport %s: dropping reply from %s: %s is paired with %s",
+                    self._local_id,
+                    routing_id,
+                    peer_id,
+                    conn._peer_dealer,
+                )
             else:
                 logger.debug(
                     "ZmqTransport %s: dropping reply from %s: its connection is gone",
