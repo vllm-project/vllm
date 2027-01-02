@@ -554,13 +554,15 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             and isinstance(experts, ErgoAiterMxfp4Experts)
         ):
             self.akr_fused_ep = AkrFusedEp.prepare(self, experts)
-            if self.akr_fused_ep is not None:
-                self.replicated_shared = ReplicatedSharedExpert.prepare(
-                    self.shared_up_proj,
-                    self.shared_down_proj,
-                    self.shared_act_fn,
-                    prefer_mxfp8=self.use_fused_ep_shared_mxfp8,
-                )
+        if self.use_fused_ep_prefill:
+            # Token-sharded steps hold the whole shared expert on every rank,
+            # also where the fused EP MoE does not serve the layer (TP4 + EP4).
+            self.replicated_shared = ReplicatedSharedExpert.prepare(
+                self.shared_up_proj,
+                self.shared_down_proj,
+                self.shared_act_fn,
+                prefer_mxfp8=self.use_fused_ep_shared_mxfp8,
+            )
 
     @property
     def _expert_slot_map(self) -> torch.Tensor | None:
