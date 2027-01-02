@@ -13,6 +13,7 @@ import tokenizers
 from transformers import TokenizersBackend
 
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
+from vllm.renderers.chat_utils.chat_message import parse_chat_message_content_mm_part
 
 from .deepseek_v41_encoding import (
     IMAGE_PLACEHOLDER,
@@ -112,6 +113,8 @@ def _normalize_messages(
             tool_references = []
             for block in content:
                 part_type = block.get("type")
+                if part_type is None:
+                    part_type, _ = parse_chat_message_content_mm_part(block)
                 if part_type in ("text", "input_text", "output_text"):
                     parts.append(text_escape(block.get("text", "")))
                 elif part_type in (

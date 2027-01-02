@@ -694,14 +694,22 @@ def _tokenize(messages):
     return _TOK.apply_chat_template(messages, tokenize=True)
 
 
-def test_image_part_still_encodes_special_token():
+@pytest.mark.parametrize(
+    "image_part",
+    [
+        {"type": "image_url", "image_url": {"url": "x"}},
+        {"image_url": "x"},
+        {"image_pil": None, "uuid": "cached"},
+    ],
+)
+def test_image_part_still_encodes_special_token(image_part):
     """A real image content part still produces the image placeholder token."""
     ids = _tokenize(
         [
             {
                 "role": "user",
                 "content": [
-                    {"type": "image_url", "image_url": {"url": "x"}},
+                    image_part,
                     {"type": "text", "text": f"hi {IMAGE_PLACEHOLDER}"},
                 ],
             }
