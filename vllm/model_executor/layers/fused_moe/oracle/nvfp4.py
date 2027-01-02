@@ -71,6 +71,11 @@ PER_TOKEN_NVFP4_MOE_BACKENDS = frozenset(
     }
 )
 
+# Backends that consume A16 activations and ignore the activation key, so a
+# per-token key is compatible with them. ``make_nvfp4_moe_kernel`` drops
+# per-token activation metadata for them.
+A16_NVFP4_MOE_BACKENDS = frozenset({NvFp4MoeBackend.MARLIN})
+
 FLASHINFER_NVFP4_MOE_BACKENDS = [
     NvFp4MoeBackend.FLASHINFER_TRTLLM,
     NvFp4MoeBackend.FLASHINFER_CUTLASS,
@@ -263,9 +268,10 @@ def select_nvfp4_moe_backend(
     ]
     AVAILABLE_BACKENDS = prioritize_humming(AVAILABLE_BACKENDS)
     per_token_activation = activation_key == kNvfp4DynamicToken
+    per_token_backends = PER_TOKEN_NVFP4_MOE_BACKENDS | A16_NVFP4_MOE_BACKENDS
     if per_token_activation:
         AVAILABLE_BACKENDS = [
-            b for b in AVAILABLE_BACKENDS if b in PER_TOKEN_NVFP4_MOE_BACKENDS
+            b for b in AVAILABLE_BACKENDS if b in per_token_backends
         ]
 
     NVFP4_BACKENDS_WITH_CLAMP = {
@@ -301,10 +307,7 @@ def select_nvfp4_moe_backend(
             and requested_backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL
         ):
             requested_backend = NvFp4MoeBackend.FLASHINFER_CUTEDSL_BATCHED
-        if (
-            per_token_activation
-            and requested_backend not in PER_TOKEN_NVFP4_MOE_BACKENDS
-        ):
+        if per_token_activation and requested_backend not in per_token_backends:
             raise ValueError(
                 f"moe_backend={runner_backend!r} does not support per-token "
                 "NVFP4 activation for this activation format."

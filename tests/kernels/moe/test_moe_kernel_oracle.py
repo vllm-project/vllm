@@ -118,6 +118,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt8DynamicTokenSym,
     kMxfp4Dynamic,
     kNvfp4Dynamic,
+    kNvfp4DynamicToken,
     kNvfp4Static,
 )
 from vllm.platforms import current_platform
@@ -1118,3 +1119,56 @@ def test_mxfp4_passthrough_experts_keep_checkpoint_weights(backend):
             backend, experts_cls, torch.nn.Module(), *weights
         )
         assert all(a is b for a, b in zip(converted, weights, strict=True))
+
+
+@pytest.mark.parametrize(
+    ("moe_backend", "expected"),
+    [
+        ("marlin", NvFp4MoeBackend.MARLIN),
+        ("auto", NvFp4MoeBackend.MARLIN),
+    ],
+)
+def test_nvfp4_per_token_activation_allows_marlin_w4a16(
+    monkeypatch, moe_backend, expected
+):
+    """Marlin consumes A16 activations and ignores the per-token activation key,
+    so both explicit ``--moe-backend marlin`` and Hopper ``auto`` selection
+    (where W4A4 per-token backends are unavailable) should select Marlin."""
+    kernels = {
+        NvFp4MoeBackend.MARLIN: MarlinExperts,
+        NvFp4MoeBackend.EMULATION: Nvfp4QuantizationEmulationTritonExperts,
+    }
+    for k_cls in kernels.values():
+        monkeypatch.setattr(
+            k_cls, "_supports_current_device", staticmethod(lambda: True)
+        )
+    monkeypatch.setattr(
+        nvfp4_oracle,
+        "backend_to_kernel_cls",
+        lambda backend: [kernels[backend]] if backend in kernels else [],
+    )
+
+    config = make_dummy_moe_config(hidden_dim=256, intermediate_size=256)
+    config.moe_backend = moe_backend
+    backend, experts_cls = select_nvfp4_moe_backend(
+        config,
+        weight_key=kNvfp4Static,
+        activation_key=kNvfp4DynamicToken,
+    )
+    assert (backend, experts_cls) == (expected, kernels[expected])
+
+
+def test_nvfp4_per_token_activation_rejects_unsupported_explicit_backend():
+    """Backends that neither handle per-token quantization nor consume A16
+    activations must still be rejected."""
+    config = make_dummy_moe_config(hidden_dim=256, intermediate_size=256)
+    config.moe_backend = "cutlass"
+    with pytest.raises(
+        ValueError,
+        match="moe_backend='cutlass' does not support per-token NVFP4 activation",
+    ):
+        select_nvfp4_moe_backend(
+            config,
+            weight_key=kNvfp4Static,
+            activation_key=kNvfp4DynamicToken,
+        )
