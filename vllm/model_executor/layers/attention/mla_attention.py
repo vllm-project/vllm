@@ -1923,7 +1923,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 out,
                 qk_nope_head_dim=self.qk_nope_head_dim,
                 is_query=is_query,
-                gather_dcp=is_query and self.dcp_q_replicate,
+                # A replicated query may hold every DCP rank's heads.
+                gather_dcp=x.shape[0] > self.num_heads,
             )
 
     def _v_up_proj(self, x: torch.Tensor, out: torch.Tensor):

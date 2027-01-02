@@ -510,6 +510,7 @@ class DeepseekV32Attention(MLAAttention):
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
         if prepare_mqa_query:
             ql_nope = torch.bmm(q_nope.transpose(0, 1), weight).transpose(0, 1)
+            self._apply_lora_projection(q_nope.transpose(0, 1), ql_nope, is_query=True)
         else:
             ql_nope = q_nope
 
