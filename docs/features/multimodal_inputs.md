@@ -1543,3 +1543,6 @@ Just like with offline inference, you can skip sending media if you expect cache
         },
 
     ```
+
+!!! note
+    With the Rust frontend, this needs `--mm-processor-cache-type shm`. An item can be evicted from the cache at any time, and the request then fails, so keep the media available to send again.

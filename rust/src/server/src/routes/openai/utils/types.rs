@@ -271,6 +271,8 @@ mod tests {
 // Content Parts (for multimodal messages)
 // ============================================================================
 
+/// A media field is `None` when it is `null` or `{}`, which refers to cached
+/// media by the part's `uuid`.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "type")]
 pub enum ContentPart {
@@ -282,25 +284,29 @@ pub enum ContentPart {
     Refusal { refusal: String },
     #[serde(rename = "image_url")]
     ImageUrl {
-        image_url: ImageUrl,
+        #[serde(deserialize_with = "deserialize_media")]
+        image_url: Option<ImageUrl>,
         #[serde(skip_serializing_if = "Option::is_none")]
         uuid: Option<String>,
     },
     #[serde(rename = "video_url")]
     VideoUrl {
-        video_url: VideoUrl,
+        #[serde(deserialize_with = "deserialize_media")]
+        video_url: Option<VideoUrl>,
         #[serde(skip_serializing_if = "Option::is_none")]
         uuid: Option<String>,
     },
     #[serde(rename = "audio_url")]
     AudioUrl {
-        audio_url: AudioUrl,
+        #[serde(deserialize_with = "deserialize_media")]
+        audio_url: Option<AudioUrl>,
         #[serde(skip_serializing_if = "Option::is_none")]
         uuid: Option<String>,
     },
     #[serde(rename = "input_audio")]
     InputAudio {
-        input_audio: InputAudio,
+        #[serde(deserialize_with = "deserialize_media")]
+        input_audio: Option<InputAudio>,
         #[serde(skip_serializing_if = "Option::is_none")]
         uuid: Option<String>,
     },
@@ -308,6 +314,18 @@ pub enum ContentPart {
     /// result (Anthropic's `tool_reference` block).
     #[serde(rename = "tool_reference")]
     ToolReference { name: String },
+}
+
+fn deserialize_media<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: de::DeserializeOwned,
+{
+    match Value::deserialize(deserializer)? {
+        Value::Null => Ok(None),
+        Value::Object(fields) if fields.is_empty() => Ok(None),
+        value => serde_json::from_value(value).map(Some).map_err(de::Error::custom),
+    }
 }
 
 impl ContentPart {
