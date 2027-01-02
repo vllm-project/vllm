@@ -20,6 +20,7 @@ from torch import nn
 
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 
 from ..configs import Inkling2ModelConfig
 from ..quant_config import Inkling2QuantConfig
@@ -31,7 +32,7 @@ from .model import (
 from .ops.attn_res import attn_res
 from .ops.linear import linear_k_groups
 from .ops.ll_gemm_sm120 import sm12x_bf16_ll_gemm, use_sm12x_bf16_ll_gemm
-from .ops.loop import blend_rms_norm, pair_rms_norm
+from .ops.loop import blend_rms_norm, pair_rms_norm, project_blend_rms_norm
 from .sconv import conv_metadata
 
 logger = init_logger(__name__)
@@ -128,12 +129,25 @@ class Inkling2LoopDecoderLayer(Inkling2DecoderLayer):
         pair = pair_rms_norm(dest, message)
         down = self.controller_down[streams]
         up = self.controller_gain_forget[streams]
-        if use_sm12x_bf16_ll_gemm(pair, down):
-            hidden = sm12x_bf16_ll_gemm(pair, down)
-            gain_forget = sm12x_bf16_ll_gemm(hidden, up, out_dtype=torch.float32)
-        else:
-            hidden = torch.bmm(pair, down.transpose(1, 2))
-            gain_forget = torch.bmm(hidden, up.transpose(1, 2), out_dtype=torch.float32)
+        use_ll = use_sm12x_bf16_ll_gemm(pair, down)
+        hidden = (
+            sm12x_bf16_ll_gemm(pair, down)
+            if use_ll
+            else torch.bmm(pair, down.transpose(1, 2))
+        )
+        if (
+            hidden.dtype == up.dtype == torch.bfloat16
+            and up.shape[-1] <= 64
+            and current_platform.is_device_capability_family(120)
+        ):
+            return project_blend_rms_norm(
+                dest, message, hidden, up, norm_weight, norm_eps
+            )
+        gain_forget = (
+            sm12x_bf16_ll_gemm(hidden, up, out_dtype=torch.float32)
+            if use_ll
+            else torch.bmm(hidden, up.transpose(1, 2), out_dtype=torch.float32)
+        )
         return blend_rms_norm(dest, message, gain_forget, norm_weight, norm_eps)
 
 
