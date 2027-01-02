@@ -8342,6 +8342,133 @@ async fn generate_rejects_remote_prefill_metadata_only_features_without_a_multim
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn generate_metadata_only_remote_prefill_requires_readable_kv_coverage() {
+    let metadata = BASE64.encode(crate::mm_wire::encode_kwargs(&MmKwargsItem::new()).unwrap());
+    let request = |token_ids: &[u32], is_embed, remote| {
+        json!({
+            "token_ids": token_ids,
+            "features": {
+                "mm_hashes": {"image": ["image-0"]},
+                "mm_placeholders": {"image": [{"offset": 1, "length": 2, "is_embed": is_embed}]},
+                "mm_metadata": {"image": [metadata]},
+            },
+            "sampling_params": {},
+            "kv_transfer_params": {"do_remote_prefill": true, "remote_num_tokens": remote},
+        })
+    };
+    let media_last = &[1, 2, 3];
+    let text_last = &[1, 2, 3, 4];
+    let structural_end = Some([true, false]);
+    let with_sampling = |sampling| {
+        let mut body = request(media_last, structural_end, json!(null));
+        body["sampling_params"] = sampling;
+        body
+    };
+    let mut ec = request(media_last, None, json!(0));
+    ec["ec_transfer_params"] = json!({"do_remote_encode": false});
+    ec["sampling_params"]["skip_reading_prefix_cache"] = json!(true);
+    let mut empty_ec = request(media_last, None, json!(0));
+    empty_ec["ec_transfer_params"] = json!({});
+
+    let requires_kv = Some("requires reading transferred KV");
+    let terminal = Some("cannot end on a media embedding token");
+    let partial = Some("outside transferred KV coverage");
+    let score_ids = json!({"prompt_logprob_token_ids": [[1]], "skip_reading_prefix_cache": false});
+    let cases = [
+        (with_sampling(json!({"prompt_logprobs": 0})), requires_kv),
+        (with_sampling(score_ids), requires_kv),
+        (
+            with_sampling(json!({"skip_reading_prefix_cache": true})),
+            requires_kv,
+        ),
+        (request(media_last, None, json!(null)), terminal),
+        (empty_ec, partial),
+        (request(media_last, Some([true, true]), json!(3)), terminal),
+        (request(text_last, None, json!(0)), partial),
+        (request(text_last, None, json!(1)), partial),
+        (request(text_last, structural_end, json!(1)), partial),
+        (request(text_last, Some([false, true]), json!(2)), partial),
+        (request(media_last, structural_end, json!(null)), None),
+        (request(text_last, structural_end, json!(2)), None),
+        (request(text_last, None, json!(3)), None),
+        (request(text_last, None, json!(true)), None),
+        (request(text_last, None, json!(false)), None),
+        (request(text_last, None, json!(-1)), None),
+        (request(text_last, None, json!(1.0)), None),
+        (request(text_last, None, json!("1")), None),
+        (ec, None),
+    ];
+    let accepted = cases.iter().filter(|(_, error)| error.is_none()).count();
+    let mut ready = default_ready_response();
+    ready.allow_missing_mm_embeddings = true;
+    ready.is_kv_consumer = true;
+    let (mut app, engine_task) =
+        test_admin_app_with_ready_and_engine_script(ready, move |dealer, push| {
+            boxed_test_future(async move {
+                for _ in 0..accepted {
+                    let add = decode_add_request(&recv_engine_message(dealer).await);
+                    send_outputs(
+                        push,
+                        engine_outputs_for_request(&add.request_id, default_stream_output_specs()),
+                    )
+                    .await;
+                }
+            })
+        })
+        .await;
+
+    for (body, error) in cases {
+        let (status, json) = post_json(&mut app, "/inference/v1/generate", body.clone()).await;
+        if let Some(error) = error {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {json}");
+            assert_eq!(json["error"]["param"], "body", "{body}: {json}");
+            let message = json["error"]["message"].as_str().unwrap();
+            assert!(message.contains(error), "{body}: {message}");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{body}: {json}");
+        }
+    }
+    engine_task.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_checks_kv_coverage_only_for_metadata_only_items() {
+    let mut rendered = render_two_image_chat().await;
+    let second = &rendered["features"]["mm_placeholders"]["image"][1];
+    rendered["kv_transfer_params"] = json!({
+        "do_remote_prefill": true,
+        "remote_num_tokens": second["offset"],
+    });
+    rendered["features"]["kwargs_data"]["image"][0] = json!(null);
+    let mut ready = default_ready_response();
+    ready.allow_missing_mm_embeddings = true;
+    ready.is_kv_consumer = true;
+    let (chat, engine_task) = test_models_with_ready_engine_outputs_and_backend(
+        b"engine-generate-mixed-kv-coverage",
+        ready,
+        |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+        |_| {},
+        Arc::new(FakeChatBackend::with_multimodal_model_info(
+            qwen_multimodal_model_info(),
+        )),
+    )
+    .await;
+    let mut app = multimodal_generate_app(chat);
+
+    let mut uncovered = rendered.clone();
+    uncovered["features"]["kwargs_data"]["image"][1] = json!(null);
+    let (status, json) = post_json(&mut app, "/inference/v1/generate", uncovered).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(json["error"]["param"], "body");
+
+    let (status, json) = post_json(&mut app, "/inference/v1/generate", rendered).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn generate_accepts_metadata_only_features_with_remote_prefill_on_a_kv_consumer() {
     let mut rendered: serde_json::Value =
         serde_json::from_slice(&render_image_chat(Some("metadata"), Some("image-1")).await)

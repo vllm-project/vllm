@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use serde_json::Value;
+use vllm_engine_core_client::protocol::multimodal::MmFeatureSpec;
 use vllm_llm::LlmInfo;
 use vllm_text::TextDecodeOptions;
 
 use super::types::{GenerateOutputMode, GenerateRequest};
 use crate::error::{ApiError, bail_invalid_request};
+use crate::mm_wire;
 
 /// Validate raw token-generate protocol invariants and reject unimplemented
 /// request fields.
@@ -51,27 +54,75 @@ pub(crate) fn validate_request(request: &GenerateRequest) -> Result<(), ApiError
 
 /// Check that a request with metadata-only multimodal items has a transfer that
 /// covers them, as Python's `_require_transfer_for_metadata_only` and its
-/// serving-side KV consumer check do: EC transfer, or else a prefill
-/// instance's KV on a KV consumer that accepts missing multimodal embeddings.
+/// serving-side KV consumer check do: EC transfer, or else readable prefill KV
+/// (no prompt scoring, no skipped prefix cache, and all embeddings covered) on
+/// a KV consumer that accepts missing multimodal embeddings.
 pub(crate) fn require_transfer_for_metadata_only(
     request: &GenerateRequest,
+    features: &[MmFeatureSpec],
     info: &LlmInfo,
 ) -> Result<(), ApiError> {
-    if request.ec_transfer_params.as_ref().is_some_and(|params| !params.is_empty()) {
+    let mut metadata_only = features.iter().filter(|feature| feature.is_metadata_only).peekable();
+    if request.ec_transfer_params.as_ref().is_some_and(|params| !params.is_empty())
+        || metadata_only.peek().is_none()
+    {
         return Ok(());
     }
-    let remote_prefill = request
+    let Some(kv_params) = request
         .kv_transfer_params
         .as_ref()
-        .and_then(|params| params.get("do_remote_prefill"))
-        .and_then(serde_json::Value::as_bool)
-        == Some(true);
-    if !remote_prefill {
+        .filter(|params| params.get("do_remote_prefill") == Some(&Value::Bool(true)))
+    else {
         bail_invalid_request!(
             param = "ec_transfer_params",
             "metadata-only multimodal items require ec_transfer_params or kv_transfer_params with do_remote_prefill=true"
         );
+    };
+
+    // FastAPI reports these request-level errors at `body` before checking the consumer role.
+    let sampling = &request.sampling_params.inner;
+    if sampling.prompt_logprobs.is_some()
+        || sampling.prompt_logprob_token_ids.is_some()
+        || sampling.skip_reading_prefix_cache == Some(true)
+    {
+        bail_invalid_request!(
+            param = "body",
+            "Metadata-only remote prefill requires reading transferred KV. \
+             Prompt scoring and skip_reading_prefix_cache require media inputs or an EC consumer."
+        );
     }
+
+    // Decode recomputes at least the last token. Connectors may report
+    // a shorter prefix when the prefiller stops at a state checkpoint.
+    let mut covered_tokens = request.token_ids.len().saturating_sub(1);
+    if let Some(remote_tokens) = kv_params
+        .get("remote_num_tokens")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+    {
+        covered_tokens = covered_tokens.min(remote_tokens);
+    }
+    for feature in metadata_only {
+        let span = &feature.mm_position;
+        let start = covered_tokens.saturating_sub(span.offset);
+        if start >= span.length {
+            continue;
+        }
+        if let Some(mask) = &span.is_embed {
+            let mask = mm_wire::mask_to_bools(mask)
+                .map_err(|error| ApiError::invalid_request(error, Some("features")))?;
+            if !mask[start..].contains(&true) {
+                continue;
+            }
+        }
+        bail_invalid_request!(
+            param = "body",
+            "Metadata-only remote prefill cannot end on a media embedding token or leave other \
+             media embedding tokens outside transferred KV coverage. Decode needs media inputs \
+             or an EC consumer to recompute those tokens."
+        );
+    }
+
     // An EC-only consumer also accepts missing embeddings, but no KV reaches it.
     if !(info.is_kv_consumer && info.allow_missing_mm_embeddings) {
         bail_invalid_request!(

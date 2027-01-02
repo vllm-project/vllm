@@ -70,9 +70,7 @@ pub async fn generate(
     let mut media = MultimodalInput::default();
     if let Some(features) = body.features.take() {
         let features = features.into_prepared()?;
-        if features.iter().any(|feature| feature.is_metadata_only) {
-            validate::require_transfer_for_metadata_only(&body, state.llm().info())?;
-        }
+        validate::require_transfer_for_metadata_only(&body, &features, state.llm().info())?;
         media.preprocessed = features;
     }
     media.raw = RawMedia::Unexpanded(body.content_parts.take().unwrap_or_default());
