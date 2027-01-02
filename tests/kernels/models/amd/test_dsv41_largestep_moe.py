@@ -218,6 +218,18 @@ def test_block_padding_rows_change_nothing(tp: int, rows: int, pad: int):
 
 
 @needs_gfx942
+@pytest.mark.parametrize("tp", TPS)
+def test_block_rows_do_not_depend_on_the_step(tp: int):
+    """A row's output has the same bits in a step of 43 rows and in one of 256: the
+    steps differ in pick groups and in each CTA's range of units."""
+    c = _Case(tp, 256, seed=7000 + tp, routing="skewed")
+    want = c.block(c.x, c.topk, c.tw)[:43].clone()
+    got = c.block(c.x[:43], c.topk[:43], c.tw[:43])
+    torch.accelerator.synchronize()
+    assert torch.equal(got, want)
+
+
+@needs_gfx942
 @pytest.mark.parametrize(
     "rows",
     [
@@ -257,9 +269,8 @@ def test_block_tells_the_w13_copies_apart():
 
 @needs_gfx942
 def test_block_rejects_more_than_max_rows():
-    """More rows than MAX_ROWS would overflow moe_sort's pick array in LDS and
-    give a wrong table without an error, so the call raises instead (also
-    under python -O)."""
+    """moe_sort would leave the picks past MAX_ROWS * TOPK out of the table without
+    an error, so the call raises instead (also under python -O)."""
     from vllm.models.deepseek_v41.amd.largestep.moe_sort import MAX_ROWS
 
     c = _Case(4, 16, seed=7)
