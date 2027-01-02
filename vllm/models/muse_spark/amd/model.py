@@ -26,6 +26,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
     LinearBase,
     QKVParallelLinear,
     ReplicatedLinear,
@@ -97,6 +98,7 @@ from .ops.router_bf16x3 import (
     split_fp32_to_bf16x3,
     supports_router_bf16x3,
 )
+from .split_projections import pooled_rows, require_unquantized, unpool_rows
 
 logger = init_logger(__name__)
 
@@ -385,6 +387,64 @@ class MuseSparkMoE(nn.Module):
         else:
             self.pre_expert_norm = None
 
+        # The two projections split over the tensor parallel ranks: the pooler by
+        # output columns, the unpooler by input columns. A rank holds a quarter of
+        # each at TP4, which frees 5.81 GiB per card over 62 layers (calculated).
+        # The pooler's columns are gathered before the expert norm, and the
+        # unpooler's partial outputs are summed by its all-reduce. Sequence
+        # parallel MoE is refused with the split. Quantized projections are refused
+        # here, when the layer is built.
+        split_requested = (
+            envs.VLLM_ROCM_MUSE_SPLIT_PROJECTIONS and self.pooler is not None
+        )
+        if split_requested and self.is_sequence_parallel:
+            raise ValueError(
+                "VLLM_ROCM_MUSE_SPLIT_PROJECTIONS=1 is not supported with "
+                "sequence parallel MoE."
+            )
+        self.split_projections = split_requested and self.tp_size > 1
+        if envs.VLLM_ROCM_MUSE_SPLIT_PROJECTIONS and not self.split_projections:
+            logger.warning_once(
+                "VLLM_ROCM_MUSE_SPLIT_PROJECTIONS=1: no split is built, because it "
+                "needs a pooler and more than one tensor parallel rank (tensor "
+                "parallel size %d). The token-sharded stream remains off.",
+                self.tp_size,
+            )
+        if self.split_projections:
+            for layer, name in (
+                (self.pooler, "pre_expert_proj"),
+                (self.unpooler, "post_expert_proj"),
+            ):
+                require_unquantized(
+                    layer,
+                    f"{prefix}.{name}",
+                    quant_config,
+                    "VLLM_ROCM_MUSE_SPLIT_PROJECTIONS=1",
+                )
+            self.pooler = ColumnParallelLinear(
+                config.hidden_size,
+                hidden_size,
+                bias=False,
+                params_dtype=torch.bfloat16,
+                quant_config=None,
+                gather_output=False,
+                prefix=f"{prefix}.pooler",
+            )
+            self.unpooler = RowParallelLinear(
+                hidden_size,
+                config.hidden_size,
+                bias=False,
+                params_dtype=torch.bfloat16,
+                quant_config=None,
+                reduce_results=True,
+                prefix=f"{prefix}.unpooler",
+            )
+            logger.info_once(
+                "Muse Spark holds the pooler and the unpooler split over %d tensor "
+                "parallel ranks (VLLM_ROCM_MUSE_SPLIT_PROJECTIONS).",
+                self.tp_size,
+            )
+
         self.intermediate_size = config.moe_intermediate_size
 
         self.post_expert_norm: MuseSparkRMSNorm | None = MuseSparkRMSNormWithInputScale(
@@ -417,7 +477,11 @@ class MuseSparkMoE(nn.Module):
             runner_cls=self.post_norm_runner_cls,
             runner_args={"post_expert_norm": self.post_expert_norm},
             moe_config_cls=MuseSparkMoEConfig,
-            reduce_results=not self.defer_reduce,
+            # The split unpooler needs the complete expert output, because each
+            # rank applies its weight block to its own input columns. So the
+            # experts are reduced before the unpooler, and their reduction is not
+            # deferred to a later boundary.
+            reduce_results=not self.defer_reduce or self.split_projections,
         )
         self.decode_moe = MuseSparkDecodeMoE.create(self)
 
@@ -508,6 +572,10 @@ class MuseSparkMoE(nn.Module):
             return self._gather_mxfp4(hidden_states, shard)
         if shard is not None:
             hidden_states = shard.gather(hidden_states)
+        return self.norm_expert_input(hidden_states)
+
+    def norm_expert_input(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """The expert norm on the whole pooled rows."""
         norm = self.pre_expert_norm
         if norm is None:
             return hidden_states
@@ -579,7 +647,24 @@ class MuseSparkMoE(nn.Module):
             router_logits = self._gather_routes(hidden_states, shard)
         else:
             router_logits = self._router_logits(hidden_states)
-        hidden_states = self._pool(hidden_states, shard, fp8_act)
+        if self.split_projections:
+            # The split pooler is a BF16 layer, so the decoder layer hands over no FP8
+            # rows for it. This guards the case that it does.
+            if fp8_act is not None:
+                raise RuntimeError("Split expert projections take a BF16 pooler.")
+            # With a token shard each rank holds its own rows after the experts, and
+            # the all-reduce of the split unpooler would add the outputs of different
+            # rows. The model makes no token shard while the split is on (see
+            # MuseSparkModel), so this guards the case that a shard arrives another way.
+            if shard is not None:
+                raise RuntimeError(
+                    "Split expert projections do not support a token shard."
+                )
+            hidden_states = self.norm_expert_input(
+                pooled_rows(self.pooler, hidden_states)
+            )
+        else:
+            hidden_states = self._pool(hidden_states, shard, fp8_act)
 
         if shard is not None and not self.defer_reduce:
             with token_sharded_moe_output():
@@ -595,7 +680,7 @@ class MuseSparkMoE(nn.Module):
             )
             if shard is not None:
                 experts_out = shard.reduce_scatter(experts_out)
-            elif self.defer_reduce:
+            elif self.defer_reduce and not self.split_projections:
                 experts_out = tensor_model_parallel_all_reduce(experts_out)
         if isinstance(shard, UlyssesShard) and usp.take_prequant(hidden_states):
             raise RuntimeError("The MoE experts did not take the MXFP4 input.")
@@ -603,7 +688,11 @@ class MuseSparkMoE(nn.Module):
             raise RuntimeError("The MoE router did not take the gathered routes.")
 
         if self.unpooler is not None:
-            experts_out, _ = self.unpooler(experts_out)
+            experts_out = (
+                unpool_rows(self.unpooler, experts_out)
+                if self.split_projections
+                else self.unpooler(experts_out)[0]
+            )
 
         if self.is_sequence_parallel:
             experts_out = tensor_model_parallel_all_gather(experts_out, 0)
@@ -1426,9 +1515,12 @@ class MuseSparkModel(LlamaModel):
 
         self.default_dtype = torch.get_default_dtype()
         self.residual_dtype = torch.float32
+        # With the split expert projections every rank needs the same rows before the
+        # all-reduce of the split unpooler, so the stream stays whole over the tokens.
         self.token_shard_min_tokens = (
             envs.VLLM_ROCM_MUSE_SP_MIN_TOKENS
             if token_sharded_stream_supported(vllm_config)
+            and not envs.VLLM_ROCM_MUSE_SPLIT_PROJECTIONS
             else 0
         )
         # TP-sharded experts reduce-scatter the [T, top_k, H]. Padding to a

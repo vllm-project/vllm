@@ -124,6 +124,7 @@ steps:
   - tests/models/test_muse_spark_rocm_shared_rope.py
   - tests/models/test_muse_spark_rocm_fused_markov_sampling.py
   - tests/models/test_muse_spark_rocm_mono.py
+  - tests/models/test_muse_spark_rocm_split_projections.py
   - tests/models/test_muse_spark_fp32_rope.py
   - tests/kernels/models/amd/test_muse_spark_fused_markov.py
   - tests/models/test_muse_spark_rocm_drafter.py
@@ -157,6 +158,7 @@ steps:
       tests/models/test_muse_spark_rocm_shared_rope.py
       tests/models/test_muse_spark_rocm_fused_markov_sampling.py
       tests/models/test_muse_spark_rocm_mono.py
+      tests/models/test_muse_spark_rocm_split_projections.py
       tests/models/test_muse_spark_fp32_rope.py
       tests/kernels/models/amd/test_muse_spark_fused_markov.py
       tests/models/test_muse_spark_rocm_drafter.py

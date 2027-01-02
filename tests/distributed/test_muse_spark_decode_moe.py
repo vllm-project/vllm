@@ -4,6 +4,7 @@
 and without it, all-reduced and on a token-sharded stream."""
 
 import json
+import os
 
 import pytest
 import torch
@@ -55,11 +56,17 @@ def _moe_layer(vllm_config):
     from vllm.models.muse_spark.common.layers import (
         materialize_residual_path_constants,
     )
+    from vllm.models.muse_spark.common.omni import OMNI_WEIGHTS_MAPPER
     from vllm.utils.torch_utils import set_default_torch_dtype
 
     device = torch.device("cuda", torch.accelerator.current_device_index())
+    # The model class renames the modules in the quantization config when it is
+    # built. This test builds one layer without it, so it renames them here.
+    vllm_config.quant_config.apply_vllm_mapper(OMNI_WEIGHTS_MAPPER.get_rename_mapper())
     with set_default_torch_dtype(torch.bfloat16), device:
-        moe = MuseSparkMoE(vllm_config, layer_idx=1, prefix="layers.1.feed_forward")
+        moe = MuseSparkMoE(
+            vllm_config, layer_idx=1, prefix="model.layers.1.feed_forward"
+        )
     model_config = vllm_config.model_config
     DummyModelLoader(LoadConfig(load_format="dummy")).load_weights(moe, model_config)
     # Spread the router scores: the reference runs the router GEMM at another
@@ -129,6 +136,9 @@ def decode_moe_matches_the_per_route_path(
         ensure_model_parallel_initialized(world_size, 1)
         init_workspace_manager(torch.device("cuda", int(env["LOCAL_RANK"])))
         moe = _moe_layer(config)
+    assert moe.split_projections == (
+        os.environ.get("VLLM_ROCM_MUSE_SPLIT_PROJECTIONS") == "1"
+    )
     assert moe.decode_moe is not None
     assert moe.decode_moe.kernels(moe, MAX_TOKENS + 1) is None
 
@@ -151,7 +161,9 @@ def decode_moe_matches_the_per_route_path(
             x = x[:num_tokens]
             shard = TokenShard(num_tokens)
             outputs.append((run(x), expected))
-            outputs.append((run(shard.local(x), shard), shard.local(expected)))
+            # Split projections take no token shard.
+            if not moe.split_projections:
+                outputs.append((run(shard.local(x), shard), shard.local(expected)))
     # After the collectives: a rank that fails does not leave the other waiting.
     # The reference's expert kernels run another tile config, so the MXFP4
     # requantization of a row's stage-1 output can round a block differently.
@@ -180,4 +192,25 @@ def test_muse_spark_decode_moe_matches_the_per_route_path(
         str(tmp_path),
         [1, 8, 37, 512, 513, 2048] if config_kind is None else [8, 513],
         config_kind,
+    )
+
+
+@multi_gpu_test(num_gpus=2)
+def test_muse_spark_decode_moe_with_split_projections(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the two expert projections split over the ranks, the decode MoE output
+    equals the per-route path's with the same split."""
+    from vllm.platforms.rocm import on_gfx950
+
+    if not on_gfx950():
+        pytest.skip("the decode MoE runs on gfx950")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_MUSE_SPLIT_PROJECTIONS", "1")
+    (tmp_path / "config.json").write_text(json.dumps(_checkpoint_config(TEXT)))
+    distributed_run(
+        decode_moe_matches_the_per_route_path,
+        2,
+        str(tmp_path),
+        [1, 8, 37, 512, 513, 2048],
     )

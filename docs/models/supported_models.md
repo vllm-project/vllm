@@ -898,6 +898,14 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     only the attention output takes the Ulysses all-to-all.
 
 !!! note
+    On ROCm with tensor parallelism, `VLLM_ROCM_MUSE_SPLIT_PROJECTIONS=1` splits the two
+    expert projections of Muse Spark over the ranks instead of keeping them whole on
+    every rank. At `--tensor-parallel-size 4` this frees 5.81 GiB per GPU (calculated from
+    the weight shapes). It is off by default. It turns off the token-sharded residual
+    stream, and it cannot be combined with sequence parallel MoE or quantized
+    projections.
+
+!!! note
     On ROCm gfx950 (MI355X), `MuseSparkForConditionalGeneration` runs the
     [online](../features/quantization/online.md) `fp8_per_channel` quantization of
     the target decoder's fused QKV-gate projection and MoE pooler and unpooler as
