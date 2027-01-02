@@ -879,6 +879,35 @@ async def test_echo_logprob_completion_with_return_token_ids(
 
 
 @pytest.mark.asyncio
+async def test_echo_only_finish_ignores_the_internal_sample(
+    client: openai.AsyncOpenAI,
+):
+    """An echo-only request generates nothing, so the one token the engine
+    samples internally must not decide how the choice finished."""
+    prompt = "Hello, my name is"
+    greedy = await client.completions.create(
+        model=MODEL_NAME,
+        prompt=prompt,
+        max_tokens=1,
+        temperature=0.0,
+        extra_body={"return_token_ids": True},
+    )
+    completion = await client.completions.create(
+        model=MODEL_NAME,
+        prompt=prompt,
+        max_tokens=0,
+        temperature=0.0,
+        echo=True,
+        extra_body={"stop_token_ids": greedy.choices[0].token_ids},
+    )
+
+    choice = completion.choices[0]
+    assert choice.text == prompt
+    assert choice.finish_reason == "length"
+    assert getattr(choice, "stop_reason", None) is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model_name",
     [MODEL_NAME],
