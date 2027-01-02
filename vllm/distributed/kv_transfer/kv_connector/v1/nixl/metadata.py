@@ -197,7 +197,7 @@ def get_nixl_compatibility_factors(
     - Attention backend
     - EAGLE/MTP configuration that affects transferred state
     - Transfer mode (push vs pull)
-    - Push mode: the Mamba checkpoint backoff, when enabled
+    - Push mode: the inputs of the Mamba checkpoint backoff, when enabled
 
     The transfer mode is included because the push (WRITE) and pull (READ)
     connectors use incompatible transfer protocols; a push connector and a
@@ -243,7 +243,7 @@ def get_nixl_compatibility_factors(
     if per_layer := cache_config.resolved_kv_cache_dtype_per_layer:
         factors["cache_dtype_per_layer"] = per_layer
     # Push mode registers the decoder's blocks at the cut it mirrors before the
-    # prefiller computes, so both must agree on the Mamba checkpoint backoff
+    # prefiller computes, so both must compute the same Mamba checkpoint cut
     # (pull mode follows the prefiller's count). Off, the hash is unchanged.
     kv_transfer_config = vllm_config.kv_transfer_config
     if (
@@ -251,7 +251,15 @@ def get_nixl_compatibility_factors(
         and kv_transfer_config is not None
         and kv_transfer_config.get_from_extra_config("mamba_checkpoint_backoff", False)
     ):
-        factors["mamba_checkpoint_backoff"] = True
+        factors["mamba_checkpoint_backoff"] = {
+            # Without prefix caching there is no checkpoint to cut at.
+            "checkpoint_alignment": (
+                cache_config.cache_hit_alignment_tokens
+                if cache_config.enable_prefix_caching
+                else None
+            ),
+            "num_reprefillable_tokens": vllm_config.num_reprefillable_tokens,
+        }
     return factors
 
 

@@ -113,6 +113,7 @@ from .utils import (
     maybe_update_block_size,
     region_pairs_by_index,
     remote_stage,
+    set_mtp_config,
 )
 
 
@@ -5095,6 +5096,29 @@ def test_mamba_checkpoint_backoff_compatibility_hash(mode):
 
     assert off_hash == default_hash
     assert (on_hash == default_hash) is (mode == "pull")
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("mode", ["pull", "push"])
+@pytest.mark.parametrize(
+    "remote_overrides",
+    [{"alignment": 16}, {"prefix_caching": False}, {"mtp_depth": 3}],
+    ids=["alignment", "prefix_caching", "mtp_depth"],
+)
+def test_mamba_checkpoint_cut_compatibility_hash(mode, remote_overrides):
+    """In push mode P and D each compute the Mamba checkpoint cut, so the
+    handshake must reject a pair whose settings give different cuts."""
+
+    def compat_hash(alignment=8, prefix_caching=True, mtp_depth=2):
+        config = create_vllm_config(
+            kv_connector_extra_config={"mamba_checkpoint_backoff": True}
+        )
+        set_mtp_config(config, mtp_depth)
+        config.cache_config.enable_prefix_caching = prefix_caching
+        config.cache_config.cache_hit_alignment_tokens = alignment
+        return compute_nixl_compatibility_hash(config, "FLASH_ATTN", transfer_mode=mode)
+
+    assert (compat_hash() == compat_hash(**remote_overrides)) is (mode == "pull")
 
 
 @pytest.mark.skip_global_cleanup
