@@ -903,17 +903,23 @@ class OutputProcessor:
                         drafted, accepted, verified, detailed=stats.detailed
                     )
 
-            request_error = None
             if (
                 req_state.detokenizer is None
-                and engine_core_output.mm_cache_miss_hashes
+                and pooling_output is None
                 and finish_reason == FinishReason.ERROR
             ):
-                request_error = RequestError(
-                    code="multimodal_cache_miss",
-                    message="Multi-modal processor cache miss.",
-                    retryable=True,
-                )
+                if error is None and engine_core_output.mm_cache_miss_hashes:
+                    error = RequestError(
+                        code="multimodal_cache_miss",
+                        message="Multi-modal processor cache miss.",
+                        retryable=True,
+                    )
+                if error is None:
+                    error = RequestError(
+                        code="pooling_error",
+                        message="Pooling request failed.",
+                        retryable=True,
+                    )
                 pooling_output = EMPTY_CPU_TENSOR
 
             if pooling_output is None:
@@ -956,7 +962,7 @@ class OutputProcessor:
                 stop_reason,
                 kv_transfer_params,
                 ec_transfer_params,
-                error=request_error,
+                error=error,
             ):
                 if streaming_chunk_boundary:
                     request_output.finished = False

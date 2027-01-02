@@ -13,7 +13,7 @@ import numpy as np
 import torch
 from transformers import PreTrainedConfig
 
-from vllm import SamplingParams
+from vllm import PoolingParams, SamplingParams
 from vllm.config import (
     AttentionConfig,
     CacheConfig,
@@ -428,6 +428,7 @@ def create_request(
     num_remote_blocks: int = 3,
     block_size: int = 16,
     hash_fn: Callable = sha256,
+    pooling_params: PoolingParams | None = None,
 ) -> Request:
     """Make dummy request for testing."""
     assert num_tokens >= common_prefix_len >= 0
@@ -457,9 +458,11 @@ def create_request(
             tp_size=1,
         )
 
-    max_tokens = 1 if do_remote_decode else max_tokens
-    sampling_params = SamplingParams(max_tokens=max_tokens)
-    sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
+    sampling_params = None
+    if pooling_params is None:
+        max_tokens = 1 if do_remote_decode else max_tokens
+        sampling_params = SamplingParams(max_tokens=max_tokens)
+        sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
 
     common_prefix = [1] * common_prefix_len if common_prefix_len > 0 else []
     suffix = [i * request_id for i in range(num_tokens - common_prefix_len)]
@@ -469,7 +472,7 @@ def create_request(
         request_id=f"id-{request_id}",
         prompt_token_ids=prompt_token_ids,
         sampling_params=sampling_params,
-        pooling_params=None,
+        pooling_params=pooling_params,
         mm_features=None,
         block_hasher=get_request_block_hasher(block_size, hash_fn),
     )

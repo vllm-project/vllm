@@ -5,6 +5,7 @@ from collections.abc import Callable
 
 import pytest
 
+from vllm import PoolingParams
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import FinishReason, Request, RequestStatus
 
@@ -93,7 +94,8 @@ def test_error_propagation_sync_load(fail_scheduler: Scheduler):
     assert len(fail_scheduler.running) == 0
 
 
-def test_error_propagation_async_load(fail_scheduler: Scheduler):
+@pytest.mark.parametrize("pooling", [False, True])
+def test_error_propagation_async_load(fail_scheduler: Scheduler, pooling: bool):
     """Test invalid_block_ids with fail policy -> FINISHED_ERROR (async load)."""
     num_prompt_blocks = 100
     num_external_computed_blocks = 99
@@ -104,7 +106,10 @@ def test_error_propagation_async_load(fail_scheduler: Scheduler):
         num_external_computed_blocks * fail_scheduler.block_size
     )
 
-    request = create_request(num_tokens=num_prompt_tokens)
+    request = create_request(
+        num_tokens=num_prompt_tokens,
+        pooling_params=PoolingParams(task="embed") if pooling else None,
+    )
     fail_scheduler.add_request(request=request)
 
     req_num_new_matched_tokens = {
@@ -145,6 +150,11 @@ def test_error_propagation_async_load(fail_scheduler: Scheduler):
     output = engine_outputs.outputs[0]
     assert output.request_id == request.request_id
     assert output.finish_reason == FinishReason.ERROR
+    if pooling:
+        assert output.error is not None
+        assert output.error.code == "kv_load_failure"
+        assert "Failed to load KV cache" in output.error.message
+        assert output.error.retryable
 
     assert len(fail_scheduler.waiting) == 0
     assert len(fail_scheduler.kv_holding_waiting) == 0

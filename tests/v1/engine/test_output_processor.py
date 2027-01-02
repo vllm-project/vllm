@@ -2044,6 +2044,10 @@ def test_abort_requests(runner: str, abort_by: str, dummy_test_vectors):
             RequestError(code="validation_error", message="incompatible backend"),
             VLLMValidationError,
         ),
+        (
+            RequestError("kv_load_failure", "Failed to load KV cache.", retryable=True),
+            RetryableRequestError,
+        ),
     ],
 )
 @pytest.mark.skip_global_cleanup
@@ -2079,6 +2083,7 @@ def test_request_rejected_by_engine(runner: str, error, exception_type):
     )
 
     assert not output_processor.has_request(request.request_id)
+    assert not output_processor.has_unfinished_requests()
     assert result.reqs_to_abort == ([request.request_id] if request.resumable else [])
     assert not iteration_stats.finished_requests
     assert not iteration_stats.time_to_first_tokens_iter
@@ -2271,8 +2276,20 @@ def test_request_output_add_merges_delta_sampling_masks():
     assert merged.outputs[0].sampling_mask.token_ids == [[10, 11], [20]]
 
 
+@pytest.mark.parametrize(
+    "error,miss_hashes,expected_code",
+    [
+        (None, ["missing-hash"], "multimodal_cache_miss"),
+        (None, None, "pooling_error"),
+        (
+            RequestError("kv_load_failure", "Failed to load KV cache.", retryable=True),
+            None,
+            "kv_load_failure",
+        ),
+    ],
+)
 @pytest.mark.skip_global_cleanup
-def test_pooling_cache_miss_is_a_request_error_and_batch_continues():
+def test_pooling_error_and_batch_continues(error, miss_hashes, expected_code):
     output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
     requests = [
         EngineCoreRequest(
@@ -2298,7 +2315,8 @@ def test_pooling_cache_miss_is_a_request_error_and_batch_continues():
                 request_id=requests[0].request_id,
                 new_token_ids=[],
                 finish_reason=FinishReason.ERROR,
-                mm_cache_miss_hashes=["missing-hash"],
+                mm_cache_miss_hashes=miss_hashes,
+                error=error,
             ),
             EngineCoreOutput(
                 request_id=requests[1].request_id,
@@ -2313,11 +2331,32 @@ def test_pooling_cache_miss_is_a_request_error_and_batch_continues():
     failed, succeeded = processed.request_outputs
     assert isinstance(failed, PoolingRequestOutput)
     assert failed.error is not None
-    assert failed.error.code == "multimodal_cache_miss"
+    assert failed.error.code == expected_code
+    if error is not None:
+        assert failed.error == error
     assert failed.error.retryable
+    assert failed.finished
+    assert not output_processor.has_unfinished_requests()
     assert isinstance(succeeded, PoolingRequestOutput)
     assert succeeded.error is None
     assert torch.equal(succeeded.outputs.data, torch.tensor([1.0, 2.0]))
+
+    # The failed request ID can be reused in a later batch.
+    output_processor.add_request(requests[0], prompt=None)
+    (retried,) = output_processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id=requests[0].request_id,
+                new_token_ids=[],
+                pooling_output=torch.tensor([3.0]),
+                finish_reason=FinishReason.STOP,
+            )
+        ]
+    ).request_outputs
+    assert isinstance(retried, PoolingRequestOutput)
+    assert retried.error is None
+    assert torch.equal(retried.outputs.data, torch.tensor([3.0]))
+    assert not output_processor.has_unfinished_requests()
 
 
 @pytest.mark.skip_global_cleanup

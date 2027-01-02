@@ -3104,6 +3104,17 @@ class Scheduler(SchedulerInterface):
                 error_req_ids, RequestStatus.FINISHED_ERROR
             )
             for request in error_reqs:
+                error = request_errors.get(request.request_id)
+                if (
+                    error is None
+                    and request.pooling_params is not None
+                    and request.request_id in failed_kv_load_req_ids
+                ):
+                    error = RequestError(
+                        code="kv_load_failure",
+                        message="Failed to load KV cache.",
+                        retryable=True,
+                    )
                 outputs[request.client_index].append(
                     EngineCoreOutput(
                         request_id=request.request_id,
@@ -3111,7 +3122,7 @@ class Scheduler(SchedulerInterface):
                         finish_reason=request.get_finished_reason(),
                         events=request.take_events(),
                         trace_headers=request.trace_headers,
-                        error=request_errors.get(request.request_id),
+                        error=error,
                     )
                 )
 
