@@ -34,9 +34,11 @@ ROPE_CASES = [
 )
 @pytest.mark.parametrize("num_q_heads,num_kv_heads,mrope_section", ROPE_CASES)
 @pytest.mark.parametrize("num_tokens", [1, 4, 37])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @torch.inference_mode()
 def test_fused_qk_norm_rope_gate_matches_reference(
     default_vllm_config,
+    dtype: torch.dtype,
     num_tokens: int,
     num_q_heads: int,
     num_kv_heads: int,
@@ -49,12 +51,12 @@ def test_fused_qk_norm_rope_gate_matches_reference(
     set_random_seed(SEED)
 
     q_gate = torch.randn(
-        num_tokens, num_q_heads * 2 * HEAD_DIM, dtype=DTYPE, device=device
+        num_tokens, num_q_heads * 2 * HEAD_DIM, dtype=dtype, device=device
     )
-    k = torch.randn(num_tokens, num_kv_heads * HEAD_DIM, dtype=DTYPE, device=device)
+    k = torch.randn(num_tokens, num_kv_heads * HEAD_DIM, dtype=dtype, device=device)
 
-    q_norm = GemmaRMSNorm(HEAD_DIM, eps=RMS_NORM_EPS).to(device, dtype=DTYPE)
-    k_norm = GemmaRMSNorm(HEAD_DIM, eps=RMS_NORM_EPS).to(device, dtype=DTYPE)
+    q_norm = GemmaRMSNorm(HEAD_DIM, eps=RMS_NORM_EPS).to(device, dtype=dtype)
+    k_norm = GemmaRMSNorm(HEAD_DIM, eps=RMS_NORM_EPS).to(device, dtype=dtype)
     q_norm.weight.normal_(std=0.1)
     k_norm.weight.normal_(std=0.1)
 
@@ -75,7 +77,7 @@ def test_fused_qk_norm_rope_gate_matches_reference(
             MAX_POSITION_EMBEDDINGS,
             ROPE_THETA,
             True,
-            DTYPE,
+            dtype,
         ).to(device)
         positions = torch.arange(num_tokens, dtype=torch.long, device=device)
     else:
@@ -85,7 +87,7 @@ def test_fused_qk_norm_rope_gate_matches_reference(
             MAX_POSITION_EMBEDDINGS,
             ROPE_THETA,
             True,
-            DTYPE,
+            dtype,
             mrope_section=list(mrope_section),
             mrope_interleaved=True,
         ).to(device)
@@ -113,11 +115,89 @@ def test_fused_qk_norm_rope_gate_matches_reference(
         norm_beta=1.0,
     )
 
-    # The built-in reference performs RoPE in BF16, while the fused kernel
-    # promotes the BF16-normalized values to FP32 for RoPE before storing BF16.
+    # The fused kernel promotes the rounded normalized values to FP32 for RoPE,
+    # while the built-in reference performs RoPE in the input dtype.
     torch.testing.assert_close(q_out, q_ref, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(k_out, k_ref, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(gate_out, gate_ref, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA Triton")
+@pytest.mark.parametrize("rotary_dim", [64, 32], ids=["full", "partial"])
+@torch.inference_mode()
+def test_fused_qk_norm_rope_gate_bf16_overflow(rotary_dim: int) -> None:
+    device = "cuda"
+    set_random_seed(0)
+    num_tokens, num_heads, head_dim = 16, 4, 64
+    q_gate = (
+        torch.randn(num_tokens, num_heads * 2 * head_dim, device=device) * 1e20
+    ).bfloat16()
+    k = (torch.randn(num_tokens, num_heads * head_dim, device=device) * 1e20).bfloat16()
+    weight = torch.ones(head_dim, dtype=DTYPE, device=device)
+    positions = torch.zeros(num_tokens, dtype=torch.long, device=device)
+    cos = torch.ones(num_tokens, rotary_dim // 2, dtype=DTYPE, device=device)
+    cache = torch.cat([cos, torch.zeros_like(cos)], dim=-1)
+
+    q_out, k_out, gate_out = fused_qk_rmsnorm_rope_gate(
+        q_gate,
+        k,
+        weight,
+        weight,
+        cache,
+        positions,
+        RMS_NORM_EPS,
+        num_heads,
+        num_heads,
+        head_dim,
+        rotary_dim,
+    )
+
+    q, gate = q_gate.view(num_tokens, num_heads, 2 * head_dim).chunk(2, dim=-1)
+    for out, inputs in ((k_out, k), (q_out, q)):
+        inputs = inputs.reshape(num_tokens, num_heads, head_dim).double()
+        ref = inputs * torch.rsqrt(
+            inputs.square().mean(-1, keepdim=True) + RMS_NORM_EPS
+        )
+        rel_l2 = (out.double() - ref.reshape_as(out)).norm() / ref.norm()
+        assert rel_l2 <= 0.01, (
+            f"relative L2={rel_l2.item():.6g}, "
+            f"nonzero={out.count_nonzero().item()}/{out.numel()}"
+        )
+    torch.testing.assert_close(gate_out, gate.reshape_as(gate_out), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA Triton")
+@torch.inference_mode()
+def test_fused_qk_norm_rope_gate_nonfinite() -> None:
+    device = "cuda"
+    head_dim, rotary_dim = 64, 32
+    q_gate = torch.ones(2, 2 * head_dim, dtype=DTYPE, device=device)
+    k = torch.full((2, head_dim), 1e20, dtype=DTYPE, device=device)
+    k[0, -1] = float("nan")
+    k[1, -1] = float("inf")
+    weight = torch.ones(head_dim, dtype=DTYPE, device=device)
+    positions = torch.zeros(2, dtype=torch.long, device=device)
+    cos = torch.ones(1, rotary_dim // 2, dtype=DTYPE, device=device)
+    cache = torch.cat([cos, torch.zeros_like(cos)], dim=-1)
+
+    _, k_out, _ = fused_qk_rmsnorm_rope_gate(
+        q_gate,
+        k,
+        weight,
+        weight,
+        cache,
+        positions,
+        RMS_NORM_EPS,
+        1,
+        1,
+        head_dim,
+        rotary_dim,
+    )
+
+    expected = torch.zeros_like(k)
+    expected[0] = float("nan")
+    expected[1, -1] = float("nan")
+    torch.testing.assert_close(k_out, expected, atol=0, rtol=0, equal_nan=True)
 
 
 @pytest.mark.skipif(

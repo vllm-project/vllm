@@ -4,15 +4,13 @@ import torch
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.triton_utils.norm import rms_normalize
 
 
 @triton.jit
 def _gemma_rms_norm(x, w, eps, HIDDEN_SIZE: tl.constexpr):
-    x = x.to(tl.float32)
-    mean_sq = tl.sum(x * x, axis=0) / HIDDEN_SIZE
-    rrms = tl.rsqrt(mean_sq + eps)
     w = w.to(tl.float32) + 1.0
-    return (x * rrms) * w
+    return rms_normalize(x, HIDDEN_SIZE, eps) * w
 
 
 @triton.jit

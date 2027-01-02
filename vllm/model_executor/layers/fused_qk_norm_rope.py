@@ -11,6 +11,7 @@ single Triton launch. See `fused_qk_rmsnorm_rope_gate`.
 import torch
 
 from vllm.triton_utils import tl, triton
+from vllm.triton_utils.norm import rms_norm_stats
 
 
 @triton.jit
@@ -65,9 +66,9 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
     # --- RMSNorm: variance over the full head_dim ---
     head_offs = tl.arange(0, HEAD_BLOCK)
     head_mask = head_offs < head_dim
-    x = tl.load(in_base + head_offs, mask=head_mask, other=0.0).to(tl.float32)
-    var = tl.sum(x * x, axis=0) / head_dim
-    inv_rms = tl.rsqrt(var + eps)
+    x = tl.load(in_base + head_offs, mask=head_mask, other=0.0)
+    x, mean_sq, scale = rms_norm_stats(x, head_dim, eps)
+    inv_rms = tl.rsqrt(mean_sq)
     w = tl.load(w_ptr + head_offs, mask=head_mask, other=0.0).to(tl.float32) + norm_beta
     # Round-trip through INPUT_DTYPE so the RoPE input matches the bf16-storage
     # behavior of the unfused (qk_rmsnorm -> memory -> apply_rope) reference path.
@@ -96,6 +97,10 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
         tl.load(w_ptr + half_rotary + rot_offs, mask=rot_mask, other=0.0).to(tl.float32)
         + norm_beta
     )
+    if tl.bfloat16 == INPUT_DTYPE:
+        # Apply the same scale to the reloaded rotary halves.
+        x_rot1 = x_rot1 * scale
+        x_rot2 = x_rot2 * scale
     x_rot1 = (x_rot1 * inv_rms * w_rot1).to(INPUT_DTYPE).to(tl.float32)
     x_rot2 = (x_rot2 * inv_rms * w_rot2).to(INPUT_DTYPE).to(tl.float32)
 

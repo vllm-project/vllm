@@ -43,9 +43,16 @@ def _fused_add_layer_norm_kernel(
     xf = res.to(tl.float32)
     mean = tl.sum(xf, axis=0) / N
     xc = tl.where(mask, xf - mean, 0.0)
-    rstd = tl.rsqrt(tl.sum(xc * xc, axis=0) / N + eps)
+    var = tl.sum(xc * xc, axis=0) / N + eps
+    y = xc * tl.rsqrt(var)
+    # The mean reduction can overflow before the variance does.
+    if res.dtype != tl.float16 and not (var < float("inf")):
+        wide = xf.to(tl.float64)
+        wide_mean = tl.sum(wide, axis=0) / N
+        wide_centered = tl.where(mask, wide - wide_mean, 0.0)
+        wide_var = tl.sum(wide_centered * wide_centered, axis=0) / N + eps
+        y = (wide_centered * tl.rsqrt(wide_var)).to(tl.float32)
 
-    y = xc * rstd
     if w_ptr is not None:
         y *= tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     if b_ptr is not None:

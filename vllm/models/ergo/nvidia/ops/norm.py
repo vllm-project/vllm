@@ -6,6 +6,7 @@ the next projection's input norm in one kernel."""
 import torch
 
 from vllm.triton_utils import tl, triton
+from vllm.triton_utils.norm import rms_normalize
 from vllm.utils.torch_utils import direct_register_custom_op
 
 
@@ -30,26 +31,25 @@ def _residual_norm_kernel(
     cols = tl.arange(0, BLOCK)
     mask = cols < hidden_size
     offs = row * hidden_size + cols
-    branch = tl.load(branch_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    branch = tl.load(branch_ptr + offs, mask=mask, other=0.0)
     if HAS_SHARED:
-        shared = tl.load(shared_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        shared = tl.load(shared_ptr + offs, mask=mask, other=0.0)
         shared_scale = tl.load(shared_scale_ptr + cols, mask=mask, other=0.0)
-        rms = tl.sqrt(tl.sum(shared * shared, axis=0) / hidden_size + eps)
-        shared = (shared / rms * shared_scale).to(tl.bfloat16).to(tl.float32)
-        branch = (branch + shared).to(tl.bfloat16).to(tl.float32)
+        shared = rms_normalize(shared, hidden_size, eps, DIVIDE_BY_RMS=True)
+        shared = (shared * shared_scale).to(tl.bfloat16).to(tl.float32)
+        branch = (branch.to(tl.float32) + shared).to(tl.bfloat16)
     post_weight = tl.load(post_weight_ptr + cols, mask=mask, other=0.0)
-    rstd = tl.rsqrt(tl.sum(branch * branch, axis=0) / hidden_size + eps)
-    branch = branch * rstd * post_weight
+    branch = rms_normalize(branch, hidden_size, eps) * post_weight
     residual = tl.load(residual_ptr + offs, mask=mask, other=0.0)
     branch_coef = tl.load(branch_coef_ptr + cols, mask=mask, other=0.0)
     residual_coef = tl.load(residual_coef_ptr + cols, mask=mask, other=0.0)
     residual = branch_coef * branch + residual_coef * residual
     tl.store(residual_out_ptr + offs, residual, mask=mask)
     next_weight = tl.load(next_weight_ptr + cols, mask=mask, other=0.0)
-    rstd = tl.rsqrt(tl.sum(residual * residual, axis=0) / hidden_size + eps)
+    next_input = rms_normalize(residual, hidden_size, eps) * next_weight
     tl.store(
         next_input_ptr + offs,
-        (residual * rstd * next_weight).to(next_input_ptr.dtype.element_ty),
+        next_input.to(next_input_ptr.dtype.element_ty),
         mask=mask,
     )
 
