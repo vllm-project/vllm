@@ -13,6 +13,9 @@ def prepare(engine: "EngineCore", release_weights: bool) -> None:
     """Release engine memory and communicators for a process checkpoint."""
     if release_weights:
         engine._reset_caches()
+        # Level 1 would keep the weights in pinned host memory, in the
+        # checkpoint and after the restore. Level 2 still does so for the
+        # runtime pool and for weight allocations shared with other tensors.
         engine.model_executor.sleep(2)
     else:
         engine.release_kv_cache_memory()

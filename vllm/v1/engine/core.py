@@ -2664,12 +2664,13 @@ class EngineCoreProc(EngineCore):
         when `release_weights` is True) and what a process checkpoint must not
         contain, such as communicator state. The state becomes PREPARED once
         the drain completes. Repeating with the same `release_weights` is a
-        no-op.
+        no-op. `--checkpoint-release-weights` implies `release_weights`.
 
         Returns:
             Why the engine cannot prepare, with nothing changed, or None.
 
         """
+        release_weights |= self.vllm_config.model_config.checkpoint_release_weights
         state = self._checkpoint_state
         if state in (CheckpointState.PREPARING, CheckpointState.PREPARED):
             if release_weights != self._checkpoint_release_weights:

@@ -475,6 +475,16 @@ class ModelConfig:
     """Prepare each engine for a process checkpoint once it starts, as
     `/checkpoint/prepare` does. It serves only after `/checkpoint/restore`.
     Requires sleep mode and an engine core in its own process."""
+    checkpoint_release_weights: bool = False
+    """Also release the model weights when preparing for a process checkpoint,
+    as level 2 sleep does, so that the checkpoint does not contain them.
+    `/checkpoint/restore` reloads them through the model loader, as at startup:
+    the restored process needs the model at the same path, and weights changed
+    after startup are not brought back. By default they stay in GPU memory.
+    Requires sleep mode and a local executor, and does not support data
+    parallel, `enable_nccl_comm_suspend`, weight transfer, `enable_eplb`, a
+    load format that cannot reload weights (such as `dummy`), or a draft model
+    from its own path without `draft.*` in `sleep_preserve_parameter_names`."""
     enable_cumem_allocator: bool = False
     """Enable the custom cumem allocator to leverage advanced GPU memory
     allocation features such as multi-node NVLink support.
@@ -607,6 +617,7 @@ class ModelConfig:
             "skip_mm_profiling",
             "mm_ipc_gpu_memory_gb",
             "checkpoint_prepare_on_startup",
+            "checkpoint_release_weights",
             "masked_token_ids",
         }
 

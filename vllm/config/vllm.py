@@ -1517,6 +1517,58 @@ class VllmConfig:
                 "VLLM_RELOAD_MODE=auto or layerwise."
             )
 
+    def _verify_checkpoint_release_weights_compat(self) -> None:
+        """Reject what is not validated with it, and weights that level 2 sleep
+        discards but `reload_weights` does not bring back."""
+        model_config = self.model_config
+        if model_config is None or not model_config.checkpoint_release_weights:
+            return
+        # imported only when needed: it loads the model loaders
+        from vllm.model_executor.model_loader import (
+            BaseModelLoader,
+            get_model_loader_cls,
+        )
+
+        loader = get_model_loader_cls(self.load_config)
+        spec = self.speculative_config
+        backend = self.parallel_config.distributed_executor_backend
+        reason = None
+        if not model_config.enable_sleep_mode:
+            reason = "requires enable_sleep_mode"
+        elif backend not in ("mp", "uni"):
+            reason = "requires a local executor (mp or uni)"
+        elif self.parallel_config.data_parallel_size > 1:
+            reason = "does not support data parallel"
+        # Sleep would suspend the communicators that preparing releases.
+        elif model_config.enable_nccl_comm_suspend:
+            reason = "does not support enable_nccl_comm_suspend"
+        elif self.weight_transfer_config is not None:
+            reason = "does not support weight transfer"
+        elif (
+            loader.reload_model is BaseModelLoader.reload_model
+            and loader.get_all_weights is BaseModelLoader.get_all_weights
+        ):
+            reason = (
+                f"does not support load_format={self.load_config.load_format!r}, "
+                "which cannot reload weights"
+            )
+        # The reload uses the startup placement, not the rebalanced one.
+        elif self.parallel_config.enable_eplb:
+            reason = "does not support enable_eplb"
+        # The reload restores only a draft stored in the target's checkpoint.
+        elif (
+            spec is not None
+            and (draft := spec.draft_model_config) is not None
+            and (draft.model != model_config.model or spec.prefill_context_kv_only)
+            and "draft.*" not in model_config.sleep_preserve_parameter_names
+        ):
+            reason = (
+                "requires 'draft.*' in sleep_preserve_parameter_names with a "
+                "draft model that reload_weights does not restore"
+            )
+        if reason is not None:
+            raise ValueError(f"checkpoint_release_weights {reason}")
+
     def _verify_kv_transfer_compat(self) -> None:
         """Reject configurations that silently corrupt KV transfers."""
         if (
@@ -1997,6 +2049,7 @@ class VllmConfig:
                 self.model_config, self.load_config
             )
         self._verify_direct_reload_compat()
+        self._verify_checkpoint_release_weights_compat()
 
         # "dummy" reads no weights at all, and the sharded formats read a vLLM
         # state dict, which stores tied word embeddings under the lm_head only.

@@ -271,8 +271,13 @@ engine checkpoint lifecycle, but differ in what they release and allow:
   `--kv-transfer-config`, `--checkpoint-prepare-on-startup`, and non-local
   executors up front. A failed prepare or restore terminates the engine without
   opening HTTP.
-- The `/checkpoint/*` endpoints keep model weights resident, release and
-  restore only the KV cache, and support compatible KV connectors.
+- The `/checkpoint/*` endpoints support compatible KV connectors. By default
+  they keep model weights resident and release and restore only the KV cache.
+  With `--checkpoint-release-weights` they also release and reload the weights.
+  The reload reads the model as at startup, so the restored process needs the
+  model files, or hub access, at the same path; a failed reload leaves the
+  checkpoint state `failed`. Weights changed after startup are not brought
+  back.
 
 ## Tradeoffs and limitations
 

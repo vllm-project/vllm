@@ -1054,6 +1054,7 @@ def _checkpoint_engine_core_proc() -> tuple[EngineCoreProc, MagicMock, MagicMock
     executor.collective_rpc.return_value = [False]
     core.model_executor = executor
     core.vllm_config = MagicMock(kv_transfer_config=None)
+    core.vllm_config.model_config.checkpoint_release_weights = False
     core.vllm_config.model_config.enable_sleep_mode = True
     core.vllm_config.aux_output_config.enabled = False
     core._reset_caches = MagicMock()  # type: ignore[method-assign]
@@ -1068,6 +1069,7 @@ def test_checkpoint_prepare_then_restore_run_in_order():
     no-op."""
     core, scheduler = _pausable_engine_core_proc()
     core.vllm_config = MagicMock()
+    core.vllm_config.model_config.checkpoint_release_weights = False
     core.model_executor.is_sleeping = False
     core._reset_caches = MagicMock()  # type: ignore[method-assign]
     core.reject_new_requests = False
@@ -1123,6 +1125,7 @@ def test_checkpoint_restore_without_kv_transfer_passes_no_engine_id():
     """Workers whose `checkpoint_restore` takes no arguments keep working."""
     core, scheduler = _pausable_engine_core_proc()
     core.vllm_config = MagicMock(kv_transfer_config=None)
+    core.vllm_config.model_config.checkpoint_release_weights = False
     core.model_executor.is_sleeping = False
     core._reset_caches = MagicMock()  # type: ignore[method-assign]
     core.reject_new_requests = False
@@ -1141,6 +1144,7 @@ def test_checkpoint_prepare_refuses_unsupported_kv_connector():
     engine refuse to prepare, with nothing paused."""
     core, scheduler = _pausable_engine_core_proc()
     core.vllm_config = MagicMock()
+    core.vllm_config.model_config.checkpoint_release_weights = False
     core.model_executor.is_sleeping = False
     kv_connector = MagicMock()
     kv_connector.supports_checkpoint.return_value = False
@@ -1245,6 +1249,24 @@ def test_checkpoint_prepare_release_weights_refusals_and_rollback():
     assert core.checkpoint_state() == (CheckpointState.PREPARED, None)
     executor.discard.assert_called_once_with(("kv_cache",))
     executor.sleep.assert_not_called()
+
+
+def test_checkpoint_prepare_releases_weights_when_configured():
+    """With `--checkpoint-release-weights`, preparing without
+    `release_weights` releases the weights, and restoring reloads them."""
+    core, _, executor = _checkpoint_engine_core_proc()
+    core.vllm_config.model_config.checkpoint_release_weights = True
+
+    assert core.checkpoint_prepare() is None
+    assert core.checkpoint_prepare() is None
+    assert core.checkpoint_state() == (CheckpointState.PREPARED, None)
+    executor.sleep.assert_called_once_with(2)
+
+    executor.reset_mock()
+    core.checkpoint_restore()
+    assert core.checkpoint_state() == (CheckpointState.RUNNING, None)
+    methods = [c.args[0] for c in executor.collective_rpc.call_args_list]
+    assert methods.count("reload_weights") == 1
 
 
 @pytest.mark.parametrize("deferred", [False, True], ids=["prepared", "preparing"])
@@ -1359,6 +1381,7 @@ def test_checkpoint_prepare_fails_on_drain_barrier_error(deferred: bool):
     still rejecting, whether the drain completes at once or later."""
     core, _ = _pausable_engine_core_proc()
     core.vllm_config = MagicMock()
+    core.vllm_config.model_config.checkpoint_release_weights = False
     core.model_executor.is_sleeping = False
     core.model_executor.collective_rpc.side_effect = RuntimeError("device lost")
     core.reject_new_requests = False
