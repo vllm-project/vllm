@@ -16,6 +16,30 @@ from vllm.platforms import current_platform
 
 SkinnyGemmPlan = dict[int, SkinnyGemmConfig]
 
+# RTX 3080.
+SM86_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
+    # Granite 4.2 8B fused gate/up projection.
+    (25600, 4096): {
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=2, vector_width=4),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=2, vector_width=4),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=2, vector_width=4),
+        8: SkinnyGemmConfig(8, 64, 2, k_unroll=2, vector_width=4),
+    },
+    # Gemma 4 12B fused gate/up projection at TP=2.
+    (15360, 3840): {
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=2, vector_width=4),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=2, vector_width=4),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=2, vector_width=4),
+        8: SkinnyGemmConfig(8, 64, 2, k_unroll=2, vector_width=4),
+    },
+    # Gemma 4 12B down projection at TP=2.
+    (3840, 7680): {
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=2, vector_width=4),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=2, vector_width=4),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=2, vector_width=4),
+    },
+}
+
 # DGX Spark (GB10), measured on GLM-5.3-Flash local shapes at TP=2.
 SM121_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
     # Shared-expert fused gate/up and MLA fused q_a/kv_a projections.
@@ -560,6 +584,7 @@ SM90_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
 SKINNY_GEMM_PLANS_BY_CAPABILITY: dict[
     tuple[int, int] | None, dict[tuple[int, int], SkinnyGemmPlan]
 ] = {
+    (8, 6): SM86_SKINNY_GEMM_PLANS,
     (9, 0): SM90_SKINNY_GEMM_PLANS,
     (10, 0): SM100_SKINNY_GEMM_PLANS,
     # B300: every entry also beats cuBLAS by at least 10% on SM103.
