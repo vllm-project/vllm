@@ -37,6 +37,20 @@ TOOLS = [
             "parameters": {"type": "object", "properties": {}},
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "schedule",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "count": {"$ref": "#/$defs/Count"},
+                    "level": {"allOf": [{"$ref": "#/$defs/Count"}], "description": "d"},
+                },
+                "$defs": {"Count": {"type": "integer"}},
+            },
+        },
+    },
 ]
 
 
@@ -148,6 +162,30 @@ def test_xml_default_parses_multiple_calls_and_coerces_schema(tokenizer):
         "query": "123",
         "limit": 3,
     }
+
+
+@pytest.mark.parametrize(
+    ("tool_format", "call", "expected"),
+    [
+        (
+            "xml",
+            _xml_call("schedule", [("count", "7"), ("level", "3")]),
+            {"count": 7, "level": 3},
+        ),
+        ("json", _json_call("schedule", {"count": 7}), {"count": 7}),
+        ("json", _json_call("schedule", {"count": "7"}), {"count": 7}),
+    ],
+    ids=["xml_ref_and_all_of", "json_ref_int_preserved", "json_ref_string_to_int"],
+)
+def test_ref_argument_schemas_are_resolved(tokenizer, tool_format, call, expected):
+    request = _request(tool_format)
+    parser = K2HorizonToolParser(tokenizer, request.tools)
+
+    result = parser.extract_tool_calls(_group(call), request)
+
+    assert result.tools_called
+    assert [tc.function.name for tc in result.tool_calls] == ["schedule"]
+    assert json.loads(result.tool_calls[0].function.arguments) == expected
 
 
 @pytest.mark.parametrize(
