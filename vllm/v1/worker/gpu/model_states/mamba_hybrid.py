@@ -390,7 +390,13 @@ class MambaHybridModelState(DefaultModelState):
                 )
         if self.recoverssm is not None:
             self.recoverssm.record_step(
-                attn_metadata, attn_groups, for_capture=for_capture
+                attn_metadata,
+                attn_groups,
+                for_capture=for_capture,
+                has_prefill_as_decode=(
+                    input_batch.prefill_runs_as_decode_np is not None
+                    and bool(input_batch.prefill_runs_as_decode_np.any())
+                ),
             )
         return attn_metadata
 

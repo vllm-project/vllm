@@ -15,6 +15,7 @@ class RecoverSSMState:
 
     def __init__(self) -> None:
         self._step: tuple[RecoverSSMMetadata, ...] | None = None
+        self._has_prefill_as_decode = False
 
     def record_step(
         self,
@@ -22,6 +23,7 @@ class RecoverSSMState:
         attn_groups: list[list[AttentionGroup]],
         *,
         for_capture: bool,
+        has_prefill_as_decode: bool = False,
     ) -> None:
         if for_capture:
             self._step = None
@@ -34,6 +36,7 @@ class RecoverSSMState:
                 if isinstance(metadata, RecoverSSMMetadata):
                     step.append(metadata)
         self._step = tuple(step)
+        self._has_prefill_as_decode = has_prefill_as_decode
 
     def commit_step(
         self,
@@ -47,6 +50,11 @@ class RecoverSSMState:
         self._step = None
         if isinstance(num_sampled, int) or step is None:
             return
+
+        # A one-token mid-prompt chunk consumes its input but samples nothing.
+        # Commit and prefix alignment must both count that token.
+        if self._has_prefill_as_decode:
+            num_sampled = num_sampled.clamp_min(1)
 
         for metadata in step:
             postprocess_meta = metadata.commit_recoverssm_state(num_sampled)
