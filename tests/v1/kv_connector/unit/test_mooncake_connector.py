@@ -3740,6 +3740,15 @@ def test_tp_split_kv_planes(p_tp, d_tp, layout):
         ]
 
 
+def _copy_shards(source, target, srcs, dsts, sizes):
+    def shard(caches, address, size):
+        (buf,) = caches.memory.base_tensors
+        return buf.narrow(0, int(address) - buf.data_ptr(), int(size))
+
+    for left, right, size in zip(srcs, dsts, sizes, strict=True):
+        shard(target, right, size).copy_(shard(source, left, size))
+
+
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("p_tp,d_tp", [(1, 2), (2, 1), (1, 1)])
 @pytest.mark.parametrize(
@@ -3779,10 +3788,6 @@ def test_tp_transfers_heads_across_layers(
         assert len(groups) == (2 if window else 1)
         return _tp_worker(groups, layout, tp, tp - 1)
 
-    def shard(caches, address, size):
-        (buf,) = caches.memory.base_tensors
-        return buf.narrow(0, int(address) - buf.data_ptr(), int(size))
-
     producer, decoder = register(p_tp, p_layout), register(d_tp, d_layout)
     plan = _tp_plan(producer, decoder)
     source = producer.device_kv_caches
@@ -3803,8 +3808,7 @@ def test_tp_transfers_heads_across_layers(
     if p_layout == KVCacheLayout.BHLNC:
         # Consecutive full rows can also merge across groups.
         assert len(sizes) == (1 if p_tp == d_tp else len(specs))
-    for left, right, size in zip(x, y, sizes, strict=True):
-        shard(target, right, size).copy_(shard(source, left, size))
+    _copy_shards(source, target, x, y, sizes)
     # Groups can overlay the same storage, including untouched pages.
     expected = allocate_kv_cache(decoder.kv_cache_config, torch.device("cpu"), d_layout)
     n = heads // max(p_tp, d_tp)
@@ -4312,50 +4316,62 @@ def test_sliced_packed_mla_registers_each_layer_view():
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("d_tp,ranks", [(1, [0]), (4, [0, 1])])
-def test_kv_producer_heterogeneous_tp(d_tp, ranks):
-    """TP2 rank 0 must serve every paired decoder before releasing its blocks."""
-    producer = _gqa_worker(2, kv_role="kv_producer")
+@pytest.mark.parametrize("d_tp", [1, 4])
+def test_kv_producer_heterogeneous_tp(d_tp):
+    """Both TP2 ranks must deliver their KV heads before releasing their blocks."""
     name = "model.layers.0.self_attn"
-    source = producer.device_kv_caches[name]
-    send = SendBlockMeta("p", "x", [[1, 2]], asyncio.Event())
-    send.ready.set()
-    producer.reqs_need_send["x"] = send
+    decoders = [_gqa_worker(d_tp, rank) for rank in range(d_tp)]
+    for decoder in decoders:
+        decoder.device_kv_caches[name].zero_()
 
-    with (
-        patch.object(mooncake_connector.current_platform, "set_device"),
-        patch.object(
-            FakeMooncakeWrapper, "batch_transfer_sync_write", return_value=0
-        ) as write,
-    ):
+    # A distinct value for each (block, global KV head), broadcast over the page.
+    values = torch.arange(1, 9, dtype=torch.bfloat16).view(2, 4, 1)
+    blocks = [5, 3]
+    for p_rank, heads in enumerate(values.chunk(2, dim=1)):
+        producer = _gqa_worker(2, p_rank, kv_role="kv_producer")
+        source = producer.device_kv_caches
+        source[name][1:3].flatten(2).copy_(heads)
+        send = SendBlockMeta("p", "x", [[1, 2]], asyncio.Event())
+        send.ready.set()
+        producer.reqs_need_send["x"] = send
+        ranks = [0] if d_tp == 1 else [2 * p_rank, 2 * p_rank + 1]
+
         for rank in ranks:
-            decoder = _gqa_worker(d_tp, rank)
-            target = decoder.device_kv_caches[name]
-            blocks = [3 + 2 * rank, 4 + 2 * rank]
+            decoder = decoders[rank]
             meta = decoder._build_xfer_metadata(
                 {"d": ("x", [blocks])}, include_regions=True
             )
-            sock = AsyncMock()
-            producer.sender_loop.run_until_complete(
-                producer.send_kv_to_decode(b"consumer", sock, meta)
-            )
 
-            write.assert_called_once_with(
-                f"{meta.remote_hostname}:{meta.remote_port}",
-                [source[b, rank].data_ptr() for b in (1, 2)],
-                [target[b].data_ptr() for b in blocks],
-                [min(source[0].nbytes, target[0].nbytes)] * 2,
-            )
-            write.reset_mock()
+            sock = AsyncMock()
+            with (
+                patch.object(mooncake_connector.current_platform, "set_device"),
+                patch.object(
+                    FakeMooncakeWrapper, "batch_transfer_sync_write", return_value=0
+                ) as write,
+            ):
+                producer.sender_loop.run_until_complete(
+                    producer.send_kv_to_decode(b"consumer", sock, meta)
+                )
+            for call in write.call_args_list:
+                session, srcs, dsts, sizes = call.args
+                assert session == f"{meta.remote_hostname}:{meta.remote_port}"
+                _copy_shards(source, decoder.device_kv_caches, srcs, dsts, sizes)
+
             sock.send_multipart.assert_awaited_once()
             _, payload = sock.send_multipart.call_args.args[0]
             response = decoder._xfer_resp_decoder.decode(payload)
             assert response.status == MooncakeXferResponseStatus.FINISH
             assert response.ok_reqs == ["d"]
-            assert ("x" in producer.reqs_need_send) == (rank != ranks[-1])
+            last = rank == ranks[-1]
+            assert producer.get_finished()[0] == ({"p"} if last else None)
+            assert ("x" in producer.reqs_need_send) == (not last)
+        producer.shutdown()
 
-    assert producer.finished_sending_reqs == {"p"}
-    producer.shutdown()
+    for decoder, heads in zip(decoders, values.chunk(d_tp, dim=1), strict=True):
+        actual = decoder.device_kv_caches[name].flatten(2)
+        expected = torch.zeros_like(actual)
+        expected[blocks] = heads
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def test_sleep_unregisters_and_restores_kv_caches():
