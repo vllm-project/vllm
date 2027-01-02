@@ -23,6 +23,8 @@ import vllm.model_executor.parameter as parameter_module
 import vllm.models.qwen4_exp.common.ngram_embedding as ngram_embedding_module
 import vllm.models.qwen4_exp.nvidia.ngram_embedding as nvidia_ngram_embedding_module
 import vllm.utils.gpu_sync_debug as gpu_sync_debug
+from tests.models.registry import HF_EXAMPLE_MODELS
+from tests.utils import large_gpu_test
 from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
 from vllm.config import (
     EngramConfig,
@@ -57,6 +59,9 @@ from vllm.model_executor.layers.quantization.online.base import OnlineQuantizati
 from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
 from vllm.model_executor.model_loader.reload.inplace import reload_weights
 from vllm.models.qwen4_exp.amd import ple_layer as amd_ple_layer
+from vllm.models.qwen4_exp.amd.ple_layer import (
+    Qwen4ExpNGramEmbedding as AmdQwen4ExpNGramEmbedding,
+)
 from vllm.models.qwen4_exp.amd.ple_layer import (
     Qwen4ExpPLELayer as Qwen4ExpPLELayerAMD,
 )
@@ -230,8 +235,10 @@ def _mock_etp_group(
     )
 
 
-def _make_ngram_embedding_for_load_test() -> Qwen4ExpNGramEmbedding:
-    module = Qwen4ExpNGramEmbedding.__new__(Qwen4ExpNGramEmbedding)
+def _make_ngram_embedding_for_load_test(
+    cls: type[nn.Module] = Qwen4ExpNGramEmbedding,
+) -> nn.Module:
+    module = cls.__new__(cls)
     nn.Module.__init__(module)
     module.split_ngram_parts = 2
     module.register_buffer("layer_multipliers", torch.zeros(1, dtype=torch.long))
@@ -449,7 +456,9 @@ def test_ngram_embedding_loads_fp8_shards_and_global_scale() -> None:
     )
 
 
-def _make_nvfp4_ngram_embedding(monkeypatch, *, rank=0, device="cpu", pinned=False):
+def _make_nvfp4_ngram_embedding(
+    monkeypatch, *, rank=0, device="cpu", pinned=False, module_cls=None
+):
     _mock_etp_group(monkeypatch, world_size=2, rank=rank)
     monkeypatch.setattr(
         parameter_module, "get_tensor_model_parallel_rank", lambda: rank
@@ -469,7 +478,7 @@ def _make_nvfp4_ngram_embedding(monkeypatch, *, rank=0, device="cpu", pinned=Fal
             num_ngram_heads=2,
             max_total_tokens=4,
         )
-    module = _make_ngram_embedding_for_load_test()
+    module = _make_ngram_embedding_for_load_test(module_cls or Qwen4ExpNGramEmbedding)
     module.ngram_embedding = embedding
     module.split_ngram_parts = 3
     codes = torch.arange(8 * 80).reshape(8, 80).to(torch.uint8)
@@ -485,6 +494,13 @@ def _make_nvfp4_ngram_embedding(monkeypatch, *, rank=0, device="cpu", pinned=Fal
     return module, tensors, codes, scales
 
 
+# The AMD model has its own n-gram embedding module with its own loader.
+_NGRAM_EMBEDDING_CLASSES = [
+    pytest.param(Qwen4ExpNGramEmbedding, id="nvidia"),
+    pytest.param(AmdQwen4ExpNGramEmbedding, id="amd"),
+]
+
+
 def _reference_nvfp4_ple(codes, scales):
     nibbles = torch.stack((codes & 15, codes >> 4), dim=-1).reshape(8, 160)
     values = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
@@ -492,9 +508,14 @@ def _reference_nvfp4_ple(codes, scales):
     return (decoded * scales.float().repeat_interleave(16, -1) * 0.37).bfloat16()
 
 
+@pytest.mark.parametrize("module_cls", _NGRAM_EMBEDDING_CLASSES)
 @pytest.mark.parametrize("rank", [0, 1])
-def test_nvfp4_ple_loads_streamed_shards_across_etp_boundaries(monkeypatch, rank):
-    module, tensors, codes, scales = _make_nvfp4_ngram_embedding(monkeypatch, rank=rank)
+def test_nvfp4_ple_loads_streamed_shards_across_etp_boundaries(
+    monkeypatch, rank, module_cls
+):
+    module, tensors, codes, scales = _make_nvfp4_ngram_embedding(
+        monkeypatch, rank=rank, module_cls=module_cls
+    )
     loaded = set()
     for start in range(0, len(tensors), 3):
         loaded.update(module.load_weights(iter(tensors[start : start + 3])))
@@ -552,12 +573,13 @@ def test_nvfp4_ple_resolves_from_mixed_precision_quantized_layers():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("module_cls", _NGRAM_EMBEDDING_CLASSES)
 @pytest.mark.parametrize("pinned", [False, True])
-def test_nvfp4_ple_cuda_lookup_and_graph_replay(monkeypatch, pinned):
+def test_nvfp4_ple_cuda_lookup_and_graph_replay(monkeypatch, pinned, module_cls):
     # Rank 1 exercises both the vocab offset and out-of-shard masking.
     rank = 1
     module, tensors, codes, scales = _make_nvfp4_ngram_embedding(
-        monkeypatch, rank=rank, device="cuda", pinned=pinned
+        monkeypatch, rank=rank, device="cuda", pinned=pinned, module_cls=module_cls
     )
     module.load_weights(iter(tensors))
     layer = module.ngram_embedding
@@ -603,6 +625,39 @@ def test_nvfp4_ple_cuda_lookup_and_graph_replay(monkeypatch, pinned):
         atol=0,
         rtol=0,
     )
+
+
+def _ple_embedding_state(model) -> list[tuple[str, bool]]:
+    # Module-level so the engine process can unpickle it.
+    return [
+        (
+            type(m.ngram_embedding.embedding_method).__name__,
+            bool(m.ngram_embedding.weight_scale.view(torch.uint8).any()),
+        )
+        for m in model.modules()
+        if type(m).__name__ == "Qwen4ExpNGramEmbedding"
+    ]
+
+
+@large_gpu_test(min_gb=30)
+def test_nvfp4_ple_checkpoint_loads_and_generates(vllm_runner, enable_pickle):
+    """Load a real checkpoint's NVFP4 PLE shards (`shard_<i>.weight` and
+    `shard_<i>.weight_scale`) and generate the expected greedy text."""
+    model_info = HF_EXAMPLE_MODELS.get_hf_info("Qwen4MoeForConditionalGeneration")
+    model_info.check_available_online(on_fail="skip")
+    model_info.check_transformers_version(on_fail="skip")
+    with vllm_runner(
+        model_info.extras["nvfp4-ple"],
+        tokenizer_name=model_info.default,
+        trust_remote_code=model_info.trust_remote_code,
+        language_model_only=True,
+        max_num_seqs=2,
+    ) as runner:
+        states = [s for ss in runner.llm.apply_model(_ple_embedding_state) for s in ss]
+        assert states == [("Qwen4ExpPLENvFp4EmbeddingMethod", True)] * len(states)
+        assert states
+        outputs = runner.generate_greedy(["The capital of France is"], max_tokens=8)
+    assert "Paris" in outputs[0][1]
 
 
 @pytest.mark.parametrize(("dp_rank", "local_tokens"), [(0, 2), (1, 3)])
