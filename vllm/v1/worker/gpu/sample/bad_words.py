@@ -8,6 +8,10 @@ import vllm.envs as envs
 from vllm.sampling_params import SamplingParams
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor, UvaBackedTensor
+from vllm.v1.worker.gpu.sample.draft_history import (
+    draft_history_len,
+    draft_history_row,
+)
 from vllm.v1.worker.gpu.sample.logits_processor.interface import (
     LogitsContext,
     LogitsProcessor,
@@ -93,6 +97,7 @@ class BadWordsState(LogitsProcessor):
             self.req_states.total_len.gpu,
             ctx.input_ids,
             ctx.expanded_local_pos,
+            ctx.draft_history,
             max_num_bad_words,
         )
         return logits
@@ -114,6 +119,8 @@ def _bad_words_kernel(
     total_len_ptr,
     input_ids_ptr,
     expanded_local_pos_ptr,
+    draft_history_ptr,
+    draft_history_stride,
 ):
     token_idx = tl.program_id(0).to(tl.int64)
     bw_idx = tl.program_id(1)
@@ -124,13 +131,14 @@ def _bad_words_kernel(
     if bw_idx >= num_bad_words:
         return
 
-    pos = tl.load(expanded_local_pos_ptr + token_idx)
-    cur_req_first_pos = token_idx - pos
+    local_pos = tl.load(expanded_local_pos_ptr + token_idx)
 
     prompt_len = tl.load(prompt_len_ptr + req_state_idx)
     total_len = tl.load(total_len_ptr + req_state_idx)
     output_len = total_len - prompt_len
-    effective_len = output_len + pos
+    effective_len = output_len + draft_history_len(
+        token_idx, local_pos, draft_history_ptr, draft_history_stride
+    )
 
     bd_offsets_base = bad_word_offsets_ptr + req_state_idx * bad_word_offsets_stride
     bd_tokens_base = bad_word_token_ids_ptr + req_state_idx * bad_word_token_ids_stride
@@ -152,10 +160,14 @@ def _bad_words_kernel(
 
         from_spec_input = actual_pos >= output_len
         if from_spec_input:
-            # input_ids at local position 0 is the last committed token;
-            # draft tokens start at local position 1.
-            spec_offset = actual_pos - output_len
-            actual = tl.load(input_ids_ptr + cur_req_first_pos + spec_offset + 1)
+            draft_row = draft_history_row(
+                token_idx,
+                local_pos,
+                actual_pos - output_len,
+                draft_history_ptr,
+                draft_history_stride,
+            )
+            actual = tl.load(input_ids_ptr + draft_row)
         else:
             actual = tl.load(output_base + actual_pos)
 
@@ -176,6 +188,7 @@ def apply_bad_words(
     total_len: torch.Tensor,
     input_ids: torch.Tensor,
     expanded_local_pos: torch.Tensor,
+    draft_history: torch.Tensor | None,
     max_num_bad_words: int,
 ) -> None:
     num_tokens = logits.shape[0]
@@ -194,4 +207,6 @@ def apply_bad_words(
         total_len,
         input_ids,
         expanded_local_pos,
+        draft_history,
+        draft_history.stride(0) if draft_history is not None else 0,
     )

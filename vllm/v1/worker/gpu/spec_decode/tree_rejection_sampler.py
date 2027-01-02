@@ -16,6 +16,7 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
     _iter_request_chunks,
     get_max_chunk_logits,
 )
+from vllm.v1.worker.gpu.spec_decode.spec_tree import SpecTreeInputs
 
 
 @triton.jit
@@ -99,25 +100,20 @@ class TreeRejectionSampler(RejectionSampler):
     the row's (depth) position. From the root, the child whose draft is its
     parent's sample is accepted, down to a row with no such child. Every output
     token is then the target's own sample, so this is lossless for any drafts,
-    and seeded requests reproduce non-speculative output. Requests that verify
-    as chains (`verifies_as_chain`) arrive with chain parents, which
-    `SpecTreeInputs` sets whatever the speculator drafted.
+    and seeded requests reproduce non-speculative output. Sampling features
+    that read the drafts a row follows, like penalties, see its ancestors
+    (`SpecTreeInputs.get_draft_history`). Requests that verify as chains
+    (`verifies_as_chain`) arrive with chain parents, which `SpecTreeInputs`
+    sets whatever the speculator drafted.
 
     Outputs the accepted path as a chain, and leaves its rows in
     `InputBatch.spec_tree_path` for the speculator. Logprobs are computed at
     every verify row and returned along the path. Draft logits are not used."""
 
-    def __init__(
-        self,
-        sampler: Sampler,
-        max_num_reqs: int,
-        tree_size: int,
-        device: torch.device,
-    ):
+    def __init__(self, sampler: Sampler, spec_tree: SpecTreeInputs):
         self.sampler = sampler
-        self.path = torch.zeros(
-            max_num_reqs, tree_size, dtype=torch.int32, device=device
-        )
+        self.spec_tree = spec_tree
+        self.path = torch.zeros_like(spec_tree.parents)
 
     def _sample_target(
         self,
@@ -130,6 +126,7 @@ class TreeRejectionSampler(RejectionSampler):
         input_ids = input_batch.input_ids[input_batch.logits_indices]
         cu_num_logits_np = input_batch.cu_num_logits_np
         seq_lens_np = input_batch.seq_lens_cpu_upper_bound.numpy()
+        draft_history = self.spec_tree.get_draft_history(input_batch)
         logprobs_mode = self.sampler.logprobs_mode
         chunks = []
         logprobs_chunks = []
@@ -148,6 +145,7 @@ class TreeRejectionSampler(RejectionSampler):
                 input_batch.expanded_local_pos[lo:hi],
                 seq_lens_np[start:end],
                 return_logprobs=logprobs_dims is not None,
+                draft_history=None if draft_history is None else draft_history[lo:hi],
             )
             chunks.append(sampled)
             if logprobs_dims is not None:

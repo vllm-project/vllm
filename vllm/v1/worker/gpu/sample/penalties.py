@@ -10,6 +10,10 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
+from vllm.v1.worker.gpu.sample.draft_history import (
+    draft_history_len,
+    draft_history_row,
+)
 from vllm.v1.worker.gpu.sample.logits_processor.interface import (
     LogitsContext,
     LogitsProcessor,
@@ -92,6 +96,7 @@ class PenaltiesState(LogitsProcessor):
             ctx.expanded_idx_mapping,
             ctx.input_ids,
             ctx.expanded_local_pos,
+            ctx.draft_history,
             self.repetition_penalty.gpu,
             self.frequency_penalty.gpu,
             self.presence_penalty.gpu,
@@ -109,6 +114,8 @@ def _penalties_kernel(
     expanded_idx_mapping_ptr,
     token_ids_ptr,
     expanded_local_pos_ptr,
+    draft_history_ptr,
+    draft_history_stride,
     repetition_penalty_ptr,
     frequency_penalty_ptr,
     presence_penalty_ptr,
@@ -146,14 +153,19 @@ def _penalties_kernel(
         other=0,
     )
 
-    # Accumulate draft token counts from previous positions directly into
+    # Accumulate the counts of the drafts this row follows directly into
     # output_bin_counts (preserves its native tensor layout, avoiding an
     # expensive shared-memory layout conversion after the loop).
-    pos = tl.load(expanded_local_pos_ptr + token_idx)
-    start_idx = token_idx - pos
+    local_pos = tl.load(expanded_local_pos_ptr + token_idx)
+    num_drafts = draft_history_len(
+        token_idx, local_pos, draft_history_ptr, draft_history_stride
+    )
     output_bin_counts = base_output_counts
-    for prev_pos in tl.range(pos):
-        prev_token = tl.load(token_ids_ptr + start_idx + prev_pos + 1)
+    for i in tl.range(num_drafts):
+        draft_row = draft_history_row(
+            token_idx, local_pos, i, draft_history_ptr, draft_history_stride
+        )
+        prev_token = tl.load(token_ids_ptr + draft_row)
         token_match = block == prev_token
         output_bin_counts = output_bin_counts + token_match.to(tl.int32)
     output_bin_mask = output_bin_counts > 0
@@ -188,6 +200,7 @@ def apply_penalties(
     expanded_idx_mapping: torch.Tensor,
     token_ids: torch.Tensor,
     expanded_local_pos: torch.Tensor,
+    draft_history: torch.Tensor | None,
     repetition_penalty: torch.Tensor,
     frequency_penalty: torch.Tensor,
     presence_penalty: torch.Tensor,
@@ -202,6 +215,8 @@ def apply_penalties(
         expanded_idx_mapping,
         token_ids,
         expanded_local_pos,
+        draft_history,
+        draft_history.stride(0) if draft_history is not None else 0,
         repetition_penalty,
         frequency_penalty,
         presence_penalty,

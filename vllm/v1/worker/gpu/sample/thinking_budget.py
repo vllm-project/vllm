@@ -9,6 +9,10 @@ from vllm.sampling_params import SamplingParams
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
+from vllm.v1.worker.gpu.sample.draft_history import (
+    draft_history_len,
+    draft_history_row,
+)
 from vllm.v1.worker.gpu.sample.logits_processor import LogitsContext
 from vllm.v1.worker.gpu.states import RequestState
 
@@ -124,6 +128,7 @@ class ThinkingBudgetState:
             self.req_states.total_len.gpu,
             ctx.input_ids,
             ctx.expanded_local_pos,
+            ctx.draft_history,
             self.cached_last_start,
             self.cached_last_end,
             self.cached_scan_pos,
@@ -138,18 +143,20 @@ def _load_effective_token(
     all_token_ids_ptr,
     all_token_ids_stride,
     input_ids_ptr,
-    cur_req_first_pos,
+    token_idx,
+    local_pos,
+    draft_history_ptr,
+    draft_history_stride,
     req_state_idx,
     total_len,
     pos,
 ):
     if pos < total_len:
         return tl.load(all_token_ids_ptr + req_state_idx * all_token_ids_stride + pos)
-    # In decode/spec-decode, input_ids at local position 0 is the already
-    # committed last sampled token. Effective draft-prefix positions start at
-    # local position 1.
-    input_pos = cur_req_first_pos + pos - total_len + 1
-    return tl.load(input_ids_ptr + input_pos)
+    draft_row = draft_history_row(
+        token_idx, local_pos, pos - total_len, draft_history_ptr, draft_history_stride
+    )
+    return tl.load(input_ids_ptr + draft_row)
 
 
 @triton.jit
@@ -261,6 +268,8 @@ def _thinking_budget_kernel(
     total_len_ptr,
     input_ids_ptr,
     expanded_local_pos_ptr,
+    draft_history_ptr,
+    draft_history_stride,
     cached_last_start_ptr,
     cached_last_end_ptr,
     reasoning_start_token_ids_ptr,
@@ -277,9 +286,10 @@ def _thinking_budget_kernel(
         return
 
     local_pos = tl.load(expanded_local_pos_ptr + token_idx)
-    cur_req_first_pos = token_idx - local_pos
     total_len = tl.load(total_len_ptr + req_state_idx)
-    effective_len = total_len + local_pos
+    effective_len = total_len + draft_history_len(
+        token_idx, local_pos, draft_history_ptr, draft_history_stride
+    )
 
     last_start = tl.load(cached_last_start_ptr + req_state_idx)
     last_end = tl.load(cached_last_end_ptr + req_state_idx)
@@ -295,7 +305,10 @@ def _thinking_budget_kernel(
                 all_token_ids_ptr,
                 all_token_ids_stride,
                 input_ids_ptr,
-                cur_req_first_pos,
+                token_idx,
+                local_pos,
+                draft_history_ptr,
+                draft_history_stride,
                 req_state_idx,
                 total_len,
                 i + j,
@@ -315,7 +328,10 @@ def _thinking_budget_kernel(
                 all_token_ids_ptr,
                 all_token_ids_stride,
                 input_ids_ptr,
-                cur_req_first_pos,
+                token_idx,
+                local_pos,
+                draft_history_ptr,
+                draft_history_stride,
                 req_state_idx,
                 total_len,
                 i + j,
@@ -352,7 +368,10 @@ def _thinking_budget_kernel(
                         all_token_ids_ptr,
                         all_token_ids_stride,
                         input_ids_ptr,
-                        cur_req_first_pos,
+                        token_idx,
+                        local_pos,
+                        draft_history_ptr,
+                        draft_history_stride,
                         req_state_idx,
                         total_len,
                         suffix_start + j,
@@ -374,6 +393,7 @@ def apply_thinking_budget(
     total_len: torch.Tensor,
     input_ids: torch.Tensor,
     expanded_local_pos: torch.Tensor,
+    draft_history: torch.Tensor | None,
     cached_last_start: torch.Tensor,
     cached_last_end: torch.Tensor,
     cached_scan_pos: torch.Tensor,
@@ -413,6 +433,8 @@ def apply_thinking_budget(
         total_len,
         input_ids,
         expanded_local_pos,
+        draft_history,
+        draft_history.stride(0) if draft_history is not None else 0,
         cached_last_start,
         cached_last_end,
         reasoning_start_token_ids,

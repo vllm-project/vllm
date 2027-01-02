@@ -174,16 +174,18 @@ request-state slot, each verify row's parent (`-1` for the root). vLLM then:
   every target attention backend, recurrent ones included, sets
   `supports_spec_tree_verify`;
 - samples the target at every verify row and, from the root, accepts the
-  child whose draft token is its parent's sample. Each request's accepted
-  rows are the first `num_sampled` entries of `InputBatch.spec_tree_path`;
+  child whose draft token is its parent's sample. Penalties, bad words and
+  thinking budgets see a row's ancestors as the drafts before it. Each
+  request's accepted rows are the first `num_sampled` entries of
+  `InputBatch.spec_tree_path`;
 - calls the speculator's `commit_spec_tree`, which must move every accepted
   row's KV and recurrent state into chain order before the target's state is
   post-processed (e.g. saved for prefix caching).
 
-Requests with penalties, bad words, a thinking budget or structured outputs
-verify their drafts as a chain, since these read each verify row's preceding
-rows as its history; `SpecTreeInputs.chain_only` marks their request-state
-slots so `propose` can draft chains for them. Startup is refused with
+Requests with structured outputs verify their drafts as a chain, since their
+grammar advances along a chain of drafts; `SpecTreeInputs.chain_only` marks
+their request-state slots so `propose` can draft chains for them. Startup is
+refused with
 watermarking, adaptive verification, a non-`standard` rejection sampling
 method, trace replay, sampling masks, batch-sharded sampling, microbatching,
 pipeline or prefill context parallelism, custom logits processors or a

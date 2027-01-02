@@ -238,6 +238,7 @@ class Sampler:
         expanded_local_pos: torch.Tensor,
         seq_lens_upper_bound_np: np.ndarray,
         skip_top_k_top_p: bool = False,
+        draft_history: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if not np.any(self.needs_logits_processing[idx_mapping_np]):
             return logits
@@ -256,6 +257,7 @@ class Sampler:
             input_ids=input_ids,
             pos=pos,
             seq_lens_upper_bound_np=seq_lens_upper_bound_np,
+            draft_history=draft_history,
         )
 
         # Apply logits processors (native + any custom).
@@ -293,6 +295,7 @@ class Sampler:
         expanded_local_pos: torch.Tensor,
         seq_lens_upper_bound_np: np.ndarray,
         return_logprobs: bool = False,
+        draft_history: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         processed_logits = self.apply_sampling_params(
             logits,
@@ -304,6 +307,7 @@ class Sampler:
             expanded_local_pos,
             seq_lens_upper_bound_np,
             skip_top_k_top_p=True,
+            draft_history=draft_history,
         )
         top_k, top_p = self.sampling_states.get_top_k_top_p(
             expanded_idx_mapping, idx_mapping_np
