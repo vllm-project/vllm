@@ -567,6 +567,12 @@ weights whose rank exceeds the configured expert slot rank.
 vllm serve model --enable-lora --max-lora-rank 16 --max-expert-lora-rank 4
 ```
 
+### Large MoE LoRA prefill batches
+
+The Triton MoE LoRA kernels use 64-bit row offsets for large batches.
+If the routed activations exceed available GPU memory, reduce
+`--max-num-batched-tokens` to process fewer tokens per step.
+
 ### Restricting LoRA to Specific Modules
 
 The `--lora-target-modules` parameter allows you to restrict which model modules have LoRA applied at deployment time. This is useful for performance tuning when you only need LoRA on specific layers:

@@ -39,6 +39,13 @@ Multi-lora shrink/expand Triton kernel tuning follows a similar methodology from
    vLLM's [benchmark_lora.py](https://github.com/vllm-project/vllm/blob/main/benchmarks/kernels/benchmark_lora.py)
    can be used to search for configurations for different shapes.
 
+For large MoE batches, verify that the one-shot kernel writes the correct rows
+past the signed 32-bit offset limit. The test needs about 4.7 GB of free device memory.
+
+```bash
+.venv/bin/python -m pytest tests/lora/test_fused_moe_lora_kernel.py -k one_shot_int64_row_offset
+```
+
 ## Config Files
 
 ### File Naming
