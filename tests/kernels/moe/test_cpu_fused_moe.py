@@ -784,6 +784,22 @@ def test_cpu_experts_int8_unaligned_intermediate_size(
     torch.testing.assert_close(output, ref_output, atol=2e-2, rtol=2e-2)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_select_experts_softmax_without_renormalization(dtype):
+    logits = torch.tensor([[0.0, -1.0, -6.0, -8.0]])
+    offsets = torch.tensor([[-16.0], [0.0], [16.0]])
+    weights, ids = select_experts(
+        hidden_states=torch.empty(3, 0),
+        router_logits=(logits + offsets).to(dtype),
+        top_k=2,
+        use_grouped_topk=False,
+        renormalize=False,
+    )
+
+    expected = logits.softmax(dim=-1).expand(3, -1).gather(1, ids.long())
+    torch.testing.assert_close(weights, expected)
+
+
 @pytest.mark.parametrize("with_bias", [False, True])
 def test_select_experts_sigmoid_scoring(with_bias):
     """Ungrouped sigmoid routing, as MiniMax2 uses. A correction bias orders
