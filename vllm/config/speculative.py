@@ -2064,8 +2064,11 @@ class SpeculativeConfig:
         overrides: dict[str, Any] = {}
         for src, config_name, dst in _DRAFT_VLLM_CONFIG_OVERRIDES:
             if (value := getattr(self, src)) is not None:
+                updates: dict[str, Any] = {dst: value}
+                if src == "attention_backend":
+                    updates["backend_per_kind"] = {}
                 overrides[config_name] = replace(
-                    getattr(vllm_config, config_name), **{dst: value}
+                    getattr(vllm_config, config_name), **updates
                 )
         # Per-layer KV cache dtypes index target layers, not draft layers.
         if vllm_config.cache_config.kv_cache_dtype_per_layer:
