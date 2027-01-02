@@ -26,6 +26,7 @@ def _build(
     num_speculative_tokens=None,
     parallel_drafting=False,
     kv_quant_mode=KVQuantMode.NONE,
+    num_heads=8,
 ):
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
@@ -35,7 +36,7 @@ def _build(
     monkeypatch.setattr(current_platform, "num_compute_units", lambda: 188)
     config = SimpleNamespace(
         model_config=SimpleNamespace(
-            get_num_attention_heads=lambda _: 8,
+            get_num_attention_heads=lambda _: num_heads,
             get_num_kv_heads=lambda _: num_kv_heads,
             get_head_size=lambda: 128,
             rswa_window=None,
@@ -112,6 +113,36 @@ def test_split_k_segment_rows_cover_verify_queries(
         num_speculative_tokens,
     )
     assert builder.softmax_segm_max.shape[:2] == (rows, 8)
+    assert metadata.num_par_softmax_segments == segments
+
+
+# SM89 with 188 SMs and 32 query heads: 64 segments for at most
+# (188 - 1) // (32 * num_kv_heads) requests and (2 * 188 - 1) // (16 * num_kv_heads)
+# Q blocks; with 2 KV heads a Q block holds one query token.
+@pytest.mark.parametrize("builder_cls", BUILDERS)
+@pytest.mark.parametrize(
+    "num_kv_heads,num_seqs,query_len,segments",
+    [
+        (2, 2, 1, 64),
+        (2, 3, 1, 16),  # request limit
+        (4, 2, 1, 16),
+        (8, 1, 1, 16),  # never on 8 KV heads
+        (2, 2, 4, 64),
+        (2, 2, 8, 16),  # Q-block limit: 16 verify tokens
+    ],
+)
+def test_split_k_segments_sm89(
+    monkeypatch, builder_cls, num_kv_heads, num_seqs, query_len, segments
+):
+    _, metadata = _build(
+        monkeypatch,
+        builder_cls,
+        (8, 9),
+        num_kv_heads,
+        [query_len] * num_seqs,
+        num_speculative_tokens=query_len - 1 or None,
+        num_heads=32,
+    )
     assert metadata.num_par_softmax_segments == segments
 
 
