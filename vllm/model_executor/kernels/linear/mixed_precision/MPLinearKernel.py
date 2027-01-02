@@ -56,6 +56,11 @@ class MPLinearKernel(LinearKernel[MPLinearLayerConfig]):
             )
         return True, None
 
+    @classmethod
+    def max_fast_rows(cls, c: MPLinearLayerConfig) -> int | None:
+        """The most activation rows served on the fast decode path, if any."""
+        return None
+
     def __init__(
         self,
         c: MPLinearLayerConfig,
