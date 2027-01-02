@@ -68,3 +68,70 @@ def test_offloaded_load_admitted_when_decode_step_is_capped(vllm_runner):
         [output] = llm.generate(prompt, params, use_tqdm=False)
         assert len(output.outputs[0].token_ids) == 4
         assert external_tokens() - before == 224
+
+
+@pytest.mark.timeout(300)
+def test_hybrid_mamba_admission_waits_for_steady_state_blocks(vllm_runner, monkeypatch):
+    """Full-sequence admission on a hybrid Mamba model reserves both live
+    recurrent state blocks plus any detached prefill checkpoint, so a
+    multi-chunk prompt waits for a running decode instead of self-preempting."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    block_size = 576
+    with vllm_runner(
+        "Qwen/Qwen3.5-0.8B",
+        load_format="dummy",
+        language_model_only=True,
+        hf_overrides={
+            "text_config": {
+                "num_hidden_layers": 2,
+                "layer_types": ["linear_attention", "full_attention"],
+            }
+        },
+        skip_tokenizer_init=True,
+        enforce_eager=True,
+        async_scheduling=False,
+        gpu_memory_utilization=0.3,
+        max_model_len=block_size * 5,
+        max_num_batched_tokens=block_size * 2 + 16,
+        enable_chunked_prefill=True,
+        max_num_seqs=2,
+        block_size=block_size,
+        num_gpu_blocks_override=9,  # 8 usable: d0 holds 2 (6 free); v needs 4+3=7.
+        enable_prefix_caching=True,
+        disable_log_stats=False,
+    ) as runner:
+        llm = runner.get_llm()
+        engine = llm.llm_engine
+        engine.add_request(
+            "d0",
+            TokensPrompt(prompt_token_ids=list(range(100, 100 + block_size - 16))),
+            SamplingParams(
+                temperature=0, max_tokens=6, ignore_eos=True, detokenize=False
+            ),
+        )
+        engine.step()
+
+        engine.add_request(
+            "v",
+            TokensPrompt(
+                prompt_token_ids=list(range(2000, 2000 + block_size * 4 - 16))
+            ),
+            SamplingParams(
+                temperature=0, max_tokens=2, ignore_eos=True, detokenize=False
+            ),
+        )
+        finished: dict[str, int] = {}
+        for _ in range(40):
+            if not engine.has_unfinished_requests():
+                break
+            for out in engine.step():
+                if out.finished:
+                    finished[out.request_id] = len(out.outputs[0].token_ids)
+
+        assert finished == {"d0": 6, "v": 2}
+        preemptions = sum(
+            metric.value
+            for metric in llm.get_metrics()
+            if isinstance(metric, Counter) and metric.name == "vllm:num_preemptions"
+        )
+        assert preemptions == 0

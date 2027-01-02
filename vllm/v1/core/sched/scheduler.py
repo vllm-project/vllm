@@ -396,6 +396,7 @@ class Scheduler(SchedulerInterface):
             kv_cache_config=kv_cache_config,
             max_model_len=self.max_model_len,
             max_in_flight_tokens=vllm_config.max_in_flight_tokens,
+            max_concurrent_batches=vllm_config.max_concurrent_batches,
             enable_caching=self.cache_config.enable_prefix_caching,
             num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
             collect_stats=self.collect_stats,
@@ -410,8 +411,11 @@ class Scheduler(SchedulerInterface):
             ),
         )
         # Slots the first decode step adds past a request's full sequence.
+        self._decode_step_main_tokens = (
+            1 + self.num_spec_tokens if self.num_spec_tokens else 0
+        )
         self._decode_step_tokens = (
-            1 + self.num_spec_tokens + self.num_lookahead_tokens
+            self._decode_step_main_tokens + self.num_lookahead_tokens
             if self.num_spec_tokens
             else 0
         )
@@ -1658,6 +1662,7 @@ class Scheduler(SchedulerInterface):
                 )
                 reserved_blocks = 0
                 num_decode_step_tokens = self._decode_step_tokens
+                num_decode_step_main_tokens = self._decode_step_main_tokens
                 num_sampled = self.num_sampled_tokens_per_step
                 if load_kv_async:
                     # An async load can't be preempted, so its full sequence
@@ -1669,6 +1674,7 @@ class Scheduler(SchedulerInterface):
                 elif request.num_output_tokens + num_sampled >= request.max_tokens:
                     # The prefill samples the last token: no decode step follows.
                     num_decode_step_tokens = self.num_lookahead_tokens
+                    num_decode_step_main_tokens = 0
 
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
@@ -1694,6 +1700,7 @@ class Scheduler(SchedulerInterface):
                     reserved_blocks=reserved_blocks,
                     has_scheduled_reqs=bool(self.running),
                     num_decode_step_tokens=num_decode_step_tokens,
+                    num_decode_step_main_tokens=num_decode_step_main_tokens,
                 )
 
                 if new_blocks is None:
@@ -4150,7 +4157,9 @@ class Scheduler(SchedulerInterface):
     def _request_remaining_blocks(self, request: Request) -> int:
         """Blocks `request` still needs to hold its full sequence and be promoted."""
         return self.kv_cache_manager.get_request_remaining_blocks(
-            request, num_extra_tokens=self._decode_step_tokens
+            request,
+            num_extra_tokens=self._decode_step_tokens,
+            num_extra_main_tokens=self._decode_step_main_tokens,
         )
 
     def _set_kv_fetch_stage(self, request: Request, stage: str | None) -> None:

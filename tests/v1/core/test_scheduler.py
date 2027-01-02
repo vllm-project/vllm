@@ -3033,6 +3033,154 @@ def test_full_sequence_admission_keeps_lookahead_without_a_decode_step(
     assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
 
 
+def test_full_sequence_admission_counts_mamba_steady_state_blocks():
+    """Hybrid Mamba prefix-caching admission counts both live recurrent table
+    blocks (previous + current state), so a multi-chunk prompt waits for room
+    instead of over-admitting and self-preempting near the end of prefill."""
+    block_size = 16
+    mamba_cfg = MambaManager.layer_config(
+        MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,)),
+        enable_prefix_caching=True,
+    )
+
+    # Single-request ceiling: 60 tokens need 4 FA + 2 Mamba = 6 usable blocks;
+    # with 5 usable blocks, admission must hold it back rather than livelock.
+    tight = create_scheduler(
+        block_size=block_size,
+        num_blocks=6,
+        max_num_batched_tokens=block_size,
+        max_model_len=128,
+        enable_prefix_caching=True,
+        mamba_layer_config=mamba_cfg,
+    )
+    [over] = create_requests(
+        num_requests=1, num_tokens=60, max_tokens=2, block_size=block_size
+    )
+    tight.add_request(over)
+    assert tight.schedule().total_num_scheduled_tokens == 0
+    assert over.status == RequestStatus.WAITING
+    assert over.num_preemptions == 0
+
+    # Contended pool: 7 usable blocks. Running decode d0 holds 2 (5 free), so v
+    # (needs 6) waits until d0 finishes and then completes with 0 preemptions.
+    scheduler = create_scheduler(
+        block_size=block_size,
+        num_blocks=8,
+        max_num_batched_tokens=block_size * 2,
+        long_prefill_token_threshold=block_size,
+        max_model_len=128,
+        enable_prefix_caching=True,
+        mamba_layer_config=mamba_cfg,
+    )
+
+    def step() -> None:
+        output = scheduler.schedule()
+        req_ids = list(output.num_scheduled_tokens)
+        sampled = [
+            scheduler.requests[req_id].num_computed_tokens
+            >= scheduler.requests[req_id].num_tokens
+            for req_id in req_ids
+        ]
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=req_ids,
+                sampled_token_ids=[[7] if s else [] for s in sampled],
+            ),
+        )
+
+    [decode_req] = create_requests(
+        num_requests=1,
+        num_tokens=10,
+        max_tokens=6,
+        block_size=block_size,
+        req_ids=["d0"],
+    )
+    scheduler.add_request(decode_req)
+    step()
+
+    [victim] = create_requests(
+        num_requests=1,
+        num_tokens=60,
+        max_tokens=2,
+        block_size=block_size,
+        req_ids=["v"],
+    )
+    scheduler.add_request(victim)
+    for _ in range(20):
+        if not scheduler.requests:
+            break
+        step()
+
+    assert not scheduler.requests
+    assert victim.num_preemptions == 0
+
+    # Async scheduling overlaps two steps in flight: while chunk k is still
+    # unsettled on the GPU, remove_skipped_blocks retains chunk k-1's state as
+    # its input and chunk k+1 takes a third Mamba block (4 FA + 3 Mamba = 7).
+    tight_async = create_scheduler(
+        block_size=block_size,
+        num_blocks=7,
+        max_num_batched_tokens=block_size,
+        max_model_len=128,
+        enable_prefix_caching=True,
+        async_scheduling=True,
+        mamba_layer_config=mamba_cfg,
+    )
+    [over_async] = create_requests(
+        num_requests=1, num_tokens=60, max_tokens=2, block_size=block_size
+    )
+    tight_async.add_request(over_async)
+    assert tight_async.schedule().total_num_scheduled_tokens == 0
+    assert over_async.status == RequestStatus.WAITING
+    assert over_async.num_preemptions == 0
+
+    async_sched = create_scheduler(
+        block_size=block_size,
+        num_blocks=8,
+        max_num_batched_tokens=block_size,
+        max_model_len=128,
+        enable_prefix_caching=True,
+        async_scheduling=True,
+        mamba_layer_config=mamba_cfg,
+    )
+    [async_req] = create_requests(
+        num_requests=1, num_tokens=60, max_tokens=2, block_size=block_size
+    )
+    async_sched.add_request(async_req)
+    pending: list[tuple[SchedulerOutput, ModelRunnerOutput]] = []
+
+    def push_step() -> None:
+        out = async_sched.schedule()
+        rids = list(out.num_scheduled_tokens)
+        pending.append(
+            (
+                out,
+                ModelRunnerOutput(
+                    req_ids=rids,
+                    sampled_token_ids=[
+                        [7] if not async_sched.requests[r].is_prefill_chunk else []
+                        for r in rids
+                    ],
+                ),
+            )
+        )
+
+    push_step()
+    for _ in range(15):
+        if not async_sched.requests:
+            break
+        push_step()
+        done_out, done_runner_out = pending.pop(0)
+        async_sched.update_from_output(done_out, done_runner_out)
+    while pending:
+        done_out, done_runner_out = pending.pop(0)
+        async_sched.update_from_output(done_out, done_runner_out)
+
+    assert not async_sched.requests
+    assert async_req.num_preemptions == 0
+
+
 @pytest.mark.parametrize("enable_chunked_prefill", [True, False])
 def test_schedule_order(enable_chunked_prefill: bool):
     scheduler = create_scheduler(
