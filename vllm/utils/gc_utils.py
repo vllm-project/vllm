@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import atexit
 import ctypes
 import gc
 import json
@@ -119,18 +120,44 @@ def freeze_gc_for_cudagraph_capture():
                     gc.disable()
 
 
+_unfreeze_atexit_registered = False
+
+
+def _unfreeze_gc_on_exit() -> None:
+    global _unfreeze_atexit_registered
+    _unfreeze_atexit_registered = False
+    if gc.get_freeze_count() > 0:
+        gc.unfreeze()
+
+
+def unfreeze_gc_heap() -> None:
+    """Unfreeze the GC permanent generation and cancel the atexit hook."""
+    global _unfreeze_atexit_registered
+    if _unfreeze_atexit_registered:
+        atexit.unregister(_unfreeze_gc_on_exit)
+        _unfreeze_atexit_registered = False
+    if gc.get_freeze_count() > 0:
+        gc.unfreeze()
+
+
 def freeze_gc_heap() -> None:
     """Collect garbage, then freeze all GC-tracked objects so that later
     collections skip them. Used during startup to make init-time collections
     cheaper, and after init / warmup to keep static objects out of serving-time
     GC scans.
     """
+    global _unfreeze_atexit_registered
     # Garbage collect all generations, then run a fast collection on gen 0
     # only in case the initial collection created more cyclic garbage.
     gc.collect()
     gc.collect(0)
     # Freeze all GC tracked objects
     gc.freeze()
+    # Unfreeze at interpreter exit so CPython's shutdown GC can collect cycles
+    # before C-level Py_AtExit leak checkers (e.g. nanobind in Triton >= 3.9).
+    if not _unfreeze_atexit_registered:
+        atexit.register(_unfreeze_gc_on_exit)
+        _unfreeze_atexit_registered = True
 
 
 _T = TypeVar("_T")

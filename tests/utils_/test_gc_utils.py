@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
+import subprocess
+import sys
 from array import array
 from dataclasses import dataclass
+from textwrap import dedent
 from typing import Any
 
 from vllm.utils.gc_utils import (
@@ -87,6 +90,69 @@ def test_gc_debug_config():
     config = GCDebugConfig('{"top_objects":5}')
     assert config.enabled
     assert config.top_objects == 5
+
+
+def test_freeze_gc_heap_unfreezes_once_at_exit():
+    script = dedent("""
+        import atexit
+        import gc
+
+        from vllm.utils.gc_utils import freeze_gc_heap
+
+        def report(stage):
+            print(f"{stage}: {gc.get_freeze_count() > 0}")
+
+        class Cycle:
+            def __del__(self):
+                print("cycle collected")
+
+        cycle = Cycle()
+        cycle.link = cycle
+        atexit.register(report, "after cleanup")
+        freeze_gc_heap()
+        del cycle
+        atexit.register(report, "before cleanup")
+        freeze_gc_heap()
+        report("during runtime")
+        """)
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-4:] == [
+        "during runtime: True",
+        "before cleanup: True",
+        "after cleanup: False",
+        "cycle collected",
+    ]
+
+
+def test_unfreeze_gc_heap_cancels_exit_hook():
+    script = dedent("""
+        import atexit
+        import gc
+
+        from vllm.utils.gc_utils import freeze_gc_heap, unfreeze_gc_heap
+
+        def report(stage):
+            print(f"{stage}: {gc.get_freeze_count() > 0}")
+
+        atexit.register(report, "at exit")
+        freeze_gc_heap()
+        unfreeze_gc_heap()
+        report("after unfreeze")
+        gc.freeze()
+        report("after refreeze")
+        """)
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-3:] == [
+        "after unfreeze: False",
+        "after refreeze: True",
+        "at exit: True",
+    ]
 
 
 def test_untracked_list_stays_untracked():
