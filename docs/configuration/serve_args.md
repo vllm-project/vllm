@@ -35,7 +35,11 @@ vllm serve --config config.yaml
 and `env.sh`. See the
 [Recipes conversion tool README](https://github.com/vllm-project/vllm/blob/main/tools/recipes/README.md) for usage.
 
-Source the generated environment before starting vLLM:
+For one-step deployment, `tools/recipes/serve_with_recipe.sh` uses the files
+specified by `--config-out` and `--env-out` for startup. Relative paths are
+resolved from the directory where you invoke the script.
+
+For manual deployment, source the generated environment before starting vLLM:
 
 ```bash
 source env.sh
