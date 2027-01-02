@@ -199,12 +199,25 @@ class PytestSelection:
             return False
         if any(self._arg_covers(arg, test_file) for arg in self.ignored_paths):
             return False
-        # `--ignore-glob` is a plain `fnmatch` over the whole path - `*_tp.py`
-        # drops `kernels/nested/test_a_tp.py`, unlike a positional glob arg.
-        return not any(
-            fnmatch.fnmatch(test_file, normalize_test_path(glob))
-            for glob in self.ignored_globs
-        )
+        if not self.ignored_globs:
+            return True
+
+        # Pytest checks each path during descent, but starts collection at
+        # explicit arguments even when an ancestor would have been pruned.
+        path = test_file
+        while path:
+            if any(
+                _glob_match_path(normalize_test_path(arg), path)
+                for arg in self.included_paths
+            ):
+                break
+            if any(
+                fnmatch.fnmatch(path, normalize_test_path(glob))
+                for glob in self.ignored_globs
+            ):
+                return False
+            path = path.rpartition("/")[0]
+        return True
 
     @staticmethod
     def _arg_covers(path_arg: str, test_file: str) -> bool:
