@@ -9,7 +9,7 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::block_pool::{BlockPool, CacheKey};
+use crate::block_pool::{BlockHash, BlockPool, CacheKey};
 use crate::block_table::{BlockHashSource, BlockTable, ReqId, reusable_prefix_length};
 use crate::error::{Result, bail_invalid_config, bail_invariant};
 use crate::managers::{
@@ -24,7 +24,7 @@ pub type PendingCheckpointGroup = (usize, Vec<(String, usize, u32)>);
 enum MambaTip {
     Root,
     Fallback,
-    Previous(Box<[u8]>),
+    Previous(BlockHash),
 }
 
 #[derive(Default)]
@@ -38,8 +38,8 @@ struct MambaReqState {
     decode_resume_block_idx: Option<usize>,
     mid_block_states: FxHashSet<usize>,
     producer_partial_tail: Option<(u32, usize)>,
-    req_hit: Option<Box<[u8]>>,
-    req_tip: Option<(usize, Box<[u8]>)>,
+    req_hit: Option<BlockHash>,
+    req_tip: Option<(usize, BlockHash)>,
 }
 
 fn is_mamba_prefill_checkpoint_valid(
@@ -80,7 +80,7 @@ pub(crate) struct MambaManager {
     shared_prefix_checkpoint: bool,
     max_admission_blocks: usize,
     requests: FxHashMap<ReqId, MambaReqState>,
-    tips: FxHashMap<Box<[u8]>, MambaTip>,
+    tips: FxHashMap<BlockHash, MambaTip>,
     pending_prefill_checkpoints: Vec<(String, usize, u32)>,
 }
 
@@ -184,7 +184,7 @@ impl MambaManager {
         Some(idx)
     }
 
-    fn record_tip(state: &mut MambaReqState, num_tokens: usize, block_hash: Box<[u8]>) {
+    fn record_tip(state: &mut MambaReqState, num_tokens: usize, block_hash: BlockHash) {
         if num_tokens == 0 {
             return;
         }
@@ -231,7 +231,7 @@ impl MambaManager {
             return Ok(());
         }
         let hash_idx = coord.token_hash_index(num_cacheable_tokens);
-        let block_hash = ctx.block_hashes.extract_boxed(hash_idx)?;
+        let block_hash = ctx.block_hashes.extract_hash(hash_idx)?;
         plan.partial = Some((source_bid, num_cacheable_tokens, block_hash));
         Ok(())
     }
@@ -920,7 +920,7 @@ impl MambaManager {
                 && num_hashed_tokens >= (idx + 1) * self.block_size
             {
                 let hash_idx = coord.group_hash_index(self.block_size, idx);
-                let block_hash = bh.extract_boxed(hash_idx)?;
+                let block_hash = bh.extract_hash(hash_idx)?;
                 plan.full.push((idx, block_id, block_hash));
             }
         }
@@ -1024,7 +1024,7 @@ impl MambaManager {
         if ckpt_pos == 0 {
             return Ok(());
         }
-        let hash = block_hashes.extract_boxed(coord.token_hash_index(ckpt_pos))?;
+        let hash = block_hashes.extract_hash(coord.token_hash_index(ckpt_pos))?;
         plan.checkpoint = Some((ckpt_pos - total_computed_tokens, ckpt_pos, hash));
         Ok(())
     }

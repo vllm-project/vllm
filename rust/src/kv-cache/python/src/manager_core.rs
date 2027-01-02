@@ -12,8 +12,9 @@ use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{PyAny, PyBytes, PyList, PyString, PyTuple};
 use vllm_kv_cache::error::{KVCacheError, Result as CoreResult};
 use vllm_kv_cache::{
-    AllocOutcome, AllocRequest, AllocSlots, BlockHashSource, BlockLookup, BlockTable, CacheKey,
-    KVCacheConfig, KVCacheManager, ManagerConfig, PendingCheckpointGroup, RawKVCacheEvent,
+    AllocOutcome, AllocRequest, AllocSlots, BlockHash, BlockHashSource, BlockLookup, BlockTable,
+    CacheKey, KVCacheConfig, KVCacheManager, ManagerConfig, PendingCheckpointGroup,
+    RawKVCacheEvent,
 };
 
 use crate::error::Result;
@@ -73,13 +74,13 @@ impl BlockHashSource for PyBlockHashes<'_> {
         }
     }
 
-    fn extract_boxed(&self, hash_idx: usize) -> CoreResult<Box<[u8]>> {
+    fn extract_hash(&self, hash_idx: usize) -> CoreResult<BlockHash> {
         let item = self.get_item(hash_idx)?;
         if let Ok(py_bytes) = item.cast::<PyBytes>() {
-            Ok(py_bytes.as_bytes().to_vec().into_boxed_slice())
+            Ok(py_bytes.as_bytes().into())
         } else {
             let owned: Vec<u8> = item.extract().map_err(KVCacheError::request_source)?;
-            Ok(owned.into_boxed_slice())
+            Ok(owned.into())
         }
     }
 }

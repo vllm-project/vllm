@@ -13,7 +13,7 @@ mod manager;
 mod managers;
 
 pub use allocation::{AllocOutcome, AllocRequest, AllocSlots};
-pub use block_pool::{CacheKey, RawKVCacheEvent};
+pub use block_pool::{BlockHash, CacheKey, RawKVCacheEvent};
 pub use block_table::{BlockHashSource, BlockLookup, BlockTable};
 pub use manager::{KVCacheConfig, KVCacheManager};
 pub use managers::{ManagerConfig, PendingCheckpointGroup};

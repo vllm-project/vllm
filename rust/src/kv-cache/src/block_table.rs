@@ -6,7 +6,7 @@
 
 use rustc_hash::FxHashMap;
 
-use crate::block_pool::BlockPool;
+use crate::block_pool::{BlockHash, BlockPool};
 use crate::error::{Result, bail_invariant};
 
 /// Compact copyable request identifier interned once at the engine boundary so
@@ -234,7 +234,7 @@ impl BlockTable {
 
 /// Policy-agnostic, object-safe view over a request's block-hash sequence.
 /// Read-only prefix probes borrow hash bytes inside `lookup_groups` without
-/// heap allocation, while cache insertion copies an owned key via `extract_boxed`.
+/// heap allocation, while cache insertion copies an owned key via `extract_hash`.
 // `len` is fallible for Python-backed sources, so a derived `is_empty` would be too.
 #[allow(clippy::len_without_is_empty)]
 pub trait BlockHashSource {
@@ -244,7 +244,7 @@ pub trait BlockHashSource {
     fn lookup(&self, hash_idx: usize, lookup: BlockLookup<'_>) -> Result<bool>;
 
     /// Copy `self[hash_idx]` into an owned key when inserting into the cache.
-    fn extract_boxed(&self, hash_idx: usize) -> Result<Box<[u8]>>;
+    fn extract_hash(&self, hash_idx: usize) -> Result<BlockHash>;
 }
 
 /// Probe all groups with a borrowed hash, without exposing the pool to its source.

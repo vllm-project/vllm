@@ -787,7 +787,7 @@ impl KVCacheCoordinator {
             && let Some(hashes) = block_hashes
         {
             let idx = self.config.token_hash_index(junction);
-            (idx < hash_len).then(|| hashes.extract_boxed(idx)).transpose()?
+            (idx < hash_len).then(|| hashes.extract_hash(idx)).transpose()?
         } else {
             None
         };

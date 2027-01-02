@@ -329,7 +329,7 @@ impl SingleTypeManager for FullAttentionManager {
                 let block_idx = boundary_tokens / self.block_size;
                 if let Some(block_id) = state.table.get(block_idx).filter(|&bid| bid != 0) {
                     let hash_idx = coord.token_hash_index(boundary_tokens);
-                    let block_hash = ctx.block_hashes.extract_boxed(hash_idx)?;
+                    let block_hash = ctx.block_hashes.extract_hash(hash_idx)?;
                     plan.partial = Some((block_id, boundary_tokens, block_hash));
                 }
             }

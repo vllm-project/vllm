@@ -5,6 +5,8 @@
 //! splicing, ref counts, secondary/partial hashes, CoW hash moves, and optional
 //! metrics tracking.
 
+use std::sync::Arc;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
@@ -14,14 +16,17 @@ pub(crate) const METRIC_ALLOCATED: u8 = 0;
 pub(crate) const METRIC_ACCESSED: u8 = 1;
 pub(crate) const METRIC_EVICTED: u8 = 2;
 
+/// Share the digest between the block and its cache index entry.
+pub type BlockHash = Arc<[u8]>;
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct CacheKey {
     pub group_id: usize,
-    pub block_hash: Box<[u8]>,
+    pub block_hash: BlockHash,
 }
 
 impl CacheKey {
-    pub(crate) fn new(group_id: usize, block_hash: Box<[u8]>) -> Self {
+    pub(crate) fn new(group_id: usize, block_hash: BlockHash) -> Self {
         Self {
             group_id,
             block_hash,
@@ -44,7 +49,7 @@ pub enum RawKVCacheEvent {
     },
     Removed {
         group_id: usize,
-        block_hash: Box<[u8]>,
+        block_hash: BlockHash,
     },
     AllCleared,
 }
@@ -72,7 +77,7 @@ pub struct BlockPool {
     free_tail: Option<u32>,
     cached_head: Option<u32>,
     num_free_blocks: usize,
-    cached_blocks: Vec<FxHashMap<Box<[u8]>, CachedBlockIds>>,
+    cached_blocks: Vec<FxHashMap<BlockHash, CachedBlockIds>>,
     secondary_cache_keys: FxHashMap<u32, Vec<CacheKey>>,
     /// Physical blocks whose cached KV/state contents are populated by the
     /// current step (via CoW or forward()) and therefore not yet materialized
@@ -782,6 +787,22 @@ mod tests {
 
     fn pool(num_blocks: usize) -> BlockPool {
         BlockPool::new(num_blocks, 1, true, false, false).unwrap()
+    }
+
+    #[test]
+    fn borrowed_lookup_distinguishes_hash_lengths() {
+        let mut pool = pool(4);
+        let bytes = [42; 32];
+        let lengths = [16, 32, 20];
+        let ids = pool.allocate_n(lengths.len()).unwrap();
+        for (&id, len) in ids.iter().zip(lengths) {
+            pool.cache(id, CacheKey::new(0, bytes[..len].into()), 16, true).unwrap();
+        }
+        for (id, len) in ids.into_iter().zip(lengths) {
+            assert_eq!(pool.find_cached(&bytes[..len], 0), Some(id));
+            assert!(pool.maybe_evict_cached_block(id));
+            assert_eq!(pool.find_cached(&bytes[..len], 0), None);
+        }
     }
 
     #[test]

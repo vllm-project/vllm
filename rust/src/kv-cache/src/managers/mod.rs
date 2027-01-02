@@ -15,7 +15,7 @@ pub(crate) mod sliding_window;
 
 pub use mamba::PendingCheckpointGroup;
 
-use crate::block_pool::{BlockPool, CacheKey};
+use crate::block_pool::{BlockHash, BlockPool, CacheKey};
 use crate::block_table::{BlockHashSource, BlockTable, ReqId};
 use crate::error::{Result, bail_invalid_argument, bail_invariant};
 use crate::managers::chunked_local::ChunkedLocalManager;
@@ -182,7 +182,7 @@ pub(crate) struct FreeContext<'a> {
     pub(crate) hash_len: usize,
     pub(crate) processed_computed_tokens: usize,
     pub(crate) num_prompt_tokens: Option<usize>,
-    pub(crate) junction_hash: Option<Box<[u8]>>,
+    pub(crate) junction_hash: Option<BlockHash>,
     pub(crate) is_finished_normally: bool,
 }
 
@@ -583,9 +583,9 @@ pub(crate) fn allocate_external_blocks_in_table(
 /// Resolve fallible request hashes for all groups before publishing any hits.
 #[derive(Default)]
 pub(crate) struct CachePlan {
-    full: Vec<(usize, u32, Box<[u8]>)>,
-    partial: Option<(u32, usize, Box<[u8]>)>,
-    checkpoint: Option<(usize, usize, Box<[u8]>)>,
+    full: Vec<(usize, u32, BlockHash)>,
+    partial: Option<(u32, usize, BlockHash)>,
+    checkpoint: Option<(usize, usize, BlockHash)>,
 }
 
 impl CachePlan {
@@ -609,7 +609,7 @@ impl CachePlan {
             let block_id = table.get(index).unwrap_or(0);
             if block_id != 0 && should_cache(index) {
                 let hash_idx = coord.group_hash_index(block_size, index);
-                self.full.push((index, block_id, ctx.block_hashes.extract_boxed(hash_idx)?));
+                self.full.push((index, block_id, ctx.block_hashes.extract_hash(hash_idx)?));
             }
         }
         Ok(())
