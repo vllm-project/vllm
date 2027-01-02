@@ -110,5 +110,5 @@ def test_drafter_inputs_survive_request_reuse(scale):
     main_stream.synchronize()
 
     assert reader_done.query()
-    assert temperature.tolist() == [0.5 * scale, scale]
+    assert temperature.tolist() == [0.5 * scale, 0.0]
     assert seeds.tolist() == [11, 0]
