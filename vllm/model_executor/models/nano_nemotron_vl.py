@@ -107,9 +107,7 @@ from vllm.transformers_utils.processors.nano_nemotron_vl import (
     get_video_target_size_and_feature_size,
 )
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
-from vllm.utils.torch_utils import set_default_torch_dtype
-
-from .utils import _merge_multimodal_embeddings
+from vllm.utils.torch_utils import async_tensor_h2d, set_default_torch_dtype
 
 logger = init_logger(__name__)
 
@@ -434,7 +432,7 @@ class NanoNemotronVLMultiModalProcessor(
                 "audio", audio_num_clips
             ),
             feature_attention_mask=MultiModalFieldConfig.flat_from_sizes(
-                "audio", audio_num_clips
+                "audio", audio_num_clips, keep_on_cpu=True
             ),
             audio_num_clips=MultiModalFieldConfig.batched("audio", keep_on_cpu=True),
         )
@@ -1357,11 +1355,15 @@ class NemotronH_Nano_VL_V2(
             )
 
             # apply retention mask
-            single_video_embeddings = single_video_embeddings[retention_mask]
+            num_retained_tokens = compute_retained_tokens_count(
+                rows * cols, num_tubelets, video_pruning_rate
+            )
+            single_video_embeddings = single_video_embeddings[
+                retention_mask.nonzero_static(size=num_retained_tokens).squeeze(1)
+            ]
 
             # calculate the actual number of retained tokens per frame
-            retention_mask_thw = retention_mask.reshape(num_tubelets, rows, cols)
-            num_tokens_per_frame = retention_mask_thw.sum(dim=(1, 2)).long().tolist()
+            num_tokens_per_frame = retention_mask.view(num_tubelets, -1).sum(dim=1)
 
             final_video_embeddings += (
                 self._create_final_video_embeddings(
@@ -1411,8 +1413,10 @@ class NemotronH_Nano_VL_V2(
         input_audio_features = input_audio_features.to(
             dtype=self.llm_dtype, device=target_device
         )
-        feature_attention_mask = feature_attention_mask.to(device=target_device)
-        sound_embeds = self.sound_encoder(input_audio_features, feature_attention_mask)
+        sound_embeds = self.sound_encoder(
+            input_audio_features,
+            async_tensor_h2d(feature_attention_mask, device=target_device),
+        )
 
         valid_input_lens = feature_attention_mask.sum(dim=1)
         valid_output_lens = self.sound_encoder.encoder._get_subsampling_output_length(
@@ -1433,7 +1437,7 @@ class NemotronH_Nano_VL_V2(
     def _create_final_video_embeddings(
         self,
         video_embeddings: torch.Tensor,
-        num_tokens_per_frame: list[int],
+        num_tokens_per_frame: torch.Tensor,
         frames_indices: list[int],
         frame_duration_ms: int,
         video_temporal_patch_size: int = 1,
@@ -1455,8 +1459,9 @@ class NemotronH_Nano_VL_V2(
         # This tokenizes each frame separator independently, then uses pre-tokenized
         # special tokens to ensure consistent tokenization regardless of
         # num_tokens_per_frame values.
+        num_frames = len(num_tokens_per_frame)
         video_repl = NanoNemotronVLProcessor.get_video_repl(
-            tokens_per_frame=num_tokens_per_frame,
+            tokens_per_frame=[1] * num_frames,
             frames_indices=frames_indices,
             frame_duration_ms=frame_duration_ms,
             tokenizer=tokenizer,
@@ -1465,16 +1470,22 @@ class NemotronH_Nano_VL_V2(
             img_context_token_ids=self._img_context_token_ids,
             video_temporal_patch_size=video_temporal_patch_size,
         )
-        device = video_embeddings.device
+        (img_context_token_id,) = self._img_context_token_ids
 
         # video_repl.full is a list of token IDs
-        repl_token_ids = torch.tensor(video_repl.full, device=device)
-
-        # Get embedding token IDs for image context (use pre-tokenized version)
-        embed_token_ids = torch.tensor(self._img_context_token_ids, device=device)
+        repl_token_ids = async_tensor_h2d(
+            video_repl.full, device=video_embeddings.device
+        )
+        repeats = torch.ones_like(repl_token_ids).masked_scatter_(
+            repl_token_ids == img_context_token_id, num_tokens_per_frame
+        )
+        repl_token_ids = repl_token_ids.repeat_interleave(
+            repeats,
+            output_size=len(video_repl.full) - num_frames + len(video_embeddings),
+        )
 
         # Create mask for video embedding positions
-        is_video_embed = torch.isin(repl_token_ids, embed_token_ids)
+        is_video_embed = repl_token_ids == img_context_token_id
 
         # Create final video embeddings, merging text embeddings for indicator
         # tokens with video embeddings
@@ -1492,13 +1503,11 @@ class NemotronH_Nano_VL_V2(
             embed_tokens = embed_tokens.base_layer
         text_embeddings = embed_tokens(repl_token_ids)
 
-        final_video_embeddings = _merge_multimodal_embeddings(
-            inputs_embeds=text_embeddings,
-            multimodal_embeddings=video_embeddings,
-            is_multimodal=is_video_embed,
+        return text_embeddings.index_copy_(
+            0,
+            is_video_embed.nonzero_static(size=len(video_embeddings)).squeeze(1),
+            video_embeddings.to(text_embeddings.dtype),
         )
-
-        return final_video_embeddings
 
     def _parse_and_validate_video_input(
         self, **kwargs: object
