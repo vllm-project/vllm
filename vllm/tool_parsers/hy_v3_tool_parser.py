@@ -424,10 +424,13 @@ class HYV3ToolParser(ToolParser):
 
         # Encountered tool_calls start tag; extract preceding content and buffer
         content_delta: str | None = None
-        if self.tool_calls_start_token in delta_text:
-            text_parts = delta_text.split(self.tool_calls_start_token)
-            self._buffer += text_parts[-1]
-            content_delta = text_parts[0] or None
+        if (
+            self.tool_calls_start_token_id not in previous_token_ids
+            and self.tool_calls_start_token in delta_text
+        ):
+            before, _, rest = delta_text.partition(self.tool_calls_start_token)
+            self._buffer += rest
+            content_delta = before or None
         else:
             self._buffer += delta_text
 

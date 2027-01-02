@@ -187,3 +187,17 @@ def test_whitespace_argument_state_resets_between_calls(suffix, chunking):
         suffix,
         chunking,
     )
+
+
+@pytest.mark.parametrize("chunking", ["whole", "tokens", "characters"])
+@pytest.mark.parametrize("value", ["{marker}", "a{marker}b"])
+def test_tool_calls_marker_inside_string_argument(suffix, chunking, value):
+    # Once the block is open, a quoted `<tool_calls>` is argument text.
+    value = value.format(marker=f"<tool_calls{suffix}>")
+    _assert_streaming_matches(
+        {"text": {"type": "string"}},
+        [[("text", value)]],
+        [{"text": value}],
+        suffix,
+        chunking,
+    )
