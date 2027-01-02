@@ -160,9 +160,9 @@ def reload_weights_from_iterator(
             param = get_parameter_for_reload(model, name)  # TODO: buffers?
             param.copy_(loaded_weight)
             loaded_weights.add(name)
-        # kernel-format weights: hooks rebuild derived state, transform nothing
-        with weights_already_processed():
-            finalize_model_weights(model)
+        # kernel-format weights: rebuild derived state, transform nothing
+        device = _resolve_reload_device(vllm_config, load_config, model)
+        _finish_kernel_format_reload(model, model_config, device)
 
     # logging and validation
     counter_after_reloading = time.perf_counter()
@@ -178,3 +178,65 @@ def reload_weights_from_iterator(
                 "Following weights were not loaded from checkpoint: %s",
                 weights_not_loaded,
             )
+
+
+def _resolve_reload_device(
+    vllm_config: VllmConfig,
+    load_config: LoadConfig,
+    model: nn.Module,
+) -> torch.device:
+    if load_config.device is not None:
+        return torch.device(load_config.device)
+    device_config = getattr(vllm_config, "device_config", None)
+    if device_config is not None and getattr(device_config, "device", None) is not None:
+        return torch.device(device_config.device)
+    first_param = next(model.parameters(), None)
+    return first_param.device if first_param is not None else torch.device("cpu")
+
+
+def _finish_kernel_format_reload(
+    model: nn.Module,
+    model_config: ModelConfig,
+    device: torch.device,
+) -> None:
+    """Rebuild derived state after copying kernel-format weights into `model`.
+
+    Runs `process_weights_after_loading` under `weights_already_processed()`
+    when every quant method supports pre-processed weights; otherwise warns and
+    falls back to `finalize_model_weights`.
+    """
+    from vllm.model_executor.layers.quantization.base_config import (
+        QuantizeMethodBase,
+    )
+    from vllm.model_executor.model_loader.utils import (
+        process_weights_after_loading,
+    )
+    from vllm.model_executor.model_loader.weight_tying import _TIE_CHECKED
+    from vllm.preload.protocol import (
+        UnsupportedQuantForIPCError,
+        check_ipc_quant_support,
+    )
+
+    with weights_already_processed():
+        try:
+            check_ipc_quant_support(model)
+        except UnsupportedQuantForIPCError as e:
+            logger.warning_once(
+                "Kernel-format reload rebuilds only module-owned state, not "
+                "quantization state derived from the transferred weights: %s",
+                e,
+            )
+            finalize_model_weights(model, device)
+            return
+
+        # Reload runs on an already-initialized model: preserve cold-start
+        # embedding tying and clear one-shot quant-method guards so derived
+        # state is rebuilt from the newly copied tensors.
+        setattr(model, _TIE_CHECKED, True)
+        for module in model.modules():
+            if isinstance(getattr(module, "quant_method", None), QuantizeMethodBase):
+                module.__dict__.pop(
+                    "_already_called_process_weights_after_loading", None
+                )
+
+        process_weights_after_loading(model, model_config, device)
