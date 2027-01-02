@@ -2652,7 +2652,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.pp_handler.broadcast_drafts(draft_tokens)
 
         if defer_kv_finalize:
-            self.kv_connector.finalize_step()
+            self.kv_connector.finalize_step(model_runner_output.kv_connector_output)
         model_runner_output.ec_connector_output = ec_connector_output
 
         if defer_kv_finalize and self.kv_connector.requires_step_completion:
