@@ -195,6 +195,7 @@ def _unwrap_wrapper_args(
     args_json: str,
     tools: list[Tool] | None,
     func_name: str | None,
+    partial: bool = False,
 ) -> str:
     if not tools or not func_name:
         return args_json
@@ -216,7 +217,8 @@ def _unwrap_wrapper_args(
             try:
                 inner = json.loads(inner)
             except json.JSONDecodeError:
-                return args_json
+                # An open wrapper may still unwrap: stream nothing until then.
+                return "" if partial else args_json
         if isinstance(inner, dict) and set(inner.keys()).issubset(allowed):
             return json.dumps(inner, ensure_ascii=False)
     return args_json
@@ -354,4 +356,4 @@ class DeepSeekV4Parser(ParserEngine):
         if not self._tools:
             return result
         func_name = next((s.name for s in self._tool_slots if s.args == raw_args), None)
-        return _unwrap_wrapper_args(result, self._tools, func_name)
+        return _unwrap_wrapper_args(result, self._tools, func_name, partial)
