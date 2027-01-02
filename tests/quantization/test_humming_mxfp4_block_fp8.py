@@ -200,11 +200,21 @@ def test_humming_mxfp4_moe_honors_qat_activation_key(
 ):
     """MXFP4 experts trained against MXFP8 activations (e.g. Ergo) run them
     as block FP8 on Hopper; experts without a QAT key keep BF16."""
+    monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
+    layer = _convert_mxfp4_moe(qat_activation_key)
+    for schema in layer.input_schemas.values():
+        if expected_group_size is None:
+            assert schema.a_dtype is None or schema.a_dtype.num_bits == 16
+        else:
+            assert str(schema.a_dtype) == "float8e4m3"
+            assert schema.input_scale_group_size == expected_group_size
+
+
+def _convert_mxfp4_moe(qat_activation_key, *, enable_eplb=False, wide_range=False):
     from tests.kernels.moe.utils import make_dummy_moe_config
     from vllm.model_executor.layers.fused_moe.oracle import mxfp4
     from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 
-    monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
     num_experts, hidden, inter = 4, 512, 256
     moe_config = dataclasses.replace(
         make_dummy_moe_config(
@@ -212,6 +222,7 @@ def test_humming_mxfp4_moe_honors_qat_activation_key(
         ),
         qat_activation_key=qat_activation_key,
     )
+    moe_config.moe_parallel_config.enable_eplb = enable_eplb
     method = Mxfp4MoEMethod(moe_config)
     assert method.mxfp4_backend == mxfp4.Mxfp4MoeBackend.HUMMING
 
@@ -223,6 +234,9 @@ def test_humming_mxfp4_moe_honors_qat_activation_key(
     for name, n, k in (("w13", 2 * inter, hidden), ("w2", hidden, inter)):
         for suffix, shape in (("weight", k // 2), ("weight_scale", k // 32)):
             t = torch.full((num_experts, n, shape), 127, dtype=torch.uint8)
+            if wide_range and suffix == "weight_scale":
+                # One nonzero group exceeds Humming's FP8 exponent span of 11.
+                t[0, 0, 0] -= 12
             weights[f"{name}_{suffix}"] = torch.nn.Parameter(
                 t.cuda(), requires_grad=False
             )
@@ -238,13 +252,89 @@ def test_humming_mxfp4_moe_honors_qat_activation_key(
         weights["w2_weight_scale"],
         activation_quant_key=method.activation_key,
     )
+    return layer
 
-    for schema in layer.input_schemas.values():
-        if expected_group_size is None:
-            assert schema.a_dtype is None or schema.a_dtype.num_bits == 16
-        else:
-            assert str(schema.a_dtype) == "float8e4m3"
-            assert schema.input_scale_group_size == expected_group_size
+
+@pytest.mark.skipif(
+    not has_humming() or not current_platform.is_device_capability_family(90),
+    reason="needs humming on Hopper",
+)
+@pytest.mark.parametrize("enable_eplb", [False, True])
+def test_mxfp4_eplb_scale_layout(monkeypatch, default_vllm_config, enable_eplb):
+    """EPLB must be able to move experts between shards with different ranges."""
+    monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
+    for wide_range in (False, True):
+        layer = _convert_mxfp4_moe(
+            kMxfp8Dynamic, enable_eplb=enable_eplb, wide_range=wide_range
+        )
+        for name, config in layer.humming_configs.items():
+            scale = getattr(layer, f"{name}_weight_scale_2")
+            channel = enable_eplb or wide_range
+            assert config.is_channel_weight_scale_2 == channel
+            assert scale.dtype == (torch.bfloat16 if channel else torch.float32)
+            assert scale.numel() == config.num_experts * (
+                config.shape_n if channel else 1
+            )
+
+
+@pytest.mark.skipif(
+    not has_humming() or not current_platform.is_device_capability_family(90),
+    reason="needs humming on Hopper",
+)
+@pytest.mark.parametrize(
+    "param_dtype,scale_code,has_checkpoint_scale",
+    [
+        (torch.float16, 101, False),
+        (torch.float16, 145, False),
+        (torch.bfloat16, 127, True),
+    ],
+    ids=["fp16-underflow", "fp16-overflow", "checkpoint-scale"],
+)
+def test_mxfp4_eplb_preserves_fp32_scales(
+    default_vllm_config, param_dtype, scale_code, has_checkpoint_scale
+):
+    """FP16 channel scales can underflow or overflow. Keep checkpoint scales intact."""
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.quantization.utils.humming import (
+        convert_to_humming_moe_kernel_format,
+        quant_key_to_input_schema,
+    )
+    from vllm.utils.humming import Mxfp4WeightSchema, WeightScale2Type
+
+    layer = torch.nn.Module()
+    layer.params_dtype = param_dtype
+    layer.moe_config = make_dummy_moe_config(
+        num_experts=2, hidden_dim=256, intermediate_size=256, in_dtype=param_dtype
+    )
+    layer.moe_config.moe_parallel_config.enable_eplb = True
+    layer.w2_weight = torch.nn.Parameter(
+        torch.full((2, 256, 32), 0x22222222, dtype=torch.int32, device="cuda"),
+        requires_grad=False,
+    )
+    layer.w2_weight_scale = torch.nn.Parameter(
+        torch.full((2, 256, 8), scale_code, dtype=torch.uint8, device="cuda").view(
+            torch.float8_e8m0fnu
+        ),
+        requires_grad=False,
+    )
+    schema = Mxfp4WeightSchema().to_humming_schema(param_dtype)
+    scales = torch.ones(2, dtype=torch.float32, device="cuda")
+    if has_checkpoint_scale:
+        schema.weight_scale_2_type = WeightScale2Type.TENSOR
+        scales[1] = 2
+        layer.w2_weight_scale_2 = torch.nn.Parameter(scales, requires_grad=False)
+    # Humming extracts half the E8M0 scale into the secondary scale.
+    expected = scales * (2.0 ** (scale_code - 127 - 1))
+
+    configs = convert_to_humming_moe_kernel_format(
+        layer,
+        sublayer_configs={"w2": {"shape_n": 256, "shape_k": 256}},
+        weight_schema=schema,
+        input_schema=quant_key_to_input_schema(kFp8Dynamic128Sym),
+        allow_input_schema_fallback=False,
+    )
+    assert configs["w2"].use_fused_e8m0_scale
+    torch.testing.assert_close(layer.w2_weight_scale_2, expected, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not has_humming(), reason="humming is not installed")
