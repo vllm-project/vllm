@@ -240,7 +240,15 @@ class TestHYV3ExtractToolCallsStreaming:
         tc = _collect_streaming_tool_calls(results)
         assert len(tc) == 1 and tc[0]["name"] == "get_current_date"
 
-    def test_multiple_streaming(self, hy_v3_tool_parser, mock_request):
+    @pytest.mark.parametrize(
+        "boundary",
+        [
+            ["\n</tool_call>"],
+            ["</tool_call></tool_calls>", "<tool_calls>"],
+            ["</tool_call></tool_calls><tool_calls>"],
+        ],
+    )
+    def test_multiple_streaming(self, hy_v3_tool_parser, mock_request, boundary):
         deltas = [
             "<tool_calls>",
             "\n<tool_call>",
@@ -250,7 +258,7 @@ class TestHYV3ExtractToolCallsStreaming:
             "\n<arg_value>Beijing</arg_value>",
             "\n<arg_key>date</arg_key>",
             "\n<arg_value>2026-03-30</arg_value>",
-            "\n</tool_call>",
+            *boundary,
             "\n<tool_call>",
             "get_weather",
             "<tool_sep>",
@@ -263,7 +271,8 @@ class TestHYV3ExtractToolCallsStreaming:
         ]
         results = _simulate_streaming(hy_v3_tool_parser, deltas, mock_request)
         tc = _collect_streaming_tool_calls(results)
-        assert len(tc) == 2
+        assert _collect_streaming_content(results) == ""
+        assert [call["name"] for call in tc] == ["get_weather", "get_weather"]
         assert json.loads(tc[0]["arguments"])["city"] == "Beijing"
         assert json.loads(tc[1]["arguments"])["city"] == "Hangzhou"
 
