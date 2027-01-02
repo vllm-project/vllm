@@ -10,6 +10,7 @@ from typing import Any
 import torch
 
 from vllm import envs
+from vllm.distributed import get_dp_group, get_ep_group, get_pcp_group, get_tp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv, next_power_of_2, prev_power_of_2
@@ -19,6 +20,21 @@ from vllm.utils.torch_utils import async_tensor_h2d
 logger = init_logger(__name__)
 is_batch_invariant = envs.VLLM_BATCH_INVARIANT
 FIXED_SHRINK_SPLIT_K = 8
+
+
+def combine_moe_lora_shards(intermediate: torch.Tensor, full_rank: int) -> torch.Tensor:
+    """Combine the intermediate over all ranks that shard the experts."""
+    # Without EP, MoE flattens DP and PCP into TP. The EP group spans
+    # those ranks in shard order. Keep the TP fast path for pure TP.
+    if get_dp_group().world_size > 1 or get_pcp_group().world_size > 1:
+        group = get_ep_group()
+    else:
+        group = get_tp_group()
+
+    # W2 shards the input dimension, W13 shards the LoRA rank.
+    if intermediate.shape[-1] == full_rank:
+        return group.all_reduce(intermediate)
+    return group.all_gather(intermediate, dim=-1)
 
 
 def use_lora_kernel_reduction(split_k_reduction: str = "atomic") -> bool:
