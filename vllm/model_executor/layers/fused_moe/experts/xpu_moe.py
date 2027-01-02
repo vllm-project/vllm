@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, cast
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm import envs
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -166,6 +167,13 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         ):
             w1 = w1.view(torch.float4_e2m1fn_x2)
             w2 = w2.view(torch.float4_e2m1fn_x2)
+        extra_kwargs: dict[str, torch.dtype] = {}
+        if (
+            self.quant_config is not None
+            and self.quant_config.weight_quant_dtype == "mxfp4"
+            and self.quant_config.quant_dtype == "mxfp8"
+        ):
+            extra_kwargs["act_dtype"] = torch.float8_e4m3fn
         self.fused_moe_impl = XpuFusedMoe(
             w13=w1,
             w13_scales=self.w1_scale,
@@ -182,6 +190,7 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             ep_size=self.moe_config.ep_size,
             expert_map=expert_map,
             gemm1_clamp_limit=self.gemm1_clamp_limit,
+            **extra_kwargs,
         )
         self._weight_bindings = weight_bindings
 
@@ -457,7 +466,9 @@ class XPUExpertsWNA16(XPUExperts):
 class XPUExpertsMxFp4(XPUExperts):
     @classmethod
     def activation_key(cls) -> QuantKey | None:
-        return None if cls._uses_unquantized_inputs() else kMxfp4Dynamic
+        if cls._uses_unquantized_inputs():
+            return None
+        return kMxfp8Dynamic if envs.VLLM_XPU_MOE_USE_MXFP4_MXFP8 else kMxfp4Dynamic
 
     @staticmethod
     def prepare_mxfp4_weights(
@@ -505,11 +516,14 @@ class XPUExpertsMxFp4(XPUExperts):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         activation: MoEActivation,
     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
-        # K = a1q.size(-1). When activations are pre-quantized packed mxfp4,
-        # K is the packed hidden_size (= logical / 2); the kernel output is at
-        # logical hidden_size (2 * K). When unquantized (bf16), K is already
-        # the logical size.
-        logical_K = K if self.expects_unquantized_inputs else 2 * K
+        # K = a1q.size(-1). Only pre-quantized packed MXFP4 activations halve
+        # the hidden dimension (logical = 2 * K); unquantized (bf16) and
+        # pre-quantized MXFP8 inputs already have K == logical hidden_size.
+        packed_input = (
+            not self.expects_unquantized_inputs
+            and self.quant_config.quant_dtype == "mxfp4"
+        )
+        logical_K = 2 * K if packed_input else K
         return (0,), (0,), (M, logical_K)
 
     @staticmethod

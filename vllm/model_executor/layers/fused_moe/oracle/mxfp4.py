@@ -1943,6 +1943,9 @@ def make_mxfp4_moe_quant_config(
     if mxfp4_backend in (
         Mxfp4MoeBackend.B12X_MXFP4_MXFP8,
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP8,
+    ) or (
+        mxfp4_backend == Mxfp4MoeBackend.XPU
+        and _backend_activation_key(mxfp4_backend) == kMxfp8Dynamic
     ):
         return mxfp4_mxfp8_moe_quant_config(
             w1_bias=w1_bias,

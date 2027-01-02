@@ -364,6 +364,7 @@ if TYPE_CHECKING:
     VLLM_ELASTIC_EP_DRAIN_REQUESTS: bool = False
     VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS: bool = True
     VLLM_XPU_SUPPORT_FP8_QUERY: bool | None = None
+    VLLM_XPU_MOE_USE_MXFP4_MXFP8: bool = False
     VLLM_XPU_USE_SAMPLER_KERNEL: bool = True
     VLLM_XPU_INC_WNA16_BACKEND: Literal["auto", "ark", "w4a16", "w4a8"] = "auto"
     VLLM_GPU_NIC_PCIE_MAPPING: str = ""
@@ -2524,6 +2525,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         bool(int(os.environ["VLLM_XPU_SUPPORT_FP8_QUERY"]))
         if "VLLM_XPU_SUPPORT_FP8_QUERY" in os.environ
         else None
+    ),
+    # Whether to use MXFP8 activations with MXFP4 weights (W4A8) in XPU MoE.
+    "VLLM_XPU_MOE_USE_MXFP4_MXFP8": lambda: (
+        os.getenv("VLLM_XPU_MOE_USE_MXFP4_MXFP8", "0").strip().upper()
+        in ("1", "ON", "TRUE", "YES", "Y")
     ),
     "VLLM_XPU_USE_SAMPLER_KERNEL": lambda: bool(
         int(os.getenv("VLLM_XPU_USE_SAMPLER_KERNEL", "1"))
