@@ -17,6 +17,7 @@ from transformers import (
     Qwen3VLConfig,
 )
 
+from vllm.models.inkling2.amd import is_supported_rocm_arch
 from vllm.multimodal.video import sample_frames_from_video
 from vllm.platforms import current_platform
 from vllm.tokenizers.mistral import MistralTokenizer
@@ -3055,3 +3056,133 @@ def test_kimi_capture_matches_budget(
         0,
     ).values
     assert not EncoderCudaGraphManager._replay_exceeds_capture(captured, replay)
+
+
+_IMAGE_CAPTURE_MODELS = [
+    ("qwen2", "DotsOCRForCausalLM"),
+    ("ernie4_5_vl_moe", "Ernie4_5_VLMoeForConditionalGeneration"),
+]
+if current_platform.is_cuda_alike():
+    _IMAGE_CAPTURE_MODELS += [
+        ("minimax_m3_vl", "MiniMaxM3SparseForConditionalGeneration"),
+        ("deepseek_v41", "DeepseekV41ForCausalLM"),
+    ]
+    if not current_platform.is_rocm() or is_supported_rocm_arch():
+        _IMAGE_CAPTURE_MODELS.append(("inkling2", "Inkling2ForConditionalGeneration"))
+
+
+@pytest.fixture(params=_IMAGE_CAPTURE_MODELS, ids=lambda param: param[1])
+def image_capture_model(request, dist_init):
+    from vllm.model_executor.model_loader.utils import initialize_model
+
+    model_type, architecture = request.param
+    text = dict(hidden_size=64, num_hidden_layers=0)
+    vision = dict(
+        hidden_size=128,
+        num_attention_heads=2,
+        num_hidden_layers=1,
+        intermediate_size=256,
+    )
+    config = dict(
+        model_type=model_type, architectures=[architecture], vision_config=vision
+    )
+    if model_type == "qwen2":
+        # Use DotsOCRConfig's Qwen2 base to load the config offline.
+        config.update(text)
+        vision.update(embed_dim=128)
+    else:
+        config["text_config"] = text
+
+    if model_type == "ernie4_5_vl_moe":
+        config.update(
+            **text,
+            vocab_size=1024,
+            rms_norm_eps=1e-5,
+            im_patch_id=2,
+            pixel_hidden_size=128,
+            spatial_conv_size=2,
+            temporal_conv_size=2,
+            use_temporal_conv=False,
+        )
+        vision.update(embed_dim=128, depth=1, num_heads=2, mlp_ratio=4)
+    elif model_type == "deepseek_v41":
+        text.update(
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            vocab_size=1024,
+            rms_norm_eps=1e-5,
+            hc_mult=4,
+            hc_eps=1e-6,
+            index_topk=8,
+            kv_source_layer_ids=[0],
+            max_position_embeddings=8192,
+        )
+    elif model_type == "inkling2":
+        vision.update(
+            native_patch_size=20,
+            adapter_merge_size=2,
+            posemb_grid_size=16,
+            projection_hidden_dim=128,
+            projector_bias=True,
+            layer_norm_eps=1e-5,
+            mlp_ratio=4,
+        )
+
+    return initialize_model(create_test_vllm_config(config))
+
+
+@pytest.mark.core_model
+@pytest.mark.parametrize(
+    ("budget", "slots", "grid_hw"), [(160, 64, (10, 16)), (5120, 1, (64, 80))]
+)
+def test_image_capture_matches_budget(image_capture_model, budget, slots, grid_hw):
+    """Capture exactly the image budget and fit one full-budget replay."""
+    import torch
+
+    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
+
+    device = torch.device(current_platform.device_type)
+    model = image_capture_model.to(device)
+    captured = model.prepare_encoder_cudagraph_capture_inputs(
+        budget, slots, 0, device, torch.float32
+    ).values
+    assert captured["cu_seqlens"].shape[0] >= slots + 1
+    height, width = grid_hw
+    if "vision_pixels" in captured:
+        assert captured["vision_pixels"].shape[0] == budget
+        assert captured["meta"].shape[0] == budget * 4 + slots  # One CLS per image.
+        inputs = dict(
+            vision_pixels=captured["vision_pixels"],
+            vision_grid_thw=torch.tensor([[1, height, width]]),
+        )
+    elif "patches" in captured:
+        assert captured["patches"].shape[0] == budget * 9
+        assert captured["max_seqlen"] == budget * 9
+        assert captured["merge_idx"].shape[0] == budget
+        # One row plus IMAGE_START, IMAGE_NEW_LINE and IMAGE_END.
+        width = budget - 3
+        inputs = dict(
+            patches=captured["patches"][: width * 9],
+            vit_grid=[[3, width * 3]],
+            llm_grid=[[1, width]],
+        )
+    else:
+        assert captured["pixel_values"].shape[0] == budget * 4
+        assert captured["max_seqlen"] == budget * 4
+        inputs = dict(
+            pixel_values=captured["pixel_values"],
+            image_grid_thw=torch.tensor([[1, height * 2, width * 2]]),
+        )
+
+    assert model.get_encoder_cudagraph_item_specs(inputs)[0].output_tokens == budget
+    replay = model.prepare_encoder_cudagraph_replay_buffers(inputs, slots, 0).values
+    assert not EncoderCudaGraphManager._replay_exceeds_capture(captured, replay)
+    if "rotary_cos" in captured:
+        for key in ("rotary_cos", "rotary_sin"):
+            assert captured[key].shape[1] == replay[key].shape[1] == budget * 4
+    if "vision_pixels" in captured and slots > 1:
+        inputs["vision_grid_thw"] = torch.tensor(
+            [[1, 1, 1]] * (slots - 1) + [[1, 1, budget - slots + 1]]
+        )
+        packed = model.prepare_encoder_cudagraph_replay_buffers(inputs, slots, 0).values
+        assert not EncoderCudaGraphManager._replay_exceeds_capture(captured, packed)

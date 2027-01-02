@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm.model_executor.models.encoder_cudagraph_utils import get_capture_grid_thw
 from vllm.models.deepseek_v4.common.vision import build_packed_merge_metadata
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.encoder_cudagraph_defs import (
@@ -207,13 +208,11 @@ class DeepseekV4VLEncoderCudaGraphMixin:
 
         config = self.config
         r = config.vision_downsample_ratio
-        # Span rows per dummy item (ceiling so the buffers tile the budget).
-        # Each dummy image is a single aligner row of per_item_out blocks:
-        # r x (r * per_item_out) patches. One real image using the whole
-        # budget needs at most r^2 * token_budget patches, which this fits.
-        per_item_out = -(-token_budget // max_batch_size)
-        grids = [[r, r * per_item_out]] * max_batch_size
-        total_patches = r * r * per_item_out * max_batch_size
+        grid_thw = get_capture_grid_thw(
+            token_budget, max_batch_size, r, max_width=token_budget * r
+        )
+        grids = [[h, w] for _, h, w in grid_thw]
+        total_patches = token_budget * r**2
 
         p = config.vision_patch_size
         patch_dtype = self.vision.patch_embed.input_norm.input_dtype or dtype
