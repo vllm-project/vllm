@@ -331,9 +331,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     f"Group {group}: decode needs {len(local)} blocks, "
                     f"prefill sent {len(remote)}"
                 )
-                # DCP shares out a request's blocks from its first, so the
-                # blocks in our prefix cache have to be counted.
-                counts_from_first_token = dcp_active and not replicated
+                # Only DCP-sharded groups interleave blocks from the first
+                # token; unsharded groups (e.g. replicated MLA or head-sharded
+                # GQA sliding-window drafts) pair from the last token.
+                counts_from_first_token = dcp_active and self._group_dcp_sharded[group]
                 local, remote, covered[group] = self._pair_blocks(
                     engine_id,
                     rank,
@@ -517,7 +518,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     notif_id=notif_id,
                 )
                 return True
-            handle = self.nixl_wrapper.make_prepped_xfer(
+            handle = self._make_prepped_xfer(
                 "READ",
                 local_descs.handle,
                 local_block_descs_ids,
@@ -585,7 +586,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             for mask, local_handle in reads:
                 if mask.any():
                     handles.append(
-                        self.nixl_wrapper.make_prepped_xfer(
+                        self._make_prepped_xfer(
                             "READ",
                             local_handle,
                             desc_pos[local_ids[mask]],

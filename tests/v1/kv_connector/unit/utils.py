@@ -29,7 +29,9 @@ from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed import parallel_state
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.utils import (
+    ForwardAnchoredSends,
     contiguous_byte_ranges,
+    get_prefill_backoff,
     pair_shards,
     serialize_layer_meta_tensors,
 )
@@ -52,7 +54,7 @@ from vllm.model_executor.layers.mamba.short_conv import ShortConv
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.hashing import sha256
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -130,30 +132,25 @@ def assert_scheduler_empty(scheduler: Scheduler):
     assert len(scheduler.encoder_cache_manager.freed) == 0
     assert len(scheduler.encoder_cache_manager.cached) == 0
 
-    # KVCache Manager.
-    assert (
-        len(
-            scheduler.kv_cache_manager.coordinator.single_type_managers[0].req_to_blocks
-        )
-        == 0
-    )
-    assert (
-        len(
-            scheduler.kv_cache_manager.coordinator.single_type_managers[
-                0
-            ].num_cached_block
-        )
-        == 0
-    )
-    num_free_blocks = (
-        scheduler.kv_cache_manager.block_pool.free_block_queue.num_free_blocks
-    )
-    assert num_free_blocks == (scheduler.kv_cache_manager.block_pool.num_gpu_blocks - 1)
+    assert_kv_cache_empty(scheduler.kv_cache_manager)
 
-    # NOTE(rob): just the ref count on blocks will be 0. The hash
-    # value, etc will remain since we lazily evict for prefix cache.
-    for block in scheduler.kv_cache_manager.block_pool.blocks:
-        assert block.ref_cnt == 0
+
+def occupy_free_blocks(manager: KVCacheManager, count: int | None = None) -> list[int]:
+    """Simulate memory pressure by pinning free blocks in eviction order."""
+    if count is None:
+        count = manager.get_num_free_blocks()
+    ids = [block.block_id for block in manager.iter_free_block_hashes(count)]
+    assert len(ids) == count
+    manager.touch_block_ids(ids)
+    manager.evict_blocks(set(ids))
+    return ids
+
+
+def assert_kv_cache_empty(manager: KVCacheManager) -> None:
+    """All usable blocks must be free and unpinned after teardown."""
+    assert manager.get_num_free_blocks() == manager.kv_cache_config.num_blocks - 1
+    for bid in range(manager.kv_cache_config.num_blocks):
+        assert manager.get_block_ref_count(bid) == 0
 
 
 def allocate_kv_caches(
@@ -690,7 +687,9 @@ class TestExampleConnector(ExampleConnector):
                     if isinstance(arg, int):
                         to_log.append(str(arg))
                     elif isinstance(arg, KVCacheBlocks):
-                        to_log.append(f"num_blocks={[len(b) for b in arg.blocks]}")
+                        to_log.append(
+                            f"num_blocks={[len(b) for b in arg.get_block_ids()]}"
+                        )
 
                 # Log the event as a line to the file
                 try:
@@ -853,7 +852,7 @@ def make_kv_cache_config(
 def make_nixl_scheduler(
     has_mamba: bool = False,
     is_hma_required: bool = False,
-    bounded_replay: bool = False,
+    has_sliding_window: bool = False,
     heartbeat: bool = False,
     kv_lease_duration: int = 30,
 ):
@@ -869,24 +868,21 @@ def make_nixl_scheduler(
     )
 
     sched = object.__new__(NixlConnectorScheduler)
-    sched._has_mamba = has_mamba
-    sched._bounded_replay = bounded_replay
     sched._mamba_checkpoint_backoff = False
-    sched._kv_cache_manager = SimpleNamespace(
-        get_state_checkpoint_tokens=lambda num_tokens: 0
-    )
     sched._is_hma_required = is_hma_required
     sched.kv_cache_config = make_kv_cache_config(
         block_size=16,
+        swa_enabled=has_sliding_window,
         mamba_enabled=has_mamba,
     )
     sched.kv_cache_config.hash_block_size = 16
+    sched._prefill_backoff = get_prefill_backoff(sched.kv_cache_config, 0)
     sched.vllm_config = SimpleNamespace(
         num_prefill_lookahead_tokens=0,
         num_reprefillable_tokens=0,
         num_hash_lookahead_tokens=0,
         cache_config=CacheConfig(block_size=16),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         kv_transfer_config=None,
     )
 
@@ -927,7 +923,6 @@ def make_nixl_push_scheduler(
     `NixlConnectorScheduler`) and carries push-specific state. Only the
     fields touched by the unit tests are populated.
     """
-    from types import SimpleNamespace
     from unittest.mock import MagicMock
 
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler import (
@@ -950,23 +945,19 @@ def make_nixl_push_scheduler(
     sched.side_channel_host = "127.0.0.1"
     sched.side_channel_port = 5600
     sched.is_bidirectional_kv_xfer_enabled = is_bidirectional_kv_xfer_enabled
-    sched._has_mamba = has_mamba
-    sched._bounded_replay = False
     sched._mamba_checkpoint_backoff = False
-    sched._kv_cache_manager = SimpleNamespace(
-        get_state_checkpoint_tokens=lambda num_tokens: 0
-    )
     sched.kv_cache_config = make_kv_cache_config(
         block_size=16,
         mamba_enabled=has_mamba,
     )
     sched.kv_cache_config.hash_block_size = 16
+    sched.far = ForwardAnchoredSends(sched.kv_cache_config, enabled=False)
+    sched._prefill_backoff = get_prefill_backoff(sched.kv_cache_config, 0)
 
-    # vllm_config is consulted for parallel_config.tensor_parallel_size, and by
-    # `_prefill_backoff` on both the P and D prefill paths.
     vllm_config = MagicMock()
     vllm_config.parallel_config.tensor_parallel_size = 1
     vllm_config.parallel_config.decode_context_parallel_size = 1
+    vllm_config.parallel_config.max_dcp_size = 1
     vllm_config.cache_config = CacheConfig(block_size=16)
     vllm_config.num_prefill_lookahead_tokens = 0
     vllm_config.num_reprefillable_tokens = 0

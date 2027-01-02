@@ -52,12 +52,15 @@ class SnapshotSession:
         assert self._oracle is not None
         return self._oracle
 
-    async def restore(self) -> None:
+    async def restore(self, *, target_gpu_index: int | None = None) -> None:
         if self.state != "prepared":
             raise RuntimeError(f"cannot restore snapshot session in state {self.state}")
         self.state = "restoring"
         try:
-            await asyncio.wait_for(self._restore("recovery"), timeout=self.timeout_s)
+            await asyncio.wait_for(
+                self._restore("recovery", target_gpu_index=target_gpu_index),
+                timeout=self.timeout_s,
+            )
         except BaseException:
             self.state = "failed"
             raise
@@ -93,7 +96,16 @@ class SnapshotSession:
                 )
             await asyncio.sleep(_CHECKPOINT_POLL_INTERVAL_S)
 
-    async def _restore(self, phase: str) -> None:
+    async def _restore(
+        self, phase: str, *, target_gpu_index: int | None = None
+    ) -> None:
+        if target_gpu_index is not None:
+            self.phase = f"{phase}: device map"
+            await self.engine.collective_rpc(
+                "apply_snapshot_device_map",
+                timeout=self.timeout_s,
+                args=(target_gpu_index,),
+            )
         self.phase = f"{phase}: restore checkpoint"
         await self.engine.checkpoint_restore()
         await self._validate(phase)

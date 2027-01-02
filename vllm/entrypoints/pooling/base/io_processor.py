@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import Executor
-from typing import cast
+from threading import Event
+from typing import TypeAlias, cast
 
 from vllm import PoolingParams, PoolingRequestOutput
 from vllm.config import VllmConfig
@@ -44,6 +45,10 @@ from ..types import (
 
 logger = init_logger(__name__)
 
+PreparedRequests: TypeAlias = (
+    Sequence[AnyRenderParam] | Callable[[], Awaitable[Sequence[AnyRenderParam]]]
+)
+
 
 class PoolingIOProcessor:
     """Processor for handling preprocessing & postprocessing ops for pooling requests.
@@ -76,6 +81,10 @@ class PoolingIOProcessor:
 
     def create_pooling_params(self, request):
         return request.to_pooling_params()
+
+    def prepare_requests(self, ctx: PoolingServeContext) -> PreparedRequests:
+        """Return render inputs or defer async media resolution to the event loop."""
+        return self.get_request_factory_online(ctx)
 
     def get_request_factory_online(
         self, ctx: PoolingServeContext
@@ -281,13 +290,24 @@ class PoolingIOProcessor:
         with use_media_request_budgets(budgets):
             return self.render(render_params)
 
+    def render_batch(
+        self,
+        requests: Sequence[AnyRenderParam],
+        budgets: MediaRequestBudgets,
+        cancelled: Event,
+    ) -> list[PoolingEngineInput]:
+        # The whole batch runs in one worker with one request budget.
+        results = []
+        with use_media_request_budgets(budgets):
+            for request in requests:
+                if cancelled.is_set():
+                    break
+                results.append(self.render(request))
+        return results
+
     @property
     def chat_template_config(self) -> ChatTemplateConfig:
-        return (
-            self._chat_template_config_override
-            or self.renderer.chat_template_config
-            or ChatTemplateConfig()
-        )
+        return self._chat_template_config_override or self.renderer.chat_template_config
 
     @property
     def has_chat_template(self) -> bool:

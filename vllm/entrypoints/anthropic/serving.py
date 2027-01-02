@@ -30,6 +30,7 @@ from vllm.entrypoints.anthropic.protocol import (
     AnthropicMessagesRequest,
     AnthropicMessagesResponse,
     AnthropicOutputConfig,
+    AnthropicOutputTokensDetails,
     AnthropicStreamEvent,
     AnthropicThinkingConfig,
     AnthropicTool,
@@ -101,6 +102,8 @@ class _CountTokensChatRequest(ChatCompletionRequest):
 
 def _build_anthropic_usage(
     usage: UsageInfo | None,
+    *,
+    include_output_details: bool = True,
 ) -> AnthropicUsage:
     """Build an AnthropicUsage from UsageInfo.
 
@@ -112,12 +115,13 @@ def _build_anthropic_usage(
     When cache info is absent (e.g. `--enable-prompt-tokens-details`
     off, or a streaming chunk that hasn't carried it yet), cache fields
     are left **unset** so `exclude_unset=True` serialization omits them
-    entirely.
+    entirely. `output_tokens_details.thinking_tokens` is taken from
+    `completion_tokens_details.reasoning_tokens`.
 
     `completion_tokens` follows `UsageInfo` and may be `None` on
     intermediate stream chunks; we coerce to `0` for the wire format.
     """
-    kwargs = {}
+    kwargs: dict[str, Any] = {}
     if usage is None:
         kwargs["input_tokens"] = 0
         kwargs["output_tokens"] = 0
@@ -135,6 +139,15 @@ def _build_anthropic_usage(
                 kwargs["cache_creation_input_tokens"] = cache_creation
 
         kwargs["input_tokens"] = max(0, input_tokens)
+
+        if (
+            include_output_details
+            and (output_details := usage.completion_tokens_details) is not None
+        ):
+            kwargs["output_tokens_details"] = AnthropicOutputTokensDetails(
+                thinking_tokens=output_details.reasoning_tokens
+            )
+
     return AnthropicUsage(**kwargs)
 
 
@@ -1138,7 +1151,9 @@ class AnthropicServingMessages(OpenAIServingChat):
                             model=origin_chunk.model,
                             stop_reason=None,
                             stop_sequence=None,
-                            usage=_build_anthropic_usage(origin_chunk.usage),
+                            usage=_build_anthropic_usage(
+                                origin_chunk.usage, include_output_details=False
+                            ),
                         ),
                     )
                     first_item = False

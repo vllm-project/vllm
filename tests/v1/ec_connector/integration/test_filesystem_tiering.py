@@ -8,7 +8,7 @@ tier. The second server starts with an empty CPU tier, recovers the filesystem
 index, and must promote the same encoding through the existing CPU-to-GPU load
 path, including concurrent requests for the same image.
 
-Run on one CUDA or XPU GPU with::
+Run on one CUDA, ROCm or XPU GPU with::
 
     .venv/bin/python -m pytest -q -s \
       tests/v1/ec_connector/integration/test_filesystem_tiering.py
@@ -208,8 +208,8 @@ def _stop(process: multiprocessing.process.BaseProcess) -> None:
 def test_keep_pause_completes_while_an_image_request_waits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    if not current_platform.is_cuda() or current_platform.device_count() < 1:
-        pytest.skip("Requires one CUDA GPU")
+    if not current_platform.is_cuda_alike() or current_platform.device_count() < 1:
+        pytest.skip("Requires one CUDA or ROCm GPU")
 
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
@@ -232,10 +232,10 @@ def test_filesystem_entry_survives_restart_and_is_promoted(
     request_count: int,
 ) -> None:
     if (
-        not (current_platform.is_cuda() or current_platform.is_xpu())
+        not (current_platform.is_cuda_alike() or current_platform.is_xpu())
         or current_platform.device_count() < 1
     ):
-        pytest.skip("Requires one CUDA or XPU GPU")
+        pytest.skip("Requires one CUDA, ROCm or XPU GPU")
 
     cache_root = tmp_path / "encoder-cache"
     common = _server_args(cache_root)
@@ -290,8 +290,8 @@ def test_filesystem_entry_survives_restart_and_is_promoted(
 
 @pytest.fixture
 def reset_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    if not current_platform.is_cuda() or current_platform.device_count() < 1:
-        pytest.skip("Requires one CUDA GPU")
+    if not current_platform.is_cuda_alike() or current_platform.device_count() < 1:
+        pytest.skip("Requires one CUDA or ROCm GPU")
 
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     cache_root = tmp_path / "encoder-cache"

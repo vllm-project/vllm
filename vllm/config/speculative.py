@@ -12,7 +12,12 @@ from pydantic import Field, SkipValidation, field_validator, model_validator
 
 from vllm.config import LoadConfig
 from vllm.config.cache import CacheDType
-from vllm.config.kernel import MoEBackend, validate_moe_backend
+from vllm.config.kernel import (
+    FLASHINFER_MOE_EP_BACKENDS,
+    PASSTHROUGH_ALL2ALL_BACKEND,
+    MoEBackend,
+    validate_moe_backend,
+)
 from vllm.config.model import HfOverrides, ModelConfig
 from vllm.config.parallel import ParallelConfig
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
@@ -108,6 +113,7 @@ MTPModelTypes = Literal[
     "inkling_mtp",
     "glm5_next_mtp",
     "mistral5_mtp",
+    "glm_loop_mtp",
 ]
 NgramGPUTypes = Literal["ngram_gpu"]
 DFlashModelTypes = Literal["dflash"]
@@ -545,7 +551,8 @@ class SpeculativeConfig:
     (EAGLE, MTP and DeepSeek-V4/V4.1 DSpark), or, as "fp8" only, of the Muse
     Spark DSpark drafter's own heads on ROCm and the single_forward and
     double_forward draft heads. Takes an lm_head spec, or "fp8" for
-    `fp8_per_channel` and "nvfp4" for `nvfp4_weight_only`;
+    `fp8_per_channel`, "nvfp4" for `nvfp4_weight_only`, or "int8" for
+    `int8_per_channel_static`;
     `quantization_config.draft_lm_head` sets it. The target verifies with its
     own head, so only the acceptance length can change."""
     target_lm_head_quantization: Literal["fp8"] | None = None
@@ -860,6 +867,9 @@ class SpeculativeConfig:
             # Ripple's DFlash2 drafter is the one with NoPE layers.
             hf_config.update({"architectures": ["DFlash2RicursiveDraftModel"]})
             return hf_config
+        if initial_architecture == "LingV3ForCausalLMDSparkMLA":
+            # A standalone Ling draft can share its model_type with an MTP target.
+            return hf_config
         if initial_architecture == "Gemma4DSparkModel":
             # Normalize the Gemma4 DSpark draft's config keys to DSpark's.
             if (
@@ -868,6 +878,24 @@ class SpeculativeConfig:
             ):
                 hf_config.dspark_target_layer_ids = hf_config.target_layer_ids
             return hf_config
+        if hf_config.model_type in ("glm_loop", "glm_loop_text"):
+            text_config = copy.deepcopy(hf_config.get_text_config())
+            n_predict = text_config.num_nextn_predict_layers
+            if n_predict < 1:
+                raise ValueError("GLM Loop MTP requires num_nextn_predict_layers > 0")
+            text_config.num_hidden_layers = (
+                text_config.loop_prelude_layers
+                + text_config.loop_layers
+                + text_config.loop_coda_layers
+            )
+            quantization_config = getattr(hf_config, "quantization_config", None)
+            if quantization_config is not None:
+                text_config.quantization_config = copy.deepcopy(quantization_config)
+            text_config.model_type = "glm_loop_mtp"
+            text_config.update(
+                {"n_predict": n_predict, "architectures": ["GlmLoopMTPModel"]}
+            )
+            return text_config
         if initial_architecture == "RadioMBartPrefixForCausalLM" and getattr(
             getattr(hf_config, "decoder", None), "causal_vision_prefix", False
         ):
@@ -1848,6 +1876,9 @@ class SpeculativeConfig:
         """
         enable_ep = target_parallel_config.enable_expert_parallel
         if draft_model_config is not None:
+            # TODO: Support scaling the target and MoE draft together with Elastic EP.
+            if draft_model_config.is_moe and target_parallel_config.enable_elastic_ep:
+                raise ValueError("Elastic EP does not support MoE draft models.")
             enable_ep = enable_ep and draft_model_config.is_moe
 
         draft_parallel_config = ParallelConfig(
@@ -2024,14 +2055,36 @@ class SpeculativeConfig:
     def apply_draft_overrides(self, vllm_config: VllmConfig) -> VllmConfig:
         """Overlay this config's draft overrides onto a target VllmConfig.
 
-        Only non-None model overrides are applied. Draft EPLB settings are
-        applied separately, including the draft-specific redundant-expert count
-        from eplb_config.
+        Only non-None model overrides are applied. A draft that leaves the
+        target's self-dispatching MoE backend gets the all-gather/reduce-scatter
+        all2all instead of `passthrough`. Draft EPLB settings are applied
+        separately, including the draft-specific redundant-expert count from
+        eplb_config.
         """
+        overrides: dict[str, Any] = {}
         for src, config_name, dst in _DRAFT_VLLM_CONFIG_OVERRIDES:
             if (value := getattr(self, src)) is not None:
-                sub_config = replace(getattr(vllm_config, config_name), **{dst: value})
-                vllm_config = replace(vllm_config, **{config_name: sub_config})
+                overrides[config_name] = replace(
+                    getattr(vllm_config, config_name), **{dst: value}
+                )
+        # Per-layer KV cache dtypes index target layers, not draft layers.
+        if vllm_config.cache_config.kv_cache_dtype_per_layer:
+            overrides["cache_config"] = replace(
+                overrides.get("cache_config", vllm_config.cache_config),
+                kv_cache_dtype_per_layer={},
+            )
+        if (
+            self.moe_backend is not None
+            and self.moe_backend not in FLASHINFER_MOE_EP_BACKENDS
+            and vllm_config.parallel_config.all2all_backend
+            == PASSTHROUGH_ALL2ALL_BACKEND
+        ):
+            # A copy, as replace() would rerun DP port selection.
+            parallel_config = copy.copy(vllm_config.parallel_config)
+            parallel_config.all2all_backend = "allgather_reducescatter"
+            overrides["parallel_config"] = parallel_config
+        if overrides:
+            vllm_config = replace(vllm_config, **overrides)
         return self.apply_draft_eplb_overrides(vllm_config)
 
     @field_validator("moe_backend")
@@ -2060,7 +2113,9 @@ class SpeculativeConfig:
         if not isinstance(value, str):
             return value
         aliases = {"fp8": "fp8_per_channel", "nvfp4": "nvfp4_weight_only"}
-        return QuantizationConfigArgs(lm_head=aliases.get(value, value)).lm_head
+        return QuantizationConfigArgs(
+            draft_lm_head=aliases.get(value, value)
+        ).draft_lm_head
 
     @field_validator("attention_backend", mode="before")
     @classmethod

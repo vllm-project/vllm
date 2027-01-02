@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 
@@ -705,7 +706,7 @@ def test_hybrid_write_posts_both_regions_before_layer_completion():
 
     task.event.synchronize.assert_called_once()
     worker._compute_mamba_transfer_offsets.assert_called_once_with(
-        "kda", [3], [9], remote_tp_size=2
+        "kda", [3], [9], remote_tp_size=2, remote_moriio_meta=None
     )
     assert wrapper.write_remote_data.call_args_list[0].args == (
         [2, 4, 8],
@@ -1343,3 +1344,72 @@ def test_remote_mamba_slots_must_be_non_negative():
 
     with pytest.raises(ValueError, match="must be non-negative"):
         moriio_layout.apply_mamba_offset_template(template, [1], [-1])
+
+
+@pytest.mark.parametrize("dcp_runs", [False, True])
+def test_block_outer_stage_writes_into_a_longer_peer_block_row(dcp_runs):
+    """A pipeline stage under a block-outer layout packs only its own layers
+    into a block row, so the decode's row is longer; each block must land at
+    the peer's stride."""
+    spec = _mla_spec()
+    page = spec.page_size_bytes
+    num_blocks = 3
+    stage_raw = torch.arange(num_blocks * page, dtype=torch.int32).remainder(251)
+    stage_raw = stage_raw.to(torch.uint8)
+    decode_raw = torch.full((num_blocks * 2 * page,), 255, dtype=torch.uint8)
+    # The stage holds layer "b" only; the decode holds "a" and "b".
+    [stage] = create_kv_cache_views(
+        stage_raw,
+        spec,
+        num_blocks,
+        KVCacheLayout.BLHNC,
+        KVCacheTensor(
+            size=num_blocks * page, layers=["b"], layer_stride=page, block_stride=page
+        ),
+    )
+    _, decode = create_kv_cache_views(
+        decode_raw,
+        spec,
+        num_blocks,
+        KVCacheLayout.BLHNC,
+        KVCacheTensor(
+            size=num_blocks * 2 * page,
+            layers=["a", "b"],
+            layer_stride=page,
+            block_stride=2 * page,
+        ),
+    )
+    specs = {"b": spec}
+    remote_stride = 2 * page
+    if dcp_runs:
+        runs = (np.array([1]), np.array([0]), np.array([2]), np.array([0]))
+        local, remote, sizes = moriio_layout.compute_token_run_offsets(
+            "b",
+            stage,
+            specs,
+            runs,
+            spec.block_size,
+            num_blocks,
+            spec.head_size,
+            remote_block_stride_bytes=remote_stride,
+        )
+    else:
+        local, remote, sizes = moriio_layout.compute_block_transfer_offsets(
+            "b",
+            stage,
+            specs,
+            [1],
+            [2],
+            remote_num_blocks=num_blocks,
+            remote_block_stride_bytes=remote_stride,
+        )
+    # Offsets are relative to each side's layer "b" base address.
+    decode_base = decode.data_ptr() - decode_raw.data_ptr()
+    for start, end, length in zip(local, remote, sizes):
+        decode_raw[decode_base + end : decode_base + end + length].copy_(
+            stage_raw[start : start + length]
+        )
+    assert torch.equal(decode[2].view(torch.uint8), stage[1].view(torch.uint8))
+    # Layer "a" and the other blocks of "b" stay untouched.
+    assert torch.all(decode_raw[: 2 * page * 2 + decode_base] == 255)
+    assert torch.all(decode_raw[decode_base + 2 * 2 * page + page :] == 255)

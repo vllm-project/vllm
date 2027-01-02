@@ -164,6 +164,23 @@ def _tool_schema(tool: dict[str, Any]) -> dict[str, Any]:
     return {"type": "function", "function": function}
 
 
+_TOOL_TURN_ROLES = ("user", "tool")
+
+
+def ends_with_updated_tool_schemas(messages: list[ChatCompletionMessageParam]) -> bool:
+    """With tools enabled, references append a system message after their turn."""
+    for message in reversed(messages):
+        content = message.get("content")
+        if isinstance(content, list) and any(
+            isinstance(part, dict) and part.get("type") == "tool_reference"
+            for part in content
+        ):
+            return True
+        if message["role"] not in _TOOL_TURN_ROLES:
+            break
+    return False
+
+
 def _add_updated_tool_schemas(
     conversation: list[dict[str, Any]], tools: list[dict[str, Any]] | None
 ) -> list[dict[str, Any]]:
@@ -180,7 +197,7 @@ def _add_updated_tool_schemas(
             if name not in tools_by_name:
                 raise ValueError(f"tool_reference {name!r} not found in tools")
             referenced.append(_tool_schema(tools_by_name[name]))
-        if referenced and next_message.get("role") not in ("user", "tool"):
+        if referenced and next_message.get("role") not in _TOOL_TURN_ROLES:
             result.append(
                 {"role": "system", "content": "", "updated_tools": referenced}
             )
@@ -318,7 +335,14 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
             if nonce not in prompt:
                 if not kwargs.get("tokenize", True):
                     return prompt
-                return self.encode(prompt, add_special_tokens=False, **tokenizer_kwargs)
+                # The renderer's prefix token cache (DeepseekV41Renderer) gives
+                # the same ids, reusing a previous turn's for the shared prefix.
+                cache = kwargs.get("prefix_token_cache")
+                if cache is None or not cache.applies(prompt):
+                    return self.encode(
+                        prompt, add_special_tokens=False, **tokenizer_kwargs
+                    )
+                return self._truncate(cache.encode(prompt), tokenizer_kwargs)
 
             sentinel_re = re.compile(
                 f"{_ESCAPE_OPEN}{nonce}:(.*?){_ESCAPE_CLOSE}", re.DOTALL
@@ -354,6 +378,12 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
                 ids.extend(encoding.ids)
                 ids.append(special_id)
             ids.extend(encodings[-1].ids)
+            return self._truncate(ids, tokenizer_kwargs)
+
+        def _truncate(
+            self, ids: list[int], tokenizer_kwargs: dict[str, Any]
+        ) -> list[int]:
+            """`ids` truncated as `encode` would with these kwargs."""
             max_length = tokenizer_kwargs.get("max_length")
             if tokenizer_kwargs.get("truncation") and max_length is not None:
                 if getattr(self, "truncation_side", "right") == "left":

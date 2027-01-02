@@ -9,8 +9,9 @@ from typing import Literal
 from packaging.version import parse
 from pydantic import Field, field_validator, model_validator
 
+import vllm.envs as envs
 from vllm import version
-from vllm.config.utils import CompileFactors, config
+from vllm.config.utils import CompileFactors, config, get_from_deprecated_env_if_set
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -86,7 +87,7 @@ class ObservabilityConfig:
     graph mode and batch kind, token counts and padding, and how many eager steps
     were too large for any graph. The same data is exported as Prometheus metrics
     whenever stats logging is enabled. See
-    https://docs.vllm.ai/en/latest/design/cuda_graphs/#checking-cuda-graph-coverage."""
+    https://docs.vllm.ai/en/latest/design/cuda_graphs/#checking-cuda-graph-coverage"""
 
     enable_layerwise_nvtx_tracing: bool = False
     """Deprecated: per-layer tracing was only implemented by the removed Model Runner
@@ -128,6 +129,10 @@ class ObservabilityConfig:
     jit_monitor_verbose: bool = False
     """Log every monitored JIT compile with runtime details. This can emit many
     logs and add overhead, so it is intended for debugging."""
+
+    log_model_inspection: bool = False
+    """Log a transformers-style hierarchical view of the model structure (with
+    quantization methods and attention backends) after model creation."""
 
     @cached_property
     def collect_model_forward_time(self) -> bool:
@@ -237,4 +242,14 @@ class ObservabilityConfig:
                 "each layer; it only marks calls to the compiled model. It will be "
                 "removed in a future release."
             )
+        if (
+            not self.log_model_inspection
+            and get_from_deprecated_env_if_set(
+                "VLLM_LOG_MODEL_INSPECTION",
+                removal_version="v0.38.0",
+                field_name="--log-model-inspection",
+            )
+            is not None
+        ):
+            self.log_model_inspection = envs.VLLM_LOG_MODEL_INSPECTION
         return self

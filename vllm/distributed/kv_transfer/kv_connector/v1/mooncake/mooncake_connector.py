@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import contextlib
-import itertools
 import os
 import queue
 import resource
@@ -10,11 +9,11 @@ import secrets
 import threading
 import time
 from collections import OrderedDict, defaultdict
-from collections.abc import Callable, Collection, Iterator, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from queue import Empty, SimpleQueue
-from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, NamedTuple, cast
 
 import msgspec
 import numpy as np
@@ -29,9 +28,17 @@ from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     EngineId,
+    ForwardAnchoredSends,
     TransferTopology,
+    byte_view,
+    clip_ssm_state_blocks,
     get_current_attn_backends,
+    get_prefill_backoff,
+    get_prefill_stop,
+    reject_mixed_dcp_sizes,
+    serialize_layer_meta_tensors,
     sliding_window_transfer_blocks,
+    truncate_prompt_for_prefill,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -54,6 +61,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
     resolve_worker_config,
     supports_sleep_mode,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config_report import (
+    startup_report,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.metadata import (
     LeaseHeartbeat,
     MooncakeConnectorMetadata,
@@ -73,6 +83,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.protocol import (
     MooncakeXferMetadata,
     MooncakeXferResponse,
     MooncakeXferResponseStatus,
+    TransferRegion,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.stats import (
     MooncakeKVConnectorStats,
@@ -98,6 +109,17 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_engine_regis
     clear_shared_transfer_engine,
     register_shared_transfer_engine,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_plan import (
+    BlockCopy,
+    TransferLayout,
+    TransferPlan,
+    TransferRequest,
+    pair_transfer_layers,
+    plan_block_descriptors,
+    plan_layer_copies,
+    plan_transfer_descriptors,
+    slice_layer_copies,
+)
 from vllm.distributed.parallel_state import (
     get_pcp_group,
     get_pp_group,
@@ -122,11 +144,9 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.hisparse.runtime import get_hisparse_host_leader_rank
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    KVCacheBlockSpan,
     KVCacheSpec,
     KVCacheViews,
     MambaSpec,
-    MLAAttentionSpec,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
@@ -173,851 +193,8 @@ def _load_transfer_engine() -> type | None:
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
+    from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
-
-BlockRuns = dict[tuple[int, tuple[int, ...]], tuple[np.ndarray, ...]]
-
-
-def _concat_transfer_arrays(chunks: list[NDArray[np.uint64]]) -> NDArray[np.uint64]:
-    if not chunks:
-        return np.empty(0, dtype=np.uint64)
-    if len(chunks) == 1:
-        return chunks[0]
-    return np.concatenate(chunks)
-
-
-# Follow NIXL (`nixl/base_worker.py`): HMA packed pages can put more than one
-# KV group on a single allocation. group_index=-1 flattens every group's block
-# ids onto that region. Hybrid KV manager assigns distinct ids per group, so
-# flatten does not copy the same block twice.
-_SHARED_REGION_GROUP_ID = -1
-
-
-@dataclass(frozen=True, slots=True)
-class TransferRegion:
-    layer_name: str
-    layer_index: int
-    base_addr: int
-    block_len: int
-    kv_block_len: int
-    group_index: int = 0
-    # Groups that share this allocation. Empty unless group_index is -1.
-    shared_group_ids: tuple[int, ...] = ()
-    # Byte offset of this view from the start of its block row.
-    row_offset: int = 0
-
-
-def _block_ids_for_region(
-    block_ids_by_group: list[list[int]],
-    group_index: int,
-    shared_group_ids: tuple[int, ...] = (),
-) -> list[int]:
-    """Follow NIXL `_block_ids_by_region`.
-
-    -1 flattens only the groups that share this allocation. NIXL can flatten
-    every group because its packed flag means they all share one storage;
-    Mooncake can still have a separate Mamba group in the same request.
-    """
-    if group_index == _SHARED_REGION_GROUP_ID:
-        assert shared_group_ids, "Shared packed region is missing its group ids."
-        return list(
-            itertools.chain.from_iterable(
-                block_ids_by_group[group] for group in shared_group_ids
-            )
-        )
-    assert 0 <= group_index < len(block_ids_by_group), (
-        "Transfer region references a missing KV group."
-    )
-    return list(block_ids_by_group[group_index])
-
-
-def _contiguous_runs(
-    src_ids: np.ndarray, dst_ids: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """Start index and length of each run that steps by +1 on both sides."""
-    assert len(src_ids) == len(dst_ids), "Source and destination ids must pair up."
-    if len(src_ids) == 0:
-        empty = np.empty(0, dtype=np.int64)
-        return empty, empty
-    breaks = np.flatnonzero((np.diff(src_ids) != 1) | (np.diff(dst_ids) != 1)) + 1
-    starts = np.concatenate(([0], breaks))
-    return starts, np.diff(np.append(starts, len(src_ids)))
-
-
-def _get_tp_ratio(local_tp_size: int, remote_tp_size: int) -> int:
-    """Return the TP ratio used by heterogeneous TP transfer planning.
-
-    Positive values mean one local rank maps into a larger remote KV region.
-    Negative values mean one local rank must gather from multiple remote KV
-    regions.
-    """
-    if local_tp_size >= remote_tp_size:
-        assert local_tp_size % remote_tp_size == 0, (
-            f"Local tensor parallel size {local_tp_size} is not divisible "
-            f"by remote tensor parallel size {remote_tp_size}."
-        )
-        return local_tp_size // remote_tp_size
-
-    assert remote_tp_size % local_tp_size == 0, (
-        f"Remote tensor parallel size {remote_tp_size} is not divisible "
-        f"by local tensor parallel size {local_tp_size}."
-    )
-    return -(remote_tp_size // local_tp_size)
-
-
-def _expand_transfer_regions(
-    base_addrs: list[int],
-    block_lens: list[int],
-    kv_block_lens: list[int],
-    layer_names: list[str],
-    layer_indices: list[int],
-    group_indices: list[int] | None = None,
-    shared_group_ids: list[tuple[int, ...]] | None = None,
-    row_offsets: list[int] | None = None,
-) -> list[TransferRegion]:
-    """Expand registered KV tensors into the regions transferred by Mooncake."""
-    assert (
-        len(base_addrs)
-        == len(block_lens)
-        == len(kv_block_lens)
-        == len(layer_names)
-        == len(layer_indices)
-    ), (
-        "Mooncake transfer regions require matching metadata lengths, got "
-        f"base_addrs={len(base_addrs)}, block_lens={len(block_lens)}, "
-        f"kv_block_lens={len(kv_block_lens)}, "
-        f"layer_names={len(layer_names)}, "
-        f"layer_indices={len(layer_indices)}."
-    )
-    if group_indices is None:
-        group_indices = [0] * len(layer_names)
-    assert len(group_indices) == len(layer_names), (
-        "Mooncake transfer regions require matching group metadata lengths, "
-        f"got group_indices={len(group_indices)}, layer_names={len(layer_names)}."
-    )
-    if shared_group_ids is None:
-        shared_group_ids = [() for _ in layer_names]
-    assert len(shared_group_ids) == len(layer_names)
-    # Missing offsets must not look like row starts, or every run would be
-    # promoted to the full row.
-    if row_offsets is None:
-        row_offsets = [-1] * len(layer_names)
-    assert len(row_offsets) == len(layer_names)
-    regions: list[TransferRegion] = []
-    for (
-        base_addr,
-        block_len,
-        kv_block_len,
-        layer_name,
-        layer_index,
-        group_index,
-        region_groups,
-        row_offset,
-    ) in zip(
-        base_addrs,
-        block_lens,
-        kv_block_lens,
-        layer_names,
-        layer_indices,
-        group_indices,
-        shared_group_ids,
-        row_offsets,
-    ):
-        regions.append(
-            TransferRegion(
-                layer_name=layer_name,
-                layer_index=layer_index,
-                base_addr=base_addr,
-                block_len=block_len,
-                kv_block_len=kv_block_len,
-                group_index=group_index,
-                shared_group_ids=region_groups,
-                row_offset=row_offset,
-            )
-        )
-    return regions
-
-
-def _compute_sender_transfer_plan(
-    local_tp_rank: int,
-    local_tp_size: int,
-    remote_tp_rank: int,
-    remote_tp_size: int,
-    local_kv_block_len: int,
-    remote_kv_block_len: int,
-    producer_cache_replicated: bool,
-    total_num_kv_heads: int | None = None,
-) -> tuple[bool, int, int, int]:
-    """Plan one producer-rank to one consumer-rank copy for heterogeneous TP."""
-    tp_ratio = _get_tp_ratio(local_tp_size, remote_tp_size)
-
-    if tp_ratio == 1:
-        return True, 0, 0, local_kv_block_len
-
-    if total_num_kv_heads is not None:
-        consumer_cache_replicated = remote_tp_size > total_num_kv_heads
-        if producer_cache_replicated != consumer_cache_replicated:
-            local_head_count = max(total_num_kv_heads // local_tp_size, 1)
-            local_replica_count = max(local_tp_size // total_num_kv_heads, 1)
-
-            local_head = local_tp_rank * total_num_kv_heads // local_tp_size
-            remote_head = remote_tp_rank * total_num_kv_heads // remote_tp_size
-            bytes_per_head = local_kv_block_len // local_head_count
-
-            return (
-                local_tp_rank % local_replica_count == 0,
-                max(remote_head - local_head, 0) * bytes_per_head,
-                max(local_head - remote_head, 0) * bytes_per_head,
-                bytes_per_head,
-            )
-
-    if tp_ratio > 0:
-        if producer_cache_replicated:
-            return local_tp_rank % tp_ratio == 0, 0, 0, local_kv_block_len
-        return (
-            True,
-            0,
-            (local_tp_rank % tp_ratio) * local_kv_block_len,
-            local_kv_block_len,
-        )
-
-    if producer_cache_replicated:
-        return True, 0, 0, local_kv_block_len
-
-    ratio_abs = -tp_ratio
-    return (
-        True,
-        (remote_tp_rank % ratio_abs) * remote_kv_block_len,
-        0,
-        remote_kv_block_len,
-    )
-
-
-def _can_coalesce_block_transfers(
-    local_region_block_len: int,
-    remote_region_block_len: int,
-    src_region_offset: int,
-    dst_region_offset: int,
-    transfer_len: int,
-) -> bool:
-    """Whether a contiguous block group can be emitted as one larger copy."""
-    return (
-        src_region_offset == 0
-        and dst_region_offset == 0
-        and transfer_len == local_region_block_len
-        and transfer_len == remote_region_block_len
-    )
-
-
-def _validate_asymmetric_region_lengths(
-    local_regions: list[TransferRegion],
-    remote_regions: list[TransferRegion],
-    local_tp_size: int,
-    remote_tp_size: int,
-    producer_cache_replicated: bool,
-    total_num_kv_heads: int | None = None,
-) -> str | None:
-    """Validate transfer-region metadata for a fixed producer/consumer pair.
-
-    This checks registered KV regions, not per-request block counts. A region
-    corresponds to one registered KV tensor, or one K/V half after expansion
-    for layouts that store K and V together.
-    """
-    if len(local_regions) != len(remote_regions):
-        return (
-            "Mooncake asymmetric TP requires matching KV region counts between "
-            "producer and consumer."
-        )
-
-    if total_num_kv_heads is not None:
-        # TP ranks beyond the KV-head count replicate existing shards.
-        local_tp_size = min(local_tp_size, total_num_kv_heads)
-        remote_tp_size = min(remote_tp_size, total_num_kv_heads)
-    elif producer_cache_replicated:
-        return None
-
-    tp_ratio = _get_tp_ratio(local_tp_size, remote_tp_size)
-    for idx, (local_region, remote_region) in enumerate(
-        zip(local_regions, remote_regions)
-    ):
-        if tp_ratio == 1:
-            if local_region.kv_block_len != remote_region.kv_block_len:
-                return (
-                    "Mooncake KV region length mismatch for homogeneous TP at "
-                    f"region {idx}: local={local_region.kv_block_len}, "
-                    f"remote={remote_region.kv_block_len}."
-                )
-        elif tp_ratio > 0:
-            if remote_region.kv_block_len != local_region.kv_block_len * tp_ratio:
-                return (
-                    "Mooncake destination KV region length does not match the "
-                    "producer TP ratio at region "
-                    f"{idx}: local={local_region.kv_block_len}, "
-                    f"remote={remote_region.kv_block_len}, tp_ratio={tp_ratio}."
-                )
-        else:
-            ratio_abs = -tp_ratio
-            if local_region.kv_block_len != remote_region.kv_block_len * ratio_abs:
-                return (
-                    "Mooncake source KV region length does not match the "
-                    "consumer TP ratio at region "
-                    f"{idx}: local={local_region.kv_block_len}, "
-                    f"remote={remote_region.kv_block_len}, tp_ratio={tp_ratio}."
-                )
-
-    return None
-
-
-def _align_transfer_regions(
-    local_regions: list[TransferRegion],
-    remote_regions: list[TransferRegion],
-    *,
-    allow_partial_layers: bool = False,
-) -> tuple[list[TransferRegion], list[TransferRegion], str | None]:
-    """Align KV transfer regions by registered layer-name occurrence.
-
-    PP shards own different layer subsets. Positional matching is therefore
-    wrong once producer and consumer have different PP layouts. Multiple
-    registered transfer buffers for the same layer are represented by repeated
-    layer names and matched by occurrence order.
-    """
-
-    def keyed_regions(
-        regions: list[TransferRegion],
-    ) -> list[tuple[tuple[str, int], TransferRegion]]:
-        counts: dict[str, int] = defaultdict(int)
-        keyed: list[tuple[tuple[str, int], TransferRegion]] = []
-        for region in regions:
-            occurrence = counts[region.layer_name]
-            counts[region.layer_name] += 1
-            keyed.append(((region.layer_name, occurrence), region))
-        return keyed
-
-    local_keyed = keyed_regions(local_regions)
-    remote_keyed = keyed_regions(remote_regions)
-    remote_by_key = dict(remote_keyed)
-    aligned_local: list[TransferRegion] = []
-    aligned_remote: list[TransferRegion] = []
-    for key, local_region in local_keyed:
-        remote_region = remote_by_key.get(key)
-        if remote_region is None:
-            if (
-                allow_partial_layers
-                and (local_region.layer_name, 0) not in remote_by_key
-            ):
-                continue
-            return (
-                [],
-                [],
-                (
-                    "Mooncake producer registered layer has no matching "
-                    f"consumer occurrence: {key[0]} occurrence {key[1]}."
-                ),
-            )
-        if local_region.layer_index != remote_region.layer_index:
-            return (
-                [],
-                [],
-                (
-                    "Mooncake registered layer index mismatch for "
-                    f"{local_region.layer_name}: producer="
-                    f"{local_region.layer_index}, consumer="
-                    f"{remote_region.layer_index}."
-                ),
-            )
-        aligned_local.append(local_region)
-        aligned_remote.append(remote_region)
-
-    return aligned_local, aligned_remote, None
-
-
-def _groups_match(
-    local_regions: Sequence[TransferRegion],
-    remote_regions: Sequence[TransferRegion],
-) -> bool:
-    """Whether paired regions can use the ordinary group-indexed planner."""
-    return all(
-        local.group_index == remote.group_index
-        and (
-            not local.shared_group_ids
-            or not remote.shared_group_ids
-            or local.shared_group_ids == remote.shared_group_ids
-        )
-        for local, remote in zip(local_regions, remote_regions)
-    )
-
-
-def _coalesce_contiguous_transfer_regions(
-    local_regions: list[TransferRegion],
-    remote_regions: list[TransferRegion],
-    *,
-    promote_full_row: bool = False,
-) -> tuple[list[TransferRegion], list[TransferRegion]]:
-    """Merge aligned packed slices that are adjacent on both sides.
-
-    Page-contiguous views stay addressable by layer name for hetero PP
-    (#56033). KV groups overlay one row and must stay separate: each group
-    owns a different block-id space. A run that starts at row offset 0 is
-    lifted to the full row so consecutive blocks can coalesce.
-    """
-    if len(local_regions) != len(remote_regions):
-        return local_regions, remote_regions
-
-    def adjacent(
-        run_start: TransferRegion, prev: TransferRegion, nxt: TransferRegion
-    ) -> bool:
-        # Page padding sits between unpadded payloads. Allow that gap, but
-        # keep the whole run inside the row that `run_start` began. Anchoring
-        # on `prev` would slide the bound forward as the run grows.
-        return (
-            prev.group_index == nxt.group_index
-            and prev.shared_group_ids == nxt.shared_group_ids
-            and prev.block_len == nxt.block_len
-            and prev.base_addr + prev.kv_block_len <= nxt.base_addr
-            and nxt.base_addr + nxt.kv_block_len
-            <= run_start.base_addr + run_start.block_len
-        )
-
-    def span(region: TransferRegion, kv_block_len: int) -> TransferRegion:
-        return TransferRegion(
-            layer_name=region.layer_name,
-            layer_index=region.layer_index,
-            base_addr=region.base_addr,
-            block_len=region.block_len,
-            kv_block_len=kv_block_len,
-            group_index=region.group_index,
-            shared_group_ids=region.shared_group_ids,
-            row_offset=region.row_offset,
-        )
-
-    def promote(
-        merged_local: list[TransferRegion], merged_remote: list[TransferRegion]
-    ) -> tuple[list[TransferRegion], list[TransferRegion]]:
-        if not promote_full_row:
-            return merged_local, merged_remote
-        # Each KV group overlays the row from offset 0. Promoting that run to
-        # the full row copies bytes the group's block ids exclusively own.
-        # Equal block_len is the row-structure check: both peers packed the
-        # same stride, so row_offset does not need a second compare in align.
-        promoted_local: list[TransferRegion] = []
-        promoted_remote: list[TransferRegion] = []
-        for local_region, remote_region in zip(merged_local, merged_remote):
-            if (
-                local_region.row_offset == 0
-                and remote_region.row_offset == 0
-                and local_region.block_len == remote_region.block_len
-                and local_region.kv_block_len <= local_region.block_len
-                and remote_region.kv_block_len <= remote_region.block_len
-            ):
-                promoted_local.append(span(local_region, local_region.block_len))
-                promoted_remote.append(span(remote_region, remote_region.block_len))
-            else:
-                promoted_local.append(local_region)
-                promoted_remote.append(remote_region)
-        return promoted_local, promoted_remote
-
-    if len(local_regions) <= 1:
-        return promote(list(local_regions), list(remote_regions))
-
-    merged_local: list[TransferRegion] = []
-    merged_remote: list[TransferRegion] = []
-    run_local = [local_regions[0]]
-    run_remote = [remote_regions[0]]
-
-    def flush() -> None:
-        if len(run_local) == 1:
-            merged_local.append(run_local[0])
-            merged_remote.append(run_remote[0])
-            return
-        for merged, run in ((merged_local, run_local), (merged_remote, run_remote)):
-            span_len = run[-1].base_addr + run[-1].kv_block_len - run[0].base_addr
-            merged.append(span(run[0], span_len))
-
-    for local_region, remote_region in zip(local_regions[1:], remote_regions[1:]):
-        if adjacent(run_local[0], run_local[-1], local_region) and adjacent(
-            run_remote[0], run_remote[-1], remote_region
-        ):
-            run_local.append(local_region)
-            run_remote.append(remote_region)
-            continue
-        flush()
-        run_local = [local_region]
-        run_remote = [remote_region]
-    flush()
-    return promote(merged_local, merged_remote)
-
-
-def _has_opaque_packed_row(
-    row_offsets: list[int], kv_block_lens: list[int], block_lens: list[int]
-) -> bool:
-    """Branch B is one row-sized region at offset 0, so later layer names are gone.
-
-    Page-contiguous views keep kv_block_len below the stride until promotion,
-    and promotion happens after this handshake check.
-    """
-    if (
-        not row_offsets
-        or len(row_offsets) != len(kv_block_lens)
-        or len(row_offsets) != len(block_lens)
-    ):
-        return False
-    return any(
-        offset == 0 and length == stride
-        for offset, length, stride in zip(row_offsets, kv_block_lens, block_lens)
-    )
-
-
-def _pp_mismatch_hides_packed_layers(
-    local_pp_size: int,
-    remote_pp_size: int,
-    *,
-    local_has_opaque_row: bool,
-    remote_row_offsets: list[int],
-    remote_kv_block_lens: list[int],
-    remote_block_lens: list[int],
-) -> bool:
-    """A row that dropped per-layer names cannot be aligned across PP sizes.
-
-    Either side may be the one that collapsed the row. Matching PP still
-    lines up, because both stages keep the same first layer name.
-    """
-    if local_pp_size == remote_pp_size:
-        return False
-    return local_has_opaque_row or _has_opaque_packed_row(
-        remote_row_offsets, remote_kv_block_lens, remote_block_lens
-    )
-
-
-@dataclass(frozen=True)
-class TransferRequest:
-    """One request's blocks on the two sides of a transfer.
-
-    Attributes:
-        key: Request id that a failed transfer is reported with.
-        src_block_ids: Per KV group, the blocks that hold the bytes.
-        dst_block_ids: Per KV group, the blocks that receive them.
-
-    """
-
-    key: ReqId
-    src_block_ids: list[list[int]]
-    dst_block_ids: list[list[int]]
-
-
-def _region_group_ids(region: TransferRegion) -> tuple[int, ...]:
-    if region.group_index == _SHARED_REGION_GROUP_ID:
-        return region.shared_group_ids
-    return (region.group_index,)
-
-
-def _kernel_split_error(
-    local_regions: Sequence[TransferRegion],
-    remote_regions: Sequence[TransferRegion],
-    local_splits: Sequence[int],
-    remote_splits: Sequence[int],
-) -> str | None:
-    """Verify every aligned region pair uses the same kernel block split."""
-    for local_region, remote_region in zip(local_regions, remote_regions, strict=True):
-        local_gids = _region_group_ids(local_region)
-        remote_gids = _region_group_ids(remote_region)
-        if not local_gids or len(local_gids) != len(remote_gids):
-            return (
-                f"Mooncake transfer group mismatch for {local_region.layer_name}: "
-                f"local={local_gids}, remote={remote_gids}."
-            )
-        for local_gid, remote_gid in zip(local_gids, remote_gids, strict=True):
-            if not (0 <= local_gid < len(local_splits)) or not (
-                0 <= remote_gid < len(remote_splits)
-            ):
-                return (
-                    f"Mooncake missing kernel block split for "
-                    f"{local_region.layer_name}: local={list(local_splits)}, "
-                    f"remote={list(remote_splits)}."
-                )
-            local_split = local_splits[local_gid]
-            remote_split = remote_splits[remote_gid]
-            if local_split <= 0 or remote_split <= 0 or local_split != remote_split:
-                return (
-                    f"Mooncake requires matching kernel block splits for "
-                    f"{local_region.layer_name}: local={local_split}, "
-                    f"remote={remote_split}."
-                )
-    return None
-
-
-def _kernel_block_ids(
-    block_ids: list[list[int]],
-    blocks_per_logical: Sequence[int],
-) -> list[list[int]]:
-    """Expand logical block ids to the kernel blocks that serve them."""
-    return [
-        group
-        if blocks == 1 or not group
-        else (np.array(group)[:, None] * blocks + np.arange(blocks).reshape(1, -1))
-        .reshape(-1)
-        .tolist()
-        for blocks, group in zip(blocks_per_logical, block_ids, strict=True)
-    ]
-
-
-def _drop_mamba_placeholders(
-    block_ids: list[list[int]], group_specs: Sequence["KVCacheGroup"]
-) -> list[list[int]]:
-    """Drop null blocks, which are prefix-cache placeholders without state."""
-    return [
-        (
-            [block_id for block_id in group if block_id != NULL_BLOCK_ID]
-            if issubclass(group_specs[index].manager_cls, MambaManager)
-            else group
-        )
-        for index, group in enumerate(block_ids)
-    ]
-
-
-def _grouped_block_pairs(
-    src_block_ids: list[list[int]],
-    dst_block_ids: list[list[int]],
-    group_specs: Sequence["KVCacheGroup"],
-    blocks_per_logical: Sequence[int],
-) -> tuple[list[list[int]], list[list[int]], str | None]:
-    """Trim both sides to the blocks this transfer covers, then expand them."""
-    src_groups = _drop_mamba_placeholders(src_block_ids, group_specs)
-    dst_groups = _drop_mamba_placeholders(dst_block_ids, group_specs)
-    trimmed_src: list[list[int]] = []
-    trimmed_dst: list[list[int]] = []
-    for src_group, dst_group in zip(src_groups, dst_groups):
-        if len(src_group) < len(dst_group):
-            return [], [], "P num blocks less than D"
-        if len(src_group) > len(dst_group):
-            # The destination already holds a prefix of the request, so the
-            # transfer covers the source's last blocks.
-            src_group = src_group[-len(dst_group) :] if dst_group else []
-        trimmed_src.append(src_group)
-        trimmed_dst.append(dst_group)
-    # Normalize before kernel expansion so _contiguous_runs can coalesce the
-    # resulting ascending kernel runs.
-    for index, (src_group, dst_group) in enumerate(zip(trimmed_src, trimmed_dst)):
-        if src_group:
-            trimmed_src[index], trimmed_dst[index] = _normalize_paired_block_order(
-                src_group, dst_group
-            )
-    return (
-        _kernel_block_ids(trimmed_src, blocks_per_logical),
-        _kernel_block_ids(trimmed_dst, blocks_per_logical),
-        None,
-    )
-
-
-def _region_mapped_pair(
-    src_block_ids: list[list[int]],
-    dst_block_ids: list[list[int]],
-    src_region: TransferRegion,
-    dst_region: TransferRegion,
-) -> tuple[list[int], list[int], str | None]:
-    """Pick the blocks one source and destination region pair maps to."""
-    source_group = src_region.group_index
-    destination_group = dst_region.group_index
-    if source_group < 0 or destination_group < 0:
-        return [], [], "Opaque groups cannot use region-mapped planning"
-    if not (
-        0 <= source_group < len(src_block_ids)
-        and 0 <= destination_group < len(dst_block_ids)
-    ):
-        return [], [], "Region-mapped imports reference a missing KV group"
-    src_ids = src_block_ids[source_group]
-    dst_ids = dst_block_ids[destination_group]
-    if len(src_ids) < len(dst_ids):
-        return [], [], "Producer has fewer pages than the destination"
-    if any(block <= 0 for block in src_ids + dst_ids):
-        return [], [], "Region-mapped imports cannot transfer null pages"
-    src_ids = src_ids[-len(dst_ids) :] if dst_ids else []
-    src_ids, dst_ids = _normalize_paired_block_order(src_ids, dst_ids)
-    return src_ids, dst_ids, None
-
-
-def plan_transfer_descriptors(
-    requests: Sequence[TransferRequest],
-    *,
-    src_regions: Sequence[TransferRegion],
-    dst_regions: Sequence[TransferRegion],
-    group_specs: Sequence["KVCacheGroup"],
-    blocks_per_logical: Sequence[int],
-    plan: Callable[[TransferRegion, TransferRegion], tuple[bool, int, int, int]],
-) -> tuple[
-    NDArray[np.uint64],
-    NDArray[np.uint64],
-    NDArray[np.uint64],
-    list[ReqId],
-    str | None,
-]:
-    """Plan one transfer per request into source and destination descriptors.
-
-    The source side holds the bytes: the prefiller in both connector modes, so
-    a push plans from its local regions and a pull from the peer's. Pairing
-    covers both handshakes: group-indexed regions, and the region-mapped
-    regions of a HiSparse producer.
-
-    Args:
-        requests: Requests to transfer, each carrying both sides' block ids.
-        src_regions: Aligned regions of the side that holds the bytes.
-        dst_regions: Aligned regions of the side that receives them.
-        group_specs: KV cache groups of the local worker.
-        blocks_per_logical: Kernel blocks that serve one logical block, per
-            KV cache group.
-        plan: Callback returning whether to transfer at all, the source byte
-            offset, the destination byte offset and the copy length.
-
-    Returns:
-        Source pointers, destination pointers, copy lengths, the request ids
-        that cannot be transferred, and the reason for those failures.
-
-    """
-    src_chunks: list[NDArray[np.uint64]] = []
-    dst_chunks: list[NDArray[np.uint64]] = []
-    length_chunks: list[NDArray[np.uint64]] = []
-    err_reqs: list[ReqId] = []
-    err_msg: str | None = None
-    groups_match = _groups_match(src_regions, dst_regions)
-
-    for request in requests:
-        if not any(request.dst_block_ids):
-            # No blocks to copy: the transfer only releases the source's blocks.
-            continue
-
-        if groups_match:
-            if len(request.src_block_ids) != len(request.dst_block_ids):
-                logger.error(
-                    "req %s: KV group count mismatch: src=%d, dst=%d",
-                    request.key,
-                    len(request.src_block_ids),
-                    len(request.dst_block_ids),
-                )
-                err_reqs.append(request.key)
-                err_msg = err_msg or "KV group count mismatch"
-                continue
-            if len(request.dst_block_ids) != len(group_specs):
-                logger.error(
-                    "req %s: KV group count mismatch: request=%d, local=%d",
-                    request.key,
-                    len(request.dst_block_ids),
-                    len(group_specs),
-                )
-                err_reqs.append(request.key)
-                err_msg = err_msg or "KV group count mismatch"
-                continue
-            src_groups, dst_groups, error = _grouped_block_pairs(
-                request.src_block_ids,
-                request.dst_block_ids,
-                group_specs,
-                blocks_per_logical,
-            )
-        else:
-            # Region-mapped peers can hold a different number of groups; the
-            # region group indices say which pair feeds which.
-            src_groups = request.src_block_ids
-            dst_groups = request.dst_block_ids
-            error = None
-        if error is not None:
-            logger.error("req %s: %s", request.key, error)
-            err_reqs.append(request.key)
-            err_msg = err_msg or error
-            continue
-
-        # Regions of one group pair share block ids; pair them once.
-        runs: dict[tuple, tuple[np.ndarray, ...]] = {}
-        request_src: list[NDArray[np.uint64]] = []
-        request_dst: list[NDArray[np.uint64]] = []
-        request_len: list[NDArray[np.uint64]] = []
-        for src_region, dst_region in zip(src_regions, dst_regions):
-            group_key = (
-                src_region.group_index,
-                src_region.shared_group_ids,
-                dst_region.group_index,
-                dst_region.shared_group_ids,
-            )
-            pair = runs.get(group_key)
-            if pair is None:
-                if groups_match:
-                    src_ids = _block_ids_for_region(
-                        src_groups,
-                        src_region.group_index,
-                        src_region.shared_group_ids,
-                    )
-                    dst_ids = _block_ids_for_region(
-                        dst_groups,
-                        dst_region.group_index,
-                        src_region.shared_group_ids,
-                    )
-                else:
-                    src_ids, dst_ids, error = _region_mapped_pair(
-                        src_groups, dst_groups, src_region, dst_region
-                    )
-                    if error is not None:
-                        break
-                src_array = np.asarray(src_ids, dtype=np.int64)
-                dst_array = np.asarray(dst_ids, dtype=np.int64)
-                pair = (src_array, dst_array, *_contiguous_runs(src_array, dst_array))
-                runs[group_key] = pair
-            src_ids, dst_ids, run_starts, run_lens = pair
-            if len(dst_ids) == 0:
-                continue
-
-            should_transfer, src_offset, dst_offset, transfer_len = plan(
-                src_region, dst_region
-            )
-            if not should_transfer:
-                # A replicated source cache: another rank holds these bytes.
-                continue
-
-            assert src_offset + transfer_len <= src_region.kv_block_len, (
-                "Computed transfer offset exceeds the source KV block size."
-            )
-            assert dst_offset + transfer_len <= dst_region.kv_block_len, (
-                "Computed transfer offset exceeds the destination KV block size."
-            )
-            # Collapse a contiguous block run into one larger descriptor when
-            # every block in it copies the same byte range.
-            if _can_coalesce_block_transfers(
-                local_region_block_len=src_region.block_len,
-                remote_region_block_len=dst_region.block_len,
-                src_region_offset=src_offset,
-                dst_region_offset=dst_offset,
-                transfer_len=transfer_len,
-            ):
-                src_ids = src_ids[run_starts]
-                dst_ids = dst_ids[run_starts]
-                request_len.append(run_lens.astype(np.uint64) * np.uint64(transfer_len))
-            else:
-                request_len.append(np.full(len(src_ids), transfer_len, dtype=np.uint64))
-            request_src.append(
-                src_ids.astype(np.uint64) * np.uint64(src_region.block_len)
-                + np.uint64(src_region.base_addr + src_offset)
-            )
-            request_dst.append(
-                dst_ids.astype(np.uint64) * np.uint64(dst_region.block_len)
-                + np.uint64(dst_region.base_addr + dst_offset)
-            )
-
-        if error is not None:
-            logger.error("req %s: %s", request.key, error)
-            err_reqs.append(request.key)
-            err_msg = err_msg or error
-            continue
-        src_chunks.extend(request_src)
-        dst_chunks.extend(request_dst)
-        length_chunks.extend(request_len)
-
-    if not src_chunks:
-        empty = np.empty(0, dtype=np.uint64)
-        return empty, empty.copy(), empty.copy(), err_reqs, err_msg
-    return (
-        np.concatenate(src_chunks),
-        np.concatenate(dst_chunks),
-        np.concatenate(length_chunks),
-        err_reqs,
-        err_msg,
-    )
 
 
 def _drain(items: set[ReqId]) -> set[ReqId]:
@@ -1130,12 +307,9 @@ def _build_state_block_slice(
     null_block: int,
     num_speculative_blocks: int = 0,
 ) -> _BlockSlice:
-    """Pair resident states, excluding speculative scratch and placeholders."""
+    """D already excluded its scratch slots. Drop P's before compacting nulls."""
     if num_speculative_blocks:
-        if min(len(source), len(destination)) <= num_speculative_blocks:
-            raise ValueError("Producer/consumer is missing a recurrent state slot")
         source = source[:-num_speculative_blocks]
-        destination = destination[:-num_speculative_blocks]
     src = tuple(block for block in source if block != null_block)
     dst = tuple(block for block in destination if block != null_block)
     if len(src) < len(dst):
@@ -1201,9 +375,7 @@ class SendTask:
     transfer_id: str
     destination: Destination
     kv_cache_name: str
-    block_ids: tuple[tuple[int, ...], ...]
-    remote_block_ids: tuple[tuple[int, ...], ...]
-    end_tokens: int
+    blocks: _BlockSlice
 
 
 @dataclass
@@ -1211,10 +383,15 @@ class SendResult:
     progress: list[tuple[str, WorkerKey, str, int]] = field(default_factory=list)
 
 
+class LayerTransfer(NamedTuple):
+    remote_group: int
+    split: int
+    copies: list[BlockCopy]
+
+
 @dataclass(frozen=True)
 class PeerLayout:
-    regions_by_layer: dict[str, tuple[list[TransferRegion], list[TransferRegion]]]
-    remote_group_by_layer: dict[str, int]
+    layers: dict[str, LayerTransfer]
     remote_kv_cache_names: dict[int, list[str]]
     covered_layers: list[str]
     expected_workers: frozenset[WorkerKey]
@@ -1317,7 +494,7 @@ class MooncakeLayerwiseRequestHandler:
         key = (meta.worker_key, worker._peer_layout_key(meta), meta.remote_pcp_size)
         layout = self._layouts.get(key) if meta.layout_id else None
         if layout is None:
-            if not meta.kv_caches_base_addr:
+            if not meta.regions:
                 response = MooncakeXferResponse(
                     status=MooncakeXferResponseStatus.LAYOUT_MISS
                 )
@@ -1325,30 +502,16 @@ class MooncakeLayerwiseRequestHandler:
                     (identity, self._worker._encoder.encode(response))
                 )
                 return
-            local, remote = worker._prepare_layerwise_regions(meta)
-            regions_by_layer: dict[
-                str, tuple[list[TransferRegion], list[TransferRegion]]
-            ] = {}
-            for p, d in zip(local, remote):
-                pair = regions_by_layer.setdefault(p.layer_name, ([], []))
-                pair[0].append(p)
-                pair[1].append(d)
-            remote_groups: dict[str, int] = {}
-            for name, group in zip(
-                meta.registered_layer_names, meta.registered_group_indices
-            ):
-                if remote_groups.setdefault(name, group) != group:
-                    raise ValueError(f"Ambiguous remote group for {name}")
+            layers = worker._prepare_layerwise_regions(meta)
             remote_kv_cache_names: dict[int, list[str]] = {}
-            for name in regions_by_layer:
+            for name in layers:
                 remote_kv_cache_names.setdefault(
                     worker._layer_index_by_name[name], []
                 ).append(name)
             layout = PeerLayout(
-                regions_by_layer,
-                remote_groups,
+                layers,
                 remote_kv_cache_names,
-                sorted(regions_by_layer),
+                sorted(layers),
                 frozenset(
                     (meta.remote_engine_id, tp, pp, pcp)
                     for tp in worker.transfer_topo.handshake_target_ranks(
@@ -1380,8 +543,8 @@ class MooncakeLayerwiseRequestHandler:
             blocks = meta.req_blocks[req_id][1]
             required_layers = tuple(
                 name
-                for name in layout.regions_by_layer
-                if blocks and blocks[layout.remote_group_by_layer[name]]
+                for name, layer in layout.layers.items()
+                if blocks and blocks[layer.remote_group]
             )
             self._ack_contexts[transfer_id, meta.worker_key] = batch
             if self._retired.get(transfer_id, 0) > time.monotonic():
@@ -1460,6 +623,7 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         kv_cache_config: "KVCacheConfig",
     ):
         assert vllm_config.kv_transfer_config is not None
+        reject_mixed_dcp_sizes(vllm_config)
         self.connector_config = resolve_connector_config(vllm_config.kv_transfer_config)
         if self.connector_config.layerwise:
             _validate_layerwise_config(vllm_config, role, kv_cache_config)
@@ -1633,9 +797,17 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         self.connector_worker.save_kv_layer(layer_name)
 
+    def can_preempt(self, request_id: str) -> bool:
+        return (
+            self.connector_scheduler is None
+            or self.connector_scheduler.far.can_preempt(request_id)
+        )
+
     def wait_for_save(self) -> None:
         assert self.connector_worker is not None
-        self.connector_worker.wait_for_save()
+        metadata = self._connector_metadata
+        assert metadata is None or isinstance(metadata, MooncakeConnectorMetadata)
+        self.connector_worker.wait_for_save(metadata)
 
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
         """Return worker-local transfer stats since the last call.
@@ -1733,13 +905,12 @@ class MooncakeConnectorScheduler:
                 for g in kv_cache_config.transfer_groups
             )
         )
-        # Set by `bind_kv_cache_manager`, see `_num_prefill_backoff_tokens`.
         self._kv_cache_manager: KVCacheManager | None = None
         # GDN is represented as a MambaSpec in vLLM. This Mooncake MambaSpec
         # path is currently tested with GDN; Mamba2 is not validated yet.
         self._has_mamba = kv_cache_config.has_mamba_layers
-        self._bounded_replay = any(
-            g.prefix_replay_tokens > 0 for g in kv_cache_config.kv_cache_groups
+        self._prefill_backoff = get_prefill_backoff(
+            kv_cache_config, vllm_config.num_reprefillable_tokens
         )
 
         # Requests that need to start recv/send.
@@ -1750,6 +921,14 @@ class MooncakeConnectorScheduler:
         # Reqs to remove from processed set because they're not to send after
         # remote prefill or aborted.
         self._reqs_not_processed: set[TransferId] = set()
+        self._reqs_to_commit: set[TransferId] = set()
+        self.far = ForwardAnchoredSends(
+            kv_cache_config,
+            enabled=self.is_kv_producer
+            and not self._layerwise
+            and not vllm_config.kv_transfer_config.enable_kv_checksum
+            and current_platform.is_cuda_alike(),
+        )
 
         # D side: requests whose KV P still holds under a lease, from arrival
         # until the pull settles. A request can wait in the queue for longer
@@ -1766,142 +945,52 @@ class MooncakeConnectorScheduler:
             self._aborted_layerwise_reqs: dict[ReqId, TransferId] = {}
             self._completed_layerwise_sends: set[str] = set()
 
-    def get_sw_clipped_blocks(
+    def get_exchange_clipped_blocks(
         self,
         block_ids: tuple[list[int], ...] | list[list[int]],
     ) -> list[list[int]]:
-        """Clip per-group block IDs to sliding window size."""
+        """Clip sliding windows and keep only the running state on layerwise D."""
         if len(block_ids) == 0:
             return []
         if len(block_ids) == len(self.kv_cache_config.transfer_group_ids):
             selected = list(block_ids)
         else:
             selected = list(self.kv_cache_config.select_transfer_block_ids(block_ids))
-        if len(selected) == 0 or not self._is_hma_required:
+        clip_ssm = self._layerwise and self._has_mamba
+        if not self._is_hma_required and not clip_ssm:
             return selected
-        return [
-            blocks[-self.blocks_per_sw[i] :] if self.blocks_per_sw[i] > 0 else blocks
-            for i, blocks in enumerate(selected)
-        ]
+        for i, blocks in enumerate(selected):
+            if self._is_hma_required and (n_sw := self.blocks_per_sw[i]):
+                selected[i] = blocks[-n_sw:]
+            elif clip_ssm:
+                params = self.kv_cache_config.transfer_groups[i].manager_config.params
+                if isinstance(params, MambaManager.Params):
+                    selected[i] = clip_ssm_state_blocks(
+                        blocks, params.num_speculative_blocks
+                    )
+        return selected
 
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
         self._kv_cache_manager = kv_cache_manager
 
-    def _prefill_backoff(self) -> int:
-        """Trailing prompt tokens the prefiller must not compute; the decoder
-        recomputes them locally."""
-        return max(
-            1 if self._has_mamba or self._bounded_replay else 0,
-            self.vllm_config.num_reprefillable_tokens,
+    def _prefill_stop(self, request: "Request") -> int:
+        get_checkpoint = (
+            self._kv_cache_manager.get_state_checkpoint_tokens
+            if self.connector_config.mamba_checkpoint_backoff
+            and self._kv_cache_manager is not None
+            else None
         )
-
-    def _num_prefill_backoff_tokens(self, num_prompt_tokens: int) -> int:
-        """Trailing prompt tokens the prefiller skips and the decoder
-        recomputes: `_prefill_backoff()`. With `mamba_checkpoint_backoff`, it
-        is widened for a prefix-cached Mamba model down to the last checkpoint
-        a local prefill would cache. Without it, D holds no prefix-cached
-        state for the prompt, but its steps stay decode-only."""
-        backoff = self._prefill_backoff()
-        if backoff and num_prompt_tokens <= backoff:
-            return 0
-        # Both peers opt in to prefill the tail from the last Mamba checkpoint.
-        if not self.connector_config.mamba_checkpoint_backoff:
-            return backoff
-        if self._kv_cache_manager is not None:
-            checkpoint = self._kv_cache_manager.get_state_checkpoint_tokens(
-                num_prompt_tokens - backoff + 1
-            )
-            if checkpoint > 0:
-                return num_prompt_tokens - checkpoint
-        return backoff
-
-    def _get_remote_prefill_token_count(self, request: "Request") -> int:
-        """D-side only. The number of prompt tokens to load from the prefiller:
-        the prompt minus `_num_prefill_backoff_tokens()`, mirroring P's cut.
-
-        If `remote_num_tokens` is provided in `kv_transfer_params` and
-        disagrees with the mirrored cut, follow it unless a recurrent state
-        sits past what this decoder must recompute."""
-        num_prompt_tokens = len(request.prompt_token_ids or [])
-        backoff = self._prefill_backoff()
-        max_tokens = (
-            num_prompt_tokens - backoff
-            if backoff and num_prompt_tokens > backoff
-            else num_prompt_tokens
-        )
-        if request.skip_reading_external_kv:
-            return max_tokens
-        expected = num_prompt_tokens - self._num_prefill_backoff_tokens(
-            num_prompt_tokens
-        )
-        params = request.kv_transfer_params or {}
-        remote_num_tokens = params.get("remote_num_tokens")
-        if not remote_num_tokens or remote_num_tokens == expected:
-            return expected
-        if remote_num_tokens <= max_tokens or not self._has_mamba:
-            logger.warning_once(
-                "Prefiller stopped at %d of %d prompt tokens, but this decoder "
-                "expected %d; outputs are correct but the transferred state may "
-                "not be prefix-cached. Check that P and D run the same vLLM "
-                "version, block size and speculative config.",
-                remote_num_tokens,
-                num_prompt_tokens,
-                expected,
-            )
-            return min(remote_num_tokens, max_tokens)
-        logger.warning_once(
-            "Prefiller computed %d of %d prompt tokens, more than this decoder "
-            "can load (%d) for a recurrent model; recomputing the prompt "
-            "locally. Check that P and D agree on the speculative config.",
-            remote_num_tokens,
-            num_prompt_tokens,
-            max_tokens,
-        )
-        return 0
-
-    def _truncate_mamba_request_for_prefill(self, request: "Request") -> None:
-        """P-side only: drop the trailing `_num_prefill_backoff_tokens()`
-        prompt tokens so the prefiller stops short of what the decoder
-        recomputes locally. For Mamba that is the single token needed to yield
-        h(N-1), or the tail past a prefix-cache checkpoint.
-
-        Guarded by `_p_side_truncated` to avoid repeated truncation if the
-        request is preempted and rescheduled."""
-        backoff = self._num_prefill_backoff_tokens(request.num_prompt_tokens)
-        params = request.kv_transfer_params
-        if (
-            backoff
-            and params is not None
-            and not params.get("_p_side_truncated")
-            # A request that skips reading external KV (prompt logprobs)
-            # loads nothing on the decoder, which recomputes past its local hit.
-            and not request.skip_reading_external_kv
-        ):
-            if request.prompt_token_ids is not None:
-                del request.prompt_token_ids[-backoff:]
-            elif request.prompt_embeds is not None:
-                request.prompt_embeds = request.prompt_embeds[:-backoff]
-            else:
-                return
-
-            del request._all_token_ids[-backoff:]
-            request.num_prompt_tokens -= backoff
-            request.max_tokens = 1
-            hash_block_size = self.kv_cache_config.hash_block_size
-            assert hash_block_size is not None
-            request.truncate_block_hashes(
-                hash_block_size, self.vllm_config.num_hash_lookahead_tokens
-            )
-            params["_p_side_truncated"] = True
+        return get_prefill_stop(request, self._prefill_backoff, get_checkpoint)
 
     def on_new_request(self, request: "Request") -> None:
         params = request.kv_transfer_params
-        if (
-            params is not None
-            and params.get("do_remote_decode")
-            and self._prefill_backoff() > 0
-        ):
-            self._truncate_mamba_request_for_prefill(request)
+        if params is not None and params.get("do_remote_decode"):
+            truncate_prompt_for_prefill(
+                request,
+                self._prefill_stop(request),
+                self.kv_cache_config.hash_block_size,
+                self.vllm_config.num_hash_lookahead_tokens,
+            )
 
         if (
             self._kv_lease_duration is not None
@@ -1940,8 +1029,7 @@ class MooncakeConnectorScheduler:
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int, bool]:
-        """For remote prefill, pull all prompt blocks from remote
-        asynchronously relative to engine execution.
+        """Load the remote prompt prefix asynchronously.
 
         Args:
             request (Request): the request object.
@@ -1966,9 +1054,8 @@ class MooncakeConnectorScheduler:
             return 0, False
 
         if params.get("do_remote_prefill"):
-            # Remote prefill: get all prompt blocks from remote.
             assert not self.is_kv_producer
-            count = self._get_remote_prefill_token_count(request) - num_computed_tokens
+            count = self._prefill_stop(request) - num_computed_tokens
             if count > 0:
                 return count, True
 
@@ -2003,8 +1090,7 @@ class MooncakeConnectorScheduler:
                     if num_external_tokens > 0
                     else ()
                 )
-                local_block_ids = self.get_sw_clipped_blocks(unhashed_block_ids)
-                # Get unhashed blocks to pull from remote.
+                local_block_ids = self.get_exchange_clipped_blocks(unhashed_block_ids)
                 self._reqs_need_recv[request.request_id] = (
                     request,
                     local_block_ids,
@@ -2037,6 +1123,7 @@ class MooncakeConnectorScheduler:
             else:
                 # Add an empty list to worker to create event.
                 self._reqs_need_send[request.request_id] = (request, [])
+                self.far.track(request)
 
     def build_connector_meta(
         self,
@@ -2086,6 +1173,15 @@ class MooncakeConnectorScheduler:
             self._reqs_need_send.clear()
             # Sent to D on the MooncakeXferResponse that reports the transfer.
             meta.kv_checksums = scheduler_output.kv_checksums_to_send or {}
+            for req, prompt_blocks in self.far.arm(
+                scheduler_output, self._kv_cache_manager
+            ):
+                assert req.kv_transfer_params is not None
+                meta.reqs_to_arm[req.request_id] = (
+                    req.kv_transfer_params["transfer_id"],
+                    self.get_exchange_clipped_blocks(prompt_blocks),
+                )
+            meta.reqs_to_commit, self._reqs_to_commit = self._reqs_to_commit, set()
             meta.reqs_not_processed = self._reqs_not_processed
             self._reqs_not_processed = set()
 
@@ -2130,6 +1226,7 @@ class MooncakeConnectorScheduler:
 
         assert not self.is_kv_consumer
 
+        was_armed = self.far.finish(request)
         if request.status != RequestStatus.FINISHED_LENGTH_CAPPED:
             # Cancel the handoff; layerwise sends may still read these blocks.
             self._reqs_not_processed.add(params["transfer_id"])
@@ -2148,7 +1245,11 @@ class MooncakeConnectorScheduler:
                 return True, None
             if self._layerwise:
                 self._completed_layerwise_sends.discard(request.request_id)
-            return False, None
+            return was_armed, None
+        if was_armed:
+            # The worker holds the armed send's completion until committed.
+            self._reqs_to_commit.add(params["transfer_id"])
+            return True, None
 
         # TODO: check whether block_ids actually ever be 0. If not we could
         # remove the conditional below
@@ -2161,7 +1262,7 @@ class MooncakeConnectorScheduler:
                 request,
                 list(self.kv_cache_config.select_transfer_block_ids(block_ids))
                 if self._layerwise
-                else self.get_sw_clipped_blocks(block_ids),
+                else self.get_exchange_clipped_blocks(block_ids),
             )
 
         return delay_free_blocks, None
@@ -2237,10 +1338,6 @@ class MooncakeConnectorWorker:
         logger.info("Initializing Mooncake Transfer Engine worker %s", engine_id)
 
         self.vllm_config = vllm_config
-        spec = vllm_config.speculative_config
-        self.projects_draft_context_kv = (
-            spec is not None and spec.speculator_config.projects_context_kv
-        )
         # Capture device BEFORE TransferEngine init — MNNVL's NVLink allocator
         # may change the current CUDA device during engine.initialize().
         self.device_id = torch.accelerator.current_device_index()
@@ -2304,7 +1401,7 @@ class MooncakeConnectorWorker:
             cfg.mooncake_protocol,
         )
         logger.info("The Mooncake connector is using %s.", cfg.transfer_engine)
-        self.transfer_backend: TransferBackend = create_transfer_backend(
+        backend = create_transfer_backend(
             cfg.transfer_engine,
             engine_cls=engine_cls,
             hostname=self.hostname,
@@ -2312,7 +1409,29 @@ class MooncakeConnectorWorker:
             device_name=cfg.device_name,
             transfer_timeout_s=cfg.transfer_timeout_s,
             overrides=tent_overrides,
+            protocol_explicit=cfg.protocol_explicit,
         )
+        self.tp_rank = get_tensor_model_parallel_rank()
+        self.pp_rank = get_pp_group().rank_in_group
+        failure = startup_report(
+            backend,
+            cfg,
+            vllm_config=vllm_config,
+            engine_id=engine_id,
+            peermem_env=self._peermem_env_observation,
+            tp_rank=self.tp_rank,
+            pp_rank=self.pp_rank,
+            pcp_rank=self.pcp_rank,
+        )
+        if failure:
+            try:
+                backend.shutdown()
+            except Exception:
+                logger.warning("Failed to shut down rejected Mooncake backend")
+            finally:
+                del backend
+            raise RuntimeError(failure)
+        self.transfer_backend: TransferBackend = backend
         self.rpc_port = self.transfer_backend.rpc_port
 
         logger.debug(
@@ -2337,32 +1456,11 @@ class MooncakeConnectorWorker:
         self._pending_bootstrap_queries: dict[str, asyncio.Event] = {}
         self.side_channel_port: int = 0  # we will bind it in register_kv_caches()
         self.engine_id: EngineId = engine_id
-        self.tp_rank = get_tensor_model_parallel_rank()
         self.tp_size = get_tensor_model_parallel_world_size()
-        self.block_len_per_layer: list[int] = []
-        self.kv_block_len_per_layer: list[int] = []
-        self.registered_layer_names: list[str] = []
-        self.registered_layer_indices: list[int] = []
-        self.registered_group_indices: list[int] = []
-        # Parallel to registered regions. -1 flattens only these groups.
-        self.region_shared_groups: list[tuple[int, ...]] = []
-        # Parallel to registered regions. -1 is not a packed row view.
-        self.region_row_offsets: list[int] = []
-        self.opaque_packed_storages: set[int] = set()
         self.seen_base_addresses: list[int] = []
         self._kv_data_lens: list[int] = []
         self._kv_unregistered = False
-        # Aligned regions depend only on the peer's registered layout.
-        # The third item is an error string when alignment cannot proceed.
-        self._prepared_transfer_regions: dict[
-            tuple,
-            tuple[list[TransferRegion], list[TransferRegion], str | None],
-        ] = {}
-        # (host, port, tp_rank, pp_size, tp_size, layout_id) -> regions, in LRU
-        # order. Filled only after a pull that actually carried the layout.
-        self._layout_by_peer: OrderedDict[
-            tuple, tuple[list[TransferRegion], list[TransferRegion]]
-        ] = OrderedDict()
+        self._layout_by_peer: OrderedDict[tuple, TransferPlan] = OrderedDict()
         self._kv_layout_id = 0
         # Decode side: worker addresses that echoed the current layout_id.
         self._acked_layout_peers: set[str] = set()
@@ -2372,14 +1470,17 @@ class MooncakeConnectorWorker:
         dp_local_rank = parallel_config.data_parallel_rank_local
         self.dp_rank = dp_local_rank if parallel_config.local_engines_only else dp_rank
         self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
-        self.pp_rank = get_pp_group().rank_in_group
 
-        self.kv_caches_base_addr: list[int] = []
         self.device_kv_caches: dict[str, torch.Tensor] = {}
         self.reqs_need_send: dict[TransferId, SendBlockMeta] = {}
+        # Non-sending PCP replicas track armed sends to report completion on
+        # commit or cancel without touching sender_loop.
+        self._pcp_armed_reqs: dict[TransferId, ReqId] = {}
         # Expired transfers in expiry order, so a late pull fails at once
         # instead of waiting for a prefill that already happened.
         self._expired_transfer_ids: OrderedDict[TransferId, float] = OrderedDict()
+        # Orphan-expired transfers whose late registration must not reactivate.
+        self._orphan_expired_transfers: set[TransferId] = set()
 
         # For kv_both, we will act both prefiller and decoder.
         if not self.is_kv_consumer:
@@ -2394,6 +1495,11 @@ class MooncakeConnectorWorker:
             # Bound transfer admission to match the executor pool.
             self._sender_transfer_semaphore = asyncio.Semaphore(
                 cast(int, cfg.num_workers)
+            )
+            self._event_executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="vllm-mooncake-kv-ready",
+                initializer=self._bind_sender_thread_device,
             )
             logger.debug(
                 "Mooncake Prefiller: use %d workers to send kvcaches",
@@ -2447,9 +1553,13 @@ class MooncakeConnectorWorker:
         self.cache_config = vllm_config.cache_config
         self.kv_cache_config = kv_cache_config
         self.use_mla = self.model_config.use_mla
-        # Filled in by `register_kv_caches` from `KVCacheViews.kernel_block_sizes`.
-        self._physical_blocks_per_logical_kv_block = [1] * len(
-            kv_cache_config.transfer_groups
+        spec = vllm_config.speculative_config
+        self._layout = TransferLayout(
+            (self.tp_size, self.tp_rank),
+            self.pp_size,
+            requires_draft_context_kv=(
+                spec is not None and spec.speculator_config.projects_context_kv
+            ),
         )
 
         self.attn_backends = get_current_attn_backends(vllm_config)
@@ -2523,9 +1633,10 @@ class MooncakeConnectorWorker:
 
     def _shutdown_executors(self) -> None:
         """Stop the worker pools once the loops that feed them are gone."""
-        sender_executor = getattr(self, "_sender_executor", None)
-        if sender_executor is not None:
-            sender_executor.shutdown(wait=False)
+        for attr in ("_sender_executor", "_event_executor"):
+            executor = getattr(self, attr, None)
+            if executor is not None:
+                executor.shutdown(wait=False)
 
     @staticmethod
     def _stop_loop(loop: asyncio.AbstractEventLoop, thread: threading.Thread) -> bool:
@@ -2572,6 +1683,9 @@ class MooncakeConnectorWorker:
         executor = getattr(self, "_sender_executor", None)
         if executor is not None:
             executor.shutdown(wait=True)
+        event_executor = getattr(self, "_event_executor", None)
+        if event_executor is not None:
+            event_executor.shutdown(wait=False)
         for loop_name, thread_name in (
             ("sender_loop", "_sender_listener_t"),
             ("receiver_loop", "_mooncake_receiver_t"),
@@ -2785,19 +1899,6 @@ class MooncakeConnectorWorker:
     ):
         if meta.protocol_version != int(self._layerwise):
             raise ValueError("Mooncake peers must use the same transfer_mode")
-        if (
-            self._layerwise
-            and meta.requires_draft_context_kv
-            and not self.projects_draft_context_kv
-        ):
-            response = MooncakeXferResponse(
-                status=MooncakeXferResponseStatus.ERROR,
-                err_msg=(
-                    "Missing draft context KV. Configure the same drafter on prefill."
-                ),
-            )
-            await sock.send_multipart((identity, self._encoder.encode(response)))
-            return
         if self._layerwise:
             await self._layerwise_request_handler.receive_decode_ready(
                 identity, sock, meta
@@ -2823,27 +1924,7 @@ class MooncakeConnectorWorker:
             )
             await sock.send_multipart((identity, self._encoder.encode(response)))
             return
-        if _pp_mismatch_hides_packed_layers(
-            self.pp_size,
-            meta.remote_pp_size,
-            local_has_opaque_row=bool(self.opaque_packed_storages),
-            remote_row_offsets=meta.registered_row_offsets,
-            remote_kv_block_lens=meta.kv_block_lens,
-            remote_block_lens=meta.block_lens,
-        ):
-            msg = (
-                "Mooncake non-page-contiguous packed regions keep only the "
-                "first layer name, so they cannot be aligned across PP sizes "
-                f"{self.pp_size} and {meta.remote_pp_size}."
-            )
-            logger.error(msg)
-            response = MooncakeXferResponse(
-                status=MooncakeXferResponseStatus.ERROR,
-                err_msg=msg,
-            )
-            await sock.send_multipart((identity, self._encoder.encode(response)))
-            return
-        if meta.layout_id and not meta.kv_caches_base_addr:
+        if meta.layout_id and not meta.regions:
             stored = self._lookup_peer_layout(meta)
             if stored is None:
                 response = MooncakeXferResponse(
@@ -2855,39 +1936,87 @@ class MooncakeConnectorWorker:
                 )
                 await sock.send_multipart((identity, self._encoder.encode(response)))
                 return
-            local_regions, remote_regions = stored
+            plan = stored
         else:
-            local_regions, remote_regions, prep_err = self._prepare_transfer_regions(
-                meta
-            )
-            if prep_err is not None:
+            try:
+                plan = self._prepare_push_plan(meta)
+            except (ValueError, RuntimeError, OverflowError) as exc:
                 response = MooncakeXferResponse(
                     status=MooncakeXferResponseStatus.ERROR,
-                    err_msg=prep_err,
+                    err_msg=str(exc),
                 )
                 await sock.send_multipart((identity, self._encoder.encode(response)))
                 return
-        validation_err = _validate_asymmetric_region_lengths(
-            local_regions=local_regions,
-            remote_regions=remote_regions,
-            local_tp_size=self.tp_size,
-            remote_tp_size=meta.remote_tp_size,
-            producer_cache_replicated=self._producer_cache_is_replicated(),
-            total_num_kv_heads=(
-                None
-                if self.use_mla or self.kv_cache_config.has_mamba_layers
-                else self.transfer_topo.total_num_kv_heads
-            ),
-        )
-        if validation_err is not None:
-            response = MooncakeXferResponse(
-                status=MooncakeXferResponseStatus.ERROR,
-                err_msg=validation_err,
-            )
-            await sock.send_multipart((identity, self._encoder.encode(response)))
-            return
         expired_reqs: list[ReqId] = []
-        for d_req_id, (transfer_id, _) in meta.req_blocks.items():
+        release_only_reqs: list[tuple[ReqId, SendBlockMeta | None]] = []
+        for d_req_id, (transfer_id, blocks) in meta.req_blocks.items():
+            if not any(blocks):
+                send_meta = self.reqs_need_send.get(transfer_id)
+                # A release-only pull carries no destination blocks. D only
+                # asks P to free the blocks of a request that never reached
+                # D's scheduler (see AsyncLLM.notify_kv_transfer_request_rejected).
+                # Never wait for ready: P may never see the request. Count the
+                # peer as served and keep a bounded marker so a late P request
+                # still releases its blocks once ready.
+                if send_meta is None:
+                    if transfer_id not in self._expired_transfer_ids:
+                        send_meta = SendBlockMeta(
+                            p_req_id="",
+                            transfer_id=transfer_id,
+                            local_block_ids=[],
+                            ready=asyncio.Event(),
+                            expire_time=time.perf_counter()
+                            + self.worker_config.abort_request_timeout,
+                        )
+                        self.reqs_need_send[transfer_id] = send_meta
+                elif not send_meta.p_req_id:
+                    # Tighten an anonymous placeholder created by an earlier
+                    # data pull so it cannot live forever.
+                    send_meta.expire_time = min(
+                        send_meta.expire_time,
+                        time.perf_counter() + self.worker_config.abort_request_timeout,
+                    )
+                if send_meta is not None:
+                    if not send_meta.need_send:
+                        self.resolve_need_send(
+                            send_meta,
+                            remote_tp_ranks,
+                            meta.remote_pp_size,
+                            meta.remote_pcp_size,
+                        )
+                    peer = (
+                        meta.remote_hostname,
+                        meta.remote_port,
+                        meta.remote_tp_rank,
+                        meta.remote_pp_rank,
+                        meta.remote_pcp_rank,
+                    )
+                    if peer not in send_meta.claimed_peers and not (
+                        send_meta.need_send
+                        and send_meta.sent + send_meta.sending >= send_meta.need_send
+                    ):
+                        send_meta.claimed_peers.add(peer)
+                        # A release-only peer is served without a data transfer.
+                        send_meta.sent += 1
+                    if (
+                        send_meta.p_req_id
+                        and send_meta.ready.is_set()
+                        and not send_meta.awaiting_commit
+                        and send_meta.sending == 0
+                        and send_meta.need_send
+                        and send_meta.sent >= send_meta.need_send
+                        and self._drop_transfer(transfer_id) is not None
+                    ):
+                        self.finished_sending_reqs.add(send_meta.p_req_id)
+                logger.debug(
+                    "Acknowledging release-only pull for %s (transfer_id=%s, "
+                    "p_req_id=%s).",
+                    d_req_id,
+                    transfer_id,
+                    send_meta.p_req_id if send_meta is not None else "unregistered",
+                )
+                release_only_reqs.append((d_req_id, send_meta))
+                continue
             if transfer_id not in self.reqs_need_send:
                 if transfer_id in self._expired_transfer_ids:
                     expired_reqs.append(d_req_id)
@@ -2902,18 +2031,31 @@ class MooncakeConnectorWorker:
             send_meta = self.reqs_need_send[transfer_id]
             pending_reqs[d_req_id] = send_meta
 
-        if expired_reqs:
-            logger.warning(
-                "Requests %s were pulled after their KV expired on P side.",
-                expired_reqs,
-            )
+        if release_only_reqs or expired_reqs:
+            if expired_reqs:
+                logger.warning(
+                    "Requests %s were pulled after their KV expired on P side.",
+                    [
+                        (d_req_id, meta.req_blocks[d_req_id][0])
+                        for d_req_id in expired_reqs
+                    ],
+                )
             response = MooncakeXferResponse(
                 status=MooncakeXferResponseStatus.CONTINUE
                 if pending_reqs
                 else MooncakeXferResponseStatus.FINISH,
-                err_reqs=expired_reqs,
-                err_msg="KV expired on P side before the pull.",
+                ok_reqs=[d_req_id for d_req_id, _ in release_only_reqs] or None,
+                err_reqs=expired_reqs or None,
+                err_msg=(
+                    "KV expired on P side before the pull." if expired_reqs else None
+                ),
                 layout_id=meta.layout_id,
+                kv_checksums={
+                    d_req_id: send_meta.kv_checksums
+                    for d_req_id, send_meta in release_only_reqs
+                    if send_meta is not None and send_meta.kv_checksums is not None
+                }
+                or None,
             )
             await sock.send_multipart((identity, self._encoder.encode(response)))
 
@@ -2939,7 +2081,12 @@ class MooncakeConnectorWorker:
                 if not done:
                     # Timeout, abort all pending requests.
                     logger.warning(
-                        "Timeout waiting for P side ready: %s", list(pending_reqs)
+                        "Timeout waiting for P side ready: %s",
+                        [
+                            f"{d_req_id} (transfer_id={send_meta.transfer_id}, "
+                            f"p_req_id={send_meta.p_req_id or 'unregistered'})"
+                            for d_req_id, send_meta in pending_reqs.items()
+                        ],
                     )
                     response = MooncakeXferResponse(
                         status=MooncakeXferResponseStatus.FINISH,
@@ -2966,14 +2113,35 @@ class MooncakeConnectorWorker:
 
                 async with self._sender_transfer_semaphore:
                     ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
+                    rejected_reqs: list[ReqId] = []
+                    rejected_msg: str | None = None
+                    failed: set[ReqId] | None = None
+                    peer = (
+                        meta.remote_hostname,
+                        meta.remote_port,
+                        meta.remote_tp_rank,
+                        meta.remote_pp_rank,
+                        meta.remote_pcp_rank,
+                    )
                     try:
                         for d_req_id, send_meta in done_reqs:
-                            # Recheck after admission in case KV expired while queued.
-                            if (
+                            # Recheck after admission (may have expired or cancelled).
+                            live = (
                                 self.reqs_need_send.get(send_meta.transfer_id)
                                 is send_meta
+                            )
+                            if (
+                                live
+                                and not send_meta.cancelled
+                                and peer not in send_meta.claimed_peers
+                                and not (
+                                    send_meta.need_send
+                                    and send_meta.sent + send_meta.sending
+                                    >= send_meta.need_send
+                                )
                             ):
                                 # Mark it sending to avoid expiration.
+                                send_meta.claimed_peers.add(peer)
                                 send_meta.sending += 1
                                 ready_reqs.append((d_req_id, send_meta))
                                 if not send_meta.need_send:
@@ -2983,11 +2151,36 @@ class MooncakeConnectorWorker:
                                         meta.remote_pp_size,
                                         meta.remote_pcp_size,
                                     )
+                            elif send_meta.cancelled:
+                                rejected_reqs.append(d_req_id)
+                                rejected_msg = (
+                                    rejected_msg or "Request cancelled on P side."
+                                )
+                                logger.warning(
+                                    "Request %s cancelled before sending on P side.",
+                                    d_req_id,
+                                )
+                            elif live:
+                                rejected_reqs.append(d_req_id)
+                                reason = (
+                                    "Duplicate pull from consumer worker on P side."
+                                    if peer in send_meta.claimed_peers
+                                    else "Transfer already satisfied on P side."
+                                )
+                                rejected_msg = rejected_msg or reason
+                                logger.warning(
+                                    "Request %s rejected on P side: %s",
+                                    d_req_id,
+                                    reason,
+                                )
                             else:
                                 # Otherwise (expired, very unlikely), just forget it.
                                 logger.warning(
-                                    "Request %s expired before sending on P side.",
+                                    "Request %s (transfer_id=%s, p_req_id=%s) "
+                                    "expired before sending on P side.",
                                     d_req_id,
+                                    send_meta.transfer_id,
+                                    send_meta.p_req_id or "unregistered",
                                 )
 
                         (
@@ -2996,12 +2189,18 @@ class MooncakeConnectorWorker:
                             lengths,
                             err_reqs,
                             err_msg,
-                        ) = await self._build_transfer_params(
+                        ) = self._plan_writes(
                             ready_reqs,
                             meta,
-                            local_regions,
-                            remote_regions,
+                            plan,
                         )
+                        if rejected_reqs:
+                            err_reqs = [*rejected_reqs, *err_reqs]
+                            err_msg = (
+                                rejected_msg
+                                if err_msg is None
+                                else f"{rejected_msg}; {err_msg}"
+                            )
                         err_req_set = set(err_reqs)
                         ok_ready_reqs = [
                             (d_req_id, send_meta)
@@ -3033,20 +2232,37 @@ class MooncakeConnectorWorker:
                                     err_req_set.add(d_req_id)
                                 ok_ready_reqs = []
 
+                        failed = err_req_set
+                    finally:
                         for d_req_id, send_meta in ready_reqs:
-                            if d_req_id in err_req_set:
-                                continue
-
-                            send_meta.sent += 1
                             if (
-                                send_meta.sent == send_meta.need_send
+                                failed is not None
+                                and d_req_id not in failed
+                                and not send_meta.cancelled
+                            ):
+                                send_meta.sent += 1
+                            else:
+                                send_meta.claimed_peers.discard(peer)
+                            send_meta.sending -= 1
+                            if send_meta.sending != 0:
+                                continue
+                            if send_meta.cancelled:
+                                if (
+                                    self.reqs_need_send.get(send_meta.transfer_id)
+                                    is send_meta
+                                ):
+                                    self._drop_transfer(
+                                        send_meta.transfer_id, abort=True
+                                    )
+                                self.finished_sending_reqs.add(send_meta.p_req_id)
+                            elif (
+                                not send_meta.awaiting_commit
+                                and send_meta.need_send
+                                and send_meta.sent >= send_meta.need_send
                                 and self._drop_transfer(send_meta.transfer_id)
                                 is not None
                             ):
                                 self.finished_sending_reqs.add(send_meta.p_req_id)
-                    finally:
-                        for _, send_meta in ready_reqs:
-                            send_meta.sending -= 1
 
                 response = MooncakeXferResponse(
                     status=response_status,
@@ -3097,244 +2313,17 @@ class MooncakeConnectorWorker:
             remote_tp_ranks,
         )
 
-    async def _build_transfer_params(
-        self,
+    @staticmethod
+    def _plan_writes(
         ready_reqs: list[tuple[ReqId, SendBlockMeta]],
-        agent_meta: MooncakeXferMetadata,
-        local_regions: list[TransferRegion],
-        remote_regions: list[TransferRegion],
-    ) -> tuple[
-        NDArray[np.uint64],
-        NDArray[np.uint64],
-        NDArray[np.uint64],
-        list[ReqId],
-        str | None,
-    ]:
-        requests: list[TransferRequest] = []
-        err_reqs: list[ReqId] = []
-        err_msg: str | None = None
-        for d_req_id, send_meta in ready_reqs:
-            entry = agent_meta.req_blocks.get(d_req_id)
-            if entry is None:
-                err_reqs.append(d_req_id)
-                err_msg = err_msg or f"Missing remote block ids for request {d_req_id}"
-                continue
-            requests.append(
-                TransferRequest(
-                    key=d_req_id,
-                    src_block_ids=send_meta.local_block_ids,
-                    dst_block_ids=entry[1],
-                )
-            )
-        (
-            src_ptrs,
-            dst_ptrs,
-            lengths,
-            plan_err_reqs,
-            plan_err_msg,
-        ) = plan_transfer_descriptors(
-            requests,
-            src_regions=local_regions,
-            dst_regions=remote_regions,
-            group_specs=self.kv_cache_config.transfer_groups,
-            blocks_per_logical=self._physical_blocks_per_logical_kv_block,
-            plan=lambda src, dst: self._get_sender_transfer_plan(
-                local_kv_block_len=src.kv_block_len,
-                remote_kv_block_len=dst.kv_block_len,
-                remote_tp_rank=agent_meta.remote_tp_rank,
-                remote_tp_size=agent_meta.remote_tp_size,
-            ),
-        )
-        err_reqs.extend(plan_err_reqs)
-        return src_ptrs, dst_ptrs, lengths, err_reqs, err_msg or plan_err_msg
-
-    def _logical_to_kernel_block_ids(
-        self, block_ids: list[list[int]]
-    ) -> list[list[int]]:
-        return _kernel_block_ids(block_ids, self._physical_blocks_per_logical_kv_block)
-
-    def _validate_region_mapped_layout(
-        self,
         meta: MooncakeXferMetadata,
-        local: list[TransferRegion],
-        remote: list[TransferRegion],
-    ) -> str | None:
-        if (
-            self.pp_size != 1
-            or meta.remote_pp_size != 1
-            or any(ratio != 1 for ratio in self._physical_blocks_per_logical_kv_block)
-            or not self.use_mla
-        ):
-            return "Region-mapped imports require PP1 and unsplit MLA pages"
-        if len(local) != len(remote):
-            return "Region-mapped imports require the same layers on both endpoints"
-        for region in local + remote:
-            if region.group_index < 0 or region.shared_group_ids not in (
-                (),
-                (region.group_index,),
-            ):
-                return "Region-mapped imports do not support opaque multi-group regions"
-        local_by_name = {region.layer_name: region for region in local}
-        if len(local_by_name) != len(local):
-            return "Region-mapped MLA imports require one region per layer"
-        for destination in remote:
-            source = local_by_name.get(destination.layer_name)
-            if source is None:
-                return "Destination has no matching producer layer"
-            if source.kv_block_len != destination.kv_block_len:
-                return (
-                    "Region-mapped source and destination payloads differ "
-                    f"for layer {destination.layer_name}: "
-                    f"source={source.kv_block_len}, "
-                    f"destination={destination.kv_block_len}"
-                )
-            spec = self._layer_specs[source.layer_name]
-            if not isinstance(spec, MLAAttentionSpec):
-                return "Region-mapped imports require MLA layers"
-        return None
-
-    def _build_block_runs(
-        self,
-        local_blocks: list[list[int]],
-        remote_blocks: list[list[int]],
-        local_regions: list[TransferRegion],
-    ) -> BlockRuns:
-        local_block_ids_by_group = []
-        remote_block_ids_by_group = []
-        # Normalize before kernel expansion so _contiguous_runs can
-        # coalesce the resulting ascending kernel runs.
-        for local_group, remote_group in zip(local_blocks, remote_blocks):
-            normalized_local, normalized_remote = _normalize_paired_block_order(
-                local_group, remote_group
-            )
-            local_block_ids_by_group.append(normalized_local)
-            remote_block_ids_by_group.append(normalized_remote)
-        local_block_ids_by_group = self._logical_to_kernel_block_ids(
-            local_block_ids_by_group
-        )
-        remote_block_ids_by_group = self._logical_to_kernel_block_ids(
-            remote_block_ids_by_group
-        )
-
-        block_runs: BlockRuns = {}
-        for local_region in local_regions:
-            group_key = (local_region.group_index, local_region.shared_group_ids)
-            if group_key not in block_runs:
-                local_ids = np.asarray(
-                    _block_ids_for_region(
-                        local_block_ids_by_group,
-                        local_region.group_index,
-                        local_region.shared_group_ids,
-                    ),
-                    dtype=np.int64,
-                )
-                remote_ids = np.asarray(
-                    _block_ids_for_region(
-                        remote_block_ids_by_group,
-                        local_region.group_index,
-                        local_region.shared_group_ids,
-                    ),
-                    dtype=np.int64,
-                )
-                block_runs[group_key] = (
-                    local_ids,
-                    remote_ids,
-                    *_contiguous_runs(local_ids, remote_ids),
-                )
-        return block_runs
-
-    def _build_block_descriptors(
-        self,
-        local_blocks: list[list[int]],
-        remote_blocks: list[list[int]],
-        agent_meta: MooncakeXferMetadata,
-        local_regions: list[TransferRegion],
-        remote_regions: list[TransferRegion],
-        block_runs: BlockRuns | None = None,
-    ) -> tuple[NDArray[np.uint64], NDArray[np.uint64], NDArray[np.uint64]]:
-        """Build region addresses, reusing block runs within a send batch."""
-        if block_runs is None:
-            block_runs = {}
-        missing_regions = [
-            region
-            for region in local_regions
-            if (region.group_index, region.shared_group_ids) not in block_runs
+        plan: TransferPlan,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[ReqId], str | None]:
+        requests = [
+            TransferRequest(req_id, send.local_block_ids, meta.req_blocks[req_id][1])
+            for req_id, send in ready_reqs
         ]
-        if missing_regions:
-            block_runs.update(
-                self._build_block_runs(local_blocks, remote_blocks, missing_regions)
-            )
-        src_chunks: list[NDArray[np.uint64]] = []
-        dst_chunks: list[NDArray[np.uint64]] = []
-        length_chunks: list[NDArray[np.uint64]] = []
-        for local_region, remote_region in zip(local_regions, remote_regions):
-            assert local_region.group_index == remote_region.group_index, (
-                "Aligned Mooncake transfer regions must belong to the same KV group."
-            )
-            group_key = (local_region.group_index, local_region.shared_group_ids)
-            local_ids, remote_ids, run_starts, run_lens = block_runs[group_key]
-            if len(local_ids) == 0:
-                continue
-
-            (
-                should_transfer,
-                src_region_offset,
-                dst_region_offset,
-                transfer_len,
-            ) = self._get_sender_transfer_plan(
-                local_kv_block_len=local_region.kv_block_len,
-                remote_kv_block_len=remote_region.kv_block_len,
-                remote_tp_rank=agent_meta.remote_tp_rank,
-                remote_tp_size=agent_meta.remote_tp_size,
-            )
-            if not should_transfer:
-                # Replicated KV cache: only one producer rank in the TP group
-                # needs to send the actual bytes for this paired decoder rank.
-                # TODO: Account for replicated producer KV in
-                # get_target_remote_ranks() so we can avoid sending
-                # unnecessary ZMQ requests and remove this branch.
-                continue
-
-            assert src_region_offset + transfer_len <= local_region.kv_block_len, (
-                "Computed source transfer region exceeds local KV block size."
-            )
-            assert dst_region_offset + transfer_len <= remote_region.kv_block_len, (
-                "Destination transfer region exceeds remote KV block size."
-            )
-            # Collapse one contiguous block group into a single larger
-            # transfer descriptor when the per-block copy is identical.
-            can_coalesce = _can_coalesce_block_transfers(
-                local_region_block_len=local_region.block_len,
-                remote_region_block_len=remote_region.block_len,
-                src_region_offset=src_region_offset,
-                dst_region_offset=dst_region_offset,
-                transfer_len=transfer_len,
-            )
-
-            if can_coalesce:
-                local_ids = local_ids[run_starts]
-                remote_ids = remote_ids[run_starts]
-                length_chunks.append(
-                    run_lens.astype(np.uint64) * np.uint64(transfer_len)
-                )
-            else:
-                length_chunks.append(
-                    np.full(len(local_ids), transfer_len, dtype=np.uint64)
-                )
-            src_chunks.append(
-                local_ids.astype(np.uint64) * np.uint64(local_region.block_len)
-                + np.uint64(local_region.base_addr + src_region_offset)
-            )
-            dst_chunks.append(
-                remote_ids.astype(np.uint64) * np.uint64(remote_region.block_len)
-                + np.uint64(remote_region.base_addr + dst_region_offset)
-            )
-
-        return (
-            _concat_transfer_arrays(src_chunks),
-            _concat_transfer_arrays(dst_chunks),
-            _concat_transfer_arrays(length_chunks),
-        )
+        return plan_transfer_descriptors(requests, plan)
 
     def _bind_sender_thread_device(self) -> None:
         """ThreadPoolExecutor initializer — binds each pool thread to the
@@ -3404,6 +2393,10 @@ class MooncakeConnectorWorker:
             for base_addr, length in zip(base_addrs, lengths, strict=True)
         ]
 
+    @property
+    def registered_regions(self) -> list[TransferRegion]:
+        return list(self._layout.layers.values())
+
     def _resolve_physical_blocks_per_group(self, kv_caches: KVCacheViews) -> list[int]:
         """Resolve each transfer group's logical-to-kernel block split.
 
@@ -3443,45 +2436,20 @@ class MooncakeConnectorWorker:
         config = self.kv_cache_config
         memory = kv_caches.memory
         registered_pools: list[int] = []
-        region_base_addresses: list[int] = []
-        self.block_len_per_layer = []
-        self.kv_block_len_per_layer = []
-        self.registered_layer_names = []
-        self.registered_layer_indices = []
-        self.registered_group_indices = []
-        self.region_shared_groups = []
-        self.region_row_offsets = []
-        self.opaque_packed_storages = set()
-        self._prepared_transfer_regions.clear()
         self._layout_by_peer.clear()
         self._acked_layout_peers.clear()
         # Odd, so never 0 (the "layout on every pull" marker).
         self._kv_layout_id = secrets.randbits(63) | 1
 
-        packed_segments: set[int] = set()
-        packed_view_to_region: dict[tuple[int, int, int, str], int] = {}
-        collapsed_views = 0
-        self._physical_blocks_per_logical_kv_block = (
-            self._resolve_physical_blocks_per_group(kv_caches)
-        )
+        splits = self._resolve_physical_blocks_per_group(kv_caches)
+        layers: dict[str, TransferRegion] = {}
+        layer_views: dict[str, dict[str, torch.Tensor]] = {}
+        # Packed rows start at pool offset zero. Other spans start their own segment.
+        segment_starts = {(s.pool, s.offset) for s in memory.segments}
         skip_host = config.hisparse_shared_host_pool and (
             self.tp_rank != get_hisparse_host_leader_rank(self.vllm_config)
         )
-        segments_by_pool: dict[int, list[KVCacheBlockSpan]] = defaultdict(list)
-        for segment in memory.segments:
-            segments_by_pool[segment.pool].append(segment)
-
-        def containing_segment(span: KVCacheBlockSpan) -> KVCacheBlockSpan:
-            return next(
-                seg
-                for seg in segments_by_pool[span.pool]
-                if seg.block_stride == span.block_stride
-                and seg.offset <= span.offset
-                and span.offset + span.length <= seg.offset + seg.block_stride
-            )
-
         for layer_name in kv_caches:
-            layer_index = extract_layer_index(layer_name)
             layer_spec = self._layer_specs.get(layer_name)
             if layer_spec is None:
                 logger.debug(
@@ -3492,121 +2460,51 @@ class MooncakeConnectorWorker:
             group_index = config.transfer_group_index_by_layer[layer_name]
             group = config.transfer_groups[group_index]
             page_spans = memory.layer_spans[layer_name]
-            pool = page_spans[0].pool
+            span = page_spans[0]
+            pool = span.pool
             if not (skip_host and group.host_resident) and pool not in registered_pools:
                 registered_pools.append(pool)
-            kernel_blocks = self._physical_blocks_per_logical_kv_block[group_index]
-            span_segments = [containing_segment(span) for span in page_spans]
-            can_pack = not isinstance(layer_spec, MambaSpec) and not issubclass(
-                group.manager_cls, CircularBufferManager
+            kernel_blocks = splits[group_index]
+            length = sum(s.length for s in page_spans)
+            assert span.block_stride % kernel_blocks == 0
+            assert length % kernel_blocks == 0
+            block = byte_view(kv_caches[layer_name][:1])
+            views = layer_spec.slice_for_tp_transfer(block)
+            layer_views[layer_name] = views
+            # Singleton strides do not affect which bytes a view addresses.
+            serialized = serialize_layer_meta_tensors(views)
+            for name, (offset, shape, strides) in serialized.items():
+                strides = tuple(0 if n == 1 else s for n, s in zip(shape, strides))
+                serialized[name] = offset, shape, strides
+            region = TransferRegion(
+                layer_name=layer_name,
+                base_addr=memory.address(span),
+                block_stride=span.block_stride // kernel_blocks,
+                page_size=length // kernel_blocks,
+                group_index=group_index,
+                row_offset=0 if (pool, span.offset) in segment_starts else span.offset,
+                span_offsets=tuple(s.offset - span.offset for s in page_spans)
+                if len(page_spans) > 1
+                else (),
+                views=serialized,
             )
-            # Multiple spans inside one segment (e.g. multi-layer BHLNC) cannot
-            # name one contiguous page; transfer the whole segment row opaquely.
-            is_opaque_row = (
-                can_pack and len(page_spans) > 1 and len(set(span_segments)) == 1
-            )
-            if is_opaque_row:
-                segment = span_segments[0]
-                assert segment.block_stride % kernel_blocks == 0
-                block_stride = segment.block_stride // kernel_blocks
-                segment_addr = memory.address(segment)
-                self.opaque_packed_storages.add(segment_addr)
-                emitted = [(segment_addr, block_stride, block_stride, 0, segment_addr)]
-            else:
-                emitted = []
-                for span, segment in zip(page_spans, span_segments):
-                    assert span.block_stride % kernel_blocks == 0
-                    assert span.length % kernel_blocks == 0
-                    block_len = span.block_stride // kernel_blocks
-                    kv_block_len = span.length // kernel_blocks
-                    if kv_block_len > block_len:
-                        raise RuntimeError(
-                            "Mooncake transfer length exceeds physical block stride "
-                            f"for {layer_name}: kv_block_len={kv_block_len}, "
-                            f"block_len={block_len}."
-                        )
-                    # Only sub-row views of a packed segment can be promoted;
-                    # keeping row_offset=-1 when kv_block_len == block_len
-                    # preserves _has_opaque_packed_row for genuinely opaque rows.
-                    row_offset = (
-                        span.offset - segment.offset
-                        if (
-                            can_pack
-                            and len(page_spans) == 1
-                            and kv_block_len < block_len
-                        )
-                        else -1
-                    )
-                    emitted.append(
-                        (
-                            memory.address(span),
-                            block_len,
-                            kv_block_len,
-                            row_offset,
-                            memory.address(segment),
-                        )
-                    )
-
-            dedupe_region = is_opaque_row or (
-                can_pack
-                and len(page_spans) == 1
-                and isinstance(layer_spec, MLAAttentionSpec)
-            )
-            for base_addr, block_len, kv_block_len, row_offset, segment_addr in emitted:
-                if dedupe_region:
-                    dedupe_key = (
-                        base_addr,
-                        block_len,
-                        kv_block_len,
-                        layer_name if self._layerwise else "",
-                    )
-                    region_idx = packed_view_to_region.get(dedupe_key)
-                    if region_idx is not None:
-                        collapsed_views += 1
-                        # -1 means these groups share the view. Flatten only them.
-                        groups = list(self.region_shared_groups[region_idx])
-                        if group_index not in groups:
-                            groups.append(group_index)
-                            self.region_shared_groups[region_idx] = tuple(groups)
-                        if len(self.region_shared_groups[region_idx]) > 1:
-                            self.registered_group_indices[region_idx] = (
-                                _SHARED_REGION_GROUP_ID
-                            )
-                        continue
-                    packed_segments.add(segment_addr)
-                    packed_view_to_region[dedupe_key] = len(region_base_addresses)
-                region_base_addresses.append(base_addr)
-                self.block_len_per_layer.append(block_len)
-                self.kv_block_len_per_layer.append(kv_block_len)
-                self.registered_layer_names.append(layer_name)
-                self.registered_layer_indices.append(layer_index)
-                self.registered_group_indices.append(group_index)
-                self.region_shared_groups.append((group_index,))
-                self.region_row_offsets.append(row_offset)
+            region.validate_views()
+            layers[layer_name] = region
 
         registered = {
             tensor.data_ptr(): tensor
             for pool in registered_pools
             for tensor in memory.registration_tensors[pool]
         }
-        self.kv_caches_base_addr = region_base_addresses
         self.seen_base_addresses = list(registered)
         self._kv_data_lens = [tensor.nbytes for tensor in registered.values()]
 
         if not registered:
             raise RuntimeError("No KV cache tensors were registered with Mooncake.")
 
-        if packed_segments and (
-            collapsed_views or len(packed_view_to_region) != len(packed_segments)
-        ):
-            logger.info(
-                "Mooncake packed KV xfer: %s layer regions over %s storage "
-                "regions (%s duplicate views collapsed).",
-                len(packed_view_to_region),
-                len(packed_segments),
-                collapsed_views,
-            )
-
+        self._layout = replace(
+            self._layout, splits=splits, layers=layers, layer_views=layer_views
+        )
         if self._layerwise:
             self._init_layerwise_layout()
         self.transfer_backend.register_regions(
@@ -3614,11 +2512,7 @@ class MooncakeConnectorWorker:
         )
 
         self.device_kv_caches = kv_caches
-        logger.debug(
-            "registered block_lens=%s kv_block_lens=%s",
-            self.block_len_per_layer,
-            self.kv_block_len_per_layer,
-        )
+        logger.debug("Registered %d layer regions", len(layers))
 
         # Only the producer's canonical PCP replica needs a sender listener.
         if not self.worker_config.needs_bootstrap_registration:
@@ -3671,8 +2565,10 @@ class MooncakeConnectorWorker:
         send_meta = self.reqs_need_send.pop(transfer_id, None)
         if send_meta is None:
             return None
+        send_meta.claimed_peers.clear()
         if abort:
             send_meta.aborted.set()
+            send_meta.ready.set()
         self._on_transfer_dropped(transfer_id)
         return send_meta
 
@@ -3704,16 +2600,18 @@ class MooncakeConnectorWorker:
                 continue
             if self._kv_lease_duration is None:
                 logger.warning(
-                    "Request %s timed out after %d seconds without "
-                    "being sent. Freeing its blocks on the producer side.",
+                    "Request %s (transfer_id=%s) timed out after %d seconds "
+                    "without being sent. Freeing its blocks on the producer side.",
                     send_meta.p_req_id,
+                    send_meta.transfer_id,
                     self.worker_config.abort_request_timeout,
                 )
             else:
                 logger.warning(
-                    "KV lease of request %s expired before the decoder "
-                    "pulled it. Freeing its blocks on the producer side.",
+                    "KV lease of request %s (transfer_id=%s) expired before the "
+                    "decoder pulled it. Freeing its blocks on the producer side.",
                     send_meta.p_req_id,
+                    send_meta.transfer_id,
                 )
             self.xfer_stats.record_kv_expired_req()
             self.finished_sending_reqs.add(send_meta.p_req_id)
@@ -3721,6 +2619,8 @@ class MooncakeConnectorWorker:
 
         for transfer_id in orphan_transfer_ids:
             self._drop_transfer(transfer_id, abort=True)
+            self._expired_transfer_ids[transfer_id] = now
+            self._orphan_expired_transfers.add(transfer_id)
         for transfer_id in expired_transfer_ids:
             self._drop_transfer(transfer_id, abort=True)
             self._expired_transfer_ids[transfer_id] = now
@@ -3731,6 +2631,7 @@ class MooncakeConnectorWorker:
             if expired_at >= horizon:
                 break
             del self._expired_transfer_ids[transfer_id]
+            self._orphan_expired_transfers.discard(transfer_id)
 
     def _send_idle(self, transfer_id: TransferId) -> bool:
         """Whether a transfer's blocks are free to be released."""
@@ -3906,7 +2807,8 @@ class MooncakeConnectorWorker:
         reason: str,
     ) -> None:
         """Report a failed remote KV load so the scheduler can fail or recompute it."""
-        failed: list[ReqId] = []
+        failed: list[tuple[ReqId, TransferId]] = []
+        release_only_failed: list[tuple[ReqId, TransferId]] = []
         for req_id in req_ids:
             pull_meta = pull_metas.pop(req_id, None)
             if pull_meta is None:
@@ -3915,8 +2817,6 @@ class MooncakeConnectorWorker:
                 self._complete_pull_task(pull_meta)
                 continue
             pull_meta.failed = True
-            failed.append(req_id)
-            self.xfer_stats.record_failed_recv()
 
             invalid = {b for group in pull_meta.local_block_ids for b in group}
             if not invalid:
@@ -3926,16 +2826,37 @@ class MooncakeConnectorWorker:
                 # abort_immediately request just to run request_finished). No D
                 # request is waiting on a load, and reporting one here would trip
                 # the scheduler's `assert req_id in self.requests`.
+                # It is not a KV transfer failure either, so it must not count
+                # in num_failed_recvs.
+                release_only_failed.append((req_id, pull_meta.transfer_id))
                 self._complete_pull_task(pull_meta)
                 continue
+            failed.append((req_id, pull_meta.transfer_id))
+            self.xfer_stats.record_failed_recv()
             if self._is_hma_required:
                 self._failed_recv_reqs.put(pull_meta.d_req_id)
             else:
                 self._invalid_block_ids.put(invalid)
             self._complete_pull_task(pull_meta)
 
+        if release_only_failed:
+            logger.debug(
+                "Release-only KV pull for %s failed without a load: %s",
+                [
+                    f"{req_id} (transfer_id={transfer_id})"
+                    for req_id, transfer_id in release_only_failed
+                ],
+                reason,
+            )
         if failed:
-            logger.error("pulling kv_caches for %s failed: %s", failed, reason)
+            logger.error(
+                "pulling kv_caches for %s failed: %s",
+                [
+                    f"{req_id} (transfer_id={transfer_id})"
+                    for req_id, transfer_id in failed
+                ],
+                reason,
+            )
 
     def _complete_pull_task(self, pull_meta: PullReqMeta) -> None:
         # Bootstrap failures have no peer tasks to settle.
@@ -4189,7 +3110,15 @@ class MooncakeConnectorWorker:
                 self.receive_kv(remote_engine_id, pull_metas)
 
     async def record_send_reqs(self, metadata: MooncakeConnectorMetadata):
+        expired = getattr(self, "_expired_transfer_ids", None)
         for p_req_id, (transfer_id, block_ids) in metadata.reqs_to_send.items():
+            if expired is not None and transfer_id in expired:
+                if block_ids:
+                    # The decoder already gave up on this transfer; free the
+                    # prefiller blocks instead of reactivating it.
+                    self._drop_transfer(transfer_id)
+                    self.finished_sending_reqs.add(p_req_id)
+                continue
             if block_ids:
                 # Already gone through request_finished()
                 send_meta = self.reqs_need_send.get(transfer_id)
@@ -4208,6 +3137,15 @@ class MooncakeConnectorWorker:
                     self.worker_config.kv_retention_timeout
                 )
                 send_meta.ready.set()
+                if (
+                    not send_meta.awaiting_commit
+                    and send_meta.sending == 0
+                    and send_meta.need_send
+                    and send_meta.sent >= send_meta.need_send
+                    and self._drop_transfer(transfer_id) is not None
+                ):
+                    # Every expected consumer already acked release-only.
+                    self.finished_sending_reqs.add(p_req_id)
             else:
                 # From update_state_after_alloc(),
                 # but not reach request_finished() yet
@@ -4226,16 +3164,102 @@ class MooncakeConnectorWorker:
                     # created before this request reached request_finished().
                     existing.p_req_id = p_req_id
                     existing.expire_time = float("inf")
+        for transfer_id in metadata.reqs_to_commit:
+            send_meta = self.reqs_need_send[transfer_id]
+            send_meta.awaiting_commit = False
+            if send_meta.cancelled:
+                self._drop_transfer(transfer_id, abort=True)
+                if expired is not None:
+                    expired[transfer_id] = time.perf_counter()
+                self.finished_sending_reqs.add(send_meta.p_req_id)
+            elif (
+                send_meta.sending == 0
+                and send_meta.need_send
+                and send_meta.sent >= send_meta.need_send
+            ):
+                # D pulled everything before request_finished() committed it.
+                self._drop_transfer(transfer_id)
+                self.finished_sending_reqs.add(send_meta.p_req_id)
+            elif send_meta.ready.is_set():
+                send_meta.expire_time = time.perf_counter() + (
+                    self.worker_config.kv_retention_timeout
+                )
         for transfer_id in metadata.reqs_not_processed:
-            existing = self.reqs_need_send.get(transfer_id)
-            if existing is not None:
-                assert not existing.ready.is_set()
-            self._drop_transfer(transfer_id, abort=True)
             # A pull that arrives after the abort must fail at once instead of
             # creating a placeholder that waits for blocks that never come.
-            expired = getattr(self, "_expired_transfer_ids", None)
             if expired is not None:
                 expired[transfer_id] = time.perf_counter()
+            aborted_meta = self.reqs_need_send.get(transfer_id)
+            if aborted_meta is not None:
+                aborted_meta.cancelled = True
+                self._drop_transfer(transfer_id, abort=True)
+                if not aborted_meta.sending and aborted_meta.awaiting_commit:
+                    # Armed: the scheduler holds its blocks until reported.
+                    self.finished_sending_reqs.add(aborted_meta.p_req_id)
+
+    async def _arm_send_reqs(
+        self,
+        reqs_to_arm: dict[ReqId, tuple[TransferId, list[list[int]]]],
+        kv_ready: torch.cuda.Event,
+    ):
+        armed = []
+        for p_req_id, (transfer_id, block_ids) in reqs_to_arm.items():
+            if transfer_id in self._orphan_expired_transfers:
+                # D already released this transfer; complete it on commit.
+                self.reqs_need_send[transfer_id] = SendBlockMeta(
+                    p_req_id=p_req_id,
+                    transfer_id=transfer_id,
+                    local_block_ids=block_ids,
+                    ready=asyncio.Event(),
+                    cancelled=True,
+                    awaiting_commit=True,
+                )
+                continue
+            send_meta = self.reqs_need_send.setdefault(
+                transfer_id,
+                SendBlockMeta(p_req_id, transfer_id, [], asyncio.Event()),
+            )
+            send_meta.p_req_id = p_req_id
+            send_meta.local_block_ids = block_ids
+            send_meta.awaiting_commit = True
+            armed.append(send_meta)
+        try:
+            await self.sender_loop.run_in_executor(
+                self._event_executor, kv_ready.synchronize
+            )
+        except Exception:
+            logger.exception("Failed waiting for KV-ready event on armed sends")
+            expired = getattr(self, "_expired_transfer_ids", None)
+            for send_meta in armed:
+                if self.reqs_need_send.get(send_meta.transfer_id) is not send_meta:
+                    continue
+                send_meta.cancelled = True
+                if not send_meta.awaiting_commit:
+                    self._drop_transfer(send_meta.transfer_id, abort=True)
+                    if expired is not None:
+                        expired[send_meta.transfer_id] = time.perf_counter()
+                    self.finished_sending_reqs.add(send_meta.p_req_id)
+                else:
+                    send_meta.ready.set()
+            return
+        lease = self.worker_config.kv_retention_timeout
+        for send_meta in armed:
+            # Skip sends cancelled while the forward was still running.
+            if self.reqs_need_send.get(send_meta.transfer_id) is send_meta:
+                send_meta.ready.set()
+                if not send_meta.awaiting_commit:
+                    if (
+                        send_meta.sending == 0
+                        and send_meta.need_send
+                        and send_meta.sent >= send_meta.need_send
+                        and self._drop_transfer(send_meta.transfer_id) is not None
+                    ):
+                        # Every expected consumer already acked (for example a
+                        # release-only pull arrived after commit but before
+                        # ready was observed).
+                        self.finished_sending_reqs.add(send_meta.p_req_id)
+                    else:
+                        send_meta.expire_time = time.perf_counter() + lease
 
     async def _send_lease_heartbeats(
         self, lease_heartbeats: dict[EngineId, LeaseHeartbeat]
@@ -4266,180 +3290,57 @@ class MooncakeConnectorWorker:
                 for req_id, (_, block_ids) in metadata.reqs_to_send.items()
                 if block_ids
             )
-        elif metadata.reqs_to_send or metadata.reqs_not_processed:
+            for transfer_id in metadata.reqs_to_commit | metadata.reqs_not_processed:
+                if (
+                    armed_req_id := self._pcp_armed_reqs.pop(transfer_id, None)
+                ) is not None:
+                    self.finished_sending_reqs.add(armed_req_id)
+            for req_id, (transfer_id, _) in metadata.reqs_to_arm.items():
+                self._pcp_armed_reqs[transfer_id] = req_id
+        elif (
+            metadata.reqs_to_send
+            or metadata.reqs_not_processed
+            or metadata.reqs_to_commit
+        ):
             asyncio.run_coroutine_threadsafe(
                 self.record_send_reqs(metadata), self.sender_loop
             )
 
-    def _producer_cache_is_replicated(self) -> bool:
-        return self.transfer_topo.local_replicates_kv_cache
+    def _pair_layers(
+        self, producer: TransferLayout, consumer: TransferLayout
+    ) -> list[tuple[TransferRegion, TransferRegion]]:
+        """Pair the common PP layers in producer order."""
+        return pair_transfer_layers(producer, consumer, allow_partial=self._layerwise)
 
-    def _build_local_transfer_regions(self) -> tuple[list[TransferRegion], str | None]:
-        """Expand this worker's registered cache views into transfer regions."""
-        shared_groups: list[tuple[int, ...]] | None = self.region_shared_groups
-        if len(self.region_shared_groups) != len(self.registered_layer_names):
-            if _SHARED_REGION_GROUP_ID in self.registered_group_indices:
-                return [], (
-                    "Mooncake shared-group metadata does not match "
-                    "registered layers, so a shared packed region cannot "
-                    "be transferred."
-                )
-            shared_groups = None
-        row_offsets: list[int] | None = self.region_row_offsets
-        if len(self.region_row_offsets) != len(self.registered_layer_names):
-            row_offsets = None
-        return (
-            self._get_transfer_regions(
-                self.kv_caches_base_addr,
-                self.block_len_per_layer,
-                self.kv_block_len_per_layer,
-                self.registered_layer_names,
-                self.registered_layer_indices,
-                self.registered_group_indices,
-                shared_groups,
-                row_offsets,
-            ),
-            None,
+    def _plan_layer_copies(
+        self, producer: TransferLayout, consumer: TransferLayout
+    ) -> TransferPlan:
+        mamba_groups = frozenset(
+            i
+            for i, group in enumerate(self.kv_cache_config.transfer_groups)
+            if issubclass(group.manager_cls, MambaManager)
+        )
+        return plan_layer_copies(
+            producer,
+            consumer,
+            allow_partial=self._layerwise,
+            use_mla=self.use_mla,
+            layer_specs=self._layer_specs,
+            mamba_groups=mamba_groups,
         )
 
-    def _prepare_transfer_regions(
-        self, meta: MooncakeXferMetadata, *, is_pull: bool = False
-    ) -> tuple[list[TransferRegion], list[TransferRegion], str | None]:
-        """Align and coalesce once per peer layout and transfer direction."""
-        consumer_needs_draft = (
-            self.projects_draft_context_kv
-            if is_pull
-            else meta.requires_draft_context_kv
-        )
-        producer_has_draft = (
-            meta.requires_draft_context_kv
-            if is_pull
-            else self.projects_draft_context_kv
-        )
-        if consumer_needs_draft and not producer_has_draft:
-            msg = "Missing draft context KV. Configure the same drafter on prefill."
-            return [], [], msg
-        producer_replicated = (
-            meta.producer_cache_replicated
-            if is_pull
-            else self._producer_cache_is_replicated()
-        )
-        cache_key = (
-            meta.remote_hostname,
-            meta.remote_port,
-            meta.remote_tp_size,
-            meta.remote_tp_rank,
-            meta.remote_pp_size,
-            tuple(meta.kv_caches_base_addr),
-            tuple(meta.block_lens),
-            tuple(meta.kv_block_lens),
-            tuple(meta.registered_layer_names),
-            tuple(meta.registered_layer_indices),
-            tuple(meta.registered_group_indices),
-            tuple(tuple(groups) for groups in meta.registered_shared_group_ids),
-            tuple(meta.registered_row_offsets),
-            tuple(meta.physical_blocks_per_group),
-            is_pull,
-            producer_replicated,
-        )
-        cached = self._prepared_transfer_regions.get(cache_key)
-        if cached is not None:
-            # A new layout_id can carry a layout this cache already holds.
-            if not is_pull:
-                self._remember_peer_layout(meta, cached)
-            return cached
+    def _prepare_pull_plan(self, meta: MooncakeXferMetadata) -> TransferPlan:
+        return self._plan_layer_copies(TransferLayout.from_peer(meta), self._layout)
 
-        def finish(
-            local: list[TransferRegion],
-            remote: list[TransferRegion],
-            err: str | None,
-        ) -> tuple[list[TransferRegion], list[TransferRegion], str | None]:
-            prepared = (local, remote, err)
-            self._prepared_transfer_regions[cache_key] = prepared
-            return prepared
-
-        local_regions, local_err = self._build_local_transfer_regions()
-        if local_err is not None:
-            return finish([], [], local_err)
-        remote_shared_groups = [
-            tuple(groups) for groups in meta.registered_shared_group_ids
-        ]
-        remote_shared: list[tuple[int, ...]] | None = remote_shared_groups
-        if len(remote_shared_groups) != len(meta.registered_layer_names):
-            remote_shared = None
-        remote_rows = meta.registered_row_offsets
-        remote_row_offsets: list[int] | None = remote_rows
-        if len(remote_rows) != len(meta.registered_layer_names):
-            remote_row_offsets = None
-        remote_regions = self._get_transfer_regions(
-            meta.kv_caches_base_addr,
-            meta.block_lens,
-            meta.kv_block_lens,
-            meta.registered_layer_names,
-            meta.registered_layer_indices,
-            meta.registered_group_indices,
-            remote_shared,
-            remote_row_offsets,
-        )
-        pre_align_local = local_regions
-        pre_align_remote = remote_regions
-        local_regions, remote_regions, align_err = _align_transfer_regions(
-            local_regions,
-            remote_regions,
-            allow_partial_layers=meta.remote_pp_size != self.pp_size,
-        )
-        if align_err is not None:
-            return finish([], [], align_err)
-        groups_match = _groups_match(local_regions, remote_regions)
-        if not groups_match:
-            # The local side is the destination of a pull read.
-            layout_err = self._validate_region_mapped_layout(
-                meta,
-                pre_align_remote if is_pull else pre_align_local,
-                pre_align_local if is_pull else pre_align_remote,
-            )
-            if layout_err is not None:
-                return finish([], [], layout_err)
-        split_err = _kernel_split_error(
-            local_regions,
-            remote_regions,
-            self._physical_blocks_per_logical_kv_block,
-            meta.physical_blocks_per_group,
-        )
-        if split_err is not None:
-            return finish([], [], split_err)
-        # Head checks must see every layer name. Coalesce keeps only the first.
-        head_err = self._validate_head_resharding_layout(
-            meta.remote_tp_size, local_regions
-        )
-        if head_err is not None:
-            return finish([], [], head_err)
-        # Hetero TP indexes kv_block_len as one head-sharded payload. A merged
-        # multi-layer span would land that offset on the wrong layer.
-        # Replicated KV keeps that offset at 0. MLA is replicated in practice;
-        # gating on use_mla alone would promote and then fail the length check
-        # for a non-replicated MLA rank with tp_ratio != 1.
-        tp_ratio = _get_tp_ratio(self.tp_size, meta.remote_tp_size)
-        if groups_match and (tp_ratio == 1 or producer_replicated):
-            covered_both_sides = len(local_regions) == len(pre_align_local) and len(
-                remote_regions
-            ) == len(pre_align_remote)
-            n_aligned = len(local_regions)
-            local_regions, remote_regions = _coalesce_contiguous_transfer_regions(
-                local_regions,
-                remote_regions,
-                promote_full_row=covered_both_sides,
-            )
-            logger.info(
-                "Mooncake packed coalesce: %s aligned regions -> %s transfer regions.",
-                n_aligned,
-                len(local_regions),
-            )
-        prepared = (local_regions, remote_regions, None)
-        self._prepared_transfer_regions[cache_key] = prepared
-        if not is_pull:
-            self._remember_peer_layout(meta, prepared)
-        return prepared
+    def _prepare_push_plan(self, meta: MooncakeXferMetadata) -> TransferPlan:
+        plan = self._plan_layer_copies(self._layout, TransferLayout.from_peer(meta))
+        if meta.layout_id:
+            key = self._peer_layout_key(meta)
+            self._layout_by_peer[key] = plan
+            self._layout_by_peer.move_to_end(key)
+            if len(self._layout_by_peer) > _MAX_PEER_LAYOUTS:
+                self._layout_by_peer.popitem(last=False)
+        return plan
 
     def _peer_layout_key(self, meta: MooncakeXferMetadata) -> tuple:
         return (
@@ -4449,26 +3350,9 @@ class MooncakeConnectorWorker:
             meta.remote_pp_size,
             meta.remote_tp_size,
             meta.layout_id,
-            tuple(meta.physical_blocks_per_group),
         )
 
-    def _remember_peer_layout(
-        self,
-        meta: MooncakeXferMetadata,
-        prepared: tuple[list[TransferRegion], list[TransferRegion], str | None],
-    ) -> None:
-        local_regions, remote_regions, err = prepared
-        if err is not None or not meta.layout_id:
-            return
-        key = self._peer_layout_key(meta)
-        self._layout_by_peer[key] = (local_regions, remote_regions)
-        self._layout_by_peer.move_to_end(key)
-        while len(self._layout_by_peer) > _MAX_PEER_LAYOUTS:
-            self._layout_by_peer.popitem(last=False)
-
-    def _lookup_peer_layout(
-        self, meta: MooncakeXferMetadata
-    ) -> tuple[list[TransferRegion], list[TransferRegion]] | None:
+    def _lookup_peer_layout(self, meta: MooncakeXferMetadata) -> TransferPlan | None:
         key = self._peer_layout_key(meta)
         stored = self._layout_by_peer.get(key)
         if stored is not None:
@@ -4501,6 +3385,7 @@ class MooncakeConnectorWorker:
             for req_id, pull_meta in pull_metas.items()
         }
         meta = self._build_xfer_metadata(req_blocks, include_regions=include_layout)
+        meta.remote_pp_rank = self.pp_rank
         meta.remote_pcp_rank = self.pcp_rank
         meta.remote_pcp_size = (
             self.vllm_config.parallel_config.prefill_context_parallel_size
@@ -4512,7 +3397,6 @@ class MooncakeConnectorWorker:
                 for req_id, pull_meta in pull_metas.items()
             }
             meta.remote_engine_id = self.engine_id
-            meta.remote_pp_rank = self.pp_rank
             meta.logical_block_size = self.logical_block_size
             if include_layout:
                 meta.cache_specs = self._cache_specs
@@ -4525,112 +3409,20 @@ class MooncakeConnectorWorker:
         include_regions: bool,
         read_lease_timeout_s: float | None = None,
     ) -> MooncakeXferMetadata:
-        meta = MooncakeXferMetadata(
+        return MooncakeXferMetadata(
             remote_hostname=self.hostname,
             remote_port=self.rpc_port,
             remote_tp_size=self.tp_size,
             remote_tp_rank=self.tp_rank,
             remote_pp_size=self.pp_size,
-            physical_blocks_per_group=list(self._physical_blocks_per_logical_kv_block),
-            producer_cache_replicated=self._producer_cache_is_replicated(),
+            physical_blocks_per_group=(self._layout.splits if include_regions else []),
             layout_id=self._kv_layout_id,
             req_blocks=req_blocks,
-            kv_caches_base_addr=[],
-            block_lens=[],
-            kv_block_lens=[],
+            regions=self.registered_regions if include_regions else [],
             requires_draft_context_kv=(
-                self.projects_draft_context_kv
-                if include_regions or self._layerwise
-                else False
+                include_regions and self._layout.requires_draft_context_kv
             ),
             read_lease_timeout_s=read_lease_timeout_s,
-        )
-        if include_regions:
-            meta.kv_caches_base_addr = self.kv_caches_base_addr
-            meta.block_lens = self.block_len_per_layer
-            meta.kv_block_lens = self.kv_block_len_per_layer
-            meta.registered_layer_names = self.registered_layer_names
-            meta.registered_layer_indices = self.registered_layer_indices
-            meta.registered_group_indices = self.registered_group_indices
-            meta.registered_shared_group_ids = [
-                list(groups) for groups in self.region_shared_groups
-            ]
-            meta.registered_row_offsets = self.region_row_offsets
-        return meta
-
-    def _validate_head_resharding_layout(
-        self, remote_tp_size: int, local_regions: list[TransferRegion]
-    ) -> str | None:
-        """Reject unsupported layouts before splitting or gathering KV heads."""
-        if self.use_mla or self.kv_cache_config.has_mamba_layers:
-            return None
-        num_kv_heads = self.transfer_topo.total_num_kv_heads
-        if min(self.tp_size, num_kv_heads) == min(remote_tp_size, num_kv_heads):
-            return None
-
-        for region in local_regions:
-            spec = self._layer_specs[region.layer_name]
-            if not isinstance(spec, AttentionSpec):
-                continue
-            if spec.page_size_bytes > spec.unpadded_page_size_bytes:
-                return (
-                    "Mooncake KV-head re-sharding is not supported for padded "
-                    f"KV pages (layer {region.layer_name})."
-                )
-            if spec.kv_quant_mode.is_nvfp4:
-                return (
-                    "Mooncake KV-head re-sharding is not supported for NVFP4 KV cache."
-                )
-        return None
-
-    def _get_transfer_regions(
-        self,
-        base_addrs: list[int],
-        block_lens: list[int],
-        kv_block_lens: list[int],
-        layer_names: list[str],
-        layer_indices: list[int],
-        group_indices: list[int] | None = None,
-        shared_group_ids: list[tuple[int, ...]] | None = None,
-        row_offsets: list[int] | None = None,
-    ) -> list[TransferRegion]:
-        if not group_indices:
-            group_indices = [
-                self.kv_cache_config.transfer_group_index_by_layer.get(layer_name, 0)
-                for layer_name in layer_names
-            ]
-        return _expand_transfer_regions(
-            base_addrs=base_addrs,
-            block_lens=block_lens,
-            kv_block_lens=kv_block_lens,
-            layer_names=layer_names,
-            layer_indices=layer_indices,
-            group_indices=group_indices,
-            shared_group_ids=shared_group_ids,
-            row_offsets=row_offsets,
-        )
-
-    def _total_num_kv_heads(self) -> int | None:
-        if self.use_mla or self.kv_cache_config.has_mamba_layers:
-            return None
-        return self.transfer_topo.total_num_kv_heads
-
-    def _get_sender_transfer_plan(
-        self,
-        local_kv_block_len: int,
-        remote_kv_block_len: int,
-        remote_tp_rank: int,
-        remote_tp_size: int,
-    ) -> tuple[bool, int, int, int]:
-        return _compute_sender_transfer_plan(
-            local_tp_rank=self.tp_rank,
-            local_tp_size=self.tp_size,
-            remote_tp_rank=remote_tp_rank,
-            remote_tp_size=remote_tp_size,
-            local_kv_block_len=local_kv_block_len,
-            remote_kv_block_len=remote_kv_block_len,
-            producer_cache_replicated=self._producer_cache_is_replicated(),
-            total_num_kv_heads=self._total_num_kv_heads(),
         )
 
     def _init_layerwise_state(self) -> None:
@@ -4648,7 +3440,6 @@ class MooncakeConnectorWorker:
         self.retired_transfer_expiry_times: dict[str, float] = {}
         self._layer_index_by_name: dict[str, int] = {}
         self._cache_specs: dict[str, str] = {}
-        self._local_transfer_regions: list[TransferRegion] = []
         self._lease_renewals: SimpleQueue[tuple[TransferId, float]] = SimpleQueue()
 
     def _get_finished_layerwise(self) -> tuple[set[str] | None, set[str] | None]:
@@ -4790,72 +3581,26 @@ class MooncakeConnectorWorker:
 
     def _prepare_layerwise_regions(
         self, meta: MooncakeXferMetadata
-    ) -> tuple[list[TransferRegion], list[TransferRegion]]:
-        local = self._local_transfer_regions
-        remote = self._get_transfer_regions(
-            meta.kv_caches_base_addr,
-            meta.block_lens,
-            meta.kv_block_lens,
-            meta.registered_layer_names,
-            meta.registered_layer_indices,
-            meta.registered_group_indices,
-            [tuple(groups) for groups in meta.registered_shared_group_ids] or None,
-            meta.registered_row_offsets or None,
-        )
-        if any(r.group_index < 0 for r in (*local, *remote)):
-            raise ValueError(
-                "Layerwise requires individually attributable cache regions"
-            )
-        for kv_cache_name in set(self._layer_specs) & set(meta.registered_layer_names):
-            cache_group = self.kv_cache_config.transfer_groups[
-                self.get_group_from_layer_name(kv_cache_name)
-            ]
-            if issubclass(
-                cache_group.manager_cls, (MambaManager, CircularBufferManager)
-            ) and (meta.remote_tp_size != self.tp_size):
+    ) -> dict[str, LayerTransfer]:
+        producer = self._layout
+        consumer = TransferLayout.from_peer(meta)
+        layers = {}
+        for src, dst in self._pair_layers(producer, consumer):
+            name = src.layer_name
+            group = self.kv_cache_config.transfer_groups[src.group_index]
+            if (
+                issubclass(group.manager_cls, (MambaManager, CircularBufferManager))
+                and self.tp_size != meta.remote_tp_size
+            ):
                 raise ValueError("Recurrent states currently require equal TP sizes")
-            if meta.cache_specs.get(kv_cache_name) != self._cache_specs[kv_cache_name]:
-                raise ValueError(f"Incompatible cache semantics for {kv_cache_name}")
-        local, remote, error = _align_transfer_regions(
-            local, remote, allow_partial_layers=True
-        )
-        if error:
-            raise ValueError(error)
-        error = _kernel_split_error(
-            local,
-            remote,
-            self._physical_blocks_per_logical_kv_block,
-            meta.physical_blocks_per_group,
-        )
-        if error:
-            raise ValueError(error)
-        remote = [
-            replace(
-                region,
-                group_index=local_region.group_index,
-                shared_group_ids=(local_region.group_index,),
-            )
-            for local_region, region in zip(local, remote, strict=True)
-        ]
-        if (self.tp_size == meta.remote_tp_size or self.use_mla) and any(
-            p.kv_block_len != d.kv_block_len for p, d in zip(local, remote)
-        ):
-            raise ValueError("Peer cache component payload lengths differ")
-        error = self._validate_head_resharding_layout(
-            meta.remote_tp_size, local
-        ) or _validate_asymmetric_region_lengths(
-            local_regions=local,
-            remote_regions=remote,
-            local_tp_size=self.tp_size,
-            remote_tp_size=meta.remote_tp_size,
-            producer_cache_replicated=self._producer_cache_is_replicated(),
-            total_num_kv_heads=(
-                None if self.use_mla else self.transfer_topo.total_num_kv_heads
-            ),
-        )
-        if error:
-            raise ValueError(error)
-        return local, remote
+            if meta.cache_specs.get(name) != self._cache_specs[name]:
+                raise ValueError(f"Incompatible cache semantics for {name}")
+            copies = slice_layer_copies(src, dst, producer, consumer)
+            if copies:
+                layers[name] = LayerTransfer(
+                    dst.group_index, producer.splits[src.group_index], copies
+                )
+        return layers
 
     def _check_layerwise_coverage(
         self, response: MooncakeXferResponse, pull_metas: dict[ReqId, PullReqMeta]
@@ -4887,22 +3632,19 @@ class MooncakeConnectorWorker:
         return get_pcp_group().rank_in_group
 
     def _init_layerwise_layout(self) -> None:
-        if self.opaque_packed_storages:
-            raise ValueError("Layerwise requires individually addressable layers")
         writers: dict[tuple[int, int, int, int], str] = {}
-        for name, group, base, stride, length in zip(
-            self.registered_layer_names,
-            self.registered_group_indices,
-            self.kv_caches_base_addr,
-            self.block_len_per_layer,
-            self.kv_block_len_per_layer,
-        ):
-            # HMA groups may alias storage but own distinct live block IDs.
-            if writers.setdefault((group, base, stride, length), name) != name:
+        for region in self._layout.layers.values():
+            key = (
+                region.group_index,
+                region.base_addr,
+                region.block_stride,
+                region.page_size,
+            )
+            if writers.setdefault(key, region.layer_name) != region.layer_name:
                 raise ValueError("Layerwise cannot distinguish aliased cache writers")
-        self._layer_index_by_name = dict(
-            zip(self.registered_layer_names, self.registered_layer_indices)
-        )
+        self._layer_index_by_name = {
+            name: extract_layer_index(name) for name in self._layout.layers
+        }
         self._prefix_layer_indices = {
             index
             for index in self._layer_index_by_name.values()
@@ -4923,19 +3665,6 @@ class MooncakeConnectorWorker:
         self._cache_specs = {
             name: self._spec_signature(name) for name in self._layer_specs
         }
-        self._local_transfer_regions = [
-            replace(region, shared_group_ids=(region.group_index,))
-            for region in self._get_transfer_regions(
-                self.kv_caches_base_addr,
-                self.block_len_per_layer,
-                self.kv_block_len_per_layer,
-                self.registered_layer_names,
-                self.registered_layer_indices,
-                self.registered_group_indices,
-                self.region_shared_groups,
-                self.region_row_offsets,
-            )
-        ]
 
     def process_decode_ready_requests(self) -> None:
         for destination in self._layerwise_request_handler.get_decode_ready_requests():
@@ -4974,7 +3703,11 @@ class MooncakeConnectorWorker:
         group = self.kv_cache_config.transfer_groups[
             self.get_group_from_layer_name(kv_cache_name)
         ]
-        policy = (group.manager_cls.__name__, group.manager_config.params)
+        params = group.manager_config.params
+        if isinstance(params, MambaManager.Params):
+            # Scratch slots are local to each peer and never transferred.
+            params = replace(params, num_speculative_blocks=0)
+        policy = (group.manager_cls.__name__, params)
         if issubclass(group.manager_cls, CircularBufferManager):
             assert isinstance(spec, AttentionSpec)
             return repr(
@@ -5017,59 +3750,34 @@ class MooncakeConnectorWorker:
             )
         )
 
-    def _build_layer_transfer_params(
-        self, task: SendTask, block_runs: BlockRuns | None = None
-    ) -> tuple[NDArray[np.uint64], NDArray[np.uint64], NDArray[np.uint64]]:
-        local, remote = task.destination.layout.regions_by_layer[task.kv_cache_name]
-        return self._build_block_descriptors(
-            [list(group) for group in task.block_ids],
-            [list(group) for group in task.remote_block_ids],
-            task.destination.meta,
-            local,
-            remote,
-            block_runs,
-        )
-
     def _send_batch(
         self, session: str, tasks: tuple[SendTask, ...], event: torch.Event
     ) -> SendResult:
         """Executor: prepare and send one destination's batch."""
         result = SendResult()
-        planned_transfers = []
-        block_runs_by_mapping: dict[tuple, BlockRuns] = {}
-        for layer_transfer_task in tasks:
-            block_runs = block_runs_by_mapping.setdefault(
-                (layer_transfer_task.block_ids, layer_transfer_task.remote_block_ids),
-                {},
-            )
-            src, dst, sizes = self._build_layer_transfer_params(
-                layer_transfer_task, block_runs
-            )
-            planned_transfers.append((layer_transfer_task, src, dst, sizes))
-        event.synchronize()
-        src_chunks: list[NDArray[np.uint64]] = []
-        dst_chunks: list[NDArray[np.uint64]] = []
-        length_chunks: list[NDArray[np.uint64]] = []
-        for layer_transfer_task, src, dst, sizes in planned_transfers:
-            src_chunks.append(src)
-            dst_chunks.append(dst)
-            length_chunks.append(sizes)
+        batches: dict[tuple, list[BlockCopy]] = defaultdict(list)
+        for task in tasks:
+            name = task.kv_cache_name
+            layer = task.destination.layout.layers[name]
+            blocks = task.blocks
+            if blocks.source:
+                key = (layer.split, blocks.source, blocks.destination)
+                batches[key].extend(layer.copies)
             result.progress.append(
                 (
-                    layer_transfer_task.transfer_id,
-                    layer_transfer_task.destination.meta.worker_key,
-                    layer_transfer_task.kv_cache_name,
-                    layer_transfer_task.end_tokens,
+                    task.transfer_id,
+                    task.destination.meta.worker_key,
+                    name,
+                    blocks.end_tokens,
                 )
             )
-        batch_src = _concat_transfer_arrays(src_chunks)
-        if len(batch_src):
-            error = self._send_blocks(
-                session,
-                batch_src,
-                _concat_transfer_arrays(dst_chunks),
-                _concat_transfer_arrays(length_chunks),
-            )
+
+        sources, targets, sizes = plan_block_descriptors(
+            (split, src, dst, copies) for (split, src, dst), copies in batches.items()
+        )
+        event.synchronize()
+        if len(sources):
+            error = self._send_blocks(session, sources, targets, sizes)
             if error is not None:
                 raise RuntimeError(error)
         return result
@@ -5105,7 +3813,7 @@ class MooncakeConnectorWorker:
     ):
         meta = destination.meta
         local_group_index = self.get_group_from_layer_name(kv_cache_name)
-        remote_group_index = destination.layout.remote_group_by_layer[kv_cache_name]
+        remote_group_index = destination.layout.layers[kv_cache_name].remote_group
         _, remote_block_ids = meta.req_blocks[destination.remote_req_id]
         remote_group_block_ids = remote_block_ids[remote_group_index]
         if not remote_group_block_ids:
@@ -5176,19 +3884,7 @@ class MooncakeConnectorWorker:
         block_mapping = cached_block_slices[slice_key]
         if block_mapping is None:
             return None
-        local_groups: list[tuple[int, ...]] = [()] * len(state.block_ids)
-        remote_groups: list[tuple[int, ...]] = [()] * len(state.block_ids)
-        local_groups[local_group_index] = block_mapping.source
-        remote_groups[local_group_index] = block_mapping.destination
-        assert state.req_id is not None
-        return SendTask(
-            transfer_id=state.transfer_id,
-            destination=destination,
-            kv_cache_name=kv_cache_name,
-            block_ids=tuple(local_groups),
-            remote_block_ids=tuple(remote_groups),
-            end_tokens=block_mapping.end_tokens,
-        )
+        return SendTask(state.transfer_id, destination, kv_cache_name, block_mapping)
 
     def _submit_available_layers(self) -> None:
         """Model thread: snapshot block ranges and retain their destination layouts."""
@@ -5299,7 +3995,8 @@ class MooncakeConnectorWorker:
                             and task.destination.meta.worker_key == worker_key
                         ):
                             submitted[task.kv_cache_name] = max(
-                                submitted.get(task.kv_cache_name, -1), task.end_tokens
+                                submitted.get(task.kv_cache_name, -1),
+                                task.blocks.end_tokens,
                             )
                             relevant = True
                     if relevant:
@@ -5366,8 +4063,15 @@ class MooncakeConnectorWorker:
         self._ready_event = self._record_event()
         self._process_pending_transfers()
 
-    def wait_for_save(self) -> None:
+    def wait_for_save(self, metadata: MooncakeConnectorMetadata | None = None) -> None:
         if not self._layerwise:
+            if self.pcp_rank != 0 or metadata is None or not metadata.reqs_to_arm:
+                return
+            kv_ready = torch.cuda.Event(blocking=True)
+            kv_ready.record()
+            asyncio.run_coroutine_threadsafe(
+                self._arm_send_reqs(metadata.reqs_to_arm, kv_ready), self.sender_loop
+            )
             return
         if not self.is_kv_producer or not self.prefilling_transfer_ids:
             return
@@ -5385,30 +4089,6 @@ class MooncakeConnectorWorker:
         self.cached_block_slices.clear()
         self.prefilling_transfer_ids = ()
         self._saved_layer_indices.clear()
-
-
-def _normalize_paired_block_order(
-    src_ids: list[int], dst_ids: list[int]
-) -> tuple[list[int], list[int]]:
-    """Reverse jointly descending consecutive runs without changing block pairs."""
-    if len(src_ids) < 2:
-        return src_ids, dst_ids
-
-    descending = (np.diff(np.asarray(src_ids, dtype=np.int64)) == -1) & (
-        np.diff(np.asarray(dst_ids, dtype=np.int64)) == -1
-    )
-    if not descending.any():
-        return src_ids, dst_ids
-    if descending.all():
-        return src_ids[::-1], dst_ids[::-1]
-
-    boundaries = np.flatnonzero(np.diff(descending, prepend=False, append=False))
-    src_ids, dst_ids = src_ids.copy(), dst_ids.copy()
-    for start, stop in boundaries.reshape(-1, 2):
-        # A run of descending edges covers one more block than edges.
-        src_ids[start : stop + 1] = src_ids[start : stop + 1][::-1]
-        dst_ids[start : stop + 1] = dst_ids[start : stop + 1][::-1]
-    return src_ids, dst_ids
 
 
 def get_mooncake_side_channel_port(vllm_config: VllmConfig) -> int:

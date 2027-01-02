@@ -70,6 +70,9 @@ class AttentionBackend(ABC):
     # Can forward() run with key/value omitted after a fused op wrote the cache?
     supports_kv_cache_update_bypass: bool = False
 
+    # Does it verify tree drafts along `CommonAttentionMetadata.spec_tree_parents`?
+    supports_spec_tree_verify: bool = False
+
     @staticmethod
     def get_supported_kernel_block_sizes(
         kv_cache_spec: "KVCacheSpec | None" = None,
@@ -100,6 +103,15 @@ class AttentionBackend(ABC):
     @abstractmethod
     def get_builder_cls():  # -> Type["AttentionMetadataBuilder"]:
         raise NotImplementedError
+
+    @classmethod
+    def get_fast_prefill_backend_cls(cls) -> type["AttentionBackend"]:
+        """The backend for this backend's KV-sharing fast prefill layers. Override
+        when they need a custom metadata builder. `full_cls_name()` must differ from
+        this backend's, so that these layers get their own attention group."""
+        from vllm.v1.attention.backends.utils import create_fast_prefill_custom_backend
+
+        return create_fast_prefill_custom_backend("FastPrefill", cls)
 
     @classmethod
     def full_cls_name(cls) -> tuple[str, str]:
@@ -500,6 +512,13 @@ class CommonAttentionMetadata:
     """Sparse `row_idx -> (checkpoint_offset, checkpoint_block_id)` map for
     this KV cache group, planned by the scheduler. `None` when no row exports
     a checkpoint."""
+
+    spec_tree_parents: torch.Tensor | None = None
+    """(batch_size, num_speculative_tokens + 1) parent of each verify row of a
+    speculator that drafts trees: row r of request i's query attends its
+    context, itself and its ancestors along `spec_tree_parents[i]` (-1 at the
+    root; a chain for requests without drafts). `None` for chain speculation.
+    Only backends that declare `supports_spec_tree_verify` read it."""
 
     _num_computed_tokens_cache: torch.Tensor | None = None
     _token_to_req_indices_cache: torch.Tensor | None = None
@@ -1030,6 +1049,8 @@ class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
     """MLA attention implementation with forward_mqa and forward_mha methods."""
 
     supports_pcp: bool = True
+    # Whether forward_mqa runs ShardQ metadata and is validated.
+    supports_shardq: ClassVar[bool] = False
     use_shardq: bool = False
 
     def get_fp8_ds_mla_row_bytes(self) -> int:

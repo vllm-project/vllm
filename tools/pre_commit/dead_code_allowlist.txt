@@ -71,10 +71,8 @@ vllm/distributed/device_communicators/pynccl_wrapper.py:unused-attribute:ncclRed
 vllm/distributed/device_communicators/pynccl_wrapper.py:unused-method:NCCLLibrary.ncclCommDestroy
 vllm/distributed/ec_transfer/ec_connector/base.py:unused-method:ECConnectorBase.register_caches
 vllm/distributed/ec_transfer/ec_connector/metrics.py:unused-attribute:ECConnectorPromMetrics._ec_transfer_config
-vllm/distributed/ec_transfer/ec_connector/metrics.py:unused-attribute:ECConnectorPromMetrics._gauge_cls
 vllm/distributed/ec_transfer/ec_connector/metrics.py:unused-attribute:ECConnectorPromMetrics._labelnames
 vllm/distributed/ec_transfer/ec_connector/metrics.py:unused-attribute:ECConnectorPromMetrics.per_engine_labelvalues
-vllm/distributed/ec_transfer/ec_connector/tiering/filesystem.py:unused-method:ECFileSystemTierManager.io_stats
 vllm/distributed/elastic_ep/elastic_execute.py:unused-method:ElasticEPScalingExecutor.clear_async
 vllm/distributed/elastic_ep/elastic_execute.py:unused-method:ElasticEPScalingExecutor.commit_scale_down
 vllm/distributed/elastic_ep/elastic_execute.py:unused-method:ElasticEPScalingExecutor.commit_scale_up
@@ -264,7 +262,6 @@ vllm/platforms/cpu.py:unused-method:CpuPlatform.supports_structured_output
 vllm/platforms/interface.py:unused-attribute:Platform.additional_env_vars
 vllm/platforms/interface.py:unused-method:Platform.get_infinity_values
 vllm/platforms/rocm.py:unused-attribute:RocmPlatform.additional_env_vars
-vllm/platforms/tpu.py:unused-variable:USE_TPU_INFERENCE
 vllm/plugins/io_processors/interface.py:unused-method:IOProcessor.merge_sampling_params
 vllm/plugins/io_processors/interface.py:unused-method:IOProcessor.post_process_async
 vllm/plugins/io_processors/interface.py:unused-method:IOProcessor.pre_process_async
@@ -310,7 +307,6 @@ vllm/tracing/utils.py:unused-attribute:SpanAttributes.GEN_AI_LATENCY_TIME_IN_SCH
 vllm/tracing/utils.py:unused-attribute:SpanAttributes.GEN_AI_RESPONSE_MODEL
 vllm/tracing/utils.py:unused-attribute:SpanAttributes.GEN_AI_USAGE_NUM_SEQUENCES
 vllm/transformers_utils/chat_templates/registry.py:unused-function:register_chat_template_fallback_path
-vllm/triton_utils/force_first_config.py:unused-function:is_installed
 vllm/usage/usage_lib.py:unused-attribute:UsageMessage.cpu_family_model_stepping
 vllm/usage/usage_lib.py:unused-attribute:UsageMessage.cpu_type
 vllm/usage/usage_lib.py:unused-attribute:UsageMessage.cuda_runtime
