@@ -1708,7 +1708,9 @@ class NemotronH_Nano_VL_V2(
     ) -> torch.Tensor | None:
         return self.language_model.compute_logits(hidden_states)
 
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+    def load_weights(
+        self, weights: Iterable[tuple[str, torch.Tensor]]
+    ) -> set[str] | None:
         mm_config = self.model_config.multimodal_config
         assert mm_config is not None
         load_multimodal_weights = not all(
@@ -1721,6 +1723,18 @@ class NemotronH_Nano_VL_V2(
             if load_multimodal_weights and self.vision_final_layernorm is not None
             else {}
         )
+        loaded_params: set[str] = set()
+        vision_norm_loaded: set[str] = set()
+        tracking_available = True
+
+        def add_prefixed(prefix: str, names: Iterable[str] | None) -> None:
+            # Keep loading if a submodule does not report names, but disable
+            # tracking so missing weights are not reported from a partial set.
+            nonlocal tracking_available
+            if names is None:
+                tracking_available = False
+                return
+            loaded_params.update(maybe_prefix(prefix, name) for name in names)
 
         def is_llm(name: str) -> bool:
             return name.startswith("language_model")
@@ -1785,13 +1799,18 @@ class NemotronH_Nano_VL_V2(
                     )
                     with torch.no_grad():
                         default_weight_loader(vision_norm_params[param_name], w)
+                    vision_norm_loaded.add(param_name)
 
         # Fully drain the generator so every mm tensor is buffered, even if
         # the LLM loader stops iterating early.
         llm_weights_iter = llm_weights_gen()
-        self.language_model.load_weights(llm_weights_iter)
+        language_loaded = self.language_model.load_weights(llm_weights_iter)
         for _ in llm_weights_iter:
             pass
+        add_prefixed("language_model", language_loaded)
+        loaded_params.update(
+            maybe_prefix("vision_final_layernorm", name) for name in vision_norm_loaded
+        )
 
         if load_multimodal_weights:
             for trimmed_name, w in adapter_weights:
@@ -1800,9 +1819,14 @@ class NemotronH_Nano_VL_V2(
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 with torch.no_grad():
                     weight_loader(param, w)
-            self.vision_model.load_weights(vision_weights)
+                loaded_params.add(maybe_prefix("mlp1", trimmed_name))
+            add_prefixed("vision_model", self.vision_model.load_weights(vision_weights))
             if self.sound_encoder is not None and len(sound_weights) > 0:
-                self.sound_encoder.load_weights(sound_weights)
+                add_prefixed(
+                    "sound_encoder", self.sound_encoder.load_weights(sound_weights)
+                )
+
+        return loaded_params if tracking_available else None
 
     def get_vit_model_from_radio_config(
         self,
