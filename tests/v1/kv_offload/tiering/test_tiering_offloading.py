@@ -1925,6 +1925,101 @@ class TestTieringOffloadingManager:
         assert self.manager.prepare_store(queued, [16, 32, 48], other, trigger=trigger)
         assert self.manager.commit_hits(wanted, [64, 80], other) is not None
 
+    def _offer_to_store(
+        self,
+        keys: list[OffloadKey],
+        *,
+        trigger: StoreTrigger = StoreTrigger.ON_COMPUTE,
+        drain: bool = False,
+    ) -> list[OffloadKey]:
+        """Offer `keys` for another request. Returns those that are stored now."""
+        writer = ReqContext(req_id="writer")
+        self._start_request(writer)
+        output = self.manager.prepare_store(
+            keys, positions_for(keys), writer, trigger=trigger, drain=drain
+        )
+        assert output is not None
+        stored = list(output.keys_to_store)
+        assert output.keys_to_retry == keys[len(stored) :]
+        self.manager.complete_store(
+            stored, positions_for(stored), writer, trigger=trigger
+        )
+        return stored
+
+    @pytest.mark.parametrize(
+        "num_residents, trigger, drain, num_stored",
+        [
+            (0, StoreTrigger.ON_COMPUTE, False, 2),
+            (1, StoreTrigger.ON_COMPUTE, False, 2),
+            (0, StoreTrigger.ON_HIT, False, 2),
+            (0, StoreTrigger.ON_COMPUTE, True, 5),
+            (0, StoreTrigger.ON_PREEMPTION, False, 5),
+        ],
+    )
+    def test_store_leaves_the_room_of_promotions(
+        self, manager_setup, num_residents, trigger, drain, num_stored
+    ):
+        """A store of a running request gets the room beyond the hit that another
+        request has just committed, and the hit loads. A store that cannot wait
+        takes the room."""
+        hit = to_keys(range(3))
+        self._start_request()
+        if num_residents:
+            self._write_primary(hit[:num_residents])
+        for key in hit[num_residents:]:
+            self.secondary_tier1.chunks[key] = True
+        assert self.manager.commit_hits(hit, positions_for(hit), _CTX) is not None
+
+        keys = to_keys(range(10, 15))
+        assert (
+            self._offer_to_store(keys, trigger=trigger, drain=drain)
+            == keys[:num_stored]
+        )
+        self._simulate_on_schedule_end()
+        committed = self.manager.commit_hits(hit, positions_for(hit), _CTX)
+        assert (committed is not None and committed.readable) == (num_stored == 2)
+
+    def test_store_leaves_the_room_until_the_tier_claims_it(
+        self, manager_setup, monkeypatch
+    ):
+        """A tier can claim the slots of a promotion some steps after its commit.
+        The stores of these steps leave them, and the rest of the hit."""
+        hit = to_keys(range(3))
+        self._start_request()
+        self._write_primary(hit[:1])
+        self._write_primary(to_keys(range(20, 24)))
+        for key in hit:
+            self.secondary_tier1.chunks[key] = True
+        loads: list[TransferJob] = []
+        submit_load = self.secondary_tier1.submit_load
+        with monkeypatch.context() as m:
+            m.setattr(self.secondary_tier1, "submit_load", loads.append)
+            assert self.manager.commit_hits(hit, positions_for(hit), _CTX) is not None
+            self._simulate_on_schedule_end()
+        assert len(self._offer_to_store(to_keys(range(10, 15)))) == 2
+        assert self.primary_tier.lookup(hit[:1], _CTX) == [LookupResult.HIT]
+        submit_load(loads[0])
+        self._simulate_on_schedule_end()
+        committed = self.manager.commit_hits(hit, positions_for(hit), _CTX)
+        assert committed is not None and committed.readable
+
+    @pytest.mark.parametrize("num_keys, num_kept", [(2, 1), (5, 0)])
+    def test_store_that_cannot_wait_spares_a_waiting_hit(
+        self, manager_setup, num_keys, num_kept
+    ):
+        """The tail of a finished request takes the primary chunks of a hit that
+        waits for its promotions only if it needs them."""
+        hit = to_keys(range(2))
+        self._start_request()
+        self._write_primary(hit[:1])
+        self._write_primary(to_keys(range(20, 24)))
+        self.secondary_tier1.chunks[hit[1]] = True
+        assert self.manager.commit_hits(hit, positions_for(hit), _CTX) is not None
+
+        keys = to_keys(range(10, 10 + num_keys))
+        assert self._offer_to_store(keys, drain=True) == keys
+        assert count_hits(self.primary_tier, hit[:1]) == num_kept
+
     def test_failed_promotion_submit_frees_its_room(self, manager_setup, monkeypatch):
         """A promotion whose submit raises gives back the room it held."""
         first, second = to_keys(range(3)), to_keys(range(3, 6))
@@ -3835,11 +3930,9 @@ class TestTieringOffloadingManager:
         assert (
             self.manager.commit_hits(plan_a, positions_for(plan_a), ctx_a) is not None
         )
-        count_residents = MagicMock(
-            wraps=self.manager._count_pending_evictable_residents
-        )
+        count_residents = MagicMock(wraps=self.manager._pending_evictable_residents)
         monkeypatch.setattr(
-            self.manager, "_count_pending_evictable_residents", count_residents
+            self.manager, "_pending_evictable_residents", count_residents
         )
 
         claim = self.manager._claim([first, second], {}, ctx_b, 0, kind=JobKind.SERVE)

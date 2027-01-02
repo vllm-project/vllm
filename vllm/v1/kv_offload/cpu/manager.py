@@ -601,7 +601,12 @@ class CPUOffloadingManager(OffloadingManager):
         *,
         trigger: StoreTrigger,
         drain: bool = False,
+        num_reserved_chunks: int = 0,
+        extra_protected: set[OffloadKey] | None = None,
     ) -> PrepareStoreOutput | None:
+        """Prepare a GPU-to-CPU store of the offered keys that fit besides
+        `num_reserved_chunks` available chunks. Eviction spares the keys in
+        `extra_protected`, unless the store would fail without them."""
         return self._prepare_store(
             keys,
             key_positions(keys, positions),
@@ -609,6 +614,8 @@ class CPUOffloadingManager(OffloadingManager):
             allow_partial=True,
             record_stored=True,
             drain=drain,
+            num_reserved_chunks=num_reserved_chunks,
+            extra_protected=extra_protected,
         )
 
     def _prepare_store(
@@ -620,7 +627,8 @@ class CPUOffloadingManager(OffloadingManager):
         allow_partial: bool = False,
         drain: bool = False,
         record_stored: bool = False,
-        extra_protected: Iterable[OffloadKey] = (),
+        num_reserved_chunks: int = 0,
+        extra_protected: set[OffloadKey] | None = None,
     ) -> PrepareStoreOutput | None:
         if not isinstance(keys, list):
             keys = list(keys)
@@ -713,7 +721,9 @@ class CPUOffloadingManager(OffloadingManager):
                 else len(keys_to_store)
             )
             num_available = (
-                self._get_num_free_chunks() + self._num_evictable_cache_chunks
+                self._get_num_free_chunks()
+                + self._num_evictable_cache_chunks
+                - num_reserved_chunks
             )
             # Protected chunks are not evicted, so they are not room for the offer.
             num_evictable_protected_slots = 0
@@ -779,7 +789,9 @@ class CPUOffloadingManager(OffloadingManager):
                 return None
             # There is a still a chance for eviction failure as some of the
             # idle chunks might be in the protected list.
-            extended = protected.union(extra_protected)
+            extended = protected
+            if extra_protected:
+                extended = protected | extra_protected if protected else extra_protected
             evicted = self._policy.evict(num_chunks_to_evict, extended)
             if evicted is None and len(extended) > len(protected):
                 # Evicting an extra protected chunk beats failing the write.
