@@ -210,6 +210,41 @@ def test_grouped_topk_padding_changes_on_graph_replay(
         assert torch.equal(ids, baseline_ids.masked_fill(pattern[:, None], -1))
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+@pytest.mark.parametrize("num_tokens", [1, 16, 17])
+def test_grouped_topk_pdl_edges(num_tokens: int):
+    """Only small launches on SM90+ should capture a programmatic dependency."""
+    from cuda.bindings import driver as cu
+
+    set_random_seed(0)
+    scores = torch.randn((num_tokens, 128), device="cuda")
+    bias = torch.zeros(128, device="cuda")
+
+    def route():
+        # Capture a real producer so the top-k launch has an incoming edge.
+        return torch.ops._moe_C.grouped_topk(-scores, 8, 4, 8, True, 2.5, bias, 1, None)
+
+    expected = route()
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.graph(graph):
+        actual = route()
+
+    # CUDA 13 dropped the _v2 suffix from the edge-data overload.
+    get_edges = getattr(cu, "cuGraphGetEdges_v2", cu.cuGraphGetEdges)
+    handle = cu.CUgraph(graph.raw_cuda_graph())
+    err, _, _, _, count = get_edges(handle)
+    assert err == cu.CUresult.CUDA_SUCCESS and count > 0
+    err, _, _, edges, _ = get_edges(handle, count)
+    assert err == cu.CUresult.CUDA_SUCCESS
+    pdl = cu.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC
+    sm_major, _ = torch.cuda.get_device_capability(scores.device)
+    expect_pdl = sm_major >= 9 and num_tokens <= 16
+    assert any(edge.type == pdl for edge in edges) == expect_pdl
+
+    graph.replay()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda(), reason="This test is skipped on non-CUDA platform."
 )
