@@ -123,6 +123,7 @@ from vllm.v1.worker.gpu.attn_utils import (
     init_attn_backend,
     init_kv_cache,
     warn_if_kv_cache_dtype_recipe_unused,
+    warn_if_xqa_nvfp4_kv_cache_overflows,
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.buffer_utils import set_default_max_concurrency
@@ -955,6 +956,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # AuxOutput connector requires resolved kv_cache_config.
             if (connector := attach_aux_output_connector(self)) is not None:
                 connector.initialize_output_storage(kv_cache_config)
+            if not extensible:
+                warn_if_xqa_nvfp4_kv_cache_overflows(self, kv_caches_dict)
 
     def _init_kv_zero_meta(self) -> None:
         """Build KV-block zeroing metadata; invoked from gpu_worker."""

@@ -172,6 +172,66 @@ def _use_fa2_native_decode() -> bool:
 
 
 _KVPair = tuple[torch.Tensor, torch.Tensor]
+_XQA_NVFP4_SF_GROUP_SIZE = 16
+
+
+def xqa_nvfp4_max_safe_blocks(block_stride_bytes: int, head_size: int) -> int | None:
+    """Return max NVFP4 KV block count before XQA's 32-bit page offset wraps.
+
+    FlashInfer's XQA kernel computes `pageIdx * stride_page` in `uint32_t`.
+    For NVFP4 scale factors each head occupies `head_size // 16` bytes, so
+    `stride_page = block_stride_bytes // (head_size // 16)`. With a 256 KiB
+    block and `head_size=128` (8-byte scale heads), the offset wraps at block
+    131,072 (32 GiB). See vLLM #77946 / FlashInfer #11310.
+    """
+    if block_stride_bytes <= 0 or head_size <= 0:
+        return None
+    if head_size % _XQA_NVFP4_SF_GROUP_SIZE != 0:
+        return None
+    sf_head_bytes = head_size // _XQA_NVFP4_SF_GROUP_SIZE
+    stride_page = block_stride_bytes // sf_head_bytes
+    if stride_page <= 0:
+        return None
+    return (1 << 32) // stride_page
+
+
+def warn_if_xqa_nvfp4_kv_pool_overflows_32bit(
+    num_blocks: int,
+    block_stride_bytes: int,
+    head_size: int,
+    *,
+    suggest_default_layout: bool = False,
+) -> bool:
+    """Warn if an NVFP4 KV pool decoded with XQA exceeds the 32-bit SF limit."""
+    max_safe_blocks = xqa_nvfp4_max_safe_blocks(block_stride_bytes, head_size)
+    if max_safe_blocks is None or num_blocks <= max_safe_blocks:
+        return False
+    safe_bytes = max_safe_blocks * block_stride_bytes
+    pool_gib = (num_blocks * block_stride_bytes) / (1024**3)
+    safe_gib = safe_bytes / (1024**3)
+    layout_hint = (
+        " Alternatively, restart with VLLM_KV_CACHE_LAYOUT=LBNHC "
+        "(the default layout), which stores each layer's KV cache separately."
+        if suggest_default_layout
+        else ""
+    )
+    logger.warning_once(
+        "NVFP4 KV cache pool has %d blocks (%.2f GiB), exceeding the 32-bit "
+        "scale-factor page offset limit (%d blocks, %.2f GiB) for FlashInfer "
+        "XQA decode with head_size=%d (block_stride=%d bytes). Allocations past "
+        "this limit can silently wrap and produce NaN/blank outputs "
+        "(vllm#77946, flashinfer#11310). Until FlashInfer #11311 lands, cap the "
+        "pool with --kv-cache-memory-bytes %d.%s",
+        num_blocks,
+        pool_gib,
+        max_safe_blocks,
+        safe_gib,
+        head_size,
+        block_stride_bytes,
+        safe_bytes,
+        layout_hint,
+    )
+    return True
 
 
 def _nvfp4_kv_views(

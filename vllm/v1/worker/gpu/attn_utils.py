@@ -52,6 +52,7 @@ if TYPE_CHECKING:
         BatchExecutionDescriptor,
         CudaGraphManager,
     )
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 logger = init_logger(__name__)
 
@@ -503,6 +504,110 @@ def bind_kv_caches(
     )
     bind_kv_cache_to_layers(bindable_caches, forward_context)
     return kv_caches
+
+
+def _can_use_default_kv_cache_layout(runner: "GPUModelRunner") -> bool:
+    """Whether a packed KV cache could instead use the default LBNHC layout."""
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    layout_name = runner.cache_config.kv_cache_layout
+    if layout_name is None:
+        return False
+    layout = KVCacheLayout[layout_name]
+    if not layout.is_block_outermost:
+        return False
+
+    config = runner.kv_cache_config
+    groups = config.global_kv_cache_groups or config.kv_cache_groups
+    specs = [spec for group in groups for spec in group.kv_cache_specs.values()]
+    # Mixed page sizes and layers that lay out their own pages can require a
+    # packed layout.
+    if len({spec.page_size_bytes for spec in specs}) != 1 or any(
+        not spec.has_layer_views for spec in specs
+    ):
+        return False
+    speculator_groups = (
+        getattr(getattr(runner, "speculator", None), "attn_groups", None) or []
+    )
+    for attention_groups in [*runner.attn_groups, *speculator_groups]:
+        for group in attention_groups:
+            backend = getattr(group, "backend", None)
+            if backend is not None:
+                supported = backend.supported_kv_cache_layouts()
+                if supported is not None and KVCacheLayout.LBNHC not in supported:
+                    return False
+    return True
+
+
+def warn_if_xqa_nvfp4_kv_cache_overflows(
+    runner: "GPUModelRunner",
+    kv_caches_dict: Mapping[str, torch.Tensor],
+    reserved_views: Mapping[str, torch.Tensor] | None = None,
+) -> None:
+    """Check the final KV cache allocation for XQA NVFP4 offset overflow."""
+    all_groups = [
+        *runner.attn_groups,
+        *(getattr(getattr(runner, "speculator", None), "attn_groups", None) or []),
+    ]
+    for groups in all_groups:
+        for group in groups:
+            builders = group.metadata_builders
+            if not builders:
+                continue
+            builder = builders[0]
+            if not (
+                getattr(builder, "use_xqa", False)
+                and getattr(builder, "is_kvcache_nvfp4", False)
+            ):
+                continue
+            head_size = getattr(builder, "head_dim", 0) or getattr(
+                group.kv_cache_spec, "head_size", 0
+            )
+            if not head_size:
+                continue
+            from vllm.v1.attention.backends.flashinfer import (
+                warn_if_xqa_nvfp4_kv_pool_overflows_32bit,
+                xqa_nvfp4_max_safe_blocks,
+            )
+
+            for layer_name in group.layer_names:
+                kv_cache = kv_caches_dict.get(layer_name)
+                if kv_cache is None or kv_cache.ndim < 1:
+                    continue
+                num_blocks = int(kv_cache.shape[0])
+                block_stride_bytes = int(kv_cache.stride(0) * kv_cache.element_size())
+                if reserved_views is not None:
+                    extensible = runner.extensible_kv_cache
+                    assert extensible is not None
+                    reserved = reserved_views.get(layer_name, kv_cache)
+                    # Host-resident caches have an independent pool size.
+                    host_views = [
+                        reserved_views[name]
+                        for tensor in runner.kv_cache_config.kv_cache_tensors
+                        if tensor.host_resident
+                        for name in tensor.layers
+                        if name in reserved_views
+                    ]
+                    if not any(reserved is view for view in host_views):
+                        # Some layouts keep views over the reserved capacity.
+                        blocks_per_page = max(
+                            1, int(reserved.shape[0]) // extensible.capacity_blocks
+                        )
+                        num_blocks = extensible.num_committed_blocks * blocks_per_page
+                max_safe_blocks = xqa_nvfp4_max_safe_blocks(
+                    block_stride_bytes, int(head_size)
+                )
+                warn_if_xqa_nvfp4_kv_pool_overflows_32bit(
+                    num_blocks=num_blocks,
+                    block_stride_bytes=block_stride_bytes,
+                    head_size=int(head_size),
+                    suggest_default_layout=(
+                        max_safe_blocks is not None
+                        and num_blocks > max_safe_blocks
+                        and _can_use_default_kv_cache_layout(runner)
+                    ),
+                )
+                break
 
 
 def build_slot_mappings_by_layer(

@@ -51,7 +51,10 @@ from vllm.v1.kv_cache_interface import (
     create_kv_cache_views,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
-from vllm.v1.worker.gpu.attn_utils import bind_kv_caches
+from vllm.v1.worker.gpu.attn_utils import (
+    bind_kv_caches,
+    warn_if_xqa_nvfp4_kv_cache_overflows,
+)
 from vllm.v1.worker.gpu.kv_connector import get_kv_connector
 from vllm.v1.worker.utils import layer_kernel_block_size
 
@@ -562,6 +565,7 @@ def extend_kv_cache(
         kv_cache.num_committed_blocks,
         kv_cache.physical_bytes / (1 << 30),
     )
+    reserved_views = runner.kv_caches_by_layer
     forward_context = runner.compilation_config.static_forward_context
     memory = kv_cache.committed_memory(runner.kv_caches_by_layer.memory)
     committed = kv_cache.committed_views(
@@ -610,6 +614,9 @@ def extend_kv_cache(
         runner.kv_cache_config,
         runner.kv_caches_by_layer,
         runner.output_copy_stream,
+    )
+    warn_if_xqa_nvfp4_kv_cache_overflows(
+        runner, runner.kv_caches_by_layer, reserved_views=reserved_views
     )
 
 
