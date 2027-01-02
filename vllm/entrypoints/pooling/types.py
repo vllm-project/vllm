@@ -243,6 +243,8 @@ class RenderParams(TypedDict):
     lora_requests: LoRARequest | None
     priorities: int
     late_chunking: NotRequired[LateChunkingSlot]
+    task_prefix: NotRequired[str]
+    """Cohere `input_type` prompt to prepend after truncating the text only."""
 
 
 class EncodeCMPLRenderParams(RenderParams):

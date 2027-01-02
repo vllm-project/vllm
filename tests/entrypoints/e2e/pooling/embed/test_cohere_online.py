@@ -317,3 +317,52 @@ def test_truncate_start_vs_end_differ(server: RemoteOpenAIServer, model_name: st
         f"START and END truncation should produce different embeddings "
         f"for long input, but cosine similarity was {cos}"
     )
+
+
+def test_truncate_start_keeps_input_type_prefix(
+    server: RemoteOpenAIServer, model_name: str
+):
+    """truncate=START drops the start of the text, not the input_type prompt
+    prepended to it, so the prompt still changes the embedding."""
+    if model_name != "Snowflake/snowflake-arctic-embed-m-v1.5":
+        pytest.skip("Model has no input_type prompts")
+
+    long_text = " ".join(f"word{i}" for i in range(600))
+    body = {
+        "model": model_name,
+        "texts": [long_text],
+        "embedding_types": ["float"],
+        "truncate": "START",
+    }
+    r_query = _cohere_embed_raw(server, body | {"input_type": "query"}).json()
+    r_plain = _cohere_embed_raw(server, body).json()
+
+    cos = _cosine_sim(
+        r_query["embeddings"]["float"][0], r_plain["embeddings"]["float"][0]
+    )
+    assert cos < 0.99, f"input_type prompt was truncated away (cosine {cos})"
+
+
+def test_truncate_start_keeps_input_type_prefix_exact_fit(
+    server: RemoteOpenAIServer, model_name: str
+):
+    """When `max_tokens` fits only the special tokens and the input_type prompt,
+    START keeps them and no user text, so it matches END."""
+    if model_name != "Snowflake/snowflake-arctic-embed-m-v1.5":
+        pytest.skip("Model has no input_type prompts")
+
+    # [CLS] + "Represent this sentence for searching relevant passages: " + [SEP]
+    body = {
+        "model": model_name,
+        "texts": [" ".join(f"word{i}" for i in range(50))],
+        "embedding_types": ["float"],
+        "input_type": "query",
+        "max_tokens": 10,
+    }
+    r_start = _cohere_embed_raw(server, body | {"truncate": "START"}).json()
+    r_end = _cohere_embed_raw(server, body | {"truncate": "END"}).json()
+
+    cos = _cosine_sim(
+        r_start["embeddings"]["float"][0], r_end["embeddings"]["float"][0]
+    )
+    assert cos > 0.9999, f"input_type prompt was truncated away (cosine {cos})"

@@ -2,14 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for EmbedIOProcessor."""
 
+import json
 from typing import cast, get_args
+from unittest.mock import patch
 
 import pytest
 import torch
 from PIL import Image
 from pydantic import TypeAdapter, ValidationError
+from transformers import AutoTokenizer, BertConfig, BertTokenizerFast
 
 from vllm import PoolingParams
+from vllm.config import DeviceConfig, ModelConfig, VllmConfig
+from vllm.entrypoints.pooling.embed import io_processor as io_processor_module
 from vllm.entrypoints.pooling.embed.io_processor import EmbedIOProcessor
 from vllm.entrypoints.pooling.embed.protocol import (
     CohereEmbedRequest,
@@ -25,10 +30,13 @@ from vllm.entrypoints.pooling.types import (
     PoolingServeContext,
 )
 from vllm.exceptions import VLLMValidationError
-from vllm.inputs import mm_input, tokens_input
+from vllm.inputs import TokensInput, mm_input, tokens_input
 from vllm.multimodal.inputs import MultiModalKwargsItems, PlaceholderRange
 from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import PoolingOutput, PoolingRequestOutput
+from vllm.renderers.chat_utils import ChatTemplateConfig
+from vllm.renderers.hf import HfRenderer
+from vllm.tokenizers.hf import get_cached_tokenizer
 
 
 class TestEmbeddingRequestParsing:
@@ -691,3 +699,129 @@ class TestChatMediaIOOptions:
         assert request.build_prompt_extras()["media_io_kwargs"] == {
             "image": {"image_mode": None}
         }
+
+
+def _render_cohere_texts(
+    tmp_path, tokenizer, prompt: str, texts: list[str], **request_kwargs
+) -> list[list[str]]:
+    BertConfig(
+        architectures=["BertModel"],
+        hidden_size=4,
+        num_attention_heads=1,
+        num_hidden_layers=1,
+        intermediate_size=8,
+    ).save_pretrained(tmp_path)
+    (tmp_path / "sentence_bert_config.json").write_text(
+        json.dumps({"max_seq_length": 32, "do_lower_case": True})
+    )
+    (tmp_path / "config_sentence_transformers.json").write_text(
+        json.dumps({"prompts": {"query": prompt}})
+    )
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), runner="pooling", dtype="float32", max_model_len=32
+        ),
+        device_config=DeviceConfig(device="cpu"),
+    )
+    renderer = HfRenderer(config, tokenizer=tokenizer)
+    try:
+        processor = EmbedIOProcessor(config, renderer, ChatTemplateConfig())
+        request = CohereEmbedRequest(
+            model="test", texts=texts, input_type="query", **request_kwargs
+        )
+        ctx = PoolingServeContext(
+            request=request,
+            model_name="test",
+            request_id="cohere",
+            pooling_params=processor.create_pooling_params(request),
+            lora_request=None,
+            priorities=0,
+            prompt_extras=None,
+        )
+        prompts = [
+            processor.render(render_params)["prompts"]
+            for render_params in processor.get_request_factory_online(ctx)
+        ]
+    finally:
+        renderer.shutdown()
+
+    return [
+        tokenizer.convert_ids_to_tokens(cast(TokensInput, p)["prompt_token_ids"])
+        for p in prompts
+    ]
+
+
+def _bert_tokenizer():
+    words = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "query", ":", "alpha", "beta", "gamma"]
+    return get_cached_tokenizer(
+        BertTokenizerFast(
+            vocab={w: i for i, w in enumerate(words)}, do_lower_case=False
+        )
+    )
+
+
+def test_cohere_truncate_start_keeps_prompt_and_normalizes_text(tmp_path):
+    """`truncate="START"` drops the start of each text, not the `input_type`
+    prompt, and both still get the model's `do_lower_case` normalization."""
+    tokens = _render_cohere_texts(
+        tmp_path,
+        _bert_tokenizer(),
+        "Query: ",
+        ["Alpha Beta Gamma", "Gamma Beta Alpha"],
+        truncate="START",
+        max_tokens=5,
+    )
+
+    assert tokens == [
+        ["[CLS]", "query", ":", "gamma", "[SEP]"],
+        ["[CLS]", "query", ":", "alpha", "[SEP]"],
+    ]
+
+
+def test_cohere_truncate_start_without_prompt_tokens_keeps_text_framed(tmp_path):
+    """A prompt with no tokens of its own leaves the text inside the special
+    tokens."""
+    tokens = _render_cohere_texts(
+        tmp_path,
+        _bert_tokenizer(),
+        " ",
+        ["Alpha Beta Gamma"],
+        truncate="START",
+        max_tokens=4,
+    )
+
+    assert tokens == [["[CLS]", "beta", "gamma", "[SEP]"]]
+
+
+def test_cohere_truncate_start_matches_end_for_bpe_when_text_fits(tmp_path):
+    """BPE merges cross the prompt/text boundary, so `START` must encode the
+    prompt and text together to match `END` when nothing is truncated."""
+    tokenizer = get_cached_tokenizer(AutoTokenizer.from_pretrained("gpt2"))
+    start, end = (
+        _render_cohere_texts(
+            tmp_path / side,
+            tokenizer,
+            "Query: ",
+            ["alpha beta gamma"],
+            truncate=side,
+            max_tokens=16,
+        )
+        for side in ("START", "END")
+    )
+
+    assert start == end == [["query", ":", "Ġalpha", "Ġbeta", "Ġgamma"]]
+
+
+def test_cohere_truncate_start_warns_when_prompt_does_not_fit(tmp_path):
+    with patch.object(io_processor_module.logger, "warning_once") as warning_once:
+        tokens = _render_cohere_texts(
+            tmp_path,
+            _bert_tokenizer(),
+            "Query: ",
+            ["Alpha Beta Gamma"],
+            truncate="START",
+            max_tokens=3,
+        )
+
+    assert tokens == [["[CLS]", "gamma", "[SEP]"]]
+    warning_once.assert_called_once()
