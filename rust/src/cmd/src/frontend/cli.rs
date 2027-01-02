@@ -252,14 +252,19 @@ pub struct RenderArgs {
     /// default to the model's default, else 999 items.
     ///
     /// Also accepts the engine's configurable form
-    /// (e.g. `{"video": {"count": 1, "num_frames": 32}}`); only `count`
-    /// applies to rendering.
+    /// (e.g. `{"video": {"count": 1, "num_frames": 32}}`). Only the item count applies to rendering.
     #[arg(long, value_parser = parse_json::<MmLimitPerPrompt>, value_name = "JSON", default_value = "{}")]
     limit_mm_per_prompt: MmLimitPerPrompt,
     /// Multimodal processor options as JSON, merged into each modality's
     /// checkpoint configuration before its processor is constructed.
     #[arg(long, value_parser = parse_json::<HashMap<String, Value>>, value_name = "JSON", default_value = "{}")]
     mm_processor_kwargs: HashMap<String, Value>,
+    /// Video sampling and decoding defaults (fps, num_frames, backend).
+    #[arg(long, value_parser = parse_json::<vllm_chat::multimodal::MediaIoKwargs>, value_name = "JSON", default_value = "{}")]
+    media_io_kwargs: vllm_chat::multimodal::MediaIoKwargs,
+    /// GPU video decoder memory budget in GiB.
+    #[arg(long, value_parser = parse_json::<vllm_chat::multimodal::GpuMemoryGb>, default_value = "0")]
+    mm_ipc_gpu_memory_gb: vllm_chat::multimodal::GpuMemoryGb,
     /// Python's media access, fetching and decoding settings; the render
     /// server fetches media too.
     #[command(flatten)]
@@ -312,6 +317,11 @@ impl RenderArgs {
             dtype: self.dtype.model_dtype(),
             limit_mm_per_prompt: self.limit_mm_per_prompt,
             mm_processor_kwargs: self.mm_processor_kwargs,
+            media_io_kwargs: self.media_io_kwargs,
+            gpu_video_decoder: vllm_chat::multimodal::GpuVideoDecoderConfig {
+                memory_gb: self.mm_ipc_gpu_memory_gb,
+                python: std::env::var("VLLM_RS_PYTHON").unwrap_or_else(|_| "python3".into()),
+            },
             media_access: self.media.media_access(),
             media_concurrency: self.media.media_concurrency(),
             tls,
@@ -506,8 +516,8 @@ pub struct ServerArgs {
     /// modality, as a JSON object (e.g. `{"image": 16, "video": 2}`).
     ///
     /// Also accepts the engine's configurable form
-    /// (e.g. `{"video": {"count": 1, "num_frames": 32}}`); the extra
-    /// profiling options are forwarded to the engine untouched.
+    /// (e.g. `{"video": {"count": 1, "num_frames": 32}}`). The engine receives the extra
+    /// profiling options unchanged.
     /// Unspecified modalities default to the model's default, else 999 items.
     #[arg(long, value_parser = parse_json::<MmLimitPerPrompt>, value_name = "JSON", default_value = "{}")]
     #[serde(default)]
@@ -519,6 +529,14 @@ pub struct ServerArgs {
     #[arg(long, value_parser = parse_json::<HashMap<String, Value>>, value_name = "JSON", default_value = "{}")]
     #[serde(default)]
     pub mm_processor_kwargs: HashMap<String, Value>,
+    /// Video sampling and decoding defaults (fps, num_frames, backend).
+    #[arg(long, value_parser = parse_json::<vllm_chat::multimodal::MediaIoKwargs>, value_name = "JSON", default_value = "{}")]
+    #[serde(default)]
+    pub media_io_kwargs: vllm_chat::multimodal::MediaIoKwargs,
+    /// GPU video decoder memory budget in GiB.
+    #[arg(long, value_parser = parse_json::<vllm_chat::multimodal::GpuMemoryGb>, default_value = "0")]
+    #[serde(default)]
+    pub mm_ipc_gpu_memory_gb: vllm_chat::multimodal::GpuMemoryGb,
 
     /// Fraction of video tokens the engine prunes from each video; pruning is
     /// enabled when it is greater than 0. The Rust frontend's multimodal
@@ -995,6 +1013,11 @@ impl ServerArgs {
             exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
             limit_mm_per_prompt: self.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: self.mm_processor_kwargs.clone(),
+            media_io_kwargs: self.media_io_kwargs,
+            gpu_video_decoder: vllm_chat::multimodal::GpuVideoDecoderConfig {
+                memory_gb: self.mm_ipc_gpu_memory_gb,
+                python: std::env::var("VLLM_RS_PYTHON").unwrap_or_else(|_| "python3".into()),
+            },
             media_access: self.media.media_access(),
             media_concurrency: self.media.media_concurrency(),
             chat_template_content_format: self.chat_template_content_format,
@@ -1410,10 +1433,12 @@ impl ServeArgs {
     }
 
     pub(super) fn to_server_config(&self) -> ServerConfig {
-        self.runtime.server.server_config(
+        let mut config = self.runtime.server.server_config(
             self.listeners.http_listener_mode(),
             self.listeners.grpc_listener_mode(),
-        )
+        );
+        config.gpu_video_decoder.python = self.managed_engine.python.clone();
+        config
     }
 
     /// The context limit for `--remote-generation-url`. Without an engine to
@@ -1500,6 +1525,19 @@ impl ServeArgs {
             managed_engine
                 .python_args
                 .extend(["--mm-processor-kwargs".to_string(), mm_processor_kwargs]);
+        }
+        let budget = self.runtime.server.mm_ipc_gpu_memory_gb.get();
+        if budget > 0.0 {
+            managed_engine
+                .python_args
+                .extend(["--mm-ipc-gpu-memory-gb".into(), budget.to_string()]);
+        }
+        if !self.runtime.server.media_io_kwargs.video.is_empty() {
+            managed_engine.python_args.extend([
+                "--media-io-kwargs".to_string(),
+                serde_json::to_string(&self.runtime.server.media_io_kwargs)
+                    .expect("validated media settings serialize"),
+            ]);
         }
         // Without a segment, the engine keeps the launcher's
         // `--mm-processor-cache-gb 0`.

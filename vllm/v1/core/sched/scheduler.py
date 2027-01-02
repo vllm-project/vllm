@@ -336,6 +336,7 @@ class Scheduler(SchedulerInterface):
         # Without chunked prefill, all of a prompt's multimodal items are
         # encoded in the step that prefills it, so must fit the cache together.
         # Reported to frontends, which reject requests exceeding it.
+        self.max_mm_embeds_per_item = encoder_cache_size if mm_budget else None
         self.max_mm_embeds_per_request = (
             encoder_cache_size
             if mm_budget

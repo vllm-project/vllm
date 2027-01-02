@@ -301,14 +301,17 @@ impl EngineCoreLlm {
         Err(Error::PromptLogprobsUnsupported { parameter })
     }
 
-    /// Reject a request whose multimodal items can't fit the engine's encoder
-    /// cache together, when the engine must encode them all in one step.
+    /// Each item must fit individually. Without chunked prefill, distinct
+    /// items must also fit together.
     fn check_mm_embeds_fit(&self, mm_features: Option<&MmFeatures>) -> Result<()> {
-        let (Some(max_embeds), Some(features)) =
-            (self.client.max_mm_embeds_per_request(), mm_features)
-        else {
+        let Some(features) = mm_features else {
             return Ok(());
         };
+        let item_limit = self.client.max_mm_embeds_per_item();
+        let request_limit = self.client.max_mm_embeds_per_request();
+        if item_limit.is_none() && request_limit.is_none() {
+            return Ok(());
+        }
         // A repeated item is encoded once.
         let mut num_embeds_by_id = HashMap::new();
         for feature in features {
@@ -316,8 +319,22 @@ impl EngineCoreLlm {
                 .mm_position
                 .num_embeds()
                 .map_err(|message| Error::InvalidMultimodalInput { message })?;
-            num_embeds_by_id.insert(feature.identifier.as_str(), num_embeds as u64);
+            if let Some(limit) = item_limit
+                && num_embeds as u64 > limit
+            {
+                return Err(Error::InvalidMultimodalInput {
+                    message: format!(
+                        "item needs {num_embeds} embeddings, exceeding encoder cache capacity {limit}"
+                    ),
+                });
+            }
+            if request_limit.is_some() {
+                num_embeds_by_id.insert(feature.identifier.as_str(), num_embeds as u64);
+            }
         }
+        let Some(max_embeds) = request_limit else {
+            return Ok(());
+        };
         let num_embeds = num_embeds_by_id.values().sum();
         if num_embeds > max_embeds {
             return Err(Error::MmEmbedsExceedEncoderCache {

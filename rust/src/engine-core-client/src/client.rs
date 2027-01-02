@@ -631,6 +631,14 @@ impl EngineCoreClient {
         (self.engines.iter()).all(|engine| engine.ready_response.supports_prompt_logprobs)
     }
 
+    /// The smallest encoder cache capacity reported for one item.
+    pub fn max_mm_embeds_per_item(&self) -> Option<u64> {
+        self.engines
+            .iter()
+            .filter_map(|engine| engine.ready_response.max_mm_embeds_per_item)
+            .min()
+    }
+
     /// The tightest engine-reported limit on the encoder cache tokens a
     /// request's multimodal items may need together, if any engine has one.
     pub fn max_mm_embeds_per_request(&self) -> Option<u64> {

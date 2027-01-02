@@ -175,6 +175,9 @@ pub struct EngineCoreReadyResponse {
     /// step, so a request needing more could never be scheduled.
     #[serde(default)]
     pub max_mm_embeds_per_request: Option<u64>,
+    /// Encoder cache capacity for one item, including with chunked prefill.
+    #[serde(default)]
+    pub max_mm_embeds_per_item: Option<u64>,
     /// `DeviceConfig.device_type` of this engine, e.g. `cuda` or `cpu`;
     /// `None` from engines that predate the field.
     #[serde(default)]

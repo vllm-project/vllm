@@ -833,6 +833,11 @@ async fn generate_propagates_unexpected_close_errors() {
 /// submission, counting a repeated item once; other requests reach the engine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mm_items_exceeding_encoder_cache_rejected_before_submission() {
+    check_encoder_cache_limit(false).await;
+    check_encoder_cache_limit(true).await;
+}
+
+async fn check_encoder_cache_limit(chunked: bool) {
     let ipc = IpcNamespace::new().unwrap();
     let handshake_address = ipc.handshake_endpoint();
 
@@ -840,7 +845,8 @@ async fn mm_items_exceeding_encoder_cache_rejected_before_submission() {
         handshake_address.clone(),
         b"engine-no-chunked-prefill".to_vec(),
         EngineCoreReadyResponse {
-            max_mm_embeds_per_request: Some(1000),
+            max_mm_embeds_per_request: (!chunked).then_some(1000),
+            max_mm_embeds_per_item: Some(1000),
             ..default_ready_response()
         },
         |dealer, push| {
@@ -892,22 +898,33 @@ async fn mm_items_exceeding_encoder_cache_rejected_before_submission() {
         request
     };
 
-    let error = llm
-        .generate(mm_request("req-distinct", ["a", "b"]))
-        .await
-        .map(|_| ())
-        .unwrap_err();
-    assert_matches!(
-        error,
-        Error::MmEmbedsExceedEncoderCache {
-            num_embeds: 1200,
-            max_embeds: 1000
-        },
-        "{error:?}"
-    );
+    let mut oversized = mm_request("req-oversized", ["a", "b"]);
+    let Some(MmInputs::Features(features)) = &mut oversized.mm_inputs else {
+        unreachable!()
+    };
+    features.truncate(1);
+    features[0].mm_position.length = 1001;
+    let error = llm.generate(oversized).await.map(|_| ()).unwrap_err();
+    assert_matches!(error, Error::InvalidMultimodalInput { ref message } if message.contains("1001"));
 
+    if !chunked {
+        let error = llm
+            .generate(mm_request("req-distinct", ["a", "b"]))
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_matches!(
+            error,
+            Error::MmEmbedsExceedEncoderCache {
+                num_embeds: 1200,
+                max_embeds: 1000
+            },
+            "{error:?}"
+        );
+    }
+    let ids = if chunked { ["a", "b"] } else { ["a", "a"] };
     let output = llm
-        .generate(mm_request("req-repeated", ["a", "a"]))
+        .generate(mm_request("req-repeated", ids))
         .await
         .unwrap()
         .next()

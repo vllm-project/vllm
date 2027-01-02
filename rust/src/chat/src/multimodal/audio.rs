@@ -365,6 +365,7 @@ mod tests {
                     uuid: Some("audio-1".to_string()),
                 }],
                 None,
+                Default::default(),
             )
             .await
             .unwrap();
@@ -409,6 +410,7 @@ mod tests {
                     uuid: Some("audio-1".to_string()),
                 }],
                 None,
+                Default::default(),
             )
             .await
             .unwrap();

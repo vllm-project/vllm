@@ -57,6 +57,22 @@ impl MultimodalModelInfo {
 
         let compute =
             async |misses: Vec<(RawMediaInput<VideoSource, VideoFetchConfig>, String)>| {
+                if let Some(decoder) = &self.gpu_video_decoder {
+                    let mut batch = decoder.admit().await?;
+                    let mut computed = Vec::with_capacity(misses.len());
+                    for (input, key) in misses {
+                        let (raw, cfg) = input
+                            .resolve_bytes(Modality::Video, |s| {
+                                self.media_connector.fetch_video_bytes(s)
+                            })
+                            .await?;
+                        let clip = batch.decode(raw, cfg, key.clone()).await?;
+                        computed.push(
+                            self.preprocess_video_item(support, clip, key, model_dtype).await?,
+                        );
+                    }
+                    return Ok(computed.into_iter().unzip());
+                }
                 let (inputs, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
                 let clips = futures::future::try_join_all(inputs.into_iter().zip(&hashes).map(
                     |(input, key)| async move {
@@ -67,7 +83,12 @@ impl MultimodalModelInfo {
                             .await?;
                         let clip =
                             self.media_connector.decode_video(raw.bytes, cfg, raw.source).await?;
-                        debug_assert!(key.strip_prefix("content:").is_none_or(|h| clip.hash == h));
+                        // For explicit loader rates the tracker uses its own
+                        // identity; SMG's config-aware identity is private.
+                        debug_assert!(
+                            cfg.loader_fps.is_some()
+                                || key.strip_prefix("content:").is_none_or(|h| clip.hash == h)
+                        );
                         Ok::<_, crate::error::Error>(clip)
                     },
                 ))

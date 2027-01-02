@@ -2326,6 +2326,9 @@ class EngineCoreProc(EngineCore):
                 self.vllm_config.aux_output_config.enabled
                 and self.vllm_config.aux_output_config.object_key_prefix is not None
             ),
+            max_mm_embeds_per_item=getattr(
+                self.scheduler, "max_mm_embeds_per_item", None
+            ),
             max_mm_embeds_per_request=getattr(
                 self.scheduler, "max_mm_embeds_per_request", None
             ),

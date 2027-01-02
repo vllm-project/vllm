@@ -119,6 +119,8 @@ pub struct LoadModelBackendsOptions {
     pub limit_mm_per_prompt: MmLimitPerPrompt,
     /// Default overrides for multimodal processor options.
     pub mm_processor_kwargs: HashMap<String, Value>,
+    pub media_io_kwargs: crate::multimodal::MediaIoKwargs,
+    pub gpu_video_decoder: crate::multimodal::GpuVideoDecoderConfig,
     /// Which media sources a request may name besides inline data.
     pub media_access: MediaAccess,
 }
@@ -136,5 +138,9 @@ pub async fn load_model_backends(
     registry: &ModelRegistry,
 ) -> Result<LoadedModelBackends> {
     // Currently, we only have HuggingFace backends.
-    hf::load_model_backends(model_id, options, registry).await
+    let loaded = hf::load_model_backends(model_id, options, registry).await?;
+    if let Some(info) = loaded.chat_backend.multimodal_model_info() {
+        info.initialize_gpu_decoder().await?;
+    }
+    Ok(loaded)
 }

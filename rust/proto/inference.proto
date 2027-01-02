@@ -68,8 +68,11 @@ message GenerateRequest {
   // from the first generated token.
   EngineReasoningGate engine_reasoning_gate = 18;
 
-  // Media loading options keyed by modality, as in the HTTP `media_io_kwargs`
-  // request field. Only `video.fps` (frames sampled per second) is supported.
+  // Raw-video loading options keyed by modality. Supports `video.fps` in
+  // [0.2, 5] and positive integer `video.num_frames` for fixed-budget
+  // loaders. Requests cannot exceed the startup frame budget (the loader
+  // default if unset). FPS alone keeps that budget. A frame count alone
+  // clears startup FPS. An absent or empty override keeps both defaults.
   google.protobuf.Struct media_io_kwargs = 19;
 
   // Minimum new tokens per streamed output after the first. Omitted uses the
