@@ -33,6 +33,7 @@ from vllm.logger import (
 from vllm.logging_utils import NewLineFormatter, tensors_str_no_data
 from vllm.logging_utils.dump_input import prepare_object_to_dump
 from vllm.utils.system_utils import decorate_logs
+from vllm.v1.core.sched.output import SchedulerOutput
 
 
 def f1(x):
@@ -471,6 +472,35 @@ def test_prepare_object_to_dump():
     assert prepare_object_to_dump(SlottedClass(1, ("x",))) == (
         "SlottedClass(a=1, b=['x'])"
     )
+
+
+def test_prepare_object_to_dump_hides_token_ids():
+    """Drafts and connector metadata carry the same tokens as the requests, whose
+    `anon_repr` prints only lengths."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
+        MooncakeStoreConnectorMetadata,
+        ReqMeta,
+    )
+
+    metadata = MooncakeStoreConnectorMetadata(set(), set())
+    metadata.add_request(
+        ReqMeta(
+            req_id="req",
+            token_len_chunk=16,
+            block_ids=([1],),
+            block_hashes=[],
+            token_ids=[98765] * 3,
+        )
+    )
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.scheduled_spec_decode_tokens = {"req": [98765, 98765]}
+    scheduler_output.kv_connector_metadata = metadata
+
+    dump = prepare_object_to_dump(scheduler_output)
+
+    assert "98765" not in dump
+    assert "scheduled_spec_decode_tokens_len={req: 2}" in dump
+    assert "token_ids_len=3" in dump
 
 
 # Add vllm prefix to make sure logs go through the vllm logger
