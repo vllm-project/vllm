@@ -22,6 +22,7 @@ mod state;
 mod tls;
 mod utils;
 
+use std::convert::Infallible;
 use std::future::Future;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -30,7 +31,8 @@ use anyhow::{Context as _, Result, bail};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
-use axum::http::Request;
+use axum::http::header::{CONNECTION, HeaderName};
+use axum::http::{HeaderMap, HeaderValue, Request, Version};
 pub use config::{
     AccessLogConfig, ApiServerOptions, CoordinatorMode, CorsConfig, DEFAULT_KEEP_ALIVE_TIMEOUT,
     DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_COMPLETION_PROMPTS, DEFAULT_MAX_N_SEQUENCES,
@@ -40,9 +42,9 @@ pub use config::{
 pub use fingerprint::FingerprintMode;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
+use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
-use hyper_util::service::TowerToHyperService;
 pub use render::{RenderConfig, serve_render};
 pub use routes::openai::utils::types::ReasoningEffort;
 use thiserror_ext::AsReport as _;
@@ -662,6 +664,15 @@ pub(crate) struct ConnectionTimeouts {
     pub(crate) keep_alive_enabled: bool,
 }
 
+fn asks_to_close(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|option| option.trim().eq_ignore_ascii_case("close"))
+}
+
 /// Serve `app` per connection (HTTP/1) with a keep-alive idle timeout and
 /// graceful drain. Hand-rolled on hyper because [`axum::serve()`] takes no config.
 async fn serve_connections<L>(
@@ -673,6 +684,11 @@ async fn serve_connections<L>(
 where
     L: axum::serve::Listener<Addr = ListenerAddr>,
 {
+    // Clients must stop reusing an idle connection before the server closes it.
+    let keep_alive = timeouts.keep_alive_enabled.then(|| {
+        HeaderValue::try_from(format!("timeout={}", timeouts.header_read.as_secs()))
+            .expect("ASCII header value")
+    });
     let graceful = GracefulShutdown::new();
     let mut shutdown = std::pin::pin!(shutdown);
     loop {
@@ -686,14 +702,30 @@ where
             ListenerAddr::Tcp(addr) => Some(ConnectInfo(addr)),
             ListenerAddr::Unix(_) => None,
         };
-        let service =
-            TowerToHyperService::new(app.clone().map_request(move |req: Request<Incoming>| {
-                let mut req = req.map(Body::new);
-                if let Some(peer) = peer {
-                    req.extensions_mut().insert(peer);
+        let app = app.clone();
+        let keep_alive = keep_alive.clone();
+        let service = service_fn(move |req: Request<Incoming>| {
+            let mut req = req.map(Body::new);
+            if let Some(peer) = peer {
+                req.extensions_mut().insert(peer);
+            }
+            let keep_alive = keep_alive
+                .clone()
+                .filter(|_| req.version() == Version::HTTP_11 && !asks_to_close(req.headers()));
+            let response = app.clone().oneshot(req);
+            async move {
+                let mut response = response.await?;
+                let headers = response.headers_mut();
+                if let Some(value) = keep_alive
+                    && !headers.contains_key(CONNECTION)
+                {
+                    // RFC 9110, 7.6.1: Connection must name the other header.
+                    headers.insert(CONNECTION, HeaderValue::from_static("keep-alive"));
+                    headers.insert(HeaderName::from_static("keep-alive"), value);
                 }
-                req
-            }));
+                Ok::<_, Infallible>(response)
+            }
+        });
         let mut builder = http1::Builder::new();
         builder.timer(TokioTimer::new()).header_read_timeout(timeouts.header_read);
         if !timeouts.keep_alive_enabled {

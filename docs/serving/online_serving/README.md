@@ -206,6 +206,12 @@ For external checkpoint/restore orchestrators, available with `--enable-sleep-mo
 - `/checkpoint/status` - Return the state: 200 once prepared, 503 until then, 500 after a failure
 - `/checkpoint/restore` - Bring back released state and serve; 200 if already restoring or serving, 400 while preparing or after a failure
 
+## HTTP keep-alive
+
+The API server closes a connection that has been idle for `VLLM_HTTP_TIMEOUT_KEEP_ALIVE` seconds (5 by default). It announces this value in HTTP/1.1 responses that keep the connection open, for example `Keep-Alive: timeout=5`. A request sent just as the server closes the connection can fail, so a client or proxy that reuses connections needs an idle timeout below this value. Not every HTTP client reads the header.
+
+With `VLLM_HTTP_TIMEOUT_KEEP_ALIVE=0` the header is not sent.
+
 ## Server in development mode
 
 When using the flag VLLM_SERVER_DEV_MODE=1, you enable development endpoints.
