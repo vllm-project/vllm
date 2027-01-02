@@ -14,6 +14,10 @@ from vllm.v1.kv_offload.cpu.policies.base import (
 )
 from vllm.v1.kv_offload.cpu.policies.eviction_index import EvictionIndex
 
+# How far a ghost hit that another tier fills moves T1's target, compared with
+# one that is computed again: keeping the chunk would have saved only a read.
+_PROMOTION_WEIGHT = 0.25
+
 
 @dataclass(slots=True)
 class _RunningRequestKeys:
@@ -64,6 +68,7 @@ class ARCCachePolicy(CachePolicy):
         The algorithm self-tunes the recency vs. frequency trade-off:
         - B1 hit: Recent access patterns matter more → increase T1.
         - B2 hit: Frequent access patterns matter more → decrease T1.
+        - A ghost hit that another tier fills counts for a quarter.
     """
 
     def __init__(self, cache_capacity: int):
@@ -202,22 +207,21 @@ class ARCCachePolicy(CachePolicy):
         else:
             self.t2.pop(key, None)
 
-    def _adapt_to_ghost_hit(self, key: OffloadKey) -> bool:
+    def _adapt_to_ghost_hit(self, key: OffloadKey, weight: float) -> bool:
         if key in self.b1:
-            delta = max(1, self._b2_slots / self._b1_slots)
+            delta = weight * max(1, self._b2_slots / self._b1_slots)
             self.target_t1_size = min(self.target_t1_size + delta, self.cache_capacity)
             self.b1.move_to_end(key)
             return True
         if key in self.b2:
-            delta = max(1, self._b1_slots / self._b2_slots)
+            delta = weight * max(1, self._b1_slots / self._b2_slots)
             self.target_t1_size = max(self.target_t1_size - delta, 0)
             self.b2.move_to_end(key)
             return True
         return False
 
-    @override
-    def on_store_miss(
-        self, keys: Iterable[OffloadKey], req_context: ReqContext
+    def _record_ghost_hits(
+        self, keys: Iterable[OffloadKey], req_context: ReqContext, weight: float
     ) -> None:
         if not self.b1 and not self.b2:
             return
@@ -226,10 +230,20 @@ class ARCCachePolicy(CachePolicy):
         for key in reversed(list(keys)):
             if ghost_hits is not None and key in ghost_hits:
                 continue
-            if self._adapt_to_ghost_hit(key):
+            if self._adapt_to_ghost_hit(key, weight):
                 if ghost_hits is None:
                     ghost_hits = self._get_running_keys(req_context).ghost_hits
                 ghost_hits.add(key)
+
+    @override
+    def on_store_miss(
+        self, keys: Iterable[OffloadKey], req_context: ReqContext
+    ) -> None:
+        self._record_ghost_hits(keys, req_context, weight=1)
+
+    @override
+    def on_promotion(self, keys: Iterable[OffloadKey], req_context: ReqContext) -> None:
+        self._record_ghost_hits(keys, req_context, _PROMOTION_WEIGHT)
 
     @override
     def on_request_finished(

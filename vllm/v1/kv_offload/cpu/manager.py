@@ -663,7 +663,10 @@ class CPUOffloadingManager(OffloadingManager):
         policy = self._policy
         if keys_to_store:
             # ARC learns from B1/B2 before insert() removes the ghost entry.
-            policy.on_store_miss(keys_to_store, req_context)
+            if record_stored:
+                policy.on_store_miss(keys_to_store, req_context)
+            else:
+                policy.on_promotion(keys_to_store, req_context)
 
         # Record once before any allocation-related early return. Store
         # candidates are classified as insertions only after allocation succeeds.

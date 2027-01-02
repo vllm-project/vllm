@@ -68,6 +68,7 @@ from vllm.v1.kv_offload.cpu.common import (
     CPUOffloadingInfo,
     CPUOffloadingMetrics,
 )
+from vllm.v1.kv_offload.cpu.policies.arc import ARCCachePolicy
 from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.kv_offload.tiering import spec as tiering_spec_module
 from vllm.v1.kv_offload.tiering.backpressure import EMABackpressureDetector
@@ -5616,6 +5617,56 @@ def test_tiering_forwards_hints_and_schedule_end_to_primary(monkeypatch, manager
     manager.on_schedule_end(step)
     assert retention_events[-1] == (k3, False)
     secondary.shutdown()
+
+
+@pytest.mark.parametrize("in_storage, target_t1_size", [(True, 0.25), (False, 1)])
+def test_arc_grows_t1_less_for_a_read(manager_lock, in_storage, target_t1_size):
+    """An evicted chunk that comes back is a second use and goes to T2. One that
+    storage returned asks for a smaller change of T1 than one computed again."""
+    primary = CPUPrimaryTierOffloadingManager(
+        num_chunks=2, mmap_region=_mock_mmap_region(2), cache_policy="arc"
+    )
+    policy = primary._policy
+    assert isinstance(policy, ARCCachePolicy)
+    storage = ExampleSecondaryTierManager(
+        offloading_spec=_MOCK_OFFLOADING_SPEC,
+        parent_ctx=_parent_ctx(primary.get_kv_memoryview(), manager_lock),
+        tier_type="example",
+    )
+    manager = TieringOffloadingManager(
+        lock=manager_lock, primary_tier=primary, secondary_tiers=[storage]
+    )
+    trigger = StoreTrigger.ON_COMPUTE
+    step = ScheduleEndContext(
+        new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+    )
+
+    def compute(key: OffloadKey, ctx: ReqContext) -> None:
+        output = manager.prepare_store([key], [16], ctx, trigger=trigger)
+        assert output is not None and output.keys_to_store == [key]
+        manager.complete_store([key], [16], ctx, trigger=trigger)
+
+    keys = to_keys([1, 2, 3])
+    for key in keys:
+        ctx = ReqContext(f"first use of {key!r}")
+        manager.on_new_request(ctx)
+        compute(key, ctx)
+        manager.on_request_finished(ctx)
+        manager.on_schedule_end(step)
+    evicted = keys[0]
+    assert list(policy.b1) == [evicted]
+
+    ctx = ReqContext("second use")
+    manager.on_new_request(ctx)
+    if in_storage:
+        assert manager.commit_hits([evicted], [16], ctx) is not None
+        manager.on_schedule_end(step)
+    else:
+        compute(evicted, ctx)
+    manager.on_request_finished(ctx)
+
+    assert evicted in policy.t2
+    assert policy.target_t1_size == target_t1_size
 
 
 def test_tiering_promotion_restores_lease(monkeypatch, manager_lock):
