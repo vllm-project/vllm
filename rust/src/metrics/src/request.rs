@@ -305,8 +305,8 @@ mod tests {
 
     use super::*;
 
-    /// Request token-count histograms use Python's 1-2-5 buckets capped at
-    /// `max_model_len`, with no extra bound at `max_model_len` itself.
+    /// Request token-count histograms use Python's 1-2-5 buckets up to
+    /// `max_model_len`, plus a bound at `max_model_len` itself.
     #[test]
     fn request_token_buckets_end_at_max_model_len() {
         let mut registry = Registry::default();
