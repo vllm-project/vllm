@@ -10002,7 +10002,20 @@ def test_offload_swa_decode_window_skips_reused_pages(reuse_while_running: bool)
 @pytest.mark.parametrize("async_scheduling", [False, True])
 @pytest.mark.parametrize("stop_string", [False, True])
 @pytest.mark.parametrize(
-    "sparse,preempt", [(False, False), (True, False), (False, True), (True, True)]
+    "sparse,preempt,retention_interval,num_prompt_tokens",
+    [
+        (False, False, 0, 10),
+        (True, False, 0, 10),
+        (False, True, 0, 10),
+        (True, True, 0, 10),
+        # Core supports a positive interval only for regular windows.
+        (False, False, 64, 10),
+        (False, True, 64, 10),
+        # Block 2 is a full block of the prompt, but the prompt stores no window.
+        (False, False, 0, 13),
+        (True, False, 0, 13),
+        (False, False, 64, 13),
+    ],
 )
 def test_offload_swa_decode_window_on_stop(
     request_runner,
@@ -10010,6 +10023,8 @@ def test_offload_swa_decode_window_on_stop(
     sparse: bool,
     preempt: bool,
     stop_string: bool,
+    retention_interval: int,
+    num_prompt_tokens: int,
 ):
     """A short prompt crosses the first reusable boundary during decode."""
     groups = _full_and_swa_groups(16, 4, sliding_window=8)
@@ -10029,11 +10044,11 @@ def test_offload_swa_decode_window_on_stop(
         num_gpu_blocks=32,
         async_scheduling=async_scheduling,
         kv_cache_groups=groups,
-        retention_interval=0,
+        retention_interval=retention_interval,
     )
     runner.manager.prepare_store.side_effect = store_missing()
-    prompt = list(range(10))
-    output = list(range(100, 108))
+    prompt = list(range(num_prompt_tokens))
+    output = list(range(100, 118 - num_prompt_tokens))
     runner.new_request(token_ids=prompt)
     # Both endings let the reader resume at 16. It needs [8, 16).
     blocks = ((0, 0), (1, 2), (1, 3))

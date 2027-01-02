@@ -219,9 +219,7 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
                 group_state,
                 start_chunk,
                 num_chunks,
-                final_segment_end_chunk_idx=(
-                    num_chunks if self._config.retention_interval is None else None
-                ),
+                final_segment_end_chunk_idx=num_chunks,
                 reachable_boundaries=boundaries,
             ):
                 candidate_keys.append(group_state.offload_keys[chunk_idx])

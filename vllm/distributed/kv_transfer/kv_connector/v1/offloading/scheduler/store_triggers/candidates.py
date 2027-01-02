@@ -135,13 +135,11 @@ def select_store_candidates(
             prompt_offloadable_tokens // group_config.tokens_per_chunk
         )
         decode_tail = None
-        if revisit_tail and config.retention_interval == 0:
+        if revisit_tail and config.retention_interval is not None:
             decode_tail = _decode_window(config, req_status, config_group_idx)
             if decode_tail is not None:
                 start_chunk_idx = min(start_chunk_idx, decode_tail.start)
-        if config.retention_interval is not None:
-            store_horizon_chunks = None
-        elif num_hit_tokens is not None or finished:
+        if num_hit_tokens is not None or finished:
             store_horizon_chunks = num_chunks
         elif num_chunks <= prompt_horizon_chunks:
             store_horizon_chunks = prompt_horizon_chunks
@@ -405,9 +403,7 @@ def window_is_masked(
         group_config,
         start_chunk_idx=start,
         end_chunk_idx=end,
-        final_segment_end_chunk_idx=(
-            num_chunks if config.retention_interval is None else None
-        ),
+        final_segment_end_chunk_idx=num_chunks,
         reachable_boundaries=reachable_boundaries,
     )
     if mask is None:
@@ -480,6 +476,9 @@ def _reachable_store_block_mask(
     reachable_boundaries: tuple[int, ...],
 ) -> list[bool] | None:
     """Build the block mask for a range of candidate offload chunks."""
+    if config.retention_interval is not None:
+        # Only dense retention keeps the segment that ends at the last chunk.
+        final_segment_end_chunk_idx = None
     blocks_per_chunk = config.blocks_per_chunk
     manager_config = group_config.manager_config
     if (
@@ -517,7 +516,7 @@ def decode_alignment(
 ) -> int | None:
     """Alignment in chunks for groups that can store a decode window."""
     if (
-        config.retention_interval != 0
+        config.retention_interval is None
         or config.offload_prompt_only
         or config.blocks_per_chunk != 1
         or group.manager_cls not in (SlidingWindowManager, SparseSlidingWindowManager)
@@ -599,7 +598,7 @@ def final_swa_tail_start_chunk(
 
     """
     group_config = config.kv_group_configs[config_group_idx]
-    if config.retention_interval == 0:
+    if config.retention_interval is not None:
         if req_status.req.status is not RequestStatus.RUNNING:
             tail = _decode_window(config, req_status, config_group_idx)
             return tail.start if tail is not None else None
@@ -615,8 +614,6 @@ def final_swa_tail_start_chunk(
         window = group_config.sliding_window_size_in_chunks
         assert window is not None
         return max(0, end - window)
-    if config.retention_interval is not None:
-        return None
     alignment_blocks = _final_swa_alignment_blocks(config, group_config)
     if alignment_blocks is None:
         return None

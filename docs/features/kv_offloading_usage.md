@@ -111,9 +111,10 @@ chunk and `prefix_cache_retention_interval=0`, the connector also checks
 the last aligned decode boundary on a normal stop, length limit,
 repetition stop or abort. This includes stop strings detected by the
 output processor. The connector checks regular and sparse sliding windows
-even after a preemption and restart. It skips resumable streaming requests
-and DFlash windows. The connector does not pin GPU pages. It skips a
-window if any page is missing or has been reassigned.
+even after a preemption and restart. A positive interval works for regular
+sliding windows only. The connector skips resumable streaming requests and
+DFlash windows. It does not pin GPU pages. It skips a window if any page is
+missing or has been reassigned.
 
 ## Single-Tier Setup (CPU Only)
 
