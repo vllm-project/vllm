@@ -1656,19 +1656,12 @@ def test_cuda_swap_blocks_batch_packs_descriptors_and_reuses_stream_buffer(
 ) -> None:
     """Packed (3, cap) descriptors from TorchCopyEngine stage via a single
     contiguous copy_ over the shared backing storage into a per-stream buffer,
-    while separate tensors or oversized slack batches fall back to a stacked
-    copy and distinct streams stay isolated."""
+    while separate tensors or oversized slack batches copy each row directly
+    into the pooled buffer and distinct streams stay isolated."""
     monkeypatch.setattr("vllm.v1.kv_offload.cpu.engines.torch.PIN_MEMORY", False)
     monkeypatch.setattr(cuda_module, "_descriptor_buffers", cuda_module.OrderedDict())
 
     launches: list[tuple[tuple[int, ...], torch.Tensor, int, int, dict]] = []
-    stack_calls = 0
-    real_stack = torch.stack
-
-    def counting_stack(tensors, *args, **kwargs):
-        nonlocal stack_calls
-        stack_calls += 1
-        return real_stack(tensors, *args, **kwargs)
 
     class FakeStream:
         def __init__(self, handle: int) -> None:
@@ -1684,7 +1677,6 @@ def test_cuda_swap_blocks_batch_packs_descriptors_and_reuses_stream_buffer(
 
     active_stream = FakeStream(101)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: active_stream)
-    monkeypatch.setattr(torch, "stack", counting_stack)
     monkeypatch.setattr(cuda_module, "_swap_blocks_kernel", FakeKernel())
 
     engine = TorchCopyEngine(
@@ -1699,9 +1691,8 @@ def test_cuda_swap_blocks_batch_packs_descriptors_and_reuses_stream_buffer(
     dst[:n].copy_(torch.arange(200, 200 + n, dtype=torch.int64))
     sizes[:n].fill_(4096)
 
-    # 1. Partial packed batch copies directly from shared storage without stack.
+    # 1. Partial packed batch copies directly from shared storage in one op.
     cuda_module.swap_blocks_batch(src[:n], dst[:n], sizes[:n], bytes_per_chunk=4096)
-    assert stack_calls == 0
     grid, staged, stride_meta, n_jobs, kwargs = launches[-1]
     dst_ptr = staged.data_ptr()
     assert grid == (cuda_module.NUM_SMS,)
@@ -1713,7 +1704,6 @@ def test_cuda_swap_blocks_batch_packs_descriptors_and_reuses_stream_buffer(
 
     # 2. Second call on same stream reuses the exact same staging buffer.
     cuda_module.swap_blocks_batch(src[:n], dst[:n], sizes[:n], bytes_per_chunk=4096)
-    assert stack_calls == 0
     assert launches[-1][1].data_ptr() == dst_ptr
 
     # 3. Different stream gets its own isolated staging buffer.
@@ -1721,20 +1711,20 @@ def test_cuda_swap_blocks_batch_packs_descriptors_and_reuses_stream_buffer(
     cuda_module.swap_blocks_batch(src[:n], dst[:n], sizes[:n], bytes_per_chunk=4096)
     assert launches[-1][1].data_ptr() != dst_ptr
 
-    # 4. Separate (unpacked) tensors fall back to a stacked copy.
+    # 4. Separate (unpacked) tensors copy each row directly into the pooled
+    # buffer without allocating a pageable temporary.
     sep_src = src[:n].clone()
     sep_dst = dst[:n].clone()
     sep_sizes = sizes[:n].clone()
     cuda_module.swap_blocks_batch(sep_src, sep_dst, sep_sizes, bytes_per_chunk=4096)
-    assert stack_calls == 1
     staged = launches[-1][1]
     assert launches[-1][2:4] == (n, n)
     assert torch.equal(staged[0], sep_src)
     assert torch.equal(staged[1], sep_dst)
     assert torch.equal(staged[2], sep_sizes)
 
-    # 5. Oversized pooled batch slack falls back to stack to avoid copying
-    # a mostly empty tail.
+    # 5. Oversized pooled batch slack also falls back to per-row copies to
+    # avoid transferring a mostly empty tail.
     huge_batch = engine.new_batch(cuda_module._MAX_PACKED_STRIDE_SLACK + 64)
     h_src, h_dst, h_sizes = huge_batch.payload
     h_src[:n].copy_(sep_src)
@@ -1743,8 +1733,11 @@ def test_cuda_swap_blocks_batch_packs_descriptors_and_reuses_stream_buffer(
     cuda_module.swap_blocks_batch(
         h_src[:n], h_dst[:n], h_sizes[:n], bytes_per_chunk=4096
     )
-    assert stack_calls == 2
+    staged = launches[-1][1]
     assert launches[-1][2:4] == (n, n)
+    assert torch.equal(staged[0], sep_src)
+    assert torch.equal(staged[1], sep_dst)
+    assert torch.equal(staged[2], sep_sizes)
 
 
 def test_async_init_load_splits_across_deferred_registrations(

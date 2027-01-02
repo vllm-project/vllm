@@ -157,7 +157,11 @@ def _stage_descriptors(
         packed_gpu.copy_(packed_cpu, non_blocking=True)
         return packed_gpu, row_stride
     packed_gpu = _get_descriptor_buffer(n, stream)
-    packed_gpu.copy_(torch.stack((src_addrs, dst_addrs, sizes)), non_blocking=True)
+    # Copy each row directly so pinned inputs keep async H2D transfers instead
+    # of staging through a pageable temporary.
+    packed_gpu[0].copy_(src_addrs, non_blocking=True)
+    packed_gpu[1].copy_(dst_addrs, non_blocking=True)
+    packed_gpu[2].copy_(sizes, non_blocking=True)
     return packed_gpu, n
 
 
