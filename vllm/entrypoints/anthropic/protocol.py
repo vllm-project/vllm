@@ -13,6 +13,7 @@ from vllm.entrypoints.generate.base.protocol import (
     MMPayload,
     resolve_return_mm_kwargs_alias,
 )
+from vllm.entrypoints.serve.utils.request_validation import FailFastRequestMixin
 
 _INT64_MAX = 2**63 - 1
 
@@ -69,7 +70,7 @@ class AnthropicUsage(BaseModel):
     output_tokens_details: AnthropicOutputTokensDetails | None = None
 
 
-class AnthropicContentBlock(BaseModel):
+class AnthropicContentBlock(FailFastRequestMixin, BaseModel):
     """Content block in message."""
 
     type: Literal[
@@ -124,7 +125,7 @@ def _reject_tool_changes(content: str | list[AnthropicContentBlock] | None) -> N
             )
 
 
-class AnthropicMessage(BaseModel):
+class AnthropicMessage(FailFastRequestMixin, BaseModel):
     """Message structure."""
 
     role: Literal["user", "assistant", "system"]
@@ -273,7 +274,7 @@ AnthropicThinkingConfig = Annotated[
 ]
 
 
-class _AnthropicChatTemplateRequest(BaseModel):
+class _AnthropicChatTemplateRequest(FailFastRequestMixin, BaseModel):
     chat_template_kwargs: dict[str, Any] | None = Field(
         default=None,
         description="Additional arguments for the server's chat template.",
