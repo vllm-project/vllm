@@ -178,9 +178,13 @@ def get_flash_attn_version(
                 )
                 fa_version = 4
 
-        # FA4 currently uses batch-shape-dependent scheduling
-        # heuristics on SM100+, which breaks batch invariance.
-        if envs.VLLM_BATCH_INVARIANT and fa_version == 4:
+        # FA4's batch-shape-dependent heuristics are SM100+ only; SM90 tiles
+        # depend on head dims and masking, and batch invariance forces 1 split.
+        if (
+            envs.VLLM_BATCH_INVARIANT
+            and fa_version == 4
+            and device_capability.major != 9
+        ):
             logger.warning_once(
                 "Cannot use FA version 4 with batch invariance, "
                 "defaulting to FA version 2.",
