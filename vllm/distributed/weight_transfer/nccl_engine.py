@@ -42,6 +42,8 @@ from vllm.distributed.weight_transfer.nccl_common import (
 from vllm.distributed.weight_transfer.packed_tensor import (
     DEFAULT_PACKED_BUFFER_SIZE_BYTES,
     DEFAULT_PACKED_NUM_BUFFERS,
+    chunk_capacity,
+    chunks,
     dtype_name,
     packed_nccl_broadcast_consumer,
     packed_nccl_broadcast_producer,
@@ -170,6 +172,28 @@ class NCCLWeightTransferEngine(
         self._plan_manifest: Manifest | None = None
         self._plan_metadata: list[ParamMeta] | None = None
         self._plan: LoadPlan | None = None
+
+    def receive_buffer_bytes(self, update_info: NCCLWeightTransferUpdateInfo) -> int:
+        if not self.packed:
+            return 0
+        max_bytes = self.packed_num_buffers * chunk_capacity(
+            self.packed_buffer_size_bytes
+        )
+        info = update_info
+        if not info.names:
+            info = self._last_update_info.get((self.model, info.src), info)
+        if not info.names:
+            return max_bytes
+        specs = (
+            (shape, getattr(torch, dt))
+            for shape, dt in zip(info.shapes, info.dtype_names)
+        )
+        total = 0
+        for chunk in chunks(specs, self.packed_buffer_size_bytes):
+            total += chunk.nbytes
+            if total >= max_bytes:
+                return max_bytes
+        return total
 
     def init_transfer_engine(self, init_info: NCCLWeightTransferInitInfo) -> None:
         """Initialize NCCL process group with the trainer and record the

@@ -5,7 +5,7 @@
 import copy
 import gc
 from bisect import bisect_right
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import replace
 from itertools import pairwise
@@ -738,6 +738,15 @@ def measure_kv_cache_blocks(
 WEIGHT_UPDATE_PEAK_LAYER_FACTOR = 3
 
 
+_weight_update_headroom_hooks: list[Callable[[Callable[[], int]], None]] = []
+
+
+def ensure_weight_update_headroom(get_extra_bytes: Callable[[], int]) -> None:
+    """Recheck extensible KV cache headroom for the active weight update."""
+    if _weight_update_headroom_hooks:
+        _weight_update_headroom_hooks[-1](get_extra_bytes)
+
+
 @contextmanager
 def kv_cache_lent_for_weight_update(
     kv_cache: ExtensibleKVCache | None,
@@ -761,14 +770,32 @@ def kv_cache_lent_for_weight_update(
     lent = _release_for_weight_update(
         kv_cache, model, reclaimable=reclaimable, fail_if_short=fail_if_short
     )
+
+    def ensure_headroom(get_extra_bytes: Callable[[], int]) -> None:
+        nonlocal lent
+        if lent or not kv_cache.buffer.physical_bytes:
+            return
+        extra = get_extra_bytes()
+        if extra <= 0:
+            return
+        lent = _release_for_weight_update(
+            kv_cache,
+            model,
+            reclaimable=reclaimable,
+            fail_if_short=fail_if_short,
+            extra_bytes=extra,
+        )
+
     # Weight processing allocates through torch, beyond the cap sized for
     # serving.
     torch_memory_limit = kv_cache.torch_memory_limit
     if torch_memory_limit is not None:
         kv_cache.set_torch_memory_limit(None)
+    _weight_update_headroom_hooks.append(ensure_headroom)
     try:
         yield
     finally:
+        _weight_update_headroom_hooks.pop()
         if lent or torch_memory_limit is not None:
             torch.accelerator.empty_cache()
         if lent:
@@ -785,13 +812,18 @@ def _release_for_weight_update(
     *,
     reclaimable: bool,
     fail_if_short: bool,
+    extra_bytes: int = 0,
 ) -> bool:
     """Whether kv_cache was released to fit the update; see the caller."""
     if not kv_cache.buffer.physical_bytes:
         # Released by sleep or release_kv_cache_memory(), which also restores it.
         return False
     layer_bytes = max_layer_reload_bytes(model)
-    needed = WEIGHT_UPDATE_PEAK_LAYER_FACTOR * layer_bytes
+    needed = (
+        KV_CACHE_NON_TORCH_RESERVE_BYTES
+        + WEIGHT_UPDATE_PEAK_LAYER_FACTOR * layer_bytes
+        + extra_bytes
+    )
     free = (
         current_platform.free_device_memory()
         + torch.accelerator.memory_reserved()

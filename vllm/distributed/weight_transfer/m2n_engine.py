@@ -20,6 +20,7 @@ trainer is the trainer engine's job.
 
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
+from heapq import nlargest
 from math import prod
 from typing import TYPE_CHECKING, Any, cast
 
@@ -252,6 +253,37 @@ class M2NWeightTransferEngine(
         self._metadata_group: StatelessProcessGroup | None = None
         self._source_digest = ""
         self._plan: LoadPlan | None = None
+
+    def receive_buffer_bytes(self, update_info: M2NWeightTransferUpdateInfo) -> int:
+        def param_bytes(i: int) -> int:
+            m = self._metas[i]
+            return prod(m.shape) * m.dtype.itemsize
+
+        # Step 1: Before planning, a route can hold both its staging buffer and
+        # one in-flight fallback tensor (up to its two largest params).
+        if self._plan is None:
+            return sum(
+                sum(nlargest(2, map(param_bytes, r.param_indices)))
+                for r in self._routes
+            )
+        # Step 2: Count unallocated per-route staging buffers.
+        staging = sum(
+            n for r, n in self._staging_bytes.items() if r not in self._staging
+        )
+        # Step 3: Resolve requested params; leave invalid names to
+        # receive_weights(), which fails before allocating any fallback buffers.
+        try:
+            requested = self._requested_indices(update_info)
+        except (ValueError, KeyError):
+            return staging
+        # Step 4: Bound in-flight fallback buffers; m2n_issue_order holds at
+        # most one unconsumed fallback per route.
+        fallbacks: dict[int, int] = {}
+        for _, i in requested:
+            if self._parameter_destinations[i].kind == "fallback":
+                r = self._param_routes[i]
+                fallbacks[r] = max(fallbacks.get(r, 0), param_bytes(i))
+        return staging + sum(fallbacks.values())
 
     def init_transfer_engine(self, init_info: M2NWeightTransferInitInfo) -> None:
         """Agree on source and local readiness before constructing NCCL.

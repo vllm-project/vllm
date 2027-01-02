@@ -129,10 +129,10 @@ class SparseNCCLWeightTransferUpdateInfo(WeightTransferUpdateInfo):
         if any(num_updates < 0 for num_updates in self.num_updates_list):
             raise ValueError("Sparse `num_updates_list` entries must be non-negative")
 
-    def batches(self) -> Iterator[slice]:
-        """Split the patches into consecutive batches of at most `wire_batch_bytes`.
+    def batches(self) -> Iterator[tuple[slice, int]]:
+        """Yield consecutive patch slices and their wire sizes in bytes.
 
-        A patch larger than the limit is a batch by itself.
+        A patch larger than `wire_batch_bytes` is a batch by itself.
         """
         start = 0
         batch_bytes = 0
@@ -143,11 +143,11 @@ class SparseNCCLWeightTransferUpdateInfo(WeightTransferUpdateInfo):
                 torch.int32.itemsize + getattr(torch, dtype_name).itemsize
             )
             if i > start and batch_bytes + patch_bytes > self.wire_batch_bytes:
-                yield slice(start, i)
+                yield slice(start, i), batch_bytes
                 start = i
                 batch_bytes = 0
             batch_bytes += patch_bytes
-        yield slice(start, len(self.names))
+        yield slice(start, len(self.names)), batch_bytes
 
 
 class SparseNCCLWeightTransferEngine(
@@ -178,6 +178,11 @@ class SparseNCCLWeightTransferEngine(
         self._plan_manifest: Manifest | None = None
         self._plan_metadata: list[ParamMeta] | None = None
         self._plan: SparsePlan | None = None
+
+    def receive_buffer_bytes(
+        self, update_info: SparseNCCLWeightTransferUpdateInfo
+    ) -> int:
+        return max(size for _, size in update_info.batches())
 
     def _init_process_group(self, init_info: NCCLWeightTransferInitInfo) -> Any:
         return worker_init_process_group(init_info, self.parallel_config)
@@ -271,7 +276,7 @@ class SparseNCCLWeightTransferEngine(
         device = self.model_update_group.device
         with torch.accelerator.device_index(device.index):
             stream = torch.accelerator.current_stream(device)
-            for batch in update_info.batches():
+            for batch, _ in update_info.batches():
                 dtypes = [
                     getattr(torch, name) for name in update_info.dtype_names[batch]
                 ]
@@ -506,7 +511,7 @@ class SparseNCCLTrainerWeightTransferEngine(
                 if future.done():
                     future.result()
                 stream = torch.accelerator.current_stream()
-                for batch in update_info.batches():
+                for batch, _ in update_info.batches():
                     self.model_update_group.broadcast(
                         torch.cat([patch.indices for patch in patches[batch]]),
                         src=0,
