@@ -97,12 +97,18 @@ class TokenPooler(Pooler):
             params
             and type(self.pooling) is AllPool
             and not self.pooling.enable_chunked_prefill
-            and type(self.head) is TokenEmbeddingPoolerHead
+            and (
+                type(self.head) is TokenEmbeddingPoolerHead
+                or (
+                    type(self.head) is TokenClassifierPoolerHead
+                    and self.pooling.output_sizes_fn is None
+                )
+            )
             and (
                 outputs := self.head.forward_batched(
                     hidden_states,
                     params,
-                    lambda embeddings: self.pooling(embeddings, pooling_metadata),
+                    lambda data: self.pooling(data, pooling_metadata),
                 )
             )
             is not None
