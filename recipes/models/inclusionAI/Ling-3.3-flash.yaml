@@ -75,6 +75,22 @@ variants:
       b300: 4
     description: "Block-FP8 E4M3 weights with 128x128 block scaling and BF16 compute; vision modules and excluded layers stay BF16. Runs TP4 on 4x B300 and TP8 on 8-GPU nodes."
 
+  mxfp4:
+    model_id: "inclusionAI/Ling-3.3-flash-mxfp4"
+    precision: mxfp4
+    label: "MXFP4"
+    # 309.9 GB of safetensors x 1.2.
+    vram_minimum_gb: 372
+    tp:
+      default: 4
+    # The routed experts are MXFP4 (E2M1 weights, E8M0 group-32 scales) in this
+    # checkpoint, so the DeepGEMM MoE backend of base_args does not apply; the
+    # synthesizer's last-wins dedupe lets this shadow it with the default.
+    extra_args:
+      - "--moe-backend"
+      - "auto"
+    description: "First-party MXFP4 checkpoint: MXFP4 routed experts (E2M1 with E8M0 group-32 scales) and the same block-FP8 E4M3 dense weights as the default checkpoint. 309.9 GB serialized, so it serves TP4 + EP4 on 4x H200 where the FP8 checkpoint needs 8 GPUs."
+
 compatible_strategies:
   - single_node_tep
   - single_node_tp
@@ -107,6 +123,10 @@ guide: |
   - **Deployment:** one node with 4 GPUs (B300, TP4 + EP4) or 8 GPUs
     (H200-class, TP8 + EP8).
   - **Precision:** serialized block-FP8 E4M3 weights with BF16 compute.
+  - **MXFP4 variant:** `inclusionAI/Ling-3.3-flash-mxfp4` (309.9 GB) serves
+    TP4 + EP4 on 4x H200. It needs no extra flags beyond the variant's
+    `--moe-backend auto`; the DeepGEMM MoE backend of the FP8 variant
+    does not apply to MXFP4 routed experts.
   - **Context length:** 1,048,576 tokens (1M).
   - **Memory:** approximately 680 GB aggregate VRAM as a loading estimate;
     allow additional capacity for KV cache and multimodal inputs.
