@@ -66,6 +66,7 @@ from vllm.model_executor.layers.fusion.mm_input_norm import (
     IdentityInputNorm,
     build_mm_input_norm,
 )
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -105,7 +106,7 @@ from vllm.model_executor.models.vision import (
 )
 from vllm.models.muse_glimmer.common.kernels import (
     apply_packed_gate,
-    fused_sandwich_norm,
+    fused_sandwich_norm_fp8_eager,
     fused_weightless_qk_norm_rope,
     scale_and_soft_cap,
 )
@@ -1535,7 +1536,7 @@ class MuseGlimmerMLP(nn.Module):
             )
         self.act_fn = SiluAndMul()
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor | QuantizedActivation) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
         x = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
         x, _ = self.down_proj(x)
@@ -1703,7 +1704,7 @@ class MuseGlimmerAttention(nn.Module):
     def forward(
         self,
         positions: torch.Tensor,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | QuantizedActivation,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         gate = None
@@ -1789,9 +1790,10 @@ class MuseGlimmerDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
         *,
-        normalized_input: torch.Tensor | None = None,
+        normalized_input: torch.Tensor | QuantizedActivation | None = None,
         next_input_norm: GemmaRMSNorm | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        next_consumers: tuple[torch.nn.Module | None, ...] = (),
+    ) -> tuple[torch.Tensor, torch.Tensor | QuantizedActivation]:
         # The decoder provides a normalized input or the next layer's norm
         # when fusing across layers. Standalone layers use the ordinary norms.
         fuse = normalized_input is not None or next_input_norm is not None
@@ -1802,13 +1804,14 @@ class MuseGlimmerDecoderLayer(nn.Module):
         post = self.post_attention_layernorm
         pre = self.pre_feedforward_layernorm
         if fuse:
-            x, residual = fused_sandwich_norm(
+            x, residual = fused_sandwich_norm_fp8_eager(
                 x,
                 residual,
                 post.weight,
                 pre.weight,
                 post.variance_epsilon,
                 pre.variance_epsilon,
+                (self.mlp.gate_up_proj,),
             )
         else:
             residual = residual + post(x)
@@ -1817,13 +1820,14 @@ class MuseGlimmerDecoderLayer(nn.Module):
         x = self.mlp(x)
         post = self.post_feedforward_layernorm
         if next_input_norm is not None:
-            normalized, hidden_states = fused_sandwich_norm(
+            normalized, hidden_states = fused_sandwich_norm_fp8_eager(
                 x,
                 residual,
                 post.weight,
                 next_input_norm.weight,
                 post.variance_epsilon,
                 next_input_norm.variance_epsilon,
+                next_consumers,
             )
             # The draft taps the unnormalized state at this boundary.
             return hidden_states, normalized
@@ -1906,14 +1910,21 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
             start=self.start_layer,
         ):
             next_input_norm = None
+            next_consumers: tuple[torch.nn.Module | None, ...] = ()
             if fuse and layer_idx + 1 < self.end_layer:
-                next_input_norm = self.layers[layer_idx + 1].input_layernorm
+                next_layer = self.layers[layer_idx + 1]
+                next_input_norm = next_layer.input_layernorm
+                next_consumers = (
+                    next_layer.self_attn.qkv_proj,
+                    next_layer.self_attn.output_gate_proj,
+                )
             hidden_states, residual = layer(
                 positions,
                 hidden_states,
                 residual,
                 normalized_input=normalized,
                 next_input_norm=next_input_norm,
+                next_consumers=next_consumers,
             )
             normalized = residual if next_input_norm is not None else None
             self._maybe_add_hidden_state(
