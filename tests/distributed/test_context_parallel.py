@@ -866,9 +866,10 @@ def pcp_mtp_checkpoint(shardq_mtp_checkpoint, tmp_path):
     VLLM_MULTI_NODE or not current_platform.is_device_capability_family(100),
     reason="The sparse MLA replay fixture uses single-node Blackwell GPUs.",
 )
+@pytest.mark.parametrize("dcp_size", [1, 2])
 @multi_gpu_test(num_gpus=2)
 def test_pcp_routed_expert_replay_with_mtp(
-    vllm_runner, pcp_mtp_checkpoint, sparse_pcp_args
+    vllm_runner, pcp_mtp_checkpoint, sparse_pcp_args, dcp_size
 ):
     """Keep PCP routing rows aligned with accepted MTP tokens on replay."""
     prompt = TokensPrompt(prompt_token_ids=[2 + i % 997 for i in range(1025)])
@@ -878,6 +879,7 @@ def test_pcp_routed_expert_replay_with_mtp(
     with vllm_runner(
         pcp_mtp_checkpoint,
         **sparse_pcp_args,
+        decode_context_parallel_size=dcp_size,
         enforce_eager=True,
         speculative_config={
             "method": "mtp",
@@ -900,8 +902,9 @@ def test_pcp_routed_expert_replay_with_mtp(
         (replay,) = llm.generate([prompt], params, use_tqdm=False)
         replay_rows = replay.outputs[0].routed_experts
         assert replay_rows is not None and replay_rows.shape == cold_rows.shape
-        cached = replay.num_cached_tokens or 0
-        assert cached > 0
+        # Leave one prompt token plus three draft slots for the replay step.
+        cached = replay.num_cached_tokens
+        assert cached == 1024
         np.testing.assert_array_equal(replay_rows[:cached], cold_rows[:cached])
 
 

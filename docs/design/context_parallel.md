@@ -64,6 +64,10 @@ pcp_rank 3:                                    | C3 | C4 |
 
 For partitioned target-model decode under standalone PCP (`DCP = 1`), every PCP rank keeps a full replica of the KV cache for its TP head slice. Because no request's history is pinned to a single rank, vLLM distributes active decode requests round-robin across PCP ranks each step (`decode_ordinal % PCP`), letting ownership rotate freely as requests join or finish.
 
+When a request already has a computed prefix and schedules exactly one new prompt token, PCP routes the entire query as a decode. Speculative draft slots do not count toward this limit. For example, a 4,097-token prompt with 4,096 cached tokens and three draft slots stays together on one PCP rank. With DCP enabled, every PCP rank receives all four positions. A fresh one-token prompt and a two-token extension still use prefill attention, even if a rank sees only one token of a fragment.
+
+The scheduler and sampler retain the original request state. Without speculative decoding, a batch containing only decodes and these one-token extensions can use a compatible full decode graph. With speculative decoding, the same routing applies but the extensions remain ineligible for full graph replay under PCP.
+
 ![PCP Virtual Batch and Head-Tail partitioning flow](../assets/design/context_parallel/02-pcp-virtual-batch.svg)
 
 ### Why Full-KV Gather Instead of Ring Attention

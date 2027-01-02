@@ -81,11 +81,12 @@ class InputBatch:
     prefill_len_np: np.ndarray
     # [num_reqs]
     num_computed_prefill_tokens_np: np.ndarray
-    # [num_reqs] CPU bool array == (num_computed_prefill_tokens_np < prefill_len_np).
+    # [num_reqs] Global requests use num_computed_prefill_tokens_np < prefill_len_np.
+    # PCP segments inherit the request's attention phase, including overrides.
     is_prefilling_np: np.ndarray
     # == np.any(is_prefilling_np)
     has_prefill: bool
-    # No prefills, or only prefill rows that run as decodes.
+    # Whether the batch can use a decode graph, subject to shape constraints.
     decode_graph_eligible: bool
 
     # [num_tokens_after_padding]

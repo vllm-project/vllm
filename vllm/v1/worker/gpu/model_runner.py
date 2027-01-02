@@ -1563,17 +1563,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         prefill_runs_as_decode_np = None
         decode_graph_eligible = not has_prefill
-        if has_prefill and self.pcp_manager is None:
+        if has_prefill:
             # One new prompt token over existing context (possibly padded with
-            # placeholder drafts) runs as a decode. PCP partitions prefill rows.
+            # placeholder drafts) runs as a decode, including during PCP partitioning.
             num_new_tokens = num_scheduled_tokens
             if num_draft_tokens_np is not None:
                 num_new_tokens = num_new_tokens - num_draft_tokens_np
             one_token_ext = (num_new_tokens == 1) & (num_computed_prefill_tokens_np > 0)
             prefill_runs_as_decode_np = is_prefilling_np & one_token_ext
-            decode_graph_eligible = bool(
-                (prefill_runs_as_decode_np | ~is_prefilling_np).all()
-            )
+            # PCP draft prefill still needs the global request layout for replay.
+            if self.pcp_manager is None or self.num_speculative_steps == 0:
+                decode_graph_eligible = bool(
+                    (prefill_runs_as_decode_np | ~is_prefilling_np).all()
+                )
 
         batch_state = BatchReqState(
             req_ids=req_ids,
@@ -1665,8 +1667,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         # Get query_start_loc.
-        # num_reqs_padded is None for PIECEWISE graphs (no request padding needed)
-        num_reqs_padded = batch_desc.num_reqs or num_reqs
+        # A sharded PCP graph can be smaller than the global batch prepared here.
+        num_reqs_padded = max(num_reqs, batch_desc.num_reqs or 0)
         query_start_loc_np = np.empty(self.max_num_reqs + 1, dtype=np.int32)
         query_start_loc_np[0] = 0
         np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
@@ -2030,9 +2032,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # A query-length bound alone would admit a short prefill.
                 max_query_len = None
             if self.pcp_manager is not None:
-                num_toks = self.pcp_manager.get_num_tokens_for_dispatch(
-                    batch_req_state.num_scheduled_tokens,
-                    batch_req_state.is_prefilling_np,
+                num_reqs, num_toks = self.pcp_manager.get_dispatch_size(
+                    batch_req_state,
+                    single_token_decode=(
+                        self.num_speculative_steps == 0 and uniform_tok_count == 1
+                    ),
                 )
 
         num_active_loras = 0
