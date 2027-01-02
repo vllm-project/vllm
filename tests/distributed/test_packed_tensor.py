@@ -497,26 +497,27 @@ def _ipc_consumer_worker(cmd_q, ack_q, result_q, done_event, device_index):
         all_results = []
         uuid = str(torch.cuda.get_device_properties(device_index).uuid)
         consumer = PackedIpcConsumer(device_index, uuid)
+
+        def post_unpack_func(result):
+            for name, tensor in result:
+                # independent storage: the producer reuses its IPC buffer
+                own = tensor.untyped_storage().nbytes() == tensor.nbytes
+                assert own, f"{name} aliases the IPC buffer"
+            all_results.extend([(name, tensor.cpu()) for name, tensor in result])
+
         while True:
             cd = cmd_q.get()
             if cd is None:
                 break
-            result = consumer.receive(
+            consumer.receive(
                 ipc_handle=cd["ipc_handle"],
                 names=cd["names"],
                 shapes=cd["shapes"],
                 dtype_names=cd["dtype_names"],
                 chunk_capacity=cd["chunk_capacity"],
                 last=cd["last"],
+                post_unpack_func=post_unpack_func,
             )
-            for name, tensor in result:
-                # independent storage: the producer reuses its IPC buffer
-                own = tensor.untyped_storage().nbytes() == tensor.nbytes
-                assert own, f"{name} aliases the IPC buffer"
-            # .cpu() forces a GPU→CPU copy off the shared IPC buffer, so
-            # the producer is free to overwrite it once we ack.
-            all_results.extend([(name, tensor.cpu()) for name, tensor in result])
-            del result
             ack_q.put("ack")
         consumer.close()
         result_q.put(("ok", all_results))
@@ -760,6 +761,7 @@ class TestPackedIpcRoundtrip:
                 dtype_names=c.dtype_names,
                 chunk_capacity=c.chunk_capacity,
                 last=c.last,
+                post_unpack_func=lambda _: None,
             )
 
 
@@ -905,9 +907,10 @@ class TestChunkedRoundtrip:
     def test_split_tensor_is_joined_without_a_second_copy(self):
         """The consumer writes a split tensor's bytes into one tensor of its
         full size: peak growth is about one tensor plus the receive buffers,
-        also over two consecutive ones."""
+        also over two consecutive ones, when a chunk ends one and starts the
+        other."""
         mib = 1 << 20
-        shape = [32, 256 * 1024]  # 32 MiB
+        shape = [32, 256 * 1024 + 4]  # 32 MiB, not a whole number of chunks
         params = [(n, torch.randn(shape, device="cuda")) for n in ("a", "b")]
         limit = 2 * mib
         producer_group = MockCommunicationGroup()
