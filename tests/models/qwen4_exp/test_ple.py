@@ -1896,6 +1896,54 @@ def test_fused_ngram_ids_correctness(
     assert torch.all((actual >= offsets) & (actual < offsets + sizes))
 
 
+@pytest.mark.skipif(
+    not (
+        torch.cuda.is_available()
+        or current_platform.is_xpu()
+        or current_platform.device_type == "npu"
+    ),
+    reason="fused PLE needs CUDA, ROCm, XPU, or NPU",
+)
+@pytest.mark.parametrize(
+    ("num_tokens", "context_len"),
+    [
+        pytest.param(8192, 2, id="8192-ctx2"),
+        pytest.param(8192, 3, id="8192-ctx3-nonpow2-heads"),
+    ],
+)
+def test_fused_ngram_ids_boundary_allocations(
+    num_tokens: int, context_len: int
+) -> None:
+    """Guard masked-lane OOB reads at storage start/tail boundaries (vllm-ascend#29601).
+
+    On Ascend NPU, run with ``PYTORCH_NPU_ALLOC_CONF=expandable_segments:True``
+    so segment edges sit tight against unmapped HBM pages.
+    """
+    from vllm.models.qwen4_exp.common.ops.ple import ple_ngram_ids
+
+    device = torch.device(current_platform.device_type)
+    # Place input_ids at storage start (guards negative token_offsets - shift)
+    # and ngram_context at storage tail (guards large masked ctx_col).
+    slab_in = torch.zeros(32 * 1024 * 1024, dtype=torch.uint8, device=device)
+    input_ids = slab_in[: num_tokens * 4].view(torch.int32)
+    input_ids.copy_(torch.arange(20, 20 + num_tokens, dtype=torch.int32, device=device))
+
+    slab_ctx = torch.zeros(32 * 1024 * 1024, dtype=torch.uint8, device=device)
+    ctx_bytes = context_len * 4
+    ngram_context = slab_ctx[-ctx_bytes:].view(torch.int32).view(1, context_len)
+    ngram_context.copy_(
+        torch.arange(11, 11 + context_len, dtype=torch.int32, device=device).view(
+            1, context_len
+        )
+    )
+    query_start_loc = torch.tensor([0, num_tokens], dtype=torch.int32, device=device)
+    params = _ngram_hash_params(device, context_len)
+
+    expected = _reference_ngram_ids(input_ids, query_start_loc, ngram_context, **params)
+    actual = ple_ngram_ids(input_ids, query_start_loc, ngram_context, **params)
+    assert torch.equal(actual, expected)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="fused PLE needs CUDA")
 def test_ngram_prefetch_ids_outlive_start_prefetch() -> None:
     """Eager breaks hand the side-stream lookup weak refs, so the ids must stay

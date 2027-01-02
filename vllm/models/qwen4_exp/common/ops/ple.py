@@ -53,7 +53,11 @@ def _ple_ngram_ids_kernel(
     p_hi = tl.full([BLOCK_T], num_reqs + 1, tl.int32)
     for _ in range(binary_search_iters):
         mid = (p_lo + p_hi) // 2
-        qmid = tl.load(qsl_ptr + mid, mask=token_mask & (mid <= num_reqs), other=0)
+        qmid = tl.load(
+            qsl_ptr + tl.minimum(mid, num_reqs),
+            mask=token_mask & (mid <= num_reqs),
+            other=0,
+        )
         pred = qmid <= token_offsets
         p_lo = tl.where(pred, mid + 1, p_lo)
         p_hi = tl.where(pred, p_hi, mid)
@@ -62,9 +66,11 @@ def _ple_ngram_ids_kernel(
     chunk_pos = token_offsets - request_start
 
     # Initialize every head with the current-token term.
-    current_token = tl.load(input_ids_ptr + token_offsets, mask=token_mask, other=0).to(
-        tl.int64
-    )
+    current_token = tl.load(
+        input_ids_ptr + tl.minimum(token_offsets, num_tokens - 1),
+        mask=token_mask,
+        other=0,
+    ).to(tl.int64)
     current_multiplier = tl.load(multipliers_ptr)
     mixed = current_token[:, None] * current_multiplier
 
@@ -78,14 +84,18 @@ def _ple_ngram_ids_kernel(
     for shift in tl.static_range(1, NGRAM_CONTEXT_LEN + 1):
         in_step = chunk_pos >= shift
         ctx_col = NGRAM_CONTEXT_LEN - shift + chunk_pos
+        step_mask = token_mask & in_step
+        ctx_mask = token_mask & (~in_step)
+        # Keep masked-lane addresses in bounds for Triton backends (e.g., Ascend)
+        # that evaluate GM load addresses prior to applying the lane mask.
         step_token = tl.load(
-            input_ids_ptr + token_offsets - shift,
-            mask=token_mask & in_step,
+            input_ids_ptr + tl.where(step_mask, token_offsets - shift, 0),
+            mask=step_mask,
             other=0,
         )
         context_token = tl.load(
-            ctx_ptr + req * NGRAM_CONTEXT_LEN + ctx_col,
-            mask=token_mask & (~in_step),
+            ctx_ptr + tl.where(ctx_mask, req * NGRAM_CONTEXT_LEN + ctx_col, 0),
+            mask=ctx_mask,
             other=0,
         )
         candidate = tl.where(in_step, step_token, context_token).to(tl.int64)
@@ -97,8 +107,9 @@ def _ple_ngram_ids_kernel(
         mixed = mixed ^ tl.where((ngram_order > shift)[None, :], term, 0)
 
     # Map each hash into its embedding-table partition.
-    sizes = tl.load(sizes_ptr + g, mask=head_mask, other=1)[None, :]
-    head_offsets = tl.load(offsets_ptr + g, mask=head_mask, other=0)[None, :]
+    safe_g = tl.minimum(g, NGRAM_HEADS - 1)
+    sizes = tl.load(sizes_ptr + safe_g, mask=head_mask, other=1)[None, :]
+    head_offsets = tl.load(offsets_ptr + safe_g, mask=head_mask, other=0)[None, :]
     # Hash products may overflow int64; preserve torch.remainder semantics.
     remainders = mixed % sizes
     remainders = tl.where(remainders < 0, remainders + sizes, remainders)
