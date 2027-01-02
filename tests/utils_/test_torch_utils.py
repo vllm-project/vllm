@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import builtins
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -8,6 +10,7 @@ import pytest
 import torch
 
 from vllm.platforms import current_platform
+from vllm.utils.multi_stream_utils import run_on_aux_stream
 from vllm.utils.torch_utils import (
     OMP_NUM_THREADS_SET_BY_VLLM,
     LayerName,
@@ -136,6 +139,18 @@ def test_common_broadcastable_dtype(dtypes, expected_result):
 
 
 @pytest.mark.skipif(not torch.accelerator.is_available(), reason="needs an accelerator")
+def test_first_current_stream_lookup_preserves_stream():
+    def check():
+        before = torch.accelerator.current_stream()
+        assert current_stream().native_handle == before.native_handle
+        assert torch.accelerator.current_stream() == before
+
+    # A fresh thread has no prior vLLM stream lookups.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(check).result()
+
+
+@pytest.mark.skipif(not torch.accelerator.is_available(), reason="needs an accelerator")
 def test_current_stream_follows_native_stream_changes():
     main = current_stream()
     side = torch.Stream()
@@ -148,8 +163,6 @@ def test_current_stream_follows_native_stream_changes():
 
 
 def _test_stream_thread(main_expected_stream: torch.Stream):
-    import threading
-
     child_stream = torch.Stream()
     thread_stream_ready = threading.Event()
     thread_can_exit = threading.Event()
@@ -189,6 +202,36 @@ def _test_stream_thread(main_expected_stream: torch.Stream):
 def test_current_stream_multithread():
     with torch.Stream() as main:
         _test_stream_thread(main)
+
+
+@pytest.mark.skipif(not torch.accelerator.is_available(), reason="needs an accelerator")
+def test_shared_aux_stream_restores_each_callers_stream():
+    """Enter and exit in the same order so a shared context stack fails."""
+    side = aux_stream()
+    assert side is not None
+    first_entered = threading.Event()
+    second_entered = threading.Event()
+
+    def run(fn):
+        with torch.Stream(device=side.device) as caller:
+            done = torch.Event()
+            run_on_aux_stream(fn, torch.Event(), done, side)
+            done.wait()
+            assert torch.accelerator.current_stream() == caller
+
+    def first():
+        first_entered.set()
+        assert second_entered.wait(timeout=10)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(run, first)
+        assert first_entered.wait(timeout=10)
+
+        def second():
+            second_entered.set()
+            worker.result(timeout=10)
+
+        run(second)
 
 
 @pytest.fixture

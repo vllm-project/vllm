@@ -599,8 +599,7 @@ class Worker(WorkerBase):
             )
             self.device = torch.device(f"cuda:{visible_device_index}")
             torch.accelerator.set_device_index(self.device)
-            # Capture and replay on the same non-default stream. Order it
-            # after any work already queued on the device.
+            # Run the worker on a dedicated non-default stream after device setup.
             stream = torch.Stream(device=self.device)
             stream.wait_stream(torch.accelerator.current_stream())
             torch.accelerator.set_stream(stream)

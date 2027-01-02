@@ -381,36 +381,36 @@ def test_toy_llama(
     else:
         kwargs = {"num_eager_compiles": 1, "num_inductor_compiles": 0}
 
-    with torch.Stream():
-        with compilation_counter.expect(
-            num_graphs_seen=1,  # one graph for the model
-            num_piecewise_graphs_seen=1,
-            num_piecewise_capturable_graphs_seen=1,
-            num_backend_compilations=1,  # num_piecewise_capturable_graphs_seen
-            num_cudagraph_captured=2,
-            **kwargs,
-        ):
-            outputs.append(run_model(llama_config, compile_config_no_split))
+    torch.accelerator.set_stream(torch.Stream())
+    with compilation_counter.expect(
+        num_graphs_seen=1,  # one graph for the model
+        num_piecewise_graphs_seen=1,
+        num_piecewise_capturable_graphs_seen=1,
+        num_backend_compilations=1,  # num_piecewise_capturable_graphs_seen
+        num_cudagraph_captured=2,
+        **kwargs,
+    ):
+        outputs.append(run_model(llama_config, compile_config_no_split))
 
-        run_model(tractable_config, compile_config_no_split)
+    run_model(tractable_config, compile_config_no_split)
 
-        if use_inductor_graph_partition:
-            num_piecewise_fx = 1
-            num_piecewise_capturable_fx = 1
-        else:
-            num_piecewise_fx = 2 * llama_config.num_layers + 1
-            num_piecewise_capturable_fx = 1 + llama_config.num_layers
+    if use_inductor_graph_partition:
+        num_piecewise_fx = 1
+        num_piecewise_capturable_fx = 1
+    else:
+        num_piecewise_fx = 2 * llama_config.num_layers + 1
+        num_piecewise_capturable_fx = 1 + llama_config.num_layers
 
-        with compilation_counter.expect(
-            num_graphs_seen=1,  # one graph for the model
-            num_piecewise_graphs_seen=num_piecewise_fx,
-            num_piecewise_capturable_graphs_seen=num_piecewise_capturable_fx,
-            num_backend_compilations=num_piecewise_capturable_fx,
-            # num_cudagraph_sizes * num_partitions
-            num_cudagraph_captured=2 * (1 + llama_config.num_layers),
-        ):
-            outputs.append(run_model(llama_config, compile_config_split))
-        run_model(tractable_config, compile_config_split)
+    with compilation_counter.expect(
+        num_graphs_seen=1,  # one graph for the model
+        num_piecewise_graphs_seen=num_piecewise_fx,
+        num_piecewise_capturable_graphs_seen=num_piecewise_capturable_fx,
+        num_backend_compilations=num_piecewise_capturable_fx,
+        # num_cudagraph_sizes * num_partitions
+        num_cudagraph_captured=2 * (1 + llama_config.num_layers),
+    ):
+        outputs.append(run_model(llama_config, compile_config_split))
+    run_model(tractable_config, compile_config_split)
 
     for i in range(1, len(outputs)):
         assert torch.allclose(outputs[0], outputs[i])
