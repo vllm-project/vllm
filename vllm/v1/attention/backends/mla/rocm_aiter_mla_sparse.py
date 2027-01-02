@@ -270,18 +270,20 @@ def _use_rocm_sparse_triton(
     num_decodes: int,
     num_decode_tokens: int,
     max_query_len: int,
+    need_lse: bool = False,
 ) -> bool:
     """Select the rope-free BF16 path not supported by AITER sparse MLA.
 
     The ragged Triton kernel indexes metadata per query token, so multi-token
     speculative verification rows have the same capability requirements as
-    plain decode rows.
+    plain decode rows. It returns no LSE, so gfx1250 keeps rope rows that need
+    one (the DCP merge) on AITER.
     """
     from vllm.platforms.rocm import on_gfx1250
 
     return (
         not kv_cache_dtype.startswith("fp8")
-        and (head_size == kv_lora_rank or on_gfx1250())
+        and (head_size == kv_lora_rank or (on_gfx1250() and not need_lse))
         and (num_prefills > 0 or num_decodes > 0)
     )
 
@@ -1652,6 +1654,8 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         num_heads = num_heads or self.num_heads
         base_mla_num_heads = AiterMLAHelper.get_actual_mla_num_heads(num_heads)
         mla_num_heads = base_mla_num_heads
+        # Triton applies sinks itself, so only the caller's LSE rules it out.
+        caller_needs_lse = need_lse
         need_lse = need_lse or self.sinks is not None
         from vllm.platforms.rocm import on_gfx942
 
@@ -1687,6 +1691,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                 num_decodes=attn_metadata.num_decodes,
                 num_decode_tokens=attn_metadata.num_decode_tokens,
                 max_query_len=attn_metadata.max_query_len,
+                need_lse=caller_needs_lse,
             )
         ):
             output = torch.empty(
