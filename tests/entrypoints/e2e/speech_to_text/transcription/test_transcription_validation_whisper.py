@@ -327,6 +327,26 @@ async def test_audio_with_timestamp(mary_had_lamb, whisper_client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response_format", "expected_start"),
+    [("srt", "1\n"), ("vtt", "WEBVTT\n")],
+)
+async def test_audio_subtitle_formats(
+    mary_had_lamb, whisper_client, response_format, expected_start
+):
+    transcription = await whisper_client.audio.transcriptions.create(
+        model=MODEL_NAME,
+        file=mary_had_lamb,
+        language="en",
+        response_format=response_format,
+        temperature=0.0,
+    )
+    assert transcription.startswith(expected_start)
+    assert " --> " in transcription
+    assert "mary had a little lamb" in transcription.lower()
+
+
+@pytest.mark.asyncio
 async def test_audio_with_max_tokens(whisper_client, mary_had_lamb):
     transcription = await whisper_client.audio.transcriptions.create(
         model=MODEL_NAME,
