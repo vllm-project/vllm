@@ -777,6 +777,50 @@ def test_kv_recompute_threshold_skips_small_transfer():
     assert_scheduler_empty(scheduler)
 
 
+def test_bidirectional_disabled_does_not_pull_turn2_remote_blocks():
+    """With bidirectional_kv_xfer disabled, P computes D's turn-2 metadata
+    locally instead of waiting for a receive it cannot register."""
+    vllm_config = create_vllm_config(
+        kv_connector_extra_config={
+            "bidirectional_kv_xfer": False,
+            "kv_recompute_threshold": 0,
+        },
+    )
+    scheduler = create_scheduler(vllm_config)
+    BS = vllm_config.cache_config.block_size
+    req = _make_p_node_turn2_request(
+        507,
+        BS,
+        int(BS * 2.5),
+        num_remote_blocks=2,
+    )
+    scheduler.add_request(req)
+    req_id = req.request_id
+    assert isinstance(scheduler.connector, NixlConnector)
+    conn = scheduler.connector.connector_scheduler
+    assert conn is not None
+    assert not conn.is_bidirectional_kv_xfer_enabled
+
+    so = scheduler.schedule()
+    assert req.status == RequestStatus.RUNNING
+    assert so.num_scheduled_tokens[req_id] == req.num_prompt_tokens
+    assert req_id not in conn._reqs_need_recv
+    meta = so.kv_connector_metadata
+    assert isinstance(meta, NixlConnectorMetadata)
+    assert req_id not in meta.reqs_to_recv
+
+    mro = create_model_runner_output(reqs=[req])
+    scheduler.update_from_output(so, mro)
+    assert req.status == RequestStatus.FINISHED_LENGTH_CAPPED
+    so = scheduler.schedule()
+    scheduler.update_from_output(so, EMPTY_MODEL_RUNNER_OUTPUT)
+    so = scheduler.schedule()
+    mro = copy.deepcopy(EMPTY_MODEL_RUNNER_OUTPUT)
+    mro.kv_connector_output = KVConnectorOutput(finished_sending={req_id})
+    scheduler.update_from_output(so, mro)
+    assert_scheduler_empty(scheduler)
+
+
 def test_p_node_finished_holds_blocks_for_d():
     """Edge case 4: P-node finishes with FINISHED_LENGTH_CAPPED and
     do_remote_decode=True. P must hold blocks (delay_free=True) and
