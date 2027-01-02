@@ -183,3 +183,80 @@ def test_decode_passes_shuffle_views_to_gluon(monkeypatch, kv_row_size):
     assert kernel_args["block_tables"].dtype == torch.int32
     expected = {"head_size": 256, "kv_cache_dtype": torch.bfloat16}
     assert split_args == (expected if kv_row_size else {})
+
+
+@pytest.mark.parametrize("splits", [1, 2])
+def test_output_gate_split_between_reduce_and_tail(monkeypatch, splits):
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.v1.attention.backends import rocm_aiter_fa_gluon
+    from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionImpl
+    from vllm.v1.attention.backends.rocm_aiter_fa_gluon import (
+        AiterFlashAttentionGluonImpl,
+    )
+
+    kernel_args: dict[str, Any] = {}
+    monkeypatch.setattr(
+        rocm_aiter_fa_gluon, "get_recommended_splits", lambda *a, **k: splits
+    )
+    monkeypatch.setattr(
+        rocm_aiter_ops, "pa_gluon_splits_support_kv_row_size", lambda: False
+    )
+    monkeypatch.setattr(
+        rocm_aiter_fa_gluon,
+        "pa_decode_gluon",
+        lambda **kwargs: kernel_args.update(kwargs),
+    )
+
+    num_decodes = 2
+
+    def parent_forward(
+        self,
+        layer,
+        query,
+        key,
+        value,
+        kv_cache,
+        metadata,
+        output,
+        output_scale=None,
+        output_block_scale=None,
+    ):
+        output.fill_(1.0)
+        key_cache, value_cache = self._split_kv_cache(kv_cache)
+        self._decode_shuffle_layout(
+            layer,
+            query,
+            key_cache,
+            value_cache,
+            output,
+            metadata,
+            num_decodes,
+            num_decodes,
+        )
+        return output
+
+    monkeypatch.setattr(AiterFlashAttentionImpl, "forward", parent_forward)
+    monkeypatch.setattr(rocm_aiter_ops, "_SHUFFLE_KV_CACHE_ENABLED", True)
+    impl = AiterFlashAttentionGluonImpl(24, 256, 256**-0.5, 4, None, None, "auto")
+    impl.use_gluon_decode = True
+    # Two decodes, a 3-token prefill and one padding row.
+    query = torch.zeros(6, 24, 256, dtype=torch.bfloat16)
+    output = torch.empty_like(query)
+    gate = torch.randn_like(query)
+    metadata = SimpleNamespace(
+        num_actual_tokens=5,
+        seq_lens=torch.tensor([5, 17, 3]),
+        block_table=torch.zeros(3, 2),
+    )
+    kv_cache = torch.zeros(3, 2, 16, 4 * 256, dtype=torch.bfloat16)
+    impl.forward(None, query, None, None, kv_cache, metadata, output, output_gate=gate)
+
+    tail = num_decodes if splits > 1 else 0
+    if splits > 1:
+        assert kernel_args["output_gate"].data_ptr() == gate.data_ptr()
+        assert kernel_args["output_gate"].shape[0] == num_decodes
+    else:
+        assert "output_gate" not in kernel_args
+    torch.testing.assert_close(output[tail:5], torch.sigmoid(gate[tail:5]))
+    assert torch.all(output[:tail] == 1) and torch.all(output[5:] == 1)
+    assert impl._output_gate is None

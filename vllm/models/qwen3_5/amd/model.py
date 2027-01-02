@@ -46,6 +46,7 @@ from transformers import (
 )
 
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import MultiModalConfig, VllmConfig
 from vllm.distributed import (
     get_pp_group,
@@ -53,10 +54,21 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
+from vllm.model_executor.layers.attention.attention import (
+    get_attention_context,
+    unified_kv_cache_update,
+)
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_transfer_kv_layer,
+)
 from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
     fused_allreduce_gemma_rms_norm,
 )
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+    get_input_quant_key,
+)
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
@@ -126,6 +138,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
+from vllm.v1.attention.backends.rocm_aiter_fa_gluon import AiterFlashAttentionGluonImpl
 
 from ..common.fused_gdn_gated_norm import fused_gdn_gated_rms_norm
 
@@ -180,6 +193,81 @@ class Qwen3_5RMSNorm(nn.Module):
         return self(x, residual)
 
 
+# Above it (prefill) the impl would gate the rows with two eager kernels.
+MAX_GATE_IN_ATTENTION_TOKENS = 256
+
+
+@eager_break_during_capture
+@maybe_transfer_kv_layer
+def qwen3_5_gated_attention_with_output(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    output: torch.Tensor,
+    layer_name: str,
+    gate: torch.Tensor,
+) -> None:
+    """`unified_attention_with_output` with the output gate applied by the impl."""
+    attn_metadata, attn_layer, kv_cache, _ = get_attention_context(layer_name)
+    cast(AiterFlashAttentionGluonImpl, attn_layer.impl).forward(
+        attn_layer,
+        query,
+        key,
+        value,
+        kv_cache,
+        attn_metadata,
+        output=output,
+        output_gate=gate,
+    )
+
+
+class Qwen3_5Attention(Qwen3NextAttention):
+    """Qwen3NextAttention that hands the output gate to ROCM_AITER_FA_GLUON, which
+    applies it in its split-KV decode reduce."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        impl = self.attn.impl
+        self.gate_in_attention = (
+            self.attn_output_gate
+            and isinstance(impl, AiterFlashAttentionGluonImpl)
+            and impl.fused_output_gate_supported()
+            and self.attn.kv_sharing_target_layer_name is None
+            # A pre-quantized o_proj input keeps the gate fused with its quant.
+            and get_input_quant_key(self.o_proj) is None
+        )
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor | QuantizedActivation,
+    ) -> torch.Tensor:
+        if (
+            not self.gate_in_attention
+            or positions.shape[-1] > MAX_GATE_IN_ATTENTION_TOKENS
+        ):
+            return super().forward(positions, hidden_states)
+        qkv, _ = self.qkv_proj(hidden_states)
+        q, k, v, gate = self._project_qkv_gate(qkv, positions)
+        assert gate is not None
+        query = q.view(-1, self.num_heads, self.head_dim)
+        key = k.view(-1, self.num_kv_heads, self.head_dim)
+        value = v.view(-1, self.num_kv_heads, self.head_dim)
+        if not self.attn.attn_backend.forward_includes_kv_cache_update:
+            unified_kv_cache_update(key, value, self.attn.layer_name)
+        attn_output = torch.empty_like(query)
+        qwen3_5_gated_attention_with_output(
+            query,
+            key,
+            value,
+            attn_output,
+            self.attn.layer_name,
+            gate.view(-1, self.num_heads, self.head_dim),
+        )
+        output, _ = self.o_proj(attn_output.view(query.shape[0], -1))
+        return output
+
+
 class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
     def __init__(
         self,
@@ -230,7 +318,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 fused_gdn_gated_rms_norm=_fused_gdn_gated_rms_norm,
             )
         elif self.layer_type == "full_attention":
-            self.self_attn = Qwen3NextAttention(
+            self.self_attn = Qwen3_5Attention(
                 config,
                 model_config=model_config,
                 cache_config=cache_config,
