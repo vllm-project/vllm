@@ -281,6 +281,10 @@ class FlashInferB12xExperts(mk.FusedMoEExpertsModular):
             "process_weights_after_loading must run before FlashInferB12xExperts.apply"
         )
 
+        if apply_router_weight_on_input:
+            # The weights are already applied to the input.
+            topk_weights = torch.ones_like(topk_weights)
+
         self._ensure_wrapper()
         wrapper = self._wrapper
         assert wrapper is not None
