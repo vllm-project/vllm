@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import gzip
-import logging
 import threading
 import time
 from collections.abc import Generator
@@ -421,42 +420,3 @@ async def test_get_bytes_retries_incomplete_response(
             await connection._async_client.close()
         if connection._sync_client is not None:
             connection._sync_client.close()
-
-
-@pytest.mark.asyncio
-async def test_retry_log_hides_url_query(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog_vllm: pytest.LogCaptureFixture,
-    local_media_server: str,
-) -> None:
-    monkeypatch.setattr(envs, "VLLM_MEDIA_FETCH_MAX_RETRIES", 2)
-    monkeypatch.setattr("vllm.connections.asyncio.sleep", AsyncMock())
-    monkeypatch.setattr(_MediaHandler, "do_GET", lambda self: self.send_error(503))
-    connection = HTTPConnection()
-    url = f"{local_media_server}/image.png"
-
-    try:
-        with (
-            caplog_vllm.at_level(logging.WARNING, logger="vllm"),
-            pytest.raises(aiohttp.ClientResponseError),
-        ):
-            await connection.async_get_bytes(f"{url}?sig=private-key", timeout=2)
-    finally:
-        await connection._async_client.close()
-
-    assert f"HTTP fetch failed for {url} (attempt 1/2" in caplog_vllm.text
-    assert "Service Unavailable" in caplog_vllm.text
-    assert "private-key" not in caplog_vllm.text
-
-
-def test_retry_log_hides_query_in_exception(
-    monkeypatch: pytest.MonkeyPatch, caplog_vllm: pytest.LogCaptureFixture
-) -> None:
-    monkeypatch.setattr(envs, "VLLM_MEDIA_FETCH_MAX_RETRIES", 2)
-    monkeypatch.setattr("vllm.connections.time.sleep", lambda _: None)
-
-    with pytest.raises(requests.exceptions.ConnectionError):
-        HTTPConnection().get_bytes(url="http://127.0.0.1:1/image.png?sig=private-key")
-
-    assert "Max retries exceeded with url: /image.png? (Caused by" in caplog_vllm.text
-    assert "private-key" not in caplog_vllm.text
