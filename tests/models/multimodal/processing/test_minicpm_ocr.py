@@ -687,6 +687,54 @@ def test_video_tokens_match_the_transformers_processor(
 
 
 @pytest.mark.parametrize("kwargs_on_init", [True, False])
+@pytest.mark.parametrize(
+    ("modality", "mm_processor_kwargs"),
+    [
+        ("image", {"slice_mode": False}),
+        ("image", {"images_kwargs": {"slice_mode": False}}),
+        ("video", {"slice_mode": False}),
+        ("video", {"videos_kwargs": {"slice_mode": False}}),
+    ],
+)
+def test_slice_mode_matches_the_transformers_processor(
+    modality: str,
+    mm_processor_kwargs: dict[str, object],
+    kwargs_on_init: bool,
+):
+    """`slice_mode=False` must drop the slices from the placeholder as well as
+    from the pixels."""
+    _, processor = _ocr_processor(mm_processor_kwargs if kwargs_on_init else None)
+    hf_processor = processor.info.get_hf_processor()
+    if modality == "image":
+        item: object = PIL.Image.new("RGB", (1265, 1112))
+        token = hf_processor.image_token
+        reference = hf_processor(
+            text=[token],
+            images=[item],
+            images_kwargs={"slice_mode": False},
+            return_tensors="pt",
+        )
+    else:
+        video = _video_item(2, 1265, 1112)
+        item = video
+        token = hf_processor.video_token
+        reference = hf_processor(
+            text=[token],
+            videos=[video[0]],
+            videos_kwargs={"do_sample_frames": False, "slice_mode": False},
+            return_tensors="pt",
+        )
+    token_id = hf_processor.tokenizer.convert_tokens_to_ids(token)
+
+    assert _num_embeds(
+        processor,
+        modality,
+        item,
+        None if kwargs_on_init else mm_processor_kwargs,
+    ) == int((reference["input_ids"] == token_id).sum())
+
+
+@pytest.mark.parametrize("kwargs_on_init", [True, False])
 def test_scoped_small_image_upsize_matches_the_transformers_processor(
     kwargs_on_init: bool,
 ):
@@ -709,6 +757,65 @@ def test_scoped_small_image_upsize_matches_the_transformers_processor(
     assert _num_embeds(
         processor, "image", image, {} if kwargs_on_init else kwargs
     ) == int((reference["input_ids"] == image_token_id).sum())
+
+
+@pytest.mark.parametrize("kwargs_on_init", [True, False])
+@pytest.mark.parametrize(
+    "mm_processor_kwargs",
+    [
+        {"scale_resolution": 896, "small_image_upsize": "adaptive"},
+        {"images_kwargs": {"scale_resolution": 896, "small_image_upsize": "adaptive"}},
+    ],
+)
+def test_scale_resolution_with_adaptive_upsize_matches_the_transformers_processor(
+    mm_processor_kwargs: dict[str, object],
+    kwargs_on_init: bool,
+):
+    """The placeholder must be measured on the grid of the requested
+    `scale_resolution`, not estimated as if the image were upscaled."""
+    _, processor = _ocr_processor(
+        mm_processor_kwargs if kwargs_on_init else None, {"image": 1, "video": 0}
+    )
+    image = PIL.Image.new("RGB", (640, 480))
+    hf_processor = processor.info.get_hf_processor()
+    reference = hf_processor(
+        text=[hf_processor.image_token],
+        images=[image],
+        images_kwargs={"scale_resolution": 896, "small_image_upsize": "adaptive"},
+        return_tensors="pt",
+    )
+    image_token_id = hf_processor.tokenizer.convert_tokens_to_ids(
+        hf_processor.image_token
+    )
+
+    assert _num_embeds(
+        processor, "image", image, {} if kwargs_on_init else mm_processor_kwargs
+    ) == int((reference["input_ids"] == image_token_id).sum())
+
+
+@pytest.mark.parametrize("scale_resolution", [56, 10])
+@pytest.mark.parametrize("scoped", [False, True])
+def test_image_budget_covers_tiny_upsize_below_tiny_resolution(
+    scoped: bool, scale_resolution: int
+):
+    """Profiling must apply the tiny-image upsize when `scale_resolution` is
+    configured under `images_kwargs`, as it does for the flat form."""
+    kwargs: dict[str, object] = {
+        "scale_resolution": scale_resolution,
+        "slice_mode": False,
+        "small_image_upsize": "adaptive",
+    }
+    model_config, processor = _ocr_processor(
+        {"images_kwargs": kwargs} if scoped else kwargs, {"image": 1, "video": 0}
+    )
+    budget = processor.info.get_mm_max_tokens_per_item(
+        seq_len=model_config.max_model_len, mm_counts={"image": 1}
+    )
+    assert budget is not None
+    # A 1x192 image is upscaled to `TINY_RESOLUTION`, past the configured value.
+    image = PIL.Image.new("RGB", (1, 192))
+
+    assert _num_embeds(processor, "image", image) <= budget["image"]
 
 
 @pytest.mark.parametrize(
