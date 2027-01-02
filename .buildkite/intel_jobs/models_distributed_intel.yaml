@@ -42,3 +42,21 @@ steps:
   - tests/models/qwen3_5/test_sequence_parallel.py
   commands:
     - pytest -v -s tests/models/qwen3_5/test_sequence_parallel.py
+
+- label: ":intel: (B70) XPU DeepSymm SP MoE"
+  key: xpu-deepsymm-sp-moe-2-gpus
+  timeout_in_minutes: 30
+  device: intel_gpu_k8s
+  num_devices: 2
+  resource_claim_template: b70-2
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+  - vllm/distributed/device_communicators/xpu_communicator.py
+  - vllm/model_executor/layers/fused_moe/experts/xpu_moe.py
+  - vllm/models/common/xpu/sp_moe.py
+  - vllm/utils/import_utils.py
+  - tests/models/common/xpu/test_sp_moe.py
+  commands:
+    - pytest -v -s tests/models/common/xpu/test_sp_moe.py
