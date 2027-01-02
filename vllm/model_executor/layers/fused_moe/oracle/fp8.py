@@ -292,8 +292,8 @@ def map_fp8_backend(runner_backend: MoEBackend) -> Fp8MoeBackend:
 
 def _resolve_fp8_backend(
     runner_backend: MoEBackend,
-) -> tuple[Fp8MoeBackend, type[mk.FusedMoEExperts] | None]:
-    """Resolve an explicit name, including its experts class for OOT names."""
+) -> tuple[Fp8MoeBackend, list[type[mk.FusedMoEExperts]] | None]:
+    """Resolve an explicit name, including its experts classes for OOT names."""
     mapping = {
         "triton": Fp8MoeBackend.TRITON,
         "deep_gemm": Fp8MoeBackend.DEEPGEMM,
@@ -309,8 +309,8 @@ def _resolve_fp8_backend(
     if backend := mapping.get(runner_backend):
         return backend, None
     oot_backends = Fp8MoEKernelOracle.get_oot_backends()
-    if experts_cls := oot_backends.get(runner_backend):
-        return Fp8MoeBackend.OOT, experts_cls
+    if experts_classes := oot_backends.get(runner_backend):
+        return Fp8MoeBackend.OOT, experts_classes
     raise ValueError(
         f"moe_backend='{runner_backend}' is not supported for FP8 MoE. "
         f"Expected one of {[*mapping, *oot_backends]}."
@@ -396,9 +396,15 @@ def resolve_fp8_moe_weight_block_shape(
         and config.moe_backend != "auto"
         and Fp8MoEKernelOracle.maybe_skip_for_requantization_source() is None
     ):
-        backend, experts_cls = _resolve_fp8_backend(config.moe_backend)
+        backend, experts_classes = _resolve_fp8_backend(config.moe_backend)
         kernel_classes = (
-            [experts_cls] if experts_cls is not None else backend_to_kernel_cls(backend)
+            [
+                k_cls
+                for k_cls in experts_classes
+                if k_cls.activation_format().is_superset(config.activation_format)
+            ]
+            if experts_classes is not None
+            else backend_to_kernel_cls(backend)
         )
         refined_key = (
             None
