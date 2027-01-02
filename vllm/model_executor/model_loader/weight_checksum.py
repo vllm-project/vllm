@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Per-parameter weight digests and reset, for verifying weight updates."""
+"""Per-tensor weight digests and reset, for verifying weight updates."""
 
 import hashlib
 import threading
@@ -14,6 +14,7 @@ from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from vllm.logger import init_logger
 from vllm.model_executor.parameter import SharedWeightParameter
+from vllm.model_executor.utils import derived_tensors
 from vllm.utils.platform_utils import is_pin_memory_available
 
 logger = init_logger(__name__)
@@ -22,32 +23,89 @@ _NUM_THREADS = 16
 _CHUNK_BYTES = 16 << 20
 
 
-def _tensors(name: str, tensor: torch.Tensor) -> Iterator[tuple[str, torch.Tensor]]:
+def _unwrap_tensors(
+    name: str, tensor: torch.Tensor, *, skipped: bool = False
+) -> Iterator[tuple[str, torch.Tensor, bool]]:
     # Both keep their bytes in inner tensors (e.g. TorchAO's qdata and scale).
+    skipped = skipped or bool(getattr(tensor, "_skip_weight_check", False))
     if isinstance(tensor, SharedWeightParameter):
         for index, partition in tensor.partitions.items():
-            yield from _tensors(f"{name}.{index}", partition)
+            yield from _unwrap_tensors(f"{name}.{index}", partition, skipped=skipped)
     elif is_traceable_wrapper_subclass(tensor):
         for attr in tensor.__tensor_flatten__()[0]:
-            yield from _tensors(f"{name}.{attr}", getattr(tensor, attr))
+            yield from _unwrap_tensors(
+                f"{name}.{attr}", getattr(tensor, attr), skipped=skipped
+            )
     else:
-        yield name, tensor
+        yield name, tensor, skipped
 
 
-def _weights(model: nn.Module) -> Iterator[tuple[str, torch.Tensor]]:
-    for name, param in model.named_parameters():
-        yield from _tensors(name, param)
+def _tensors(name: str, tensor: torch.Tensor) -> Iterator[tuple[str, torch.Tensor]]:
+    for leaf_name, leaf_tensor, _ in _unwrap_tensors(name, tensor):
+        yield leaf_name, leaf_tensor
+
+
+def _storage_key(tensor: torch.Tensor) -> tuple[torch.device, int] | None:
+    if tensor.is_meta:
+        return None
+    ptr = tensor.untyped_storage().data_ptr()
+    return (tensor.device, ptr) if ptr else None
+
+
+def _iter_model_tensors(
+    model: nn.Module,
+) -> Iterator[tuple[str, torch.Tensor, bool]]:
+    """Yield `(name, tensor, protect)` for parameters, persistent buffers, and
+    module-tracked `refill_derived()` tensors."""
+    for prefix, module in model.named_modules():
+        dot = f"{prefix}." if prefix else ""
+        for attr, param in module._parameters.items():
+            if param is not None:
+                yield f"{dot}{attr}", param, False
+        for attr, buf in module._buffers.items():
+            if buf is not None and attr not in module._non_persistent_buffers_set:
+                yield f"{dot}{attr}", buf, True
+        for attr, is_const in derived_tensors(module).items():
+            if attr in module._parameters or (
+                attr in module._buffers
+                and attr not in module._non_persistent_buffers_set
+            ):
+                continue
+            tensor = getattr(module, attr, None)
+            if isinstance(tensor, torch.Tensor):
+                yield f"{dot}{attr}", tensor, is_const
+
+
+def _weights(model: nn.Module) -> dict[str, torch.Tensor]:
+    weights: dict[str, torch.Tensor] = {}
+    skipped_storages: set[tuple[torch.device, int]] = set()
+    seen_ids: set[int] = set()
+    for name, tensor, _ in _iter_model_tensors(model):
+        for leaf_name, leaf, skipped in _unwrap_tensors(name, tensor):
+            if skipped:
+                if (key := _storage_key(leaf)) is not None:
+                    skipped_storages.add(key)
+            elif id(leaf) not in seen_ids:
+                seen_ids.add(id(leaf))
+                weights[leaf_name] = leaf
+    if skipped_storages:
+        weights = {
+            name: leaf
+            for name, leaf in weights.items()
+            if _storage_key(leaf) not in skipped_storages
+        }
+    return weights
 
 
 def _digest_sync(weight: torch.Tensor) -> str:
-    data = weight.cpu().contiguous().view(-1).view(torch.uint8).numpy()
+    data = weight.cpu().contiguous().unsqueeze(-1).view(torch.uint8).flatten().numpy()
     return hashlib.sha256(data).hexdigest()
 
 
 def compute_tensor_digests(model: nn.Module) -> dict[str, str]:
     # Same per-tensor sha256 as hashing each tensor's bytes serially; copies and
     # hashlib release the GIL, so tensors are hashed in parallel threads.
-    weights = dict(_weights(model))
+    weights = _weights(model)
     if not weights:
         return {}
 
@@ -110,7 +168,7 @@ def compute_tensor_digests(model: nn.Module) -> dict[str, str]:
             local.bufs = bufs
         events = local.events
         bufs = local.bufs
-        data = weight.view(-1).view(torch.uint8)
+        data = weight.unsqueeze(-1).view(torch.uint8).flatten()
         chunks = [
             data[i : i + chunk_bytes] for i in range(0, data.numel(), chunk_bytes)
         ]
@@ -139,8 +197,20 @@ def compute_tensor_digests(model: nn.Module) -> dict[str, str]:
 
 
 def zero_weights(model: nn.Module) -> None:
-    for _, weight in _weights(model):
-        weight.data.zero_()
+    reset_tensors: list[torch.Tensor] = []
+    protected: set[tuple[torch.device, int]] = set()
+    seen_ids: set[int] = set()
+    for name, tensor, protect in _iter_model_tensors(model):
+        for _, leaf, skipped in _unwrap_tensors(name, tensor):
+            if protect or skipped:
+                if (key := _storage_key(leaf)) is not None:
+                    protected.add(key)
+            elif id(leaf) not in seen_ids:
+                seen_ids.add(id(leaf))
+                reset_tensors.append(leaf)
+    for weight in reset_tensors:
+        if _storage_key(weight) not in protected:
+            weight.data.zero_()
 
 
 WeightCheckerModel = Literal["target", "draft", "both"]

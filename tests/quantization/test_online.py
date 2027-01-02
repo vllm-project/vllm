@@ -209,6 +209,10 @@ from vllm.model_executor.model_loader.reload.layerwise import (
     record_metadata_for_reloading,
 )
 from vllm.model_executor.model_loader.reload.meta import materialize_meta_tensor
+from vllm.model_executor.model_loader.weight_checksum import (
+    compute_tensor_digests,
+    zero_weights,
+)
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.granitemoe import (
     GraniteMoeModel,
@@ -994,7 +998,9 @@ def test_online_nvfp4_reuses_kernel_when_weights_are_reprocessed(
     monkeypatch, is_act_and_mul, expected_hidden_alignment
 ) -> None:
     monkeypatch.setattr(current_platform, "is_device_capability_family", lambda _: True)
-    select_backend = Mock(return_value=(object(), object))
+    select_backend = Mock(
+        return_value=(nvfp4_oracle.NvFp4MoeBackend.FLASHINFER_TRTLLM, object)
+    )
     monkeypatch.setattr(
         "vllm.model_executor.layers.quantization.online.nvfp4.select_nvfp4_moe_backend",
         select_backend,
@@ -1007,23 +1013,43 @@ def test_online_nvfp4_reuses_kernel_when_weights_are_reprocessed(
         activation_key=kNvfp4DynamicToken,
     )
 
-    layer = Mock()
+    layer = torch.nn.Module()
+    layer._expert_routing_tables = lambda: None
+    for name in (
+        "w13_weight",
+        "w13_weight_scale",
+        "w13_weight_scale_2",
+        "w13_input_scale",
+        "w2_weight",
+        "w2_weight_scale",
+        "w2_weight_scale_2",
+        "w2_input_scale",
+    ):
+        layer.register_parameter(
+            name, torch.nn.Parameter(torch.ones(2), requires_grad=False)
+        )
     converted_weights = [
         tuple(torch.full((2,), value + index) for index in range(8))
         for value in (1.0, 2.0, 0.5)
     ]
     convert_weights = Mock(side_effect=converted_weights)
-    quant_config = SimpleNamespace(
-        g1_alphas=converted_weights[0][2].clone(),
-        g2_alphas=converted_weights[0][6].clone(),
-    )
-    alpha_ptrs = (quant_config.g1_alphas.data_ptr(), quant_config.g2_alphas.data_ptr())
     observed_scales = []
-    process_weights = Mock(
-        side_effect=lambda _: observed_scales.append(
-            (quant_config.g1_alphas.clone(), quant_config.g2_alphas.clone())
+
+    def observe_scales(_: torch.nn.Module) -> None:
+        cfg = method.moe_quant_config
+        assert cfg is not None
+        assert cfg.g1_alphas is not None and cfg.g2_alphas is not None
+        assert cfg.a1_gscale is not None and cfg.a2_gscale is not None
+        observed_scales.append(
+            (
+                cfg.g1_alphas.clone(),
+                cfg.g2_alphas.clone(),
+                cfg.a1_gscale.clone(),
+                cfg.a2_gscale.clone(),
+            )
         )
-    )
+
+    process_weights = Mock(side_effect=observe_scales)
     kernel = SimpleNamespace(
         fused_experts=SimpleNamespace(
             process_weights_after_loading=process_weights,
@@ -1031,7 +1057,7 @@ def test_online_nvfp4_reuses_kernel_when_weights_are_reprocessed(
         )
     )
     make_kernel = Mock(return_value=kernel)
-    get_quant_config = Mock(return_value=quant_config)
+    get_quant_config = Mock(wraps=method.get_fused_moe_quant_config)
     monkeypatch.setattr(method, "get_fused_moe_quant_config", get_quant_config)
 
     monkeypatch.setattr(
@@ -1040,24 +1066,48 @@ def test_online_nvfp4_reuses_kernel_when_weights_are_reprocessed(
         convert_weights,
     )
     monkeypatch.setattr(
-        "vllm.model_executor.layers.quantization.online.nvfp4.replace_parameter",
-        Mock(),
-    )
-    monkeypatch.setattr(
         "vllm.model_executor.layers.quantization.online.nvfp4.make_nvfp4_moe_kernel",
         make_kernel,
     )
 
-    for weights in converted_weights:
+    quant_config = None
+    alpha_ptrs = None
+    gscale_ptrs = None
+    for step, weights in enumerate(converted_weights):
+        if step > 0:
+            zero_weights(layer)
+            torch.testing.assert_close(layer._a1_gscale, torch.zeros(2))
+            torch.testing.assert_close(layer._a2_gscale, torch.zeros(2))
         method._setup_kernel(layer)
+        if step == 0:
+            quant_config = method.moe_quant_config
+            assert quant_config is not None
+            assert quant_config.g1_alphas is not None
+            assert quant_config.g2_alphas is not None
+            assert {"_a1_gscale", "_a2_gscale"} <= compute_tensor_digests(layer).keys()
+            alpha_ptrs = (
+                quant_config.g1_alphas.data_ptr(),
+                quant_config.g2_alphas.data_ptr(),
+            )
+            gscale_ptrs = (layer._a1_gscale.data_ptr(), layer._a2_gscale.data_ptr())
         # Expert post-processing must observe fresh scales, with stable storage.
         torch.testing.assert_close(observed_scales[-1][0], weights[2])
         torch.testing.assert_close(observed_scales[-1][1], weights[6])
+        torch.testing.assert_close(observed_scales[-1][2], 1.0 / weights[3])
+        torch.testing.assert_close(observed_scales[-1][3], 1.0 / weights[7])
         assert method.moe_quant_config is quant_config
+        assert quant_config is not None
+        assert quant_config.g1_alphas is not None and quant_config.g2_alphas is not None
         assert (
             quant_config.g1_alphas.data_ptr(),
             quant_config.g2_alphas.data_ptr(),
         ) == alpha_ptrs
+        assert (
+            layer._a1_gscale.data_ptr(),
+            layer._a2_gscale.data_ptr(),
+        ) == gscale_ptrs
+        assert quant_config.a1_gscale is layer._a1_gscale
+        assert quant_config.a2_gscale is layer._a2_gscale
 
     assert method.moe_kernel is kernel
     assert convert_weights.call_count == 3

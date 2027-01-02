@@ -324,9 +324,17 @@ def assert_mismatches(url, baseline, expected):
 def test_eagle_reset_and_recover(eagle_checkpoints):
     _, _, target, draft = eagle_checkpoints
     with paused_eagle_server(eagle_checkpoints) as (url, baseline, shared):
-        target_keys = {key for key in baseline if not key.startswith("draft:")}
-        draft_keys = baseline.keys() - target_keys
-        draft_baseline = {key: baseline[key] for key in draft_keys}
+        # Attention layers register persistent scale buffers; checksum hashes them
+        # and reset leaves them intact.
+        protected_suffixes = ("._k_scale", "._v_scale", "._q_scale", "._prob_scale")
+        protected = {key for key in baseline if key.endswith(protected_suffixes)}
+        assert protected
+        resettable = baseline.keys() - protected
+        target_keys = {key for key in resettable if not key.startswith("draft:")}
+        draft_keys = resettable - target_keys
+        draft_baseline = {
+            key: value for key, value in baseline.items() if key.startswith("draft:")
+        }
         target_shared = {key.removeprefix("draft:") for key in shared}
         target_client = HTTPVLLMWeightSyncClient(url)
 
@@ -357,7 +365,7 @@ def test_eagle_reset_and_recover(eagle_checkpoints):
             ),
             (
                 "both",
-                baseline.keys(),
+                resettable,
                 [(target_client, target), (both_verify_client, draft)],
             ),
         ]:
