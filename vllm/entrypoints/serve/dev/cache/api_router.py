@@ -30,7 +30,9 @@ async def reset_prefix_cache(
 
     Returns `{"success": bool}`. The reset fails (`success=false`) while
     blocks are still held, e.g. by running requests or in-flight async KV
-    offload transfers; callers may retry.
+    offload transfers; callers may retry. It also fails when
+    `reset_external=true` and the configured connector does not support
+    resetting its cache.
 
     Example:
        POST /reset_prefix_cache?reset_external=true
