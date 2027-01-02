@@ -137,6 +137,7 @@ if TYPE_CHECKING:
     VLLM_TRITON_FORCE_FIRST_CONFIG: bool = False
     VLLM_TRITON_JIT_WARMUP_NUM_THREADS: int = 4
     VLLM_ALLOW_RUNTIME_LORA_UPDATING: bool = False
+    VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES: str | None = None
     VLLM_SKIP_P2P_CHECK: bool = True
     VLLM_PP_TRANSPORT: Literal["auto", "nccl", "copy_engine", "mori_io"] = "auto"
     VLLM_DISABLED_KERNELS: list[str] = []
@@ -1304,6 +1305,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ALLOW_RUNTIME_LORA_UPDATING": lambda: (
         os.environ.get("VLLM_ALLOW_RUNTIME_LORA_UPDATING", "0").strip().lower()
         in ("1", "true")
+    ),
+    # Directories, separated by `:`, that the Rust frontend may load runtime LoRA
+    # adapters from by local path. The Python frontend does not read it.
+    "VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES": lambda: os.getenv(
+        "VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES", None
     ),
     # We assume drivers can report p2p status correctly.
     # If the program hangs when using custom allreduce,
@@ -2767,6 +2773,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_USE_RUST_FRONTEND",
         "VLLM_USE_RUST_BENCH",
         "VLLM_RUST_FRONTEND_PATH",
+        "VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES",
         "FORCE_COLOR",
         "VLLM_REQUEST_BODY_LOG_LEVEL",
         # Where Engram host tables live; the GPU views and graphs are the same.

@@ -347,6 +347,28 @@ def test_platform_hooks_choose_python(stub, monkeypatch, platform, expected):
 
 
 @pytest.mark.parametrize(
+    ("argv", "allow", "prefixes", "expected"),
+    [
+        (["--enable-lora"], "0", "", FrontendDecision("rust", "auto")),
+        ([], "1", "", FrontendDecision("rust", "auto")),
+        (
+            ["--enable-lora"],
+            "1",
+            "",
+            FrontendDecision("python", "auto", "runtime-lora-paths"),
+        ),
+        (["--enable-lora"], "1", "/adapters", FrontendDecision("rust", "auto")),
+    ],
+)
+def test_runtime_lora_paths(stub, monkeypatch, argv, allow, prefixes, expected):
+    """Rust refuses local adapter paths unless their prefixes are configured."""
+    stub("auto", TEXT, SUPPORTED)
+    monkeypatch.setenv("VLLM_ALLOW_RUNTIME_LORA_UPDATING", allow)
+    monkeypatch.setenv("VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES", prefixes)
+    assert resolve_frontend(serve_args(*argv)) == expected
+
+
+@pytest.mark.parametrize(
     ("argv", "headless"),
     [
         ([], False),

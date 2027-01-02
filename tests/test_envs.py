@@ -88,6 +88,7 @@ def test_frontend_and_install_envs_are_not_compile_factors(
         "VLLM_USE_RUST_FRONTEND": "1",
         "VLLM_USE_RUST_BENCH": "1",
         "VLLM_RUST_FRONTEND_PATH": "/opt/vllm-rs",
+        "VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES": "/adapters",
     }
     for name, value in frontend_envs.items():
         monkeypatch.setenv(name, value)
