@@ -2089,6 +2089,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cudagraph_stats = make_cudagraph_stats(
                 batch_desc, num_toks, batch_req_state.decode_graph_eligible
             )
+
             input_batch = self.prepare_inputs(
                 scheduler_output, batch_req_state, batch_desc, num_active_loras
             )

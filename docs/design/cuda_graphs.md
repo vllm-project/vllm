@@ -209,6 +209,22 @@ In a [disaggregated prefill](../features/disagg_prefill.md) deployment, a prefil
 
 For an offline run, enable statistics explicitly. This example captures only full decode graphs. The mixed batch in the walkthrough would run without replay.
 
+### Observing per-iteration graph dispatch
+
+With `--enable-logging-iteration-details`, GPU-timed iteration records for
+real batches include the target model's dispatched CUDA graph runtime mode
+(`FULL`, `PIECEWISE`, or `NONE`) and the unpadded/padded token counts.
+These describe the same iteration as its elapsed GPU time, even when the
+timing is delivered by a later output. The graph token counts are worker-side
+dispatch counts, not the scheduler's prefill/decode token counts. Dummy or
+untimed iterations may have no graph metadata.
+
+This is independent of `--cudagraph-metrics`, which logs aggregate graph
+dispatch frequencies.
+
+### Python examples
+
+
 ```python
 from vllm import LLM
 

@@ -68,6 +68,9 @@ pub struct SchedulerIterationDetails {
     pub num_encoder_output_tokens: u64,
     #[serde(default)]
     pub is_dummy: bool,
+    /// Target-model CUDA graph dispatch metadata, when measured.
+    #[serde(default)]
+    pub cudagraph_stats: Option<CudagraphStats>,
 }
 
 /// Requests in an engine's waiting queues when its scheduler stats were made,
@@ -139,7 +142,11 @@ pub struct SchedulerStats {
 
 #[cfg(test)]
 mod tests {
-    use super::{KvFetchReqsByStage, QueuedWorkload, SchedulerIterationDetails, SchedulerStats};
+    use super::{
+        CudagraphStats, KvFetchReqsByStage, QueuedWorkload, SchedulerIterationDetails,
+        SchedulerStats,
+    };
+
 
     #[test]
     fn scheduler_stats_kv_fetch_reqs_by_stage_defaults_and_decodes() {
@@ -184,7 +191,11 @@ mod tests {
                     "num_generation_requests": 2, "num_generation_tokens": 2,
                     "elapsed_ms": 1.5, "num_encoder_inputs": 1,
                     "num_encoder_output_tokens": 64, "is_dummy": false,
-                    "scheduled_workload": {"num_prefill_tokens": 8}
+                    "scheduled_workload": {"num_prefill_tokens": 8},
+                    "cudagraph_stats": {
+                        "num_unpadded_tokens": 3, "num_padded_tokens": 4,
+                        "num_paddings": 1, "runtime_mode": "FULL", "is_decode": true
+                    }
                 },
                 {
                     "iteration_index": 8, "num_ctx_requests": 0, "num_ctx_tokens": 0,
@@ -216,6 +227,12 @@ mod tests {
                     num_encoder_inputs: 1,
                     num_encoder_output_tokens: 64,
                     is_dummy: false,
+                    cudagraph_stats: Some(CudagraphStats {
+                        num_unpadded_tokens: 3,
+                        num_padded_tokens: 4,
+                        num_paddings: 1,
+                        runtime_mode: "FULL".to_string(),
+                    }),
                 },
                 SchedulerIterationDetails {
                     iteration_index: 8,
