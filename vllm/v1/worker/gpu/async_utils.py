@@ -144,6 +144,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
         pending_aux_output: "PendingAuxOutput | None",
         num_drafted_tokens_per_req: torch.Tensor | None = None,
         num_verified_tokens_per_req: torch.Tensor | None = None,
+        adaptive_prefill_events: tuple[torch.cuda.Event, torch.cuda.Event]
+        | None = None,
         take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None,
     ):
         self.take_kv_transfer_results = take_kv_transfer_results
@@ -152,6 +154,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         # the one where the tensors were created.
         self.model_runner_output = model_runner_output
         self.sampler_output = sampler_output
+        self.adaptive_prefill_events = adaptive_prefill_events
         self.copy_stream = copy_stream
         self.num_sampled_tokens = num_sampled_tokens
         self.pending_aux_output = pending_aux_output
@@ -218,6 +221,12 @@ class AsyncOutput(AsyncModelRunnerOutput):
     def get_output(self) -> ModelRunnerOutput:
         try:
             self.copy_event.synchronize()
+            if self.adaptive_prefill_events is not None:
+                start, end = self.adaptive_prefill_events
+                if end.query():
+                    self.model_runner_output.adaptive_prefill_device_ms = (
+                        start.elapsed_time(end)
+                    )
         finally:
             if self.take_kv_transfer_results is not None:
                 # Include transfers that finished while the GPU ran this step.

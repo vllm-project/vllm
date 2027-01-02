@@ -388,6 +388,10 @@ class SchedulerOutput:
     # drafter can skip proposing them.
     skip_drafts: bool = False
 
+    # Opt-in adaptive-prefill step correlation id (see AdaptivePrefillController
+    # commit()/complete()). Scheduler-local; unset unless --adaptive-prefill.
+    adaptive_prefill_step_id: int | None = None
+
     # Publish these events once this step's worker output is processed, even
     # when the step schedules no tokens but frees encoder cache entries.
     encoder_cache_events: "list[ECCacheEvent] | None" = None

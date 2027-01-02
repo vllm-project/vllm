@@ -130,6 +130,389 @@ from .utils import (
 pytestmark = pytest.mark.cpu_test
 
 
+@pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_adaptive_prefill_preserves_decode_and_caps_new_prompt(
+    async_scheduling, enabled
+):
+    scheduler = create_scheduler(
+        max_num_batched_tokens=128,
+        max_model_len=128,
+        async_scheduling=async_scheduling,
+        adaptive_prefill=enabled,
+        adaptive_prefill_token_ms=10,
+    )
+    (decode,) = create_requests(
+        num_requests=1, num_tokens=1, max_tokens=32, req_ids=["decode"]
+    )
+    scheduler.add_request(decode)
+    first = scheduler.schedule()
+    scheduler.update_from_output(
+        first,
+        ModelRunnerOutput(
+            req_ids=["decode"],
+            sampled_token_ids=[[1]],
+            adaptive_prefill_device_ms=2,
+        ),
+    )
+    (prefill,) = create_requests(
+        num_requests=1, num_tokens=64, max_tokens=8, req_ids=["prefill"]
+    )
+    scheduler.add_request(prefill)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens["decode"] == 1
+    scheduled = output.num_scheduled_tokens["prefill"]
+    assert 0 < scheduled <= (4 if enabled else 64)
+    assert (scheduler.adaptive_prefill is not None) == enabled
+
+
+def test_adaptive_prefill_preserves_fcfs_preemption_order():
+    scheduler = create_scheduler(
+        max_num_batched_tokens=64,
+        max_model_len=256,
+        long_prefill_token_threshold=16,
+        adaptive_prefill=True,
+    )
+    older, newer = create_requests(
+        num_requests=2, num_tokens=128, req_ids=["older", "newer"]
+    )
+    for request in (older, newer):
+        scheduler.add_request(request)
+
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {"older": 16, "newer": 16}
+    scheduler.update_from_output(
+        first,
+        ModelRunnerOutput(req_ids=["older", "newer"], sampled_token_ids=[[], []]),
+    )
+    controller = scheduler.adaptive_prefill
+    assert controller is not None
+    controller.last_progress["newer"] = controller.last_progress["older"] - 1
+
+    allocate_slots = scheduler.kv_cache_manager.allocate_slots
+    attempted = []
+
+    def allocate_with_pressure(request, *args, **kwargs):
+        attempted.append(request.request_id)
+        if len(attempted) == 1:
+            return None
+        return allocate_slots(request, *args, **kwargs)
+
+    with patch.object(
+        scheduler.kv_cache_manager, "allocate_slots", side_effect=allocate_with_pressure
+    ):
+        output = scheduler.schedule()
+
+    assert attempted[0] == "newer"
+    assert newer.status == RequestStatus.PREEMPTED
+    assert scheduler.running == [older]
+    assert output.num_scheduled_tokens == {"older": 16}
+
+
+def test_adaptive_prefill_preemption_only_caches_executed_prefix():
+    scheduler = create_scheduler(
+        max_num_batched_tokens=64,
+        max_model_len=256,
+        long_prefill_token_threshold=16,
+        enable_prefix_caching=True,
+        adaptive_prefill=True,
+    )
+    older, newer = create_requests(
+        num_requests=2, num_tokens=128, req_ids=["older", "newer"]
+    )
+    for request in (older, newer):
+        scheduler.add_request(request)
+
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {"older": 16, "newer": 16}
+    scheduler.update_from_output(
+        first,
+        ModelRunnerOutput(req_ids=["older", "newer"], sampled_token_ids=[[], []]),
+    )
+    controller = scheduler.adaptive_prefill
+    assert controller is not None
+    controller.last_progress["newer"] = controller.last_progress["older"] - 1
+
+    allocate_slots = scheduler.kv_cache_manager.allocate_slots
+    attempts = []
+
+    def allocate_with_pressure(request, *args, **kwargs):
+        attempts.append(request.request_id)
+        if attempts == ["newer", "older"]:
+            return None
+        return allocate_slots(request, *args, **kwargs)
+
+    with patch.object(
+        scheduler.kv_cache_manager, "allocate_slots", side_effect=allocate_with_pressure
+    ):
+        output = scheduler.schedule()
+
+    assert attempts[:2] == ["newer", "older"]
+    assert newer.status == RequestStatus.PREEMPTED
+    assert output.num_scheduled_tokens == {"older": 16}
+    _, cached_tokens, _ = scheduler.kv_cache_manager.get_computed_blocks(newer)
+    assert cached_tokens == 16
+    scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=["older"], sampled_token_ids=[[]])
+    )
+    resumed = next(
+        req for req in scheduler.schedule().scheduled_new_reqs if req.req_id == "newer"
+    )
+    assert resumed.num_computed_tokens == 16
+
+
+def test_adaptive_prefill_self_preemption_releases_reserved_escape():
+    scheduler = create_scheduler(
+        max_num_batched_tokens=64,
+        max_model_len=256,
+        long_prefill_token_threshold=16,
+        adaptive_prefill=True,
+        adaptive_prefill_token_ms=5,
+    )
+    older, newer = create_requests(
+        num_requests=2, num_tokens=128, req_ids=["older", "newer"]
+    )
+    for request in (older, newer):
+        scheduler.add_request(request)
+
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {"older": 4, "newer": 4}
+    scheduler.update_from_output(
+        first,
+        ModelRunnerOutput(req_ids=["older", "newer"], sampled_token_ids=[[], []]),
+    )
+    controller = scheduler.adaptive_prefill
+    assert controller is not None
+    # Age both requests past max_wait_ms, "newer" the most stale so it is
+    # considered (and claims the escape) before "older" this step. Drive
+    # the per-step allowance to (near) zero, as a device-reported fixed
+    # step overhead would, so the escape is the only way either makes
+    # progress this step.
+    controller.last_progress["older"] -= controller.max_wait_ms / 1000
+    controller.last_progress["newer"] = controller.last_progress["older"] - 1
+    controller.step_ms = 271
+
+    allocate_slots = scheduler.kv_cache_manager.allocate_slots
+    attempted = []
+
+    def allocate_with_pressure(request, *args, **kwargs):
+        attempted.append(request.request_id)
+        if len(attempted) == 1:
+            return None
+        return allocate_slots(request, *args, **kwargs)
+
+    with patch.object(
+        scheduler.kv_cache_manager, "allocate_slots", side_effect=allocate_with_pressure
+    ):
+        output = scheduler.schedule()
+
+    assert attempted == ["newer", "older"]
+    assert newer.status == RequestStatus.PREEMPTED
+    # "newer" reserved the one-per-step escape before preempting itself and
+    # was never admitted this step, so refunding it must release the
+    # reservation -- otherwise "older" would be wrongly refused the escape
+    # it is now entitled to, even though preempting "newer" freed its blocks.
+    assert output.num_scheduled_tokens == {"older": 1}
+
+
+def test_adaptive_prefill_budget_deferred_waiter_can_make_progress():
+    scheduler = create_scheduler(
+        max_num_batched_tokens=64,
+        max_model_len=128,
+        adaptive_prefill=True,
+        adaptive_prefill_token_ms=41,
+    )
+    (waiting,) = create_requests(num_requests=1, num_tokens=32, req_ids=["waiting"])
+    scheduler.add_request(waiting)
+    controller = scheduler.adaptive_prefill
+    assert controller is not None
+
+    with patch("vllm.v1.core.sched.scheduler.time.monotonic", return_value=0):
+        assert not scheduler.schedule().num_scheduled_tokens
+
+    # An aged budget-deferred request still has to pass KV admission.
+    real_allocate = scheduler.kv_cache_manager.allocate_slots
+    with (
+        patch("vllm.v1.core.sched.scheduler.time.monotonic", return_value=0.3),
+        patch.object(
+            scheduler.kv_cache_manager, "allocate_slots", return_value=None
+        ) as allocate,
+    ):
+        assert not scheduler.schedule().num_scheduled_tokens
+        allocate.assert_called_once()
+        assert allocate.call_args.args[0] is waiting
+
+    with (
+        patch("vllm.v1.core.sched.scheduler.time.monotonic", return_value=0.4),
+        patch.object(
+            scheduler.kv_cache_manager, "allocate_slots", wraps=real_allocate
+        ) as allocate,
+    ):
+        assert not scheduler.schedule().num_scheduled_tokens
+        allocate.assert_not_called()
+
+    with patch("vllm.v1.core.sched.scheduler.time.monotonic", return_value=0.7):
+        assert scheduler.schedule().num_scheduled_tokens == {"waiting": 1}
+
+
+def test_adaptive_prefill_step_ids_do_not_collide_across_outstanding_steps():
+    # Two steps can be committed before either completes (the scheduler
+    # advances num_computed_tokens at schedule time, independent of when
+    # update_from_output() for an earlier step arrives). Each must get its
+    # own adaptive_prefill_step_id, and each must complete() the right
+    # pending entry when their outputs return out of order.
+    scheduler = create_scheduler(
+        max_num_batched_tokens=64,
+        max_model_len=256,
+        long_prefill_token_threshold=16,
+        adaptive_prefill=True,
+    )
+    (prefill,) = create_requests(
+        num_requests=1, num_tokens=128, max_tokens=8, req_ids=["a"]
+    )
+    scheduler.add_request(prefill)
+
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens.get("a", 0) > 0
+    second = scheduler.schedule()
+    assert second.num_scheduled_tokens.get("a", 0) > 0
+
+    id1 = first.adaptive_prefill_step_id
+    id2 = second.adaptive_prefill_step_id
+    assert id1 is not None and id2 is not None
+    assert id1 != id2
+
+    controller = scheduler.adaptive_prefill
+    assert controller is not None
+    assert set(controller.pending) == {id1, id2}
+
+    # Completed out of order: the second step's output arrives first.
+    scheduler.update_from_output(
+        second,
+        ModelRunnerOutput(
+            req_ids=["a"], sampled_token_ids=[[]], adaptive_prefill_device_ms=5
+        ),
+    )
+    assert set(controller.pending) == {id1}
+    scheduler.update_from_output(
+        first,
+        ModelRunnerOutput(
+            req_ids=["a"], sampled_token_ids=[[]], adaptive_prefill_device_ms=3
+        ),
+    )
+    assert controller.pending == {}
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"data_parallel_size": 2},
+        {"num_speculative_tokens": 1},
+        {"enable_chunked_prefill": False},
+        {"scheduling_policy": "priority"},
+    ],
+)
+def test_adaptive_prefill_rejects_unsupported_configs(kwargs):
+    """The feature must refuse configurations it was never validated for
+    (multi-GPU parallelism, speculative decoding, non-FCFS scheduling, ...)
+    rather than silently running in an untested combination."""
+    with pytest.raises(ValueError, match="adaptive_prefill requires"):
+        create_scheduler(adaptive_prefill=True, **kwargs)
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("num_long,late_short", [(3, True), (4, False)])
+def test_adaptive_prefill_progress_with_fixed_step_overhead(
+    async_scheduling, num_long, late_short
+):
+    """Delayed timing must not trap prefills at one token per step."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=512,
+        max_model_len=2048,
+        async_scheduling=async_scheduling,
+        adaptive_prefill=True,
+    )
+    requests: dict[str, Request] = {}
+    pending = []
+
+    def schedule():
+        positions = {rid: r.num_computed_tokens for rid, r in requests.items()}
+        output = scheduler.schedule()
+        if not output.num_scheduled_tokens:
+            return output
+        units = 0.0
+        decode_reqs = 0
+        for rid, count in output.num_scheduled_tokens.items():
+            if positions[rid] < requests[rid].num_prompt_tokens - 1:
+                units += count * (1 + positions[rid] / 8192)
+            else:
+                decode_reqs += 1
+        ids = list(output.num_scheduled_tokens)
+        result = ModelRunnerOutput(
+            req_ids=ids,
+            sampled_token_ids=[
+                [1]
+                if positions[rid] + output.num_scheduled_tokens[rid]
+                >= requests[rid].num_prompt_tokens
+                else []
+                for rid in ids
+            ],
+            adaptive_prefill_device_ms=14.76 + 0.53 * decode_reqs + 0.07 * units,
+        )
+        pending.append((output, result))
+        return output
+
+    (warmup,) = create_requests(
+        num_requests=1, num_tokens=16, max_tokens=32, req_ids=["warmup"]
+    )
+    requests[warmup.request_id] = warmup
+    scheduler.add_request(warmup)
+    for _ in range(64):
+        schedule()
+        if pending:
+            scheduler.update_from_output(*pending.pop(0))
+        if not scheduler.get_num_unfinished_requests():
+            break
+    assert not scheduler.get_num_unfinished_requests()
+
+    longs = create_requests(
+        num_requests=num_long,
+        num_tokens=1900,
+        max_tokens=8,
+        req_ids=[f"long-{i}" for i in range(num_long)],
+    )
+    for request in longs:
+        requests[request.request_id] = request
+        scheduler.add_request(request)
+
+    first_short_step = None
+    for step in range(256):
+        if late_short and step == 32:
+            (short,) = create_requests(
+                num_requests=1, num_tokens=16, max_tokens=8, req_ids=["short"]
+            )
+            requests[short.request_id] = short
+            scheduler.add_request(short)
+        output = schedule()
+        if "short" in output.num_scheduled_tokens and first_short_step is None:
+            first_short_step = step
+        if pending and (
+            not async_scheduling or len(pending) > 1 or not output.num_scheduled_tokens
+        ):
+            scheduler.update_from_output(*pending.pop(0))
+        if (
+            (not late_short or step >= 32)
+            and not scheduler.get_num_unfinished_requests()
+            and not pending
+        ):
+            break
+
+    if late_short:
+        assert first_short_step is not None and first_short_step <= 32 + 70
+    assert not scheduler.get_num_unfinished_requests()
+    assert all(request.num_output_tokens == 8 for request in longs)
+
+
 @pytest.mark.parametrize(
     ("async_scheduling", "outcome", "num_speculative_tokens"),
     [
@@ -5936,6 +6319,7 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     request.num_computed_tokens = request.num_tokens
 
     scheduler.perf_metrics = None
+    scheduler.adaptive_prefill = None
     scheduler.spec_decode_metrics_level = "none"
     scheduler.prefill_hold = None
     scheduler.connector = None

@@ -48,6 +48,7 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.sched.adaptive_prefill import AdaptivePrefillController
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
@@ -552,6 +553,39 @@ class Scheduler(SchedulerInterface):
         )
         self._kv_fetch_counts: dict[str, int] = dict.fromkeys(KV_FETCH_STAGES, 0)
         self._aborted_kv_loads: set[str] = set()
+        self.adaptive_prefill: AdaptivePrefillController | None = None
+        self._adaptive_prefill_step_seq = 0
+        if self.scheduler_config.adaptive_prefill:
+            if (
+                not self.scheduler_config.enable_chunked_prefill
+                or self.scheduler_config.runner_type != "generate"
+                or self.is_encoder_decoder
+                or vllm_config.model_config.is_multimodal_model
+                or vllm_config.speculative_config is not None
+                or self.has_mamba_layers
+                or len(kv_cache_config.kv_cache_groups) != 1
+                or self.parallel_config.pipeline_parallel_size != 1
+                or self.parallel_config.data_parallel_size != 1
+                or self.parallel_config.decode_context_parallel_size != 1
+                or self.parallel_config.prefill_context_parallel_size != 1
+                or self.parallel_config.use_ubatching
+                or self.policy != SchedulingPolicy.FCFS
+                or self.connector is not None
+                or self.ec_connector is not None
+                or self.scheduler_config.prefill_schedule_interval != 1
+            ):
+                raise ValueError(
+                    "adaptive_prefill requires text-only chunked generation, "
+                    "FCFS, one KV group, PP=DP=CP=1, no microbatching, "
+                    "no speculation/KV connector, "
+                    "and prefill_schedule_interval=1"
+                )
+            self.adaptive_prefill = AdaptivePrefillController(
+                target_ms=self.scheduler_config.adaptive_prefill_target_ms,
+                token_ms=self.scheduler_config.adaptive_prefill_token_ms,
+                min_share=self.scheduler_config.adaptive_prefill_min_share,
+                max_wait_ms=self.scheduler_config.adaptive_prefill_max_wait_ms,
+            )
         # Requests with an async KV load in progress or blocks held for a send.
         # Workers poll for finished transfers while it is non-empty.
         self._kv_transfer_req_ids: set[str] = set()
@@ -856,6 +890,45 @@ class Scheduler(SchedulerInterface):
         # For logging.
         scheduled_timestamp = time.monotonic()
 
+        running_for_admission = self.running
+        adaptive_budget = None
+        adaptive_contexts: dict[str, int] = {}
+        if self.adaptive_prefill is not None:
+            prefill_ids = {
+                r.request_id
+                for r in self.requests.values()
+                if r.num_computed_tokens < r.num_tokens - 1
+            }
+            adaptive_budget = self.adaptive_prefill.begin(
+                scheduled_timestamp,
+                sum(r.request_id not in prefill_ids for r in self.running),
+                token_budget,
+                prefill_ids,
+                running_prefill_ids={r.request_id for r in self.running},
+                allow_drain_recovery=all(
+                    request.num_prompt_tokens > 512
+                    for request in self.requests.values()
+                ),
+                # A waiting request can be given escape priority over a
+                # running one only if the waiting-admission loop could
+                # actually reach it this step; with no running slot free it
+                # stops before trying, and the running candidates it bumped
+                # from the escape get nothing in return.
+                has_free_running_slot=(
+                    len(self.running) + self.num_waiting_for_streaming_input
+                    < self.max_num_active_reqs
+                ),
+            )
+            # Keep decode first; rotate partial prompts by last progress.
+            last_progress = self.adaptive_prefill.last_progress
+            running_for_admission = sorted(
+                self.running,
+                key=lambda r: (
+                    r.request_id in prefill_ids,
+                    last_progress.get(r.request_id, 0),
+                ),
+            )
+
         self.kv_cache_manager.new_step_starts()
 
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
@@ -877,8 +950,8 @@ class Scheduler(SchedulerInterface):
 
         # First, schedule the RUNNING requests.
         req_index = 0
-        while req_index < len(self.running) and token_budget > 0:
-            request = self.running[req_index]
+        while req_index < len(running_for_admission) and token_budget > 0:
+            request = running_for_admission[req_index]
             if input_budget <= draft_slots:
                 break
 
@@ -928,6 +1001,13 @@ class Scheduler(SchedulerInterface):
             )
 
             # Apply Mamba alignment before encoder caps.
+            if (
+                adaptive_budget is not None
+                and request.num_computed_tokens < request.num_tokens - 1
+            ):
+                num_new_tokens = adaptive_budget.limit(
+                    request.request_id, num_new_tokens, request.num_computed_tokens
+                )
             if self.need_mamba_block_aligned_split:
                 num_new_tokens = self._mamba_block_aligned_split(
                     request, num_new_tokens
@@ -998,6 +1078,7 @@ class Scheduler(SchedulerInterface):
                         request,
                         num_new_tokens,
                         num_lookahead_tokens=self.num_lookahead_tokens,
+                        delay_cache_blocks=adaptive_budget is not None,
                     )
 
                     if new_blocks is not None:
@@ -1025,22 +1106,29 @@ class Scheduler(SchedulerInterface):
                     ) or not self._connector_allows_preemption(preempted_req):
                         break
 
-                    if self.policy == SchedulingPolicy.PRIORITY:
-                        preempted_encoder_inputs = scheduled_encoder_inputs.get(
-                            preempted_req.request_id
-                        )
-                        if (
-                            preempted_encoder_inputs
-                            and not self.is_encoder_decoder
-                            and not self.encoder_cache_manager.try_rollback_allocations(
-                                preempted_req, preempted_encoder_inputs
+                    if (
+                        self.policy == SchedulingPolicy.PRIORITY
+                        or adaptive_budget is not None
+                    ):
+                        if self.policy == SchedulingPolicy.PRIORITY:
+                            preempted_encoder_inputs = scheduled_encoder_inputs.get(
+                                preempted_req.request_id
                             )
-                        ):
-                            # Let the scheduled encode run if another request
-                            # in this step is relying on its output.
-                            break
-                        victim_index = self.running.index(preempted_req)
-                        del self.running[victim_index]
+                            if (
+                                preempted_encoder_inputs
+                                and not self.is_encoder_decoder
+                                and not self.encoder_cache_manager.try_rollback_allocations(
+                                    preempted_req, preempted_encoder_inputs
+                                )
+                            ):
+                                # Let the scheduled encode run if another
+                                # request in this step is relying on its
+                                # output.
+                                break
+                        victim_index = running_for_admission.index(preempted_req)
+                        del running_for_admission[victim_index]
+                        if running_for_admission is not self.running:
+                            self.running.remove(preempted_req)
                         if victim_index < req_index:
                             req_index -= 1
 
@@ -1055,6 +1143,9 @@ class Scheduler(SchedulerInterface):
                                 )
                             scheduled_running_reqs.remove(preempted_req)
                             restored = num_scheduled_tokens.pop(preempted_req_id)
+                            if adaptive_budget is not None:
+                                adaptive_budget.refund(preempted_req_id)
+                                adaptive_contexts.pop(preempted_req_id, None)
                             token_budget += restored
                             input_budget += restored + draft_slots
                             req_to_new_blocks.pop(preempted_req_id)
@@ -1089,15 +1180,20 @@ class Scheduler(SchedulerInterface):
                         break
 
             if new_blocks is None:
+                if adaptive_budget is not None:
+                    # `request` is definitely not admitted this step (it was
+                    # never scheduled, so `admit()` was never called for it,
+                    # whether it preempted itself or ran out of other
+                    # victims). Release any escape reservation it holds now,
+                    # instead of leaving it held for the rest of the step.
+                    adaptive_budget.refund(request.request_id)
+                    adaptive_contexts.pop(request.request_id, None)
                 if (
                     self.policy == SchedulingPolicy.PRIORITY
-                    and request.status == RequestStatus.PREEMPTED
-                ):
-                    # The request was the lowest-priority running request and
-                    # preempted itself. The requests after it have higher
-                    # priority and may still fit (it just freed its blocks);
-                    # it was removed from `self.running`, so `req_index`
-                    # already points at the next one.
+                    or adaptive_budget is not None
+                ) and request.status == RequestStatus.PREEMPTED:
+                    # Preempting this request freed blocks. Its removal from
+                    # the admission list positions req_index at the next one.
                     continue
                 if request.status == RequestStatus.RUNNING:
                     for input_id in new_cache_hits or ():
@@ -1111,6 +1207,14 @@ class Scheduler(SchedulerInterface):
             request_id = request.request_id
             req_to_new_blocks[request_id] = new_blocks
             num_scheduled_tokens[request_id] = num_new_tokens
+            if (
+                adaptive_budget is not None
+                and request.num_computed_tokens < request.num_tokens - 1
+            ):
+                adaptive_contexts[request_id] = request.num_computed_tokens
+                adaptive_budget.admit(
+                    request_id, num_new_tokens, request.num_computed_tokens
+                )
             token_budget -= num_new_tokens
             input_budget -= num_new_tokens + draft_slots
             req_index += 1
@@ -1170,6 +1274,18 @@ class Scheduler(SchedulerInterface):
                 if req.lora_request and req.lora_request.lora_int_id > 0
             )
             assert len(scheduled_loras) <= self.lora_config.max_loras
+
+        if adaptive_budget is not None and self.kv_cache_manager.enable_caching:
+            # Only publish blocks for running requests that survived preemption.
+            for request in scheduled_running_reqs:
+                self.kv_cache_manager.cache_blocks(
+                    request,
+                    min(
+                        request.num_computed_tokens
+                        + num_scheduled_tokens[request.request_id],
+                        request.num_tokens,
+                    ),
+                )
 
         max_loras = self.lora_config.max_loras if self.lora_config else 0
 
@@ -1557,6 +1673,20 @@ class Scheduler(SchedulerInterface):
                         break
 
                     num_new_tokens = min(num_new_tokens, request_token_budget)
+                    if (
+                        adaptive_budget is not None
+                        and num_computed_tokens < request.num_tokens - 1
+                    ):
+                        num_new_tokens = adaptive_budget.limit(
+                            request_id, num_new_tokens, num_computed_tokens
+                        )
+                        assert self.adaptive_prefill is not None
+                        self.adaptive_prefill.record_waiting_grant(
+                            request_id, num_new_tokens, scheduled_timestamp
+                        )
+                        if num_new_tokens == 0:
+                            skip_request(request_queue)
+                            continue
                     assert num_new_tokens > 0
 
                     # Apply Mamba alignment before encoder caps.
@@ -1824,6 +1954,14 @@ class Scheduler(SchedulerInterface):
                     request_id
                 )
                 num_scheduled_tokens[request_id] = num_new_tokens
+                if (
+                    adaptive_budget is not None
+                    and num_computed_tokens < request.num_tokens - 1
+                ):
+                    adaptive_contexts[request_id] = num_computed_tokens
+                    adaptive_budget.admit(
+                        request_id, num_new_tokens, num_computed_tokens
+                    )
                 token_budget -= num_new_tokens
                 input_budget -= num_new_tokens + draft_slots
                 request.status = RequestStatus.RUNNING
@@ -2080,6 +2218,27 @@ class Scheduler(SchedulerInterface):
         if hold is not None:
             hold.on_scheduled(scheduler_output, self.requests)
         with record_function_or_nullcontext("schedule: update_after_schedule"):
+            if adaptive_budget is not None and total_num_scheduled_tokens > 0:
+                assert self.adaptive_prefill is not None
+                # id(scheduler_output) is not a safe step key here: this
+                # dict key outlives the object (it isn't held via the dict),
+                # so once a SchedulerOutput is freed, CPython can hand its
+                # address to an unrelated later one, colliding with a
+                # pending entry that was never completed (e.g. an aborted
+                # step). A monotonic counter, correlated by tagging this
+                # exact instance, can't collide regardless of GC timing.
+                self._adaptive_prefill_step_seq += 1
+                scheduler_output.adaptive_prefill_step_id = (
+                    self._adaptive_prefill_step_seq
+                )
+                self.adaptive_prefill.commit(
+                    self._adaptive_prefill_step_seq,
+                    adaptive_budget,
+                    num_scheduled_tokens,
+                    adaptive_contexts,
+                    sum(rid not in adaptive_contexts for rid in num_scheduled_tokens),
+                    scheduled_timestamp,
+                )
             self._update_after_schedule(scheduler_output)
         if (
             self.skip_idle_steps
@@ -2719,6 +2878,13 @@ class Scheduler(SchedulerInterface):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        if self.adaptive_prefill is not None:
+            step_id = scheduler_output.adaptive_prefill_step_id
+            if step_id is not None:
+                self.adaptive_prefill.complete(
+                    step_id,
+                    model_runner_output.adaptive_prefill_device_ms,
+                )
         # A step with tokens can make schedule() produce work again.
         if (
             scheduler_output.total_num_scheduled_tokens
