@@ -6,9 +6,15 @@ import functools
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import field
-from typing import TYPE_CHECKING, Any, Literal, Self, get_args
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, get_args
 
-from pydantic import Field, SkipValidation, field_validator, model_validator
+from pydantic import (
+    BeforeValidator,
+    Field,
+    SkipValidation,
+    field_validator,
+    model_validator,
+)
 
 from vllm.config import LoadConfig
 from vllm.config.cache import CacheDType
@@ -454,6 +460,16 @@ _DRAFT_VLLM_CONFIG_OVERRIDES = (
 )
 
 
+def _validate_dynamic_sd_value(value: Any) -> Any:
+    # Check before Pydantic or int() can turn a boolean or fraction into a count.
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        raise ValueError(f"Expected an integer schedule value, got {value!r}.")
+    return value
+
+
+_DynamicSDValue = Annotated[int, BeforeValidator(_validate_dynamic_sd_value)]
+
+
 @config
 class SpeculativeConfig:
     """Configuration for speculative decoding."""
@@ -588,7 +604,9 @@ class SpeculativeConfig:
     """The parallel configuration for the target model."""
 
     # dynamic speculative decoding control
-    num_speculative_tokens_per_batch_size: list[tuple[int, int, int]] | None = None
+    num_speculative_tokens_per_batch_size: (
+        list[tuple[_DynamicSDValue, _DynamicSDValue, _DynamicSDValue]] | None
+    ) = None
     """Batch-size schedule used to dynamically choose speculative-token count.
 
     Each entry is `(range_start, range_end, num_speculative_tokens)` with an
@@ -2342,9 +2360,7 @@ def validate_and_normalize_dynamic_sd_schedule(
             )
 
         range_start, range_end, num_speculative_tokens = (
-            int(entry[0]),
-            int(entry[1]),
-            int(entry[2]),
+            int(_validate_dynamic_sd_value(value)) for value in entry
         )
 
         if range_start <= 0 or range_end <= 0:

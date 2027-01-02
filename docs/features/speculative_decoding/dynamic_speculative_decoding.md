@@ -11,7 +11,11 @@ SD methods need to verify K tokens for each sequence during decoding. As BS incr
 
 ## `--speculative-config` schema
 
-To use Dynamic SD, add `num_speculative_tokens_per_batch_size` to the config of an SD method which is a list of list. Here, an entry is `[start_bs, end_bs, optimal_K]` which means when the concurrency is within range `[start_bs, end_bs]` then `optimal_K` number of draft tokens are used. For e.g.,
+To use Dynamic SD, set `num_speculative_tokens_per_batch_size` to a list of entries
+`[start_bs, end_bs, optimal_K]`. Each entry specifies how many draft tokens to use
+for batch sizes from `start_bs` through `end_bs`, inclusive. Use integers for all
+three values. vLLM accepts integer strings such as `"3"` and whole numbers such as
+`3.0`, and rejects booleans and fractional values.
 
 ```bash
 --speculative-config '{

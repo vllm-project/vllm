@@ -4,6 +4,7 @@
 import math
 
 import pytest
+from pydantic import ValidationError
 
 from tests.utils import single_gpu_only
 from vllm import SamplingParams
@@ -21,6 +22,18 @@ from ..utils import (
 def disable_vllm_compile_cache_on_rocm(request: pytest.FixtureRequest) -> None:
     if current_platform.is_rocm():
         request.getfixturevalue("disable_vllm_compile_cache")
+
+
+def test_ngram_rejects_boolean_draft_count_at_startup(vllm_runner):
+    with pytest.raises(ValidationError, match="num_speculative_tokens_per_batch_size"):
+        vllm_runner(
+            "facebook/opt-125m",
+            speculative_config={
+                "method": "ngram",
+                "num_speculative_tokens": 3,
+                "num_speculative_tokens_per_batch_size": [[1, 16, False]],
+            },
+        )
 
 
 @pytest.mark.parametrize(
