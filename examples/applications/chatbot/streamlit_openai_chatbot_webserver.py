@@ -244,9 +244,10 @@ for idx, msg in enumerate(st.session_state.messages):
     # Render assistant messages with reasoning above
     else:
         # If reasoning exists for this assistant message, show it above the content
-        if idx in st.session_state.show_reasoning:
+        key = (st.session_state.current_session, idx)
+        if key in st.session_state.show_reasoning:
             with st.expander("💭 Thinking Process", expanded=False):
-                st.markdown(st.session_state.show_reasoning[idx])
+                st.markdown(st.session_state.show_reasoning[key])
         with st.chat_message("assistant"):
             st.write(msg["content"])
 
@@ -310,5 +311,6 @@ if prompt := st.chat_input("Type your message here..."):
         # Save assistant reply
         st.session_state.messages.append({"role": "assistant", "content": full})
         # Persist reasoning in session state if any
-        if reason and think:
-            st.session_state.show_reasoning[message_index] = think
+        if reason and think.strip():
+            key = (st.session_state.current_session, message_index)
+            st.session_state.show_reasoning[key] = think

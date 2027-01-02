@@ -36,3 +36,5 @@ pip install vllm streamlit openai
     ```
 
     ![Chat with vLLM assistant in Streamlit](../../assets/deployment/streamlit-chat.png)
+
+When available, **Enable Reasoning** is off by default. Turn it on to view **Thinking Process** for each reply in its own chat history.
