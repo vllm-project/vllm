@@ -86,7 +86,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.tent_config 
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_plan import (
     _coalesce_copies,
     _contiguous_runs,
-    _normalize_paired_block_order,
+    prepare_block_pair,
 )
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend
@@ -4266,12 +4266,11 @@ def test_normalize_paired_block_order(
 ):
     """Normalize joint descending runs without sorting or changing block pairs."""
     original_source, original_destination = source.copy(), destination.copy()
-    src, dst = _normalize_paired_block_order(source, destination)
+    pair = prepare_block_pair(source, destination, split=1)
+    src, dst = pair.src.tolist(), pair.dst.tolist()
     assert src == expected_source and dst == expected_destination
     assert source == original_source and destination == original_destination
     assert sorted(zip(src, dst)) == sorted(zip(source, destination))
-    if source == expected_source and destination == expected_destination:
-        assert src is source and dst is destination
 
 
 def _layer_name(idx: int) -> str:

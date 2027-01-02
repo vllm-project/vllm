@@ -8,7 +8,7 @@ import resource
 import secrets
 import threading
 import time
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict
 from collections.abc import Collection, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -111,14 +111,17 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_engine_regis
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_plan import (
     BlockCopy,
+    PreparedBlockPair,
     TransferLayout,
     TransferPlan,
     TransferRequest,
     pair_transfer_layers,
-    plan_block_descriptors,
     plan_layer_copies,
+    plan_prepared_block_descriptors,
     plan_transfer_descriptors,
+    prepare_block_pair,
     slice_layer_copies,
+    validate_block_pair_bounds,
 )
 from vllm.distributed.parallel_state import (
     get_pcp_group,
@@ -235,6 +238,16 @@ class _BlockSlice:
     source: tuple[int, ...]
     destination: tuple[int, ...]
     end_tokens: int
+    _prepared: dict[int, PreparedBlockPair] = field(
+        default_factory=dict, compare=False, repr=False
+    )
+
+    def prepared(self, split: int) -> PreparedBlockPair:
+        pair = self._prepared.get(split)
+        if pair is None:
+            pair = prepare_block_pair(self.source, self.destination, split)
+            self._prepared[split] = pair
+        return pair
 
 
 def _build_pending_block_slice(
@@ -3755,14 +3768,18 @@ class MooncakeConnectorWorker:
     ) -> SendResult:
         """Executor: prepare and send one destination's batch."""
         result = SendResult()
-        batches: dict[tuple, list[BlockCopy]] = defaultdict(list)
+        batches: dict[tuple, tuple[_BlockSlice, list[BlockCopy]]] = {}
         for task in tasks:
             name = task.kv_cache_name
             layer = task.destination.layout.layers[name]
             blocks = task.blocks
             if blocks.source:
                 key = (layer.split, blocks.source, blocks.destination)
-                batches[key].extend(layer.copies)
+                entry = batches.get(key)
+                if entry is None:
+                    batches[key] = (blocks, list(layer.copies))
+                else:
+                    entry[1].extend(layer.copies)
             result.progress.append(
                 (
                     task.transfer_id,
@@ -3772,8 +3789,9 @@ class MooncakeConnectorWorker:
                 )
             )
 
-        sources, targets, sizes = plan_block_descriptors(
-            (split, src, dst, copies) for (split, src, dst), copies in batches.items()
+        sources, targets, sizes = plan_prepared_block_descriptors(
+            (blocks.prepared(split), copies)
+            for (split, _, _), (blocks, copies) in batches.items()
         )
         event.synchronize()
         if len(sources):
@@ -3812,8 +3830,9 @@ class MooncakeConnectorWorker:
         self, state, destination, kv_cache_name, cached_block_slices
     ):
         meta = destination.meta
+        layer = destination.layout.layers[kv_cache_name]
         local_group_index = self.get_group_from_layer_name(kv_cache_name)
-        remote_group_index = destination.layout.layers[kv_cache_name].remote_group
+        remote_group_index = layer.remote_group
         _, remote_block_ids = meta.req_blocks[destination.remote_req_id]
         remote_group_block_ids = remote_block_ids[remote_group_index]
         if not remote_group_block_ids:
@@ -3884,6 +3903,12 @@ class MooncakeConnectorWorker:
         block_mapping = cached_block_slices[slice_key]
         if block_mapping is None:
             return None
+        if block_mapping.source:
+            # Validate and expand block pairs on the model thread so invalid
+            # block IDs or overflowing byte addresses fail only this request
+            # before batch DMA submission.
+            pair = block_mapping.prepared(layer.split)
+            validate_block_pair_bounds(pair, layer.copies)
         return SendTask(state.transfer_id, destination, kv_cache_name, block_mapping)
 
     def _submit_available_layers(self) -> None:

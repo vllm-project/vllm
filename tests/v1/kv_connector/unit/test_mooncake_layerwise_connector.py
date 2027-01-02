@@ -1214,3 +1214,54 @@ def test_layerwise_validates_kernel_split_on_remapped_remote_group():
         )
         with pytest.raises(ValueError, match="kernel block splits"):
             worker._prepare_layerwise_regions(remapped_mismatch)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_block",
+    [-1, 2**62, 2**63],
+    ids=["negative", "uint64-addr-overflow", "int64-overflow"],
+)
+async def test_layerwise_invalid_block_id_isolates_affected_request(bad_block):
+    """An invalid or address-overflowing block ID must fail only that request
+    before batch DMA submission, never abort healthy sibling requests."""
+    name = "model.layers.0.self_attn"
+    with _layerwise_copy_worker(names=(name,)) as worker:
+        source = worker.device_kv_caches[name]
+        source[1].fill_(7)
+        destination = torch.zeros_like(source)
+        remote = _copy_destination_metadata(
+            worker, [destination], {"ok": (3,), "bad": (bad_block,)}
+        )
+        replies: queue.Queue[tuple[bytes, bytes]] = queue.Queue()
+        socket = AsyncMock(send_multipart=AsyncMock(side_effect=replies.put))
+        await worker.send_kv_to_decode(b"decode", socket, remote)
+
+        size = worker.logical_block_size
+        metadata = MooncakeConnectorMetadata()
+        metadata.requests = (
+            mooncake_connector.PushReqMeta("bad", "bad", ((1,),), size, size),
+            mooncake_connector.PushReqMeta("ok", "ok", ((1,),), size, size),
+        )
+        worker.start_load_kv(metadata)
+        worker.save_kv_layer(name)
+        worker.wait_for_save()
+        worker._process_pending_transfers(wait=True)
+
+        assert worker.requests_to_send["bad"].error is not None
+        assert worker.requests_to_send["ok"].error is None
+        assert torch.all(destination[3] == 7)
+        assert worker.get_finished()[0] == {"ok"}
+
+        ok_reqs: set[str] = set()
+        err_reqs: set[str] = set()
+        while True:
+            resp = msgspec.msgpack.decode(
+                replies.get(timeout=5)[1], type=MooncakeXferResponse
+            )
+            ok_reqs.update(resp.ok_reqs or ())
+            err_reqs.update(resp.err_reqs or ())
+            if resp.status == MooncakeXferResponseStatus.FINISH:
+                break
+        assert ok_reqs == {"ok"}
+        assert err_reqs == {"bad"}
