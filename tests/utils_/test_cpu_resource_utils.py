@@ -10,6 +10,7 @@ from unittest import mock
 
 import pytest
 
+from vllm.config import ParallelConfig, VllmConfig
 from vllm.platforms import CpuArchEnum
 from vllm.utils import cpu_resource_utils as cru
 from vllm.utils import ompmultiprocessing as omp
@@ -274,15 +275,15 @@ def test_omp_manager_binds_each_dp_rank_to_its_assigned_node(monkeypatch):
     monkeypatch.delenv(cru.DEVICE_CONTROL_ENV_VAR, raising=False)
 
     def cpu_ids(dp_rank: int) -> set[int]:
-        parallel_config = SimpleNamespace(
-            local_world_size=1,
+        parallel_config = ParallelConfig(
+            distributed_executor_backend="mp",
+            data_parallel_size=2,
+            data_parallel_rank=dp_rank,
             data_parallel_rank_local=dp_rank,
             _api_process_count=2,
             assigned_physical_gpu_ids=[dp_rank],
         )
-        manager = omp.OMPProcessManager(
-            SimpleNamespace(parallel_config=parallel_config, kv_transfer_config=None)
-        )
+        manager = omp.OMPProcessManager(VllmConfig(parallel_config=parallel_config))
         return set(manager.cpu_lists[0])
 
     rank0, rank1 = cpu_ids(0), cpu_ids(1)
@@ -304,16 +305,13 @@ def test_omp_manager_sim_multi_numa_requires_auto_binding(monkeypatch):
     )
     monkeypatch.setenv("VLLM_CPU_OMP_THREADS_BIND", "0-3|8-11")
     monkeypatch.setenv("VLLM_CPU_SIM_MULTI_NUMA", "1")
-    parallel_config = SimpleNamespace(
-        local_world_size=2,
-        data_parallel_rank_local=0,
-        _api_process_count=1,
+    parallel_config = ParallelConfig(
+        tensor_parallel_size=2,
+        distributed_executor_backend="mp",
         assigned_physical_gpu_ids=[0, 1],
     )
     with pytest.raises(AssertionError, match="VLLM_CPU_OMP_THREADS_BIND=auto"):
-        omp.OMPProcessManager(
-            SimpleNamespace(parallel_config=parallel_config, kv_transfer_config=None)
-        )
+        omp.OMPProcessManager(VllmConfig(parallel_config=parallel_config))
 
 
 def _iomp_manager(monkeypatch):
@@ -328,15 +326,7 @@ def _iomp_manager(monkeypatch):
     monkeypatch.setenv("LD_PRELOAD", "/opt/venv/lib/libiomp5.so")
     monkeypatch.setenv("VLLM_CPU_OMP_THREADS_BIND", "0-3")
     monkeypatch.delenv("VLLM_CPU_SIM_MULTI_NUMA", raising=False)
-    parallel_config = SimpleNamespace(
-        local_world_size=1,
-        data_parallel_rank_local=None,
-        _api_process_count=1,
-        assigned_physical_gpu_ids=None,
-    )
-    return omp.OMPProcessManager(
-        SimpleNamespace(parallel_config=parallel_config, kv_transfer_config=None)
-    )
+    return omp.OMPProcessManager(VllmConfig())
 
 
 @pytest.mark.parametrize("unset", [None, ""], ids=["missing", "empty"])
