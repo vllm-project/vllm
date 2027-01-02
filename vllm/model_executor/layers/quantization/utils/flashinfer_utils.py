@@ -92,6 +92,28 @@ def swap_w13_to_w31(x: torch.Tensor) -> torch.Tensor:
     )
 
 
+def swap_w13_to_w31_(x: torch.Tensor, max_chunk_bytes: int = 64 << 20) -> torch.Tensor:
+    """In-place `swap_w13_to_w31`: swaps the two halves of dim -2 a few experts
+    at a time, with at most `max_chunk_bytes` (at least one expert's half) of
+    scratch memory, and returns `x`. Falls back to the out-of-place swap for
+    shapes it cannot view."""
+    if x.dim() < 3 or x.shape[-2] % 2 or not x.is_contiguous():
+        return swap_w13_to_w31(x)
+    if x.numel() == 0:
+        return x
+    halves = x.view(-1, 2, x.shape[-2] // 2, x.shape[-1])
+    half_bytes = halves[0, 0].numel() * x.element_size()
+    step = max(1, max_chunk_bytes // max(half_bytes, 1))
+    for start in range(0, halves.shape[0], step):
+        chunk = halves[start : start + step]
+        w1 = chunk[:, 0].clone()
+        chunk[:, 0].copy_(chunk[:, 1])
+        chunk[:, 1].copy_(w1)
+        # Free the scratch before the next clone, or two chunks are live.
+        del w1
+    return x
+
+
 def interleave_w13_up_gate_for_flashinfer_cutedsl_sm90(
     w13: torch.Tensor,
 ) -> torch.Tensor:
