@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: int = 512
     VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB: int = 2048
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
+    VLLM_ADAPTIVE_VERIFICATION_PROFILE_REPLAYS: int = 5
     VLLM_XPU_PP_MICROBATCH: bool = True
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
     VLLM_XLA_USE_SPMD: bool = False
@@ -390,6 +391,18 @@ def get_default_config_root():
         "XDG_CONFIG_HOME",
         os.path.join(os.path.expanduser("~"), ".config"),
     )
+
+
+def _get_av_profile_replays() -> int:
+    name = "VLLM_ADAPTIVE_VERIFICATION_PROFILE_REPLAYS"
+    value = os.getenv(name, "5")
+    try:
+        replays = int(value)
+    except ValueError:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}") from None
+    if replays < 1:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return replays
 
 
 def maybe_convert_int(value: str | None) -> int | None:
@@ -1186,6 +1199,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN": lambda: int(
         os.getenv("VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN", "8192")
     ),
+    # Timed runs per token size and context length during AV profiling.
+    "VLLM_ADAPTIVE_VERIFICATION_PROFILE_REPLAYS": _get_av_profile_replays,
     # Deprecated: use --keep-alive-on-engine-death instead.
     # This environment variable will be removed in v0.36.0.
     # If set, the OpenAI API server will stay alive even after the underlying
@@ -2651,7 +2666,8 @@ def compile_factors() -> dict[str, object]:
         "MAX_JOBS",
         "VLLM_PP_TRANSPORT",
         "VLLM_TRITON_JIT_WARMUP_NUM_THREADS",
-        # Capture warmup frequency does not change the compiled model.
+        # Profiling and warmup counts do not change the compiled model.
+        "VLLM_ADAPTIVE_VERIFICATION_PROFILE_REPLAYS",
         "VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME",
         "VLLM_RPC_BASE_PATH",
         "VLLM_USE_MODELSCOPE",

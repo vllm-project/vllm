@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections import Counter
 from contextlib import nullcontext
 from datetime import timedelta
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+import vllm.envs as envs
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import parallel_state
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
@@ -466,7 +468,16 @@ def test_undrafted_estimates_fold_the_oldest_step_drafted_positions() -> None:
     assert manager._stale_num_drafted[manager._stale_idx].np.tolist() == [1, 2]
 
 
-def test_profiled_batches_separate_kv_reads_from_token_cost(monkeypatch):
+@pytest.mark.parametrize("value", ["0", "-1", "1.5", "invalid"])
+def test_invalid_profile_replays(monkeypatch, value):
+    name = "VLLM_ADAPTIVE_VERIFICATION_PROFILE_REPLAYS"
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=name):
+        envs.environment_variables[name]()
+
+
+@pytest.mark.parametrize("replays", [None, 1, 3])
+def test_profiled_batches_separate_kv_reads_from_token_cost(monkeypatch, replays):
     """Profiling must not price extra drafts like extra requests: a request
     brings its whole KV, a draft only one more query row. The fit recovers the
     token-count curve and the per-KV-token cost the timings were built from."""
@@ -485,6 +496,12 @@ def test_profiled_batches_separate_kv_reads_from_token_cost(monkeypatch):
         return 1.0 + 0.01 * num_tokens
 
     kv_ms = 2e-5
+    name = "VLLM_ADAPTIVE_VERIFICATION_PROFILE_REPLAYS"
+    if replays is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, str(replays))
+    monkeypatch.setenv("VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN", "8192")
     batches = list(manager.batches_to_profile([8, 1024]))
     timings = []
     for batch in batches:
@@ -510,9 +527,14 @@ def test_profiled_batches_separate_kv_reads_from_token_cost(monkeypatch):
         (2048, 64),
         (4096, 64),
     }
-    assert len({b["context_len"] for b in batches}) == 2
     # Tail beyond the last capture size: 1.5x then doubling to the max.
     sizes = [8, 1024, 1536, 2048, 4096]
+    counts = Counter((b["num_tokens"], b["context_len"]) for b in batches)
+    assert counts == {
+        (size, context): 5 if replays is None else replays
+        for size in sizes
+        for context in (1024, 8192)
+    }
     assert [size for size, _ in curves["verify"]] == sizes
     assert [ms for _, ms in curves["verify"]] == pytest.approx(
         [dense_ms(size) for size in sizes]

@@ -25,7 +25,6 @@ from vllm.v1.worker.gpu.attn_utils import (
 )
 
 logger = init_logger(__name__)
-_PROFILE_REPLAYS = 5
 # Profile each size at the configured context and at this fraction of it, so
 # the fit can separate the KV-read cost from the rest of the forward.
 _PROFILE_SHORT_CONTEXT_FRACTION = 8
@@ -475,13 +474,14 @@ class AdaptiveVerificationManager:
         # The fewest requests that carry num_tokens, as when a decode batch
         # verifies every draft: more requests would fold their KV reads into
         # the per-token cost. Two context lengths separate the two costs.
+        replays = envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_REPLAYS
         long_context = envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN
         contexts = (long_context // _PROFILE_SHORT_CONTEXT_FRACTION, long_context)
         query_len = 1 + self.num_speculative_steps
         for num_tokens in capture_sizes + sorted(tail_sizes):
             num_reqs = min(-(-num_tokens // query_len), self.req_states.max_num_reqs)
             for context_len in contexts:
-                for _ in range(_PROFILE_REPLAYS):
+                for _ in range(replays):
                     yield {
                         "num_tokens": num_tokens,
                         "num_reqs": num_reqs,

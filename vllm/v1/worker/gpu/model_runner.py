@@ -29,6 +29,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import (
     BreakableCUDAGraphWrapper,
     is_breakable_cudagraph_enabled,
@@ -1359,12 +1360,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         read KV context from the committed blocks."""
         assert self.adaptive_verification is not None
         assert self.cudagraph_manager is not None
+        start = time.perf_counter()
+        contexts: set[int] = set()
         with self.step_timing.collect() as timings:
             for batch in self.adaptive_verification.batches_to_profile(
                 self.cudagraph_manager.captured_token_counts()
             ):
+                contexts.add(batch["context_len"])
                 self._dummy_run(**batch, skip_eplb=True)
         self.adaptive_verification.set_initial_cost_curves(timings)
+        logger.info(
+            "Adaptive verification profiling completed in %.3f s: "
+            "%d samples, %d FULL sizes, %d non-FULL sizes, "
+            "requested contexts %s, %d replays per size and context",
+            time.perf_counter() - start,
+            len(timings),
+            len({s.num_target_tokens for s in timings if s.full_cudagraph}),
+            len({s.num_target_tokens for s in timings if not s.full_cudagraph}),
+            sorted(contexts),
+            envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_REPLAYS,
+        )
 
     def _remove_request(self, req_id: str) -> bool:
         # Call model_state.remove_request *before* req_states.remove_request

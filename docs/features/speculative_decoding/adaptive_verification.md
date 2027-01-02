@@ -101,3 +101,21 @@ export VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN=131072
 ```
 
 The KV cost is one linear term over all KV tokens, so it is an approximation for models whose KV read stops growing with context, such as sliding-window attention, or that read KV only in some layers, such as hybrid attention/state-space models.
+
+### Profiling repetitions
+
+By default, vLLM times each token size five times at each of the two context
+lengths. To shorten startup for a smoke test or a simulator, set a positive
+integer before starting the engine. For example, to run one sample per size
+and context, set the following environment variable.
+
+```bash
+export VLLM_ADAPTIVE_VERIFICATION_PROFILE_REPLAYS=1
+```
+
+This keeps both context lengths and all token sizes. Fewer samples make the
+cost estimates more sensitive to timing noise and can change how many drafts
+vLLM verifies. Use the same value on every worker. The profiling log reports
+elapsed time, the sample count, distinct FULL and non-FULL token sizes,
+requested context lengths, and repetitions per size and context. Actual
+context lengths may be shorter if the model length limits them.
