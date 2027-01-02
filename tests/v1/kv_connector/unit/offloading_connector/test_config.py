@@ -14,6 +14,8 @@ import pytest
 import torch
 
 import vllm.envs as envs
+from tests.config_utils import create_test_vllm_config
+from tests.v1.core.utils import full_layer, plan_kv_cache
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     MockOffloadingSpec,
     make_kv_cache_group,
@@ -50,6 +52,9 @@ from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backend import MultipleOf
+from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
+from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
+from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
 from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_config_from_groups,
     kv_cache_groups_tp_replicas,
@@ -2605,56 +2610,67 @@ def test_build_offloading_config_resolves_canonical_format(layout, expected):
 
 
 def test_batch_invariant_offloading_config_matches_scheduler_and_worker(
-    monkeypatch,
+    monkeypatch, tmp_path
 ):
-    config = _make_vllm_config()
+    config = create_test_vllm_config(
+        parallel_config=ParallelConfig(
+            pipeline_parallel_size=2, distributed_executor_backend="mp"
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="OffloadingConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "spec_name": "FSOffloadingSpec",
+                "root_dir": str(tmp_path),
+            },
+        ),
+    )
     config.cache_config.kv_cache_layout = "LBNHC"
-    main_spec = _full_attention_spec()
-    indexer_spec = replace(
-        _full_attention_spec(),
-        cache_role=SparseCacheRole.INDEXER,
-    )
-    group = replace(
-        make_kv_cache_group_from_specs({"main": main_spec, "indexer": indexer_spec}),
-        attn_backend_names={"main": "FLASH_ATTN", "indexer": "INDEXER_BACKEND"},
-    )
-    kv_cache_config = as_single_stage(
-        KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[group])
-    )
+    main = _full_attention_spec(block_size=config.cache_config.block_size)
+    indexer = replace(main, cache_role=SparseCacheRole.INDEXER)
 
-    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
-    disabled = build_offloading_config(config, kv_cache_config)
-    assert disabled.batch_invariance is None
-
-    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    monkeypatch.setitem(vars(envs), "VLLM_BATCH_INVARIANT", True)
+    # Each worker sees only one of the two backends that identify the cache.
+    stages = [
+        {
+            "layer.0": customize_layer_config(
+                TritonAttentionBackend, full_layer(main), "layer.0"
+            ),
+            "indexer": customize_layer_config(
+                DeepseekV32IndexerBackend, full_layer(indexer), "indexer"
+            ),
+        },
+        {
+            "layer.1": customize_layer_config(
+                FlashAttentionBackend, full_layer(main), "layer.1"
+            )
+        },
+    ]
+    scheduler_kv, workers = plan_kv_cache(config, stages, [1 << 30] * 2)
     with patch.object(
-        current_platform,
-        "get_device_capability",
-        return_value=DeviceCapability(8, 9),
+        current_platform, "get_device_capability", return_value=DeviceCapability(8, 9)
     ):
-        scheduler = build_offloading_config(config, kv_cache_config)
-        worker = build_offloading_config(config, replace(kv_cache_config))
+        scheduler = build_offloading_config(config, scheduler_kv)
+        assert scheduler.batch_invariance is not None
+        assert scheduler.batch_invariance.attn_backends == ("FLASH_ATTN", "TRITON_ATTN")
+        assert (
+            scheduler.batch_invariance.device_identity
+            == f"{current_platform.device_type}:8.9"
+        )
+        path = FSOffloadingSpec(scheduler).file_mapper.base_path
 
-    expected_device = f"{current_platform.device_type}:8.9"
-    assert scheduler.batch_invariance is not None
-    assert scheduler.batch_invariance.attn_backends == ("FLASH_ATTN",)
-    assert scheduler.batch_invariance.device_identity == expected_device
-    assert scheduler.batch_invariance == worker.batch_invariance
+        assert len(workers) == 2
+        for rank, worker_kv in enumerate(workers):
+            config.parallel_config.rank = rank
+            worker = build_offloading_config(config, worker_kv)
+            assert worker.batch_invariance == scheduler.batch_invariance
+            assert FSOffloadingSpec(worker).file_mapper.base_path == path
 
-    scheduler_spec = MagicMock(spec=OffloadingSpec)
-    scheduler_spec.config = scheduler
-    worker_spec = MagicMock(spec=OffloadingSpec)
-    worker_spec.config = worker
-    disabled_spec = MagicMock(spec=OffloadingSpec)
-    disabled_spec.config = disabled
-    assert (
-        FileMapper.from_offloading_spec("/tmp/cache", scheduler_spec).base_path
-        == FileMapper.from_offloading_spec("/tmp/cache", worker_spec).base_path
-    )
-    assert (
-        FileMapper.from_offloading_spec("/tmp/cache", scheduler_spec).base_path
-        != FileMapper.from_offloading_spec("/tmp/cache", disabled_spec).base_path
-    )
+    monkeypatch.setitem(vars(envs), "VLLM_BATCH_INVARIANT", False)
+    config.parallel_config.rank = 0
+    disabled = build_offloading_config(config, scheduler_kv)
+    assert disabled.batch_invariance is None
+    assert FSOffloadingSpec(disabled).file_mapper.base_path != path
 
 
 def test_batch_invariant_offloading_config_falls_back_to_explicit_backend(
