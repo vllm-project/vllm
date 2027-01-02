@@ -33,6 +33,8 @@ from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
 )
+from vllm.model_executor.layers.quantization.utils.w8a8_utils import all_close_1d
+from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_quark
 
@@ -86,6 +88,29 @@ def activation_quant_dtype(
     )
 
 
+def reduce_emulation_input_scales(
+    layer: torch.nn.Module,
+    w13_input_scale: torch.Tensor | None = None,
+    w2_input_scale: torch.Tensor | None = None,
+) -> None:
+    """Reduce per-expert 1-D emulation input scales to 0-D float32 max scalars."""
+    scales = [
+        (name, scale if scale is not None else getattr(layer, name, None))
+        for name, scale in (
+            ("w13_input_scale", w13_input_scale),
+            ("w2_input_scale", w2_input_scale),
+        )
+    ]
+    if any(s is not None and s.ndim == 1 and not all_close_1d(s) for _, s in scales):
+        logger.warning_once(
+            "Found input_scales that are not equal for OCP MX MoE "
+            "emulation. Using the maximum across experts for each layer."
+        )
+    for name, scale in scales:
+        if scale is not None:
+            replace_parameter(layer, name, scale.max().to(torch.float32))
+
+
 class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
     """Extension of TritonExperts to support emulated OCP MX MoE experts.
 
@@ -104,6 +129,7 @@ class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
         w2_bias: torch.Tensor | None,
         activation_key: QuantKey | None,
     ) -> mk.Mxfp4MoEWeights:
+        reduce_emulation_input_scales(layer)
         # Emulation dequantizes the checkpoint layout.
         return (
             w13_weight,
