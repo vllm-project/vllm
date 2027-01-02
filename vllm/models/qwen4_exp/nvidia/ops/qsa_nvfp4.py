@@ -2,9 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """NVFP4 KV cache store and FlashInfer PrimTS attention for Qwen4Exp QSA."""
 
+import importlib
+import os
 from collections import OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -453,6 +456,97 @@ def expand_qsa_block_indices(
     )
 
 
+_CAKE_QSA_NVFP4_PACKAGE = "flashinfer.experimental.cake_qsa_nvfp4"
+
+
+def _flashinfer_cake_qsa_nvfp4_arch() -> str | None:
+    """Cake architecture of this SM12x GPU, or None if cake does not target it."""
+    cap = current_platform.get_device_capability()
+    if cap is None or cap.major != 12:
+        return None
+    try:
+        from flashinfer.experimental.cake_qsa_nvfp4.cake_jit import (
+            arch_for_capability,
+        )
+    except ImportError:
+        return None
+    return arch_for_capability((cap.major, cap.minor))
+
+
+@lru_cache(maxsize=4)
+def _flashinfer_cake_qsa_nvfp4_kernels_usable(arch: str) -> bool:
+    """Whether the cake_qsa_nvfp4 libraries for `arch` can actually be loaded.
+
+    FlashInfer serves each library from a prebuilt `aot/` file when one is
+    shipped, and otherwise JIT-builds it from the CUDA sources listed in
+    `build.json`. The released `flashinfer-python` wheel ships neither the
+    SM120 libraries nor their sources (flashinfer-ai/flashinfer#10365), so
+    selecting cake there would fail at the first decode. Returns False, never
+    raises, when the check cannot be completed.
+    """
+    try:
+        cake_build = importlib.import_module(f"{_CAKE_QSA_NVFP4_PACKAGE}.cake_build")
+        build_file = cake_build.__file__
+        if build_file is None:
+            return False
+        package_dir = Path(build_file).parent
+        entries = [
+            entry
+            for entry in cake_build.manifest()["libraries"]
+            if entry.get("arch") == arch
+        ]
+        if not entries:
+            return False
+        for entry in entries:
+            if (package_dir / entry["path"]).is_file():
+                continue
+            sources = entry.get("sources") or []
+            if not sources or not all(
+                (package_dir / source).is_file() for source in sources
+            ):
+                return False
+        return True
+    except Exception as e:  # Missing files, manifest or modules: treat as unusable.
+        logger.debug("FlashInfer cake_qsa_nvfp4 availability check failed: %r", e)
+        return False
+
+
+@lru_cache(maxsize=1)
+def has_flashinfer_cake_qsa_nvfp4() -> bool:
+    """Return True when FlashInfer's cake_qsa_nvfp4 backend supports this SM12x
+    GPU and its kernels are usable (prebuilt libraries or JIT sources present).
+
+    `VLLM_QWEN4_NVFP4_BACKEND=triton` forces the Triton path. With `auto`
+    (the default), an unusable cake backend falls back to Triton. An explicit
+    `VLLM_QWEN4_NVFP4_BACKEND=cake` raises instead of falling back.
+    """
+    override = os.environ.get("VLLM_QWEN4_NVFP4_BACKEND", "auto").lower()
+    if override == "triton":
+        return False
+    arch = _flashinfer_cake_qsa_nvfp4_arch()
+    usable = arch is not None and _flashinfer_cake_qsa_nvfp4_kernels_usable(arch)
+    if override == "cake":
+        if not usable:
+            raise RuntimeError(
+                "VLLM_QWEN4_NVFP4_BACKEND=cake was requested, but FlashInfer's "
+                "cake_qsa_nvfp4 kernels are not usable on this GPU "
+                f"(architecture {arch}): FlashInfer is missing, the GPU is not "
+                "an SM12x cake target, or neither the prebuilt cake libraries "
+                "nor their JIT sources are installed. Install a FlashInfer "
+                "build that ships them, or use VLLM_QWEN4_NVFP4_BACKEND=auto "
+                "to fall back to the Triton NVFP4 path."
+            )
+        return True
+    if arch is not None and not usable:
+        logger.info_once(
+            "FlashInfer cake_qsa_nvfp4 targets %s but neither its prebuilt "
+            "libraries nor its JIT sources are installed; using the Triton "
+            "NVFP4 path for the Qwen4 NVFP4 KV cache.",
+            arch,
+        )
+    return usable
+
+
 def qsa_nvfp4_paged_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -495,7 +589,7 @@ def qsa_nvfp4_paged_attention(
         output_gate=gate.reshape_as(q).contiguous(),
         k_sf=k[..., data_dim:].view(torch.float8_e4m3fn),
         v_sf=v[..., data_dim:].view(torch.float8_e4m3fn),
-        backend="default",
+        backend="cake" if has_flashinfer_cake_qsa_nvfp4() else "default",
     )
 
 
@@ -648,6 +742,7 @@ __all__ = [
     "QSAPrimTSMetadata",
     "build_qsa_nvfp4_primts_metadata",
     "qsa_nvfp4_max_workspace_size",
+    "has_flashinfer_cake_qsa_nvfp4",
     "qsa_nvfp4_paged_attention",
     "qsa_nvfp4_primts_attention",
     "qsa_nvfp4_workspace_size",
