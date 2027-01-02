@@ -1822,3 +1822,86 @@ def test_gemma4_large_head_and_swa_attention(
         torch.testing.assert_close(
             output.float(), ref_output.float(), atol=2e-2, rtol=2e-2
         )
+
+
+@pytest.mark.parametrize("head_size", [160, 192, 224])
+@torch.inference_mode()
+def test_fp8_kv_sliding_window_prefill_padded_head(head_size: int) -> None:
+    """Long prefill through a sliding window with an FP8 KV cache and a head size
+    that the kernel pads to 256."""
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(0)
+
+    query_len = 4096
+    num_query_heads, num_kv_heads = 28, 4
+    block_size = 16
+    sliding_window = 1024
+    scale = head_size**-0.5
+
+    dtype = torch.bfloat16
+    num_blocks = query_len // block_size
+    query = torch.randn(query_len, num_query_heads, head_size, dtype=dtype)
+    key_cache = torch.randn(
+        num_blocks, block_size, num_kv_heads, head_size, dtype=dtype
+    )
+    value_cache = torch.randn_like(key_cache)
+
+    k_scale, v_scale = 0.5, 0.25
+    fp8_key_cache = (key_cache / k_scale).to(FP8_DTYPE)
+    fp8_value_cache = (value_cache / v_scale).to(FP8_DTYPE)
+    k_descale = torch.full((1, num_kv_heads), k_scale, dtype=torch.float32)
+    v_descale = torch.full((1, num_kv_heads), v_scale, dtype=torch.float32)
+
+    cu_query_lens = torch.tensor([0, query_len], dtype=torch.int32)
+    kv_lens = torch.tensor([query_len], dtype=torch.int32)
+    block_tables = torch.arange(num_blocks, dtype=torch.int32).unsqueeze(0)
+
+    output = torch.empty_like(query)
+
+    seq_threshold_3D = 0
+    num_par_softmax_segments = 16
+    scratch_shape = (seq_threshold_3D, num_query_heads, num_par_softmax_segments)
+    softmax_segm_output = torch.empty(
+        (*scratch_shape, next_power_of_2(head_size)), dtype=torch.float32
+    )
+    softmax_segm_max = torch.empty(scratch_shape, dtype=torch.float32)
+    softmax_segm_expsum = torch.empty(scratch_shape, dtype=torch.float32)
+
+    unified_attention(
+        q=query,
+        k=fp8_key_cache,
+        v=fp8_value_cache,
+        out=output,
+        cu_seqlens_q=cu_query_lens,
+        seqused_k=kv_lens,
+        max_seqlen_q=query_len,
+        max_seqlen_k=query_len,
+        softmax_scale=scale,
+        causal=True,
+        window_size=(sliding_window - 1, 0),
+        block_table=block_tables,
+        softcap=0,
+        q_descale=None,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        seq_threshold_3D=seq_threshold_3D,
+        num_par_softmax_segments=num_par_softmax_segments,
+        softmax_segm_output=softmax_segm_output,
+        softmax_segm_max=softmax_segm_max,
+        softmax_segm_expsum=softmax_segm_expsum,
+        kv_quant_mode=KVQuantMode.FP8_PER_TENSOR,
+    )
+
+    # Reference on the dequantized caches, so that only the kernel is compared.
+    ref_output = ref_paged_attn(
+        query=query,
+        key_cache=fp8_key_cache.to(dtype) * k_scale,
+        value_cache=fp8_value_cache.to(dtype) * v_scale,
+        query_lens=[query_len],
+        kv_lens=[query_len],
+        block_tables=block_tables,
+        scale=scale,
+        sliding_window=sliding_window,
+    )
+
+    torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
