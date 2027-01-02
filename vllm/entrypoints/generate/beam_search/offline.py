@@ -3,19 +3,21 @@
 
 import itertools
 import math
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from copy import copy
 from operator import itemgetter
 
 import torch
 from tqdm import tqdm
 
-from vllm import RequestOutput, TextPrompt, TokensPrompt
+from vllm import CompletionOutput, RequestOutput, TextPrompt, TokensPrompt
 from vllm.entrypoints.common.offline import OfflineInferenceMixin
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import (
     BeamSearchParams,
+    RequestOutputKind,
     SamplingParams,
     StructuredOutputsParams,
 )
@@ -27,6 +29,7 @@ from vllm.v1.structured_output.utils import allocate_token_bitmask
 from .utils import (
     BeamSearchInstance,
     BeamSearchOutput,
+    BeamSearchRequest,
     BeamSearchSequence,
     create_sort_beams_key_function,
     get_beam_search_eos_token_ids,
@@ -38,6 +41,10 @@ logger = init_logger(__name__)
 # Engine-side cap on `SamplingParams.allowed_token_ids`; keep in sync with
 # MAX_NUM_ALLOWED_TOKEN_IDS in vllm/v1/worker/gpu/sample/logit_bias.py.
 _MAX_NUM_ALLOWED_TOKEN_IDS = 1024
+
+# A beam that branches waits for the steps already in flight, so keeping the
+# other beams running only pays off when several prompts share each step.
+_MIN_PROMPTS_TO_KEEP_RUNNING = 4
 
 
 _bitmask_cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
@@ -121,6 +128,8 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
             temperature=temperature,
             watermarking=False,
             detokenize=False,
+            ignore_eos=ignore_eos,
+            output_kind=RequestOutputKind.DELTA,
             skip_clone=True,  # Internal beam search, safe to skip clone
         )
         params.configure_logprobs(
@@ -141,6 +150,20 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
         )
         sort_beams_key = create_sort_beams_key_function(length_penalty)
         instances: list[BeamSearchInstance] = []
+
+        # Running requests hold their slots, so beams waiting for one would
+        # stall the search.
+        vllm_config = self.llm_engine.input_processor.vllm_config
+        scheduler_config = vllm_config.scheduler_config
+        num_prompts = min(concurrency_limit, len(engine_inputs))
+        keep_running = (
+            params.structured_outputs is None
+            and vllm_config.speculative_config is None
+            and scheduler_config.stream_interval == 1
+            and num_prompts >= _MIN_PROMPTS_TO_KEEP_RUNNING
+            and num_prompts * beam_width
+            <= (scheduler_config.max_num_active_seqs or scheduler_config.max_num_seqs)
+        )
 
         for lora_req, prompt, prompt_priority in zip(
             lora_requests, engine_inputs, priorities
@@ -179,7 +202,10 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
                         "conditions. It does not reflect instance-level "
                         "progress."
                     )
-                for _ in token_iter:
+                for num_generated in token_iter:
+                    if keep_running:
+                        base_sampling_params = copy(base_sampling_params)
+                        base_sampling_params.max_tokens = max_tokens - num_generated
                     should_stop = self._beam_search_step(
                         instances_batch=instances_batch,
                         base_sampling_params=base_sampling_params,
@@ -200,6 +226,7 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
                     if should_stop:
                         break
         finally:
+            self._abort_beams(beam for instance in instances for beam in instance.beams)
             if structured_output_backend is not None:
                 structured_output_backend.destroy()
 
@@ -296,18 +323,11 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
                 base_sampling_params, len(all_beams)
             )
 
-        # only runs for one step
-        # we don't need to use tqdm here
-        active_output = self._render_and_run_requests(
-            prompts=(beam.get_prompt() for beam in active_beams),
-            params=active_params,
-            output_type=RequestOutput,
-            lora_requests=[beam.lora_request for beam in active_beams],
-            priorities=[priorities[i] for i in active_indices],
-            use_tqdm=False,
+        active_output = self._run_beams(
+            active_beams, active_params, [priorities[i] for i in active_indices]
         )
 
-        output: list[RequestOutput | None] = [None] * len(all_beams)
+        output: list[CompletionOutput | None] = [None] * len(all_beams)
         for idx, active_idx in enumerate(active_indices):
             output[active_idx] = active_output[idx]
 
@@ -330,7 +350,7 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
         for (start, end), instance in zip(instance_start_and_end, instances_batch):
             instance_output = output[start:end]
             if any(
-                result is not None and result.outputs[0].finish_reason == "abort"
+                result is not None and result.finish_reason == "abort"
                 for result in instance_output
             ):
                 for beam, result in zip(all_beams[start:end], instance_output):
@@ -348,8 +368,8 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
                 if result is None:
                     continue
 
-                if result.outputs[0].logprobs is not None:
-                    logprobs = result.outputs[0].logprobs[0]
+                if result.logprobs is not None:
+                    logprobs = result.logprobs[0]
                     if request_allowed is not None:
                         logprobs = {
                             token: score
@@ -376,20 +396,73 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
                                 current_beam.cum_logprob + logprob_obj.logprob,
                                 length_penalty,
                             )
-                            candidates.append((score, current_beam, token_id, logprobs))
+                            request = (
+                                current_beam.request
+                                if token_id == result.token_ids[0]
+                                else None
+                            )
+                            candidates.append(
+                                (score, current_beam, token_id, logprobs, request)
+                            )
 
             # Copy token and logprob histories only for beams that survive pruning.
             candidates.sort(key=itemgetter(0), reverse=True)
             instance.beams = []
-            for _, parent, token_id, logprobs in candidates[:beam_width]:
+            for _, parent, token_id, logprobs, request in candidates[:beam_width]:
                 beam = parent.append_token(token_id, logprobs)
                 if len(beam.tokens) >= self.model_config.max_model_len:
                     beam.finish_reason = "length"
                     instance.completed.append(beam)
                 else:
+                    beam.request = request
+                    if request is not None:
+                        parent.request = None
                     instance.beams.append(beam)
 
+        self._abort_beams(all_beams)
         return False
+
+    def _run_beams(
+        self,
+        beams: Sequence[BeamSearchSequence],
+        params: Sequence[SamplingParams | PoolingParams],
+        priorities: Sequence[int],
+    ) -> list[CompletionOutput]:
+        """Get each beam's next token, submitting beams without a request."""
+        requests: dict[str, BeamSearchRequest] = {}
+        for beam, beam_params, priority in zip(beams, params, priorities):
+            if beam.request is None:
+                prompt = beam.get_prompt()
+                request_id = str(next(self.request_counter))
+                self.llm_engine.add_request(
+                    request_id,
+                    prompt,
+                    beam_params,
+                    lora_request=self._resolve_mm_lora(prompt, beam.lora_request),
+                    priority=priority,
+                )
+                beam.request = BeamSearchRequest(request_id)
+            requests[beam.request.request_id] = beam.request
+
+        while not all(request.outputs for request in requests.values()):
+            for step_output in self.llm_engine.step():
+                assert isinstance(step_output, RequestOutput)
+                requests[step_output.request_id].outputs.extend(step_output.outputs)
+
+        outputs = []
+        for beam in beams:
+            assert beam.request is not None
+            output = beam.request.outputs.popleft()
+            if output.finish_reason is not None:
+                beam.request = None
+            outputs.append(output)
+        return outputs
+
+    def _abort_beams(self, beams: Iterable[BeamSearchSequence]) -> None:
+        """Abort the requests that no surviving beam follows."""
+        self.llm_engine.abort_request(
+            [beam.request.request_id for beam in beams if beam.request is not None]
+        )
 
     def _init_beam_search_structured_output(
         self,

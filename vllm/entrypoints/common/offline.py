@@ -476,35 +476,6 @@ class OfflineInferenceMixin:
 
         return params
 
-    def _render_and_run_requests(
-        self,
-        prompts: Iterable[EngineInput],
-        params: Sequence[SamplingParams | PoolingParams],
-        output_type: type[_O],
-        *,
-        lora_requests: Sequence[LoRARequest | None] | None = None,
-        priorities: Sequence[int] | None = None,
-        use_tqdm: bool | Callable[..., tqdm] = True,
-    ):
-        if isinstance(prompts, (list, tuple)):
-            logger.warning_once(
-                "Rendering all prompts before adding them to the engine "
-                "is less efficient than performing both on the same prompt "
-                "before processing the next prompt. You should instead pass "
-                "a generator that renders one prompt per iteration, as that allows "
-                "engine execution to begin for the first prompt while processing "
-                "the next prompt."
-            )
-
-        self._render_and_add_requests(
-            prompts=prompts,
-            params=params,
-            lora_requests=lora_requests,
-            priorities=priorities,
-        )
-
-        return self._run_engine(output_type, use_tqdm=use_tqdm)
-
     def _render_and_add_requests(
         self,
         prompts: Iterable[EngineInput],

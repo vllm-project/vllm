@@ -67,6 +67,9 @@ class _VllmConfig:
     watermark_config = WatermarkConfig(key=42)
     speculative_config = None
     model_config = SimpleNamespace(is_diffusion=False)
+    scheduler_config = SimpleNamespace(
+        stream_interval=1, max_num_active_seqs=None, max_num_seqs=1
+    )
 
     def _check_supports_watermarking(self, params: BeamSearchParams) -> bool:
         return VllmConfig._check_supports_watermarking(cast(VllmConfig, self), params)
@@ -83,6 +86,9 @@ class _InputProcessor:
 class _EngineClient:
     input_processor = _InputProcessor()
 
+    def abort_request(self, request_ids: list[str]) -> None:
+        assert not request_ids
+
     async def generate(self, prompt, *args, **kwargs):
         assert args[0].watermarking is False
         yield RequestOutput(
@@ -94,7 +100,7 @@ class _EngineClient:
                 CompletionOutput(
                     index=0,
                     text="",
-                    token_ids=[],
+                    token_ids=[_Tokenizer.eos_token_id],
                     cumulative_logprob=None,
                     logprobs=[
                         {
@@ -105,7 +111,7 @@ class _EngineClient:
                             _Tokenizer.eos_token_id: Logprob(logprob=-0.1),
                         }
                     ],
-                    finish_reason=None,
+                    finish_reason="length",
                 )
             ],
             finished=True,
@@ -247,13 +253,11 @@ async def test_beam_search_respects_generation_config_eos(
             BeamSearchOfflineMixin._beam_search_step,
         )
 
-        def render_and_run_requests(*, params, **kwargs):
+        def run_beams(beams, params, priorities):
             engine_params.extend(params)
-            return [result]
+            return result.outputs
 
-        monkeypatch.setattr(
-            offline_serving, "_render_and_run_requests", render_and_run_requests
-        )
+        monkeypatch.setattr(offline_serving, "_run_beams", run_beams)
         beam = offline_serving.beam_search(cast(list, [prompt]), params)[0].sequences[0]
         assert beam.tokens == [1, *expected_tokens]
     else:
@@ -302,8 +306,8 @@ async def test_beam_search_score_ignores_prompt_length(
         result.outputs[0].logprobs = [logprobs]
         results.append(result)
 
-    def step_result(engine_prompt) -> RequestOutput:
-        return results[len(engine_prompt["prompt_token_ids"]) - prompt_len]
+    def step_result(tokens: list[int]) -> RequestOutput:
+        return results[len(tokens) - prompt_len]
 
     if offline:
         offline_serving = _OfflineServing()
@@ -313,18 +317,16 @@ async def test_beam_search_score_ignores_prompt_length(
             BeamSearchOfflineMixin._beam_search_step,
         )
 
-        def render_and_run_requests(*, prompts, **kwargs):
-            return [step_result(p) for p in prompts]
+        def run_beams(beams, params, priorities):
+            return [step_result(beam.tokens).outputs[0] for beam in beams]
 
-        monkeypatch.setattr(
-            offline_serving, "_render_and_run_requests", render_and_run_requests
-        )
+        monkeypatch.setattr(offline_serving, "_run_beams", run_beams)
         beam = offline_serving.beam_search(cast(list, [prompt]), params)[0].sequences[0]
         assert beam.tokens[prompt_len:] == [11, 11]
     else:
 
         async def generate(engine_prompt, *args, **kwargs):
-            yield step_result(engine_prompt)
+            yield step_result(engine_prompt["prompt_token_ids"])
 
         online_serving = _AsyncServing()
         monkeypatch.setattr(online_serving.engine_client, "generate", generate)
@@ -412,7 +414,7 @@ async def test_offline_beam_search_preserves_prompt_priorities(
     engine = SimpleNamespace(
         input_processor=_InputProcessor(),
         add_request=add_request,
-        has_unfinished_requests=lambda: bool(pending),
+        abort_request=_EngineClient().abort_request,
         step=step,
     )
     monkeypatch.setattr(serving, "llm_engine", engine)
@@ -765,8 +767,8 @@ async def test_explicit_beam_allowlist_uses_exact_scores(offline, exhausted):
     class Offline(_OfflineServing):
         _beam_search_step = BeamSearchOfflineMixin._beam_search_step
 
-        def _render_and_run_requests(self, prompts, params, output_type, **kwargs):
-            return [score(p) for p in params]
+        def _run_beams(self, beams, params, priorities):
+            return [score(p).outputs[0] for p in params]
 
     params = BeamSearchParams(beam_width=2, max_tokens=2, allowed_token_ids=[13, 14])
     ids: list[Sequence[int]]
