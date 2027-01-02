@@ -1418,9 +1418,9 @@ class VllmConfig:
             )
             return
         if kv_transfer_config.kv_connector == "MultiConnector":
-            kv_transfer_config.kv_connector_extra_config["connectors"].extend(
-                connectors
-            )
+            kv_transfer_config.kv_connector_extra_config.setdefault(
+                "connectors", []
+            ).extend(connectors)
             return
         user_connector = {
             f.name: getattr(kv_transfer_config, f.name)

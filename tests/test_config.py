@@ -1582,6 +1582,41 @@ def test_hisparse_auto_total_host_mem_gib_composes_with_pd_connector(
 
 
 @pytest.mark.parametrize(
+    "extra_config",
+    [{}, {"other_key": 1}],
+    ids=["empty", "unrelated-key"],
+)
+def test_hisparse_auto_total_host_mem_gib_composes_with_empty_multi_connector(
+    monkeypatch, extra_config
+):
+    """MultiConnector without a 'connectors' key is valid elsewhere in
+    KVTransferConfig, so HiSparse auto-config must not raise KeyError."""
+    config = _hisparse_vllm_config(
+        monkeypatch,
+        attention_config=AttentionConfig(
+            hisparse_config=HiSparseConfig(auto_total_host_mem_gib=64)
+        ),
+        cache_config=CacheConfig(enable_prefix_caching=True),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config=extra_config,
+        ),
+    )
+
+    kv_transfer_config = config.kv_transfer_config
+    built = kv_transfer_config.kv_connector_extra_config["connectors"]
+    assert kv_transfer_config.kv_connector == "MultiConnector"
+    assert [c["kv_connector"] for c in built] == [
+        "HiSparseConnector",
+        "OffloadingConnector",
+    ]
+    assert built[0]["kv_connector_extra_config"] == {"host_pool_gib": 64}
+    if "other_key" in extra_config:
+        assert kv_transfer_config.kv_connector_extra_config["other_key"] == 1
+
+
+@pytest.mark.parametrize(
     "kv_connector,extra_config",
     [
         ("HiSparseConnector", {"host_pool_gib": 128}),
