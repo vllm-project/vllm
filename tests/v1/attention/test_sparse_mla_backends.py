@@ -2977,18 +2977,20 @@ def test_hisparse_generic_stream_orders_ipc_event():
     backend = CUDAHiSparseBackend()
     compute_stream = torch.accelerator.current_stream()
     copy_stream = torch.Stream(device=torch.device(DEVICE_TYPE))
-    values = torch.arange(8, dtype=torch.float32, device=DEVICE_TYPE)
+    values = torch.ones(8192, 8192, device=DEVICE_TYPE)
+    product = torch.zeros_like(values)
     input_ready = torch.Event()
     input_ready.record(compute_stream)
     copy_stream.wait_event(input_ready)
     output_ready = backend.create_ipc_event()
     with copy_stream:
-        values.add_(1)
+        # Slow, so that only the wait orders the read after it.
+        torch.matmul(values, values, out=product)
         output_ready.record(copy_stream)
     assert torch.cuda.current_stream().stream_id == compute_stream.stream_id
-    compute_stream.wait_event(output_ready)
+    output_ready.wait(compute_stream)
 
-    torch.testing.assert_close(values.cpu(), torch.arange(8, dtype=torch.float32) + 1)
+    assert product[-1, -1].item() == 8192
 
 
 def test_sparse_mla_index_group_converts_decode_indices_once(monkeypatch):

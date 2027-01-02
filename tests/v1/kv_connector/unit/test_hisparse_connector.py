@@ -521,7 +521,6 @@ def test_zero_token_step_holds_tp_ranks_after_host_write_wait(
     """Steps without tokens hold every TP rank after its shared event wait."""
     calls: list[tuple[str, object]] = []
     compute_stream = MagicMock()
-    compute_stream.wait_event.side_effect = lambda event: calls.append(("wait", event))
     tp_group = MagicMock()
     tp_group.barrier.side_effect = lambda: calls.append(("barrier", None))
     monkeypatch.setattr(torch.accelerator, "current_stream", lambda: compute_stream)
@@ -530,6 +529,8 @@ def test_zero_token_step_holds_tp_ranks_after_host_write_wait(
     worker = object.__new__(HiSparseConnectorWorker)
     worker.shared_host_region = MagicMock() if shared else None
     worker.host_write_events = (MagicMock(), MagicMock())
+    for event in worker.host_write_events:
+        event.wait.side_effect = lambda _, event=event: calls.append(("wait", event))
     worker.host_write_event = worker.host_write_events[1]
     worker._next_host_write_event = 0
     worker._slot_mapping_staging = None

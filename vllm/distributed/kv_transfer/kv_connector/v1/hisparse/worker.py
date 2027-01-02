@@ -462,7 +462,8 @@ class HiSparseConnectorWorker:
         previous_host_write_event = self.host_write_event
         self.host_write_event = self.host_write_events[self._next_host_write_event]
         self._next_host_write_event ^= 1
-        torch.accelerator.current_stream().wait_event(previous_host_write_event)
+        # torch.Stream.wait_event() does not wait for a torch.cuda.Event.
+        previous_host_write_event.wait(torch.accelerator.current_stream())
         if self.shared_host_region is not None and not num_tokens:
             # Without a forward, no TP collective keeps rank 0 from recording
             # a shared event again before every rank has issued its wait.
@@ -999,7 +1000,7 @@ class HiSparseConnectorWorker:
         self._in_step = False
         if self.is_host_writer:
             if self._dma_submitted:
-                compute_stream.wait_event(self.host_write_event)
+                self.host_write_event.wait(compute_stream)
                 self._dma_submitted = False
             else:
                 self.host_write_event.record(compute_stream)
