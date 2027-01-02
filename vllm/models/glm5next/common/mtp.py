@@ -264,8 +264,15 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
         self.modelopt_dequantizer = (
             BF16TargetDequantizer() if is_modelopt_mixed(self.quant_config) else None
         )
+        # The draft shares the target's quant config, whose layer names follow the
+        # target's modules: `language_model.model.*` in a multimodal checkpoint.
+        model_config = vllm_config.model_config
+        is_multimodal = model_config.hf_config is not model_config.hf_text_config
         self.model = Glm5NextMultiTokenPredictor(
-            vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
+            vllm_config=vllm_config,
+            prefix=maybe_prefix(
+                prefix, "language_model.model" if is_multimodal else "model"
+            ),
         )
         self.set_moe_parameters()
         self.fused_shared_expert_layers = get_fused_shared_expert_layers(

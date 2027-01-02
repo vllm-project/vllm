@@ -3,6 +3,9 @@
 """GLM-5.3-Flash checkpoints name their BF16 layers under `model.layers.N`; the
 quant config must still match them under vLLM's module names."""
 
+import sys
+from unittest.mock import Mock, patch
+
 import pytest
 import torch
 
@@ -21,7 +24,12 @@ from vllm.model_executor.layers.quantization.online.mxfp8 import (
     Mxfp8OnlineLinearMethod,
 )
 from vllm.model_executor.model_loader.utils import configure_quant_config
-from vllm.models.glm5next.common.model import Glm5NextForConditionalGeneration
+from vllm.model_executor.models.glm_ocr import GlmOcrForConditionalGeneration
+from vllm.model_executor.models.glm_ocr_mtp import GlmOcrMTP
+from vllm.models.glm5next.common.model import (
+    Glm5NextForCausalLM,
+    Glm5NextForConditionalGeneration,
+)
 from vllm.models.glm5next.common.mtp import Glm5NextMTP
 
 KDA = "language_model.model.layers.0.self_attn"
@@ -80,27 +88,70 @@ def test_fp8_checkpoint_keeps_kda_projections_bf16(
     assert getattr(layer.quant_method, "requantization_source", None) is None
 
 
-def test_nvfp4_checkpoint_keeps_mtp_layer_bf16(default_vllm_config, dist_init):
-    """The MTP draft shares the target's quant config; the NVFP4 checkpoint
-    excludes the MTP layer as `model.layers.N*`, which must still match it."""
+def _mtp_model_prefix(mtp_cls, multimodal: bool) -> str:
+    """The prefix `mtp_cls` builds its draft layers under."""
+    text_config = Mock()
+    vllm_config = Mock()
+    vllm_config.model_config.hf_text_config = text_config
+    vllm_config.model_config.hf_config = (
+        Mock(text_config=text_config) if multimodal else text_config
+    )
+    module = sys.modules[mtp_cls.__module__]
+    predictor = {
+        Glm5NextMTP: "Glm5NextMultiTokenPredictor",
+        GlmOcrMTP: "GlmOcrMultiTokenPredictor",
+    }[mtp_cls]
+    with (
+        patch.object(module, predictor) as mock_predictor,
+        patch.object(Glm5NextMTP, "set_moe_parameters"),
+        patch.object(
+            sys.modules[Glm5NextMTP.__module__], "get_fused_shared_expert_layers"
+        ),
+    ):
+        mock_predictor.return_value.layers = {}
+        mtp_cls(vllm_config=vllm_config)
+    return mock_predictor.call_args.kwargs["prefix"]
+
+
+@pytest.mark.parametrize(
+    ("target_cls", "mtp_cls", "layer_name"),
+    [
+        (
+            Glm5NextForConditionalGeneration,
+            Glm5NextMTP,
+            "model.language_model.layers.45",
+        ),
+        (Glm5NextForConditionalGeneration, Glm5NextMTP, "model.layers.45"),
+        (Glm5NextForCausalLM, Glm5NextMTP, "model.layers.45"),
+        (GlmOcrForConditionalGeneration, GlmOcrMTP, "model.language_model.layers.16"),
+    ],
+    ids=["glm5next", "glm5next-text-names", "glm5next-text-only", "glm-ocr"],
+)
+def test_checkpoint_keeps_mtp_layer_bf16(
+    default_vllm_config, dist_init, target_cls, mtp_cls, layer_name
+):
+    """The MTP draft shares the target's quant config, so the checkpoint's names
+    for the MTP layer must match the draft's after the target's mapping."""
     default_vllm_config.model_config = ModelConfig(dtype="bfloat16")
     quant_config = ModelOptNvFp4Config.from_config(
         {
             "quant_algo": "NVFP4",
             "group_size": 16,
-            "exclude_modules": ["model.layers.45*"],
+            "exclude_modules": [f"{layer_name}*"],
         }
     )
-    configure_quant_config(quant_config, Glm5NextForConditionalGeneration)
-    configure_quant_config(quant_config, Glm5NextMTP)
+    configure_quant_config(quant_config, target_cls)
+    configure_quant_config(quant_config, mtp_cls)
 
+    prefix = _mtp_model_prefix(mtp_cls, target_cls is not Glm5NextForCausalLM)
+    layer_idx = layer_name.rsplit(".", 1)[-1]
     layer = ColumnParallelLinear(
         input_size=256,
         output_size=256,
         bias=False,
         params_dtype=torch.bfloat16,
         quant_config=quant_config,
-        prefix="model.layers.45.mtp_block.mlp.shared_experts.down_proj",
+        prefix=f"{prefix}.layers.{layer_idx}.mlp.shared_experts.down_proj",
         disable_tp=True,
     )
 
