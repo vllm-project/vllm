@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import torch
 
@@ -24,6 +26,10 @@ from vllm.platforms import current_platform
 from vllm.utils.flashinfer import (
     flashinfer_convert_sf_to_mma_layout,
     has_flashinfer_b12x_moe,
+)
+from vllm.v1.worker.workspace import (
+    current_workspace_manager,
+    is_workspace_manager_initialized,
 )
 
 
@@ -86,8 +92,7 @@ class FlashInferB12xExperts(mk.FusedMoEExpertsModular):
             )
         self._activation_str = self._ACTIVATION_MAP[activation]
 
-        # Lazily created on first apply() call.
-        self._wrapper: Any | None = None
+        self._private_wrapper: Any | None = None
         self.w1_sf_mma: torch.Tensor | None = None
         self.w2_sf_mma: torch.Tensor | None = None
 
@@ -232,14 +237,14 @@ class FlashInferB12xExperts(mk.FusedMoEExpertsModular):
         # from pre-quantizing activations.
         return True
 
-    def _ensure_wrapper(self) -> None:
-        """Lazily create B12xMoEWrapper on first use."""
-        if self._wrapper is not None:
-            return
-
+    def _create_wrapper(
+        self,
+        device_idx: int,
+        shared_kwargs: dict[str, Any] | None = None,
+    ) -> Any:
         from flashinfer.fused_moe import B12xMoEWrapper
 
-        self._wrapper = B12xMoEWrapper(
+        return B12xMoEWrapper(
             num_experts=self.global_num_experts,
             top_k=self.topk,
             hidden_size=self.hidden_dim,
@@ -247,8 +252,53 @@ class FlashInferB12xExperts(mk.FusedMoEExpertsModular):
             use_cuda_graph=True,
             max_num_tokens=self.max_num_tokens,
             num_local_experts=self.num_local_experts,
+            device=f"cuda:{device_idx}",
             activation=self._activation_str,
+            **(shared_kwargs or {}),
         )
+
+    def _get_wrapper(self, device: torch.device) -> Any:
+        """Share buffers across sequential layers in the current ubatch and lane."""
+        device_idx = device.index
+        if device_idx is None:
+            device_idx = torch.accelerator.current_device_index()
+        if not is_workspace_manager_initialized():
+            if self._private_wrapper is None:
+                self._private_wrapper = self._create_wrapper(device_idx)
+            return self._private_wrapper
+
+        def create_bundle():
+            wrapper = self._create_wrapper(device_idx)
+            # Keep the buffers for the manager's lifetime, but weight views only
+            # for the lifetime of each layer.
+            shared = {
+                "shared_static_workspace": wrapper._static_workspace,
+                "shared_dynamic_workspace": wrapper._dynamic_workspace,
+                "shared_output": wrapper._moe_output,
+            }
+            return shared, WeakKeyDictionary({self: wrapper})
+
+        resource_key = (
+            "b12x_moe_workspace_bundle",
+            device_idx,
+            self.global_num_experts,
+            self.topk,
+            self.hidden_dim,
+            self.intermediate_size_per_partition,
+            self.max_num_tokens,
+            self.num_local_experts,
+            self.out_dtype,
+            self._activation_str,
+            os.environ.get("FLASHINFER_B12X_FORCE_MOE_W4A16", ""),
+        )
+        shared_kwargs, wrappers = current_workspace_manager().get_persistent_resource(
+            resource_key, create_bundle
+        )
+        wrapper = wrappers.get(self)
+        if wrapper is None:
+            wrapper = self._create_wrapper(device_idx, shared_kwargs)
+            wrappers[self] = wrapper
+        return wrapper
 
     def apply(
         self,
@@ -281,9 +331,13 @@ class FlashInferB12xExperts(mk.FusedMoEExpertsModular):
             "process_weights_after_loading must run before FlashInferB12xExperts.apply"
         )
 
-        self._ensure_wrapper()
-        wrapper = self._wrapper
-        assert wrapper is not None
+        if hidden_states.dtype != torch.bfloat16:
+            raise ValueError(
+                f"FlashInferB12xExperts requires bfloat16 hidden_states, "
+                f"got {hidden_states.dtype}."
+            )
+
+        wrapper = self._get_wrapper(hidden_states.device)
 
         wrapper_output = wrapper.run(
             x=hidden_states,

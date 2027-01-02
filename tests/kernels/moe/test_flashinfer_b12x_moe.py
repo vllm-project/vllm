@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import gc
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -29,7 +31,7 @@ if not has_flashinfer_b12x_moe():
 from flashinfer.fp4_quantization import fp4_quantize
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from tests.kernels.moe.utils import make_dummy_moe_config
+from tests.kernels.moe.utils import make_dummy_moe_config, make_test_quant_config
 from tests.kernels.utils import torch_moe
 from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fused_moe import fused_topk
@@ -45,6 +47,7 @@ from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
     reorder_w1w3_to_w3w1,
 )
 from vllm.utils.torch_utils import set_random_seed
+from vllm.v1.worker.workspace import current_workspace_manager, reset_workspace_manager
 
 # Dimensions chosen to satisfy FP4 alignment requirements (k multiple of 256,
 # n multiple of 128) while keeping tests fast.
@@ -348,6 +351,150 @@ def test_flashinfer_b12x_moe_relu2(
             atol=2e-1,
             rtol=2e-1,
         )
+
+
+@pytest.fixture
+def b12x_device(workspace_init, default_vllm_config):
+    set_random_seed(7)
+    return torch.device("cuda", torch.accelerator.current_device_index())
+
+
+def _make_b12x_layer(
+    intermediate_size: int = 128,
+) -> tuple[FlashInferB12xExperts, torch.Tensor, torch.Tensor]:
+    config = make_dummy_moe_config(
+        num_experts=8,
+        experts_per_token=2,
+        hidden_dim=256,
+        intermediate_size=intermediate_size,
+        max_num_tokens=4096,  # Exceed the static/dynamic cutover.
+    )
+    w1, w2, quant = make_test_quant_config(
+        config.num_experts,
+        intermediate_size,
+        config.hidden_dim,
+        config.in_dtype,
+        quant_dtype="nvfp4",
+    )
+    experts = FlashInferB12xExperts(config, quant)
+    assert quant.w1_scale is not None and quant.w2_scale is not None
+    assert quant.g1_alphas is not None and quant.g2_alphas is not None
+    _process_b12x_weights(
+        experts, quant.w1_scale, quant.w2_scale, quant.g1_alphas, quant.g2_alphas
+    )
+    return experts, w1, w2
+
+
+def test_flashinfer_b12x_moe_shared_workspace(b12x_device):
+    first, _, _ = _make_b12x_layer()
+    second, _, _ = _make_b12x_layer()
+    other, _, _ = _make_b12x_layer(intermediate_size=256)
+    w0 = first._get_wrapper(b12x_device)
+    w1 = second._get_wrapper(b12x_device)
+    different = other._get_wrapper(b12x_device)
+
+    assert w0 is not w1
+    for attr in ("_static_workspace", "_dynamic_workspace", "_moe_output"):
+        buffer = getattr(w0, attr)
+        assert buffer is not None
+        assert getattr(w1, attr) is buffer
+        assert getattr(different, attr) is not buffer
+
+    layer_ref, wrapper_ref = weakref.ref(first), weakref.ref(w0)
+    del first, w0
+    gc.collect()
+    assert layer_ref() is None
+    assert wrapper_ref() is None
+    assert second._get_wrapper(b12x_device) is w1
+
+
+@torch.inference_mode()
+def test_flashinfer_b12x_moe_shared_workspace_capture(b12x_device):
+    """Both layer outputs must survive reuse during replay and locked eager runs."""
+    layers = [_make_b12x_layer(), _make_b12x_layer()]
+    config = layers[0][0].moe_config
+    num_tokens = 16
+    x = torch.randn(
+        num_tokens, config.hidden_dim, device=b12x_device, dtype=config.in_dtype
+    )
+    routes = []
+    for _layer in layers:
+        scores = torch.randn(num_tokens, config.num_experts, device=b12x_device)
+        weights, ids, _ = fused_topk(
+            x, scores, config.experts_per_token, renormalize=False
+        )
+        routes.append((weights, ids))
+    assert not torch.equal(routes[0][1], routes[1][1])
+
+    def get_wrappers():
+        return [layer._get_wrapper(b12x_device) for layer, _, _ in layers]
+
+    def run_layers(outputs: torch.Tensor) -> None:
+        for (experts, w1, w2), (weights, ids), output in zip(layers, routes, outputs):
+            experts.apply(
+                output=output,
+                hidden_states=x,
+                w1=w1,
+                w2=w2,
+                topk_weights=weights,
+                topk_ids=ids,
+                activation=config.activation,
+                global_num_experts=config.num_experts,
+                expert_map=None,
+                a1q_scale=None,
+                a2_scale=None,
+                workspace13=None,
+                workspace2=None,
+                expert_tokens_meta=None,
+                apply_router_weight_on_input=False,
+            )
+
+    captured = x.new_empty((len(layers), *x.shape))
+    eager = torch.empty_like(captured)
+    graph = torch.cuda.CUDAGraph()
+    capture_stream = torch.cuda.Stream(device=b12x_device)
+    capture_stream.wait_stream(torch.cuda.current_stream(b12x_device))
+    with torch.cuda.stream(capture_stream):
+        run_layers(eager)
+        w0, w1 = get_wrappers()
+        assert w0._moe_output is w1._moe_output
+        with torch.cuda.graph(graph, stream=capture_stream):
+            run_layers(captured)
+
+    current_workspace_manager().lock()
+    default_stream = torch.cuda.default_stream(b12x_device)
+    default_stream.wait_stream(capture_stream)
+    with torch.cuda.stream(default_stream):
+        x.normal_()
+        allocated = torch.accelerator.memory_allocated()
+        graph.replay()
+        run_layers(eager)
+        assert torch.accelerator.memory_allocated() == allocated
+        eager0, eager1 = get_wrappers()
+        assert eager0 is w0 and eager1 is w1
+
+        reset_workspace_manager()
+        private = torch.empty_like(captured)
+        run_layers(private)
+        private0, private1 = get_wrappers()
+        assert private0._moe_output is not private1._moe_output
+        assert not torch.equal(private[0], private[1])
+        torch.testing.assert_close(captured, private, atol=0, rtol=0)
+        torch.testing.assert_close(eager, private, atol=0, rtol=0)
+
+
+def test_flashinfer_b12x_moe_shared_workspace_reset(b12x_device):
+    """Reset must release the entire bundle even with both layers still alive."""
+    layers = [_make_b12x_layer()[0], _make_b12x_layer()[0]]
+    before = torch.accelerator.memory_allocated()
+    wrappers = [weakref.ref(layer._get_wrapper(b12x_device)) for layer in layers]
+    assert torch.accelerator.memory_allocated() > before
+
+    reset_workspace_manager()
+    gc.collect()
+    torch.accelerator.empty_cache()
+    assert all(ref() is None for ref in wrappers)
+    assert torch.accelerator.memory_allocated() <= before
 
 
 if __name__ == "__main__":
