@@ -147,12 +147,13 @@ def _applicable_kv_cache_memory_bytes(
 
 
 def maybe_apply_startup_plan(worker: "Worker") -> None:
-    """If enabled and `--kv-cache-memory` was not set explicitly, apply a
-    persisted plan by setting `worker.cache_config.kv_cache_memory_bytes`.
+    """If enabled and estimate-based sizing is in use, apply a persisted plan
+    by setting `worker.cache_config.kv_cache_memory_bytes`.
     No-op unless `VLLM_ENABLE_STARTUP_PLAN=1`."""
     if (
         not envs.VLLM_ENABLE_STARTUP_PLAN
         or worker.cache_config.kv_cache_memory_bytes is not None
+        or worker.cache_config.enable_extensible_kv_cache
     ):
         return
     fingerprint = compute_plan_fingerprint(
@@ -184,9 +185,12 @@ def maybe_apply_startup_plan(worker: "Worker") -> None:
 
 def maybe_save_startup_plan(worker: "Worker", kv_cache_memory_bytes: int) -> None:
     """Atomically persist this boot's profiling result for future boots.
-    No-op unless `VLLM_ENABLE_STARTUP_PLAN=1`; failures are logged,
-    never raised."""
-    if not envs.VLLM_ENABLE_STARTUP_PLAN:
+    No-op unless `VLLM_ENABLE_STARTUP_PLAN=1` and estimate-based sizing is in
+    use; failures are logged, never raised."""
+    if (
+        not envs.VLLM_ENABLE_STARTUP_PLAN
+        or worker.cache_config.enable_extensible_kv_cache
+    ):
         return
     fingerprint = compute_plan_fingerprint(
         worker.vllm_config,
