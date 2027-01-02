@@ -94,7 +94,8 @@ class SecondaryTierFactory:
             policy_cls_name = bp_config.pop("policy_cls", None)
             policy = _import_class(policy_cls_name)() if policy_cls_name else None
             detector_cls: type[BackpressureDetector] = _import_class(bp_cls_name)
-            defaults = detector_cls.default_config(tier_type, locality=locality)
+            profile = tier_cls.backpressure_profile or tier_type
+            defaults = detector_cls.default_config(profile, locality=locality)
             if defaults:
                 for k, v in defaults.items():
                     bp_config.setdefault(k, v)

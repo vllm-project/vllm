@@ -1288,6 +1288,10 @@ class _FakeSession:
     def has_pending_work(self) -> bool:
         return self._client.has_active_loads or self._server.has_inflight_transfers
 
+    @property
+    def inflight_transfer_ids(self) -> tuple[int, ...]:
+        return tuple(self._server._inflight)
+
     def report_demand(self, parent) -> None:
         self.demand_reports.append(parent)
 
@@ -3043,7 +3047,11 @@ class TestBindHostPortDefaults:
 
     @staticmethod
     def _construct(
-        monkeypatch, dp_index=0, calls: dict | None = None, **kwargs
+        monkeypatch,
+        dp_index=0,
+        calls: dict | None = None,
+        async_init=False,
+        **kwargs,
     ) -> P2PSecondaryTierManager:
         """Build a manager with the transports/file-mapper stubbed out.
 
@@ -3080,7 +3088,7 @@ class TestBindHostPortDefaults:
             ),
         )
         spec = SimpleNamespace(
-            async_init=False,
+            async_init=async_init,
             blocks_per_chunk=1,
             store_triggers=(StoreTrigger.ON_COMPUTE,),
             config=SimpleNamespace(
@@ -3118,6 +3126,70 @@ class TestBindHostPortDefaults:
     def test_dp_index_offsets_explicit_port(self, monkeypatch):
         mgr = self._construct(monkeypatch, dp_index=1, host="192.0.2.5", port=6000)
         assert mgr._local_id == "192.0.2.5:6001"
+
+    @pytest.mark.parametrize("dp_index", [0, 1])
+    @pytest.mark.parametrize(
+        "port",
+        [0, -1, 65536, True, 6000.5, "6000", [6000]],
+    )
+    def test_invalid_port_rejected(self, monkeypatch, port, dp_index):
+        message = f"port must be an integer in 1-65535, got {port!r}"
+        with pytest.raises(ValueError) as exc_info:
+            self._construct(monkeypatch, dp_index=dp_index, port=port)
+        assert str(exc_info.value) == message
+
+    @pytest.mark.parametrize(("port", "dp_index"), [(65535, 1), (1, -1)])
+    def test_port_with_dp_offset_out_of_range_rejected(
+        self, monkeypatch, port, dp_index
+    ):
+        message = (
+            f"port + data_parallel_index must be in 1-65535, got {port} + {dp_index}"
+        )
+        with pytest.raises(ValueError) as exc_info:
+            self._construct(monkeypatch, dp_index=dp_index, port=port)
+        assert str(exc_info.value) == message
+
+    @pytest.mark.parametrize("async_init", [False, True])
+    @pytest.mark.parametrize("num_threads", [0, -1, True, False, 2.5, "4", None])
+    def test_invalid_num_threads_rejected(self, monkeypatch, num_threads, async_init):
+        calls: dict = {}
+        with pytest.raises(ValueError) as exc_info:
+            self._construct(
+                monkeypatch, calls=calls, async_init=async_init, num_threads=num_threads
+            )
+        assert str(exc_info.value) == (
+            f"num_threads must be a positive integer, got {num_threads!r}"
+        )
+        # Rejected before the control socket opens.
+        assert "zmq_id" not in calls
+
+    @pytest.mark.parametrize(("port", "dp_index"), [(65535, 0), (65534, 1)])
+    def test_highest_port_accepted(self, monkeypatch, port, dp_index):
+        mgr = self._construct(monkeypatch, dp_index=dp_index, port=port)
+        assert mgr._local_id.endswith(":65535")
+
+    @pytest.mark.parametrize(
+        "timeout_s",
+        [
+            0,
+            -0.5,
+            True,
+            False,
+            None,
+            "",
+            "2.5",
+            [],
+            float("nan"),
+            float("inf"),
+            10**400,
+        ],
+    )
+    def test_invalid_unbound_store_timeout_rejected(self, monkeypatch, timeout_s):
+        with pytest.raises(
+            ValueError,
+            match="unbound_store_timeout_s must be a positive finite number",
+        ):
+            self._construct(monkeypatch, unbound_store_timeout_s=timeout_s)
 
     @pytest.mark.parametrize(
         "bind_host", ["localhost", "127.0.0.1", "::1", "0.0.0.0", "::", "192.0.2.5"]
@@ -4158,6 +4230,158 @@ def test_streaming_fetch_reuses_resident_slot_for_async_secondary_promotion(
             results = list(consumer.get_finished_jobs())
             time.sleep(0.001)
         assert results == [JobResult(7, True)]
+    finally:
+        tiering.shutdown()
+        consumer.shutdown()
+
+
+class _DeferredLoadSecondaryTier(ExampleSecondaryTierManager):
+    """Secondary tier whose loads stay unmaterialized until explicitly run."""
+
+    def __init__(self, parent_ctx: ParentContext) -> None:
+        super().__init__(
+            CPUOffloadingSpec(make_offloading_config()), parent_ctx, "deferred-sec"
+        )
+        self.pending_loads: list[TransferJob] = []
+
+    def submit_load(self, job_metadata: TransferJob) -> None:
+        self.pending_loads.append(job_metadata)
+
+
+@pytest.mark.cpu_test
+def test_streaming_fetch_fails_fast_when_promoted_chunk_is_invalidated(manager_lock):
+    """If a chunk queued for secondary promotion is invalidated in primary while
+    a streaming peer fetch waits on it, the producer rejects the fetch on the
+    next step instead of waiting for the serve timeout."""
+    from tests.v1.kv_offload.tiering.test_tiering_offloading import (
+        _invalidate_request_ctx,
+    )
+
+    key_a, key_b = OffloadKey(b"resident-a"), OffloadKey(b"secondary-b")
+    consumer, server = _build_paired_managers(manager_lock)
+    region = _mock_mmap_region(3)
+    secondary = _DeferredLoadSecondaryTier(
+        ParentContext(manager_lock, region.create_kv_memoryview())
+    )
+    secondary.chunks[key_b] = True
+    tiering = TieringOffloadingManager(
+        lock=manager_lock,
+        primary_tier=CPUPrimaryTierOffloadingManager(num_chunks=3, mmap_region=region),
+        secondary_tiers=[secondary, server],
+        tier_poll_interval_s=0,
+    )
+    step_end = ScheduleEndContext([], (), ())
+    try:
+        seed_ctx = ReqContext(req_id="seed")
+        assert (
+            tiering.primary_tier.prepare_store(
+                [key_a], [16], seed_ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
+            is not None
+        )
+        tiering.primary_tier.complete_store(
+            [key_a], [16], seed_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+
+        ctx = _peer_hits(consumer, tiering, [key_a, key_b], "req-inv")
+        consumer.submit_load(
+            _job_metadata(
+                7, [key_a, key_b], [0, 1], ctx.kv_transfer_params, req_id=ctx.req_id
+            )
+        )
+        tiering.on_schedule_end(step_end)
+        tiering.on_schedule_end(step_end)
+        assert len(secondary.pending_loads) == 1
+        assert list(consumer.get_finished_jobs()) == []
+
+        inv_ctx = _invalidate_request_ctx("inv-writer")
+        tiering.primary_tier.on_new_request(inv_ctx)
+        assert (
+            tiering.primary_tier.prepare_store(
+                [key_b], [16], inv_ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
+            is not None
+        )
+        tiering.primary_tier.on_request_finished(inv_ctx)
+        assert tiering.primary_tier.is_invalidated(key_b)
+
+        finished: list[JobResult] = []
+        for _ in range(3):
+            tiering.on_schedule_end(step_end)
+            finished = list(consumer.get_finished_jobs())
+            if finished:
+                break
+        assert finished == [JobResult(7, False)]
+    finally:
+        tiering.shutdown()
+        consumer.shutdown()
+
+
+@pytest.mark.cpu_test
+def test_streaming_fetch_claims_chunk_stored_locally_before_promotion_runs(
+    manager_lock,
+):
+    """If a local GPU store lands a chunk in primary while a secondary promotion
+    for the same key has not materialized yet, the streaming peer fetch claims
+    and streams the ready primary chunk immediately."""
+    key_a, key_b = OffloadKey(b"resident-a"), OffloadKey(b"secondary-b")
+    consumer, server = _build_paired_managers(manager_lock)
+    region = _mock_mmap_region(3)
+    secondary = _DeferredLoadSecondaryTier(
+        ParentContext(manager_lock, region.create_kv_memoryview())
+    )
+    secondary.chunks[key_b] = True
+    tiering = TieringOffloadingManager(
+        lock=manager_lock,
+        primary_tier=CPUPrimaryTierOffloadingManager(num_chunks=3, mmap_region=region),
+        secondary_tiers=[secondary, server],
+        tier_poll_interval_s=0,
+    )
+    step_end = ScheduleEndContext([], (), ())
+    try:
+        seed_ctx = ReqContext(req_id="seed")
+        assert (
+            tiering.primary_tier.prepare_store(
+                [key_a], [16], seed_ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
+            is not None
+        )
+        tiering.primary_tier.complete_store(
+            [key_a], [16], seed_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+
+        ctx = _peer_hits(consumer, tiering, [key_a, key_b], "req-local-hit")
+        consumer.submit_load(
+            _job_metadata(
+                7, [key_a, key_b], [0, 1], ctx.kv_transfer_params, req_id=ctx.req_id
+            )
+        )
+        tiering.on_schedule_end(step_end)
+        tiering.on_schedule_end(step_end)
+        assert len(secondary.pending_loads) == 1
+        assert list(consumer.get_finished_jobs()) == []
+
+        writer_ctx = ReqContext(req_id="local-writer")
+        tiering.primary_tier.on_new_request(writer_ctx)
+        assert (
+            tiering.primary_tier.prepare_store(
+                [key_b], [16], writer_ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
+            is not None
+        )
+        tiering.primary_tier.complete_store(
+            [key_b], [16], writer_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+        tiering.primary_tier.on_request_finished(writer_ctx)
+        assert tiering.primary_tier.lookup([key_b], writer_ctx) == [LookupResult.HIT]
+
+        finished: list[JobResult] = []
+        for _ in range(3):
+            tiering.on_schedule_end(step_end)
+            finished = list(consumer.get_finished_jobs())
+            if finished:
+                break
+        assert finished == [JobResult(7, True)]
     finally:
         tiering.shutdown()
         consumer.shutdown()

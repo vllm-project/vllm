@@ -44,6 +44,18 @@ class FileOp:
 
 
 DEFAULT_MAX_THREADS = 400
+DEFAULT_DIRECT_IO_THREADS = 32
+
+
+def get_max_io_threads(extra_config: Mapping[str, Any], key: str) -> int:
+    """Read a direct-I/O backend's thread pool size, a positive integer."""
+    max_io_threads = extra_config.get(key, DEFAULT_DIRECT_IO_THREADS)
+    # bool is an int subclass, so compare the exact type.
+    if type(max_io_threads) is not int:
+        raise ValueError(f"{key} must be an integer, got {max_io_threads!r}")
+    if max_io_threads <= 0:
+        raise ValueError(f"{key} must be > 0, got {max_io_threads}")
+    return max_io_threads
 
 
 @dataclass(slots=True)
@@ -77,6 +89,10 @@ class FSOffloadingWorker(OffloadingWorker):
     def kv_cache_access(cls, extra_config: Mapping[str, Any]) -> KVCacheAccess:
         """How this backend accesses the device KV cache."""
         return KVCacheAccess.IN_PROCESS
+
+    @classmethod
+    def validate_extra_config(cls, extra_config: Mapping[str, Any]) -> None:
+        """Raise ValueError if this backend's own options are invalid."""
 
     def __init__(
         self,
@@ -253,10 +269,20 @@ class FSOffloadingWorker(OffloadingWorker):
     ) -> tuple[list[IOCompletion], int]:
         """Build per-file ops from device pointers and delegate to submit_io."""
         file_ops: list[tuple[str, list[FileOp]]] = []
-        total_bytes = 0
         key_idx = 0
+        # Indexing a list is much cheaper than reading numpy scalars one by one.
+        ptrs = device_ptrs.ptrs.tolist()
+        sizes = device_ptrs.sizes.tolist()
 
         for g in iter_pointer_groups(device_ptrs, self._blocks_per_file):
+            ref_layouts = [
+                (
+                    g.dev_ptr_offset + d * g.group_size,
+                    self._tensor_offsets[ref.tensor_idx],
+                    self._kv_caches.tensors[ref.tensor_idx].page_size_bytes,
+                )
+                for d, ref in enumerate(self._kv_caches.group_data_refs[g.group_idx])
+            ]
             dev_blk = 0
             for i in range(g.n_chunks):
                 key = keys[key_idx]
@@ -266,22 +292,15 @@ class FSOffloadingWorker(OffloadingWorker):
                 capacity = self._blocks_per_file - file_blk_start
                 n_blks = min(capacity, g.group_size - dev_blk)
 
-                ops: list[FileOp] = []
-                for d, ref in enumerate(self._kv_caches.group_data_refs[g.group_idx]):
-                    base = g.dev_ptr_offset + d * g.group_size + dev_blk
-                    tensor_offset = self._tensor_offsets[ref.tensor_idx]
-                    page_size = self._kv_caches.tensors[ref.tensor_idx].page_size_bytes
-                    for b in range(n_blks):
-                        idx = base + b
-                        ops.append(
-                            FileOp(
-                                device_ptr=int(device_ptrs.ptrs[idx]),
-                                size_bytes=int(device_ptrs.sizes[idx]),
-                                file_offset=tensor_offset
-                                + (file_blk_start + b) * page_size,
-                            )
-                        )
-                        total_bytes += int(device_ptrs.sizes[idx])
+                ops = [
+                    FileOp(
+                        ptrs[ref_start + dev_blk + b],
+                        sizes[ref_start + dev_blk + b],
+                        tensor_offset + (file_blk_start + b) * page_size,
+                    )
+                    for ref_start, tensor_offset, page_size in ref_layouts
+                    for b in range(n_blks)
+                ]
 
                 file_path = self._file_mapper.get_file_name(key)
                 file_ops.append((file_path, ops))
@@ -291,7 +310,7 @@ class FSOffloadingWorker(OffloadingWorker):
         ready_event = torch.Event()
         ready_event.record()
         completions = self.submit_io(file_ops, is_store, ready_event)
-        return completions, total_bytes
+        return completions, sum(sizes)
 
 
 class ThreadPoolFSWorker(FSOffloadingWorker):

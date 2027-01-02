@@ -268,10 +268,9 @@ def _suffix_finalize_kernel(
     corpus_len,
     table_ptr,  # *int64  [2, NUM_BUCKETS, SLOTS]
     drafts_ptr,  # *int64  [B, K]  (output)
-    num_valid_ptr,  # *int32  [B]  (output)
     stats_ptr,  # *int64  [2 * _NUM_LEN_BUCKETS, K, 2]  (accepted, observed)
     last_bucket_ptr,  # *int32  [max_num_reqs]  (output)
-    last_valid_ptr,  # *int32  [max_num_reqs]  (output)
+    num_drafted_ptr,  # *int32  [max_num_reqs]  (output)
     conf_ptr,  # *fp32  [B, K]  (output)
     HAS_CORPUS: tl.constexpr,
     ADAPTIVE: tl.constexpr,
@@ -337,7 +336,7 @@ def _suffix_finalize_kernel(
     # ordinary (rejectable) drafts, so the fill value only affects efficiency.
     out = tl.where(draft_ok, draft, last_tok)
     tl.store(drafts_ptr + b * K + k_iota, out, mask=k_mask)
-    tl.store(num_valid_ptr + b, num_valid)
+    tl.store(num_drafted_ptr + req, num_valid)
 
     if ADAPTIVE:
         # Per-position confidence for adaptive verification: the observed
@@ -352,7 +351,6 @@ def _suffix_finalize_kernel(
         tl.store(
             last_bucket_ptr + req, tl.where(num_valid > 0, bucket, -1).to(tl.int32)
         )
-        tl.store(last_valid_ptr + req, num_valid)
 
 
 @triton.jit
@@ -362,7 +360,7 @@ def _suffix_observe_kernel(
     num_rejected_ptr,  # *int32  [B]
     stats_ptr,  # *int64  [2 * _NUM_LEN_BUCKETS, K, 2]
     last_bucket_ptr,  # *int32  [max_num_reqs]
-    last_valid_ptr,  # *int32  [max_num_reqs]
+    num_drafted_ptr,  # *int32  [max_num_reqs]
     K: tl.constexpr,
     K_PO2: tl.constexpr,
 ):
@@ -379,7 +377,7 @@ def _suffix_observe_kernel(
         return
     num_accepted = num_sampled - 1
     num_verified = num_accepted + tl.load(num_rejected_ptr + b).to(tl.int64)
-    num_valid = tl.load(last_valid_ptr + req).to(tl.int64)
+    num_valid = tl.load(num_drafted_ptr + req).to(tl.int64)
     k_iota = tl.arange(0, K_PO2).to(tl.int64)
     # Accepted positions plus the first rejected one were observed.
     observed = (
@@ -573,8 +571,7 @@ class SuffixSpeculator(BaseSpeculator):
             dtype=torch.int64,
             device=device,
         )
-        # Number of real (non-filler) draft tokens per batch row.
-        self.num_valid = torch.zeros(
+        self.num_drafted_per_req = torch.zeros(
             self.max_num_reqs, dtype=torch.int32, device=device
         )
 
@@ -594,9 +591,6 @@ class SuffixSpeculator(BaseSpeculator):
         self.last_bucket = torch.full(
             (self.max_num_reqs,), -1, dtype=torch.int32, device=device
         )
-        self.last_valid = torch.zeros(
-            self.max_num_reqs, dtype=torch.int32, device=device
-        )
         self.num_steps = 0
         # Slots reassigned since the last propose; their stats bookkeeping
         # still belongs to the previous request.
@@ -615,7 +609,6 @@ class SuffixSpeculator(BaseSpeculator):
         self.num_docs = 0
         self.accept_stats.zero_()
         self.last_bucket.fill_(-1)
-        self.last_valid.zero_()
         self.num_steps = 0
         self.new_slots.clear()
 
@@ -722,7 +715,7 @@ class SuffixSpeculator(BaseSpeculator):
                 num_rejected,
                 self.accept_stats,
                 self.last_bucket,
-                self.last_valid,
+                self.num_drafted_per_req,
                 K=self.num_speculative_steps,
                 K_PO2=k_po2,
                 num_warps=1,
@@ -759,10 +752,9 @@ class SuffixSpeculator(BaseSpeculator):
             self.corpus.shape[0],
             self.table,
             self.drafts,
-            self.num_valid,
             self.accept_stats,
             self.last_bucket,
-            self.last_valid,
+            self.num_drafted_per_req,
             self.draft_token_confidence_probs,
             HAS_CORPUS=self.has_corpus,
             ADAPTIVE=self.enable_adaptive_verification,

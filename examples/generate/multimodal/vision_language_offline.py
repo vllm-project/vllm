@@ -2220,6 +2220,7 @@ MODELS_NEED_VIDEO_METADATA = [
 
 
 MODELS_SUPPORT_VIT_CUDA_GRAPH = [
+    "command_a_vision",
     "llama4",
     "llava-onevision",
     "gemma4",

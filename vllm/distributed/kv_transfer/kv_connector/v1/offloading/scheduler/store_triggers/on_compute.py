@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import sys
 from collections.abc import Collection, Mapping, Sequence
 from itertools import chain
 from typing import NamedTuple
@@ -26,6 +27,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_tri
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.candidates import (  # noqa: E501
     StoreCandidates,
     add_store_job,
+    decode_alignment,
     final_swa_tail_start_chunk,
     select_store_candidates,
 )
@@ -35,9 +37,9 @@ from vllm.v1.kv_offload.base import OffloadPolicy, StoreTrigger
 
 logger = init_logger(__name__)
 
-# A drain declined after this many completed transfers is abandoned: the tier
-# cannot make room for it. Idle steps waiting on an in-flight transfer do not
-# count; with no completions, the drain ends when its source blocks are reused.
+# Count declined passes after transfer completions. A store resets the
+# count. If nothing can free room, abandon the drain on that pass even
+# without a completion.
 _MAX_DRAIN_DECLINES = 64
 
 
@@ -64,8 +66,16 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         events_tracker: OffloadingEventsTracker,
     ):
         super().__init__(config, events_tracker)
+        self._decode_alignments = tuple(
+            decode_alignment(config, group) for group in config.kv_group_configs
+        )
         # req_id -> per group, the index of the next chunk to offer.
         self._next_stored_chunk_idxs: dict[ReqId, list[int]] = {}
+        self._tokens_per_chunk = tuple(
+            g.tokens_per_chunk for g in config.kv_group_configs
+        )
+        # First token count at which any computed chunk can advance.
+        self._next_offer_tokens: dict[ReqId, int] = {}
         # Finished requests whose unstored tail is still offered.
         self._draining: set[ReqId] = set()
         # Per draining request, the chunks a reused source block dropped.
@@ -92,10 +102,12 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         if (previous := self._next_stored_chunk_idxs.get(req_id)) is not None:
             next_idxs = [min(pair) for pair in zip(previous, next_idxs, strict=True)]
         self._next_stored_chunk_idxs[req_id] = next_idxs
+        self._next_offer_tokens.pop(req_id, None)
 
     @override
     def on_request_removed(self, req_id: ReqId) -> None:
         self._next_stored_chunk_idxs.pop(req_id, None)
+        self._next_offer_tokens.pop(req_id, None)
         self._forget_drain(req_id)
 
     @override
@@ -111,6 +123,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         if req_status.offloading_context.policy != OffloadPolicy.CHUNK_LEVEL:
             return
         req_id = req_status.req.request_id
+        self._next_offer_tokens.pop(req_id, None)
         floor = [
             req_status.req.num_computed_tokens // group_config.tokens_per_chunk
             for group_config in self._config.kv_group_configs
@@ -127,6 +140,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         # Active requests store again from chunk 0.
         for next_idxs in self._next_stored_chunk_idxs.values():
             next_idxs[:] = [0] * len(next_idxs)
+        self._next_offer_tokens.clear()
         self._draining.clear()
         self._dropped_chunks.clear()
         self._drain_declines.clear()
@@ -145,7 +159,10 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             return 0
         # The final SWA tail at finish can start below the stored progress.
         tail_start = final_swa_tail_start_chunk(
-            self._config, req_status, config_group_idx
+            self._config,
+            req_status,
+            config_group_idx,
+            self._decode_alignments[config_group_idx],
         )
         if tail_start is None:
             return next_idxs[config_group_idx]
@@ -238,16 +255,30 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 self._drain_declines[req_id] = declines
             self._draining.add(req_id)
 
-        for req_id in scheduler_output.num_scheduled_tokens:
+        next_offer_tokens = (
+            self._next_offer_tokens if self.trigger is StoreTrigger.ON_COMPUTE else None
+        )
+        for req_id, num_scheduled in scheduler_output.num_scheduled_tokens.items():
             if req_id in finished or (eligible is not None and req_id not in eligible):
                 continue
             req_status = req_states.get(req_id)
-            if req_status is not None:
-                self._offer(req_status, scheduler_output, sink, drain=False)
+            if req_status is None:
+                continue
+            if (
+                next_offer_tokens is not None
+                and req_status.req.num_computed_tokens + num_scheduled
+                < next_offer_tokens.get(req_id, 0)
+            ):
+                continue
+            self._offer(req_status, scheduler_output, sink, drain=False)
 
     @override
     def draining_req_ids(self) -> Collection[ReqId]:
         return self._draining
+
+    @override
+    def needs_write_candidates(self, scheduler_output: SchedulerOutput) -> bool:
+        return bool(scheduler_output.finished_req_ids or self._draining)
 
     def _offer(
         self,
@@ -274,9 +305,32 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         candidates = select_store_candidates(
             self._config, scheduler_output, req_status, next_idxs
         )
-        return self._store_candidates(
+        result = self._store_candidates(
             req_status, next_idxs, candidates, sink, drain=drain
         )
+        if not drain:
+            # Use the cursors after retries. ON_HIT has its own offer path.
+            self._update_next_offer_tokens(req_status, next_idxs)
+        return result
+
+    def _update_next_offer_tokens(
+        self, req_status: RequestOffloadState, next_idxs: Sequence[int]
+    ) -> None:
+        next_tokens = sys.maxsize
+        for idx, size in zip(next_idxs, self._tokens_per_chunk, strict=True):
+            threshold = (idx + 1) * size
+            if threshold < next_tokens:
+                next_tokens = threshold
+        req = req_status.req
+        # A streaming turn can raise the prompt limit but not the explicit cap.
+        limit = (
+            req_status.max_offload_tokens
+            if req.resumable
+            else req_status.offload_token_limit
+        )
+        if limit is not None and next_tokens > limit:
+            next_tokens = sys.maxsize
+        self._next_offer_tokens[req.request_id] = next_tokens
 
     def _store_candidates(
         self,

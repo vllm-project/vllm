@@ -354,6 +354,33 @@ def test_mistral5_dsa_sharing_pattern_and_packed_block_size():
     assert bs_shared > bs_all_full
 
 
+def test_mistral5_indexer_head_padding_follows_scoring_deep_gemm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.models.mistral.mistral5.nvidia import indexer
+    from vllm.utils import deep_gemm
+
+    monkeypatch.setenv("VLLM_USE_DEEP_GEMM", "0")
+    monkeypatch.setattr(
+        indexer, "current_platform", SimpleNamespace(is_cuda=lambda: True)
+    )
+    monkeypatch.setattr(deep_gemm, "has_deep_gemm", lambda: True)
+
+    assert indexer._padded_indexer_num_heads(8) == 32
+    assert indexer._padded_indexer_num_heads(24) == 32
+    assert indexer._padded_indexer_num_heads(48) == 64
+    assert indexer._padded_indexer_num_heads(64) == 64
+
+    monkeypatch.setattr(deep_gemm, "has_deep_gemm", lambda: False)
+    assert indexer._padded_indexer_num_heads(24) == 24
+
+    monkeypatch.setattr(
+        indexer, "current_platform", SimpleNamespace(is_cuda=lambda: False)
+    )
+    monkeypatch.setattr(deep_gemm, "has_deep_gemm", lambda: True)
+    assert indexer._padded_indexer_num_heads(24) == 24
+
+
 def test_mistral5_interleaved_is_moe_layer():
     # Interleaved pattern: block 0 dense, block 1 none, block 2 moe,
     # block 3 none, block 4 none, block 5 moe.

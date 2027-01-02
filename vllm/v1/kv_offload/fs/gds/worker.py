@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GDS offloading worker — direct GPU<->NVMe via cuFile sync API."""
 
+from collections.abc import Mapping
 from typing import Any
 
 import torch
@@ -20,7 +21,11 @@ from vllm.v1.kv_offload.fs.gds.cufile_bindings import (
     cuFileSetParameterBool,
     cuFileWrite,
 )
-from vllm.v1.kv_offload.fs.worker import DirectIOFSWorker, FileOp
+from vllm.v1.kv_offload.fs.worker import (
+    DirectIOFSWorker,
+    FileOp,
+    get_max_io_threads,
+)
 
 
 class GDSOffloadingWorker(DirectIOFSWorker):
@@ -39,6 +44,10 @@ class GDSOffloadingWorker(DirectIOFSWorker):
         "Run `gdscheck -p` to check that GDS is supported for this filesystem and GPU."
     )
 
+    @classmethod
+    def validate_extra_config(cls, extra_config: Mapping[str, Any]) -> None:
+        get_max_io_threads(extra_config, "gds_max_io_threads")
+
     def __init__(
         self,
         file_mapper: FileMapper,
@@ -56,7 +65,7 @@ class GDSOffloadingWorker(DirectIOFSWorker):
             device=device,
             kv_caches=kv_caches,
             root_dir=root_dir,
-            max_io_threads=int(extra_config.get("gds_max_io_threads", 32)),
+            max_io_threads=get_max_io_threads(extra_config, "gds_max_io_threads"),
         )
 
     def open_driver(self) -> None:
