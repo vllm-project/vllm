@@ -860,10 +860,9 @@ class OffloadingEventsTracker:
             if event.metadata_only:
                 continue
             if meta is not None:
-                group_idx = meta.group_idx
-                by_group.setdefault(group_idx, []).extend(
-                    maybe_convert_block_hash(h) for h in meta.block_hashes
-                )
+                hashes = by_group.setdefault(meta.group_idx, [])
+                for block_hash in meta.block_hashes:
+                    hashes.append(maybe_convert_block_hash(block_hash))
             else:
                 if self.self_describing_enabled:
                     logger.warning_once(
