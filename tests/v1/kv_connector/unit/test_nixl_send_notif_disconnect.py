@@ -46,7 +46,6 @@ def _make_pull_worker(monkeypatch, send_notif_side_effect=None):
     worker._recving_metadata = {}
     worker._recving_transfers = {}
     worker._recv_failures = set()
-    worker._done_recving_count = {}
     worker._failed_recv_reqs = queue.Queue()
     worker._remote_registration_generations = {}
     worker._remote_physical_blocks_per_group = {}
@@ -173,7 +172,9 @@ def test_unread_ranks_notif_breaks_on_disconnect(monkeypatch):
     worker._dcp_replicated_groups = set()
     worker._group_dcp_sharded = [False]
     worker._logical_to_kernel_block_ids = MagicMock(side_effect=lambda b, _: b)
-    worker._apply_prefix_caching = MagicMock(side_effect=lambda **kw: (kw["decode_block_ids"], kw["prefill_block_ids"]))
+    worker._apply_prefix_caching = MagicMock(
+        side_effect=lambda **kw: (kw["decode_block_ids"], kw["prefill_block_ids"])
+    )
     worker._read_blocks_for_req("req-1", _req_meta("remote-1"))
 
     assert worker.nixl_wrapper.send_notif.call_count == 1
@@ -191,7 +192,6 @@ def test_prefix_hit_notif_records_disconnect_and_same_step_read_fails_fast(monke
         monkeypatch, send_notif_side_effect=_FakeDisconnectError("peer gone")
     )
     worker.transfer_topo = MagicMock()
-    worker._done_recving_count["req-1"] = 0
     worker._push_finished_blocks = {}
 
     stage = SimpleNamespace(pp_rank=0)
@@ -212,8 +212,8 @@ def test_prefix_hit_notif_records_disconnect_and_same_step_read_fails_fast(monke
     assert "engine-a" in worker._disconnected_remote_engines
     assert "engine-a" in worker._failed_remote_engines
 
-    # Second prefix hit to the same dead engine skips send_notif while still reporting done.
-    worker._done_recving_count["req-2"] = 0
+    # Second prefix hit to the same dead engine skips send_notif while still
+    # reporting done.
     posted2 = worker._read_blocks(
         remote_rank=0,
         local_block_descs_ids=empty,
