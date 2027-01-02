@@ -256,6 +256,11 @@ class SchedulerOffloadConfig(NamedTuple):
             config.requires_cow_source for config in kv_group_configs
         )
         store_triggers = spec.store_triggers
+        if len(store_triggers) > 1 and has_partial_recurrent_group:
+            raise ValueError(
+                "Combining multiple store_triggers with Mamba prefix caching "
+                "is not yet supported."
+            )
         if (
             StoreTrigger.ON_PREEMPTION in store_triggers
             and has_partial_recurrent_group
@@ -525,8 +530,8 @@ class RequestOffloadState:
     # 0 when lookup missed (e.g. when this connector cannot read the
     # producer's tier) or Core refused the hit.
     num_offload_hit_tokens: int = 0
-    # In-flight job IDs. Per the connector's invariant, at any given time
-    # this contains either a single load job, or one or more store jobs.
+    # In-flight job IDs. An async load never coexists with other jobs, while
+    # sync loads and concurrent stores may coexist.
     transfer_jobs: set[int] = field(default_factory=set)
     # (group_idx, block_id, boundary) sources captured by request_finished,
     # same shape as SchedulerOutput.boundary_state_offloads.
@@ -680,16 +685,29 @@ class RequestOffloadState:
 
     @property
     def offload_token_limit(self) -> int | None:
-        """Tokens at or past this position are never offloaded."""
+        """Tokens at or past this position are never offloaded by any trigger."""
+        if StoreTrigger.ON_PREEMPTION in self.config.store_triggers:
+            return self.max_offload_tokens
+        return self.offload_token_limit_for(StoreTrigger.ON_COMPUTE)
+
+    def offload_token_limit_for(self, trigger: StoreTrigger) -> int | None:
+        """Tokens at or past this position are never offloaded by `trigger`."""
         max_offload = self.max_offload_tokens
-        if not self.config.offload_prompt_only:
+        if (
+            not self.config.offload_prompt_only
+            or trigger is not StoreTrigger.ON_COMPUTE
+        ):
             return max_offload
         prompt_tokens = self.req.num_prompt_tokens
         if max_offload is None or prompt_tokens < max_offload:
             return prompt_tokens
         return max_offload
 
-    def num_offloadable_tokens(self, num_computed_tokens: int) -> int:
+    def num_offloadable_tokens(
+        self,
+        num_computed_tokens: int,
+        trigger: StoreTrigger = StoreTrigger.ON_COMPUTE,
+    ) -> int:
         # Only hashed tokens can be keyed; lookahead hashes lag the tokens.
         req = self.req
         config = self.config
@@ -700,7 +718,7 @@ class RequestOffloadState:
         hashed_tokens = len(req.block_hashes) * config.tokens_per_hash
         if hashed_tokens < num:
             num = hashed_tokens
-        if config.offload_prompt_only:
+        if config.offload_prompt_only and trigger is StoreTrigger.ON_COMPUTE:
             prompt_tokens = req.num_prompt_tokens
             if prompt_tokens < num:
                 num = prompt_tokens

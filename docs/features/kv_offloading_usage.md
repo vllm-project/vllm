@@ -115,6 +115,8 @@ even after a preemption and restart. It skips resumable streaming requests
 and DFlash windows. The connector does not pin GPU pages. It skips a
 window if any page is missing or has been reassigned.
 
+For models with Mamba prefix-caching KV cache groups, `store_trigger="on_preemption"` requires `prefix_cache_retention_interval=0` and `blocks_per_chunk=1`, and cannot yet be combined with `on_compute`. Such a model spills up to its last aligned decode state, spills nothing if a request is preempted before it has one, and stores no prompt-boundary or finished-request recurrent states.
+
 ## Single-Tier Setup (CPU Only)
 
 ```bash
@@ -249,21 +251,42 @@ Use a separate `root_dir` for each weight version or give each version a distinc
 | `async_init_pin_pace` | no | `2.0` | both | Pause after each background pin call, as a multiple of its duration. |
 | `secondary_tiers` | no | `[]` | multi-tier | List of secondary tier configs (see below). |
 | `tier_poll_interval_s` | no | `0.001` | multi-tier | Pause between tier-poll rounds for tiers that must be serviced between engine steps (currently `p2p`). See [Threading model](#threading-model). Set to `0` to disable the thread and service those tiers once per engine step instead. |
-| `offload_prompt_only` | no | `true` | both | If `true`, only prompt (prefill) blocks are offloaded; decode blocks are skipped. Does not apply to `store_trigger="on_preemption"` (and cannot be set explicitly with `on_preemption`). |
-| `store_trigger` | no | `on_compute` | all | When to store KV blocks: `on_compute` (eager, default) or `on_preemption` (spill all committed KV blocks only when a request is preempted; matching prefixes remain reusable by any subsequent request). `on_preemption` ignores `offload_prompt_only` (which cannot be set explicitly with `on_preemption`) and is supported by `CPUOffloadingSpec`, `TieringOffloadingSpec` (rejecting writable `p2p` secondary tiers while allowing read-only `p2p` and other built-in secondary tiers such as `fs`, `obj`, and `kvcr`), and `FSOffloadingSpec`. With `FSOffloadingSpec`, reusing GPU blocks from an in-flight spill waits for the conflicting file writes before compute, blocking the step on file I/O. For models with Mamba prefix-caching KV cache groups, `on_preemption` requires `prefix_cache_retention_interval=0` and `blocks_per_chunk=1`. Such a model spills up to its last aligned decode state, and spills nothing if a request is preempted before it has one. It stores no prompt-boundary or finished-request recurrent states. |
+| `offload_prompt_only` | no | `true` | all | Limit `on_compute` stores to prompt KV. Can only be set when `on_compute` is enabled. |
+| `store_trigger` | no | `on_compute` | all | `"on_compute"`, `"on_preemption"`, or a list of distinct supported triggers. See [Store triggers](#store-triggers). |
 | `access_mode` | no | `readwrite` | all | Direction(s) in which this connector's managers may transfer data: `read` serves loads but never accepts stores, `write` accepts stores but never serves loads, `readwrite` does both. Applies to every built-in spec, including `FSOffloadingSpec`. Secondary tiers take their own `access_mode` field. |
 | `sync_load_budget_bytes` | no | `0` | both | Per-step budget of KV bytes (per GPU) loaded within the same step, so those requests run immediately instead of waiting a step for an async load. Hits that don't fit the remaining budget, or would leave nothing to compute, stay async. `0` disables. `FSOffloadingSpec` rejects a nonzero value at startup, because a failed file read in the same step would stop the engine. Other specs treat it as `0` for models with Mamba layers (e.g. Qwen3.5). |
 | `self_describing_kv_events` | no | `false` | both | Opt-in. When `true` *and* KV cache events are enabled (`--kv-events-config` with `enable_kv_cache_events`), the connector emits self-describing block-granular `BlockStored`/`BlockRemoved` payloads (constituent block hashes, whole-chunk `token_ids`, per-block `block_size`, parent hash, LoRA + group/cache-spec metadata) instead of the placeholder fallback, so external KV-event consumers can index offloaded blocks. The chunks of a store that follow each other share one `BlockStored`, as GPU blocks do, except for the state checkpoints below. Inert unless events are enabled. With `TieringOffloadingSpec`, a CPU promotion is self-describing when a local request observes its primary-tier `HIT` before event translation; otherwise its stored event may retain the placeholder, while a later `HIT` can backfill metadata for removal. Pending-removal/re-promotion races and externally initiated promotions may also produce placeholders, and consumers must ignore removals for unknown hashes. Recurrent (Mamba / linear-attention) state groups announce state checkpoints, with `kv_cache_spec_kind` `mamba`: an offloaded chunk or partial tail holds one recurrent state, valid at its last hash, so its `BlockStored` carries that single hash, its parent hash and an empty `token_ids`. Consumers align it by hash with the attention group's blocks; a hybrid prefix is reusable only up to a boundary where every group has a residency. A sliding-window or chunked-local attention chunk lists the hashes of the blocks after its last null page (a block that was behind the window when the chunk was stored), with the per-block `block_size` and an empty `token_ids`. A promoted chunk stays self-describing while the metadata captured at its store is kept; a chunk with no captured store keeps the placeholder fallback. In chunk mode (`block_size` > GPU block size, or `blocks_per_chunk` > 1), overlapping chunks re-announce shared per-block hashes, so consumers must reference-count (deduplicate) repeated store/remove announcements. |
 | `spec_module_path` | no | — | both | Python import path for a custom `OffloadingSpec` not in the built-in registry. Required only when `spec_name` is not built-in (advanced). |
 | `canonical_layout` | no | `false` | multi-tier | Store each offloaded block in a common canonical representation instead of each worker's local GPU page (enables sharing across TP and DCP sizes and single-copy storage of replicated KV). Specs that don't support it fail at startup; among the built-in specs, only `TieringOffloadingSpec` does. See [Canonical Layout](#canonical-layout). |
 
-With `store_trigger="on_compute"`, the connector also offers cached attention
+## Store triggers
+
+`on_compute` stores KV as it is computed. By default (`offload_prompt_only: true`), it stores only prompt KV; set `offload_prompt_only: false` to include decode KV.
+
+When `on_compute` is enabled, the connector also offers cached attention
 chunks to the CPU tier when a request starts or resumes. For example, if the
 GPU supplies the first two chunks and the CPU supplies the third, the CPU
 tier can refresh all three and restore any missing GPU-served chunks.
 Request-level tiers such as P2P can receive these hits. The filesystem tier
 only receives newly computed chunks. This behavior is automatic and requires
 no additional setting.
+
+`on_preemption` stores eligible committed KV when a request is preempted.
+
+To cache prompts eagerly and spill additional committed KV only on preemption, combine both triggers in `kv_connector_extra_config`:
+
+```json
+{
+  "store_trigger": ["on_compute", "on_preemption"],
+  "offload_prompt_only": true
+}
+```
+
+The preemption store covers eligible prompt and decode chunks that are not already cached or write-pending, subject to chunk alignment and per-request `max_offload_tokens`. Stored chunks remain available for prefix reuse and follow the existing manager admission and eviction policies.
+
+This combination is most useful under long-decode workloads with both prompt prefix reuse and preemption pressure, when `cpu_bytes_to_use` is large enough to hold the active prompt working set alongside spilled decode chunks. Because preemption spills share the same CPU cache and eviction policy, an undersized CPU tier can still evict cached prompts. When preemptions occur, spilling and reloading decode KV adds store and load traffic relative to `on_compute` with `offload_prompt_only: true`. An in-flight spill also defers lookup for the preempted request, allowing other waiting requests to be scheduled ahead of it and potentially increasing repeat preemptions.
+
+`on_preemption` is supported by `CPUOffloadingSpec`, `TieringOffloadingSpec` (allowing built-in secondary tiers such as `fs`, `obj`, `kvcr`, and read-only `p2p`, while rejecting writable `p2p`), and `FSOffloadingSpec`. With `FSOffloadingSpec`, reusing GPU blocks from an in-flight spill waits for the conflicting file writes before compute, blocking the step on file I/O. See [Hybrid attention and recurrent models](#hybrid-attention-and-recurrent-models) for Mamba prefix-caching constraints.
 
 ## Extra keys in self-describing KV events
 

@@ -14,6 +14,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
     ReqId,
+    TransferJob,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_offloading_group_ids,
@@ -39,7 +40,6 @@ from vllm.v1.kv_offload.base import (
     LoadStoreSpec,
     OffloadingSpec,
     OffloadingWorker,
-    StoreTrigger,
 )
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
@@ -304,14 +304,16 @@ class OffloadingConnectorWorker:
             assert isinstance(entry.src_spec, GPULoadStoreSpec)
             flushed.append(_StoreJob(job_id, entry.src_spec, entry.dst_spec))
 
-        if (
-            kv_connector_metadata.store_jobs
-            and StoreTrigger.ON_PREEMPTION in self.spec.store_triggers
+        store_jobs = kv_connector_metadata.store_jobs
+        if store_jobs and any(
+            entry.submit_before_forward for entry in store_jobs.values()
         ):
-            # Remaining preemption stores already have computed KV; queue them
-            # so the drain below submits them after any compute waits.
-            self.prepare_store_kv(kv_connector_metadata)
-            kv_connector_metadata.store_jobs.clear()
+            for job_id in [
+                jid for jid, entry in store_jobs.items() if entry.submit_before_forward
+            ]:
+                # Queue pre-forward stores to submit after compute waits;
+                # remaining stores stay in store_jobs for prepare_store_kv().
+                self._queue_store_or_ack(job_id, store_jobs.pop(job_id))
 
         deferred, self._unsubmitted_store_jobs = self._unsubmitted_store_jobs, []
         if jobs_to_flush:
@@ -382,20 +384,21 @@ class OffloadingConnectorWorker:
         if sync_job_ids:
             self.worker.wait(sync_job_ids)
 
+    def _queue_store_or_ack(self, job_id: int, entry: TransferJob) -> None:
+        if not self._is_store_writer:
+            # Gate before queueing: no _unsubmitted_store_jobs entry.
+            self._connector_worker_meta.mark_completed(job_id)
+            return
+        assert isinstance(entry.src_spec, GPULoadStoreSpec)
+        self._unsubmitted_store_jobs.append(
+            _StoreJob(job_id, entry.src_spec, entry.dst_spec)
+        )
+
     def prepare_store_kv(self, metadata: OffloadingConnectorMetadata):
         for job_id, entry in metadata.store_jobs.items():
-            if not self._is_store_writer:
-                # Gate before queueing: no _unsubmitted_store_jobs entry.
-                self._connector_worker_meta.mark_completed(job_id)
-                continue
-            # NOTE(orozery): ON_COMPUTE stores are deferred to the beginning of
-            # the next engine step so offloading starts AFTER transfers related
-            # to token sampling; ON_PREEMPTION stores queued from
-            # handle_preemptions() drain in the same step after compute waits.
-            assert isinstance(entry.src_spec, GPULoadStoreSpec)
-            self._unsubmitted_store_jobs.append(
-                _StoreJob(job_id, entry.src_spec, entry.dst_spec)
-            )
+            # NOTE(orozery): Defer post-forward stores to the next step so
+            # offloading starts after transfers related to token sampling.
+            self._queue_store_or_ack(job_id, entry)
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
         """Returns:

@@ -311,6 +311,13 @@ class _StoreJobSink:
     def write_candidate_block_ids(self) -> AbstractSet[int]:
         return self._scheduler._current_batch_write_candidate_block_ids
 
+    def has_in_flight_load(self, req_id: ReqId) -> bool:
+        req_status = self._scheduler._req_status[req_id]
+        return any(
+            not self._scheduler._job_statuses[jid].is_store
+            for jid in req_status.transfer_jobs
+        )
+
     def record_allocation_failure(self) -> None:
         self._scheduler._connector_stats.increase_counter(
             _ConnectorMetricName.ALLOCATION_FAILURE
@@ -339,7 +346,10 @@ class _StoreJobSink:
             deferred_fence_block_ids=deferred_fence_block_ids,
         )
         self.jobs[job_id] = TransferJob(
-            req_id=req_id, src_spec=src_spec, dst_spec=dst_spec
+            req_id=req_id,
+            src_spec=src_spec,
+            dst_spec=dst_spec,
+            submit_before_forward=(self._trigger is StoreTrigger.ON_PREEMPTION),
         )
 
 
@@ -2633,11 +2643,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
         )
         job_id = self._generate_job_id()
         req_status = self._req_status[req_id]
-        # a store can only be issued when no load is pending.
+        # A store can only be issued when no async load is pending;
+        # sync loads and concurrent stores may coexist.
         if req_status.transfer_jobs:
-            any_jid = next(iter(req_status.transfer_jobs))
-            any_job = self._job_statuses[any_jid]
-            assert any_job.is_store or any_job.is_sync_load
+            assert all(
+                self._job_statuses[jid].is_store or self._job_statuses[jid].is_sync_load
+                for jid in req_status.transfer_jobs
+            )
         req_status.transfer_jobs.add(job_id)
 
         # Watch blocks that may be evicted or reused before request finish.
@@ -2786,9 +2798,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
             )
             if not jobs_to_flush:
                 continue
-            any_jid = next(iter(jobs_to_flush))
-            any_job = self._job_statuses[any_jid]
-            assert any_job.is_store or any_job.is_sync_load
+            assert all(
+                self._job_statuses[jid].is_store or self._job_statuses[jid].is_sync_load
+                for jid in jobs_to_flush
+            )
             self._current_batch_jobs_to_flush.update(jobs_to_flush)
 
         # Fence stores whose source blocks may be written in this step.

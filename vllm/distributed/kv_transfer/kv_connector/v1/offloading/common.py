@@ -29,6 +29,9 @@ class TransferJob:
     dst_spec: LoadStoreSpec
     # Load only: completed before this step's forward pass.
     sync: bool = False
+    # Store only. Submit before this step's forward instead of deferring
+    # to the next step. Flushed stores are handled separately.
+    submit_before_forward: bool = False
 
 
 @dataclass(slots=True)

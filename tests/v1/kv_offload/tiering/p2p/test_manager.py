@@ -359,8 +359,15 @@ class TestBackpressureRejected:
         assert mgr.bp_detector is None
 
 
+@pytest.mark.parametrize(
+    "store_triggers",
+    [
+        (StoreTrigger.ON_PREEMPTION,),
+        (StoreTrigger.ON_COMPUTE, StoreTrigger.ON_PREEMPTION),
+    ],
+)
 @pytest.mark.parametrize("access_mode", ["readwrite", "write", "read"])
-def test_p2p_on_preemption_requires_read_only(monkeypatch, access_mode):
+def test_p2p_on_preemption_requires_read_only(monkeypatch, store_triggers, access_mode):
     monkeypatch.setattr(manager_module, "NixlTransport", lambda *a, **k: object())
     monkeypatch.setattr(manager_module, "ZmqTransport", lambda *a, **k: object())
     monkeypatch.setattr(
@@ -368,7 +375,7 @@ def test_p2p_on_preemption_requires_read_only(monkeypatch, access_mode):
         "from_offloading_spec",
         lambda **k: SimpleNamespace(get_run_config=lambda: {}),
     )
-    spec = _init_offloading_spec(store_triggers=(StoreTrigger.ON_PREEMPTION,))
+    spec = _init_offloading_spec(store_triggers=store_triggers)
     parent = _parent_ctx(memoryview(bytearray(16)))
     if access_mode == "read":
         mgr = P2PSecondaryTierManager(spec, parent, access_mode=access_mode)

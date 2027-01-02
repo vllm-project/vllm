@@ -41,7 +41,6 @@ from vllm.v1.kv_offload.base import (
     OffloadingManager,
     OffloadingSpec,
     OffloadingWorker,
-    StoreTrigger,
     TransferResult,
 )
 from vllm.v1.kv_offload.config import (
@@ -112,7 +111,6 @@ def _make_worker(
     rank: int = 0,
     canonical_layout: bool = False,
     config_replicated_layout: bool = True,
-    store_triggers: tuple[StoreTrigger, ...] = (StoreTrigger.ON_COMPUTE,),
 ):
     """Create an OffloadingConnectorWorker with mocked dependencies."""
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
@@ -122,7 +120,6 @@ def _make_worker(
     spec = MagicMock(spec=OffloadingSpec)
     spec.replicated_layout = replicated_layout
     spec.async_init = False
-    spec.store_triggers = store_triggers
     spec.config = MagicMock()
     spec.config.replicated_layout = replicated_layout and config_replicated_layout
     spec.config.canonical_layout = canonical_layout
@@ -155,6 +152,7 @@ def _store_metadata(
     src_block_id: int = 0,
     dst_spec: LoadStoreSpec | None = None,
     jobs_to_flush: set[int] | None = None,
+    submit_before_forward: bool = False,
 ) -> OffloadingConnectorMetadata:
     return OffloadingConnectorMetadata(
         load_jobs={},
@@ -165,6 +163,7 @@ def _store_metadata(
                     [src_block_id], group_sizes=(1,), block_indices=(0,)
                 ),
                 dst_spec=dst_spec if dst_spec is not None else LoadStoreSpec(),
+                submit_before_forward=submit_before_forward,
             )
         },
         jobs_to_flush=jobs_to_flush,
@@ -1215,9 +1214,7 @@ def test_preemption_stores_submit_in_handle_preemptions(
     jobs_to_flush: set[int] | None,
     expected_events: list[tuple[str, object]],
 ):
-    worker, _ = _make_worker(
-        _kv_cache_config(1), store_triggers=(StoreTrigger.ON_PREEMPTION,)
-    )
+    worker, _ = _make_worker(_kv_cache_config(1))
     events: list[tuple[str, object]] = []
     assert worker.worker is not None
     worker.worker.submit_store.side_effect = lambda job_id, *_: (
@@ -1227,8 +1224,10 @@ def test_preemption_stores_submit_in_handle_preemptions(
         ("compute_wait", set(job_ids))
     )
 
-    meta = _store_metadata(62, jobs_to_flush=jobs_to_flush)
-    meta.store_jobs.update(_store_metadata(63, src_block_id=1).store_jobs)
+    meta = _store_metadata(62, jobs_to_flush=jobs_to_flush, submit_before_forward=True)
+    meta.store_jobs.update(
+        _store_metadata(63, src_block_id=1, submit_before_forward=True).store_jobs
+    )
 
     worker.handle_preemptions(meta)
     assert events == expected_events
@@ -1245,19 +1244,68 @@ def test_preemption_stores_submit_in_handle_preemptions(
 
 
 def test_preemption_non_writer_acks_in_handle_preemptions():
-    non_writer, _ = _make_worker(
-        _kv_cache_config(1),
-        replicated_layout=True,
-        rank=1,
-        store_triggers=(StoreTrigger.ON_PREEMPTION,),
+    """Non-writer acks pre-forward stores in handle_preemptions and leaves
+    deferred stores for prepare_store_kv."""
+    non_writer, _ = _make_worker(_kv_cache_config(1), replicated_layout=True, rank=1)
+    meta = _store_metadata(80, submit_before_forward=True)
+    meta.store_jobs.update(
+        _store_metadata(81, src_block_id=1, submit_before_forward=False).store_jobs
     )
-    meta = _store_metadata(80)
     non_writer.handle_preemptions(meta)
     assert non_writer.worker is not None
     non_writer.worker.submit_store.assert_not_called()
-    assert meta.store_jobs == {}
+    assert list(meta.store_jobs) == [81]
     wmeta = non_writer.build_connector_worker_meta()
     assert wmeta is not None and wmeta.completed_jobs == {80: 1}
+
+    non_writer.prepare_store_kv(meta)
+    wmeta2 = non_writer.build_connector_worker_meta()
+    assert wmeta2 is not None and wmeta2.completed_jobs == {81: 1}
+
+
+def test_dual_trigger_handle_preemptions_submits_only_pre_forward_stores():
+    """handle_preemptions drains flushed deferred/urgent jobs, fences compute,
+    drains unflushed deferred and background pre-forward jobs, and leaves
+    post-forward stores for prepare_store_kv."""
+    worker, _ = _make_worker(_kv_cache_config(1))
+    events: list[tuple[str, object]] = []
+    assert worker.worker is not None
+    worker.worker.submit_store.side_effect = lambda job_id, *_: (
+        events.append(("submit_store", job_id)) or True
+    )
+    worker.worker.make_compute_wait.side_effect = lambda job_ids: events.append(
+        ("compute_wait", set(job_ids))
+    )
+
+    # Prior step deferred stores: 60 will be flushed, 61 stays async.
+    worker.prepare_store_kv(_store_metadata(60, src_block_id=0))
+    worker.prepare_store_kv(_store_metadata(61, src_block_id=1))
+
+    # Current step: urgent (62), background pre-forward (63), deferred (64).
+    meta = _store_metadata(
+        62, src_block_id=2, jobs_to_flush={60, 62}, submit_before_forward=True
+    )
+    for jid, bid, pre_fwd in ((63, 3, True), (64, 4, False)):
+        meta.store_jobs.update(
+            _store_metadata(
+                jid, src_block_id=bid, submit_before_forward=pre_fwd
+            ).store_jobs
+        )
+
+    worker.handle_preemptions(meta)
+    assert events == [
+        ("submit_store", 60),
+        ("submit_store", 62),
+        ("compute_wait", {60, 62}),
+        ("submit_store", 61),
+        ("submit_store", 63),
+    ]
+    assert list(meta.store_jobs) == [64]
+
+    worker.prepare_store_kv(meta)
+    events.clear()
+    worker.handle_preemptions(_empty_metadata())
+    assert events == [("submit_store", 64)]
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
@@ -1268,9 +1316,7 @@ def test_preemption_store_runs_async_and_fences_on_later_reuse():
     from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
     from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
-    connector_worker, _ = _make_worker(
-        _kv_cache_config(1), store_triggers=(StoreTrigger.ON_PREEMPTION,)
-    )
+    connector_worker, _ = _make_worker(_kv_cache_config(1))
     worker = _cpu_worker(connector_worker)
     connector_worker.worker = worker
     try:
@@ -1281,11 +1327,18 @@ def test_preemption_store_runs_async_and_fences_on_later_reuse():
         kv_tensor[4].zero_()
 
         metadata = _store_metadata(
-            1, src_block_id=1, dst_spec=CPULoadStoreSpec([0]), jobs_to_flush={1}
+            1,
+            src_block_id=1,
+            dst_spec=CPULoadStoreSpec([0]),
+            jobs_to_flush={1},
+            submit_before_forward=True,
         )
         metadata.store_jobs.update(
             _store_metadata(
-                2, src_block_id=2, dst_spec=CPULoadStoreSpec([1])
+                2,
+                src_block_id=2,
+                dst_spec=CPULoadStoreSpec([1]),
+                submit_before_forward=True,
             ).store_jobs
         )
         connector_worker.handle_preemptions(metadata)
@@ -1312,6 +1365,80 @@ def test_preemption_store_runs_async_and_fences_on_later_reuse():
         worker.wait({3})
         assert torch.equal(kv_tensor[3], torch.full_like(kv_tensor[3], 33))
         assert torch.equal(kv_tensor[4], torch.full_like(kv_tensor[4], 44))
+    finally:
+        worker.shutdown()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_dual_trigger_mixed_stores_fence_and_preserve_bytes():
+    """Verify source fencing and KV byte preservation on CUDA streams across
+    a deferred eager store, urgent/background preemption stores, and a new
+    eager store in the same execution step."""
+    from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+    from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
+
+    connector_worker, _ = _make_worker(_kv_cache_config(1))
+    worker = _cpu_worker(connector_worker)
+    connector_worker.worker = worker
+    try:
+        kv_tensor = connector_worker._kv_caches.tensors[0].tensor
+        kv_tensor[1].fill_(11)  # deferred eager store (flushed)
+        kv_tensor[2].fill_(22)  # urgent preemption store (flushed)
+        kv_tensor[3].fill_(33)  # background preemption store (fenced next)
+        kv_tensor[4].fill_(0)  # current-step eager store (written in forward)
+        kv_tensor[5:9].zero_()
+
+        connector_worker.prepare_store_kv(
+            _store_metadata(1, src_block_id=1, dst_spec=CPULoadStoreSpec([0]))
+        )
+
+        meta = _store_metadata(
+            2,
+            src_block_id=2,
+            dst_spec=CPULoadStoreSpec([1]),
+            jobs_to_flush={1, 2},
+            submit_before_forward=True,
+        )
+        for jid, bid, chunk_id, pre_fwd in ((3, 3, 2, True), (4, 4, 3, False)):
+            meta.store_jobs.update(
+                _store_metadata(
+                    jid,
+                    src_block_id=bid,
+                    dst_spec=CPULoadStoreSpec([chunk_id]),
+                    submit_before_forward=pre_fwd,
+                ).store_jobs
+            )
+        connector_worker.handle_preemptions(meta)
+        assert list(meta.store_jobs) == [4]
+
+        # Step T forward overwrites fenced blocks 1 & 2 and computes block 4.
+        kv_tensor[1].fill_(91)
+        kv_tensor[2].fill_(92)
+        kv_tensor[4].fill_(44)
+        connector_worker.prepare_store_kv(meta)
+
+        for flush_id, overwrite_bid, fill_val in ((3, 3, 93), (4, 4, 94)):
+            nxt = _empty_metadata()
+            nxt.jobs_to_flush = {flush_id}
+            connector_worker.handle_preemptions(nxt)
+            kv_tensor[overwrite_bid].fill_(fill_val)
+
+        torch.accelerator.current_stream().synchronize()
+        worker.wait({1, 2, 3, 4})
+        assert {(r.job_id, r.success) for r in worker.get_finished()} == {
+            (jid, True) for jid in (1, 2, 3, 4)
+        }
+
+        load_ptrs = resolve_device_pointers(
+            GPULoadStoreSpec([5, 6, 7, 8], group_sizes=(4,), block_indices=(0,)),
+            connector_worker._kv_caches,
+        )
+        assert worker.submit_load(5, CPULoadStoreSpec([0, 1, 2, 3]), load_ptrs)
+        worker.wait({5})
+        for dst_bid, expected_val in ((5, 11), (6, 22), (7, 33), (8, 44)):
+            assert torch.equal(
+                kv_tensor[dst_bid], torch.full_like(kv_tensor[dst_bid], expected_val)
+            )
     finally:
         worker.shutdown()
 

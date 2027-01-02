@@ -2145,6 +2145,32 @@ def test_cpu_spec_accepts_on_preemption_store_trigger():
             )
 
 
+@pytest.mark.parametrize(
+    ("spec_name", "raw_trigger", "prompt_only", "expected_prompt_only"),
+    [
+        ("CPUOffloadingSpec", ["on_preemption", "on_compute"], None, True),
+        ("CPUOffloadingSpec", ("on_preemption", "on_compute"), False, False),
+        ("TieringOffloadingSpec", ["on_compute", "on_preemption"], None, True),
+    ],
+)
+def test_builtin_spec_accepts_combined_store_triggers(
+    spec_name, raw_trigger, prompt_only, expected_prompt_only
+):
+    extra: dict = {"store_trigger": raw_trigger}
+    if prompt_only is not None:
+        extra["offload_prompt_only"] = prompt_only
+    spec = _create_connector_spec(
+        spec_name=spec_name,
+        cpu_bytes_to_use=1 << 20,
+        **extra,
+    )
+    assert spec.store_triggers == (
+        StoreTrigger.ON_COMPUTE,
+        StoreTrigger.ON_PREEMPTION,
+    )
+    assert spec.offload_prompt_only is expected_prompt_only
+
+
 def test_tiering_preserves_nested_tier_options():
     tiers = [{"type": "example", "custom_param": 67}]
     spec = _create_connector_spec(

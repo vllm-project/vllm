@@ -98,12 +98,10 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
             req_status = req_states.get(req_id)
             if req_status is None:
                 continue
-            if req_status.transfer_jobs:
+            if req_status.transfer_jobs and sink.has_in_flight_load(req_id):
                 logger.debug(
-                    "Request %s: skipping preemption spill while %d "
-                    "transfer job(s) are in flight",
+                    "Request %s: skipping preemption spill during in-flight load",
                     req_id,
-                    len(req_status.transfer_jobs),
                 )
                 continue
             # Bound to the committed KV horizon so rejected speculative drafts
@@ -134,7 +132,9 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         sink: StoreJobSink,
     ) -> None:
         req_id = req_status.req.request_id
-        num_offloadable = req_status.num_offloadable_tokens(computed_tokens)
+        num_offloadable = req_status.num_offloadable_tokens(
+            computed_tokens, self.trigger
+        )
         if self._config.supports_handoff:
             # Attention KV is reusable only up to a recurrent state, so spill
             # up to the latest one that Core still caches.
