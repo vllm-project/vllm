@@ -3,6 +3,7 @@
 
 use vllm_tokenizer::DecodedText;
 
+use super::structural_tag::Glm47StructuralTagBuilder;
 use super::{GlmXmlToolParser, Separator};
 use crate::output_grammar::ToolStrictLevel;
 use crate::tool::{
@@ -33,7 +34,7 @@ impl ToolParser for Glm47MoeToolParser {
     }
 
     fn structural_tag_builder(&self) -> Option<&dyn StructuralTagBuilder> {
-        Some(xgrammar_structural_tag::Model::Glm47.builder())
+        Some(&Glm47StructuralTagBuilder)
     }
 
     fn parse_into(&mut self, chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {
