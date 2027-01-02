@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from tests.tool_parsers.utils import get_function_delta
+from tests.tool_parsers.utils import get_function_delta, run_tool_extraction_streaming
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.abstract_tool_parser import ToolParser
@@ -113,6 +113,22 @@ def test_hermes_parser_streaming_failure_case_bug_19056(
         for delta in delta_messages
     )
     assert tool_call_args == '{"trigger": true}'
+
+
+@pytest.mark.parametrize(
+    ("chunks", "expected"),
+    [
+        (['{"input":"abc '], '{"input":"abc '),
+        (['{"input":"abc"}}\u00a0', "</tool_call>"], '{"input":"abc"}'),
+    ],
+)
+def test_hermes_streamed_argument_whitespace(qwen_tokenizer, chunks, expected):
+    parser = Hermes2ProToolParser(qwen_tokenizer)
+    result = run_tool_extraction_streaming(
+        parser, ['<tool_call>{"name":"echo","arguments":', *chunks]
+    )
+    (call,) = result.tool_calls
+    assert call.function.arguments == expected
 
 
 def test_hermes_parser_streaming(

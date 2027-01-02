@@ -380,7 +380,12 @@ def log_response_diagnostics(
 
 
 @pytest.fixture(scope="module")
-def default_server_args():
+def tool_call_parser():
+    return "hermes"
+
+
+@pytest.fixture(scope="module")
+def default_server_args(tool_call_parser):
     return [
         "--max-model-len",
         "18192",
@@ -389,7 +394,7 @@ def default_server_args():
         "--structured-outputs-config.backend",
         "xgrammar",
         "--tool-call-parser",
-        "hermes",
+        tool_call_parser,
         "--reasoning-parser",
         "qwen3",
     ]
