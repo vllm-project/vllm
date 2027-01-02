@@ -2248,6 +2248,7 @@ MODELS_SUPPORT_VIT_CUDA_GRAPH = [
     "phi4_siglip",
     "eagle2_5",
     "llava-next",
+    "openvla",
 ]
 
 

@@ -3055,3 +3055,155 @@ def test_kimi_capture_matches_budget(
         0,
     ).values
     assert not EncoderCudaGraphManager._replay_exceeds_capture(captured, replay)
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Skip if not cuda or rocm"
+)
+@pytest.mark.parametrize("mm_device_do_normalize", [True, False])
+def test_openvla_encoder_cudagraph(
+    dist_init, tmp_path, monkeypatch, mm_device_do_normalize
+):
+    """Verify OpenVLA encoder graph capture, replay parity, and fallbacks."""
+    import json
+
+    import timm
+    import torch
+
+    from vllm.config import (
+        CompilationConfig,
+        ModelConfig,
+        SchedulerConfig,
+        VllmConfig,
+    )
+    from vllm.distributed.parallel_state import graph_capture
+    from vllm.model_executor.model_loader.utils import initialize_model
+    from vllm.model_executor.models.openvla import OpenVLAForActionPrediction
+    from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
+
+    # The model only accepts the two full-size timm towers, so shrink their depth.
+    create_model = timm.create_model
+    monkeypatch.setattr(
+        timm,
+        "create_model",
+        lambda *args, **kwargs: create_model(*args, depth=3, **kwargs),
+    )
+
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "openvla",
+                "architectures": ["OpenVLAForActionPrediction"],
+                "text_config": {
+                    "vocab_size": 32064,
+                    "hidden_size": 128,
+                    "intermediate_size": 256,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": 2,
+                    "num_key_value_heads": 2,
+                    "max_position_embeddings": 512,
+                },
+            }
+        )
+    )
+
+    device = torch.device(current_platform.device_type, 0)
+    dtype = torch.bfloat16
+    model_config = ModelConfig(
+        str(tmp_path),
+        dtype="bfloat16",
+        max_model_len=512,
+        skip_tokenizer_init=True,
+        mm_device_do_normalize=mm_device_do_normalize,
+    )
+    vllm_config = VllmConfig(
+        model_config=model_config,
+        # Room for four images, more than `max_model_len` could hold.
+        scheduler_config=SchedulerConfig(
+            max_model_len=512,
+            is_encoder_decoder=False,
+            max_num_batched_tokens=1024,
+            max_num_seqs=8,
+        ),
+        compilation_config=CompilationConfig(cudagraph_mm_encoder=True),
+    )
+    with set_default_torch_dtype(dtype):
+        model = initialize_model(vllm_config)
+        assert isinstance(model, OpenVLAForActionPrediction)
+        model = model.to(device).eval()
+    torch.manual_seed(0)
+    for name, param in model.named_parameters():
+        if "norm" in name and param.ndim == 1:
+            param.data.fill_(0.0 if "bias" in name else 1.0)
+        else:
+            param.data.normal_(std=0.05)
+
+    generator = torch.Generator(device=device).manual_seed(42)
+
+    def make_images(num_images: int) -> torch.Tensor:
+        if mm_device_do_normalize:
+            return torch.randint(
+                0,
+                256,
+                (num_images, 3, 224, 224),
+                generator=generator,
+                device=device,
+                dtype=torch.uint8,
+            )
+        return torch.randn(
+            (num_images, 6, 224, 224), generator=generator, device=device
+        )
+
+    with torch.inference_mode():
+        config = model.get_encoder_cudagraph_config()
+        assert config.modalities == ["image"]
+
+        # Graphs for more images than a batch can hold would never be replayed.
+        scheduler_config = vllm_config.scheduler_config
+        compilation_config = vllm_config.compilation_config
+        scheduler_config.max_num_seqs = 2
+        assert model.get_encoder_cudagraph_budget_range(vllm_config) == (256, 512)
+        scheduler_config.max_num_seqs = 8
+        compilation_config.encoder_cudagraph_max_vision_items_per_batch = 1
+        assert model.get_encoder_cudagraph_budget_range(vllm_config) == (256, 256)
+        compilation_config.encoder_cudagraph_max_vision_items_per_batch = 0
+
+        manager = EncoderCudaGraphManager(
+            vllm_config=vllm_config, device=device, dtype=dtype, model=model
+        )
+        assert manager.path_token_budgets == {"default": [256, 512, 768, 1024]}
+        assert manager.max_batch_size == 4
+        with graph_capture(device=device):
+            manager.capture(graph_pool=current_platform.graph_pool_handle())
+
+        # A smaller batch after a larger one must not see the stale images, and
+        # five images exceed the largest budget and run eagerly.
+        retained = None
+        for num_images, hits, misses in [(4, 4, 0), (1, 1, 0), (3, 3, 0), (5, 0, 5)]:
+            batch = {"pixel_values": make_images(num_images)}
+            expected = model.embed_multimodal(**batch)
+            before = manager.get_cumulative_stats()
+            actual = manager.execute(batch)
+            after = manager.get_cumulative_stats()
+            assert after["graph_hits"] - before["graph_hits"] == hits
+            assert after["graph_misses"] - before["graph_misses"] == misses
+            assert len(actual) == num_images
+            for actual_image, expected_image in zip(actual, expected):
+                assert actual_image.shape == (256, 128)
+                assert torch.isfinite(actual_image).all()
+                torch.testing.assert_close(
+                    actual_image, expected_image, rtol=0.016, atol=0.016
+                )
+            if retained is None:
+                retained = (actual, [image.clone() for image in actual])
+
+        # Later replays must not overwrite outputs that were already returned.
+        for image, snapshot in zip(*retained):
+            torch.testing.assert_close(image, snapshot, rtol=0, atol=0)
+
+        with gpu_sync_allowed():
+            model.projector.fc3.to("cpu")
+        assert model.get_encoder_cudagraph_config().modalities == []

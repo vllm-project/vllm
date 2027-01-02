@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterable, Mapping, Sequence
-from typing import Annotated, Literal
+from collections.abc import Hashable, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import torch
 import torch.nn as nn
@@ -21,6 +21,7 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
     SupportsMultiModal,
     SupportsPP,
 )
@@ -59,7 +60,20 @@ from vllm.transformers_utils.processors.openvla import (
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .module_mapping import MultiModelKeys
-from .utils import AutoWeightsLoader, init_vllm_registered_model, maybe_prefix
+from .utils import (
+    AutoWeightsLoader,
+    StageMissingLayer,
+    init_vllm_registered_model,
+    maybe_prefix,
+)
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.encoder_cudagraph_defs import (
+        EncoderCudaGraphCaptureInputs,
+        EncoderCudaGraphConfig,
+        EncoderCudaGraphReplayBuffers,
+        EncoderItemSpec,
+    )
 
 # openvla/openvla-7b uses 224x224 images with ViT patch size 14, yielding a
 # 16x16 image-token grid.
@@ -399,7 +413,12 @@ class OpenVLAMultiModalProcessor(BaseMultiModalProcessor[OpenVLAProcessingInfo])
     info=OpenVLAProcessingInfo,
     dummy_inputs=OpenVLADummyInputsBuilder,
 )
-class OpenVLAForActionPrediction(nn.Module, SupportsMultiModal, SupportsPP):
+class OpenVLAForActionPrediction(
+    nn.Module,
+    SupportsMultiModal,
+    SupportsPP,
+    SupportsEncoderCudaGraph,
+):
     """OpenVLA wrapper with vLLM language-model execution wired in."""
 
     supports_mm_device_do_normalize = True
@@ -501,6 +520,122 @@ class OpenVLAForActionPrediction(nn.Module, SupportsMultiModal, SupportsPP):
             return []
 
         return self._process_image_input(image_input)
+
+    # -- SupportsEncoderCudaGraph protocol methods --
+
+    def get_encoder_cudagraph_config(self) -> "EncoderCudaGraphConfig":
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphConfig,
+            EncoderCudaGraphPathConfig,
+        )
+
+        towers = (self.vision_backbone, self.projector)
+        # Later PP stages have no tower, and CPU-offloaded weights are copied to
+        # the device on each forward, which a graph cannot record.
+        enabled = not any(isinstance(m, StageMissingLayer) for m in towers) and all(
+            p.device.type != "cpu" for m in towers for p in m.parameters()
+        )
+        return EncoderCudaGraphConfig(
+            modalities=["image"] if enabled else [],
+            buffer_keys=["pixel_values"] if enabled else [],
+            out_hidden_size=self.config.text_config.hidden_size,
+            paths={
+                "default": EncoderCudaGraphPathConfig(min_token_budget=self.num_patches)
+            },
+        )
+
+    def get_encoder_cudagraph_budget_range(
+        self,
+        vllm_config: VllmConfig,
+    ) -> tuple[int, int]:
+        # A prompt holds one image, so a larger encoder batch always spans
+        # several requests: `max_num_seqs` bounds it, `max_model_len` does not.
+        scheduler_config = vllm_config.scheduler_config
+        max_images = scheduler_config.max_num_seqs
+        user_max_images = (
+            vllm_config.compilation_config.encoder_cudagraph_max_vision_items_per_batch
+        )
+        if user_max_images > 0:
+            max_images = min(max_images, user_max_images)
+        max_tokens = min(
+            scheduler_config.max_num_batched_tokens, max_images * self.num_patches
+        )
+        return self.num_patches, max(self.num_patches, max_tokens)
+
+    def get_encoder_cudagraph_item_specs(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> list["EncoderItemSpec"]:
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
+
+        num_images = len(mm_kwargs["pixel_values"])
+        return [
+            EncoderItemSpec(input_size=1, output_tokens=self.num_patches)
+            for _ in range(num_images)
+        ]
+
+    def select_encoder_cudagraph_items(
+        self,
+        mm_kwargs: dict[str, Any],
+        indices: list[int],
+    ) -> dict[str, Any]:
+        pixel_values = mm_kwargs["pixel_values"]
+        # Images all have the same size, so the manager usually keeps their
+        # order; skip the copy then.
+        if indices != list(range(len(pixel_values))):
+            pixel_values = pixel_values[indices]
+        return {"pixel_values": pixel_values}
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> "EncoderCudaGraphCaptureInputs":
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphCaptureInputs
+
+        image_size = self.config.image_sizes[0]
+        pixel_values = torch.zeros(
+            token_budget // self.num_patches,
+            3 if self.device_normalize else 6,
+            image_size,
+            image_size,
+            device=device,
+            dtype=torch.uint8 if self.device_normalize else dtype,
+        )
+        return EncoderCudaGraphCaptureInputs(values={"pixel_values": pixel_values})
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> "EncoderCudaGraphReplayBuffers":
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphReplayBuffers
+
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values": mm_kwargs["pixel_values"]}
+        )
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        vision_features = self.vision_backbone(values["pixel_values"])
+        return self.projector(vision_features).flatten(0, 1)
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        return self.encoder_cudagraph_forward(mm_kwargs, path=path)
 
     def forward(
         self,
