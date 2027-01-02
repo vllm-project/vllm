@@ -1501,3 +1501,103 @@ def test_mxfp4_moe_with_mxfp4_inputs_keeps_w4a4_method(
     )
 
     assert isinstance(layer.quant_method, CompressedTensorsW4A4Mxfp4MoEMethod)
+
+
+@pytest.mark.parametrize(
+    ("dynamic", "expected_use_a16", "expected_key", "expected_per_token"),
+    [
+        (True, False, "token", True),
+        ("local", False, "dynamic", False),
+        (None, True, None, False),
+    ],
+)
+def test_nvfp4_moe_activation_key_selection(
+    monkeypatch,
+    default_vllm_config,
+    dynamic,
+    expected_use_a16,
+    expected_key,
+    expected_per_token,
+):
+    """Compressed-tensors NVFP4 MoE passes kNvfp4DynamicToken only when
+    input_activations.dynamic is True (not 'local' or None)."""
+    from types import SimpleNamespace
+
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+        CompressedTensorsMoEMethod,
+        compressed_tensors_moe_w4a4_nvfp4,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4Dynamic,
+        kNvfp4DynamicToken,
+    )
+
+    seen_activation_keys: list = []
+
+    def fake_select(*, config, weight_key, activation_key):
+        seen_activation_keys.append(activation_key)
+        return NvFp4MoeBackend.NONE, None
+
+    monkeypatch.setattr(
+        compressed_tensors_moe_w4a4_nvfp4, "select_nvfp4_moe_backend", fake_select
+    )
+
+    weights = {
+        "num_bits": 4,
+        "type": "float",
+        "strategy": "tensor_group",
+        "group_size": 16,
+        "symmetric": True,
+        "dynamic": False,
+    }
+    input_activations = (
+        None
+        if dynamic is None
+        else {
+            "num_bits": 4,
+            "type": "float",
+            "strategy": "tensor_group",
+            "group_size": 16,
+            "symmetric": True,
+            "dynamic": dynamic,
+        }
+    )
+    quant_config = CompressedTensorsConfig.from_config(
+        {
+            "format": "nvfp4-pack-quantized",
+            "config_groups": {
+                "group_0": {
+                    "targets": [r"re:.*experts\.\d+\.(gate_proj|up_proj|down_proj)$"],
+                    "weights": weights,
+                    "input_activations": input_activations,
+                }
+            },
+        }
+    )
+    layer = SimpleNamespace(
+        moe_config=make_dummy_moe_config(
+            num_experts=2, hidden_dim=64, intermediate_size=32
+        ),
+        ckpt_gate_proj_name="gate_proj",
+        ckpt_up_proj_name="up_proj",
+        ckpt_down_proj_name="down_proj",
+    )
+
+    method = CompressedTensorsMoEMethod.get_moe_method(
+        quant_config, layer, "model.layers.0.mlp.experts"
+    )
+    expected_quant_key = {
+        "token": kNvfp4DynamicToken,
+        "dynamic": kNvfp4Dynamic,
+        None: None,
+    }[expected_key]
+
+    assert isinstance(
+        method, compressed_tensors_moe_w4a4_nvfp4.CompressedTensorsW4A4Nvfp4MoEMethod
+    )
+    assert method.use_a16 is expected_use_a16
+    assert method.activation_key == expected_quant_key
+    assert method.per_token_activation is expected_per_token
+    assert seen_activation_keys == [expected_quant_key]

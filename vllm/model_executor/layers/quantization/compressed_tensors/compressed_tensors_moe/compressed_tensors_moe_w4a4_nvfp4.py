@@ -248,13 +248,14 @@ class CompressedTensorsW4A4Nvfp4MoEMethod(CompressedTensorsMoEMethod):
             )
         w13_weight_global_scale = layer.w13_weight_global_scale[:, 0].contiguous()
 
-        a13_scale = 1.0 / layer.w13_input_global_scale
-        a2_scale = 1.0 / layer.w2_input_global_scale
         if self.per_token_activation:
             # Per-token scales cover the FC1 input, and the per-token kernel
             # requantizes the FC2 input per token: static scales are neutral.
-            a13_scale = torch.ones_like(a13_scale)
-            a2_scale = torch.ones_like(a2_scale)
+            a13_scale = torch.ones_like(layer.w13_input_global_scale)
+            a2_scale = torch.ones_like(layer.w2_input_global_scale)
+        else:
+            a13_scale = 1.0 / layer.w13_input_global_scale
+            a2_scale = 1.0 / layer.w2_input_global_scale
 
         # Shuffle weights into the NvFp4 kernel format.
         (
