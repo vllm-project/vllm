@@ -172,6 +172,7 @@ class ResponseParser:
         self._finalized: bool = False
         self._prefix_len: int = 0
         self._malformed_fields: set[str] = set()
+        self._seen_fields: set[str] = set()
         self.initial_events: list[dict] = []
         if prefix:
             self._consume_prefix(prefix)
@@ -411,11 +412,17 @@ class ResponseParser:
             )
             self._reset_to_implicit()
             return
+        is_first = self._current not in self._seen_fields
+        self._seen_fields.add(self._current)
         if field.join is not None:
-            previous = self._output.get(self._current)
-            self._output[self._current] = value if previous is None else previous + field.join + value
+            self._output[self._current] = (
+                value if is_first else self._output[self._current] + field.join + value
+            )
         elif field.repeats:
-            self._output.setdefault(self._current, []).append(value)
+            if is_first:
+                self._output[self._current] = [value]
+            else:
+                self._output[self._current].append(value)
         else:
             self._output[self._current] = value
         events.append({"type": "region_close", "field": self._current, "start": close_start, "end": close_end, "value": value})
