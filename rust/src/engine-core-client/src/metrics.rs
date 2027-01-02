@@ -245,6 +245,7 @@ impl SchedulerStatsRecorder {
 
         if let Some(kv_connector_stats) = &stats.kv_connector_stats {
             handles.kv_connector.record(kv_connector_stats);
+            handles.log_stats.observe_kv_connector(kv_connector_stats);
         }
     }
 }

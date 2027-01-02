@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use itertools::Itertools as _;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::registry::Registry;
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,111 @@ pub struct NixlStats {
     /// Declined expired-read counter increments collected since the previous update.
     #[serde(default)]
     pub num_declined_expired_reads: Vec<u64>,
+}
+
+impl NixlStats {
+    /// Append the observations of `other`.
+    pub(crate) fn aggregate(&mut self, other: &Self) {
+        self.transfer_duration.extend(&other.transfer_duration);
+        self.post_duration.extend(&other.post_duration);
+        self.bytes_transferred.extend(&other.bytes_transferred);
+        self.num_descriptors.extend(&other.num_descriptors);
+        self.num_failed_transfers.extend(&other.num_failed_transfers);
+        self.num_failed_notifications.extend(&other.num_failed_notifications);
+        self.num_failed_handshakes.extend(&other.num_failed_handshakes);
+        self.num_kv_expired_reqs.extend(&other.num_kv_expired_reqs);
+        self.num_notifications_after_expiry
+            .extend(&other.num_notifications_after_expiry);
+        self.num_declined_expired_reads.extend(&other.num_declined_expired_reads);
+    }
+
+    /// Summarize the observations of a log interval, worded like Python's
+    /// `NixlKVConnectorStats.reduce`, or `None` without any.
+    pub fn log_summary(&self) -> Option<String> {
+        let count = self.transfer_duration.len();
+        let failures = [
+            (
+                "Num failed transfers",
+                self.num_failed_transfers.len()
+                    + self.num_failed_handshakes.len()
+                    + self.num_failed_notifications.len(),
+            ),
+            ("Num KV expired reqs", self.num_kv_expired_reqs.len()),
+            (
+                "Num notifs after expiry",
+                self.num_notifications_after_expiry.len(),
+            ),
+            (
+                "Num declined expired reads",
+                self.num_declined_expired_reads.len(),
+            ),
+        ];
+        if count == 0 && failures.iter().all(|(_, failures)| *failures == 0) {
+            return None;
+        }
+
+        let megabytes = self.bytes_transferred.iter().sum::<u64>() as f64 / f64::from(1 << 20);
+        let transfers = [
+            ("Avg xfer time (ms)", mean(&self.transfer_duration) * 1e3, 3),
+            (
+                "P90 xfer time (ms)",
+                percentile_90(&self.transfer_duration) * 1e3,
+                3,
+            ),
+            ("Avg post time (ms)", mean(&self.post_duration) * 1e3, 3),
+            (
+                "P90 post time (ms)",
+                percentile_90(&self.post_duration) * 1e3,
+                3,
+            ),
+            ("Avg MB per transfer", megabytes / count as f64, 3),
+            (
+                "Throughput (MB/s)",
+                megabytes / self.transfer_duration.iter().sum::<f64>(),
+                3,
+            ),
+            (
+                "Avg number of descriptors",
+                self.num_descriptors.iter().sum::<u64>() as f64 / count as f64,
+                1,
+            ),
+        ];
+        let transfers = transfers.iter().map(|&(name, value, digits)| {
+            if count == 0 {
+                format!("{name}=0")
+            } else {
+                format!("{name}={:?}", round(value, digits))
+            }
+        });
+        let failures = failures.iter().map(|(name, failures)| format!("{name}={failures}"));
+        Some(
+            std::iter::once(format!("Num successful transfers={count}"))
+                .chain(transfers)
+                .chain(failures)
+                .join(", "),
+        )
+    }
+}
+
+fn mean(values: &[f64]) -> f64 {
+    values.iter().sum::<f64>() / values.len() as f64
+}
+
+/// The 90th percentile, interpolated between observations like `np.percentile`.
+fn percentile_90(values: &[f64]) -> f64 {
+    let values = values.iter().copied().sorted_by(f64::total_cmp).collect_vec();
+    let Some(last) = values.len().checked_sub(1) else {
+        return 0.0;
+    };
+    let rank = 0.9 * last as f64;
+    let below = values[rank as usize];
+    let above = values[(rank as usize + 1).min(last)];
+    below + (above - below) * rank.fract()
+}
+
+/// Round to `digits` decimals like Python's `round`.
+fn round(value: f64, digits: usize) -> f64 {
+    format!("{value:.digits$}").parse().expect("a formatted float")
 }
 
 // Buckets copied verbatim from the Python `NixlPromMetrics` class so
@@ -246,5 +352,35 @@ impl NixlMetrics {
         self.num_declined_expired_reads
             .get_or_create(labels)
             .inc_by(stats.num_declined_expired_reads.iter().sum());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use expect_test::expect;
+
+    use super::NixlStats;
+
+    #[test]
+    fn log_summary_is_worded_like_python() {
+        assert_eq!(NixlStats::default().log_summary(), None);
+
+        let failures = NixlStats {
+            num_failed_handshakes: vec![1],
+            num_failed_notifications: vec![1],
+            num_kv_expired_reqs: vec![1, 1, 1],
+            ..Default::default()
+        };
+        expect!["Num successful transfers=0, Avg xfer time (ms)=0, P90 xfer time (ms)=0, Avg post time (ms)=0, P90 post time (ms)=0, Avg MB per transfer=0, Throughput (MB/s)=0, Avg number of descriptors=0, Num failed transfers=2, Num KV expired reqs=3, Num notifs after expiry=0, Num declined expired reads=0"].assert_eq(&failures.log_summary().unwrap());
+
+        let transfers = NixlStats {
+            transfer_duration: vec![0.0123456, 0.05, 0.02],
+            post_duration: vec![0.001, 0.002, 0.003],
+            bytes_transferred: vec![1 << 20, 3 << 20, 10_000_000],
+            num_descriptors: vec![10, 21, 33],
+            num_declined_expired_reads: vec![1],
+            ..Default::default()
+        };
+        expect!["Num successful transfers=3, Avg xfer time (ms)=27.449, P90 xfer time (ms)=44.0, Avg post time (ms)=2.0, P90 post time (ms)=2.8, Avg MB per transfer=4.512, Throughput (MB/s)=164.389, Avg number of descriptors=21.3, Num failed transfers=0, Num KV expired reqs=0, Num notifs after expiry=0, Num declined expired reads=1"].assert_eq(&transfers.log_summary().unwrap());
     }
 }

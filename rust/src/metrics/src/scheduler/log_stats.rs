@@ -5,11 +5,16 @@
 
 use std::sync::{Arc, Mutex};
 
+use super::{KvConnectorStats, NixlStats};
+
 /// Raw scheduler stats accumulated for one periodic text-log interval.
 #[derive(Default)]
 pub struct SchedulerLogStatsInterval {
     pub spec_draft_tokens_per_pos: Vec<u64>,
     pub spec_accepted_tokens_per_pos: Vec<u64>,
+    /// NIXL transfers. `None` before the first drain: each transfer takes
+    /// memory, which only a logger that drains the intervals gives back.
+    pub nixl: Option<NixlStats>,
 }
 
 /// Add `counts` into `totals` position by position, growing `totals` as needed.
@@ -33,6 +38,9 @@ impl SchedulerLogStatsInterval {
             &mut self.spec_accepted_tokens_per_pos,
             &other.spec_accepted_tokens_per_pos,
         );
+        if let Some(nixl) = &other.nixl {
+            self.nixl.get_or_insert_default().aggregate(nixl);
+        }
     }
 }
 
@@ -58,16 +66,30 @@ impl SchedulerLogStatsAccumulator {
         );
     }
 
+    /// Observe the KV connector fields needed for the transfer text log.
+    pub fn observe_kv_connector(&self, stats: &KvConnectorStats) {
+        let mut inner = self.inner.lock().expect("scheduler log stats accumulator poisoned");
+        if let (KvConnectorStats::Nixl(stats), Some(nixl)) = (stats, &mut inner.nixl) {
+            nixl.aggregate(stats);
+        }
+    }
+
     /// Drain and reset the current text-log interval.
     pub fn drain(&self) -> SchedulerLogStatsInterval {
         let mut inner = self.inner.lock().expect("scheduler log stats accumulator poisoned");
-        std::mem::take(&mut *inner)
+        std::mem::replace(
+            &mut *inner,
+            SchedulerLogStatsInterval {
+                nixl: Some(NixlStats::default()),
+                ..Default::default()
+            },
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::SchedulerLogStatsAccumulator;
+    use super::{KvConnectorStats, NixlStats, SchedulerLogStatsAccumulator};
 
     #[test]
     fn log_stats_accumulator_drains_interval_data() {
@@ -81,5 +103,23 @@ mod tests {
         assert_eq!(interval.spec_draft_tokens_per_pos, vec![5, 5, 1]);
         assert_eq!(interval.spec_accepted_tokens_per_pos, vec![4, 6, 5]);
         assert!(accumulator.drain().spec_draft_tokens_per_pos.is_empty());
+    }
+
+    #[test]
+    fn log_stats_accumulator_collects_transfers_after_the_first_drain() {
+        let accumulator = SchedulerLogStatsAccumulator::default();
+        let stats = KvConnectorStats::Nixl(NixlStats {
+            transfer_duration: vec![0.5],
+            ..Default::default()
+        });
+
+        accumulator.observe_kv_connector(&stats);
+        assert_eq!(accumulator.drain().nixl, None);
+
+        accumulator.observe_kv_connector(&stats);
+        accumulator.observe_kv_connector(&stats);
+        let transfers = accumulator.drain().nixl.expect("transfers of the interval");
+        assert_eq!(transfers.transfer_duration, [0.5, 0.5]);
+        assert_eq!(accumulator.drain().nixl, Some(NixlStats::default()));
     }
 }
