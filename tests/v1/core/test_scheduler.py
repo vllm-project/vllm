@@ -11770,3 +11770,472 @@ def test_kv_allocation_failure_does_not_inflate_encoder_decoder_free_slots(
     assert (request.request_id in output.num_scheduled_tokens) == expect_scheduled
     assert (request in scheduler.waiting) != expect_scheduled
     assert manager.num_free_slots == cache_size
+
+
+def _make_interleaved_av_positions(
+    offset: int, video_embeds: int, audio_embeds: int
+) -> list[PlaceholderRange]:
+    """Build interleaved video/audio PlaceholderRanges sharing one span."""
+    total = video_embeds + audio_embeds
+    if video_embeds == 0 or audio_embeds == 0:
+        is_video = torch.full((total,), video_embeds > 0, dtype=torch.bool)
+    else:
+        # Interleave in two halves when divisible, else block-interleave.
+        v_first = video_embeds // 2
+        a_first = audio_embeds // 2
+        v_second = video_embeds - v_first
+        a_second = audio_embeds - a_first
+        is_video = torch.cat(
+            [
+                torch.ones(v_first, dtype=torch.bool),
+                torch.zeros(a_first, dtype=torch.bool),
+                torch.ones(v_second, dtype=torch.bool),
+                torch.zeros(a_second, dtype=torch.bool),
+            ]
+        )
+    return [
+        PlaceholderRange(offset=offset, length=total, is_embed=is_video),
+        PlaceholderRange(offset=offset, length=total, is_embed=~is_video),
+    ]
+
+
+def _run_scheduler_steps(scheduler: Scheduler, max_steps: int = 50) -> int:
+    """Drive scheduler until all requests finish or max_steps is reached."""
+    for step in range(1, max_steps + 1):
+        if not scheduler.has_unfinished_requests():
+            return step - 1
+        output = scheduler.schedule()
+        req_ids = list(output.num_scheduled_tokens.keys())
+        if not req_ids:
+            raise AssertionError(
+                f"Scheduler stalled with no scheduled tokens at step {step}"
+            )
+        sampled = []
+        for req_id in req_ids:
+            req = scheduler.requests[req_id]
+            sampled.append(
+                [0] if req.num_computed_tokens >= req.num_prompt_tokens else []
+            )
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(req_ids=req_ids, sampled_token_ids=sampled),
+        )
+    running_state = [
+        (r.request_id, r.num_computed_tokens, r.num_prompt_tokens)
+        for r in scheduler.running
+    ]
+    waiting_state = [
+        (r.request_id, r.num_computed_tokens, r.num_prompt_tokens)
+        for r in scheduler.waiting
+    ]
+    raise AssertionError(
+        f"Scheduler did not finish within {max_steps} steps "
+        f"(running={running_state}, waiting={waiting_state})"
+    )
+
+
+def test_overlapping_av_rollback_leak_no_deadlock():
+    """Scenario 1 from #79478: partial admission rollback must not leak video
+    in encoder cache when audio in the same overlapping span does not fit."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1000,
+        max_model_len=1000,
+        long_prefill_token_threshold=0,
+        encoder_cache_size=1000,
+    )
+    scheduler.max_num_encoder_input_tokens = 1000
+
+    img = create_requests(
+        1,
+        num_tokens=120,
+        max_tokens=1,
+        mm_hashes_list=[["img"]],
+        mm_positions=[[PlaceholderRange(offset=10, length=100)]],
+        req_ids=["img"],
+    )[0]
+    req_a = create_requests(
+        1,
+        num_tokens=970,
+        max_tokens=1,
+        mm_hashes_list=[["a_vid", "a_aud"]],
+        mm_positions=[_make_interleaved_av_positions(10, 600, 350)],
+        req_ids=["A"],
+    )[0]
+    req_b = create_requests(
+        1,
+        num_tokens=450,
+        max_tokens=1,
+        mm_hashes_list=[["b_vid", "b_aud"]],
+        mm_positions=[_make_interleaved_av_positions(10, 250, 180)],
+        req_ids=["B"],
+    )[0]
+
+    for r in (img, req_a, req_b):
+        scheduler.add_request(r)
+
+    step1 = scheduler.schedule()
+    # img uses 100 slots, leaving 900. A needs 600+350=950, so A must NOT
+    # allocate its video encoder input when its audio doesn't fit.
+    assert step1.scheduled_encoder_inputs.get("img") == [0]
+    assert "A" not in step1.scheduled_encoder_inputs
+
+    req_ids = list(step1.num_scheduled_tokens.keys())
+    sampled = [
+        [0]
+        if scheduler.requests[rid].num_computed_tokens
+        >= scheduler.requests[rid].num_prompt_tokens
+        else []
+        for rid in req_ids
+    ]
+    scheduler.update_from_output(
+        step1,
+        ModelRunnerOutput(req_ids=req_ids, sampled_token_ids=sampled),
+    )
+
+    _run_scheduler_steps(scheduler, max_steps=50)
+    assert not scheduler.has_unfinished_requests()
+
+
+def test_overlapping_av_chunked_prefill_threshold_no_deadlock():
+    """Scenario 2 from #79478: chunked prefill threshold must co-schedule
+    overlapping audio with video so two requests cannot both grab video and deadlock."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1000,
+        max_model_len=1000,
+        long_prefill_token_threshold=100,
+        encoder_cache_size=1000,
+    )
+    scheduler.max_num_encoder_input_tokens = 1000
+
+    is_video = torch.tensor(([True] * 200 + [False] * 125) * 2, dtype=torch.bool)
+    av_pos = [
+        PlaceholderRange(offset=10, length=650, is_embed=is_video),
+        PlaceholderRange(offset=10, length=650, is_embed=~is_video),
+    ]
+    req_c = create_requests(
+        1,
+        num_tokens=670,
+        max_tokens=1,
+        mm_hashes_list=[["c_vid", "c_aud"]],
+        mm_positions=[av_pos],
+        req_ids=["C"],
+    )[0]
+    req_d = create_requests(
+        1,
+        num_tokens=670,
+        max_tokens=1,
+        mm_hashes_list=[["d_vid", "d_aud"]],
+        mm_positions=[av_pos],
+        req_ids=["D"],
+    )[0]
+
+    scheduler.add_request(req_c)
+    scheduler.add_request(req_d)
+
+    step1 = scheduler.schedule()
+    # C starts its video chunk in [0, 100), so C's audio is co-scheduled atomically
+    # (400 + 250 = 650 slots), preventing D from grabbing D's video (400 slots).
+    assert step1.scheduled_encoder_inputs.get("C") == [0, 1]
+    assert "D" not in step1.scheduled_encoder_inputs
+
+    req_ids = list(step1.num_scheduled_tokens.keys())
+    sampled = [
+        [0]
+        if scheduler.requests[rid].num_computed_tokens
+        >= scheduler.requests[rid].num_prompt_tokens
+        else []
+        for rid in req_ids
+    ]
+    scheduler.update_from_output(
+        step1,
+        ModelRunnerOutput(req_ids=req_ids, sampled_token_ids=sampled),
+    )
+
+    _run_scheduler_steps(scheduler, max_steps=50)
+    assert not scheduler.has_unfinished_requests()
+
+
+def test_overlapping_av_cache_hit_rollback_releases_pin():
+    """Rollback inside an overlap group must release newly acquired cache hits
+    in that group while preserving earlier scheduled items."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1000,
+        max_model_len=1000,
+        encoder_cache_size=600,
+    )
+    scheduler.max_num_encoder_input_tokens = 1000
+    manager = scheduler.encoder_cache_manager
+
+    # Seed `vid_cached` (200 embeds) into freeable.
+    seed = create_requests(
+        1,
+        num_tokens=220,
+        mm_hashes_list=[["vid_cached"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=200)]],
+        req_ids=["seed"],
+    )[0]
+    manager.allocate(seed, 0)
+    manager.free(seed)
+    assert "vid_cached" in manager.freeable
+
+    # Request has image [10, 60) (50 embeds), then overlap group [70, 670):
+    # vid_cached (200 embeds, cached in freeable) + aud_new (400 embeds, uncached).
+    # Total needed = 50 + 200 + 400 = 650 > 600, so audio fails allocation.
+    is_vid = torch.cat(
+        [torch.ones(200, dtype=torch.bool), torch.zeros(400, dtype=torch.bool)]
+    )
+    req = create_requests(
+        1,
+        num_tokens=700,
+        max_tokens=1,
+        mm_hashes_list=[["img0", "vid_cached", "aud_new"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=10, length=50),
+                PlaceholderRange(offset=70, length=600, is_embed=is_vid),
+                PlaceholderRange(offset=70, length=600, is_embed=~is_vid),
+            ]
+        ],
+        req_ids=["A"],
+    )[0]
+    scheduler.add_request(req)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens["A"] == 70
+    assert output.scheduled_encoder_inputs["A"] == [0]
+    # vid_cached's cache hit must have been released back to freeable.
+    assert "vid_cached" in manager.freeable
+    assert "A" not in manager.cached["vid_cached"]
+    assert manager.num_free_slots == 350
+    assert manager.num_freeable_slots == 600
+
+
+def test_overlapping_av_skips_exhausted_modality_on_prefix_resume():
+    """If num_computed_tokens is past all embeddings of one modality in an
+    overlapping span, that exhausted modality is not scheduled."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1000,
+        max_model_len=1000,
+        encoder_cache_size=1000,
+    )
+    scheduler.max_num_encoder_input_tokens = 1000
+
+    # Video embeddings in [10, 60), audio embeddings in [60, 110).
+    is_vid = torch.cat(
+        [torch.ones(50, dtype=torch.bool), torch.zeros(50, dtype=torch.bool)]
+    )
+    req = create_requests(
+        1,
+        num_tokens=130,
+        max_tokens=1,
+        mm_hashes_list=[["vid", "aud"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=10, length=100, is_embed=is_vid),
+                PlaceholderRange(offset=10, length=100, is_embed=~is_vid),
+            ]
+        ],
+        req_ids=["R"],
+    )[0]
+    req.num_computed_tokens = 60
+    scheduler.add_request(req)
+
+    output = scheduler.schedule()
+    assert output.scheduled_encoder_inputs["R"] == [1]
+
+
+def test_overlapping_av_break_tokens_window_schedules_nothing():
+    """When current window contains is_embed=False for all items in an overlap
+    group, neither item is scheduled in that chunk."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=48,
+        max_model_len=256,
+        encoder_cache_size=256,
+    )
+    scheduler.max_num_encoder_input_tokens = 0
+
+    # [32, 48) has False for both video and audio; embeds start at 48.
+    is_vid = torch.cat(
+        [
+            torch.zeros(16, dtype=torch.bool),
+            torch.ones(8, dtype=torch.bool),
+            torch.zeros(8, dtype=torch.bool),
+        ]
+    )
+    is_aud = torch.cat(
+        [
+            torch.zeros(16, dtype=torch.bool),
+            torch.zeros(8, dtype=torch.bool),
+            torch.ones(8, dtype=torch.bool),
+        ]
+    )
+    req = create_requests(
+        1,
+        num_tokens=128,
+        mm_hashes_list=[["vid", "aud"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=32, length=32, is_embed=is_vid),
+                PlaceholderRange(offset=32, length=32, is_embed=is_aud),
+            ]
+        ],
+    )[0]
+    scheduler.add_request(req)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[req.request_id] == 48
+    assert not output.scheduled_encoder_inputs
+
+
+def test_partially_overlapping_spans_no_deadlock():
+    """Two requests with partially overlapping spans [10, 410) and [200, 500)
+    where f1 starts after the first chunk [0, 100) must not deadlock."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1000,
+        max_model_len=1000,
+        long_prefill_token_threshold=100,
+        encoder_cache_size=1000,
+    )
+    scheduler.max_num_encoder_input_tokens = 1000
+
+    req1 = create_requests(
+        1,
+        num_tokens=520,
+        max_tokens=1,
+        mm_hashes_list=[["r1_f0", "r1_f1"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=10, length=400),
+                PlaceholderRange(offset=200, length=300),
+            ]
+        ],
+        req_ids=["R1"],
+    )[0]
+    req2 = create_requests(
+        1,
+        num_tokens=520,
+        max_tokens=1,
+        mm_hashes_list=[["r2_f0", "r2_f1"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=10, length=400),
+                PlaceholderRange(offset=200, length=300),
+            ]
+        ],
+        req_ids=["R2"],
+    )[0]
+    scheduler.add_request(req1)
+    scheduler.add_request(req2)
+
+    _run_scheduler_steps(scheduler, max_steps=50)
+    assert not scheduler.has_unfinished_requests()
+
+
+@pytest.mark.parametrize(
+    ("req_id", "video_embeds", "audio_embeds"),
+    [("A", 600, 350), ("B", 250, 180), ("C", 400, 250)],
+)
+def test_single_overlapping_av_request_with_threshold_completes(
+    req_id: str, video_embeds: int, audio_embeds: int
+):
+    """Single requests A, B, C alone with threshold 100 still finish normally."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1000,
+        max_model_len=1000,
+        long_prefill_token_threshold=100,
+        encoder_cache_size=1000,
+    )
+    scheduler.max_num_encoder_input_tokens = 1000
+
+    req = create_requests(
+        1,
+        num_tokens=video_embeds + audio_embeds + 20,
+        max_tokens=1,
+        mm_hashes_list=[[f"{req_id}_vid", f"{req_id}_aud"]],
+        mm_positions=[_make_interleaved_av_positions(10, video_embeds, audio_embeds)],
+        req_ids=[req_id],
+    )[0]
+    scheduler.add_request(req)
+
+    _run_scheduler_steps(scheduler, max_steps=50)
+    assert not scheduler.has_unfinished_requests()
+
+
+@pytest.mark.parametrize("with_prefix_img", [False, True])
+def test_overlapping_av_rollback_restores_planned_evictions(with_prefix_img: bool):
+    """Rolling back a failing overlap group must restore speculative evictions
+    via rollback_planned_evictions, preserving unrelated freeable entries."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1000,
+        max_model_len=1000,
+        encoder_cache_size=600,
+    )
+    scheduler.max_num_encoder_input_tokens = 1000
+    manager = scheduler.encoder_cache_manager
+
+    # Seed unrelated `old_img` (200 embeds) into freeable: 400 free, 600 freeable.
+    seed = create_requests(
+        1,
+        num_tokens=220,
+        mm_hashes_list=[["old_img"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=200)]],
+        req_ids=["seed"],
+    )[0]
+    manager.allocate(seed, 0)
+    manager.free(seed)
+    assert "old_img" in manager.freeable
+    assert manager.num_free_slots == 400
+    assert manager.num_freeable_slots == 600
+
+    # Overlap group needs vid (450) + aud (200) = 650 > 600.
+    # vid (450) fits by speculatively evicting old_img (200), then aud (200)
+    # fails can_allocate and must restore old_img via rollback_planned_evictions.
+    is_vid = torch.cat(
+        [torch.ones(450, dtype=torch.bool), torch.zeros(200, dtype=torch.bool)]
+    )
+    if with_prefix_img:
+        # img0 (50) is scheduled before the failing overlap group at [70, 720).
+        hashes = ["img0", "vid", "aud"]
+        positions = [
+            PlaceholderRange(offset=10, length=50),
+            PlaceholderRange(offset=70, length=650, is_embed=is_vid),
+            PlaceholderRange(offset=70, length=650, is_embed=~is_vid),
+        ]
+        expected_tokens = 70
+        expected_inputs = [0]
+        expected_free_slots = 350
+    else:
+        hashes = ["vid", "aud"]
+        positions = [
+            PlaceholderRange(offset=10, length=650, is_embed=is_vid),
+            PlaceholderRange(offset=10, length=650, is_embed=~is_vid),
+        ]
+        expected_tokens = 10
+        expected_inputs = []
+        expected_free_slots = 400
+
+    req = create_requests(
+        1,
+        num_tokens=750,
+        max_tokens=1,
+        mm_hashes_list=[hashes],
+        mm_positions=[positions],
+        req_ids=["A"],
+    )[0]
+    scheduler.add_request(req)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens["A"] == expected_tokens
+    assert output.scheduled_encoder_inputs.get("A", []) == expected_inputs
+    assert "old_img" in manager.freeable
+    assert "old_img" not in output.free_encoder_mm_hashes
+    assert manager.num_free_slots == expected_free_slots
+    assert manager.num_freeable_slots == 600

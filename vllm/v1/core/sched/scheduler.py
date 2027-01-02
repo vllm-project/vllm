@@ -38,7 +38,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStat
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.multimodal.encoder_budget import MultiModalBudget
-from vllm.multimodal.inputs import MultiModalKwargsItem
+from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.outputs import RequestError
 from vllm.v1.core.encoder_cache_manager import (
@@ -2434,6 +2434,20 @@ class Scheduler(SchedulerInterface):
             return [], 0, encoder_compute_budget, [], [], []
         return (*inputs, evictions)
 
+    @staticmethod
+    def _has_mm_embeds_in_range(
+        mm_feature: "MultiModalFeatureSpec", start: int, end: int
+    ) -> bool:
+        pos = mm_feature.mm_position
+        start_idx_rel = max(0, start - pos.offset)
+        end_idx_rel = min(pos.length, end - pos.offset)
+        if start_idx_rel >= end_idx_rel:
+            return False
+        embeds_start, embeds_end = pos.get_embeds_indices_in_range(
+            start_idx_rel, end_idx_rel
+        )
+        return embeds_start < embeds_end
+
     def _try_schedule_encoder_inputs(
         self,
         request: Request,
@@ -2499,188 +2513,308 @@ class Scheduler(SchedulerInterface):
             and request.ec_transfer_params
             and not self.is_encoder_decoder
         ):
+            # Extend scan_hi past hi so ECConnector readmission checks cover
+            # overlapping features whose spans extend beyond encoder_window_end.
+            scan_hi = hi
+            if lo < hi:
+                max_end = max(
+                    mm_features[j].mm_position.offset
+                    + mm_features[j].mm_position.length
+                    for j in range(lo, hi)
+                )
+                while (
+                    scan_hi < len(mm_features)
+                    and mm_features[scan_hi].mm_position.offset < max_end
+                ):
+                    pos = mm_features[scan_hi].mm_position
+                    max_end = max(max_end, pos.offset + pos.length)
+                    scan_hi += 1
             cached_inputs = {
                 i
-                for i in range(lo, hi)
+                for i in range(lo, scan_hi)
                 if self.encoder_cache_manager.get_cached_num_encoder_embeds(request, i)
                 == request.get_num_encoder_embeds(i)
             }
 
-        for i in range(lo, hi):
-            mm_feature = mm_features[i]
-            start_pos = mm_feature.mm_position.offset
-            num_encoder_tokens = mm_feature.mm_position.length
-            num_encoder_embeds = mm_feature.mm_position.get_num_embeds()
-            item_identifier = mm_feature.identifier
-
-            if self.is_encoder_decoder and num_computed_tokens > 0:
-                assert start_pos == 0, (
-                    "Encoder input should be processed at the beginning of "
-                    "the sequence when encoder-decoder models are used."
-                )
-                # Encoder input has already been computed
-                # The calculation here is a bit different. We don't turn encoder
-                # output into tokens that get processed by the decoder and
-                # reflected in num_computed_tokens. Instead, start_pos reflects
-                # the position where we need to ensure we calculate encoder
-                # inputs. This should always be 0 to ensure we calculate encoder
-                # inputs before running the decoder.  Once we've calculated some
-                # decoder tokens (num_computed_tokens > 0), then we know we
-                # already calculated encoder inputs and can skip here.
-                continue
-
-            # If no encoder input chunking is allowed, we do not want to
-            # partially schedule a multimodal item. If the scheduled range would
-            # only cover part of the mm input, roll back to before the mm item.
-            if (
-                self.scheduler_config.disable_chunked_mm_input
-                and not self.is_encoder_decoder
-                and (num_computed_tokens + num_new_tokens)
-                < (start_pos + num_encoder_tokens)
-            ):
-                if num_computed_tokens < start_pos:
-                    # Account for EAGLE shift when rolling back to avoid
-                    # encoder cache miss. This ensures the scheduled range
-                    # stops before start_pos even with the shift.
-                    num_new_tokens = max(
-                        0, start_pos - (num_computed_tokens + shift_computed_tokens)
-                    )
-                else:
-                    # The chunk starts on or inside the item (a prefix cache hit
-                    # can end inside it), so there is nothing to roll back to.
-                    # Schedule nothing until the rest of the item fits.
-                    num_new_tokens = 0
-                break
-
+        i = lo
+        while i < hi:
+            group_start = i
+            group_start_pos = mm_features[i].mm_position.offset
+            group_end_pos = group_start_pos + mm_features[i].mm_position.length
+            group_end = i + 1
             if not self.is_encoder_decoder:
-                # We are not using the encoder cache for encoder-decoder models,
-                # yet.
-                if item_identifier in mm_hashes_to_schedule:
-                    scheduled_num_encoder_embeds = mm_hashes_to_schedule[
-                        item_identifier
-                    ]
-                    if self._reject_on_encoder_cache_embed_mismatch(
-                        request,
-                        i,
-                        item_identifier,
-                        scheduled_num_encoder_embeds,
-                        num_encoder_embeds,
-                    ):
-                        return [], 0, encoder_compute_budget, [], []
-                    # The same encoder input has already been scheduled in the
-                    # current step.
-                    duplicate_encoder_inputs.append(i)
+                while (
+                    group_end < len(mm_features)
+                    and mm_features[group_end].mm_position.offset < group_end_pos
+                ):
+                    pos = mm_features[group_end].mm_position
+                    group_end_pos = max(group_end_pos, pos.offset + pos.length)
+                    group_end += 1
+
+            is_overlap_group = group_end - group_start > 1
+            if is_overlap_group:
+                if (
+                    self.scheduler_config.disable_chunked_mm_input
+                    and (num_computed_tokens + num_new_tokens) < group_end_pos
+                ):
+                    if num_computed_tokens < group_start_pos:
+                        num_new_tokens = max(
+                            0,
+                            group_start_pos
+                            - (num_computed_tokens + shift_computed_tokens),
+                        )
+                    else:
+                        num_new_tokens = 0
+                    break
+
+                # Skip the overlap group if no item has embeddings in this chunk.
+                if not any(
+                    self._has_mm_embeds_in_range(
+                        mm_features[k], num_computed_tokens, encoder_window_end
+                    )
+                    for k in range(group_start, group_end)
+                ):
+                    i = group_end
                     continue
 
-                cached_num_encoder_embeds = (
-                    self.encoder_cache_manager.get_cached_num_encoder_embeds(
-                        request, i, include_pending=True
-                    )
+                saved_encoder_inputs_len = len(encoder_inputs_to_schedule)
+                saved_external_loads_len = len(external_load_encoder_input)
+                saved_duplicates_len = len(duplicate_encoder_inputs)
+                saved_publication_len = (
+                    len(publication_inputs) if publication_inputs is not None else 0
                 )
-                if cached_num_encoder_embeds is not None and (
-                    self._reject_on_encoder_cache_embed_mismatch(
-                        request,
-                        i,
-                        item_identifier,
-                        cached_num_encoder_embeds,
-                        num_encoder_embeds,
+                saved_new_cache_hits_len = (
+                    len(new_cache_hits) if new_cache_hits is not None else 0
+                )
+                saved_pending_evictions_len = (
+                    len(pending_evictions) if pending_evictions is not None else 0
+                )
+                saved_num_embeds = num_embeds_to_schedule
+                saved_compute_budget = encoder_compute_budget
+                group_added_hashes: list[str] = []
+                group_new_cache_hits: list[int] = []
+
+            aborted = False
+            for k in range(group_start, group_end):
+                mm_feature = mm_features[k]
+                start_pos = mm_feature.mm_position.offset
+                num_encoder_tokens = mm_feature.mm_position.length
+                num_encoder_embeds = mm_feature.mm_position.get_num_embeds()
+                item_identifier = mm_feature.identifier
+
+                if self.is_encoder_decoder and num_computed_tokens > 0:
+                    assert start_pos == 0, (
+                        "Encoder input should be processed at the beginning of "
+                        "the sequence when encoder-decoder models are used."
                     )
+                    # Encoder input has already been computed
+                    # The calculation here is a bit different. We don't turn encoder
+                    # output into tokens that get processed by the decoder and
+                    # reflected in num_computed_tokens. Instead, start_pos reflects
+                    # the position where we need to ensure we calculate encoder
+                    # inputs. This should always be 0 to ensure we calculate encoder
+                    # inputs before running the decoder.  Once we've calculated some
+                    # decoder tokens (num_computed_tokens > 0), then we know we
+                    # already calculated encoder inputs and can skip here.
+                    continue
+
+                if is_overlap_group:
+                    # Skip modalities whose remaining embeddings are already computed.
+                    if not self._has_mm_embeds_in_range(
+                        mm_feature,
+                        num_computed_tokens,
+                        start_pos + num_encoder_tokens,
+                    ):
+                        continue
+                else:
+                    # If no encoder input chunking is allowed, we do not want to
+                    # partially schedule a multimodal item. If the scheduled range
+                    # would only cover part of the mm input, roll back to before
+                    # the mm item.
+                    if (
+                        self.scheduler_config.disable_chunked_mm_input
+                        and not self.is_encoder_decoder
+                        and (num_computed_tokens + num_new_tokens)
+                        < (start_pos + num_encoder_tokens)
+                    ):
+                        if num_computed_tokens < start_pos:
+                            # Account for EAGLE shift when rolling back to avoid
+                            # encoder cache miss. This ensures the scheduled range
+                            # stops before start_pos even with the shift.
+                            num_new_tokens = max(
+                                0,
+                                start_pos
+                                - (num_computed_tokens + shift_computed_tokens),
+                            )
+                        else:
+                            # The chunk starts on or inside the item (a prefix
+                            # cache hit can end inside it), so there is nothing
+                            # to roll back to. Schedule nothing until the rest
+                            # of the item fits.
+                            num_new_tokens = 0
+                        aborted = True
+                        break
+
+                if not self.is_encoder_decoder:
+                    # We are not using the encoder cache for encoder-decoder
+                    # models, yet.
+                    if item_identifier in mm_hashes_to_schedule:
+                        scheduled_num_encoder_embeds = mm_hashes_to_schedule[
+                            item_identifier
+                        ]
+                        if self._reject_on_encoder_cache_embed_mismatch(
+                            request,
+                            k,
+                            item_identifier,
+                            scheduled_num_encoder_embeds,
+                            num_encoder_embeds,
+                        ):
+                            return [], 0, encoder_compute_budget, [], []
+                        # The same encoder input has already been scheduled in the
+                        # current step.
+                        duplicate_encoder_inputs.append(k)
+                        continue
+
+                    cached_num_encoder_embeds = (
+                        self.encoder_cache_manager.get_cached_num_encoder_embeds(
+                            request, k, include_pending=True
+                        )
+                    )
+                    if cached_num_encoder_embeds is not None and (
+                        self._reject_on_encoder_cache_embed_mismatch(
+                            request,
+                            k,
+                            item_identifier,
+                            cached_num_encoder_embeds,
+                            num_encoder_embeds,
+                        )
+                    ):
+                        return [], 0, encoder_compute_budget, [], []
+
+                    already_referenced = (
+                        k in self.encoder_cache_manager.get_cached_input_ids(request)
+                    )
+                    if self.encoder_cache_manager.check_and_update_cache(request, k):
+                        if not already_referenced:
+                            if is_overlap_group:
+                                group_new_cache_hits.append(k)
+                            if new_cache_hits is not None:
+                                new_cache_hits.append(k)
+                        # The encoder input is already computed and cached from a
+                        # previous step.
+                        continue
+
+                if not is_overlap_group and not self._has_mm_embeds_in_range(
+                    mm_feature, num_computed_tokens, encoder_window_end
                 ):
+                    continue
+
+                if publication_inputs is not None and self.ec_connector is not None:
+                    publication_num_embeds = (
+                        self.ec_connector.get_cache_publication_rows(request, k)
+                    )
+                    if publication_num_embeds is not None:
+                        if self._reject_on_encoder_cache_embed_mismatch(
+                            request,
+                            k,
+                            item_identifier,
+                            publication_num_embeds,
+                            num_encoder_embeds,
+                        ):
+                            return [], 0, encoder_compute_budget, [], []
+                        publication_inputs.append(k)
+                        mm_hashes_to_schedule[item_identifier] = num_encoder_embeds
+                        if is_overlap_group:
+                            group_added_hashes.append(item_identifier)
+                        continue
+
+                # Earlier allocations may evict a runner hit. If the connector
+                # still needs to fetch it, retry admission on the next step.
+                defer = (
+                    k in cached_inputs
+                    and self.ec_connector is not None
+                    and self.ec_connector.requires_encoder_cache_readmission(request, k)
+                )
+                load_from_connector = False
+                if self.ec_connector is not None and not defer:
+                    result = self.ec_connector.lookup_cache_item(item_identifier)
+                    load_from_connector = result is ECLookupResult.HIT
+                    defer = result is ECLookupResult.HIT_PENDING
+
+                # External loads need cache space but consume no encoder compute.
+                if defer or not self.encoder_cache_manager.can_allocate(
+                    request,
+                    k,
+                    num_encoder_embeds
+                    if load_from_connector
+                    else encoder_compute_budget,
+                    num_embeds_to_schedule,
+                    pending_evictions=pending_evictions,
+                ):
+                    # The input is pending or there is insufficient cache or compute.
+                    if blocked_inputs is not None:
+                        blocked_inputs.append(k)
+                    if is_overlap_group:
+                        del encoder_inputs_to_schedule[saved_encoder_inputs_len:]
+                        del external_load_encoder_input[saved_external_loads_len:]
+                        del duplicate_encoder_inputs[saved_duplicates_len:]
+                        if publication_inputs is not None:
+                            del publication_inputs[saved_publication_len:]
+                        for h in group_added_hashes:
+                            del mm_hashes_to_schedule[h]
+                        num_embeds_to_schedule = saved_num_embeds
+                        encoder_compute_budget = saved_compute_budget
+                        for hit_id in group_new_cache_hits:
+                            self.encoder_cache_manager.free_encoder_input(
+                                request, hit_id
+                            )
+                        if new_cache_hits is not None:
+                            del new_cache_hits[saved_new_cache_hits_len:]
+                        if pending_evictions is not None:
+                            self.encoder_cache_manager.rollback_planned_evictions(
+                                pending_evictions, saved_pending_evictions_len
+                            )
+                    rollback_pos = group_start_pos if is_overlap_group else start_pos
+                    # NOTE(woosuk): We assume that the encoder input tokens should
+                    # be processed altogether, as the encoder usually uses
+                    # bidirectional attention.
+                    if num_computed_tokens < rollback_pos:
+                        # We only schedule the decoder tokens just before the
+                        # encoder input. No drafter shift here: its read-ahead into
+                        # this unencoded input falls back to token embeddings.
+                        num_new_tokens = min(
+                            num_new_tokens, rollback_pos - num_computed_tokens
+                        )
+                    else:
+                        # Because of prefix caching, num_computed_tokens is greater
+                        # than start_pos even though its encoder input is not
+                        # available. In this case, we can't schedule any token for
+                        # the request in this step.
+                        num_new_tokens = 0
+                    aborted = True
+                    break
+
+                if load_from_connector:
+                    mm_hashes_to_schedule[item_identifier] = num_encoder_embeds
+                    if is_overlap_group:
+                        group_added_hashes.append(item_identifier)
+                    external_load_encoder_input.append(k)
+                    num_embeds_to_schedule += num_encoder_embeds
+                    continue
+
+                if self._reject_on_missing_encoder_input(request, k):
                     return [], 0, encoder_compute_budget, [], []
 
-                already_referenced = (
-                    new_cache_hits is None
-                    or i in self.encoder_cache_manager.get_cached_input_ids(request)
-                )
-                if self.encoder_cache_manager.check_and_update_cache(request, i):
-                    if new_cache_hits is not None and not already_referenced:
-                        new_cache_hits.append(i)
-                    # The encoder input is already computed and cached from a
-                    # previous step.
-                    continue
-
-            start_idx_rel = max(0, num_computed_tokens - start_pos)
-            end_idx_rel = min(num_encoder_tokens, encoder_window_end - start_pos)
-            curr_embeds_start, curr_embeds_end = (
-                mm_feature.mm_position.get_embeds_indices_in_range(
-                    start_idx_rel, end_idx_rel
-                )
-            )
-            if curr_embeds_start == curr_embeds_end:
-                continue
-
-            if publication_inputs is not None and self.ec_connector is not None:
-                publication_num_embeds = self.ec_connector.get_cache_publication_rows(
-                    request, i
-                )
-                if publication_num_embeds is not None:
-                    if self._reject_on_encoder_cache_embed_mismatch(
-                        request,
-                        i,
-                        item_identifier,
-                        publication_num_embeds,
-                        num_encoder_embeds,
-                    ):
-                        return [], 0, encoder_compute_budget, [], []
-                    publication_inputs.append(i)
-                    mm_hashes_to_schedule[item_identifier] = num_encoder_embeds
-                    continue
-
-            # Earlier allocations may evict a runner hit. If the connector
-            # still needs to fetch it, retry admission on the next step.
-            defer = (
-                i in cached_inputs
-                and self.ec_connector is not None
-                and self.ec_connector.requires_encoder_cache_readmission(request, i)
-            )
-            load_from_connector = False
-            if self.ec_connector is not None and not defer:
-                result = self.ec_connector.lookup_cache_item(item_identifier)
-                load_from_connector = result is ECLookupResult.HIT
-                defer = result is ECLookupResult.HIT_PENDING
-
-            # External loads need cache space but consume no encoder compute.
-            if defer or not self.encoder_cache_manager.can_allocate(
-                request,
-                i,
-                num_encoder_embeds if load_from_connector else encoder_compute_budget,
-                num_embeds_to_schedule,
-                pending_evictions=pending_evictions,
-            ):
-                # The input is pending or there is insufficient cache or compute.
-                if blocked_inputs is not None:
-                    blocked_inputs.append(i)
-                # NOTE(woosuk): We assume that the encoder input tokens should
-                # be processed altogether, as the encoder usually uses
-                # bidirectional attention.
-                if num_computed_tokens < start_pos:
-                    # We only schedule the decoder tokens just before the
-                    # encoder input. No drafter shift here: its read-ahead into
-                    # this unencoded input falls back to token embeddings.
-                    num_new_tokens = min(
-                        num_new_tokens, start_pos - num_computed_tokens
-                    )
-                else:
-                    # Because of prefix caching, num_computed_tokens is greater
-                    # than start_pos even though its encoder input is not
-                    # available. In this case, we can't schedule any token for
-                    # the request in this step.
-                    num_new_tokens = 0
-                break
-
-            if load_from_connector:
-                mm_hashes_to_schedule[item_identifier] = num_encoder_embeds
-                external_load_encoder_input.append(i)
                 num_embeds_to_schedule += num_encoder_embeds
-                continue
+                encoder_compute_budget -= num_encoder_embeds
+                mm_hashes_to_schedule[item_identifier] = num_encoder_embeds
+                if is_overlap_group:
+                    group_added_hashes.append(item_identifier)
+                encoder_inputs_to_schedule.append(k)
 
-            if self._reject_on_missing_encoder_input(request, i):
-                return [], 0, encoder_compute_budget, [], []
-
-            num_embeds_to_schedule += num_encoder_embeds
-            encoder_compute_budget -= num_encoder_embeds
-            mm_hashes_to_schedule[item_identifier] = num_encoder_embeds
-            encoder_inputs_to_schedule.append(i)
+            if aborted:
+                break
+            i = group_end
 
         return (
             encoder_inputs_to_schedule,
