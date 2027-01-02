@@ -12,6 +12,7 @@ from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.model_states.interface import PromptEmbedsOverlay
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
     SpeculatorCudaGraphManager,
 )
@@ -28,6 +29,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
     hidden states (and, for Gemma4, its KV cache) at each draft step.
     """
 
+    inputs_embeds: torch.Tensor | None = None
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
 
@@ -37,8 +40,6 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         self.sample_src_positions = torch.zeros(
             self.max_num_reqs, dtype=torch.int64, device=device
         )
-
-        self.inputs_embeds: torch.Tensor | None = None
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         prefill_mode = cudagraph_mode
@@ -63,11 +64,14 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
 
     def load_model(self, target_model: nn.Module) -> None:
         super().load_model(target_model)
-        if not self.supports_mm_inputs:
+        if not (self.supports_mm_inputs or self.supports_prompt_embeds):
             return
 
         self.inputs_embeds = torch.zeros(
-            self.max_num_tokens, self.hidden_size, dtype=self.dtype, device=self.device
+            self.max_num_tokens,
+            self.inputs_embeds_size,
+            dtype=self.dtype,
+            device=self.device,
         )
 
     def _prefill_capture_inputs(
@@ -147,6 +151,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
         is_profile: bool = False,
         num_speculative_tokens: int | None = None,
+        prompt_embeds_overlay: PromptEmbedsOverlay | None = None,
     ) -> torch.Tensor:
         num_reqs = input_batch.num_reqs
         if num_speculative_tokens is None:
@@ -203,6 +208,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             max_query_len,
             input_batch.decode_graph_eligible,
         )
+        prompt_embeds_batch = input_batch
         if self.pcp_manager is not None:
             self.pcp_manager.prepare_draft_prefill(
                 input_batch, self.input_buffers.input_ids[:num_tokens_padded]
@@ -211,6 +217,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             if prefill is not None:
                 num_tokens = prefill.num_tokens
                 num_tokens_padded = prefill.num_tokens_after_padding
+                prompt_embeds_batch = prefill
             else:
                 self._mark_padding(input_batch.is_padding[:num_tokens_padded])
         self.hidden_states[:num_tokens_padded].copy_(hidden_states)
@@ -260,6 +267,12 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             )
 
         self.on_prefill_begin(num_reqs)
+        self._prepare_prefill_inputs_embeds(
+            prefill_batch_desc.num_tokens,
+            prompt_embeds_batch,
+            mm_inputs,
+            prompt_embeds_overlay if not dummy_run else None,
+        )
         if prefill_batch_desc.cg_mode == CUDAGraphMode.FULL:
             # Replay the full graph for draft prefill.
             assert self.prefill_cudagraph_manager is not None
@@ -275,7 +288,6 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 slot_mappings,
                 num_tokens_across_dp=num_tokens_across_dp,
                 cudagraph_runtime_mode=prefill_batch_desc.cg_mode,
-                mm_inputs=mm_inputs,
                 skip_sample=num_speculative_tokens == 0,
             )
         self.on_prefill_end(num_reqs)
@@ -309,6 +321,30 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
 
         return self.draft_tokens[:num_reqs]
 
+    def _prepare_prefill_inputs_embeds(
+        self,
+        num_tokens: int,
+        input_batch: InputBatch,
+        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None,
+        prompt_embeds_overlay: PromptEmbedsOverlay | None,
+    ) -> None:
+        if self.inputs_embeds is None:
+            return
+        input_buffers: InputBatch | InputBuffers = self.input_buffers
+        if self.pcp_manager is not None:
+            input_buffers, _ = self.pcp_manager.get_draft_input_buffers(
+                self.input_buffers, num_tokens
+            )
+        is_mm_embed = mm_inputs[1] if mm_inputs is not None else None
+        num_input_tokens = (
+            is_mm_embed.shape[0] if is_mm_embed is not None else num_tokens
+        )
+        self.inputs_embeds[:num_input_tokens] = self._embed_input_ids(
+            input_buffers.input_ids[:num_input_tokens], mm_inputs
+        )
+        if prompt_embeds_overlay is not None:
+            prompt_embeds_overlay(input_batch, self.inputs_embeds)
+
     @torch.inference_mode()
     def _run_model(
         self,
@@ -318,6 +354,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        embed_input_ids: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         input_buffers: InputBatch | InputBuffers = self.input_buffers
         is_padding = None
@@ -342,18 +379,15 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             is_padding=is_padding,
         ):
             inputs_embeds = None
-            if self.supports_mm_inputs:
-                assert self.inputs_embeds is not None
-                # Merge multimodal embeddings with input ids.
-                mm_embeds, is_mm_embed = mm_inputs or (None, None)
-                num_input_tokens = (
-                    is_mm_embed.shape[0] if is_mm_embed is not None else num_tokens
-                )
-                self.inputs_embeds[:num_input_tokens] = self.model.embed_input_ids(
-                    input_buffers.input_ids[:num_input_tokens],
-                    multimodal_embeddings=mm_embeds,
-                    is_multimodal=is_mm_embed,
-                )
+            if self.inputs_embeds is not None:
+                if embed_input_ids:
+                    is_mm_embed = mm_inputs[1] if mm_inputs is not None else None
+                    num_input_tokens = (
+                        is_mm_embed.shape[0] if is_mm_embed is not None else num_tokens
+                    )
+                    self.inputs_embeds[:num_input_tokens] = self._embed_input_ids(
+                        input_buffers.input_ids[:num_input_tokens], mm_inputs
+                    )
                 inputs_embeds = self.inputs_embeds[:num_tokens]
 
             model_inputs = dict(
@@ -389,7 +423,6 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         slot_mappings: dict[str, torch.Tensor] | None,
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
-        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
         skip_sample: bool = False,
     ) -> None:
         last_token_indices = self.last_token_indices[:num_reqs]
@@ -406,7 +439,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             slot_mappings,
             num_tokens_across_dp=num_tokens_across_dp,
             cudagraph_runtime_mode=cudagraph_runtime_mode,
-            mm_inputs=mm_inputs,
+            embed_input_ids=False,
         )
         if self.pcp_manager is not None:
             last_hidden_states, hidden_states = self.pcp_manager.restore_draft_prefill(
