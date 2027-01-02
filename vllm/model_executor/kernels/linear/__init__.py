@@ -701,6 +701,28 @@ def choose_scaled_mm_linear_kernel(
     )
 
 
+def _should_prefer_cutlass_sm12x_fp8(weight_shape: tuple[int, int]) -> bool:
+    """On SM12x, untuned or batch-invariant FlashInfer FP8 GEMM falls back to
+    the blockwise CUTLASS runner (ScaleGranularityN=128, TileK=128), which
+    copies unaligned weights via torch.zeros + copy_ on every forward pass."""
+    n, k = weight_shape
+    if (
+        (n % 128 == 0 and k % 128 == 0)
+        or not current_platform.is_cuda()
+        or not current_platform.is_device_capability_family(120)
+        or _get_linear_backend(quantization="fp8_w8a8") != "auto"
+    ):
+        return False
+    if envs.VLLM_BATCH_INVARIANT or "fp8_gemm" in (
+        envs.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS or ()
+    ):
+        return True
+    from vllm.config import get_current_vllm_config_or_none
+
+    config = get_current_vllm_config_or_none()
+    return config is None or not config.kernel_config.enable_flashinfer_autotune
+
+
 def init_fp8_linear_kernel(
     activation_quant_key: QuantKey,
     weight_quant_key: QuantKey,
@@ -772,6 +794,8 @@ def init_fp8_linear_kernel(
                 scaled_mm_linear_kernel_config,
                 "fp8_w8a8",
             )
+        elif force_kernel is None and _should_prefer_cutlass_sm12x_fp8(weight_shape):
+            force_kernel = CutlassFp8LinearKernel
 
         kernel_type = choose_scaled_mm_linear_kernel(
             config=scaled_mm_linear_kernel_config,

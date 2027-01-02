@@ -22,6 +22,8 @@ from vllm.model_executor.kernels.linear import (
     ChannelWiseTorchFp8LinearKernel,
     CPUInt8LinearKernel,
     CutlassFp8BlockLinearKernel,
+    CutlassFp8LinearKernel,
+    FlashInferFp8LinearKernel,
     Fp8BlockLinearKernel,
     Fp8LinearKernel,
     Fp8LinearLayerConfig,
@@ -223,6 +225,139 @@ def test_cutlass_fp8_block_kernel_can_implement_shapes(
     )
     can_impl, _ = CutlassFp8BlockLinearKernel.can_implement(config)
     assert can_impl is expected
+
+
+@pytest.mark.parametrize(
+    (
+        "is_sm12x",
+        "weight_shape",
+        "autotune",
+        "skip_ops",
+        "batch_invariant",
+        "expected_cls",
+    ),
+    [
+        # Aligned TP=1 Nemotron-3.5 Mamba-2 in_proj keeps FlashInfer
+        (True, (18560, 4096), False, None, False, FlashInferFp8LinearKernel),
+        # Unaligned TP=2 N and unaligned K prefer CUTLASS when untuned
+        (True, (9280, 4096), False, None, False, CutlassFp8LinearKernel),
+        (True, (4096, 4032), False, None, False, CutlassFp8LinearKernel),
+        # Tuned auto mode keeps FlashInfer (cuBLAS/cuDNN avoid the SM12x copy)
+        (True, (9280, 4096), True, None, False, FlashInferFp8LinearKernel),
+        # Skipping fp8_gemm autotune or enabling batch-invariance prefers CUTLASS
+        (True, (9280, 4096), True, "fp8_gemm", False, CutlassFp8LinearKernel),
+        (True, (9280, 4096), True, None, True, CutlassFp8LinearKernel),
+        # Non-SM12x (e.g. SM100/SM103) is unaffected
+        (False, (9280, 4096), False, None, False, FlashInferFp8LinearKernel),
+    ],
+)
+@patch.object(CutlassFp8LinearKernel, "is_supported", return_value=(True, None))
+@patch.object(FlashInferFp8LinearKernel, "is_supported", return_value=(True, None))
+@patch("vllm.model_executor.kernels.linear.current_platform")
+def test_sm12x_unaligned_fp8_prefers_cutlass_when_untuned(
+    platform_mock,
+    _fi_supported,
+    _cutlass_supported,
+    monkeypatch,
+    is_sm12x,
+    weight_shape,
+    autotune,
+    skip_ops,
+    batch_invariant,
+    expected_cls,
+):
+    platform_mock._enum = PlatformEnum.CUDA
+    platform_mock.is_cuda.return_value = True
+    platform_mock.is_rocm.return_value = False
+    platform_mock.is_device_capability_family.return_value = is_sm12x
+    platform_mock.get_device_capability.return_value = MagicMock(
+        to_int=MagicMock(return_value=121 if is_sm12x else 100)
+    )
+    if skip_ops is not None:
+        monkeypatch.setenv("VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS", skip_ops)
+    else:
+        monkeypatch.delenv("VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS", raising=False)
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1" if batch_invariant else "0")
+
+    config = VllmConfig(kernel_config=KernelConfig(enable_flashinfer_autotune=autotune))
+    with set_current_vllm_config(config):
+        kernel = init_fp8_linear_kernel(
+            activation_quant_key=kFp8StaticTensorSym,
+            weight_quant_key=kFp8StaticTensorSym,
+            input_dtype=torch.bfloat16,
+            out_dtype=torch.bfloat16,
+            weight_shape=weight_shape,
+        )
+    assert type(kernel) is expected_cls
+
+
+@pytest.mark.parametrize(
+    "kernel_config",
+    [
+        KernelConfig(
+            linear_backend="flashinfer_cutlass",
+            enable_flashinfer_autotune=False,
+        ),
+        KernelConfig(
+            linear_backend="auto",
+            linear_backend_per_quant={"fp8_w8a8": "flashinfer_cutlass"},
+            enable_flashinfer_autotune=False,
+        ),
+    ],
+    ids=["linear_backend", "linear_backend_per_quant"],
+)
+@patch.object(CutlassFp8LinearKernel, "is_supported", return_value=(True, None))
+@patch.object(FlashInferFp8LinearKernel, "is_supported", return_value=(True, None))
+@patch("vllm.model_executor.kernels.linear.current_platform")
+def test_sm12x_unaligned_fp8_explicit_flashinfer_override(
+    platform_mock, _fi_supported, _cutlass_supported, monkeypatch, kernel_config
+):
+    platform_mock._enum = PlatformEnum.CUDA
+    platform_mock.is_cuda.return_value = True
+    platform_mock.is_rocm.return_value = False
+    platform_mock.is_device_capability_family.return_value = True
+    platform_mock.get_device_capability.return_value = MagicMock(
+        to_int=MagicMock(return_value=121)
+    )
+    monkeypatch.delenv("VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS", raising=False)
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
+
+    with set_current_vllm_config(VllmConfig(kernel_config=kernel_config)):
+        kernel = init_fp8_linear_kernel(
+            activation_quant_key=kFp8StaticTensorSym,
+            weight_quant_key=kFp8StaticTensorSym,
+            input_dtype=torch.bfloat16,
+            out_dtype=torch.bfloat16,
+            weight_shape=(9280, 4096),
+        )
+    assert type(kernel) is FlashInferFp8LinearKernel
+
+
+@patch.object(CutlassFp8LinearKernel, "is_supported", return_value=(True, None))
+@patch.object(FlashInferFp8LinearKernel, "is_supported", return_value=(True, None))
+@patch("vllm.model_executor.kernels.linear.current_platform")
+def test_sm12x_unaligned_fp8_falls_back_when_cutlass_disabled(
+    platform_mock, _fi_supported, _cutlass_supported, monkeypatch
+):
+    platform_mock._enum = PlatformEnum.CUDA
+    platform_mock.is_cuda.return_value = True
+    platform_mock.is_rocm.return_value = False
+    platform_mock.is_device_capability_family.return_value = True
+    platform_mock.get_device_capability.return_value = MagicMock(
+        to_int=MagicMock(return_value=121)
+    )
+    monkeypatch.setenv("VLLM_DISABLED_KERNELS", "CutlassFp8LinearKernel")
+
+    config = VllmConfig(kernel_config=KernelConfig(enable_flashinfer_autotune=False))
+    with set_current_vllm_config(config):
+        kernel = init_fp8_linear_kernel(
+            activation_quant_key=kFp8StaticTensorSym,
+            weight_quant_key=kFp8StaticTensorSym,
+            input_dtype=torch.bfloat16,
+            out_dtype=torch.bfloat16,
+            weight_shape=(9280, 4096),
+        )
+    assert type(kernel) is FlashInferFp8LinearKernel
 
 
 def _make_compressed_tensors_per_tensor_int8_scheme():
