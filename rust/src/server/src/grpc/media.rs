@@ -298,7 +298,7 @@ fn raw_part_from_proto(
         .ok_or_else(|| Status::invalid_argument(format!("media[{index}].source is required")))?;
     match &source {
         pb::media_item::Source::Url(url) => {
-            validate_media_uri(index, "url", url, &["http", "https"])?;
+            validate_media_uri(index, "url", url, &["http", "https", "file"])?;
         }
         pb::media_item::Source::DataUri(uri) => {
             validate_media_uri(index, "data_uri", uri, &["data"])?;
@@ -539,7 +539,7 @@ mod tests {
         value: &str,
     ) -> Result<(), String> {
         let schemes: &[&str] = match field {
-            "url" => &["http", "https"],
+            "url" => &["http", "https", "file"],
             _ => &["data"],
         };
         check(0, field, value, schemes).map_err(|error| {
@@ -589,9 +589,9 @@ mod tests {
             url "HTTP://media.example/a.png": ok
             url "http://[::1": media[0].url is not a valid URI
             url "https://media.example:99999/a.png": media[0].url is not a valid URI
-            url "file:///tmp/a.png": media[0].url must use the http or https scheme
-            url "data:image/png;base64,AAAA": media[0].url must use the http or https scheme
-            url "data:image/png;base64": media[0].url must use the http or https scheme
+            url "file:///tmp/a.png": ok
+            url "data:image/png;base64,AAAA": media[0].url must use the http or https or file scheme
+            url "data:image/png;base64": media[0].url must use the http or https or file scheme
             url "media.example/a.png": media[0].url is not a valid URI
         "#]].assert_eq(&results);
     }
@@ -633,6 +633,22 @@ mod tests {
         assert_matches!(
             parts.as_slice(),
             [MediaContentPart::ImageUrl { url, .. }] if **url == uri
+        );
+    }
+
+    #[test]
+    fn file_url_is_accepted_as_raw_image() {
+        let media = pb::MediaItem {
+            modality: pb::Modality::Image as i32,
+            source: Some(pb::media_item::Source::Url("file:///tmp/a.png".to_owned())),
+            ..Default::default()
+        };
+        let RawMedia::Unexpanded(parts) = from_proto(vec![media], None).unwrap().raw else {
+            panic!("a raw file URL should be unexpanded");
+        };
+        assert_matches!(
+            parts.as_slice(),
+            [MediaContentPart::ImageUrl { url, .. }] if **url == "file:///tmp/a.png"
         );
     }
 
