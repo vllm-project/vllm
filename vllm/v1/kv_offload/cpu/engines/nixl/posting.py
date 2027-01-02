@@ -194,7 +194,7 @@ class Poster:
             job.set_post_error(RuntimeError(f"NIXL transfer setup failed: {e}"))
             return "ERR"
 
-        index = job.add_handle(handle, request.remote.region.peer)
+        index = job.add_handle(handle, request.remote.peer)
         try:
             with self._agent.lock:
                 state = self._agent.agent.transfer(handle)
