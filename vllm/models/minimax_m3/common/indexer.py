@@ -63,8 +63,17 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     SparseCacheRole,
 )
+from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 logger = init_logger(__name__)
+
+
+def ubatch_buffer(buffer: torch.Tensor | None, ndim: int) -> torch.Tensor | None:
+    """The calling DBO microbatch's copy of `buffer`, which holds one copy per
+    microbatch under a leading dimension unless its rank is `ndim`."""
+    if buffer is None or buffer.ndim == ndim:
+        return buffer
+    return buffer[dbo_current_ubatch_id()]
 
 
 class MiniMaxM3IndexerBackend(AttentionBackend):
@@ -408,11 +417,11 @@ class MiniMaxM3IndexerImpl(nn.Module):
         self.indexer_kv_dtype = indexer_kv_dtype
         # Shared, stable-address top-k output buffer (set by the model for the
         # cudagraph-safe MSA impl); None -> impl allocates fresh (eager).
-        self.topk_indices_buffer = topk_indices_buffer
+        self._topk_indices_buffer = topk_indices_buffer
         topk_completion_counter = None
         if current_platform.is_rocm() and topk_indices_buffer is not None:
             topk_completion_counter = torch.zeros(
-                topk_indices_buffer.shape[:2],
+                topk_indices_buffer.shape[-3:-1],
                 dtype=torch.int32,
                 device=topk_indices_buffer.device,
             )
@@ -429,6 +438,14 @@ class MiniMaxM3IndexerImpl(nn.Module):
             indexer_kv_dtype=indexer_kv_dtype,
             backend_cls=type(self).indexer_backend_cls,
         )
+
+    @property
+    def topk_indices_buffer(self) -> torch.Tensor | None:
+        return ubatch_buffer(self._topk_indices_buffer, 3)
+
+    @topk_indices_buffer.setter
+    def topk_indices_buffer(self, buffer: torch.Tensor | None) -> None:
+        self._topk_indices_buffer = buffer
 
     def reserve_workspace(self) -> None:
         """Reserve the workspace-manager scratch `forward` needs; called from
