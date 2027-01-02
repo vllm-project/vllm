@@ -27,6 +27,112 @@ for i, v in enumerate(test_sizes):
     test_sizes[i] -= v % 8
 
 
+def _check_p2p_cache(rank, root, cached):
+    import subprocess
+    from datetime import timedelta
+
+    from vllm.distributed.device_communicators.all_reduce_utils import (
+        gpu_p2p_access_check,
+    )
+    from vllm.distributed.parallel_state import (
+        destroy_distributed_environment,
+        init_distributed_environment,
+    )
+    from vllm.platforms.interface import set_assigned_physical_gpu_ids
+
+    init_distributed_environment(
+        world_size=2,
+        rank=rank,
+        local_rank=rank,
+        backend="gloo",
+        distributed_init_method=(root / "store").as_uri(),
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        # Local rank 0 skips the probe and goes straight to the next collective.
+        if rank == 1:
+            set_assigned_physical_gpu_ids([7, 2], [3, 1])
+            with pytest.MonkeyPatch.context() as m:
+                m.setenv("VLLM_CACHE_ROOT", str(root))
+                if cached:
+                    assert gpu_p2p_access_check(1, 0)
+                    assert not gpu_p2p_access_check(0, 1)
+                else:
+                    # Fail the external GPU probe without requiring a CUDA device.
+                    failure = subprocess.CompletedProcess([], 1, stderr=b"probe failed")
+                    m.setattr(subprocess, "run", Mock(return_value=failure))
+                    with pytest.raises(RuntimeError, match="probe failed"):
+                        gpu_p2p_access_check(1, 0)
+        dist.barrier()
+    finally:
+        destroy_distributed_environment()
+
+
+@pytest.mark.parametrize("cached", [True, False], ids=["disk-hit", "probe-error"])
+def test_p2p_cache_does_not_require_all_world_ranks(tmp_path, cached):
+    """A nonzero rank can read the cache or start a probe without its peers."""
+    cache = tmp_path / "gpu_p2p_access_cache_for_7,2.json"
+    if cached:
+        cache.write_text('{"1->0": true, "0->1": false}')
+    torch.multiprocessing.spawn(_check_p2p_cache, args=(tmp_path, cached), nprocs=2)
+    assert cache.exists() == cached
+
+
+def _race_p2p_cache(rank, cache, both_missed, probes):
+    import os
+    import subprocess
+
+    from vllm.distributed.device_communicators import all_reduce_utils as utils
+    from vllm.platforms.interface import set_assigned_physical_gpu_ids
+
+    set_assigned_physical_gpu_ids([7, 2], [3, 1])
+    real_exists = os.path.exists
+    missed = False
+
+    def synchronized_exists(path):
+        nonlocal missed
+        present = real_exists(path)
+        if path == str(cache) and not missed:
+            # Synchronize the first miss only. The recheck runs under the lock.
+            assert not present
+            missed = True
+            both_missed.wait()
+        return present
+
+    # Stub the external probe and its result, keeping the actual cache I/O.
+    probe = Mock(return_value=subprocess.CompletedProcess([], 0))
+    with pytest.MonkeyPatch.context() as m:
+        m.setenv("VLLM_CACHE_ROOT", str(cache.parent))
+        m.setattr(os.path, "exists", synchronized_exists)
+        m.setattr(subprocess, "run", probe)
+        m.setattr(utils.pickle, "load", lambda f: [True, False, True, True])
+        assert utils.gpu_p2p_access_check(0, 0) is True
+        assert utils.gpu_p2p_access_check(0, 1) is False
+        assert utils.gpu_p2p_access_check(1, 0) is True
+        assert utils.gpu_p2p_access_check(1, 1) is True
+    assert missed
+    probes[rank] = probe.call_count
+
+
+def test_p2p_cache_concurrent_misses(tmp_path):
+    """Two cold workers share one probe and both read the complete matrix."""
+    import json
+
+    cache = tmp_path / "gpu_p2p_access_cache_for_7,2.json"
+    ctx = torch.multiprocessing.get_context("spawn")
+    probes = ctx.Array("i", 2)
+    torch.multiprocessing.spawn(
+        _race_p2p_cache, args=(cache, ctx.Barrier(2, timeout=30), probes), nprocs=2
+    )
+    assert sorted(probes) == [0, 1], list(probes)
+    assert json.loads(cache.read_text()) == {
+        "0->0": True,
+        "0->1": False,
+        "1->0": True,
+        "1->1": True,
+    }
+
+
 @pytest.fixture
 def custom_allreduce():
     communicator = car.CustomAllreduce.__new__(car.CustomAllreduce)

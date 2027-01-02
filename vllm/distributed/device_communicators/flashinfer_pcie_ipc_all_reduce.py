@@ -100,9 +100,8 @@ class FlashInferPcieIpcAllReduce:
             if capability is not None
             else None
         )
-        # gpu_p2p_access_check barriers on the world group on first use, so all
-        # world ranks must agree on eligibility first. Vote on local
-        # preconditions before in_the_same_node_as so non-SM120 hosts skip it.
+        # Vote on local preconditions across the world first so all ranks
+        # can skip in_the_same_node_as() if any rank is ineligible.
         world_cpu_group = get_world_group().cpu_group
         local_eligible = (
             _pcie_ipc_available
