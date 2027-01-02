@@ -140,6 +140,7 @@ steps:
   device: intel_cpu
   no_plugin: true
   source_file_dependencies:
+  - csrc/cpu/micro_gemm/
   - csrc/cpu/sgl-kernels/
   - csrc/cpu/torch_bindings.cpp
   - vllm/_cpu_ops.py
