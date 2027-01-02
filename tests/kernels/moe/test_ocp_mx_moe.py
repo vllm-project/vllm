@@ -3013,6 +3013,15 @@ def test_moe_activation_override_wins_over_checkpoint(monkeypatch, override):
         ("auto", True, {"EMULATION", "MARLIN"}, "MARLIN", True, False),
         ("auto", True, {"EMULATION", "MARLIN"}, "EMULATION", True, True),
         ("auto", True, {"EMULATION"}, "EMULATION", True, False),
+        # TRITON_UNFUSED is offered for BF16 activations.
+        (
+            "auto",
+            False,
+            {"TRITON_UNFUSED", "EMULATION"},
+            "TRITON_UNFUSED",
+            False,
+            False,
+        ),
     ],
 )
 def test_select_mxfp4_moe_backend_respects_checkpoint_activation(
