@@ -223,6 +223,13 @@ def test_tail_falls_back_when_few_tokens_after_match():
     assert drafts == [[1, 2, 55]]
 
 
+def test_out_of_vocab_drafts_fall_back_to_last_sampled():
+    spec = _make_speculator(min_n=2, max_n=2, k=3)
+    vocab = spec.req_states.vocab_size
+    row = [1, 2, vocab, vocab - 1, -1, 1, 2]
+    assert _propose(spec, [row], last_sampled=[2]) == [[2, vocab - 1, 2]]
+
+
 def test_multibatch_mixed():
     """Mixed batch: row 0 matches, row 1 has no match."""
     spec = _make_speculator(min_n=2, max_n=2, k=2)
