@@ -22,7 +22,7 @@ use vllm_engine_core_client::protocol::lora::LoraRequest;
 use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmModality, PlaceholderRange};
 use vllm_engine_core_client::protocol::output::{
     EngineCoreEvent, EngineCoreEventType, EngineCoreFinishReason, EngineCoreOutput,
-    EngineCoreOutputs, RequestBatchOutputs, SpecDecodeOutputStats, SpecDecodeStep,
+    EngineCoreOutputs, RequestBatchOutputs, RequestError, SpecDecodeOutputStats, SpecDecodeStep,
 };
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
 use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
@@ -1176,6 +1176,65 @@ async fn abort_resolves_external_request_id_to_internal_before_reaching_engine()
     assert!(terminal.token_ids.is_empty());
     // The synthesized abort output carries no tokens, so no labels either.
     assert_eq!(terminal.weight_versions, WeightVersions::default());
+    assert!(stream.next().await.is_none());
+
+    let _ = shutdown_tx.send(());
+    engine_task.await.unwrap();
+    drop(stream);
+    llm.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abort_for_shutdown_ends_requests_with_retryable_error() {
+    let ipc = IpcNamespace::new().unwrap();
+    let handshake_address = ipc.handshake_endpoint();
+    let engine_id = b"engine-abort-shutdown".to_vec();
+
+    let (shutdown_tx, engine_task) = spawn_mock_engine_task(
+        handshake_address.clone(),
+        engine_id.clone(),
+        |dealer, push| {
+            Box::pin(async move {
+                let add = recv_engine_message(dealer).await;
+                let request: EngineCoreRequest = rmp_serde::from_slice(&add[1]).unwrap();
+
+                send_outputs(
+                    push,
+                    RequestBatchOutputs {
+                        outputs: vec![request_output(&request.request_id, vec![7], None)],
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+
+                // The engine is still told to stop working on the request.
+                let abort =
+                    timeout(Duration::from_secs(1), recv_engine_message(dealer)).await.unwrap();
+                assert_eq!(abort[0].as_ref(), &[0x01]);
+                let aborted_ids: Vec<String> = rmp_serde::from_slice(&abort[1]).unwrap();
+                assert_eq!(aborted_ids, vec![request.request_id]);
+            })
+        },
+    );
+
+    let llm = connect_async_llm_with_ipc(handshake_address, 0, "test-model", &ipc).await;
+    let mut stream = llm.generate(sample_generate_request("req-shutdown", 4)).await.unwrap();
+    let first = stream.next().await.unwrap().unwrap();
+    assert_eq!(first.token_ids, vec![7]);
+
+    assert_eq!(llm.abort_for_shutdown().await.unwrap(), 1);
+
+    // The stream ends with the retryable error instead of a plain abort, so
+    // frontends can answer 503 and the client retries on another instance.
+    let terminal = stream.next().await.unwrap().unwrap();
+    assert_eq!(
+        terminal.finish_reason,
+        Some(FinishReason::Error(Some(Box::new(
+            RequestError::engine_shutting_down()
+        ))))
+    );
+    assert!(terminal.token_ids.is_empty());
     assert!(stream.next().await.is_none());
 
     let _ = shutdown_tx.send(());
