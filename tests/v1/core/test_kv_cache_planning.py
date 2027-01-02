@@ -45,6 +45,7 @@ from vllm.v1.core.kv_cache_planning import (
     kv_cache_groups_tp_replicas,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
+    ChunkedLocalAttentionManager,
     CircularBufferManager,
     DFlashSlidingWindowManager,
     FullAttentionManager,
@@ -70,6 +71,7 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.worker.utils import allocate_kv_cache
 
 pytestmark = pytest.mark.cpu_test
 
@@ -2134,27 +2136,30 @@ def test_unify_hybrid_rejects_same_step_hits_false():
     assert groups[0].manager_config.params.same_step_hits is False
 
 
-def test_unify_all_sliding_window_mixed_block_sizes(caplog_vllm):
-    """All-sliding-window models whose layers differ only in block size (e.g.
-    skipped vs. quantized layers under `skip_page_size_padded`) align to the
-    largest block size into one `SlidingWindowManager` group when HMA is off."""
-    quant = new_sliding_window_layer(
-        sliding_window=128,
-        block_size=48,
-        num_kv_heads=2,
-        head_size=64,
-        dtype=torch.int8,
-        kv_quant_mode=KVQuantMode.INT8_PER_TOKEN_HEAD,
+@pytest.mark.parametrize("layout_name", ["LBNHC", "BLNHC"])
+def test_unify_all_sliding_window_mixed_block_sizes(
+    caplog_vllm, layout_name: str
+) -> None:
+    """All-sliding-window models with a shared local policy align to the largest
+    block size into one `SlidingWindowManager` group when HMA is off, preserving
+    real quantized inline-scale pages and non-overlapping layer/block views."""
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
+
+    quant_spec = TritonAttentionBackend.customize_spec(
+        AttentionSpec(
+            block_size=48,
+            num_kv_heads=2,
+            head_size=64,
+            dtype=torch.int8,
+            kv_quant_mode=KVQuantMode.INT8_PER_TOKEN_HEAD,
+            page_size_padded=16384,
+        )
     )
-    shared_page = quant.spec.page_size_bytes
-    skipped_padded = new_sliding_window_layer(
-        sliding_window=128,
-        block_size=16,
-        num_kv_heads=2,
-        head_size=64,
-        dtype=torch.bfloat16,
-        page_size_padded=shared_page,
-    )
+    assert quant_spec.unpadded_page_size_bytes == 13056
+    assert quant_spec.page_size_bytes == 16384
+    quant = SlidingWindowManager.layer_config(quant_spec, sliding_window=128)
+
+    # Real skipped BF16 layer filling the 16 KiB shared page naturally (no pad).
     skipped_unpadded = new_sliding_window_layer(
         sliding_window=128,
         block_size=32,
@@ -2162,47 +2167,448 @@ def test_unify_all_sliding_window_mixed_block_sizes(caplog_vllm):
         head_size=64,
         dtype=torch.bfloat16,
     )
+    # Padded skipped layer whose old 16 KiB padding must grow to 24 KiB at 48.
+    skipped_underpadded = new_sliding_window_layer(
+        sliding_window=128,
+        block_size=16,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.bfloat16,
+        page_size_padded=16384,
+    )
+    # Padded layer whose existing 32 KiB padding still covers 24 KiB at 48.
+    skipped_overpadded = new_sliding_window_layer(
+        sliding_window=128,
+        block_size=16,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.bfloat16,
+        page_size_padded=32768,
+    )
     layers = {
-        "layer.0": skipped_padded,
+        "layer.0": skipped_unpadded,
         "layer.1": quant,
-        "layer.2": skipped_unpadded,
+        "layer.2": skipped_underpadded,
+        "layer.3": skipped_overpadded,
     }
 
     vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=512))
-    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+    vllm_config.cache_config.kv_cache_layout = layout_name
     vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = True
 
     caplog_vllm.clear()
-    scheduler_cfg, [worker_cfg] = plan_kv_cache(vllm_config, [layers], [64 << 20])
+    scheduler_cfg, [worker_cfg] = plan_kv_cache(vllm_config, [layers], [8 << 20])
 
     assert len(scheduler_cfg.kv_cache_groups) == 1
     group = scheduler_cfg.kv_cache_groups[0]
     assert group.manager_cls is SlidingWindowManager
     assert group.manager_config == quant.manager_config
     assert group.block_size == 48
-    resized_padded = group.kv_cache_specs["layer.0"]
-    assert resized_padded.block_size == 48
-    assert resized_padded.page_size_padded == resized_padded.unpadded_page_size_bytes
+
+    spec_0 = group.kv_cache_specs["layer.0"]
+    assert spec_0.block_size == 48
+    assert spec_0.page_size_padded is None
+    assert spec_0.page_size_bytes == 24576
+
     assert group.kv_cache_specs["layer.1"] == quant.spec
-    resized_unpadded = group.kv_cache_specs["layer.2"]
-    assert resized_unpadded.block_size == 48
-    assert resized_unpadded.page_size_padded is None
-    tensors = worker_cfg.kv_cache_tensors
-    assert [t.layers for t in tensors] == [["layer.0"], ["layer.1"], ["layer.2"]]
-    assert [t.block_stride for t in tensors] == [
-        resized_padded.page_size_bytes,
-        quant.spec.page_size_bytes,
-        resized_unpadded.page_size_bytes,
-    ]
-    assert [t.offset for t in tensors] == [
-        0,
-        tensors[0].layer_stride,
-        tensors[0].layer_stride + tensors[1].layer_stride,
-    ]
-    assert tensors[2].offset + tensors[2].layer_stride == tensors[0].size
+
+    spec_2 = group.kv_cache_specs["layer.2"]
+    assert spec_2.block_size == 48
+    assert spec_2.page_size_padded == 24576
+
+    spec_3 = group.kv_cache_specs["layer.3"]
+    assert spec_3.block_size == 48
+    assert spec_3.unpadded_page_size_bytes == 24576
+    assert spec_3.page_size_padded == 32768
+    assert spec_3.page_size_bytes == 32768
+
     assert "Hybrid KV cache manager is disabled for this hybrid model" not in (
         caplog_vllm.text
     )
+
+    views = allocate_kv_cache(
+        worker_cfg, torch.device("cpu"), KVCacheLayout[layout_name]
+    )
+    assert set(views) == set(layers)
+    assert worker_cfg.num_blocks >= 4
+    expected: dict[tuple[str, int], torch.Tensor] = {}
+    for layer_idx, (name, view) in enumerate(views.items(), start=1):
+        assert view.shape[0] == worker_cfg.num_blocks
+        assert view.shape[2] == 48
+        for block_id in range(4):
+            marker = layer_idx * 20 + block_id + 1
+            block_data = torch.full(view[block_id].shape, marker, dtype=view.dtype)
+            view[block_id].copy_(block_data)
+            expected[(name, block_id)] = block_data
+
+    for (name, block_id), block_data in expected.items():
+        assert torch.equal(views[name][block_id], block_data)
+
+
+def test_unify_full_and_swa_logs_hybrid_disabled_warning(caplog_vllm) -> None:
+    """Promoting SWA to FullAttentionManager still emits the HMA-off warning."""
+    layers = {
+        "full": new_kv_cache_layer(block_size=32, dtype=torch.bfloat16),
+        "swa": new_sliding_window_layer(
+            sliding_window=128, block_size=48, dtype=torch.bfloat16
+        ),
+    }
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=512))
+    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = True
+
+    caplog_vllm.clear()
+    groups = get_kv_cache_groups(vllm_config, layers)
+    assert len(groups) == 1
+    assert groups[0].manager_cls is FullAttentionManager
+    assert groups[0].block_size == 32
+    assert (
+        "Hybrid KV cache manager is disabled for this hybrid model" in caplog_vllm.text
+    )
+
+
+def test_unify_all_chunked_local_mixed_block_sizes() -> None:
+    """All-chunked-local models sharing one policy also align to max block size."""
+    layers = {
+        "c.0": new_chunked_local_attention_layer(
+            attention_chunk_size=128, block_size=16, dtype=torch.bfloat16
+        ),
+        "c.1": new_chunked_local_attention_layer(
+            attention_chunk_size=128, block_size=48, dtype=torch.int8
+        ),
+    }
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=512))
+    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = True
+
+    groups = get_kv_cache_groups(vllm_config, layers)
+    assert len(groups) == 1
+    assert groups[0].manager_cls is ChunkedLocalAttentionManager
+    assert groups[0].block_size == 48
+
+
+@pytest.mark.parametrize(
+    "layers",
+    [
+        pytest.param(
+            {
+                "s.0": new_sliding_window_layer(sliding_window=128, block_size=16),
+                "s.1": new_sliding_window_layer(sliding_window=256, block_size=32),
+            },
+            id="different_sliding_windows",
+        ),
+        pytest.param(
+            {
+                "c.0": sliding_window_layer(
+                    new_kv_cache_spec(block_size=16),
+                    sliding_window=4,
+                    same_step_hits=False,
+                ),
+                "c.1": sliding_window_layer(
+                    new_kv_cache_spec(block_size=32),
+                    sliding_window=4,
+                    same_step_hits=False,
+                ),
+            },
+            id="same_step_hits_false_mixed_block_sizes",
+        ),
+        pytest.param(
+            {
+                "s.0": new_sliding_window_layer(sliding_window=128, block_size=16),
+                "c.0": new_chunked_local_attention_layer(
+                    attention_chunk_size=128, block_size=32
+                ),
+            },
+            id="swa_and_chunked_local",
+        ),
+    ],
+)
+def test_unify_local_only_rejects_incompatible_policies(layers) -> None:
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=512))
+    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = True
+    with pytest.raises(ValueError, match="Failed to promote local KV cache specs"):
+        get_kv_cache_groups(vllm_config, layers)
+
+
+def test_hma_enabled_all_swa_mla_mixed_pages_does_not_fallback(caplog_vllm) -> None:
+    """When HMA is enabled, `_try_get_full_allocation_fallback_groups` must not
+    hijack local-only MLA models or log a false full-attention warning."""
+    specs = {
+        "swa_mla.0": sliding_window_layer(
+            MLAAttentionSpec(
+                block_size=16,
+                num_kv_heads=1,
+                head_size=576,
+                dtype=torch.float32,
+            ),
+            sliding_window=128,
+        ),
+        "swa_mla.1": sliding_window_layer(
+            MLAAttentionSpec(
+                block_size=32,
+                num_kv_heads=1,
+                head_size=512,
+                dtype=torch.float32,
+            ),
+            sliding_window=128,
+        ),
+    }
+    caplog_vllm.clear()
+    with pytest.raises(
+        NotImplementedError,
+        match="page size is not divisible by the maximum page size",
+    ):
+        get_kv_cache_groups(_grouping_config(), specs)
+    assert "treating sliding-window layers as full attention" not in caplog_vllm.text
+
+
+@pytest.mark.parametrize("layout_name", ["LBNHC", "BLNHC", "LBHNC", "BLHNC"])
+def test_unify_flashinfer_and_triton_padded_quant_reaches_binding(
+    layout_name: str,
+) -> None:
+    """FlashInfer (fixed [16, 32, 64]) + Triton (`MultipleOf(16)`, 16 KiB padded
+    INT8+scale page) selects the common directly executable 32-token block size
+    so allocation AND layer binding succeed across layer- and block-outer layouts."""
+    from typing import Any
+
+    from vllm.v1.attention.backend import MultipleOf
+    from vllm.v1.attention.backends.flashinfer import FlashInferBackend
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
+    from vllm.v1.core.kv_cache_planning import get_global_kv_cache_groups
+    from vllm.v1.worker.gpu.attn_utils import bind_kv_caches
+    from vllm.v1.worker.utils import (
+        AttentionGroup,
+        customize_layer_config,
+        prepare_kernel_block_sizes,
+    )
+
+    skipped = customize_layer_config(
+        FlashInferBackend,
+        SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=32,
+                num_kv_heads=2,
+                head_size=64,
+                dtype=torch.bfloat16,
+            ),
+            sliding_window=128,
+        ),
+        "layer.0",
+    )
+    quant = customize_layer_config(
+        TritonAttentionBackend,
+        SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=48,
+                num_kv_heads=2,
+                head_size=64,
+                dtype=torch.int8,
+                kv_quant_mode=KVQuantMode.INT8_PER_TOKEN_HEAD,
+                page_size_padded=16384,
+            ),
+            sliding_window=128,
+        ),
+        "layer.1",
+    )
+    assert isinstance(skipped.spec, AttentionSpec)
+    assert isinstance(quant.spec, AttentionSpec)
+    assert isinstance(skipped.spec.supported_kernel_block_sizes, tuple)
+    assert 32 in skipped.spec.supported_kernel_block_sizes
+    assert 48 not in skipped.spec.supported_kernel_block_sizes
+    assert quant.spec.supported_kernel_block_sizes == (MultipleOf(16),)
+    assert quant.spec.unpadded_page_size_bytes == 13056
+    assert quant.spec.page_size_bytes == 16384
+
+    layers = {"layer.0": skipped, "layer.1": quant}
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=512))
+    vllm_config.cache_config.kv_cache_layout = layout_name
+    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = True
+
+    global_groups = get_global_kv_cache_groups(vllm_config, [layers])
+    scheduler_cfg, [worker_cfg] = kv_cache_planning.plan_kv_cache(
+        vllm_config, [layers], [4 << 20], global_groups
+    )
+    assert len(scheduler_cfg.kv_cache_groups) == 1
+    group = worker_cfg.kv_cache_groups[0]
+    assert group.manager_cls is SlidingWindowManager
+    assert group.block_size == 32
+    assert group.kv_cache_specs["layer.0"].page_size_bytes == 16384
+    assert group.kv_cache_specs["layer.1"].page_size_bytes == 16384
+
+    attn_groups = [
+        AttentionGroup(
+            FlashInferBackend, ["layer.0"], group.kv_cache_specs["layer.0"], 0
+        ),
+        AttentionGroup(
+            TritonAttentionBackend, ["layer.1"], group.kv_cache_specs["layer.1"], 0
+        ),
+    ]
+    kernel_block_sizes = prepare_kernel_block_sizes(worker_cfg, [attn_groups])
+    assert kernel_block_sizes == [32]
+    for attn_group in attn_groups:
+        attn_group.create_metadata_builders(
+            vllm_config=vllm_config,
+            device=torch.device("cpu"),
+            kernel_block_size=kernel_block_sizes[0],
+            num_metadata_builders=0,
+            kv_cache_group=group,
+        )
+        assert attn_group.kernel_block_size is None
+
+    views = allocate_kv_cache(
+        worker_cfg,
+        torch.device("cpu"),
+        KVCacheLayout[layout_name],
+        kernel_block_sizes,
+    )
+    bound: dict[str, torch.Tensor] = {}
+    forward_ctx: dict[str, Any] = {
+        name: SimpleNamespace(
+            bind_kv_cache=lambda cache, n=name: bound.__setitem__(n, cache)
+        )
+        for name in layers
+    }
+    bind_kv_caches(views, forward_ctx, worker_cfg, vllm_config, attn_groups)
+    assert set(bound) == {"layer.0", "layer.1"}
+    assert tuple(bound["layer.0"].shape) == (worker_cfg.num_blocks, 2, 32, 128)
+    assert tuple(bound["layer.1"].shape) == (worker_cfg.num_blocks, 2, 32, 136)
+
+    bound["layer.0"][1].fill_(7)
+    bound["layer.1"][1].fill_(19)
+    assert torch.all(bound["layer.0"][1] == 7)
+    assert torch.all(bound["layer.1"][1] == 19)
+
+
+def test_unify_local_only_infeasible_backend_block_sizes_reports_details() -> None:
+    """Disjoint fixed backend kernel block sizes fail during planning with a
+    diagnostic listing layout, block sizes, page bytes, and kernel block sets."""
+    layers = {
+        "layer.0": SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=32,
+                num_kv_heads=2,
+                head_size=64,
+                dtype=torch.bfloat16,
+                supported_kernel_block_sizes=(32,),
+            ),
+            sliding_window=128,
+        ),
+        "layer.1": SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=48,
+                num_kv_heads=2,
+                head_size=64,
+                dtype=torch.int8,
+                supported_kernel_block_sizes=(48,),
+            ),
+            sliding_window=128,
+        ),
+    }
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=512))
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = True
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"Failed to promote local KV cache specs.*tried candidates.*"
+            r"layout=LBNHC.*"
+            r"layer\.0\(block_size=32, page_bytes=16384, kernel_blocks=\[32\]\).*"
+            r"layer\.1\(block_size=48, page_bytes=12288, kernel_blocks=\[48\]\)"
+        ),
+    ):
+        get_kv_cache_groups(vllm_config, layers)
+
+
+@pytest.mark.parametrize("layout_name", ["LBNHC", "BLNHC", "LBHNC", "BLHNC"])
+def test_unify_local_only_selects_smallest_larger_common_block_size(
+    layout_name: str,
+) -> None:
+    """When no block size `<= max_bs` is supported by all layers, planning falls
+    back to the smallest declared larger common block size (`64` for `{32, 64}`
+    and `{48, 64}`)."""
+    layers = {
+        "layer.0": SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=32,
+                num_kv_heads=2,
+                head_size=64,
+                dtype=torch.bfloat16,
+                supported_kernel_block_sizes=(32, 64),
+            ),
+            sliding_window=128,
+        ),
+        "layer.1": SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=48,
+                num_kv_heads=2,
+                head_size=64,
+                dtype=torch.int8,
+                supported_kernel_block_sizes=(48, 64),
+            ),
+            sliding_window=128,
+        ),
+    }
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=512))
+    vllm_config.cache_config.kv_cache_layout = layout_name
+    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = True
+
+    groups = get_kv_cache_groups(vllm_config, layers)
+    assert len(groups) == 1
+    assert groups[0].manager_cls is SlidingWindowManager
+    assert groups[0].block_size == 64
+
+
+def test_attention_spec_canonicalizes_kernel_blocks_and_preserves_tensor_grouping() -> (
+    None
+):
+    """Equivalent capability lists in different orders compare/hash equal across
+    workers, and physical KVCacheTensor packing ignores capability differences."""
+    from vllm.v1.core.kv_cache_planning import (
+        get_global_kv_cache_groups,
+        get_kv_cache_config_from_groups,
+    )
+
+    spec_a = AttentionSpec(
+        block_size=32,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.bfloat16,
+        supported_kernel_block_sizes=(64, 32, 16, 32),
+    )
+    spec_a_reordered = AttentionSpec(
+        block_size=32,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.bfloat16,
+        supported_kernel_block_sizes=(16, 32, 64),
+    )
+    spec_b = AttentionSpec(
+        block_size=32,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.bfloat16,
+        supported_kernel_block_sizes=(32, 64),
+    )
+    assert spec_a == spec_a_reordered
+    assert hash(spec_a) == hash(spec_a_reordered)
+    assert spec_a.supported_kernel_block_sizes == (16, 32, 64)
+
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=512))
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+
+    w0 = {
+        "a": FullAttentionManager.layer_config(spec_a),
+        "b": FullAttentionManager.layer_config(spec_b),
+        "c": FullAttentionManager.layer_config(spec_a),
+    }
+    w1 = {
+        "a": FullAttentionManager.layer_config(spec_a_reordered),
+        "b": FullAttentionManager.layer_config(spec_b),
+        "c": FullAttentionManager.layer_config(spec_a_reordered),
+    }
+    groups = get_global_kv_cache_groups(vllm_config, [w0, w1])
+    assert len(groups) == 1
+    kv_cfg = get_kv_cache_config_from_groups(vllm_config, groups, num_blocks=8)
+    assert [t.layers for t in kv_cfg.kv_cache_tensors] == [["a", "b", "c"]]
 
 
 def test_unify_kv_cache_spec_page_size_mamba():

@@ -598,6 +598,52 @@ class HiSparseHotPageSpec(HiSparsePageSpec):
         return math.lcm(row_bytes, alignment or 1)
 
 
+def block_size_is_supported(
+    supported_sizes: Sequence[Sequence[int | MultipleOf]],
+    block_size: int,
+) -> bool:
+    """Check if `block_size` is accepted by every backend constraint list."""
+    from vllm.v1.attention.backend import MultipleOf
+
+    for sizes in supported_sizes:
+        is_supported = False
+        for supported_size in sizes:
+            if isinstance(supported_size, int):
+                if block_size == supported_size:
+                    is_supported = True
+            elif isinstance(supported_size, MultipleOf):
+                if block_size % supported_size.base == 0:
+                    is_supported = True
+            else:
+                raise ValueError(f"Unknown supported size: {supported_size}")
+        if not is_supported:
+            return False
+    return True
+
+
+def select_common_kernel_block_size(
+    kv_manager_block_size: int,
+    supported_sizes: Sequence[Sequence[int | MultipleOf]],
+) -> int | None:
+    """Select the largest kernel block size dividing `kv_manager_block_size`
+    that every backend constraint list accepts, or `None` if none exists."""
+    if block_size_is_supported(supported_sizes, kv_manager_block_size):
+        return kv_manager_block_size
+
+    # MultipleOf constraints also accept the manager size if they accept a
+    # divisor; any remaining candidate must be an explicit int from a backend.
+    candidates = {
+        size
+        for sizes in supported_sizes
+        for size in sizes
+        if isinstance(size, int) and kv_manager_block_size % size == 0
+    }
+    for size in sorted(candidates, reverse=True):
+        if block_size_is_supported(supported_sizes, size):
+            return size
+    return None
+
+
 @dataclass(frozen=True, kw_only=True)
 class AttentionSpec(KVCacheSpec):
     dcp_sharded: bool = True
@@ -622,11 +668,26 @@ class AttentionSpec(KVCacheSpec):
     topk_buffer_width: int | None = None
     """Width of the model's sparse top-k indices buffer, including padding."""
     is_index_group_leader: bool = False
+    supported_kernel_block_sizes: tuple[int | MultipleOf, ...] | int | None = None
+    """Kernel block sizes accepted by the layer's attention backend, when known."""
 
     def __post_init__(self):
         super().__post_init__()
         if self.head_size_v is None:
             object.__setattr__(self, "head_size_v", self.head_size)
+        if self.supported_kernel_block_sizes is not None:
+            raw = (
+                (self.supported_kernel_block_sizes,)
+                if isinstance(self.supported_kernel_block_sizes, int)
+                else self.supported_kernel_block_sizes
+            )
+            canonical = tuple(
+                sorted(
+                    set(raw),
+                    key=lambda s: (0, s) if isinstance(s, int) else (1, s.base),
+                )
+            )
+            object.__setattr__(self, "supported_kernel_block_sizes", canonical)
 
     @property
     def num_heads(self) -> int:

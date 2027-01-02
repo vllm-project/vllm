@@ -40,6 +40,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     create_kv_cache_views,
     get_block_table_width,
+    select_common_kernel_block_size,
 )
 
 logger = init_logger(__name__)
@@ -496,8 +497,13 @@ def customize_attention_spec(
     spec = backend.customize_spec(spec)
     sizes = backend.get_supported_kernel_block_sizes_for_layers(spec, [layer_name])
     fixed_sizes = [s for s in sizes if isinstance(s, int)]
-    if spec.block_stride_alignment is None and sizes and fixed_sizes == sizes:
-        spec = replace(spec, block_stride_alignment=MultipleOf(max(fixed_sizes)))
+    updates: dict[str, Any] = {}
+    if sizes:
+        updates["supported_kernel_block_sizes"] = tuple(sizes)
+        if spec.block_stride_alignment is None and fixed_sizes == sizes:
+            updates["block_stride_alignment"] = MultipleOf(max(fixed_sizes))
+    if updates:
+        spec = replace(spec, **updates)
     return spec
 
 
@@ -513,30 +519,6 @@ def customize_layer_config(
     )
 
 
-def _block_size_is_supported(
-    supported_sizes: Sequence[list[int | MultipleOf]], block_size: int
-) -> bool:
-    """Check if the block size is supported by all backends.
-
-    An exact `int` declaration must match exactly; a `MultipleOf`
-    declaration accepts any multiple of its base.
-    """
-    for sizes in supported_sizes:
-        is_supported = False
-        for supported_size in sizes:
-            if isinstance(supported_size, int):
-                if block_size == supported_size:
-                    is_supported = True
-            elif isinstance(supported_size, MultipleOf):
-                if block_size % supported_size.base == 0:
-                    is_supported = True
-            else:
-                raise ValueError(f"Unknown supported size: {supported_size}")
-        if not is_supported:
-            return False
-    return True
-
-
 def select_common_block_size(
     kv_manager_block_size: int,
     backends: list[type[AttentionBackend]],
@@ -548,19 +530,6 @@ def select_common_block_size(
 
     If kv_manager_block_size is supported by all backends, return it directly.
     Otherwise, return the max supported size.
-
-    Args:
-        kv_manager_block_size: Block size of KV cache.
-        backends: List of attention backend classes.
-        kv_cache_specs: Per-backend cache specs for spec-specific constraints.
-        layer_names: Per-backend layer names for layer-specific constraints.
-
-    Returns:
-        The selected block size.
-
-    Raises:
-        ValueError: If no valid block size found.
-
     """
     specs = kv_cache_specs or [None] * len(backends)
     if layer_names is None:
@@ -573,21 +542,9 @@ def select_common_block_size(
             b.get_supported_kernel_block_sizes_for_layers(s, names)
             for b, s, names in zip(backends, specs, layer_names, strict=True)
         ]
-    if _block_size_is_supported(supported_sizes, kv_manager_block_size):
-        return kv_manager_block_size
-
-    # MultipleOf constraints also accept the manager size if they accept a divisor.
-    # Any remaining candidate must therefore be an explicit size from a backend.
-    candidates = {
-        size
-        for sizes in supported_sizes
-        for size in sizes
-        if isinstance(size, int) and kv_manager_block_size % size == 0
-    }
-
-    for size in sorted(candidates, reverse=True):
-        if _block_size_is_supported(supported_sizes, size):
-            return size
+    selected = select_common_kernel_block_size(kv_manager_block_size, supported_sizes)
+    if selected is not None:
+        return selected
     raise ValueError(
         f"No common block size for {kv_manager_block_size} ("
         + "; ".join(

@@ -76,6 +76,7 @@ from vllm.v1.core.kv_cache_utils import (
     frontend_block_hashes,
     get_request_block_hasher,
     init_none_hash,
+    resolve_cache_block_size,
     resolve_cache_hit_alignment_tokens,
     resolve_kv_cache_block_sizes,
     update_kv_cache_capacity,
@@ -374,19 +375,8 @@ class EngineCore:
 
         vllm_config.cache_config.num_gpu_blocks = scheduler_kv_cache_config.num_blocks
         kv_cache_groups = scheduler_kv_cache_config.kv_cache_groups
-        if kv_cache_groups:
-            # Exclude groups that opt out of prefix caching (e.g. a circular
-            # buffer, a 1-block/req scratch buffer with a small ring block):
-            # their small block_size would otherwise drag the global block_size
-            # below the real allocator block size and desync it from mamba.
-            participating = [
-                g.block_size for g in kv_cache_groups if g.prefix_cacheable
-            ]
-            vllm_config.cache_config.block_size = min(
-                participating
-                if participating
-                else [g.block_size for g in kv_cache_groups]
-            )
+        if (block_size := resolve_cache_block_size(kv_cache_groups)) is not None:
+            vllm_config.cache_config.block_size = block_size
         # With an extensible KV cache, `num_blocks` is the reserved capacity
         # until the post-warmup measurement below.
         extensible = vllm_config.cache_config.enable_extensible_kv_cache

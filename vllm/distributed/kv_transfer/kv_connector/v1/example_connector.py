@@ -26,7 +26,7 @@ from vllm.v1.kv_cache_interface import get_reusable_prefix_length
 if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
@@ -123,6 +123,93 @@ class ExampleConnector(KVConnectorBase_V1):
     # It does extra work which will overwrite the existing prefix-cache in GPU
     # - to remove the overhead, need to add some "mask" in the ReqMeta class
 
+    @staticmethod
+    def _resolve_block_size(
+        vllm_config: "VllmConfig",
+        kv_cache_config: "KVCacheConfig | None",
+    ) -> int:
+        dcp_size = vllm_config.parallel_config.max_dcp_size
+        if kv_cache_config is not None:
+            groups = (
+                kv_cache_config.global_kv_cache_groups
+                or kv_cache_config.kv_cache_groups
+            )
+            if len(groups) > 1:
+                raise ValueError(
+                    "ExampleConnector only supports a single KV cache group, "
+                    f"got {len(groups)} groups."
+                )
+            if len(groups) == 1:
+                if dcp_size > 1 and groups[0].dcp_sharded:
+                    raise ValueError(
+                        "ExampleConnector does not support DCP-sharded KV cache groups."
+                    )
+                return groups[0].block_size
+        elif dcp_size > 1:
+            raise ValueError(
+                "ExampleConnector does not support decode context parallelism."
+            )
+        return vllm_config.cache_config.block_size
+
+    def _split_slot_mapping(
+        self,
+        layer: torch.Tensor,
+        slot_mapping: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        kernel_block_size = layer.shape[2]
+        if kernel_block_size <= 0 or self._block_size % kernel_block_size != 0:
+            raise ValueError(
+                f"Connector block_size ({self._block_size}) must be a positive "
+                f"multiple of layer kernel block_size ({kernel_block_size})."
+            )
+        return slot_mapping // kernel_block_size, slot_mapping % kernel_block_size
+
+    def register_kv_caches(self, kv_caches: "KVCacheViews") -> None:
+        groups = (
+            self._kv_cache_config.global_kv_cache_groups
+            or self._kv_cache_config.kv_cache_groups
+            if self._kv_cache_config is not None
+            else ()
+        )
+        if len(groups) == 1 and self._block_size != groups[0].block_size:
+            raise ValueError(
+                f"ExampleConnector block_size ({self._block_size}) does not "
+                f"match KV cache group block_size ({groups[0].block_size})."
+            )
+        specs = groups[0].kv_cache_specs if len(groups) == 1 else {}
+        num_blocks = (
+            self._kv_cache_config.num_blocks
+            if self._kv_cache_config is not None
+            else None
+        )
+        for layer_name, view in kv_caches.items():
+            if view.ndim != 4:
+                continue
+            kernel_block_size = view.shape[2]
+            spec = specs.get(layer_name)
+            tokens_per_state = (
+                spec.tokens_per_state
+                if spec is not None and spec.tokens_per_state > 0
+                else 1
+            )
+            kernel_tokens = int(kernel_block_size * tokens_per_state)
+            if kernel_tokens <= 0 or self._block_size % kernel_tokens != 0:
+                raise ValueError(
+                    f"ExampleConnector block_size ({self._block_size}) must be "
+                    f"a positive multiple of layer {layer_name} kernel block "
+                    f"tokens ({kernel_tokens})."
+                )
+            if (
+                num_blocks is not None
+                and num_blocks > 0
+                and num_blocks * self._block_size != view.shape[0] * kernel_tokens
+            ):
+                raise ValueError(
+                    f"ExampleConnector block_size ({self._block_size}) with "
+                    f"{num_blocks} blocks does not match layer {layer_name} "
+                    f"view shape {tuple(view.shape)}."
+                )
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -134,7 +221,7 @@ class ExampleConnector(KVConnectorBase_V1):
             role=role,
             kv_cache_config=kv_cache_config,
         )
-        self._block_size = vllm_config.cache_config.block_size
+        self._block_size = self._resolve_block_size(vllm_config, kv_cache_config)
         self._num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
         self._requests_need_load: dict[str, Request] = {}
         self._storage_path = self._kv_transfer_config.get_from_extra_config(
@@ -187,8 +274,9 @@ class ExampleConnector(KVConnectorBase_V1):
                 )
                 dst_kv_cache_layer[slot_mapping, ...] = src_kv_cache
             else:
-                block_idxs = slot_mapping // self._block_size
-                offsets = slot_mapping % self._block_size
+                block_idxs, offsets = self._split_slot_mapping(
+                    dst_kv_cache_layer, slot_mapping
+                )
                 dst_kv_cache_layer[block_idxs, :, offsets] = src_kv_cache
 
         # Get the metadata
@@ -278,8 +366,7 @@ class ExampleConnector(KVConnectorBase_V1):
             if isinstance(attn_metadata, MLACommonMetadata):
                 # [B, 1, N, C] -> [B * N, C]; slot_mapping indexes B * N slots.
                 return layer.reshape(-1, layer.shape[-1])[slot_mapping, ...]
-            block_idxs = slot_mapping // self._block_size
-            offsets = slot_mapping % self._block_size
+            block_idxs, offsets = self._split_slot_mapping(layer, slot_mapping)
             return layer[block_idxs, :, offsets]
 
         connector_metadata = self._get_connector_metadata()
