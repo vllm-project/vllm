@@ -971,15 +971,13 @@ class HiSparseCoordinator:
         return command
 
     def has_pending_block_frees(self) -> bool:
-        """Whether an in-flight transfer will free GPU or host blocks on completion."""
-        return any(
-            pending.host_block.ref_cnt == 1
-            or (
-                pending.page[0] in self.request_states
-                and self._can_read_from_host(pending.page[0])
-            )
-            for pending in self.pending_transfers.values()
-        )
+        """Whether to wait for in-flight transfers instead of preempting a request.
+
+        A completed transfer frees the page if its request is gone or reads from
+        host. Otherwise the request can release the page once it has a hot buffer,
+        and if it is preempted, it resumes after the pages that reached the host.
+        """
+        return bool(self.pending_transfers)
 
     def has_pending_work(self) -> bool:
         return bool(

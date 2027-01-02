@@ -1423,9 +1423,13 @@ def _hot_transition_scheduler(tmp_path, max_num_batched_tokens):
     )
 
 
-def _finish_hisparse_step(scheduler, output, sampled_tokens):
+def _finish_hisparse_step(scheduler, output, sampled_tokens, completed=None):
+    """Complete `completed` page transfers, by default the step's own, which are
+    returned."""
     command = output.kv_connector_metadata.command
-    completed = {t.transfer_id: 1 for t in command.page_transfers}
+    enqueued = {t.transfer_id: 1 for t in command.page_transfers}
+    if completed is None:
+        completed = enqueued
     ids = list(output.num_scheduled_tokens)
     scheduler.update_from_output(
         output,
@@ -1434,11 +1438,40 @@ def _finish_hisparse_step(scheduler, output, sampled_tokens):
             sampled_token_ids=[sampled_tokens.get(req_id, []) for req_id in ids],
             kv_connector_output=KVConnectorOutput(
                 kv_connector_worker_meta=HiSparseConnectorWorkerMetadata(
-                    completed, completed
+                    enqueued, completed
                 )
             ),
         ),
     )
+    return enqueued
+
+
+def test_hisparse_prefill_waits_for_its_write_backs(tmp_path):
+    """A chunk that does not fit waits for the previous chunk's write-backs.
+
+    The first chunk leaves 21 free blocks, and the second one needs 22 with the hot
+    buffers. The first chunk's pages can fund it as soon as they are on host, which
+    the worker reports a step late.
+    """
+    scheduler = _hot_transition_scheduler(tmp_path, max_num_batched_tokens=64)
+    request = make_request(
+        "A",
+        list(range(192)),
+        HISPARSE_BLOCK_SIZE,
+        sha256,
+        sampling_params=SamplingParams(max_tokens=1),
+    )
+    scheduler.add_request(request)
+
+    in_flight = {}
+    for _ in range(5):  # three chunks and two waits
+        output = scheduler.schedule()
+        prefilled = request.num_computed_tokens == request.num_tokens
+        in_flight = _finish_hisparse_step(
+            scheduler, output, {"A": [7]} if prefilled else {}, completed=in_flight
+        )
+    assert request.num_preemptions == 0
+    assert request.is_finished()
 
 
 @pytest.mark.parametrize("resume_tokens", [64, 80])
