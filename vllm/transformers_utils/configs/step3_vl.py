@@ -117,6 +117,7 @@ class Step3TextConfig(PreTrainedConfig):
             58,
             59,
         ),
+        tie_word_embeddings: bool = False,
         **kwargs,
     ) -> None:
         self.hidden_size = hidden_size
@@ -138,7 +139,7 @@ class Step3TextConfig(PreTrainedConfig):
         self.norm_expert_weight = norm_expert_weight
         self.moe_layers_enum = moe_layers_enum
 
-        super().__init__(**kwargs)
+        super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
 
 
 class Step3VLConfig(PreTrainedConfig):
@@ -151,6 +152,7 @@ class Step3VLConfig(PreTrainedConfig):
         understand_projector_stride: int = 1,
         projector_bias: bool = True,
         image_token_id: int = 128001,
+        tie_word_embeddings: bool = False,
         **kwargs,
     ) -> None:
         if vision_config is None:
@@ -170,4 +172,4 @@ class Step3VLConfig(PreTrainedConfig):
         self.hidden_size = text_config.hidden_size
         self.image_token_id = image_token_id
 
-        super().__init__(**kwargs)
+        super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
