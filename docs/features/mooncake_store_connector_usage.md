@@ -262,7 +262,9 @@ namespace.
 
 Cache groups marked `prefix_cacheable=False` are excluded from shared-layout
 validation, Store transfers, and prefix lookup. Unsupported layouts in participating
-groups use the rank-local fallback.
+groups (including multi-component attention specs such as FlashInfer NVFP4 and
+backends with custom `num_head_slots`) cause the Store TP plan to fall back to the
+rank-local namespace, disabling cross-TP cache sharing.
 
 Backends must pass `KVCacheViews` to preserve the memory registration ranges
 in `KVCacheMemory.registration_tensors`. Converting the views to a plain

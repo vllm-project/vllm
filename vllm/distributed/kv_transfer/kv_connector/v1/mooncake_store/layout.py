@@ -21,7 +21,12 @@ from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.utils.torch_utils import is_non_overlapping_and_dense
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_utils import BlockHash
-from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, group_kernel_blocks
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    MambaSpec,
+    MultiComponentSpec,
+    group_kernel_blocks,
+)
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 
@@ -541,6 +546,11 @@ class AttentionStoreLayout(TPShardedStoreLayout):
         )
         self.layer_specs = tuple(layer_specs)
         self.chunks_per_block = block_size // self.store_chunk_size
+        if any(not self._supports_spec(spec) for spec in self.layer_specs):
+            raise ValueError(
+                "TP-shared attention Store layout does not support multi-component "
+                "or custom head-slot KV cache specs"
+            )
         global_head_slots = {
             spec.num_heads * local_tp_size for spec in self.layer_specs
         }
@@ -554,11 +564,18 @@ class AttentionStoreLayout(TPShardedStoreLayout):
         self.heads_per_store_shard = global_num_head_slots // store_tp_size
 
     @staticmethod
+    def _supports_spec(spec: AttentionSpec) -> bool:
+        """Whether `spec`'s dim-1 axis stores one KV head per slot."""
+        return not isinstance(spec, MultiComponentSpec) and spec.num_head_slots is None
+
+    @staticmethod
     def resolve_store_shard_count(
         layer_specs: Sequence[AttentionSpec],
         local_tp_size: int,
         requested_store_tp_size: int,
     ) -> int | None:
+        if any(not AttentionStoreLayout._supports_spec(spec) for spec in layer_specs):
+            return None
         global_head_slots = {spec.num_heads * local_tp_size for spec in layer_specs}
         if len(global_head_slots) != 1:
             return None

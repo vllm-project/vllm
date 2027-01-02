@@ -5426,6 +5426,63 @@ def test_attention_store_plan_uses_value_schema():
     assert head_major.schema_fingerprint != fp8.schema_fingerprint
 
 
+@pytest.mark.parametrize("spec_kind", ["multi_component", "custom_head_slots"])
+def test_attention_store_plan_falls_back_for_incompatible_head_slot_specs(
+    spec_kind: str,
+):
+    from dataclasses import dataclass
+
+    from vllm.v1.kv_cache_interface import KVQuantMode, MultiComponentSpec
+
+    @dataclass(frozen=True, kw_only=True)
+    class _MultiComponentAttentionSpec(AttentionSpec, MultiComponentSpec):
+        pass
+
+    if spec_kind == "multi_component":
+        spec: AttentionSpec = _MultiComponentAttentionSpec(
+            block_size=16,
+            num_kv_heads=4,
+            head_size=128,
+            dtype=torch.uint8,
+            kv_quant_mode=KVQuantMode.NVFP4,
+            num_head_slots=8,
+            state_content_bytes=72,
+        )
+    else:
+        spec = AttentionSpec(
+            block_size=16,
+            num_kv_heads=4,
+            head_size=128,
+            dtype=torch.bfloat16,
+            num_head_slots=2,
+            state_content_bytes=4 * 128 * 2,
+        )
+
+    worker = _make_bare_worker(block_size=16)
+    worker.tp_size = 1
+    worker.tp_rank = 0
+    worker.num_kv_head = 4
+    group = make_kv_cache_group(["layer"], spec)
+    worker._kv_cache_groups = [group]
+    worker._group_tp_replication_factors = (1,)
+
+    assert (
+        worker._make_store_group_plan(
+            group,
+            requested_store_tp_size=2,
+            attention_layout_cls=HeadMajorStoreLayout,
+            replication_factor=1,
+        )
+        is None
+    )
+    store_tp_size, rank_local_format, plans = worker._select_store_layout(
+        {"store_tp_size": 2}
+    )
+    assert store_tp_size is None
+    assert rank_local_format.startswith("rank_local_tp1_layout_")
+    assert plans is None
+
+
 def test_lookup_rejects_boundary_missing_one_mamba_shard():
     from vllm.v1.kv_cache_interface import (
         AttentionSpec,
