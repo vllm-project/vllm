@@ -358,11 +358,11 @@ class OvisMultiModalProcessor(BaseMultiModalProcessor[OvisProcessingInfo]):
             hf_processor.construct_image_indicators(grid)
             for grid in processed_data["grids"]
         ]
-        indicator_tokens = [
-            self.image_indicators_to_visual_tokens(indicator)
+        # The number of indicators depends on the grid, so it can differ per image.
+        processed_data["indicator_tokens"] = [
+            torch.tensor(self.image_indicators_to_visual_tokens(indicator))
             for indicator in image_indicators
         ]
-        processed_data["indicator_tokens"] = torch.tensor(indicator_tokens)
 
         return processed_data
 
