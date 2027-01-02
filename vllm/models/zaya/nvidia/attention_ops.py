@@ -58,20 +58,36 @@ def _flash_attn(**kwargs):
     if kwargs["fa_version"] != 4 or not split:
         kwargs.pop("seqlen_k_per_split", None)
         return flash_attn_varlen_func(**kwargs)
-    from vllm.vllm_flash_attn.cute.interface import _flash_attn_fwd
+    from vllm.vllm_flash_attn.cute.interface import TensorwiseScales, _flash_attn_fwd
 
     del kwargs["fa_version"]
     fp8 = kwargs["v"].dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
-    for name in ("q_descale", "k_descale", "v_descale"):
+    raw_descales = [
+        kwargs.pop(n, None) for n in ("q_descale", "k_descale", "v_descale")
+    ]
+    kv_shared = raw_descales[1] is not None and raw_descales[1] is raw_descales[2]
+    descales = [
         # As the wrapper: descales for FP8 inputs only, unit stride over heads
-        t = kwargs.get(name)
-        if t is not None and not fp8:
-            kwargs[name] = None
-        elif t is not None and t.ndim == 2 and t.stride(1) != 1:
-            kwargs[name] = t.clone(memory_format=torch.contiguous_format)
+        None
+        if (t is None or not fp8)
+        else (
+            t.clone(memory_format=torch.contiguous_format)
+            if t.ndim == 2 and t.stride(1) != 1
+            else t
+        )
+        for t in raw_descales
+    ]
+    if kv_shared:
+        descales[2] = descales[1]
+    scales = (
+        TensorwiseScales(*descales) if any(t is not None for t in descales) else None
+    )
     return_lse = kwargs.pop("return_softmax_lse", False)
     out, lse, *_ = _flash_attn_fwd(
-        page_table=kwargs.pop("block_table"), return_lse=return_lse, **kwargs
+        page_table=kwargs.pop("block_table"),
+        return_lse=return_lse,
+        scales=scales,
+        **kwargs,
     )
     return (out, lse) if return_lse else out
 

@@ -28,7 +28,7 @@ _REQUIRED: dict[str, tuple[str, ...]] = {
     "flashinfer.topk_varlen.kernels.gvr2_topk_host": ("run_varlen", "workspace_bytes"),
     "flashinfer.decode": ("trtllm_batch_decode_with_kv_cache",),
     "flashinfer.utils": ("get_trtllm_gen_multi_ctas_kv_counter_bytes",),
-    "vllm.vllm_flash_attn.cute.interface": ("_flash_attn_fwd",),
+    "vllm.vllm_flash_attn.cute.interface": ("TensorwiseScales", "_flash_attn_fwd"),
     "vllm.vllm_flash_attn.cute.utils": ("ssa_to_scalar",),
 }
 
