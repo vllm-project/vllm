@@ -409,9 +409,17 @@ class AttnQuantFusionPass(VllmFusionPatternMatcherPass):
     cannot be wildcarded. This also lets us check support on attention layers
     upon registration instead of during pattern matching.
 
-    Currently, only static fp8 quant is supported, but patterns could easily be
-    added for other quant schemes and dtypes. The bigger hurdle for wider
-    support are attention kernels, which need to support fusing output quant.
+    Currently, only static fp8 quant and nvfp4 quant are supported, but patterns
+    could easily be added for other quant schemes and dtypes. The bigger hurdle
+    for wider support are attention kernels, which need to support fusing output
+    quant.
+
+    Coexists safely with manual fusion (`maybe_fused_attn_quant`): manually
+    fused layers already pass a non-None `output_scale` (and `output_block_scale`
+    for NVFP4) to `unified_attention_with_output` and feed a `QuantizedActivation`
+    into `o_proj`, so the unfused `output_scale=None` + trailing quant patterns
+    here cannot double-fuse those boundaries while unmigrated layers continue to
+    match.
     """
 
     def __init__(self, config: VllmConfig) -> None:

@@ -483,8 +483,10 @@ class TritonAttentionImpl(AttentionImpl):
         if self._set_kv_ptr_range:
             set_triton_ptr_range(kv_cache, self._k_scale_cache, self._v_scale_cache)
 
-    def fused_output_quant_supported(self, quant_key: QuantKey):
-        return quant_key == kFp8StaticTensorSym
+    def fused_output_quant_supported(self, quant_key: QuantKey) -> bool:
+        return (
+            self._supports_fused_fp8_output_quant and quant_key == kFp8StaticTensorSym
+        )
 
     def __init__(
         self,
@@ -546,6 +548,10 @@ class TritonAttentionImpl(AttentionImpl):
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
 
         self.attn_type = attn_type
+        self._supports_fused_fp8_output_quant = (
+            current_platform.is_cuda_alike()
+            and attn_type not in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER)
+        )
         self.fp8_dtype = current_platform.fp8_dtype()
 
         self.sinks = sinks
