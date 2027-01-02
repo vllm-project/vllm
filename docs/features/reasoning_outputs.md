@@ -151,27 +151,24 @@ OpenAI Python client library does not officially support `reasoning` attribute f
     printed_content = False
 
     for chunk in stream:
-        # Safely extract reasoning and content from delta,
-        # defaulting to None if attributes don't exist or are empty strings
-        reasoning = (
-            getattr(chunk.choices[0].delta, "reasoning", None) or None
-        )
-        content = getattr(chunk.choices[0].delta, "content", None) or None
+        if not chunk.choices:
+            continue
+        delta = chunk.choices[0].delta
+        reasoning = getattr(delta, "reasoning", None)
 
-        if reasoning is not None:
+        if reasoning:
             if not printed_reasoning:
                 printed_reasoning = True
                 print("reasoning:", end="", flush=True)
             print(reasoning, end="", flush=True)
-        elif content is not None:
+        if delta.content:
             if not printed_content:
                 printed_content = True
                 print("\ncontent:", end="", flush=True)
-            # Extract and print the content
-            print(content, end="", flush=True)
+            print(delta.content, end="", flush=True)
     ```
 
-Remember to check whether the `reasoning` exists in the response before accessing it. You could check out the [example](https://github.com/vllm-project/vllm/blob/main/examples/reasoning/openai_chat_completion_with_reasoning_streaming.py).
+Skip usage-only chunks because their `choices` list is empty. Check `reasoning` and `content` independently because a single delta can contain both the end of the reasoning and the start of the answer. See the [streaming example](https://github.com/vllm-project/vllm/blob/main/examples/reasoning/openai_chat_completion_with_reasoning_streaming.py).
 
 ## Tool Calling
 
