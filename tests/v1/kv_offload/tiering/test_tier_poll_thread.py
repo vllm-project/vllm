@@ -35,6 +35,7 @@ from vllm.v1.kv_offload.tiering.base import (
     ParentManager,
     SecondaryTierManager,
     SecondaryTierRequestContext,
+    TieringOffloadingMetrics,
     TransferJob,
 )
 from vllm.v1.kv_offload.tiering.manager import (
@@ -1016,6 +1017,43 @@ def test_failed_submit_after_materialize_releases_primary_write():
         assert primary.get_num_available_chunks() == 8
         assert primary._num_write_pending_chunks == 0
         assert manager._metrics._tier_states[0].primary_write_chunk_count == 0
+    finally:
+        manager.shutdown()
+
+
+class _FailingSubmitWithoutSpaceTier(_FakeTier):
+    def submit_load(self, job_metadata) -> None:
+        assert not job_metadata.materialize()
+        raise RuntimeError("submit failed without space")
+
+
+@pytest.mark.parametrize(
+    "tier_cls,num_keys,reason",
+    [
+        (_FailingSubmitTier, 1, "transfer_error"),
+        (_MaterializingFailingSubmitTier, 1, "transfer_error"),
+        # More chunks than the primary tier has: counts only as no_space.
+        (_FailingSubmitWithoutSpaceTier, 9, "no_space"),
+    ],
+)
+def test_failed_submit_counts_its_request(tier_cls, num_keys, reason):
+    """No tier reports a promotion whose submit raised, so the manager counts it."""
+    manager, _ = _make_manager(
+        threading.Lock(), tier_cls=tier_cls, tier_poll_interval_s=0
+    )
+    try:
+        ctx = ReqContext(req_id="req-1")
+        manager.on_new_request(ctx)
+        for idx in range(num_keys):
+            manager._queue_promotion(0, OffloadKey(b"k%d" % idx), 16, ctx)
+
+        with pytest.raises(RuntimeError):
+            manager._flush_pending_promotions()
+
+        stats = manager._metrics.take_stats()
+        assert stats is not None
+        counted = stats.data["data"][TieringOffloadingMetrics.PROMOTION_FAILED_REQUESTS]
+        assert counted == {(reason,): 1}
     finally:
         manager.shutdown()
 
