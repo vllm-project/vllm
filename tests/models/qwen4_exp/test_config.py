@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import re
 from contextlib import nullcontext
 from importlib import import_module
 from types import SimpleNamespace
@@ -119,6 +120,122 @@ def test_qwen4_training_extraction_source(
     else:
         with pytest.raises(ValueError, match="aux_hidden_state"):
             resolve_aux_hidden_state_source(spec)
+
+
+def _qsa_text_config(**kwargs) -> Qwen4ExpTextConfig:
+    """A text config with the QSA indexer fields enabled."""
+    values = {
+        "ple_layer_ids": [],
+        "indexer_n_heads": 8,
+        "indexer_kv_heads": 1,
+        "indexer_head_dim": 128,
+        "indexer_compress_ratio": 4,
+        "indexer_budget": 2048,
+    }
+    values.update(kwargs)
+    return _text_config(**values)
+
+
+def _qsa_checkpoint(
+    dir_path,
+    *,
+    indexer_budget: int,
+    indexer_compress_ratio: int = 4,
+    nested: bool = False,
+) -> str:
+    """Write a tiny QSA checkpoint config.json and return its directory."""
+    text_config = _qsa_text_config(
+        indexer_budget=indexer_budget, indexer_compress_ratio=indexer_compress_ratio
+    )
+    if nested:
+        config = {
+            "model_type": "qwen4_moe",
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "text_config": {**text_config.to_dict(), "model_type": "qwen4_moe_text"},
+            "vision_config": {"model_type": "qwen4_moe_vision"},
+        }
+    else:
+        config = {**text_config.to_dict(), "architectures": ["Qwen4ExpForCausalLM"]}
+    (dir_path / "config.json").write_text(json.dumps(config))
+    return str(dir_path)
+
+
+@pytest.mark.parametrize(
+    "indexer_budget,ratio",
+    [(512, 4), (1024, 4), (3072, 4), (16384, 4), (2048, 8)],
+)
+def test_qsa_indexer_budget_rejects_unsupported_topk_width(
+    tmp_path, indexer_budget: int, ratio: int
+) -> None:
+    """A budget whose derived width the CUDA top-k kernels do not instantiate
+    must fail while config.json is parsed, naming the supported budgets for the
+    checkpoint's own compress ratio (ratio 8 offers 4096/8192/16384)."""
+    model = _qsa_checkpoint(
+        tmp_path, indexer_budget=indexer_budget, indexer_compress_ratio=ratio
+    )
+    with (
+        patch("vllm.platforms.current_platform.is_cuda", return_value=True),
+        pytest.raises(ValueError) as exc,
+    ):
+        ModelConfig(model, skip_tokenizer_init=True)
+    message = str(exc.value)
+    assert (
+        f"indexer_budget={indexer_budget} selects {indexer_budget // ratio}" in message
+    )
+    assert f"one of {[512 * ratio, 1024 * ratio, 2048 * ratio]}" in message
+
+
+@pytest.mark.parametrize(
+    "indexer_budget,ratio", [(2048, 4), (4096, 4), (8192, 4), (1024, 2)]
+)
+def test_qsa_indexer_budget_accepts_supported_topk_width(
+    tmp_path, indexer_budget: int, ratio: int
+) -> None:
+    """A supported width loads with the budget preserved; 1024 is supported at
+    ratio 2 (512 blocks) even though it is rejected at ratio 4 (256 blocks)."""
+    model = _qsa_checkpoint(
+        tmp_path, indexer_budget=indexer_budget, indexer_compress_ratio=ratio
+    )
+    with patch("vllm.platforms.current_platform.is_cuda", return_value=True):
+        model_config = ModelConfig(model, skip_tokenizer_init=True)
+    assert model_config.hf_text_config.indexer_budget == indexer_budget
+
+
+def test_qsa_indexer_budget_is_not_restricted_off_cuda(tmp_path) -> None:
+    """ROCm/XPU select with top_k_per_row_decode (a runtime width), so the CUDA
+    instantiations must not reject their budgets."""
+    model = _qsa_checkpoint(tmp_path, indexer_budget=1024)
+    with patch("vllm.platforms.current_platform.is_cuda", return_value=False):
+        model_config = ModelConfig(model, skip_tokenizer_init=True)
+    assert model_config.hf_text_config.indexer_budget == 1024
+
+
+def _suggested_hf_overrides(error: ValueError) -> dict:
+    match = re.search(r"--hf-overrides '(\{.*?\})'", str(error))
+    assert match is not None, str(error)
+    return json.loads(match.group(1))
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["text-only", "qwen4_moe"])
+def test_qsa_indexer_budget_suggested_override_loads(tmp_path, nested: bool) -> None:
+    """The --hf-overrides spelling in the error must work as printed: a nested
+    qwen4_moe checkpoint reads the QSA fields from text_config, so a top-level
+    indexer_budget override is silently ignored there."""
+    model = _qsa_checkpoint(tmp_path, indexer_budget=1024, nested=nested)
+    with patch("vllm.platforms.current_platform.is_cuda", return_value=True):
+        with pytest.raises(ValueError, match="indexer_budget=1024 selects 256") as exc:
+            ModelConfig(model, skip_tokenizer_init=True)
+        overrides = _suggested_hf_overrides(exc.value)
+        expected = (
+            {"text_config": {"indexer_budget": 2048}}
+            if nested
+            else {"indexer_budget": 2048}
+        )
+        assert overrides == expected
+        model_config = ModelConfig(
+            model, skip_tokenizer_init=True, hf_overrides=overrides
+        )
+    assert model_config.hf_text_config.indexer_budget == 2048
 
 
 def test_moe_sp_rejects_pipeline_parallel() -> None:
