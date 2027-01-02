@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import pytest
 from PIL import Image
@@ -10,6 +10,7 @@ from vllm.assets.image import ImageAsset
 from vllm.config import AttentionConfig, KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (
     ExampleConnector,
+    ExampleConnectorMetadata,
     ReqMeta,
 )
 from vllm.inputs import TextPrompt
@@ -280,3 +281,297 @@ def test_hit_key_covers_lookahead_tokens(tmp_path, num_stored_tokens, lookahead)
     num_cached = len(store.slot_mapping)
     diverged = [*stored[:num_cached], -2, *stored[num_cached + 1 :], -1]
     assert connector._found_match_for_prompt(diverged, []) == (lookahead == 0)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("kernel_block_size", "quant_page_padded"),
+    [(48, 16384), (16, None)],
+)
+def test_example_connector_mixed_swa_block_sizes_roundtrip(
+    tmp_path, kernel_block_size: int, quant_page_padded: int | None
+) -> None:
+    """Scheduler and an independent worker initially configured at block_size=64
+    must both address the planned 48-token logical blocks (and split kernel-block
+    views) identically across multiple blocks."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from vllm.config import CacheConfig, ModelConfig, VllmConfig
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
+    from vllm.v1.core.kv_cache_planning import (
+        get_global_kv_cache_groups,
+        plan_kv_cache,
+    )
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    def make_config() -> VllmConfig:
+        cfg = VllmConfig(
+            model_config=ModelConfig(max_model_len=512),
+            cache_config=CacheConfig(block_size=64),
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="ExampleConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={"shared_storage_path": str(tmp_path)},
+            ),
+        )
+        cfg.cache_config.kv_cache_layout = "LBNHC"
+        return cfg
+
+    sched_vllm_config = make_config()
+    worker_vllm_config = make_config()
+    assert sched_vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
+
+    skipped = SlidingWindowManager.layer_config(
+        AttentionSpec(
+            block_size=32,
+            num_kv_heads=2,
+            head_size=64,
+            dtype=torch.bfloat16,
+        ),
+        sliding_window=128,
+    )
+    quant = SlidingWindowManager.layer_config(
+        TritonAttentionBackend.customize_spec(
+            AttentionSpec(
+                block_size=48,
+                num_kv_heads=2,
+                head_size=64,
+                dtype=torch.int8,
+                kv_quant_mode=KVQuantMode.INT8_PER_TOKEN_HEAD,
+                page_size_padded=quant_page_padded,
+            )
+        ),
+        sliding_window=128,
+    )
+    layers = {"layer.0": skipped, "layer.1": quant}
+    global_groups = get_global_kv_cache_groups(sched_vllm_config, [layers])
+    scheduler_cfg, [worker_cfg] = plan_kv_cache(
+        sched_vllm_config, [layers], [16 << 20], global_groups
+    )
+    assert scheduler_cfg.kv_cache_groups[0].block_size == 48
+    # Simulate separate scheduler / worker configs before any EngineCore mutation.
+    assert sched_vllm_config.cache_config.block_size == 64
+    assert worker_vllm_config.cache_config.block_size == 64
+
+    sched_connector = ExampleConnector(
+        sched_vllm_config, KVConnectorRole.SCHEDULER, scheduler_cfg
+    )
+    worker_connector = ExampleConnector(
+        worker_vllm_config, KVConnectorRole.WORKER, worker_cfg
+    )
+    assert sched_connector._block_size == 48
+    assert worker_connector._block_size == 48
+
+    views = allocate_kv_cache(
+        worker_cfg,
+        torch.device("cpu"),
+        KVCacheLayout.LBNHC,
+        kernel_block_sizes=[kernel_block_size],
+    )
+    assert set(views) == {"layer.0", "layer.1"}
+    worker_connector.register_kv_caches(views)
+    ratio = 48 // kernel_block_size
+    for idx, tensor in enumerate(views.values(), start=1):
+        assert tensor.shape[2] == kernel_block_size
+        pattern = (torch.arange(tensor.numel(), dtype=torch.int64) + idx * 17) % 113 + 1
+        tensor.copy_(pattern.reshape(tensor.shape).to(tensor.dtype))
+
+    saved_blocks = {
+        name: tensor[1 * ratio : 3 * ratio].clone() for name, tensor in views.items()
+    }
+
+    # 100 prompt tokens -> 96 cached tokens across blocks 1 and 2 (slots 48..143).
+    prompt_tokens = list(range(10, 110))
+    store_sched_out: Any = SimpleNamespace(
+        scheduled_new_reqs=[
+            SimpleNamespace(
+                req_id="req-store",
+                prompt_token_ids=prompt_tokens,
+                mm_features=[],
+                block_ids=([1, 2, 3],),
+            )
+        ]
+    )
+    store_meta = sched_connector.build_connector_meta(store_sched_out)
+    assert isinstance(store_meta, ExampleConnectorMetadata)
+    assert store_meta.requests[0].slot_mapping.tolist() == list(range(48, 144))
+
+    worker_connector.bind_connector_metadata(store_meta)
+    for name, tensor in views.items():
+        worker_connector.save_kv_layer(name, tensor, SimpleNamespace())
+    worker_connector.clear_connector_metadata()
+
+    import safetensors.torch
+
+    saved_dirs = list(tmp_path.iterdir())
+    assert len(saved_dirs) == 1
+    saved_0 = safetensors.torch.load_file(str(saved_dirs[0] / "layer.0.safetensors"))[
+        "kv_cache"
+    ]
+    saved_1 = safetensors.torch.load_file(str(saved_dirs[0] / "layer.1.safetensors"))[
+        "kv_cache"
+    ]
+    assert (saved_0.dtype, tuple(saved_0.shape)) == (torch.bfloat16, (96, 2, 128))
+    assert (saved_1.dtype, tuple(saved_1.shape)) == (torch.int8, (96, 2, 136))
+
+    # Load into distinct destination blocks [4, 5, 6] after zeroing the cache.
+    for tensor in views.values():
+        tensor.zero_()
+
+    load_prompt = [*prompt_tokens, 999]
+    load_req: Any = SimpleNamespace(
+        request_id="req-load",
+        prompt_token_ids=load_prompt,
+        mm_features=[],
+    )
+    matched, is_async = sched_connector.get_num_new_matched_tokens(
+        load_req, num_computed_tokens=0
+    )
+    assert (matched, is_async) == (96, False)
+    sched_connector.update_state_after_alloc(load_req, None, matched)
+
+    load_sched_out: Any = SimpleNamespace(
+        scheduled_new_reqs=[
+            SimpleNamespace(
+                req_id="req-load",
+                prompt_token_ids=load_prompt,
+                mm_features=[],
+                block_ids=([4, 5, 6],),
+            )
+        ]
+    )
+    load_meta = sched_connector.build_connector_meta(load_sched_out)
+    assert isinstance(load_meta, ExampleConnectorMetadata)
+    assert load_meta.requests[0].slot_mapping.tolist() == list(range(4 * 48, 6 * 48))
+
+    worker_connector.bind_connector_metadata(load_meta)
+    forward_ctx: Any = SimpleNamespace(
+        attn_metadata={name: SimpleNamespace() for name in views},
+        no_compile_layers={
+            name: SimpleNamespace(kv_cache=tensor) for name, tensor in views.items()
+        },
+    )
+    worker_connector.start_load_kv(forward_ctx)
+    worker_connector.clear_connector_metadata()
+
+    for name, tensor in views.items():
+        assert torch.equal(tensor[4 * ratio : 6 * ratio], saved_blocks[name])
+        assert torch.count_nonzero(tensor[: 4 * ratio]) == 0
+        assert torch.count_nonzero(tensor[6 * ratio : 7 * ratio]) == 0
+
+
+@pytest.mark.cpu_test
+def test_example_connector_rejects_unsupported_groups_dcp_and_view_mismatch(
+    tmp_path,
+) -> None:
+    """ExampleConnector fails fast on multi-group, DCP-sharded, and mismatched
+    view registrations (including exact-multiple mismatches like 64 vs 48->3x16)."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from vllm.config import CacheConfig, ModelConfig, VllmConfig
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+    from vllm.v1.core.kv_cache_planning import (
+        get_global_kv_cache_groups,
+        plan_kv_cache,
+    )
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        SlidingWindowManager,
+    )
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, KVCacheViews
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    cfg = VllmConfig(
+        model_config=ModelConfig(max_model_len=128),
+        cache_config=CacheConfig(block_size=64, num_gpu_blocks_override=8),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="ExampleConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"shared_storage_path": str(tmp_path)},
+        ),
+    )
+    cfg.cache_config.kv_cache_layout = "LBNHC"
+
+    spec_64 = AttentionSpec(
+        block_size=64, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    group_a = KVCacheGroup.from_layers(
+        {"layer.0": FullAttentionManager.layer_config(spec_64)}
+    )
+    group_b = KVCacheGroup.from_layers(
+        {"layer.1": SlidingWindowManager.layer_config(spec_64, sliding_window=128)}
+    )
+
+    multi_group_cfg: Any = SimpleNamespace(
+        kv_cache_groups=[group_a, group_b],
+        global_kv_cache_groups=(group_a, group_b),
+    )
+    with pytest.raises(ValueError, match="single KV cache group"):
+        ExampleConnector(cfg, KVConnectorRole.WORKER, multi_group_cfg)
+
+    dcp_vllm_cfg: Any = SimpleNamespace(
+        kv_transfer_config=cfg.kv_transfer_config,
+        cache_config=cfg.cache_config,
+        parallel_config=SimpleNamespace(max_dcp_size=2),
+        num_hash_lookahead_tokens=0,
+    )
+    single_sharded_cfg: Any = SimpleNamespace(
+        kv_cache_groups=[group_a],
+        global_kv_cache_groups=(group_a,),
+    )
+    with pytest.raises(ValueError, match="DCP-sharded"):
+        ExampleConnector(dcp_vllm_cfg, KVConnectorRole.WORKER, single_sharded_cfg)
+
+    layers = {"layer.0": SlidingWindowManager.layer_config(spec_64, sliding_window=128)}
+    global_groups = get_global_kv_cache_groups(cfg, [layers])
+    _, [worker_cfg] = plan_kv_cache(cfg, [layers], [4 << 20], global_groups)
+    assert worker_cfg.num_blocks == 8
+    connector = ExampleConnector(cfg, KVConnectorRole.WORKER, worker_cfg)
+    assert connector._block_size == 64
+
+    for valid_kernel_bs in (64, 32):
+        valid_views = allocate_kv_cache(
+            worker_cfg,
+            torch.device("cpu"),
+            KVCacheLayout.LBNHC,
+            kernel_block_sizes=[valid_kernel_bs],
+        )
+        connector.register_kv_caches(valid_views)
+
+    base_memory = valid_views.memory
+    # Non-multiple kernel block size (64 % 48 != 0) hits the modulo check.
+    bad_non_multiple = KVCacheViews(
+        {"layer.0": torch.zeros((8, 2, 48, 128), dtype=torch.bfloat16)},
+        base_memory,
+        (48,),
+    )
+    with pytest.raises(ValueError, match="positive multiple of"):
+        connector.register_kv_caches(bad_non_multiple)
+
+    # Exact-multiple kernel block size (64 % 16 == 0) with 3x16=48 tokens/block
+    # instead of 4x16=64 hits the total-block-capacity check.
+    bad_exact_multiple = KVCacheViews(
+        {"layer.0": torch.zeros((24, 2, 16, 128), dtype=torch.bfloat16)},
+        base_memory,
+        (16,),
+    )
+    with pytest.raises(ValueError, match="view shape"):
+        connector.register_kv_caches(bad_exact_multiple)
+
+    # Zero token dimension raises ValueError rather than ZeroDivisionError.
+    bad_zero_tokens = KVCacheViews(
+        {"layer.0": torch.zeros((8, 2, 0, 128), dtype=torch.bfloat16)},
+        base_memory,
+        (0,),
+    )
+    with pytest.raises(ValueError, match="positive multiple of"):
+        connector.register_kv_caches(bad_zero_tokens)

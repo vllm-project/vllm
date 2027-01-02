@@ -963,6 +963,24 @@ def partial_hash_hits_enabled(
     return True
 
 
+def resolve_cache_block_size(
+    kv_cache_groups: Sequence[KVCacheGroup],
+) -> int | None:
+    """Resolve `cache_config.block_size` from the planned KV cache groups.
+
+    Exclude groups that opt out of prefix caching (e.g. a circular buffer, a
+    1-block/req scratch buffer with a small ring block): their small block_size
+    would otherwise drag the global block_size below the real allocator block
+    size and desync it from mamba.
+    """
+    if not kv_cache_groups:
+        return None
+    participating = [g.block_size for g in kv_cache_groups if g.prefix_cacheable]
+    return min(
+        participating if participating else [g.block_size for g in kv_cache_groups]
+    )
+
+
 def resolve_kv_cache_block_sizes(
     kv_cache_config: KVCacheConfig,
     vllm_config: VllmConfig,

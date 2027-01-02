@@ -844,6 +844,8 @@ def test_extensible_init_defers_the_connector(monkeypatch: pytest.MonkeyPatch):
         needs_kv_cache_zeroing=False,
         hash_block_size=16,
         cache_hit_alignment_tokens=16,
+        kv_cache_groups=[],
+        global_kv_cache_groups=(),
     )
     worker = SimpleNamespace(
         cache_config=SimpleNamespace(
@@ -862,6 +864,108 @@ def test_extensible_init_defers_the_connector(monkeypatch: pytest.MonkeyPatch):
     assert runner.extensible_kv_cache.warmup_committable_blocks == 40
     assert log == ["initialize_kv_cache"]
     assert worker._kv_cache_config is kv_cache_config
+
+
+def test_initialize_from_config_syncs_resolved_block_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Separate worker processes adopt the planned cache_config.block_size before
+    initializing KV connectors, ignoring non-prefix-cacheable ring groups and
+    empty stage groups produced by `KVCacheGroup.for_layers` under PP."""
+    import torch
+
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        CircularBufferManager,
+        SlidingWindowManager,
+    )
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
+    from vllm.v1.worker import gpu_worker
+    from vllm.v1.worker.gpu_worker import Worker
+
+    observed_block_sizes: list[int] = []
+
+    def fake_ensure_kv_transfer_initialized(vllm_config, kv_cache_config):
+        observed_block_sizes.append(vllm_config.cache_config.block_size)
+
+    monkeypatch.setattr(
+        gpu_worker,
+        "ensure_kv_transfer_initialized",
+        fake_ensure_kv_transfer_initialized,
+    )
+    monkeypatch.setattr(gpu_worker, "has_kv_transfer_group", lambda: False)
+
+    cache_config = SimpleNamespace(
+        block_size=64,
+        num_gpu_blocks=None,
+        enable_extensible_kv_cache=False,
+        hash_block_size=None,
+        cache_hit_alignment_tokens=None,
+    )
+    worker = SimpleNamespace(
+        cache_config=cache_config,
+        vllm_config=SimpleNamespace(cache_config=cache_config, kv_transfer_config=None),
+        model_runner=SimpleNamespace(initialize_kv_cache=lambda *args, **kwargs: None),
+        _maybe_get_memory_pool_context=lambda tag: nullcontext(),
+    )
+
+    ring_group = KVCacheGroup.from_layers(
+        {
+            "stage0.ring": CircularBufferManager.layer_config(
+                AttentionSpec(
+                    block_size=4,
+                    num_kv_heads=1,
+                    head_size=64,
+                    dtype=torch.bfloat16,
+                )
+            )
+        }
+    )
+    swa_group = KVCacheGroup.from_layers(
+        {
+            "stage1.swa": SlidingWindowManager.layer_config(
+                AttentionSpec(
+                    block_size=48,
+                    num_kv_heads=2,
+                    head_size=64,
+                    dtype=torch.bfloat16,
+                ),
+                sliding_window=128,
+            )
+        }
+    )
+    global_groups = (ring_group, swa_group)
+    # Stage 0 holds only `stage0.ring`; `for_layers` retains an empty group for `swa`.
+    stage0_groups = [g.for_layers({"stage0.ring"}) for g in global_groups]
+    assert stage0_groups[1].layer_names == []
+
+    kv_cache_config = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=stage0_groups,
+        hash_block_size=48,
+        cache_hit_alignment_tokens=48,
+        global_kv_cache_groups=global_groups,
+    )
+
+    Worker.initialize_from_config(worker, kv_cache_config)
+    assert cache_config.block_size == 48
+    assert observed_block_sizes == [48]
+
+    # Also verify strict priority of `global_kv_cache_groups` over local
+    # `kv_cache_groups`: local `[ring_group]` alone would resolve to 4, whereas
+    # `global_kv_cache_groups` resolves to 48.
+    cache_config.block_size = 64
+    local_ring_only_config = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[ring_group],
+        hash_block_size=48,
+        cache_hit_alignment_tokens=48,
+        global_kv_cache_groups=global_groups,
+    )
+    Worker.initialize_from_config(worker, local_ring_only_config)
+    assert cache_config.block_size == 48
+    assert observed_block_sizes == [48, 48]
 
 
 @pytest.mark.parametrize(

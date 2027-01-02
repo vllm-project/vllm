@@ -4,7 +4,7 @@
 
 import math
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from copy import copy
 from dataclasses import replace
 from functools import reduce
@@ -48,7 +48,9 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
+    block_size_is_supported,
     compute_layout_strides,
+    select_common_kernel_block_size,
 )
 
 if TYPE_CHECKING:
@@ -456,15 +458,22 @@ def _get_kv_cache_bytes_per_block(
 
 
 def _group_layers_by_spec(group: KVCacheGroup) -> dict[KVCacheSpec, list[str]]:
-    """The group's layers by spec, in the order its spec regions are placed.
+    """The group's layers by physical spec, in the order its spec regions are placed.
 
-    Layers with the same spec are placed together, in order of first appearance.
-    `get_kv_cache_config_from_groups` and HiSparse's
+    Layers with the same physical storage spec are placed together, in order of
+    first appearance, independent of per-layer backend kernel-block capability
+    metadata. `get_kv_cache_config_from_groups` and HiSparse's
     `_build_hisparse_kv_cache_tensors` place the regions in this order.
     """
     layers_by_spec: defaultdict[KVCacheSpec, list[str]] = defaultdict(list)
     for layer_name, spec in group.kv_cache_specs.items():
-        layers_by_spec[spec].append(layer_name)
+        physical_spec = (
+            replace(spec, supported_kernel_block_sizes=None)
+            if isinstance(spec, AttentionSpec)
+            and spec.supported_kernel_block_sizes is not None
+            else spec
+        )
+        layers_by_spec[physical_spec].append(layer_name)
     return layers_by_spec
 
 
@@ -595,17 +604,213 @@ def _is_local_attention(layer_config: KVCacheLayerConfig) -> bool:
     )
 
 
+def _resize_local_attention_spec(spec: AttentionSpec, block_size: int) -> AttentionSpec:
+    promoted_spec = replace(spec, block_size=block_size)
+    if spec.page_size_padded is not None:
+        promoted_spec = replace(
+            promoted_spec,
+            page_size_padded=max(
+                spec.page_size_padded, promoted_spec.unpadded_page_size_bytes
+            ),
+        )
+    return promoted_spec
+
+
+def _spec_kernel_block_sizes(
+    spec: AttentionSpec,
+) -> tuple[int | Any, ...] | None:
+    sizes = spec.supported_kernel_block_sizes
+    if sizes is None:
+        return None
+    return (sizes,) if isinstance(sizes, int) else sizes
+
+
+def _spec_supports_kernel_block_size(spec: AttentionSpec, block_size: int) -> bool:
+    sizes = _spec_kernel_block_sizes(spec)
+    if not sizes:
+        return True
+    return block_size_is_supported([sizes], block_size)
+
+
+def _select_spec_kernel_block_size(
+    specs: Sequence[AttentionSpec], manager_block_size: int
+) -> int | None:
+    """Select a common kernel block size across `specs` using shared worker rules."""
+    constrained = [sizes for s in specs if (sizes := _spec_kernel_block_sizes(s))]
+    if not constrained:
+        return manager_block_size
+    return select_common_kernel_block_size(manager_block_size, constrained)
+
+
+def _tokens_align_to_states(spec: AttentionSpec, num_tokens: int) -> bool:
+    if spec.tokens_per_state <= 0:
+        return True
+    return (num_tokens / spec.tokens_per_state) % 1 == 0
+
+
+def _is_local_block_size_feasible(
+    resized_specs: Sequence[AttentionSpec],
+    block_size: int,
+    layout: KVCacheLayout | None,
+) -> bool:
+    """Whether `resized_specs` at logical `block_size` can allocate and bind."""
+    if not all(_tokens_align_to_states(s, block_size) for s in resized_specs):
+        return False
+    page_sizes = {s.page_size_bytes for s in resized_specs}
+    if layout is not None and len(page_sizes) > 1 and not layout.is_block_compact:
+        return False
+    if all(_spec_supports_kernel_block_size(s, block_size) for s in resized_specs):
+        return True
+
+    # At least one layer must split `block_size` into smaller kernel blocks.
+    if layout is not None and layout.is_block_outermost and len(resized_specs) > 1:
+        # Block-outermost multi-layer packing keeps the manager block stride and
+        # maps each layer via `AttentionGroup.map_kv_cache_to_kernel_blocks`.
+        alignments = [s.get_block_stride_alignment() for s in resized_specs]
+        packed_stride = round_up(
+            sum(s.page_size_bytes for s in resized_specs), math.lcm(*alignments)
+        )
+        for s in resized_specs:
+            if _spec_supports_kernel_block_size(s, block_size):
+                continue
+            k_s = _select_spec_kernel_block_size([s], block_size)
+            if k_s is None or not _tokens_align_to_states(s, k_s):
+                return False
+            if (s.tokens_per_state <= 1 and s.uses_slot_mapping) or s.num_heads != 1:
+                return False
+            ratio = block_size // k_s
+            if s.page_size_bytes % ratio != 0:
+                return False
+            if packed_stride % (s.page_size_bytes // ratio) != 0:
+                return False
+        return True
+
+    common_k = _select_spec_kernel_block_size(resized_specs, block_size)
+    if common_k is None:
+        return False
+    if (
+        layout is not None
+        and not layout.is_block_compact
+        and any(s.num_heads > 1 for s in resized_specs)
+    ):
+        return False
+    ratio = block_size // common_k
+    for s in resized_specs:
+        if not _tokens_align_to_states(s, common_k):
+            return False
+        if _get_layer_block_stride(s) != s.page_size_bytes:
+            return False
+        if s.page_size_bytes % ratio != 0:
+            return False
+    return True
+
+
+def _select_local_target_block_size(
+    layer_configs: Mapping[str, KVCacheLayerConfig],
+    layout: KVCacheLayout | None,
+) -> int:
+    specs: list[AttentionSpec] = []
+    for lc in layer_configs.values():
+        assert isinstance(lc.spec, AttentionSpec)
+        specs.append(lc.spec)
+
+    max_bs = max(s.block_size for s in specs)
+    le_max_set: set[int] = {s.block_size for s in specs}
+    gt_max_set: set[int] = set()
+    for divisor in range(1, max_bs + 1):
+        if max_bs % divisor == 0:
+            le_max_set.add(divisor)
+    for s in specs:
+        for item in _spec_kernel_block_sizes(s) or ():
+            if isinstance(item, int):
+                if item <= max_bs:
+                    le_max_set.add(item)
+                else:
+                    gt_max_set.add(item)
+            else:
+                if item.base <= max_bs:
+                    for mult in range(item.base, max_bs + 1, item.base):
+                        le_max_set.add(mult)
+                else:
+                    gt_max_set.add(item.base)
+
+    lcm_bs = math.lcm(*(s.block_size for s in specs))
+    if lcm_bs > max_bs:
+        gt_max_set.add(lcm_bs)
+
+    ordered_le_max = sorted(le_max_set, reverse=True)
+    ordered_gt_max = sorted(gt_max_set)
+
+    # 1. Within `<= max_bs`, prefer the largest block size every layer's backend
+    # executes directly without virtual kernel-block splitting.
+    for candidate in ordered_le_max:
+        if not all(_spec_supports_kernel_block_size(s, candidate) for s in specs):
+            continue
+        resized = [_resize_local_attention_spec(s, candidate) for s in specs]
+        if _is_local_block_size_feasible(resized, candidate, layout):
+            return candidate
+
+    # 2. Within `<= max_bs`, fall back to a block size whose virtual kernel-block
+    # split and page strides are executable across all layers under `layout`.
+    for candidate in ordered_le_max:
+        resized = [_resize_local_attention_spec(s, candidate) for s in specs]
+        if _is_local_block_size_feasible(resized, candidate, layout):
+            return candidate
+
+    # 3. If nothing `<= max_bs` works, try declared larger candidates smallest-first
+    # (preferring unsplit execution before split execution) to bound memory growth.
+    for require_unsplit in (True, False):
+        for candidate in ordered_gt_max:
+            if require_unsplit and not all(
+                _spec_supports_kernel_block_size(s, candidate) for s in specs
+            ):
+                continue
+            resized = [_resize_local_attention_spec(s, candidate) for s in specs]
+            if _is_local_block_size_feasible(resized, candidate, layout):
+                return candidate
+
+    def _format_layer(name: str, lc: KVCacheLayerConfig) -> str:
+        sizes = (
+            _spec_kernel_block_sizes(lc.spec)
+            if isinstance(lc.spec, AttentionSpec)
+            else None
+        )
+        kernel_blocks: list[int | Any] | str = list(sizes) if sizes else "any"
+        return (
+            f"{name}(block_size={lc.spec.block_size}, "
+            f"page_bytes={lc.spec.page_size_bytes}, "
+            f"kernel_blocks={kernel_blocks})"
+        )
+
+    tried = [*ordered_le_max, *ordered_gt_max]
+    details = ", ".join(_format_layer(name, lc) for name, lc in layer_configs.items())
+    layout_desc = layout.name if layout is not None else "unresolved"
+    raise ValueError(
+        "Failed to promote local KV cache specs to one unified type: "
+        f"no feasible block size among tried candidates {tried} for "
+        f"layout={layout_desc} across [{details}]."
+    )
+
+
 def _promote_local_kv_cache_specs(
     layer_configs: dict[str, KVCacheLayerConfig],
+    *,
+    preserve_local_policy: bool = False,
+    layout: KVCacheLayout | None = None,
 ) -> dict[str, KVCacheLayerConfig]:
-    """Use full-attention allocation for local-attention cache specs.
+    """Unify local-attention cache specs so all layers share one block table.
 
     The returned specs affect KV cache management only. Attention modules keep
     their original sliding-window or chunked-local compute behavior.
 
-    Promoted layers also take the full-attention block size when there is
-    exactly one, so they can share its block table, and their page padding is
-    raised to cover the resized page (#48776).
+    When full-attention layers are present, local-attention layers switch to
+    full-attention allocation and take the unique full-attention block size.
+    When `preserve_local_policy` is enabled and no full-attention layer is
+    present, layers that share one local-attention policy keep that policy,
+    select an executable common logical block size (preferring sizes every
+    layer's backend runs unsplit, else verifying virtual kernel-block splitting
+    and page strides under `layout`), and must then pass `can_share_block_table`.
+    Page padding is raised to cover any resized page (#48776).
     """
     promoted_specs = layer_configs.copy()
 
@@ -617,33 +822,35 @@ def _promote_local_kv_cache_specs(
         for lc in promoted_specs.values()
         if issubclass(lc.manager_cls, FullAttentionManager)
     }
-    has_local_attention = any(_is_local_attention(lc) for lc in promoted_specs.values())
-    full_attention_block_size = (
-        next(iter(full_block_sizes)) if len(full_block_sizes) == 1 else None
-    )
+    local_flags = [_is_local_attention(lc) for lc in promoted_specs.values()]
 
-    if full_block_sizes and has_local_attention:
+    target_manager_config = None
+    target_block_size = None
+    if full_block_sizes and any(local_flags):
+        # Full allocation holds blocks for all tokens and never frees below
+        # the window, so the window, trailing-edge extension and replay
+        # bound are dropped.
+        target_manager_config = FullAttentionManager.config()
+        if len(full_block_sizes) == 1:
+            target_block_size = next(iter(full_block_sizes))
+    elif preserve_local_policy and not full_block_sizes and all(local_flags):
+        manager_configs = {lc.manager_config for lc in promoted_specs.values()}
+        if len(manager_configs) == 1:
+            target_manager_config = next(iter(manager_configs))
+            target_block_size = _select_local_target_block_size(promoted_specs, layout)
+
+    if target_manager_config is not None:
         for layer_name, layer_config in layer_configs.items():
             if not _is_local_attention(layer_config):
                 continue
             spec = layer_config.spec
             assert isinstance(spec, AttentionSpec)
-            promoted_spec = replace(
-                spec, block_size=full_attention_block_size or spec.block_size
+            promoted_spec = _resize_local_attention_spec(
+                spec, target_block_size or spec.block_size
             )
-            if spec.page_size_padded is not None:
-                promoted_spec = replace(
-                    promoted_spec,
-                    page_size_padded=max(
-                        spec.page_size_padded, promoted_spec.unpadded_page_size_bytes
-                    ),
-                )
-            # Full allocation holds blocks for all tokens and never frees below
-            # the window, so the window, trailing-edge extension and replay
-            # bound are dropped.
             promoted_specs[layer_name] = replace(
                 layer_config,
-                manager_config=FullAttentionManager.config(),
+                manager_config=target_manager_config,
                 spec=promoted_spec,
             )
 
@@ -670,6 +877,10 @@ def _try_get_full_allocation_fallback_groups(
     ):
         return None
 
+    has_full = any(
+        issubclass(lc.manager_cls, FullAttentionManager)
+        for lc in layer_configs.values()
+    )
     has_mla = any(
         isinstance(lc.spec, MLAAttentionSpec) for lc in layer_configs.values()
     )
@@ -677,7 +888,7 @@ def _try_get_full_allocation_fallback_groups(
         issubclass(lc.manager_cls, SlidingWindowManager)
         for lc in layer_configs.values()
     )
-    if not (has_mla and has_swa):
+    if not (has_full and has_mla and has_swa):
         return None
 
     try:
@@ -692,13 +903,20 @@ def _try_get_full_allocation_fallback_groups(
     return [KVCacheGroup.from_layers(promoted_specs)]
 
 
-def unify_hybrid_kv_cache_specs(layer_configs: dict[str, KVCacheLayerConfig]):
+def unify_hybrid_kv_cache_specs(
+    layer_configs: dict[str, KVCacheLayerConfig],
+    *,
+    layout: KVCacheLayout | None = None,
+) -> None:
     """This function tries to convert the KV cache specs to one type if the model
     is a hybrid model with multiple type of KV cache. It will convert all
-    local-attention layers to full attention if both types are present.
+    local-attention layers to full attention if both types are present, or align
+    block sizes while keeping a shared local-attention policy when only
+    local-attention layers are present.
 
     Args:
         layer_configs: The KV cache config of each attention layer in the model
+        layout: Resolved physical KV cache layout, when already selected
 
     """
     groups: defaultdict[bool, dict[str, KVCacheLayerConfig]] = defaultdict(dict)
@@ -707,15 +925,21 @@ def unify_hybrid_kv_cache_specs(layer_configs: dict[str, KVCacheLayerConfig]):
         replicated = isinstance(spec, AttentionSpec) and not spec.dcp_sharded
         groups[replicated][name] = layer_config
     for specs in groups.values():
-        promoted_specs = _promote_local_kv_cache_specs(specs)
+        promoted_specs = _promote_local_kv_cache_specs(
+            specs, preserve_local_policy=True, layout=layout
+        )
         if promoted_specs == specs:
             continue
-        logger.warning(
-            "Hybrid KV cache manager is disabled for this hybrid model, "
-            "This means we do not enable any optimizations for saving KV cache "
-            "memory (e.g., dropping the KV cache outside the sliding window). "
-            "The compute of layers like sliding window is still saved."
-        )
+        if any(
+            promoted_specs[name].manager_config != specs[name].manager_config
+            for name in specs
+        ):
+            logger.warning(
+                "Hybrid KV cache manager is disabled for this hybrid model, "
+                "This means we do not enable any optimizations for saving KV cache "
+                "memory (e.g., dropping the KV cache outside the sliding window). "
+                "The compute of layers like sliding window is still saved."
+            )
         layer_configs.update(promoted_specs)
 
 
@@ -936,7 +1160,17 @@ def get_kv_cache_groups(
 
     """
     if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
-        unify_hybrid_kv_cache_specs(layer_configs)
+        cache_config = getattr(vllm_config, "cache_config", None)
+        layout_name = getattr(cache_config, "kv_cache_layout", None)
+        if cache_config is not None and layout_name is not None:
+            layout = (
+                cache_config.get_resolved_kv_cache_layout()
+                if hasattr(cache_config, "get_resolved_kv_cache_layout")
+                else KVCacheLayout[layout_name]
+            )
+        else:
+            layout = None
+        unify_hybrid_kv_cache_specs(layer_configs, layout=layout)
 
     if not layer_configs:
         # Attention-free models have no KV cache groups.

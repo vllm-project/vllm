@@ -121,6 +121,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
+from vllm.v1.core.kv_cache_utils import resolve_cache_block_size
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 from vllm.v1.outputs import (
@@ -1072,9 +1073,14 @@ class Worker(WorkerBase):
         # so that it's available to the warmup stage.
         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
 
-        # Adopt the engine core's layout and prefix-cache granularity; workers
-        # spawned after resolution (e.g. elastic EP scale-up) only see them
-        # through the config.
+        # Adopt the engine core's resolved block size, layout, and prefix-cache
+        # granularity; separate worker processes and workers spawned after
+        # resolution (e.g. elastic EP scale-up) only see them through the config.
+        groups = (
+            kv_cache_config.global_kv_cache_groups or kv_cache_config.kv_cache_groups
+        )
+        if (block_size := resolve_cache_block_size(groups)) is not None:
+            self.cache_config.block_size = block_size
         if kv_cache_config.kv_cache_layout is not None:
             record_kv_cache_layout(self.cache_config, kv_cache_config.kv_cache_layout)
         self.cache_config.hash_block_size = kv_cache_config.hash_block_size
