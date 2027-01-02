@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import ctypes
+from dataclasses import replace
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -8,6 +9,7 @@ import pytest
 import torch
 
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    make_gdn_spec,
     make_kv_cache_group,
     sliding_window_layer,
 )
@@ -19,9 +21,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping i
     certify_canonical_layer,
     derive_canonical_mappings,
 )
+from vllm.model_executor.layers.mamba.mamba_utils import ConvComponentSpec
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheSpec,
@@ -1124,3 +1127,90 @@ def test_dsa_indexer_split_key_scale_physical_layout_under_tp_and_dcp():
     )
     for rank in range(2):
         assert _load_one(dcp2_mappings[rank], opaque_stored) == dcp2_pages[rank]
+
+
+def _gdn_mappings(tp: int, layout: str, window: int, dtype: torch.dtype):
+    spec = make_gdn_spec(tp, layout, window)
+    size = spec.unpadded_page_size_bytes
+    spec = replace(spec, page_size_padded=size + 16)
+    cache = torch.zeros((NUM_BLOCKS, 1, 1, size + 16), dtype=dtype)[..., :size]
+    mappings = []
+    for rank in range(tp):
+        mapping = _layer_mapping(
+            spec, cache, NUM_BLOCKS, _ctx(rank, tp=tp), MambaManager
+        )
+        assert mapping is not None and mapping.parallelism_agnostic
+        assert mapping.local_page_size_bytes == size
+        assert mapping.canonical_page_size_bytes == size * tp
+        if tp == 1:
+            assert _triples(mapping.runs) == [(0, 0, size)]
+        else:
+            assert sum(r.num_fragments for r in mapping.runs) == (
+                4 if layout == "ds" else 3 * window + 1
+            )
+        mappings.append(mapping)
+    _verify_tiling("gdn", mappings)
+    return mappings
+
+
+@pytest.mark.parametrize("layout", ["ds", "sd"])
+@pytest.mark.parametrize("window", [3, 4, 6])
+@pytest.mark.parametrize(
+    ("writer_tp", "reader_tp"), [(4, 8), (8, 4), (4, 2), (2, 4), (2, 8), (1, 4), (4, 1)]
+)
+def test_gdn_cross_tp_store_load(writer_tp, reader_tp, layout, window):
+    """Compare each rank with independent Q/K/V and recurrent slices before
+    the round trip: two inverse permutations could otherwise hide a bad load.
+    """
+    # Distinct 16-bit values for every channel, history row and state element.
+    conv = torch.arange(window * 128, dtype=torch.int16).view(window, 128)
+    state = torch.arange(256, dtype=torch.int16).view(16, 4, 4) + conv.numel()
+
+    def rank_page(tp, rank):
+        parts = [part.chunk(tp, dim=1)[rank] for part in conv.split((32, 32, 64), 1)]
+        history = torch.cat(parts, dim=1)
+        if layout == "ds":
+            history = history.T
+        return history.numpy().tobytes() + state.chunk(tp)[rank].numpy().tobytes()
+
+    reference = rank_page(1, 0)
+    writer = _gdn_mappings(writer_tp, layout, window, torch.int8)
+    pages = [rank_page(writer_tp, rank) for rank in range(writer_tp)]
+    assert _store_all(writer, pages, len(reference)) == reference
+    reader = _gdn_mappings(reader_tp, layout, window, torch.uint8)
+    for rank, mapping in enumerate(reader):
+        assert _load_one(mapping, reference) == rank_page(reader_tp, rank)
+
+
+@pytest.mark.parametrize("layout", ["ds", "sd"])
+def test_gdn_requires_declared_fully_sharded_components(layout):
+    spec = make_gdn_spec(2, layout)
+    conv = spec.components["conv"]
+    assert isinstance(conv, ConvComponentSpec)
+    temporal = spec.components["temporal"]
+
+    def eligible(candidate):
+        return certify_canonical_layer(candidate, MambaManager, tp_size=2, dcp_size=1)
+
+    assert eligible(spec) == 1
+    assert eligible(replace(spec, tp_replicated=True)) is None
+    assert eligible(replace(spec, component_specs=())) is None
+    for invalid in (
+        replace(conv, parts=tuple(reversed(conv.parts))),
+        replace(conv, dim_first=not conv.dim_first),
+        replace(conv, part_max_tp_shards=(("q", 1),)),
+    ):
+        components = (("conv", invalid), ("temporal", temporal))
+        assert eligible(replace(spec, component_specs=components)) is None
+    assert eligible(replace(spec, page_size_padded=1)) is None
+    assert certify_canonical_layer(spec, MambaManager, tp_size=2, dcp_size=2) is None
+
+
+def test_gdn_refuses_invalid_live_views():
+    spec = make_gdn_spec(2)
+    n = spec.unpadded_page_size_bytes
+    page = torch.zeros((NUM_BLOCKS, 1, 1, n), dtype=torch.int8)
+    for cache in (page.float(), page[..., ::2], page.reshape(NUM_BLOCKS, n), [page]):
+        assert (
+            _layer_mapping(spec, cache, NUM_BLOCKS, _ctx(0, tp=2), MambaManager) is None
+        )

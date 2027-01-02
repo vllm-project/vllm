@@ -1697,7 +1697,7 @@ def test_obj_tier_eviction_and_cross_tp_restart_promotion(
 ):
     """Canonical blocks cascaded to object storage survive CPU eviction and a
     restart at another TP size, promoting exact bytes back into primary CPU."""
-    writer, reader, target_keys = cross_tp_restart
+    writer, reader, target_keys, layout = cross_tp_restart
     chunk_bytes = writer.kv_bytes_per_chunk
     shared_objects: dict[str, bytes] = {}
     expected = torch.arange(2 * chunk_bytes, dtype=torch.int64).reshape(2, -1)
@@ -1723,6 +1723,7 @@ def test_obj_tier_eviction_and_cross_tp_restart_promotion(
         manager_lock=manager_lock,
         target_keys=target_keys,
         evict_keys=[key(72), key(73)],
+        gdn_layout=layout,
         expected=expected,
     )
     assert tiers[0]._file_mapper.base_path == tiers[1]._file_mapper.base_path

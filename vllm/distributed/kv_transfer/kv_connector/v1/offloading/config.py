@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     canonical_format_id,
     certify_canonical_layer,
+    gdn_format_tag,
 )
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
@@ -313,6 +314,7 @@ def build_offloading_config(
     canonical_kv_replicas = 1
     canonical_format: str | None = None
     if canonical_layout:
+        state_formats: list[str] = []
         replicated_layout = False
         tp_size = parallel_config.tensor_parallel_size
         dcp_size = parallel_config.max_dcp_size
@@ -327,20 +329,23 @@ def build_offloading_config(
         # Certify per layer, as the mapping derivation does. Shared CPU rows
         # use one canonical_kv_replicas divisor and need uniform writer counts
         # across layers.
-        writers_per_layer = [
-            certify_canonical_layer(
-                spec,
-                group.manager_cls,
-                tp_size=tp_size,
-                dcp_size=dcp_size,
-                pcp_size=pcp_size,
-                interleave=interleave,
-                total_kv_heads=total_kv_heads,
-                kv_cache_layout=kv_cache_layout,
-            )
-            for group in kv_cache_config.kv_cache_groups
-            for spec in group.kv_cache_specs.values()
-        ]
+        writers_per_layer = []
+        for group in kv_cache_config.kv_cache_groups:
+            for spec in group.kv_cache_specs.values():
+                writers = certify_canonical_layer(
+                    spec,
+                    group.manager_cls,
+                    tp_size=tp_size,
+                    dcp_size=dcp_size,
+                    pcp_size=pcp_size,
+                    interleave=interleave,
+                    total_kv_heads=total_kv_heads,
+                    kv_cache_layout=kv_cache_layout,
+                )
+                if writers is not None and isinstance(spec, MambaSpec):
+                    index = len(writers_per_layer)
+                    state_formats.append(f"{index}:{gdn_format_tag(spec, tp_size)}")
+                writers_per_layer.append(writers)
         unique_writers = set(writers_per_layer)
         is_parallelism_agnostic = (
             len(writers_per_layer) > 0
@@ -353,6 +358,10 @@ def build_offloading_config(
             (num_writers,) = unique_writers
             assert num_writers is not None
             canonical_kv_replicas = num_writers
+        if canonical_format is not None and state_formats:
+            # Persistent tiers transfer whole rows, including allocation padding.
+            row_bytes = worker_kv_bytes_per_block * tp_size
+            canonical_format += f"+{row_bytes}+" + "+".join(state_formats)
 
     kv_events_config = vllm_config.kv_events_config
     # MLA workers normalize cache_config.cache_dtype in place (e.g. fp8 ->

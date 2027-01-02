@@ -15,6 +15,7 @@ import torch
 
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     MockOffloadingSpec,
+    make_gdn_spec,
     make_kv_cache_group,
     make_kv_cache_group_from_specs,
 )
@@ -1466,6 +1467,24 @@ def test_uncertifiable_canonical_layout_resets_replication(
     canon_offload_config = _get_offloading_config(canonical=True)
     assert not canon_offload_config.replicated_layout
     assert not canon_offload_config.parallel.is_parallelism_agnostic
+
+
+@pytest.mark.parametrize("tp_size", [2, 4, 8])
+def test_gdn_hybrid_requires_uniform_writer_counts(tp_size):
+    config = _make_vllm_config(
+        extra_config={"canonical_layout": True}, tensor_parallel_size=tp_size
+    )
+    # At TP8 the four attention heads repeat, but GDN heads are still sharded.
+    full = replace(_full_attention_spec(), num_kv_heads=max(1, 4 // tp_size))
+    groups = [
+        make_kv_cache_group(
+            ["gdn"], make_gdn_spec(tp_size), MambaManager, _MAMBA_ALIGN
+        ),
+        make_kv_cache_group(["attn"], full),
+    ]
+    cache = KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=groups)
+    resolved = build_offloading_config(config, cache)
+    assert resolved.parallel.is_parallelism_agnostic == (tp_size <= 4)
 
 
 def test_canonical_layout_certifies_v2_model_runner():

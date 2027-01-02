@@ -95,6 +95,18 @@ def _canonical_tensor_layout(
     return result
 
 
+def _word_aligned_copies(ref: CanonicalKVCacheRef) -> bool:
+    """A whole page can be aligned even if one of its fragments is not."""
+    mapping = ref.mapping
+    assert mapping is not None
+    for run in mapping.runs:
+        if (run.local_offset | run.canonical_offset | run.fragment_size) % 8:
+            return False
+        if run.num_fragments > 1 and (run.local_stride | run.canonical_stride) % 8:
+            return False
+    return mapping.canonical_page_size_bytes % 8 == 0
+
+
 def _should_pin_worker_slots(
     region: SharedOffloadRegion, worker_slot_only: bool
 ) -> tuple[bool, str | None]:
@@ -359,6 +371,13 @@ class LocalCPUEndpoint(CPUEndpoint):
             self._page_sizes = [
                 r.page_size_bytes for refs in kv_caches.group_data_refs for r in refs
             ]
+            if canonical_layout and any(
+                not _word_aligned_copies(ref)
+                for refs in self._layer_refs
+                for ref in refs
+            ):
+                # Disable the 64-bit Triton copy path for this device.
+                self._page_sizes = []
         except Exception:
             self.abort_startup_cleanup()
             raise

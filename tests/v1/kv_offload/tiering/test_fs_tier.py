@@ -22,6 +22,7 @@ import torch
 
 from tests.v1.kv_offload.conftest import TEST_HASH_ALGO
 from tests.v1.kv_offload.tiering.conftest import (
+    make_gdn_offloading_spec,
     make_gqa_offloading_spec,
     run_eviction_and_cross_tp_restart_promotion,
 )
@@ -44,6 +45,7 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
+from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.tiering.base import ParentContext, TransferJob
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.fs.manager import (
@@ -1687,12 +1689,67 @@ def test_canonical_fs_isolates_incompatible_kv_layouts(
         other_reader.shutdown()
 
 
+def test_gdn_fs_missing_after_lookup_preserves_loaded_prefix(tmp_path):
+    writer = make_gdn_offloading_spec(2, "sd")
+    reader = make_gdn_offloading_spec(4, "sd")
+    chunk = writer.kv_bytes_per_chunk
+    assert chunk == reader.kv_bytes_per_chunk
+    rows = _page_aligned_zero_tensor(2, chunk, torch.uint8)
+    rows[0].fill_(73)
+    keys = [key(60), key(61)]
+
+    def make_tier(spec):
+        return FileSystemTierManager(
+            offloading_spec=spec,
+            parent_ctx=_parent_ctx(memoryview(rows.numpy())),
+            tier_type="fs",
+            root_dir=str(tmp_path),
+            n_read_threads=1,
+            n_write_threads=1,
+        )
+
+    tier = make_tier(writer)
+    try:
+        tier.submit_store(make_job(1, keys, [0, 1]))
+        (result,) = drain(tier)
+        assert result.success
+    finally:
+        tier.shutdown()
+
+    rows.zero_()
+    tier = make_tier(reader)
+    try:
+        assert lookup_and_wait(tier, keys) == [LookupResult.HIT] * 2
+        Path(tier.file_mapper.get_file_name(keys[1])).unlink()
+        tier.submit_load(make_job(2, keys, [1, 0], is_promotion=True))
+        (result,) = drain(tier)
+        assert not result.success and result.successful_keys == (keys[0],)
+        assert result.transfer_bytes == chunk
+        assert torch.all(rows[1] == 73)
+        assert list(tier.lookup(keys, _CTX)) == [LookupResult.HIT, LookupResult.MISS]
+    finally:
+        tier.shutdown()
+
+
+def test_gdn_state_formats_isolate_incompatible_files(tmp_path):
+    def path(tp, layout, window, padding=0):
+        spec = make_gdn_offloading_spec(tp, layout, window, padding)
+        return FileMapper.from_offloading_spec(
+            str(tmp_path), spec, parallel_agnostic=True
+        ).get_file_name(key(1))
+
+    assert path(2, "sd", 6) == path(4, "sd", 6)
+    assert path(2, "sd", 6) != path(2, "ds", 6)
+    assert path(2, "sd", 6) != path(2, "sd", 3)
+    assert path(2, "sd", 6) != path(2, "sd", 6, padding=128)
+
+
 def test_canonical_fs_eviction_and_cross_tp_restart_promotion(
     tmp_path, manager_lock, cross_tp_restart
 ):
     """Canonical blocks cascaded to FS survive CPU eviction (promoted back on
     the same engine) and a restart under a different TP size."""
-    writer, reader, target_keys = cross_tp_restart
+    writer, reader, target_keys, layout = cross_tp_restart
     chunk_bytes = writer.kv_bytes_per_chunk
     expected = torch.arange(2 * chunk_bytes, dtype=torch.int64).reshape(2, -1)
     expected = ((expected % 241) + 5).to(torch.uint8)
@@ -1712,6 +1769,7 @@ def test_canonical_fs_eviction_and_cross_tp_restart_promotion(
         manager_lock=manager_lock,
         target_keys=target_keys,
         evict_keys=[key(32), key(33)],
+        gdn_layout=layout,
         expected=expected,
     )
 

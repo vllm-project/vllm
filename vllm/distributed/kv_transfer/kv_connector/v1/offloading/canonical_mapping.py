@@ -17,9 +17,15 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.config.cache import _layout_from_name
+from vllm.model_executor.layers.mamba.mamba_utils import (
+    ConvComponentSpec,
+    create_conv_temporal_state_spec,
+)
 from vllm.v1.attention.backend import MultipleOf
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
+    MambaManager,
     SingleTypeKVCacheManager,
     SlidingWindowManager,
 )
@@ -280,6 +286,117 @@ def _attention_byte_regions(
     return None
 
 
+def _gdn_conv(spec: MambaSpec) -> ConvComponentSpec | None:
+    """Only a declared, fully sharded Q/K/V convolution and temporal state."""
+    if (
+        spec.mamba_type != MambaAttentionBackendEnum.GDN_ATTN
+        or spec.tp_replicated
+        or tuple(map(len, spec.shapes)) != (2, 3)
+        or len(spec.dtypes) != 2
+        or any(d <= 0 for shape in spec.shapes for d in shape)
+        or any(
+            d not in (torch.float16, torch.bfloat16, torch.float32) for d in spec.dtypes
+        )
+    ):
+        return None
+    conv = spec.components.get("conv")
+    if not isinstance(conv, ConvComponentSpec):
+        return None
+    channels, _ = spec.shapes[0] if conv.dim_first else spec.shapes[0][::-1]
+    heads, vd, kd = spec.shapes[1]
+    value = heads * vd
+    key, remainder = divmod(channels - value, 2)
+    if remainder or key <= 0 or key % kd or heads % (key // kd):
+        return None
+    expected = create_conv_temporal_state_spec(
+        spec, {"q": key, "k": key, "v": value}, dim_first=conv.dim_first
+    )
+    if spec.component_specs != expected.component_specs:
+        return None
+    alignment = spec.dtypes[1].itemsize
+    if (
+        (
+            spec.page_size_padded is not None
+            and spec.page_size_padded < spec.unpadded_page_size_bytes
+        )
+        or spec.page_size_bytes % alignment
+        or conv.unpadded_page_size_bytes % alignment
+    ):
+        return None
+    return conv
+
+
+def gdn_format_tag(spec: MambaSpec, tp_size: int) -> str:
+    """Identify the global state schema independently of the writer TP."""
+    conv = spec.components["conv"]
+    assert isinstance(conv, ConvComponentSpec)
+    layout = "ds" if conv.dim_first else "sd"
+    heads, vd, kd = spec.shapes[1]
+    channels = sum(width for _, width in conv.parts)
+    return (
+        f"gdn-v1-{layout}-{conv.state_len}x{channels * tp_size}-{spec.dtypes[0]}"
+        f"-{heads * tp_size}x{vd}x{kd}-{spec.dtypes[1]}"
+    )
+
+
+def _gdn_mapping(
+    spec: MambaSpec,
+    raw: torch.Tensor | list[torch.Tensor] | None,
+    num_blocks: int,
+    ctx: _RankContext,
+) -> CanonicalPageMapping | None:
+    page = spec.unpadded_page_size_bytes
+    if (
+        not isinstance(raw, torch.Tensor)
+        or raw.dtype not in (torch.int8, torch.uint8)
+        or tuple(raw.shape) != (num_blocks, 1, 1, page)
+        or raw.stride(-1) != 1
+        or raw.stride(0) < spec.page_size_bytes
+        or raw.storage_offset() % spec.dtypes[1].itemsize
+        or raw.stride(0) % spec.dtypes[1].itemsize
+    ):
+        return None
+    if ctx.tp_size == 1:
+        return CanonicalPageMapping(
+            canonical_page_size_bytes=page,
+            local_page_size_bytes=page,
+            runs=(CopyRun(0, 0, page, 1, page, page),),
+            num_writers=1,
+            writer_index=0,
+            parallelism_agnostic=True,
+        )
+    conv = spec.components["conv"]
+    assert isinstance(conv, ConvComponentSpec)
+    # DS shards contiguous channel histories. SD repeats the same sharding
+    # within each row of the global [history, Q | K | V] matrix.
+    rows = 1 if conv.dim_first else conv.state_len
+    conv_bytes = conv.unpadded_page_size_bytes
+    stride = conv_bytes // rows
+    runs = []
+    offset = 0
+    tp, rank = ctx.tp_size, ctx.tp_rank
+    for part in conv.components.values():
+        width = part.unpadded_page_size_bytes // rows
+        runs.append(
+            CopyRun(
+                offset, offset * tp + rank * width, width, rows, stride, stride * tp
+            )
+        )
+        offset += width
+    state = page - conv_bytes
+    runs.append(
+        CopyRun(conv_bytes, conv_bytes * tp + rank * state, state, 1, state, state)
+    )
+    return CanonicalPageMapping(
+        canonical_page_size_bytes=page * tp,
+        local_page_size_bytes=page,
+        runs=_coalesce_runs(runs),
+        num_writers=1,
+        writer_index=0,
+        parallelism_agnostic=True,
+    )
+
+
 def certify_canonical_layer(
     spec: KVCacheSpec,
     manager_cls: type[SingleTypeKVCacheManager] = FullAttentionManager,
@@ -292,6 +409,15 @@ def certify_canonical_layer(
     kv_cache_layout: str | None = None,
 ) -> int | None:
     """Certified writer count for one canonical layer, or None (fail closed)."""
+    if isinstance(spec, MambaSpec):
+        if (
+            dcp_size != 1
+            or pcp_size != 1
+            or not issubclass(manager_cls, MambaManager)
+            or _gdn_conv(spec) is None
+        ):
+            return None
+        return 1
     if not isinstance(spec, AttentionSpec):
         return None
     if kv_cache_layout is not None:
@@ -389,6 +515,8 @@ def _layer_mapping(
     )
     if num_writers is None:
         return None
+    if isinstance(spec, MambaSpec):
+        return _gdn_mapping(spec, kv_cache, num_blocks, ctx)
     assert isinstance(spec, AttentionSpec)
     bs = spec.block_size
     page = spec.real_page_size_bytes

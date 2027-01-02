@@ -5,6 +5,7 @@
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from unittest.mock import MagicMock
 
 import pytest
@@ -13,13 +14,19 @@ import torch
 from tests.v1.kv_connector.unit.offloading_connector.test_config import (
     _make_vllm_config,
 )
-from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
+from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    make_gdn_spec,
+    make_kv_cache_group,
+)
 from tests.v1.kv_connector.unit.utils import as_single_stage
 from tests.v1.kv_offload.conftest import positions_for
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
+    derive_canonical_mappings,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
 )
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.kv_offload.base import (
     LookupResult,
@@ -102,14 +109,78 @@ def make_gqa_offloading_spec(
     )
 
 
+def _gdn_config(tp: int, layout: str, window: int, padding: int = 0):
+    config = _make_vllm_config(
+        tensor_parallel_size=tp,
+        extra_config={"canonical_layout": True, "cpu_bytes_to_use": 1 << 20},
+    )
+    config.cache_config.kv_cache_layout = "LBNHC"
+    spec = make_gdn_spec(tp, layout, window, torch.float32)
+    if padding:
+        spec = replace(spec, page_size_padded=spec.page_size_bytes + padding)
+    group = make_kv_cache_group(
+        ["gdn"], spec, MambaManager, MambaManager.config(enable_prefix_caching=True)
+    )
+    cache = KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[group])
+    return config, as_single_stage(cache)
+
+
+def make_gdn_offloading_spec(
+    tp: int, layout: str, window: int = 6, padding: int = 0
+) -> TieringOffloadingSpec:
+    return TieringOffloadingSpec(
+        build_offloading_config(*_gdn_config(tp, layout, window, padding))
+    )
+
+
+def _check_gdn_load(
+    rows: torch.Tensor,
+    load_spec: CPULoadStoreSpec,
+    snapshot: torch.Tensor,
+    tp: int,
+    layout: str,
+) -> None:
+    """Check each worker against slices of the original global state."""
+    from tests.v1.kv_offload.cpu.test_worker import load_canonical_pages
+
+    config, cache = _gdn_config(tp, layout, 6)
+    size = (128 * 6 * 2 + 16 * 4 * 4 * 4) // tp
+    raw = torch.empty((cache.num_blocks, 1, 1, size), dtype=torch.uint8)
+    conv = snapshot[:, : 128 * 6 * 2].reshape(len(snapshot), 6, 128, 2)
+    if layout == "ds":
+        conv = conv.reshape(len(snapshot), 128, 6, 2).transpose(1, 2)
+    state = snapshot[:, 128 * 6 * 2 : 128 * 6 * 2 + 16 * 4 * 4 * 4]
+    for rank in range(tp):
+        config.parallel_config.rank = rank
+        mapping = derive_canonical_mappings(config, cache, {"gdn": raw})["gdn"]
+        pages = load_canonical_pages(rows, load_spec, mapping, rank)
+        parts = [
+            part.chunk(tp, dim=2)[rank] for part in conv.split((32, 32, 64), dim=2)
+        ]
+        history = torch.cat(parts, dim=2)
+        if layout == "ds":
+            history = history.transpose(1, 2)
+        reference = torch.cat((history.flatten(1), state.chunk(tp, dim=1)[rank]), dim=1)
+        assert torch.equal(pages, reference), rank
+
+
 @pytest.fixture(
-    params=[(1, 2, None), (1, 2, 128), (2, 1, 128)],
-    ids=["full", "full+swa-1to2", "full+swa-2to1"],
+    params=[
+        pytest.param((1, 2, None, None), id="full"),
+        pytest.param((1, 2, 128, None), id="full+swa-1to2"),
+        pytest.param((2, 1, 128, None), id="full+swa-2to1"),
+        pytest.param((2, 4, None, "ds"), id="gdn-ds-2to4"),
+        pytest.param((4, 2, None, "ds"), id="gdn-ds-4to2"),
+        pytest.param((2, 4, None, "sd"), id="gdn-sd-2to4"),
+        pytest.param((4, 2, None, "sd"), id="gdn-sd-4to2"),
+    ],
 )
 def cross_tp_restart(request):
-    writer_tp, reader_tp, sliding_window = request.param
+    writer_tp, reader_tp, sliding_window, layout = request.param
 
     def spec(tp: int) -> TieringOffloadingSpec:
+        if layout is not None:
+            return make_gdn_offloading_spec(tp, layout)
         return make_gqa_offloading_spec(
             tp, total_kv_heads=4, sliding_window=sliding_window
         )
@@ -121,7 +192,7 @@ def cross_tp_restart(request):
         # The same prefix has distinct KV bytes in the full and sliding groups.
         assert len(writer.config.groups) == len(reader.config.groups) == 2
         keys = [make_offload_key(b"prefix-a", group) for group in (0, 1)]
-    return writer, reader, keys
+    return writer, reader, keys, layout
 
 
 def _wait_tiering_idle(
@@ -181,6 +252,7 @@ def run_eviction_and_cross_tp_restart_promotion(
     target_keys: list[OffloadKey],
     evict_keys: list[OffloadKey],
     expected: torch.Tensor,
+    gdn_layout: str | None = None,
 ) -> None:
     """Verify canonical blocks survive CPU eviction (promoted back on the same
     engine) and a cold-CPU restart at a different TP size."""
@@ -276,6 +348,15 @@ def run_eviction_and_cross_tp_restart_promotion(
             )
             assert isinstance(load_spec2, CPULoadStoreSpec)
             assert torch.equal(tensor2[load_spec2.block_ids], expected)
+        if gdn_layout is not None:
+            _check_gdn_load(
+                tensor2,
+                load_spec2,
+                expected,
+                reader_spec.config.parallel.tp_size,
+                gdn_layout,
+            )
+        with manager2.lock:
             manager2.complete_load(target_keys, restart_ctx)
             manager2.on_request_finished(restart_ctx)
     finally:

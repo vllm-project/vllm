@@ -23,6 +23,7 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
+    CanonicalPageMapping,
     DevicePointers,
     GPULoadStoreSpec,
     TransferResult,
@@ -30,6 +31,7 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.cpu import spec as cpu_spec_module
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.endpoints import local as local_endpoint_module
+from vllm.v1.kv_offload.cpu.endpoints.base import CPUEndpoint
 from vllm.v1.kv_offload.cpu.endpoints.local import (
     LocalCPUEndpoint,
     pin_mmap_region,
@@ -46,6 +48,7 @@ from vllm.v1.kv_offload.cpu.platforms.base import RuntimeCapabilities
 from vllm.v1.kv_offload.cpu.platforms.cuda import CudaRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.platforms.rocm import RocmRuntime
+from vllm.v1.kv_offload.cpu.rows import TensorRows
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.cpu.worker import (
@@ -116,13 +119,16 @@ class FakeCopyStream(CopyStream):
 
 
 class FakeCopyEngine(CopyEngine):
-    """Copy engine with fake streams, for the failure paths."""
+    """Copy engine with controllable streams or synchronous CPU copies."""
 
-    def __init__(self, submit_fn=None) -> None:
+    def __init__(self, submit_fn=None, *, synchronous: bool = False) -> None:
         self.submit_fn = submit_fn
+        self.synchronous = synchronous
 
     def new_stream(self) -> FakeCopyStream:
-        return FakeCopyStream(self.submit_fn)
+        stream = FakeCopyStream(self.submit_fn)
+        stream.ready = self.synchronous
+        return stream
 
     def new_batch(self, num_ops: int) -> CopyBatch:
         return CopyBatch(
@@ -130,6 +136,66 @@ class FakeCopyEngine(CopyEngine):
             dst_ptrs=np.zeros(num_ops, dtype=np.uint64),
             sizes=np.zeros(num_ops, dtype=np.int64),
         )
+
+
+def load_canonical_pages(
+    rows: torch.Tensor,
+    spec: CPULoadStoreSpec,
+    mapping: CanonicalPageMapping,
+    worker_rank: int,
+) -> torch.Tensor:
+    """Run the worker on promoted rows with a synchronous CPU copy stream."""
+    count = len(spec.block_ids)
+    size = mapping.local_page_size_bytes
+    pages = torch.zeros((count, size), dtype=rows.dtype)
+    ref = CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=size, mapping=mapping)
+    tensor = CanonicalKVCacheTensor(pages.view(torch.int8), size)
+    caches = CanonicalKVCaches([tensor], [[ref]])
+    device = GPULoadStoreSpec(list(range(count)), [count], [0])
+
+    def copy(batch: CopyBatch, num_ops: int) -> None:
+        for i in range(num_ops):
+            src = int(batch.src_ptrs[i]) - rows.data_ptr()
+            dst = int(batch.dst_ptrs[i]) - pages.data_ptr()
+            n = int(batch.sizes[i])
+            assert 0 <= src <= rows.numel() - n
+            assert 0 <= dst <= pages.numel() - n
+            pages.view(-1)[dst : dst + n].copy_(rows.view(-1)[src : src + n])
+
+    canonical = rows[:, : mapping.canonical_page_size_bytes].view(torch.int8)
+
+    class Endpoint(CPUEndpoint):
+        cpu_rows = [TensorRows.of(canonical)]
+        layer_refs_per_group = [[ref]]
+        store_layer_refs_per_group = layer_refs_per_group
+        rank = worker_rank
+        blocks_per_chunk = 1
+        canonical_layout = True
+
+        def create_engine(self, device_to_cpu: bool) -> CopyEngine:
+            return FakeCopyEngine(copy, synchronous=True)
+
+        def start(self) -> None:
+            pass
+
+        def is_ready(self) -> bool:
+            return True
+
+        def stop(self) -> None:
+            pass
+
+        def cleanup(self) -> None:
+            pass
+
+    worker = CPUOffloadingWorker(Endpoint())
+    try:
+        assert worker.submit_load(1, spec, resolve_device_pointers(device, caches))
+        worker.wait({1})
+        (result,) = worker.get_finished()
+        assert result.success and result.transfer_size == pages.numel()
+        return pages
+    finally:
+        worker.shutdown()
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-specific test")
