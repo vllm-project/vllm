@@ -74,3 +74,17 @@ def test_fused_embed_eh_norm_matches_reference():
     ref = fused_eh_norm(positions, table[ids.long()], prev, enorm_w, hnorm_w, EPS)
 
     torch.testing.assert_close(fused, ref, atol=0.0, rtol=0.0)
+
+
+@requires_gpu
+def test_fused_eh_norm_strided_weights():
+    positions = torch.arange(3, device=DEVICE)
+    embeds = torch.arange(99, device=DEVICE, dtype=torch.float32).view(3, 33)
+    prev = embeds.flip(1)
+    ew = torch.arange(66, device=DEVICE, dtype=torch.float32)[1::2]
+    hw = torch.arange(99, device=DEVICE, dtype=torch.float32)[::3]
+
+    actual = fused_eh_norm(positions, embeds, prev, ew, hw, EPS)
+    masked = embeds.masked_fill(positions[:, None] == 0, 0)
+    expected = torch.cat((_rmsnorm(masked, ew, EPS), _rmsnorm(prev, hw, EPS)), dim=1)
+    torch.testing.assert_close(actual, expected)

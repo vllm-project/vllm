@@ -23,6 +23,8 @@ def _fused_eh_norm_kernel(
     prev_stride,
     enorm_w_ptr,
     hnorm_w_ptr,
+    enorm_stride,
+    hnorm_stride,
     eps,
     out_ptr,
     out_stride,
@@ -39,12 +41,12 @@ def _fused_eh_norm_kernel(
     pos = tl.load(pos_ptr + tok)
     e = tl.load(embeds_ptr + tok * embeds_stride + off, mask=mask, other=0.0)
     e = tl.where(pos == 0, 0.0, e.to(tl.float32))
-    ew = tl.load(enorm_w_ptr + off, mask=mask)
+    ew = tl.load(enorm_w_ptr + off * enorm_stride, mask=mask)
     e_normed = _rms_norm(e, ew, eps, H)
     tl.store(out_ptr + tok * out_stride + off, e_normed, mask=mask)
 
     p = tl.load(prev_ptr + tok * prev_stride + off, mask=mask, other=0.0)
-    hw = tl.load(hnorm_w_ptr + off, mask=mask)
+    hw = tl.load(hnorm_w_ptr + off * hnorm_stride, mask=mask)
     p_normed = _rms_norm(p, hw, eps, H)
     tl.store(out_ptr + tok * out_stride + H + off, p_normed, mask=mask)
 
@@ -68,6 +70,8 @@ def fused_eh_norm(
         previous_hidden.stride(0),
         enorm_w,
         hnorm_w,
+        enorm_w.stride(0),
+        hnorm_w.stride(0),
         eps,
         out,
         out.stride(0),
