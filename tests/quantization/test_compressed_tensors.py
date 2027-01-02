@@ -458,6 +458,68 @@ def test_compressed_tensors_w8a8_fp8_moe_forwards_swiglu_params():
 
 
 @pytest.mark.skipif(
+    not current_platform.is_cuda() or not has_humming(),
+    reason="Humming requires CUDA and the optional humming package.",
+)
+def test_humming_mixed_checkpoint_targets(vllm_runner):
+    """Load distinct regex-targeted groups without treating them as unquantized."""
+    from vllm.model_executor.kernels.linear import TritonInt8LinearKernel
+    from vllm.model_executor.layers.quantization.humming import HummingLinearMethod
+
+    def inspect_projections(model):
+        first = model.model.layers[0]
+        return [
+            (
+                isinstance(layer.quant_method, HummingLinearMethod),
+                layer.quant_method.weight_schema.b_dtype.num_bits,
+                layer.quant_method.is_online_quant,
+            )
+            for layer in [first.self_attn.qkv_proj, first.mlp.down_proj]
+        ]
+
+    outputs = []
+    for quantization in ["compressed-tensors", "humming"]:
+        with vllm_runner(
+            "nm-testing/TinyLlama-1.1B-Chat-v1.0-gptq-awq-mixed-e2e",
+            revision="affee3ea29ddc854fbb118dd33394546cc510a08",
+            quantization=quantization,
+            dtype="bfloat16",
+            enforce_eager=True,
+            max_model_len=128,
+            max_num_batched_tokens=128,
+            max_num_seqs=1,
+            gpu_memory_utilization=0.1,
+            kv_cache_memory_bytes=256 * 1024**2,
+            kernel_config=KernelConfig(
+                linear_backend_per_quant={"int8_w8a8": "triton"}
+            ),
+        ) as llm:
+            if quantization == "humming":
+                assert llm.apply_model(inspect_projections) == [
+                    [(True, 4, False), (True, 8, False)]
+                ]
+            else:
+                assert llm.apply_model(
+                    lambda model: isinstance(
+                        model.model.layers[0].mlp.down_proj.scheme.kernel,
+                        TritonInt8LinearKernel,
+                    )
+                ) == [True]
+            outputs.append(
+                llm.generate_greedy_logprobs(
+                    ["The capital of France is", "Write a short greeting:"], 8, 5
+                )
+            )
+    check_logprobs_close(
+        outputs_0_lst=outputs[0],
+        outputs_1_lst=outputs[1],
+        name_0="compressed-tensors",
+        name_1="humming",
+        always_check_logprobs=True,
+    )
+
+
+@pytest.mark.skipif(
     not current_platform.is_cuda_alike(),
     reason="This test is skipped on non-CUDA/ROCm platform.",
 )
