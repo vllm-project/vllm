@@ -11,6 +11,7 @@ import torch
 import vllm.envs as envs
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import new_blocking_event
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
     KVConnectorOutput,
@@ -157,8 +158,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.pending_aux_output = pending_aux_output
         self.num_drafted_tokens_per_req = num_drafted_tokens_per_req
         self.num_verified_tokens_per_req = num_verified_tokens_per_req
-        # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
-        self.copy_event = torch.Event(blocking=True)
+        self.copy_event = new_blocking_event(copy_stream.device)
         self._has_fault: torch.Tensor | None = None
         self._has_fault_gpu: torch.Tensor | None = None
         if check_ep_fault:
@@ -292,8 +292,7 @@ class AsyncPoolingOutput(AsyncModelRunnerOutput):
     ):
         self.model_runner_output = model_runner_output
         self.pooler_output = pooler_output
-        # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
-        self.copy_event = torch.Event(blocking=True)
+        self.copy_event = new_blocking_event(copy_stream.device)
 
         with stream(copy_stream, main_stream):
             copy_stream.wait_stream(main_stream)
@@ -338,8 +337,7 @@ class KVChecksumCopy:
         main_stream: torch.Stream,
         copy_stream: torch.Stream,
     ):
-        # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
-        self.copy_event = torch.Event(blocking=True)
+        self.copy_event = new_blocking_event(copy_stream.device)
         with stream(copy_stream, main_stream):
             copy_stream.wait_stream(main_stream)
             self.record = pending.enqueue_async_cpu_copy()
