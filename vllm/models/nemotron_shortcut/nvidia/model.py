@@ -252,7 +252,7 @@ class NemotronShortcutWideResidualRead(nn.Module):
     def __init__(self, config: PreTrainedConfig) -> None:
         super().__init__()
         self.num_streams = config.wide_residual_num_streams
-        self.logit = nn.Parameter(torch.empty(self.num_streams))
+        self.logit = nn.Parameter(torch.empty(self.num_streams, dtype=torch.float32))
         # sigmoid(logit), set once the weights are loaded.
         self.register_buffer(
             "factors",
@@ -276,10 +276,16 @@ class NemotronShortcutWideResidualConnection(nn.Module):
         super().__init__()
         self.num_streams = config.wide_residual_num_streams
         self.retention_max_forget = config.wide_residual_retention_max_forget
-        self.read_logit = nn.Parameter(torch.empty(self.num_streams))
-        self.write_logit = nn.Parameter(torch.empty(self.num_streams))
+        self.read_logit = nn.Parameter(
+            torch.empty(self.num_streams, dtype=torch.float32)
+        )
+        self.write_logit = nn.Parameter(
+            torch.empty(self.num_streams, dtype=torch.float32)
+        )
         if config.wide_residual_learned_retention:
-            self.retention_logit = nn.Parameter(torch.empty(self.num_streams))
+            self.retention_logit = nn.Parameter(
+                torch.empty(self.num_streams, dtype=torch.float32)
+            )
         else:
             self.register_parameter("retention_logit", None)
         # The ports' factors, set once the weights are loaded: sigmoid(r_k),

@@ -6,12 +6,38 @@ values the per-forward sigmoids gave."""
 import pytest
 import torch
 
+from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.models.nemotron_shortcut.nvidia.model import (
     NemotronShortcutWideResidualConnection,
     NemotronShortcutWideResidualRead,
 )
+from vllm.utils.torch_utils import set_default_torch_dtype
 
 from .utils import make_config
+
+
+@pytest.mark.cpu_test
+def test_bf16_model_preserves_fp32_gate_logits():
+    config = make_config()
+    # These distinct checkpoint logits both round to 1 in BF16.
+    logits = torch.tensor([1.0, 1.001], dtype=torch.float32)
+    with set_default_torch_dtype(torch.bfloat16):
+        read = NemotronShortcutWideResidualRead(config)
+        conn = NemotronShortcutWideResidualConnection(config)
+        ports = torch.nn.ModuleList([read, conn])
+        weights = ((name, logits) for name, _ in ports.named_parameters())
+        AutoWeightsLoader(ports).load_weights(weights)
+        finalize_model_weights(ports)
+
+    for param in ports.parameters():
+        torch.testing.assert_close(param, logits, rtol=0, atol=0)
+    factors = logits.sigmoid()
+    assert torch.equal(read.factors, factors)
+    assert torch.equal(conn.read_factors, factors)
+    assert torch.equal(conn.write_factors, 2.0 * factors)
+    retention = 1.0 - conn.retention_max_forget * (-logits).sigmoid()
+    assert torch.equal(conn.retention_factors, retention)
 
 
 def _loaded(module: torch.nn.Module) -> torch.nn.Module:
