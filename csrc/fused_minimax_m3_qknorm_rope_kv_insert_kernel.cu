@@ -150,21 +150,24 @@ __device__ __forceinline__ void normAndRope(
   // ── Partial NeoX RoPE on dims [0, rotary_dim) ──────────────────────────
   // half = rotary_dim/2.  Pair (i, i+half) for i in [0, half).  Lane L owns
   // dims [4L, 4L+4); since half is a multiple of 4, a lane lies wholly in the
-  // first half (own=x[i]) or second half (own=x[i+half]); its partner lives
-  // ``half/4`` lanes away (XOR with that distance).
+  // first half (own=x[i]) or second half (own=x[i+half]); its partner lives at
+  // lane L +/- half/4 (indexed shuffle handles non-power-of-two rotary_dim).
   if (do_rope) {
     int const half = rotary_dim / 2;
     int const dim0 = laneId * kElemsPerLane;
     bool const in_rope = dim0 < rotary_dim;
-    int const lane_xor = half / kElemsPerLane;  // partner-lane distance
+    bool const first_half = dim0 < half;
+    int const lane_dist = half / kElemsPerLane;
+    int const partner_lane =
+        in_rope ? (first_half ? (laneId + lane_dist) : (laneId - lane_dist))
+                : laneId;
 
     float partner[kElemsPerLane];
 #pragma unroll
     for (int i = 0; i < kElemsPerLane; i++) {
-      partner[i] = __shfl_xor_sync(FINAL_MASK, elems[i], lane_xor, 32);
+      partner[i] = __shfl_sync(FINAL_MASK, elems[i], partner_lane, 32);
     }
     if (in_rope) {
-      bool const first_half = dim0 < half;
       int const i_base = first_half ? dim0 : (dim0 - half);  // cos/sin index
       scalar_t const* sin_ptr = cos_ptr + half;
 #pragma unroll
@@ -1623,28 +1626,55 @@ void launch(cudaLaunchConfig_t config, int const num_tokens, Args... args) {
       fusedMiniMaxM3RowGroupKernel<kQHeads, scalar_t, cache_t, kv_dt, kNvfp4,
                                    out_idx_t, kHasIndex, kInsertKV,
                                    kProcessIndex, kFp8Idx, kNvfp4Idx>;
-  // Per CTA shape (warps, shared memory), computed once: the resident CTAs
-  // per SM.
-  static bool const opted_in =
-      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           get_device_prop()->sharedMemPerBlockOptin) ==
-      cudaSuccess;
-  static int smem_of[kMaxWarps + 1] = {};
-  static int resident_of[kMaxWarps + 1] = {};
+  // Per-(device, CTA shape) dynamic smem opt-in and occupancy cache.
+  // cudaFuncSetAttribute is device-scoped, so multi-GPU processes must opt in
+  // on every active device rather than via a single process-global static.
+  constexpr int kMaxCachedDevices = 16;
+  static bool opted_in[kMaxCachedDevices] = {};
+  static int smem_of[kMaxCachedDevices][kMaxWarps + 1] = {};
+  static int resident_of[kMaxCachedDevices][kMaxWarps + 1] = {};
+  int dev = 0;
+  STD_TORCH_CHECK(cudaGetDevice(&dev) == cudaSuccess, "cudaGetDevice failed");
   int const warps = config.blockDim.x / 32;
   int const smem = static_cast<int>(config.dynamicSmemBytes);
-  if (smem_of[warps] != smem) {
-    (void)opted_in;
+  int resident = 1;
+  if (dev >= 0 && dev < kMaxCachedDevices) {
+    if (!opted_in[dev]) {
+      cudaError_t const attr_err = cudaFuncSetAttribute(
+          kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+          get_device_prop()->sharedMemPerBlockOptin);
+      STD_TORCH_CHECK(attr_err == cudaSuccess,
+                      "cudaFuncSetAttribute failed: ",
+                      cudaGetErrorString(attr_err));
+      opted_in[dev] = true;
+    }
+    if (smem_of[dev][warps] != smem) {
+      int n = 0;
+      cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, kernel, warps * 32,
+                                                    smem);
+      resident_of[dev][warps] = n > 0 ? n : 1;
+      smem_of[dev][warps] = smem;
+    }
+    resident = resident_of[dev][warps];
+  } else {
+    cudaError_t const attr_err = cudaFuncSetAttribute(
+        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        get_device_prop()->sharedMemPerBlockOptin);
+    STD_TORCH_CHECK(attr_err == cudaSuccess,
+                    "cudaFuncSetAttribute failed: ",
+                    cudaGetErrorString(attr_err));
     int n = 0;
     cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, kernel, warps * 32, smem);
-    resident_of[warps] = n > 0 ? n : 1;
-    smem_of[warps] = smem;
+    resident = n > 0 ? n : 1;
   }
   int const ctas_per_token = config.gridDim.y;
   config.gridDim.x = std::max(
       1, std::min(num_tokens, get_device_prop()->multiProcessorCount *
-                                  resident_of[warps] / ctas_per_token));
-  cudaLaunchKernelEx(&config, kernel, args...);
+                                  resident / ctas_per_token));
+  cudaError_t const launch_err = cudaLaunchKernelEx(&config, kernel, args...);
+  STD_TORCH_CHECK(launch_err == cudaSuccess,
+                  "fusedMiniMaxM3RowGroupKernel launch failed: ",
+                  cudaGetErrorString(launch_err));
 }
 
 }  // namespace rg
@@ -1655,14 +1685,14 @@ void launch(cudaLaunchConfig_t config, int const num_tokens, Args... args) {
 // 128 q rows, or while a token has at most 32 q heads and there are few q rows
 // per SM; eight otherwise (fewer, longer warps keep more CTAs resident).
 inline int rgQHeads(int const num_tokens, int const nq) {
-  static int const num_sms = get_device_prop()->multiProcessorCount;
+  int const num_sms = get_device_prop()->multiProcessorCount;
   int64_t const q_rows = static_cast<int64_t>(num_tokens) * nq;
   return q_rows <= 128 || (nq <= 32 && q_rows < 64 * num_sms) ? 4 : 8;
 }
 // Warps per CTA: a token's whole warp group once there are enough tokens to
 // give every SM CTAs; before that, eight, which spreads a token over SMs.
 inline int rgCtaWarps(int const num_tokens) {
-  static int const num_sms = get_device_prop()->multiProcessorCount;
+  int const num_sms = get_device_prop()->multiProcessorCount;
   return 2 * num_tokens >= 3 * num_sms ? rg::kMaxWarps : 8;
 }
 #endif
@@ -1728,7 +1758,7 @@ void launchFusedMiniMaxM3(
       std::min({roles.warps, rgCtaWarps(num_tokens), rg::kMaxWarps});
   // Eight warps take at most 63 KB; a whole group can exceed the 99 KB per
   // block of SM 8.6 / 8.9 / 12.x.
-  static int const max_block_smem = get_device_prop()->sharedMemPerBlockOptin;
+  int const max_block_smem = get_device_prop()->sharedMemPerBlockOptin;
   if (rg_smem(cta_warps) > max_block_smem) cta_warps = std::min(roles.warps, 8);
   auto const aligned = [](void const* p, uintptr_t const n) {
     return reinterpret_cast<uintptr_t>(p) % n == 0;
@@ -1757,12 +1787,15 @@ void launchFusedMiniMaxM3(
   #define LAUNCH(HAS_INDEX, INSERT, PROCESS_INDEX, FP8, NVFP4_IDX, OUT_T)      \
     do {                                                                       \
       if (!row_groups) {                                                       \
-        cudaLaunchKernelEx(                                                    \
+        cudaError_t const launch_err = cudaLaunchKernelEx(                     \
             &config,                                                           \
             fusedMiniMaxM3QNormRopeKVInsertKernel<                             \
                 scalar_t, cache_t, kv_dt, kNvfp4, OUT_T, HAS_INDEX, INSERT,    \
                 PROCESS_INDEX, FP8, NVFP4_IDX>,                                \
             LAUNCH_ARGS(OUT_T));                                               \
+        STD_TORCH_CHECK(launch_err == cudaSuccess,                             \
+                        "fusedMiniMaxM3QNormRopeKVInsertKernel failed: ",      \
+                        cudaGetErrorString(launch_err));                       \
       } else if (q_heads == 8) {                                               \
         LAUNCH_RG(8, HAS_INDEX, INSERT, PROCESS_INDEX, FP8, NVFP4_IDX, OUT_T); \
       } else {                                                                 \
@@ -2140,11 +2173,14 @@ void launchFusedMiniMaxM3DSparkContextKV(
   attrs[0].val.programmaticStreamSerializationAllowed = 1;
   config.attrs = attrs;
   config.numAttrs = (sm_version >= 90) ? 1 : 0;
-  cudaLaunchKernelEx(&config, fusedMiniMaxM3DSparkContextKVKernel<kFp8>, all_kv,
-                     k_norm_w, cos_sin_cache, positions, slot_mapping, kv_cache,
-                     cache_offsets, scales, scale_offsets, eps, rotary_dim,
-                     num_tokens, num_layers, block_shift, s_token, s_layer,
-                     s_side, s_head, kv_s_block, kv_s_head, kv_s_token);
+  cudaError_t const launch_err = cudaLaunchKernelEx(
+      &config, fusedMiniMaxM3DSparkContextKVKernel<kFp8>, all_kv, k_norm_w,
+      cos_sin_cache, positions, slot_mapping, kv_cache, cache_offsets, scales,
+      scale_offsets, eps, rotary_dim, num_tokens, num_layers, block_shift,
+      s_token, s_layer, s_side, s_head, kv_s_block, kv_s_head, kv_s_token);
+  STD_TORCH_CHECK(launch_err == cudaSuccess,
+                  "fusedMiniMaxM3DSparkContextKVKernel launch failed: ",
+                  cudaGetErrorString(launch_err));
 }
 #endif  // !USE_ROCM
 
