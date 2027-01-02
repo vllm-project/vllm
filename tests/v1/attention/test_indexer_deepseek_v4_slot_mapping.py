@@ -37,6 +37,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.attention.backends.mla.sparse_utils import (
     ConvertReqIndexToGlobalIndexKernel,
 )
+from vllm.v1.attention.ops.metadata import compute_token_to_req_indices
 from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     SparseCacheRole,
@@ -303,6 +304,19 @@ def test_indexer_draft_decode_refresh_follows_new_batch(monkeypatch, compress_ra
     assert torch.all(decode.decode_lens == 1)
     expected_seq_lens = torch.div(seq_lens, compress_ratio, rounding_mode="floor")
     torch.testing.assert_close(decode.seq_lens.flatten(), expected_seq_lens)
+
+
+@requires_accelerator
+def test_token_request_mapping_preserves_neighboring_columns():
+    starts = torch.tensor([0, 2, 2, 5], dtype=torch.int32, device=DEVICE_TYPE)
+    boundaries = starts.repeat_interleave(2)[::2]
+    storage = starts.new_full((6, 3), -1)
+
+    result = compute_token_to_req_indices(boundaries, storage[:, 1], 5, 6)
+
+    assert result.data_ptr() == storage[:, 1].data_ptr()
+    assert result.tolist() == [0, 0, 2, 2, 2, 0]
+    assert torch.all(storage[:, ::2] == -1)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
