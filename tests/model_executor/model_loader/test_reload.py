@@ -762,12 +762,14 @@ def test_model_cleanup(dist_init, default_vllm_config):
     assert len(mock_info_dict) == 0
 
 
-@pytest.mark.parametrize("is_gated", [False, True])
+@pytest.mark.parametrize(
+    "is_gated,is_interleaved", [(False, False), (True, False), (True, True)]
+)
 @pytest.mark.parametrize("has_bias", [False, True])
 @pytest.mark.parametrize("tp_rank", [0, 1])
 @pytest.mark.parametrize("padded", [False, True])
 def test_padded_moe_reload_releases_each_layer(
-    monkeypatch, is_gated, has_bias, tp_rank, padded
+    monkeypatch, is_gated, is_interleaved, has_bias, tp_rank, padded
 ):
     """Checkpoint-sized copies finish each layer without global finalization."""
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
@@ -812,6 +814,7 @@ def test_padded_moe_reload_releases_each_layer(
         )
         layer._loaded_expert_biases = set()
         layer.shared_expert_online_loader = None
+        layer.is_fused_checkpoint_interleaved = is_interleaved
         method.create_weights(
             layer,
             experts,

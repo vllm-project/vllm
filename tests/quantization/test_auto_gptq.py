@@ -379,6 +379,7 @@ def test_routed_experts_loads_per_expert_biases():
         quant_config = None
         quant_method = object()
         shared_expert_online_loader = None
+        is_fused_checkpoint_interleaved = False
         moe_config = SimpleNamespace(
             is_act_and_mul=True,
             tp_rank=0,
@@ -390,6 +391,7 @@ def test_routed_experts_loads_per_expert_biases():
         _narrow_expert_data_for_padding = staticmethod(
             RoutedExperts._narrow_expert_data_for_padding
         )
+        _tp_shard = RoutedExperts._tp_shard
         _load_w13 = RoutedExperts._load_w13
         _loaded_expert_biases = set()
 
