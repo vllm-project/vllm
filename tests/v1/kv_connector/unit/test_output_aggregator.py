@@ -18,7 +18,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.lmcache_connector import (
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.connector import (
     MooncakeStoreKVEvents,
 )
-from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
+from vllm.v1.outputs import (
+    KVConnectorOutput,
+    KVLoadFailureReport,
+    ModelRunnerOutput,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -73,8 +77,10 @@ class DummyModelRunnerOutput(ModelRunnerOutput):
         failed_recving: set[str] | None = None,
         failed_sync_recving: set[str] | None = None,
         expected_finished_count: int = 0,
+        load_failure_reports: list[KVLoadFailureReport] | None = None,
         kv_connector_worker_meta: KVConnectorWorkerMetadata | None = None,
         kv_cache_events: KVConnectorKVEvents | None = None,
+        mrope_position_deltas: dict[str, int] | None = None,
     ):
         self.kv_connector_output = KVConnectorOutput(
             finished_sending=finished_sending,
@@ -83,6 +89,8 @@ class DummyModelRunnerOutput(ModelRunnerOutput):
             failed_recving=failed_recving or set(),
             failed_sync_recving=failed_sync_recving or set(),
             expected_finished_count=expected_finished_count,
+            load_failure_reports=load_failure_reports,
+            mrope_position_deltas=mrope_position_deltas,
             kv_connector_worker_meta=kv_connector_worker_meta,
             kv_cache_events=kv_cache_events,
         )
@@ -374,3 +382,151 @@ def test_salvaged_event_votes_are_one_shot():
     events = aggregated.kv_connector_output.kv_cache_events
     assert events is not None
     assert [e.token_ids for e in lmcache_published(events)] == [[5, 6, 7, 8]]
+
+
+def make_load_failure_report(request_id: str) -> KVLoadFailureReport:
+    return KVLoadFailureReport(
+        request_id=request_id,
+        failed_block_ids=[7],
+        token_span=(16, 32),
+        rollback_boundary=16,
+        observed_failed_layers=[3],
+        healthy_above_span=True,
+        restored_extent=64,
+    )
+
+
+def test_aggregate_load_failure_reports_from_all_ranks():
+    """Every TP rank reports the same fault and the scheduler's consensus
+    machinery consumes the per-rank reports: the aggregated output must
+    carry ALL ranks' reports, not just the output rank's."""
+    aggregator = KVOutputAggregator(expected_finished_count=2)
+    report_rank0 = make_load_failure_report("req-1")
+    report_rank1 = make_load_failure_report("req-2")
+    output1 = DummyModelRunnerOutput(load_failure_reports=[report_rank0])
+    output2 = DummyModelRunnerOutput(load_failure_reports=[report_rank1])
+
+    aggregated = aggregator.aggregate([output1, output2])
+
+    assert aggregated is output1
+    kv_output = aggregated.kv_connector_output
+    assert kv_output.load_failure_reports == [report_rank0, report_rank1]
+    assert {r.request_id for r in kv_output.load_failure_reports} == {
+        "req-1",
+        "req-2",
+    }
+
+
+def test_aggregate_with_empty_or_absent_report_fields():
+    """Ranks carrying None/empty for the report field (or no
+    kv_connector_output at all) must not break the aggregation."""
+    aggregator = KVOutputAggregator(expected_finished_count=2)
+    output1 = DummyModelRunnerOutput()
+    output2 = DummyModelRunnerOutput()
+
+    aggregated = aggregator.aggregate([output1, output2])
+
+    assert aggregated is output1
+    assert not aggregated.kv_connector_output.load_failure_reports
+
+    # Explicitly empty lists must not break the aggregation either.
+    output1 = DummyModelRunnerOutput(load_failure_reports=[])
+    output2 = DummyModelRunnerOutput(load_failure_reports=[])
+    aggregator = KVOutputAggregator(expected_finished_count=2)
+    aggregated = aggregator.aggregate([output1, output2])
+    assert not aggregated.kv_connector_output.load_failure_reports
+
+    # A rank whose kv_connector_output is None entirely is skipped, and
+    # the surviving rank's report still carries through.
+    report = make_load_failure_report("req-1")
+    output1 = DummyModelRunnerOutput(load_failure_reports=[report])
+    output2 = DummyModelRunnerOutput()
+    output2.kv_connector_output = None
+    aggregator = KVOutputAggregator(expected_finished_count=2)
+    aggregated = aggregator.aggregate([output1, output2])
+    assert aggregated.kv_connector_output.load_failure_reports == [report]
+
+
+def test_single_rank_passes_reports_through():
+    """Single-rank compatibility: the lone rank's reports pass through
+    the aggregation unchanged."""
+    aggregator = KVOutputAggregator(expected_finished_count=1)
+    report = make_load_failure_report("req-1")
+    output1 = DummyModelRunnerOutput(load_failure_reports=[report])
+
+    aggregated = aggregator.aggregate([output1])
+
+    assert aggregated is output1
+    assert aggregated.kv_connector_output.load_failure_reports == [report]
+
+
+def test_aggregate_invalid_block_ids_union_across_ranks_unchanged():
+    """invalid_block_ids remains a set union across ranks (the
+    pre-existing behavior the carry-through must not regress)."""
+    aggregator = KVOutputAggregator(expected_finished_count=2)
+    output1 = DummyModelRunnerOutput(invalid_block_ids={1, 2})
+    output2 = DummyModelRunnerOutput(invalid_block_ids={2, 3})
+
+    aggregated = aggregator.aggregate([output1, output2])
+
+    assert aggregated.kv_connector_output.invalid_block_ids == {1, 2, 3}
+
+
+def test_connector_output_positional_fields_unchanged():
+    """KVConnectorOutput.appended load_failure_reports keeps external
+    positional constructors binding the pre-existing fields."""
+    import dataclasses
+
+    names = [f.name for f in dataclasses.fields(KVConnectorOutput)]
+    assert names[-1] == "load_failure_reports"
+    # A positional call through every pre-existing field (including
+    # upstream's failed_sync_recving and kv_checksums) still binds those
+    # fields, not the new one.
+    output = KVConnectorOutput(
+        None, None, None, None, None, set(), set(), None, set(), 2, None
+    )
+    assert output.expected_finished_count == 2
+    assert output.failed_sync_recving == set()
+    assert output.load_failure_reports is None
+
+
+def test_model_runner_output_transport_roundtrip_with_report():
+    """A real ModelRunnerOutput carrying load-failure reports survives
+    the worker->engine transports: the multiproc MessageQueue pickle
+    path and the MsgpackEncoder wire encoding (structure accepted, no
+    report loss)."""
+    import pickle
+
+    from vllm.v1.serial_utils import MsgpackEncoder
+
+    report = make_load_failure_report("req-transport")
+    output = ModelRunnerOutput(req_ids=["req-transport"], sampled_token_ids=[[5]])
+    output.kv_connector_output = KVConnectorOutput(load_failure_reports=[report])
+
+    back = pickle.loads(pickle.dumps(output, protocol=pickle.HIGHEST_PROTOCOL))
+    (r,) = back.kv_connector_output.load_failure_reports
+    assert r.request_id == "req-transport"
+    assert r.failed_block_ids == report.failed_block_ids
+    assert r.token_span == report.token_span
+    assert r.rollback_boundary == report.rollback_boundary
+    assert r.observed_failed_layers == report.observed_failed_layers
+    assert r.healthy_above_span == report.healthy_above_span
+    assert r.restored_extent == report.restored_extent
+    assert r.source_rank == report.source_rank
+
+    blob = b"".join(bytes(b) for b in MsgpackEncoder().encode(output))
+    assert len(blob) > 0
+
+
+def test_model_runner_output_transport_roundtrip_without_report():
+    """The same transports stay healthy without reports: the channel is
+    inert for connectors that produce none."""
+    import pickle
+
+    from vllm.v1.serial_utils import MsgpackEncoder
+
+    output = ModelRunnerOutput(req_ids=["req-clean"], sampled_token_ids=[[7]])
+    back = pickle.loads(pickle.dumps(output, protocol=pickle.HIGHEST_PROTOCOL))
+    assert back.kv_connector_output is None
+    blob = b"".join(bytes(b) for b in MsgpackEncoder().encode(output))
+    assert len(blob) > 0
