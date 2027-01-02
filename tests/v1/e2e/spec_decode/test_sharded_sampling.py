@@ -16,7 +16,12 @@ from tests.utils import wait_for_memory_to_settle
 from vllm import LLM, SamplingParams
 from vllm.distributed import cleanup_dist_env_and_memory
 
-from .utils import _skip_if_insufficient_gpus_for_tp, get_test_prompts, greedy_sampling
+from .utils import (
+    _skip_if_insufficient_gpus_for_tp,
+    assert_spec_decode_metrics,
+    get_test_prompts,
+    greedy_sampling,
+)
 
 # Even with in-process scheduling, near-tie tokens still flip on up to 3 of 20
 # prompts in CI, greedy and seeded. A sharding bug diverges wholesale instead.
@@ -180,3 +185,34 @@ def test_dspark_sharded_sampling_equivalence(monkeypatch: pytest.MonkeyPatch):
                 f"{name}: {len(divergent)}/{len(ref_outputs)} prompts diverged "
                 f"at {divergent}, beyond near-tie noise"
             )
+
+
+def test_dspark_draft_tensor_parallel_size_one(vllm_runner):
+    """A draft TP size of 1 must start next to a TP 2 target: values derived from
+    the target TP size do not apply to the draft."""
+    tp_size = 2
+    _skip_if_insufficient_gpus_for_tp(tp_size)
+    with vllm_runner(
+        "Qwen/Qwen3-4B-FP8",
+        tensor_parallel_size=tp_size,
+        speculative_config={
+            "method": "dspark",
+            "model": "deepseek-ai/dspark_qwen3_4b_block7",
+            "num_speculative_tokens": 7,
+            "draft_tensor_parallel_size": 1,
+        },
+        max_model_len=2048,
+        enforce_eager=True,
+        disable_log_stats=False,
+    ) as runner:
+        runner.llm.chat(
+            get_test_prompts(mm_enabled=False, num_prompts=20), greedy_sampling()
+        )
+        metrics = runner.llm.get_metrics()
+    # Observed acceptance length over three runs: 2.49-2.52.
+    assert_spec_decode_metrics(
+        metrics,
+        expected_acceptance_rate=None,
+        expected_acceptance_len=2.0,
+        context="DSpark draft TP 1 under target TP 2",
+    )
