@@ -113,6 +113,7 @@ from vllm.v1.request import RequestStatus
 from vllm.v1.worker.utils import allocate_kv_cache
 
 from .utils import (
+    HandoffCore,
     create_model_runner_output,
     create_request,
     create_scheduler,
@@ -1010,25 +1011,65 @@ def test_scheduler_request_finished():
     assert isinstance(connector, MooncakeConnector)
     scheduler_connector = connector.connector_scheduler
     assert scheduler_connector is not None
+    core = HandoffCore(scheduler_connector)
 
-    request = create_request(request_id=1, do_remote_decode=True)
-    assert request.kv_transfer_params is not None
-    request.kv_transfer_params["transfer_id"] = request.request_id
+    def finish(request_id: int, status: RequestStatus, block_ids):
+        request = create_request(request_id=request_id, do_remote_decode=True)
+        assert request.kv_transfer_params is not None
+        request.kv_transfer_params["transfer_id"] = request.request_id
+        core.on_new_request(request)
+        request.status = status
+        core.planner.request_finished(request, block_ids)
+        return scheduler_connector.request_finished(request, block_ids)
 
     # Case: Capped length (Successful prefill, need to send to decoder)
-    request.status = RequestStatus.FINISHED_LENGTH_CAPPED
-    delay_free, _ = scheduler_connector.request_finished(request, block_ids=([10, 11],))
+    delay_free, _ = finish(1, RequestStatus.FINISHED_LENGTH_CAPPED, ([10, 11],))
     assert delay_free is True
     assert "id-1" in scheduler_connector._reqs_need_send
     assert scheduler_connector._reqs_need_send["id-1"][1] == [[10, 11]]
 
     # Case: Aborted (No need to transfer, free blocks immediately)
-    scheduler_connector._reqs_need_send.clear()
-    request.status = RequestStatus.FINISHED_ABORTED
-    delay_free, _ = scheduler_connector.request_finished(request, block_ids=([12],))
+    delay_free, _ = finish(2, RequestStatus.FINISHED_ABORTED, ([12],))
     assert delay_free is False
-    assert len(scheduler_connector._reqs_need_send) == 0
-    assert "id-1" in scheduler_connector._reqs_not_processed
+    assert "id-2" not in scheduler_connector._reqs_need_send
+    assert "id-2" in scheduler_connector._reqs_not_processed
+
+
+def test_prefill_ending_on_eos_hands_off_its_kv():
+    """A prefill whose one sampled token is EOS hands its blocks to the
+    decoder, whose pull would otherwise wait for KV that never comes."""
+    vllm_config = create_vllm_config(
+        kv_connector="MooncakeConnector", kv_role="kv_producer"
+    )
+    scheduler = create_scheduler(vllm_config)
+    request = create_request(
+        request_id=1,
+        num_tokens=3 * vllm_config.cache_config.block_size,
+        do_remote_decode=True,
+    )
+    assert request.kv_transfer_params is not None
+    request.kv_transfer_params["transfer_id"] = "xfer-1"
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    first_meta = output.kv_connector_metadata
+    assert isinstance(first_meta, MooncakeConnectorMetadata)
+    scheduler.update_from_output(
+        output, create_model_runner_output([request], use_eos=True)
+    )
+    assert request.status == RequestStatus.FINISHED_STOPPED
+
+    meta = scheduler.schedule().kv_connector_metadata
+    assert isinstance(meta, MooncakeConnectorMetadata)
+    assert meta.reqs_not_processed == set()
+    if request.request_id in first_meta.reqs_to_arm:
+        transfer_id, block_ids = first_meta.reqs_to_arm[request.request_id]
+        assert meta.reqs_to_commit == {"xfer-1"}
+        assert meta.reqs_to_send == {}
+    else:
+        transfer_id, block_ids = meta.reqs_to_send[request.request_id]
+        assert meta.reqs_to_commit == set()
+    assert transfer_id == "xfer-1"
+    assert any(block_ids)
 
 
 def test_scheduler_ships_kv_checksums_with_finished_blocks():
@@ -1043,7 +1084,11 @@ def test_scheduler_ships_kv_checksums_with_finished_blocks():
     request = create_request(request_id=1, do_remote_decode=True)
     assert request.kv_transfer_params is not None
     request.kv_transfer_params["transfer_id"] = request.request_id
+    assert connector.connector_scheduler is not None
+    core = HandoffCore(connector.connector_scheduler)
+    core.on_new_request(request)
     request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    core.planner.request_finished(request, ([10, 11],))
     connector.request_finished_all_groups(request, ([10, 11],))
 
     meta = connector.build_connector_meta(
@@ -5458,20 +5503,13 @@ def test_far_hybrid_mamba_arms_and_settles(
     armed_xfer_id, armed_blocks = metas[-1].reqs_to_arm[req.request_id]
     assert armed_xfer_id == "xfer-4"
     mamba_armed = armed_blocks[1]
-    assert mamba_armed[-1] != 0
-    if enable_prefix_caching:
-        assert mamba_armed[:-1] == [0] * (len(mamba_armed) - 1)
-    else:
-        assert len(mamba_armed) == 1
+    assert len(mamba_armed) == 1 and mamba_armed[0] != 0
 
     sched.update_from_output(out, create_model_runner_output([req]))
-    post_finish_blocks = [
-        list(b)
-        for b in sched.kv_cache_manager.get_block_ids_for_computed_tokens(
-            req.request_id, req.num_prompt_tokens
-        )
-    ]
-    assert armed_blocks == post_finish_blocks
+    raw_post = sched.kv_cache_manager.get_block_ids_for_computed_tokens(
+        req.request_id, req.num_prompt_tokens
+    )
+    assert armed_blocks == [list(raw_post[0]), [raw_post[1][-1]]]
 
     meta = sched.schedule().kv_connector_metadata
     assert isinstance(meta, MooncakeConnectorMetadata)

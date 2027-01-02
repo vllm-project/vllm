@@ -304,6 +304,8 @@ class RemoteMeta:
     num_tokens: int | None = None
     # Bumped each time the remote publishes a changed KV cache registration.
     registration_generation: int = 0
+    # Per transfer group, the request's block that `block_ids` start at.
+    first_blocks: tuple[int, ...] = ()
 
 
 @dataclass(slots=True)
@@ -313,11 +315,9 @@ class ReqMeta:
     local_physical_block_ids: BlockIds
     tp_size: int
     dcp_size: int = 1
-    # Per-KV-cache-group logical blocks this rank already holds, i.e. its
-    # prefix-cache hit. Fixes where this rank's DCP slice starts relative to
-    # the remote's; kept per-group since hybrid models (e.g. SWA+FA) can have
-    # different cache-hit counts per group.
-    local_num_computed_blocks: tuple[int, ...] = ()
+    # Per transfer group, the request's block that `local_block_ids` start
+    # at; DCP pairs them with the remote's by their position in the request.
+    local_first_blocks: tuple[int, ...] = ()
     remote: RemoteMeta | None = None
     # Remote block size, discovered during NIXL handshake (push mode).
     remote_block_size: int | None = None
@@ -365,7 +365,7 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         self,
         local_block_ids: BlockIds,
         kv_transfer_params: dict[str, Any],
-        local_num_computed_blocks: tuple[int, ...] = (),
+        local_first_blocks: tuple[int, ...] = (),
         awaiting_kvs: bool = False,
     ) -> ReqMeta:
         return ReqMeta(
@@ -376,7 +376,7 @@ class NixlConnectorMetadata(KVConnectorMetadata):
             dcp_size=kv_transfer_params.get("dcp_size", 1),
             remote_block_size=kv_transfer_params.get("remote_block_size"),
             pp_size=kv_transfer_params.get("pp_size", 1),
-            local_num_computed_blocks=local_num_computed_blocks,
+            local_first_blocks=local_first_blocks,
             awaiting_kvs=awaiting_kvs,
         )
 
@@ -395,17 +395,18 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         request_id: ReqId,
         local_block_ids: BlockIds,
         kv_transfer_params: dict[str, Any],
-        local_num_computed_blocks: tuple[int, ...] = (),
+        local_first_blocks: tuple[int, ...] = (),
         awaiting_kvs: bool = False,
     ):
         req = self._add_new_req(
             local_block_ids,
             kv_transfer_params,
-            local_num_computed_blocks,
+            local_first_blocks,
             awaiting_kvs,
         )
         req.remote = RemoteMeta(
-            block_ids=kv_transfer_params["remote_block_ids"],
+            # Absent in push mode: P picks its blocks once D registers.
+            block_ids=kv_transfer_params.get("remote_block_ids", ()),
             engine_id=kv_transfer_params["remote_engine_id"],
             request_id=kv_transfer_params["remote_request_id"],
             host=kv_transfer_params["remote_host"],
@@ -415,5 +416,6 @@ class NixlConnectorMetadata(KVConnectorMetadata):
             registration_generation=kv_transfer_params.get(
                 "remote_registration_generation", 0
             ),
+            first_blocks=tuple(kv_transfer_params.get("remote_first_blocks", ())),
         )
         self.reqs_to_recv[request_id] = req

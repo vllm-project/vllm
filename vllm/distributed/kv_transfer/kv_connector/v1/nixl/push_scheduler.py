@@ -4,12 +4,12 @@
 
 In push mode, scheduler-side responsibilities are:
 
-* D side (decode): on `update_state_after_alloc`, stash registration data
+* D side (decode): on `load`, stash registration data
   (D's identity + locally allocated block IDs) into
   `_push_pending_registrations`. The D worker drains it from
   `meta.push_registrations` next step and sends a NIXL notification to the
   P worker (no scheduler-level networking).
-* P side (prefill): on `request_finished`, stash the finished block IDs
+* P side (prefill): on `outgoing`, stash the finished block IDs
   into `_finished_request_blocks` for the lease, and into
   `_newly_finished_push_blocks` so the P worker picks them up via
   `meta.push_finished_blocks` and matches against any D registrations
@@ -27,8 +27,16 @@ been registered but not fulfilled within a configurable timeout.
 from __future__ import annotations
 
 import time
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
+from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
+    GPUBlocks,
+    IncomingTransfer,
+    KVEvent,
+    OutgoingTransfer,
+    RequestInfo,
+)
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     BlockIds,
     ForwardAnchoredSends,
@@ -50,7 +58,7 @@ from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.outputs import KVConnectorOutput
@@ -108,6 +116,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
                 self.decoder_kv_blocks_ttl,
             )
         )
+        self._kv_cache_manager: KVCacheManager | None = None
         self.far = ForwardAnchoredSends(
             kv_cache_config,
             enabled=not vllm_config.kv_transfer_config.is_kv_consumer
@@ -116,24 +125,27 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             and current_platform.is_cuda_alike(),
         )
 
-    def get_num_new_matched_tokens(
-        self, request: Request, num_computed_tokens: int
-    ) -> tuple[int, bool]:
-        """In push mode, D doesn't pull — it registers blocks and waits.
+    def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
+        self._kv_cache_manager = kv_cache_manager
 
-        However, we still need to handle the do_remote_prefill case where D
-        needs to know how many tokens will be pushed.
-        """
+    def update_state_after_alloc(
+        self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
+    ) -> None:
+        super().update_state_after_alloc(request, blocks, num_external_tokens)
         params = request.kv_transfer_params
-        logger.debug(
-            "NixlPushConnector get_num_new_matched_tokens: "
-            "num_computed_tokens=%s, kv_transfer_params=%s",
-            num_computed_tokens,
-            params,
-        )
+        if (
+            params
+            and params.get("do_remote_decode")
+            and get_transfer_id(params) is not None
+        ):
+            self.far.track(request)
 
-        if params is None or not params.get("do_remote_prefill"):
-            return 0, False
+    def incoming(self, request: RequestInfo) -> IncomingTransfer | None:
+        """In push mode, D doesn't pull: it registers its blocks with P and
+        waits for P to write them."""
+        params = request.kv_transfer_params
+        if not params.get("do_remote_prefill"):
+            return None
         if get_transfer_id(params) is None:
             # P can't pair with this request, so prefill it locally.
             logger.warning_once(
@@ -144,64 +156,24 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             logger.debug(
                 "Missing transfer_id, prefilling %s locally", request.request_id
             )
-            params["do_remote_prefill"] = False
-            self._stop_heartbeat(request.request_id)
-            return 0, False
+            return None
+        self._track_heartbeat(request)
+        return IncomingTransfer(params.get("remote_num_tokens"))
 
-        actual = self._prefill_stop(request)
-        count = actual - num_computed_tokens
-        if count > 0:
-            return count, True
-        return 0, False
-
-    def update_state_after_alloc(
-        self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
-    ):
-        """In push mode, D stores registration data for the worker to send
-        to P via NIXL notification (deferred to `build_connector_meta`).
-        """
-        params = request.kv_transfer_params
-        logger.debug(
-            "NixlPushConnector update_state_after_alloc: "
-            "num_external_tokens=%s, kv_transfer_params=%s",
-            num_external_tokens,
-            params,
-        )
-
-        if not params:
+    def load(self, request: RequestInfo, num_tokens: int, blocks: GPUBlocks) -> None:
+        """D stores registration data for the worker to send to P via NIXL
+        notification (deferred to `build_connector_meta`)."""
+        # Tracked as needing recv; with blocks, the worker waits for P's WRITE.
+        self._reqs_need_recv[request.request_id] = (request, blocks, False)
+        if not num_tokens:
+            # Nothing to receive: a full prefix-cache hit on D, or a request
+            # that finished first. No registration to stage.
             return
-
-        # P side: track the request as in-batch so the lease accounting
-        # matches what the worker expects on the next step.
-        if params.get("do_remote_decode"):
-            self._reqs_in_batch.add(request.request_id)
-            if get_transfer_id(params) is not None:
-                self.far.track(request)
-
-        # P side with host-buffer offload: defer save to the worker.
-        if self.use_host_buffer and params.get("do_remote_decode"):
-            self._reqs_need_save[request.request_id] = request
-            return
-
-        # D side: only act on the first call (``do_remote_prefill`` is
-        # unset on re-entry by the marker below).
-        if not params.get("do_remote_prefill"):
-            return
-
-        if num_external_tokens <= 0:
-            # Nothing to receive: full prefix-cache hit on D, no
-            # registration to stage.
-            return
-
-        # First-pass D path: stash registration data the worker will
-        # ship to P on the next ``build_connector_meta`` cycle.
         logger.debug(
             "KV PUSH mode: D node storing registration for request %s",
             request.request_id,
         )
-        local_block_ids: BlockIds = blocks.get_unhashed_block_ids_all_groups()
-        local_block_ids = self.get_exchange_clipped_blocks(local_block_ids)
-
+        params = request.kv_transfer_params
         # ``remote_*`` fields are P's coordinates (from D's perspective).
         # ``decode_*`` fields are D's own info that P needs for the
         # reverse handshake before WRITE-ing.
@@ -212,7 +184,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             "decode_host": self.side_channel_host,
             "decode_port": self.side_channel_port,
             "decode_tp_size": (self.vllm_config.parallel_config.tensor_parallel_size),
-            "local_block_ids": local_block_ids,
+            "local_block_ids": blocks.block_ids,
             "remote_engine_id": params["remote_engine_id"],
             "remote_host": params["remote_host"],
             "remote_port": params["remote_port"],
@@ -222,96 +194,52 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         self._push_registration_deadlines[request.request_id] = (
             time.perf_counter() + self._push_registration_timeout
         )
-        # In push mode D doesn't know P's blocks; P determines them
-        # from the registration. We still track the request as
-        # needing recv so the engine waits for P's WRITE completion.
-        # ``remote_block_ids`` is also seeded to an empty tuple so the
-        # base scheduler's ``add_new_req_to_recv`` can build the
-        # ReqMeta without a KeyError — the actual remote block IDs are
-        # learned by P over the NIXL handshake at WRITE time.
-        params["remote_block_ids"] = ()
-        self._reqs_need_recv[request.request_id] = (request, local_block_ids, (), False)
 
-        # Mark as processed so a re-entry (e.g. preemption + reschedule)
-        # doesn't re-stage the registration.
-        params["do_remote_prefill"] = False
+    def on_events(self, events: Sequence[KVEvent]) -> None:
+        for event in events:
+            req_id = event.request_id
+            # Drop any pending registration deadline; the request either
+            # completed or was cancelled.
+            self._push_registration_deadlines.pop(req_id, None)
+            if self.far.finish(req_id):
+                # Armed send was not committed by `outgoing` (e.g. aborted):
+                # keep the blocks pinned until the worker releases it.
+                self._finished_request_blocks[req_id] = ()
+        super().on_events(events)
 
-    def request_finished(
-        self,
-        request: Request,
-        block_ids: BlockIds,
-    ) -> tuple[bool, dict[str, Any] | None]:
-        """Push-mode request_finished: stores blocks for workers."""
-        from vllm.v1.request import RequestStatus
+    def request_finished(self, request: Request) -> tuple[bool, None]:
+        """Whether the workers report the request's blocks sent: either a
+        send `outgoing` started, or an armed send cancelled in `on_events`."""
+        return request.request_id in self._finished_request_blocks, None
 
+    def outgoing(
+        self, request: RequestInfo, num_tokens: int, blocks: GPUBlocks
+    ) -> OutgoingTransfer | None:
+        """P stores the finished blocks for its workers to write once D
+        registers."""
         params = request.kv_transfer_params
-        logger.debug(
-            "NixlPushConnector request_finished(%s), request_status=%s, "
-            "kv_transfer_params=%s",
-            request.request_id,
-            request.status,
-            params,
-        )
-        if not params:
-            return False, None
-
-        is_p_node = bool(params.get("do_remote_decode"))
-
-        self._stop_heartbeat(request.request_id)
-        # Drop any pending registration deadline; the request either
-        # completed or was cancelled.
-        self._push_registration_deadlines.pop(request.request_id, None)
-
-        if params.get("do_remote_prefill"):
-            # ``do_remote_prefill`` is still set, which means
-            # ``update_state_after_alloc`` never ran (it would have
-            # flipped this flag to False). The request was aborted
-            # before it could be scheduled — e.g. rejected at the D
-            # serving layer via abort_immediately. To keep P from
-            # stranding the prefill blocks, we still register an empty
-            # recv so the worker emits a notif that lets P free them.
-            # Seed remote_block_ids so add_new_req_to_recv won't KeyError.
-            params["remote_block_ids"] = ()
-            self._reqs_need_recv[request.request_id] = (request, [], (), False)
-            params["do_remote_prefill"] = False
-            return False, None
-
-        # Push connector only acts on the P-side terminal path; D-side
-        # finishing without a remote prefill is a no-op.
-        if not is_p_node:
-            return False, None
-
-        was_armed = self.far.finish(request)
-        transfer_id = None
-        if request.status in (
-            RequestStatus.FINISHED_LENGTH_CAPPED,
-            RequestStatus.FINISHED_STOPPED,
-        ):
-            # Without a transfer_id no D can pair with this request.
-            transfer_id = get_transfer_id(params)
-            if transfer_id is None:
-                logger.warning_once(
-                    "Push mode: router did not set transfer_id in "
-                    "kv_transfer_params; P drops its prefilled KV and D "
-                    "has to prefill again. Upgrade the router to one that "
-                    "sets transfer_id on both requests."
-                )
-                logger.debug(
-                    "Missing transfer_id, not pushing KV for %s", request.request_id
-                )
+        # Push connector only acts on the P-side terminal path.
+        if not params.get("do_remote_decode"):
+            return None
+        # Without a transfer_id no D can pair with this request.
+        transfer_id = get_transfer_id(params)
         if transfer_id is None:
-            self._reqs_not_processed.add(request.request_id)
-            self._reqs_need_save.pop(request.request_id, None)
-            if was_armed:
-                # Kept until the worker releases the cancelled push.
-                self._finished_request_blocks[request.request_id] = ()
-            return was_armed, None
-
-        delay_free_blocks = any(len(group) > 0 for group in block_ids)
-        remote_num_tokens = 0
-        if delay_free_blocks:
+            logger.warning_once(
+                "Push mode: router did not set transfer_id in "
+                "kv_transfer_params; P drops its prefilled KV and D "
+                "has to prefill again. Upgrade the router to one that "
+                "sets transfer_id on both requests."
+            )
             logger.debug(
-                "NixlPushConnector request_finished(%s) waiting for %d seconds "
+                "Missing transfer_id, not pushing KV for %s", request.request_id
+            )
+            return None
+
+        block_ids = blocks.block_ids
+        if any(block_ids):
+            was_armed = self.far.finish(request.request_id)
+            logger.debug(
+                "NixlPushConnector outgoing(%s) waiting for %d seconds "
                 "before releasing blocks",
                 request.request_id,
                 self._kv_lease_duration,
@@ -319,10 +247,6 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             self._reqs_need_send[request.request_id] = (
                 time.perf_counter() + self._kv_lease_duration
             )
-
-            block_ids = self.get_exchange_clipped_blocks(block_ids)
-            remote_num_tokens = request.num_computed_tokens
-
             # Store finished blocks for worker-level matching with D
             # registrations (via NIXL notifications).
             self._finished_request_blocks[request.request_id] = block_ids
@@ -332,20 +256,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
                     transfer_id,
                 )
 
-        return delay_free_blocks, dict(
-            do_remote_prefill=True,
-            do_remote_decode=False,
-            remote_block_ids=block_ids,
-            remote_engine_id=self.engine_id,
-            remote_request_id=request.request_id,
-            remote_host=self.side_channel_host,
-            remote_port=self.side_channel_port,
-            tp_size=self.transfer_tp_size,
-            dcp_size=self.vllm_config.parallel_config.decode_context_parallel_size,
-            pp_size=self.vllm_config.parallel_config.pipeline_parallel_size,
-            remote_num_tokens=remote_num_tokens,
-            transfer_mode=self._TRANSFER_MODE,
-        )
+        return self._outgoing_transfer(request, num_tokens, blocks, is_p_node=True)
 
     def build_connector_meta(
         self,
@@ -396,13 +307,13 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             )
 
         for req, prompt_blocks in self.far.arm(
-            scheduler_output, getattr(self, "_kv_cache_manager", None)
+            scheduler_output, self._kv_cache_manager
         ):
             assert req.kv_transfer_params is not None
             transfer_id = get_transfer_id(req.kv_transfer_params)
             assert transfer_id is not None
             meta.push_armed_blocks[req.request_id] = (
-                self.get_exchange_clipped_blocks(prompt_blocks),
+                self._transfer_blocks(prompt_blocks).block_ids,
                 transfer_id,
             )
 

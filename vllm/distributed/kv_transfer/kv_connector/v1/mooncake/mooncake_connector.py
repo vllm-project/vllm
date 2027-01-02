@@ -26,19 +26,24 @@ from numpy.typing import NDArray
 from vllm import envs
 from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
+from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
+    GPUBlocks,
+    HandoffBackend,
+    IncomingTransfer,
+    KVEvent,
+    OutgoingTransfer,
+    RequestInfo,
+    SupportsHandoffPlanner,
+)
+from vllm.distributed.kv_transfer.kv_connector.handoff.planner import HandoffBlocks
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     EngineId,
     ForwardAnchoredSends,
     TransferTopology,
     byte_view,
-    clip_ssm_state_blocks,
     get_current_attn_backends,
-    get_prefill_backoff,
-    get_prefill_stop,
     reject_mixed_dcp_sizes,
     serialize_layer_meta_tensors,
-    sliding_window_transfer_blocks,
-    truncate_prompt_for_prefill,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -148,12 +153,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheViews,
     MambaSpec,
 )
-from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
-from vllm.v1.request import RequestStatus
-
-if TYPE_CHECKING:
-    from vllm.v1.core.kv_cache_manager import KVCacheManager
 
 logger = init_logger(__name__)
 
@@ -192,7 +192,7 @@ def _load_transfer_engine() -> type | None:
 
 
 if TYPE_CHECKING:
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
@@ -581,14 +581,12 @@ class MooncakeLayerwiseRequestHandler:
             )
 
 
-class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
+class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA, SupportsHandoffPlanner):
     """Connector API shared by the Mooncake push and pull connectors.
 
     Both modes drive the same scheduler; each supplies the worker for its
     transfer direction.
     """
-
-    _cache_hit_source = CacheHitSource.P2P
 
     @classmethod
     def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
@@ -685,16 +683,15 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
     # Scheduler Side Methods
     ############################################################
 
-    def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
-        return self._kv_cache_config.transfer_group_ids
+    @property
+    def handoff_backend(self) -> "MooncakeConnectorScheduler | None":
+        return self.connector_scheduler
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int, bool]:
-        assert self.connector_scheduler is not None
-        return self.connector_scheduler.get_num_new_matched_tokens(
-            request, num_computed_tokens
-        )
+        # Core loads through the handoff side.
+        return 0, False
 
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
@@ -715,10 +712,6 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         super().bind_kv_cache_manager(kv_cache_manager)
         if self.connector_scheduler is not None:
             self.connector_scheduler.bind_kv_cache_manager(kv_cache_manager)
-
-    def on_new_request(self, request: "Request") -> None:
-        assert self.connector_scheduler is not None
-        self.connector_scheduler.on_new_request(request)
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         assert self.connector_scheduler is not None
@@ -865,8 +858,13 @@ class MooncakeConnector(MooncakeBaseConnector):
             )
 
 
-class MooncakeConnectorScheduler:
-    """Implementation of Scheduler side methods."""
+class MooncakeConnectorScheduler(HandoffBackend):
+    """Implementation of Scheduler side methods.
+
+    Core plans each handoff (`HandoffPlanner`). A layerwise prefill streams
+    its KV while it computes, through `update_state_after_alloc`,
+    `build_connector_meta` and `request_finished`.
+    """
 
     @property
     def _layerwise(self) -> bool:
@@ -898,30 +896,28 @@ class MooncakeConnectorScheduler:
         )
         logger.info("Initializing Mooncake Transfer Engine Scheduler %s", engine_id)
 
-        self._is_hma_required = (
-            not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
-            and any(
-                not issubclass(g.manager_cls, FullAttentionManager)
-                for g in kv_cache_config.transfer_groups
-            )
-        )
-        self._kv_cache_manager: KVCacheManager | None = None
-        # GDN is represented as a MambaSpec in vLLM. This Mooncake MambaSpec
-        # path is currently tested with GDN; Mamba2 is not validated yet.
-        self._has_mamba = kv_cache_config.has_mamba_layers
-        self._prefill_backoff = get_prefill_backoff(
-            kv_cache_config, vllm_config.num_reprefillable_tokens
-        )
+        # Opt-in: off by default because the decoder then prefills the tail
+        # inside its decode steps.
+        self.mamba_checkpoint_backoff = connector_config.mamba_checkpoint_backoff
 
-        # Requests that need to start recv/send.
-        # New requests are added by update_state_after_alloc in
-        # the scheduler. Used to make metadata passed to Worker.
-        self._reqs_need_recv: dict[ReqId, tuple[Request, list[list[int]], int]] = {}
-        self._reqs_need_send: dict[ReqId, tuple[Request, list[list[int]]]] = {}
+        self._kv_cache_manager: KVCacheManager | None = None
+        # The blocks an armed send ships, as a handoff would carry them.
+        self._transfer_blocks = HandoffBlocks(vllm_config, kv_cache_config)
+
+        # Requests that need to start recv/send. Used to make metadata passed
+        # to Worker.
+        self._reqs_need_recv: dict[ReqId, tuple[RequestInfo, list[list[int]], int]] = {}
+        self._reqs_need_send: dict[ReqId, tuple[RequestInfo, list[list[int]]]] = {}
         # Reqs to remove from processed set because they're not to send after
         # remote prefill or aborted.
         self._reqs_not_processed: set[TransferId] = set()
         self._reqs_to_commit: set[TransferId] = set()
+        # P side: transfer ids of prefills for a decoder, until they finish;
+        # prefills `outgoing` handed off and armed sends awaiting worker
+        # release, until `request_finished`.
+        self._prefill_transfer_ids: dict[ReqId, TransferId] = {}
+        self._handed_off: set[ReqId] = set()
+        self._delay_free_reqs: set[ReqId] = set()
         self.far = ForwardAnchoredSends(
             kv_cache_config,
             enabled=self.is_kv_producer
@@ -936,76 +932,85 @@ class MooncakeConnectorScheduler:
         self._lease_reqs: dict[ReqId, tuple[EngineId, str, TransferId]] = {}
         self._last_heartbeat_time = 0.0
 
-        self.blocks_per_sw = [
-            sliding_window_transfer_blocks(g) for g in kv_cache_config.transfer_groups
-        ]
         if self._layerwise:
             self._prefill_requests: dict[str, Request] = {}
             self._pending_layerwise_sends: set[str] = set()
             self._aborted_layerwise_reqs: dict[ReqId, TransferId] = {}
             self._completed_layerwise_sends: set[str] = set()
 
-    def get_exchange_clipped_blocks(
-        self,
-        block_ids: tuple[list[int], ...] | list[list[int]],
-    ) -> list[list[int]]:
-        """Clip sliding windows and keep only the running state on layerwise D."""
-        if len(block_ids) == 0:
-            return []
-        if len(block_ids) == len(self.kv_cache_config.transfer_group_ids):
-            selected = list(block_ids)
-        else:
-            selected = list(self.kv_cache_config.select_transfer_block_ids(block_ids))
-        clip_ssm = self._layerwise and self._has_mamba
-        if not self._is_hma_required and not clip_ssm:
-            return selected
-        for i, blocks in enumerate(selected):
-            if self._is_hma_required and (n_sw := self.blocks_per_sw[i]):
-                selected[i] = blocks[-n_sw:]
-            elif clip_ssm:
-                params = self.kv_cache_config.transfer_groups[i].manager_config.params
-                if isinstance(params, MambaManager.Params):
-                    selected[i] = clip_ssm_state_blocks(
-                        blocks, params.num_speculative_blocks
-                    )
-        return selected
-
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
         self._kv_cache_manager = kv_cache_manager
 
-    def _prefill_stop(self, request: "Request") -> int:
-        get_checkpoint = (
-            self._kv_cache_manager.get_state_checkpoint_tokens
-            if self.connector_config.mamba_checkpoint_backoff
-            and self._kv_cache_manager is not None
-            else None
-        )
-        return get_prefill_stop(request, self._prefill_backoff, get_checkpoint)
-
-    def on_new_request(self, request: "Request") -> None:
+    def incoming(self, request: RequestInfo) -> IncomingTransfer | None:
+        """A decoder pulls its prompt's KV from the prefiller its
+        kv_transfer_params name."""
         params = request.kv_transfer_params
-        if params is not None and params.get("do_remote_decode"):
-            truncate_prompt_for_prefill(
-                request,
-                self._prefill_stop(request),
-                self.kv_cache_config.hash_block_size,
-                self.vllm_config.num_hash_lookahead_tokens,
-            )
-
-        if (
-            self._kv_lease_duration is not None
-            and params is not None
-            and params.get("do_remote_prefill")
-            and all(
-                params.get(p)
-                for p in ("remote_engine_id", "remote_bootstrap_addr", "transfer_id")
-            )
+        if params.get("do_remote_decode"):
+            if transfer_id := params.get("transfer_id"):
+                self._prefill_transfer_ids[request.request_id] = transfer_id
+            return None
+        if not params.get("do_remote_prefill"):
+            return None
+        if not all(
+            params.get(p)
+            for p in ("remote_engine_id", "remote_bootstrap_addr", "transfer_id")
         ):
+            logger.warning(
+                "Got invalid KVTransferParams: %s. This "
+                "request will not utilize KVTransfer",
+                params,
+            )
+            return None
+        if self._kv_lease_duration is not None:
             self._lease_reqs[request.request_id] = (
                 params["remote_engine_id"],
                 params["remote_bootstrap_addr"],
                 params["transfer_id"],
             )
+        return IncomingTransfer(params.get("remote_num_tokens"))
+
+    def load(self, request: RequestInfo, num_tokens: int, blocks: GPUBlocks) -> None:
+        block_ids = list(blocks.block_ids)
+        # Without blocks the worker only notifies P to release its blocks.
+        self._reqs_need_recv[request.request_id] = (request, block_ids, num_tokens)
+        if not any(block_ids):
+            # This pull never reaches finished_recving, so stop renewing the
+            # lease now.
+            self._lease_reqs.pop(request.request_id, None)
+
+    def outgoing(
+        self, request: RequestInfo, num_tokens: int, blocks: GPUBlocks
+    ) -> OutgoingTransfer | None:
+        """A prefill hands its blocks to the decoder that pulls them by
+        `transfer_id`."""
+        transfer_id = self._prefill_transfer_ids.get(request.request_id)
+        if transfer_id is None:
+            return None
+        self._handed_off.add(request.request_id)
+        if not self._layerwise:
+            if self.far.finish(request.request_id):
+                # The worker holds the armed send's completion until committed.
+                self._reqs_to_commit.add(transfer_id)
+                self._delay_free_reqs.add(request.request_id)
+            elif any(blocks.block_ids):
+                self._reqs_need_send[request.request_id] = (
+                    request,
+                    list(blocks.block_ids),
+                )
+        return OutgoingTransfer()
+
+    def on_events(self, events: Sequence[KVEvent]) -> None:
+        for event in events:
+            req_id = event.request_id
+            self._lease_reqs.pop(req_id, None)
+            transfer_id = self._prefill_transfer_ids.pop(req_id, None)
+            if transfer_id is not None and req_id not in self._handed_off:
+                # Cancel the handoff.
+                self._reqs_not_processed.add(transfer_id)
+            if self.far.finish(req_id):
+                # Armed send was not committed by `outgoing` (e.g. aborted):
+                # keep blocks pinned until the worker releases it.
+                self._delay_free_reqs.add(req_id)
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         # Failed pulls are reported here too.
@@ -1026,104 +1031,29 @@ class MooncakeConnectorScheduler:
         self._completed_layerwise_sends.difference_update(finished)
         connector_output.finished_sending = finished or None
 
-    def get_num_new_matched_tokens(
-        self, request: "Request", num_computed_tokens: int
-    ) -> tuple[int, bool]:
-        """Load the remote prompt prefix asynchronously.
-
-        Args:
-            request (Request): the request object.
-            num_computed_tokens (int): the number of locally
-                computed tokens for this request
-        Returns:
-            * the number of tokens that can be loaded from the
-              external KV cache beyond what is already computed.
-            * true if the external KV cache tokens will be loaded
-              asynchronously (between scheduler steps).
-
-        """
-        params = request.kv_transfer_params
-        logger.debug(
-            "MooncakeConnector get_num_new_matched_tokens: "
-            "num_computed_tokens=%s, kv_transfer_params=%s",
-            num_computed_tokens,
-            params,
-        )
-
-        if not params:
-            return 0, False
-
-        if params.get("do_remote_prefill"):
-            assert not self.is_kv_producer
-            count = self._prefill_stop(request) - num_computed_tokens
-            if count > 0:
-                return count, True
-
-        # No remote prefill for this request.
-        return 0, False
-
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ):
         params = request.kv_transfer_params
-        logger.debug(
-            "MooncakeConnector update_state_after_alloc: "
-            "req_id=%s num_external_tokens=%s, kv_transfer_params=%s",
-            request.request_id,
-            num_external_tokens,
-            params,
-        )
-
-        if not params:
+        if not params or not params.get("do_remote_decode"):
             return
-
-        if params.get("do_remote_prefill"):
-            assert not self.is_kv_producer
-            if all(
-                p in params
-                for p in ("remote_engine_id", "remote_bootstrap_addr", "transfer_id")
+        assert not self.is_kv_consumer
+        if not params.get("transfer_id"):
+            logger.warning("Missing transfer_id in kv_transfer_params from router!")
+        elif self._layerwise:
+            if (
+                request.sampling_params is None
+                or request.sampling_params.max_tokens != 1
             ):
-                # Zero means no load, including when MultiConnector chose
-                # another connector. Still notify P to release its blocks.
-                unhashed_block_ids = (
-                    blocks.get_unhashed_block_ids_all_groups()
-                    if num_external_tokens > 0
-                    else ()
-                )
-                local_block_ids = self.get_exchange_clipped_blocks(unhashed_block_ids)
-                self._reqs_need_recv[request.request_id] = (
-                    request,
-                    local_block_ids,
-                    num_external_tokens,
-                )
-                if not any(local_block_ids):
-                    # This pull only releases P's blocks and never reaches
-                    # finished_recving, so stop renewing the lease now.
-                    self._lease_reqs.pop(request.request_id, None)
-            else:
-                logger.warning(
-                    "Got invalid KVTransferParams: %s. This "
-                    "request will not utilize KVTransfer",
-                    params,
-                )
-            # Only trigger 1 KV transfer per request.
-            params["do_remote_prefill"] = False
-
-        elif params.get("do_remote_decode"):
-            assert not self.is_kv_consumer
-            if not params.get("transfer_id"):
-                logger.warning("Missing transfer_id in kv_transfer_params from router!")
-            elif self._layerwise:
-                if (
-                    request.sampling_params is None
-                    or request.sampling_params.max_tokens != 1
-                ):
-                    raise ValueError("Layerwise requires one P output token")
-                self._prefill_requests[request.request_id] = request
-            else:
-                # Add an empty list to worker to create event.
-                self._reqs_need_send[request.request_id] = (request, [])
-                self.far.track(request)
+                raise ValueError("Layerwise requires one P output token")
+            self._prefill_requests[request.request_id] = request
+        else:
+            # Add an empty list to worker to create event.
+            self._reqs_need_send[request.request_id] = (
+                RequestInfo(request.request_id, params),
+                [],
+            )
+            self.far.track(request)
 
     def build_connector_meta(
         self,
@@ -1179,7 +1109,7 @@ class MooncakeConnectorScheduler:
                 assert req.kv_transfer_params is not None
                 meta.reqs_to_arm[req.request_id] = (
                     req.kv_transfer_params["transfer_id"],
-                    self.get_exchange_clipped_blocks(prompt_blocks),
+                    list(self._transfer_blocks(prompt_blocks).block_ids),
                 )
             meta.reqs_to_commit, self._reqs_to_commit = self._reqs_to_commit, set()
             meta.reqs_not_processed = self._reqs_not_processed
@@ -1194,77 +1124,46 @@ class MooncakeConnectorScheduler:
         request: "Request",
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
-        """Once a request is finished, determine whether request blocks
-        should be freed now or will be sent asynchronously and freed later.
-        """
+        """Whether the workers report the request's blocks sent: those of a
+        prefill `outgoing` handed off (core calls it first), or an armed send
+        cancelled in `on_events`. A layerwise prefill seals the blocks it
+        streamed, or drains the sends of one not handed off."""
+        req_id = request.request_id
+        handed_off = req_id in self._handed_off
+        self._handed_off.discard(req_id)
+        delay_free = req_id in self._delay_free_reqs
+        self._delay_free_reqs.discard(req_id)
+        if not self._layerwise:
+            _, sent = self._reqs_need_send.get(req_id, (None, []))
+            return delay_free or any(sent), None
         params = request.kv_transfer_params
-        logger.debug(
-            "MooncakeConnector request_finished, req_id=%s, request_status=%s, "
-            "kv_transfer_params=%s",
-            request.request_id,
-            request.status,
-            params,
-        )
-        self._lease_reqs.pop(request.request_id, None)
-        if not params or not params.get("transfer_id"):
+        if (
+            not params
+            or not params.get("do_remote_decode")
+            or not params.get("transfer_id")
+        ):
             return False, None
-
-        if params.get("do_remote_prefill"):
-            # If do_remote_prefill is still True when the request is finished,
-            # update_state_after_alloc must not have been called (the request
-            # must have been aborted before it was scheduled).
-            # To avoid stranding the prefill blocks in the prefill instance,
-            # we must add empty block_ids to _reqs_need_recv so that our
-            # worker side will notify and free blocks in the prefill instance.
-            assert not self.is_kv_producer
-            self._reqs_need_recv[request.request_id] = (request, [], 0)
-            params["do_remote_prefill"] = False
-            return False, None
-
-        if not params.get("do_remote_decode"):
-            return False, None
-
-        assert not self.is_kv_consumer
-
-        was_armed = self.far.finish(request)
-        if request.status != RequestStatus.FINISHED_LENGTH_CAPPED:
-            # Cancel the handoff; layerwise sends may still read these blocks.
-            self._reqs_not_processed.add(params["transfer_id"])
-            if (
-                self._layerwise
-                and request.request_id in self._completed_layerwise_sends
-            ):
+        if not handed_off:
+            if req_id in self._completed_layerwise_sends:
                 # Every rank already finished; an empty step may carry no output
                 # to trigger update_connector_output again.
-                self._completed_layerwise_sends.remove(request.request_id)
+                self._completed_layerwise_sends.remove(req_id)
                 return False, None
-            if self._layerwise and any(block_ids):
+            if any(block_ids):
                 # Keep aborted sources allocated until the worker drains sends.
-                self._pending_layerwise_sends.add(request.request_id)
-                self._aborted_layerwise_reqs[request.request_id] = params["transfer_id"]
+                self._pending_layerwise_sends.add(req_id)
+                self._aborted_layerwise_reqs[req_id] = params["transfer_id"]
                 return True, None
-            if self._layerwise:
-                self._completed_layerwise_sends.discard(request.request_id)
-            return was_armed, None
-        if was_armed:
-            # The worker holds the armed send's completion until committed.
-            self._reqs_to_commit.add(params["transfer_id"])
-            return True, None
+            self._completed_layerwise_sends.discard(req_id)
+            return False, None
 
-        # TODO: check whether block_ids actually ever be 0. If not we could
-        # remove the conditional below
         delay_free_blocks = any(len(group) > 0 for group in block_ids)
-
         if delay_free_blocks:
-            if self._layerwise:
-                self._pending_layerwise_sends.add(request.request_id)
-            self._reqs_need_send[request.request_id] = (
-                request,
-                list(self.kv_cache_config.select_transfer_block_ids(block_ids))
-                if self._layerwise
-                else self.get_exchange_clipped_blocks(block_ids),
+            self._pending_layerwise_sends.add(req_id)
+            self._reqs_need_send[req_id] = (
+                RequestInfo(req_id, params),
+                list(self.kv_cache_config.select_transfer_block_ids(block_ids)),
             )
-
         return delay_free_blocks, None
 
     def _build_layerwise_meta(

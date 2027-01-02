@@ -9,13 +9,13 @@ import pytest
 
 from vllm.v1.outputs import KVConnectorOutput
 
-from .utils import create_request, make_nixl_scheduler
+from .utils import HandoffCore, create_request, make_nixl_scheduler
 
 _ENGINE_A = "my-engine-id"
 
 
 def _sched(kv_lease_duration: int = 30):
-    return make_nixl_scheduler(heartbeat=True, kv_lease_duration=kv_lease_duration)
+    return make_nixl_scheduler(kv_lease_duration=kv_lease_duration)
 
 
 def _req(request_id: int = 1):
@@ -45,8 +45,8 @@ def _worker_stub():
 def test_on_new_request_tracks_and_groups():
     """Add two reqs to same engine, one to another; verify grouping."""
     s = _sched()
-    s.on_new_request(_req(1))
-    s.on_new_request(_req(2))
+    HandoffCore(s).on_new_request(_req(1))
+    HandoffCore(s).on_new_request(_req(2))
 
     assert s._heartbeat_by_engine[_ENGINE_A].req_ids == {"prefill-1", "prefill-2"}
     info = s._heartbeat_by_engine[_ENGINE_A]
@@ -56,7 +56,7 @@ def test_on_new_request_tracks_and_groups():
     # Different engine.
     r3 = _req(3)
     r3.kv_transfer_params["remote_engine_id"] = "engine-b"
-    s.on_new_request(r3)
+    HandoffCore(s).on_new_request(r3)
     assert len(s._heartbeat_by_engine) == 2
 
 
@@ -70,7 +70,7 @@ def test_on_new_request_tracks_and_groups():
 )
 def test_on_new_request_ignores_non_prefill(make_req):
     s = _sched()
-    s.on_new_request(make_req())
+    HandoffCore(s).on_new_request(make_req())
     assert len(s._heartbeat_by_engine) == 0
 
 
@@ -82,8 +82,8 @@ def test_on_new_request_ignores_non_prefill(make_req):
 def test_stop_heartbeat_partial_and_full():
     """Stop one of two reqs on same engine, then stop the other."""
     s = _sched()
-    s.on_new_request(_req(1))
-    s.on_new_request(_req(2))
+    HandoffCore(s).on_new_request(_req(1))
+    HandoffCore(s).on_new_request(_req(2))
 
     s._stop_heartbeat("id-1")
     assert s._heartbeat_by_engine[_ENGINE_A].req_ids == {"prefill-2"}
@@ -102,7 +102,7 @@ def test_stop_heartbeat_partial_and_full():
 def test_build_connector_meta_heartbeat_throttling():
     # kv_lease_duration=30 => _heartbeat_interval = 30 // 6 = 5
     s = _sched(kv_lease_duration=30)
-    s.on_new_request(_req(1))
+    HandoffCore(s).on_new_request(_req(1))
 
     # Ensure the first call triggers by placing last_heartbeat far in the past.
     s._last_heartbeat_time = time.perf_counter() - 10
@@ -118,12 +118,12 @@ def test_new_request_is_heartbeated_without_waiting_for_the_round():
     """A request tracked between two rounds is heartbeated on its own at the
     next step, as the router may have held it for most of its lease."""
     s = _sched(kv_lease_duration=30)
-    s.on_new_request(_req(1))
+    HandoffCore(s).on_new_request(_req(1))
     s.build_connector_meta(MagicMock())  # full round
     late = _req(2)
     late.kv_transfer_params["remote_blocks_expiry_time"] = 1234.5
     late.kv_transfer_params["remote_lease_extension"] = 20
-    s.on_new_request(late)
+    HandoffCore(s).on_new_request(late)
 
     info = s.build_connector_meta(MagicMock()).heartbeat_by_engine[_ENGINE_A]
     assert info.req_ids == {"prefill-2"}
@@ -133,7 +133,7 @@ def test_new_request_is_heartbeated_without_waiting_for_the_round():
     assert len(s.build_connector_meta(MagicMock()).heartbeat_by_engine) == 0
 
     # A request stopped before the next step is not heartbeated.
-    s.on_new_request(_req(3))
+    HandoffCore(s).on_new_request(_req(3))
     s._stop_heartbeat(_req(3).request_id)
     assert len(s.build_connector_meta(MagicMock()).heartbeat_by_engine) == 0
 
@@ -145,7 +145,7 @@ def test_new_request_is_heartbeated_without_waiting_for_the_round():
 
 def test_update_connector_output_stops_heartbeat():
     s = _sched()
-    s.on_new_request(_req(1))
+    HandoffCore(s).on_new_request(_req(1))
 
     s.update_connector_output(
         KVConnectorOutput(
@@ -162,11 +162,10 @@ def test_update_connector_output_stops_heartbeat():
 def test_request_finished_stops_heartbeat():
     s = _sched()
     r = _req(1)
-    s.on_new_request(r)
+    core = HandoffCore(s)
+    core.on_new_request(r)
 
-    # Simulate update_state_after_alloc having consumed do_remote_prefill.
-    r.kv_transfer_params["do_remote_prefill"] = False
-    s.request_finished(r, block_ids=())
+    core.request_finished(r, ())
 
     assert len(s._heartbeat_by_engine) == 0
     assert len(s._heartbeat_req_engine) == 0

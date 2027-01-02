@@ -220,9 +220,9 @@ def _multi_connector_config(swa_enabled: bool = False):
 
 @patch(NIXL_WRAPPER_PATCH, FakeNixlWrapper)
 def test_nixl_wins_load_over_cpu_offload():
-    """When NixlConnector (index 0) has matched tokens from a remote prefill, it should
-    win the load: Nixl metadata tracks the recv while CPU offload metadata has no load
-    scheduled."""
+    """A remote prefill's offer wins the load over CPU offload: core's handoff
+    loads it through NixlConnector, whose metadata tracks the recv, while CPU
+    offload metadata has no load scheduled."""
     vllm_config, kv_cache_config = _multi_connector_config()
     scheduler = create_scheduler(vllm_config, kv_cache_config=kv_cache_config)
     mc = scheduler.connector
@@ -240,8 +240,10 @@ def test_nixl_wins_load_over_cpu_offload():
     # and the worker will start the load after the forward.
     assert not sched_out.has_sync_kv_loads
 
-    assert mc._requests_to_connector[request.request_id] == 0
-    assert mc.get_external_cache_hit_sources(request, 2 * BLOCK_SIZE) == {
+    # Core's handoff loads it, not a sub-connector.
+    assert scheduler.handoff is not None and scheduler.handoff.loads(request)
+    assert request.request_id not in mc._requests_to_connector
+    assert scheduler._external_cache_hit_sources(request, 2 * BLOCK_SIZE) == {
         CacheHitSource.P2P: 2 * BLOCK_SIZE
     }
 

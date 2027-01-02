@@ -341,7 +341,7 @@ def test_pull_reads_each_block_once_from_a_rank_holding_it(
                 0,
                 list(range(100, 100 + num_remote_ids)),
                 # Without DCP the pull counts back from the last token.
-                num_computed_blocks=num_computed_blocks if dcp_active else None,
+                first_blocks=(num_computed_blocks, 0) if dcp_active else None,
             )
             positions = [worker.dcp_rank + i * dcp_size for i in local]
             assert positions == [
