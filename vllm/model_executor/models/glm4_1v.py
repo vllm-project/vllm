@@ -1351,7 +1351,7 @@ class Glm4vProcessingInfo(BaseProcessingInfo):
 
     def _get_video_second_idx_glm46v(
         self, metadata: dict[str, Any], total_frames: int
-    ) -> list[int]:
+    ) -> list[float]:
         video_processor = self.get_video_processor()
 
         video_fps = metadata["fps"]
@@ -1419,12 +1419,7 @@ class Glm4vProcessingInfo(BaseProcessingInfo):
             uniq.append(uniq[-1])
 
         frame_indices = uniq
-        full_second_idxs = [int(idx / video_fps) for idx in frame_indices]
-        timestamps_list = full_second_idxs[::2]
-        selected_timestamps = []
-        for idx in range(len(timestamps_list)):
-            selected_timestamps.append(timestamps_list[idx])
-        return selected_timestamps
+        return [float(idx / video_fps) for idx in frame_indices[::2]]
 
     def _is_glmga_model(self, processor: object) -> bool:
         """Detect GLMGA variant via its Glmga sub-processors."""
@@ -1436,7 +1431,7 @@ class Glm4vProcessingInfo(BaseProcessingInfo):
 
     def _get_video_second_idx_glmga(
         self, metadata: dict[str, Any], total_frames: int
-    ) -> list[int]:
+    ) -> list[float]:
         """Fixed fps=2 frame selection matching GlmgaVideoProcessor.sample_frames."""
         video_processor = self.get_video_processor()
 
@@ -1493,9 +1488,7 @@ class Glm4vProcessingInfo(BaseProcessingInfo):
             uniq.append(uniq[-1])
 
         frame_indices = uniq
-        full_second_idxs = [int(idx / video_fps) for idx in frame_indices]
-        timestamps_list = full_second_idxs[::2]
-        return list(timestamps_list)
+        return [float(idx / video_fps) for idx in frame_indices[::2]]
 
     def _video_timestamps(self, video_array: np.ndarray, metadata: dict[str, Any]):
         hf_processor = self.get_hf_processor()

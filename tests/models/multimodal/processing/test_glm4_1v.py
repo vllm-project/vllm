@@ -277,3 +277,33 @@ def test_video_timestamps_follow_processor_sampling(
         assert torch.equal(data["video_grid_thw"], reference["video_grid_thw"])
         assert processed["prompt_token_ids"] == reference["input_ids"][0].tolist()
         assert mm_data["video"][0][1] == metadata
+
+
+@pytest.mark.parametrize("do_sample_frames", [False, True])
+def test_glm46v_video_timestamps_match_hf(do_sample_frames):
+    """GLM-4.6V samples short videos at 6 fps, so its labels need the fractions."""
+    ctx = build_model_context(
+        "zai-org/GLM-4.6V-Flash", limit_mm_per_prompt={"video": 1}
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    frames = np.zeros((12, 56, 56, 3), dtype=np.uint8)
+    metadata = {
+        "fps": 6.0,
+        "duration": 2.0,
+        "total_num_frames": 12,
+        "frames_indices": list(range(12)),
+        "video_backend": "opencv",
+    }
+    prompt = "<|begin_of_video|><|video|><|end_of_video|>"
+    reference = processor.info.get_hf_processor()(
+        text=prompt,
+        videos=[frames],
+        video_metadata=[metadata],
+        do_sample_frames=do_sample_frames,
+    )
+
+    video = (frames, metadata | {"do_sample_frames": do_sample_frames})
+    processed = processor(
+        prompt, mm_items=processor.info.parse_mm_data({"video": [video]})
+    )
+    assert processed["prompt_token_ids"] == reference["input_ids"][0]
