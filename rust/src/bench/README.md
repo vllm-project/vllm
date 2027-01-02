@@ -848,7 +848,7 @@ The Rust implementation matches Python `vllm bench serve` in:
 - SSE streaming protocol handling (including speculative parse for split TCP segments)
 - Timing semantics (monotonic `Instant` matching Python's `time.perf_counter()`)
 - Chat vs. completions differences (`max_completion_tokens` vs. `max_tokens`, Content-Type, timestamp placement)
-- JSON output schema (all fields, key naming, `request_rate` as the string `"inf"`)
+- JSON output schema (all fields, key naming, `request_rate` as the string `"inf"`); `client` is `"rust"` or `"python"`
 - Rate control (Gamma distribution, normalization, burstiness, linear/exponential ramp-up)
 - Metrics (TTFT/TPOT/ITL/E2EL percentiles, peak tokens/sec, peak concurrency, goodput)
 - Sampling parameters merged into the request body via `extra_body` (same precedence rules)

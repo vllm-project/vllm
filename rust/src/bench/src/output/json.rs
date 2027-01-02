@@ -54,6 +54,7 @@ pub fn build_result_json(
 
     // Setup
     result.insert("date".into(), Value::String(current_dt.to_string()));
+    result.insert("client".into(), Value::String("rust".to_string()));
     result.insert(
         "endpoint_type".into(),
         Value::String(config.backend.to_string()),
@@ -311,6 +312,7 @@ pub fn build_multi_turn_result_json(
 
     // Setup
     result.insert("date".into(), Value::String(current_dt.to_string()));
+    result.insert("client".into(), Value::String("rust".to_string()));
     result.insert("mode".into(), Value::String("multi_turn".to_string()));
     result.insert("backend".into(), Value::String(config.backend.to_string()));
     result.insert("model_id".into(), Value::String(model_id.to_string()));
@@ -791,6 +793,7 @@ mod tests {
     use crate::config::GoodputConfig;
     use crate::metrics::calculator::{
         attach_client_queue_metrics, calculate_embedding_metrics, calculate_metrics,
+        calculate_multi_turn_metrics,
     };
 
     #[derive(Parser)]
@@ -869,6 +872,7 @@ mod tests {
 
         let mut python_keys = vec![
             "date",
+            "client",
             "endpoint_type",
             "backend",
             "label",
@@ -924,6 +928,16 @@ mod tests {
         assert_eq!(json["mean_client_queue_time_ms"], 250.0);
         assert_eq!(json["mean_e2el_including_client_queue_ms"], 1750.0);
         assert_eq!(json["date"], "20261104-120000");
+        assert_eq!(json["client"], "rust");
+    }
+
+    #[test]
+    fn test_multi_turn_result_json_names_client() {
+        let config = config(&["--multi-turn", "--backend", "openai-chat"]);
+        let metrics = calculate_multi_turn_metrics(&[], 1.0, &[], &GoodputConfig::default(), 0);
+        let json =
+            build_multi_turn_result_json(&config, "org/model", &metrics, &[], 1.0, "dt", None);
+        assert_eq!(json["client"], "rust");
     }
 
     #[test]
