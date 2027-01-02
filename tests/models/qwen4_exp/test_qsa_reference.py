@@ -718,7 +718,8 @@ def test_qsa_nvfp4_readers_match_reference_and_graph(is_prefill, nvfp4_reader_in
 @pytest.mark.parametrize("num_rows", [1, 8, 64, 256])
 def test_qsa_nvfp4_triton_correctness(num_rows):
     """The Triton NVFP4 kernel matches dense attention over the dequantized
-    cache, split-K and single-split, with padded selections."""
+    cache, split-K and single-split, with padded selections and a trailing
+    CUDA-graph padding row that must leave the output untouched."""
     gen = torch.Generator(device="cuda").manual_seed(29)
     num_pages, block_topk = 64, 64
     backing = torch.empty(num_pages, 2, 16, 288, device="cuda", dtype=torch.uint8)
@@ -740,8 +741,6 @@ def test_qsa_nvfp4_triton_correctness(num_rows):
     q, gate = torch.randn(
         2, num_rows, 16, 256, device="cuda", dtype=torch.bfloat16, generator=gen
     )
-    out = torch.empty_like(q)
-    qsa_nvfp4_triton(q, k, v, blocks, table, token_to_req, positions, 4, out, gate)
     logical = _expand_qsa_indices_reference(
         blocks, positions, positions + 1, 4, 4 * block_topk
     )
@@ -755,7 +754,21 @@ def test_qsa_nvfp4_triton_correctness(num_rows):
         256**-0.5,
     )
     expected = (expected.float() * torch.sigmoid(gate.float())).to(expected.dtype)
-    torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
+
+    # Append a CUDA-graph padding row that still maps to request 0 and reuses
+    # row 0's selections; position -1 is what must keep it from writing.
+    q = torch.cat([q, q[:1]])
+    gate = torch.cat([gate, gate[:1]])
+    blocks = torch.cat([blocks, blocks[:1]])
+    token_to_req = torch.cat([token_to_req, token_to_req.new_zeros(1)])
+    kernel_positions = torch.cat([positions, positions.new_tensor([-1])])
+    sentinel = torch.full_like(q, 0.375)
+    out = sentinel.clone()
+    qsa_nvfp4_triton(
+        q, k, v, blocks, table, token_to_req, kernel_positions, 4, out, gate
+    )
+    torch.testing.assert_close(out[:num_rows], expected, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(out[num_rows:], sentinel[num_rows:], rtol=0, atol=0)
 
 
 def _make_nvfp4_mtp(tmp_path, share_topk):
@@ -2402,7 +2415,7 @@ def test_qsa_fp8_kernel_correctness(
     An MTP-verify-shaped batch (num_requests x 4 rows) over the engine's fp8
     cache layout (each token's per-head K|V side by side, page 1920). Covers
     short contexts (masked tails) and a CUDA-graph padding row, which must
-    stay zero.
+    leave the output untouched.
     """
     cpu_generator = torch.Generator().manual_seed(0)
     generator = torch.Generator(device="cuda").manual_seed(0)
@@ -2427,7 +2440,7 @@ def test_qsa_fp8_kernel_correctness(
     token_to_req = torch.arange(
         num_requests, device="cuda", dtype=torch.int32
     ).repeat_interleave(rows_per_request)
-    token_to_req[-1] = -1  # CUDA-graph padding
+    token_to_req[-1] = 0  # CUDA-graph padding maps to request 0
     positions = torch.empty(num_rows, device="cuda", dtype=torch.int64)
     block_ids = torch.full((num_rows, block_topk), -1, device="cuda", dtype=torch.int32)
     for row in range(num_rows):
@@ -2470,6 +2483,7 @@ def test_qsa_fp8_kernel_correctness(
     # fp8 kernel at this shape.
     assert qsa_fp8_ops.use_fp8_decode_kernel(num_rows * num_kv_heads, k_cache.dtype)
 
+    sentinel = torch.full(q.shape, 0.375, device="cuda", dtype=torch.bfloat16)
     actual = qsa_ops.qsa_sparse_paged_attention(
         q,
         k_cache,
@@ -2480,6 +2494,7 @@ def test_qsa_fp8_kernel_correctness(
         use_prefill_config=False,
         k_scale=k_scale,
         v_scale=v_scale,
+        out=sentinel.clone(),
         output_gate=output_gate,
         positions=positions,
         compress_ratio=compress_ratio,
@@ -2497,10 +2512,9 @@ def test_qsa_fp8_kernel_correctness(
     )
     expected = expected * torch.sigmoid(output_gate)
 
-    # The reference computes garbage for the padding row (request -1); the
-    # kernel must leave it zero.
+    # Position -1 makes the padding row inert even though it maps to request 0.
     torch.testing.assert_close(actual[:-1], expected[:-1], rtol=2e-2, atol=2e-2)
-    assert not actual[-1].any()
+    torch.testing.assert_close(actual[-1], sentinel[-1], rtol=0, atol=0)
 
 
 @requires_qsa_kernels
@@ -2544,6 +2558,7 @@ def test_qsa_hisparse_decode_relabel_matches_paged_attention() -> None:
 
     def attend(cache, indices, table, requests, query_positions):
         key_cache, value_cache = cache.split(head_dim, dim=-1)
+        out = torch.full_like(q, 0.375)
         return qsa_ops.qsa_sparse_paged_attention(
             q,
             key_cache,
@@ -2552,6 +2567,7 @@ def test_qsa_hisparse_decode_relabel_matches_paged_attention() -> None:
             table,
             requests,
             use_prefill_config=False,
+            out=out,
             output_gate=gate,
             positions=query_positions,
             compress_ratio=compress_ratio,
@@ -2592,7 +2608,7 @@ def test_qsa_hisparse_decode_relabel_matches_paged_attention() -> None:
     )
 
     torch.testing.assert_close(actual[:-1], expected[:-1], rtol=0, atol=0)
-    assert not actual[-1].any()
+    assert (actual[-1] == 0.375).all()
     # Zero-fill lengths: rows 1 and 2 share open group 10, and row 1 must not
     # clear row 2's K/V; rows 0 and 3 end on a complete group.
     tail_written = [0, 2, 2, 0, 0]

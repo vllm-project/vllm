@@ -239,11 +239,14 @@ def _qsa_sparse_paged_decode_kernel(
         # Load Q and valid_count before gdc_wait so they overlap the slot pass
         # tail (the slot pass already waited on earlier producers).
         q_pairs = tl.load(q_pair_ptrs, mask=head_mask, other=0)
-        valid_count = qsa_selection_count(
-            tl.load(positions_ptr + row), BLOCK_TOPK, COMPRESS_RATIO
-        )
+        position = tl.load(positions_ptr + row)
+        valid_count = qsa_selection_count(position, BLOCK_TOPK, COMPRESS_RATIO)
         if launch_pdl:
             tl.extra.cuda.gdc_wait()
+    if position < 0:
+        if launch_pdl:
+            tl.extra.cuda.gdc_launch_dependents()
+        return
     query_even = _e4m3_pairs_to_fp16(q_pairs, False)
     query_odd = _e4m3_pairs_to_fp16(q_pairs, True)
     score_scale = softmax_scale * 1.4426950408889634
@@ -602,6 +605,7 @@ def qsa_sparse_paged_decode(
             partial_lse,
             out,
             output_gate,
+            positions,
             out.stride(0),
             out.stride(1),
             output_gate.stride(0),
@@ -811,6 +815,7 @@ def warmup_qsa_fp8_decode(
                 partial_lse_ptr,
                 output_ptr,
                 output_gate_ptr,
+                positions_ptr,
                 row_stride,
                 head_stride,
                 row_stride,

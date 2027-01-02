@@ -147,6 +147,10 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
 
     position = tl.load(positions_ptr + row)
+    if position < 0:
+        if launch_pdl:
+            tl.extra.cuda.gdc_launch_dependents()
+        return
     valid_count = qsa_selection_count(position, BLOCK_TOPK, COMPRESS_RATIO)
 
     head_offsets = tl.arange(0, BLOCK_M)
@@ -310,6 +314,7 @@ def _qsa_merge_splitk_kernel(
     partial_lse_ptr,
     output_ptr,
     output_gate_ptr,
+    positions_ptr,
     stride_output_row,
     stride_output_head,
     stride_output_gate_row,
@@ -323,6 +328,10 @@ def _qsa_merge_splitk_kernel(
 ) -> None:
     row = tl.program_id(0)
     head = tl.program_id(1)
+    if tl.load(positions_ptr + row) < 0:
+        if launch_pdl:
+            tl.extra.cuda.gdc_launch_dependents()
+        return
     split_offsets = tl.arange(0, BLOCK_SPLITS)
     dim_offsets = tl.arange(0, HEAD_DIM)
     split_mask = split_offsets < NUM_SPLITS
@@ -355,7 +364,7 @@ def _qsa_merge_splitk_kernel(
         output_gate_ptr
         + row * stride_output_gate_row
         + head * stride_output_gate_head
-        + dim_offsets
+        + dim_offsets,
     ).to(tl.float32)
     merged = merged.to(tl.float32) * tl.sigmoid(output_gate)
     tl.store(
@@ -1005,6 +1014,7 @@ def _qsa_sparse_paged_splitk(
         partial_lse,
         out,
         output_gate_view,
+        positions,
         out.stride(0),
         out.stride(1),
         output_gate_view.stride(0),
@@ -1168,6 +1178,7 @@ def warmup_qsa_sparse_paged_attention(
                 partial_lse_ptr,
                 output_ptr,
                 output_gate_ptr,
+                positions_ptr,
                 row_stride,
                 head_stride,
                 row_stride,

@@ -146,6 +146,10 @@ def _qsa_nvfp4_splitk_kernel(
     request = tl.load(token_to_req_ptr + row)
     safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
     position = tl.load(positions_ptr + row)
+    if position < 0:
+        if launch_pdl:
+            tl.extra.cuda.gdc_launch_dependents()
+        return
     valid_count = qsa_selection_count(position, BLOCK_TOPK, COMPRESS_RATIO)
 
     head_offsets = tl.arange(0, BLOCK_M)
@@ -391,6 +395,7 @@ def _launch(
             partial_lse,
             out,
             gate,
+            positions,
             out.stride(0),
             out.stride(1),
             gate.stride(0),
