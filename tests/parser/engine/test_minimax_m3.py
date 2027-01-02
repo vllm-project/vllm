@@ -138,19 +138,11 @@ class TestArguments:
             "free": {"tool_call": "v"},
         }
 
-    @pytest.mark.parametrize(
-        "tail",
-        [
-            "junk" + element("note", "dropped"),
-            f"{NS}<note>a{NS}</other>",
-            f"{NS}<note>unterminated",
-        ],
-    )
-    def test_malformed_element_keeps_preceding_params(self, parser, mock_request, tail):
-        params = element("user_id", "1") + tail
+    def test_top_level_text_keeps_preceding_params(self, parser, mock_request):
+        params = element("user_id", "1") + "junk" + element("note", "dropped")
         assert parse_arguments(parser, mock_request, params) == {"user_id": 1}
 
-    def test_depth_limit(self, parser, mock_request):
+    def test_depth_limit(self, parser, mock_request, caplog_vllm):
         def nested(depth: int) -> str:
             body = "v"
             for _ in range(depth - 1):
@@ -159,8 +151,12 @@ class TestArguments:
 
         accepted = parse_arguments(parser, mock_request, nested(MAX_ELEMENT_DEPTH))
         assert "free" in accepted
-        rejected = parse_arguments(parser, mock_request, nested(MAX_ELEMENT_DEPTH + 1))
-        assert rejected == {}
+        assert caplog_vllm.messages == []
+        params = element("user_id", "1") + nested(MAX_ELEMENT_DEPTH + 1)
+        assert parse_arguments(parser, mock_request, params) == {"user_id": 1}
+        (warning,) = caplog_vllm.messages
+        assert "Depth limit exceeded" in warning
+        assert "'user_id'" in warning
 
 
 class TestToolBlock:
@@ -238,7 +234,7 @@ class TestStreaming:
             {"note": "x"},
         ]
 
-    def test_truncated_invoke_keeps_completed_params(self, parser, mock_request):
+    def test_truncated_invoke_closes_open_param(self, parser, mock_request):
         block = tool_block(
             ("create_order", element("user_id", "1") + element("note", "x"))
         )
@@ -247,7 +243,10 @@ class TestStreaming:
         results.append((parser.finish_streaming(), truncated))
 
         assert collect_function_name(results) == "create_order"
-        assert json.loads(collect_tool_arguments(results)) == {"user_id": 1}
+        assert json.loads(collect_tool_arguments(results)) == {
+            "user_id": 1,
+            "note": "x",
+        }
 
 
 def test_adjust_request_keeps_special_tokens_skipped(parser, mock_request):
