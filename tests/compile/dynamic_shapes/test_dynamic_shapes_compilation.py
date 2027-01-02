@@ -14,9 +14,11 @@ from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CompilationConfig, VllmConfig, set_current_vllm_config
 from vllm.config.compilation import (
     CompilationMode,
+    CUDAGraphMode,
     DynamicShapesConfig,
     DynamicShapesType,
 )
+from vllm.config.scheduler import SchedulerConfig
 from vllm.forward_context import set_forward_context
 
 
@@ -255,19 +257,56 @@ def test_model_specialization_with_evaluate_guards(
     )
 
 
-def test_piecewise_backend_empty_sym_shape_indices(vllm_runner):
+@pytest.mark.parametrize(
+    "max_tokens, is_encoder, length", [(8, False, 1), (1, True, 1), (8, False, 0)]
+)
+def test_backed_dynamic_row_stride(
+    disable_vllm_compile_cache, max_tokens, is_encoder, length
+):
+    """Equal-sized slices can have different row strides across calls."""
+
+    @support_torch_compile(dynamic_arg_dims={"x": -1}, is_encoder=is_encoder)
+    class StridedModel(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x.sum(dim=1) + x.stride(0)
+
+    config = VllmConfig(
+        scheduler_config=SchedulerConfig(
+            max_model_len=512,
+            is_encoder_decoder=False,
+            max_num_seqs=1,
+            max_num_batched_tokens=max_tokens,
+        ),
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.VLLM_COMPILE, cudagraph_mode=CUDAGraphMode.NONE
+        ),
+    )
+    with (
+        torch.inference_mode(),
+        set_current_vllm_config(config),
+        set_forward_context({}, config),
+    ):
+        model = StridedModel(vllm_config=config)
+        for stride in (2, 4):
+            x = torch.ones(3, stride)[:, :length]
+            torch.testing.assert_close(model(x), model.forward(x), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("model_name", ["Qwen/Qwen3-0.6B", "tiny-random/qwen3-vl"])
+def test_piecewise_backend_empty_sym_shape_indices(vllm_runner, model_name):
     """Test that PiecewiseBackend handles empty sym_shape_indices correctly.
 
     When all inputs have static shapes (no torch.SymInt), sym_shape_indices
     will be empty. The fix in PiecewiseBackend.__call__ handles this case
     by using the first compiled range_entry.
     """
-    # Use small max_model_len and max_num_batched_tokens to encourage
-    # static shape compilation with empty sym_shape_indices
+    # With one token, even the stride of Qwen3-VL's M-RoPE positions
+    # must not become a dispatch key.
     with vllm_runner(
-        "Qwen/Qwen3-0.6B",
+        model_name,
         max_model_len=512,
         max_num_batched_tokens=1,
+        gpu_memory_utilization=0.15,
         enable_chunked_prefill=None,
         compilation_config={
             "mode": CompilationMode.VLLM_COMPILE,

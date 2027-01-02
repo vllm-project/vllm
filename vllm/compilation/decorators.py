@@ -451,7 +451,16 @@ def _support_torch_compile(
                         )
             else:
                 dims = [dim for dim, _ in dim_shape_pairs]
-                torch._dynamo.mark_dynamic(arg, dims)
+                if (
+                    ds_type == DynamicShapesType.BACKED
+                    and not is_encoder
+                    and mod.vllm_config.scheduler_config.max_num_batched_tokens == 1
+                ):
+                    # With a single-token budget, marking a singleton dynamic
+                    # can make the M-RoPE row stride the only dispatch symbol.
+                    dims = [dim for dim in dims if arg.size(dim) != 1]
+                if dims:
+                    torch._dynamo.mark_dynamic(arg, dims)
 
         sig = inspect.signature(mod.__class__.forward)  # type: ignore[attr-defined]
         bound_args = sig.bind(mod, *args, **kwargs)
