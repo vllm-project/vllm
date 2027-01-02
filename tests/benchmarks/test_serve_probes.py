@@ -121,7 +121,7 @@ def test_probe_shutdown_does_not_wait_for_next_interval(probe_delay: float):
         async with TestServer(app) as server:
             base_url = str(server.make_url("")).rstrip("/")
             start = time.perf_counter()
-            await benchmark(
+            result = await benchmark(
                 task_type=TaskType.GENERATION,
                 endpoint_type="openai",
                 api_url=f"{base_url}/v1/completions",
@@ -150,10 +150,11 @@ def test_probe_shutdown_does_not_wait_for_next_interval(probe_delay: float):
                 probe_request_rate=0.5,
             )
             elapsed = time.perf_counter() - start
-        return len(arrivals), elapsed
+        return len(arrivals), elapsed, result
 
-    num_probes, elapsed = asyncio.run(_run())
+    num_probes, elapsed, result = asyncio.run(_run())
     assert num_probes == 1
+    assert result["probe_completed"] == 1
     # With probe_request_rate=0.5 (2.0s interval), shutdown should return
     # promptly rather than sleeping out the remaining probe interval.
     assert elapsed < 0.8, f"benchmark hung waiting for next probe ({elapsed:.2f}s)"
