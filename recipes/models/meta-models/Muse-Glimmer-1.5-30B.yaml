@@ -4,9 +4,9 @@ meta:
   title: "Muse Glimmer 1.5 30B"
   slug: "muse-glimmer-1.5-30b"
   provider: "Muse (Meta)"
-  description: "Dense 29.6B vision-language model (including a ~1.8B ViT-G/14 perception encoder) with a 1M-token context, built on Muse Glimmer 1.0 for agentic and coding work on local hardware. It ships BF16 and NVFP4 checkpoints, each with a DFlash2 drafter, and emits channel-scoped reasoning and ATEM tool calls, so it needs the `muse_glimmer` parsers."
+  description: "Dense 29.6B vision-language model (including a ~1.8B ViT-G/14 perception encoder) with a 1M-token context, built on Muse Glimmer 1.0 for agentic and coding work on local hardware. It ships BF16 and NVFP4 checkpoints, each with a DFlash2 drafter, and emits channel-scoped reasoning and ATEM tool calls, so it needs the `muse` parsers."
   date_added: 2026-12-18
-  date_updated: 2026-12-23
+  date_updated: 2026-12-24
   tasks:
     - text
     - multimodal
@@ -57,10 +57,10 @@ model:
 features:
   tool_calling:
     description: "ATEM (XML-style) tool calls with automatic tool choice. Calls arrive in `message.tool_calls`; text the model writes to the user beside a call (its commentary channel) arrives in `content`."
-    args: ["--enable-auto-tool-choice", "--tool-call-parser", "muse_glimmer"]
+    args: ["--enable-auto-tool-choice", "--tool-call-parser", "muse"]
   reasoning:
     description: "Channel-scoped reasoning, returned in `message.reasoning` (`delta.reasoning` when streaming). Set the effort per request with `reasoning_effort`: low, medium, high or xhigh (the default)."
-    args: ["--reasoning-parser", "muse_glimmer"]
+    args: ["--reasoning-parser", "muse"]
   spec_decoding:
     description: "DFlash2 speculative decoding with the drafter released for the selected checkpoint: it proposes 15 tokens per step in one forward pass and the target verifies them, so outputs keep the model's distribution. The command caps the batch at 64 requests, the setting it was validated with."
     default_mode: dflash2
@@ -236,7 +236,7 @@ guide: |
   | [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (BF16) | 59.6 GB | [`-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant), 5.5 GB | NVIDIA and AMD |
   | [`meta-models/Muse-Glimmer-1.5-30B-INT4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) | 16.0 GB | | not loadable |
 
-  Like 1.0, the model writes channel-scoped messages instead of `<think>` tags and JSON tool calls, so serve it with both `muse_glimmer` parsers: reasoning arrives in `reasoning`, tool calls in `tool_calls`, and the answer in `content`. `--generation-config auto` takes the model's stop tokens from its `generation_config.json`. Video is sampled the way the model's processor expects with no extra flags.
+  Like 1.0, the model writes channel-scoped messages instead of `<think>` tags and JSON tool calls, so serve it with both `muse` parsers: reasoning arrives in `reasoning`, tool calls in `tool_calls`, and the answer in `content`. `--generation-config auto` takes the model's stop tokens from its `generation_config.json`. Video is sampled the way the model's processor expects with no extra flags.
 
   The model fits one GPU, so the command runs one server per GPU (TP1). Speculative decoding uses the DFlash2 drafter of the selected checkpoint.
 
