@@ -260,6 +260,22 @@ class TestParseGemma4Args:
         result = _parse_gemma4_args(":[t:[]")
         assert isinstance(result, dict)
 
+    def test_ascii_quoted_keys_stripped(self):
+        """Keys with stray ASCII quotes are normalized like `<|"|>` keys.
+
+        Gemma4 sometimes mixes JSON into its own format, e.g.
+        `start_line": 400`, which produced the key `start_line"`.
+        """
+        result = _parse_gemma4_args('filepath:<|"|>a.py<|"|>,start_line": 400')
+        assert result == {"filepath": "a.py", "start_line": "400"}
+
+        result = _parse_gemma4_args('"start_line":400')
+        assert result == {"start_line": "400"}
+
+        # Quotes inside a `<|"|>`-delimited key are kept as written.
+        result = _parse_gemma4_args('<|"|>say "hi"<|"|>:<|"|>v<|"|>')
+        assert result == {'say "hi"': "v"}
+
 
 class TestParseGemma4Array:
     def test_string_array(self):
