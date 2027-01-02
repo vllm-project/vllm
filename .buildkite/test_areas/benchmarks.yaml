@@ -51,3 +51,17 @@ steps:
       - vllm/platforms/rocm.py
       commands:
       - python3 benchmarks/attention_benchmarks/benchmark.py --backends ROCM_ATTN ROCM_AITER_FA ROCM_AITER_UNIFIED_ATTN --batch-specs "8q1s1k"
+
+- label: ":computer: (CPU) Benchmark Excel Report"
+  key: benchmark-excel-report
+  depends_on:
+  - image-build-cpu
+  device: cpu-small
+  timeout_in_minutes: 10
+  source_file_dependencies:
+  - .buildkite/performance-benchmarks/scripts/compare-json-results.py
+  - .buildkite/performance-benchmarks/tests/test_excel_report.py
+  working_dir: "/vllm-workspace/"
+  commands:
+  - uv pip install --no-deps 'xlsxwriter==3.3.7'
+  - pytest -v -s .buildkite/performance-benchmarks/tests/test_excel_report.py
