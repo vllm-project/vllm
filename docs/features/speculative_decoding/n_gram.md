@@ -25,3 +25,6 @@ for output in outputs:
     generated_text = output.outputs[0].text
     print(f"Prompt: {prompt!r}, Generated text: {generated_text!r}")
 ```
+
+!!! note
+    Expect a smaller speedup with [structured outputs](../structured_outputs.md) than with free-form text. The constraint can change what the model writes, and n-gram may then find fewer matches. Measure the speedup with your own schema.
