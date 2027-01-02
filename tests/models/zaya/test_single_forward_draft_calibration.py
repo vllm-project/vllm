@@ -5,10 +5,24 @@ and verification): which setting is in force, which values are refused, and
 the speculative configs `{"method": "single_forward"}` and
 `{"method": "double_forward"}` give a ZAYA1.5 diffusion checkpoint."""
 
+from types import SimpleNamespace
+
 import pytest
 from transformers import ZayaConfig
 
-from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
+from vllm.config import (
+    AttentionConfig,
+    CompilationConfig,
+    CUDAGraphMode,
+    KernelConfig,
+    ModelConfig,
+    ParallelConfig,
+    SchedulerConfig,
+    SpeculativeConfig,
+)
+from vllm.config.utils import is_runtime_default
+from vllm.model_executor.models.config import ZayaForCausalLMConfig
+from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.spec_decode.single_forward.config import (
     DEFAULT_DRAFT_TEMPERATURE_SCALE,
     DoubleForwardSpeculatorConfig,
@@ -203,3 +217,35 @@ def test_max_num_target_forward_tokens(
     assert (
         speculator.max_num_target_forward_tokens(max_num_batched_tokens, 256) == tokens
     )
+
+
+@pytest.mark.parametrize(
+    "rocm, cudagraph_mode, expected",
+    [
+        (True, None, CUDAGraphMode.FULL_DECODE_ONLY),
+        (True, CUDAGraphMode.PIECEWISE, CUDAGraphMode.PIECEWISE),
+        (False, None, None),
+    ],
+)
+def test_single_forward_cudagraph_mode(
+    target, monkeypatch, rocm, cudagraph_mode, expected
+):
+    """On ROCm the canvas and joint kernels run inside the decode graphs, so an
+    unset cudagraph_mode defaults to FULL_DECODE_ONLY there; a set one is kept.
+    Elsewhere it stays unset for the optimization level to decide."""
+    compilation_config = CompilationConfig(cudagraph_mode=cudagraph_mode)
+    vllm_config = SimpleNamespace(
+        model_config=target,
+        speculative_config=_speculative_config(target),
+        kernel_config=KernelConfig(),
+        attention_config=AttentionConfig(),
+        compilation_config=compilation_config,
+        parallel_config=ParallelConfig(),
+        scheduler_config=SchedulerConfig.default_factory(),
+    )
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: rocm)
+
+    ZayaForCausalLMConfig.verify_and_update_config(vllm_config)
+
+    mode = compilation_config.cudagraph_mode
+    assert (None if is_runtime_default(mode) else mode) == expected
