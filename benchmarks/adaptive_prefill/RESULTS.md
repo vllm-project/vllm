@@ -298,3 +298,66 @@ warm runs (64.6ms, 71.9ms) matches the documented ~88ms baseline - no
 regression. 33 `test_adaptive_prefill.py` tests pass (one test's premise
 described the old buggy behavior and was corrected; one new regression test
 added for the reported scenario).
+
+## Heavy-concurrency long-prompt investigation, January 2027
+
+Prompted by a request to keep optimizing long- and short-prompt metrics and
+throughput, a broader benchmark matrix was run beyond the single scenario
+this file already validates (4 long + 24 short). Two distinct findings came
+out of it, one a false positive and one real.
+
+**False positive, ruled out.** Running the documented 4-long+24-short
+scenario as the *first* request a freshly-launched adaptive server serves
+gave `long_ttft_p95_ms` in the 4500-5300ms range - 60-80x worse than this
+file's documented ~65-90ms warm figure, and reproducible across three
+independent fresh-server launches, so it briefly looked like a genuine
+regression. It is not: a second identical run against the *same, now-warmed*
+server immediately produced `long_ttft_p95_ms=73.1ms`, matching the
+documented baseline exactly. This is the cost of the controller's one-time
+calibration (`token_ms`/`decode_ms` converging from their defaults) on a
+request that happens to be the very first the server sees, not a regression
+in steady-state behavior. The earlier apparent "8 long + 8 short shows 4x
+more preemptions than baseline" finding was likewise measured on a server's
+first request and does not hold once warmed: re-run after a light warm-up,
+the adaptive server logged **zero preemptions** at 8+8 (vs. 4 on the
+unwarmed run), confirming the extra preemptions were themselves a symptom
+of cold-start calibration, not the fairness/round-robin admission design.
+Lesson for future benchmarking here: always issue one throwaway request (or
+more) to a freshly-launched server before recording comparison numbers -
+this file's existing "warm" results already did this; the matrix that
+surfaced this false alarm initially did not.
+
+**Real finding, still open.** With both servers fully warmed and zero
+preemptions on either side, 8 long (4096-token) + 8 short (16-token)
+requests against this GPU's 18,944-token KV cache (8 x 4096 = 32,768 tokens
+of long-prompt context alone, ~1.7x the cache) gives:
+
+| server | long_ttft_p95_ms | output_tokens_per_s |
+|---|---|---|
+| baseline (fixed chunk, no `--adaptive-prefill`) | 2149.9 | 112.4 |
+| adaptive | 6361.8 | 85.0 |
+
+Adaptive is ~3x worse on long-prompt TTFT and ~24% worse on throughput than
+the simple fixed-chunk baseline under this specific oversubscribed-KV-cache
+shape of load, with no preemptions on either side to explain the gap. This
+is consistent with `PrefillBudget.limit()`'s `request_limit_ms = allowance /
+len(prefill_ids)`: dividing a fixed per-step credit evenly across every
+waiting long request admits a little progress on all of them each round
+rather than finishing fewer requests' prefill before starting more, which
+under a small, currently-oversubscribed KV cache leaves more requests
+partially admitted and waiting longer for their slice, without needing to
+preempt anything to produce the slowdown. Unlike the false positive above,
+this reproduces cleanly from a warm, steady state and is not explained by
+calibration.
+
+This is a real, narrow-scope limitation (heavy concurrent-long-prompt load
+on a KV-cache-constrained deployment), not a general regression - the
+documented 4-long+24-short scenario and lighter mixes are unaffected. No
+fix is proposed here: the round-robin fair-share admission is a deliberate
+design choice (documented elsewhere in this PR as prioritizing fairness
+between concurrent long requests over any one request's own throughput), and
+redesigning it carries the same risk of trading one regression for another
+that the December 2026 calibration-cap revert above already demonstrated.
+Flagging it as a known characteristic for reviewers to weigh, pending a
+carefully-isolated, separately-validated fix attempt.
+
