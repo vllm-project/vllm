@@ -108,7 +108,8 @@ class SchedulerConfig:
     Ignored when chunked prefill is disabled.
 
     The cap is not applied when the request is the only one in the batch,
-    since there is no other request for it to starve."""
+    since there is no other request for it to starve. Streaming sessions
+    waiting for their next input do not count as competing requests."""
 
     enable_prefill_progress: bool = False
     """Report per-request prefill progress to the frontend, so a router can
