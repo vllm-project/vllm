@@ -135,6 +135,85 @@ class DeepSeekV3ToolParser(ToolParser):
                     tools_called=False, tool_calls=[], content=model_output
                 )
 
+    def _flush_closed_tool_call(
+        self,
+        tool_call_portion: str | None,
+        tool_start_count: int,
+        tool_started_in_current_delta: bool,
+    ) -> tuple[bool, DeltaMessage | None]:
+        """Send whatever a closing call has not streamed yet.
+
+        When the end tag shares a delta with the start of the function
+        name or arguments, the closing branch is reached before the name
+        or arguments were ever streamed. Parse the complete call from
+        `tool_call_portion` and emit the missing name and/or arguments
+        instead of dropping the call. Returns (False, None) when the
+        portion cannot be parsed or the streamed state does not line up
+        with it, so the caller falls back to the existing logic.
+        """
+        if not tool_call_portion:
+            return False, None
+        matches = self.stream_tool_call_portion_regex.match(tool_call_portion)
+        if not matches:
+            return False, None
+        _, tool_name, tool_args = matches.groups()
+
+        # The begin and end tags may have arrived in the same delta, in
+        # which case the "starting a new tool call" branch never ran.
+        # Only then may the cursor advance to the closing call: if its
+        # begin tag arrived in an earlier delta, the call it belongs to
+        # was already streamed under the current index, and moving the
+        # cursor would emit it a second time under the next index.
+        if tool_started_in_current_delta and self.current_tool_id < (
+            tool_start_count - 1
+        ):
+            self.current_tool_id = tool_start_count - 1
+            self.current_tool_name_sent = False
+        while len(self.streamed_args_for_tool) <= self.current_tool_id:
+            self.streamed_args_for_tool.append("")
+        streamed_args = self.streamed_args_for_tool[self.current_tool_id]
+        if streamed_args and not tool_args.startswith(streamed_args):
+            return False, None
+        remaining_args = tool_args[len(streamed_args) :]
+
+        if not self.current_tool_name_sent and not tool_name:
+            return False, None
+        if self.current_tool_name_sent and not remaining_args:
+            return False, None
+
+        self.streamed_args_for_tool[self.current_tool_id] = tool_args
+        while len(self.prev_tool_call_arr) <= self.current_tool_id:
+            self.prev_tool_call_arr.append({})
+        self.prev_tool_call_arr[self.current_tool_id] = {
+            "name": tool_name,
+            "arguments": tool_args,
+        }
+
+        if not self.current_tool_name_sent:
+            self.current_tool_name_sent = True
+            return True, DeltaMessage(
+                tool_calls=[
+                    DeltaToolCall(
+                        index=self.current_tool_id,
+                        type="function",
+                        id=make_tool_call_id(),
+                        function=DeltaFunctionCall(
+                            name=tool_name, arguments=remaining_args or None
+                        ).model_dump(exclude_none=True),
+                    )
+                ]
+            )
+        return True, DeltaMessage(
+            tool_calls=[
+                DeltaToolCall(
+                    index=self.current_tool_id,
+                    function=DeltaFunctionCall(arguments=remaining_args).model_dump(
+                        exclude_none=True
+                    ),
+                )
+            ]
+        )
+
     def extract_tool_calls_streaming(
         self,
         previous_text: str,
@@ -223,6 +302,13 @@ class DeepSeekV3ToolParser(ToolParser):
                 cur_tool_start_count == cur_tool_end_count
                 and cur_tool_end_count >= prev_tool_end_count
             ):
+                handled, flush = self._flush_closed_tool_call(
+                    tool_call_portion,
+                    cur_tool_start_count,
+                    cur_tool_start_count > prev_tool_start_count,
+                )
+                if handled:
+                    return flush
                 if self.prev_tool_call_arr is None or len(self.prev_tool_call_arr) == 0:
                     logger.debug("attempting to close tool call, but no tool call")
                     return None
