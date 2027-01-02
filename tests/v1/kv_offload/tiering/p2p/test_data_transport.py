@@ -753,8 +753,9 @@ class TestNixlPeerFaults:
 
     def _make_transport(self) -> NixlTransport:
         transport = TestNixlTransportWithMockedAgent()._make_transport()
+        transport._agent.add_remote_agent.side_effect = bytes.decode
         transport.add_remote_peer("peer:1", b"meta", 0x1000, 8, 1024)
-        transport.add_remote_peer("peer:2", b"meta", 0x2000, 8, 1024)
+        transport.add_remote_peer("peer:2", b"meta2", 0x2000, 8, 1024)
         return transport
 
     def _fail_one(self, transport: NixlTransport, peer_id: str = "peer:1"):
@@ -957,8 +958,57 @@ class TestNixlPeerFaults:
         agent.release_xfer_handle.assert_called_once()
         # The old registration only; the new one stays registered.
         agent.release_dlist_handle.assert_called_once()
-        agent.remove_remote_agent.assert_called_once()
+        agent.remove_remote_agent.assert_not_called()
         assert "peer:1" in transport._remote_dlists
+        transport.remove_remote_peer("peer:1")
+        agent.remove_remote_agent.assert_called_once_with("meta")
+
+    def test_reconnected_peer_removal_keeps_agent_for_retired_write(
+        self, registration_transport
+    ):
+        transport, agent, registered = registration_transport
+        transport.add_remote_peer("peer:1", b"peer", 0x1000, 8, 1024)
+        agent.check_xfer_state.return_value = "PROC"
+        tid = transport.write_blocks("peer:1", [0], [1])
+        transport.remove_remote_peer("peer:1")
+        transport.add_remote_peer("peer:1", b"peer", 0x1000, 8, 1024)
+
+        transport.remove_remote_peer("peer:1")
+        assert registered == {"peer"}
+        agent.check_xfer_state.return_value = "DONE"
+        assert transport.poll_retired() == [tid]
+        assert not registered
+
+    def test_failed_reconnect_keeps_agent_for_retired_write(
+        self, registration_transport
+    ):
+        transport, agent, registered = registration_transport
+        transport.add_remote_peer("peer:1", b"peer", 0x1000, 8, 1024)
+        agent.check_xfer_state.return_value = "PROC"
+        tid = transport.write_blocks("peer:1", [0], [1])
+        transport.remove_remote_peer("peer:1")
+        agent.prep_xfer_dlist.side_effect = RuntimeError("prep failed")
+        with pytest.raises(RuntimeError, match="prep failed"):
+            transport.add_remote_peer("peer:1", b"peer", 0x1000, 8, 1024)
+
+        assert registered == {"peer"}
+        agent.check_xfer_state.return_value = "DONE"
+        assert transport.poll_retired() == [tid]
+        assert not registered
+
+    def test_generations_drained_together_remove_agent_once(
+        self, registration_transport
+    ):
+        transport, agent, registered = registration_transport
+        agent.check_xfer_state.return_value = "PROC"
+        for _ in range(2):
+            transport.add_remote_peer("peer:1", b"peer", 0x1000, 8, 1024)
+            transport.write_blocks("peer:1", [0], [1])
+            transport.remove_remote_peer("peer:1")
+        agent.check_xfer_state.return_value = "DONE"
+        assert len(transport.poll_retired()) == 2
+        assert not registered
+        agent.remove_remote_agent.assert_called_once_with("peer")
 
     @pytest.mark.parametrize("state", ["PROC", "PEND"])
     def test_poll_retired_keeps_running_transfer(self, state):
