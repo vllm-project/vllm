@@ -5,6 +5,7 @@ import threading
 
 import pytest
 import zmq
+import zmq.asyncio
 
 from vllm.utils import network_utils
 from vllm.utils.network_utils import (
@@ -238,6 +239,8 @@ def test_make_zmq_socket_adopts_listener(tmp_path, scheme):
         if dealer is not None:
             dealer.close(linger=0)
         ctx.term()
+        if scheme == "ipc":
+            assert (tmp_path / "inherited.sock").is_socket()
         listener.cleanup()
 
 
@@ -302,15 +305,40 @@ def test_join_host_port():
     assert join_host_port("::1", 5555) == "[::1]:5555"
 
 
-def test_zmq_socket_ctx_propagates_keyboard_interrupt():
+@pytest.mark.parametrize("context", [zmq.Context, zmq.asyncio.Context])
+def test_only_binder_removes_ipc_path(tmp_path, context):
+    path = tmp_path / "engine.sock"
+    address = f"ipc://{path}"
+    with context() as ctx:
+        binder = make_zmq_socket(ctx, address, zmq.PULL)
+        peer = make_zmq_socket(ctx, address, zmq.PUSH)
+        peer.close(linger=0)
+        assert path.is_socket()
+        binder.close(linger=0)
+        assert not path.exists()
+
+
+def test_close_preserves_rebound_ipc_path(tmp_path):
+    path = tmp_path / "engine.sock"
+    address = f"ipc://{path}"
+    with zmq.Context() as ctx:
+        first = make_zmq_socket(ctx, address, zmq.ROUTER)
+        path.unlink()
+        with make_zmq_socket(ctx, address, zmq.ROUTER):
+            first.close(linger=0)
+            assert path.is_socket()
+        assert not path.exists()
+
+
+def test_zmq_socket_ctx_propagates_keyboard_interrupt(tmp_path):
     # The API server turns SIGTERM during startup into KeyboardInterrupt while
     # launch_core_engines waits for the engines inside this context.
+    path = tmp_path / "handshake.sock"
     with (
         pytest.raises(KeyboardInterrupt),
-        network_utils.zmq_socket_ctx(
-            network_utils.get_open_zmq_ipc_path(), zmq.ROUTER, bind=True
-        ) as sock,
+        network_utils.zmq_socket_ctx(f"ipc://{path}", zmq.ROUTER, bind=True) as sock,
     ):
         raise KeyboardInterrupt("terminated")
 
     assert sock.closed
+    assert not path.exists()

@@ -42,6 +42,7 @@ from vllm.utils.network_utils import (
     get_open_zmq_inproc_path,
     get_open_zmq_ipc_path,
     is_valid_ipv6_address,
+    make_zmq_socket,
 )
 
 logger = init_logger(__name__)
@@ -176,13 +177,10 @@ class SpinCondition:
             self.poller.register(self.read_cancel_socket, zmq.POLLIN)
             self.poller.register(self.local_notify_socket, zmq.POLLIN)
         else:
-            # Writer side publishes write notifications
-            self.local_notify_socket: zmq.Socket = context.socket(PUB)
-            # Set high water mark to 1 - we don't need to send a massive amount of
-            # pings during busy operation. PUB sockets will silently drop subsequent
-            # messages after the high water mark is reached.
-            self.local_notify_socket.setsockopt(zmq.SNDHWM, 1)
-            self.local_notify_socket.bind(notify_address)
+            # A single pending notification is enough to wake an idle reader.
+            self.local_notify_socket = make_zmq_socket(
+                context, notify_address, PUB, sndhwm=1
+            )
 
             self.last_read = 0
             self.busy_loop_s = 0
@@ -534,17 +532,10 @@ class MessageQueue:
 
                 self.tensor_arena = shm_tensor_arena.ShmTensorArena(n_local_reader)
 
-            # XPUB is very similar to PUB,
-            # except that it can receive subscription messages
-            # to confirm the number of subscribers
-            self.local_socket = context.socket(XPUB)
-            # set the verbose option so that we can receive every subscription
-            # message. otherwise, we will only receive the first subscription
-            # see http://api.zeromq.org/3-3:zmq-setsockopt for more details
-            self.local_socket.setsockopt(XPUB_VERBOSE, True)
             local_subscribe_addr = get_open_zmq_ipc_path()
             logger.debug("Binding to %s", local_subscribe_addr)
-            self.local_socket.bind(local_subscribe_addr)
+            # make_zmq_socket enables XPUB_VERBOSE so we can count every reader.
+            self.local_socket = make_zmq_socket(context, local_subscribe_addr, XPUB)
 
             self.current_idx = 0
 

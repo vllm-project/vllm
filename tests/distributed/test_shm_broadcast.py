@@ -804,6 +804,21 @@ def test_readable_does_not_wait_on_remote_socket():
     reader.remote_socket.poll.assert_called_once_with(timeout=0)
 
 
+def test_only_writer_removes_queue_ipc_files(tmp_path, monkeypatch):
+    # Keep the UUID paths below the Unix socket address length limit.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("VLLM_RPC_BASE_PATH", ".")
+    writer = MessageQueue(1, 1, max_chunk_bytes=1024, max_chunks=1)
+    reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
+    paths = [path for path in tmp_path.iterdir() if path.is_socket()]
+    assert len(paths) == 2
+
+    del reader
+    assert all(path.is_socket() for path in paths)
+    del writer
+    assert not any(path.exists() for path in paths)
+
+
 def test_reader_in_reference_cycle_is_collected_without_blocking():
     writer = MessageQueue(
         n_reader=1,
