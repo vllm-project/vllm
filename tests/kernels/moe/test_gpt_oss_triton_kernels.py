@@ -35,6 +35,7 @@ from vllm.model_executor.layers.fused_moe.experts.gpt_oss_triton_kernels_moe imp
     _GFX942_BATCH_TILES,
     _GFX942_DECODE_TILES,
     _TK38_SCATTER_COMBINE,
+    OAITritonMxfp4ExpertsMonolithic,
     _cdna4_block_m,
     _sm12x_block_m,
     masked_moe_sum,
@@ -661,6 +662,152 @@ def test_tk38_scatter_combine_matches_index_add(
     out_index_add = run(False)
     out_scatter = run(True)
     torch.testing.assert_close(out_scatter, out_index_add, atol=1e-2, rtol=1e-2)
+
+
+@requires_rdna_scatter_combine
+def test_gfx1201_mxfp4_routing_and_padding(monkeypatch):
+    """Exercise both kernels with changing top-4 routes and a padded K tail."""
+    from vllm.model_executor.layers.fused_moe import config as cfg
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.experts import rdna4_mxfp4_kernels
+    from vllm.platforms.rocm import on_gfx1201
+
+    if not on_gfx1201():
+        pytest.skip("Requires gfx1201 WMMA")
+
+    torch.manual_seed(42)
+    opt_flags.reset_opt_flags_constraints()
+    layer = torch.nn.Module()
+    pcs, biases = [], []
+    for name, mult in (("w13", 2), ("w2", 1)):
+        packed = torch.randint(
+            256, (32, mult * 2880, 1440), device="cuda", dtype=torch.uint8
+        )
+        scales = torch.randint(
+            118, 121, (32, mult * 2880, 90), device="cuda", dtype=torch.uint8
+        )
+        weight, flex, scale = mxfp4_utils._swizzle_mxfp4(
+            F.pad(packed, (0, 96, 0, 192 * mult)),
+            F.pad(scales, (0, 6, 0, 192 * mult)),
+        )
+        setattr(layer, f"{name}_weight_triton", weight)
+        pcs.append(
+            PrecisionConfig(**mx_scale_kwargs(scale), flex_ctx=FlexCtx(rhs_data=flex))
+        )
+        biases.append(
+            F.pad(torch.randn(32, mult * 2880, device="cuda") * 0.1, (0, mult * 192))
+        )
+
+    quant = mxfp4_w4a16_moe_quant_config(*pcs, *biases)
+    config = cfg.FusedMoEConfig(
+        num_experts=32,
+        num_local_experts=32,
+        num_logical_experts=32,
+        experts_per_token=4,
+        hidden_dim=3072,
+        intermediate_size=3072,
+        hidden_dim_unpadded=2880,
+        intermediate_size_per_partition_unpadded=2880,
+        device="cuda",
+        activation=MoEActivation.SWIGLUOAI,
+        in_dtype=torch.bfloat16,
+        routing_method=cfg.RoutingMethodType.Renormalize,
+        has_bias=True,
+        moe_parallel_config=cfg.FusedMoEParallelConfig.make_no_parallel(),
+    )
+    experts = OAITritonMxfp4ExpertsMonolithic(config, quant)
+    experts.process_weights_after_loading(layer)
+    assert experts._rdna_scales is not None
+    weights = (layer.w13_weight_triton, layer.w2_weight_triton)
+
+    call_count = [0]
+    orig_moe = rdna4_mxfp4_kernels.rdna4_mxfp4_moe
+
+    def counted_moe(*args, **kwargs):
+        call_count[0] += 1
+        return orig_moe(*args, **kwargs)
+
+    monkeypatch.setattr(rdna4_mxfp4_kernels, "rdna4_mxfp4_moe", counted_moe)
+
+    # Cover M=1 decode, M<=32 decode, M=33/128 fallback, and M>=129 prefill
+    # (including M=2048 and skewed routing hitting the 128-row tile & m0>0).
+    cases: list[tuple[int, str]] = [
+        (1, "uniform"),
+        (15, "uniform"),
+        (32, "uniform"),
+        (33, "uniform"),
+        (128, "uniform"),
+        (129, "uniform"),
+        (512, "uniform"),
+        (2048, "uniform"),
+        (256, "skewed"),
+    ]
+    for m, routing_kind in cases:
+        x = F.pad(torch.randn(m, 2880, dtype=torch.bfloat16, device="cuda"), (0, 192))
+        if routing_kind == "skewed":
+            # Force all tokens onto 4 hot experts (256 rows each -> 2x 128-row
+            # tiles, m0 > 0) while leaving the remaining 28 experts empty.
+            logits = torch.full((m, 32), -10.0, device="cuda")
+            logits[:, :4] = torch.linspace(4.0, 1.0, 4, device="cuda")
+        else:
+            logits = torch.randn(m, 32, device="cuda")
+        replay = torch.empty((m, 4), device="cuda", dtype=torch.int32)
+        expected = triton_kernel_moe_forward(
+            x, *weights, logits, 4, True, quant_config=quant, routing_replay_out=replay
+        )
+        before = call_count[0]
+        actual_ids = torch.empty_like(replay)
+        actual = experts.apply(
+            x,
+            *weights,
+            logits,
+            config.activation,
+            32,
+            None,
+            None,
+            False,
+            routing_replay_out=actual_ids,
+        )
+        expect_rdna = m <= 32 or m >= 129
+        assert (call_count[0] - before) == (1 if expect_rdna else 0)
+        torch.testing.assert_close(actual_ids, replay, rtol=0, atol=0)
+        if m <= 32:
+            assert_close(ref=expected, tri=actual, maxtol=0.025, rmstol=0.005)
+        else:
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    # Check scale exponent bounds accepted by prepare_rdna4_scales (2..252)
+    # and dequantization parity at both bounds, plus rejection of 1 and 253.
+    w13_scale_data = quant.w1_precision.b_mx_scale.storage.data
+    saved_w13_scale = w13_scale_data.clone()
+    for bound_val, x_scale in ((2, 2.0**60), (252, 2.0**-125)):
+        w13_scale_data[:, :90, :5760].fill_(bound_val)
+        experts.process_weights_after_loading(layer)
+        assert experts._rdna_scales is not None
+        x_b = F.pad(
+            torch.full((129, 2880), x_scale, dtype=torch.bfloat16, device="cuda"),
+            (0, 192),
+        )
+        logits_b = torch.randn(129, 32, device="cuda")
+        exp_b = triton_kernel_moe_forward(
+            x_b, *weights, logits_b, 4, True, quant_config=quant
+        )
+        act_b = experts.apply(
+            x_b, *weights, logits_b, config.activation, 32, None, None, False
+        )
+        assert torch.isfinite(act_b).all()
+        torch.testing.assert_close(act_b, exp_b, rtol=0, atol=0)
+
+    for bad_val in (1, 253):
+        w13_scale_data.copy_(saved_w13_scale)
+        w13_scale_data[0, 0, 0] = bad_val
+        experts.process_weights_after_loading(layer)
+        assert experts._rdna_scales is None
+
+    w13_scale_data.copy_(saved_w13_scale)
+    layer.w2_weight_triton.storage.data[0, -1, 0] = 1
+    experts.process_weights_after_loading(layer)
+    assert experts._rdna_scales is None
 
 
 @requires_rdna_scatter_combine
