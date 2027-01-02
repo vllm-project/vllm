@@ -44,10 +44,14 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.config import DiffusionGemmaDiffusionOptions
 from vllm.model_executor.models.diffusion_gemma_sampler import (
+    merge_shard_stats,
     sample_row_stats,
     sample_row_stats_reference,
     sample_step,
     sample_step_reference,
+    shard_row_stats,
+    shard_soft_embedding,
+    shard_soft_probs,
     softcap_logits,
     stability_rows,
     stash_converged_logprobs,
@@ -340,6 +344,8 @@ class DiffusionGemmaForConditionalGeneration(
             if self.final_logit_softcapping is not None:
                 softcap_logits.register_warmup()
             sample_row_stats.register_warmup()
+            shard_row_stats.register_warmup()
+            shard_soft_probs.register_warmup()
             sample_step.register_warmup()
 
     # ------------------------------------------------------------------ #
@@ -402,6 +408,9 @@ class DiffusionGemmaForConditionalGeneration(
             **kwargs,
         )
 
+    def compute_local_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
+
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         states = getattr(self, "diffusion_states", None)
         allowed = states.step_allowed if states is not None else None
@@ -449,6 +458,7 @@ def _compute_num_rejected(
 
 
 _MASKED_LOGIT = -1e20
+_LOCAL_LOGITS_TILE_BYTES = 512 << 20
 
 
 def _mask_rows_to_allowed(
@@ -506,6 +516,7 @@ def _store_self_conditioning(
     sc_vocab_end: int,
     tp_size: int,
     tp_group_name: str,
+    soft_embeds: torch.Tensor | None = None,
 ) -> None:
     """Store `probs @ embed_weight * normalizer`, the soft embed the next
     step's self-conditioning MLP consumes, for the `keep` requests and zero
@@ -517,17 +528,14 @@ def _store_self_conditioning(
     the tile ends after this step, so the soft embed would never be read and
     the matmul, a full pass over the vocabulary matrix, is skipped.
     """
-    if probs is None:
-        sc_embeds.index_fill_(0, decode_slots, 0)
-        return
-    # Under tensor parallelism the embedding is vocab-sharded ([vocab/tp,
-    # hidden]) while probs spans the full vocab, so each rank multiplies its
-    # local vocab slice [sc_vocab_start, sc_vocab_end) and the partials are
-    # summed across ranks.
-    local_probs = probs[..., sc_vocab_start:sc_vocab_end].to(embed_weight.dtype)
-    soft_embeds = torch.matmul(
-        local_probs, embed_weight[: sc_vocab_end - sc_vocab_start]
-    )
+    if soft_embeds is None:
+        if probs is None:
+            sc_embeds.index_fill_(0, decode_slots, 0)
+            return
+        local_probs = probs[..., sc_vocab_start:sc_vocab_end].to(embed_weight.dtype)
+        soft_embeds = torch.matmul(
+            local_probs, embed_weight[: sc_vocab_end - sc_vocab_start]
+        )
     if tp_size > 1:
         soft_embeds = torch.ops.vllm.all_reduce(soft_embeds, group_name=tp_group_name)
     # A pinned position holds its seed token as input. Zero its soft embed
@@ -928,6 +936,12 @@ class DiffusionGemmaModelState(ModelState):
             vocab_size=self.model_config.get_vocab_size(),
             diffusion_states=self.diffusion_states,
             compute_logits=self.model.compute_logits,
+            compute_local_logits=self.model.compute_local_logits,
+            local_logits_row_bytes=(
+                self.model.lm_head.num_embeddings_per_partition
+                * self.model_config.head_dtype.itemsize
+            ),
+            softcap=self.model.final_logit_softcapping,
             t_min=gen["t_min"],
             t_max=gen["t_max"],
             entropy_bound=entropy_bound,
@@ -1129,7 +1143,15 @@ class DiffusionSampler:
         sc_vocab_end: int | None = None,
         tp_size: int = 1,
         tp_group_name: str = "",
+        compute_local_logits: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        local_logits_row_bytes: int | None = None,
+        softcap: float | None = None,
     ):
+        self.compute_local_logits = compute_local_logits
+        self.softcap = softcap
+        self.local_logits_row_bytes = local_logits_row_bytes or (
+            embed_weight.shape[0] * embed_weight.element_size()
+        )
         self.compute_logits = compute_logits
         self.sampling_states = sampler.sampling_states
         self.logprob_token_ids_state = sampler.logprob_token_ids_state
@@ -1143,7 +1165,9 @@ class DiffusionSampler:
         self.embed_weight = embed_weight
         self.normalizer = normalizer
         self.sc_vocab_start = sc_vocab_start
-        self.sc_vocab_end = sc_vocab_end if sc_vocab_end is not None else vocab_size
+        self.sc_vocab_end = (
+            vocab_size if sc_vocab_end is None else min(sc_vocab_end, vocab_size)
+        )
         self.tp_size = tp_size
         self.tp_group_name = tp_group_name
         self.canvas_length = (
@@ -1170,6 +1194,9 @@ class DiffusionSampler:
             device=device,
         )
         self._decode_slots = UvaBackedTensor(max_num_reqs, dtype=torch.int64)
+        self._valid_canvas_len = UvaBackedTensor(max_num_reqs, dtype=torch.int64)
+        self._row_starts = UvaBackedTensor(max_num_reqs, dtype=torch.int64)
+        self._sel = UvaBackedTensor(max_num_reqs, dtype=torch.int64)
         self._decode_idx = UvaBackedTensor(max_num_reqs, dtype=torch.int64)
         self._query_lens = UvaBackedTensor(max_num_reqs, dtype=torch.int32)
         self._num_logits = UvaBackedTensor(max_num_reqs, dtype=torch.int32)
@@ -1598,16 +1625,16 @@ class DiffusionSampler:
         # was truncated near max_model_len, in which case the scheduler gave us
         # fewer than CL logits for that request.
         valid_canvas_len_np = per_req_nlogits_np[per_req_nlogits_np > 0]
-        valid_canvas_len = async_tensor_h2d(
-            valid_canvas_len_np.astype(np.int64), device=device
-        )
+        self._valid_canvas_len.np[:num_decode] = valid_canvas_len_np
+        valid_canvas_len = self._valid_canvas_len.copy_to_uva(num_decode)
 
         # Where each decode request's rows start in the flat hidden states. Tiles
         # below gather and pad a request to the tile's width.
-        row_starts_np = np.concatenate(
-            ([0], np.cumsum(valid_canvas_len_np)[:-1])
-        ).astype(np.int64)
-        row_starts = async_tensor_h2d(row_starts_np, device=device)
+        row_starts_np = self._row_starts.np[:num_decode]
+        if num_decode:
+            row_starts_np[0] = 0
+        np.cumsum(valid_canvas_len_np[:-1], out=row_starts_np[1:])
+        row_starts = self._row_starts.copy_to_uva(num_decode)
 
         # Clear once: the tiled loop below only scatters its own decode slots,
         # so it must not re-clear earlier tiles' writes.
@@ -1617,10 +1644,6 @@ class DiffusionSampler:
         num_sampled.zero_()
 
         all_slots = input_batch.idx_mapping[:num_reqs]
-
-        # Snapshot which slots are committing BEFORE the sample step runs,
-        # since it mutates is_encoder_phase (commit→False, converge→True).
-        is_committing = states.is_encoder_phase[decode_slots].clone()
 
         # Constrained step: logits are [rows, K] over the shared allowed set,
         # so the self-conditioning matmul only needs those K embedding rows.
@@ -1654,6 +1677,22 @@ class DiffusionSampler:
             wide_req_np &= ~np.isin(slots_np, list(states.constrained))
         lp_decode_np = (lp_req_np & ~wide_req_np)[decode_indices_np]
         wide_decode_np = wide_req_np[decode_indices_np]
+        want_logprobs = lp_decode_np.any() or wide_decode_np.any()
+        # Snapshot the phase (commit->False, converge->True) before sample_step.
+        is_committing = states.is_encoder_phase[decode_slots] if want_logprobs else None
+        sharded = (
+            self.compute_local_logits is not None
+            and hidden_states.is_cuda
+            # shard_row_stats packs token IDs into fp32 (exact < 2**24).
+            and self.vocab_size < (1 << 24)
+            and allowed is None
+            and per_row is None
+            and not want_logprobs
+            and (
+                self.sampling_states.top_k.np[decode_slots_np] == self.vocab_size
+            ).all()
+            and (self.sampling_states.top_p.np[decode_slots_np] == 1.0).all()
+        )
         # Every row gets the batch's widest top-k, as compute_topk_scores
         # gives it.
         num_logprobs = int(
@@ -1671,7 +1710,12 @@ class DiffusionSampler:
         # free memory.
         widths_np = states.canvas_width_np[decode_slots_np]
         order = np.argsort(widths_np, kind="stable")
-        free = device_memory_info()[0] if num_decode > 0 else 0
+        free = device_memory_info()[0] if num_decode and not sharded else 0
+        selection = None
+        if num_decode and (order != np.arange(num_decode)).any():
+            self._sel.np[:num_decode] = order
+            selection = self._sel.copy_to_uva(num_decode)
+        seed = int(torch.randint(0, 2**31, (1,), device="cpu").item())
         run_start = 0
         while run_start < num_decode:
             W = int(widths_np[order[run_start]])
@@ -1682,11 +1726,16 @@ class DiffusionSampler:
             # their top_k/top_p or allowed-set copy, the softmax in the
             # embedding dtype for self-conditioning, plus the fp32 scaled
             # logits when logprobs are wanted (pad for allocator overhead).
-            budget = max(1, int(free * 0.5) // max(W * self.vocab_size * 4 * 5, 1))
+            budget = (
+                max(1, _LOCAL_LOGITS_TILE_BYTES // (W * self.local_logits_row_bytes))
+                if sharded
+                else max(1, int(free * 0.5) // max(W * self.vocab_size * 4 * 5, 1))
+            )
             for t0 in range(run_start, run_end, budget):
                 sel_np = order[t0 : min(t0 + budget, run_end)]
                 n = len(sel_np)
-                sel = async_tensor_h2d(sel_np.astype(np.int64), device=device)
+                tile = slice(t0, t0 + n)
+                sel = tile if selection is None else selection[tile]
                 tile_slots = decode_slots[sel]
                 tile_valid = valid_canvas_len[sel]
                 tile_valid_np = valid_canvas_len_np[sel_np]
@@ -1710,7 +1759,9 @@ class DiffusionSampler:
                     tile_hidden = hidden_states[src.reshape(-1)].masked_fill_(
                         phantom, 0
                     )
-                tile_logits = self.compute_logits(tile_hidden)
+                project = self.compute_local_logits if sharded else self.compute_logits
+                assert project is not None
+                tile_logits = project(tile_hidden)
                 if allowed is not None:
                     assert tile_logits.shape[-1] == allowed.numel()
 
@@ -1719,14 +1770,17 @@ class DiffusionSampler:
                 # Gumbel sampling, probs, and entropy all see the filtered
                 # distribution. The committed argmax (always the top-1 token)
                 # is unaffected; only the canvas exploration is constrained.
-                top_k, top_p = self.sampling_states.get_top_k_top_p(
-                    tile_slots.repeat_interleave(W, output_size=n * W),
-                    decode_slots_np[sel_np],
-                )
-                if top_k is not None or top_p is not None:
-                    tile_logits = apply_top_k_top_p(tile_logits.float(), top_k, top_p)
-                    if phantom is not None:
-                        tile_logits.masked_fill_(phantom, 0)
+                if not sharded:
+                    top_k, top_p = self.sampling_states.get_top_k_top_p(
+                        tile_slots.repeat_interleave(W, output_size=n * W),
+                        decode_slots_np[sel_np],
+                    )
+                    if top_k is not None or top_p is not None:
+                        tile_logits = apply_top_k_top_p(
+                            tile_logits.float(), top_k, top_p
+                        )
+                        if phantom is not None:
+                            tile_logits.masked_fill_(phantom, 0)
                 if per_row is not None:
                     tile_logits = _mask_rows_to_allowed(
                         tile_logits,
@@ -1749,16 +1803,50 @@ class DiffusionSampler:
                     self.t_max,
                 )
                 probs_dtype = self.embed_weight.dtype if compute_sc else None
-                if tile_logits.is_cuda:
-                    seed = int(torch.randint(0, 2**31 - 1, (1,)).item())
-                    stats = sample_row_stats(tile_logits, temp, W, seed, probs_dtype)
+                tile_seed = (seed + t0) % (1 << 31)
+                soft_embeds = None
+                if sharded:
+                    valid = max(0, sc_vocab_end - sc_vocab_start)
+                    partial = shard_row_stats(
+                        tile_logits,
+                        temp,
+                        W,
+                        valid,
+                        sc_vocab_start,
+                        self.vocab_size,
+                        tile_seed,
+                        self.softcap,
+                    )
+                    if self.tp_size > 1:
+                        partial = get_tp_group().all_gather(partial, dim=-1)
+                    argmax_rows, sample_rows, entropy_rows, maximum, z = (
+                        merge_shard_stats(partial.view(n * W, self.tp_size, 6), temp, W)
+                    )
+                    if compute_sc:
+                        soft_embeds = shard_soft_embedding(
+                            tile_logits,
+                            temp,
+                            W,
+                            valid,
+                            self.softcap,
+                            maximum,
+                            z,
+                            embed_weight,
+                        ).view(n, W, -1)
+                    probs_rows = None
+                    step_fn = sample_step
+                elif tile_logits.is_cuda:
+                    stats = sample_row_stats(
+                        tile_logits, temp, W, tile_seed, probs_dtype
+                    )
+                    argmax_rows, sample_rows, entropy_rows, probs_rows = stats
                     step_fn = sample_step
                 else:
                     stats = sample_row_stats_reference(
                         tile_logits, temp, W, probs_dtype
                     )
+                    argmax_rows, sample_rows, entropy_rows, probs_rows = stats
                     step_fn = sample_step_reference
-                argmax_rows, sample_rows, entropy_rows, probs_rows = stats
                 if allowed is not None:
                     # K-space picks back to token ids. The softmax stays K wide
                     # for the K-row self-conditioning matmul.
@@ -1813,10 +1901,12 @@ class DiffusionSampler:
                     sc_vocab_end,
                     self.tp_size,
                     self.tp_group_name,
+                    soft_embeds,
                 )
 
                 # Stash newly converged logprobs, including reads that emit now.
                 if len(lp_np) or len(wide_np):
+                    assert is_committing is not None
                     converged = (
                         states.is_encoder_phase[tile_slots]
                         | (num_sampled[decode_idx[sel]] > 0)

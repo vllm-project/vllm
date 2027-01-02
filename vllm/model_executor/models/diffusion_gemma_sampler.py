@@ -16,12 +16,16 @@ softcap in one pass. Each has a PyTorch reference for tests and non-CUDA
 runs. The dummy runs never take a decode step, so the model registers these
 kernels for JIT warmup with every variant serving reaches.
 
+Across TP ranks, `shard_row_stats` and `merge_shard_stats` reduce row statistics,
+while `shard_soft_probs` and `shard_soft_embedding` compute local soft embeddings.
+
 The logprobs of a converging slot are written to a per-slot stash by
 `stash_converged_logprobs`, which skips the rows of slots that did not
 converge.
 """
 
 import math
+from collections.abc import Iterator
 from typing import Any, NamedTuple
 
 import torch
@@ -39,6 +43,7 @@ _ALLOWED_SET_SIZES = (1, 2, 16)
 # Triton's ROCm backend specializes a pointer on whether its storage fits
 # 32-bit offsets.
 _MAX_32BIT_BYTES = 2**31 - 1
+_SOFT_PROBS_CHUNK_BYTES = 256 << 20
 
 
 def stability_rows(generation_config: dict[str, Any]) -> int:
@@ -100,29 +105,19 @@ def _empty(like: Any, *shape: int, dtype: torch.dtype) -> Any:
     return torch.empty(shape, dtype=dtype, device=like.device)
 
 
-@triton.jit(do_not_specialize=["seed", "CL"])
-def _row_stats_kernel(
-    logits_ptr,
-    logits_stride,
-    temps_ptr,
-    argmax_ptr,
-    sample_ptr,
-    entropy_ptr,
-    probs_ptr,
-    probs_stride,
+@triton.jit
+def _reduce_row(
+    base,
+    width,
+    valid,
+    inv,
+    noise,
     seed,
-    V,
-    CL,
-    WRITE_PROBS: tl.constexpr,
+    rng_base,
+    cap,
+    HAS_CAP: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    temp = tl.load(temps_ptr + row // CL).to(tl.float32)
-    inv = 1.0 / tl.maximum(temp, 1e-10)
-    noise = (temp > 0).to(tl.float32)
-    base = logits_ptr + row.to(tl.int64) * logits_stride
-    rng_base = row.to(tl.int64) * V
-
     # The running max stays in raw logit units and the temperature is applied
     # to differences from it. Scaling the row first breaks at a zero
     # temperature: the row is multiplied by 1e10, fp32 spacing there is about
@@ -135,10 +130,13 @@ def _row_stats_kernel(
     best_idx = 0
     best_noisy = float("-inf")
     best_noisy_idx = 0
-    for start in range(0, V, BLOCK):
+    for start in range(0, width, BLOCK):
         offs = start + tl.arange(0, BLOCK)
-        mask = offs < V
+        mask = offs < valid
         x = tl.load(base + offs, mask=mask, other=float("-inf")).to(tl.float32)
+
+        if HAS_CAP:
+            x = tl.where(mask, tldevice.tanh(x / cap) * cap, float("-inf"))
 
         block_max = tl.max(x, 0)
         new_m = tl.maximum(m, block_max)
@@ -175,6 +173,35 @@ def _row_stats_kernel(
         best_noisy_idx = tl.where(take_n, start + noisy_idx, best_noisy_idx)
         best_noisy = tl.where(take_n, noisy_max, best_noisy)
 
+    return m, z, s, best_idx, best_noisy, best_noisy_idx
+
+
+@triton.jit(do_not_specialize=["seed", "CL"])
+def _row_stats_kernel(
+    logits_ptr,
+    logits_stride,
+    temps_ptr,
+    argmax_ptr,
+    sample_ptr,
+    entropy_ptr,
+    probs_ptr,
+    probs_stride,
+    seed,
+    V,
+    CL,
+    WRITE_PROBS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    temp = tl.load(temps_ptr + row // CL).to(tl.float32)
+    inv = 1.0 / tl.maximum(temp, 1e-10)
+    noise = (temp > 0).to(tl.float32)
+    base = logits_ptr + row.to(tl.int64) * logits_stride
+    rng_base = row.to(tl.int64) * V
+
+    m, z, s, best_idx, _, best_noisy_idx = _reduce_row(
+        base, V, V, inv, noise, seed, rng_base, 0.0, False, BLOCK
+    )
     # With d = (x - m) * inv: p = e^d / z, log Z = log z in d units, and
     # H = -sum p (d - log z) = log z - s / z.
     # tl.store casts to the pointee dtype. mypy type-checks the kernel body
@@ -279,6 +306,236 @@ def sample_row_stats_reference(
     entropy = -torch.where(probs > 0, probs * log_probs, 0.0).sum(dim=-1)
     out_probs = probs.to(probs_dtype) if probs_dtype is not None else None
     return scaled.argmax(dim=-1), noisy.argmax(dim=-1), entropy, out_probs
+
+
+@triton.jit(do_not_specialize=["seed", "CL", "start", "valid", "width", "vocab"])
+def _shard_row_stats_kernel(
+    logits,
+    temps,
+    out,
+    width,
+    valid,
+    start,
+    vocab,
+    seed,
+    CL,
+    cap,
+    HAS_CAP: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    temp = tl.load(temps + row // CL).to(tl.float32)
+    m, z, s, idx, score, pick = _reduce_row(
+        logits + row * width,
+        width,
+        valid,
+        1.0 / tl.maximum(temp, 1e-10),
+        (temp > 0).to(tl.float32),
+        seed,
+        row * vocab + start,
+        cap,
+        HAS_CAP,
+        BLOCK,
+    )
+    out += row * 6
+    tl.store(out, m)
+    tl.store(out + 1, z)
+    tl.store(out + 2, s)
+    tl.store(out + 3, start + idx)
+    tl.store(out + 4, score)
+    tl.store(out + 5, start + pick)
+
+
+def _shard_warmup_inputs(
+    vllm_config: Any, *, probs: bool = False
+) -> Iterator[dict[str, Any]]:
+    from vllm.model_executor.layers.vocab_parallel_embedding import pad_vocab_size
+
+    dims = _warmup_dims(vllm_config)
+    width = (
+        pad_vocab_size(dims.vocab) // vllm_config.parallel_config.tensor_parallel_size
+    )
+    cap = getattr(
+        vllm_config.model_config.hf_text_config, "final_logit_softcapping", None
+    )
+    dtype = vllm_config.model_config.head_dtype
+    for rows in _tile_rows(dims.max_tile_rows, width, dtype.itemsize):
+        args = dict(
+            logits=_warmup_tensor(dtype, rows, width),
+            temps=_warmup_tensor(torch.float32, 2),
+            canvas_len=dims.canvas_length,
+            valid=width,
+            cap=cap,
+        )
+        if probs:
+            chunk = max(1, _SOFT_PROBS_CHUNK_BYTES // (width * dims.dtype.itemsize))
+            yield dict(
+                **args,
+                maximum=_warmup_tensor(torch.float32, rows),
+                z=_warmup_tensor(torch.float32, rows),
+                row_start=0,
+                out=_warmup_tensor(dims.dtype, min(rows, chunk), width),
+            )
+        else:
+            yield dict(**args, start=0, vocab=dims.vocab, seed=0)
+
+
+@triton_kernel_dispatcher_with_warmup(
+    kernel=_shard_row_stats_kernel, warmup_inputs=_shard_warmup_inputs
+)
+def shard_row_stats(
+    logits: torch.Tensor,
+    temps: torch.Tensor,
+    canvas_len: int,
+    valid: int,
+    start: int,
+    vocab: int,
+    seed: int,
+    cap: float | None,
+) -> DispatchSpec:
+    """Reduce each row over the first `valid` columns of a contiguous shard.
+
+    Returns:
+        Per-row `[rows, 6]` fp32 tensor of maximum, exponential sum, centered
+        exponential moment, argmax ID, Gumbel race score, and sampled ID. Both
+        IDs are global (exact for `vocab < 2**24`).
+
+    """
+    rows, width = logits.shape
+    assert logits.stride() == (width, 1)
+    out = _empty(logits, rows, 6, dtype=torch.float32)
+    return (
+        (rows,),
+        dict(
+            out=out,
+            width=width,
+            CL=canvas_len,
+            cap=1.0 if cap is None else cap,
+            HAS_CAP=cap is not None,
+            BLOCK=4096,
+            num_warps=8,
+        ),
+        out,
+    )
+
+
+def merge_shard_stats(
+    gathered: torch.Tensor, temps: torch.Tensor, canvas_len: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Merge rank-ordered `gathered` partials of shape `[rows, tp_size, 6]`.
+
+    Returns:
+        Argmax IDs, sampled IDs, entropy, global maxima, and exponential sums.
+
+    """
+    m, z, s, idx, score, pick = gathered.unbind(-1)
+    maximum, winner = m.max(1, keepdim=True)
+    temp = temps.repeat_interleave(canvas_len)[:, None]
+    shift = torch.where(z > 0, (m - maximum) * temp.clamp_min(1e-10).reciprocal(), 0.0)
+    alpha = shift.exp()
+    total = (alpha * z).sum(1)
+    entropy = total.log() - (alpha * (s + shift * z)).sum(1) / total
+    argmax = idx.gather(1, winner)
+    sample = torch.where(
+        temp > 0, pick.gather(1, score.argmax(1, keepdim=True)), argmax
+    )
+    return (
+        argmax.flatten().long(),
+        sample.flatten().long(),
+        entropy,
+        maximum.flatten(),
+        total,
+    )
+
+
+@triton.jit(do_not_specialize=["row_start", "CL", "valid", "width"])
+def _shard_soft_probs_kernel(
+    logits,
+    temps,
+    maximum,
+    z,
+    out,
+    row_start,
+    width,
+    valid,
+    CL,
+    cap,
+    HAS_CAP: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    local_row = tl.program_id(0).to(tl.int64)
+    row = row_start + local_row
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(logits + row * width + col, col < valid, 0.0).to(tl.float32)
+    if HAS_CAP:
+        x = tldevice.tanh(x / cap) * cap
+    inv = 1.0 / tl.maximum(tl.load(temps + row // CL).to(tl.float32), 1e-10)
+    p = tl.exp((x - tl.load(maximum + row)) * inv) / tl.load(z + row)
+    tl.store(
+        out + local_row * width + col,
+        tl.where(col < valid, p, 0.0).to(out.dtype.element_ty),
+        col < width,
+    )
+
+
+def _shard_probs_warmup_inputs(vllm_config: Any) -> Iterator[dict[str, Any]]:
+    return _shard_warmup_inputs(vllm_config, probs=True)
+
+
+@triton_kernel_dispatcher_with_warmup(
+    kernel=_shard_soft_probs_kernel,
+    warmup_inputs=_shard_probs_warmup_inputs,
+)
+def shard_soft_probs(
+    logits: torch.Tensor,
+    temps: torch.Tensor,
+    canvas_len: int,
+    valid: int,
+    cap: float | None,
+    maximum: torch.Tensor,
+    z: torch.Tensor,
+    row_start: int,
+    out: torch.Tensor,
+) -> DispatchSpec:
+    """Normalize contiguous `[rows, width]` logits for rows
+    `[row_start, row_start + out.shape[0])`.
+    """
+    rows, width = out.shape
+    assert logits.stride() == (width, 1) and out.stride() == (width, 1)
+    return (
+        (rows, triton.cdiv(width, 1024)),
+        dict(
+            width=width,
+            CL=canvas_len,
+            cap=1.0 if cap is None else cap,
+            HAS_CAP=cap is not None,
+            BLOCK=1024,
+        ),
+        out,
+    )
+
+
+def shard_soft_embedding(
+    logits: torch.Tensor,
+    temps: torch.Tensor,
+    canvas_len: int,
+    valid: int,
+    cap: float | None,
+    maximum: torch.Tensor,
+    z: torch.Tensor,
+    embed_weight: torch.Tensor,
+    max_chunk_bytes: int = _SOFT_PROBS_CHUNK_BYTES,
+) -> torch.Tensor:
+    """Embed contiguous `[rows, width]` logits one probability chunk at a time."""
+    rows, width = logits.shape
+    chunk = max(1, max_chunk_bytes // (width * embed_weight.element_size()))
+    probs = embed_weight.new_empty((min(chunk, rows), width))
+    out = embed_weight.new_empty((rows, embed_weight.shape[1]))
+    for start in range(0, rows, chunk):
+        p = probs[: rows - start]
+        shard_soft_probs(logits, temps, canvas_len, valid, cap, maximum, z, start, p)
+        torch.mm(p[:, :valid], embed_weight[:valid], out=out[start : start + chunk])
+    return out
 
 
 @triton.jit(do_not_specialize=["W"])
