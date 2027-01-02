@@ -31,6 +31,14 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _get_first_token_params(request: "Request") -> dict[str, int] | None:
+    """Return the first output token requested by a disaggregated prefill peer."""
+    params = getattr(request, "kv_transfer_params", None)
+    if params and "ret_first_tok" in params and request.output_token_ids:
+        return {"first_tok": request.output_token_ids[0]}
+    return None
+
+
 class LMCacheKVEvents(KVConnectorKVEvents):
     """Concrete implementation of KVConnectorKVEvents using KVEventAggregator."""
 
