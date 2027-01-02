@@ -489,7 +489,8 @@ class ECMooncakeScheduler:
         return self._store_loading
 
     def _describe_store_input(self, request: Any, index: int) -> TensorSpec | None:
-        if request.mm_features[index].modality == "image":
+        modality = request.mm_features[index].modality
+        if modality == "image" and not bypasses_encoder(self._vllm_config, modality):
             return self._encoder_output_spec(request, index)
         return None
 
