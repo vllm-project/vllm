@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
 from collections.abc import Callable
 from dataclasses import field
 from functools import cache
@@ -571,6 +572,20 @@ class CacheConfig:
         if self.enable_extensible_kv_cache:
             return 1.0
         return self.DEFAULT_GPU_MEMORY_UTILIZATION
+
+    @field_validator("kv_offloading_size", mode="after")
+    @classmethod
+    def _validate_kv_offloading_size(
+        cls, kv_offloading_size: float | None
+    ) -> float | None:
+        if kv_offloading_size is not None and (
+            not math.isfinite(kv_offloading_size) or kv_offloading_size <= 0
+        ):
+            raise ValueError(
+                "kv_offloading_size must be a finite positive number when set, "
+                f"got {kv_offloading_size}. Use None to disable KV offloading."
+            )
+        return kv_offloading_size
 
     @field_validator("cache_dtype", mode="after")
     @classmethod
