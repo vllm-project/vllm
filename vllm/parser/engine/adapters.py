@@ -54,13 +54,15 @@ class ParserEngineReasoningAdapter(ReasoningParser):
         self._streaming_count_valid = False
 
     @contextmanager
-    def _skip_tool_parsing(self) -> Generator[None]:
-        saved = self._parser_engine.skip_tool_parsing
-        self._parser_engine.skip_tool_parsing = True
+    def _skip_tool_parsing(self, engine: ParserEngine | None = None) -> Generator[None]:
+        target = self._parser_engine if engine is None else engine
+
+        saved = target.skip_tool_parsing
+        target.skip_tool_parsing = True
         try:
             yield
         finally:
-            self._parser_engine.skip_tool_parsing = saved
+            target.skip_tool_parsing = saved
 
     def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
         return self._parser_engine.is_reasoning_end(input_ids)
@@ -164,9 +166,10 @@ class ParserEngineReasoningAdapter(ReasoningParser):
             self._counting_parser_engine._prompt_closes_reasoning = (
                 self._parser_engine._prompt_closes_reasoning
             )
-        self._counting_parser_engine._single_pass_parse(
-            self.model_tokenizer.decode(token_ids), token_ids
-        )
+        with self._skip_tool_parsing(self._counting_parser_engine):
+            self._counting_parser_engine._single_pass_parse(
+                self.model_tokenizer.decode(token_ids), token_ids
+            )
         return self._counting_parser_engine.count_reasoning_tokens(token_ids)
 
 
