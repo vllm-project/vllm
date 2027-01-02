@@ -48,12 +48,27 @@ def compute_meta(
     )
 
 
-# TODO see if this can be vectorized
+def resolve_lora_slots(
+    mapping: "LoRAMapping", lora_index_to_id: list[int | None]
+) -> tuple[list[int], list[int]]:
+    """Resolve token and sampler adapter IDs against the current slot layout."""
+    slot_by_id = {
+        lora_id: slot
+        for slot, lora_id in enumerate(lora_index_to_id)
+        if lora_id is not None
+    }
+    token_slots = [slot_by_id[x] if x > 0 else -1 for x in mapping.index_mapping]
+    sampler_slots = [slot_by_id[x] if x > 0 else -1 for x in mapping.prompt_mapping]
+    return token_slots, sampler_slots
+
+
 def convert_mapping(
     mapping: "LoRAMapping",
     lora_index_to_id: list[int | None],
     max_loras: int,
     device: torch.device,
+    *,
+    resolved_slots: tuple[list[int], list[int]] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
     """Converts LoRAMapping to index tensors.
 
@@ -62,6 +77,7 @@ def convert_mapping(
         lora_index_to_id: List mapping LoRA ids to LoRA indices.
         max_loras: Maximum number of LoRAs.
         device: Device the returned index tensors are created on.
+        resolved_slots: Token and sampler slots if already resolved by the caller.
 
     Returns:
         A tuple of tensors:
@@ -82,34 +98,13 @@ def convert_mapping(
                 embeddings_indices).
 
     """
-    index_mapping_indices: list[int] = list(mapping.index_mapping).copy()
-    embedding_indices = index_mapping_indices.copy()
-    lora_indices = index_mapping_indices.copy()
-
-    # Build a reverse lookup (LoRA id -> index) once instead of repeatedly
-    # calling list.index(), which is an O(num_loras) linear scan performed for
-    # every prompt token and every batch token on each step.
-    lora_id_to_index = {
-        lora_id: index
-        for index, lora_id in enumerate(lora_index_to_id)
-        if lora_id is not None
-    }
-
-    prompt_mapping: list[int] = [
-        lora_id_to_index[x] if x > 0 else -1 for x in mapping.prompt_mapping
-    ]
-    lora_idx = None
-    for i in range(len(index_mapping_indices)):
-        lora_idx = (
-            lora_id_to_index[index_mapping_indices[i]]
-            if index_mapping_indices[i] > 0
-            else -1
-        )
-        embedding_indices[i] = lora_idx if index_mapping_indices[i] > 0 else 0
-        lora_indices[i] = lora_idx
+    if resolved_slots is None:
+        resolved_slots = resolve_lora_slots(mapping, lora_index_to_id)
+    lora_indices, prompt_mapping = resolved_slots
+    embedding_indices = [slot if slot >= 0 else 0 for slot in lora_indices]
 
     indices_list: list[list[int] | torch.Tensor] = [
-        index_mapping_indices,
+        list(mapping.index_mapping),
         lora_indices,
         embedding_indices,
     ]
