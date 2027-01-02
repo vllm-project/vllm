@@ -44,6 +44,7 @@ GEMMA4_MODEL_ID = "google/gemma-4-E2B-it"
 EMBEDDING_GEMMA2_MODEL_ID = "google/embeddinggemma-2"
 GEMMA4_UNIFIED_MODEL_ID = "google/gemma-4-12B-it"
 DIFFUSION_GEMMA_MODEL_ID = "google/diffusiongemma-26B-A4B-it"
+GEMMA3N_MODEL_ID = "google/gemma-3n-E2B-it"
 
 
 @pytest.mark.parametrize(
@@ -571,6 +572,40 @@ def test_mm_device_do_normalize(model_id: str):
         assert raw_values.dtype == torch.uint8
         output = input_norm(raw_values.to(device), normalized_values.dtype)
         torch.testing.assert_close(output, normalized_values.to(device))
+
+
+@pytest.mark.usefixtures("default_vllm_config")
+def test_gemma3n_mm_device_do_normalize():
+    """Gemma 3n gets uint8 pixels when the flag is on; rescaling them on the
+    device must reproduce the processor's CPU output."""
+    device = current_platform.device_type
+    ctx = build_model_context(GEMMA3N_MODEL_ID, limit_mm_per_prompt={"image": 2})
+    assert ctx.model_config.multimodal_config.mm_device_do_normalize
+
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    hf_processor = processor.info.get_hf_processor()
+    rng = np.random.default_rng(0)
+    images = [
+        PILImage.fromarray(rng.integers(0, 256, (470, 310, 3), dtype=np.uint8)),
+        PILImage.fromarray(rng.integers(0, 256, (320, 480, 3), dtype=np.uint8)),
+    ]
+    mm_items = processor.info.parse_mm_data({"image": images})
+    prompt = hf_processor.image_token * len(images)
+
+    def pixels(mm_device_do_normalize: bool) -> torch.Tensor:
+        ctx.model_config.multimodal_config.mm_device_do_normalize = (
+            mm_device_do_normalize
+        )
+        data = processor(prompt, mm_items=mm_items)["mm_kwargs"].get_data()
+        return torch.stack(list(data["pixel_values"]))
+
+    normalized = pixels(False)
+    raw = pixels(True)
+    assert raw.dtype == torch.uint8
+
+    input_norm = build_mm_input_norm(ctx.model_config, layout="bchw").to(device)
+    output = input_norm(raw.to(device), normalized.dtype)
+    torch.testing.assert_close(output, normalized.to(device))
 
 
 @pytest.mark.usefixtures("default_vllm_config")
