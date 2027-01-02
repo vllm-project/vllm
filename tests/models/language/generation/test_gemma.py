@@ -9,6 +9,7 @@ import torch
 
 from vllm.config import CompilationConfig, VllmConfig
 from vllm.config.compilation import CompilationMode
+from vllm.model_executor.models import gemma4
 from vllm.model_executor.models.gemma3n import (
     Gemma3nTextModel,
     _kv_sharing_weights_mapper,
@@ -22,6 +23,7 @@ from vllm.model_executor.models.gemma4_dspark import (
     Gemma4DSparkModel,
 )
 
+from ....single_rank_group import SingleRankGroup, override_parallel_groups
 from ....utils import multi_gpu_test
 from ...utils import check_logprobs_close
 
@@ -125,6 +127,45 @@ def test_gemma4_attention_mapper() -> None:
     ]
     k_weight, v_weight = weights[4][1], mapped[5][1]
     assert torch.equal(v_weight, k_weight) and v_weight is not k_weight
+
+
+@pytest.mark.cpu_test
+@override_parallel_groups(SingleRankGroup())
+def test_gemma4_k_eq_v_attention_overrides_quant_packed_modules(
+    monkeypatch, default_vllm_config
+) -> None:
+    class _DummyAttention(torch.nn.Module):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+
+    monkeypatch.setattr(gemma4, "Attention", _DummyAttention)
+    monkeypatch.setattr(gemma4, "get_rope", lambda *args, **kwargs: torch.nn.Identity())
+    config = SimpleNamespace(
+        num_hidden_layers=2,
+        num_kv_shared_layers=0,
+        attention_k_eq_v=True,
+        layer_types=["sliding_attention", "full_attention"],
+        attention_bias=False,
+        rms_norm_eps=1e-6,
+        sliding_window=128,
+        rope_parameters={
+            "sliding_attention": {"rope_theta": 10000.0},
+            "full_attention": {"rope_theta": 1000000.0},
+        },
+    )
+
+    sliding = gemma4.Gemma4Attention(
+        config, 16, 2, 1, 8, 64, prefix="model.layers.0.self_attn"
+    )
+    assert not hasattr(sliding.qkv_proj, "quant_packed_modules")
+
+    full = gemma4.Gemma4Attention(
+        config, 16, 2, 1, 8, 64, prefix="model.layers.1.self_attn"
+    )
+    assert full.qkv_proj.quant_packed_modules == {
+        "qkv_proj": ["q_proj", "k_proj", "k_proj"],
+    }
+    assert full.qkv_proj.lora_packed_modules == ["q_proj", "k_proj", "k_proj"]
 
 
 @pytest.mark.cpu_test

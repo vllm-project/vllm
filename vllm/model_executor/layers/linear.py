@@ -1075,6 +1075,8 @@ class QKVParallelLinear(StackedColumnParallelLinear):
                         (e.g. model.layers.0.qkv_proj)
         return_bias: If true, return bias together with outputs in forward pass.
         disable_tp: If true, weights matrix won't be sharded through tp rank.
+        quant_packed_modules: Per-layer packed shard mapping for quantization,
+                              overriding the model's mapping when shards differ.
 
     """
 
@@ -1095,11 +1097,14 @@ class QKVParallelLinear(StackedColumnParallelLinear):
         return_bias: bool = True,
         disable_tp: bool = False,
         v_head_size: int | None = None,
+        quant_packed_modules: dict[str, list[str]] | None = None,
         parallel_group: ParallelGroup | None = None,
     ):
         self.hidden_size = hidden_size
         self.head_size = head_size
         self.v_head_size = v_head_size if v_head_size is not None else head_size
+        if quant_packed_modules is not None:
+            self.quant_packed_modules = quant_packed_modules
         self.total_num_heads = total_num_heads
         if total_num_kv_heads is None:
             total_num_kv_heads = total_num_heads
