@@ -483,16 +483,19 @@ def test_lilicorr_speculators_config():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("probabilistic", [False, True])
 def test_candidate_walk_preserves_conditional_scores_and_padding(probabilistic):
-    """Check the shared sampler's actual q, stale support, and graph padding."""
+    """Check the shared sampler's top-p filtered q, stale support, and padding."""
     device = torch.device("cuda")
     batch, steps, top_k, vocab = 3, 3, 4, 32
     sampler = CandidateSampler(batch, steps, top_k, device)
     candidates = (
         torch.arange(steps * top_k, device=device)
+        .flip(0)
         .view(1, steps, top_k)
         .repeat(batch, 1, 1)
     )
     scores = torch.randn(batch, steps, top_k, top_k, device=device)
+    # The top-p cut falls inside this tie, which the lowest token IDs win.
+    scores[0, 0] = torch.tensor([0.5, 0.0, 0.0, 0.0], device=device)
     tokens = torch.full((batch, steps), -1, dtype=torch.long, device=device)
     cache = (
         DraftLogitsCache(
@@ -506,6 +509,7 @@ def test_candidate_walk_preserves_conditional_scores_and_padding(probabilistic):
         [2] * steps + [0] * steps + [-1] * steps, device=device
     ).repeat_interleave(2)[::2]
     temperature = torch.tensor([0.0, 1.0, 0.8], device=device)
+    top_p = torch.tensor([0.5, 1.0, 0.7], device=device)
     seeds = torch.tensor([11, 22, 33], device=device)
 
     def run():
@@ -516,6 +520,7 @@ def test_candidate_walk_preserves_conditional_scores_and_padding(probabilistic):
             positions,
             mappings,
             temperature,
+            top_p,
             seeds,
             tokens,
             cache,
@@ -533,6 +538,15 @@ def test_candidate_walk_preserves_conditional_scores_and_padding(probabilistic):
         previous = 0
         for step in range(steps):
             realized = scores[row, step, previous]
+            if probabilistic and temperature[state] > 0:
+                by_token = candidates[row, step].argsort()
+                probs, order = (
+                    (realized[by_token] / temperature[state])
+                    .softmax(-1)
+                    .sort(descending=True, stable=True)
+                )
+                dropped = by_token[order[probs.cumsum(-1) - probs >= top_p[state]]]
+                realized = realized.index_fill(0, dropped, -float("inf"))
             torch.testing.assert_close(sampler.scores[row, step], realized)
             index = (candidates[row, step] == tokens[row, step]).nonzero().item()
             if not probabilistic or temperature[state] == 0:
@@ -582,6 +596,7 @@ def test_candidate_walk_revisited_position_matches_step_seed(use_fp64):
             positions,
             mapping.repeat_interleave(steps),
             temperature,
+            torch.ones(batch, device=device),
             seeds,
             tokens,
             cache,
