@@ -545,9 +545,13 @@ coordinates recovery across the engines.
 ### Configuring recovery
 
 Both retry and scale-down require `--enable-fault-tolerance`,
-`--enable-expert-parallel`, and an FT-capable `--all2all-backend` (`nixl_ep` or
-`deepep_low_latency`).
+`--enable-expert-parallel`, and an FT-capable `--all2all-backend` (`nixl_ep`,
+`deepep_low_latency`, or `mooncake_ep`).
 Retry can recover from a fault when all workers remain alive.
+
+For `mooncake_ep`, see [Mooncake EP](#mooncake-ep) for installation requirements
+and supported dispatch formats. FT end-to-end recovery tests currently cover
+only `nixl_ep`.
 
 For scale-down recovery, also enable `--enable-eplb` and configure enough
 redundant expert slots with `--eplb-config.num_redundant_experts` to fit all
@@ -586,7 +590,8 @@ fault tolerance settings:
 
 The flag also sets the GPU timeout of `deepep_v2` and
 `flashinfer_nvlink_one_sided`, which crash the process when it expires instead
-of masking the rank. Other backends, including `deepep_low_latency`, reject it.
+of masking the rank. Other backends, including `deepep_low_latency` and
+`mooncake_ep`, reject it.
 A value that is too short can treat a peer that is only slow, for example one
 compiling kernels on its first step, as failed.
 
@@ -596,6 +601,7 @@ a peer fault (the all2all kernel timeout, `--cpu-distributed-timeout-seconds`,
 `engine_recovery_timeout_sec`, or when a kernel or CPU timeout is not shorter
 than `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS`. The all2all timeout is
 `--all2all-timeout-seconds` when set, otherwise the backend default.
+The kernel timeout check currently excludes `mooncake_ep`.
 With a non-elastic group, the `torch_nccl` EPLB communicator uses a torch NCCL
 process group; the NCCL watchdog aborts the process on a failed collective, so
 it cannot be used with fault tolerance. Use `nixl` or, with a non-elastic group,
