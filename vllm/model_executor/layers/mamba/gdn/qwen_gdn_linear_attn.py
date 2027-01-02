@@ -39,6 +39,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.mamba.abstract import (
     ReplaySSMPlan,
+    RequestReplayState,
     get_mamba_prefill_checkpoint_alignment,
     get_mamba_prefill_checkpoint_grid,
 )
@@ -73,10 +74,14 @@ from vllm.model_executor.layers.mamba.ops.hip_gdn_chunk import (
     is_hip_gdn_supported,
 )
 from vllm.model_executor.layers.mamba.ops.replayssm_config import GDN_MAX_BUFFER_LEN
-from vllm.model_executor.layers.mamba.ops.replayssm_plan import maybe_plan_replay_decode
+from vllm.model_executor.layers.mamba.ops.replayssm_plan import (
+    maybe_plan_replay_decode,
+    reset_replayssm_requests,
+)
 from vllm.model_executor.layers.mamba.ops.scatter_states import (
     scatter_states,
 )
+from vllm.model_executor.layers.mamba.replay_ring import ReplayRingBuffer
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.auto_awq import AutoAWQConfig
 from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
@@ -934,9 +939,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.head_v_dim,
             self.conv_kernel_size,
             self.num_spec,
-            self.cache_config.replayssm_buffer_len
-            if self.cache_config.use_replayssm
-            else None,
+            self._paged_replay_len,
         )
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
@@ -944,7 +947,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.model_config.dtype,
             self.cache_config.mamba_cache_dtype,
             self.cache_config.mamba_ssm_cache_dtype,
-            self.cache_config.use_replayssm,
+            self._paged_replay_len is not None,
         )
 
     def __init__(
@@ -963,6 +966,16 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     ) -> None:
         super().__init__(config, vllm_config, prefix)
 
+        # Standard decode advances its own cursor. Speculative decode commits
+        # the trackers in the runner after rejection sampling.
+        self.use_replayssm = self.cache_config.use_replayssm
+        self.use_replayssm_trackers = vllm_config.use_replayssm_trackers
+        self.replayssm_buffer_len = (
+            self.cache_config.replayssm_buffer_len if self.use_replayssm else None
+        )
+
+        request_local = vllm_config.use_request_local_replay_ring
+        self._paged_replay_len = None if request_local else self.replayssm_buffer_len
         self.beta_scale = (
             2.0 if getattr(config, "linear_allow_neg_eigval", False) else 1.0
         )
@@ -1179,14 +1192,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
         if self.speculative_config is not None:
             logger.info_once("GDN spec decode kernel: %s", self.gdn_decode_kernel)
-        # Cached-decode kernel (reuses the engine-level mamba_* flags). When
-        # enabled, the GDN page adds the d/k/g rings and the int32 ring trackers
-        # (ring_start, num_committed), and the non-spec decode branch decodes
-        # through fused_recurrent_gated_delta_rule_replayssm. With speculative
-        # decoding the verify window instead replays through
-        # gdn_replayssm_verify, and the runner commits the ring trackers.
-        self.use_replayssm = self.cache_config.use_replayssm
-        self.use_replayssm_trackers = vllm_config.use_replayssm_trackers
         if envs.VLLM_BATCH_INVARIANT and (self.num_spec > 0 or self.use_replayssm):
             raise ValueError(
                 "VLLM_BATCH_INVARIANT=1 does not support speculative decoding or "
@@ -1196,14 +1201,25 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             reason := self._replayssm_unsupported_reason(vllm_config, self.beta_scale)
         ):
             raise ValueError(f"GDN ReplaySSM {reason}")
-        self.replayssm_buffer_len = (
-            self.cache_config.replayssm_buffer_len if self.use_replayssm else None
-        )
 
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
+        if request_local:
+            ring = ReplayRingBuffer(
+                vllm_config,
+                prefix,
+                "dkg",
+                MambaStateShapeCalculator.gdn_replay_shapes(
+                    divide(self.num_k_heads, self.tp_size),
+                    self.get_state_shape()[1],
+                    self.cache_config.replayssm_buffer_len,
+                    self.num_spec,
+                ),
+                MambaStateDtypeCalculator.gdn_replay_dtypes(self.get_state_dtype()[1]),
+            )
+            self.request_replay = RequestReplayState(ring)
 
     @staticmethod
     def _replayssm_unsupported_reason(
@@ -1227,10 +1243,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # Per layer: the state's and the d, k and g rings' base pointers and
         # slot strides.
         tables: list[torch.Tensor] = []
-        for idx in range(1, 5):
-            states = [layer.kv_cache[idx] for layer in layers]
+        buffers = [(layer.kv_cache[1], *layer.replay_rings) for layer in layers]
+        for column in zip(*buffers, strict=True):
+            states = list(column)
             tables += [_cuda_i64_ptrs(states), _cuda_i64_slot_strides(states)]
-        state, d_ring, k_ring = self.kv_cache[1:4]
+        ring_tables = None
+        if self.request_replay is not None:
+            batch_blocks = []
+            for layer in layers:
+                assert layer.request_replay is not None
+                batch_blocks.append(layer.request_replay.indices.batch_ring_blocks)
+            ring_tables = _cuda_i64_ptrs(batch_blocks)
+        state, d_ring, k_ring, _ = buffers[0]
         state_dtype, ring_dtype = state.dtype, d_ring.dtype
         num_v_heads, head_v_dim, head_k_dim = state.shape[1:]
         num_k_heads, ring_buffer_len = k_ring.size(1), d_ring.size(2)
@@ -1241,6 +1265,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             gdn_replayssm_materialize(
                 *tables,
                 *plan,
+                ring_tables=ring_tables,
                 num_reqs=num_reqs,
                 state_dtype=state_dtype,
                 ring_dtype=ring_dtype,
@@ -1298,6 +1323,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
     def get_cache_checkpoint_alignment(self) -> int | None:
         return self._checkpoint_alignment
+
+    @property
+    def _checkpoint_trackers(self) -> torch.Tensor | None:
+        if self._paged_replay_len is not None:
+            return self.replay_counters
+        return None
 
     def get_prefill_chunk_alignment(self) -> int:
         # The FLA chunks start at each prefill chunk's first token.
@@ -2759,25 +2790,28 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 )
             )
             num_spec_decodes = attn_metadata.num_spec_decodes
-            kv_cache = self.kv_cache
+            d_cache, k_cache, g_cache = self.replay_rings
             # Column 0 holds the live checkpoint slot. The runner advances the
             # ring trackers after rejection sampling.
             tracker = self._replayssm_tracker
+            indices = self.replay_indices
             gdn_replayssm_verify(
                 mixed_qkv_spec,
                 a_spec,
                 b_spec,
                 self.A_log,
                 self.dt_bias,
-                kv_cache[1],
-                kv_cache[2],
-                kv_cache[3],
-                kv_cache[4],
+                ssm_state,
+                d_cache,
+                k_cache,
+                g_cache,
                 tracker.ring_start,
                 tracker.num_committed,
                 spec_state_indices_tensor[:num_spec_decodes, 0],
                 spec_query_start_loc[: num_spec_decodes + 1],
                 spec_out,
+                request_indices=indices.request_slots if indices is not None else None,
+                ring_block_indices=indices.ring_blocks if indices is not None else None,
                 max_query_len=self.num_spec + 1,
                 logical_window=self.replayssm_buffer_len,
                 scale=self.head_k_dim**-0.5,
@@ -2973,9 +3007,17 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 and self._plans_replayssm_decode
             ):
                 # Cached decode appends to the ring that prefill leaves empty.
-                self._replayssm_ring_start.index_fill_(
-                    0, prefill_state_indices.long(), 0
-                )
+                if (indices := self.replay_indices) is not None:
+                    start = attn_metadata.num_decodes
+                    end = start + attn_metadata.num_prefills
+                    reset_replayssm_requests(
+                        self._replayssm_ring_start,
+                        indices.request_slots[start:end],
+                    )
+                else:
+                    self._replayssm_ring_start.index_fill_(
+                        0, prefill_state_indices.long(), 0
+                    )
 
             if split_non_spec and prefill_in_place:
                 core_attn_out[:num_decode_tokens] = core_attn_out_decode.squeeze(0)
@@ -3135,7 +3177,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             recurrent_state=ssm_state,
             cu_seqlens=attn_metadata.non_spec_query_start_loc,
             recurrent_rows=plan.rows,
-            trackers=self.kv_cache[-1] if self.use_replayssm else None,
+            trackers=self._checkpoint_trackers,
         )
         return core_out
 
@@ -3188,7 +3230,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             recurrent_checkpoint=checkpoint_state,
             recurrent_state=ssm_state,
             cu_seqlens=attn_metadata.non_spec_query_start_loc,
-            trackers=self.kv_cache[-1] if self.use_replayssm else None,
+            trackers=self._checkpoint_trackers,
         )
         return core_out
 
@@ -3253,7 +3295,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             recurrent_checkpoint=checkpoint_state,
             recurrent_state=ssm_state,
             cu_seqlens=attn_metadata.non_spec_query_start_loc,
-            trackers=self.kv_cache[-1] if self.use_replayssm else None,
+            trackers=self._checkpoint_trackers,
         )
         return core_out, final_state
 
@@ -3442,6 +3484,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         checkpoint state is rewritten only on flush. The group's planner layer
         first fills this step's `write_pos`/`is_flush` rows.
         """
+        ssm_state = self.kv_cache[1]
+        d_cache, k_cache, g_cache = self.replay_rings
+        indices = self.replay_indices
+        ring_blocks = indices.ring_blocks if indices is not None else None
         plan = attn_metadata.replay_decode_plan
         assert plan is not None and self.replayssm_buffer_len is not None
         maybe_plan_replay_decode(
@@ -3449,8 +3495,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self._replayssm_cursor,
             state_indices,
             logical_window=self.replayssm_buffer_len,
+            request_indices=indices.request_slots if indices is not None else None,
+            ring_block_indices=ring_blocks,
+            num_states=ssm_state.size(0),
+            num_rings=d_cache.size(0),
         )
-        _, ssm_state, d_cache, k_cache, g_cache, _ = self.kv_cache
         fused_recurrent_gated_delta_rule_replayssm(
             mixed_qkv=mixed_qkv,
             a=a,
@@ -3464,6 +3513,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             g_cache=g_cache,
             out=out,
             ssm_state_indices=state_indices,
+            ring_block_indices=ring_blocks,
             write_pos=plan.write_pos,
             is_flush=plan.is_flush,
             use_qk_l2norm_in_kernel=True,

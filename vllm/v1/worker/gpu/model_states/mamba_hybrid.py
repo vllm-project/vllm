@@ -19,6 +19,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionMetadataBuilder,
     ShortConvAttentionMetadataBuilder,
 )
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
@@ -34,7 +35,10 @@ from vllm.v1.worker.mamba_utils import (
     preprocess_mamba_align_fused_kernel,
     validate_mamba_state_copy_funcs,
 )
-from vllm.v1.worker.replayssm_utils import assign_replayssm_decode_planners
+from vllm.v1.worker.replayssm_utils import (
+    ReplayRingContext,
+    assign_replayssm_decode_planners,
+)
 from vllm.v1.worker.utils import AttentionGroup
 
 
@@ -83,6 +87,8 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
 class MambaHybridModelState(DefaultModelState):
     """Model state for hybrid attention + Mamba / linear-attention models."""
 
+    _replay_rings: ReplayRingContext | None = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -92,6 +98,8 @@ class MambaHybridModelState(DefaultModelState):
     ) -> None:
         super().__init__(vllm_config, model, encoder_cache, device)
         self.cache_config = vllm_config.cache_config
+        # The next prompt chunk needs canonical state without pending replay records.
+        self.supports_mid_prompt_decode = not vllm_config.use_request_local_replay_ring
         self.num_accepted_tokens_gpu = torch.ones(
             self.max_num_reqs, dtype=torch.int32, device=self.device
         )
@@ -134,29 +142,57 @@ class MambaHybridModelState(DefaultModelState):
                 self.max_num_reqs, dtype=torch.int32, device=self.device
             )
 
+    def _has_local_prefix_checkpoint(self, req: NewRequestData, state_idx: int) -> bool:
+        alignment = self.cache_config.cache_hit_alignment_tokens
+        if state_idx < 0 or alignment is None or req.num_computed_tokens % alignment:
+            return False
+
+        # Earlier columns may be evicted. Only the last matched column
+        # must hold a checkpoint in every Mamba group.
+        blocks = req.packed_block_ids
+        # KV sizing redirects the entire synthetic prefix to the null block.
+        min_id = (
+            NULL_BLOCK_ID if self._block_tables.redirect_writes_to_null_block else 1
+        )
+        return self._mamba_ctx is not None and all(
+            gid < len(blocks)
+            and state_idx < len(blocks[gid])
+            and blocks[gid][state_idx] >= min_id
+            for gid in self._mamba_ctx.mamba_group_ids
+        )
+
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        # A drafter can lower cache_config.block_size below the Mamba block size.
+        state_idx = -1
+        if self.prefix_caching:
+            block_size = self.cache_config.mamba_block_size
+            assert block_size is not None
+            state_idx = (new_req_data.num_computed_tokens - 1) // block_size
+
+        if self._replay_rings is not None:
+            if (
+                new_req_data.num_computed_tokens
+                and not self._has_local_prefix_checkpoint(new_req_data, state_idx)
+            ):
+                raise ValueError("ReplaySSM requires a local prefix checkpoint")
+            self._replay_rings.trackers[req_index].zero_()
         super().add_request(req_index, new_req_data)
         # Must reset the speculative acceptance count in this idx which could be stale.
         self.num_accepted_tokens_gpu[req_index].fill_(1)
         if self.prefix_caching:
-            # Seed the running state block from the resumed/prefilled position.
-            # The column is in mamba blocks. cache_config.block_size is the
-            # min over prefix-cacheable groups, so a drafter group with its own
-            # smaller block (e.g. DFlash) pulls it below mamba_block_size.
-            mamba_block_size = self.cache_config.mamba_block_size
-            assert mamba_block_size is not None
-            self._mamba_state_idx_gpu[req_index].fill_(
-                (new_req_data.num_computed_tokens - 1) // mamba_block_size
-            )
+            self._mamba_state_idx_gpu[req_index].fill_(state_idx)
 
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
     ) -> None:
+        self._block_tables = block_tables
         if self.cache_config.use_replayssm:
-            assign_replayssm_decode_planners(
-                kv_cache_config,
-                self.vllm_config.compilation_config.static_forward_context,
-            )
+            context = self.vllm_config.compilation_config.static_forward_context
+            groups = assign_replayssm_decode_planners(kv_cache_config, context)
+            if self.vllm_config.use_request_local_replay_ring:
+                self._replay_rings = ReplayRingContext.create(
+                    kv_cache_config, groups, self.max_num_reqs, self.device
+                )
         if not (self.prefix_caching or self._use_replayssm_trackers):
             return
         if self._mamba_state_copy_funcs is None:
@@ -373,26 +409,42 @@ class MambaHybridModelState(DefaultModelState):
             spec_tree_parents=input_batch.spec_tree_parents,
             pcp_partitioned=input_batch.pcp is not None,
         )
-        if self._use_replayssm_trackers:
-            self._replayssm_query_start_loc = None
-            ctx = self._mamba_ctx
-            replayssm = None if ctx is None else ctx.replayssm
-            # Autotune dummy runs and draft capture can omit Mamba metadata.
-            replayssm_prefilling = (
-                None
-                if replayssm is None
-                else replayssm.prefilling_rows(attn_metadata, num_reqs)
-            )
-            if replayssm_prefilling is not None:
-                self._replayssm_query_start_loc = input_batch.query_start_loc
-                async_tensor_h2d(
-                    replayssm_prefilling, out=self._is_prefilling_gpu[:num_reqs]
-                )
+        if self._replay_rings is not None or self._use_replayssm_trackers:
+            self._prepare_replayssm(input_batch, block_tables, attn_metadata, num_reqs)
         if self.recoverssm is not None:
             self.recoverssm.record_step(
                 attn_metadata, attn_groups, for_capture=for_capture
             )
         return attn_metadata
+
+    def _prepare_replayssm(
+        self,
+        input_batch: InputBatch,
+        block_tables: tuple[torch.Tensor, ...],
+        attn_metadata: dict[str, Any],
+        num_reqs: int,
+    ) -> None:
+        verify_mask = None
+        if self._use_replayssm_trackers:
+            self._replayssm_query_start_loc = None
+            ctx = self._mamba_ctx
+            if ctx is None or ctx.replayssm is None:
+                return
+            layer = ctx.replayssm.mixers[0]
+            metadata = attn_metadata.get(layer.prefix)
+            if metadata is None:  # Autotune or draft-only capture.
+                return
+            self._replayssm_query_start_loc = input_batch.query_start_loc
+            async_tensor_h2d(
+                layer.replayssm_prefilling_rows(metadata, num_reqs),
+                out=self._is_prefilling_gpu[:num_reqs],
+            )
+            if self._replay_rings is not None:
+                verify_mask = metadata.replayssm_verify_mask
+        if self._replay_rings is not None:
+            self._replay_rings.prepare(
+                block_tables, input_batch.idx_mapping, num_reqs, verify_mask
+            )
 
     def postprocess_state(
         self,

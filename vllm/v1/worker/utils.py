@@ -37,7 +37,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheMemory,
     KVCacheSpec,
     KVCacheViews,
-    MambaSpec,
+    MultiComponentSpec,
     create_kv_cache_views,
     get_block_table_width,
 )
@@ -306,6 +306,8 @@ class AttentionGroup:
                 kernel_block_size
             )
         builder_cls = self.backend.get_builder_cls()
+        if builder_cls is None:
+            return
         builder_kwargs = {}
         if builder_cls.requires_block_table_width or self.kernel_block_size is not None:
             assert kv_cache_group is not None
@@ -607,9 +609,8 @@ def allocate_kv_cache(
 ) -> KVCacheViews:
     """Allocate the KV cache and view it as `[B, H, N, C]` per layer.
 
-    Every KVCacheTensor places its layers in the same backing allocation: layer `l` of
-    block `b` starts at `offset + l * layer_stride + b * block_stride`. Cache
-    groups overlay each other, so tensors may address the same bytes.
+    Each KVCacheTensor places its layers in the same backing allocation.
+    Cache groups overlay each other, so tensors may address the same bytes.
 
     allocate replaces the default zeroed backing allocation: it takes the
     size in bytes and returns a one-byte-per-element tensor.
@@ -730,8 +731,8 @@ def prepare_kernel_block_sizes(
                 )
             )
             kernel_block_sizes.append(selected_kernel_size)
-        elif isinstance(kv_cache_spec, MambaSpec):
-            # This is likely Mamba or other non-attention cache, no splitting.
+        elif isinstance(kv_cache_spec, MultiComponentSpec):
+            # State pages (Mamba, replay rings) never split into kernel blocks.
             kernel_block_sizes.append(kv_cache_spec.block_size)
         else:
             raise NotImplementedError(f"unknown kv cache spec {kv_cache_spec}")

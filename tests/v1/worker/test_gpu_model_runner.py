@@ -274,6 +274,13 @@ def test_blocks_land_on_the_mamba_checkpoint_grid(
     assert vllm_config.cache_config.block_size == block_size
 
 
+@pytest.mark.parametrize("unit", [128, 256])
+def test_hybrid_block_respects_prefix_match_unit(unit):
+    config = _align_qwen3_5_blocks(64, prefix_match_unit=unit)
+    assert config.cache_config.block_size % unit == 0
+    assert config.cache_config.mamba_block_size == config.cache_config.block_size
+
+
 @pytest.mark.parametrize(
     ("alignments", "grid_layers", "prefix_match_unit", "expected_alignment"),
     [

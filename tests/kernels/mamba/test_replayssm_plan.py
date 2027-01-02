@@ -250,3 +250,26 @@ def test_backend_advances_only_the_group_planner_cursor():
         assert plan.is_flush.tolist() == [0, 0]
         assert torch.equal(ctx.x_cache[2, :, 7], x[0])
         assert torch.all(out[0] == 64)
+
+
+def test_request_replay_checks_each_index_space():
+    def ids(values):
+        return torch.tensor(values, dtype=torch.int32, device=DEVICE)
+
+    pos = ids([1, 2, 3, 1])
+    write = torch.empty(7, dtype=torch.int32, device=DEVICE)
+    flush = torch.empty_like(write, dtype=torch.int8)
+    plan_replayssm_decode(
+        pos,
+        ids([42, 0, 56, 4, 5, 6, 7]),
+        write,
+        flush,
+        buffer_len=4,
+        request_indices=ids([0, 1, 2, 3, 1, -1, 4]),
+        ring_block_indices=ids([13, 2, 3, 0, 14, 5, 6]),
+        num_states=56,
+        num_rings=14,
+    )
+    assert pos.tolist() == [2, 2, 3, 1]
+    assert write.tolist() == [1, -1, -1, -1, -1, -1, -1]
+    assert not flush.any()

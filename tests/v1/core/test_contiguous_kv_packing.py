@@ -9,6 +9,7 @@ block dim (a contiguous region per layer) or inside it (all layers' pages within
 block); the allocation is the same either way.
 """
 
+import weakref
 from dataclasses import replace
 from math import lcm, prod
 from unittest.mock import MagicMock
@@ -35,6 +36,7 @@ from vllm.v1.core.kv_cache_planning import (
     _pool_bytes_per_block,
     get_kv_cache_config_from_groups,
     get_kv_cache_groups,
+    pack_auxiliary_layers,
 )
 from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
@@ -993,3 +995,123 @@ class TestSWABoundedReplayGrouping:
             assert cached == (
                 2 if single.prefix_cacheable(single.manager_config) else 0
             )
+
+
+def test_packed_pages_follow_stage_layers():
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config import DeviceConfig
+
+    config = create_test_vllm_config(device_config=DeviceConfig(device="cpu"))
+    config.cache_config.kv_cache_layout = "LBNHC"
+    stride = _full().page_size_bytes + 16
+    padded = replace(_full(), block_stride_alignment=stride)
+    target = _uniform_group({"a": padded, "b": padded})
+    small = replace(_full(), head_size=32, head_size_v=32)
+    layers = {name: full_layer(small) for name in ("x", "y", "z")}
+    (aux,) = pack_auxiliary_layers(config, [target], layers)
+    # Only the second page is present on this stage. It should occupy page 0.
+    local = [target.for_layers({"b"}), aux.for_layers({"z"})]
+    kv = get_kv_cache_config_from_groups(config, local, NUM_BLOCKS)
+    pages = _bind(kv, "LBNHC")
+    assert set(pages) == {"b", "z"}
+    assert pages["z"].data_ptr() == pages["b"].data_ptr()
+    assert {t.stride(0) * t.element_size() for t in pages.values()} == {stride}
+    assert {t.size for t in kv.kv_cache_tensors} == {NUM_BLOCKS * stride}
+
+
+@pytest.mark.parametrize(
+    ("layout", "rings_per_group"),
+    [("BLNHC", 7), ("BLHNC", 7), ("LBNHC", 6), ("LBHNC", 6)],
+)
+def test_replay_groups_preserve_placement_and_own_one_block_per_request(
+    layout, rings_per_group
+):
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config import DeviceConfig
+    from vllm.model_executor.layers.mamba.replay_ring import (
+        ReplayRingBuffer,
+        ReplayRingGrouping,
+    )
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.worker.extensible_kv_cache import pad_kv_cache_segments
+    from vllm.v1.worker.gpu.attn_utils import bind_kv_caches
+    from vllm.v1.worker.utils import clear_layer_kv_caches
+
+    config = create_test_vllm_config(device_config=DeviceConfig(device="cpu"))
+    config.cache_config.kv_cache_layout = layout
+    config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    target = {"attn.0": _full(), "attn.1": _full()}
+    base = [_uniform_group(target)]
+    before = get_kv_cache_config_from_groups(config, base, NUM_BLOCKS)
+    rings = [
+        ReplayRingBuffer(
+            config,
+            f"layers.{i}",
+            "dkg",
+            ((2, 20, 8), (1, 20, 8), (2, 20)),
+            (torch.float32,) * 3,
+        )
+        for i in range(9)
+    ]
+    layers = {r.prefix: r.get_kv_cache_config(config) for r in rings}
+    small = full_layer(replace(_full(), head_size=8, head_size_v=8))
+    with pytest.raises(ValueError, match="requires 2080 bytes"):
+        ReplayRingGrouping.get_kv_cache_groups(config, dict(layers, attn=small))
+    layers.update({n: full_layer(spec) for n, spec in target.items()})
+    groups = ReplayRingGrouping.get_kv_cache_groups(config, layers)
+    after = get_kv_cache_config_from_groups(config, groups, NUM_BLOCKS)
+    assert after.kv_cache_tensors[0] == before.kv_cache_tensors[0]
+    assert after.transfer_group_ids == after.prefix_cacheable_group_ids == (0,)
+    # Layer-major pages fit three rings each. Block-major can use both pages.
+    assert [len(g.layer_names) for g in groups[1:]] == [
+        rings_per_group,
+        len(rings) - rings_per_group,
+    ]
+    assert [n for g in groups[1:] for n in g.layer_names] == [r.prefix for r in rings]
+    resolved = KVCacheLayout[layout]
+    assert after.segments(resolved) == before.segments(resolved)
+    after = pad_kv_cache_segments(after, resolved, 2**20)
+    pages = _bind(after, layout)
+    context = config.compilation_config.static_forward_context
+    bind_kv_caches(pages, context, after, config)
+    old_storage = weakref.ref(pages[rings[0].prefix].untyped_storage())
+    del pages
+    clear_layer_kv_caches(context.values())
+    assert old_storage() is None
+    pages = _bind(after, layout)
+    bind_kv_caches(pages, context, after, config)
+    storage = pages[rings[0].prefix].untyped_storage()
+    stride = _full().page_size_bytes * (2 if resolved.is_block_outermost else 1)
+    spans = after.layer_spans(resolved)
+    for i, ring in enumerate(rings):
+        (span,) = spans[ring.prefix]
+        assert pages[ring.prefix].data_ptr() == storage.data_ptr() + span.offset
+        for tensor in ring.kv_cache:
+            assert tensor.stride(0) * tensor.element_size() == stride
+            assert tensor.data_ptr() % 16 == 0
+            assert tensor.untyped_storage() is storage
+            tensor[i // rings_per_group + 1].fill_(i + 1)
+    for i, ring in enumerate(rings):
+        assert all(
+            torch.all(t[i // rings_per_group + 1] == i + 1) for t in ring.kv_cache
+        )
+
+    pool = BlockPool(5, True, 16)
+    managers = [
+        g.manager_cls(g, pool, True, i, 16) for i, g in enumerate(groups[1:], 1)
+    ]
+    ids = set()
+    for req in ("first", "second"):
+        for manager in managers:
+            (block,) = manager.allocate_new_blocks(req, 1, 1)
+            ids.add(block.block_id)
+            assert not manager.allocate_new_blocks(req, 8192, 8192)
+    assert len(ids) == 4 and pool.get_num_free_blocks() == 0
+    for req in ("first", "second"):
+        for manager in managers:
+            pool.free_blocks(manager.pop_blocks_for_free(req))
+    assert pool.get_num_free_blocks() == 4
+    reused = {
+        manager.allocate_new_blocks("reused", 1, 1)[0].block_id for manager in managers
+    }
+    assert len(reused) == 2 and reused <= ids

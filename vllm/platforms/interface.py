@@ -1253,8 +1253,11 @@ class Platform:
             checkpoint_alignment = (
                 get_mamba_prefill_checkpoint_alignment(vllm_config) or 1
             )
+            # The resolved attention and Mamba blocks must both admit prefix hits.
             kernel_block_alignment_size = lcm(
-                kernel_block_alignment_size, checkpoint_alignment
+                kernel_block_alignment_size,
+                checkpoint_alignment,
+                cache_config.prefix_match_unit or 1,
             )
 
         # Models that pack every layer's page into one block row (BLHNC) size

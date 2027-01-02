@@ -101,7 +101,8 @@ class AttentionBackend(ABC):
 
     @staticmethod
     @abstractmethod
-    def get_builder_cls():  # -> Type["AttentionMetadataBuilder"]:
+    def get_builder_cls():
+        """Metadata builder class, or None for storage-only layers."""
         raise NotImplementedError
 
     @classmethod

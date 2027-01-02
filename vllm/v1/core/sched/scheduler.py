@@ -2216,6 +2216,12 @@ class Scheduler(SchedulerInterface):
         # Keep all output tokens but the final sampled one.
         keep_end = session.num_tokens - 1
         assert keep_end >= session.num_computed_tokens
+        if self.vllm_config.use_request_local_replay_ring:
+            # Re-admission resets the ring. Recover only published checkpoints
+            # through the normal prefix lookup and recompute the remaining tail.
+            self._free_request_blocks(session)
+            session.num_computed_tokens = 0
+
         del session._all_token_ids[keep_end:]
         del session.block_hashes[keep_end // self.hash_block_size :]
         session._output_token_ids.clear()

@@ -57,6 +57,7 @@ def _make_runner(
     runner.decode_query_len = decode_query_len
     runner.adaptive_verification = None
     runner.pcp_manager = None
+    runner.supports_mid_prompt_decode = True
     runner.use_pp = False
     runner.req_states = SimpleNamespace(
         req_id_to_index={req_id: i for i, req_id in enumerate(req_states)},
@@ -152,6 +153,41 @@ def test_one_new_prompt_token_over_context_runs_as_decode():
         "fresh": False,
         "chunk": False,
     }
+    runner.supports_mid_prompt_decode = False
+    state, _ = runner.gather_batch_req_state(scheduler_output, False)
+    runs_as_decode["mid"] = False
+    assert dict(zip(state.req_ids, state.prefill_runs_as_decode_np)) == runs_as_decode
+
+
+def test_request_ring_orders_single_token_chunks_after_decodes():
+    from vllm.v1.core.sched.output import SchedulerOutput
+
+    runner = _make_runner(
+        {"mid": (3, 10), "decode": (8, 8), "tail": (9, 10), "long": (0, 12)}, 1
+    )
+    runner.supports_mid_prompt_decode = False
+    runner.use_pp = True
+    runner.req_states.max_seq_len = np.array([20, 18, 23, 30], dtype=np.int32)
+    output = SchedulerOutput.make_empty()
+    output.total_num_scheduled_tokens = 7
+    for order in (["mid", "decode", "tail"], ["decode", "mid", "tail"]):
+        output.num_scheduled_tokens = {"long": 4, **dict.fromkeys(order, 1)}
+        batch, uniform = runner.gather_batch_req_state(output, False)
+        assert uniform is None
+        assert batch.req_ids == ["decode", "tail", "mid", "long"]
+        assert batch.idx_mapping_np.tolist() == [1, 2, 0, 3]
+        assert batch.num_scheduled_tokens.tolist() == [1, 1, 1, 4]
+        assert batch.num_computed_prefill_tokens_np.tolist() == [8, 9, 3, 0]
+        assert batch.prefill_len_np.tolist() == [8, 10, 10, 12]
+        assert batch.max_seq_len_np.tolist() == [18, 23, 20, 30]
+        assert batch.is_prefilling_np.tolist() == [False, True, True, True]
+        assert batch.prefill_runs_as_decode_np.tolist() == [False, True, False, False]
+
+    output.total_num_scheduled_tokens = 2
+    for prompt, expected in (("mid", None), ("tail", 1)):
+        output.num_scheduled_tokens = {"decode": 1, prompt: 1}
+        _, uniform = runner.gather_batch_req_state(output, False)
+        assert uniform == expected
 
 
 def test_one_token_prompt_tail_with_prior_context_is_uniform_decode():
@@ -247,6 +283,7 @@ def test_uniform_decode_uses_state_index_not_batch_position():
     runner.decode_query_len = 8
     runner.adaptive_verification = None
     runner.pcp_manager = None
+    runner.supports_mid_prompt_decode = True
     runner.use_pp = False
     # State arrays in state-index order: a prefilling request, then two decodes.
     runner.req_states = SimpleNamespace(

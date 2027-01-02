@@ -726,8 +726,18 @@ class VllmConfig:
         )
 
     @property
+    def use_request_local_replay_ring(self) -> bool:
+        """Whether replay rings are managed per request."""
+        return (
+            self.cache_config.use_replayssm
+            and self.model_config is not None
+            and self.model_config.supports_request_local_replay_ring
+            and not self.scheduler_config.disable_hybrid_kv_cache_manager
+        )
+
+    @property
     def use_replayssm_trackers(self) -> bool:
-        """Mamba2 ReplaySSM whose rings follow the runner-committed trackers."""
+        """Whether the runner commits replay history after sampling."""
         return (
             self.cache_config.use_replayssm
             and not self.cache_config.use_kda_recoverssm

@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import abstractmethod
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field
 from math import lcm
-from typing import NamedTuple, Self
+from typing import TYPE_CHECKING, NamedTuple, Self
 
 import torch
 
@@ -15,6 +16,30 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.selector import get_mamba_attn_backend
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig, MambaSpec
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.mamba.replay_ring import ReplayRingBuffer
+
+
+class ReplayIndices(NamedTuple):
+    """Verify can compact the first two views. Publication keeps batch order."""
+
+    request_slots: torch.Tensor
+    ring_blocks: torch.Tensor
+    batch_ring_blocks: torch.Tensor
+
+
+@dataclass(slots=True)
+class RequestReplayState:
+    """Private ring storage with worker-bound request and batch views."""
+
+    ring: "ReplayRingBuffer"
+    tracker: torch.Tensor = field(init=False, repr=False)
+    indices: ReplayIndices = field(init=False, repr=False)
+
+    def bind(self, tracker: torch.Tensor, indices: ReplayIndices) -> None:
+        self.tracker = tracker
+        self.indices = indices
 
 
 class ReplaySSMPlan(NamedTuple):
@@ -44,6 +69,7 @@ class MambaBase(AttentionLayerBase):
     use_flashinfer_replayssm: bool = False
     use_replayssm_trackers: bool = False
     replayssm_buffer_len: int | None = None
+    request_replay: RequestReplayState | None = None
     requires_grid_checkpoint_alignment: bool = False
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
@@ -56,16 +82,29 @@ class MambaBase(AttentionLayerBase):
         )
         self.kv_cache = spec.split_states(kv_cache)
 
-    # ReplaySSM keeps each slot's ring trackers (ring_start, num_committed) in
-    # the last page state, after the conv and SSM states and the three rings. These
-    # are page-strided views, and every layer's page holds its own copy.
+    @property
+    def replay_rings(self) -> tuple[torch.Tensor, ...]:
+        if self.request_replay is not None:
+            return self.request_replay.ring.kv_cache
+        return self.kv_cache[-4:-1]
+
+    @property
+    def replay_counters(self) -> torch.Tensor:
+        if self.request_replay is not None:
+            return self.request_replay.tracker
+        return self.kv_cache[-1]
+
+    @property
+    def replay_indices(self) -> ReplayIndices | None:
+        return self.request_replay.indices if self.request_replay is not None else None
+
     @property
     def _replayssm_ring_start(self) -> torch.Tensor:
-        return self.kv_cache[-1][:, 0]
+        return self.replay_counters[:, 0]
 
     @property
     def _replayssm_prev_num_accepted(self) -> torch.Tensor:
-        return self.kv_cache[-1][:, 1]
+        return self.replay_counters[:, 1]
 
     @property
     def _replayssm_cursor(self) -> torch.Tensor | None:

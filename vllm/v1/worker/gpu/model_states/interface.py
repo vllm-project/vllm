@@ -50,6 +50,9 @@ class ModelState(ABC):
     Only the first PP stage runs the encoder, so later stages take the
     positions from it."""
 
+    supports_mid_prompt_decode: bool = True
+    """Whether a one-token prompt chunk can run as decode before the prompt ends."""
+
     postprocess_writes_kv: bool = False
     """Whether `postprocess_state` writes to KV cache pages."""
 

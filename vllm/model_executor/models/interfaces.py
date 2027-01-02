@@ -1293,6 +1293,14 @@ def supports_replayssm(
     return getattr(model, "supports_replayssm", False)
 
 
+def supports_request_local_replay_ring(model: type[object]) -> bool:
+    """Derived architectures must opt in independently of their base model."""
+    return (
+        supports_replayssm(model)
+        and vars(model).get("supports_request_local_replay_ring") is True
+    )
+
+
 @runtime_checkable
 class SupportsCrossEncoding(Protocol):
     """The interface required for all models that support cross encoding."""

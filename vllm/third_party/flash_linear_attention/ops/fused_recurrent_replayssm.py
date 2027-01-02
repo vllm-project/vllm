@@ -15,7 +15,7 @@ from vllm.triton_utils import tl, triton
 from .fused_recurrent import validate_packed_decode_inputs
 
 
-@triton.jit(do_not_specialize=["stride_indices_seq"])
+@triton.jit(do_not_specialize=["stride_indices_seq", "num_states", "num_rings"])
 def fused_recurrent_gated_delta_rule_replayssm_kernel(
     mixed_qkv,
     a,
@@ -29,6 +29,9 @@ def fused_recurrent_gated_delta_rule_replayssm_kernel(
     k_cache,
     g_cache,
     ssm_state_indices,
+    ring_block_indices,
+    num_states,
+    num_rings,
     write_pos,
     is_flush,
     scale,
@@ -67,7 +70,18 @@ def fused_recurrent_gated_delta_rule_replayssm_kernel(
     # Resolve the physical state slot; zero the output and bail for padded rows.
     state_idx = tl.load(ssm_state_indices + i_n * stride_indices_seq).to(tl.int64)
     p_o = o + (i_n * HV + i_hv) * V + o_v
-    if state_idx <= 0:
+    ring_idx = state_idx
+    if ring_block_indices is not None:
+        ring_idx = tl.load(ring_block_indices + i_n).to(tl.int64)
+    b_write_pos = tl.load(write_pos + i_n).to(tl.int64)
+    if (
+        state_idx <= 0
+        or state_idx >= num_states
+        or ring_idx <= 0
+        or ring_idx >= num_rings
+        or b_write_pos < 0
+        or b_write_pos >= MAX_CACHE_LEN
+    ):
         tl.store(
             p_o, tl.zeros([BV], dtype=tl.float32).to(p_o.dtype.element_ty), mask=mask_v
         )
@@ -76,7 +90,6 @@ def fused_recurrent_gated_delta_rule_replayssm_kernel(
     # Per-row buffer cursor and flush flag; valid (committed) cache positions.
     # write_pos and is_flush are per decode row (i_n). is_flush is a builder
     # input (not derived) so prefix caching can force a flush mid-buffer.
-    b_write_pos = tl.load(write_pos + i_n).to(tl.int64)
     b_is_flush = tl.load(is_flush + i_n) != 0
     cache_valid = (o_c < b_write_pos) & (o_c < MAX_CACHE_LEN)
 
@@ -92,7 +105,7 @@ def fused_recurrent_gated_delta_rule_replayssm_kernel(
     beta_val = tl.sigmoid(b_val)
 
     # Replay decay over the committed cache, from the cached per-step gates g.
-    p_g_main = g_cache + state_idx * stride_g_slot + i_hv * MAX_CACHE_LEN + o_c
+    p_g_main = g_cache + ring_idx * stride_g_slot + i_hv * MAX_CACHE_LEN + o_c
     b_g_all = tl.load(p_g_main, mask=cache_valid, other=0.0).to(tl.float32)
     b_g_prefix = tl.cumsum(b_g_all, axis=0)
     b_g_total = tl.sum(b_g_all, axis=0)
@@ -100,8 +113,8 @@ def fused_recurrent_gated_delta_rule_replayssm_kernel(
     b_total_decay = tl.exp(b_g_total)
 
     # Cached delta-rule update vectors d (K-independent), scaled by the replay decay.
-    p_d_slot = d_cache + state_idx * stride_d_slot + i_hv * MAX_CACHE_LEN * V
-    p_k_slot = k_cache + state_idx * stride_k_slot + i_h * MAX_CACHE_LEN * K
+    p_d_slot = d_cache + ring_idx * stride_d_slot + i_hv * MAX_CACHE_LEN * V
+    p_k_slot = k_cache + ring_idx * stride_k_slot + i_h * MAX_CACHE_LEN * K
 
     # Current token value (for the delta-rule update).
     v_off = (2 * H * K) + i_hv * V + o_v
@@ -247,7 +260,7 @@ def fused_recurrent_gated_delta_rule_replayssm_kernel(
         # cache (the k chunks were already written inside the loop above).
         p_cur_d = (
             d_cache
-            + state_idx * stride_d_slot
+            + ring_idx * stride_d_slot
             + ((i_hv * MAX_CACHE_LEN + b_write_pos) * V + o_v)
         )
         tl.store(
@@ -257,7 +270,7 @@ def fused_recurrent_gated_delta_rule_replayssm_kernel(
         )
         if i_v == 0:
             p_cur_g = (
-                g_cache + state_idx * stride_g_slot + i_hv * MAX_CACHE_LEN + b_write_pos
+                g_cache + ring_idx * stride_g_slot + i_hv * MAX_CACHE_LEN + b_write_pos
             )
             tl.store(p_cur_g, g_val, mask=b_write_pos < MAX_CACHE_LEN)
 
@@ -282,6 +295,7 @@ def fused_recurrent_gated_delta_rule_replayssm(
     num_warps: int | None = None,
     num_stages: int | None = None,
     nk: int | None = None,
+    ring_block_indices: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Cached GDN autoregressive decode (one new token per sequence).
 
@@ -315,6 +329,17 @@ def fused_recurrent_gated_delta_rule_replayssm(
             f"`write_pos` and `is_flush` must cover all {B} decode rows "
             f"(got {write_pos.numel()} and {is_flush.numel()})."
         )
+    num_rings = initial_state.shape[0]
+    if ring_block_indices is not None:
+        if (
+            ring_block_indices.device != mixed_qkv.device
+            or ring_block_indices.ndim != 1
+            or ring_block_indices.dtype != torch.int32
+            or not ring_block_indices.is_contiguous()
+            or ring_block_indices.numel() < B
+        ):
+            raise ValueError("Expected a contiguous int32 ring block ID per row.")
+        num_rings = d_cache.shape[0]
     max_cache_len = d_cache.shape[2]
 
     # Explicit launch parameters override the defaults for this buffer length.
@@ -354,10 +379,10 @@ def fused_recurrent_gated_delta_rule_replayssm(
         ("k_cache", k_cache),
         ("g_cache", g_cache),
     ):
-        if cache.shape[0] != initial_state.shape[0] or not cache[0].is_contiguous():
+        if not num_rings or cache.shape[0] != num_rings or not cache[0].is_contiguous():
             raise ValueError(
                 f"`{name}` must hold one contiguous ring for each of the "
-                f"{initial_state.shape[0]} state slots (got shape "
+                f"{num_rings} ring slots (got shape "
                 f"{tuple(cache.shape)}, stride {cache.stride()})."
             )
     if g_cache.dtype != torch.float32:
@@ -388,6 +413,9 @@ def fused_recurrent_gated_delta_rule_replayssm(
         k_cache=k_cache,
         g_cache=g_cache,
         ssm_state_indices=ssm_state_indices,
+        ring_block_indices=ring_block_indices,
+        num_states=initial_state.shape[0],
+        num_rings=num_rings,
         write_pos=write_pos,
         is_flush=is_flush,
         scale=scale,

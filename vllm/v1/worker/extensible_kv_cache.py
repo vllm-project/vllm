@@ -359,6 +359,7 @@ class ExtensibleKVCache:
                         size=size,
                         layers=[layer_name],
                         layer_stride=num_blocks * tensor.block_stride,
+                        page_offset=tensor.page_offset,
                         block_stride=tensor.block_stride,
                         offset=offset,
                     )
