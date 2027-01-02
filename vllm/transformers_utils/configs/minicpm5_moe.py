@@ -49,6 +49,10 @@ class MiniCPM5MoEConfig(PreTrainedConfig):
         use_gated_attention: bool = True,
         **kwargs,
     ):
+        if num_attention_heads <= 0:
+            raise ValueError(
+                f"num_attention_heads must be positive, got {num_attention_heads}"
+            )
         self.vocab_size = vocab_size
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size

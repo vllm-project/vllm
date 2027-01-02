@@ -28,6 +28,10 @@ class UltraBertConfig(PreTrainedConfig):
         rope_parameters: dict[str, Any] | None = None,
         **kwargs,
     ):
+        if num_attention_heads <= 0:
+            raise ValueError(
+                f"num_attention_heads must be positive, got {num_attention_heads}"
+            )
         if layer_types is None:
             layer_types = [
                 "sliding_attention" if (i + 1) % 3 else "full_attention"
