@@ -40,7 +40,7 @@ from vllm.v1.kv_offload.tiering.base import (
 from vllm.v1.kv_offload.tiering.deferred_setup import DeferredPrimaryRegionSetup
 from vllm.v1.kv_offload.tiering.p2p.control import ControlTransport, ZmqTransport
 from vllm.v1.kv_offload.tiering.p2p.data import DataTransport, NixlTransport
-from vllm.v1.kv_offload.tiering.p2p.session import P2PSession
+from vllm.v1.kv_offload.tiering.p2p.session import P2PSession, StoreResult
 from vllm.v1.kv_offload.tiering.p2p.session.protocol import (
     TYPE_KEY,
     ConnectMsg,
@@ -884,13 +884,20 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 warned = True
             time.sleep(_DRAIN_SLEEP_S)
 
+    def _store_result(self, store: StoreResult) -> JobResult:
+        return JobResult(
+            store.job_id,
+            success=store.success,
+            transfer_bytes=store.transferred_blocks * self.block_size_bytes
+            if store.success
+            else None,
+        )
+
     def _drain_session_stores(
         self, session: P2PSession, kv_request_ids: Iterable[str] | None = None
     ) -> None:
         result = session.drain_stores(kv_request_ids)
-        self._finished_jobs.extend(
-            JobResult(store.job_id, success=store.success) for store in result.stores
-        )
+        self._finished_jobs.extend(self._store_result(store) for store in result.stores)
         now = time.monotonic()
         for kid in result.reaped_pd_ids:
             self._reaped_stores[kid] = now
@@ -1096,10 +1103,8 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             for job_id in close_result.failed_jobs:
                 self._load_job_to_req_id.pop(job_id, None)
                 self._finished_jobs.append(JobResult(job_id=job_id, success=False))
-            for sr in close_result.stores:
-                self._finished_jobs.append(
-                    JobResult(job_id=sr.job_id, success=sr.success)
-                )
+            for store in close_result.stores:
+                self._finished_jobs.append(self._store_result(store))
             self._retain(pid, close_result.retained)
             # Fail every live client-side request bound to the dead session so
             # lookup()/submit_load() return MISS/failed instead of retrying or
@@ -1331,10 +1336,8 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             for job_id in close_result.failed_jobs:
                 self._load_job_to_req_id.pop(job_id, None)
                 self._finished_jobs.append(JobResult(job_id=job_id, success=False))
-            for sr in close_result.stores:
-                self._finished_jobs.append(
-                    JobResult(job_id=sr.job_id, success=sr.success)
-                )
+            for store in close_result.stores:
+                self._finished_jobs.append(self._store_result(store))
             self._retain(pid, close_result.retained)
             self._fail_requests_for_session(session)
             self._failed_serve_ctxs.extend(close_result.failed_serves)
@@ -1400,10 +1403,8 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                         self._fail_requests_for_session(
                             session, kv_request_id=lr.kv_request_id
                         )
-            for sr in result.stores:
-                self._finished_jobs.append(
-                    JobResult(job_id=sr.job_id, success=sr.success)
-                )
+            for store in result.stores:
+                self._finished_jobs.append(self._store_result(store))
             if draining:
                 if result.new_fetch_ids:
                     self._drain_session_stores(session, result.new_fetch_ids)
