@@ -4,6 +4,7 @@
 
 import itertools
 import math
+from collections.abc import Callable
 from copy import copy
 from typing import TYPE_CHECKING, cast
 
@@ -348,8 +349,15 @@ class MuseSparkOmniMixin:
                 for x in vision_items
             ]
 
+        patch_counts = [self._get_patch_count(item) for item in vision_items]
         if self._use_vision_dp:
-            h_vision = self._run_dp_sharded_navit(vision_items)
+            h_vision = self._run_dp_sharded_encoder(
+                vision_items,
+                patch_counts,
+                self.vision_model,
+                self._adapter_output_dim,
+                self.vision_model,
+            )
         else:
             h_vision = self.vision_model(vision_items)
 
@@ -357,7 +365,6 @@ class MuseSparkOmniMixin:
 
         h_vision = self.perception_emb_norm(h_vision)
 
-        patch_counts = [self._get_patch_count(item) for item in vision_items]
         assert h_vision.shape[0] == sum(patch_counts), (
             f"NaViT output {h_vision.shape[0]} patches != calculated "
             f"{sum(patch_counts)}. Per-item: {patch_counts}, "
@@ -370,7 +377,6 @@ class MuseSparkOmniMixin:
         input_features: torch.Tensor | list[torch.Tensor],
         sample_counts: torch.Tensor | None = None,
     ) -> list[torch.Tensor]:
-        audio_params = next(self.audio_encoder.parameters(), None)
         # reduce_data may stack same-length waveforms into [N, T].
         if isinstance(input_features, torch.Tensor):
             if input_features.dim() >= 2:
@@ -379,7 +385,7 @@ class MuseSparkOmniMixin:
                 ]
             elif sample_counts is not None and sample_counts.numel() > 1:
                 # The Rust frontend ships one flat buffer per batch.
-                counts = sample_counts.tolist()
+                counts = sample_counts.reshape(-1).tolist()
                 if sum(counts) != input_features.shape[0]:
                     raise ValueError(
                         f"Flat audio samples {input_features.shape[0]} do not "
@@ -388,19 +394,32 @@ class MuseSparkOmniMixin:
                 input_features = list(input_features.split(counts))
             else:
                 input_features = [input_features]
-        results: list[torch.Tensor] = []
-        for wav in input_features:
-            if audio_params is not None:
-                wav = wav.to(device=audio_params.device, dtype=audio_params.dtype)
-            audio_embeds = self.audio_encoder([wav])
-            if isinstance(audio_embeds, list) and len(audio_embeds) > 0:
-                audio_embed = audio_embeds[0]
-            else:
-                audio_embed = audio_embeds
-            # Audio takes tok_embeddings_norm, not perception_emb_norm.
-            audio_embed = self.model.tok_embeddings_norm(audio_embed)
-            results.append(audio_embed)
-        return results
+        if not input_features:
+            return []
+
+        if (
+            self._use_vision_dp
+            and get_tensor_model_parallel_world_size() > 1
+            and len(input_features) > 1
+        ):
+            token_counts = [
+                self.audio_encoder.get_num_tokens(wav) for wav in input_features
+            ]
+            audio_embeds = self._run_dp_sharded_encoder(
+                input_features,
+                token_counts,
+                lambda wavs: self.audio_encoder.encode_packed(wavs)[0],
+                self.audio_encoder.latent_channels,
+                self.audio_encoder,
+            )
+        else:
+            audio_embeds, token_counts = self.audio_encoder.encode_packed(
+                input_features
+            )
+
+        # Audio takes tok_embeddings_norm, not perception_emb_norm.
+        audio_embeds = self.model.tok_embeddings_norm(audio_embeds)
+        return list(audio_embeds.split(token_counts))
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
         """Encode all modalities in the order they appear in the kwargs."""
@@ -446,36 +465,36 @@ class MuseSparkOmniMixin:
                 )
         return embeddings
 
-    def _run_dp_sharded_navit(
+    def _run_dp_sharded_encoder(
         self,
-        vision_items: list[torch.Tensor],
+        items: list[torch.Tensor],
+        token_counts: list[int],
+        encode_fn: Callable[[list[torch.Tensor]], torch.Tensor],
+        out_dim: int,
+        module: nn.Module,
     ) -> torch.Tensor:
-        """Run NaViT with items load-balanced across TP ranks and one all-gather."""
+        """Run a multimodal encoder load-balanced across TP ranks + one all-gather."""
         tp_size = get_tensor_model_parallel_world_size()
         tp_rank = get_tensor_model_parallel_rank()
 
-        patch_counts = [self._get_patch_count(item) for item in vision_items]
-
         shuffle_indices, gpu_sample_counts, gpu_loads = get_load_balance_assignment(
-            patch_counts, tp_size
+            token_counts, tp_size
         )
         cum_gpu_sample_counts = [0, *itertools.accumulate(gpu_sample_counts)]
-
-        local_image_indices = shuffle_indices[
+        local_indices = shuffle_indices[
             cum_gpu_sample_counts[tp_rank] : cum_gpu_sample_counts[tp_rank + 1]
         ]
-        local_vision_items = [vision_items[i] for i in local_image_indices]
+        local_items = [items[i] for i in local_indices]
 
-        if len(local_vision_items) > 0:
-            local_output = self.vision_model(local_vision_items)
+        if local_items:
+            local_output = encode_fn(local_items)
         else:
-            device = next(self.vision_model.parameters()).device
-            dtype = next(self.vision_model.parameters()).dtype
+            param = next(module.parameters())
             local_output = torch.empty(
-                0, self._adapter_output_dim, device=device, dtype=dtype
+                0, out_dim, device=param.device, dtype=param.dtype
             )
 
-        max_output_per_rank = max(gpu_loads) if max(gpu_loads) > 0 else 0
+        max_output_per_rank = max(gpu_loads) if gpu_loads else 0
 
         current_len = local_output.shape[0]
         if current_len < max_output_per_rank:
@@ -493,22 +512,21 @@ class MuseSparkOmniMixin:
             local_output_padded.contiguous(), dim=0
         )
 
-        original_order = [torch.Tensor()] * len(vision_items)
+        original_order = [torch.Tensor()] * len(items)
         for rank in range(tp_size):
             rank_start = rank * max_output_per_rank
-            count = gpu_sample_counts[rank]
-            if count == 0:
+            if gpu_sample_counts[rank] == 0:
                 continue
-            rank_image_indices = shuffle_indices[
+            rank_indices = shuffle_indices[
                 cum_gpu_sample_counts[rank] : cum_gpu_sample_counts[rank + 1]
             ]
             embed_offset = rank_start
-            for img_idx in rank_image_indices:
-                img_patches = patch_counts[img_idx]
-                original_order[img_idx] = gathered[
-                    embed_offset : embed_offset + img_patches
+            for item_idx in rank_indices:
+                item_tokens = token_counts[item_idx]
+                original_order[item_idx] = gathered[
+                    embed_offset : embed_offset + item_tokens
                 ]
-                embed_offset += img_patches
+                embed_offset += item_tokens
 
         return torch.cat(original_order, dim=0)
 
