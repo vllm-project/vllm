@@ -969,6 +969,8 @@ class MistralSparseMQAAttention(nn.Module):
             prefix=f"{prefix}.qkv_proj",
             v_head_size=v_head_dim,
         )
+        # The multimodal wrapper maps `qkv_proj` to the vision encoder's names.
+        self.qkv_proj.lora_packed_modules = ["wq", "wk", "wv"]
         self.num_heads = self.qkv_proj.num_heads
         self.num_kv_heads = self.qkv_proj.num_kv_heads
         self.head_dim = head_dim

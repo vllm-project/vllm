@@ -9,6 +9,7 @@ import pytest
 import torch
 from safetensors.torch import load_file
 from torch import nn
+from transformers import PretrainedConfig
 
 from tests.kernels.moe.utils import make_dummy_moe_config
 from vllm.config import ModelConfig, VllmConfig
@@ -35,7 +36,11 @@ from vllm.lora.peft_helper import PEFTHelper
 from vllm.lora.request import LoRARequest
 from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager, WorkerLoRAManager
 from vllm.model_executor.layers.fused_moe import GateLinear
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.linear import (
+    MergedColumnParallelLinear,
+    QKVParallelLinear,
+    ReplicatedLinear,
+)
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.platforms import current_platform
 
@@ -705,7 +710,7 @@ def test_dummy_3d_moe_lora_is_sized_by_global_experts(ep_size):
 
     manager = _bare_manager(modules={"experts": FusedMoE3DWithLoRA()})
     manager.supported_lora_modules = ["experts"]
-    manager._match_target_modules = lambda name: True
+    manager._match_target_modules = lambda name, module: True
     manager._get_punica_wrapper = lambda name: object()
     dummy = manager.create_dummy_lora(1, rank, EMBEDDING_MODULES)
 
@@ -1424,6 +1429,77 @@ def test_packed_loras_layer_override(
     for i in range(2):
         torch.testing.assert_close(packed_lora.lora_a[i], gate_lora.lora_a)
         torch.testing.assert_close(packed_lora.lora_b[i], gate_lora.lora_b)
+
+
+@pytest.mark.parametrize(
+    ("target_modules", "expected"),
+    [
+        (
+            ["qkv_proj", "w_decay_beta"],
+            {
+                "text.qkv_proj": ["text.wq", "text.wk", "text.wv"],
+                "text.w_decay_beta": ["text.w_decay", "text.w_beta"],
+                "vision.qkv_proj": ["vision.q_proj", "vision.k_proj", "vision.v_proj"],
+            },
+        ),
+        (
+            ["wq", "wk", "wv"],
+            {"text.qkv_proj": ["text.wq", "text.wk", "text.wv"]},
+        ),
+        (
+            ["q_proj", "k_proj", "v_proj"],
+            {"vision.qkv_proj": ["vision.q_proj", "vision.k_proj", "vision.v_proj"]},
+        ),
+    ],
+)
+def test_mistral5_wrapper_packs_text_and_vision_modules(
+    default_vllm_config, dist_init, target_modules, expected
+):
+    """The wrapper resolves the text model's packed modules next to the vision
+    encoder's `qkv_proj`, which has other adapter names."""
+    from vllm.models.mistral.mistral5.nvidia.model import (
+        Mistral5ForConditionalGeneration,
+    )
+    from vllm.models.mistral.mistral5.nvidia.sparse_mqa import (
+        MistralSparseMQAAttention,
+    )
+
+    config = PretrainedConfig(
+        hidden_size=64, num_attention_heads=2, num_key_value_heads=1, head_dim=256
+    )
+    text = MistralSparseMQAAttention(
+        vllm_config=default_vllm_config,
+        config=config,
+        has_indexer=False,
+        topk_indices_buffer=torch.empty(0),
+        prefix="text",
+    )
+    text.w_decay_beta = MergedColumnParallelLinear(64, [4, 12], bias=False)
+    vision = nn.ModuleDict({"qkv_proj": QKVParallelLinear(64, 16, 4, bias=False)})
+    model = nn.ModuleDict({"text": text, "vision": vision})
+    model.config = config
+    model.supports_lora = True
+    model.embedding_modules = {}
+    model.packed_modules_mapping = (
+        Mistral5ForConditionalGeneration.packed_modules_mapping
+    )
+
+    manager = LoRAModelManager(
+        model,
+        1,
+        1,
+        1,
+        LoRAConfig(
+            max_lora_rank=8,
+            max_loras=1,
+            lora_dtype=DEFAULT_DTYPE,
+            target_modules=target_modules,
+        ),
+        device=torch.device("cpu"),
+        vllm_config=default_vllm_config,
+    )
+    assert manager.packed_modules == expected
+    assert manager.create_dummy_lora(1, 8).loras.keys() == expected.keys()
 
 
 def _test_target_modules(
