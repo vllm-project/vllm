@@ -59,7 +59,7 @@ from vllm.v1.metrics.stats import (
     RequestStateStats,
     SchedulerStats,
 )
-from vllm.v1.outputs import SamplingMaskLists
+from vllm.v1.outputs import LogprobsLists, SamplingMaskLists
 
 
 @pytest.mark.parametrize("flat_logprobs", [False, True])
@@ -1990,6 +1990,476 @@ def test_streaming_input_chunk_text_follows_its_prompt(
             encode(" there") if next_prompt == "text" else [tokenizer.eos_token_id] * 4
         )
         assert run_chunk(prompt_ids, encode(" ok")) == " ok"
+
+
+@pytest.mark.asyncio
+async def test_streaming_input_per_chunk_output_kind_collector_merges_correctly():
+    """StreamingInputOutputCollector must aggregate per-chunk outputs using
+    each chunk's output_kind rather than freezing the session default."""
+    # Session default DELTA, chunk emits CUMULATIVE outputs while consumer lags.
+    delta_session = StreamingInputOutputCollector(
+        RequestOutputKind.DELTA, request_id="req-delta-default"
+    )
+    delta_session.put(
+        RequestOutput(
+            request_id="req-delta-default",
+            prompt=None,
+            prompt_token_ids=[1],
+            prompt_logprobs=None,
+            outputs=[
+                CompletionOutput(
+                    index=0,
+                    text="H",
+                    token_ids=[10],
+                    cumulative_logprob=None,
+                    logprobs=None,
+                )
+            ],
+            finished=False,
+        ),
+        aggregate=False,
+    )
+    delta_session.put(
+        RequestOutput(
+            request_id="req-delta-default",
+            prompt=None,
+            prompt_token_ids=[1],
+            prompt_logprobs=None,
+            outputs=[
+                CompletionOutput(
+                    index=0,
+                    text="He",
+                    token_ids=[10, 11],
+                    cumulative_logprob=None,
+                    logprobs=None,
+                    finish_reason="stop",
+                )
+            ],
+            finished=False,
+        ),
+        aggregate=False,
+    )
+    # Next chunk in DELTA mode arriving before the first chunk is consumed.
+    delta_session.put(
+        RequestOutput(
+            request_id="req-delta-default",
+            prompt=None,
+            prompt_token_ids=[1, 10, 2],
+            prompt_logprobs=None,
+            outputs=[
+                CompletionOutput(
+                    index=0,
+                    text="l",
+                    token_ids=[12],
+                    cumulative_logprob=None,
+                    logprobs=None,
+                )
+            ],
+            finished=False,
+        ),
+        aggregate=True,
+    )
+    delta_session.put(
+        RequestOutput(
+            request_id="req-delta-default",
+            prompt=None,
+            prompt_token_ids=[1, 10, 2],
+            prompt_logprobs=None,
+            outputs=[
+                CompletionOutput(
+                    index=0,
+                    text="lo",
+                    token_ids=[13],
+                    cumulative_logprob=None,
+                    logprobs=None,
+                    finish_reason="stop",
+                )
+            ],
+            finished=False,
+        ),
+        aggregate=True,
+    )
+
+    first_chunk = await delta_session.get()
+    assert isinstance(first_chunk.outputs, list)
+    assert first_chunk.outputs[0].text == "He"
+    assert first_chunk.outputs[0].token_ids == [10, 11]
+    assert first_chunk.outputs[0].finish_reason == "stop"
+
+    second_chunk = await delta_session.get()
+    assert isinstance(second_chunk.outputs, list)
+    assert second_chunk.outputs[0].text == "llo"
+    assert second_chunk.outputs[0].token_ids == [12, 13]
+    assert second_chunk.outputs[0].finish_reason == "stop"
+
+    # Session default CUMULATIVE, chunk emits DELTA outputs while consumer lags.
+    cumul_session = StreamingInputOutputCollector(
+        RequestOutputKind.CUMULATIVE, request_id="req-cumul-default"
+    )
+    cumul_session.put(
+        RequestOutput(
+            request_id="req-cumul-default",
+            prompt=None,
+            prompt_token_ids=[1],
+            prompt_logprobs=None,
+            outputs=[
+                CompletionOutput(
+                    index=0,
+                    text="H",
+                    token_ids=[10],
+                    cumulative_logprob=None,
+                    logprobs=None,
+                )
+            ],
+            finished=False,
+        ),
+        aggregate=True,
+    )
+    cumul_session.put(
+        RequestOutput(
+            request_id="req-cumul-default",
+            prompt=None,
+            prompt_token_ids=[1],
+            prompt_logprobs=None,
+            outputs=[
+                CompletionOutput(
+                    index=0,
+                    text="e",
+                    token_ids=[11],
+                    cumulative_logprob=None,
+                    logprobs=None,
+                    finish_reason="stop",
+                )
+            ],
+            finished=False,
+        ),
+        aggregate=True,
+    )
+
+    merged_delta = await cumul_session.get()
+    assert isinstance(merged_delta.outputs, list)
+    assert merged_delta.outputs[0].text == "He"
+    assert merged_delta.outputs[0].token_ids == [10, 11]
+    assert merged_delta.outputs[0].finish_reason == "stop"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fast", [True, False])
+@pytest.mark.parametrize(
+    ("initial_kind", "chunk_kinds", "bunched", "expected_templates"),
+    [
+        (
+            RequestOutputKind.DELTA,
+            [
+                RequestOutputKind.DELTA,
+                RequestOutputKind.CUMULATIVE,
+                RequestOutputKind.DELTA,
+                RequestOutputKind.CUMULATIVE,
+            ],
+            False,
+            [
+                ("H", [0]),
+                ("e", [1]),
+                ("l", [2]),
+                ("lo", [2, 3]),
+                ("!", [4]),
+                ("?", [5]),
+                ("A", [6]),
+                ("AB", [6, 7]),
+            ],
+        ),
+        (
+            RequestOutputKind.CUMULATIVE,
+            [
+                RequestOutputKind.CUMULATIVE,
+                RequestOutputKind.DELTA,
+                RequestOutputKind.CUMULATIVE,
+                RequestOutputKind.DELTA,
+            ],
+            False,
+            [
+                ("H", [0]),
+                ("He", [0, 1]),
+                ("l", [2]),
+                ("o", [3]),
+                ("!", [4]),
+                ("!?", [4, 5]),
+                ("A", [6]),
+                ("B", [7]),
+            ],
+        ),
+        # Bunched chunks (all queued before any output arrives) with mixed kinds
+        (
+            RequestOutputKind.DELTA,
+            [RequestOutputKind.CUMULATIVE, RequestOutputKind.DELTA],
+            True,
+            [
+                ("H", [0]),
+                ("He", [0, 1]),
+                ("l", [2]),
+                ("o", [3]),
+            ],
+        ),
+        (
+            RequestOutputKind.CUMULATIVE,
+            [RequestOutputKind.DELTA, RequestOutputKind.CUMULATIVE],
+            True,
+            [
+                ("H", [0]),
+                ("e", [1]),
+                ("l", [2]),
+                ("lo", [2, 3]),
+            ],
+        ),
+    ],
+)
+async def test_streaming_input_per_chunk_output_kind_end_to_end(
+    initial_kind: RequestOutputKind,
+    chunk_kinds: list[RequestOutputKind],
+    bunched: bool,
+    expected_templates: list[tuple[str, list[int]]],
+    fast: bool,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Per-chunk output_kind overrides (including mid-session DELTA <-> CUMULATIVE
+    switches) must emit turn-scoped delta/cumulative text and tokens cleanly."""
+    if not fast:
+        monkeypatch.setattr(
+            "vllm.v1.engine.detokenizer.uses_fast_detokenizer", lambda _: False
+        )
+    tokenizer = AutoTokenizer.from_pretrained("facebook/opt-125m")
+
+    def encode(text: str) -> list[int]:
+        return tokenizer.encode(text, add_special_tokens=False)
+
+    # Four two-token turns: ("H", "e"), ("l", "o"), ("!", "?"), ("A", "B")
+    turn_tokens = [
+        (encode("H")[0], encode("e")[0]),
+        (encode("l")[0], encode("o")[0]),
+        (encode("!")[0], encode("?")[0]),
+        (encode("A")[0], encode("B")[0]),
+    ]
+    flat_tokens = [tok for pair in turn_tokens for tok in pair]
+    expected_steps = [
+        (text, [flat_tokens[idx] for idx in idxs]) for text, idxs in expected_templates
+    ]
+
+    def make_req(
+        prompt_ids: list[int], output_kind: RequestOutputKind
+    ) -> EngineCoreRequest:
+        return EngineCoreRequest(
+            request_id="stream-kind-req",
+            prompt_token_ids=prompt_ids,
+            mm_features=None,
+            sampling_params=SamplingParams(detokenize=True, output_kind=output_kind),
+            pooling_params=None,
+            arrival_time=0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+            resumable=True,
+            external_req_id="stream-kind-ext",
+        )
+
+    processor = OutputProcessor(tokenizer, collect_stats=False)
+    queue = StreamingInputOutputCollector(initial_kind, request_id="stream-kind-req")
+    processor.add_request(
+        make_req(encode("Turn 0:"), chunk_kinds[0]), None, queue=queue
+    )
+    if bunched:
+        for turn_idx in range(1, len(chunk_kinds)):
+            processor.add_request(
+                make_req(encode(f" Turn {turn_idx}:"), chunk_kinds[turn_idx]), None
+            )
+
+    observed: list[tuple[str, list[int]]] = []
+    for turn_idx, kind in enumerate(chunk_kinds):
+        if not bunched and turn_idx > 0:
+            processor.add_request(make_req(encode(f" Turn {turn_idx}:"), kind), None)
+
+        tok_a, tok_b = turn_tokens[turn_idx]
+        for step_tokens, finish_reason in (
+            ([tok_a], None),
+            ([tok_b], FinishReason.LENGTH),
+        ):
+            processor.process_outputs(
+                [
+                    EngineCoreOutput(
+                        request_id="stream-kind-req",
+                        new_token_ids=step_tokens,
+                        finish_reason=finish_reason,
+                    )
+                ]
+            )
+            out = queue.get_nowait()
+            assert isinstance(out, RequestOutput)
+            assert out.finished is False
+            observed.append((out.outputs[0].text, list(out.outputs[0].token_ids)))
+
+    assert observed == expected_steps
+
+
+@pytest.mark.asyncio
+async def test_streaming_input_per_chunk_output_kind_dropped_chunk_and_logprobs():
+    """A dropped chunk restores output_kind, and turn-scoped CUMULATIVE outputs
+    slice sample logprobs to match turn-scoped token_ids."""
+    processor = OutputProcessor(None, collect_stats=False)
+    queue = StreamingInputOutputCollector(
+        RequestOutputKind.DELTA, request_id="stream-lp-req"
+    )
+
+    def make_req(
+        prompt_ids: list[int], output_kind: RequestOutputKind
+    ) -> EngineCoreRequest:
+        return EngineCoreRequest(
+            request_id="stream-lp-req",
+            prompt_token_ids=prompt_ids,
+            mm_features=None,
+            sampling_params=SamplingParams(
+                detokenize=False, logprobs=1, output_kind=output_kind
+            ),
+            pooling_params=None,
+            arrival_time=0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+            resumable=True,
+            external_req_id="stream-lp-ext",
+        )
+
+    def step_outputs(tok_ids: list[int], lp_vals: list[float], finish_reason=None):
+        if tok_ids:
+            packed = LogprobsLists(
+                logprob_token_ids=np.array([[t] for t in tok_ids], dtype=np.int32),
+                logprobs=np.array([[v] for v in lp_vals], dtype=np.float32),
+                sampled_token_ranks=np.ones(len(tok_ids), dtype=np.int64),
+                cu_num_generated_tokens=[0, len(tok_ids)],
+            )
+        else:
+            packed = None
+        processor.process_outputs(
+            [
+                EngineCoreOutput(
+                    request_id="stream-lp-req",
+                    new_token_ids=tok_ids,
+                    finish_reason=finish_reason,
+                )
+            ],
+            packed_logprobs=packed,
+        )
+
+    # Turn 1: DELTA (2 tokens)
+    processor.add_request(make_req([1, 2], RequestOutputKind.DELTA), None, queue=queue)
+    # Turn 2: CUMULATIVE (will be dropped by scheduler)
+    processor.add_request(make_req([3], RequestOutputKind.CUMULATIVE), None)
+
+    # Turn 1 completes with tokens [10, 11]
+    step_outputs([10], [-0.1])
+    out1_a = queue.get_nowait()
+    assert isinstance(out1_a, RequestOutput)
+    assert out1_a.outputs[0].token_ids == [10]
+    assert out1_a.outputs[0].logprobs is not None
+    assert out1_a.outputs[0].logprobs[0][10].logprob == pytest.approx(-0.1)
+
+    step_outputs([11], [-0.2], FinishReason.LENGTH)
+    out1_b = queue.get_nowait()
+    assert isinstance(out1_b, RequestOutput)
+    assert out1_b.outputs[0].token_ids == [11]
+
+    # Turn 2 dropped: empty LENGTH output must restore DELTA output_kind
+    step_outputs([], [], FinishReason.LENGTH)
+    out2_dropped = queue.get_nowait()
+    assert isinstance(out2_dropped, RequestOutput)
+    assert out2_dropped.outputs[0].token_ids == []
+    assert (
+        processor.request_states["stream-lp-req"].output_kind == RequestOutputKind.DELTA
+    )
+
+    # Queue Turn 3 (CUMULATIVE) and Turn 4 (DELTA) after Turn 2 is dropped
+    processor.add_request(make_req([4], RequestOutputKind.CUMULATIVE), None)
+    processor.add_request(make_req([5], RequestOutputKind.DELTA), None)
+
+    # Turn 3 (CUMULATIVE): must emit only Turn 3's tokens and matching logprobs
+    step_outputs([20], [-0.3])
+    out3_a = queue.get_nowait()
+    assert isinstance(out3_a, RequestOutput)
+    assert out3_a.outputs[0].token_ids == [20]
+    assert out3_a.outputs[0].logprobs is not None
+    assert len(out3_a.outputs[0].logprobs) == 1
+    assert out3_a.outputs[0].logprobs[0][20].logprob == pytest.approx(-0.3)
+
+    step_outputs([21], [-0.4], FinishReason.LENGTH)
+    out3_b = queue.get_nowait()
+    assert isinstance(out3_b, RequestOutput)
+    assert out3_b.outputs[0].token_ids == [20, 21]
+    assert out3_b.outputs[0].logprobs is not None
+    assert len(out3_b.outputs[0].logprobs) == 2
+    assert out3_b.outputs[0].logprobs[0][20].logprob == pytest.approx(-0.3)
+    assert out3_b.outputs[0].logprobs[1][21].logprob == pytest.approx(-0.4)
+
+    # Turn 4 (DELTA): must emit only Turn 4's token [30] and its logprob
+    step_outputs([30], [-0.5], FinishReason.STOP)
+    out4 = queue.get_nowait()
+    assert isinstance(out4, RequestOutput)
+    assert out4.outputs[0].token_ids == [30]
+    assert out4.outputs[0].logprobs is not None
+    assert len(out4.outputs[0].logprobs) == 1
+    assert out4.outputs[0].logprobs[0][30].logprob == pytest.approx(-0.5)
+
+
+def test_streaming_input_per_chunk_output_kind_stream_interval():
+    """Switching from CUMULATIVE to DELTA mid-session with stream_interval > 1
+    must emit Turn 2's first token immediately rather than waiting for the
+    cumulative session token count to reach stream_interval."""
+    processor = OutputProcessor(None, collect_stats=False, stream_interval=3)
+    queue = StreamingInputOutputCollector(
+        RequestOutputKind.CUMULATIVE, request_id="stream-si-req"
+    )
+
+    def make_req(
+        prompt_ids: list[int], output_kind: RequestOutputKind
+    ) -> EngineCoreRequest:
+        return EngineCoreRequest(
+            request_id="stream-si-req",
+            prompt_token_ids=prompt_ids,
+            mm_features=None,
+            sampling_params=SamplingParams(detokenize=False, output_kind=output_kind),
+            pooling_params=None,
+            arrival_time=0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+            resumable=True,
+            external_req_id="stream-si-ext",
+        )
+
+    processor.add_request(
+        make_req([1], RequestOutputKind.CUMULATIVE), None, queue=queue
+    )
+    processor.add_request(make_req([2], RequestOutputKind.DELTA), None)
+
+    # Turn 1 (CUMULATIVE) finishes in 2 tokens (< stream_interval=3)
+    processor.process_outputs(
+        [EngineCoreOutput("stream-si-req", [10], finish_reason=None)]
+    )
+    out1_a = queue.get_nowait()
+    assert isinstance(out1_a, RequestOutput)
+    assert out1_a.outputs[0].token_ids == [10]
+
+    processor.process_outputs(
+        [EngineCoreOutput("stream-si-req", [11], finish_reason=FinishReason.LENGTH)]
+    )
+    out1_b = queue.get_nowait()
+    assert isinstance(out1_b, RequestOutput)
+    assert out1_b.outputs[0].token_ids == [10, 11]
+
+    # Turn 2 (DELTA) first token must be emitted immediately on step 1
+    processor.process_outputs(
+        [EngineCoreOutput("stream-si-req", [20], finish_reason=None)]
+    )
+    out2_a = queue.get_nowait()
+    assert isinstance(out2_a, RequestOutput)
+    assert out2_a.outputs[0].token_ids == [20]
 
 
 @pytest.mark.parametrize("runner", ["generate", "pooling"])

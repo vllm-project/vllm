@@ -89,8 +89,13 @@ class IncrementalDetokenizer:
         self.token_ids.extend(new_token_ids)
         return None
 
-    def get_next_output_text(self, finished: bool, delta: bool) -> str:
+    def get_next_output_text(
+        self, finished: bool, delta: bool, start_offset: int = 0
+    ) -> str:
         return ""
+
+    def mark_turn_boundary(self) -> int:
+        return 0
 
     def restart_after_prompt(self, prompt_token_ids: list[int]) -> None:
         """Decode the next output tokens as a continuation of this prompt."""
@@ -241,15 +246,24 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
         for token_id in reversed(tail):
             self.decode_next(token_id)
 
-    def get_next_output_text(self, finished: bool, delta: bool) -> str:
+    def mark_turn_boundary(self) -> int:
+        """Mark the end of a completed turn's emitted text and return its offset."""
+        offset = len(self.output_text)
+        self._last_output_text_offset = offset
+        return offset
+
+    def get_next_output_text(
+        self, finished: bool, delta: bool, start_offset: int = 0
+    ) -> str:
         """If delta is True, only new text since the last call to
         this method is returned"""
         # We return the full output text if the sequence is finished.
         buffer_length = 0 if finished else self.stop_buffer_length
         if not delta:
-            if not buffer_length:
-                return self.output_text
-            return self.output_text[:-buffer_length]
+            end = len(self.output_text) - buffer_length
+            if end <= start_offset:
+                return ""
+            return self.output_text[start_offset:end]
 
         length = len(self.output_text) - buffer_length
         last_offset = self._last_output_text_offset
