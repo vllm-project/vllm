@@ -187,6 +187,7 @@ def test_dspark_online_targets(tmp_path, case):
         Fp8PerBlockOnlineMoEMethod,
     )
     from vllm.model_executor.model_loader.weight_utils import get_quant_config
+    from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 
     config = {
         "architectures": ["DeepseekV41ForCausalLM"],
@@ -230,6 +231,9 @@ def test_dspark_online_targets(tmp_path, case):
         target_parallel_config=ParallelConfig(),
     )
     draft = spec.draft_model_config
+    assert DSparkSpeculatorConfig.shares_target_quantization(spec) is (
+        case == "embedded"
+    )
     online = get_quant_config(draft, LoadConfig()).online_quantization_config
     if case == "embedded":
         assert online is not None
@@ -634,3 +638,89 @@ def test_mtp_draft_architecture_follows_target_model_impl(
     draft = speculative_config.draft_model_config
     assert draft.architecture == architecture
     assert draft.hf_config.n_predict == 1
+
+
+@pytest.mark.cpu_test
+def test_mtp_draft_inherits_target_quantization_config_hf_override(tmp_path):
+    """Embedded MTP sharing the target checkpoint and quantization also inherits
+    the target's `quantization_config` HF override (#79367)."""
+    from vllm.transformers_utils.configs.glm_loop import GlmLoopConfig
+    from vllm.transformers_utils.model_arch_config_convertor import (
+        GlmLoopMTPModelArchConfigConvertor,
+    )
+    from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
+
+    config = AutoConfig.for_model(
+        "glm4_moe",
+        num_hidden_layers=2,
+        num_nextn_predict_layers=1,
+        quantization_config={"quant_method": "fp8", "weight_block_size": [128, 128]},
+    )
+    config.architectures = ["Glm4MoeForCausalLM"]
+    config.save_pretrained(tmp_path)
+
+    target = ModelConfig(
+        str(tmp_path),
+        max_model_len=128,
+        skip_tokenizer_init=True,
+        hf_overrides={"quantization_config": {"quant_method": "mxfp8"}},
+    )
+    spec = SpeculativeConfig(
+        method="mtp",
+        num_speculative_tokens=1,
+        target_model_config=target,
+        target_parallel_config=ParallelConfig(),
+    )
+    assert target.quantization == "mxfp8"
+    assert spec.draft_model_config.quantization == "mxfp8"
+    assert spec.draft_model_config.hf_config.quantization_config == {
+        "quant_method": "mxfp8"
+    }
+
+    # GLM-5.4 rewrites mxfp8 with weight_block_size=[1, 32] to fp8 unless the
+    # target's quantization_config override removes weight_block_size on MTP too.
+    glm_draft = MTPSpeculatorConfig.draft_hf_overrides(spec)(
+        GlmLoopConfig(
+            architectures=["GlmLoopForConditionalGeneration"],
+            quantization_config={"quant_method": "mxfp8", "weight_block_size": [1, 32]},
+        )
+    )
+    assert GlmLoopMTPModelArchConfigConvertor(
+        glm_draft, glm_draft
+    ).get_quantization_config() == {"quant_method": "mxfp8"}
+
+
+@pytest.mark.cpu_test
+def test_separate_draft_ignores_target_quantization_config_hf_override(tmp_path):
+    """Separate draft checkpoints keep their own quantization metadata."""
+    for name, cfg in (
+        ("target", _EAGLE3_TARGET_CONFIG),
+        ("draft", _EAGLE3_DRAFT_CONFIG),
+    ):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "config.json").write_text(json.dumps(cfg))
+    mtp_cfg = AutoConfig.for_model(
+        "glm4_moe", num_hidden_layers=2, num_nextn_predict_layers=1
+    )
+    mtp_cfg.architectures = ["Glm4MoeForCausalLM"]
+    mtp_cfg.save_pretrained(tmp_path / "mtp_draft")
+
+    target = ModelConfig(
+        str(tmp_path / "target"),
+        skip_tokenizer_init=True,
+        max_model_len=128,
+        hf_overrides={"quantization_config": {"quant_method": "mxfp8"}},
+    )
+    for method, sub, k in (("eagle3", "draft", 3), ("mtp", "mtp_draft", 1)):
+        spec = SpeculativeConfig(
+            method=method,
+            model=str(tmp_path / sub),
+            num_speculative_tokens=k,
+            target_model_config=target,
+            target_parallel_config=ParallelConfig(),
+        )
+        assert spec.draft_model_config.quantization is None
+        assert (
+            getattr(spec.draft_model_config.hf_config, "quantization_config", None)
+            is None
+        )

@@ -11,6 +11,7 @@ they're used in every process. Custom speculators are registered with
 `register_speculative_method`.
 """
 
+import copy
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar, final, get_args
 
@@ -332,15 +333,27 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
         )
 
     @classmethod
+    def shares_target_quantization(cls, spec: "SpeculativeConfig") -> bool:
+        """Whether the draft ships inside the target checkpoint and takes its
+        quantization, so target quantization overrides apply to it too."""
+        return False
+
+    @classmethod
     def draft_hf_overrides(
         cls, spec: "SpeculativeConfig"
     ) -> Callable[["PreTrainedConfig"], "PreTrainedConfig"]:
         """Build the picklable transform applied before draft architecture parsing."""
         from vllm.config import SpeculativeConfig
 
+        extra_keys = (
+            frozenset({"quantization_config"})
+            if cls.shares_target_quantization(spec)
+            else frozenset()
+        )
         return SpeculativeConfig.compose_draft_hf_overrides(
             spec.target_model_config.hf_overrides,
             cls.transformers_backend_hf_overrides(spec),
+            extra_keys=extra_keys,
         )
 
     @classmethod
@@ -353,9 +366,11 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
 
     @classmethod
     def draft_quantization_config(cls, spec: "SpeculativeConfig") -> Any:
-        """`--quantization-config` for the draft `ModelConfig`. Overridden by
-        drafts that ship inside the target checkpoint."""
-        return None
+        """`--quantization-config` for the draft `ModelConfig`. Inherited by
+        drafts that ship inside the target checkpoint with its quantization."""
+        if not cls.shares_target_quantization(spec):
+            return None
+        return copy.deepcopy(spec.target_model_config.quantization_config)
 
     @classmethod
     def adapt_draft_model_config(cls, spec: "SpeculativeConfig") -> None:
