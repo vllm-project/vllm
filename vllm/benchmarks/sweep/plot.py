@@ -265,42 +265,16 @@ def _plot_fig(
     fig_height: float,
     fig_dpi: int,
 ):
-    # Lazy-import matplotlib/pandas/seaborn
-    try:
-        import matplotlib.pyplot as plt
-    except ImportError:
-        plt = PlaceholderModule("matplotlib").placeholder_attr("pyplot")
     try:
         import pandas as pd
     except ImportError:
         pd = PlaceholderModule("pandas")
-    try:
-        import seaborn as sns
-    except ImportError:
-        sns = PlaceholderModule("seaborn")
 
     fig_group, fig_data = fig_group_data
-
-    row_groups = full_groupby(
-        fig_data,
-        key=lambda item: _get_group(item, row_by),
-    )
-    num_rows = len(row_groups)
-    num_cols = max(
-        len(full_groupby(row_data, key=lambda item: _get_group(item, col_by)))
-        for _, row_data in row_groups
-    )
-
     fig_path = _get_fig_path(fig_dir, fig_group, fig_name)
 
     print("[BEGIN FIGURE]")
     print(f"Group: {dict(fig_group)}")
-    print(f"Grid: {num_rows} rows x {num_cols} cols")
-    print(f"Output file: {fig_path}")
-
-    if dry_run:
-        print("[END FIGURE]")
-        return
 
     # Convert string "inf", "-inf", and "nan" to their float equivalents
     fig_data = _convert_inf_nan_strings(fig_data)
@@ -364,6 +338,24 @@ def _plot_fig(
         if col_by
         else "(All)"
     )
+
+    num_rows = df["row_group"].nunique()
+    num_cols = df["col_group"].nunique()
+    print(f"Grid: {num_rows} rows x {num_cols} cols")
+    print(f"Output file: {fig_path}")
+
+    if dry_run:
+        print("[END FIGURE]")
+        return
+
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError:
+        plt = PlaceholderModule("matplotlib").placeholder_attr("pyplot")
+    try:
+        import seaborn as sns
+    except ImportError:
+        sns = PlaceholderModule("seaborn")
 
     if len(curve_by) <= 3:
         hue, style, size, *_ = (*curve_by, None, None, None)
