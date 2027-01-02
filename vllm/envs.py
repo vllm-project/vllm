@@ -339,6 +339,9 @@ if TYPE_CHECKING:
     VLLM_NCCL_INCLUDE_PATH: str | None = None
     VLLM_GC_DEBUG: str = ""
     VLLM_DEBUG_WORKSPACE: bool = False
+    # GLM-5.4 vision encoder: when a forward has more than this many patch
+    # rows, the groups of an item run in slices. 0 runs one forward.
+    VLLM_GLM5_VISION_MAX_PATCHES_PER_FORWARD: int = 32768
     VLLM_DISABLE_SHARED_EXPERTS_STREAM: bool = False
     VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION: bool = False
     VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES: int = 0
@@ -2378,6 +2381,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Debug workspace allocations.
     # logging of workspace resize operations.
     "VLLM_DEBUG_WORKSPACE": lambda: bool(int(os.getenv("VLLM_DEBUG_WORKSPACE", "0"))),
+    "VLLM_GLM5_VISION_MAX_PATCHES_PER_FORWARD": lambda: int(
+        os.getenv("VLLM_GLM5_VISION_MAX_PATCHES_PER_FORWARD", "32768")
+    ),
     # Disables parallel execution of shared_experts via separate cuda stream
     "VLLM_DISABLE_SHARED_EXPERTS_STREAM": lambda: bool(
         int(os.getenv("VLLM_DISABLE_SHARED_EXPERTS_STREAM", "0"))

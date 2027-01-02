@@ -590,6 +590,67 @@ class Glm5NextVisionTransformer(nn.Module):
         *,
         encoder_metadata: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
+        # The attention of every block runs inside one temporal group of an
+        # item (``cu_seqlens`` has one entry a frame), so a long video needs no
+        # single forward over all its patches. When the input has more than
+        # ``VLLM_GLM5_VISION_MAX_PATCHES_PER_FORWARD`` patch rows, the groups run
+        # in slices, in their order, and the outputs are concatenated.
+        max_patches = envs.VLLM_GLM5_VISION_MAX_PATCHES_PER_FORWARD
+        if max_patches > 0 and x.shape[0] > max_patches:
+            return self._forward_in_slices(x, grid_thw, max_patches)
+        return self._forward_frames(x, grid_thw, encoder_metadata=encoder_metadata)
+
+    def _forward_in_slices(
+        self,
+        x: torch.Tensor,
+        grid_thw: torch.Tensor | list[list[int]],
+        max_patches: int,
+    ) -> torch.Tensor:
+        """Run the groups of an item in slices of at most `max_patches` rows.
+
+        The unit is one temporal group of an item: the `t` temporal groups of
+        an item (t, h, w) are `t` sequences of h x w patch rows in the
+        attention (`cu_seqlens`), and the merger joins the patches of one
+        frame. So an item is cut between its temporal groups and never inside
+        one. A temporal group alone over the limit runs in one forward.
+        """
+        if isinstance(grid_thw, torch.Tensor):
+            grid_thw = grid_thw.tolist()
+        # One row of x holds one spatial position of temporal_patch_size frames
+        # (see Glm5NextVisionPatchEmbed), so a temporal group of an item (t, h, w)
+        # has h x w rows.
+        units: list[tuple[int, int, int]] = []
+        for t, h, w in grid_thw:
+            per_group = h * w
+            groups = max(1, max_patches // per_group)
+            while t > 0:
+                take = min(t, groups)
+                units.append((take, h, w))
+                t -= take
+        outputs: list[torch.Tensor] = []
+        at = 0
+        start = 0
+        while start < len(units):
+            rows, stop = 0, start
+            while stop < len(units) and (
+                rows == 0
+                or rows + units[stop][0] * units[stop][1] * units[stop][2]
+                <= max_patches
+            ):
+                rows += units[stop][0] * units[stop][1] * units[stop][2]
+                stop += 1
+            outputs.append(self._forward_frames(x[at : at + rows], units[start:stop]))
+            at += rows
+            start = stop
+        return torch.cat(outputs, dim=0)
+
+    def _forward_frames(
+        self,
+        x: torch.Tensor,
+        grid_thw: torch.Tensor | list[list[int]],
+        *,
+        encoder_metadata: dict[str, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         # patchify
         x = self.input_norm(x.to(device=self.device), self.dtype)
         x = self.patch_embed(x)
