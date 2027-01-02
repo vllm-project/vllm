@@ -49,6 +49,7 @@ pytest.importorskip("aiter")
 import flydsl.compiler as flyc  # noqa: E402
 import flydsl.expr as fx  # noqa: E402
 from aiter.ops.flydsl.kernels import buffer_ops as bo  # noqa: E402
+from aiter.ops.triton.utils import shuffle  # noqa: E402
 from flydsl.expr import const_expr, gpu, range_constexpr  # noqa: E402
 from flydsl.expr.typing import Int64, T  # noqa: E402
 
@@ -2104,3 +2105,36 @@ def test_a_product_handed_between_lanes_adds_as_mains():
         "is not multiply-then-add; equal to the fused form on "
         f"{int((out[:, 0] == one.view(torch.int32)).sum())}"
     )
+
+
+# One copy of the routed experts (kernel_config.monokernel_shared_experts)
+
+
+@pytest.mark.skipif(
+    not hasattr(shuffle, "gfx942_tile_major_pack"),
+    reason="this AITER has no gfx942_tile_major_pack (ROCm/aiter#8454)",
+)
+@pytest.mark.parametrize("tp", [4, 8])
+def test_mono_copy_is_aiter_tile_major(tp):
+    """weights942's packers give the bytes and the scale label of AITER's
+    gfx942_tile_major_pack, the layout that moe_gemm_a16w4 reads with
+    w_layout="GFX942_TILE_MAJOR", so the two repositories cannot drift apart:
+    w13 with its scales in rounds, w2 with row-major scales, at the
+    DeepSeek-V4.1 shapes. TP4 w2 rows end in a 32-byte K step, TP8 w2 rows in
+    a 16-byte one."""
+    experts, inter = 4, 2304 // tp
+    u8 = torch.uint8
+    w13 = torch.randint(0, 256, (experts, 2 * inter, HIDDEN // 2), dtype=u8)
+    s13 = torch.randint(0, 256, (experts, 2 * inter, HIDDEN // 32), dtype=u8)
+    w2 = torch.randint(0, 256, (experts, HIDDEN, inter // 2), dtype=u8)
+    s2 = torch.randint(0, 256, (experts, HIDDEN, inter // 32), dtype=u8)
+
+    t13, t13_s, swz13 = shuffle.gfx942_tile_major_pack(w13, s13, scale_rounds=True)
+    assert swz13 == "GFX942_TILE_ROUNDS"
+    assert torch.equal(t13.transpose(1, 2), fp4_tile_major(w13))
+    assert torch.equal(t13_s.transpose(1, 2), codes_tile_rounds(s13))
+
+    t2, t2_s, swz2 = shuffle.gfx942_tile_major_pack(w2, s2, scale_rounds=False)
+    assert swz2 is None
+    assert torch.equal(t2.transpose(1, 2), fp4_tile_major(w2))
+    assert torch.equal(t2_s.transpose(1, 2), s2)

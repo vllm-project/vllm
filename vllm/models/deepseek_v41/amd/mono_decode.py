@@ -230,18 +230,25 @@ def _max_rows() -> int:
     return MAX_ROWS_GFX942 if _on_gfx942() else MAX_ROWS
 
 
-def _capture_plain_experts(experts, ffn_only: bool = False) -> None:
+def _capture_plain_experts(
+    experts, ffn_only: bool = False, share: bool = False
+) -> None:
     """gfx942: vLLM converts the routed experts to its Triton kernels' format
     when the weights are loaded and frees the plain scales. Wrap that step so
     the gfx942 copies (`weights942.moe_copies`) are made from the
     plain tensors first. A whole layer's w13 is the copy its K2 reads (the
     folded one where K2 takes the fast build, `weights942.folded`), an
-    `ffn_only` layer's the plain one."""
+    `ffn_only` layer's the plain one. With `share`, vLLM's MoE then reads those
+    copies (`_share_942_experts`) when the copy is the plain one."""
     qm = experts.quant_method
     original = qm.process_weights_after_loading
 
     def process_weights_after_loading(layer):
         if layer is experts:
+            if getattr(layer, "mono942_shared", False):
+                raise NotImplementedError(
+                    "weight reloads with kernel_config.monokernel_shared_experts"
+                )
             from vllm.models.deepseek_v41.amd.mono.common.plan import one_cta_a_cu
             from vllm.models.deepseek_v41.amd.mono.weights942 import moe_copies
 
@@ -255,9 +262,84 @@ def _capture_plain_experts(experts, ffn_only: bool = False) -> None:
             fold = not ffn_only and one_cta_a_cu(get_tensor_model_parallel_world_size())
             copies = moe_copies(*plain, fold=True) if fold else moe_copies(*plain)
             _keep_copies(layer, copies)
+            out = original(layer)
+            if share:
+                _share_942_experts(layer)
+            return out
         return original(layer)
 
     qm.process_weights_after_loading = process_weights_after_loading
+
+
+def _share_942_experts(layer) -> None:
+    """`monokernel_shared_experts`: point vLLM's AITER Triton experts at the
+    gfx942 copies (`layer.mono942`) and free vLLM's converted w13 / w2 and
+    their scales. AITER reads the copies with `w_layout="GFX942_TILE_MAJOR"`:
+    unpadded tile-major bytes, w13's codes in `codes_tile_rounds` order and
+    w2's row-major, as transposed views like vLLM's Triton format."""
+    from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
+        weight_mx_scale,
+    )
+
+    w13, w13_s, w2, w2_s = layer.mono942  # plain: _shares_experts refuses a folded copy
+    qm = layer.quant_method
+    weights = {
+        "w13": (layer.w13_weight_triton, qm.w13_precision_config, w13, w13_s),
+        "w2": (layer.w2_weight_triton, qm.w2_precision_config, w2, w2_s),
+    }
+    scale_layouts = {"w13": "GFX942_TILE_ROUNDS", "w2": None}
+    for name, (tri, precision, w, s) in weights.items():
+        w_t, s_t = w.transpose(1, 2), s.transpose(1, 2)
+        tri.storage.data = w_t
+        weight_mx_scale(precision).storage.data = s_t
+        # Rebind, not `replace_parameter`: that keeps the loaded storage when
+        # the new tensor is smaller (it copies into it), which would keep the
+        # padded copy alive and defeat the point.
+        getattr(layer, f"{name}_weight").data = w_t
+        getattr(layer, f"{name}_weight_scale").data = s_t
+        # read by aiter_mxfp4_w4a16_moe as moe_gemm_a16w4 keyword arguments
+        tri.storage.aiter_layout = {
+            "w_layout": "GFX942_TILE_MAJOR",
+            "swizzle_mx_scale": scale_layouts[name],
+        }
+    layer.mono942_shared = True
+    torch.accelerator.empty_cache()
+
+
+def _shares_experts(
+    layer: "DeepseekV4DecoderLayer", vllm_config, ffn_only: bool
+) -> bool:
+    """Whether the layer's MoE reads the mono copy of the routed experts
+    (`monokernel_shared_experts`): when it can by default, always on an
+    explicit True (one that cannot is an error), never on False."""
+    want = vllm_config.kernel_config.monokernel_shared_experts
+    if want is False:
+        return False
+    why = _cannot_share(layer, ffn_only)
+    if why and want:
+        raise ValueError(f"kernel_config.monokernel_shared_experts {why}.")
+    return why is None
+
+
+def _cannot_share(layer: "DeepseekV4DecoderLayer", ffn_only: bool) -> str | None:
+    import inspect
+
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+    from vllm.models.deepseek_v41.amd.mono.common.plan import one_cta_a_cu
+
+    experts = layer.ffn.experts.routed_experts
+    backend = getattr(experts.quant_method, "mxfp4_backend", None)
+    if backend != Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16:
+        return f"needs the aiter_triton_mxfp4_bf16 MoE backend, not {backend}"
+    from aiter.ops.triton.moe.moe_op_gemm_a16w4 import moe_gemm_a16w4
+
+    if "w_layout" not in inspect.signature(moe_gemm_a16w4).parameters:
+        return 'needs an AITER whose moe_gemm_a16w4 takes w_layout="GFX942_TILE_MAJOR"'
+    # The TP8 MI300X fast build fold-encodes a whole layer's w13 (#74922);
+    # AITER would read those codes as plain weights.
+    if not ffn_only and one_cta_a_cu(get_tensor_model_parallel_world_size()):
+        return "cannot read the fold-encoded w13 of the TP8 MI300X fast build"
+    return None
 
 
 def _keep_copies(layer, copies: tuple[torch.Tensor, ...]) -> None:
@@ -311,7 +393,9 @@ def _copy_linear_at_load(linear) -> None:
     qm.process_weights_after_loading = process_weights_after_loading
 
 
-def _copy_942_at_load(layer: "DeepseekV4DecoderLayer", ffn_only: bool) -> None:
+def _copy_942_at_load(
+    layer: "DeepseekV4DecoderLayer", ffn_only: bool, share_experts: bool = False
+) -> None:
     """gfx942: the kernels read their own copies of the layer's weights. Make
     them when vLLM processes the weights at load, so that they count as model
     memory when vLLM sizes the KV cache. Copies made at the first decode step
@@ -319,7 +403,7 @@ def _copy_942_at_load(layer: "DeepseekV4DecoderLayer", ffn_only: bool) -> None:
     with that profile off or with `enforce_eager` they would not count. A
     layer that takes only the FFN launch needs no attention copies."""
     ffn = layer.ffn
-    _capture_plain_experts(ffn.experts.routed_experts, ffn_only)
+    _capture_plain_experts(ffn.experts.routed_experts, ffn_only, share_experts)
     sh = ffn.shared_experts
     # _create refuses layers without a shared expert.
     assert sh is not None
@@ -534,7 +618,8 @@ class MonoDecodeLayer:
         ops.record_monokernel(vllm_config)
         mono = MonoDecodeLayer._create(layer, vllm_config)
         if mono is not None and _on_gfx942():
-            _copy_942_at_load(layer, mono.ffn_only)
+            share = _shares_experts(layer, vllm_config, mono.ffn_only)
+            _copy_942_at_load(layer, mono.ffn_only, share)
         elif mono is not None:
             _keep_row_major_at_load(layer, mono.ffn_only)
         return mono
