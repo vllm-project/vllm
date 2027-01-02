@@ -484,6 +484,7 @@ fn serve_args_forward_python_flags_with_separator() {
                             return_tokens_as_token_ids: false,
                             enable_log_requests: false,
                             request_body_log_level: None,
+                            redact_exception_messages: None,
                             enable_log_outputs: false,
                             enable_log_deltas: true,
                             max_log_len: None,
@@ -3718,6 +3719,7 @@ fn env_switches_accept_only_the_implemented_position() {
     for (flag, key) in [
         ("--enable-cohere-api", "enable_cohere_api"),
         ("--enable-responses-api-store", "enable_responses_api_store"),
+        ("--redact-exception-messages", "redact_exception_messages"),
     ] {
         serve(flag, "0").unwrap();
         json(key, false).unwrap();
@@ -3738,6 +3740,13 @@ fn env_switches_accept_only_the_implemented_position() {
     "#]].assert_eq(&serve("--enable-cohere-api", "1").unwrap_err());
     expect!["VLLM_ENABLE_COHERE_API: only off is implemented in Rust frontend, not on"]
         .assert_eq(&json("enable_cohere_api", true).unwrap_err());
+
+    // The render server logs error text too.
+    for (value, accepted) in [("0", true), ("1", false)] {
+        let flag = "--redact-exception-messages";
+        let render = Cli::try_parse_from(["vllm-rs", "render", "Qwen/Qwen3-0.6B", flag, value]);
+        assert_eq!(render.is_ok(), accepted, "{value}");
+    }
 
     // Python parses `VLLM_USE_MODELSCOPE` as
     // `value.strip().lower() in ("1", "true")`, and `vllm-rs render` loads
@@ -4627,6 +4636,7 @@ fn serve_args_accept_handshake_aliases() {
                             return_tokens_as_token_ids: false,
                             enable_log_requests: false,
                             request_body_log_level: None,
+                            redact_exception_messages: None,
                             enable_log_outputs: false,
                             enable_log_deltas: true,
                             max_log_len: None,
