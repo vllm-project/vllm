@@ -1192,6 +1192,27 @@ vllm serve llava-hf/llava-1.5-7b-hf \
   --media-io-kwargs '{"image": {"rgba_background_color": [128, 128, 128]}}'
 ```
 
+#### Downscaling large images
+
+Set `resize_long_edge` to a positive integer to limit the longer side of a
+decoded image in pixels. For example, this setting turns a 4000 × 2000 image
+into a 2000 × 1000 image:
+
+```bash
+vllm serve Qwen/Qwen2.5-VL-7B-Instruct \
+  --media-io-kwargs '{"image": {"resize_long_edge": 2000}}'
+```
+
+Downscaling is disabled by default. Smaller images keep their original size.
+Images that need resizing use Pillow after EXIF orientation and color conversion.
+Pixel limits and the request decode budget apply to the original dimensions.
+The option applies to image inputs only.
+
+When `"image_mode": null` preserves a PNG transparency color key, the loader
+uses nearest-neighbor sampling to keep the key intact. This can leave sharp
+edges. For models that accept RGBA, set `"image_mode": "RGBA"` to expand the
+key into an alpha channel before Lanczos downscaling.
+
 #### Image Decoding Backend
 
 vLLM decodes image bytes with one of these backends:
