@@ -11,6 +11,29 @@ from vllm.config import PoolerConfig
 from ...utils import check_embeddings_close
 
 
+@pytest.mark.core_model
+@pytest.mark.parametrize("pooling_type", ["MEAN", "CLS"])
+def test_full_prompt_pooling_with_kv_offloading(vllm_runner, pooling_type):
+    with vllm_runner(
+        "Qwen/Qwen3-Embedding-0.6B",
+        runner="pooling",
+        pooler_config=PoolerConfig(seq_pooling_type=pooling_type),
+        kv_offloading_size=0.125,
+        enforce_eager=True,
+    ) as model:
+        prompt = "A passage spanning several cache blocks. " * 12
+        first = model.llm.embed(prompt)[0]
+        second = model.llm.embed(prompt)[0]
+
+    assert second.num_cached_tokens == 0
+    check_embeddings_close(
+        embeddings_0_lst=[first.outputs.embedding],
+        embeddings_1_lst=[second.outputs.embedding],
+        name_0="first",
+        name_1="repeated",
+    )
+
+
 @pytest.mark.cpu_test
 @pytest.mark.core_model
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
