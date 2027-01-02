@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 
 from tests.config_utils import create_test_vllm_config
-from tests.utils import create_new_process_for_each_test
+from tests.utils import create_new_process_for_each_test, use_capture_stream
 from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.config import (
     CompilationConfig,
@@ -77,12 +77,17 @@ def _create_vllm_config(
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="Requires CUDA or ROCm"
 )
-def test_capture_from_default_stream_on_each_device():
-    """A second device must not reuse the first device's capture stream."""
+def test_capture_uses_caller_stream_on_each_device():
     config = create_test_vllm_config()
+    streams = []
+
+    def increment(x):
+        streams.append(torch.accelerator.current_stream())
+        return x.add_(1)
+
     for device in range(min(2, torch.accelerator.device_count())):
         with (
-            torch.cuda.stream(torch.cuda.default_stream(device)),
+            torch.Stream(device=torch.device("cuda", device)) as stream,
             set_forward_context(
                 attn_metadata=None,
                 vllm_config=config,
@@ -90,12 +95,14 @@ def test_capture_from_default_stream_on_each_device():
                 batch_descriptor=BatchDescriptor(num_tokens=1),
             ),
         ):
-            wrapper = CUDAGraphWrapper(lambda x: x.add_(1), config, CUDAGraphMode.FULL)
+            wrapper = CUDAGraphWrapper(increment, config, CUDAGraphMode.FULL)
             x = torch.ones(1, device="cuda")
             wrapper(x)
             x.fill_(8)
             wrapper(x)
+            assert streams == [stream]
             assert x.item() == 9
+            streams.clear()
 
 
 @pytest.mark.skipif(not HAS_DEVICE_GRAPH, reason="Requires CUDA, ROCm or XPU graph")
@@ -106,6 +113,7 @@ class TestCUDAGraphWrapper:
         self.persistent_input_buffer = torch.zeros(1, 10, device=DEVICE_TYPE)
         self.input_tensor = torch.randn(1, 10, device=DEVICE_TYPE)
 
+    @use_capture_stream()
     def test_capture_and_replay(self):
         wrapper = CUDAGraphWrapper(
             self.model, self.vllm_config, runtime_mode=CUDAGraphMode.FULL
@@ -246,6 +254,7 @@ def _run_and_monitor_call(
 
 @create_new_process_for_each_test("spawn")
 @pytest.mark.skipif(not HAS_DEVICE_GRAPH, reason="Requires CUDA, ROCm or XPU graph")
+@use_capture_stream()
 def test_capture_replay_bypass_logic():
     comp_config = CompilationConfig(
         mode=CompilationMode.VLLM_COMPILE,
@@ -307,6 +316,7 @@ def test_capture_replay_bypass_logic():
 
 @create_new_process_for_each_test("spawn")
 @pytest.mark.skipif(not HAS_DEVICE_GRAPH, reason="Requires CUDA, ROCm or XPU graph")
+@use_capture_stream()
 def test_nested_wrappers():
     """Tests a scenario with a PIECEWISE wrapper inside a FULL one."""
     comp_config = CompilationConfig(

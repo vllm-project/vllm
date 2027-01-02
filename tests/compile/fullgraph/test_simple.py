@@ -19,7 +19,7 @@ from vllm.config import (
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
 
-from ...utils import create_new_process_for_each_test
+from ...utils import create_new_process_for_each_test, use_capture_stream
 
 # This import automatically registers `torch.ops.silly.attention`
 from ..silly_attention import get_global_counter, reset_global_counter
@@ -76,6 +76,7 @@ class SillyModel(nn.Module):
 
 
 @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
+@use_capture_stream()
 def _run_simple_model(
     splitting_ops,
     use_inductor_graph_partition,

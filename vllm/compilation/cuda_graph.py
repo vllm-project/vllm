@@ -7,7 +7,6 @@ import weakref
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from contextlib import ExitStack
-from functools import cache
 from typing import Any, ClassVar
 from unittest.mock import patch
 
@@ -24,7 +23,7 @@ from vllm.forward_context import (
 from vllm.logger import init_logger
 from vllm.model_executor.offloader.base import get_offloader
 from vllm.platforms import current_platform
-from vllm.utils.torch_utils import weak_ref_tensors
+from vllm.utils.torch_utils import current_stream, weak_ref_tensors
 
 logger = init_logger(__name__)
 
@@ -184,27 +183,11 @@ class CUDAGraphOptions:
     weak_ref_output: bool = True
 
 
-@cache
-def _standalone_capture_stream(device: torch.device) -> torch.cuda.Stream:
-    return torch.cuda.Stream(device=device)
-
-
-def capture_graph(
-    graph: torch.cuda.CUDAGraph,
-    pool: tuple[int, int] | None,
-    device: torch.device | None = None,
-) -> torch.cuda.graph:
-    """Keep the caller's stream unless CUDA requires a non-default stream."""
-    stream = torch.cuda.current_stream(device)
-    # PyTorch's implicit capture stream can belong to another device.
-    if stream.device.type == "cuda" and stream == torch.cuda.default_stream(device):
-        stream = _standalone_capture_stream(stream.device)
-    return torch.cuda.graph(graph, pool=pool, stream=stream)
-
-
 class CUDAGraphWrapper:
     """Wraps a runnable to add CUDA graph capturing and replaying ability. And
     provide attribute access to the underlying `runnable` via `__getattr__`.
+
+    For capture, the caller must enter a non-default stream on the target device.
 
     The workflow of this wrapper in the cudagraph dispatching is as follows:
     1. At initialization, a runtime mode is assigned to the wrapper (FULL or
@@ -374,7 +357,11 @@ class CUDAGraphWrapper:
                 # Ensure any pre-capture prefetches from offloader are complete.
                 get_offloader().sync_prev_onload()
 
-                with capture_graph(cudagraph, graph_pool):
+                with torch.cuda.graph(
+                    cudagraph,
+                    pool=graph_pool,
+                    stream=current_stream(),
+                ):
                     # `output` is managed by pytorch's cudagraph pool
                     output = self.runnable(*args, **kwargs)
                     # Join offloader's copy stream after forward to avoid

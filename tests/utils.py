@@ -174,6 +174,19 @@ def _temporarily_sanitized_pythonpath_env():
             os.environ["PYTHONPATH"] = original
 
 
+@contextmanager
+def use_capture_stream():
+    """Run a standalone graph test on a non-default stream."""
+    caller = torch.accelerator.current_stream()
+    stream = torch.Stream()
+    stream.wait_stream(caller)
+    try:
+        with stream:
+            yield stream
+    finally:
+        caller.wait_stream(stream)
+
+
 def requires_spawn_multiprocessing() -> bool:
     """Whether this platform requires spawn instead of fork for test processes."""
     return current_platform.is_rocm() or current_platform.is_xpu()

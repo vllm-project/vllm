@@ -27,7 +27,7 @@ from vllm.config import (
 from vllm.config.utils import get_compile_factors
 from vllm.forward_context import BatchDescriptor, set_forward_context
 
-from ...utils import create_new_process_for_each_test
+from ...utils import create_new_process_for_each_test, use_capture_stream
 
 # This import automatically registers `torch.ops.silly.attention`
 from .. import silly_attention  # noqa: F401
@@ -252,6 +252,7 @@ def tractable_computation(
 
 
 @torch.inference_mode
+@use_capture_stream()
 def run_model(llama_config, compile_config: CompilationConfig) -> torch.Tensor:
     # Start with a fresh copy to make sure there's no cache dir sharing
     compile_config = deepcopy(compile_config)

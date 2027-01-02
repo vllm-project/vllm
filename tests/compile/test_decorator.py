@@ -4,6 +4,7 @@ import pytest
 import torch
 from torch import nn
 
+from tests.utils import use_capture_stream
 from vllm.compilation.counter import compilation_counter
 from vllm.compilation.decorators import ignore_torch_compile, support_torch_compile
 from vllm.config import (
@@ -24,6 +25,7 @@ MLP_SIZE = 128
 
 
 @torch.inference_mode
+@use_capture_stream()
 def run_model(
     vllm_config: VllmConfig, model: nn.Module, cudagraph_runtime_mode: CUDAGraphMode
 ):
