@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import pytest
 
@@ -61,6 +61,17 @@ GEMMA4_DSPARK_DEEPSPEC = DSparkCorrectnessConfig(
     language_model_only=True,
 )
 
+# This target's embeddings differ from the drafter's own. References from five
+# 200-question runs at temperature 1.0: accuracy 0.905-0.925, acceptance rate
+# 0.477-0.485, acceptance length 4.340-4.393.
+GEMMA4_QAT_DEEPSPEC = replace(
+    GEMMA4_DSPARK_DEEPSPEC,
+    model="google/gemma-4-12B-it-qat-w4a16-ct",
+    reference_accuracy=0.9,
+    reference_acceptance_rate=0.47,
+    reference_acceptance_len=4.34,
+)
+
 # Reference from 200 GSM8K questions at temperature 1.0.
 QWEN3_6_DSPARK_SPECULATORS = DSparkCorrectnessConfig(
     model="RedHatAI/Qwen3.6-35B-A3B-NVFP4",
@@ -82,6 +93,7 @@ QWEN3_6_DSPARK_SPECULATORS = DSparkCorrectnessConfig(
     [
         pytest.param(QWEN3_DSPARK_DEEPSPEC, id="qwen3-deepspec"),
         pytest.param(GEMMA4_DSPARK_DEEPSPEC, id="gemma4-deepspec"),
+        pytest.param(GEMMA4_QAT_DEEPSPEC, id="gemma4-qat-deepspec"),
         pytest.param(QWEN3_6_DSPARK_SPECULATORS, id="qwen3.6-speculators"),
     ],
 )

@@ -34,7 +34,7 @@ from .qwen3_dspark import (
     DSparkMarkovHead,
     Qwen3DSparkForCausalLM,
 )
-from .utils import extract_layer_index, maybe_prefix
+from .utils import extract_layer_index, maybe_prefix, process_eagle_weight
 
 
 class Gemma4DSparkAttention(Gemma4MTPAttention):
@@ -334,6 +334,7 @@ class Gemma4DSparkForCausalLM(Qwen3DSparkForCausalLM):
         for name, w in weights:
             if "lm_head" not in name:
                 name = "model." + name
+            process_eagle_weight(self, name)
             for pn, wn, shard in stacked:
                 if wn in name and (mapped := name.replace(wn, pn)) in params:
                     params[mapped].weight_loader(params[mapped], w, shard)
