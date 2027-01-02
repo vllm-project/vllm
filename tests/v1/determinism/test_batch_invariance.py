@@ -15,6 +15,7 @@ from utils import (
     _extract_step_logprobs,
     _prompt_with_tokens,
     _random_prompt,
+    rocm_backends,
     skip_if_not_cuda,
     skip_if_not_cuda_alike,
     skip_unsupported,
@@ -822,8 +823,10 @@ def test_logprobs_without_batch_invariance_should_fail(
 )
 @pytest.mark.parametrize(
     "backend",
-    ["TRITON_ATTN"]
-    if current_platform.is_rocm() or current_platform.is_xpu()
+    rocm_backends()
+    if current_platform.is_rocm()
+    else ["TRITON_ATTN"]
+    if current_platform.is_xpu()
     else ["FLASH_ATTN"],
 )
 def test_decode_logprobs_match_prefill_logprobs(

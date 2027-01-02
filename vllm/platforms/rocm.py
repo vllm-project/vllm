@@ -511,6 +511,7 @@ def _get_backend_priorities(
     use_mla: bool,
     use_sparse: bool,
     use_kv_connector: bool = False,
+    use_batch_invariant: bool = False,
 ) -> list[AttentionBackendEnum]:
     from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
 
@@ -548,6 +549,22 @@ def _get_backend_priorities(
         else:
             backends.append(AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
     backends.append(AttentionBackendEnum.TRITON_ATTN)
+    if use_batch_invariant and AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN in backends:
+        from vllm.v1.attention.backends.rocm_aiter_unified_attn import (
+            aiter_unified_attention_decode_matches_prefill,
+        )
+
+        if not aiter_unified_attention_decode_matches_prefill():
+            # Batch-invariant AITER unified attention then runs every decode
+            # step on its prefill schedule, which is slower than TRITON_ATTN.
+            # It goes behind TRITON_ATTN and stays selectable with
+            # --attention-backend.
+            backends = [
+                backend
+                for backend in backends
+                if backend != AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN
+            ]
+            backends.append(AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
     backends.append(AttentionBackendEnum.TURBOQUANT)
     backends.append(AttentionBackendEnum.ROCM_OCTAVE)
     backends.append(AttentionBackendEnum.ULTRAQUANT)
@@ -739,6 +756,7 @@ class RocmPlatform(Platform):
             attn_selector_config.use_mla,
             attn_selector_config.use_sparse,
             attn_selector_config.use_kv_connector,
+            attn_selector_config.use_batch_invariant,
         )
         from vllm.config import get_current_vllm_config_or_none
 

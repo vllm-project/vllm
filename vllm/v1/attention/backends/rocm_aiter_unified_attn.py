@@ -6,6 +6,7 @@ from typing import ClassVar
 
 import torch
 
+import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import IS_AITER_FOUND, rocm_aiter_ops
 from vllm.config import get_current_vllm_config_or_none
@@ -15,7 +16,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8StaticTensorSym,
 )
-from vllm.platforms.rocm import on_gfx1250
+from vllm.platforms.rocm import on_gfx942, on_gfx1250
 from vllm.v1.attention.backend import (
     AttentionLayer,
     AttentionType,
@@ -46,6 +47,57 @@ def _kv_connector_enabled() -> bool:
         return False
     kv_transfer_config = vllm_config.kv_transfer_config
     return kv_transfer_config is not None and kv_transfer_config.is_kv_transfer_instance
+
+
+def _aiter_unified_attention_deterministic_supported():
+    """AITER's probe for its batch-invariant unified attention, or None when the
+    installed AITER has no such mode (ROCm/aiter#10000, >=0.1.34)."""
+    try:
+        from aiter.ops.triton.attention.unified_attention import (
+            unified_attention_deterministic_supported,
+        )
+    except ImportError:
+        return None
+    return unified_attention_deterministic_supported
+
+
+def aiter_unified_attention_decode_matches_prefill() -> bool:
+    """Whether AITER's batch-invariant unified attention gives a one-token row
+    the same bits in a decode batch as on its prefill schedule. AITER reports
+    it with a probe, and an AITER without the probe does not give them."""
+    try:
+        from aiter.ops.triton.attention.unified_attention import (
+            unified_attention_deterministic_decode_matches_prefill,
+        )
+    except ImportError:
+        return False
+    return unified_attention_deterministic_decode_matches_prefill()
+
+
+def _batch_invariant_unsupported_reasons(
+    head_size: int,
+    dtype: torch.dtype,
+    kv_cache_dtype: CacheDType | None,
+    block_size: int | None,
+) -> list[str]:
+    """Why AITER's batch-invariant unified attention cannot serve this layer."""
+    supported = _aiter_unified_attention_deterministic_supported()
+    if supported is None:
+        return []  # already reported through supports_batch_invariance()
+    reasons = []
+    if kv_cache_dtype not in (None, "auto", "bfloat16") or not supported(
+        prefill=True,
+        q_dtype=dtype,
+        kv_cache_dtype=dtype,
+        v_cache_dtype=dtype,
+        backend="triton",
+        head_size=head_size,
+    ):
+        reasons.append(
+            "batch invariance needs bf16 queries and KV cache and a head size "
+            "AITER's batch-invariant unified attention supports"
+        )
+    return reasons
 
 
 class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
@@ -83,6 +135,28 @@ class RocmAiterUnifiedAttentionBackend(RocmAttentionBackend):
     @classmethod
     def get_preferred_block_size(cls, default_block_size: int) -> int:
         return 64
+
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        # gfx942 only: on other archs AITER runs decode and prefill on
+        # different kernels, which need not give a token the same bits.
+        return (
+            on_gfx942()
+            and _aiter_unified_attention_deterministic_supported() is not None
+        )
+
+    @classmethod
+    def validate_configuration(
+        cls, head_size, dtype, kv_cache_dtype, block_size, *args, **kwargs
+    ) -> list[str]:
+        invalid_reasons = super().validate_configuration(
+            head_size, dtype, kv_cache_dtype, block_size, *args, **kwargs
+        )
+        if kwargs.get("use_batch_invariant"):
+            invalid_reasons += _batch_invariant_unsupported_reasons(
+                head_size, dtype, kv_cache_dtype, block_size
+            )
+        return invalid_reasons
 
     @classmethod
     def supports_block_size(cls, block_size: int | None) -> bool:
@@ -202,6 +276,16 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         from vllm.platforms.rocm import on_gfx11
 
         self.unified_attention = unified_attention
+        # Passed only under the flag: older AITER has no such argument.
+        self._batch_invariant_kwargs = (
+            {"deterministic": True} if envs.VLLM_BATCH_INVARIANT else {}
+        )
+        # Under the flag every batch takes AITER's prefill schedule, unless
+        # AITER's decode schedule gives a one-token row the same bits.
+        self._pin_prefill_schedule = (
+            envs.VLLM_BATCH_INVARIANT
+            and not aiter_unified_attention_decode_matches_prefill()
+        )
         # RDNA3 has no low precision MMA, preserve query precision
         self.supports_quant_query_input = not on_gfx11()
 
@@ -311,6 +395,14 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         cu_seqlens_q = attn_metadata.query_start_loc
         seqused_k = attn_metadata.seq_lens
         max_seqlen_q = attn_metadata.max_query_len
+        if self._pin_prefill_schedule:
+            # AITER runs a batch whose longest query is one token on its decode
+            # schedule and any other batch on its prefill schedule. Here the two
+            # can give the same token different bits. A decode step, the
+            # one-token tail of a chunked or prefix-cached prompt and a decode
+            # row batched with a prefill must all agree, so every batch takes
+            # the prefill schedule.
+            max_seqlen_q = max(2, max_seqlen_q)
         max_seqlen_k = attn_metadata.max_seq_len
         block_table = attn_metadata.block_table
 
@@ -336,6 +428,7 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
                 sinks=self.sinks,
                 output_scale=output_scale,
                 shuffled_kv_cache=self._use_shuffle_kv,
+                **self._batch_invariant_kwargs,
             )
         else:
             # The aiter kernel is causal-only. Non-causal cross-attention
