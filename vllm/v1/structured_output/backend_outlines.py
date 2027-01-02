@@ -69,6 +69,10 @@ class OutlinesBackend(StructuredOutputBackend):
             choices = json.loads(grammar_spec)
             choices = [regex_escape(c) for c in choices]
             regex = "(" + "|".join(choices) + ")"
+            # Without `$`, outlines_core can drop choices that extend another choice.
+            # It cannot compile `$` if the regex matches the empty string.
+            if choices and all(choices):
+                regex += "$"
         else:
             raise ValueError(
                 f"Invalid request type for Outlines backend ({request_type!s})"
