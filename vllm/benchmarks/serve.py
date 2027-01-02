@@ -1077,6 +1077,7 @@ async def benchmark(
                 [random.choice(lora_modules_list) for _ in range(len(input_requests))]
             )
 
+    should_stop_profile = False
     if profile:
         print("Starting profiler...")
         profile_output = await async_request_profile(
@@ -1084,6 +1085,8 @@ async def benchmark(
             session,
             extra_headers=extra_headers,
         )
+        # A 409 means another session is active. A 502 can mean a partial start.
+        should_stop_profile = profile_output.status_code != 409
         if profile_output.success:
             print("Profiler started")
 
@@ -1642,7 +1645,7 @@ async def benchmark(
 
     print("=" * 50)
 
-    if profile:
+    if should_stop_profile:
         print("Stopping profiler...")
         profile_output = await async_request_profile(
             base_url + "/stop_profile",
@@ -2012,9 +2015,9 @@ def add_cli_args(parser: FlexibleArgumentParser):
         "--metric-percentiles",
         type=str,
         default="99",
-        help="Comma-separated list of percentiles for selected metrics. "
+        help="Comma-separated list of percentiles from 0 to 100 inclusive. "
         'To report 25-th, 50-th, and 75-th percentiles, use "25,50,75". '
-        'Default value is "99".'
+        'Default value is "99". '
         'Use "--percentile-metrics" to select metrics.',
     )
     parser.add_argument(
@@ -2215,6 +2218,17 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
     print(redact_sensitive_namespace(args, _SENSITIVE_ARG_FIELDS))
     if args.max_concurrency is not None and args.max_concurrency <= 0:
         raise ValueError("--max-concurrency must be greater than 0")
+
+    try:
+        selected_percentiles = [float(p) for p in args.metric_percentiles.split(",")]
+    except ValueError as exc:
+        raise ValueError(
+            "--metric-percentiles expects comma-separated numbers"
+        ) from exc
+    if not all(0 <= p <= 100 for p in selected_percentiles):
+        raise ValueError(
+            "--metric-percentiles values must be between 0 and 100 inclusive"
+        )
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -2443,7 +2457,7 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         num_warmups=args.num_warmups,
         profile=args.profile,
         selected_percentile_metrics=percentile_metrics.split(","),
-        selected_percentiles=[float(p) for p in args.metric_percentiles.split(",")],
+        selected_percentiles=selected_percentiles,
         ignore_eos=args.ignore_eos,
         goodput_config_dict=goodput_config_dict,
         max_concurrency=args.max_concurrency,

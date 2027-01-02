@@ -5,7 +5,7 @@ from `history`, not the caches: each row selects its K best keys, and the output
 is attention over them. Indexer keys are E2M1 with a 6 per block of 16: exact."""
 
 import math
-from dataclasses import replace
+from dataclasses import fields, replace
 from functools import partial
 from itertools import accumulate
 from types import SimpleNamespace
@@ -38,6 +38,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import nvfp4_kv_cache_full_dim, nvfp4_split_data_scale
 from vllm.v1.attention.backend import CommonAttentionMetadata
+from vllm.v1.core.kv_cache_planning import layer_tp_replicas
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
 from vllm.v1.worker.utils import AttentionGroup
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -126,6 +127,7 @@ def worker_config(
     config = VllmConfig(compilation_config=CompilationConfig(**compile))
     if drafts:  # MTP: a decode request verifies 1 + drafts tokens
         config.speculative_config = SimpleNamespace(
+            method="mtp",
             num_speculative_tokens=drafts,
             kv_cache_dtype=None,  # the target's
             parallel_drafting=False,
@@ -961,6 +963,47 @@ def test_uniform_slots_skip_missing_positions_and_padding() -> None:
     assert torch.equal(mapped, expected)
 
 
+@pytest.mark.parametrize("query_lens", [(1, 1, 1), (1, 1, 0)], ids=["full", "padded"])
+@torch.inference_mode()
+def test_draft_decode_update_matches_build(query_lens, workspace_init) -> None:
+    """A draft decode step's metadata, updated in place by a CUDA graph after
+    the lengths advance and a draft prefill reuses the builders' buffers, is
+    exactly what build() makes for the advanced batch. A padded request (no
+    query) sends the slots down their general path."""
+    fixture = SdsaFixture(worker_config(20, 8192, 12, drafts=3))
+    assert all(b.supports_draft_decode_metadata_update for b in fixture.builders)
+    seq_lens = [4095, 64, query_lens[-1]]
+    fixture.step(BatchSpec(seq_lens, list(query_lens)))
+    metadata = [fixture.metadata[name] for name in fixture.names]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        for builder, own in zip(fixture.builders, metadata):
+            builder.update_draft_decode_metadata(own)
+    fixture.step(BatchSpec([100, 200, 300], [4, 4, 4]))  # a draft prefill
+    advanced = [length + query for length, query in zip(seq_lens, query_lens)]
+    fixture.lengths[0, :4] = torch.tensor([0, *accumulate(query_lens)])
+    fixture.lengths[1, :3] = torch.tensor(advanced)
+    graph.replay()
+    updated = [
+        {
+            field.name: value.clone() if isinstance(value, torch.Tensor) else value
+            for field in fields(own)
+            if field.name != "common"
+            for value in [getattr(own, field.name)]
+        }
+        for own in metadata
+    ]
+    fixture.step(BatchSpec(advanced, list(query_lens)))
+    for name, own in zip(fixture.names, updated):
+        built = fixture.metadata[name]
+        for key, value in own.items():
+            expected = getattr(built, key)
+            if isinstance(value, torch.Tensor):
+                assert torch.equal(value, expected), key
+            else:
+                assert value == expected, key
+
+
 @pytest.mark.parametrize("top_k", [512, 2048])
 def test_sdsa_retains_logical_selections_before_prefill_union(top_k):
     """Unpad tiled query rows without converting their keys to physical slots."""
@@ -1376,3 +1419,12 @@ def test_write_index_qk_fp8_scaling_and_edge_cases() -> None:
     assert packed_query[:2, :2].float().tolist() == [[prefill.E4M3_MAX, -112.0]] * 2
     assert not bool(packed_query.isnan().any())
     assert packed_query[2:5, 0].float().tolist() == [0.0, prefill.E4M3_MAX, 0.0]
+
+
+def test_core_cache_is_replicated_across_tp():
+    spec = backend.SdsaAttentionBackend.customize_spec(
+        AttentionSpec(
+            block_size=PAGE, num_kv_heads=1, head_size=HEAD, dtype=torch.uint8
+        )
+    )
+    assert layer_tp_replicas(spec, tp_size=4, dcp_size=1) == 4

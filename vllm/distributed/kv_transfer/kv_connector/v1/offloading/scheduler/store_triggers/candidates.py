@@ -17,9 +17,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state imp
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.base import (  # noqa: E501
     StoreJobSink,
 )
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_coordinator import replay_boundaries
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    SlidingWindowManager,
+    SparseSlidingWindowManager,
+)
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     LoadStoreSpec,
@@ -45,7 +49,8 @@ class StoreCandidates(NamedTuple):
     positions: list[int]
     # the chunk of each key
     key_chunks: list[KeyChunk]
-    # (start_chunk_idx, end_chunk_idx) of each group
+    # One (start, end) per group, even when it offers no keys. The handler
+    # advances its cursor to end after applying any retry cuts.
     group_ranges: list[tuple[int, int]]
 
 
@@ -54,6 +59,8 @@ def select_store_candidates(
     scheduler_output: SchedulerOutput,
     req_status: RequestOffloadState,
     start_chunk_idxs: Sequence[int],
+    *,
+    num_hit_tokens: int | None = None,
 ) -> StoreCandidates | None:
     """Select the computed chunks of a request, from the given chunk of each group.
 
@@ -63,6 +70,7 @@ def select_store_candidates(
         req_status: the request.
         start_chunk_idxs: for each group, the first chunk that the trigger did
             not store yet.
+        num_hit_tokens: select only chunks of this cache hit, if given.
 
     Returns:
         Return None only for a running request when no group can advance.
@@ -73,8 +81,13 @@ def select_store_candidates(
     blocks_per_chunk = config.blocks_per_chunk
     req = req_status.req
     finished = req.is_finished()
+    # ON_HIT can drain after finish, but only within the original hit.
+    revisit_tail = finished and num_hit_tokens is None
 
-    if req.status is RequestStatus.FINISHED_ABORTED:
+    if num_hit_tokens is not None:
+        # A preempted request has no computed tokens, and its block ids are stale.
+        num_tokens_after_batch = min(num_hit_tokens, req.num_computed_tokens)
+    elif req.status is RequestStatus.FINISHED_ABORTED:
         num_tokens_after_batch = req.num_computed_tokens
     elif finished:
         num_tokens_after_batch = _committed_num_tokens(req)
@@ -102,6 +115,8 @@ def select_store_candidates(
     group_store_ranges: list[tuple[int, int]] = []
 
     reachable_boundaries = store_boundaries(config, req)
+    if num_hit_tokens is not None:
+        reachable_boundaries += (num_hit_tokens,)
 
     for config_group_idx, (group_config, group_state, stored_chunk_idx) in enumerate(
         zip(config.kv_group_configs, req_status.group_states, start_chunk_idxs)
@@ -110,20 +125,23 @@ def select_store_candidates(
             group_config, group_state, num_offloadable_tokens
         )
 
+        # Only a finished request can revisit chunks below the cursor.
+        if not finished and num_chunks <= stored_chunk_idx:
+            group_store_ranges.append((stored_chunk_idx, num_chunks))
+            continue
+
         start_chunk_idx = stored_chunk_idx
         prompt_horizon_chunks = (
             prompt_offloadable_tokens // group_config.tokens_per_chunk
         )
-        final_swa_alignment_blocks = _final_swa_alignment_blocks(config, group_config)
-        reconsider_final_swa_tail = (
-            finished
-            and num_chunks != prompt_horizon_chunks
-            and config.retention_interval is None
-            and final_swa_alignment_blocks is not None
-        )
+        decode_tail = None
+        if revisit_tail and config.retention_interval == 0:
+            decode_tail = _decode_window(config, req_status, config_group_idx)
+            if decode_tail is not None:
+                start_chunk_idx = min(start_chunk_idx, decode_tail.start)
         if config.retention_interval is not None:
             store_horizon_chunks = None
-        elif finished:
+        elif num_hit_tokens is not None or finished:
             store_horizon_chunks = num_chunks
         elif num_chunks <= prompt_horizon_chunks:
             store_horizon_chunks = prompt_horizon_chunks
@@ -131,21 +149,24 @@ def select_store_candidates(
             # An active decode frontier is not a final request
             # boundary. Only fixed alignment tails are reachable.
             store_horizon_chunks = None
-        if reconsider_final_swa_tail:
-            assert final_swa_alignment_blocks is not None
-            start_chunk_idx = min(
-                start_chunk_idx,
-                _segment_start_chunk(
-                    blocks_per_chunk, final_swa_alignment_blocks, num_chunks
-                ),
-            )
+        if (
+            revisit_tail
+            and config.retention_interval is None
+            and num_chunks != prompt_horizon_chunks
+        ):
+            alignment = _final_swa_alignment_blocks(config, group_config)
+            if alignment is not None:
+                start_chunk_idx = min(
+                    start_chunk_idx,
+                    _segment_start_chunk(blocks_per_chunk, alignment, num_chunks),
+                )
         group_store_ranges.append((start_chunk_idx, num_chunks))
 
         if group_config.requires_cow_source or num_chunks <= start_chunk_idx:
             continue
 
         prompt_horizon_block_mask: list[bool] | None = None
-        if reconsider_final_swa_tail:
+        if start_chunk_idx < stored_chunk_idx:
             prompt_horizon_block_mask = _reachable_store_block_mask(
                 config=config,
                 group_config=group_config,
@@ -163,8 +184,9 @@ def select_store_candidates(
             num_chunks,
             final_segment_end_chunk_idx=store_horizon_chunks,
             reachable_boundaries=reachable_boundaries,
+            decode_tail=decode_tail,
         ):
-            if reconsider_final_swa_tail and abs_chunk_idx < stored_chunk_idx:
+            if abs_chunk_idx < stored_chunk_idx:
                 key_idx = abs_chunk_idx - start_chunk_idx
                 if prompt_horizon_block_mask is None or any(
                     prompt_horizon_block_mask[key_idx * blocks_per_chunk + b]
@@ -365,6 +387,40 @@ def store_boundaries(
     return boundaries
 
 
+def window_is_masked(
+    config: SchedulerOffloadConfig,
+    group_config: GroupOffloadConfig,
+    hit_tokens: int,
+    num_request_tokens: int,
+    num_chunks: int,
+    reachable_boundaries: tuple[int, ...],
+) -> bool:
+    """Whether the store mask excludes a chunk needed to load this window."""
+    start = group_config.load_start_chunk(hit_tokens, num_request_tokens)
+    end = cdiv(hit_tokens, group_config.tokens_per_chunk)
+    if start >= end:
+        return False
+    mask = _reachable_store_block_mask(
+        config,
+        group_config,
+        start_chunk_idx=start,
+        end_chunk_idx=end,
+        final_segment_end_chunk_idx=(
+            num_chunks if config.retention_interval is None else None
+        ),
+        reachable_boundaries=reachable_boundaries,
+    )
+    if mask is None:
+        return False
+    # As in iter_store_chunks, one reachable block keeps the whole chunk.
+    step = config.blocks_per_chunk
+    if step == 1:
+        return not all(mask)
+    return any(
+        not any(mask[i + b] for b in range(step)) for i in range(0, len(mask), step)
+    )
+
+
 def iter_store_chunks(
     config: SchedulerOffloadConfig,
     group_config: GroupOffloadConfig,
@@ -374,6 +430,7 @@ def iter_store_chunks(
     *,
     final_segment_end_chunk_idx: int | None,
     reachable_boundaries: tuple[int, ...],
+    decode_tail: range | None = None,
 ) -> Iterator[int]:
     """Yield chunks with live blocks at every position the load path can read."""
     blocks_per_chunk = config.blocks_per_chunk
@@ -387,6 +444,12 @@ def iter_store_chunks(
         final_segment_end_chunk_idx=final_segment_end_chunk_idx,
         reachable_boundaries=reachable_boundaries,
     )
+
+    if block_mask is not None and decode_tail:
+        # A replicated SWA group uses its own block span. Passing a token
+        # boundary through the global DCP multiplier would mark the wrong blocks.
+        for idx in decode_tail:
+            block_mask[idx - start_chunk_idx] = True
 
     # Leading nulls are safe only outside both the store mask and the reader's suffix.
     required_from = max(0, blocks_per_chunk - group_config.required_suffix_blocks)
@@ -449,21 +512,86 @@ def _reachable_store_block_mask(
     )
 
 
+def decode_alignment(
+    config: SchedulerOffloadConfig, group: GroupOffloadConfig
+) -> int | None:
+    """Alignment in chunks for groups that can store a decode window."""
+    if (
+        config.retention_interval != 0
+        or config.offload_prompt_only
+        or config.blocks_per_chunk != 1
+        or group.manager_cls not in (SlidingWindowManager, SparseSlidingWindowManager)
+    ):
+        return None
+    return _final_swa_alignment_blocks(config, group)
+
+
+def _decode_window_end(
+    req_status: RequestOffloadState, group_idx: int, alignment: int
+) -> int:
+    """Watch the first window even when lookahead delays its last hash."""
+    req = req_status.req
+    group = req_status.config.kv_group_configs[group_idx]
+    limit = min(req.num_computed_tokens - req.num_in_flight_tokens, req.num_tokens - 1)
+    if req_status.max_offload_tokens is not None:
+        limit = min(limit, req_status.max_offload_tokens)
+    chunks = req_status.storable_chunks(
+        group, req_status.group_states[group_idx], limit
+    )
+    end = chunks - chunks % alignment
+    if end <= 0 and req.status is RequestStatus.RUNNING:
+        return alignment if limit >= alignment * group.tokens_per_chunk else 0
+    return end
+
+
+def _decode_window(
+    config: SchedulerOffloadConfig, req_status: RequestOffloadState, group_idx: int
+) -> range | None:
+    """The complete window a finished request can store."""
+    group = config.kv_group_configs[group_idx]
+    alignment = decode_alignment(config, group)
+    req = req_status.req
+    if alignment is None or req.resumable:
+        return None
+    if req.status not in (
+        RequestStatus.FINISHED_STOPPED,
+        RequestStatus.FINISHED_LENGTH_CAPPED,
+        RequestStatus.FINISHED_REPETITION,
+        # The output processor reports stop strings to Core as aborts.
+        RequestStatus.FINISHED_ABORTED,
+    ):
+        return None
+    end = _decode_window_end(req_status, group_idx, alignment)
+    if end * group.tokens_per_chunk <= req.num_prompt_tokens:
+        return None
+    state = req_status.group_states[group_idx]
+    # An aligned hit has no right padding.
+    window = group.sliding_window_size_in_chunks
+    assert window is not None
+    tail = range(max(0, end - window), end)
+    # A resume needs the whole window, including any pages below the cursor.
+    if not all(state.block_ids[i] for i in tail):
+        return None
+    return tail
+
+
 def final_swa_tail_start_chunk(
     config: SchedulerOffloadConfig,
     req_status: RequestOffloadState,
     config_group_idx: int,
+    decode_alignment_chunks: int | None = None,
 ) -> int | None:
     """The lowest chunk that a finish-time store of the final SWA tail can read.
 
-    The final tail starts at the aligned segment of the store horizon at
-    finish. This uses a lower bound of that horizon: the tokens of a request
-    only grow, and an abort stores up to its computed tokens.
+    With sparse retention the cursor can pass the decode window before
+    the request finishes. With dense retention the current segment start
+    bounds the final partial segment because the committed prefix grows.
 
     Args:
         config: the scheduler offloading config.
         req_status: the request.
         config_group_idx: the index of the group in the offloading config.
+        decode_alignment_chunks: precomputed alignment for decode windows.
 
     Returns:
         The first chunk of the final tail, or None if the group has no final
@@ -471,8 +599,26 @@ def final_swa_tail_start_chunk(
 
     """
     group_config = config.kv_group_configs[config_group_idx]
+    if config.retention_interval == 0:
+        if req_status.req.status is not RequestStatus.RUNNING:
+            tail = _decode_window(config, req_status, config_group_idx)
+            return tail.start if tail is not None else None
+        if decode_alignment_chunks is None:
+            decode_alignment_chunks = decode_alignment(config, group_config)
+        if decode_alignment_chunks is None or req_status.req.resumable:
+            return None
+        # The reuse scan only needs a lower bound. Check page availability
+        # when the request finishes.
+        end = _decode_window_end(req_status, config_group_idx, decode_alignment_chunks)
+        if end <= 0:
+            return None
+        window = group_config.sliding_window_size_in_chunks
+        assert window is not None
+        return max(0, end - window)
+    if config.retention_interval is not None:
+        return None
     alignment_blocks = _final_swa_alignment_blocks(config, group_config)
-    if alignment_blocks is None or config.retention_interval is not None:
+    if alignment_blocks is None:
         return None
     num_chunks = req_status.storable_chunks(
         group_config,

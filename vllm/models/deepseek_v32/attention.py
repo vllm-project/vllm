@@ -56,6 +56,7 @@ if TYPE_CHECKING:
 
 class DeepseekV32Indexer(nn.Module):
     indexer_cache_cls = DeepseekV32IndexerCache
+    defer_k_projections: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -83,8 +84,8 @@ class DeepseekV32Indexer(nn.Module):
             prefix=f"{prefix}.wq_b",
         )
 
-        # wk + weights_proj run as one BF16 GEMM (wk_weights_proj)
-        init_indexer_wk_weights_proj(self, hidden_size, quant_config, prefix)
+        if not self.defer_k_projections:
+            init_indexer_wk_weights_proj(self, hidden_size, quant_config, prefix)
         self.k_norm = LayerNorm(self.head_dim, eps=1e-6, dtype=torch.float32)
         self.softmax_scale = self.head_dim**-0.5
 
@@ -133,6 +134,7 @@ class DeepseekV32Attention(MLAAttention):
     indexer_cls: "type[DeepseekV32Indexer]" = DeepseekV32Indexer
     supports_pcp_dcp: ClassVar[bool] = True
     supports_sparse_pcp_cudagraph: bool = True
+    supports_shardq: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -222,7 +224,8 @@ class DeepseekV32Attention(MLAAttention):
             # MTP draft steps reuse each token slot's top-k, which ShardQ's
             # compact per-rank layout would break. Under DCP only indexer layers
             # gather their MLA context, so shared-top-k models keep the DCP path.
-            shardq_eligible=not is_mtp_layer
+            shardq_eligible=self.supports_shardq
+            and not is_mtp_layer
             and (
                 vllm_config.parallel_config.decode_context_parallel_size == 1
                 or not skip_topk_layers
@@ -341,10 +344,14 @@ class DeepseekV32Attention(MLAAttention):
     ) -> torch.Tensor:
         layer_attn_metadata, _, _, mla_slot = get_attention_context(self.layer_name)
         q_proj_pcp = _uses_q_proj_pcp(layer_attn_metadata)
-        full_num_tokens = positions.shape[0]
-        cache_positions = positions
+        cache_positions, rope_cache, indexer_rope_cache = self._get_rope_inputs(
+            positions
+        )
+        full_num_tokens = cache_positions.shape[0]
+        rope_positions = cache_positions
         if q_proj_pcp:
-            positions = sp_shard(positions)
+            rope_positions = sp_shard(cache_positions)
+            positions = rope_positions
             if hidden_states.shape[0] == full_num_tokens:
                 hidden_states = sp_shard(hidden_states)
         # Captured: A-projections (+ indexer A-GEMM on indexer layers).
@@ -417,7 +424,7 @@ class DeepseekV32Attention(MLAAttention):
             indexer_k_norm_w = self.indexer.k_norm.weight
             indexer_k_norm_bias = self.indexer.k_norm.bias
             indexer_k_norm_eps = self.indexer.k_norm.eps
-            indexer_k_rope_cos_sin_cache = self.indexer_rope_emb.cos_sin_cache
+            indexer_k_rope_cos_sin_cache = indexer_rope_cache
             indexer_cache_shuffled = self.indexer.k_cache.uses_shuffled_layout
             indexer_k_cache = None if self.use_pcp else self.indexer.k_cache.kv_cache
             index_k_out = torch.empty_like(index_k) if self.use_pcp else None
@@ -456,7 +463,7 @@ class DeepseekV32Attention(MLAAttention):
             self.kv_a_layernorm.weight,
             self.kv_a_layernorm.variance_epsilon,
             k_pe,
-            self.rotary_emb.cos_sin_cache,
+            rope_cache,
             index_k,
             indexer_k_norm_w,
             indexer_k_norm_bias,
@@ -513,11 +520,11 @@ class DeepseekV32Attention(MLAAttention):
             index_q = None
 
         index_q_fp8, index_weights_out, mqa_q = fused_q(
-            positions,
+            rope_positions,
             q_pe,
-            self.rotary_emb.cos_sin_cache,
+            rope_cache,
             index_q,
-            self.indexer_rope_emb.cos_sin_cache if has_indexer else None,
+            indexer_rope_cache if has_indexer else None,
             ql_nope,
             self._q_scale,
             index_weights,
@@ -544,6 +551,15 @@ class DeepseekV32Attention(MLAAttention):
             self.layer_name,
         )
         return self.o_proj(output)[0]
+
+    def _get_rope_inputs(
+        self, positions: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return (
+            positions,
+            self.rotary_emb.cos_sin_cache,
+            self.indexer_rope_emb.cos_sin_cache,
+        )
 
     @eager_break_during_capture
     @maybe_transfer_kv_layer

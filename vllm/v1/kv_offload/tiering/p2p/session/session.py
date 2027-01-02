@@ -133,6 +133,7 @@ class P2PSession:
         transport: DataTransport,
         local_block_len: int,
         local_hash_seed: str,
+        local_reference_hash: bytes,
         conn: ControlConnection | None = None,
     ) -> None:
         self.peer_id = peer_id
@@ -140,6 +141,7 @@ class P2PSession:
         self._transport = transport
         self._local_block_len = local_block_len
         self._local_hash_seed = local_hash_seed
+        self._local_reference_hash = local_reference_hash
         self._conn: ControlConnection | None = None
 
         self._send_ready = False  # True after the peer acked our ConnectMsg
@@ -214,6 +216,11 @@ class P2PSession:
             or self._server.has_pending_results
             or self._server.has_inflight_transfers
         )
+
+    @property
+    def inflight_transfer_ids(self) -> tuple[int, ...]:
+        """Snapshot of outbound server transfer IDs currently in flight."""
+        return self._server.inflight_transfer_ids
 
     @property
     def death_reason(self) -> str:
@@ -624,6 +631,7 @@ class P2PSession:
                 msg[TransferDoneMsg.KV_REQUEST_ID],
                 msg[TransferDoneMsg.SUCCESS],
                 msg[TransferDoneMsg.ROUND_SEQ],
+                msg.get(TransferDoneMsg.SUCCESSFUL_PREFIX_LEN, 0),
             )
         elif msg_type == AbortAckMsg.TYPE:
             AbortAckMsg.validate(msg)
@@ -685,6 +693,16 @@ class P2PSession:
                     f"config fingerprint mismatch from {self.peer_id}: "
                     f"remote={remote_fp!r}, local={local_fp!r}"
                 )
+            # Before the seed: with other algorithms the seeds can differ too,
+            # and the seed error names only PYTHONHASHSEED.
+            remote_hash = msg.get(ConnectMsg.REFERENCE_HASH)
+            if remote_hash is not None and remote_hash != self._local_reference_hash:
+                raise ValueError(
+                    f"hash algorithm mismatch from {self.peer_id}: reference "
+                    f"block hash remote={remote_hash.hex()}, "
+                    f"local={self._local_reference_hash.hex()}. Set the same "
+                    "--prefix-caching-hash-algo on all P2P peers."
+                )
             if msg[ConnectMsg.HASH_SEED] != self._local_hash_seed:
                 raise ValueError(
                     f"hash seed mismatch from {self.peer_id}: "
@@ -704,6 +722,14 @@ class P2PSession:
                         f"local={field.value!r}. Configure the same value "
                         "on all P2P peers, or remove the key everywhere."
                     )
+            if remote_hash is None:
+                logger.warning(
+                    "P2PSession %s: peer does not advertise a reference block "
+                    "hash, so its hash algorithm cannot be verified. If lookups "
+                    "between the two peers never hit or loads time out, check "
+                    "that --prefix-caching-hash-algo is the same on both.",
+                    self.peer_id,
+                )
             registration = self._transport.add_remote_peer_async(
                 self.peer_id,
                 agent_metadata=msg[ConnectMsg.AGENT_METADATA],
@@ -784,6 +810,7 @@ class P2PSession:
             ConnectMsg.BLOCK_LEN: self._transport.block_len,
             ConnectMsg.CONFIG_FINGERPRINT: self._transport.config_fingerprint,
             ConnectMsg.HASH_SEED: self._local_hash_seed,
+            ConnectMsg.REFERENCE_HASH: self._local_reference_hash,
         }
         compat = {
             key: field.value

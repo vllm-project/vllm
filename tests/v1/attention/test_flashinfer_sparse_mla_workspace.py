@@ -192,6 +192,8 @@ def test_prims_ts_shardq_reserves_the_rank_slice():
     impl.__dict__.update(
         use_prims_ts=True,
         use_shardq=True,
+        _sparse_bank_widths=[],
+        _supports_nvfp4_fa4_prefill=False,
         num_heads=12,
         dcp_world_size=1,
         kv_lora_rank=512,

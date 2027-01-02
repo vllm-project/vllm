@@ -363,6 +363,22 @@ class _DeferredRoPEKVCache:
     num_padded_heads: int
 
 
+def _concat_dcp_query(ql_nope: torch.Tensor, q_pe: torch.Tensor) -> torch.Tensor:
+    """Pack the transposed BMM output and strided RoPE slice for DCP."""
+    if (
+        current_platform.is_cuda()
+        and ql_nope.shape[-1] == 512
+        and q_pe.shape[-1] == 64
+        and ql_nope.dtype == q_pe.dtype
+        and ql_nope.dtype in (torch.bfloat16, torch.float16)
+        and ql_nope.stride(-1) == q_pe.stride(-1) == 1
+    ):
+        q = ql_nope.new_empty((*ql_nope.shape[:-1], 576))
+        ops.concat_mla_q(ql_nope, q_pe, q)
+        return q
+    return torch.cat((ql_nope, q_pe), dim=-1)
+
+
 def _detect_output_quant_key(
     output: torch.Tensor,
     output_scale: torch.Tensor | None,
@@ -1398,7 +1414,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             # Only ranks attending sharded KV need the other TP ranks' heads.
             if dcp is not None and self.impl.dcp_world_size > self.impl.pcp_world_size:
                 if isinstance(local_q, tuple):
-                    local_q = torch.cat(local_q, dim=-1)
+                    local_q = _concat_dcp_query(*local_q)
                 if self.use_pcp:
                     local_q = get_tp_group().all_gather(local_q, dim=1)
                 elif local_q.shape[1] == self.num_heads:

@@ -5,7 +5,7 @@ import copy
 import torch
 import torch.nn as nn
 
-from vllm.config import VllmConfig, replace
+from vllm.config import ParallelConfig, VllmConfig, replace
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
@@ -30,6 +30,26 @@ def with_draft_dtype(vllm_config: VllmConfig, dtype: torch.dtype) -> VllmConfig:
     return vllm_config
 
 
+def draft_parallel_config(
+    parallel_config: ParallelConfig, draft_tensor_parallel_size: int
+) -> ParallelConfig:
+    """The target's parallel config at the draft's TP size: at
+    `draft_tensor_parallel_size=1` the draft is replicated on every TP rank.
+
+    The target's `dbo_schedule` describes the target's topology: under pure TP
+    it is `all-reduce-overlap` (filled in even with DBO off), which
+    `ParallelConfig` rejects below TP 2, so a draft at another TP size
+    re-resolves it. The draft forward is never microbatched.
+    """
+    if draft_tensor_parallel_size == parallel_config.tensor_parallel_size:
+        return parallel_config
+    return replace(
+        parallel_config,
+        tensor_parallel_size=draft_tensor_parallel_size,
+        dbo_schedule=None,
+    )
+
+
 def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
     from vllm.compilation.backends import set_model_tag
     from vllm.model_executor.models.qwen3_dflash import (
@@ -43,6 +63,11 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
     # a non-causal layer onto a causal-only backend would fail.
     draft_vllm_config = replace(
         vllm_config,
+        parallel_config=draft_parallel_config(
+            vllm_config.parallel_config,
+            speculative_config.draft_tensor_parallel_size
+            or vllm_config.parallel_config.tensor_parallel_size,
+        ),
         attention_config=replace(
             vllm_config.attention_config,
             use_non_causal=dflash_has_any_non_causal(draft_model_config.hf_config),

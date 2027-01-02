@@ -32,6 +32,10 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import (
     ECMooncakeConnectorMetadata,
     ECMooncakePushSpec,
 )
+from vllm.distributed.ec_transfer.ec_connector.mooncake.reservation import (
+    ConsumerReservationState,
+    ReservationEvent,
+)
 from vllm.distributed.ec_transfer.ec_connector.mooncake.state import (
     SchedulerTransferState,
 )
@@ -465,6 +469,162 @@ def test_refresh_cancel_does_not_fail_writer_but_fails_orphaned_follower(live_co
     assert c.sched.take_unavailable_requests() == set()
 
 
+@pytest.mark.parametrize("follower", [False, True], ids=["writer", "follower"])
+def test_terminal_cancel_after_refresh_blocks_retry(live_consumer, follower):
+    c = live_consumer
+    mgr = c.worker._reservations
+    if follower:
+        writer = c.client.request(c.addr, _reserve_payload("writer", "h"))
+    payload = _reserve_payload("t", "h")
+    res = c.client.request(c.addr, payload)
+    assert res["write"] == (not follower)
+    record = mgr.status("t")
+    assert mgr.cancel("t", res["reservation_id"], abandon=True, refresh=True)
+    assert record.state is ConsumerReservationState.EXPIRED
+
+    cancel = make_cancel_request("t")
+    assert c.client.request(c.addr, cancel) == {"cancelled": True}
+    assert c.client.request(c.addr, cancel) == {"cancelled": True}
+    assert record.writer_id == ""
+    retry = c.client.request(c.addr, payload)
+    assert retry["cancelled"] is True
+    assert retry["write"] is False
+    if follower:
+        assert mgr.complete("writer", writer["reservation_id"]) == (True, True)
+
+
+def test_refresh_is_idempotent_and_rejects_stale_ids(live_consumer):
+    c = live_consumer
+    mgr = c.worker._reservations
+    res = c.client.request(c.addr, _reserve_payload("t", "h"))
+    rid = res["reservation_id"]
+    assert mgr.cancel("t", rid, abandon=True, refresh=True)
+    assert not mgr.cancel("t", "stale")
+    assert mgr.cancel("t", rid, abandon=True, refresh=True)
+    retry = _reserve_and_complete(c.client, c.addr, "t", "h")
+    assert retry["write"] is True
+    assert retry["reservation_id"] != rid
+    assert not mgr.cancel("t", rid, abandon=True, refresh=True)
+    assert not mgr.cancel("t", rid)
+
+
+@pytest.mark.parametrize("abandon", [False, True])
+def test_terminal_cancel_after_ready_expiry_blocks_retry(live_consumer, abandon):
+    c = live_consumer
+    mgr = c.worker._reservations
+    res = _reserve_and_complete(c.client, c.addr, "t", "h")
+    # Keep the control server from draining the failure event.
+    with c.worker._consumer_memory.lock:
+        record = mgr.status("t")
+        record.expires_at = 0
+        assert mgr.expire() == 1
+        assert record.state is ConsumerReservationState.EXPIRED
+        deadline = time.monotonic() + config_mod._RESERVATION_TTL_SECONDS
+        assert mgr.cancel("t", res["reservation_id"], abandon=abandon)
+        assert record.expires_at >= deadline
+        assert mgr.cancel("t", res["reservation_id"], abandon=abandon)
+        failed = ReservationEvent("t", False, "h", "EC producer abandoned push")
+        assert mgr.drain_events() == ([failed] if abandon else [])
+
+    retry = c.client.request(c.addr, _reserve_payload("t", "h"))
+    assert retry["cancelled"] is True
+    assert retry["write"] is False
+
+
+@pytest.mark.parametrize("finish", ["complete", "refresh"])
+def test_terminal_cancel_during_expiry_protects_writer_until_release(
+    live_consumer, finish
+):
+    c = live_consumer
+    mgr = c.worker._reservations
+    payload = _reserve_payload("t", "h")
+    res = c.client.request(c.addr, payload)
+    record = mgr.status("t")
+    allocation = record.allocation
+    assert allocation is not None
+    record.expires_at = 0
+    mgr.expire()
+    assert record.state is ConsumerReservationState.EXPIRE_PENDING
+
+    assert mgr.cancel("t", "")
+    assert record.state is ConsumerReservationState.CANCEL_PENDING
+    assert mgr.cancel("t", "")
+    assert record.allocation is allocation
+    assert not mgr.wait_for_writers(timeout=0)
+    if finish == "refresh":
+        with c.worker._consumer_memory.lock:
+            assert mgr.cancel("t", res["reservation_id"], abandon=True, refresh=True)
+            assert mgr.drain_events() == []
+    else:
+        assert mgr.complete("t", res["reservation_id"]) == (True, False)
+    assert mgr.wait_for_writers(timeout=0)
+    assert record.state is ConsumerReservationState.CANCELLED
+    assert record.allocation is None
+    retry = c.client.request(c.addr, payload)
+    assert retry["cancelled"] is True
+    assert retry["write"] is False
+
+
+@pytest.mark.parametrize(
+    "pending",
+    [ConsumerReservationState.EXPIRE_PENDING, ConsumerReservationState.CANCEL_PENDING],
+)
+def test_abandon_pending_writer_releases_slot_and_reports_failure(
+    live_consumer, pending
+):
+    c = live_consumer
+    mgr = c.worker._reservations
+    res = c.client.request(c.addr, _reserve_payload("t", "h"))
+    record = mgr.status("t")
+    if pending is ConsumerReservationState.EXPIRE_PENDING:
+        record.expires_at = 0
+        mgr.expire()
+    else:
+        assert mgr.cancel("t", "")
+    assert record.state is pending
+    with c.worker._consumer_memory.lock:
+        assert mgr.cancel("t", res["reservation_id"], abandon=True)
+        assert mgr.drain_events() == [
+            ReservationEvent("t", False, "h", "EC producer abandoned push")
+        ]
+    assert record.state is ConsumerReservationState.CANCELLED
+    assert record.allocation is None
+    assert mgr.wait_for_writers(timeout=0)
+
+
+def test_late_refresh_of_cancelled_push_preserves_live_batch_mate(
+    live_consumer, monkeypatch, request
+):
+    c = live_consumer
+    mgr = c.worker._reservations
+    producer = _make_producer(c.cfg, monkeypatch, request)
+    cache = {
+        "cancelled": torch.zeros(SHAPE, dtype=torch.bfloat16),
+        "live": torch.ones(SHAPE, dtype=torch.bfloat16),
+    }
+    pushes = [
+        ECMooncakePushSpec(key, NBYTES, SHAPE, "bfloat16", c.addr, key) for key in cache
+    ]
+    producer.start_save_caches(ECMooncakeConnectorMetadata(pushes=pushes), cache)
+    records = producer._producer_pushes._records
+    cancelled, live = records["cancelled"], records["live"]
+    (stale,) = cancelled.reservation_future.result(timeout=5)
+    live.reservation_future.result(timeout=5)
+    stale["_received_at"] -= worker_mod._RESERVATION_REFRESH_SECONDS
+    assert mgr.cancel("cancelled", "")
+    assert mgr.status("cancelled").state is ConsumerReservationState.CANCEL_PENDING
+
+    producer.build_connector_worker_meta()
+    assert cancelled.batch_future is not None
+    assert live.batch_future is cancelled.batch_future
+    cancelled.batch_future.result(timeout=5)
+    assert live.error is None
+    assert cancelled.error is None
+    assert cancelled.reservations[0]["cancelled"] is True
+    assert cancelled.reservations[0]["write"] is False
+    assert torch.equal(mgr.take("live", "live").tensor, cache["live"])
+
+
 @pytest.mark.parametrize("batch", [False, True])
 def test_conflicting_duplicate_reserve_does_not_poison_active_transfer(
     live_consumer, monkeypatch, request, batch
@@ -516,20 +676,28 @@ def test_conflicting_duplicate_reserve_does_not_poison_active_transfer(
     assert c.sched._transfers.get("t1").state is SchedulerTransferState.LOADING
 
 
+def _wait_for_transfer_state(
+    sched: scheduler_mod.ECMooncakeScheduler,
+    transfer_id: str,
+    state: SchedulerTransferState,
+) -> None:
+    rec = None
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        sched._drain_pending = True
+        sched._drain_push_notifications()
+        rec = sched._transfers.get(transfer_id)
+        if rec is not None and rec.state is state:
+            return
+        time.sleep(0.005)
+    pytest.fail(f"Expected {transfer_id} to reach {state}, last record: {rec}")
+
+
 def test_abandon_after_ready_event_fails_fast_without_dispatching_load(live_consumer):
     c = live_consumer
     res = _reserve_and_complete(c.client, c.addr, "t-late-abandon", "h-late")
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        c.sched._drain_pending = True
-        c.sched._drain_push_notifications()
-        rec = c.sched._transfers.get("t-late-abandon")
-        if rec is not None and rec.state is SchedulerTransferState.AVAILABLE:
-            break
-        time.sleep(0.005)
-    assert (
-        c.sched._transfers.get("t-late-abandon").state
-        is SchedulerTransferState.AVAILABLE
+    _wait_for_transfer_state(
+        c.sched, "t-late-abandon", SchedulerTransferState.AVAILABLE
     )
 
     cancel_reply = c.client.request(
@@ -538,6 +706,11 @@ def test_abandon_after_ready_event_fails_fast_without_dispatching_load(live_cons
     )
     assert cancel_reply["cancelled"] is True
 
+    # The cancel reply and failure event travel over separate sockets.
+    # Wait for the event before the late request can start a load.
+    _wait_for_transfer_state(
+        c.sched, "t-late-abandon", SchedulerTransferState.UNAVAILABLE
+    )
     req = _request("req-late", ("h-late", "t-late-abandon"))
     assert _wait_for_unavailable(c.sched, req) == {"req-late"}
     assert c.sched._transfers.take_loads_to_dispatch() == []
@@ -602,6 +775,45 @@ def test_partial_tp_shard_failure_fails_fast_and_clears_ready_shards(
         tp2.sched._poll_pending_cancels()
         assert time.monotonic() < deadline
         time.sleep(0.005)
+
+
+def test_tp2_terminal_cancel_after_pool_full_rollback_blocks_retry(
+    live_tp2_consumer, monkeypatch, request
+):
+    tp2 = live_tp2_consumer
+    _reserve_and_complete(tp2.client, tp2.shard1_addr, "block", "other")
+    producer = _make_producer(tp2.cfg, monkeypatch, request)
+    spec = ECMooncakePushSpec("h", NBYTES, SHAPE, "bfloat16", tp2.shard0_addr, "t", "p")
+
+    # Run the first attempt synchronously so cancellation lands after rollback.
+    (error,) = producer._reserve_remote_many([spec])
+    assert isinstance(error, worker_mod._RetryablePoolFullError)
+    assert error.retryable_shards == [tp2.shard1_addr]
+    shard0 = error.results[0]
+    assert shard0 is not None and shard0["write"] is True
+    rolled_back = tp2.shard0._reservations._records["t"]
+    assert rolled_back.state is ConsumerReservationState.EXPIRED
+    replies = [
+        tp2.client.request(addr, make_cancel_request("t"))
+        for addr in (tp2.shard0_addr, tp2.shard1_addr)
+    ]
+    assert replies == [{"cancelled": True}, {"cancelled": True}]
+    freed = tp2.client.request(tp2.shard1_addr, make_cancel_request("block"))
+    assert freed == {"cancelled": True}
+
+    producer.start_save_caches(
+        ECMooncakeConnectorMetadata(pushes=[spec]),
+        {"h": torch.ones(SHAPE, dtype=torch.bfloat16)},
+    )
+    record = producer._producer_pushes._records["t"]
+    retry = record.reservation_future.result(timeout=5)
+    producer.build_connector_worker_meta()
+    assert record.batch_future is not None
+    record.batch_future.result(timeout=5)
+    assert record.error is None
+    assert [shard["write"] for shard in retry] == [False, False]
+    assert [shard["cancelled"] for shard in retry] == [True, True]
+    assert tp2.shard0._reservations.status("t") is None
 
 
 def test_tp2_shared_mm_hash_pool_full_both_requests_recover_via_backoff(
@@ -1168,3 +1380,27 @@ def test_cleanup_capacity_limits_reserve_and_recovers(
     assert [entry["write"] for entry in follower_reservations] == [False, False]
     producer._retry_cancel_reservations(follower.spec, follower_reservations)
     producer._retry_cancel_reservations(recovered.spec, reservations)
+
+
+def test_scheduler_close_does_not_wait_for_an_unresponsive_shard(
+    live_consumer, monkeypatch, request
+):
+    """A control request without a reply cannot hold up close()."""
+    with zmq.Context() as ctx, ctx.socket(zmq.ROUTER) as silent_shard:
+        silent_shard.setsockopt(zmq.LINGER, 0)
+        port = silent_shard.bind_to_random_port("tcp://127.0.0.1")
+        cfg = replace(live_consumer.cfg, control_addr=f"tcp://127.0.0.1:{port}")
+        monkeypatch.setattr(
+            config_mod.MooncakeECConfig,
+            "from_vllm_config",
+            classmethod(lambda cls, v: cfg),
+        )
+        sched = scheduler_mod.ECMooncakeScheduler(SimpleNamespace(model_config=None))
+        request.addfinalizer(sched.close)
+        sched.ensure_cache_available(_request("req", ("h", "t")), 0)
+        assert silent_shard.poll(timeout=5000)
+
+        timeout_s = cfg.control_timeout_ms / 1000
+        t0 = time.monotonic()
+        sched.close()
+        assert time.monotonic() - t0 < timeout_s / 2

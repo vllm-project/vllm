@@ -50,6 +50,9 @@ class ModelState(ABC):
     Only the first PP stage runs the encoder, so later stages take the
     positions from it."""
 
+    postprocess_writes_kv: bool = False
+    """Whether `postprocess_state` writes to KV cache pages."""
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -143,6 +146,9 @@ class ModelState(ABC):
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
     ) -> None:
         """Hook run after the KV cache tensors are allocated and bound."""
+        return None
+
+    def release_inner_cudagraphs(self) -> None:
         return None
 
     def capture_inner_cudagraphs(

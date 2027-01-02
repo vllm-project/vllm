@@ -128,6 +128,9 @@ class ConnectMsg:
             if set, otherwise the built-in default). Block hashes chain from a
             seed derived from it, so peers with different values compute
             different hashes for identical content and must not exchange blocks.
+        REFERENCE_HASH: The peer's hash of REFERENCE_BLOCK. Equal values show
+            that both peers use the same hash algorithm; HASH_SEED covers the
+            seed. Absent from peers that predate the field.
         TRANSPORT_COMPAT: Dict of transport-declared values peers must agree
             on, keyed by wire name (see
             DataTransport.connect_compat_fields). A key absent from the dict
@@ -142,7 +145,12 @@ class ConnectMsg:
     BLOCK_LEN = "block_len"
     CONFIG_FINGERPRINT = "config_fingerprint"
     HASH_SEED = "hash_seed"
+    REFERENCE_HASH = "reference_hash"
     TRANSPORT_COMPAT = "transport_compat"
+
+    # The input of a block hash: parent hash, token ids, extra keys. Part of the
+    # wire protocol: peers that hash another block reject each other.
+    REFERENCE_BLOCK = (bytes(32), tuple(range(16)), None)
 
     @staticmethod
     def validate(msg: dict) -> None:
@@ -153,6 +161,8 @@ class ConnectMsg:
         _require_pos_int(msg, ConnectMsg.NUM_BLOCKS)
         _require_pos_int(msg, ConnectMsg.BLOCK_LEN)
         _require(msg, ConnectMsg.HASH_SEED, str)
+        if ConnectMsg.REFERENCE_HASH in msg:
+            _require(msg, ConnectMsg.REFERENCE_HASH, bytes)
         if ConnectMsg.TRANSPORT_COMPAT in msg:
             _require(msg, ConnectMsg.TRANSPORT_COMPAT, dict)
 
@@ -286,11 +296,14 @@ class LookupRespMsg:
 
 
 class TransferDoneMsg:
-    """Server → Client: all blocks transferred for a request.
+    """Server → Client: result of one fetch round.
 
     Fields:
         KV_REQUEST_ID: The request that completed.
-        SUCCESS: Whether the transfer completed successfully.
+        SUCCESS: True only when all requested blocks were transferred.
+        SUCCESSFUL_PREFIX_LEN: Number of keys transferred before the first
+            miss in fetch order. Omit or send 0 for full failure. Omit for
+            full success.
         ROUND_SEQ: The fetch round that completed. Several loads can be
             in flight per id (the scheduler submits loads incrementally),
             so completions are matched by round.
@@ -299,6 +312,7 @@ class TransferDoneMsg:
     TYPE = "transfer_done"
     KV_REQUEST_ID = "kv_request_id"
     SUCCESS = "success"
+    SUCCESSFUL_PREFIX_LEN = "successful_prefix_len"
     ROUND_SEQ = "round_seq"
 
     @staticmethod
@@ -307,6 +321,10 @@ class TransferDoneMsg:
         _require(msg, TransferDoneMsg.KV_REQUEST_ID, str)
         _require(msg, TransferDoneMsg.SUCCESS, bool)
         _require_non_neg_int(msg, TransferDoneMsg.ROUND_SEQ)
+        if TransferDoneMsg.SUCCESSFUL_PREFIX_LEN in msg:
+            _require_non_neg_int(msg, TransferDoneMsg.SUCCESSFUL_PREFIX_LEN)
+            if msg[TransferDoneMsg.SUCCESS]:
+                raise ValueError("successful_prefix_len: not allowed with success")
 
 
 class AbortFetchMsg:

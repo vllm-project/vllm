@@ -15,7 +15,6 @@ class TensorRows(NamedTuple):
     base: int
     stride: int
     size: int
-    num_rows: int
 
     @classmethod
     def of(cls, tensor: torch.Tensor) -> "TensorRows":
@@ -23,5 +22,4 @@ class TensorRows(NamedTuple):
         assert tensor.dtype == torch.int8
         assert tensor.ndim == 2
         assert tensor.device.type == "cpu"
-        num_rows, size = tensor.shape
-        return cls(tensor.data_ptr(), tensor.stride(0), size, num_rows)
+        return cls(tensor.data_ptr(), tensor.stride(0), tensor.shape[1])
