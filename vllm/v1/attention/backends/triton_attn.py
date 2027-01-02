@@ -484,6 +484,11 @@ class TritonAttentionImpl(AttentionImpl):
             set_triton_ptr_range(kv_cache, self._k_scale_cache, self._v_scale_cache)
 
     def fused_output_quant_supported(self, quant_key: QuantKey):
+        if self._kv_quant_mode == KVQuantMode.INT4_PER_TOKEN_HEAD:
+            # int4_per_token_head stores unnormalized Hadamard-rotated V and runs
+            # the inverse RHT after _launch_packed_attn returns, so clamping and
+            # quantizing to FP8 inside the kernel would clip/corrupt rotated values.
+            return False
         return quant_key == kFp8StaticTensorSym
 
     def __init__(
