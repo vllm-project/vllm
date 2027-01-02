@@ -52,6 +52,8 @@ class Granite20bFCToolParser(ToolParser):
         self.bot_token = "<function_call>"
         self.tool_start_token = self.bot_token
         self.tool_call_regex = re.compile(r"<function_call>\s*")
+        self._stream_marker = re.compile(r"<function_call>\s*(?=\{)")
+        self._content_end = 0
 
     def extract_tool_calls(
         self, model_output: str, request: ChatCompletionRequest
@@ -121,13 +123,18 @@ class Granite20bFCToolParser(ToolParser):
         delta_token_ids: Sequence[int],
         request: ChatCompletionRequest,
     ) -> DeltaMessage | None:
-        if len(current_text) < len(self.bot_token) and self.bot_token.startswith(
-            current_text
-        ):
-            return None
-
-        if not current_text.startswith(self.bot_token):
-            return DeltaMessage(content=delta_text)
+        if self.current_tool_id < 0:
+            # Hold back a possible marker until "{" confirms a call.
+            marker = self._stream_marker.search(
+                current_text, self._content_end, partial=True
+            )
+            assert marker is not None
+            content = current_text[self._content_end : marker.start()]
+            self._content_end = marker.start()
+            if content:
+                return DeltaMessage(content=content)
+            if marker.partial:
+                return None
 
         # bit mask flags for partial JSON parsing. If the name hasn't been
         # sent yet, don't allow sending
@@ -138,7 +145,7 @@ class Granite20bFCToolParser(ToolParser):
             tool_call_arr = []
             is_complete = []
             try:
-                start_idx = len(self.bot_token)
+                start_idx = self._content_end + len(self.bot_token)
                 start_idx = consume_space(start_idx, current_text)
 
                 while start_idx < len(current_text):
