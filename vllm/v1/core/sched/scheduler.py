@@ -3620,6 +3620,210 @@ class Scheduler(SchedulerInterface):
         if self.prefill_hold is not None:
             self.prefill_hold.on_dp_sync(scheduler_states, idle=all_idle)
 
+    def can_admit_remote_kv_in_wait(self) -> bool:
+        """Whether this scheduler supports wait-overlapped async remote-KV admission."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+            OffloadingConnector,
+        )
+
+        transfer = self.vllm_config.kv_transfer_config
+        if (
+            self.connector is None
+            or transfer is None
+            or transfer.kv_role != "kv_consumer"
+        ):
+            return False
+
+        def _has_offloading(conn: Any) -> bool:
+            if isinstance(conn, OffloadingConnector):
+                return True
+            subs = getattr(conn, "sub_connectors", None)
+            return bool(subs) and any(_has_offloading(c) for c in subs)
+
+        if _has_offloading(self.connector):
+            return False
+        return not (
+            self.defer_async_loads
+            or self.aux_output_connector is not None
+            or self.vllm_config.parallel_config.data_parallel_size != 1
+            or self.policy != SchedulingPolicy.FCFS
+            or self.prefix_replay_tokens
+            or self.is_encoder_decoder
+            or self.ec_connector is not None
+            or self.cache_aware_window
+        )
+
+    def admit_one_waiting_remote_kv(self) -> bool:
+        """Admit one head WAITING async remote-KV request outside schedule().
+
+        Reserves next-step decode headroom for currently running requests so
+        early admission never forces preemption in the upcoming schedule() pass.
+        Returns True if a request was admitted into WAITING_FOR_REMOTE_KVS.
+        """
+        if self._pause_state != PauseState.UNPAUSED or self.connector is None:
+            return False
+        if not self._admits_inflight_kv_load():
+            return False
+        if (
+            len(self.running) + self.num_waiting_for_streaming_input
+            >= self.max_num_active_reqs
+        ):
+            return False
+        spec = self.vllm_config.speculative_config
+        draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
+        n_running = len(self.running)
+        if (
+            n_running * (1 + self.num_spec_tokens) >= self.max_num_scheduled_tokens
+            or n_running * (1 + self.num_spec_tokens + draft_slots)
+            >= self.scheduler_config.max_num_batched_tokens - draft_slots
+        ):
+            return False
+
+        request_queue = self._next_waiting_queue(True)
+        if not request_queue:
+            return False
+        request = request_queue.peek_request()
+        if (
+            request.status != RequestStatus.WAITING
+            or request.num_computed_tokens
+            or request.num_preemptions
+            or request.resumable
+            or request.has_encoder_inputs
+            or request.lora_request is not None
+            or request.use_structured_output
+            or request.pooling_params is not None
+            or request.num_stale_output_tokens
+            or request.skip_reading_external_kv
+            or self._holds_kv_blocks(request)
+        ):
+            return False
+        params = request.kv_transfer_params
+        if not (
+            isinstance(params, dict)
+            and params
+            and not params.get("_remote_kv_processed")
+        ):
+            return False
+
+        kvm = self.kv_cache_manager
+        connector = self.connector
+        request_id = request.request_id
+        boundary_before = request.shared_prefix_boundary
+
+        (
+            new_computed_blocks,
+            num_new_local_computed_tokens,
+            request.shared_prefix_boundary,
+            _hit_diverged,
+        ) = self._get_local_prefix_cache_hit(request, None)
+
+        partial_tail = num_new_local_computed_tokens % self.block_size
+        block_aligned_local = num_new_local_computed_tokens - partial_tail
+        ext_tokens, load_kv_async = connector.get_num_new_matched_tokens(
+            request, block_aligned_local
+        )
+        if request.skip_reading_external_kv:
+            ext_tokens, load_kv_async = 0, False
+        if ext_tokens is None:
+            request.shared_prefix_boundary = boundary_before
+            return False
+        if partial_tail and ext_tokens > partial_tail:
+            new_computed_blocks = kvm.truncate_computed_blocks(
+                new_computed_blocks, block_aligned_local
+            )
+            num_new_local_computed_tokens = block_aligned_local
+            num_external_computed_tokens = ext_tokens
+        elif partial_tail:
+            num_external_computed_tokens = 0
+            load_kv_async = False
+        else:
+            num_external_computed_tokens = ext_tokens
+        if not load_kv_async or num_external_computed_tokens <= 0:
+            request.shared_prefix_boundary = boundary_before
+            return False
+
+        num_computed_tokens = (
+            num_new_local_computed_tokens + num_external_computed_tokens
+        )
+        assert num_computed_tokens <= request.num_tokens
+        if num_new_local_computed_tokens > 0 and kvm.defers_hit(new_computed_blocks):
+            request.shared_prefix_boundary = boundary_before
+            return False
+
+        # Reserve next-step decode headroom for running requests outside
+        # _inflight_prefills so early admission cannot trigger preemption.
+        decode_step_tokens = 1 + self.num_spec_tokens + self.num_lookahead_tokens
+        per_req_decode_blocks = sum(
+            (decode_step_tokens + m.block_size - 1) // m.block_size
+            for m in kvm.coordinator.single_type_managers
+        )
+        non_prefill_running = sum(
+            1 for r in self.running if r not in self._inflight_prefills
+        )
+        num_recyclable_hit_blocks = kvm.num_recyclable_hit_blocks(new_computed_blocks)
+        reserved_blocks = (
+            self._inflight_prefill_reserved_blocks()
+            + num_recyclable_hit_blocks
+            + non_prefill_running * per_req_decode_blocks
+        )
+        new_blocks = kvm.allocate_slots(
+            request,
+            0,
+            num_new_computed_tokens=num_new_local_computed_tokens,
+            new_computed_blocks=new_computed_blocks,
+            num_lookahead_tokens=0,
+            num_external_computed_tokens=num_external_computed_tokens,
+            delay_cache_blocks=True,
+            skip_zeroing_group_ids=connector.get_loaded_kv_cache_group_ids_for_prefix(
+                request, num_computed_tokens
+            ),
+            num_encoder_tokens=0,
+            full_sequence_must_fit=True,
+            reserved_blocks=reserved_blocks,
+            has_scheduled_reqs=bool(self.running),
+            num_decode_step_tokens=self._decode_step_tokens,
+        )
+        if new_blocks is None:
+            request.shared_prefix_boundary = boundary_before
+            return False
+
+        if num_recyclable_hit_blocks:
+            for parked in self._parked_reservations:
+                self._reserve_parked(parked)
+        if self.kv_checksum is not None:
+            self.kv_checksum.add_recv(
+                request, num_computed_tokens, num_external_computed_tokens
+            )
+        connector.update_state_after_alloc(
+            request, kvm.get_blocks(request_id), num_external_computed_tokens
+        )
+        connector_prefix_cache_queries = (
+            request.num_tokens - num_new_local_computed_tokens
+        )
+        if (
+            self.connector_prefix_cache_stats is not None
+            and connector_prefix_cache_queries != 0
+        ):
+            self.connector_prefix_cache_stats.record(
+                num_tokens=connector_prefix_cache_queries,
+                num_hits=num_external_computed_tokens,
+                preempted=False,
+                hits_by_source=connector.get_external_cache_hit_sources(
+                    request, num_external_computed_tokens
+                ),
+            )
+        kvm.record_prefix_cache_stats(request, num_new_local_computed_tokens)
+        request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+        self._kv_transfer_req_ids.add(request_id)
+        request.num_computed_tokens = num_computed_tokens
+        self._reserve_parked(request)
+        self._set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
+        popped = request_queue.pop_request()
+        assert popped is request
+        self.deferred_waiting.add(request)
+        self.kv_holding_waiting.add_request(request)
+        return True
+
     def finish_requests(
         self, request_ids: str | Iterable[str] | None, finished_status: RequestStatus
     ) -> list[Request]:
