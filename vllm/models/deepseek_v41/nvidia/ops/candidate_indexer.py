@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DSV4.1 candidate-only prefill and decode over the paged indexer cache."""
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from typing import Any
 
 import cutlass
@@ -143,7 +143,10 @@ def _candidate_buffers(config: VllmConfig, compress_ratio: int, device: torch.de
 
 @dataclass
 class CandidatePlan:
-    """One step's row bounds and sorted candidates, shared by consumer layers."""
+    """One step's row bounds and sorted candidates, shared by consumer layers.
+
+    Covers the decode rows only when the step's prefill rows are scored densely.
+    """
 
     block_table: torch.Tensor
     row_indices: torch.Tensor
@@ -243,8 +246,11 @@ class CandidateIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         metadata = CandidateIndexerMetadata(
             **{f.name: getattr(base, f.name) for f in fields(base)}
         )
+        rows = base.num_decode_tokens + base.num_prefill_tokens
+        requests = base.num_decodes + base.num_prefills
         # Dense prefill reuses K across queries, especially for a large causal
         # chunk. Candidate scoring needs a long context relative to both.
+        # Decode rows have no such reuse and always keep the plan.
         if (
             base.prefill is not None
             and base.prefill.max_prefill_seq_len // self.compress_ratio
@@ -254,9 +260,7 @@ class CandidateIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
                 common_attn_metadata.max_query_len // self.compress_ratio,
             )
         ):
-            return metadata
-        rows = base.num_decode_tokens + base.num_prefill_tokens
-        requests = base.num_decodes + base.num_prefills
+            rows, requests = base.num_decode_tokens, base.num_decodes
         if rows:
             _candidate_rows(
                 common_attn_metadata.query_start_loc[: requests + 1],
@@ -343,10 +347,18 @@ class CandidateIndexer(SparseAttnIndexer):
             return super().forward_cuda(hidden_states, q_quant, k, weights)
         metadata = attn_metadata[self.k_cache.prefix]
         assert isinstance(metadata, CandidateIndexerMetadata)
-        if metadata.candidate is None:
+        plan = metadata.candidate
+        if plan is None:
             return super().forward_cuda(hidden_states, q_quant, k, weights)
-        self.topk_indices_buffer.fill_(-1)
-        self._forward_candidates(q_quant, weights, metadata.candidate)
+        rows = metadata.num_decode_tokens + metadata.num_prefill_tokens
+        if plan.row_lens.numel() == rows:
+            self.topk_indices_buffer.fill_(-1)
+        else:
+            # Without decodes, the dense op scores only the prefill rows.
+            attn_metadata[self.k_cache.prefix] = replace(metadata, num_decodes=0)
+            super().forward_cuda(hidden_states, q_quant, k, weights)
+            attn_metadata[self.k_cache.prefix] = metadata
+        self._forward_candidates(q_quant, weights, plan)
         return self.topk_indices_buffer
 
     def _forward_candidates(
