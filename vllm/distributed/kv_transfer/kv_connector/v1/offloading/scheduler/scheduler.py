@@ -221,7 +221,8 @@ class _FlushedResetJob:
 class _LoadAllocation(NamedTuple):
     """An allocation that may include another connector's load."""
 
-    state: RequestOffloadState
+    request: Request
+    local_prefix_tokens: int
     groups: tuple[list[int], ...]
     own_destinations: Sequence[int] = ()
 
@@ -1513,6 +1514,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
     def on_new_request(self, request: Request) -> None:
         """Called when a new request is added to the scheduler."""
+        if request.skip_shared_kv_cache:
+            return
         self._next_req_order += 1
         req_status = RequestOffloadState(
             config=self.config,
@@ -2186,8 +2189,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
         num_external_tokens: int,
         load_range: KVLoadRange | None,
     ):
-        req_status = self._req_status[request.request_id]
-        local = req_status.num_locally_computed_tokens
+        req_status = self._req_status.get(request.request_id)
+        if req_status is None:
+            assert request.skip_shared_kv_cache and num_external_tokens == 0
+        local = req_status.num_locally_computed_tokens if req_status is not None else 0
         window_group_ids = load_range.window_group_ids if load_range is not None else ()
         shared_groups: tuple[list[int], ...] = ()
         if (load_range is not None or num_external_tokens == 0) and (
@@ -2212,11 +2217,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
             )
             if may_load and shared_groups and self._offloading_enabled:
                 self._possible_peer_loads.append(
-                    _LoadAllocation(req_status, shared_groups)
+                    _LoadAllocation(request, local, shared_groups)
                 )
-            self._release_plan(req_status)
+            if req_status is not None:
+                self._release_plan(req_status)
             return
 
+        assert req_status is not None
         # prepare_load() below pins keys that get_num_new_matched_tokens()
         # already saw as HIT, so both must sit inside the same region.
 
@@ -2369,7 +2376,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             )
         elif shared_groups:
             self._possible_peer_loads.append(
-                _LoadAllocation(req_status, shared_groups, dst_block_ids)
+                _LoadAllocation(request, local, shared_groups, dst_block_ids)
             )
 
         load_job_id = self._generate_job_id()
@@ -2408,6 +2415,17 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 first = idx
         return 0 if first is None else first * self.config.blocks_per_chunk
 
+    def _track_block_writes(
+        self, block_id_groups: tuple[list[int], ...], local_prefix_tokens: int = 0
+    ) -> None:
+        for group_idx, group_blocks in enumerate(block_id_groups):
+            if group_idx not in self._groups_sharing_offload_pool:
+                continue
+            num_prefix_blocks = self._num_prefix_blocks(group_idx, local_prefix_tokens)
+            self._current_batch_write_candidate_block_ids.update(
+                group_blocks[num_prefix_blocks:]
+            )
+
     def _update_req_states(self, scheduler_output: SchedulerOutput) -> None:
         """Update request states from the Scheduler's output."""
         if not self.access_mode.can_write and not self._block_id_to_pending_jobs:
@@ -2433,7 +2451,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
         for req_data in scheduler_output.scheduled_new_reqs:
             req_id = req_data.req_id
             block_id_groups = req_data.block_ids
-            req_status = self._req_status[req_id]
+            req_status = self._req_status.get(req_id)
+            if req_status is None:
+                # Isolated requests can still reuse a pending store's pages.
+                if track_write_candidates and block_id_groups:
+                    self._track_block_writes(block_id_groups)
+                continue
             for group_state in req_status.group_states:
                 group_state.block_ids.clear()
             if block_id_groups:
@@ -2452,13 +2475,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     if adopted_tokens < hit_tokens:
                         req_status.num_offload_hit_tokens = adopted_tokens
                 if track_write_candidates:
-                    for group_idx, group_blocks in enumerate(block_id_groups):
-                        if group_idx not in self._groups_sharing_offload_pool:
-                            continue
-                        num_prefix_blocks = self._num_prefix_blocks(
-                            group_idx, local_prefix_tokens
-                        )
-                        write_candidates.update(group_blocks[num_prefix_blocks:])
+                    self._track_block_writes(block_id_groups, local_prefix_tokens)
             if req_status.admission_pending:
                 # Only now is the hit final: Core can shorten it after the
                 # lookup, and an async load can fail.
@@ -2478,13 +2495,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
         ):
             if not block_id_groups:
                 continue
-            req_status = self._req_status[req_id]
-            if self._running_freed_groups:
-                new_block_ids_end[req_id] = tuple(
-                    len(req_status.group_states[config_group_idx].block_ids)
-                    for config_group_idx in self._running_freed_groups
-                )
-            req_status.update_block_id_groups(block_id_groups)
+            req_status = self._req_status.get(req_id)
+            if req_status is not None:
+                if self._running_freed_groups:
+                    new_block_ids_end[req_id] = tuple(
+                        len(req_status.group_states[config_group_idx].block_ids)
+                        for config_group_idx in self._running_freed_groups
+                    )
+                req_status.update_block_id_groups(block_id_groups)
             if not track_write_candidates:
                 continue
             for group_idx, group_blocks in enumerate(block_id_groups):
@@ -2675,9 +2693,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
     def _peer_load_destinations(self, output: SchedulerOutput) -> set[int]:
         """Return the blocks a peer may write outside our own load."""
         destinations: set[int] = set()
-        for state, groups, own in self._possible_peer_loads:
-            req = state.req
-            local = state.num_locally_computed_tokens
+        for req, local, groups, own in self._possible_peer_loads:
             if req.status is RequestStatus.RUNNING and (
                 not output.has_sync_kv_loads or req.num_computed_tokens <= local
             ):
@@ -2769,8 +2785,16 @@ class OffloadingConnectorScheduler(OffloadingParent):
             )
         self._update_req_states(scheduler_output)
         schedule_end_context = ScheduleEndContext(
-            new_req_ids=[req.req_id for req in scheduler_output.scheduled_new_reqs],
-            preempted_req_ids=scheduler_output.preempted_req_ids or (),
+            new_req_ids=[
+                req.req_id
+                for req in scheduler_output.scheduled_new_reqs
+                if req.req_id in self._req_status
+            ],
+            preempted_req_ids=(
+                scheduler_output.preempted_req_ids & self._req_status.keys()
+                if scheduler_output.preempted_req_ids
+                else ()
+            ),
             live_plan_req_ids=self._live_plan_req_ids(scheduler_output),
         )
 
@@ -3109,6 +3133,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             returned by the engine.
 
         """
+        if request.skip_shared_kv_cache:
+            return False, None
         # The tier-poll thread may be draining an off-step lookup for this
         # request. Hold the manager lock across the finish bookkeeping so its
         # eligibility check and lookup cannot interleave with this.

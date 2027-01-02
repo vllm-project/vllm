@@ -357,6 +357,8 @@ class KVCacheCoordinator(ABC):
                 (including tokens that are already cached).
 
         """
+        if request.skip_shared_kv_cache:
+            return
         boundaries = replay_boundaries(
             request.num_prompt_tokens,
             num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
@@ -417,6 +419,8 @@ class KVCacheCoordinator(ABC):
 
     def cache_retained_blocks(self, request: Request) -> None:
         """Publish retained checkpoint keys without releasing blocks."""
+        if request.skip_shared_kv_cache:
+            return
         for manager in self.single_type_managers:
             manager.cache_retained_blocks(request)
 
@@ -436,7 +440,8 @@ class KVCacheCoordinator(ABC):
         """
         tables = []
         for manager in self.single_type_managers:
-            manager.cache_blocks_on_free(request)
+            if not request.skip_shared_kv_cache:
+                manager.cache_blocks_on_free(request)
             tables.append(manager.pop_blocks_for_free(request.request_id))
         return self._order_blocks_for_free(tables)
 

@@ -989,7 +989,8 @@ def _offload_metadata(output: SchedulerOutput) -> OffloadingConnectorMetadata:
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("load", ["async", "sync", "miss"])
 @pytest.mark.parametrize("reset", [False, True])
-def test_peer_load_waits_only_for_overlapping_stores(request, load, reset):
+@pytest.mark.parametrize("isolated", [False, True])
+def test_peer_load_waits_only_for_overlapping_stores(request, load, reset, isolated):
     """A sync peer can write the tail block even when we recompute its token."""
     config = _cpu_range_config(
         {
@@ -1013,6 +1014,8 @@ def test_peer_load_waits_only_for_overlapping_stores(request, load, reset):
     if reset:
         assert scheduler.reset_connector_cache()
     reader = create_request(num_tokens=17)
+    if isolated:
+        reader.transferred_mrope_position_delta = 1
     scheduler.add_request(reader)
     output = scheduler.schedule()
     cpu = _offload_metadata(output)
