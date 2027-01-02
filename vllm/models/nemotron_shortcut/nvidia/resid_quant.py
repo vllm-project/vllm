@@ -64,6 +64,7 @@ from vllm.model_executor.layers.fusion.quant_activation import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Dynamic as _kNvfp4Dynamic,
 )
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.triton_utils import tldevice as libdevice
 
@@ -211,15 +212,21 @@ def _q4_row_chunk(
     H: tl.constexpr,
     R: tl.constexpr,
     KT: tl.constexpr,
+    PACKED: tl.constexpr = False,
 ):
     """Quantize columns [c R, (c + 1) R) of row `row` (o: fp32 [1, R] or [R],
     lanes past H hold 0) as cvt_fp16_to_fp4 quantizes their bf16 value."""
     G: tl.constexpr = R // 16
     y = tl.reshape(o.to(tl.bfloat16).to(tl.float32), [G, 16])
-    sf8, byte = _q4_groups(y, gs, rcp6, rgs)
     g = c * G + tl.arange(0, G)
-    col = g[:, None] * 8 + tl.arange(0, 8)[None, :]
-    _st_u8(Q + row * (H // 2) + col, byte, col < H // 2)
+    if PACKED:
+        sf8, word = _q4_groups_pk(y, gs, rcp6, rgs)
+        col = g[:, None] * 8 + (tl.arange(0, 2) * 4)[None, :]
+        _st_u32(Q + row * (H // 2) + col, word, col < H // 2)
+    else:
+        sf8, byte = _q4_groups(y, gs, rcp6, rgs)
+        col = g[:, None] * 8 + tl.arange(0, 8)[None, :]
+        _st_u8(Q + row * (H // 2) + col, byte, col < H // 2)
     _st_u8(SF + _sf_offsets(row, g, KT), sf8, g < H // 16)
 
 
@@ -390,6 +397,7 @@ def _resid_q_row(
     XBLOCK: tl.constexpr,
     R0_BLOCK: tl.constexpr,
     USE_PDL: tl.constexpr,
+    PACKED: tl.constexpr,
     KT: tl.constexpr,
 ):
     """resid_fast._nemotron_shortcut_resid_smallt_kernel's row, statement for statement, with
@@ -405,7 +413,7 @@ def _resid_q_row(
     x0 = xindex
     tl.static_assert(XBLOCK == 1)
     ptr_t = _row_ptrs_q(X, U1, U2, U2B, x0, r0_base, H, R0_BLOCK, NCH)
-    if not USE_PDL:
+    if not USE_PDL and not PACKED:
         _prefetch_row_q(ptr_t, HAS_U1, HAS_U2, U2_SPLIT, NCH)
 
     zero = tl.full([1, 1], 0.0, tl.float32)
@@ -477,7 +485,8 @@ def _resid_q_row(
 
     if USE_PDL:
         _rf._gdc_wait()
-        _prefetch_row_q(ptr_t, HAS_U1, HAS_U2, U2_SPLIT, NCH)
+        if not PACKED:
+            _prefetch_row_q(ptr_t, HAS_U1, HAS_U2, U2_SPLIT, NCH)
 
     ld_t = ()
     for c in tl.static_range(NCH):
@@ -548,7 +557,9 @@ def _resid_q_row(
             na = na.to(tl.float32)
             oa = na * wa
             if A_MODE == 1:
-                _q4_row_chunk(oa, c, row, QA, SFA, gsa, rcp6a, rgsa, H, R0_BLOCK, KT)
+                _q4_row_chunk(
+                    oa, c, row, QA, SFA, gsa, rcp6a, rgsa, H, R0_BLOCK, KT, PACKED
+                )
             else:
                 tl.store(OA + (r0_index + H * x0), oa, m)
                 if A_MODE == 2:
@@ -618,6 +629,7 @@ def _nemotron_shortcut_resid_q_kernel(
     XBLOCK: tl.constexpr,
     R0_BLOCK: tl.constexpr,
     USE_PDL: tl.constexpr,
+    PACKED: tl.constexpr,
     KT: tl.constexpr,
     NKP2: tl.constexpr,
 ):
@@ -631,7 +643,7 @@ def _nemotron_shortcut_resid_q_kernel(
             LA, NA, OA, OA8, QA, SFA, QSA,
             LB, NB, OB, OB1, OB2, SB0, SB1, SB2, QB, SFB, QSB,
             H, HF, EPS_A, EPS_B, FORGET, HAS_U1, HAS_U2, U2_SPLIT, STORE, NREAD,
-            A_MODE, B_MODE, B_PAT, XBLOCK, R0_BLOCK, USE_PDL, KT,
+            A_MODE, B_MODE, B_PAT, XBLOCK, R0_BLOCK, USE_PDL, PACKED, KT,
         )  # fmt: skip
     else:
         if USE_PDL:
@@ -697,6 +709,20 @@ def resid_fused_q(
     nvfp4 = a_mode == A_NVFP4 or (nread >= 2 and b_mode == B_NVFP4)
     if nvfp4:
         assert H % 64 == 0, H
+    # On SM107 a single NVFP4 read can pack eight values per write and
+    # skip the per-element L1 prefetch hints. Large single-update stores
+    # benefit from retaining the original prefetch and store schedule.
+    max_packed_rows = 8192 if not store or u2b is not None else 2048
+    packed = (
+        H == 5632
+        and r0_block == _rf.R0_DEFAULT
+        and nread == 1
+        and a_mode == A_NVFP4
+        and u1 is not None
+        and (u2 is None or u2b is not None)
+        and max_packed_rows >= T
+        and current_platform.is_device_capability(107, device_id=x.get_device())
+    )
     pdl = T <= _rf.SMALLT_PDL_MAX
     extra: dict[str, bool | int] = {"launch_pdl": True} if pdl else {}
     if u2 is not None and not pdl:
@@ -721,7 +747,7 @@ def resid_fused_q(
         H=H, HF=float(H), EPS_A=float(eps_a), EPS_B=float(eps_b), FORGET=float(forget),
         HAS_U1=u1 is not None, HAS_U2=u2 is not None, U2_SPLIT=u2b is not None,
         STORE=bool(store), NREAD=int(nread), A_MODE=int(a_mode), B_MODE=int(b_mode),
-        B_PAT=int(b_pat), XBLOCK=1, R0_BLOCK=int(r0_block), USE_PDL=pdl,
+        B_PAT=int(b_pat), XBLOCK=1, R0_BLOCK=int(r0_block), USE_PDL=pdl, PACKED=packed,
         KT=kt, NKP2=triton.next_power_of_2(kt * 4),
         num_warps=8, num_stages=1, **extra,
     )  # fmt: skip

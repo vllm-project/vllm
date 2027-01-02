@@ -20,7 +20,7 @@ from vllm.models.nemotron_shortcut.nvidia import resid_fast as rf
 from vllm.models.nemotron_shortcut.nvidia import resid_quant as rq
 from vllm.triton_utils import tl, triton
 
-H = 4096
+H = 5632
 I_TP = 2048
 
 # ----------------------------------------------------------------------------- CPU
