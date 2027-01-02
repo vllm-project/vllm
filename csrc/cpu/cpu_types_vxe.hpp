@@ -952,10 +952,10 @@ struct INT8Vec16 : public Vec<INT8Vec16> {
 
   explicit INT8Vec16(const FP32Vec16& vec) {
     __vector signed int ret[4];
-    ret[0] = vec_signed(vec.reg.val[0]);
-    ret[1] = vec_signed(vec.reg.val[1]);
-    ret[2] = vec_signed(vec.reg.val[2]);
-    ret[3] = vec_signed(vec.reg.val[3]);
+    ret[0] = vec_signed(vec_rint(vec.reg.val[0]));
+    ret[1] = vec_signed(vec_rint(vec.reg.val[1]));
+    ret[2] = vec_signed(vec_rint(vec.reg.val[2]));
+    ret[3] = vec_signed(vec_rint(vec.reg.val[3]));
 
     __vector signed short packed1 = vec_packs(ret[0], ret[1]);
     __vector signed short packed2 = vec_packs(ret[2], ret[3]);
