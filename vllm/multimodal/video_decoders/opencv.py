@@ -6,8 +6,10 @@ from __future__ import annotations
 import atexit
 import multiprocessing
 import threading
+from collections.abc import Generator
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
+from contextlib import contextmanager
 from io import BytesIO
 from multiprocessing.connection import Connection
 
@@ -113,24 +115,24 @@ def _decode_opencv_worker(
     *,
     frame_recovery: bool = False,
 ) -> tuple[npt.NDArray, VideoSourceMetadata, list[int], list[int]]:
-    cap = OpenCVVideoBackendMixin.open_video_capture(data)
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    check_frame_pixel_limit(width, height)
-    source = loader_cls._prepare_source(
-        OpenCVVideoBackendMixin.get_video_metadata(data, cap=cap)
-    )
-    frame_idx = loader_cls.compute_frames_index_to_sample(
-        source=source, target=target, **sampling_kwargs
-    )
-    # OpenCV reads each distinct index once.
-    charge_sampled_frames(len(set(frame_idx)), width, height)
-    frames, valid = loader_cls.read_frames(
-        cap,
-        frame_idx,
-        total_frames_num=source.total_frames_num,
-        frame_recovery=frame_recovery,
-    )
+    with OpenCVVideoBackendMixin.open_video_capture(data) as cap:
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        check_frame_pixel_limit(width, height)
+        source = loader_cls._prepare_source(
+            OpenCVVideoBackendMixin.get_video_metadata(data, cap=cap)
+        )
+        frame_idx = loader_cls.compute_frames_index_to_sample(
+            source=source, target=target, **sampling_kwargs
+        )
+        # OpenCV reads each distinct index once.
+        charge_sampled_frames(len(set(frame_idx)), width, height)
+        frames, valid = loader_cls.read_frames(
+            cap,
+            frame_idx,
+            total_frames_num=source.total_frames_num,
+            frame_recovery=frame_recovery,
+        )
     return frames, source, frame_idx, valid
 
 
@@ -174,12 +176,18 @@ class OpenCVVideoBackendMixin:
         return api_pref
 
     @classmethod
-    def open_video_capture(cls, data: bytes) -> cv2.VideoCapture:
+    @contextmanager
+    def open_video_capture(cls, data: bytes) -> Generator[cv2.VideoCapture, None, None]:
         backend = cls.get_cv2_video_api()
-        cap = cv2.VideoCapture(BytesIO(data), backend, [])
-        if not cap.isOpened():
-            raise ValueError("Could not open video stream")
-        return cap
+        # OpenCV's stream binding borrows the Python object until release().
+        with BytesIO(data) as stream:
+            cap = cv2.VideoCapture(stream, backend, [])
+            try:
+                if not cap.isOpened():
+                    raise ValueError("Could not open video stream")
+                yield cap
+            finally:
+                cap.release()
 
     @classmethod
     def demux_count_frames(cls, data: bytes) -> int:
@@ -191,9 +199,12 @@ class OpenCVVideoBackendMixin:
             buf, cls.get_cv2_video_api(), [cv2.CAP_PROP_FORMAT, -1]
         )
         count = 0
-        while demux_cap.grab():
-            count += 1
-        demux_cap.release()
+        try:
+            while demux_cap.grab():
+                count += 1
+        finally:
+            demux_cap.release()
+            buf.close()
         if count == 0:
             raise ValueError("Could not determine the number of video frames")
         return count
@@ -203,7 +214,8 @@ class OpenCVVideoBackendMixin:
         data: bytes, *, cap: cv2.VideoCapture | None = None
     ) -> VideoSourceMetadata:
         if cap is None:
-            cap = OpenCVVideoBackendMixin.open_video_capture(data)
+            with OpenCVVideoBackendMixin.open_video_capture(data) as capture:
+                return OpenCVVideoBackendMixin.get_video_metadata(data, cap=capture)
         total_frames_num = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         original_fps = cap.get(cv2.CAP_PROP_FPS)
         if total_frames_num <= 0:
