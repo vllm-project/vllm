@@ -7,13 +7,19 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from importlib.util import find_spec
+from types import ModuleType
 
 import torch
 import torch.nn.functional as F
 
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import CUDAGraphMode, ParallelGroup, get_current_vllm_config
+from vllm.config import (
+    CUDAGraphMode,
+    ParallelGroup,
+    get_current_vllm_config,
+    get_current_vllm_config_or_none,
+)
 from vllm.distributed.parallel_state import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
@@ -40,6 +46,7 @@ if current_platform.is_rocm():
         _ON_GFX1250,
         _ON_RDNA,
         get_cdna_version,
+        on_mi300x,
     )
 else:
     _ON_GFX942 = False
@@ -49,6 +56,9 @@ else:
 
     def get_cdna_version() -> int:
         return 0
+
+    def on_mi300x() -> bool:
+        return False
 
 
 logger = init_logger(__name__)
@@ -81,6 +91,57 @@ def _get_aiter_sparse_prefill_opus() -> Callable[..., torch.Tensor] | None:
         return None
     logger.info_once("Using AITER OPUS for large sparse MLA prefill on gfx950")
     return pa_sparse_prefill_opus
+
+
+@functools.cache
+def _cached_zero_indptr(size: int, device: torch.device) -> torch.Tensor:
+    return torch.zeros(size, device=device, dtype=torch.int32)
+
+
+def _zero_indptr(size: int, device: torch.device) -> torch.Tensor:
+    # A captured graph only fills the tensor on replay, so do not cache that one.
+    if torch.cuda.is_current_stream_capturing():
+        return torch.zeros(size, device=device, dtype=torch.int32)
+    return _cached_zero_indptr(size, device)
+
+
+def get_aiter_mla_sparse_decode(
+    q: torch.Tensor,
+    main_cache: torch.Tensor,
+    extra_cache: torch.Tensor | None,
+    attn_sink: torch.Tensor | None,
+    inv_rope_positions: torch.Tensor | None,
+    output: torch.Tensor | None,
+) -> Callable[..., torch.Tensor] | None:
+    """AITER's sparse decode, or None if it does not cover this layer.
+
+    The answer depends on the layer, not on the batch: ask once and keep it.
+    """
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    if (
+        not rocm_aiter_ops.is_mla_enabled()
+        or not on_mi300x()
+        or attn_sink is None
+        or inv_rope_positions is None
+        or output is None
+        or output.dtype != torch.bfloat16
+        or not output.is_contiguous()
+    ):
+        return None
+    try:
+        from aiter.ops.asm.mla_sparse_decode import (
+            mla_sparse_decode,
+            mla_sparse_decode_supports,
+        )
+    except ImportError:
+        return None
+    if extra_cache is None:
+        extra_cache = main_cache
+    if not mla_sparse_decode_supports(q, main_cache, extra_cache, 1):
+        return None
+    logger.info_once("Using AITER for sparse MLA decode on gfx942")
+    return mla_sparse_decode
 
 
 # Conservative perf gate, not a correctness bound: OPUS is correct for any query
@@ -1531,6 +1592,166 @@ def rocm_aiter_sparse_attn_indexer_fake(
     return topk_indices_buffer
 
 
+@functools.cache
+def _paged_mqa_scores_op(
+    rows: int, heads: int, page: int, max_len: int, candidate_write: bool
+) -> ModuleType | None:
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    if not (rocm_aiter_ops.is_mla_enabled() and on_mi300x()):
+        return None
+    try:
+        from aiter.ops.asm import paged_mqa_scores as op
+    except ImportError:
+        return None
+    if not op.paged_mqa_scores_supports(rows, heads, page, max_len, candidate_write):
+        return None
+    logger.info_once("Using AITER for decode scores with candidate blocks on gfx942")
+    return op
+
+
+def _paged_mqa_scores_workspace(
+    op: ModuleType, max_rows: int, max_len: int, device: torch.device
+) -> torch.Tensor | None:
+    def allocate() -> torch.Tensor | None:
+        from vllm.v1.attention.backends.mla.indexer import _use_flattening
+
+        config = get_current_vllm_config_or_none()
+        rows_per_request = 1
+        if config and not _use_flattening(config):
+            rows_per_request += config.num_speculative_tokens
+        if rows_per_request > 1:
+            return None
+        return op.paged_mqa_scores_workspace(max_rows, max_len, device)
+
+    return current_workspace_manager().get_persistent_resource(
+        ("aiter_paged_mqa_scores", max_len), allocate
+    )
+
+
+def _paged_mqa_scores(
+    q_fp8: torch.Tensor,
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    context_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    max_model_len: int,
+    candidate_blocks: torch.Tensor,
+    candidate_block_size: int,
+    candidate_write: bool,
+) -> torch.Tensor | None:
+    """Scores and candidate step in one AITER launch, None if it has no kernel."""
+    rows, next_n, heads, _ = q_fp8.shape
+    page = kv_cache.shape[1]
+    # `max_model_len` as in the profiling run, so that the workspace exists.
+    op = _paged_mqa_scores_op(rows, heads, page, max_model_len, candidate_write)
+    if (
+        op is None
+        or next_n != 1
+        or (candidate_block_size, candidate_blocks.shape[1]) != (8, 2048)
+    ):
+        return None
+    workspace = None
+    if candidate_write:
+        workspace = _paged_mqa_scores_workspace(op, 256, max_model_len, q_fp8.device)
+        if workspace is None or rows > workspace.shape[0]:
+            return None
+    return op.paged_mqa_scores(
+        q_fp8,
+        kv_cache,
+        weights[:rows],
+        _decode_logits_workspace(rows, max_model_len),
+        context_lens.reshape(-1),
+        block_tables,
+        min(max_model_len, block_tables.shape[1] * page),
+        candidate_blocks[:rows],
+        candidate_write,
+        workspace,
+    )
+
+
+# Batches that take the one launch; keys per block -> bounds on a row's keys.
+_PAGED_MQA_TOPK_ROWS = (1, 4)
+_PAGED_MQA_TOPK_KEYS = {32: (512, 65540), 64: (1024, 131080)}
+
+
+@functools.cache
+def _paged_mqa_topk_op() -> ModuleType | None:
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    if envs.VLLM_BATCH_INVARIANT or not (
+        rocm_aiter_ops.is_mla_enabled() and on_mi300x()
+    ):
+        return None
+    try:
+        from aiter.ops.asm import paged_mqa_topk as op
+    except ImportError:
+        return None
+    return op
+
+
+def _paged_mqa_topk_workspace(op: ModuleType, device: torch.device) -> torch.Tensor:
+    return current_workspace_manager().get_persistent_resource(
+        ("aiter_paged_mqa_topk",),
+        lambda: op.paged_mqa_topk_workspace(max(_PAGED_MQA_TOPK_ROWS), device),
+    )
+
+
+def _paged_mqa_topk(
+    q_fp8: torch.Tensor,
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    context_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    max_len: int,
+    topk_indices: torch.Tensor,
+    candidate_blocks: torch.Tensor | None,
+    candidate_block_size: int,
+    candidate_write: bool,
+) -> tuple[int, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    rows, next_n, heads, _ = q_fp8.shape
+    page = kv_cache.shape[1]
+    op = _paged_mqa_topk_op()
+    if op is None or next_n != 1 or rows not in _PAGED_MQA_TOPK_ROWS:
+        return None
+    if page not in _PAGED_MQA_TOPK_KEYS:
+        return None
+    shortest, longest = _PAGED_MQA_TOPK_KEYS[page]
+    if not shortest <= max_len <= longest:
+        return None
+    use = ""
+    if candidate_blocks is not None:
+        if (candidate_block_size, candidate_blocks.shape[1]) != (8, 2048):
+            return None
+        use = "select" if candidate_write else "within"
+        candidate_blocks = candidate_blocks[:rows]
+    # The attention output was slightly less accurate for these.
+    if (
+        page == 64
+        and rows == 4
+        and 1025 < max_len < (65536 if use == "within" else 16384)
+    ):
+        return None
+    max_len = min(max_len, block_tables.shape[1] * page)
+    if not op.paged_mqa_topk_supports(
+        rows, heads, page, topk_indices.shape[1], max_len, use
+    ):
+        return None
+    logger.info_once("Using AITER for the decode top-k of sparse attention on gfx942")
+    return page, *op.paged_mqa_topk(
+        q_fp8,
+        kv_cache,
+        weights[:rows],
+        context_lens.reshape(-1),
+        block_tables,
+        max_len,
+        topk_indices,
+        _paged_mqa_topk_workspace(op, q_fp8.device),
+        candidate_blocks,
+        candidate_write,
+    )
+
+
 @eager_break_during_capture
 def rocm_aiter_sparse_attn_indexer(
     hidden_states: torch.Tensor,
@@ -1601,6 +1822,20 @@ def rocm_aiter_sparse_attn_indexer(
         decode_rows = _max_decode_logits_rows(hidden_states.shape[0])
         if _USE_FUSED_PAGED_MQA_LOGITS:
             _decode_logits_workspace(decode_rows, decode_max_model_len)
+            if topk_op := _paged_mqa_topk_op():
+                _paged_mqa_topk_workspace(topk_op, q_fp8.device)
+            rows = min(decode_rows, 256)
+            op = (
+                _paged_mqa_scores_op(
+                    rows, q_fp8.shape[1], 64, decode_max_model_len, True
+                )
+                if candidate_write
+                else None
+            )
+            if op is not None:
+                _paged_mqa_scores_workspace(
+                    op, rows, decode_max_model_len, q_fp8.device
+                )
         else:
             workspace_manager.get_simultaneous(
                 (
@@ -1672,7 +1907,16 @@ def rocm_aiter_sparse_attn_indexer(
     has_prefill = layer_attn_metadata.num_prefills > 0
     num_decode_tokens = layer_attn_metadata.num_decode_tokens
     pcp_partitioned = layer_attn_metadata.pcp_partitioned
-    topk_indices_buffer[: hidden_states.shape[0]] = -1
+    # The in-tree decode top-k writes every entry of its rows, -1 past the end.
+    decode_only = (
+        rocm_aiter_ops.is_mla_enabled()
+        and has_decode
+        and not has_prefill
+        and num_decode_tokens == hidden_states.shape[0]
+        and topk_tokens == topk_indices_buffer.shape[1]
+    )
+    if not decode_only:
+        topk_indices_buffer[: hidden_states.shape[0]] = -1
 
     # during speculative decoding, k may be padded to the CUDA graph batch
     # size while slot_mapping only covers actual tokens.
@@ -1903,20 +2147,62 @@ def rocm_aiter_sparse_attn_indexer(
         assert batch_size == decode_metadata.seq_lens.shape[0]
         num_padded_tokens = batch_size * next_n
 
-        logits = rocm_fp8_paged_mqa_logits(
-            padded_q_fp8_decode_tokens,
-            kv_cache,
-            weights[:num_padded_tokens],
-            decode_metadata.seq_lens,
-            decode_metadata.block_table,
-            decode_metadata.schedule_metadata,
-            max_model_len=decode_max_model_len,
-            compress_ratio=compress_ratio,
-            cache_layout=cache_layout,
-            dcp_world_size=dcp_world_size,
-        )
+        decode_metadata.topk_ragged = None
+        if (
+            decode_only
+            and dcp_world_size == 1
+            and cache_layout is None
+            and not decode_metadata.requires_padding
+        ):
+            decode_metadata.topk_ragged = _paged_mqa_topk(
+                padded_q_fp8_decode_tokens,
+                kv_cache,
+                weights,
+                decode_metadata.seq_lens,
+                decode_metadata.block_table,
+                -(-layer_attn_metadata.max_seq_len // compress_ratio),
+                topk_indices_buffer[:num_padded_tokens],
+                candidate_blocks,
+                candidate_block_size,
+                candidate_write,
+            )
+            if decode_metadata.topk_ragged is not None:
+                return topk_indices_buffer
 
-        if candidate_blocks is not None:
+        joined = None
+        if (
+            candidate_blocks is not None
+            and compress_ratio == 1
+            and cache_layout is None
+        ):
+            joined = _paged_mqa_scores(
+                padded_q_fp8_decode_tokens,
+                kv_cache,
+                weights,
+                decode_metadata.seq_lens,
+                decode_metadata.block_table,
+                decode_max_model_len,
+                candidate_blocks,
+                candidate_block_size,
+                candidate_write,
+            )
+        if joined is not None:
+            logits = joined
+        else:
+            logits = rocm_fp8_paged_mqa_logits(
+                padded_q_fp8_decode_tokens,
+                kv_cache,
+                weights[:num_padded_tokens],
+                decode_metadata.seq_lens,
+                decode_metadata.block_table,
+                decode_metadata.schedule_metadata,
+                max_model_len=decode_max_model_len,
+                compress_ratio=compress_ratio,
+                cache_layout=cache_layout,
+                dcp_world_size=dcp_world_size,
+            )
+
+        if candidate_blocks is not None and joined is None:
             from vllm.model_executor.layers.sparse_attn_indexer import (
                 _select_candidate_blocks,
             )
@@ -1969,6 +2255,8 @@ def rocm_aiter_sparse_attn_indexer(
             num_columns=logits.shape[1],
             topk_tokens=topk_tokens,
         ):
+            if decode_only:
+                topk_indices.fill_(-1)
             rocm_aiter_ops.indexer_top_k_decode(
                 logits,
                 1,
@@ -4672,6 +4960,7 @@ def _rocm_sparse_attn_decode_ragged_triton(
     inv_rope_positions: torch.Tensor | None = None,
     inv_rope_cos_sin_cache: torch.Tensor | None = None,
     out_mxfp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+    aiter_decode: Callable[..., torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Split-K sparse decode; returns the attention output.
 
@@ -4740,7 +5029,7 @@ def _rocm_sparse_attn_decode_ragged_triton(
     else:
         extra_cache = main_cache
         extra_indices = torch.empty(0, device=q.device, dtype=torch.int32)
-        extra_indptr = torch.zeros(num_queries + 1, device=q.device, dtype=torch.int32)
+        extra_indptr = _zero_indptr(num_queries + 1, q.device)
 
     out_scale = None
     if out_mxfp8 is not None:
@@ -4843,6 +5132,24 @@ def _rocm_sparse_attn_decode_ragged_triton(
         avg_extra_len = (extra_indices.numel() * inv_q) if has_extra else 0.0
         num_splits = _decode_num_splits(
             num_queries, heads_blocks, avg_main_len, avg_extra_len, block_k
+        )
+
+    if aiter_decode is not None:
+        assert inv_rope_positions is not None and inv_rope_cos_sin_cache is not None
+        return aiter_decode(
+            q,
+            main_cache,
+            main_indices,
+            main_indptr,
+            extra_cache,
+            extra_indices,
+            extra_indptr,
+            attn_sink,
+            inv_rope_positions.long(),
+            inv_rope_cos_sin_cache.float(),
+            scale,
+            num_splits,
+            out,
         )
 
     base_workgroups = num_queries * heads_blocks
@@ -5019,6 +5326,7 @@ def _rocm_sparse_attn_decode_triton(
     inv_rope_positions: torch.Tensor | None = None,
     inv_rope_cos_sin_cache: torch.Tensor | None = None,
     out_mxfp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+    aiter_decode: Callable[..., torch.Tensor] | None = None,
 ) -> torch.Tensor:
     if main_ragged_indices is None or main_ragged_indptr is None:
         main_ragged_indices, main_ragged_indptr = build_ragged_indices_from_dense(
@@ -5060,6 +5368,7 @@ def _rocm_sparse_attn_decode_triton(
         inv_rope_positions=inv_rope_positions,
         inv_rope_cos_sin_cache=inv_rope_cos_sin_cache,
         out_mxfp8=out_mxfp8,
+        aiter_decode=aiter_decode,
     )
 
 
@@ -5262,6 +5571,7 @@ def rocm_sparse_attn_decode(
     inv_rope_positions: torch.Tensor | None = None,
     inv_rope_cos_sin_cache: torch.Tensor | None = None,
     output_mxfp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+    aiter_decode: Callable[..., torch.Tensor] | None = None,
 ) -> int:
     """Run sparse MLA decode into `output`.
 
@@ -5308,7 +5618,10 @@ def rocm_sparse_attn_decode(
         direct_out = None
     else:
         assert output is not None
-        direct_out = output if _ON_GFX950 and output.dtype == torch.bfloat16 else None
+        writes_output = _ON_GFX950 or aiter_decode is not None
+        direct_out = (
+            output if writes_output and output.dtype == torch.bfloat16 else None
+        )
     attn_out = _rocm_sparse_attn_decode_triton(
         q=q,
         main_cache=swa_k_cache,
@@ -5331,6 +5644,7 @@ def rocm_sparse_attn_decode(
         inv_rope_positions=inv_rope_positions,
         inv_rope_cos_sin_cache=inv_rope_cos_sin_cache,
         out_mxfp8=output_mxfp8,
+        aiter_decode=aiter_decode,
     )
     if output_mxfp8 is not None:
         return q.shape[0]
