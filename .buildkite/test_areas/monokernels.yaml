@@ -432,6 +432,96 @@ steps:
     tests/models/qwen4_exp/amd_specialized_decode/test_mono_gdn.py
     tests/models/qwen4_exp/amd_specialized_decode/test_mono_full.py
 
+- label: ':amd: (MI355) Qwen3.8-Flash-Next Specialized Decode'
+  key: qwen38-flash-next-specialized-decode-amd
+  dind: false
+  device: mi355_1
+  num_devices: 1
+  timeout_in_minutes: 30
+  working_dir: /vllm-workspace/
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/_aiter_ops.py
+  - vllm/forward_context.py
+  - vllm/models/qwen4_exp/amd/
+  - vllm/models/qwen4_exp/common/
+  - vllm/model_executor/kernels/linear/mxfp4/aiter.py
+  - vllm/model_executor/layers/fused_moe/experts/aiter_mxfp4_w4a4_moe.py
+  - vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
+  - vllm/model_executor/layers/mamba/gdn/
+  - vllm/model_executor/layers/mamba/mamba_utils.py
+  - vllm/model_executor/layers/quantization/online/mxfp4.py
+  - vllm/model_executor/model_loader/reload/
+  - vllm/platforms/rocm.py
+  - vllm/v1/attention/backends/gdn_attn.py
+  - vllm/v1/attention/ops/flydsl_kernels/
+  - vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+  - docker/Dockerfile.rocm_base
+  - tests/config_utils.py
+  - tests/models/common/specialized_decode/reference.py
+  - tests/models/common/specialized_decode/harness.py
+  - tests/models/common/specialized_decode/inputs.py
+  - tests/models/qwen4_exp/amd_specialized_decode/reference.py
+  - tests/models/qwen4_exp/amd_specialized_decode/test_layers.py
+  - tests/models/qwen4_exp/amd_specialized_decode/test_primitives.py
+  - tests/models/qwen4_exp/amd_specialized_decode/test_stages.py
+  commands:
+  - >-
+    VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1
+    VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=1 pytest -v -s
+    tests/models/qwen4_exp/amd_specialized_decode/test_primitives.py
+    tests/models/qwen4_exp/amd_specialized_decode/test_stages.py
+    tests/models/qwen4_exp/amd_specialized_decode/test_layers.py
+
+# Half an MI355X has 128 CUs, MI350P's grid: other plans, widths and tests.
+- label: ':amd: (MI355 DPX) Qwen3.8-Flash-Next Specialized Decode'
+  key: qwen38-flash-next-specialized-decode-amd-dpx
+  dind: false
+  device: mi355_dpx
+  num_devices: 1
+  timeout_in_minutes: 30
+  working_dir: /vllm-workspace/
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/_aiter_ops.py
+  - vllm/forward_context.py
+  - vllm/models/qwen4_exp/amd/
+  - vllm/models/qwen4_exp/common/
+  - vllm/model_executor/kernels/linear/mxfp4/aiter.py
+  - vllm/model_executor/layers/fused_moe/experts/aiter_mxfp4_w4a4_moe.py
+  - vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
+  - vllm/model_executor/layers/mamba/gdn/
+  - vllm/model_executor/layers/mamba/mamba_utils.py
+  - vllm/model_executor/layers/quantization/online/mxfp4.py
+  - vllm/model_executor/model_loader/reload/
+  - vllm/platforms/rocm.py
+  - vllm/v1/attention/backends/gdn_attn.py
+  - vllm/v1/attention/ops/flydsl_kernels/
+  - vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+  - docker/Dockerfile.rocm_base
+  - tests/config_utils.py
+  - tests/models/common/specialized_decode/reference.py
+  - tests/models/common/specialized_decode/harness.py
+  - tests/models/common/specialized_decode/inputs.py
+  - tests/models/qwen4_exp/amd_specialized_decode/reference.py
+  - tests/models/qwen4_exp/amd_specialized_decode/test_layers.py
+  - tests/models/qwen4_exp/amd_specialized_decode/test_primitives.py
+  - tests/models/qwen4_exp/amd_specialized_decode/test_stages.py
+  commands:
+  # the tests skip a GPU the kernels do not serve and test 256 CUs on a whole one:
+  # fail instead unless this is half an MI355X
+  - >-
+    python3 -c "from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout;
+    cus = layout.device_cus(); assert cus == 128, cus"
+  - >-
+    VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1
+    VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=1 pytest -v -s
+    tests/models/qwen4_exp/amd_specialized_decode/test_primitives.py
+    tests/models/qwen4_exp/amd_specialized_decode/test_stages.py
+    tests/models/qwen4_exp/amd_specialized_decode/test_layers.py
+
 - label: ':amd: (MI355) Muse Spark Mono Kernels'
   key: muse-spark-mono-kernels-amd
   automatic_shard: true
