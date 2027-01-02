@@ -417,17 +417,21 @@ class Qwen3VLVideoBackend(VideoBackend):
     def load_bytes(
         cls,
         data: bytes,
-        num_frames: int = -1,
-        fps: int = 2,
+        num_frames: int | None = None,
+        fps: int | None = None,
         max_duration: int = 300,
         frame_recovery: bool = False,
         *,
         backend: VideoDecoderBackend = "opencv",
         **kwargs,
     ) -> tuple[npt.NDArray, dict[str, Any]]:
+        # Only an explicit num_frames=-1 opts out of Qwen's default 2 FPS.
+        # The sampler clamps to the source length and both model limits.
+        if fps is None:
+            fps = cls._MAX_FPS if num_frames == -1 else 2
         return super().load_bytes(
             data,
-            num_frames=num_frames,
+            num_frames=-1 if num_frames is None else num_frames,
             fps=fps,
             max_duration=max_duration,
             frame_recovery=frame_recovery,

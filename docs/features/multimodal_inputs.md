@@ -905,6 +905,14 @@ Full example: [examples/generate/multimodal/openai_chat_completion_client_for_mu
     export VLLM_VIDEO_FETCH_TIMEOUT=<timeout>
     ```
 
+#### Qwen3-VL video sampling
+
+The Qwen3-VL video loader samples at 2 FPS by default. To request all frames
+up to the loader limits (30 FPS and 768 frames), pass
+`--media-io-kwargs '{"video": {"num_frames": -1}}'`. An explicit `fps` takes
+precedence. This controls video loading only. A processor configured to sample
+frames can still subsample the decoded video.
+
 #### Video Decoding Backend
 
 vLLM decodes video bytes into frames using a selectable decoding backend. Four
