@@ -12,6 +12,7 @@ use asynk_strim_attr::{TryYielder, try_stream};
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
+use futures::future::Either;
 use futures::{StreamExt as _, future};
 use serde_json::Value;
 use thiserror_ext::AsReport as _;
@@ -126,7 +127,7 @@ pub async fn chat_completions(
     };
 
     if stream {
-        let chunk_streams = chat_streams
+        let mut chunk_streams: Vec<_> = chat_streams
             .into_iter()
             .map(|mut chat_stream| {
                 let prompt_text = chat_stream.take_prompt_text();
@@ -143,8 +144,14 @@ pub async fn chat_completions(
                 )
             })
             .collect();
-        let sse_stream = openai_sse_stream(merge_choice_chunk_streams(chunk_streams))
-            .instrument_stream(request_span);
+        // n = 1 is already indexed 0 and carries its own final usage; skip the
+        // select_all / FuturesUnordered merge used for n > 1.
+        let chunk_stream = if chunk_streams.len() == 1 {
+            Either::Left(chunk_streams.pop().expect("one choice"))
+        } else {
+            Either::Right(merge_choice_chunk_streams(chunk_streams))
+        };
+        let sse_stream = openai_sse_stream(chunk_stream).instrument_stream(request_span);
 
         Ok(sse_response(
             sse_stream,

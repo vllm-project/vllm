@@ -14,6 +14,7 @@ use asynk_strim_attr::{TryYielder, try_stream};
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
+use futures::future::Either;
 use futures::{StreamExt as _, TryStreamExt as _, future, pin_mut};
 use thiserror_ext::AsReport as _;
 use tracing::{Instrument as _, error, info};
@@ -137,7 +138,7 @@ pub async fn generate(
     drop(mm_cache);
 
     if stream {
-        let chunk_streams = text_streams
+        let mut chunk_streams: Vec<_> = text_streams
             .into_iter()
             .map(|text_stream| {
                 generate_chunk_stream(
@@ -149,9 +150,16 @@ pub async fn generate(
                 )
             })
             .collect();
+        // n = 1 is already indexed 0 and carries its own final usage; skip the
+        // select_all / FuturesUnordered merge used for n > 1.
+        let merged = if chunk_streams.len() == 1 {
+            Either::Left(chunk_streams.pop().expect("one choice"))
+        } else {
+            Either::Right(merge_choice_chunk_streams(chunk_streams))
+        };
         // Like Python, the prompt metadata goes out once, on the first chunk.
         let mut prompt_sent = false;
-        let chunk_stream = merge_choice_chunk_streams(chunk_streams).map_ok(move |mut chunk| {
+        let chunk_stream = merged.map_ok(move |mut chunk| {
             if prompt_sent {
                 chunk.prompt_token_ids = None;
                 chunk.mm_placeholders = None;
