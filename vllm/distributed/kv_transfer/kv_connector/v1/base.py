@@ -316,6 +316,12 @@ class KVConnectorBase_V1(ABC):
         """Whether a process checkpoint of the engine can be restored."""
         return False
 
+    @classmethod
+    def is_prefill_only_producer(cls, kv_transfer_config: "KVTransferConfig") -> bool:
+        """Whether this connector runs on a dedicated prefill-only producer
+        instance that never verifies speculative draft tokens locally."""
+        return False
+
     def __init__(
         self,
         vllm_config: "VllmConfig",

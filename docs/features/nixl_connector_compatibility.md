@@ -86,7 +86,12 @@ By default, a **compatibility hash** is checked during handshake. P and D instan
   backends do not count, since a pipeline-parallel stage may start on, or hold
   none of, those layers)
 - KV cache dtype (`cache_dtype`)
-- EAGLE/MTP-style speculative method and draft-model configuration
+- Draft-model speculative method and draft-model configuration (including EAGLE,
+  MTP, DFlash/DSpark, and standalone `draft_model`)
+- `num_speculative_tokens` when using Multi-Module MTP
+  (`num_reprefillable_tokens > 0`) or models with recurrent inner state
+  (Mamba/GDN/ShortConv), where draft depth determines transferred MTP layer
+  regions, prefill backoff, or convolution state shape
 - NIXL transfer mode (push vs pull) — a push (WRITE) connector and a pull (READ)
   connector use incompatible transfer protocols and must never be paired
 
@@ -95,18 +100,23 @@ By default, a **compatibility hash** is checked during handshake. P and D instan
 
 ### What can safely differ between P and D
 
+On a NIXL prefill instance (`kv_role="kv_producer"`), you can pass the exact same `--speculative-config` as on the decode instance (`kv_role="kv_consumer"`). vLLM automatically enables `prefill_skip_draft_verification` (and `prefill_context_kv_only` for DFlash/DSpark drafters), turns off decode-only adaptive and dynamic verification settings, and avoids reserving unused lookahead KV blocks while keeping `num_speculative_tokens` aligned with decode.
+
 - `tensor-parallel-size` (heterogeneous TP, subject to model restrictions above)
 - `block-size` (heterogeneous block size, subject to restrictions above)
 - Number of KV cache blocks (determined by available memory on each instance)
-- `num_speculative_tokens` (prefill and decode may use different draft depths)
+- `num_speculative_tokens` on dense/MLA models without recurrent inner state or
+  Multi-Module MTP (prefill and decode may use different draft depths, or use
+  the same `--speculative-config` with `kv_role="kv_producer"` on prefill)
 - Draft-model `attention_backend` (each instance auto-selects independently; the
   resulting KV block layout is validated at handshake time rather than via the
   compatibility hash)
-- `prefill_context_kv_only` in the speculative config, set on the prefill instance
-  only (DFlash-based drafters such as DSpark, Model Runner V2): its drafter only
-  writes the context K/V the decode instance reads, so it drafts nothing,
-  reserves no lookahead KV slots and, for draft models that support it, frees
-  the draft weights only drafting reads
+- `prefill_skip_draft_verification` and `prefill_context_kv_only` in the
+  speculative config (automatically enabled on NIXL `kv_role="kv_producer"`
+  prefill instances; for DFlash-based drafters such as DSpark on Model Runner V2,
+  `prefill_context_kv_only` stores only the context K/V the decode instance
+  reads, drafts nothing, reserves no lookahead KV slots, and frees draft weights
+  only drafting reads where supported)
 
 ### KV cache layout
 

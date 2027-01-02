@@ -302,6 +302,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         if transfer_id is None:
             self._reqs_not_processed.add(request.request_id)
             self._reqs_need_save.pop(request.request_id, None)
+            self._reqs_saved_tokens.pop(request.request_id, None)
             if was_armed:
                 # Kept until the worker releases the cancelled push.
                 self._finished_request_blocks[request.request_id] = ()

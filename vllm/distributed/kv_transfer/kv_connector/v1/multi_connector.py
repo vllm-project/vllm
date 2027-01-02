@@ -338,6 +338,16 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         return any(c.has_unordered_loads for c in self._connectors)
 
     @classmethod
+    def is_prefill_only_producer(cls, kv_transfer_config: "KVTransferConfig") -> bool:
+        for conn_config in kv_transfer_config.kv_connector_extra_config.get(
+            "connectors", []
+        ):
+            child_config = cls._build_child_config(kv_transfer_config, conn_config)
+            if child_config.is_prefill_only_producer:
+                return True
+        return False
+
+    @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: "KVTransferConfig") -> bool:
         children = [
             cls._build_child_config(kv_transfer_config, c)
