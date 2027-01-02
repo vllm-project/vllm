@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """ROCm MoE implementation for Muse Spark checkpoints."""
 
+import functools
 import time
 from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
@@ -28,7 +29,8 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
 )
 from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a4_moe import (
-    aiter_triton_kernel_w4a4_moe_forward,
+    _aiter_ep_sort,
+    _aiter_w4a4_gemms,
     shuffle_w4a4_moe_weights,
 )
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
@@ -682,11 +684,17 @@ class MuseSparkAiterFp8Experts(MuseSparkAiterRouteExperts, AiterFp8ChannelExpert
     _MUSE_QUANT_CONFIG = MuseSparkQuarkFp8MoEQuantConfig
 
 
+@functools.cache
+def _identity_expert_map(num_experts: int, device: torch.device) -> torch.Tensor:
+    return torch.arange(num_experts, dtype=torch.int32, device=device)
+
+
 class MuseSparkAiterW4A4Experts(MuseSparkAiterMxfp4Experts):
     """gfx1250 AITER Triton/Gluon W4A4 experts, one unweighted output per route.
 
-    Each route is its own row routed with top-1 one-hot logits, so the kernel's
-    gate weight is 1.0 and its scatter is a permutation, not a reduction.
+    Each route is its own top-1 row with gate weight 1.0, expert-sorted from its
+    id by AITER's `ep_sort_routing`, so the scatter is a permutation, not a
+    reduction.
     """
 
     def __init__(
@@ -760,6 +768,8 @@ class MuseSparkAiterW4A4Experts(MuseSparkAiterMxfp4Experts):
                 f"{tuple(output.shape)}, expected {expected_output_shape}."
             )
 
+        from aiter.ops.triton.moe.moe_op_gemm_a4w4 import mxfp4_quant
+
         expanded_hidden_states = take_expanded(hidden_states, top_k)
         if expanded_hidden_states is None:
             expanded_hidden_states = (
@@ -769,32 +779,31 @@ class MuseSparkAiterW4A4Experts(MuseSparkAiterMxfp4Experts):
                 .contiguous()
             )
         num_routes = num_tokens * top_k
-        one_hot_logits = torch.zeros(
-            (num_routes, global_num_experts),
-            dtype=torch.bfloat16,
-            device=topk_ids.device,
+        routing_data, gather_idx, scatter_idx, _ = _aiter_ep_sort(
+            self._unit_weights(num_routes, 1, topk_ids.device),
+            topk_ids.reshape(num_routes, 1).to(torch.int32),
+            _identity_expert_map(global_num_experts, topk_ids.device),
+            global_num_experts,
+            global_num_experts,
+            None,
         )
-        one_hot_logits.scatter_(1, topk_ids.reshape(num_routes, 1).long(), 1.0)
-
+        x_q, x_scale = mxfp4_quant(expanded_hidden_states.to(torch.bfloat16))
         moe_config = self.moe_config
         assert moe_config.intermediate_size_per_partition_unpadded is not None
-        assert moe_config.hidden_dim_unpadded is not None
-        route_output = aiter_triton_kernel_w4a4_moe_forward(
-            hidden_states=expanded_hidden_states,
-            w1=w1,
-            w2=w2,
-            gating_output=one_hot_logits,
-            topk=1,
-            renormalize=True,
-            activation=activation,
-            quant_config=self._kernel_quant_config,
-            apply_router_weight_on_input=False,
-            global_num_experts=global_num_experts,
-            preshuffle_weights=self.preshuffle_weights,
-            unpadded_N_w1=moe_config.intermediate_size_per_partition_unpadded * 2,
-            unpadded_K_w1=moe_config.hidden_dim_unpadded,
-            unpadded_N_w2=moe_config.hidden_dim_unpadded,
-            unpadded_K_w2=moe_config.intermediate_size_per_partition_unpadded,
+        route_output = _aiter_w4a4_gemms(
+            x_q,
+            x_scale,
+            w1,
+            w2,
+            routing_data,
+            gather_idx,
+            scatter_idx,
+            None,
+            activation,
+            self._kernel_quant_config,
+            False,
+            moe_config.intermediate_size_per_partition_unpadded * 2,
+            self.preshuffle_weights,
         )
         self._park_route_output(route_output.view_as(output))
 

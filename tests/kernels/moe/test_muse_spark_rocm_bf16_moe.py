@@ -36,6 +36,9 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.expert_map_manager import (
     determine_expert_map,
 )
+from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a4_moe import (
+    aiter_triton_kernel_w4a4_moe_forward,
+)
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
     AiterFp8BlockExperts,
     AiterFp8ChannelExperts,
@@ -70,6 +73,7 @@ from vllm.models.muse_spark.amd.muse_moe_runner import (
     MuseSparkAiterFp8Experts,
     MuseSparkAiterMxfp4Experts,
     MuseSparkAiterRouteExperts,
+    MuseSparkAiterW4A4Experts,
     MuseSparkOnlineMXFP4FusedMoE,
     MuseSparkQuarkFp8MoEQuantConfig,
     MuseSparkQuarkOCPMXFusedMoE,
@@ -537,14 +541,16 @@ def test_runner_reduces_only_expert_parallel_partials(
 
 ROCM_AVAILABLE = current_platform.is_rocm()
 ROCM_GFX950 = False
+ROCM_GFX1250 = False
 ROCM_CDNA3_OR_4 = False
 ROCM_AITER_SUPPORTED = False
 
 if ROCM_AVAILABLE:
     from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
-    from vllm.platforms.rocm import get_cdna_version, on_gfx950
+    from vllm.platforms.rocm import get_cdna_version, on_gfx950, on_gfx1250
 
     ROCM_GFX950 = on_gfx950()
+    ROCM_GFX1250 = on_gfx1250()
     ROCM_CDNA3_OR_4 = get_cdna_version() in (3, 4)
     ROCM_AITER_SUPPORTED = is_aiter_found_and_supported()
 
@@ -592,7 +598,9 @@ def _explicit_expert_outputs(
 
 
 def _mxfp4_weights(
-    w13: torch.Tensor, w2: torch.Tensor
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    backend: Mxfp4MoeBackend = Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
 ) -> tuple[torch.Tensor, torch.Tensor, MuseSparkQuarkOCPMXMoEQuantConfig]:
     """Quantize to MXFP4 and convert to the AITER kernel layout."""
     from aiter.ops.triton.quant import dynamic_mxfp4_quant
@@ -614,10 +622,11 @@ def _mxfp4_weights(
         w2_weight_scale=w2_scale,
         w13_input_scale=None,
         w2_input_scale=None,
+        activation=MoEActivation.SILU,
     )
     w13_quant, w2_quant, w13_scale, w2_scale, _, _ = (
         convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
-            mxfp4_backend=Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
+            mxfp4_backend=backend,
             layer=layer,
             w13_weight=w13_quant,
             w2_weight=w2_quant,
@@ -626,7 +635,7 @@ def _mxfp4_weights(
         )
     )
     base_quant_config = make_mxfp4_moe_quant_config(
-        mxfp4_backend=Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
+        mxfp4_backend=backend,
         w1_scale=w13_scale,
         w2_scale=w2_scale,
     )
@@ -788,6 +797,95 @@ def test_rocm_aiter_route_expansion_numeric_and_graph_replay(
     graph.replay()
     torch.accelerator.synchronize()
     assert not torch.equal(first, captured)
+
+
+@pytest.mark.skipif(
+    not (ROCM_GFX1250 and ROCM_AITER_SUPPORTED), reason="requires gfx1250 and AITER"
+)
+@pytest.mark.parametrize("num_tokens", [1, 37, 1024])
+@torch.inference_mode()
+def test_rocm_w4a4_route_sort_matches_one_hot_routing(
+    enable_rocm_aiter, num_tokens: int
+) -> None:
+    """The gfx1250 W4A4 experts sort the route ids onto their experts; each route's
+    output is bit-identical to top-1 routing of one-hot logits, also on a CUDA
+    graph replay with new ids and rows."""
+    torch.manual_seed(num_tokens)
+    num_experts, top_k, hidden_size, intermediate_size = 256, 8, 256, 256
+    dtype = torch.bfloat16
+    device = torch.device("cuda")
+    config = _moe_config(
+        moe_backend="aiter_triton_mxfp4_mxfp4",
+        num_experts=num_experts,
+        top_k=top_k,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        device="cuda",
+        routing_method=RoutingMethodType.Renormalize,
+    )
+    w13, w2, quant_config = _mxfp4_weights(
+        torch.randn(
+            num_experts, 2 * intermediate_size, hidden_size, dtype=dtype, device=device
+        )
+        / hidden_size**0.5,
+        torch.randn(
+            num_experts, hidden_size, intermediate_size, dtype=dtype, device=device
+        )
+        / intermediate_size**0.5,
+        Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4,
+    )
+    layer = torch.nn.Module()
+    for name, weight in (("w13_weight", w13), ("w2_weight", w2)):
+        layer.register_parameter(name, torch.nn.Parameter(weight, requires_grad=False))
+    experts = MuseSparkAiterW4A4Experts(config, quant_config)
+    experts.process_weights_after_loading(layer)
+
+    def _route_ids() -> torch.Tensor:
+        logits = torch.randn(num_tokens, num_experts, device=device)
+        return torch.topk(logits, top_k, dim=-1).indices.to(torch.int32)
+
+    hidden_states = torch.randn(num_tokens, hidden_size, dtype=dtype, device=device)
+    topk_ids = _route_ids()
+    _, launch = _route_launcher(
+        experts,
+        hidden_states,
+        layer.w13_weight,
+        layer.w2_weight,
+        torch.ones(num_tokens, top_k, device=device),
+        topk_ids,
+        intermediate_size=intermediate_size,
+        num_experts=num_experts,
+    )
+
+    def _one_hot_routes() -> torch.Tensor:
+        num_routes = num_tokens * top_k
+        one_hot = torch.zeros(num_routes, num_experts, dtype=dtype, device=device)
+        one_hot.scatter_(1, topk_ids.view(num_routes, 1).long(), 1.0)
+        return aiter_triton_kernel_w4a4_moe_forward(
+            hidden_states.repeat_interleave(top_k, dim=0),
+            layer.w13_weight,
+            layer.w2_weight,
+            one_hot,
+            topk=1,
+            renormalize=True,
+            activation=MoEActivation.SILU,
+            quant_config=experts._kernel_quant_config,
+            unpadded_N_w1=2 * intermediate_size,
+            preshuffle_weights=True,
+        ).view(num_tokens, top_k, hidden_size)
+
+    launch()
+    assert torch.equal(experts._take_route_output(), _one_hot_routes())
+
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch()
+    captured = experts._take_route_output()
+    topk_ids.copy_(_route_ids())
+    hidden_states.normal_()
+    graph.replay()
+    assert torch.equal(captured, _one_hot_routes())
 
 
 @pytest.mark.skipif(not ROCM_AVAILABLE, reason="requires a ROCm GPU")
