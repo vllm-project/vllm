@@ -1196,6 +1196,77 @@ void decode_attention_kernel_impl(
       output, attn_logits, sinks, batches, num_heads, head_size_v, num_kv_splits, l_stride1, l_stride2, has_sink);
 }  // MHA
 
+// plans the tasks [batches, num_blocks, num_kv_splits] of decode_attention_mla_kernel_impl: the heads per block of
+// each sequence and a contiguous range of tasks of about equal work per thread; returns the largest block
+inline int64_t mla_decode_plan(
+    const int64_t* __restrict__ seq_lens,
+    int64_t batches,
+    int64_t num_heads,
+    int64_t num_kv_splits,
+    int64_t num_threads,
+    int64_t* __restrict__ block_h,
+    int64_t* __restrict__ task_start,
+    int64_t* __restrict__ thread_start) {
+  // measured: packing a KV row costs as much as attending 34 (hot) to 55 (cold) heads to it; 32 is a round value
+  constexpr int64_t kPackHeads = 32;
+  // measured: a task's fixed cost (its heads' sums cleared, then normalized and written) is that of about 64 KV rows
+  constexpr int64_t kTaskTokens = 64;
+  // the 128 heads of DeepSeek-V2/V3 fit one block; a task's stack arrays take 1.5 KB per head
+  constexpr int64_t kMaxBlockH = 128;
+  const int64_t min_block_h = batches == 1 ? 6 : (batches > 16 ? 22 : 11);
+
+  int64_t total_len = 0;
+  for (int64_t bs = 0; bs < batches; ++bs) {
+    total_len += std::max(seq_lens[bs], int64_t(0));
+  }
+
+  int64_t max_block_h = 0;
+  int64_t num_tasks = 0;
+  int64_t total_work = 0;
+  for (int64_t bs = 0; bs < batches; ++bs) {
+    const int64_t len = std::max(seq_lens[bs], int64_t(0));
+    // each head block packs the KV again: only as many as the sequence's share of the threads over num_kv_splits
+    const int64_t blocks = num_threads * len / std::max(total_len * num_kv_splits, int64_t(1));
+    block_h[bs] = std::clamp(div_up(num_heads, std::max(blocks, int64_t(1))), min_block_h, kMaxBlockH);
+    max_block_h = std::max(max_block_h, block_h[bs]);
+    const int64_t num_blocks = div_up(num_heads, block_h[bs]);
+    task_start[bs] = num_tasks;
+    num_tasks += num_blocks * num_kv_splits;
+    total_work += (len + num_kv_splits * kTaskTokens) * (num_heads + num_blocks * kPackHeads);
+  }
+  task_start[batches] = num_tasks;
+
+  // thread t starts at the first task whose midpoint of work is at or past t / num_threads of the total
+  int64_t t = 1;
+  for (int64_t bs = 0, i = 0, work = 0; bs < batches && t < num_threads; ++bs) {
+    const int64_t len = std::max(seq_lens[bs], int64_t(0));
+    const int64_t num_blocks = div_up(num_heads, block_h[bs]);
+    const int64_t seq_work = (len + num_kv_splits * kTaskTokens) * (num_heads + num_blocks * kPackHeads);
+    if ((work + seq_work) * num_threads < t * total_work) {
+      work += seq_work;
+      i += num_blocks * num_kv_splits;
+      continue;
+    }
+    const int64_t split_size = div_up(len, std::max(num_kv_splits, int64_t(1)));
+    for (int64_t block_id = 0; block_id < num_blocks; ++block_id) {
+      const int64_t h_size = std::min(block_h[bs], num_heads - block_id * block_h[bs]);
+      for (int64_t kv_id = 0; kv_id < num_kv_splits; ++kv_id, ++i) {
+        const int64_t n_size = std::clamp(len - kv_id * split_size, int64_t(0), split_size);
+        const int64_t task_work = (n_size + kTaskTokens) * (h_size + kPackHeads);
+        while (t < num_threads && (2 * work + task_work) * num_threads >= 2 * t * total_work) {
+          thread_start[t++] = i;
+        }
+        work += task_work;
+      }
+    }
+  }
+  thread_start[0] = 0;
+  for (; t <= num_threads; ++t) {
+    thread_start[t] = num_tasks;
+  }
+  return max_block_h;
+}
+
 template <typename scalar_t, typename index_t, int64_t BLOCK_N>
 void decode_attention_mla_kernel_impl(
     scalar_t* __restrict__ output,
@@ -1228,9 +1299,6 @@ void decode_attention_mla_kernel_impl(
     bool has_sink) {
   using Vec = at::vec::Vectorized<float>;
 
-  // block length for heads
-  const int64_t BLOCK_H = batches == 1 ? 6 : (batches > 16 ? 22 : 11);
-
   // strides
   const int64_t l_stride0 = num_heads * num_kv_splits * (head_size_v + 1);
   const int64_t l_stride1 = num_kv_splits * (head_size_v + 1);
@@ -1238,13 +1306,26 @@ void decode_attention_mla_kernel_impl(
 
   TORCH_CHECK(logit_cap == 0.f, "decode MLA: expect no logit_cap.");
 
-  // partition the heads into blocks for parallel
-  const int64_t num_blocks = div_up(num_heads, BLOCK_H);
+  // block length for heads of each sequence, and the tasks of each thread
+  const int64_t num_threads = at::get_num_threads();
+  std::vector<int64_t> plan(2 * batches + num_threads + 2);
+  int64_t* block_h = plan.data();
+  int64_t* task_start = block_h + batches;
+  int64_t* thread_start = task_start + batches + 1;
+  const int64_t max_block_h =
+      mla_decode_plan(seq_lens, batches, num_heads, num_kv_splits, num_threads, block_h, task_start, thread_start);
 
-  // parallel on [batches, num_blocks, num_kv_splits]
-  at::parallel_for(0, batches * num_blocks * num_kv_splits, 0, [&](int64_t begin, int64_t end) {
-    int64_t bs{0}, block_id{0}, kv_id{0};
-    data_index_init(begin, bs, batches, block_id, num_blocks, kv_id, num_kv_splits);
+  // parallel on [batches, num_blocks, num_kv_splits], thread t runs [thread_start[t], thread_start[t + 1])
+  at::parallel_for(0, num_threads, 0, [&](int64_t t_begin, int64_t t_end) {
+    const int64_t begin = thread_start[t_begin];
+    const int64_t end = thread_start[t_end];
+    if (begin == end) {
+      return;
+    }
+    int64_t bs = std::upper_bound(task_start, task_start + batches, begin) - task_start - 1;
+    int64_t num_blocks = div_up(num_heads, block_h[bs]);
+    int64_t block_id{0}, kv_id{0};
+    data_index_init(begin - task_start[bs], block_id, num_blocks, kv_id, num_kv_splits);
 
     int tid = at::get_thread_num();
     scalar_t* __restrict__ Btmp0 = buffer + tid * buffer_size_per_thread;
@@ -1254,15 +1335,16 @@ void decode_attention_mla_kernel_impl(
     // Btmp0 is not needed as it computes full K every single time
     fill_stub(Btmp1, 0.f, BLOCK_N * head_size_v);
 
-    alignas(64) float s_i[BLOCK_H * BLOCK_N];
+    alignas(64) float s_i[max_block_h * BLOCK_N];
     float* __restrict__ s_delta = s_i;
-    alignas(64) scalar_t s_delta2[BLOCK_H * BLOCK_N];
+    alignas(64) scalar_t s_delta2[max_block_h * BLOCK_N];
 
-    alignas(64) float s_prime[BLOCK_H];
-    alignas(64) float m_prime[BLOCK_H];
-    alignas(64) float m_delta[BLOCK_H];
+    alignas(64) float s_prime[max_block_h];
+    alignas(64) float m_prime[max_block_h];
+    alignas(64) float m_delta[max_block_h];
 
     for (int64_t i = begin; i < end; ++i) {
+      const int64_t BLOCK_H = block_h[bs];
       const int64_t h_start = block_id * BLOCK_H;
       const int64_t h_end = std::min(block_id * BLOCK_H + BLOCK_H, num_heads);
       const int64_t h_size = h_end - h_start;
@@ -1385,7 +1467,9 @@ void decode_attention_mla_kernel_impl(
       }
 
       // move to the next index
-      data_index_step(bs, batches, block_id, num_blocks, kv_id, num_kv_splits);
+      if (data_index_step(block_id, num_blocks, kv_id, num_kv_splits) && ++bs < batches) {
+        num_blocks = div_up(num_heads, block_h[bs]);
+      }
     }
     at::native::cpublas::brgemm_release();
   });
