@@ -29,6 +29,8 @@ from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 if TYPE_CHECKING:
+    import torch
+
     from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBase
 
 logger = init_logger(__name__)
@@ -315,6 +317,13 @@ class Executor(ABC):
             "sample_tokens", args=(grammar_output,), non_block=non_block
         )
         return output[0]
+
+    def prestage_broadcast_tensor(self, tensor: "torch.Tensor") -> bool:
+        """Hint that `tensor` will be broadcast to the workers by a later
+        `execute_model` call, so its bytes can be moved now instead of on that
+        step. Thread-safe and best-effort: returns whether anything was done.
+        `tensor` must not be modified afterwards."""
+        return False
 
     def execute_dummy_batch(self) -> list[SchedulerIterationDetails] | None:
         """Returns the iteration records the output worker has completed."""
