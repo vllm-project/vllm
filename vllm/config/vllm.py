@@ -309,6 +309,11 @@ def enable_rope_kvcache_mla_fusion(cfg: "VllmConfig") -> bool:
     or LayerName hoisting allows keeping unified_mla_kv_cache_update in-graph."""
     if not current_platform.is_cuda_alike():
         return False
+    if (
+        cfg.parallel_config is not None
+        and cfg.parallel_config.prefill_context_parallel_size > 1
+    ):
+        return False
     comp = cfg.compilation_config
     if (
         comp.use_inductor_graph_partition

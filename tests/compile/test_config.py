@@ -1761,18 +1761,20 @@ def test_batch_invariant_pins_inductor_kernel_configs(
         "use_mla",
         "layername",
         "cuda_alike",
+        "pcp_size",
         "preset_flag",
         "expect_enabled",
         "expect_mla_split",
     ),
     [
-        (True, True, True, None, True, False),
-        (False, True, True, None, False, True),
-        (True, False, True, None, False, True),
-        (True, True, False, None, False, True),
-        (None, True, True, None, False, True),
-        (True, False, True, True, False, True),
-        (True, True, True, True, True, False),
+        (True, True, True, 1, None, True, False),
+        (False, True, True, 1, None, False, True),
+        (True, False, True, 1, None, False, True),
+        (True, True, False, 1, None, False, True),
+        (True, True, True, 2, None, False, True),
+        (None, True, True, 1, None, False, True),
+        (True, False, True, 1, True, False, True),
+        (True, True, True, 1, True, True, False),
     ],
 )
 def test_mla_rope_kvcache_fusion_o2_splitting(
@@ -1780,6 +1782,7 @@ def test_mla_rope_kvcache_fusion_o2_splitting(
     use_mla,
     layername,
     cuda_alike,
+    pcp_size,
     preset_flag,
     expect_enabled,
     expect_mla_split,
@@ -1792,6 +1795,7 @@ def test_mla_rope_kvcache_fusion_o2_splitting(
     monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: cuda_alike)
 
     vllm_config = VllmConfig()
+    vllm_config.parallel_config.prefill_context_parallel_size = pcp_size
     comp = vllm_config.compilation_config
     comp.mode = CompilationMode.VLLM_COMPILE
     comp.use_inductor_graph_partition = False
