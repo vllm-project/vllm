@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 import torch
 
-from vllm.distributed.eplb.eplb_state import EplbState
+from vllm.config import get_current_vllm_config_or_none
+from vllm.distributed.eplb.eplb_state import EplbLayerState, EplbState
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.fused_moe.config import (
@@ -89,6 +90,8 @@ class RoutedExperts(PluggableLayer):
 
     # Hash-routing table, owned by the gate.
     hash_indices_table: torch.Tensor | None = None
+    # The router's EPLB state, registered once EPLB starts.
+    eplb_state: EplbLayerState | None = None
 
     def __init__(
         self,
@@ -140,6 +143,12 @@ class RoutedExperts(PluggableLayer):
         self.global_num_experts = moe_config.num_experts
         self.local_num_experts = moe_config.num_local_experts
         self.params_dtype = params_dtype
+        # An `initial_placement` plan puts any expert in a redundant slot.
+        vllm_config = get_current_vllm_config_or_none()
+        self.has_initial_placement = (
+            vllm_config is not None
+            and vllm_config.parallel_config.eplb_config.initial_placement is not None
+        )
 
         # Register buffers for state_dict compatibility
         self.update_expert_map_info()
@@ -717,6 +726,58 @@ class RoutedExperts(PluggableLayer):
         expert_id: int,
         return_success: bool = False,
     ) -> bool | None:
+        args = (param, loaded_weight, weight_name, shard_id)
+        slots = self._eplb_slots(expert_id)
+        if slots is None:
+            return self._load_expert_weight(*args, expert_id, return_success)
+        loaded = [self._load_expert_weight(*args, slot, True) for slot in slots]
+        return any(loaded) if return_success else None
+
+    def _fills_copies(self) -> bool:
+        """Whether `weight_loader` writes each routed expert into every slot
+        that starts as its copy: EPLB initializes redundant slot `p` as a copy
+        of expert `p % num_logical`, until it registers its own map."""
+        return not (
+            self.moe_config.num_experts == self.moe_config.num_logical_experts
+            or getattr(self, "expert_substitution", None) is not None
+            or self.has_initial_placement
+            or (
+                self.eplb_state is not None
+                and self.eplb_state.logical_to_physical_map is not None
+            )
+        )
+
+    def _eplb_slots(self, expert_id: int) -> list[int] | None:
+        """The physical slots that start with routed expert `expert_id`, or
+        None to load `expert_id` as given."""
+        num_physical = self.moe_config.num_experts
+        num_logical = self.moe_config.num_logical_experts
+        if (
+            expert_id is None  # gpt-oss MXFP4 loads all experts at once
+            or expert_id >= num_physical  # fused shared expert
+            or not self._fills_copies()
+        ):
+            return None
+        if expert_id >= num_logical:
+            return []  # filled from its logical expert's entry
+        return list(range(expert_id, num_physical, num_logical))
+
+    def _has_local_slot(self, expert_id: int) -> bool:
+        slots = self._eplb_slots(expert_id)
+        return any(
+            self._map_global_expert_id_to_local_expert_id(slot) != -1
+            for slot in ([expert_id] if slots is None else slots)
+        )
+
+    def _load_expert_weight(
+        self,
+        param: torch.nn.Parameter,
+        loaded_weight: torch.Tensor,
+        weight_name: str,
+        shard_id: str,
+        expert_id: int,
+        return_success: bool = False,
+    ) -> bool | None:
         quant_config_name = self.quant_config and self.quant_config.get_name()
         if quant_config_name == "gpt_oss_mxfp4":
             # (FIXME) for gpt-oss all experts are combined
@@ -1086,7 +1147,7 @@ class RoutedExperts(PluggableLayer):
                 if (
                     named_expert is not None
                     and source_method is not None
-                    and self._map_global_expert_id_to_local_expert_id(expert_id) == -1
+                    and not self._has_local_slot(expert_id)
                     and not _uses_global_input_scale(source_method, weight_name)
                 ):
                     continue
@@ -1146,8 +1207,8 @@ class RoutedExperts(PluggableLayer):
 
                 # Unified loading logic for fused and non-fused experts
                 loaded_experts = experts_shard.unbind()
-                if is_fused:
-                    # Redundant physical experts replicate their logical one.
+                if is_fused and not self._fills_copies():
+                    # The loader does not fill the copies: expand to every slot.
                     physical_to_logical = (
                         EplbState.build_initial_global_physical_to_logical_map(
                             len(loaded_experts),
