@@ -1116,6 +1116,157 @@ def test_triton_unified_attn_sliding_window_ignores_nan_outside_window(
     torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
 
 
+def _ref_sliding_window_attn(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    query_lens: list[int],
+    kv_lens: list[int],
+    block_tables: torch.Tensor,
+    scale: float,
+    sliding_window: int,
+    per_seq_causal: list[bool],
+) -> torch.Tensor:
+    block_tables_np = block_tables.cpu().numpy()
+    _, block_size, num_kv_heads, head_size = key_cache.shape
+    head_size_v = value_cache.shape[-1]
+
+    outputs: list[torch.Tensor] = []
+    start_idx = 0
+    for i, (query_len, kv_len) in enumerate(zip(query_lens, kv_lens)):
+        q = query[start_idx : start_idx + query_len].float() * scale
+        num_kv_blocks = (kv_len + block_size - 1) // block_size
+        block_indices = block_tables_np[i, :num_kv_blocks]
+        k = key_cache[block_indices].view(-1, num_kv_heads, head_size)[:kv_len].float()
+        v = (
+            value_cache[block_indices]
+            .view(-1, num_kv_heads, head_size_v)[:kv_len]
+            .float()
+        )
+        if q.shape[1] != k.shape[1]:
+            k = torch.repeat_interleave(k, q.shape[1] // k.shape[1], dim=1)
+            v = torch.repeat_interleave(v, q.shape[1] // v.shape[1], dim=1)
+
+        scores = torch.einsum("qhd,khd->hqk", q, k)
+        qi = torch.arange(kv_len - query_len, kv_len, device=q.device)[:, None]
+        ki = torch.arange(kv_len, device=q.device)[None, :]
+        if per_seq_causal[i]:
+            mask = (ki <= qi) & ((qi - ki) < sliding_window)
+        else:
+            mask = (qi - ki).abs() < sliding_window
+        probs = torch.softmax(scores.masked_fill(~mask[None, :, :], float("-inf")), -1)
+        outputs.append(torch.einsum("hqk,khd->qhd", probs, v).to(query.dtype))
+        start_idx += query_len
+
+    return torch.cat(outputs, dim=0)
+
+
+@pytest.mark.parametrize(
+    ("seq_lens", "sliding_window", "causal_mode"),
+    [
+        ([(256, 256)], 64, False),
+        ([(600, 600)], 512, False),
+        ([(261, 261)], 64, False),
+        ([(256, 256), (256, 256)], 64, [True, False]),
+        ([(256, 256), (256, 256)], 64, [False, True]),
+        ([(16, 256)], 64, False),
+    ],
+)
+@torch.inference_mode()
+def test_triton_unified_attn_noncausal_sliding_window(
+    seq_lens: list[tuple[int, int]],
+    sliding_window: int,
+    causal_mode: bool | list[bool],
+) -> None:
+    """Non-causal and `per_seq_causal` sliding-window attention must keep valid
+    future `V` rows across the full query block while ignoring stale `NaN`
+    slots outside the window."""
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(0)
+
+    query_lens = [q for q, _ in seq_lens]
+    kv_lens_list = [k for _, k in seq_lens]
+    kv_lens = torch.tensor(kv_lens_list, dtype=torch.int32)
+    num_seqs = len(seq_lens)
+    num_query_heads, num_kv_heads = 4, 4
+    head_size = 64
+    block_size = 64
+    max_blocks = (max(kv_lens_list) + block_size - 1) // block_size
+    num_blocks = num_seqs * max_blocks
+    scale = head_size**-0.5
+
+    query = torch.randn(
+        sum(query_lens), num_query_heads, head_size, dtype=torch.bfloat16
+    )
+    key_cache = torch.randn(
+        num_blocks, block_size, num_kv_heads, head_size, dtype=torch.bfloat16
+    )
+    value_cache = torch.randn_like(key_cache)
+    block_tables = torch.randperm(num_blocks, dtype=torch.int32).view(
+        num_seqs, max_blocks
+    )
+    cu_query_lens = torch.tensor([0] + query_lens, dtype=torch.int32).cumsum(
+        dim=0, dtype=torch.int32
+    )
+
+    if isinstance(causal_mode, list):
+        per_seq_causal = causal_mode
+        causal_arg: bool | torch.Tensor = torch.tensor(causal_mode, dtype=torch.bool)
+    else:
+        per_seq_causal = [causal_mode] * num_seqs
+        causal_arg = causal_mode
+
+    ref_output = _ref_sliding_window_attn(
+        query=query,
+        key_cache=key_cache,
+        value_cache=value_cache,
+        query_lens=query_lens,
+        kv_lens=kv_lens_list,
+        block_tables=block_tables,
+        scale=scale,
+        sliding_window=sliding_window,
+        per_seq_causal=per_seq_causal,
+    )
+
+    # Poison out-of-window cached slots and unwritten tail slots with NaN.
+    for i, (query_len, kv_len) in enumerate(seq_lens):
+        left_end = max(kv_len - query_len + 1 - sliding_window, 0)
+        if left_end > 0:
+            pos = torch.arange(left_end)
+            blocks = block_tables[i, pos // block_size].long()
+            key_cache[blocks, pos % block_size] = float("nan")
+            value_cache[blocks, pos % block_size] = float("nan")
+        padded_len = ((kv_len + block_size - 1) // block_size) * block_size
+        if padded_len > kv_len:
+            tail = torch.arange(kv_len, padded_len)
+            blocks = block_tables[i, tail // block_size].long()
+            key_cache[blocks, tail % block_size] = float("nan")
+            value_cache[blocks, tail % block_size] = float("nan")
+
+    output = torch.empty_like(query)
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=cu_query_lens,
+        seqused_k=kv_lens,
+        max_seqlen_q=max(query_lens),
+        max_seqlen_k=max(kv_lens_list),
+        softmax_scale=scale,
+        causal=causal_arg,
+        window_size=(sliding_window - 1, sliding_window - 1),
+        block_table=block_tables,
+        softcap=0.0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        kv_quant_mode=KVQuantMode.NONE,
+    )
+    assert torch.isfinite(output).all()
+    torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
+
+
 @pytest.mark.parametrize(
     "seq_lens", [[(1, 1328), (5, 18), (129, 463)], [(1, 523), (1, 37), (1, 2011)]]
 )
@@ -1539,6 +1690,68 @@ def test_triton_unified_attn_use_td_tile_clamp(
         soft_cap=None,
         seq_threshold_3D=0,
     )
+
+
+def _run_use_td_noncausal_tail_nan_case(
+    causal_mode: bool | list[bool],
+) -> None:
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(0)
+
+    q_len = kv_len = 16
+    num_query_heads = num_kv_heads = 1
+    head_size = 64
+    block_size = 32
+    sliding_window = 16
+    scale = head_size**-0.5
+
+    query = torch.zeros((q_len, num_query_heads, head_size), dtype=torch.float16)
+    key_cache = torch.zeros(
+        (1, block_size, num_kv_heads, head_size), dtype=torch.float16
+    )
+    value_cache = torch.empty_like(key_cache)
+    value_cache[:, :kv_len] = 1.0
+    value_cache[:, kv_len:] = float("nan")
+    output = torch.empty_like(query)
+
+    if isinstance(causal_mode, list):
+        causal_arg: bool | torch.Tensor = torch.tensor(causal_mode, dtype=torch.bool)
+    else:
+        causal_arg = causal_mode
+
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=torch.tensor([0, q_len], dtype=torch.int32),
+        seqused_k=torch.tensor([kv_len], dtype=torch.int32),
+        max_seqlen_q=q_len,
+        max_seqlen_k=kv_len,
+        softmax_scale=scale,
+        causal=causal_arg,
+        window_size=(sliding_window - 1, 0),
+        block_table=torch.zeros((1, 1), dtype=torch.int32),
+        softcap=0.0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        use_td=True,
+    )
+    assert torch.isfinite(output).all()
+    torch.testing.assert_close(output, torch.ones_like(output), atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.parametrize("causal_mode", [False, [False], [True]])
+@torch.inference_mode()
+def test_triton_unified_attn_use_td_noncausal_sliding_window_tail_nan(
+    causal_mode: bool | list[bool],
+) -> None:
+    """Under `USE_TD`, unwritten KV tail slots must not leak `NaN` through the
+    widened non-causal / `per_seq_causal` sliding-window `V` mask."""
+    if not current_platform.is_xpu():
+        pytest.skip("TRITON_ATTN only uses tensor descriptors on XPU")
+    _run_use_td_noncausal_tail_nan_case(causal_mode)
 
 
 @triton.jit
