@@ -270,9 +270,7 @@ def select_nvfp4_moe_backend(
     per_token_activation = activation_key == kNvfp4DynamicToken
     per_token_backends = PER_TOKEN_NVFP4_MOE_BACKENDS | A16_NVFP4_MOE_BACKENDS
     if per_token_activation:
-        AVAILABLE_BACKENDS = [
-            b for b in AVAILABLE_BACKENDS if b in per_token_backends
-        ]
+        AVAILABLE_BACKENDS = [b for b in AVAILABLE_BACKENDS if b in per_token_backends]
 
     NVFP4_BACKENDS_WITH_CLAMP = {
         NvFp4MoeBackend.B12X,
