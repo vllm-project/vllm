@@ -31,6 +31,7 @@ from vllm.config.compilation import (
     decode_cudagraph_capture_max_tokens,
     decode_cudagraph_capture_shapes,
 )
+from vllm.distributed.device_communicators import pynccl_allocator
 from vllm.distributed.parallel_state import (
     get_pp_group,
     graph_capture,
@@ -278,9 +279,11 @@ class CudaGraphManager:
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
         decode_request_sizes: Sequence[int] | None = None,
+        prefill_token_sizes: Sequence[int] | None = None,
     ):
         self.vllm_config = vllm_config
         self.decode_request_sizes = decode_request_sizes
+        self.prefill_token_sizes = prefill_token_sizes
         self.device = device
         self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         self.compilation_config = vllm_config.compilation_config
@@ -428,9 +431,10 @@ class CudaGraphManager:
         mixed_mode = self.cudagraph_mode.mixed_mode()
         if not mixed_mode:
             return
-        prefill_sizes = sorted(
-            compilation_config.prefill_cudagraph_capture_token_sizes or []
-        )
+        prefill_sizes = self.prefill_token_sizes
+        if prefill_sizes is None:
+            prefill_sizes = compilation_config.prefill_cudagraph_capture_token_sizes
+        prefill_sizes = sorted(prefill_sizes or [])
         max_num_tokens = self.max_num_reqs * self.vllm_config.model_config.max_model_len
         for num_tokens in prefill_sizes:
             if num_tokens > max_num_tokens:
@@ -690,6 +694,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         lora_capture_cases: list[int] | None = None,
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
+        prefill_token_sizes: Sequence[int] | None = None,
     ):
         super().__init__(
             vllm_config,
@@ -699,6 +704,7 @@ class ModelCudaGraphManager(CudaGraphManager):
             lora_capture_cases=lora_capture_cases,
             varlen_decode=varlen_decode,
             ubatch_runner=ubatch_runner,
+            prefill_token_sizes=prefill_token_sizes,
         )
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []
@@ -1099,6 +1105,21 @@ _FULL_GRAPH_PROFILING_SAMPLES = 2
 _MIN_PER_GRAPH_BYTES = 1 << 20
 
 
+@contextmanager
+def profiling_graph_pool() -> Generator[None]:
+    """Keep profiling captures out of the serving pool and cuMem."""
+    platform_cls = type(current_platform)
+    saved_global_pool = platform_cls._global_graph_pool
+    saved_nccl_pool = pynccl_allocator._graph_pool_id
+    platform_cls._global_graph_pool = current_platform.graph_pool_handle()
+    try:
+        with capture_outside_cumem_pool():
+            yield
+    finally:
+        platform_cls._global_graph_pool = saved_global_pool
+        pynccl_allocator.set_graph_pool_id(saved_nccl_pool)
+
+
 @torch.inference_mode()
 def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
     """Estimate the GPU memory needed for CUDA graph capture.
@@ -1125,13 +1146,7 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
     gc.collect()
     torch.accelerator.empty_cache()
 
-    # Managers and wrappers resolve the shared pool at capture time. Keep
-    # profiling captures off the pool reserved for the real capture.
-    platform_cls = type(current_platform)
-    saved_global_pool = platform_cls._global_graph_pool
-    platform_cls._global_graph_pool = current_platform.graph_pool_handle()
-
-    try:
+    with profiling_graph_pool():
         with set_current_vllm_config(runner.vllm_config):
             _init_minimal_kv_cache_for_profiling(runner)
 
@@ -1148,8 +1163,7 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
             mem_samples: list[int] = []
             manager._capture_mem_samples = mem_samples
 
-            with capture_outside_cumem_pool():
-                measured = int(runner.capture_model(profile_only=True))
+            measured = int(runner.capture_model(profile_only=True))
 
             # The measured delta covers PIECEWISE, encoder and speculator graphs
             # plus the sampled FULL graphs; swap the sampled FULL cost for the
@@ -1172,8 +1186,6 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
             # manager and flushes the allocator.
             del manager
             _teardown_profiling_state(runner)
-    finally:
-        platform_cls._global_graph_pool = saved_global_pool
 
 
 def _extrapolate_full_graph_memory(mem_samples: list[int], total_graphs: int) -> int:

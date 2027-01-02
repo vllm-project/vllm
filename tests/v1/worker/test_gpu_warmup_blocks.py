@@ -105,6 +105,8 @@ def _make_runner(
         is_pooling_model=False,
         is_encoder_decoder=False,
         is_last_pp_rank=True,
+        dp_rank=0,
+        dp_size=1,
         max_num_reqs=4,
         max_num_tokens=2048,
         max_model_len=MAX_MODEL_LEN,
