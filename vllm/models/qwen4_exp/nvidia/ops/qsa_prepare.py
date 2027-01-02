@@ -7,6 +7,7 @@ import torch
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
+from .qsa_index_mse import _store_index_row
 from .qsa_nvfp4 import _store_qat_row
 
 
@@ -476,14 +477,16 @@ def _qsa_prepare_kernel(
             )
             compressed_block = (compressed_slot // COMP_PAGE_SIZE).to(tl.int64)
             compressed_row = compressed_slot % COMP_PAGE_SIZE
-            tl.store(
+            dest = (
                 compressed_cache_ptr
                 + compressed_block * compressed_cache_stride_block
                 + compressed_row * compressed_cache_stride_token
-                + dims,
-                tl.reshape(y, (D,)),
-                mask=valid,
             )
+            if tl.constexpr(compressed_cache_ptr.dtype.element_ty == tl.uint8):
+                if valid:
+                    _store_index_row(dest, tl.reshape(y, (D,)).to(tl.float32), 5)
+            else:
+                tl.store(dest + dims, tl.reshape(y, (D,)), mask=valid)
 
         if work_in_request == 0:
             # This CTA may have just read historical rows from the circular buffer.
