@@ -183,10 +183,11 @@ def test_hopper_generic_matmul_config_fallback(monkeypatch):
     )
 
 
-def test_hopper_generic_matmul_config_is_bf16_only_and_hopper_only(monkeypatch):
+def test_generic_matmul_config_is_bf16_only_and_family_only(monkeypatch):
+    # Blackwell has tuned shapes but no generic fallback.
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(
-        current_platform, "get_device_capability", lambda: DeviceCapability(8, 9)
+        current_platform, "get_device_capability", lambda: DeviceCapability(10, 0)
     )
     monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_RESOLVED", False)
     monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_FOR_DEVICE", None)
@@ -197,6 +198,44 @@ def test_hopper_generic_matmul_config_is_bf16_only_and_hopper_only(monkeypatch):
         bi_configs._get_matmul_config(1, 12345, 6789, torch.bfloat16, default)
         is default
     )
+    assert (
+        bi_configs._get_matmul_config(1, 12345, 6789, torch.float16, default) is default
+    )
+
+
+def test_ada_generic_matmul_config_fallback(monkeypatch):
+    """Untuned Ada bf16 shapes use generic M tiles at the default BLOCK_K."""
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        current_platform, "get_device_capability", lambda: DeviceCapability(8, 9)
+    )
+    monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_RESOLVED", False)
+    monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_FOR_DEVICE", None)
+    monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_ARCH_FAMILY", None)
+
+    expected_by_m = {
+        1: (16, 32, 4, 5),
+        32: (32, 32, 4, 5),
+        64: (64, 32, 4, 5),
+        100: (128, 128, 8, 3),
+        16384: (128, 128, 8, 3),
+    }
+    default = {"BLOCK_SIZE_M": 128}
+    for m, (block_m, block_n, warps, stages) in expected_by_m.items():
+        result = bi_configs._get_matmul_config(m, 12345, 6789, torch.bfloat16, default)
+        assert result == {
+            "BLOCK_SIZE_M": block_m,
+            "BLOCK_SIZE_N": block_n,
+            "BLOCK_SIZE_K": 64,
+            "GROUP_SIZE_M": 8,
+            "num_warps": warps,
+            "num_stages": stages,
+        }
+
+    # The generic M=1 tiles have BLOCK_N 32, so this is the tuned entry.
+    entry = _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS["ada"][(12288, 2048)]
+    tuned = bi_configs._get_matmul_config(1, 12288, 2048, torch.bfloat16, default)
+    assert tuned["BLOCK_SIZE_N"] == entry.m_buckets[0][1].block_n != 32
     assert (
         bi_configs._get_matmul_config(1, 12345, 6789, torch.float16, default) is default
     )
