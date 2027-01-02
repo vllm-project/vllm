@@ -32,11 +32,11 @@ def warn_if_aiter_triton_sparse_mla_disabled() -> None:
     That kernel reads the wrong KV rows once a layer's KV cache passes 4 GiB
     (fixed by ROCm/aiter#6277); the Triton sparse MLA kernel does not.
     """
-    if rocm_aiter_ops.is_triton_sparse_mla_enabled():
+    if rocm_aiter_ops.is_triton_sparse_mla_enabled(gfx942_ok=True):
         return
     logger.warning_once(
         "HYV4 on ROCm should run with VLLM_ROCM_USE_AITER=1 and "
-        "VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1 (gfx950): AITER's default "
+        "VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1: AITER's default "
         "sparse MLA decode kernel reads the wrong KV rows once a layer's KV "
         "cache exceeds 4 GiB (ROCm/aiter#6277)."
     )

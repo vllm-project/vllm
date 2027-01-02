@@ -235,6 +235,7 @@ ROCM_PORTABLE_TESTS = {
     "test_rocm_aiter_mla_sparse_fp8_row_layout",
     "test_rocm_aiter_mla_sparse_refuses_fp8_rope_free",
     "test_rocm_aiter_mla_sparse_fp8_remedy_matches_arch",
+    "test_rocm_aiter_mla_sparse_triton_lane_on_gfx942",
 }
 
 # HiSparse runtime and kernels, which ROCm builds too. HiSparse on ROCm needs
@@ -7447,7 +7448,7 @@ def test_rocm_aiter_mla_sparse_refuses_fp8_rope_free(
     topk_indices = torch.zeros((16, 8), dtype=torch.int32, device=device)
 
     monkeypatch.setattr(
-        rocm_aiter_ops, "is_triton_sparse_mla_enabled", lambda: triton_sparse_mla
+        rocm_aiter_ops, "is_triton_sparse_mla_enabled", lambda **_: triton_sparse_mla
     )
 
     kv_lora_rank, num_heads = 512, 16
@@ -7488,6 +7489,71 @@ def test_rocm_aiter_mla_sparse_refuses_fp8_rope_free(
         else:
             with pytest.raises(ValueError, match=r"512 \+ 64"):
                 impl_cls(**kwargs)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm backend")
+@pytest.mark.parametrize(
+    "has_sink,kv_cache_dtype,gfx942_lane",
+    [(True, "auto", True), (False, "auto", False), (True, "fp8", False)],
+    ids=["bf16_sink", "bf16_no_sink", "fp8_sink"],
+)
+def test_rocm_aiter_mla_sparse_triton_lane_on_gfx942(
+    dist_init, workspace_init, has_sink, kv_cache_dtype, gfx942_lane, monkeypatch
+):
+    """With the flag set, gfx942 takes the Triton lane for BF16 sink layers
+    (HY4 and HY4/4.1 Flash) only; gfx950 takes it for every layer."""
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.platforms.rocm import on_gfx942, on_gfx950
+    from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
+        ROCMAiterMLASparseBackend,
+    )
+
+    if not (on_gfx942() or on_gfx950()):
+        pytest.skip("AITER sparse MLA needs gfx942 or gfx950")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA", "1")
+    rocm_aiter_ops.refresh_env_variables()
+
+    device = torch.device(DEVICE_TYPE)
+    vllm_config = create_vllm_config(dtype="bfloat16")
+    vllm_config.cache_config.cache_dtype = kv_cache_dtype
+    topk_indices = torch.zeros((16, 8), dtype=torch.int32, device=device)
+    kv_lora_rank, num_heads = 512, 16
+    qk_nope_head_dim, qk_rope_head_dim, v_head_dim = 128, 64, 128
+    kv_b_proj = ColumnParallelLinear(
+        input_size=kv_lora_rank,
+        output_size=num_heads * (qk_nope_head_dim + v_head_dim),
+        bias=False,
+    ).to(device=device, dtype=torch.bfloat16)
+    kwargs = dict(
+        num_heads=num_heads,
+        head_size=kv_lora_rank + qk_rope_head_dim,
+        scale=(kv_lora_rank + qk_rope_head_dim) ** -0.5,
+        num_kv_heads=1,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype=kv_cache_dtype,
+        logits_soft_cap=None,
+        attn_type="decoder",
+        kv_sharing_target_layer_name=None,
+        q_lora_rank=None,
+        kv_lora_rank=kv_lora_rank,
+        qk_nope_head_dim=qk_nope_head_dim,
+        qk_rope_head_dim=qk_rope_head_dim,
+        qk_head_dim=qk_nope_head_dim + qk_rope_head_dim,
+        v_head_dim=v_head_dim,
+        kv_b_proj=kv_b_proj,
+        indexer=SimpleNamespace(topk_indices_buffer=topk_indices),
+    )
+    if has_sink:
+        kwargs["sinks"] = torch.zeros(num_heads, dtype=torch.float32, device=device)
+    try:
+        with set_current_vllm_config(vllm_config):
+            impl = ROCMAiterMLASparseBackend.get_impl_cls()(**kwargs)
+        assert impl.use_aiter_sparse_mla == (on_gfx950() or gfx942_lane)
+    finally:
+        monkeypatch.undo()
+        rocm_aiter_ops.refresh_env_variables()
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm backend")
