@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
+from functools import cached_property
 from typing import TYPE_CHECKING, Annotated, Any
 
 import numpy as np
@@ -399,21 +400,49 @@ def pixel_shuffle_varlen(
 # ============================================================================
 
 
+def _get_patch_limits(model_config: ModelConfig) -> tuple[int, int]:
+    """Resolve Isaac's startup patch limits from the model and mm_processor_kwargs.
+
+    Values in images_kwargs take precedence over flat processor overrides.
+    """
+    config = model_config.hf_config
+    mm_config = model_config.multimodal_config
+    kwargs = (mm_config.mm_processor_kwargs if mm_config is not None else None) or {}
+    if isinstance(images_kwargs := kwargs.get("images_kwargs"), Mapping):
+        kwargs = {**kwargs, **images_kwargs}
+
+    max_patches = kwargs.get(
+        "max_num_patches", getattr(config, "vision_max_num_patches", 256)
+    )
+    min_patches = kwargs.get(
+        "min_num_patches", getattr(config, "vision_min_num_patches", None)
+    )
+    if min_patches is None:
+        min_patches = 256
+    if not isinstance(min_patches, (int, str)) or not isinstance(
+        max_patches, (int, str)
+    ):
+        raise ValueError("Isaac patch limits must be integers.")
+    max_patches = int(max_patches)
+    return min(int(min_patches), max_patches), max_patches
+
+
 class IsaacProcessingInfo(BaseProcessingInfo):
+    @cached_property
+    def _patch_limits(self) -> tuple[int, int]:
+        return _get_patch_limits(self.ctx.model_config)
+
     def get_hf_config(self) -> IsaacConfig:
         if hasattr(self.ctx, "get_hf_config"):
             original_config = self.ctx.get_hf_config()
+            min_patches, max_patches = self._patch_limits
             # Map HF config parameters to our vLLM config parameters
             return IsaacConfig(
                 # Vision parameters - map from HF names
                 vision_config=getattr(original_config, "vision_config", None),
                 vision_patch_size=getattr(original_config, "video_patch_size", 16),
-                vision_max_num_patches=getattr(
-                    original_config, "vision_max_num_patches", 256
-                ),
-                vision_min_num_patches=getattr(
-                    original_config, "vision_min_num_patches", None
-                ),
+                vision_max_num_patches=max_patches,
+                vision_min_num_patches=min_patches,
                 pixel_shuffle_scale=getattr(original_config, "pixel_shuffle_scale", 1),
                 max_sequence_length=getattr(
                     original_config, "max_sequence_length", 16384
@@ -431,6 +460,9 @@ class IsaacProcessingInfo(BaseProcessingInfo):
         kwargs.pop("images_kwargs", None)
         kwargs.pop("do_rescale", None)
         kwargs["do_normalize"] = not self.ctx.get_mm_config().mm_device_do_normalize
+        min_patches, max_patches = self._patch_limits
+        kwargs.setdefault("vision_min_num_patches", min_patches)
+        kwargs.setdefault("vision_max_num_patches", max_patches)
         return IsaacImageProcessor(**kwargs)
 
     def get_hf_processor(self, **kwargs) -> IsaacProcessor:
@@ -1332,34 +1364,14 @@ class IsaacForConditionalGeneration(
         vllm_config: VllmConfig,
     ) -> tuple[int, int]:
         model_config = vllm_config.model_config
-        multimodal_config = model_config.multimodal_config
         max_budget = min(
             vllm_config.scheduler_config.max_num_batched_tokens,
             model_config.max_model_len,
         )
-        mm_processor_kwargs = (
-            multimodal_config.mm_processor_kwargs
-            if multimodal_config is not None
-            else None
-        ) or {}
-        min_patches = mm_processor_kwargs.get(
-            "min_num_patches",
-            getattr(self.config, "vision_min_num_patches", None),
-        )
-        if min_patches is None:
-            min_patches = 256
-        max_patches = mm_processor_kwargs.get(
-            "max_num_patches",
-            getattr(self.config, "vision_max_num_patches", None),
-        )
-        assert isinstance(min_patches, (int, str))
-        min_patches_int = int(min_patches)
-        if isinstance(max_patches, (int, str)):
-            min_patches_int = min(min_patches_int, int(max_patches))
-
+        min_patches, _ = _get_patch_limits(model_config)
         r = self.config.vision_config.pixel_shuffle_scale_factor
         merge_area = r * r
-        min_tokens = max(1, min_patches_int // merge_area)
+        min_tokens = max(1, min_patches // merge_area)
         min_budget = min(min_tokens, max_budget)
         return min_budget, max_budget
 
