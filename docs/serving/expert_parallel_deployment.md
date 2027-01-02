@@ -158,6 +158,20 @@ EPv2 limitations:
 - Install a MoRI build that ships `mori.ops.dispatch_combine_v2`. On NICs that limit a registered memory region to 2 GiB, the window registration fails once the dispatch arena outgrows that limit (DeepSeek-V4-Pro at EP8 already does at the default 16k batched tokens).
 - Older MoRI builds leave a stale HIP error behind when the fabric-handle probe fails (e.g. on a single MI355X node), and the next PyTorch allocation raises `operation not supported`.
 
+### MoRI MegaMoE for MiniMax-M3 (ROCm)
+
+On a single gfx950 node, select `mori_mega_moe` to fuse SDMA dispatch, MXFP4 expert GEMMs, SwiGLU-OAI and combine. This backend requires a BF16 MiniMax-M3 model with MXFP4 routed experts and a MoRI build with `BUILD_CCO_SDMA=ON` whose `MegaMoeOp` supports `act="swigluoai"`.
+
+```bash
+VLLM_ROCM_USE_AITER=1 vllm serve "$MODEL" \
+    --data-parallel-size 4 --enable-expert-parallel \
+    --moe-backend mori_mega_moe
+```
+
+- Use DP attention with TP and prefill context parallelism set to 1; all EP ranks of a pipeline stage must be on one node. MoRI takes 2 to 8 EP ranks and up to 32768 batched tokens a rank. EPLB, DBO, MTP draft layers, LoRA and reloading packed expert weights are unsupported.
+- vLLM enables SDMA during communicator setup. Memory profiling includes the communicator windows (about 3.2 GiB per rank at EP4 with 8192 batched tokens).
+- If all layers and ranks support shared MXFP8 fusion, MoRI can fuse the shared expert for batches up to 512 rows per rank. FlyDSL weights are reused directly. Shuffling row-major weights costs about 58 MB per layer. Larger batches and unsupported layouts use the separate shared MLP. Check the startup log for the active capacity and fusion status.
+
 ### FlashInfer MegaMoE on SM107
 
 `--moe-backend flashinfer_moe_ep_cutedsl --enable-expert-parallel` runs FlashInfer's CuTeDSL MegaMoE on SM107 (compute capability 10.7, NVIDIA Rubin) GPUs for NVFP4 and MXFP4 expert checkpoints. MXFP4 weights are used as stored and run with MXFP8 activations, whatever activation scheme the checkpoint declares. ModelOpt NVFP4 and the MXFP4 experts of DeepSeek-V4.1 are validated; other checkpoints, for example compressed-tensors, have not yet been tested on SM107. It is never selected automatically.
