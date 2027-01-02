@@ -108,6 +108,7 @@ def test_per_position_acceptance_rate_counts_drafted_positions(
 
     assert f"Per-position acceptance rate: {expected_rates}," in messages[0]
     assert f"Mean draft length: {expected_draft_length}," in messages[0]
+    assert "of verified tokens" not in messages[0]
     per_pos_name = "vllm:spec_decode_num_draft_tokens_per_pos_total"
     for pos in range(3):
         labels = {"engine": "0", "position": str(pos)}
@@ -128,6 +129,15 @@ def test_adaptive_verified_budget_logging():
 
     assert len(messages) == 1
     assert "Verified: 3 tokens" in messages[0]
+    # Positions 4 and 5 were drafted but not verified.
+    assert (
+        "Per-position acceptance rate: 1.000, 1.000, 0.000, 0.000, 0.000,"
+        in (messages[0])
+    )
+    assert (
+        "Per-position acceptance rate of verified tokens: "
+        "1.000, 1.000, 0.000, nan, nan," in messages[0]
+    )
 
 
 def test_iteration_stats_repr():

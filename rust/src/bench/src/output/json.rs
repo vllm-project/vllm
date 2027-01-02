@@ -644,6 +644,10 @@ fn insert_spec_decode_stats(result: &mut serde_json::Map<String, Value>, stats: 
         "spec_decode_per_position_acceptance_rates".into(),
         serde_json::json!(stats.per_position_acceptance_rates),
     );
+    result.insert(
+        "spec_decode_per_position_verified_acceptance_rates".into(),
+        serde_json::json!(stats.per_position_verified_acceptance_rates),
+    );
 }
 
 fn add_metric_stats(
@@ -1058,6 +1062,7 @@ mod tests {
             acceptance_rate: 80.0,
             acceptance_length: 3.4,
             per_position_acceptance_rates: vec![0.9, 0.8, 0.7],
+            per_position_verified_acceptance_rates: vec![1.0, 0.9, 0.8],
         };
 
         let mut result = serde_json::Map::new();
@@ -1072,6 +1077,10 @@ mod tests {
         assert_eq!(
             result["spec_decode_per_position_acceptance_rates"],
             serde_json::json!([0.9, 0.8, 0.7])
+        );
+        assert_eq!(
+            result["spec_decode_per_position_verified_acceptance_rates"],
+            serde_json::json!([1.0, 0.9, 0.8])
         );
     }
 
@@ -1102,6 +1111,7 @@ mod tests {
             acceptance_rate: 80.0,
             acceptance_length: 3.4,
             per_position_acceptance_rates: vec![],
+            per_position_verified_acceptance_rates: vec![],
         };
 
         let mut result = serde_json::Map::new();
@@ -1111,7 +1121,7 @@ mod tests {
             result["spec_decode_per_position_acceptance_rates"],
             serde_json::json!([])
         );
-        assert_eq!(result.len(), 7);
+        assert_eq!(result.len(), 8);
     }
 
     #[test]

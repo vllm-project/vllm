@@ -351,6 +351,13 @@ fn print_spec_decode_section(stats: &SpecDecodeStats) {
             println!("{:<40} {:<10.2}", format!("  Position {i}:"), rate * 100.0);
         }
     }
+    // Verification can skip drafted tokens (e.g. adaptive verification).
+    if stats.verified_tokens < stats.draft_tokens {
+        println!("Per-position acceptance of verified tokens (%):");
+        for (i, rate) in stats.per_position_verified_acceptance_rates.iter().enumerate() {
+            println!("{:<40} {:<10.2}", format!("  Position {i}:"), rate * 100.0);
+        }
+    }
 }
 
 fn print_steady_state(metrics: &crate::metrics::BenchmarkMetrics) {

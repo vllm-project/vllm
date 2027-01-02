@@ -227,6 +227,7 @@ impl SchedulerStatsRecorder {
             handles.spec_decode.record(spec_decoding_stats);
             handles.log_stats.observe_spec_decode(
                 &spec_decoding_stats.num_draft_tokens_per_pos,
+                &spec_decoding_stats.num_verified_tokens_per_pos,
                 &spec_decoding_stats.num_accepted_tokens_per_pos,
             );
         }

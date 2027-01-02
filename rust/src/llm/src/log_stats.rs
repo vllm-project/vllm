@@ -77,6 +77,7 @@ struct SpecDecodingLogStats {
     draft_tokens: u64,
     verified_tokens: u64,
     per_position_acceptance_rates: Vec<f64>,
+    per_position_verified_acceptance_rates: Vec<f64>,
     draft_acceptance_rate: f64,
 }
 
@@ -340,6 +341,12 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
                 msg.push_str(", Per-position acceptance rate: ");
                 format_position_rates(&mut msg, &spec_stats.per_position_acceptance_rates);
             }
+            // Verification can skip drafted tokens (e.g. adaptive verification). A
+            // skipped token is never accepted, so also report the verified ones.
+            if spec_stats.verified_tokens < spec_stats.draft_tokens {
+                msg.push_str(", Per-position acceptance rate of verified tokens: ");
+                format_position_rates(&mut msg, &spec_stats.per_position_verified_acceptance_rates);
+            }
             write!(
                 msg,
                 ", Avg Draft acceptance rate: {:.1}%",
@@ -470,20 +477,21 @@ fn spec_decoding_log_stats(
     // Over the drafts that reached each position: a draft can be shorter than
     // num_speculative_tokens, e.g. under dynamic speculative decoding. A position
     // no draft reached is NaN, like the Python frontend.
-    let per_position_acceptance_rates = raw_log_stats
-        .spec_draft_tokens_per_pos
-        .iter()
-        .enumerate()
-        .map(|(position, draft_tokens)| {
-            let accepted_tokens =
-                raw_log_stats.spec_accepted_tokens_per_pos.get(position).copied().unwrap_or(0);
-            if *draft_tokens > 0 {
-                accepted_tokens as f64 / *draft_tokens as f64
-            } else {
-                f64::NAN
-            }
-        })
-        .collect();
+    let position_rates = |tokens_per_pos: &[u64]| {
+        tokens_per_pos
+            .iter()
+            .enumerate()
+            .map(|(position, tokens)| {
+                let accepted_tokens =
+                    raw_log_stats.spec_accepted_tokens_per_pos.get(position).copied().unwrap_or(0);
+                if *tokens > 0 {
+                    accepted_tokens as f64 / *tokens as f64
+                } else {
+                    f64::NAN
+                }
+            })
+            .collect()
+    };
 
     Some(SpecDecodingLogStats {
         mean_acceptance_length: 1.0 + accepted_tokens as f64 / num_drafts as f64,
@@ -493,7 +501,10 @@ fn spec_decoding_log_stats(
         accepted_tokens,
         draft_tokens,
         verified_tokens,
-        per_position_acceptance_rates,
+        per_position_acceptance_rates: position_rates(&raw_log_stats.spec_draft_tokens_per_pos),
+        per_position_verified_acceptance_rates: position_rates(
+            &raw_log_stats.spec_verified_tokens_per_pos,
+        ),
         draft_acceptance_rate,
     })
 }
@@ -695,6 +706,8 @@ mod tests {
         // Two of the four drafts stopped short of the last position.
         let raw_log_stats = SchedulerLogStatsInterval {
             spec_draft_tokens_per_pos: vec![4, 4, 2],
+            // Verification skipped one of the two drafts at the last position.
+            spec_verified_tokens_per_pos: vec![4, 4, 1],
             spec_accepted_tokens_per_pos: vec![4, 2, 1],
         };
         let prev = CounterSnapshot {
@@ -722,6 +735,10 @@ mod tests {
         assert_eq!(stats.draft_tokens, 20);
         assert_eq!(stats.verified_tokens, 15);
         assert_eq!(stats.per_position_acceptance_rates, vec![1.0, 0.5, 0.5]);
+        assert_eq!(
+            stats.per_position_verified_acceptance_rates,
+            vec![1.0, 0.5, 1.0]
+        );
         assert_eq!(stats.draft_acceptance_rate, 60.0);
     }
 
