@@ -19,6 +19,7 @@ from vllm import LLM, SamplingParams
 from vllm.config import (
     CacheConfig,
     ECTransferConfig,
+    KernelConfig,
     KVTransferConfig,
     ModelConfig,
     ParallelConfig,
@@ -1053,7 +1054,7 @@ def _checkpoint_engine_core_proc() -> tuple[EngineCoreProc, MagicMock, MagicMock
     executor.is_sleeping = False
     executor.collective_rpc.return_value = [False]
     core.model_executor = executor
-    core.vllm_config = MagicMock(kv_transfer_config=None)
+    core.vllm_config = MagicMock(kv_transfer_config=None, kernel_config=KernelConfig())
     core.vllm_config.model_config.enable_sleep_mode = True
     core.vllm_config.aux_output_config.enabled = False
     core._reset_caches = MagicMock()  # type: ignore[method-assign]
@@ -1067,7 +1068,7 @@ def test_checkpoint_prepare_then_restore_run_in_order():
     suffixes the startup KV engine id, then brings them back. Repeating is a
     no-op."""
     core, scheduler = _pausable_engine_core_proc()
-    core.vllm_config = MagicMock()
+    core.vllm_config = MagicMock(kernel_config=KernelConfig())
     core.model_executor.is_sleeping = False
     core._reset_caches = MagicMock()  # type: ignore[method-assign]
     core.reject_new_requests = False
@@ -1122,7 +1123,7 @@ def test_checkpoint_prepare_then_restore_run_in_order():
 def test_checkpoint_restore_without_kv_transfer_passes_no_engine_id():
     """Workers whose `checkpoint_restore` takes no arguments keep working."""
     core, scheduler = _pausable_engine_core_proc()
-    core.vllm_config = MagicMock(kv_transfer_config=None)
+    core.vllm_config = MagicMock(kv_transfer_config=None, kernel_config=KernelConfig())
     core.model_executor.is_sleeping = False
     core._reset_caches = MagicMock()  # type: ignore[method-assign]
     core.reject_new_requests = False
@@ -1149,6 +1150,18 @@ def test_checkpoint_prepare_refuses_unsupported_kv_connector():
     refusal = core.checkpoint_prepare("wait")
     assert refusal is not None and "does not support process checkpoints" in refusal
     kv_connector.supports_checkpoint.assert_called_once_with(core.vllm_config)
+    assert core.checkpoint_state() == (CheckpointState.RUNNING, None)
+    scheduler.set_pause_state.assert_not_called()
+
+
+def test_checkpoint_prepare_refuses_unsupported_kernels():
+    """Kernels whose state a process checkpoint cannot hold make the engine
+    refuse to prepare, with nothing paused."""
+    core, scheduler, _ = _checkpoint_engine_core_proc()
+    core.vllm_config.kernel_config = KernelConfig(moe_backend="qwen4_mega_moe")
+
+    refusal = core.checkpoint_prepare("wait")
+    assert refusal is not None and "--moe-backend qwen4_mega_moe" in refusal
     assert core.checkpoint_state() == (CheckpointState.RUNNING, None)
     scheduler.set_pause_state.assert_not_called()
 
@@ -1358,7 +1371,7 @@ def test_checkpoint_prepare_fails_on_drain_barrier_error(deferred: bool):
     """A failing barrier at the end of the drain leaves the engine FAILED and
     still rejecting, whether the drain completes at once or later."""
     core, _ = _pausable_engine_core_proc()
-    core.vllm_config = MagicMock()
+    core.vllm_config = MagicMock(kernel_config=KernelConfig())
     core.model_executor.is_sleeping = False
     core.model_executor.collective_rpc.side_effect = RuntimeError("device lost")
     core.reject_new_requests = False
