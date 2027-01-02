@@ -124,6 +124,15 @@ def _ple_ngram_ids(
     heads_per_ngram: int,
 ) -> None:
     input_ids = input_ids.reshape(-1)
+    assert input_ids.is_contiguous(), "input_ids must be contiguous"
+    assert query_start_loc.is_contiguous(), "query_start_loc must be contiguous"
+    assert ngram_context.is_contiguous(), "ngram_context must be contiguous"
+    assert layer_multipliers.is_contiguous(), "layer_multipliers must be contiguous"
+    assert ngram_heads_vocab_sizes.is_contiguous(), (
+        "ngram_heads_vocab_sizes must be contiguous"
+    )
+    assert ngram_heads_offsets.is_contiguous(), "ngram_heads_offsets must be contiguous"
+    assert output.is_contiguous(), "output must be contiguous"
     num_tokens = input_ids.shape[0]
     num_reqs = query_start_loc.numel() - 1
     ctx_len = ngram_context.shape[1]
@@ -253,6 +262,9 @@ def ple_gate(
     hc = hidden.shape[-1] // h
     assert key.stride(1) == 1 and value.stride(1) == 1
     assert hidden.is_contiguous()
+    assert norm_key_w.is_contiguous(), "norm_key_w must be contiguous"
+    assert norm_query_w.is_contiguous(), "norm_query_w must be contiguous"
+    assert norm_conv_w.is_contiguous(), "norm_conv_w must be contiguous"
     if key.dtype != value.dtype or key.dtype != hidden.dtype:
         raise ValueError("key, value, and hidden must have the same dtype")
     if key.dtype not in (torch.bfloat16, torch.float16):
@@ -570,16 +582,31 @@ def ple_conv(
             f"channels={C} and window >= {state_width}"
         )
     state_bs, state_cs, state_ws = conv_state.stride()
+    assert inputs.is_contiguous(), "inputs must be contiguous"
+    assert residual.is_contiguous(), "residual must be contiguous"
+    assert conv_weights.is_contiguous(), "conv_weights must be contiguous"
+    if outer_residual is not None:
+        assert outer_residual.is_contiguous(), "outer_residual must be contiguous"
+    if token_indices is not None:
+        assert token_indices.is_contiguous(), "token_indices must be contiguous"
 
     if mode == "decode":
         num_reqs = T
         binary_search_iters = 1
         has_initial_states_arg = has_initial_states is not None
+        if has_initial_states is not None:
+            assert has_initial_states.is_contiguous(), (
+                "has_initial_states must be contiguous"
+            )
     elif mode == "spec":
         if query_start_loc is None or num_accepted_tokens is None:
             raise ValueError(
                 "query_start_loc and num_accepted_tokens are required for spec decode"
             )
+        assert query_start_loc.is_contiguous(), "query_start_loc must be contiguous"
+        assert num_accepted_tokens.is_contiguous(), (
+            "num_accepted_tokens must be contiguous"
+        )
         num_reqs = state_indices.numel()
         binary_search_iters = max(num_reqs, 1).bit_length()
         has_initial_states_arg = False
@@ -588,6 +615,10 @@ def ple_conv(
             raise ValueError(
                 "query_start_loc and has_initial_states are required for prefill"
             )
+        assert query_start_loc.is_contiguous(), "query_start_loc must be contiguous"
+        assert has_initial_states.is_contiguous(), (
+            "has_initial_states must be contiguous"
+        )
         num_reqs = state_indices.numel()
         binary_search_iters = max(num_reqs, 1).bit_length()
         has_initial_states_arg = True
