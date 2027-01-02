@@ -202,6 +202,8 @@ def gdp_prefill(
     cu_seqlens: torch.Tensor,
     out: torch.Tensor | None = None,
     gates: tuple[torch.Tensor, torch.Tensor] | None = None,
+    *,
+    cu_seqlens_cpu: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Chunked GDP prefill over packed sequences: the outputs and each
     sequence's final state. `key`, `value` and `beta` hold each token's
@@ -221,6 +223,7 @@ def gdp_prefill(
         initial_state,
         cu_seqlens,
         out,
+        cu_seqlens_cpu=cu_seqlens_cpu,
     )
 
 
@@ -299,10 +302,19 @@ class GdpPrefillPlans(VllmJitKernel["GdpPrefillPlans.CompileKey"]):
             device="cuda",
         )
         # Even sequences; the plan depends on their count and total only.
-        cu_seqlens = torch.div(
-            torch.arange(seqs + 1, device="cuda") * tokens, seqs, rounding_mode="floor"
+        starts = torch.div(
+            torch.arange(seqs + 1, device="cpu") * tokens, seqs, rounding_mode="floor"
         ).to(torch.int32)
-        gdp_prefill(query, key, value, decay, beta, state, cu_seqlens)
+        gdp_prefill(
+            query,
+            key,
+            value,
+            decay,
+            beta,
+            state,
+            starts.to("cuda"),
+            cu_seqlens_cpu=starts,
+        )
 
 
 GDP_PREFILL_PLANS = GdpPrefillPlans()
@@ -390,6 +402,8 @@ class GdpCheckpointSplit:
     # query_start_loc.
     cu_seqlens_1: torch.Tensor
     cu_seqlens_2: torch.Tensor
+    cu_seqlens_1_cpu: torch.Tensor
+    cu_seqlens_2_cpu: torch.Tensor
     # [R2] int64: the non-spec row of each tail.
     rows_2: torch.Tensor
     num_tokens_1: int
@@ -458,6 +472,8 @@ def plan_gdp_checkpoint_split(
     return GdpCheckpointSplit(
         cu_seqlens_1=cu[: len(cu_1)],
         cu_seqlens_2=cu[len(cu_1) : num_cu],
+        cu_seqlens_1_cpu=torch.tensor(cu_1, dtype=torch.int32, device="cpu"),
+        cu_seqlens_2_cpu=torch.tensor(cu_2, dtype=torch.int32, device="cpu"),
         rows_2=idx[: len(rows_2)],
         num_tokens_1=num_tokens_1,
         tokens_1=None if contiguous else tok[:num_tokens_1],
@@ -1758,6 +1774,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 query_start_loc,
                 out,
                 gates=gates,
+                cu_seqlens_cpu=attn_metadata.non_spec_query_start_loc_cpu,
             )
             # The final-state scatter in one PDL launch, else index_put_.
             if not (pdl and gdp_pdl.scatter_rows(ssm_state, state_indices, last_state)):
@@ -1952,6 +1969,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             parts: tuple[torch.Tensor, ...],
             init: torch.Tensor,
             cu_seqlens: torch.Tensor,
+            cu_seqlens_cpu: torch.Tensor,
             output: torch.Tensor | None,
         ) -> tuple[torch.Tensor, torch.Tensor]:
             q, k, v, g_part, b = parts
@@ -1966,6 +1984,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 init,
                 cu_seqlens,
                 output,
+                cu_seqlens_cpu=cu_seqlens_cpu,
             )
 
         n1 = split.num_tokens_1
@@ -1980,6 +1999,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 tuple(t[:n1] for t in fused),
                 initial_state,
                 split.cu_seqlens_1,
+                split.cu_seqlens_1_cpu,
                 out_p[:n1],
             )
             if core_1.data_ptr() != out_p.data_ptr():
@@ -1989,6 +2009,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 tuple(t[:n1] for t in tensors),
                 initial_state,
                 split.cu_seqlens_1,
+                split.cu_seqlens_1_cpu,
                 out[:n1],
             )
         else:
@@ -1996,6 +2017,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 tuple(t.index_select(0, split.tokens_1) for t in tensors),
                 initial_state,
                 split.cu_seqlens_1,
+                split.cu_seqlens_1_cpu,
                 None,
             )
             out.index_copy_(0, split.tokens_1, core_1)
@@ -2032,6 +2054,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 tuple(t[n1p:] for t in fused),
                 init_2,
                 split.cu_seqlens_2,
+                split.cu_seqlens_2_cpu,
                 out_2,
             )
             if core_2.data_ptr() != out_2.data_ptr():
@@ -2050,6 +2073,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 tuple(_fresh_aligned(t[n1:]) for t in tensors),
                 init_2,
                 split.cu_seqlens_2,
+                split.cu_seqlens_2_cpu,
                 out_2 if out_2.data_ptr() % _GDP_IN_ALIGN == 0 else None,
             )
             if core_2.data_ptr() != out_2.data_ptr():
@@ -2059,6 +2083,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 tuple(t.index_select(0, split.tokens_2) for t in tensors),
                 init_2,
                 split.cu_seqlens_2,
+                split.cu_seqlens_2_cpu,
                 None,
             )
             out.index_copy_(0, split.tokens_2, core_2)
