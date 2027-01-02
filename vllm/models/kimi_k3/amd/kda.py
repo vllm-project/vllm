@@ -58,13 +58,13 @@ from vllm.models.kimi_k3.amd.ops.kda_decode import (
     is_fused_kda_decode_supported,
 )
 from vllm.models.kimi_k3.amd.ops.kda_prefill import chunk_kda_prefill
+from vllm.models.kimi_k3.amd.ops.recoverssm import (
+    KDARecoverSSMRecords,
+    kda_recoverssm_verify,
+)
 from vllm.models.kimi_k3.amd.ops.third_party.kda import (
     fused_recurrent_kda,
     fused_recurrent_kda_packed_decode,
-)
-from vllm.models.kimi_k3.common.kda_recoverssm import (
-    KDARecoverSSMRecords,
-    kda_recoverssm_verify,
 )
 from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig

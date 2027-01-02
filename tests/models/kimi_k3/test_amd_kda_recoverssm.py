@@ -21,7 +21,7 @@ from vllm.models.kimi_k3.amd.kda_metadata import (
     KimiK3ROCmKDAMetadata,
     KimiK3ROCmKDAMetadataBuilder,
 )
-from vllm.models.kimi_k3.common.kda_recoverssm import (
+from vllm.models.kimi_k3.amd.ops.recoverssm import (
     KDARecoverSSMCommitContext,
     KDARecoverSSMRecords,
     kda_recoverssm_verify,
@@ -630,7 +630,6 @@ def test_amd_recoverssm_verify_and_commit_match_reference(state_dtype):
         [layer],
         spec_query_len=window,
         max_num_reqs=batch,
-        backend="triton",
     )
     ctx.commit(
         num_accepted_tokens=accepted,
@@ -736,7 +735,7 @@ def test_amd_recoverssm_commit_align_mode_copies_boundary_and_final():
         head_dim=d,
     )
     ctx = KDARecoverSSMCommitContext.create(
-        [layer], spec_query_len=window, max_num_reqs=batch, backend="triton"
+        [layer], spec_query_len=window, max_num_reqs=batch
     )
     ctx.commit(
         num_accepted_tokens=accepted,

@@ -1,15 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Kimi-K3 RecoverSSM speculative verify and accepted-state recovery.
-
-The verify, commit-plan, conv-compaction and Triton state-commit kernels are
-shared by the NVIDIA and ROCm Kimi-K3 layers. A platform may supply its own
-accepted-state fold (e.g. NVIDIA's CuTe commit) through `backend`.
-"""
+"""ROCm Triton kernels for Kimi-K3 RecoverSSM verify and accepted-state recovery."""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, Self
+from typing import Any
 
 import torch
 
@@ -768,13 +763,6 @@ class KDARecoverSSMCommitContext:
     dt_bias: torch.Tensor
     lower_bound: float | None
     spec_query_len: int
-    # The kernel folding the accepted tokens into the state (the commit plan
-    # and the conv state compaction are Triton for both).
-    backend: Literal["cute", "triton"] = "triton"
-
-    @staticmethod
-    def _is_conv_state_dim_first() -> bool:
-        return is_conv_state_dim_first()
 
     @classmethod
     def create(
@@ -783,12 +771,11 @@ class KDARecoverSSMCommitContext:
         *,
         spec_query_len: int,
         max_num_reqs: int,
-        backend: Literal["cute", "triton"] = "triton",
-    ) -> Self:
+    ) -> "KDARecoverSSMCommitContext":
         if not layers:
             raise ValueError("KDA RecoverSSM commit requires at least one layer")
         conv_states = [layer.kv_cache[0] for layer in layers]
-        if not cls._is_conv_state_dim_first():
+        if not is_conv_state_dim_first():
             conv_states = [state.transpose(-1, -2) for state in conv_states]
         checkpoints = [layer.kv_cache[1] for layer in layers]
         correction_caches = [layer.recoverssm_records.correction for layer in layers]
@@ -891,7 +878,6 @@ class KDARecoverSSMCommitContext:
             dt_bias=torch.stack(tuple(dt_bias)).contiguous(),
             lower_bound=lower_bounds.pop(),
             spec_query_len=spec_query_len,
-            backend=backend,
         )
 
     def commit(
@@ -997,16 +983,6 @@ class KDARecoverSSMCommitContext:
             num_warps=4,
         )
 
-        if self.backend == "cute":
-            # CuTe is NVIDIA-only; ROCm must keep backend="triton".
-            from vllm.models.kimi_k3.nvidia.recoverssm.kernels import (
-                cute_recoverssm_commit,
-            )
-
-            cute_recoverssm_commit(
-                self, state_indices, batch, align=block_table is not None
-            )
-            return
         state_ref = self.checkpoints[0]
         _, num_heads, value_dim, key_dim = state_ref.shape
         block_k = triton.next_power_of_2(key_dim)
@@ -1062,4 +1038,8 @@ class KDARecoverSSMCommitContext:
         )
 
 
-__all__ = ["KDARecoverSSMCommitContext", "kda_recoverssm_verify"]
+__all__ = [
+    "KDARecoverSSMCommitContext",
+    "KDARecoverSSMRecords",
+    "kda_recoverssm_verify",
+]

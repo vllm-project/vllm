@@ -34,7 +34,7 @@ from vllm.v1.attention.backends.utils import CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
 if TYPE_CHECKING:
-    from vllm.models.kimi_k3.common.kda_recoverssm import (
+    from vllm.models.kimi_k3.amd.ops.recoverssm import (
         KDARecoverSSMCommitContext,
     )
 
@@ -232,7 +232,7 @@ class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
         if context is not None:
             return context
 
-        from vllm.models.kimi_k3.common.kda_recoverssm import (
+        from vllm.models.kimi_k3.amd.ops.recoverssm import (
             KDARecoverSSMCommitContext,
         )
 
@@ -242,7 +242,6 @@ class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
             layers,
             spec_query_len=1 + self.vllm_config.num_speculative_tokens,
             max_num_reqs=self.vllm_config.scheduler_config.max_num_seqs,
-            backend="triton",
         )
         # Keep the stacked gate weights current on in-place layer reloads.
         for i, layer in enumerate(layers):
