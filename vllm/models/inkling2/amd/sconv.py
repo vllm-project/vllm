@@ -13,6 +13,7 @@ from typing import cast
 import torch
 from torch import nn
 
+from vllm.config import VllmConfig
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -23,6 +24,8 @@ from vllm.models.inkling.amd.sconv_swa_attn import (
     InklingConvState,
     InklingSconvMetadata,
 )
+from vllm.v1.core.single_type_kv_cache_manager import SparseSlidingWindowManager
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
 from .ops.linear import linear_k_groups
 from .ops.sconv import short_conv
@@ -39,6 +42,24 @@ class Inkling2ConvState(InklingConvState):
         # The v1 state divides the hidden width over the KV heads of all ranks.
         tp_size = get_tensor_model_parallel_world_size()
         super().__init__(hidden_size=hidden_size * tp_size, **kwargs)
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        config = super().get_kv_cache_config(vllm_config)
+        # Connectors read the retention interval even with prefix caching off,
+        # and a later microbatch can read conv rows from inside the same step.
+        if (
+            vllm_config.cache_config.prefix_cache_retention_interval == 0
+            and not vllm_config.parallel_config.use_ubatching
+        ):
+            return SparseSlidingWindowManager.layer_config(
+                config.spec,
+                sliding_window=self.sliding_window,
+                same_step_hits=False,
+                num_speculative_tokens=vllm_config.num_speculative_tokens,
+                max_in_flight_steps=vllm_config.max_concurrent_batches,
+                num_lookahead_tokens=vllm_config.num_lookahead_tokens,
+            )
+        return config
 
 
 def conv_metadata(owner: InklingConvState) -> InklingSconvMetadata | None:

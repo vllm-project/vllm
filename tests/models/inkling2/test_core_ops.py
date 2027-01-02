@@ -430,9 +430,6 @@ def test_short_conv_chunked_matches_full_sequence(fused_residual, steps):
         torch.testing.assert_close(torch.cat(outs[i]), ref, atol=0, rtol=1e-2)
 
 
-@pytest.mark.skipif(
-    not current_platform.is_cuda(), reason="Sparse conv history is CUDA-only"
-)
 def test_short_conv_and_conv_mix_skip_null_block_writes():
     """Interior block-0 slots still compute convolution and never write cache[0],
     while subsequent chunks read the retained step tails."""
@@ -467,27 +464,28 @@ def test_short_conv_and_conv_mix_skip_null_block_writes():
         x = F.pad(torch.cat([xs[i][r] for i, r in zip(reqs, rows)]), (0, 0, 0, pad))
         ref_conv = short_conv(x, weight, ref_cache, *meta, offset, stream_width)
         assert torch.equal(ref_cache[0], sentinel)
-        conv = torch.empty_like(x)
-        stack = torch.randn(1, x.shape[0], dim, device=DEVICE).bfloat16()
-        conv_mix(
-            x,
-            weight,
-            cache,
-            *meta,
-            offset,
-            stream_width,
-            conv,
-            None,
-            None,
-            stack,
-            None,
-            queries,
-            None,
-            0.0,
-        )
-        assert torch.equal(cache[0], sentinel)
-        torch.testing.assert_close(conv, ref_conv, atol=0, rtol=0)
-        torch.testing.assert_close(cache, ref_cache, atol=0, rtol=0)
+        if current_platform.is_cuda():
+            conv = torch.empty_like(x)
+            stack = torch.randn(1, x.shape[0], dim, device=DEVICE).bfloat16()
+            conv_mix(
+                x,
+                weight,
+                cache,
+                *meta,
+                offset,
+                stream_width,
+                conv,
+                None,
+                None,
+                stack,
+                None,
+                queries,
+                None,
+                0.0,
+            )
+            assert torch.equal(cache[0], sentinel)
+            torch.testing.assert_close(conv, ref_conv, atol=0, rtol=0)
+            torch.testing.assert_close(cache, ref_cache, atol=0, rtol=0)
         for j, i in enumerate(reqs):
             outs[i].append(ref_conv[starts[j] : starts[j + 1]])
     for i in range(4):
