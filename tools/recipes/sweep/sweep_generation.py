@@ -18,6 +18,8 @@ import yaml
 from core.tuning import WorkloadHints
 from hardware.gpu import GPULayoutPolicy
 
+from sweep.scheduler_sweep_prepare import min_batched_tokens
+
 SUPPORTED_TENSOR_PARALLEL_SIZES = frozenset({1, 2, 4, 8})
 
 MOE_EXPERT_COUNT_KEYS = (
@@ -96,15 +98,7 @@ def build_serve_params(config: dict[str, Any]) -> list[dict[str, Any]]:
     initial_seqs = _positive_int(config, "max-num-seqs")
     initial_batch = _positive_int(config, "max-num-batched-tokens")
 
-    minimum_batch = initial_seqs
-    if config.get("enable-chunked-prefill") is False:
-        max_model_len = config.get("max-model-len")
-        if (
-            isinstance(max_model_len, int)
-            and not isinstance(max_model_len, bool)
-            and max_model_len > 0
-        ):
-            minimum_batch = max(minimum_batch, max_model_len)
+    minimum_batch = max(initial_seqs, min_batched_tokens(config))
 
     lower_batch = max(
         minimum_batch,
@@ -177,11 +171,8 @@ def _scheduler_baseline_for_dp(
         2048,
         per_replica_concurrency,
         per_replica_concurrency + math.ceil(workload.input_tokens * prefills_per_step),
+        min_batched_tokens(config),
     )
-    if config.get("enable-chunked-prefill") is False:
-        max_model_len = config.get("max-model-len")
-        if isinstance(max_model_len, int) and not isinstance(max_model_len, bool):
-            batch = max(batch, max_model_len)
     return per_replica_concurrency, batch
 
 

@@ -46,6 +46,19 @@ def _strict_upper_power_of_two(value: int) -> int:
     return 1 << value.bit_length()
 
 
+def min_batched_tokens(config: dict[str, Any]) -> int:
+    """Return the token budget vLLM requires when chunked prefill is disabled."""
+    if not (
+        config.get("no-enable-chunked-prefill")
+        or config.get("enable-chunked-prefill") is False
+    ):
+        return 0
+    max_model_len = config.get("max-model-len")
+    if isinstance(max_model_len, bool) or not isinstance(max_model_len, int):
+        return 0
+    return max_model_len
+
+
 def _scheduler_baseline(
     config: dict[str, Any],
     *,
@@ -73,12 +86,8 @@ def _scheduler_baseline(
         2048,
         per_replica_concurrency,
         per_replica_concurrency + math.ceil(input_tokens * prefills_per_step),
+        min_batched_tokens(config),
     )
-    if config.get("enable-chunked-prefill") is False:
-        max_model_len = config.get("max-model-len")
-        if isinstance(max_model_len, int) and not isinstance(max_model_len, bool):
-            batch = max(batch, max_model_len)
-
     return per_replica_concurrency, batch
 
 
@@ -86,15 +95,7 @@ def _build_serve_params(config: dict[str, Any]) -> list[dict[str, Any]]:
     initial_seqs = _positive_int(config, "max-num-seqs")
     initial_batch = _positive_int(config, "max-num-batched-tokens")
 
-    minimum_batch = initial_seqs
-    if config.get("enable-chunked-prefill") is False:
-        max_model_len = config.get("max-model-len")
-        if (
-            isinstance(max_model_len, int)
-            and not isinstance(max_model_len, bool)
-            and max_model_len > 0
-        ):
-            minimum_batch = max(minimum_batch, max_model_len)
+    minimum_batch = max(initial_seqs, min_batched_tokens(config))
 
     lower_batch = max(minimum_batch, _strict_lower_power_of_two(initial_batch))
     smaller_batch = max(minimum_batch, _strict_lower_power_of_two(lower_batch))

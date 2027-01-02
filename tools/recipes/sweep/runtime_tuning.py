@@ -19,6 +19,8 @@ from typing import Any
 from core.tuning import Policy, TuningResult, WorkloadHints, record_sweep_override
 from hardware.registry import get_default_hardware_backend, get_hardware_backend
 
+from sweep.scheduler_sweep_prepare import min_batched_tokens
+
 
 def _get_active_sequence_count(
     config: dict[str, Any],
@@ -139,19 +141,8 @@ def _resolve_max_num_batched_tokens(
         SchedulerConfig.DEFAULT_MAX_NUM_BATCHED_TOKENS,
         active_sequences,
         decode_budget + prefill_budget,
+        min_batched_tokens(config),
     )
-
-    # Chunked prefill normally lets a prompt span scheduler iterations. If the
-    # recipe explicitly disables it, vLLM requires the token budget to cover
-    # max_model_len when max_model_len is known.
-    if config.get("enable-chunked-prefill") is False:
-        max_model_len = config.get("max-model-len")
-        if (
-            isinstance(max_model_len, int)
-            and not isinstance(max_model_len, bool)
-            and max_model_len > 0
-        ):
-            candidate = max(candidate, max_model_len)
 
     record_sweep_override(
         result,
