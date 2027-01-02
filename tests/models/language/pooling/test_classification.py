@@ -4,6 +4,7 @@ import pytest
 import torch
 from transformers import AutoModelForSequenceClassification
 
+from vllm import PoolingParams
 from vllm.platforms import current_platform
 
 
@@ -182,3 +183,36 @@ def test_cross_encoder_token_type_ids_cudagraph(
     assert eager[0] != pytest.approx(eager[1], abs=1e-3)
     assert eager[0] != pytest.approx(eager[3], abs=1e-3)
     assert run_scores(False) == pytest.approx(eager, abs=1e-3)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.has_device_capability(75),
+    reason="FP8 Marlin requires CUDA with compute capability >= 7.5.",
+)
+@pytest.mark.core_model
+@pytest.mark.parametrize("linear_backend", ["marlin", "auto"])
+def test_online_fp8_fp32_reward_head(enable_pickle, vllm_runner, linear_backend):
+    prompts = ["A short question.", "A longer answer to the question."]
+    with vllm_runner(
+        "Skywork/Skywork-Reward-V2-Qwen3-0.6B",
+        runner="pooling",
+        dtype="half",
+        quantization="fp8",
+        linear_backend=linear_backend,
+        max_model_len=128,
+        enforce_eager=True,
+    ) as runner:
+        assert runner.apply_model(
+            lambda model: (
+                model.score.weight.dtype,
+                type(model.score.quant_method).__name__,
+            )
+        ) == [(torch.float32, "UnquantizedLinearMethod")]
+        outputs = runner.llm.classify(
+            prompts,
+            pooling_params=PoolingParams(task="classify", use_activation=False),
+            use_tqdm=False,
+        )
+    logits = torch.tensor([output.outputs.probs for output in outputs])
+    assert logits.shape == (len(prompts), 1)
+    assert torch.isfinite(logits).all()
