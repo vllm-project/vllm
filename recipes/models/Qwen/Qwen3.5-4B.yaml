@@ -4,7 +4,7 @@ meta:
   provider: "Qwen"
   description: "Qwen3.5 compact dense multimodal model (4B) — fits on 16 GB consumer GPUs with full 262K context or one Xeon 6 NUMA node or Intel Arc Pro B60/B70"
   date_added: 2026-04-22
-  date_updated: 2026-11-24
+  date_updated: 2026-12-20
   tasks:
     - multimodal
     - text
@@ -81,6 +81,15 @@ variants:
       - "--kv-cache-dtype"
       - "fp8"
 
+  awq_int8_int4:
+    model_id: "cyankiwi/Qwen3.5-4B-AWQ-INT8-INT4"
+    precision: awq
+    precision_hardware:
+      brand: NVIDIA
+    label: "AWQ INT8/INT4"
+    vram_minimum_gb: 6
+    description: "INT8 for linear attention and INT4 for self-attention and MLP layers"
+
 compatible_strategies:
   - single_node_tp
 
@@ -105,6 +114,11 @@ guide: |
   encoder, 262K context, and MTP decoding as the larger siblings, sized for
   16 GB consumer GPUs.
 
+  vLLM detects the quantization format of the
+  [AWQ INT8/INT4 checkpoint](https://huggingface.co/cyankiwi/Qwen3.5-4B-AWQ-INT8-INT4)
+  from its `compressed-tensors` configuration. This variant was tested on a
+  single RTX 3090 (24 GB) with vLLM 0.34.0.
+
   ## Prerequisites
 
   - **vLLM version:** >= 0.17.0
@@ -122,16 +136,18 @@ guide: |
       model=model,
       messages=[{"role": "user", "content": "Hello!"}],
       max_tokens=128,
+      extra_body={"chat_template_kwargs": {"enable_thinking": False}},
   )
   print(resp.choices[0].message.content)
   ```
 
-  Qwen3.5 thinks before it answers. To turn thinking off for one request, pass
-  `extra_body={"chat_template_kwargs": {"enable_thinking": False}}`; for every
-  request, start the server with
+  This example disables thinking so the reply fits within the token limit.
+  To enable thinking, omit `extra_body` and increase `max_tokens`. To disable
+  thinking for every request, start the server with
   `--default-chat-template-kwargs '{"enable_thinking": false}'`.
 
   ## References
 
   - [Model card](https://huggingface.co/Qwen/Qwen3.5-4B)
   - [Base checkpoint](https://huggingface.co/Qwen/Qwen3.5-4B-Base)
+  - [cyankiwi AWQ INT8/INT4 checkpoint](https://huggingface.co/cyankiwi/Qwen3.5-4B-AWQ-INT8-INT4)
