@@ -28,9 +28,10 @@ if TYPE_CHECKING:
 class LogitsProcRequestState:
     """State associated with active requests, shared with logits processors.
 
-    Wraps the model runner's per-slot buffers, which are mutated in place,
-    so reads always see current values. Processors must treat every field
-    as read-only.
+    Wraps the model runner's per-slot buffers, which are mutated in place.
+    Processors must treat every field as read-only, and read `.gpu` at the
+    time of use: `prompt_len` and `prefill_len` rebind `.gpu` to a new buffer
+    on every `apply_staged_writes()` of the model runner.
     """
 
     device: torch.device
@@ -65,7 +66,7 @@ class LogitsContext:
     """The current step's batch layout, passed to every `apply()` call.
 
     A row is a logits row, not a request: rows are reordered every step, and
-    under speculative decoding a request owns one row per draft token.
+    under speculative decoding a request owns one row per draft token plus one.
     Committed tokens live in `req_states.all_token_ids` (valid up to
     `total_len`); this step's draft tokens are only in `input_ids`.
     """
@@ -146,9 +147,11 @@ class LogitsProcessor(ABC):
         """Modify logits in place or return a new tensor. In-place modification
         is preferred for efficiency.
 
-        `apply()` is called once for the whole batch, including rows of
-        requests this processor declined in `add_request()`, so filter rows
-        via `ctx.expanded_idx_mapping`.
+        `apply()` may be called several times per step, each with a disjoint
+        subset of the batch's requests, and an instance may not see a request
+        in every step it is scheduled. It receives rows of requests this
+        processor declined in `add_request()`, so filter rows via
+        `ctx.expanded_idx_mapping`.
 
         Args:
             logits: [num_logits_rows, vocab_size] float32 tensor.
