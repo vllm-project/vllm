@@ -103,6 +103,20 @@ def _normalize_decode_limits(
     return max_duration_s, max_decode_bytes
 
 
+def _normalize_pcm(arr: npt.NDArray) -> npt.NDArray:
+    """Normalize decoded integer PCM samples to float32 in [-1.0, 1.0]."""
+    if arr.dtype.kind not in ("i", "u"):
+        return arr
+
+    scale = np.float32(1 << (arr.dtype.itemsize * 8 - 1))
+    unsigned = arr.dtype.kind == "u"
+    arr = arr.astype(np.float32)
+    if unsigned:
+        arr -= scale
+    arr /= scale
+    return arr
+
+
 def load_audio_pyav(
     path: BytesIO | Path | str,
     *,
@@ -202,8 +216,10 @@ def load_audio_pyav(
                         # Packed frames are (1, samples * channels) with
                         # interleaved channels; deinterleave to (channels, samples).
                         arr = arr.reshape(-1, frame.layout.nb_channels).T
+                    raw_nbytes = arr.nbytes
+                    arr = _normalize_pcm(arr)
                     total_samples += arr.shape[-1]
-                    total_decode_bytes += arr.nbytes
+                    total_decode_bytes += max(raw_nbytes, arr.nbytes)
                     chunks.append(arr)
 
                 if max_samples is not None and total_samples > max_samples:
@@ -235,7 +251,7 @@ def load_audio_pyav(
     if not chunks:
         raise ValueError("No audio found in the input.")
 
-    audio = np.concatenate(chunks, axis=-1).astype(np.float32)
+    audio = np.concatenate(chunks, axis=-1).astype(np.float32, copy=False)
     if mono and audio.ndim > 1:
         audio = np.mean(audio, axis=0)
 
