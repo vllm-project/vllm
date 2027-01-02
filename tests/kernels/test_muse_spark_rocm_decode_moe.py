@@ -687,10 +687,9 @@ def test_rocm_prefill_moe_prequant_rows_match_the_bf16_rows(
     )
     experts = MuseSparkAiterMxfp4Experts(config, quant_config)
     reducer = experts.finalize_weight_and_reduce_impl()
-    expert_mask = None
+    expert_map = expert_mask = None
     if local_start is not None:
-        expert_mask = torch.zeros(num_experts + 1, dtype=torch.int32, device=device)
-        expert_mask[local_start : local_start + local] = 1
+        expert_map, expert_mask = _ep_maps("linear", local_start // local, device)
     topk_ids = _prefill_moe_routing(
         kind, num_tokens, num_experts, local_start or 0, local
     )
@@ -699,7 +698,14 @@ def test_rocm_prefill_moe_prequant_rows_match_the_bf16_rows(
     a1, a1_scale = per_1x32_f4_quant_hip(rows, shuffle=False)
     if expert_mask is not None and (
         prequant_routes_experts(
-            a1, a1_scale, topk_ids, w13, w2, quant_config, expert_mask
+            a1,
+            a1_scale,
+            topk_ids,
+            w13,
+            w2,
+            quant_config,
+            expert_mask,
+            expert_map,
         )
         is None
     ):
@@ -724,7 +730,7 @@ def test_rocm_prefill_moe_prequant_rows_match_the_bf16_rows(
 
     launch()
     reference = finalize()
-    usp.attach_prequant(rows, a1, a1_scale)
+    usp.attach_prequant(rows, a1, a1_scale, local_index=expert_map)
     launch()
     prequant = finalize()
     assert usp.take_prequant(rows) is None, "the experts did not take the rows"
