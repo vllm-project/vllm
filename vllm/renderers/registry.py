@@ -27,6 +27,7 @@ _VLLM_RENDERERS = {
     "deepseek_v41": ("deepseek_v4", "DeepseekV41Renderer"),
     "ergo": ("ergo", "ErgoRenderer"),
     "glm5_next": ("hf", "HfRenderer"),
+    "harmony": ("harmony", "HarmonyRenderer"),
     "hf": ("hf", "HfRenderer"),
     "inkling": ("inkling", "InklingRenderer"),
     "intellect4": ("intellect4", "Intellect4Renderer"),
