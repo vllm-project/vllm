@@ -436,6 +436,39 @@ class Qwen3VLVideoBackend(VideoBackend):
         )
 
 
+@VIDEO_LOADER_REGISTRY.register("wemm")
+class WeMMVideoBackend(Qwen3VLVideoBackend):
+    """WeMM-Video sampling, as in its reference processor.
+
+    Like `qwen3_vl`, but the frame count is rounded down to whole temporal
+    pairs (2 frames) and the frame indices are truncated rather than rounded.
+    """
+
+    _MAX_FRAMES: ClassVar[int] = 128
+
+    @classmethod
+    def compute_frames_index_to_sample(
+        cls,
+        source: VideoSourceMetadata,
+        target: VideoTargetMetadata,
+        **kwargs,
+    ) -> list[int]:
+        source = cls._prepare_source(source)
+        total_frames_num = source.total_frames_num
+        if total_frames_num < 2:
+            return list(range(total_frames_num))
+
+        # As in `qwen3_vl`, `num_frames` is not used: the count follows `fps`.
+        fps = min(target.fps, cls._MAX_FPS) if target.fps > 0 else 2
+        min_frames = math.ceil(kwargs.get("min_frames", 4) / 2) * 2
+        max_frames = min(kwargs.get("max_frames", cls._MAX_FRAMES), total_frames_num)
+        max_frames = max_frames // 2 * 2
+        num_frames = total_frames_num / source.original_fps * fps
+        num_frames = min(max(num_frames, min_frames), max_frames, total_frames_num)
+        num_frames = max(int(num_frames) // 2 * 2, 2)
+        return np.linspace(0, total_frames_num - 1, num_frames, dtype=int).tolist()
+
+
 @VIDEO_LOADER_REGISTRY.register(
     "embedding_gemma2",
     video_processor="EmbeddingGemma2VideoProcessor",
