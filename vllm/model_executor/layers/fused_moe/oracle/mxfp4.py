@@ -139,6 +139,7 @@ class Mxfp4MoeBackend(Enum):
     # Triton
     TRITON = "TRITON"
     TRITON_UNFUSED = "TRITON_UNFUSED"
+    ROCM_TRITON_MXFP4_MXFP8 = "ROCM_TRITON_MXFP4_MXFP8"
     # XPU
     XPU = "XPU"
     # CPU
@@ -248,6 +249,13 @@ def backend_to_kernel_cls(
         )
 
         return [CutlassExpertsMxfp4]
+
+    elif backend == Mxfp4MoeBackend.ROCM_TRITON_MXFP4_MXFP8:
+        from vllm.model_executor.layers.fused_moe.experts.rocm_triton_mxfp4_moe import (  # noqa: E501
+            RocmTritonMxfp4Mxfp8Experts,
+        )
+
+        return [RocmTritonMxfp4Mxfp8Experts]
 
     elif backend == Mxfp4MoeBackend.TRITON:
         from vllm.model_executor.layers.fused_moe.experts.gpt_oss_triton_kernels_moe import (  # noqa: E501
@@ -440,6 +448,8 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
         "cpu": [Mxfp4MoeBackend.CPU],
         "emulation": [Mxfp4MoeBackend.EMULATION],
     }
+    if runner_backend == "triton" and current_platform.is_rocm():
+        return [Mxfp4MoeBackend.ROCM_TRITON_MXFP4_MXFP8, *mapping["triton"]]
     if backends := mapping.get(runner_backend):
         return backends
     raise ValueError(
@@ -478,6 +488,8 @@ def _get_priority_backends_for_gpt_oss() -> list[Mxfp4MoeBackend]:
         Mxfp4MoeBackend.CPU,
         Mxfp4MoeBackend.EMULATION,
     ]
+    if current_platform.is_rocm():
+        _AVAILABLE_BACKENDS.insert(0, Mxfp4MoeBackend.ROCM_TRITON_MXFP4_MXFP8)
     if current_platform.is_cuda() and (
         current_platform.is_device_capability_family(110)
         or current_platform.is_device_capability_family(120)
@@ -540,6 +552,7 @@ def _backend_activation_key(backend: Mxfp4MoeBackend) -> QuantKey | None:
         # TODO: Use the real activation key once selection can preserve priority.
         return None
     if backend in (
+        Mxfp4MoeBackend.ROCM_TRITON_MXFP4_MXFP8,
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP8,
@@ -1056,6 +1069,9 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
     activation: MoEActivation | None = None,
 ) -> tuple[int, int]:
     """Round up hidden_size and intermediate_size based on backend requirements."""
+    if backend == Mxfp4MoeBackend.ROCM_TRITON_MXFP4_MXFP8:
+        # The kernel consumes checkpoint rows and masks its GEMM tile tails.
+        return hidden_size, intermediate_size
     if backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS:
         # The megakernel takes the model's dimensions and validates them itself.
         return hidden_size, intermediate_size
@@ -1940,6 +1956,12 @@ def make_mxfp4_moe_quant_config(
     if mxfp4_backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS:
         # The megakernel quantizes activations itself and owns its scales.
         return FusedMoEQuantConfig.make("nvfp4", weight_dtype="mxfp4")
+    if mxfp4_backend == Mxfp4MoeBackend.ROCM_TRITON_MXFP4_MXFP8:
+        return mxfp4_mxfp8_moe_quant_config(
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            is_scale_swizzled=False,
+        )
     if mxfp4_backend in (
         Mxfp4MoeBackend.B12X_MXFP4_MXFP8,
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP8,
