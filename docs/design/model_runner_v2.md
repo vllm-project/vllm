@@ -48,6 +48,20 @@ V1 was not originally designed with async scheduling in mind, and support requir
 
 ![Async execution timeline](../assets/design/model_runner_v2/async_sched.png)
 
+### Deferring KV connector replies
+
+By default, the multiprocessing executor waits for every worker's KV connector
+reply. To return the output rank's result as soon as it is ready, set
+`"enable_late_kv_fan_in": true` in `kv_connector_extra_config` under
+`--kv-transfer-config`. This applies to `execute_model` and `sample_tokens`
+with multiple ranks, one pipeline stage, and no EC connector. Steps with
+synchronous KV loads still wait for all ranks so load failures are visible
+before sampling.
+
+The executor collects the remaining replies at the next RPC or before the
+engine waits for input. KV completions and worker errors can therefore surface
+one call later. Each reply keeps its original RPC deadline.
+
 ## 3. Removing Async Barrier
 
 A key requirement for async execution is that CPU operations remain non-blocking. Both explicit sync (for example, `torch.accelerator.synchronize`) and implicit sync (for example, unpinned `.to("cuda")`) must be avoided.

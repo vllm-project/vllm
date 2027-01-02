@@ -10,8 +10,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from vllm.config import KVTransferConfig, VllmConfig
+from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor, WorkerProc
-from vllm.v1.outputs import DraftTokenIds
+from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 
 
 class _ExitWorkerLoop(RuntimeError):
@@ -441,6 +444,27 @@ def test_collective_rpc_poll_preserves_pending_overflow_read():
     assert fut2.result() == [payload2]
 
 
+class _ReplyQueue(deque):
+    def __init__(self):
+        super().__init__()
+        self.timeouts = []
+
+    def enqueue(self, item):
+        self.append(item)
+
+    def readable(self):
+        return bool(self)
+
+    def dequeue(self, timeout=None):
+        self.timeouts.append(timeout)
+        if not self:
+            raise TimeoutError
+        return self.popleft()
+
+    def reply(self, call_id, result, status=WorkerProc.ResponseStatus.SUCCESS):
+        self.append((call_id, status, result))
+
+
 @pytest.mark.parametrize("enable_fault_tolerance", [False, True])
 def test_collective_rpc_poll_early_raise_vs_ft_drain(
     enable_fault_tolerance: bool,
@@ -451,30 +475,15 @@ def test_collective_rpc_poll_early_raise_vs_ft_drain(
     queued). When fault tolerance is enabled, poll() must wait to drain all
     ranks before completing.
     """
-    worker_mqs: list[deque[Any]] = [deque(), deque()]
+    worker_mqs = [_ReplyQueue(), _ReplyQueue()]
     deferred_rank1: list[Any] = []
     state = {"fail_rank0": True, "delay_rank1": False}
-
-    class _PollFakeMQ:
-        def __init__(self, rank: int) -> None:
-            self._q = worker_mqs[rank]
-
-        def enqueue(self, item: Any) -> None:
-            self._q.append(item)
-
-        def readable(self) -> bool:
-            return bool(self._q)
-
-        def dequeue(self, timeout: float | None = None) -> Any:
-            if not self._q:
-                raise TimeoutError
-            return self._q.popleft()
 
     def _make_worker(rank: int) -> Any:
         wp: Any = WorkerProc.__new__(WorkerProc)
         wp.rank = rank
         wp.use_async_scheduling = False
-        wp.worker_response_mq = _PollFakeMQ(rank)
+        wp.worker_response_mq = worker_mqs[rank]
 
         def rpc_fn(tag: str) -> str:
             if rank == 0 and state["fail_rank0"]:
@@ -485,7 +494,6 @@ def test_collective_rpc_poll_early_raise_vs_ft_drain(
         return wp
 
     workers = [_make_worker(0), _make_worker(1)]
-    response_mqs = [_PollFakeMQ(0), _PollFakeMQ(1)]
 
     def broadcast_enqueue(rpc_request: Any) -> None:
         workers[0]._execute_worker_rpc(rpc_request)
@@ -501,7 +509,7 @@ def test_collective_rpc_poll_early_raise_vs_ft_drain(
     executor.is_failed = False
     executor.futures_queue = deque()
     executor.rpc_broadcast_mq = SimpleNamespace(enqueue=broadcast_enqueue)
-    executor.response_mqs = response_mqs
+    executor.response_mqs = worker_mqs
 
     # 1. Seed a stale reply on rank 1 by failing RPC 1 on rank 0 with FT off.
     executor.vllm_config.parallel_config.enable_fault_tolerance = False
@@ -546,6 +554,230 @@ def test_collective_rpc_poll_early_raise_vs_ft_drain(
         assert fut.done()
         with pytest.raises(RuntimeError, match="One or more workers failed"):
             fut.result()
+
+
+class _QueueExecutor(MultiprocExecutor):
+    """Run the executor's real RPC and aggregation paths without spawning workers."""
+
+    def __init__(self, config, ranks):
+        self.world_size = ranks
+        self.broadcasts = []
+        super().__init__(config)
+
+    def _init_executor(self):
+        self.is_failed = False
+        self.output_rank = 0
+        self.futures_queue = deque()
+        self.response_mqs = [_ReplyQueue() for _ in range(self.world_size)]
+        self.rpc_broadcast_mq = self
+
+    def enqueue(self, request):
+        self.broadcasts.append((request[-1], [len(q) for q in self.response_mqs]))
+
+
+def _kv_executor(*, enabled=True, ranks=2, pp=1, ft=False):
+    extra = {"enable_late_kv_fan_in": True} if enabled else {}
+    config = VllmConfig(
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="ExampleConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config=extra,
+        ),
+    )
+    config.parallel_config.pipeline_parallel_size = pp
+    config.parallel_config.enable_fault_tolerance = ft
+    executor = _QueueExecutor(config, ranks)
+    executor.kv_output_aggregator = KVOutputAggregator(ranks)
+    return executor
+
+
+def _kv_result(*req_ids):
+    return ModelRunnerOutput(
+        req_ids=[],
+        kv_connector_output=KVConnectorOutput(
+            finished_sending=set(req_ids), finished_recving=set(req_ids)
+        ),
+    )
+
+
+@pytest.mark.parametrize("method", ["execute_model", "sample_tokens"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_late_kv_fan_in(method, enabled):
+    executor = _kv_executor(enabled=enabled)
+    output, peer = executor.response_mqs
+    first = _kv_result("a")
+    output.reply(1, first)
+    arg = SchedulerOutput.make_empty() if method == "execute_model" else None
+    future = getattr(executor, method)(arg, non_block=True)
+    assert future.poll() is enabled
+    assert not peer.timeouts
+    peer.reply(1, _kv_result("a"))
+    assert future.result() is first
+    assert first.kv_connector_output.finished_sending == (None if enabled else {"a"})
+
+    output.reply(2, _kv_result())
+    if not enabled:
+        peer.reply(2, _kv_result())
+    second = executor.sample_tokens(None)
+    assert second.kv_connector_output.finished_recving == ({"a"} if enabled else None)
+    assert executor.broadcasts == [(None, [1, 0]), (None, [1, 0 if enabled else 1])]
+    if enabled:
+        peer.reply(2, None)
+        assert executor.drain_pending_rpc() is None
+
+
+@pytest.mark.parametrize("case", ["sync", "ec", "pp", "one", "all", "other", "method"])
+def test_late_kv_requires_output_only_step(case):
+    executor = _kv_executor(
+        ranks=1 if case == "one" else 2, pp=2 if case == "pp" else 1
+    )
+    if case == "ec":
+        executor.init_ec_output_aggregator()
+    step = SchedulerOutput.make_empty()
+    step.has_sync_kv_loads = case == "sync"
+    for q in executor.response_mqs:
+        q.reply(1, _kv_result("a"))
+    result = executor.collective_rpc(
+        "other" if case == "method" else "execute_model",
+        kwargs={"scheduler_output": step},
+        unique_reply_rank={"all": None, "other": 1}.get(case, 0),
+        kv_output_aggregator=executor.kv_output_aggregator,
+        ec_output_aggregator=executor.ec_output_aggregator,
+    )
+    assert result.kv_connector_output.finished_sending == {"a"}
+    assert not any(executor.response_mqs)
+    if case == "sync":
+        for q in executor.response_mqs:
+            q.reply(2, _kv_result("b"))
+        assert executor.sample_tokens(None).kv_connector_output.finished_recving == {
+            "b"
+        }
+    assert executor.drain_pending_rpc() is None
+
+
+def test_late_kv_idle_drains_once_after_unrelated_rpc():
+    executor = _kv_executor(ranks=3)
+    executor.output_rank = 1
+    left, output, right = executor.response_mqs
+    output.reply(1, _kv_result("a"))
+    left.reply(1, _kv_result("a"))
+    right.reply(1, _kv_result("a"))
+    executor.sample_tokens(None)
+    assert left and right and not output
+    output.reply(2, "ok")
+    assert executor.collective_rpc("probe", unique_reply_rank=1) == "ok"
+    assert not any(executor.response_mqs)
+    # A None execute_model output must not discard the previous completions.
+    output.reply(3, None)
+    assert executor.execute_model(SchedulerOutput.make_empty()) is None
+    left.reply(3, None)
+    right.reply(3, _kv_result())
+    idle = executor.drain_pending_rpc()
+    assert idle.req_ids == []
+    assert idle.kv_connector_output.finished_recving == {"a"}
+    assert idle.kv_connector_output.finished_sending == {"a"}
+    assert not any(executor.response_mqs)
+    assert executor.drain_pending_rpc() is None
+
+
+def test_late_kv_queued_futures_poll_in_order():
+    executor = _kv_executor()
+    output, peer = executor.response_mqs
+    first = executor.execute_model(SchedulerOutput.make_empty(), non_block=True)
+    second = executor.sample_tokens(None, non_block=True)
+    output.reply(1, None)
+    output.reply(2, _kv_result("a"))
+    assert not second.poll()
+    assert first.done() and first.result() is None
+    assert len(output) == 1
+    peer.reply(1, _kv_result("a"))
+    assert second.poll()
+    assert second.result().kv_connector_output.finished_recving == {"a"}
+    peer.reply(2, None)
+    assert executor.drain_pending_rpc() is None
+
+
+@pytest.mark.parametrize("poll", [False, True])
+def test_late_kv_failure_surfaces_across_queued_steps(poll):
+    executor = _kv_executor(ft=True)
+    output, peer = executor.response_mqs
+    executor.sample_tokens(None, non_block=True)
+    executor.execute_model(SchedulerOutput.make_empty(), non_block=True)
+    last = executor.sample_tokens(None, non_block=True)
+    output.reply(1, _kv_result("a"))
+    peer.reply(
+        1,
+        ("oops", _kv_result("a").kv_connector_output),
+        WorkerProc.ResponseStatus.FAILURE_WITH_KV_OUTPUT,
+    )
+    for q in (output, peer):
+        q.reply(2, None)
+        q.reply(3, _kv_result())
+    with pytest.raises(RuntimeError, match="Worker 1.*oops"):
+        if poll:
+            last.poll()
+        else:
+            last.result()
+    # The intervening RPCs are still framed and the failed peer's KV survives.
+    assert last.result().kv_connector_output.finished_recving == {"a"}
+    executor.drain_pending_rpc()
+    assert not any(executor.response_mqs)
+
+
+def test_late_kv_expired_deadline_does_not_wait_for_idle_peer():
+    executor = _kv_executor()
+    output, peer = executor.response_mqs
+    output.reply(1, _kv_result())
+    executor.collective_rpc(
+        "sample_tokens",
+        timeout=0,
+        unique_reply_rank=0,
+        kv_output_aggregator=executor.kv_output_aggregator,
+    )
+    with pytest.raises(TimeoutError, match="sample_tokens timed out"):
+        executor.drain_pending_rpc()
+    assert peer.timeouts == [0.0]
+    assert executor.drain_pending_rpc() is None
+
+
+@pytest.mark.parametrize("failure", ["timeout", "worker", "worker_no_ft"])
+def test_late_kv_drain_failure_keeps_framing(failure):
+    executor = _kv_executor(ranks=3, ft=failure != "worker_no_ft")
+    output, failed, peer = executor.response_mqs
+    output.reply(1, _kv_result("a"))
+    with patch("time.monotonic", return_value=100):
+        executor.collective_rpc(
+            "sample_tokens",
+            timeout=5,
+            unique_reply_rank=0,
+            kv_output_aggregator=executor.kv_output_aggregator,
+        )
+    peer.reply(1, _kv_result("a"))
+    if failure == "timeout":
+        error, match = TimeoutError, "sample_tokens timed out"
+    else:
+        failed.reply(
+            1,
+            ("oops", _kv_result("a").kv_connector_output),
+            WorkerProc.ResponseStatus.FAILURE_WITH_KV_OUTPUT,
+        )
+        error, match = RuntimeError, "Worker 1.*oops"
+    with patch("time.monotonic", return_value=103), pytest.raises(error, match=match):
+        executor.collective_rpc("probe", timeout=90)
+    assert len(executor.broadcasts) == 1
+    assert failed.timeouts == [2]
+    assert not peer
+
+    if failure == "timeout":
+        failed.reply(1, _kv_result("stale"))
+    for i, q in enumerate(executor.response_mqs):
+        q.reply(2, _kv_result("a") if failure == "timeout" and i == 1 else _kv_result())
+    step = SchedulerOutput.make_empty()
+    step.has_sync_kv_loads = True
+    result = executor.execute_model(step)
+    expected = None if failure == "worker_no_ft" else {"a"}
+    assert result.kv_connector_output.finished_sending == expected
+    assert not any(executor.response_mqs)
 
 
 class _DeadDeathPipe:

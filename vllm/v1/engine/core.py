@@ -1935,6 +1935,13 @@ class EngineCoreProc(EngineCore):
 
         waited = False
         while not self.has_work() and self.is_running():
+            if (output := self.model_executor.drain_pending_rpc()) is not None:
+                updates = self.scheduler.update_from_output(
+                    SchedulerOutput.make_empty(), output
+                )
+                for item in updates.items():
+                    self.output_queue.put_nowait(item)
+                continue
             # Notify callbacks waiting for engine to become idle.
             self._notify_idle_state_callbacks()
             self._report_idle(True)

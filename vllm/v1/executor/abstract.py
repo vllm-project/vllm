@@ -383,6 +383,10 @@ class Executor(ABC):
         """Shutdown the executor."""
         self.collective_rpc("shutdown")
 
+    def drain_pending_rpc(self) -> ModelRunnerOutput | None:
+        """Collect deferred connector output before the engine goes idle."""
+        return None
+
     def init_kv_output_aggregator(self, connector: "KVConnectorBase") -> None:
         """Init KVOutputAggregator."""
         self.kv_output_aggregator = KVOutputAggregator.from_connector(

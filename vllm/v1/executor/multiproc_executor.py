@@ -94,7 +94,9 @@ class FutureWrapper(Future):
         aggregate: Callable = lambda x: x,
         response_ready: Callable[[], bool] | None = None,
         wait_for_response: Callable[[Sized, float], None] | None = None,
+        late_kv: "_LateKVReplies | None" = None,
     ):
+        self.late_kv = late_kv
         self.futures_queue = futures_queue
         self.get_response = get_response
         self.aggregate = aggregate
@@ -111,14 +113,19 @@ class FutureWrapper(Future):
         if timeout is not None:
             raise RuntimeError("timeout not implemented")
 
-        # Drain any futures ahead of us in the queue.
+        # A prior RPC's peer failure must reach the caller, even when an
+        # intermediate execute_model future is never inspected.
         while not self.done():
+            if self.late_kv is not None:
+                self.late_kv.drain()
             future = self.futures_queue.pop()
             future._wait_for_response()
         return super().result()
 
     def poll(self) -> bool:
         while not self.done():
+            if self.late_kv is not None and not self.late_kv.drain(block=False):
+                return False
             future = self.futures_queue[-1]
             if future.response_ready is not None and not future.response_ready():
                 return False
@@ -129,6 +136,9 @@ class FutureWrapper(Future):
     def wait_briefly(self, pending: Sized, deadline: float) -> None:
         """Wait for the oldest uncollected response, until `pending` is non-empty
         or time.monotonic() reaches `deadline`. Call after poll() returns False."""
+        if self.late_kv is not None and self.late_kv.pending is not None:
+            self.late_kv.pending.wait(pending, deadline)
+            return
         wait_for_response = self.futures_queue[-1].wait_for_response
         if wait_for_response is not None:
             wait_for_response(pending, deadline)
@@ -143,13 +153,73 @@ class FutureWrapper(Future):
                 self.set_exception(e)
 
 
+@dataclass(slots=True)
+class _PendingKVReplies:
+    # Bound to the originating RPC's ranks, call ID, deadline and reply cache.
+    collect: Callable[[], list[ModelRunnerOutput | None]]
+    ready: Callable[[], bool]
+    wait: Callable[[Sized, float], None]
+
+
+class _LateKVReplies:
+    """At most one completed output can have unread peer replies."""
+
+    def __init__(self) -> None:
+        self.pending: _PendingKVReplies | None = None
+        self.outputs: list[ModelRunnerOutput] = []
+        self.has_sync_loads = False
+
+    def drain(self, *, block: bool = True) -> bool:
+        if self.pending is not None:
+            if not block and not self.pending.ready():
+                return False
+            pending, self.pending = self.pending, None
+            self.outputs.extend(o for o in pending.collect() if o)
+        return True
+
+    def aggregate(
+        self,
+        aggregator: KVOutputAggregator,
+        outputs: list[ModelRunnerOutput | None],
+        rank: int,
+    ) -> ModelRunnerOutput | None:
+        # execute_model can return None until sample_tokens supplies the output.
+        if not self.outputs or outputs[rank] is None:
+            return aggregator.aggregate(outputs, output_rank=rank)
+        result = aggregator.aggregate(
+            self.outputs + outputs, output_rank=len(self.outputs) + rank
+        )
+        self.outputs.clear()
+        return result
+
+
 class MultiprocExecutor(Executor):
     supports_pp: bool = True
     _next_rpc_id: int = 0
+    _late_kv: _LateKVReplies | None = None
 
     def __init__(self, vllm_config: VllmConfig, monitor_workers: bool = True):
         self.monitor_workers = monitor_workers
         super().__init__(vllm_config)
+        kv_config = vllm_config.kv_transfer_config
+        if (
+            kv_config is not None
+            and kv_config.get_from_extra_config("enable_late_kv_fan_in", False) is True
+            and self.parallel_config.pipeline_parallel_size == 1
+            and len(self.response_mqs) > 1
+        ):
+            self._late_kv = _LateKVReplies()
+
+    def drain_pending_rpc(self) -> ModelRunnerOutput | None:
+        late = self._late_kv
+        if late is not None:
+            late.drain()
+            if late.outputs:
+                assert self.kv_output_aggregator is not None
+                return late.aggregate(
+                    self.kv_output_aggregator, [ModelRunnerOutput(req_ids=[])], 0
+                )
+        return None
 
     def _init_executor(self) -> None:
         # Call self.shutdown at exit to clean up
@@ -486,8 +556,25 @@ class MultiprocExecutor(Executor):
         if self.is_failed:
             raise RuntimeError("Executor failed.")
 
-        deadline = None if timeout is None else time.monotonic() + timeout
         kwargs = kwargs or {}
+        late = self._late_kv
+        defer = False
+        if late is not None:
+            late.drain()
+            # sample_tokens receives grammar data only, so remember its step.
+            if method == "execute_model":
+                step = args[0] if args else kwargs.get("scheduler_output")
+                late.has_sync_loads = (
+                    not isinstance(step, SchedulerOutput) or step.has_sync_kv_loads
+                )
+            defer = (
+                method in ("execute_model", "sample_tokens")
+                and not late.has_sync_loads
+                and kv_output_aggregator is not None
+                and ec_output_aggregator is None
+                and unique_reply_rank == self.output_rank
+            )
+        deadline = None if timeout is None else time.monotonic() + timeout
 
         aggregators = [a for a in (kv_output_aggregator, ec_output_aggregator) if a]
         aggregate: Callable[[Any], Any]
@@ -497,10 +584,13 @@ class MultiprocExecutor(Executor):
             def _aggregate(outputs: Any) -> Any:
                 # Each aggregator merges its own connector's output onto
                 # outputs[output_rank] in place and returns it, so chaining is safe.
-                rank = unique_reply_rank or 0
+                rank = 0 if defer else (unique_reply_rank or 0)
                 result = outputs[rank]
                 for a in aggregators:
-                    result = a.aggregate(outputs, output_rank=rank)
+                    if late is not None and a is kv_output_aggregator:
+                        result = late.aggregate(a, outputs, rank)
+                    else:
+                        result = a.aggregate(outputs, output_rank=rank)
                 return result
 
             aggregate = _aggregate
@@ -525,8 +615,15 @@ class MultiprocExecutor(Executor):
             response_mqs
         )
 
-        def response_ready() -> bool:
-            for i, mq in enumerate(response_mqs):
+        ranks: Sequence[int] = range(len(response_mqs))
+        peers: tuple[int, ...] = ()
+        if defer:
+            peers = tuple(i for i in ranks if i != unique_reply_rank)
+            ranks = (self.output_rank, *peers)
+
+        def response_ready(indices: Sequence[int] = ranks) -> bool:
+            for i in indices:
+                mq = response_mqs[i]
                 if received[i] is not None:
                     continue
                 while mq.readable():
@@ -538,6 +635,16 @@ class MultiprocExecutor(Executor):
                         continue
                     received[i] = (status, result)
                     break
+                if defer and i == unique_reply_rank:
+                    reply = received[i]
+                    if reply is None:
+                        return deadline is not None and time.monotonic() >= deadline
+                    if reply[0] == WorkerProc.ResponseStatus.SUCCESS:
+                        return True
+            if defer:
+                return all(received[i] is not None for i in indices) or (
+                    deadline is not None and time.monotonic() >= deadline
+                )
             if (
                 not self.vllm_config.parallel_config.enable_fault_tolerance
                 or self.is_failed
@@ -550,11 +657,13 @@ class MultiprocExecutor(Executor):
                 return True
             return all(r is not None for r in received)
 
-        def get_response():
+        def collect(indices: Sequence[int] = ranks):
             responses = []
             failures = []
+            timed_out = None
 
-            for i, mq in enumerate(response_mqs):
+            for i in indices:
+                mq = response_mqs[i]
                 rank = i if output_rank is None else output_rank
                 if (cached := received[i]) is not None:
                     status, result = cached
@@ -570,16 +679,25 @@ class MultiprocExecutor(Executor):
                                 timeout=dequeue_timeout
                             )
                         except TimeoutError as e:
-                            raise TimeoutError(
-                                f"RPC call to {method} timed out."
-                            ) from e
+                            if not defer:
+                                raise TimeoutError(
+                                    f"RPC call to {method} timed out."
+                                ) from e
+                            # Still collect queued KV progress on the other ranks.
+                            timed_out = e
+                            break
                         if resp_call_id < call_id:
                             continue
                         received[i] = (status, result)
                         break
 
+                    if received[i] is None:
+                        continue
+
                 if status == WorkerProc.ResponseStatus.SUCCESS:
                     responses.append(result)
+                    if defer and i == unique_reply_rank:
+                        break
                     continue
 
                 has_kv_output = (
@@ -590,17 +708,21 @@ class MultiprocExecutor(Executor):
                     not self.vllm_config.parallel_config.enable_fault_tolerance
                     or self.is_failed
                 ):
-                    raise RuntimeError(
+                    message = (
                         f"Worker {rank} failed with error '{error}', please check the"
                         " stack trace above for the root cause"
                     )
+                    if not defer:
+                        raise RuntimeError(message)
+                    failures.append(message)
+                    continue
                 failures.append(f"Worker {rank}: {error}")
                 logger.error("RPC %s failed on worker %d: %s", method, rank, error)
                 if has_kv_output:
                     assert isinstance(kv_output, KVConnectorOutput)
                     responses.append(kv_output)
 
-            if failures:
+            if failures or timed_out is not None:
                 kv_connector_outputs: list[KVConnectorOutput | None] = []
                 for resp in responses:
                     if isinstance(resp, KVConnectorOutput):
@@ -610,20 +732,53 @@ class MultiprocExecutor(Executor):
                         if kv_output is not None:
                             kv_connector_outputs.append(kv_output)
 
-                if kv_connector_outputs and kv_output_aggregator is not None:
+                if (
+                    kv_connector_outputs
+                    and kv_output_aggregator is not None
+                    and self.vllm_config.parallel_config.enable_fault_tolerance
+                    and not self.is_failed
+                ):
                     kv_output_aggregator.ft_defer_kv_connector_outputs(
                         kv_connector_outputs
                     )
 
+                if timed_out is not None:
+                    message = f"RPC call to {method} timed out."
+                    if failures:
+                        message += " " + "; ".join(failures)
+                    raise TimeoutError(message) from timed_out
                 raise RuntimeError("One or more workers failed: " + "; ".join(failures))
 
             return responses[0] if output_rank is not None else responses
 
-        def wait_for_response(pending: Sized, deadline: float) -> None:
-            for i, mq in enumerate(response_mqs):
+        def wait_for_response(
+            pending: Sized, until: float, *, indices: Sequence[int] = ranks
+        ) -> None:
+            if defer and deadline is not None:
+                until = min(until, deadline)
+            for i in indices:
+                mq = response_mqs[i]
                 if received[i] is None and not mq.readable():
-                    mq.spin_until_readable(pending, deadline)
+                    mq.spin_until_readable(pending, until)
                     return
+                if defer and i == unique_reply_rank:
+                    return
+
+        if defer:
+
+            def get_response():
+                assert late is not None
+                result = collect()
+                # Don't retain the output tensor payload while waiting for peers.
+                received[self.output_rank] = None
+                late.pending = _PendingKVReplies(
+                    collect=partial(collect, peers),
+                    ready=partial(response_ready, peers),
+                    wait=partial(wait_for_response, indices=peers),
+                )
+                return result
+        else:
+            get_response = collect
 
         future = FutureWrapper(
             self.futures_queue,
@@ -631,6 +786,7 @@ class MultiprocExecutor(Executor):
             aggregate=aggregate,
             response_ready=response_ready,
             wait_for_response=wait_for_response,
+            late_kv=late,
         )
 
         return future if non_block else future.result()
