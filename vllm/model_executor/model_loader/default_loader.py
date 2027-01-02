@@ -475,6 +475,9 @@ class DefaultModelLoader(BaseModelLoader):
         expert tensors *before* reading them from disk.
         """
         from vllm.config import get_current_vllm_config
+        from vllm.model_executor.layers.fused_moe.expert_map_manager import (
+            ExpertMapManager,
+        )
 
         vllm_config = get_current_vllm_config()
         parallel_config = vllm_config.parallel_config
@@ -546,11 +549,48 @@ class DefaultModelLoader(BaseModelLoader):
                 ep_rank,
             )
         else:
+            managers = (
+                [
+                    mgr
+                    for module in model.modules()
+                    if isinstance(
+                        mgr := getattr(module, "expert_map_manager", None),
+                        ExpertMapManager,
+                    )
+                ]
+                if isinstance(model, nn.Module)
+                else []
+            )
+            if not managers:
+                if parallel_config.expert_placement_strategy != "linear":
+                    return
+                placement = "linear"
+            else:
+                placements = {mgr.placement_strategy for mgr in managers}
+                if ep_size > 1 and (
+                    any(
+                        not mgr.use_ep
+                        or mgr.expert_map is None
+                        or mgr.global_num_experts != num_experts
+                        for mgr in managers
+                    )
+                    or len(placements) != 1
+                ):
+                    logger.warning_once(
+                        "EP weight filter disabled: MoE layers do not share a "
+                        "uniform %d-expert EP layout.",
+                        num_experts,
+                    )
+                    return
+                if ep_size > 1:
+                    (placement,) = placements
+                else:
+                    placement = "linear"
             self.local_expert_ids = compute_local_expert_ids(
                 num_experts,
                 ep_size,
                 ep_rank,
-                placement=parallel_config.expert_placement_strategy,
+                placement=placement,
             )
         if self.local_expert_ids is not None:
             logger.info_once(
