@@ -6,7 +6,7 @@ Use synthetic inputs with explicit dimensions or load real compressed-tensors
 or ModelOpt NVFP4 weights with separate gate, up, and down tensors per expert.
 
 This is a per-TP-shard benchmark: it times the routed experts (including
-alignment, activation QDQ, and the local top-k sum), not routing, shared
+alignment, any activation QDQ, and the local top-k sum), not routing, shared
 experts, or TP communication. Tuning distributes token counts across the
 visible GPUs, with one copy of the same TP shard per worker.
 """
@@ -34,6 +34,7 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
     RoutingMethodType,
     nvfp4_moe_quant_config,
+    nvfp4_w4a16_moe_quant_config,
 )
 from vllm.model_executor.layers.fused_moe.experts.nvfp4_emulation_moe import (
     Nvfp4QuantizationEmulationTritonExperts,
@@ -296,7 +297,16 @@ def benchmark_on_gpu(
     torch.accelerator.set_device_index(gpu_id)
     from vllm.platforms.rocm import on_gfx950
 
-    if not on_gfx950():
+    if args.compare_flydsl:
+        from vllm.model_executor.kernels.rdna3_nvfp4 import rdna3_nvfp4_support
+        from vllm.model_executor.layers.fused_moe.experts.rdna3_nvfp4.experts import (
+            Rdna3FlydslNvFp4Experts,
+        )
+
+        supported, reason = rdna3_nvfp4_support()
+        if not supported:
+            raise RuntimeError(reason)
+    elif not on_gfx950():
         raise RuntimeError("This benchmark requires ROCm gfx950")
     torch.manual_seed(args.seed)
     config = {}
@@ -350,8 +360,8 @@ def benchmark_on_gpu(
     )
     a_scale = torch.ones((), device="cuda", dtype=torch.float32)
 
-    def make_experts():
-        quant = nvfp4_moe_quant_config(
+    def make_quant():
+        return nvfp4_moe_quant_config(
             g1,
             g2,
             a_scale,
@@ -363,9 +373,17 @@ def benchmark_on_gpu(
             gemm1_beta=beta,
             gemm1_clamp_limit=limit,
         )
-        return ConfiguredExperts(moe, quant, per_token_activation=True)
 
-    baseline, tuned = make_experts(), make_experts()
+    if args.compare_flydsl:
+        if limit is not None or alpha is not None:
+            raise ValueError("FlyDSL requires standard SwiGLU")
+        baseline = ConfiguredExperts(moe, make_quant())
+        flydsl = Rdna3FlydslNvFp4Experts(
+            moe, nvfp4_w4a16_moe_quant_config(g1, g2, s1, s2)
+        )
+    else:
+        baseline = ConfiguredExperts(moe, make_quant(), per_token_activation=True)
+        tuned = ConfiguredExperts(moe, make_quant(), per_token_activation=True)
     # Recover the original software decode and generic launch settings.
     baseline.use_gfx950_fp4_cvt = False
 
@@ -408,6 +426,24 @@ def benchmark_on_gpu(
                 expert_tokens_meta=None,
                 apply_router_weight_on_input=False,
             )
+
+        if args.compare_flydsl:
+            _, scratch, _ = flydsl.workspace_shapes(
+                m, 2 * width, hidden, top_k, num_experts, num_experts, None, activation
+            )
+            if scratch[0] > workspace2.numel():
+                workspace2 = x.new_empty(scratch)
+            timings = {"emulation_w4a4": [], "flydsl_w4a16": []}
+            arms = [(baseline, "emulation_w4a4"), (flydsl, "flydsl_w4a16")]
+            for _ in range(4):
+                for experts, label in arms:
+                    run(experts)
+                    if not torch.isfinite(out).all():
+                        raise ValueError(f"Nonfinite {label} result at M={m}")
+                    timings[label].append(round(benchmark_us(partial(run, experts)), 2))
+                arms.reverse()
+            print(json.dumps({"m": m, "us": timings}), flush=True)
+            return {}
 
         run(baseline)
         reference = out.clone().view(torch.int16)
@@ -459,7 +495,9 @@ def benchmark_on_gpu(
 
 def main(args: argparse.Namespace) -> None:
     if not current_platform.is_rocm():
-        raise SystemExit("This benchmark requires ROCm gfx950")
+        raise SystemExit("This benchmark requires ROCm")
+    if args.compare_flydsl and (args.tune or args.output is not None):
+        raise SystemExit("--compare-flydsl does not produce Triton tuning configs")
     if not 0 <= args.rank < args.tp_size:
         raise SystemExit("--rank must be in [0, --tp-size)")
     if any(m <= 0 for m in args.batch_sizes):
@@ -517,6 +555,12 @@ def main(args: argparse.Namespace) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--compare-flydsl",
+        action="store_true",
+        help="Compare static W4A4 Triton emulation (unit activation scales) with "
+        "W4A16 FlyDSL on RDNA 3/3.5. The two paths differ in activation precision.",
+    )
     parser.add_argument("--model", type=Path, help="Local per-expert NVFP4 checkpoint")
     parser.add_argument(
         "--layer", type=int, default=3, help="MoE layer in the checkpoint"

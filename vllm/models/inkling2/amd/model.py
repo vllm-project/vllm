@@ -362,7 +362,7 @@ class Inkling2ForConditionalGeneration(
         if not is_supported_rocm_arch():
             raise ValueError(
                 "Inkling2 on ROCm requires gfx942 (CDNA3, MI300 series), "
-                "gfx950 (CDNA4, MI350 series) or RDNA4 (gfx1200, gfx1201)"
+                "gfx950 (CDNA4, MI350 series), gfx1151 or RDNA4 (gfx1200, gfx1201)"
             )
         if vllm_config.model_config.enable_prompt_embeds:
             # The reference applies embed_norm to raw input embeddings, which

@@ -668,6 +668,7 @@ class MuseSparkModelOptNvFp4FusedMoE(ModelOptNvFp4FusedMoE):
         replace_parameter(layer, "w2_weight_scale", w2_scale)
 
         # Collapsed to the global max and repeated per expert.
+        assert a13_scale is not None and a2_scale is not None
         a13 = a13_scale[0:1]
         a2 = a2_scale[0:1]
         g1_alphas = refill_derived(
