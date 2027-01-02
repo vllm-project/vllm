@@ -2619,3 +2619,29 @@ def test_clef_omni_backend_samples_reference_frames(tmp_path):
     assert metadata["do_sample_frames"] is False
     for frame, idx in zip(frames, [0, 15, 30, 45]):
         assert abs(round(float(np.asarray(frame).mean())) - idx) <= 1
+
+
+def test_dynamic_backend_samples_many_frames_when_source_fps_zero():
+    """A variable-fps container reports average_fps=0 with a known duration
+    (streaming WebM, raw H.264). The sampler must estimate fps from the frame
+    count and duration, not silently collapse every index to 0."""
+    source = VideoSourceMetadata(total_frames_num=100, original_fps=0.0, duration=10.0)
+    target = VideoTargetMetadata(num_frames=-1, fps=2, max_duration=300)
+
+    indices = DynamicVideoBackend.compute_frames_index_to_sample(source, target)
+
+    assert indices == [0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70,
+                       75, 80, 85, 90, 95]
+    assert all(0 <= idx < 100 for idx in indices)
+
+
+def test_dynamic_backend_estimates_duration_when_missing():
+    """When the container omits duration but reports fps, the sampler derives
+    it from the frame count and fps (the symmetric case)."""
+    source = VideoSourceMetadata(total_frames_num=100, original_fps=10.0, duration=0.0)
+    target = VideoTargetMetadata(num_frames=-1, fps=2, max_duration=300)
+
+    indices = DynamicVideoBackend.compute_frames_index_to_sample(source, target)
+
+    assert len(indices) > 1
+    assert all(0 <= idx < 100 for idx in indices)
