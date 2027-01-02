@@ -107,7 +107,7 @@ def is_vllm_model(model: object) -> TypeIs[VllmModel]: ...
 
 def is_vllm_model(
     model: type[object] | object,
-) -> TypeIs[type[VllmModel]] | TypeIs[VllmModel]:
+) -> bool | TypeIs[type[VllmModel]] | TypeIs[VllmModel]:
     return (
         _check_vllm_model_init(model)
         and _check_vllm_model_embed_input_ids(model)
@@ -139,7 +139,9 @@ def is_text_generation_model(model: object) -> TypeIs[VllmModelForTextGeneration
 
 def is_text_generation_model(
     model: type[object] | object,
-) -> TypeIs[type[VllmModelForTextGeneration]] | TypeIs[VllmModelForTextGeneration]:
+) -> (
+    bool | TypeIs[type[VllmModelForTextGeneration]] | TypeIs[VllmModelForTextGeneration]
+):
     if not is_vllm_model(model):
         return False
 
@@ -226,7 +228,7 @@ def is_pooling_model(model: object) -> TypeIs[VllmModelForPooling]: ...
 
 def is_pooling_model(
     model: type[object] | object,
-) -> TypeIs[type[VllmModelForPooling]] | TypeIs[VllmModelForPooling]:
+) -> bool | TypeIs[type[VllmModelForPooling]] | TypeIs[VllmModelForPooling]:
     if not is_vllm_model(model):
         return False
 

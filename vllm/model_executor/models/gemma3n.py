@@ -849,9 +849,9 @@ class Gemma3nTextModel(nn.Module, SupportsQuant):
         quant_config = vllm_config.quant_config
         self.config = config
         self.quant_config = quant_config
-        self.hf_to_vllm_mapper = self.hf_to_vllm_mapper | _kv_sharing_weights_mapper(
-            config
-        )
+        self.hf_to_vllm_mapper = (
+            self.hf_to_vllm_mapper or WeightsMapper()
+        ) | _kv_sharing_weights_mapper(config)
 
         self.altup_unembed_projections = nn.ModuleList(
             [

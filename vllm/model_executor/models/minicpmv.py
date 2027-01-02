@@ -61,6 +61,7 @@ from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
+    HfVideoItem,
     MultiModalFieldConfig,
     MultiModalKwargsItems,
     NestedTensors,
@@ -362,8 +363,9 @@ class Resampler4_5(Resampler2_5):
         self,
         x: torch.Tensor,
         tgt_sizes: torch.Tensor,
-        # temporal_ids for high refresh rate videos
-        temporal_ids=None,
+        # temporal_ids for high refresh rate videos, one list of frame
+        # indices per batch item, e.g. [[-1], [-1], [2, 6, 9]].
+        temporal_ids: list[list[int]] | None = None,
     ) -> torch.Tensor:
         assert x.shape[0] == tgt_sizes.shape[0]
         bs = x.shape[0]
@@ -426,6 +428,8 @@ class Resampler4_5(Resampler2_5):
         k = x + pos_embed_2d
         v = x
         if pos_embed_temporal:
+            # pos_embed_temporal is only set when temporal_ids is not None.
+            assert temporal_ids is not None
             k += torch.stack(pos_embed_temporal, dim=0)
             bs = len(temporal_ids)
             merge_k = []
@@ -979,7 +983,10 @@ class MiniCPMVMultiModalProcessor(BaseMultiModalProcessor[_I]):
         else:
             video_inputs = self._call_hf_processor_on_prompts(
                 prompts=[
-                    self.info.image_pattern * len(video) for video in parsed_videos
+                    # Each video item is a list of frames (or a frame
+                    # array/tensor); it is never None here.
+                    self.info.image_pattern * len(cast(HfVideoItem, video))
+                    for video in parsed_videos
                 ],
                 mm_data={"images": list(parsed_videos)},
                 mm_kwargs={

@@ -3,7 +3,7 @@
 
 from collections.abc import Iterable
 from functools import wraps
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 import torch
 from torch import nn
@@ -48,7 +48,12 @@ def as_expert_substitution_model(model_cls: type[_T], model_config: Any) -> type
     if get_expert_substitution_spec(model_config) is None:
         return model_cls
 
-    class ExpertSubstitutionModel(model_cls):  # type: ignore[valid-type, misc]
+    # The dynamically created class is a subclass of `model_cls` at runtime,
+    # but `model_cls` cannot be used as a class base in annotations: type the
+    # local as the `nn.Module` bound instead.
+    base_cls: type[nn.Module] = model_cls
+
+    class ExpertSubstitutionModel(base_cls):  # type: ignore[valid-type, misc]
         @wraps(model_cls.__init__)  # type: ignore[misc]
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
@@ -92,4 +97,5 @@ def as_expert_substitution_model(model_cls: type[_T], model_config: Any) -> type
 
     ExpertSubstitutionModel.__name__ = model_cls.__name__
     ExpertSubstitutionModel.__qualname__ = model_cls.__qualname__
-    return ExpertSubstitutionModel
+    # `ExpertSubstitutionModel` subclasses `model_cls` at runtime.
+    return cast("type[_T]", ExpertSubstitutionModel)

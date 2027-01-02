@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Modules below used for the audio encoder component in: models/nano_nemotron_vl.py."""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from functools import cache
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -73,13 +73,17 @@ class ProjectedParakeet(nn.Module):
         outputs = self.projection(outputs)
         return outputs
 
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+    def load_weights(
+        self,
+        weights: Iterable[tuple[str, torch.Tensor]] | Mapping[str, torch.Tensor],
+    ) -> set[str]:
         loaded_params: set[str] = set()
         params_dict = dict(self.named_parameters())
         buffers_dict = dict(self.named_buffers())
 
-        if isinstance(weights, dict):
-            weights_list = list(weights.items())
+        weights_list: list[tuple[str, torch.Tensor]]
+        if isinstance(weights, Mapping):
+            weights_list = cast(list[tuple[str, torch.Tensor]], list(weights.items()))
         else:
             weights_list = list(weights)
 

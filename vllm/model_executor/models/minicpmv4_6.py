@@ -455,6 +455,7 @@ class MiniCPMV4_6MultiModalProcessor(MiniCPMVMultiModalProcessor[_I]):
 
         for video in parsed_videos:
             # video is iterable of frames (PIL Image or numpy array).
+            assert video is not None
             all_slices: list[torch.Tensor] = []
             ts_list: list[torch.Tensor] = []
             frame_sizes: list[torch.Tensor] = []

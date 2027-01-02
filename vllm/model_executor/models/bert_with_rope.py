@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from typing import Any
 
 import torch
 from torch import nn
@@ -542,7 +543,7 @@ class BertWithRope(nn.Module, SupportsQuant):
         return self.encoder(positions, hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        weights = self.hf_to_vllm_mapper.apply(weights)
+        weights = (self.hf_to_vllm_mapper or WeightsMapper()).apply(weights)
 
         if self.config.hidden_act in ["silu", "geglu"] and not self.fused_up_gate:
             stacked_params_mapping = [
@@ -574,7 +575,9 @@ class BertWithRope(nn.Module, SupportsQuant):
                 if name.endswith(".bias") and name not in params_dict:
                     continue
                 param = params_dict[name]
-                weight_loader = getattr(param, "weight_loader", default_weight_loader)
+                weight_loader: Callable[..., Any] = getattr(
+                    param, "weight_loader", default_weight_loader
+                )
                 if name.endswith((".w1", ".w2")):
                     # Nomic-MoE has fused experts weights
                     weight_loader(param, loaded_weight, name)

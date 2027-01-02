@@ -255,19 +255,23 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
         assert speculative_config is not None
         speculator_config = speculative_config.speculator_config
         assert isinstance(speculator_config, DFlashSpeculatorConfig)
-        conv_args = dict(
+        self.attention_conv = DFlashGroupedConv(
             hidden_size=config.hidden_size,
             taps=int(draft_config["conv_kernel_size"]),
             group_size=int(draft_config["conv_group_size"]),
             block_size=speculator_config.num_query_tokens,
             params_dtype=vllm_config.model_config.dtype,
             quant_config=quant_config,
-        )
-        self.attention_conv = DFlashGroupedConv(
-            **conv_args, prefix=maybe_prefix(prefix, "attention_conv")
+            prefix=maybe_prefix(prefix, "attention_conv"),
         )
         self.mlp_conv = DFlashGroupedConv(
-            **conv_args, prefix=maybe_prefix(prefix, "mlp_conv")
+            hidden_size=config.hidden_size,
+            taps=int(draft_config["conv_kernel_size"]),
+            group_size=int(draft_config["conv_group_size"]),
+            block_size=speculator_config.num_query_tokens,
+            params_dtype=vllm_config.model_config.dtype,
+            quant_config=quant_config,
+            prefix=maybe_prefix(prefix, "mlp_conv"),
         )
 
     def forward(
