@@ -77,6 +77,56 @@ def test_flex_attention_hybrid_block_size_gets_bounded_kernel_tile(
     assert block_n == 64
 
 
+def test_flex_attention_direct_build_bounds_block_m_on_low_smem(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Direct-build bounds BLOCK_M only when needed for low-smem GPUs."""
+    from vllm.v1.attention.backends import flex_attention as flex_mod
+
+    q_256 = torch.empty(1, 8, 128, 256, dtype=torch.bfloat16)
+    q_128 = torch.empty(1, 8, 128, 128, dtype=torch.bfloat16)
+
+    monkeypatch.setattr(flex_mod, "_get_max_shared_memory", lambda: 101376)
+    opts_256 = flex_mod.get_kernel_options(q_256, 128, 64, True)
+    assert opts_256["BLOCK_M"] == 64
+    assert opts_256["BLOCK_N"] == 64
+
+    # Smaller head_dim and sub-16 q_block_size (e.g. rswa_window=1) stay intact.
+    assert flex_mod.get_kernel_options(q_128, 128, 64, True)["BLOCK_M"] == 128
+    assert flex_mod.get_kernel_options(q_256, 1, 64, True)["BLOCK_M"] == 1
+
+    # High-smem GPUs keep explicit block_m=128 even for head_dim=256.
+    monkeypatch.setattr(flex_mod, "_get_max_shared_memory", lambda: 232448)
+    assert flex_mod.get_kernel_options(q_256, 128, 64, True)["BLOCK_M"] == 128
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_flex_attention_head_dim_256_direct_build_fits_shared_memory():
+    """Large head_dim with direct-build (128, 64) block mask fits SM89 smem."""
+    from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+
+    from vllm.v1.attention.backends.flex_attention import get_kernel_options
+
+    device = torch.device("cuda")
+    q = torch.randn(1, 8, 128, 256, device=device, dtype=torch.bfloat16)
+    k = torch.randn(1, 2, 128, 256, device=device, dtype=torch.bfloat16)
+    v = torch.randn(1, 2, 128, 256, device=device, dtype=torch.bfloat16)
+    block_mask = create_block_mask(
+        lambda b, h, qi, ki: qi >= ki,
+        1,
+        1,
+        128,
+        128,
+        device=device,
+        BLOCK_SIZE=(128, 64),
+    )
+    opts = get_kernel_options(q, 128, 64, True)
+    out = torch.compile(flex_attention, fullgraph=True)(
+        q, k, v, block_mask=block_mask, enable_gqa=True, kernel_options=opts
+    )
+    assert out.shape == q.shape
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 def test_encoder_masks_reused_within_batch():
     device = torch.device("cuda")
