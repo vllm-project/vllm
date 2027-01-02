@@ -294,7 +294,7 @@ requires_packed_experts = pytest.mark.skipif(
     not (_is_rocm or use_sm100_kernels() or _cuda_sm12x),
     reason="Packed activation expert GEMMs (SM100, SM12x or ROCm)",
 )
-requires_sm12x = pytest.mark.skipif(not _cuda_sm12x, reason="SM12x native MXFP8")
+requires_sm12x = pytest.mark.skipif(not _cuda_sm12x, reason="SM12x native MoE")
 # Row 65 exercises the second 64-row subtile of each Mini projection.
 MINI_MXFP8_CASES = [
     pytest.param(
@@ -307,6 +307,15 @@ MINI_MXFP8_CASES = [
     )
     for name, k in (("w13", 2304), ("w2", 1152))
 ]
+# Row 129 hits the second 128-row subtile; row 1 hits empty-subtile early exit.
+SM12X_NVFP4_SUBTILE_CASE = pytest.param(
+    [129, 0, 1],
+    (2304, 1152),
+    256,
+    "nvfp4",
+    marks=requires_sm12x,
+    id="sm12x-nvfp4-tile256",
+)
 
 
 @requires_packed_experts
@@ -316,6 +325,7 @@ MINI_MXFP8_CASES = [
     [
         *product(COUNTS, [(256, 1024), (2304, 1152), (1152, 2304)], TILES, FORMATS),
         *MINI_MXFP8_CASES,
+        SM12X_NVFP4_SUBTILE_CASE,
     ],
 )
 def test_bmm_matches_dequantized_matmul(
