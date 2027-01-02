@@ -11,7 +11,7 @@ VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES on the generic GEMM fall-through at
 0 < n <= 5; the default cap is the memory-side cache size, read once
 from the hardware (256 MiB on MI355X, 128 MiB on MI300X-class parts),
 with a 256 MiB fallback where that cannot be read. Hardware without a
-memory-side cache has no automatic cap. The swap is NOT
+memory-side cache, and gfx115x, have no automatic cap. The swap is NOT
 bit-exact (different GEMM kernel, different accumulation order) -- these
 tests check the decision table, dispatch selection, cap tuning and
 hardware-derivation, and numerical agreement within bf16 GEMM tolerance.
@@ -67,6 +67,8 @@ def _clean_env(monkeypatch):
         "vllm.model_executor.layers.utils._amd_l3_cache_bytes",
         lambda cache_info=None: 128 * 1024 * 1024,
     )
+    # Pin the arch: the guard decision tests must not depend on the host GPU.
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx115x", lambda: False)
     _skinny_guard_warned.clear()
     envs.disable_envs_cache()
     _skinny_gemm_max_weight_bytes.cache_clear()
@@ -294,3 +296,25 @@ def test_n1_big_weight_dispatch_unchanged(monkeypatch):
     x = _x(1, BIG_SHAPE[1])
     skinny, _ = _skinny_dispatch(monkeypatch, x, w)
     assert skinny, "n=1 was redirected by the guard; the carve-out is missing"
+
+
+@pytest.mark.parametrize("gfx115x", [True, False])
+def test_gfx115x_has_no_automatic_cap(monkeypatch, gfx115x):
+    """gfx115x keeps wvSplitK for a weight above the memory-side cache at
+    1 < n <= 5 (no automatic cap); other archs still take the generic GEMM.
+    An explicit cap applies on every arch."""
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx115x", lambda: gfx115x)
+    # RDNA4 hosts route n=5 to swmmac_gemm before the guard is consulted.
+    monkeypatch.setattr("vllm.platforms.rocm.on_rdna4", lambda: False)
+    _skinny_gemm_max_weight_bytes.cache_clear()
+    w = _weight(BIG_SHAPE)
+    for n in (2, 3, 4, 5):
+        x = _x(n, BIG_SHAPE[1])
+        skinny, out = _skinny_dispatch(monkeypatch, x, w)
+        assert skinny == gfx115x, f"n={n}"
+        torch.testing.assert_close(
+            out, torch.nn.functional.linear(x, w), rtol=2e-2, atol=2e-1
+        )
+
+    _set_cap(128 * 1024 * 1024)
+    assert not lmhead_skinny_guard_permits(w, 5), "explicit cap must gate"
