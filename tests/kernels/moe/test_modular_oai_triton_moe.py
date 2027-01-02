@@ -328,7 +328,10 @@ def test_oai_triton_moe(
     not UnfusedOAITritonExperts._supports_current_device(),
     reason="Unfused OAI Triton MoE is not supported on this device.",
 )
-def test_unfused_oai_triton_experts_apply_direct_deepseek_v4_topology(workspace_init):
+@pytest.mark.parametrize("use_expert_map", [False, True])
+def test_unfused_oai_triton_experts_apply_direct_deepseek_v4_topology(
+    use_expert_map, workspace_init
+):
     """Exercise `UnfusedOAITritonExperts.apply` with explicit workspaces.
 
     Same MoE topology as `launch_dsv4.sh` / DeepSeek-V4-Flash `config.json`,
@@ -357,9 +360,19 @@ def test_unfused_oai_triton_experts_apply_direct_deepseek_v4_topology(workspace_
 
     x = torch.randn((m, k), dtype=dtype, device="cuda")
     x_tri = F.pad(x, (0, x_pad, 0, 0))
-    router_logits = torch.randn(m, num_experts, device="cuda", dtype=dtype)
+    expert_map, global_num_experts = None, num_experts
+    if use_expert_map:
+        # Expert parallel: this rank holds every other global expert.
+        global_num_experts = 2 * num_experts
+        expert_map = torch.full((global_num_experts,), -1, device="cuda").int()
+        expert_map[::2] = torch.arange(num_experts, device="cuda").int()
+    router_logits = torch.randn(m, global_num_experts, device="cuda", dtype=dtype)
     topk_weights, topk_ids = torch.topk(router_logits, k=topk, dim=-1, sorted=True)
     topk_weights = torch.nn.functional.softmax(topk_weights, dim=-1)
+    ref_ids, ref_weights = topk_ids, topk_weights
+    if expert_map is not None:
+        local_ids = expert_map[topk_ids]
+        ref_ids, ref_weights = local_ids.clamp(min=0), topk_weights * (local_ids >= 0)
 
     quant_config = mxfp4_w4a16_moe_quant_config(
         w1_bias=w1_bias_tri,
@@ -392,7 +405,7 @@ def test_unfused_oai_triton_experts_apply_direct_deepseek_v4_topology(workspace_
     output = torch.empty(out_shape, dtype=dtype, device="cuda")
 
     with set_current_vllm_config(VllmConfig()):
-        out_ref = torch_moe_impl(x, w1, w2, w1_bias, w2_bias, topk_weights, topk_ids)
+        out_ref = torch_moe_impl(x, w1, w2, w1_bias, w2_bias, ref_weights, ref_ids)
         experts.apply(
             output=output,
             hidden_states=x_tri,
@@ -401,8 +414,8 @@ def test_unfused_oai_triton_experts_apply_direct_deepseek_v4_topology(workspace_
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             activation=MoEActivation.SWIGLUOAI,
-            global_num_experts=num_experts,
-            expert_map=None,
+            global_num_experts=global_num_experts,
+            expert_map=expert_map,
             a1q_scale=None,
             a2_scale=None,
             workspace13=workspace13,
