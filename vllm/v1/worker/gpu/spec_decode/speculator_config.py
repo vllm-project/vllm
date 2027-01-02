@@ -74,6 +74,9 @@ class SpeculatorConfig:
     # `prefill_context_kv_only` and drafts read only its sliding-window tail.
     projects_context_kv: ClassVar[bool] = False
 
+    # Local prefix hits must leave enough input rows to rebuild draft state.
+    min_prefix_recompute_tokens: ClassVar[int] = 1
+
     # --- SpeculativeConfig setup ---
 
     @classmethod

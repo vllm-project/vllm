@@ -392,7 +392,11 @@ class Scheduler(SchedulerInterface):
         if hash_block_size is None:
             hash_block_size = block_size
         self.hash_block_size = hash_block_size
+        spec = vllm_config.speculative_config
         self.kv_cache_manager = KVCacheManager(
+            min_prefix_recompute_tokens=(
+                spec.speculator_config.min_prefix_recompute_tokens if spec else 1
+            ),
             kv_cache_config=kv_cache_config,
             max_model_len=self.max_model_len,
             max_in_flight_tokens=vllm_config.max_in_flight_tokens,
