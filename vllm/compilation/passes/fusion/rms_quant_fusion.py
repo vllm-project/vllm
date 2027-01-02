@@ -109,10 +109,12 @@ if (
         )
 
 
-# TODO: extend rmsnorm quant kernels to support mixed input/weight dtypes,
-# and remove this check.
-def _rms_input_weight_dtype_match(match: pm.Match) -> bool:
-    """Prevent fusion when rms_norm input and weight dtypes differ."""
+def _rms_input_weight_dtype_match(
+    match: pm.Match,
+    *,
+    fp32_group_size: int | None = None,
+    model_dtype: torch.dtype | None = None,
+) -> bool:
     for node in match.nodes:
         if node.target == _RMS_NORM_OP:
             # rms_norm(x, weight, epsilon, variance_size)
@@ -123,7 +125,34 @@ def _rms_input_weight_dtype_match(match: pm.Match) -> bool:
         else:
             continue
         if isinstance(x, fx.Node) and isinstance(weight, fx.Node):
-            return x.meta["val"].dtype == weight.meta["val"].dtype
+            activation = x.meta["val"]
+            gamma = weight.meta["val"]
+            if activation.dtype == gamma.dtype:
+                return True
+            if fp32_group_size is None or gamma.dtype != torch.float32:
+                return False
+            if activation.dtype != model_dtype:
+                return False
+            hidden = activation.shape[-1]
+            if not 0 < hidden <= 256 * fp32_group_size or hidden % fp32_group_size:
+                return False
+            if gamma.shape != (hidden,):
+                return False
+            tensors = [activation, gamma]
+            if node.target == _FUSED_ADD_RMS_NORM_OP:
+                residual = node.args[1]
+                if not isinstance(residual, fx.Node):
+                    return False
+                r = residual.meta["val"]
+                if r.dtype != activation.dtype or r.shape != activation.shape:
+                    return False
+                tensors.append(r)
+            return all(
+                t.device == activation.device
+                and t.is_contiguous()
+                and t.storage_offset() % 4 == 0
+                for t in tensors
+            )
     return True
 
 
@@ -224,6 +253,15 @@ class RMSNormQuantPattern:
             has_col_major_scales=has_col_major_scales,
             is_e8m0=is_e8m0,
             is_tma_aligned=is_tma_aligned,
+        )
+
+    def _check_block_weight(self, match: pm.Match) -> bool:
+        if self.quant_matcher.is_e8m0:
+            return _rms_input_weight_dtype_match(match)
+        return _rms_input_weight_dtype_match(
+            match,
+            fp32_group_size=self.quant_matcher.quant_key.scale.group_shape.col,
+            model_dtype=self.model_dtype,
         )
 
 
@@ -452,7 +490,7 @@ class FusedAddRMSNormGroupQuantPattern(RMSNormQuantPattern):
             inputs,
             pm.fwd_only,
             pm_pass,
-            extra_check=_rms_input_weight_dtype_match,
+            extra_check=self._check_block_weight,
         )
 
 
@@ -546,7 +584,7 @@ class RMSNormGroupQuantPattern(RMSNormQuantPattern):
             ],
             pm.fwd_only,
             pm_pass,
-            extra_check=_rms_input_weight_dtype_match,
+            extra_check=self._check_block_weight,
         )
 
 
@@ -840,6 +878,7 @@ class RMSNormQuantFusionPass(VllmPatternMatcherPass):
     def uuid(self) -> str:
         return self.hash_source(
             self,
+            _rms_input_weight_dtype_match,
             RMSNormGroupQuantPattern,
             RMSNormQuantPattern,
             RMSNormStaticQuantPattern,
