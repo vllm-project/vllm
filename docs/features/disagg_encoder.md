@@ -37,6 +37,30 @@ configuration. Use the same mix of requests you expect in production.
 | Prefill | Uncached text tokens and expanded media tokens | Prompt tokens per second. Allow memory for language model weights and activations. |
 | Decode | Active sequences, context lengths and generated tokens | Output tokens per second at the target inter-token latency. Check memory bandwidth and KV cache capacity. |
 
+### Size an E+PD deployment
+
+The sizing example splits a fixed GPU budget between encoders (E) and combined
+prefill/decode workers (PD), with one GPU per worker. It does not size a
+three-way E/P/D deployment. It can measure saturation rates during a replay
+or predict them from a frozen model and a sample of completed requests.
+For measurement, `epd_capacity.measure` reuses one seed across concurrency
+levels. Repeat the full sweep with another `--seed` to check sensitivity.
+Repeated images can hit the encoder cache between levels.
+For prediction, include each PD worker's effective sequence limit
+(`pd.max_num_seqs`) in the calibration alongside the KV and token budgets.
+
+To size the deployment from measured rates, pass both calibration files to
+`size_epd.py`.
+
+```bash
+python examples/disaggregated/disaggregated_encoder/size_epd.py \
+    --num-gpus 4 --measured-rates encoder-rates.json pd-rates.json
+```
+
+It reports the recommended split, estimated capacity, and limiting pool. See the
+[Disaggregated Encoder example](../examples/disaggregated/disaggregated_encoder.md)
+for the stage measurement and replay procedure.
+
 ## Follow one request
 
 Suppose a client sends two images in one chat request, asking the model to
