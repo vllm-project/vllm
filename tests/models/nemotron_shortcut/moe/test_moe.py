@@ -249,3 +249,32 @@ def test_graph_replay_routes_the_new_inputs(compiled):
 
     torch.testing.assert_close(output, moe(routed, shared), atol=2e-6, rtol=2e-5)
     assert not torch.equal(output, first)
+
+
+def test_graph_runs_the_experts_on_the_read_rows():
+    """A replay runs the routed experts on the rows that the read-rows view
+    holds at replay time; the other rows get no routed output. The first
+    request's row may be 0, as is the padding after it."""
+    config = make_config(moe_shared_expert_intermediate_size=None)
+    moe = build(lambda: NemotronShortcutMoE(config))
+    routed = torch.randn(48, 32, device="cuda")
+    shared = torch.randn_like(routed)
+    rows = torch.zeros(8, dtype=torch.int64, device="cuda")
+    moe.experts.set_read_rows(rows[:4])
+    warmup = torch.cuda.Stream()
+    warmup.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(warmup):
+        moe(routed, shared)
+    torch.cuda.current_stream().wait_stream(warmup)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = moe(routed, shared)
+    rows[:3] = torch.tensor([0, 9, 47])
+    graph.replay()
+    moe.experts.set_read_rows(None)
+
+    expected = moe(routed, shared)
+    read = torch.zeros(48, dtype=torch.bool, device="cuda")
+    read[rows[:3]] = True
+    torch.testing.assert_close(output[read], expected[read], atol=0, rtol=0)
+    assert output[~read].eq(0).all()
