@@ -2634,6 +2634,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Qwen3_5ForSlotDecision": Qwen3_5ForSlotDecisionConfig,
     "Qwen3_5MoeForCausalLM": Qwen3_5ForCausalLMConfig,
     "Qwen3_5MoeForConditionalGeneration": Qwen3_5ForConditionalGenerationConfig,
+    "Qwen3_5TextModel": Qwen3_5ForCausalLMConfig,
     "Qwen4ExpForCausalLM": Qwen4ExpForConditionalGenerationConfig,
     "Qwen4ExpForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
     "Clef2ForJointSchema": Qwen4ExpForConditionalGenerationConfig,

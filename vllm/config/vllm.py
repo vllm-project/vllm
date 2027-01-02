@@ -103,6 +103,7 @@ _QWEN3_5_ARCHITECTURES = frozenset(
         "Qwen3_5MoeForCausalLM",
         "Qwen3_5MoeForConditionalGeneration",
         "Qwen3_5MoeMTP",
+        "Qwen3_5TextModel",
     }
 )
 
@@ -934,7 +935,14 @@ class VllmConfig:
         if model_config is None:
             return False
 
+        from vllm.model_executor.models import ModelRegistry
+
         architectures = set(model_config.architectures)
+        # Unregistered names (e.g. "Qwen3_5Model") load as a registered one.
+        architectures.update(
+            ModelRegistry._normalize_arch(arch, model_config)
+            for arch in model_config.architectures
+        )
         # Multimodal wrappers (e.g. Pixtral) may host a breakable text model.
         text_config = getattr(model_config, "hf_text_config", None)
         architectures.update(getattr(text_config, "architectures", None) or ())

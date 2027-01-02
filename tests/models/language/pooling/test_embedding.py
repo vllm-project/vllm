@@ -305,3 +305,23 @@ def test_matryoshka_dimensions_model_runner_v2(hf_runner, vllm_runner) -> None:
         name_1="vllm",
         tol=1e-2,
     )
+
+
+def test_qwen3_5_embedding_uses_cuda_graphs(vllm_runner, monkeypatch):
+    """A `Qwen3_5Model` checkpoint must run in CUDA graphs by default."""
+    monkeypatch.delenv("VLLM_USE_BREAKABLE_CUDAGRAPH", raising=False)
+    with vllm_runner(
+        "vllm/Qwen3.5-0.8B-text-only",
+        runner="pooling",
+        hf_overrides={"architectures": ["Qwen3_5Model"]},
+        max_model_len=512,
+        disable_log_stats=False,
+        compilation_config={"cudagraph_capture_sizes": [32]},
+    ) as vllm_model:
+        vllm_model.embed(["The capital of France is Paris."])
+        modes = {
+            metric.labels["runtime_mode"]
+            for metric in vllm_model.llm.get_metrics()
+            if metric.name == "vllm:cudagraph_step_tokens" and metric.count > 0
+        }
+        assert modes == {"PIECEWISE"}
