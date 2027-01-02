@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import multiprocessing
 from collections.abc import Iterable, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from itertools import chain
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -75,9 +75,12 @@ class StructuredOutputManager:
         self._full_mask = torch.tensor(-1, dtype=torch.int32)
 
         max_batch_size = self.vllm_config.scheduler_config.max_num_seqs
-        self.fill_bitmask_parallel_threshold = 128
-        if self.fill_bitmask_parallel_threshold < max_batch_size:
-            self.fill_bitmask_parallel_batch_size = 16
+        max_num_spec_tokens = self.vllm_config.num_spec_tokens_for_verification
+        self.fill_bitmask_parallel_threshold = 32
+        self.executor_for_fillmask: ThreadPoolExecutor | None = None
+        if self.fill_bitmask_parallel_threshold < max_batch_size * (
+            1 + max_num_spec_tokens
+        ):
             # Use:
             # - at least 1 CPU
             # - at most half the number of CPUs or 8, whichever is less
@@ -232,11 +235,6 @@ class StructuredOutputManager:
                     for token_id in masked_ids:
                         row[token_id >> 5] &= ~np.uint32(1 << (token_id & 31))
 
-    def _async_submit_fill_bitmask(
-        self, batch: list[tuple[StructuredOutputGrammar, int, bool, tuple[int, ...]]]
-    ) -> Future:
-        return self.executor_for_fillmask.submit(self._fill_bitmasks, batch)
-
     def _masked_reasoning_ends(self, request: "Request") -> tuple[int, ...]:
         """Implicit reasoning-end tokens the grammar rejects as first content.
 
@@ -377,50 +375,10 @@ class StructuredOutputManager:
                 max_batch_size * (1 + max_num_spec_tokens), vocab_size
             )
 
-        # Generate a batched bitmask for all structured output requests.
-        # When speculative decoding is enabled, we need to include multiple
-        # masks for each request, one for each possible bonus token position.
-        # Each request owns a fixed-width block of `mask_stride` rows.
-        cumulative_index = 0
-
-        # Optimized parallel filling of bitmasks for
-        # non-spec, large-batch-size cases
-        if (
-            len(structured_output_request_ids) > self.fill_bitmask_parallel_threshold
-            and max_num_spec_tokens == 0
-        ):
-            promises = []
-            batch = []
-            for req_id in structured_output_request_ids:
-                request = requests[req_id]
-                structured_output_request = request.structured_output_request
-                if TYPE_CHECKING:
-                    assert structured_output_request is not None
-                grammar = structured_output_request.grammar
-                if TYPE_CHECKING:
-                    assert isinstance(grammar, StructuredOutputGrammar)
-
-                apply_bitmask = (
-                    self._get_constraint_bounds(request, ()).constraint_start == 0
-                )
-                masked_ids = (
-                    () if apply_bitmask else self._masked_reasoning_ends(request)
-                )
-                batch.append((grammar, cumulative_index, apply_bitmask, masked_ids))
-                if len(batch) == self.fill_bitmask_parallel_batch_size:
-                    promises.append(self._async_submit_fill_bitmask(batch))
-                    batch = []
-
-                cumulative_index += 1
-            if batch:
-                promises.append(self._async_submit_fill_bitmask(batch))
-
-            # Wait for all bitmask filling tasks to complete.
-            for promise in promises:
-                promise.result()
-        else:
-            # Fallback to serial filling of bitmasks for small-batch-size cases
-            for grammar_idx, req_id in enumerate(structured_output_request_ids):
+        # Each request owns a disjoint fixed-width block of `mask_stride` rows.
+        def _fill_chunk(start: int, end: int) -> None:
+            for grammar_idx in range(start, end):
+                req_id = structured_output_request_ids[grammar_idx]
                 base_index = grammar_idx * mask_stride
                 request = requests[req_id]
                 structured_output_request = request.structured_output_request
@@ -450,31 +408,50 @@ class StructuredOutputManager:
 
                 state_advancements = 0
                 padding_or_grammar_invalid = False
-                for i, token in enumerate(tokens_to_mask):
-                    if padding_or_grammar_invalid:
-                        self._fill_bitmasks(((grammar, base_index + i, False, ()),))
-                        continue
+                try:
+                    for i, token in enumerate(tokens_to_mask):
+                        if padding_or_grammar_invalid:
+                            self._fill_bitmasks(((grammar, base_index + i, False, ()),))
+                            continue
 
-                    apply_bitmask = i >= constraint_start
-                    row_masked = masked_ids if i < constraint_start else ()
-                    self._fill_bitmasks(
-                        ((grammar, base_index + i, apply_bitmask, row_masked),)
-                    )
-                    if token == -1:
-                        padding_or_grammar_invalid = True
-                    elif i >= grammar_start:
-                        if not grammar.is_terminated() and grammar.accept_tokens(
-                            req_id, [token]
-                        ):
-                            state_advancements += 1
-                        else:
+                        apply_bitmask = i >= constraint_start
+                        row_masked = masked_ids if i < constraint_start else ()
+                        self._fill_bitmasks(
+                            ((grammar, base_index + i, apply_bitmask, row_masked),)
+                        )
+                        if token == -1:
                             padding_or_grammar_invalid = True
+                        elif i >= grammar_start:
+                            if not grammar.is_terminated() and grammar.accept_tokens(
+                                req_id, [token]
+                            ):
+                                state_advancements += 1
+                            else:
+                                padding_or_grammar_invalid = True
+                finally:
+                    if state_advancements > 0:
+                        grammar.rollback(state_advancements)
 
-                if state_advancements > 0:
-                    grammar.rollback(state_advancements)
-
+        n_reqs = len(structured_output_request_ids)
+        num_masks = n_reqs * mask_stride
+        if (
+            self.executor_for_fillmask is not None
+            and num_masks > self.fill_bitmask_parallel_threshold
+        ):
+            max_workers = max(1, getattr(self.executor_for_fillmask, "_max_workers", 1))
+            chunk = max(1, (n_reqs + max_workers - 1) // max_workers)
+            futures = [
+                self.executor_for_fillmask.submit(
+                    _fill_chunk, i, min(i + chunk, n_reqs)
+                )
+                for i in range(0, n_reqs, chunk)
+            ]
+            wait(futures)
+            for future in futures:
+                future.result()
+        else:
+            _fill_chunk(0, n_reqs)
         bitmask_tensor = self._grammar_bitmask
-        num_masks = len(structured_output_request_ids) * mask_stride
         if num_masks < bitmask_tensor.shape[0]:
             bitmask_tensor = bitmask_tensor[:num_masks]
 
@@ -509,10 +486,7 @@ class StructuredOutputManager:
         # Finish tasks that can still use the backend before releasing it.
         if not self.vllm_config.model_config.skip_tokenizer_init:
             self.executor.shutdown(wait=True, cancel_futures=True)
-        if (
-            self.fill_bitmask_parallel_threshold
-            < self.vllm_config.scheduler_config.max_num_seqs
-        ):
+        if self.executor_for_fillmask is not None:
             self.executor_for_fillmask.shutdown(wait=True, cancel_futures=True)
         for backend in self.backends.values():
             backend.destroy()
