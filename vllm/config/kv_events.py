@@ -4,6 +4,8 @@
 
 from typing import Literal
 
+from pydantic import Field
+
 from vllm.config.utils import config
 
 
@@ -46,6 +48,11 @@ class PublisherConfig:
     topic: str = ""
     """The topic to use for the event publisher. Consumers can subscribe to
     this topic to receive events.
+    """
+
+    force_bind: bool = Field(default=False, kw_only=True)
+    """Bind the ZMQ PUB socket even when the endpoint names a specific host.
+    By default the endpoint determines whether the publisher binds or connects.
     """
 
     @property
