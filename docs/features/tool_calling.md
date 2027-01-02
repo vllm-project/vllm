@@ -384,6 +384,14 @@ The xLAM tool parser is designed to support models that generate tool calls in v
 3. Code blocks: JSON in code blocks (```json ...```)
 4. Tool calls tags: Using `[TOOL_CALLS]` or `<tool_call>...</tool_call>` tags
 
+In non-streaming replies, a final `<tool_call>...</tool_call>` block can also
+contain a single JSON object. For example, the parser returns `Checking.` as
+assistant content and one `get_weather` call for this output.
+
+```text
+Checking.<tool_call>{"name":"get_weather","arguments":{"city":"Dallas"}}</tool_call>
+```
+
 Parallel function calls are supported, and the parser can effectively separate text content from tool calls.
 
 Supported models:
