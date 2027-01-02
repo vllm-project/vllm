@@ -145,6 +145,7 @@ _METHOD_SPECIFIC_OPTIONS = (
     "draft_lm_head_quantization",
     "target_lm_head_quantization",
     "index_share_for_mtp_iteration",
+    "prune_draft_prefill_attention",
     "xpress_topc",
     "speculator_options",
 )
@@ -544,6 +545,18 @@ class SpeculativeConfig:
     index_share_for_mtp_iteration: bool | None = None
     """Override whether MTP iterations reuse the first step's sparse indices.
     If `None`, use the value from the draft model's Hugging Face config."""
+    prune_draft_prefill_attention: bool | None = None
+    """MTP draft prefill: compute attention only for the row each request
+    samples, as one decode launch over that row's causal KV, instead of for
+    every scheduled token. KV-cache writes still cover every token. Only for
+    single-module `method="mtp"` (not Gemma 4 or multi-module MTP). Applies to
+    drafts with exactly one attention layer and no other attention or state
+    layers, on the FlashInfer backend with XQA or trtllm-gen decode, without
+    prefill or decode context parallelism; otherwise logs a warning and keeps
+    full attention. Draft prefills that replay a full CUDA graph always use
+    full attention. The sampled rows' outputs can differ from full prefill
+    attention in floating-point reduction order, so only the acceptance length
+    can change. Model Runner V2 only."""
 
     # Advanced control
     draft_lm_head_quantization: QuantSpec | None = None
