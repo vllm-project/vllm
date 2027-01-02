@@ -1428,6 +1428,73 @@ def test_weight_cache_key_distinguishes_nvfp4_activation_override(
     ) == ["model.quant_config_hash"]
 
 
+def test_hash_checkpoint_distinguishes_weight_values(tmp_path):
+    # Same layout, different values: a base checkpoint and its fine-tune must
+    # not share a key, or an ipc_cache engine silently maps the vault's stale
+    # weights (#59647).
+    import torch
+    from safetensors.torch import save_file
+
+    from vllm.preload.fingerprint import hash_checkpoint
+
+    for name, value in (("base", 0.0), ("finetuned", 1.0)):
+        (tmp_path / name).mkdir()
+        save_file(
+            {"w": torch.full((4, 4), value)},
+            str(tmp_path / name / "model.safetensors"),
+        )
+    assert hash_checkpoint(str(tmp_path / "base")) != hash_checkpoint(
+        str(tmp_path / "finetuned")
+    )
+
+
+def test_hash_checkpoint_stable_across_directory_copies(tmp_path):
+    # The #54921 property: byte-identical checkpoints under different paths
+    # share a key, so a vault preloaded from one directory can serve an engine
+    # started on the copy.
+    import torch
+    from safetensors.torch import save_file
+
+    from vllm.preload.fingerprint import hash_checkpoint
+
+    (tmp_path / "a").mkdir()
+    save_file(
+        {"w": torch.arange(4096, dtype=torch.float32).reshape(64, 64)},
+        str(tmp_path / "a" / "model.safetensors"),
+    )
+    shutil.copytree(tmp_path / "a", tmp_path / "b")
+    assert hash_checkpoint(str(tmp_path / "a")) == hash_checkpoint(str(tmp_path / "b"))
+
+
+def test_hash_checkpoint_catches_single_tensor_change_among_many(tmp_path):
+    # Every tensor's head contributes to the key, so changing one tensor out
+    # of 64 flips it. The sampled reads run through a thread pool, and 64
+    # tensors exceed the worker count, so this also pins down that the digest
+    # does not depend on read scheduling.
+    import torch
+    from safetensors.torch import save_file
+
+    from vllm.preload.fingerprint import hash_checkpoint
+
+    tensors = {f"w{i:03d}": torch.full((8, 8), float(i)) for i in range(64)}
+    (tmp_path / "base").mkdir()
+    save_file(tensors, str(tmp_path / "base" / "model.safetensors"))
+    changed = dict(tensors)
+    changed["w037"] = torch.full((8, 8), -1.0)
+    (tmp_path / "changed").mkdir()
+    save_file(changed, str(tmp_path / "changed" / "model.safetensors"))
+    assert hash_checkpoint(str(tmp_path / "base")) != hash_checkpoint(
+        str(tmp_path / "changed")
+    )
+
+
+def test_hash_checkpoint_without_safetensors_returns_none(tmp_path):
+    from vllm.preload.fingerprint import hash_checkpoint
+
+    assert hash_checkpoint(str(tmp_path)) is None
+    assert hash_checkpoint(str(tmp_path / "not-a-dir")) is None
+
+
 @create_new_process_for_each_test()
 @pytest.mark.distributed(num_gpus=1)
 def test_weight_vault_restart_e2e(vllm_runner, tmp_path, monkeypatch):

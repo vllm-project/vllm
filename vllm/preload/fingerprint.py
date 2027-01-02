@@ -6,6 +6,7 @@ import glob
 import json
 import os
 import struct
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import fields, is_dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -58,13 +59,66 @@ def hash_rope_parameters(model_config: "ModelConfig") -> str:
     return safe_hash(payload.encode(), usedforsecurity=False).hexdigest()
 
 
-def hash_checkpoint(model: str) -> str | None:
-    """Fingerprint checkpoint content from local safetensors metadata.
+_TENSOR_HEAD_BYTES = 1024
+# Bounded concurrency for the sampled reads. On NFS each pread costs one RPC
+# RTT, so sequential sampling of a K3-scale checkpoint (~70k tensors) would
+# take over a minute at 1 ms RTT; 32 in-flight reads keep that at a few
+# seconds without hammering the server.
+_FINGERPRINT_READ_WORKERS = 32
 
-    Hashes each shard's safetensors header so a daemon and an engine pointing
-    at identical weights in different directories produce the same key. Returns
-    None when local safetensors files can't be located (e.g. an undownloaded
-    Hugging Face repo id), leaving the caller to fall back to the model path.
+
+def _mix_safetensors_fingerprint(
+    path: str, hasher: Any, pool: ThreadPoolExecutor
+) -> None:
+    """Mix one shard's layout and sampled weight bytes into `hasher`.
+
+    The header carries tensor names, dtypes, shapes and offsets but no weight
+    values, so hashing it alone gives a base model and its fine-tune the same
+    key (#59647). Sampling the head of every tensor's data region catches
+    value-only changes within that region at the cost of one small read per
+    tensor, and stays stable for byte-identical copies in different
+    directories. The reads go through `pool` but are mixed in sorted-name
+    order, so the digest is identical to sequential sampling.
+    """
+    hasher.update(str(os.path.getsize(path)).encode())
+    with open(path, "rb") as f:
+        size_bytes = f.read(8)
+        (header_len,) = struct.unpack("<Q", size_bytes)
+        header = f.read(header_len)
+        hasher.update(size_bytes)
+        hasher.update(header)
+        try:
+            entries = json.loads(header)
+        except json.JSONDecodeError:
+            return
+        data_start = 8 + header_len
+        plan = []
+        for name in sorted(entries):
+            offsets = entries[name].get("data_offsets")
+            if not offsets:
+                continue
+            plan.append(
+                (
+                    data_start + offsets[0],
+                    min(_TENSOR_HEAD_BYTES, offsets[1] - offsets[0]),
+                )
+            )
+        fd = f.fileno()
+        samples = pool.map(lambda spec: os.pread(fd, spec[1], spec[0]), plan)
+        for sample in samples:
+            hasher.update(sample)
+
+
+def hash_checkpoint(model: str) -> str | None:
+    """Fingerprint checkpoint content from local safetensors files.
+
+    Hashes each shard's metadata plus sampled tensor bytes so a daemon and an
+    engine pointing at identical weights in different directories produce the
+    same key, while a difference within any tensor's sampled head produces a
+    different key.
+    Returns None when local safetensors files can't be located (e.g. an
+    undownloaded Hugging Face repo id), leaving the caller to fall back to the
+    model path.
     """
     if not os.path.isdir(model):
         return None
@@ -80,18 +134,15 @@ def hash_checkpoint(model: str) -> str | None:
     if not files:
         return None
     hasher = safe_hash(b"", usedforsecurity=False)
-    for path in sorted(files, key=os.path.basename):
-        hasher.update(os.path.basename(path).encode())
-        with open(path, "rb") as f:
-            size_bytes = f.read(8)
-            (header_len,) = struct.unpack("<Q", size_bytes)
-            hasher.update(size_bytes)
-            hasher.update(f.read(header_len))
+    with ThreadPoolExecutor(max_workers=_FINGERPRINT_READ_WORKERS) as pool:
+        for path in sorted(files, key=os.path.basename):
+            hasher.update(os.path.basename(path).encode())
+            _mix_safetensors_fingerprint(path, hasher, pool)
     return hasher.hexdigest()
 
 
 def resolve_checkpoint(model_config: "ModelConfig") -> str:
-    """Identify a checkpoint by its safetensors header hash or fallback path."""
+    """Identify a checkpoint by its safetensors content hash or fallback path."""
     path = getattr(model_config, "model_weights", None) or model_config.model
     return hash_checkpoint(path) or path
 

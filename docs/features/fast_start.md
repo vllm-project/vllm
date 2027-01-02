@@ -106,6 +106,6 @@ vllm serve Qwen/Qwen4-35B-A3B \
 
 - **Platforms**: CUDA and ROCm on Linux (VMM and memfd support required).
 - **Parallelism**: supports TP, PP, DP, and EP; speculative EAGLE draft models are supported as a separate `WeightVault` role (`draft`).
-- **Fingerprint matching**: `WeightCacheKey` must match across checkpoint metadata, parallelism, dtype, quantization, kernel backends, and vLLM version.
+- **Fingerprint matching**: `WeightCacheKey` must match across checkpoint content (safetensors metadata plus the first 1 KiB of each tensor), parallelism, dtype, quantization, kernel backends, and vLLM version.
 - **Unsupported features**: EPLB, elastic EP, Engram `peer_group_size > 0`, quantization methods without `supports_pre_processed_weights`, and sleep mode (with `model_share` export).
 - **Security**: `WeightVault` restricts its local Unix socket directory/file to the owning user (`0700`/`0600`, `SO_PEERCRED`); `ModelShare` authenticates cross-node JSON control messages with a shared secret (`token` / `token_file`).
