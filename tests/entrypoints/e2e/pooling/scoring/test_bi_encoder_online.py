@@ -64,6 +64,23 @@ async def test_score_api_queries_str_1_documents_str_1(
         assert hf_outputs[i] == pytest.approx(vllm_outputs[i], rel=0.01)
 
 
+def test_score_api_special_tokens_in_text(hf_model, server: RemoteOpenAIServer):
+    text_pair = ["What does loss[mask] do?", "It replaces [MASK] and [PAD]."]
+    score_response = requests.post(
+        server.url_for("score"),
+        json={
+            "model": MODEL_NAME,
+            "queries": text_pair[0],
+            "documents": text_pair[1],
+        },
+    )
+    score_response.raise_for_status()
+    score = ScoreResponse.model_validate(score_response.json())
+
+    hf_output = hf_model.predict([text_pair]).item()
+    assert score.data[0].score == pytest.approx(hf_output, rel=0.01)
+
+
 @pytest.mark.asyncio
 async def test_score_api_queries_str_1_documents_str_n(
     hf_model, server: RemoteOpenAIServer

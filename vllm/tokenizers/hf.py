@@ -7,7 +7,7 @@ import queue
 from pathlib import Path
 from typing import TypeAlias, TypeGuard, TypeVar
 
-from tokenizers import Encoding
+from tokenizers import Encoding, normalizers
 from transformers import (
     AutoTokenizer,
     BatchEncoding,
@@ -393,17 +393,21 @@ class CachedHfTokenizer(TokenizerLike):
             else:
                 raise e
 
-        # The special_tokens in tokenizer should also be
-        # controlled by do_lower_case in encoder_config
+        # Like Sentence Transformers, lower-case in the normalizer. It runs after
+        # special tokens are matched, so they keep their ids.
         encoder_config = get_sentence_transformer_tokenizer_config(
             path_or_repo_id, revision
         )
-        if isinstance(encoder_config, dict) and encoder_config.get(
-            "do_lower_case", False
+        if (
+            isinstance(encoder_config, dict)
+            and encoder_config.get("do_lower_case", False)
+            and isinstance(tokenizer, TokenizersBackend)
+            and not getattr(tokenizer, "do_lower_case", False)
         ):
-            special_tokens_map = {
-                k: v.lower() for k, v in tokenizer.special_tokens_map.items()
-            }
-            tokenizer.add_special_tokens(special_tokens_map)
+            backend = tokenizer.backend_tokenizer
+            steps = [] if backend.normalizer is None else [backend.normalizer]
+            backend.normalizer = normalizers.Sequence([normalizers.Lowercase(), *steps])
+            # fastokens ignores a new normalizer
+            tokenizer.do_lower_case = backend.normalizer is not None
 
         return get_cached_tokenizer(tokenizer)
