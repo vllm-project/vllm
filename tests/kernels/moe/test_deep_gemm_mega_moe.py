@@ -980,6 +980,9 @@ def test_deep_gemm_mega_moe_rejects_unsupported_activation():
         )
     with pytest.raises(ValueError, match="SiTU takes no clamp"):
         MegaMoEActivation("situ", clamp=10.0)
+    for clamp in (0.0, float("inf")):
+        with pytest.raises(ValueError, match="ReLU²"):
+            MegaMoEActivation("relu2", clamp=clamp)
 
 
 @pytest.mark.parametrize("fused", [False, True])
@@ -1872,14 +1875,13 @@ def test_deep_gemm_mega_moe_matches_reference(dist_init, fmt_name, shared, act_n
     not (is_sm100 and is_deep_gemm_supported()),
     reason="DeepGEMM MegaMoE with ReLU² needs SM100",
 )
-@pytest.mark.parametrize("fuse_shared", [False, True])
-def test_deep_gemm_mega_moe_relu2_post_expert_norm_matches_reference(
-    dist_init, fuse_shared
-):
-    """Ergo's MXFP8 ReLU² experts: each route RMS-normalized with its expert's
-    scale before the weighted sum; the fused BF16 shared expert runs on the
-    BF16 input with its own norm scale and weight 1."""
-    fmt, eps = MEGA_MOE_MXFP8, 1e-6
+@pytest.mark.parametrize(
+    "fuse_shared,clamp", [(False, None), (True, None), (False, 16.0)]
+)
+def test_deep_gemm_mega_moe_relu2_matches_reference(dist_init, fuse_shared, clamp):
+    """Ergo normalizes each route. NemoChonk clamps before squaring and
+    normalizes the weighted sum outside the kernel."""
+    fmt, eps = (MEGA_MOE_MXFP4, None) if clamp else (MEGA_MOE_MXFP8, 1e-6)
     shared_inter = 2 * INTER
     torch.manual_seed(0)
     device = torch.device("cuda")
@@ -1905,11 +1907,11 @@ def test_deep_gemm_mega_moe_relu2_post_expert_norm_matches_reference(
             top_k=TOP_K,
             hidden_size=HIDDEN,
             intermediate_size=INTER,
-            activation=MegaMoEActivation("relu2"),
+            activation=MegaMoEActivation("relu2", clamp=clamp),
             weight_format=fmt,
             post_expert_norm_eps=eps,
             **shared_kwargs,
-            prefix=f"model.layers.0.relu2_post_expert_norm_{fuse_shared}",
+            prefix=f"model.layers.0.relu2_{fuse_shared}_{clamp}",
         )
     assert experts.has_fused_shared_experts == fuse_shared
 
@@ -1936,9 +1938,10 @@ def test_deep_gemm_mega_moe_relu2_post_expert_norm_matches_reference(
                     expert_id=e,
                     return_success=True,
                 )
-    norm_scale = 1 + 0.1 * torch.randn(NUM_EXPERTS, HIDDEN, device=device)
-    param = experts.post_expert_norm_scale
-    param.weight_loader(param, norm_scale)
+    if eps is not None:
+        norm_scale = 1 + 0.1 * torch.randn(NUM_EXPERTS, HIDDEN, device=device)
+        param = experts.post_expert_norm_scale
+        param.weight_loader(param, norm_scale)
     if fuse_shared:
         shared_w1 = randn(shared_inter, HIDDEN, fan_in=HIDDEN)
         shared_w2 = randn(HIDDEN, shared_inter, fan_in=shared_inter)
@@ -1948,6 +1951,8 @@ def test_deep_gemm_mega_moe_relu2_post_expert_norm_matches_reference(
         experts.shared_post_expert_norm_scale.data.copy_(shared_scale)
 
     hidden_states = torch.randn(NUM_TOKENS, HIDDEN, device=device).bfloat16()
+    if clamp is not None:
+        hidden_states.mul_(8)
     scores = torch.randn(NUM_TOKENS, NUM_EXPERTS, device=device).sigmoid()
     topk_weights, topk_ids = torch.topk(scores, TOP_K, dim=-1)
     topk_weights = topk_weights / topk_weights.sum(-1, keepdim=True) * 2.828
@@ -1963,9 +1968,13 @@ def test_deep_gemm_mega_moe_relu2_post_expert_norm_matches_reference(
         expected += y * rstd * shared_scale
     for e in range(NUM_EXPERTS):
         token, slot = (topk_ids == e).nonzero(as_tuple=True)
-        a = _round_trip(F.relu(x[token] @ w1[e].t()).square(), fmt.hidden_quant)
+        h = x[token] @ w1[e].t()
+        if clamp is not None:
+            h = (clamp * torch.tanh(h.bfloat16().float() / clamp)).bfloat16()
+        a = _round_trip(F.relu(h).square().float(), fmt.hidden_quant)
         y = a @ w2[e].t()
-        y = y * torch.rsqrt(y.square().mean(-1, keepdim=True) + eps) * norm_scale[e]
+        if eps is not None:
+            y = y * torch.rsqrt(y.square().mean(-1, keepdim=True) + eps) * norm_scale[e]
         expected.index_add_(0, token, y * topk_weights[token, slot, None])
 
     assert output.dtype == torch.bfloat16

@@ -55,7 +55,7 @@ class MegaMoEActivation:
     plain, DeepSeek-V4 (`clamp`) and GPT-OSS style (`alpha`/`beta`)
     experts. `situ` is Kimi K3's SiTU with gate tanh scale `alpha` and
     linear tanh scale `beta`; `beta=0` leaves the linear branch unscaled.
-    `relu2` is the non-gated `relu(x)²`: L1 has `intermediate_size` rows.
+    `relu2` is non-gated. With clamp `c`, ReLU² takes `bf16(c * tanh(bf16(x) / c))`.
     """
 
     name: Literal["swiglu", "situ", "relu2"] = "swiglu"
@@ -78,9 +78,14 @@ class MegaMoEActivation:
                 f"got {self}."
             )
         if self.name == "relu2" and (
-            self.clamp is not None or self.alpha != 1.0 or self.beta != 0.0
+            self.alpha != 1.0
+            or self.beta != 0.0
+            or (self.clamp is not None and not 0 < self.clamp < math.inf)
         ):
-            raise ValueError(f"ReLU² takes no clamp, alpha or beta; got {self}.")
+            raise ValueError(
+                "ReLU² takes an optional positive finite clamp and no alpha or beta, "
+                f"got {self}."
+            )
 
     @property
     def is_gated(self) -> bool:
@@ -1238,6 +1243,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
         topk_ids: torch.Tensor,
         shared_experts: nn.Module | None = None,
         prestaged: bool = False,
+        overlap: bool = False,
     ) -> torch.Tensor:
         """Run the routed and shared experts on this rank's tokens.
 
@@ -1252,6 +1258,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 `staged_inputs(num_tokens)`; `hidden_states` then only
                 gives the output's shape and is not read, and the routing
                 arguments are not read either.
+            overlap: Hint that the SM100 FP8/FP4 kernel runs with another stream.
 
         Returns:
             BF16 `[num_tokens, hidden_size]` routed plus shared expert output.
@@ -1284,6 +1291,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
         fmt = self.weight_format
         symm_buffer = self.get_symm_buffer()
         kwargs = dict(self._kernel_kwargs)
+        if overlap:
+            kwargs["overlap"] = True
         block_m_num_tokens = num_tokens
         if self._block_m_from_mean_tokens:
             # Each rank's experts receive the tokens of every rank, so pick
