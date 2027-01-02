@@ -128,12 +128,31 @@ class MuseStreamingParserEngine(StreamingParserEngine):
         self._tool_body = ""
         self._tool_body_pos = 0
         self._routed_header = False
+        self._saw_tool_header = False
+        self._in_dropped_body = False
 
     def finish(self) -> list[SemanticEvent]:
         events = self._process_scanner_items(self._scanner.flush_pending())
         events.extend(self._process_lex_tokens(self._lexer.flush()))
         events.extend(self._flush_header_tail())
-        events.extend(self._flush_unframed_text())
+        if (
+            self.skip_tool_parsing
+            and self._saw_tool_header
+            and self.state is ParserState.MESSAGE_HEADER
+            and not self._in_dropped_body
+        ):
+            # Hand the incomplete header (including <|start|>) to the tool pass
+            # so a header split across the handoff delta is routed intact.
+            events.append(
+                SemanticEvent(
+                    EventType.TEXT_CHUNK,
+                    value=START + self._message_header_buffer,
+                    tool_index=self.tool_index,
+                    token_count=self._message_header_token_count,
+                )
+            )
+        else:
+            events.extend(self._flush_unframed_text())
         self._message_header_buffer = ""
         self._message_header_token_count = 0
         self._tool_body = ""
@@ -153,6 +172,13 @@ class MuseStreamingParserEngine(StreamingParserEngine):
                 value = f"to={recipient}{value}"
         else:
             events.extend(self._flush_unframed_text())
+        if terminal == "TOOL_HEADER":
+            self._saw_tool_header = True
+            self._in_dropped_body = False
+        elif terminal == "DROPPED_HEADER":
+            self._in_dropped_body = True
+        elif terminal in ("START", "REASONING_HEADER", "CONTENT_HEADER", "EOM", "EOT"):
+            self._in_dropped_body = False
         events.extend(self._flush_header_tail())
         if (
             self.state is ParserState.TOOL_PREAMBLE
