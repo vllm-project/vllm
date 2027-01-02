@@ -648,7 +648,7 @@ def filter_mm_encoder_only_safetensors_files(
 
     keys_by_file: dict[str, list[str]] = {}
     for weight_name, weight_file in weight_map.items():
-        keys_by_file.setdefault(weight_file, []).append(weight_name)
+        keys_by_file.setdefault(os.path.normpath(weight_file), []).append(weight_name)
 
     def _is_lm_key(key: str) -> bool:
         mapped = _mapped_weight_name(weights_mapper, key)
@@ -686,9 +686,8 @@ def filter_mm_encoder_only_safetensors_files(
     skipped = 0
     for path in hf_weights_files:
         rel = os.path.relpath(path, hf_folder)
-        # Index weight_map values are usually basenames; tolerate either form.
-        basename = os.path.basename(path)
-        if _is_lm_only(rel) or _is_lm_only(basename):
+        # Index entries are relative to the checkpoint root, even for nested shards.
+        if _is_lm_only(rel):
             skipped += 1
             continue
         kept.append(path)
