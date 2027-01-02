@@ -105,24 +105,30 @@ class ECTieringScheduler(ECCPUScheduler):
 
     def on_new_request(self, request: Request) -> None:
         super().on_new_request(request)
-        if self._tiering_manager is None or not self._is_consumer:
+        manager = self._tiering_manager
+        if manager is None or not self._is_consumer:
             return
+        polled = False
         for feature in request.mm_features:
             if bypasses_encoder(self._vllm_config, feature.modality):
                 continue
+            if not polled:
+                manager.poll()
+                polled = True
             # A GPU hit at arrival can be evicted before admission.
             num_tokens = feature.mm_position.get_num_embeds()
             shape = (
                 num_tokens,
                 get_encoder_output_width(self._vllm_config, feature.modality),
             )
-            self._tiering_manager.prefetch_entry(
+            manager.prefetch_entry(
                 request.request_id,
                 feature.identifier,
                 feature.modality,
                 num_tokens,
                 shape,
                 self._dtype.itemsize,
+                poll=False,
             )
 
     def request_finished(self, request: Request):
@@ -217,7 +223,8 @@ class ECTieringScheduler(ECCPUScheduler):
     ) -> bool:
         if not super().ensure_cache_available(request, num_computed_tokens):
             return False
-        if self._tiering_manager is None or not self._is_consumer:
+        manager = self._tiering_manager
+        if manager is None or not self._is_consumer:
             return True
 
         needed_identifiers = {
@@ -227,33 +234,38 @@ class ECTieringScheduler(ECCPUScheduler):
             > num_computed_tokens
         }
         all_ready = True
+        polled = False
         for feature in request.mm_features:
             if bypasses_encoder(self._vllm_config, feature.modality):
                 continue
             position = feature.mm_position
             if position.offset + position.length <= num_computed_tokens:
                 if feature.identifier not in needed_identifiers:
-                    self._tiering_manager.release_prefetch(
-                        request.request_id, feature.identifier
-                    )
+                    manager.release_prefetch(request.request_id, feature.identifier)
                 continue
             if (
                 local_cache_hashes is not None
                 and feature.identifier in local_cache_hashes
             ):
                 continue
+            if not polled:
+                if manager.hold_if_ready(request.request_id, feature.identifier):
+                    continue
+                manager.poll()
+                polled = True
             num_tokens = position.get_num_embeds()
             shape = (
                 num_tokens,
                 get_encoder_output_width(self._vllm_config, feature.modality),
             )
-            if not self._tiering_manager.ensure_primary_entry(
+            if not manager.ensure_primary_entry(
                 feature.identifier,
                 feature.modality,
                 num_tokens,
                 shape,
                 self._dtype.itemsize,
                 request_id=request.request_id,
+                poll=False,
             ):
                 all_ready = False
         return all_ready
