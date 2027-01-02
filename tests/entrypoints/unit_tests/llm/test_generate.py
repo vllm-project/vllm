@@ -4,6 +4,7 @@
 import weakref
 
 import pytest
+from tqdm import tqdm
 
 from vllm import LLM, SamplingParams
 from vllm.exceptions import VLLMValidationError
@@ -122,6 +123,27 @@ def test_truncation_leaves_room_for_output(llm: LLM, tokenization_kwargs):
     )
     assert len(output.prompt_token_ids) == max_model_len - 1
     assert len(output.outputs[0].token_ids) == 1
+
+
+def test_interrupted_generate_aborts_only_its_requests(llm: LLM):
+    """The next call must not return the outputs of an interrupted one, while
+    requests queued by `enqueue()` stay queued."""
+
+    class InterruptOnFirstOutput(tqdm):
+        def update(self, n=1):
+            if self.desc.startswith("Processed prompts"):
+                raise KeyboardInterrupt
+            return super().update(n)
+
+    short, long = (
+        SamplingParams(temperature=0, max_tokens=n, ignore_eos=True) for n in (1, 32)
+    )
+    llm.enqueue(PROMPTS[0], long)
+    with pytest.raises(KeyboardInterrupt):
+        llm.generate(PROMPTS[1:3], [short, long], use_tqdm=InterruptOnFirstOutput)
+
+    assert [o.prompt for o in llm.wait_for_completion()] == [PROMPTS[0]]
+    assert [o.prompt for o in llm.generate(PROMPTS[3], short)] == [PROMPTS[3]]
 
 
 def test_max_model_len(vllm_runner):
