@@ -712,6 +712,7 @@ class EngineArgs:
     renderer_prefix_token_cache_tokens: int = (
         ModelConfig.renderer_prefix_token_cache_tokens
     )
+    session_token_cache_mb: int = 0
     skip_mm_profiling: bool = MultiModalConfig.skip_mm_profiling
     video_pruning_rate: float | None = MultiModalConfig.video_pruning_rate
     video_pruning_method: str = MultiModalConfig.video_pruning_method
@@ -1151,6 +1152,9 @@ class EngineArgs:
         model_group.add_argument(
             "--renderer-prefix-token-cache-tokens",
             **model_kwargs["renderer_prefix_token_cache_tokens"],
+        )
+        model_group.add_argument(
+            "--session-token-cache-mb", **model_kwargs["session_token_cache_mb"]
         )
 
         # Model loading arguments
@@ -2247,6 +2251,7 @@ class EngineArgs:
             io_processor_plugin=self.io_processor_plugin,
             renderer_num_workers=self.renderer_num_workers,
             renderer_prefix_token_cache_tokens=self.renderer_prefix_token_cache_tokens,
+            session_token_cache_mb=self.session_token_cache_mb,
         )
 
     def validate_tensorizer_args(self):
