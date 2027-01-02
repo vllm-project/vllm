@@ -197,7 +197,7 @@ class TestHarmonyToResponseOutput:
         assert isinstance(output_items[0], ResponseReasoningItem)
         assert output_items[0].type == "reasoning"
         assert output_items[0].content[0].text == content
-        assert output_items[0].status is None
+        assert output_items[0].status == ("incomplete" if incomplete else "completed")
 
     @pytest.mark.parametrize("channel", ["commentary", "comment", "analysis", "final"])
     @pytest.mark.parametrize(
@@ -338,14 +338,17 @@ class TestHarmonyToResponseOutput:
         assert output_items[0].arguments == '{"location": "San Francisco"}'
         assert output_items[1].arguments == '{"location": "New York"}'
 
-    def test_analysis_channel_creates_reasoning(self):
+    @pytest.mark.parametrize("incomplete", [False, True])
+    def test_analysis_channel_creates_reasoning(self, incomplete):
         """Test that analysis channel creates reasoning items."""
         message = Message.from_role_and_content(
             Role.ASSISTANT, "Analyzing the problem step by step..."
         )
         message = message.with_channel("analysis")
 
-        output_items = harmony_to_response_output(message, frozenset())
+        output_items = harmony_to_response_output(
+            message, frozenset(), incomplete=incomplete
+        )
 
         assert len(output_items) == 1
         assert isinstance(output_items[0], ResponseReasoningItem)
@@ -353,6 +356,7 @@ class TestHarmonyToResponseOutput:
         assert (
             output_items[0].content[0].text == "Analyzing the problem step by step..."
         )
+        assert output_items[0].status == ("incomplete" if incomplete else "completed")
 
     def test_non_assistant_message_returns_empty(self):
         """Test that non-assistant messages return empty list.

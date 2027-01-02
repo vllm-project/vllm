@@ -1170,6 +1170,23 @@ class TestBuildResponseOutputItemsStatus:
         assert first.status == "completed"
         assert last.status == "incomplete"
 
+    @pytest.mark.parametrize(
+        ("finish_reason", "status"), [("length", "incomplete"), ("stop", "completed")]
+    )
+    def test_reasoning_only_status_follows_finish_reason(self, finish_reason, status):
+        (item,) = build_response_output_items(
+            reasoning="Let me", content=None, tool_calls=[], finish_reason=finish_reason
+        )
+        assert item.type == "reasoning"
+        assert item.status == status
+
+    def test_length_keeps_reasoning_before_cut_message_completed(self):
+        reasoning, message = build_response_output_items(
+            reasoning="ok", content="cut mid sen", tool_calls=[], finish_reason="length"
+        )
+        assert reasoning.status == "completed"
+        assert message.status == "incomplete"
+
 
 class TestToolSearch:
     JIRA = {
