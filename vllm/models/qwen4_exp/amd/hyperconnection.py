@@ -6,7 +6,8 @@ Implements the HyperConnection residual scheme proposed in
 "HyperConnections" (https://arxiv.org/abs/2409.19606). This AMD variant
 delays each HC combine to the following HC mix boundary. HC glue kernels,
 including fused combine+RMSNorm, live in `ops/hc.py`; projections remain
-standard vLLM Linear modules.
+standard vLLM Linear modules, except that on RDNA4 sites of up to 32 rows run
+as two Triton kernels (`ops/hc_rdna4.py`) that read the projection weights.
 
 Hidden states between layers have shape `[..., HC*HS]` with HS inner
 (HC outer, HS inner — checkpoint-native layout).
@@ -35,6 +36,8 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
 from vllm.model_executor.models.utils import maybe_prefix
+from vllm.platforms import current_platform
+from vllm.v1.worker.workspace import is_workspace_manager_initialized
 
 from ..common.hyperconnection import (
     GroupedGemmaRMSNorm,
@@ -46,6 +49,12 @@ from .ops.hc import (
     hc_combine_norm,
     hc_gate_mix,
     hc_silu,
+)
+from .ops.hc_rdna4 import (
+    HC_RDNA4_MAX_TOKENS,
+    HC_RDNA4_SHAPE,
+    hc_rdna4_counters,
+    hc_rdna4_mix,
 )
 
 logger = init_logger(__name__)
@@ -209,6 +218,31 @@ class GatedResidual(nn.Module):
                     self.hc_lowrank,
                 )
 
+        # The fused RDNA4 kernels are tuned for one shape, and like the
+        # two-stage kernels they are bf16 only and off under batch invariance.
+        # Their counters are reserved here, before the workspace is locked;
+        # without a workspace the module keeps the chain. The arch is this
+        # worker's device, not the host's first GPU.
+        self.hc_rdna4_max_tokens = 0
+        if (
+            current_platform.is_rocm()
+            and not envs.VLLM_BATCH_INVARIANT
+            and config.params_dtype == act_dtype == torch.bfloat16
+            and (self.hidden_size, self.hc_count, self.hc_lowrank) == HC_RDNA4_SHAPE
+            and is_workspace_manager_initialized()
+            and torch.cuda.get_device_properties(
+                torch.accelerator.current_device_index()
+            ).gcnArchName.split(":")[0]
+            in ("gfx1200", "gfx1201")
+        ):
+            hc_rdna4_counters()
+            self.hc_rdna4_max_tokens = HC_RDNA4_MAX_TOKENS
+            logger.info_once(
+                "GatedResidual qualifies for the fused RDNA4 HC kernels "
+                "for <= %d rows.",
+                HC_RDNA4_MAX_TOKENS,
+            )
+
     # hc_norm.weight requires grad, so outside no_grad the fold would keep its
     # fp32 intermediates alive through the buffer's autograd graph.
     @torch.no_grad()
@@ -222,9 +256,48 @@ class GatedResidual(nn.Module):
                 )
             )
 
+    def _hc_rdna4(
+        self,
+        hidden_states: torch.Tensor,
+        prev_block_output: torch.Tensor | None = None,
+        prev_injection: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None:
+        """Run the site as the fused RDNA4 kernels, or return None for the chain.
+
+        The cutoff counts the rows on this rank: ceil(tokens / TP) under HC
+        sequence parallelism. LoRA wraps the projections after __init__, and the
+        kernels read their weights directly, which would skip the adapter's delta.
+        """
+        if not 1 <= hidden_states.shape[0] <= self.hc_rdna4_max_tokens:
+            return None
+        down = (
+            self.input_mix_weight_down_block_inject
+            if self.use_combine
+            else self.input_mix_weight_down
+        )
+        if not (
+            isinstance(self.input_mix_weight_up, ReplicatedLinear)
+            and isinstance(down, (MergedColumnParallelLinear, ReplicatedLinear))
+        ):
+            return None
+        return hc_rdna4_mix(
+            hidden_states,
+            prev_block_output,
+            prev_injection,
+            self.hc_norm.weight,
+            down.weight,
+            self.input_mix_weight_up.weight,
+            self.config.rms_norm_eps,
+            self.hc_count,
+            self.hc_lowrank,
+        )
+
     def mix(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        if (fused := self._hc_rdna4(hidden_states)) is not None:
+            return fused
+
         xn = grouped_gemma_rmsnorm(
             hidden_states,
             self.hc_norm.weight,
@@ -281,6 +354,9 @@ class GatedResidual(nn.Module):
                 self.hc_lowrank,
                 self.hc_two_stage_max_tokens,
             )
+        fused = self._hc_rdna4(hidden_states, prev_block_output, prev_injection)
+        if fused is not None:
+            return fused
 
         hidden_states, xn = hc_combine_norm(
             hidden_states,
