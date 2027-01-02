@@ -348,6 +348,52 @@ def test_rocm_batch_invariant_linear_falls_back(monkeypatch):
     assert isinstance(quant_method, AutoAWQLinearMethod)
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA kernel selection")
+@pytest.mark.parametrize("disabled", ["none", "humming", "all"])
+def test_cuda_batch_invariant_linear_runs_only_batch_invariant_kernels(
+    disabled: str, dist_init, monkeypatch
+):
+    """In batch invariant mode CUDA asks kernel selection, but runs the selected
+    kernel only if it is batch invariant and dequantizes otherwise."""
+    import vllm.envs as envs
+    from vllm.model_executor.kernels.linear import (
+        _POSSIBLE_KERNELS,
+        HummingLinearKernel,
+    )
+    from vllm.model_executor.layers.linear import LinearBase
+    from vllm.model_executor.layers.quantization import auto_awq
+    from vllm.utils.import_utils import has_humming
+
+    if disabled == "none" and not has_humming():
+        pytest.skip("Humming is not installed")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    kernels = {
+        "none": [],
+        "humming": [HummingLinearKernel],
+        "all": _POSSIBLE_KERNELS[current_platform._enum],
+    }[disabled]
+    monkeypatch.setattr(envs, "VLLM_DISABLED_KERNELS", [k.__name__ for k in kernels])
+
+    quant_config = auto_awq.AutoAWQConfig(
+        weight_bits=4, group_size=128, zero_point=True, lm_head_quantized=False
+    )
+    layer = object.__new__(LinearBase)
+    layer.input_size = layer.input_size_per_partition = 1024
+    layer.output_size = layer.output_size_per_partition = 2048
+    quant_method = quant_config.get_quant_method(layer, prefix="model.layers.0.q_proj")
+    assert isinstance(quant_method, auto_awq.AutoAWQMarlinLinearMethod)
+
+    quant_method.create_weights(
+        torch.nn.Module(), 1024, [2048], 1024, 2048, torch.float16
+    )
+    if disabled == "none":
+        assert isinstance(quant_method.kernel, HummingLinearKernel)
+    else:
+        assert quant_method.kernel is None
+        assert isinstance(quant_method.fallback, auto_awq.AutoAWQLinearMethod)
+
+
 def test_channelwise_row_parallel_misalignment_raises():
     """group_size=-1 sharded along K must fail loudly, not allocate 0 groups."""
     from vllm.model_executor.layers.quantization.auto_awq import (
