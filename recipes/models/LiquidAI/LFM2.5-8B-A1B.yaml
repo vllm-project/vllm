@@ -18,6 +18,7 @@ meta:
 
 model:
   model_id: "LiquidAI/LFM2.5-8B-A1B"
+  rust_frontend: unsupported
   min_vllm_version: "0.23.0"
   architecture: moe
   parameter_count: "8B"
@@ -180,6 +181,8 @@ guide: |
   - It fits on one GPU; tensor parallelism gives no real speedup on basically any GPU (you can still try `--tensor-parallel-size N`).
   - Set `--max-model-len` to match your workload (up to 128K).
   - Sampling presets are per-request client defaults — don't bake them into `vllm serve`.
+
+  The Rust frontend has no registration for the recipe's `--tool-call-parser lfm2`.
 
   ## References
   - [Model card](https://huggingface.co/LiquidAI/LFM2.5-8B-A1B)

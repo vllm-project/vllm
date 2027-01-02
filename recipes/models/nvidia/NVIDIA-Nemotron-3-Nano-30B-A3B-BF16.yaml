@@ -17,6 +17,7 @@ meta:
 
 model:
   model_id: "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"
+  rust_frontend: unsupported
   min_vllm_version: "0.17.0"
   architecture: moe
   parameter_count: "30B"
@@ -243,6 +244,8 @@ guide: |
 
   - Use `--kv-cache-dtype fp8` only with the FP8 checkpoint.
   - Balance TP and `--max-num-seqs` for throughput vs. per-user latency.
+
+  The Rust frontend rejects the recipe's `--reasoning-parser-plugin` flag. The Rust frontend has no registration for the recipe's `--reasoning-parser nano_v3`.
 
   ## References
 

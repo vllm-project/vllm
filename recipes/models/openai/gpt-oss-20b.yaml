@@ -23,6 +23,7 @@ meta:
 
 model:
   model_id: "openai/gpt-oss-20b"
+  rust_frontend: unsupported
   min_vllm_version: "0.10.1"
   architecture: moe
   parameter_count: "21B"
@@ -257,6 +258,8 @@ guide: |
   - **Attention sinks dtype error on Blackwell:** pass `--quantization-config.moe.activation mxfp8` and `--kv-cache-dtype fp8`.
   - **`tl.language not defined`:** make sure no extra Triton (e.g., `pytorch-triton`) is installed alongside vLLM's bundled Triton.
   - **Harmony vocab download failure:** pre-download tiktoken files and set `TIKTOKEN_ENCODINGS_BASE`.
+
+  The Rust frontend rejects explicit parser overrides for GPT-OSS Harmony. This recipe sets tool-call and reasoning parsers for the Python frontend.
 
   ## References
 

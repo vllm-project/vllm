@@ -15,6 +15,7 @@ meta:
 
 model:
   model_id: "inclusionAI/Ling-3.0-tiny"
+  rust_frontend: unsupported
   min_vllm_version: "0.28.0"
   architecture: moe
   parameter_count: "7.9B"
@@ -152,6 +153,8 @@ guide: |
 
   Set `enable_thinking` to `false` for direct answers. When using a quantized
   variant, set the client `model` to its FP8 or INT4 checkpoint ID.
+
+  The Rust frontend has no registration for the recipe's `--reasoning-parser ling3` or `--tool-call-parser ling3`.
 
   ## References
 
