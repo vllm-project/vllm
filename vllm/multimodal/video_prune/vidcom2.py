@@ -39,7 +39,8 @@ def compute_retention_mask(
     """Compute the VidCom2 retention mask for a single video.
 
     Args:
-        video_embeds: `(T*H*W/merge^2, hidden_size)` post-ViT token features.
+        video_embeds: `(T*H*W/merge^2, hidden_size)` post-ViT token features
+            (finite values).
         video_size_thw: `(T, H, W)` grid dimensions.
         spatial_merge_size: ViT spatial merge factor (e.g. 2).
         q: Pruning fraction in `[0, 1)`; retention ratio is `1 - q`.
@@ -63,7 +64,8 @@ def compute_retention_mask(
     target_retained = compute_retained_tokens_count(
         tokens_per_frame=tokens_per_frame, num_frames=T, q=q
     )
-    target_retained = min(target_retained, total_tokens)
+    if target_retained >= total_tokens:
+        return torch.ones(total_tokens, dtype=torch.bool, device=device)
 
     # 1. Score in the lowest-variance half of channels.
     variances = video_embeds.var(dim=0, unbiased=False)
@@ -88,36 +90,44 @@ def compute_retention_mask(
     scales = (base * (1.0 + probs - probs.mean())).clamp(max=1.0)
     ks = (scales * tokens_per_frame).round().long().clamp(min=1, max=tokens_per_frame)
 
-    # 4. Retain the smallest-similarity tokens per frame.
-    budgets = ks.tolist()
-    mask_2d = torch.zeros(T, tokens_per_frame, dtype=torch.bool, device=device)
-    for i, k_i in enumerate(budgets):
-        _, idx = torch.topk(similarity[i], k=k_i, largest=False, sorted=False)
-        mask_2d[i].scatter_(0, idx, True)
+    # 4. Retain the smallest-similarity tokens per frame (fully vectorized,
+    # no host sync or per-frame Python loop).
+    order = similarity.argsort(dim=1)
+    ranks = torch.arange(tokens_per_frame, device=device)
+    mask_2d = torch.empty((T, tokens_per_frame), dtype=torch.bool, device=device)
+    mask_2d.scatter_(1, order, ranks < ks[:, None])
 
-    # 5. Reconcile rounding/clamp drift to the exact target count by score.
-    flat_mask = mask_2d.view(-1)
-    flat_sim = similarity.view(-1)
-    current = sum(budgets)
-    if current > target_retained:
-        drop_n = current - target_retained
-        retained_idx = flat_mask.nonzero(as_tuple=False).squeeze(-1)
-        retained_sim = flat_sim[retained_idx]
-        _, worst = torch.topk(retained_sim, k=drop_n, largest=True, sorted=False)
-        flat_mask[retained_idx[worst]] = False
-    elif current < target_retained:
-        add_n = target_retained - current
-        available_idx = (~flat_mask).nonzero(as_tuple=False).squeeze(-1)
-        if available_idx.numel() > 0:
-            available_sim = flat_sim[available_idx]
-            add_n = min(add_n, available_idx.numel())
-            _, best = torch.topk(available_sim, k=add_n, largest=False, sorted=False)
-            flat_mask[available_idx[best]] = True
+    # 5. Reconcile rounding/clamp drift to exact `target_retained` without
+    # host sync or score offsets (preserving exact original similarity order).
+    return _reconcile_budget(similarity.view(-1), mask_2d.view(-1), ks, target_retained)
 
-    return flat_mask
+
+def _reconcile_budget(
+    flat_sim: torch.Tensor,
+    flat_mask: torch.Tensor,
+    ks: torch.Tensor,
+    target_retained: int,
+) -> torch.Tensor:
+    """Reconcile per-frame budget drift to exact `target_retained` without
+    host sync or additive score offsets:
+      - under budget: keep all retained (-inf) + smallest-sim unselected
+      - exact/over budget: drop largest-sim retained (unselected are +inf)
+    """
+    under_budget = ks.sum() < target_retained
+    composite = torch.where(
+        under_budget,
+        flat_sim.masked_fill(flat_mask, -torch.inf),
+        flat_sim.masked_fill(~flat_mask, torch.inf),
+    )
+    keep_idx = torch.topk(
+        composite, k=target_retained, largest=False, sorted=False
+    ).indices
+    out_mask = torch.zeros_like(flat_mask)
+    out_mask.scatter_(0, keep_idx, True)
+    return out_mask
 
 
 def _multi_scale_gaussian(x: torch.Tensor, center: torch.Tensor) -> torch.Tensor:
     """Sum Gaussian kernels over `_ALPHAS`; `(T, N, C) -> (T, N)` scores."""
-    dist_sq = ((x - center) ** 2).sum(dim=-1)
+    dist_sq = (x - center).square_().sum(dim=-1)
     return sum(torch.exp(-dist_sq / (2.0 * a)) for a in _ALPHAS)
