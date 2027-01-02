@@ -114,6 +114,12 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         )
 
         self.default_sampling_params = self.model_config.get_diff_sampling_param()
+        mc = self.model_config
+        self.override_max_tokens = (
+            self.default_sampling_params.get("max_tokens")
+            if mc.generation_config not in ("auto", "vllm")
+            else mc.override_generation_config.get("max_new_tokens")
+        )
         self.task_type: Final = task_type
 
         self.asr_config = self.model_cls.get_speech_to_text_config(
@@ -540,6 +546,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             request.max_completion_tokens,
             input_len,
             self.default_sampling_params if is_chunked else {},
+            self.override_max_tokens,
         )
 
         if request.use_beam_search:
