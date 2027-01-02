@@ -105,6 +105,7 @@ from vllm.v1.engine import (
     UtilityOutput,
     UtilityResult,
     checkpoint_resources,
+    live_knobs,
 )
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
@@ -1279,6 +1280,12 @@ class EngineCore:
         self.model_executor.save_sharded_state(
             path=path, pattern=pattern, max_size=max_size
         )
+
+    def trimtab_set_knobs(self, knobs: dict[str, Any]) -> dict[str, Any]:
+        return live_knobs.set_knobs(self.scheduler, knobs)
+
+    def trimtab_get_knobs(self) -> dict[str, Any]:
+        return live_knobs.get_knobs(self.scheduler)
 
     def collective_rpc(
         self,

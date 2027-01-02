@@ -298,6 +298,8 @@ These endpoints are **only available when the environment variable `VLLM_SERVER_
 - `/sleep` - Put engine to sleep (causes denial of service)
 - `/wake_up` - Wake engine from sleep
 - `/is_sleeping` - Check if engine is sleeping
+- `/trimtab/set_knobs` - Change scheduler limits and the engine log level while serving (can throttle service; Python frontend only)
+- `/trimtab/knobs` - Read those settings and their boot values (Python frontend only)
 - `/collective_rpc` - Execute arbitrary RPC methods on the engine (extremely dangerous)
 - `/pause` - Pause generation (causes denial of service)
 - `/resume` - Resume generation
