@@ -13,7 +13,10 @@ steps:
   source_file_dependencies:
   - vllm/model_executor/layers
   - vllm/sampling_metadata.py
-  - vllm/v1/worker/gpu/sample/topk_topp_
+  - vllm/sampling_params.py
+  - vllm/v1/worker/gpu/sample/
+  - vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
+  - vllm/v1/worker/cpu/
   - tests/samplers
   - tests/v1/sample/test_topk_topp_sampler.py
   - tests/conftest.py
@@ -37,7 +40,9 @@ steps:
       source_file_dependencies:
       - vllm/model_executor/layers
       - vllm/sampling_metadata.py
-      - vllm/v1/worker/gpu/sample/topk_topp_
+      - vllm/sampling_params.py
+      - vllm/v1/worker/gpu/sample/
+      - vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
       - vllm/entrypoints/generate/beam_search/
       - tests/samplers
       - tests/conftest.py
