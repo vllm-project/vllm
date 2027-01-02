@@ -292,6 +292,156 @@ def test_dense_gemms_match_the_dequantized_reference(
     assert (got.float() - ref).norm() / ref.norm() < 5e-3
 
 
+# (num_heads, num_kv_heads) per rank of the qkv + o-gate weights the fused qkv
+# GEMM's table covers.
+QKVG_HEADS = {(4608, 8192): (32, 4), (2304, 8192): (16, 2)}
+
+
+def _qkvg_buckets() -> list[tuple[tuple[int, int], int]]:
+    from vllm.models.muse_spark.amd.ops import qkvg_gemm
+
+    return [
+        (shape, m)
+        for shape, rows in qkvg_gemm.TABLE.items()
+        for lo, hi, _ in rows
+        for m in dict.fromkeys((lo, (lo + hi) // 2 + 1, hi))
+    ]
+
+
+@rocm_gfx950
+@pytest.mark.parametrize("rope", [True, False])
+@pytest.mark.parametrize("shape,m", _qkvg_buckets())
+def test_qkvg_gemm_buckets_match_the_gemm_then_norm_rope_insert(
+    dist_init, aiter_enabled, config, shape: tuple[int, int], m: int, rope: bool
+) -> None:
+    """The fused qkv GEMM at the row counts of its table against the layer's own
+    FP8 GEMM followed by `fused_muse_spark_qknorm_rope_kv_insert`: the same
+    `[q | k | v | o_gate]` rows and FP8 KV cache within rounding, no write to
+    other cache slots or for padded rows, and repeated calls give the same
+    result."""
+    _skip_unless_gfx950()
+    from vllm import _custom_ops as ops
+    from vllm.models.muse_spark.amd.ops import qkvg_gemm
+
+    if not qkvg_gemm.available(micro_batched=False):
+        pytest.skip("the fused qkv GEMM is unavailable on this build or device")
+
+    n, k = shape
+    nq, nkv = QKVG_HEADS[shape]
+    _, layer = _online_linear(config, n, k, "self_attn.qkv_proj")
+    weight = fp8_dense.triton_gemm_weight(layer)
+    if weight is None:
+        pytest.skip("the layer does not run AITER's Triton per-token FP8 GEMM")
+    cfg = qkvg_gemm.config(weight, m)
+    # Non-vacuity: the table covers this row count.
+    assert cfg is not None
+    gen = torch.Generator(device="cuda").manual_seed(m)
+    w = torch.randn(n, k, generator=gen, device="cuda").to(torch.bfloat16)
+    layer.weight.weight_loader(layer.weight, w)
+    weight = layer.weight  # materialized by the load
+    x = torch.randn(m, k, generator=gen, device="cuda").to(torch.bfloat16)
+    xq, xs = usp.quant_rows(x)
+    xs = xs.view(-1)
+    max_pos, block_size, blocks, eps = 4096, 16, 64, 1e-6
+    positions = torch.randint(0, max_pos, (m,), generator=gen, device="cuda")
+    cos_sin = None
+    if rope:
+        angles = torch.rand(max_pos, 32, generator=gen, device="cuda") * 6.3
+        cos_sin = torch.cat([angles.cos(), angles.sin()], dim=1)
+    slots = torch.randperm(blocks * block_size, generator=gen, device="cuda")[:m]
+    slots[1::7] = -1  # padded rows
+    kv_init = torch.randint(
+        0, 126, (blocks, nkv, block_size, 128), dtype=torch.uint8, device="cuda",
+        generator=gen,
+    )  # fmt: skip
+    k_scale = torch.tensor([0.37], device="cuda")
+    v_scale = torch.tensor([1.83], device="cuda")
+
+    ref = layer(fp8_dense.fp8_input(xq, xs, torch.bfloat16))[0]
+    ref_kv = kv_init.clone()
+    ops.fused_muse_spark_qknorm_rope_kv_insert(
+        ref, positions, nq, nkv, 64, eps,
+        cos_sin_cache=cos_sin, rotary_dim=64 if rope else 0,
+        slot_mapping=slots, kv_cache=ref_kv, block_size=block_size,
+        kv_cache_dtype="fp8", k_scale=k_scale, v_scale=v_scale,
+    )  # fmt: skip
+    kv = kv_init.clone()
+    args = (xq, xs, weight, layer.weight_scale, positions, cos_sin, slots)
+    rest = (k_scale, v_scale, nq, nkv, eps, cfg)
+    got = qkvg_gemm.gemm(*args, kv, *rest)
+    assert got.shape == (m, n) and got.dtype == torch.bfloat16
+    assert (got.float() - ref.float()).norm() / ref.float().norm() < 5e-3
+
+    def dequant(cache: torch.Tensor) -> torch.Tensor:
+        vals = cache.view(torch.float8_e4m3fn).float()
+        return torch.cat([vals[..., :64] * k_scale, vals[..., 64:] * v_scale], -1)
+
+    written = torch.zeros(blocks * block_size, dtype=torch.bool, device="cuda")
+    written[slots[slots >= 0]] = True
+    written = written.view(blocks, 1, block_size, 1).expand_as(kv)
+    assert torch.equal(kv[~written], kv_init[~written])
+    got_kv, ref_kv = dequant(kv)[written], dequant(ref_kv)[written]
+    assert (got_kv - ref_kv).norm() / ref_kv.norm() < 2e-2
+    # Repeated calls reuse the tickets the previous call left zeroed. The last
+    # split sums in split order, so the results are expected to be identical;
+    # checked within rounding.
+    for _ in range(2):
+        again = kv_init.clone()
+        torch.testing.assert_close(qkvg_gemm.gemm(*args, again, *rest), got)
+        torch.testing.assert_close(dequant(again), dequant(kv))
+
+
+def _skinny_buckets() -> list[tuple[tuple[int, int], int]]:
+    from vllm.models.muse_spark.amd.ops import skinny_gemm
+
+    return [
+        (shape, m)
+        for shape, rows in skinny_gemm.TABLE.items()
+        for lo, hi, _ in rows
+        for m in dict.fromkeys((lo, (lo + hi) // 2 + 1, hi))
+    ]
+
+
+@rocm_gfx950
+@pytest.mark.parametrize("shape,m", _skinny_buckets())
+def test_skinny_gemm_buckets_match_the_layer_gemm(
+    dist_init, aiter_enabled, config, shape: tuple[int, int], m: int
+) -> None:
+    """`linear_fp8_input` at the row counts of the skinny
+    GEMM's table, against a float32 GEMM on the dequantized operands and against
+    the layer's own kernel; repeated calls give the same result."""
+    _skip_unless_gfx950()
+    from vllm.models.muse_spark.amd.ops import skinny_gemm
+
+    n, k = shape
+    _, layer = _online_linear(config, n, k, "feed_forward.pooler")
+    weight = fp8_dense.triton_gemm_weight(layer)
+    if weight is None:
+        pytest.skip("the layer does not run AITER's Triton per-token FP8 GEMM")
+    # Non-vacuity: the call below runs the skinny GEMM.
+    assert skinny_gemm.config(weight, m) is not None
+    gen = torch.Generator(device="cuda").manual_seed(m)
+    w = torch.randn(n, k, generator=gen, device="cuda").to(torch.bfloat16)
+    layer.weight.weight_loader(layer.weight, w)
+    w_dq = layer.weight.float() * layer.weight_scale.view(-1, 1)
+    x = torch.randn(m, k, generator=gen, device="cuda").to(torch.bfloat16)
+    xq, xs = usp.quant_rows(x)
+    xs = xs.view(-1)
+    ref = (xq.float() * xs.view(-1, 1)) @ w_dq.t()
+    got = fp8_dense.linear_fp8_input(layer, xq, xs, torch.bfloat16)
+    assert got.shape == (m, n) and got.dtype == torch.bfloat16
+    assert (got.float() - ref).norm() / ref.norm() < 5e-3
+    own = layer(fp8_dense.fp8_input(xq, xs, torch.bfloat16))[0]
+    assert (got.float() - own.float()).norm() / own.float().norm() < 5e-3
+    for _ in range(3):
+        torch.testing.assert_close(
+            fp8_dense.linear_fp8_input(layer, xq, xs, torch.bfloat16),
+            got,
+            rtol=0,
+            atol=0,
+        )
+
+
 def _assert_quant_close(q, qs, ref_q, ref_s) -> None:
     """Per-token FP8 of the same BF16 rows: scales within the BF16 rounding,
     values within one FP8 code."""

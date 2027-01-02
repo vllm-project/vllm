@@ -983,6 +983,22 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
         "csrc/rocm/moe_w4a8_decode_rdna3.cu")
     endif()
 
+    # The Muse Spark kernels (gfx950 only): the fused all-reduces, one unit per
+    # world size (the kernels are shared through fused_allreduce_rocm.cuh) and an
+    # entry-point unit that only checks arguments and dispatches, and the qkv
+    # GEMM with the attention prologue in its epilogue. Their ops are registered
+    # only when gfx950 is in the arch list.
+    set(VLLM_ROCM_HAS_MUSE_SPARK OFF)
+    if(VLLM_GPU_ARCHES MATCHES "gfx950")
+      set(VLLM_ROCM_HAS_MUSE_SPARK ON)
+      list(APPEND VLLM_STABLE_EXT_SRC
+        "csrc/muse_spark/fused_allreduce_rocm.cu"
+        "csrc/muse_spark/fused_allreduce_w4_rocm.cu"
+        "csrc/muse_spark/fused_allreduce_w8_rocm.cu"
+        "csrc/muse_spark/qkvg_gemm_rocm.cu"
+        "csrc/muse_spark/skinny_fp8_gemm_rocm.cu")
+    endif()
+
     # RDNA attention kernels (gfx1150, gfx1151, gfx1152, gfx1153; RDNA4: gfx1200,
     # gfx1201): the registry here, the kernels in the object libraries linked
     # into _C below.
@@ -1037,12 +1053,15 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     message(STATUS
       "Building RDNA4 Octave ops for ${VLLM_OCTAVE_RDNA4_ARCHES}")
   endif()
-  # These gate the RDNA registrations in rocm/torch_bindings.cpp.
+  # These gate registrations in rocm/torch_bindings.cpp.
   if(VLLM_ROCM_HAS_GFX1100)
     target_compile_definitions(_C PRIVATE VLLM_ROCM_GFX1100)
   endif()
   if(VLLM_ROCM_HAS_GFX115X)
     target_compile_definitions(_C PRIVATE VLLM_ROCM_GFX115X)
+  endif()
+  if(VLLM_ROCM_HAS_MUSE_SPARK)
+    target_compile_definitions(_C PRIVATE VLLM_ROCM_MUSE_SPARK)
   endif()
   if(VLLM_ROCM_HAS_RDNA_ATTN)
     # Also brings the VLLM_RDNA_ATTN_<arch> definitions rdna_registry.cu reads.
