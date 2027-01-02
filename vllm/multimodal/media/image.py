@@ -30,9 +30,43 @@ logger = init_logger(__name__)
 
 MAGIC_NUMPY_PREFIX = b"\x93NUMPY"  # https://numpy.org/devdocs/reference/generated/numpy.lib.format.html#format-version-1-0
 
+# Request media_io_kwargs must not override these server-side limits.
+IMAGE_SIDE_LIMIT_KWARGS = frozenset(
+    {"max_side", "many_threshold", "many_max_side", "image_count"}
+)
+
 # Image decoding backends selectable via
 # `--media-io-kwargs '{"image": {"image_backend": ...}}'`.
 IMAGE_BACKENDS = ("pil", "torchcodec")
+
+
+def reject_image_side(
+    width: int,
+    height: int,
+    *,
+    max_side: int | None,
+    many_threshold: int | None,
+    many_max_side: int | None,
+    image_count: int | None,
+) -> None:
+    """Reject an image whose longer side exceeds the configured cap."""
+    limit = max_side
+    option = "max_side"
+    if (
+        many_threshold is not None
+        and many_max_side is not None
+        and image_count is not None
+        and image_count > many_threshold
+        and (max_side is None or many_max_side < max_side)
+    ):
+        limit = many_max_side
+        option = "many_max_side"
+    if limit is None or max(width, height) <= limit:
+        return
+    raise ValueError(
+        f"Image dimensions {width}x{height} exceed the maximum side of "
+        f"{limit} px (--limit-mm-per-prompt image {option})."
+    )
 
 
 def _webp_canvas_size(data: bytes) -> tuple[int, int] | None:
@@ -107,6 +141,10 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
         *,
         decoded_budget: MediaDecodedBudget | None = None,
         max_filesize_mb: int | float | None = 256,
+        max_side: int | None = None,
+        many_threshold: int | None = None,
+        many_max_side: int | None = None,
+        image_count: int | None = None,
         **kwargs,
     ) -> None:
         super().__init__(max_filesize_mb=max_filesize_mb)
@@ -115,6 +153,10 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
         # (i.e. no conversion, alpha channel is preserved as-is).
         self.image_mode = image_mode
         self.decoded_budget = decoded_budget
+        self.max_side = max_side
+        self.many_threshold = many_threshold
+        self.many_max_side = many_max_side
+        self.image_count = image_count
 
         # The torchcodec backend returns CHW uint8 tensors instead of PIL
         # images, for the images it supports.
@@ -177,6 +219,16 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
             "rgba_background_color": self.rgba_background_color,
         }
 
+    def _reject_image_side(self, width: int, height: int) -> None:
+        reject_image_side(
+            width,
+            height,
+            max_side=self.max_side,
+            many_threshold=self.many_threshold,
+            many_max_side=self.many_max_side,
+            image_count=self.image_count,
+        )
+
     def _charge_decode_size(self, width: int, height: int) -> None:
         pixels = width * height
         max_pixels = envs.VLLM_MAX_IMAGE_PIXELS
@@ -195,11 +247,14 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
             # Pillow allocates the WebP canvas during open.
             webp_size = _webp_canvas_size(data)
             if webp_size is not None:
+                self._reject_image_side(*webp_size)
                 self._charge_decode_size(*webp_size)
 
             image = open_image(BytesIO(data))
             if webp_size is None:
-                self._charge_decode_size(*_decode_size(image, data))
+                decode_size = _decode_size(image, data)
+                self._reject_image_side(*decode_size)
+                self._charge_decode_size(*decode_size)
             elif image.size != webp_size:
                 raise Image.UnidentifiedImageError("Inconsistent WebP canvas size")
             if (

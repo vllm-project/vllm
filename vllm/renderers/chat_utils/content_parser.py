@@ -169,6 +169,8 @@ class MultiModalContentParser(BaseMultiModalContentParser):
             allowed_media_domains=self._tracker.allowed_media_domains,
             decoded_budget=self._tracker.decoded_budget,
             download_budget=self._tracker.download_budget,
+            image_count=self._tracker.image_count,
+            image_side_limits=self._tracker.image_side_limits(),
         )
 
     @property
@@ -374,6 +376,8 @@ class AsyncMultiModalContentParser(BaseMultiModalContentParser):
             allowed_media_domains=self._tracker.allowed_media_domains,
             decoded_budget=self._tracker.decoded_budget,
             download_budget=self._tracker.download_budget,
+            image_count=self._tracker.image_count,
+            image_side_limits=self._tracker.image_side_limits(),
         )
 
     @property
