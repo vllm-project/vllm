@@ -3511,6 +3511,72 @@ def test_reconfigure_for_independent_dp_rank_on_multinode_dense_model():
     assert parallel_config.world_size == 8
 
 
+@pytest.mark.parametrize("dp_rank", [0, 3])
+@pytest.mark.parametrize("init_order", ["mp", "ray"])
+def test_replace_preserves_data_parallel_index_on_independent_dp_rank(
+    dp_rank: int, init_order: str
+):
+    """Independent dense DP replicas normalize `data_parallel_rank` to 0 while
+    keeping the replica identity in `data_parallel_index` (e.g. for per-replica
+    `torch.compile` cache directories). Chained `replace()` calls and draft
+    override builders must preserve that index."""
+    if init_order == "mp":
+        parallel_config = ParallelConfig(
+            tensor_parallel_size=2,
+            pipeline_parallel_size=2,
+            data_parallel_size=4,
+            data_parallel_rank=dp_rank,
+            distributed_executor_backend="mp",
+        )
+        parallel_config.reconfigure_for_independent_dp_rank()
+    else:
+        parallel_config = ParallelConfig(
+            tensor_parallel_size=2,
+            pipeline_parallel_size=2,
+            data_parallel_size=4,
+            distributed_executor_backend="mp",
+        )
+        parallel_config.reconfigure_for_independent_dp_rank()
+        parallel_config.data_parallel_index = dp_rank
+
+    derived = replace(
+        replace(parallel_config, pipeline_parallel_size=1),
+        tensor_parallel_size=1,
+    )
+    assert derived.data_parallel_size == 1
+    assert derived.data_parallel_rank == 0
+    assert derived.data_parallel_index == dp_rank
+    assert parallel_config.data_parallel_index == dp_rank
+
+    vllm_config = create_test_vllm_config(parallel_config=parallel_config)
+    spec_config = SpeculativeConfig(
+        method="draft_model",
+        model=vllm_config.model_config.model,
+        num_speculative_tokens=1,
+        draft_enable_eplb=False,
+        target_model_config=vllm_config.model_config,
+        target_parallel_config=parallel_config,
+    )
+    draft_vllm_config = spec_config.apply_draft_overrides(vllm_config)
+    assert draft_vllm_config.parallel_config is not parallel_config
+    assert draft_vllm_config.parallel_config.data_parallel_rank == 0
+    assert draft_vllm_config.parallel_config.data_parallel_index == dp_rank
+
+
+def test_replace_rederives_data_parallel_index_when_dp_rank_changes():
+    parallel_config = ParallelConfig(
+        data_parallel_size=4,
+        data_parallel_rank=1,
+        distributed_executor_backend="mp",
+    )
+
+    coupled = replace(parallel_config, data_parallel_rank=2)
+    assert coupled.data_parallel_index == 2
+
+    reset_single = replace(coupled, data_parallel_size=1, data_parallel_rank=0)
+    assert reset_single.data_parallel_index == 0
+
+
 @pytest.mark.parametrize("data_parallel_size", [4, 8])
 def test_nnodes_within_dp_when_replicas_outnumber_nodes(data_parallel_size):
     """A replica that fits on one node spans one node, never zero.

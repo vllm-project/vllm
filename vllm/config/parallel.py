@@ -4,7 +4,7 @@
 import enum
 import os
 import socket
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from functools import cache
@@ -1686,6 +1686,15 @@ class ParallelConfig:
         self.data_parallel_rank = 0
         self.nnodes = nnodes
         self.node_rank = node_rank
+
+    def _post_replace(
+        self, source: "ParallelConfig", changes: Mapping[str, Any]
+    ) -> None:
+        if (
+            "data_parallel_rank" not in changes
+            and self.data_parallel_rank == source.data_parallel_rank
+        ):
+            self.data_parallel_index = source.data_parallel_index
 
 
 def resolve_mori_all2all(

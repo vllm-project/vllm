@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.config_utils import create_test_model_config
 from tests.v1.core.utils import full_layer
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import EPLBConfig, ParallelConfig, SpeculativeConfig
@@ -95,6 +96,29 @@ def test_dspark_parallel_config_preserves_eplb_for_dsv4_and_dsv41(
     assert draft_config.eplb_config.num_redundant_experts == 32
     assert not draft_config.enable_elastic_ep
     assert draft_config.eplb_config is target_config.eplb_config
+
+
+@pytest.mark.parametrize("dp_rank", [0, 3])
+def test_dspark_parallel_config_preserves_independent_dp_index(dp_rank: int):
+    target_config = ParallelConfig(
+        tensor_parallel_size=2,
+        pipeline_parallel_size=2,
+        data_parallel_size=4,
+        data_parallel_rank=dp_rank,
+        distributed_executor_backend="mp",
+    )
+    target_config.reconfigure_for_independent_dp_rank()
+    draft_model_config = create_test_model_config()
+
+    draft_config = _get_dspark_parallel_config(
+        target_config,
+        tensor_parallel_size=1,
+        draft_model_config=draft_model_config,
+    )
+
+    assert draft_config.data_parallel_rank == 0
+    assert draft_config.data_parallel_index == dp_rank
+    assert target_config.data_parallel_index == dp_rank
 
 
 def test_dspark_parallel_config_can_disable_draft_eplb():
