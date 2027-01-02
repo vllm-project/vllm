@@ -70,7 +70,10 @@ For converter usage and interactive model/hardware discovery, see the
 
 !!! note "Qwen4 MoE / Qwen3.8-Flash-Next on CPU"
     These models need an x86-64 CPU with AMX, the CPU build with Triton-CPU, and
-    `--language-model-only`. Activations and the KV cache are BF16. MTP
+    `--language-model-only`. Activations are BF16, and the main KV cache
+    supports BF16 (`--kv-cache-dtype auto`/`bfloat16`) or FP8
+    (`--kv-cache-dtype fp8`, `fp8_e4m3`, or `fp8_e5m2`, using native AMX-FP8
+    automatically when supported; `--block-size` must be a multiple of 64). MTP
     speculative decoding is supported, for example
     `--speculative-config '{"method": "mtp", "num_speculative_tokens": 3}'`;
     LoRA, pipeline parallelism and sequence-parallel MoE are not.

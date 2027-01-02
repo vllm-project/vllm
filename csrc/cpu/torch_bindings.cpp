@@ -215,7 +215,9 @@ void qsa_sparse_attention_cpu(
     const at::Tensor& value_cache, const at::Tensor& block_indices,
     const at::Tensor& block_table, const at::Tensor& token_to_req,
     const at::Tensor& query_positions, const at::Tensor& seq_lens,
-    int64_t compress_ratio, double scale, at::Tensor& output);
+    int64_t compress_ratio, double scale, at::Tensor& output,
+    double k_scale = 1.0, double v_scale = 1.0,
+    const std::string& kv_cache_dtype = "auto", const std::string& isa = "amx");
 
 void qsa_store_cache_rows_cpu(at::Tensor& cache, const at::Tensor& slot_mapping,
                               const at::Tensor& rows);
@@ -983,7 +985,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "qsa_sparse_attention_cpu(Tensor query, Tensor key_cache, Tensor "
       "value_cache, Tensor block_indices, Tensor block_table, Tensor "
       "token_to_req, Tensor query_positions, Tensor seq_lens, int "
-      "compress_ratio, float scale, Tensor(a!) output) -> ()");
+      "compress_ratio, float scale, Tensor(a!) output, float k_scale=1.0, "
+      "float v_scale=1.0, str kv_cache_dtype=\"auto\", str isa=\"amx\") -> ()");
   ops.impl("qsa_sparse_attention_cpu", torch::kCPU, &qsa_sparse_attention_cpu);
 
   ops.def(

@@ -1008,6 +1008,12 @@ def onednn_scaled_mm(
     return output
 
 
+def cpu_attn_has_isa(isa: str) -> bool:
+    if not hasattr(torch.ops._C, "cpu_attn_has_isa"):
+        return False
+    return bool(torch.ops._C.cpu_attn_has_isa(isa))
+
+
 def cpu_attn_get_scheduler_metadata(
     num_reqs: int,
     num_heads: int,
@@ -1569,6 +1575,10 @@ def qsa_sparse_attention_cpu(
     compress_ratio: int,
     scale: float,
     output: torch.Tensor,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    kv_cache_dtype: str = "auto",
+    isa: str = "amx",
 ) -> None:
     torch.ops._C.qsa_sparse_attention_cpu(
         query,
@@ -1582,6 +1592,10 @@ def qsa_sparse_attention_cpu(
         compress_ratio,
         scale,
         output,
+        k_scale,
+        v_scale,
+        kv_cache_dtype,
+        isa,
     )
 
 
