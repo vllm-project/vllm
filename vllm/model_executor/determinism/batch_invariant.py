@@ -20,6 +20,7 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.mem_utils import get_max_shared_memory_bytes
 from vllm.utils.nccl import pin_nccl_env
 from vllm.utils.platform_utils import num_compute_units
+from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
 
 
 def _matmul_launch_metadata(
@@ -124,7 +125,7 @@ def matmul_kernel_persistent(
                     mask=offs_k_for_mask[:, None] < K - ki * BLOCK_SIZE_K,
                     other=0.0,
                 )
-                seg_acc = tl.dot(a, b, seg_acc)
+                seg_acc = tl.dot(a, b, seg_acc, input_precision="ieee")
             accumulator = seg_acc if seg == 0 else accumulator + seg_acc
 
         tile_id_c += NUM_SMS
@@ -211,7 +212,7 @@ def matmul_kernel_descriptor_persistent(
             offs_k = ki * BLOCK_SIZE_K
             a = a_desc.load([offs_am, offs_k])
             b = b_desc.load([offs_bn, offs_k])
-            accumulator = tl.dot(a, b.T, accumulator)
+            accumulator = tl.dot(a, b.T, accumulator, input_precision="ieee")
 
         tile_id_c += NUM_SMS
         pid_m, pid_n = _compute_pid(
@@ -331,7 +332,7 @@ def matmul_kernel_split_k(
         offs_k = ki * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
         a = tl.load(a_ptr + offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
         b = tl.load(b_ptr + offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
-        seg_acc = tl.dot(a, b, seg_acc)
+        seg_acc = tl.dot(a, b, seg_acc, input_precision="ieee")
     ws_ptrs = ws_ptr + (seg * M + offs_m[:, None]) * N + offs_n[None, :]
     tl.store(ws_ptrs, seg_acc, mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
 
@@ -402,7 +403,7 @@ def _matmul_split_k_two_pass(a, b, c, bias, config, split_k):
     return c
 
 
-def matmul_persistent(
+def _matmul_persistent_impl(
     a: torch.Tensor,
     b: torch.Tensor,
     bias: torch.Tensor | None = None,
@@ -487,6 +488,49 @@ def matmul_persistent(
         **config,
     )
     return c
+
+
+def _batch_invariant_fp32_matmul_impl(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return _matmul_persistent_impl(a, b, bias=bias)
+
+
+def _batch_invariant_fp32_matmul_fake(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return a.new_empty((a.shape[0], b.shape[1]), dtype=a.dtype)
+
+
+# Wrapped in a custom op so torch.compile does not freeze M at trace time
+# (e.g. profile_run's max_num_batched_tokens) and drop the small-tile branch.
+direct_register_custom_op(
+    op_name="batch_invariant_fp32_matmul",
+    op_func=_batch_invariant_fp32_matmul_impl,
+    fake_impl=_batch_invariant_fp32_matmul_fake,
+)
+_batch_invariant_fp32_matmul_op = eager_bypass_custom_op(
+    "batch_invariant_fp32_matmul", _batch_invariant_fp32_matmul_impl
+)
+
+
+def matmul_persistent(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
+):
+    if (
+        a.dtype == torch.float32
+        and (out_dtype is None or out_dtype == torch.float32)
+        and current_platform.is_cuda()
+    ):
+        return _batch_invariant_fp32_matmul_op(a, b, bias)
+    return _matmul_persistent_impl(a, b, bias=bias, out_dtype=out_dtype)
 
 
 @triton.jit
@@ -578,7 +622,7 @@ def bmm_kernel(
             k_valid = offs_k_mask < (K - ki * BLOCK_SIZE_K)
             a = tl.load(a_ptrs, mask=mask_m[:, None] & k_valid[None, :], other=0.0)
             b = tl.load(b_ptrs, mask=k_valid[:, None] & mask_n[None, :], other=0.0)
-        accumulator = tl.dot(a, b, accumulator)
+        accumulator = tl.dot(a, b, accumulator, input_precision="ieee")
         a_ptrs += BLOCK_SIZE_K * stride_ak
         b_ptrs += BLOCK_SIZE_K * stride_bk
 
