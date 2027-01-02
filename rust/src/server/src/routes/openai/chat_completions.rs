@@ -465,7 +465,9 @@ async fn chat_completion_chunk_stream(
     while let Some(next) = stream.next().await {
         match next {
             Ok(ChatEvent::Start {
-                prompt_token_ids, ..
+                prompt_token_ids,
+                prompt_cache_usage,
+                ..
             }) => {
                 continuous_usage.set_prompt_tokens(prompt_token_ids.len());
                 let mut chunk = start_chunk(&envelope);
@@ -473,7 +475,12 @@ async fn chat_completion_chunk_stream(
                     prompt_token_ids: return_token_ids.then(|| prompt_token_ids.to_vec()),
                     prompt_text: prompt_text.take(),
                 });
-                yield_chunk!(chunk);
+                if include_continuous_usage {
+                    chunk.usage = Some(continuous_usage.to_usage_with_prompt_details(
+                        enable_prompt_tokens_details.then_some(prompt_cache_usage),
+                    ));
+                }
+                y.yield_ok(chunk).await;
                 // When echo=true, emit the last assistant message content as a delta chunk.
                 if let Some(echo_text) = &echo {
                     yield_chunk!(block_delta_chunk(
