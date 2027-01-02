@@ -15,6 +15,7 @@ from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.utils import CpuGpuBuffer
@@ -342,8 +343,11 @@ class AdaptiveVerificationManager:
         max_total_logits: int,
         copy_admitted_drafts_to_host: bool = False,
         max_concurrent_batches: int = 2,
+        max_num_active_seqs: int | None = None,
     ):
         self.req_states = req_states
+        # The scheduler's admission limit, which bounds the batches to profile.
+        self.max_num_active_seqs = max_num_active_seqs
         self.num_speculative_steps = req_states.num_speculative_steps
         device = req_states.device
         self._copy_stream = new_d2h_stream(device)
@@ -455,6 +459,23 @@ class AdaptiveVerificationManager:
                 resets.append(req_idx)
         self._confidence_probs[req_idx].fill_(1.0)
 
+    def _profile_req_limit(self, capture_sizes: list[int], query_len: int) -> int:
+        """Requests to profile up to: the scheduler's admission limit, which no
+        step exceeds, rounded up to the request count of the next captured size.
+
+        The limit's own decode batch holds `max_num_active_seqs * query_len`
+        tokens, which the step pads up to that size, so its cost is the cost of
+        a graph of that many requests.
+        """
+        max_num_reqs = self.req_states.max_num_reqs
+        limit = self.max_num_active_seqs
+        if limit is None or limit >= max_num_reqs:
+            return max_num_reqs
+        padded = next((s for s in capture_sizes if s >= limit * query_len), None)
+        if padded is not None:
+            limit = cdiv(padded, query_len)
+        return min(limit, max_num_reqs)
+
     def batches_to_profile(self, capture_sizes: list[int]) -> Iterator[dict[str, int]]:
         """Dummy-run kwargs whose step timings seed the cost tables.
 
@@ -474,12 +495,15 @@ class AdaptiveVerificationManager:
             tail_sizes -= set(capture_sizes)
         # The fewest requests that carry num_tokens, as when a decode batch
         # verifies every draft: more requests would fold their KV reads into
-        # the per-token cost. Two context lengths separate the two costs.
+        # the per-token cost. Past the admission limit's decode batch, requests
+        # carry more tokens each, as in chunked prefill. Two context lengths
+        # separate the two costs.
         long_context = envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN
         contexts = (long_context // _PROFILE_SHORT_CONTEXT_FRACTION, long_context)
         query_len = 1 + self.num_speculative_steps
+        max_num_reqs = self._profile_req_limit(capture_sizes, query_len)
         for num_tokens in capture_sizes + sorted(tail_sizes):
-            num_reqs = min(-(-num_tokens // query_len), self.req_states.max_num_reqs)
+            num_reqs = min(cdiv(num_tokens, query_len), max_num_reqs)
             for context_len in contexts:
                 for _ in range(_PROFILE_REPLAYS):
                     yield {
@@ -860,4 +884,5 @@ def maybe_create_adaptive_verification_manager(
         max_total_logits=max_total_logits,
         copy_admitted_drafts_to_host=copy_admitted_drafts_to_host,
         max_concurrent_batches=vllm_config.max_concurrent_batches,
+        max_num_active_seqs=vllm_config.scheduler_config.max_num_active_seqs,
     )
