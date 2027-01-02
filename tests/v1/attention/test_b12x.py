@@ -206,6 +206,112 @@ def test_b12x_attention_impl_accepts_default_block_size(workspace_init) -> None:
     assert impl.num_heads == 16
 
 
+def test_b12x_attention_layers_share_plans(workspace_init) -> None:
+    """Layers with the same geometry reuse one plan set instead of each
+    allocating thousands of plans; a different geometry or workspace lane
+    (e.g. a draft model) still gets its own."""
+    _require_b12x_paged_attention()
+    from tests.v1.attention.utils import create_vllm_config
+    from vllm.config import set_current_vllm_config
+    from vllm.v1.worker.workspace import init_workspace_manager, use_workspace_lane
+
+    init_workspace_manager(torch.device(0), num_lanes=2)
+    vllm_config = create_vllm_config(model_name="Qwen/Qwen3-0.6B", dtype=torch.bfloat16)
+    make_impl = partial(
+        B12xPagedAttentionImpl,
+        num_heads=16,
+        head_size=128,
+        scale=128**-0.5,
+        num_kv_heads=8,
+        alibi_slopes=None,
+        kv_cache_dtype="auto",
+    )
+    with set_current_vllm_config(vllm_config):
+        layers = [make_impl(sliding_window=None)]
+        allocated = torch.accelerator.memory_allocated()
+        layers.append(make_impl(sliding_window=None))
+        assert torch.accelerator.memory_allocated() == allocated
+        assert layers[1]._plan_set is layers[0]._plan_set
+        layers.append(make_impl(sliding_window=256))
+        assert torch.accelerator.memory_allocated() > allocated
+        with use_workspace_lane(1):
+            draft_layer = make_impl(sliding_window=None)
+        assert draft_layer._plan_set is not layers[0]._plan_set
+
+
+def test_b12x_attention_shared_plans_in_one_cuda_graph(workspace_init) -> None:
+    """Two layers that share a plan set, each with its own KV cache and query,
+    replay from one CUDA graph with the outputs they give when run eagerly."""
+    _require_b12x_paged_attention()
+    from tests.v1.attention.test_attention_backends import MockAttentionLayer
+    from tests.v1.attention.utils import (
+        create_common_attn_metadata,
+        create_standard_kv_cache_spec,
+        create_vllm_config,
+    )
+    from vllm.config import set_current_vllm_config
+
+    # Long sequences take split-KV decode, whose graph metadata the plan owns.
+    batch_spec = BatchSpec(seq_lens=[1500, 2048], query_lens=[1, 1])
+    vllm_config = create_vllm_config(
+        model_name="Qwen/Qwen3-0.6B",
+        max_model_len=2048,
+        dtype=torch.bfloat16,
+        block_size=64,
+        max_num_seqs=2,
+    )
+    device = torch.device("cuda:0")
+    common = create_common_attn_metadata(
+        batch_spec, 64, device, arange_block_indices=True
+    )
+    builder = B12xPagedAttentionBackend.get_builder_cls()(
+        create_standard_kv_cache_spec(vllm_config), ["l0", "l1"], vllm_config, device
+    )
+    metadata = builder.build(common_prefix_len=0, common_attn_metadata=common)
+    with set_current_vllm_config(vllm_config):
+        layers = [
+            B12xPagedAttentionImpl(
+                num_heads=16,
+                head_size=128,
+                scale=128**-0.5,
+                num_kv_heads=8,
+                alibi_slopes=None,
+                sliding_window=None,
+                kv_cache_dtype="auto",
+            )
+            for _ in range(2)
+        ]
+    assert layers[1]._plan_set is layers[0]._plan_set
+
+    num_blocks = common.block_table_tensor.numel()
+    queries = [
+        torch.randn(2, 16, 128, dtype=torch.bfloat16, device=device) for _ in layers
+    ]
+    caches = [
+        torch.randn(num_blocks, 2, 64, 8 * 128, dtype=torch.bfloat16, device=device)
+        for _ in layers
+    ]
+    outputs = [torch.empty_like(q) for q in queries]
+    mock_layer = MockAttentionLayer(device)
+
+    def run_layers() -> None:
+        for impl, q, cache, out in zip(layers, queries, caches, outputs):
+            impl.forward(mock_layer, q, q, q, cache, metadata, output=out)
+
+    run_layers()
+    expected = [out.clone() for out in outputs]
+    assert not torch.equal(expected[0], expected[1])
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run_layers()
+    for out in outputs:
+        out.zero_()
+    graph.replay()
+    for out, ref in zip(outputs, expected):
+        torch.testing.assert_close(out, ref, atol=0, rtol=0)
+
+
 def test_b12x_attention_lazily_prepares_decode_bucket(monkeypatch) -> None:
     impl = object.__new__(B12xPagedAttentionImpl)
     plan = SimpleNamespace(layout=SimpleNamespace(nbytes=96))
