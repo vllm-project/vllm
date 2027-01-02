@@ -1,10 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import time
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
 import torch
+from transformers import Qwen3_5TextConfig
 
+from vllm.config import (
+    CompilationConfig,
+    DeviceConfig,
+    ModelConfig,
+    ParallelConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.distributed import parallel_state
 from vllm.model_executor.models import interfaces
 from vllm.model_executor.models.interfaces import EagleModelMixin
@@ -23,6 +34,183 @@ from vllm.v1.worker.gpu.spec_decode.extract_hidden_states_config import (
     ExtractHiddenStatesSpeculatorConfig,
 )
 from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
+
+
+def _check_qwen3_5_aux_layout(rank, model_path, taps, implementation):
+    from vllm.model_executor.models import qwen3_5
+    from vllm.models.qwen3_5.nvidia import model as nvidia_qwen3_5
+
+    model_cls = (
+        nvidia_qwen3_5.Qwen3_5ForCausalLM
+        if implementation == "nvidia"
+        else qwen3_5.Qwen3_5ForCausalLM
+    )
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=model_path,
+            skip_tokenizer_init=True,
+            dtype="float32",
+            max_model_len=32,
+            enforce_eager=True,
+        ),
+        device_config=DeviceConfig(device="cpu"),
+        parallel_config=ParallelConfig(
+            pipeline_parallel_size=2, distributed_executor_backend="mp"
+        ),
+        compilation_config=CompilationConfig(mode=0),
+    )
+    try:
+        with set_current_vllm_config(config):
+            parallel_state.init_distributed_environment(
+                world_size=2,
+                rank=rank,
+                local_rank=rank,
+                backend="gloo",
+                distributed_init_method=f"file://{model_path}/store",
+                timeout=timedelta(seconds=60),
+            )
+            parallel_state.initialize_model_parallel(1, 2, backend="gloo")
+            target = model_cls(vllm_config=config)
+            verify_supports_aux_hidden_states_over_pp(target, "dflash")
+            target.set_aux_hidden_state_layers(())
+            assert target.model.aux_hidden_state_slot_keys() == ((), ())
+            assert target.model.pack_local_aux_hidden_states([]) == {}
+            target.set_aux_hidden_state_layers(taps)
+            model = target.model
+            expected = tuple(sorted(set(taps)))
+            assert model.aux_hidden_state_layers == expected
+            assert (model.start_layer, model.end_layer) == (rank * 2, rank * 2 + 2)
+            upstream = tuple(
+                f"aux_hidden_states_{i}"
+                for i, tap in enumerate(expected)
+                if rank == 1 and tap <= 2
+            )
+            local = tuple(
+                f"aux_hidden_states_{i}"
+                for i, tap in enumerate(expected)
+                if rank == 0 and tap <= 2
+            )
+            assert model.aux_hidden_state_slot_keys() == (upstream, local)
+            buffers = _pp_handler(target).allocate_intermediate_tensors(
+                target, torch.float32, 2, 0
+            )
+            assert set(buffers.tensors) == {"hidden_states", "residual", *upstream}
+            for key in upstream:
+                assert buffers[key].shape == (2, 128)
+    finally:
+        parallel_state.cleanup_dist_env_and_memory()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("implementation", ["legacy", "nvidia"])
+@pytest.mark.parametrize("taps", [(0, 2, 4), (4, 0, 2, 4), (0, 1, 2)])
+def test_qwen3_5_declares_and_configures_aux_hidden_state_pp(
+    tmp_path, taps, implementation
+):
+    """Real PP2 constructors must configure boundary and upstream-only tap slots."""
+    Qwen3_5TextConfig(
+        architectures=["Qwen3_5ForCausalLM"],
+        vocab_size=128,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=4,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        linear_key_head_dim=64,
+        linear_value_head_dim=64,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        layer_types=["linear_attention", "full_attention"] * 2,
+        max_position_embeddings=128,
+    ).save_pretrained(tmp_path)
+    _run_qwen_workers(_check_qwen3_5_aux_layout, str(tmp_path), taps, implementation)
+
+
+def _run_qwen_workers(worker, *args):
+    context = torch.multiprocessing.spawn(
+        worker,
+        args=args,
+        nprocs=2,
+        join=False,
+    )
+    try:
+        deadline = time.monotonic() + 120
+        while not context.join(timeout=1):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Qwen3.5 auxiliary-layout workers timed out")
+    finally:
+        for process in context.processes:
+            if process.is_alive():
+                process.terminate()
+        for process in context.processes:
+            process.join(timeout=5)
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=5)
+            if process.is_alive():
+                raise RuntimeError(
+                    f"Failed to stop auxiliary-layout worker {process.pid}"
+                )
+
+
+def _check_qwen_pp_aux_shards(rank, root):
+    from vllm.model_executor.models.qwen3_next import (
+        prepare_qwen_pp_intermediate_tensors,
+    )
+    from vllm.model_executor.models.utils import sequence_parallel_chunk
+
+    config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2, distributed_executor_backend="mp"
+        ),
+    )
+    try:
+        with set_current_vllm_config(config):
+            parallel_state.init_distributed_environment(
+                world_size=2,
+                rank=rank,
+                local_rank=rank,
+                backend="gloo",
+                distributed_init_method=f"file://{root}/store",
+                timeout=timedelta(seconds=60),
+            )
+            parallel_state.initialize_model_parallel(2, 1, backend="gloo")
+            for n in (8, 7):
+                rows = torch.arange(n * 4, dtype=torch.float32).view(n, 4)
+                hidden = sequence_parallel_chunk(rows)
+                residual = hidden + 100
+                taps = {
+                    "aux_hidden_states_1": rows + 200,
+                    "aux_hidden_states_2": rows + 300,
+                }
+                for sp, expected in ((False, taps), (True, {}), (True, taps)):
+                    aux = (
+                        {k: sequence_parallel_chunk(v) for k, v in expected.items()}
+                        if sp
+                        else expected
+                    )
+                    sent = prepare_qwen_pp_intermediate_tensors(
+                        hidden if sp else rows,
+                        residual if sp else rows + 100,
+                        aux,
+                        use_sequence_parallel=sp,
+                        full_num_tokens=n,
+                    )
+                    assert set(sent.tensors) == {"hidden_states", "residual", *expected}
+                    assert torch.equal(sent["hidden_states"], hidden if sp else rows)
+                    assert torch.equal(sent["residual"], residual if sp else rows + 100)
+                    for key, full in expected.items():
+                        torch.testing.assert_close(sent[key], full, rtol=0, atol=0)
+    finally:
+        parallel_state.cleanup_dist_env_and_memory()
+
+
+@pytest.mark.cpu_test
+def test_qwen3_5_pp_gathers_only_sequence_parallel_aux(tmp_path):
+    """PP sends complete auxiliary taps but keeps hidden and residual rows sharded."""
+    _run_qwen_workers(_check_qwen_pp_aux_shards, str(tmp_path))
 
 
 @pytest.mark.parametrize(
