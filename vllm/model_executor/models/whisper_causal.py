@@ -266,6 +266,14 @@ def create_whisper_attention_backend_with_block_pooling(
     # the one from `forward_context.slot_mapping` (model runner).
     # This follows the same pattern as CrossAttentionImpl.
     class WhisperCausalAttentionWithBlockPoolingImpl(underlying_impl):  # type: ignore[valid-type,misc]
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            if self.requires_unquantized_query and self.kv_quant_mode:
+                raise NotImplementedError(
+                    "Whisper causal attention with block pooling does not support "
+                    "decode context parallelism with an FP8 KV cache."
+                )
+
         def forward(
             self,
             layer: torch.nn.Module,
