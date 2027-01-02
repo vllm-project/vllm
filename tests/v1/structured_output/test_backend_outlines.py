@@ -89,6 +89,10 @@ class TestValidateRegexIsBuildable:
             r"(?:[^a]|b)$",
             r"abc$",
             r"[^\n]+\n$",
+            r"(?:^a){0}b",
+            r"(?:^a){0,0}b",
+            r"(?:^a){0,0}?b",
+            r"(?:a$){0}b",
         ]
         # the prefix can match the empty string, so the anchor comes first
         NOT_BUILDABLE = [
@@ -99,6 +103,7 @@ class TestValidateRegexIsBuildable:
             r"(a|b?)$",
             r"(?:a?)$",
             r"[^a]*?^b",
+            r"(?:a){0}^b",
         ]
 
         @pytest.mark.parametrize("regex", BUILDABLE)
