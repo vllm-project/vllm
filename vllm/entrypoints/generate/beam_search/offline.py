@@ -212,6 +212,11 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
             best_beams = sorted_completed[:beam_width]
 
             for beam in best_beams:
+                if (
+                    beam.stop_reason in eos_token_ids
+                    and not params.include_stop_str_in_output
+                ):
+                    beam.tokens = beam.tokens[:-1]
                 beam.text = tokenizer.decode(
                     beam.tokens, skip_special_tokens=params.skip_special_tokens
                 )
@@ -367,9 +372,10 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
                         if allowed is not None and token_id not in allowed:
                             continue
                         if token_id in eos_token_ids and not ignore_eos:
-                            instance.completed.append(
-                                current_beam.append_token(token_id, logprobs)
-                            )
+                            beam = current_beam.append_token(token_id, logprobs)
+                            beam.finish_reason = "stop"
+                            beam.stop_reason = token_id
+                            instance.completed.append(beam)
                         else:
                             score = get_beam_search_score(
                                 len(current_beam.logprobs) + 1,
