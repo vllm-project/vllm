@@ -63,13 +63,14 @@ class BenchCase:
 
 
 def jitter_kv_lens(
-    case: BenchCase, jitter: float, max_kv_len: int, seed: int
+    case: BenchCase, jitter: float, max_kv_len: int, seed: int, *, lookahead: int = 0
 ) -> BenchCase:
     """Draw each request's prefix uniformly within +-jitter of its value.
 
     Query lengths are kept, so a fresh prefill stays one and a non-empty
-    prefix stays non-empty. KV lengths are capped at `max_kv_len`. The draw
-    depends only on the seed and the case's name, not on the other cases.
+    prefix stays non-empty. Cap jittered prefixes to leave room for lookahead
+    without going below the smallest rounded draw.
+    The draw depends only on the seed and the case's name.
     """
     rng = np.random.default_rng([seed, zlib.crc32(case.name.encode())])
     requests = []
@@ -78,9 +79,18 @@ def jitter_kv_lens(
             raise ValueError(f"{case.name}: KV length {req.kv_len} > {max_kv_len}")
         prefix = req.prefix_len
         if prefix and jitter:
-            prefix = max(1, round(prefix * rng.uniform(1 - jitter, 1 + jitter)))
-        kv_len = min(req.query_len + prefix, max_kv_len)
-        requests.append(replace(req, kv_len=kv_len))
+            # Validate the draw separately: a full-length input can shrink to fit.
+            max_prefix = max_kv_len - lookahead - req.query_len
+            min_prefix = max(1, round(prefix * (1 - jitter)))
+            if max_prefix < min_prefix:
+                raise ValueError(
+                    f"{case.name}: even the shortest jittered prefix "
+                    f"({min_prefix} tokens) leaves no room for draft lookahead. "
+                    "Increase --max-model-len or shorten the request."
+                )
+            prefix = round(prefix * rng.uniform(1 - jitter, 1 + jitter))
+            prefix = max(1, min(prefix, max_prefix))
+        requests.append(replace(req, kv_len=req.query_len + prefix))
     return replace(case, requests=tuple(requests))
 
 
