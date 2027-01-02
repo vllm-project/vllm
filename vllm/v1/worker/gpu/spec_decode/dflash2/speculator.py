@@ -7,6 +7,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed import get_tp_group
 from vllm.triton_utils import tl, triton
 from vllm.v1.watermarking.spec_decode import DraftWatermarker
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
@@ -277,6 +278,11 @@ class DFlash2Speculator(DFlashSpeculator):
         scores = self._score_candidates(
             candidate_ids, unary_logits.view_as(candidate_ids), hidden_states
         )
+        tp_group = get_tp_group()
+        # Every head scores on each rank; average to break near ties alike.
+        if tp_group.world_size > 1:
+            scores = tp_group.all_reduce(scores)
+            scores.div_(tp_group.world_size)
         return candidate_ids, scores
 
     def _score_candidates(
