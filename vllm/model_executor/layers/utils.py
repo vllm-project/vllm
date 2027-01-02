@@ -19,7 +19,7 @@ from vllm.utils.flashinfer import (
     is_flashinfer_bf16_gemm_supported,
     is_flashinfer_cutedsl_bf16_gemm_supported,
 )
-from vllm.utils.platform_utils import num_compute_units
+from vllm.utils.platform_utils import num_physical_compute_units
 from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
 
 logger = init_logger(__name__)
@@ -501,7 +501,7 @@ def rocm_unquantized_gemm_impl(
     m = weight.shape[0]
     k = weight.shape[1]
 
-    cu_count = num_compute_units()
+    cu_count = num_physical_compute_units()
 
     _, fits_wvsplitkrc = wvsplitkrc_dispatch(n, k, m, cu_count)
 
@@ -739,7 +739,7 @@ def warmup_rocm_skinny_gemm_workspaces(device: torch.device) -> None:
     try:
         x = torch.zeros(16, 1024, dtype=torch.bfloat16, device=device)
         weight = torch.zeros(32, 1024, dtype=torch.bfloat16, device=device)
-        ops.wvSplitKrc(x, weight, num_compute_units())
+        ops.wvSplitKrc(x, weight, num_physical_compute_units())
     except Exception:
         logger.debug("wvSplitKrc workspace warmup failed", exc_info=True)
 

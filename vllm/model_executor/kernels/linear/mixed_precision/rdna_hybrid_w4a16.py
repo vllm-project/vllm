@@ -485,18 +485,20 @@ def triton_w4a16_skinny_fmt_gemm(
     stride_am = a.stride(0)
 
     assert b_q.shape == (N, K8), f"b_q shape mismatch: {b_q.shape} vs ({N}, {K8})"
-    assert scales.shape == (N, num_groups), (
-        f"scales shape mismatch: {scales.shape} vs ({N}, {num_groups})"
-    )
+    assert scales.shape == (
+        N,
+        num_groups,
+    ), f"scales shape mismatch: {scales.shape} vs ({N}, {num_groups})"
     if zp is not None:
         assert zp.stride(1) == 1, "Zero-point rows must be contiguous"
-        assert zp.stride(0) == stride_sn, (
-            f"zp row stride {zp.stride(0)} must match scales {stride_sn}"
-        )
+        assert (
+            zp.stride(0) == stride_sn
+        ), f"zp row stride {zp.stride(0)} must match scales {stride_sn}"
         assert N % 8 == 0, f"N must be divisible by 8 for packed zp, got {N}"
-        assert zp.shape == (N // 8, num_groups), (
-            f"zp shape mismatch: {zp.shape} vs ({N // 8}, {num_groups})"
-        )
+        assert zp.shape == (
+            N // 8,
+            num_groups,
+        ), f"zp shape mismatch: {zp.shape} vs ({N // 8}, {num_groups})"
     has_zp = zp is not None
     if scale_zp_carrier is not None:
         assert has_zp, "scale_zp_carrier is only built for asymmetric layers"
@@ -988,7 +990,10 @@ class RDNAHybridW4A16LinearKernel(MPLinearKernel):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        from vllm.utils.platform_utils import num_compute_units
+        from vllm.utils.platform_utils import (
+            num_compute_units,
+            num_physical_compute_units,
+        )
 
         c = self.config
         w_q, w_s, w_zp = self._get_weight_params(layer)
@@ -997,7 +1002,12 @@ class RDNAHybridW4A16LinearKernel(MPLinearKernel):
         N = w_q.shape[0]
         out_shape = x.shape[:-1] + (N,)
 
-        cu_count = num_compute_units()
+        # Keep WGP count on gfx115x where #65911/#66133 thresholds were tuned
+        # against it; pass physical CU count on RDNA4 / other RDNA so
+        # wvSplitK_int4_g reaches full occupancy (#69839).
+        cu_count = (
+            num_compute_units() if _on_gfx115x() else num_physical_compute_units()
+        )
         output = torch.ops.vllm.rdna_hybrid_w4a16_apply(
             x_2d,
             w_q,
