@@ -870,6 +870,15 @@ class SpeculativeConfig:
         if initial_architecture == "LingV3ForCausalLMDSparkMLA":
             # A standalone Ling draft can share its model_type with an MTP target.
             return hf_config
+        dspark_config = getattr(hf_config, "dspark_config", None)
+        if isinstance(dspark_config, dict) and dspark_config.get("architectures") == [
+            "LingV3ForCausalLMDSparkMLA"
+        ]:
+            from vllm.transformers_utils.configs.bailing_moe_v3_vl import (
+                get_ling_dspark_config,
+            )
+
+            return get_ling_dspark_config(hf_config)
         if initial_architecture == "Gemma4DSparkModel":
             # Normalize the Gemma4 DSpark draft's config keys to DSpark's.
             if (

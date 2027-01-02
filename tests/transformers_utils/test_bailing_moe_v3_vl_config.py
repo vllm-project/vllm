@@ -10,6 +10,7 @@ import pytest
 from transformers import AutoConfig
 
 from tests.config_utils import create_test_model_config
+from vllm.config.speculative import SpeculativeConfig
 from vllm.transformers_utils.config import get_config, uses_mrope
 from vllm.transformers_utils.configs.bailing_moe_v3_vl import (
     BailingMoeV3TextConfig,
@@ -196,3 +197,88 @@ def test_bailing_v3_vl_config_rejects_invalid_values():
                 text_config={field: value},
                 mrope_section=[8, 12, 12],
             )
+
+
+def _ling_dspark_vl_config() -> dict[str, Any]:
+    return {
+        "architectures": ["BailingMoeV3VLForConditionalGeneration"],
+        "model_type": "bailing_moe_v3_vl",
+        "mrope_section": [2, 3, 3],
+        "text_config": {
+            "num_hidden_layers": 12,
+            "layer_group_size": [1, 1, 1, 0] * 3,
+            "hidden_size": 64,
+            "vocab_size": 256,
+            "expert_swiglu_limit_list": [0] * 9 + [10] * 3,
+            "share_expert_swiglu_limit_list": [0] * 9 + [10] * 3,
+            "index_topk": 64,
+            "index_compress_ratio": 4,
+            "index_n_heads": 2,
+            "index_head_dim": 16,
+            "index_weighted_pooling": True,
+            "index_k_norm_type": "LayerNorm",
+            "index_k_norm_eps": 1e-6,
+            "indexer_rope_interleave": True,
+        },
+        "dspark_config": {
+            "architectures": ["LingV3ForCausalLMDSparkMLA"],
+            "num_hidden_layers": 3,
+            "layer_group_size": 1,
+            "num_target_layers": 12,
+            "target_layer_ids": [3, 7, 11],
+            "mask_token_id": 123,
+            "block_size": 5,
+            "markov_rank": 256,
+            "quantization_config": None,
+        },
+    }
+
+
+def test_ling_dspark_hf_config_override_builds_draft_config():
+    config = BailingMoeV3VLConfig(**_ling_dspark_vl_config())
+    original_text_config = copy.deepcopy(config.text_config.to_dict())
+    draft_config = SpeculativeConfig.hf_config_override(config)
+
+    assert draft_config.architectures == ["LingV3ForCausalLMDSparkMLA"]
+    assert draft_config.num_hidden_layers == 3
+    assert draft_config.layer_types == ["full_attention"] * 3
+    assert draft_config.target_layer_ids == [4, 8, 12]
+    assert draft_config.num_target_layers == 3
+    assert draft_config.target_depth == 12
+    assert draft_config.eagle_aux_hidden_state_layer_ids == [4, 8, 12]
+    assert draft_config.target_hidden_size == 64
+    assert draft_config.draft_vocab_size == 256
+    assert draft_config.target_attn_input_strategy == "mixed"
+    assert draft_config.mask_token_id == 123
+    assert draft_config.expert_swiglu_limit_list == [0, 0, 0]
+    assert draft_config.share_expert_swiglu_limit_list == [0, 0, 0]
+    assert not hasattr(draft_config, "quantization_config")
+    for field in (
+        "index_topk",
+        "index_compress_ratio",
+        "index_n_heads",
+        "index_head_dim",
+        "index_weighted_pooling",
+        "index_k_norm_type",
+        "index_k_norm_eps",
+        "indexer_rope_interleave",
+    ):
+        assert not hasattr(draft_config, field)
+    assert "mrope_section" not in draft_config.rope_parameters
+    assert not uses_mrope(draft_config)
+    assert config.text_config.to_dict() == original_text_config
+
+
+def test_ling_dspark_hf_config_override_keeps_flat_config():
+    config = BailingMoeV3TextConfig(
+        architectures=["LingV3ForCausalLMDSparkMLA"],
+        num_hidden_layers=3,
+        layer_group_size=1,
+        target_layer_ids=[4, 8, 12],
+    )
+
+    overridden = SpeculativeConfig.hf_config_override(config)
+
+    assert overridden is config
+    assert overridden.model_type == "bailing_hybrid"
+    assert overridden.architectures == ["LingV3ForCausalLMDSparkMLA"]

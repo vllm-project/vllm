@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 from transformers.configuration_utils import PreTrainedConfig
@@ -336,8 +337,59 @@ class BailingMoeV3VLConfig(PreTrainedConfig):
         )
 
 
+def get_ling_dspark_config(hf_config: PreTrainedConfig) -> PreTrainedConfig:
+    """Build the Ling V3 DSpark draft config from a VL checkpoint."""
+    dspark_config = getattr(hf_config, "dspark_config", None)
+    if not isinstance(dspark_config, dict):
+        raise ValueError("Ling V3 DSpark requires a `dspark_config` block")
+    text_config = getattr(hf_config, "text_config", None)
+    if text_config is None:
+        raise ValueError("Ling V3 DSpark requires a VL `text_config`")
+
+    target_depth = text_config.num_hidden_layers
+    target_hidden_size = text_config.hidden_size
+    target_vocab_size = text_config.vocab_size
+    dspark = dict(dspark_config)
+    dspark.pop("quantization_config", None)
+    config = copy.deepcopy(text_config)
+    config.update(dspark)
+    num_layers = config.num_hidden_layers
+    target_layer_ids = [layer_id + 1 for layer_id in dspark_config["target_layer_ids"]]
+    config.update(
+        {
+            "layer_types": ["full_attention"] * num_layers,
+            "target_layer_ids": target_layer_ids,
+            "eagle_aux_hidden_state_layer_ids": list(target_layer_ids),
+            "num_target_layers": len(target_layer_ids),
+            "target_depth": target_depth,
+            "target_hidden_size": target_hidden_size,
+            "draft_vocab_size": target_vocab_size,
+            "target_attn_input_strategy": "mixed",
+        }
+    )
+    for field in (
+        "expert_swiglu_limit_list",
+        "share_expert_swiglu_limit_list",
+    ):
+        limits = getattr(config, field, None)
+        if limits is not None:
+            setattr(config, field, limits[:num_layers])
+    for field in list(vars(config)):
+        if field.startswith(("index_", "indexer_")):
+            delattr(config, field)
+    if hasattr(config, "quantization_config"):
+        delattr(config, "quantization_config")
+    rope_parameters = getattr(config, "rope_parameters", None)
+    if isinstance(rope_parameters, dict):
+        rope_parameters.pop("mrope_section", None)
+    if hasattr(config, "mrope_section"):
+        delattr(config, "mrope_section")
+    return config
+
+
 __all__ = [
     "BailingMoeV3TextConfig",
     "BailingMoeV3VisionConfig",
     "BailingMoeV3VLConfig",
+    "get_ling_dspark_config",
 ]
