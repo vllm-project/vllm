@@ -281,7 +281,7 @@ def test_uva_pool_registry_survives_host_write_thread(device):
         first = np.full(8, 1, dtype=np.int32)
         second = np.full(8, 2, dtype=np.int32)
         third = np.full(8, 3, dtype=np.int32)
-        stream = torch.accelerator.current_stream(device)
+        stream = torch.accelerator.current_stream()
 
         uva = pool.copy_to_uva(first)
         torch.cuda._sleep(200_000_000)
