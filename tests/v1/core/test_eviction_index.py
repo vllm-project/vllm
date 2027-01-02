@@ -4,12 +4,12 @@ import random
 
 import pytest
 
-from vllm.v1.kv_offload.base import OffloadKey, make_offload_key
-from vllm.v1.kv_offload.cpu.policies.eviction_index import (
+from vllm.v1.core.eviction_index import (
     _SUBLIST_LOAD,
     EvictionIndex,
     _SortedEntries,
 )
+from vllm.v1.kv_offload.base import OffloadKey, make_offload_key
 
 
 def _key(i: int) -> OffloadKey:
@@ -18,7 +18,7 @@ def _key(i: int) -> OffloadKey:
 
 def test_sorted_entries_matches_sorted_list_across_sublist_splits():
     rng = random.Random(0)
-    entries: _SortedEntries[tuple[int, int]] = _SortedEntries()
+    entries: _SortedEntries[OffloadKey, tuple[int, int]] = _SortedEntries()
     expected: list[tuple[tuple[int, int], OffloadKey]] = []
     for i in range(6 * _SUBLIST_LOAD):
         entry = ((rng.randrange(1000), -rng.randrange(1000)), _key(i))
@@ -39,7 +39,7 @@ def test_sorted_entries_matches_sorted_list_across_sublist_splits():
 
 
 def test_sorted_entries_front_removal_drains_first_sublist():
-    entries: _SortedEntries[int] = _SortedEntries()
+    entries: _SortedEntries[OffloadKey, int] = _SortedEntries()
     ordered = [(i, _key(i)) for i in range(2 * _SUBLIST_LOAD + 5)]
     for entry in ordered:
         entries.add(entry)
@@ -56,8 +56,8 @@ def test_sorted_entries_front_removal_drains_first_sublist():
 def test_eviction_index_fast_paths_and_add_sorted_match_incremental_add():
     # Empty-tail re-entry above sorted max, disjoint-range chain iteration,
     # interleaved merge iteration, and add_sorted across all branches.
-    idx_sorted: EvictionIndex[int] = EvictionIndex()
-    idx_inc: EvictionIndex[int] = EvictionIndex()
+    idx_sorted: EvictionIndex[OffloadKey, int] = EvictionIndex()
+    idx_inc: EvictionIndex[OffloadKey, int] = EvictionIndex()
 
     # Seed sorted_entries by adding a high key to tail, then lower keys, then
     # discarding the tail key so tail is empty while sorted_entries is non-empty.
@@ -97,7 +97,7 @@ def test_eviction_index_fast_paths_and_add_sorted_match_incremental_add():
     assert [r for r, _ in idx_sorted] == [10, 15, 20, 30, 35, 40, 45, 50, 60]
 
     # Pure tail-only and sorted-only iteration.
-    tail_only: EvictionIndex[int] = EvictionIndex()
+    tail_only: EvictionIndex[OffloadKey, int] = EvictionIndex()
     tail_only.add_sorted([(1, _key(1)), (2, _key(2))])
     assert list(tail_only) == [(1, _key(1)), (2, _key(2))]
     for k in list(idx_sorted.tail):

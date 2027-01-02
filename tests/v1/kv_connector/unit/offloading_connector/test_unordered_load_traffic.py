@@ -143,7 +143,7 @@ def _create_scheduler(rng, kind, store_trigger, async_scheduling, offload_idx):
     # to reuse freed blocks at once.
     kv_cache_config = make_kv_cache_config(
         block_size=BLOCK_SIZE,
-        num_blocks={"full": 26, "sliding_window": 41, "mamba": 34}[kind],
+        num_blocks={"full": 26, "sliding_window": 41, "mamba": 30}[kind],
         swa_enabled=kind == "sliding_window",
         sw_size=12,
         mamba_enabled=kind == "mamba",

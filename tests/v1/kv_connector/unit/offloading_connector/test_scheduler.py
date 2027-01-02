@@ -6538,7 +6538,7 @@ def test_request_preemption(request_runner, async_scheduling: bool, cpu_hit: boo
 
     # restore KV cache space and reset GPU prefix cache
     kv_cache_manager.free_block_ids(held)
-    runner.scheduler.reset_prefix_cache()
+    assert runner.scheduler.reset_prefix_cache()
 
     if not cpu_hit:
         runner.manager.prepare_store.side_effect = store_missing()
@@ -11686,11 +11686,10 @@ def test_request_finished_mixed_full_attn_and_sliding_window(
         ),
     ]
 
-    # Use 4 GPU blocks (2 per group) so run 2 reuses the same blocks,
-    # triggering a fence-based flush.
+    # One null block and one per group force both stored blocks to be reused.
     runner = request_runner(
         block_size=block_size,
-        num_gpu_blocks=4,
+        num_gpu_blocks=3,
         async_scheduling=False,
         kv_cache_groups=kv_cache_groups,
     )

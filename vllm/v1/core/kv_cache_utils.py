@@ -167,6 +167,8 @@ class KVCacheBlock:
     block_id: int
     # Reference count.
     ref_cnt: int = 0
+    # Snapshots may retain a block after its last reader releases it.
+    cache_ref_cnt: int = field(default=0, kw_only=True, compare=False)
     # Deferred frees may contain blocks from multiple pools. Weak to avoid ref cycles.
     pool: "weakref.ref[BlockPool] | None" = field(
         default=None, repr=False, compare=False, kw_only=True
@@ -185,6 +187,11 @@ class KVCacheBlock:
 
     # Whether the block is a null block that should never be cached.
     is_null: bool = False
+
+    @property
+    def total_ref_cnt(self) -> int:
+        """References held by readers and snapshots."""
+        return self.ref_cnt + self.cache_ref_cnt
 
     def set_block_hash(
         self,
@@ -451,6 +458,12 @@ class FreeKVCacheBlockQueue:
             self._cached_head = block
 
         self.num_free_blocks += 1
+
+    def move_to_end(self, block: KVCacheBlock) -> None:
+        """Refresh a cached block if it is idle."""
+        if block.prev_free_block is not None:
+            self.remove(block)
+            self.append(block)
 
     def prepend_n(self, blocks: list[KVCacheBlock]) -> None:
         """Put a list of blocks at the front of the free list."""

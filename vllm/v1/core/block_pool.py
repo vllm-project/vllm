@@ -3,6 +3,7 @@
 import weakref
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
+from itertools import islice
 from operator import attrgetter
 from typing import Any
 
@@ -200,6 +201,8 @@ class BlockPool:
 
     """
 
+    use_block_based_apc: bool = True
+
     def __init__(
         self,
         num_gpu_blocks: int,
@@ -241,6 +244,8 @@ class BlockPool:
         # avoid freeing it.
         self.null_block = self.free_block_queue.popleft()
         self.null_block.is_null = True
+        # Only readers pin capacity. Snapshots affect eviction order.
+        self._num_free_blocks = num_gpu_blocks - 1
 
         self.enable_kv_cache_events = enable_kv_cache_events
         self.kv_event_queue: list[KVCacheEvent] = []
@@ -402,6 +407,7 @@ class BlockPool:
         num_cached_blocks: int,
         block_size: int,
         kv_cache_group_id: int,
+        start_block: int = 0,
     ) -> None:
         """Report reused prefix blocks without modifying their cache state."""
         if self.enable_kv_cache_events and num_cached_blocks:
@@ -410,8 +416,8 @@ class BlockPool:
                     request,
                     block_size,
                     kv_cache_group_id,
-                    0,
-                    num_cached_blocks,
+                    start_block,
+                    start_block + num_cached_blocks,
                     hash_block_size=self.hash_block_size,
                     num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
                     medium=self.medium,
@@ -577,27 +583,6 @@ class BlockPool:
             )
         self.cached_block_hash_to_block.insert(block_hash_with_group_id, block)
 
-    def move_block_hashes(
-        self,
-        src_block: KVCacheBlock,
-        dst_block: KVCacheBlock,
-    ) -> None:
-        """Re-point `src_block`'s prefix-cache entries to `dst_block`.
-
-        Used when the request owning `src_block` keeps writing into it
-        : the prefix cache holds a private copy (`dst_block`)
-        under the same hashes instead. Entries stay live; no events emitted.
-        """
-        assert dst_block.block_hash is None
-        assert dst_block.block_id not in self.cached_block_hashes_by_block
-        num_tokens = src_block.block_hash_num_tokens
-        moved_hashes = self._remove_cached_block_hashes(src_block)
-        for block_hash in moved_hashes:
-            # `num_tokens` only applies to the first (primary) insertion.
-            self._insert_block_hash(block_hash, dst_block, num_tokens=num_tokens)
-        if moved_hashes:
-            self._unmaterialized_block_ids.add(dst_block.block_id)
-
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
         """Get new blocks from the free block pool.
 
@@ -614,6 +599,7 @@ class BlockPool:
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
         ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+        self._num_free_blocks -= num_blocks
 
         if self._reuse_watchers:
             self._notify_reuse(ret)
@@ -669,7 +655,9 @@ class BlockPool:
             block.ref_cnt -= 1
             self._reuse_watchers[block.block_id] = on_reuse
             if block.ref_cnt == 0:
-                released.append(block)
+                self._num_free_blocks += 1
+                if not block.cache_ref_cnt:
+                    released.append(block)
         self.free_block_queue.append_n(released)
 
     def deprioritize_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
@@ -723,9 +711,11 @@ class BlockPool:
             if block.is_null:
                 continue
             # ref_cnt=0 means this block is in the free list (i.e. eviction
-            # candidate), so remove it.
+            # candidate) unless a snapshot retains it, so remove it.
             if block.ref_cnt == 0:
-                self.free_block_queue.remove(block)
+                self._num_free_blocks -= 1
+                if not block.cache_ref_cnt:
+                    self.free_block_queue.remove(block)
             block.ref_cnt += 1
             if self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block.block_id)
@@ -757,6 +747,9 @@ class BlockPool:
                 continue
             block.ref_cnt -= 1
             if block.ref_cnt == 0:
+                self._num_free_blocks += 1
+                if block.cache_ref_cnt:
+                    continue
                 if block.block_hash is None or not self.enable_caching:
                     # LIFO reuse of non-cached blocks for better GPU locality.
                     blocks_to_evict_first.append(block)
@@ -853,10 +846,11 @@ class BlockPool:
         """Get the number of free blocks in the pool.
 
         Returns:
-            The number of free blocks.
+            The number of free blocks, including idle blocks that snapshot
+            eviction can reclaim.
 
         """
-        return self.free_block_queue.num_free_blocks
+        return self._num_free_blocks
 
     def get_num_uncached_free_blocks(self, limit: int) -> int:
         """Count, up to `limit`, the leading uncached free blocks that
@@ -867,6 +861,10 @@ class BlockPool:
                 break
             count += 1
         return count
+
+    def get_blocks_near_eviction(self, limit: int) -> list[KVCacheBlock]:
+        """Return up to `limit` free blocks in allocation order."""
+        return list(islice(self.free_block_queue.iter_blocks_after(None), limit))
 
     def get_usage(self) -> float:
         """Get the KV cache usage.

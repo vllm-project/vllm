@@ -5,12 +5,12 @@ from itertools import chain
 
 from typing_extensions import override
 
+from vllm.v1.core.eviction_index import EvictionIndex
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 from vllm.v1.kv_offload.cpu.policies.base import (
     CachePolicy,
     ChunkStatus,
 )
-from vllm.v1.kv_offload.cpu.policies.eviction_index import EvictionIndex
 
 _Rank = tuple[int, int]
 _IndexEntry = tuple[_Rank, OffloadKey]
@@ -41,7 +41,9 @@ class LRUCachePolicy(CachePolicy):
         self._ranks: dict[OffloadKey, _Rank] = {}
         # Record the indexed class so a lease change can remove the old entry.
         self._evictable: dict[OffloadKey, bool] = {}
-        self._indexes: tuple[EvictionIndex[_Rank], EvictionIndex[_Rank]] = (
+        self._indexes: tuple[
+            EvictionIndex[OffloadKey, _Rank], EvictionIndex[OffloadKey, _Rank]
+        ] = (
             EvictionIndex(),
             EvictionIndex(),
         )  # unretained, retained

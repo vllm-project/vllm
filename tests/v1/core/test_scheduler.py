@@ -12,6 +12,7 @@ import torch
 from transformers import OPTConfig
 
 from tests.v1.kv_connector.unit.utils import (
+    MockKVConnector,
     MockKVConnectorMetadata,
     assert_kv_cache_empty,
 )
@@ -176,6 +177,16 @@ def test_mamba_decode_checkpoint_publication(
         DraftTokenIds([request.request_id], [draft_tokens])
     )
     decode = scheduler.schedule()
+    # Draft tokens must not be reusable until they are accepted.
+    probe = Request(
+        request_id="probe",
+        prompt_token_ids=[*request.all_token_ids, *draft_tokens, 42],
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(block_size, sha256),
+    )
+    if num_speculative_tokens:
+        assert scheduler.kv_cache_manager.get_computed_blocks(probe)[1] == 0
     assert decode.num_scheduled_tokens[request.request_id] == 1 + num_speculative_tokens
     assert len(decode.scheduled_spec_decode_tokens.get(request.request_id, [])) == (
         num_speculative_tokens
@@ -213,13 +224,6 @@ def test_mamba_decode_checkpoint_publication(
         assert request.num_stale_output_tokens == 0
     else:
         assert request.num_computed_tokens == block_size - 1
-    probe = Request(
-        request_id="probe",
-        prompt_token_ids=list(request.all_token_ids),
-        sampling_params=SamplingParams(max_tokens=1),
-        pooling_params=None,
-        block_hasher=get_request_block_hasher(block_size, sha256),
-    )
     _, cached_tokens, _ = scheduler.kv_cache_manager.get_computed_blocks(probe)
     assert cached_tokens == (block_size if outcome in ("accepted", "finished") else 0)
 
@@ -5444,6 +5448,49 @@ def test_priority_scheduling_mixed_priority_and_arrival():
     assert scheduled_req_ids == ["3", "2", "1", "0"]
 
 
+def test_priority_preemption_discards_unscheduled_prefix():
+    """A chunk removed from the batch must not extend the next cache hit."""
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        scheduling_policy="priority",
+        block_size=16,
+        max_num_batched_tokens=32,
+        max_model_len=128,
+        num_blocks=50,
+        long_prefill_token_threshold=16,
+        mamba_layer_config=SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
+            sliding_window=4,
+        ),
+    )
+    (low,) = create_requests_with_priority(1, [5], num_tokens=81)
+    (high,) = create_requests_with_priority(1, [0], num_tokens=16, starting_idx=1)
+    for request in (low, high):
+        scheduler.add_request(request)
+        output = scheduler.schedule()
+        ids = list(output.num_scheduled_tokens)
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=ids,
+                sampled_token_ids=[[100] if i == high.request_id else [] for i in ids],
+            ),
+        )
+
+    assert low.num_computed_tokens == 48
+    # Only the low-priority chunk fits. Decode preempts it before it runs.
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    filler = pool.get_new_blocks(pool.get_num_free_blocks() - 2)
+    output = scheduler.schedule()
+    assert low.status == RequestStatus.PREEMPTED
+    assert low.request_id not in output.num_scheduled_tokens
+    assert manager.get_num_cached_tokens(low) <= 48
+    pool.free_blocks(filler)
+
+
 def test_priority_scheduling_preemption():
     """Test that under KV block pressure the scheduler preempts the
     lowest-priority *running* request, not the highest-priority one.
@@ -9884,6 +9931,7 @@ def _create_hybrid_mamba_connector_scheduler(
     block_size: int = 16,
     num_blocks: int = 100,
     supports_divergent_hits: bool = True,
+    retention_interval: int | None = None,
     hash_block_size: int | None = None,
 ) -> Scheduler:
     """FA + Mamba ("align" cache mode) scheduler with a MockKVConnector."""
@@ -9918,6 +9966,7 @@ def _create_hybrid_mamba_connector_scheduler(
     vllm_config.cache_config.num_gpu_blocks = num_blocks
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
+        prefix_cache_retention_interval=retention_interval,
         kv_cache_tensors=[],
         kv_cache_groups=[
             new_kv_cache_group(
@@ -10140,6 +10189,109 @@ def test_hybrid_fa_deeper_hit_respects_connector_lookup_policy(
     output = scheduler.schedule()
     [new_req] = output.scheduled_new_reqs
     assert new_req.num_computed_tokens == expected_num_computed
+
+
+def _run_decode_turn(
+    scheduler: Scheduler,
+    num_tokens: int,
+    max_tokens: int,
+    conversation: int = 0,
+    remote: bool = True,
+    finish: bool = True,
+    skip_cache: bool = False,
+    failed_load: bool = False,
+) -> Request:
+    """Load all but the last prompt token from the connector, then decode."""
+    request = create_requests(
+        num_requests=conversation + 1, num_tokens=num_tokens, max_tokens=max_tokens
+    )[conversation]
+    request.request_id = f"{conversation}-{num_tokens}"
+    if remote:
+        request.kv_transfer_params = {"do_remote_prefill": True}
+    if skip_cache:
+        request.prefix_cache_hit_limit = 0
+    _, num_local, *_ = scheduler._get_local_prefix_cache_hit(request)
+    connector = scheduler.connector
+    assert isinstance(connector, MockKVConnector)
+    connector.config = dataclasses.replace(
+        connector.config,
+        matched_tokens=num_tokens - 1 - num_local if remote else 0,
+    )
+    scheduler.add_request(request)
+    # Loads fail after the request has arrived.
+    request.has_failed_kv_load = failed_load
+    while len(request.output_token_ids) < max_tokens - (not finish):
+        output = scheduler.schedule()
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=[request.request_id],
+                sampled_token_ids=[
+                    [conversation]
+                    if request.num_computed_tokens >= request.num_tokens
+                    else []
+                ],
+            ),
+        )
+    return request
+
+
+@pytest.mark.parametrize("supports_divergent_hits", [True, False])
+def test_decode_worker_keeps_active_conversation(supports_divergent_hits: bool):
+    """KV from a turn that never reached a block boundary outlives an older
+    conversation when the next turn receives its Mamba state remotely."""
+    scheduler = _create_hybrid_mamba_connector_scheduler(
+        0, supports_divergent_hits=supports_divergent_hits, retention_interval=0
+    )
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    old = _run_decode_turn(scheduler, 56, 20, conversation=1)
+    new = _run_decode_turn(scheduler, 56, 4)
+
+    # Leave room for the older conversation's four KV blocks and one state block.
+    pool.get_new_blocks(pool.get_num_free_blocks() - 5)
+    hits = [manager.get_num_cached_tokens_per_group(r)[0] for r in (old, new)]
+    assert hits == ([0, 48] if supports_divergent_hits else [64, 0])
+
+
+def test_decode_worker_keeps_kv_without_mamba_state():
+    """Each turn replaces the last one's KV, which only a connector can resume."""
+    scheduler = _create_hybrid_mamba_connector_scheduler(0, retention_interval=0)
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    for num_tokens, num_cached in ((56, 48), (88, 80)):
+        # Too short to save a Mamba state of its own.
+        request = _run_decode_turn(scheduler, num_tokens, 4)
+        # Everything outside the snapshot is reusable without evicting it.
+        num_free = pool.free_block_queue.num_free_blocks
+        assert num_free == pool.num_gpu_blocks - 1 - num_cached // 16
+        held = pool.get_new_blocks(num_free)
+        assert manager.get_computed_blocks(request)[1] == 0
+        assert manager.get_num_cached_tokens_per_group(request)[0] == num_cached
+        pool.free_blocks(held)
+
+
+@pytest.mark.parametrize("case", ["preempted", "local", "skip_cache", "failed_load"])
+def test_decode_worker_keeps_state_for_local_resume(case: str):
+    """A request that computes its Mamba state here still saves it."""
+    scheduler = _create_hybrid_mamba_connector_scheduler(0, retention_interval=0)
+    manager = scheduler.kv_cache_manager
+    if case == "preempted":
+        request = _run_decode_turn(scheduler, 56, 20, finish=False)
+        request.status = RequestStatus.PREEMPTED
+        manager.free(request)
+    elif case in ("skip_cache", "failed_load"):
+        request = _run_decode_turn(scheduler, 56, 20, **{case: True})
+        request.prefix_cache_hit_limit = None
+        # Only blocks that belong to a snapshot can still hit.
+        manager.block_pool.get_new_blocks(
+            manager.block_pool.free_block_queue.num_free_blocks
+        )
+    else:
+        # The local request upgrades the KV-only snapshot at the same boundary.
+        _run_decode_turn(scheduler, 56, 20)
+        request = _run_decode_turn(scheduler, 56, 20, remote=False)
+    assert manager.get_computed_blocks(request)[1] == 64
 
 
 def _make_encoder_instance_request(scheduler, text_prefix=8, image_tokens=16):

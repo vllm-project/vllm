@@ -160,6 +160,7 @@ def prompt_cache(manager, interval=None, lookback=None):
         enable_caching=True,
         hash_block_size=64,
         retention_interval=0,
+        enable_snapshot_cache=False,
     )
 
 

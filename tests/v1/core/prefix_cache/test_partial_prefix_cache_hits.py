@@ -13,6 +13,7 @@ import torch
 
 from tests.v1.core.test_prefix_caching import make_kv_cache_manager, make_request
 from tests.v1.core.utils import new_kv_cache_group
+from vllm.distributed.kv_events import BlockStored
 from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsHMA
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
@@ -36,7 +37,6 @@ from vllm.v1.kv_cache_interface import (
     get_reusable_prefix_length,
     is_mamba_prefill_checkpoint_valid,
 )
-from vllm.v1.request import RequestStatus
 
 
 @pytest.fixture(autouse=True)
@@ -99,6 +99,7 @@ def make_full_mamba_manager(
     num_prefill_checkpoint_blocks: int = 0,
     prefill_checkpoint_alignment: int | None = None,
     num_hash_lookahead_tokens: int = 0,
+    **kwargs,
 ):
     alignment = (
         (16 if prefill_checkpoint_alignment is None else prefill_checkpoint_alignment)
@@ -147,6 +148,7 @@ def make_full_mamba_manager(
         scheduler_block_size=scheduler_block_size,
         hash_block_size=hash_block_size,
         num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+        **kwargs,
     )
 
 
@@ -401,6 +403,7 @@ def test_hybrid_mamba_align_partial_hash_hit():
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
+        enable_kv_cache_events=True,
         hash_block_size=hash_block_size,
     )
 
@@ -409,6 +412,7 @@ def test_hybrid_mamba_align_partial_hash_hit():
     assert num_computed == 0
     blocks = manager.allocate_slots(req0, 6, num_computed, computed_blocks)
     assert blocks is not None
+    req0.num_computed_tokens = 6
     manager.free(req0)
     manager.new_step_starts()
 
@@ -419,10 +423,22 @@ def test_hybrid_mamba_align_partial_hash_hit():
     assert partial_mamba_block is not None
     assert partial_mamba_block[0].block_hash_num_tokens == 6
 
+    stored = [
+        event
+        for event in manager.take_events()
+        if isinstance(event, BlockStored) and event.group_idx == 1
+    ]
+    assert stored[-1].token_ids == [2, 2]
+
     req1 = make_request("1", [0, 0, 1, 1, 2, 2, 3, 3], hash_block_size, sha256)
+    req1.kv_cache_report_mode = "full"
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req1)
     assert num_computed == 6
     assert [len(group) for group in computed_blocks.blocks] == [3, 2]
+    # Only the partial snapshot was reused. The preceding block is null.
+    full, mamba = manager.take_events()
+    assert isinstance(full, BlockStored) and full.token_ids == req1.all_token_ids[:6]
+    assert mamba == stored[-1]
 
     new_blocks = manager.allocate_slots(req1, 2, num_computed, computed_blocks)
     assert new_blocks is not None
@@ -485,37 +501,32 @@ def test_hybrid_mamba_partial_tail_owner_uses_cow_on_continue():
     assert manager.allocate_slots(req0, 6, num_computed, computed_blocks) is not None
 
     partial_mamba_hash = req0.block_hashes[6 // hash_block_size - 1]
-    partial_mamba_block = manager.block_pool.get_cached_block(
-        partial_mamba_hash, kv_cache_group_ids=[1]
-    )
-    assert partial_mamba_block is not None
-    partial_mamba_block_id = partial_mamba_block[0].block_id
-    assert manager.get_blocks("0").get_block_ids()[1][1] == partial_mamba_block_id
+    source = manager.get_blocks("0").blocks[1][1]
+    partial_mamba_block_id = source.block_id
+    assert source.block_hash is None
+    assert manager.block_pool.get_cached_block(partial_mamba_hash, [1]) is None
+    assert manager.take_kv_cache_block_copies() == ([], [])
 
+    manager.new_step_starts()
     req0.num_computed_tokens = 6
     req0.append_output_token_ids([3])
     new_blocks = manager.allocate_slots(req0, 1)
     assert new_blocks is not None
 
-    # Reversed CoW for the owning request: it keeps its own block (the
-    # worker's block table is append-only), and no new mamba block is handed
-    # to the worker. The prefix-cache entry is moved to a private copy that
-    # the queued block copy fills before the next forward.
+    # The running request keeps its slot. Only the copy gets the key.
     assert new_blocks.get_block_ids()[1] == []
     assert manager.get_blocks("0").get_block_ids()[1][1] == partial_mamba_block_id
     copies, _ = manager.take_kv_cache_block_copies()
     cow_copy = next(c for c in copies if c.src_block_id == partial_mamba_block_id)
     assert cow_copy.dst_block_id != partial_mamba_block_id
-    # The source block gave up the hash; the copy target now owns the entry.
-    assert partial_mamba_block[0].block_hash is None
-    moved = manager.block_pool.get_cached_block(
-        partial_mamba_hash, kv_cache_group_ids=[1]
-    )
-    assert moved is not None
-    assert moved[0].block_id == cow_copy.dst_block_id
-    assert get_block_hash(moved[0].block_hash) == partial_mamba_hash
-    assert get_group_id(moved[0].block_hash) == 1
-    assert moved[0].block_hash_num_tokens == 6
+    assert source.block_hash is None
+    cached = manager.block_pool.get_cached_block(partial_mamba_hash, [1])
+    assert cached is not None
+    assert cached[0].block_id == cow_copy.dst_block_id
+    assert get_block_hash(cached[0].block_hash) == partial_mamba_hash
+    assert get_group_id(cached[0].block_hash) == 1
+    assert cached[0].block_hash_num_tokens == 6
+    assert manager.block_pool.is_block_unmaterialized(cached[0])
 
 
 def test_partial_hit_then_internal_checkpoint_uses_distinct_mamba_blocks():
@@ -533,6 +544,7 @@ def test_partial_hit_then_internal_checkpoint_uses_distinct_mamba_blocks():
     owner = make_request("owner", [0, 0, 1, 1, 2, 2, 3], hash_block_size, sha256)
     computed_blocks, num_computed, _ = manager.get_computed_blocks(owner)
     assert manager.allocate_slots(owner, 6, num_computed, computed_blocks) is not None
+    owner.num_computed_tokens = 6
     manager.free(owner)
     manager.new_step_starts()
 
@@ -612,11 +624,17 @@ def test_internal_checkpoint_uses_partial_hash_lifecycle():
     }
 
     manager.block_pool.free_blocks(retained)
+    request.num_computed_tokens = request.num_tokens
+    manager.cache_blocks(request, request.num_computed_tokens)
     manager.free(request)
     manager.new_step_starts()
     replay = make_request("replay", list(range(120)), hash_block_size, sha256)
     _, num_computed, _ = manager.get_computed_blocks(replay)
     assert num_computed == 112
+    # The detached block must be reclaimed exactly once with its snapshot.
+    pool = manager.block_pool
+    allocated = pool.get_new_blocks(pool.get_num_free_blocks())
+    assert sum(block is checkpoint_block for block in allocated) == 1
 
 
 def _resume_mid_block(retention_interval, prompt_len):
@@ -945,10 +963,14 @@ def test_hash_aligned_query_end_uses_regular_partial_tail():
     assert sum(not block.is_null for block in mamba_blocks) == 1
 
     partial_hash = request.block_hashes[14 // hash_block_size - 1]
+    assert manager.block_pool.get_cached_block(partial_hash, [1]) is None
+    request.num_computed_tokens = 14
+    manager.free(request)
     cached = manager.block_pool.get_cached_block(partial_hash, [1])
     assert cached is not None
     assert cached[0] is mamba_blocks[14 // mamba_block_size]
     assert cached[0].block_hash_num_tokens == 14
+    assert manager.take_kv_cache_block_copies() == ([], [])
 
 
 @pytest.mark.parametrize("case", ["local", "local_junction", "external"])
@@ -1097,12 +1119,8 @@ def test_external_mamba_hit_same_block_uses_running_cow_on_continue():
 
     source_block_id = manager.get_blocks("0").get_block_ids()[1][1]
     partial_hash = request.block_hashes[14 // hash_block_size - 1]
-    partial_block = manager.block_pool.get_cached_block(
-        partial_hash, kv_cache_group_ids=[1]
-    )
-    assert partial_block is not None
-    assert partial_block[0].block_id == source_block_id
-
+    assert manager.block_pool.get_cached_block(partial_hash, [1]) is None
+    manager.new_step_starts()
     request.num_computed_tokens = 14
     continuation_blocks = manager.allocate_slots(request, num_new_tokens=1)
     assert continuation_blocks is not None
@@ -1113,9 +1131,9 @@ def test_external_mamba_hit_same_block_uses_running_cow_on_continue():
     cow_copy = next(c for c in copies if c.src_block_id == source_block_id)
     assert cow_copy.dst_block_id != source_block_id
 
-    moved = manager.block_pool.get_cached_block(partial_hash, kv_cache_group_ids=[1])
-    assert moved is not None
-    assert moved[0].block_id == cow_copy.dst_block_id
+    cached = manager.block_pool.get_cached_block(partial_hash, kv_cache_group_ids=[1])
+    assert cached is not None
+    assert cached[0].block_id == cow_copy.dst_block_id
 
 
 def test_boundary_state_offloads_returns_cow_target():
@@ -1166,11 +1184,9 @@ def test_boundary_state_offloads_returns_cow_target():
     assert drain_boundary_state_offloads(manager) == {}
 
     partial_mamba_hash = req0.block_hashes[6 // hash_block_size - 1]
-    source_block = manager.block_pool.get_cached_block(
-        partial_mamba_hash, kv_cache_group_ids=[1]
-    )
-    assert source_block is not None
-    source_block_id = source_block[0].block_id
+    source_block_id = manager.get_blocks("0").get_block_ids()[1][1]
+    assert manager.block_pool.get_cached_block(partial_mamba_hash, [1]) is None
+    manager.new_step_starts()
 
     # Step B: the producer continues, triggering the CoW X->Y.
     req0.num_computed_tokens = 6
@@ -1239,7 +1255,12 @@ def test_finished_partial_tail_uses_table_source_once():
     source_block_id = manager.get_blocks("0").get_block_ids()[1][1]
 
     req0.num_computed_tokens = 6
+    key = req0.block_hashes[2]
+    assert manager.block_pool.get_cached_block(key, [1]) is None
     offloads = manager.finalize_partial_tail_offloads(req0)
+    cached = manager.block_pool.get_cached_block(key, [1])
+    assert cached is not None and cached[0].block_id == source_block_id
+    assert manager.take_kv_cache_block_copies() == ([], [])
 
     assert offloads == [(1, source_block_id, 6)]
     assert manager.finalize_partial_tail_offloads(req0) == []
@@ -1264,6 +1285,24 @@ def test_finished_partial_tail_uses_table_source_once():
     assert advanced_manager.finalize_partial_tail_offloads(req1) == []
 
 
+@pytest.mark.parametrize("computed,in_flight", [(0, 0), (6, 6), (7, 0)])
+def test_partial_tail_free_discards_uncommitted_or_advanced_state(computed, in_flight):
+    manager = make_full_mamba_manager(dcp_world_size=1)
+    req = make_request("owner", list(range(7)), 2, sha256)
+    assert manager.allocate_slots(req, 6) is not None
+    req.num_computed_tokens = computed
+    req.num_in_flight_tokens = in_flight
+    manager.free(req)
+    manager.new_step_starts()
+    assert manager.block_pool.get_cached_block(req.block_hashes[2], [1]) is None
+    assert manager.take_kv_cache_block_copies() == ([], [])
+    assert manager.take_boundary_state_offloads() == {}
+    # Reusing the ID after preemption must not copy from the released slot.
+    replay = make_request("owner", list(range(7)), 2, sha256)
+    assert manager.allocate_slots(replay, 6) is not None
+    assert manager.take_kv_cache_block_copies() == ([], [])
+
+
 def test_connector_finish_registers_partial_tail_before_cleanup():
     class _Connector(SupportsHMA):
         def register_finished_partial_tail(self, request, block_ids, offloads):
@@ -1280,21 +1319,12 @@ def test_connector_finish_registers_partial_tail_before_cleanup():
     scheduler.vllm_config = SimpleNamespace(
         kv_transfer_config=SimpleNamespace(is_kv_producer=True)
     )
-    scheduler.kv_cache_manager = MagicMock()
-    scheduler.kv_cache_manager.finalize_partial_tail_offloads.return_value = [
-        (1, 9, 12)
-    ]
-    scheduler.kv_cache_manager.get_block_ids_for_computed_tokens.return_value = (
-        [3],
-        [9],
-    )
-    request = SimpleNamespace(
-        request_id="0",
-        status=RequestStatus.FINISHED_STOPPED,
-        num_computed_tokens=12,
-        num_in_flight_tokens=0,
-        num_prompt_tokens=12,
-    )
+    manager = make_full_mamba_manager(dcp_world_size=1, full_block_size=2)
+    scheduler.kv_cache_manager = manager
+    request = make_request("0", list(range(7)), 2, sha256)
+    assert manager.allocate_slots(request, 6) is not None
+    request.num_computed_tokens = 6
+    source = manager.get_blocks("0").blocks[1][1]
 
     delay_free, kv_xfer_params = scheduler._connector_finished(request)
 
@@ -1302,10 +1332,12 @@ def test_connector_finish_registers_partial_tail_before_cleanup():
     assert kv_xfer_params is None
     assert connector.registered == (
         request,
-        ([3], [9]),
-        [(1, 9, 12)],
+        manager.get_block_ids("0"),
+        [(1, source.block_id, 6)],
     )
-    scheduler.kv_cache_manager.remove_skipped_blocks.assert_called_once()
+    assert source.ref_cnt == 1
+    manager.free(request)
+    assert source.ref_cnt == 0
 
 
 def test_boundary_state_offload_dropped_when_request_freed_before_drain():
@@ -1447,6 +1479,7 @@ def test_truncate_computed_blocks_preserves_sparse_prefix_positions():
     producer = make_request("producer", [0, 0, 1, 1, 2, 2, 3], hash_block_size, sha256)
     blocks, num_computed, _ = manager.get_computed_blocks(producer)
     assert manager.allocate_slots(producer, 6, num_computed, blocks) is not None
+    producer.num_computed_tokens = 6
     manager.free(producer)
     manager.new_step_starts()
 
@@ -1502,6 +1535,7 @@ def test_truncate_computed_blocks_allows_short_mamba_group_only():
     producer = make_request("producer", [0, 0, 1, 1, 2, 2, 3], hash_block_size, sha256)
     blocks, num_computed, _ = manager.get_computed_blocks(producer)
     assert manager.allocate_slots(producer, 6, num_computed, blocks) is not None
+    producer.num_computed_tokens = 6
     manager.free(producer)
     manager.new_step_starts()
 
@@ -1529,7 +1563,8 @@ def test_truncate_computed_blocks_allows_short_mamba_group_only():
     assert [len(group) for group in blocks.blocks] == [3, 2]
 
 
-def test_hybrid_mamba_partial_tail_owner_continue_preserves_later_hit():
+@pytest.mark.parametrize("full_block_size", [2, 4])
+def test_hybrid_mamba_partial_tail_owner_continue_preserves_later_hit(full_block_size):
     hash_block_size = 2
     block_size = 2 * hash_block_size
     kv_cache_config = KVCacheConfig(
@@ -1539,7 +1574,7 @@ def test_hybrid_mamba_partial_tail_owner_continue_preserves_later_hit():
             new_kv_cache_group(
                 ["full"],
                 AttentionSpec(
-                    block_size=hash_block_size,
+                    block_size=full_block_size,
                     num_kv_heads=1,
                     head_size=1,
                     dtype=torch.float32,
@@ -1568,48 +1603,46 @@ def test_hybrid_mamba_partial_tail_owner_continue_preserves_later_hit():
     assert num_computed == 0
     assert manager.allocate_slots(req0, 6, num_computed, computed_blocks) is not None
 
-    partial_mamba_hash = req0.block_hashes[6 // hash_block_size - 1]
-    partial_mamba_block = manager.block_pool.get_cached_block(
-        partial_mamba_hash, kv_cache_group_ids=[1]
-    )
-    assert partial_mamba_block is not None
-    partial_mamba_block_id = partial_mamba_block[0].block_id
-
+    partial_mamba_block_id = manager.get_blocks("0").get_block_ids()[1][1]
+    manager.new_step_starts()
     req0.num_computed_tokens = 6
+    manager.cache_blocks(req0, req0.num_computed_tokens)
     req0.append_output_token_ids([3])
     assert manager.allocate_slots(req0, 1) is not None
-    # The owner moved the prefix-cache entry to a private copy; capture its id.
+    # Only the checkpoint copy should be visible to a later request.
     owner_copies, _ = manager.take_kv_cache_block_copies()
     cow_copy = next(c for c in owner_copies if c.src_block_id == partial_mamba_block_id)
-    moved_block_id = cow_copy.dst_block_id
+    checkpoint_id = cow_copy.dst_block_id
+    if full_block_size == 4:
+        # Completing the attention block must preserve the six-token hit.
+        req0.num_computed_tokens = 7
+        manager.new_step_starts()
+        assert manager.allocate_slots(req0, 1) is not None
     manager.new_step_starts()
 
     req1 = make_request("1", [0, 0, 1, 1, 2, 2, 4, 4], hash_block_size, sha256)
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req1)
     assert num_computed == 6
-    # The later request hits the moved (private-copy) entry, not the source.
-    assert computed_blocks.get_block_ids()[1][1] == moved_block_id
+    assert computed_blocks.get_block_ids()[1][1] == checkpoint_id
 
     new_blocks = manager.allocate_slots(req1, 2, num_computed, computed_blocks)
     assert new_blocks is not None
     mamba_new_block_ids = new_blocks.get_block_ids()[1]
     assert len(mamba_new_block_ids) == 1
-    assert mamba_new_block_ids[0] != moved_block_id
-    # The hitting request CoWs from the moved entry into its own private block.
+    assert mamba_new_block_ids[0] != checkpoint_id
+    # The reader copies the checkpoint into its own private block.
     copies, _ = manager.take_kv_cache_block_copies()
     assert (
         KVCacheBlockCopy(
-            src_block_id=moved_block_id,
+            src_block_id=checkpoint_id,
             dst_block_id=mamba_new_block_ids[0],
         )
         in copies
     )
 
 
-def test_hybrid_mamba_moved_partial_entry_defers_same_step_hit():
-    """The owner's move re-arms the same-step guard: the moved entry is
-    filled by this step's copy, and chained same-step copies read stale
-    sources, so a request hitting it in the move step must be deferred."""
+def test_hybrid_mamba_deferred_partial_entry_defers_same_step_hit():
+    """A sibling cannot copy from the checkpoint until the next step."""
     hash_block_size = 2
     block_size = 2 * hash_block_size
     kv_cache_config = KVCacheConfig(
@@ -1649,19 +1682,18 @@ def test_hybrid_mamba_moved_partial_entry_defers_same_step_hit():
     assert manager.allocate_slots(req0, 6, num_computed, computed_blocks) is not None
     manager.new_step_starts()
 
-    # The owning request continues decoding: the partial entry moves to a
-    # private copy in this step.
+    # The writer continues, publishing its copy destination.
     req0.num_computed_tokens = 6
     req0.append_output_token_ids([3])
     assert manager.allocate_slots(req0, 1) is not None
 
-    # A request hitting the moved entry in the SAME step must be deferred.
+    # The copy has not run yet, so the sibling must wait.
     req1 = make_request("1", [0, 0, 1, 1, 2, 2, 4, 4], hash_block_size, sha256)
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req1)
     assert num_computed == 6
     assert manager.allocate_slots(req1, 2, num_computed, computed_blocks) is None
 
-    # Next step the moved entry is consumable.
+    # Next step the checkpoint is consumable.
     manager.new_step_starts()
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req1)
     assert num_computed == 6
@@ -1706,6 +1738,7 @@ def test_hybrid_full_attention_partial_hash_hit_uses_cow():
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req0)
     assert num_computed == 0
     assert manager.allocate_slots(req0, 6, num_computed, computed_blocks) is not None
+    req0.num_computed_tokens = 6
     manager.free(req0)
     manager.new_step_starts()
 
@@ -1780,6 +1813,7 @@ def test_hybrid_partial_hit_cow_target_starts_uncached():
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req0)
     assert num_computed == 0
     assert manager.allocate_slots(req0, 6, num_computed, computed_blocks) is not None
+    req0.num_computed_tokens = 6
     manager.free(req0)
     manager.new_step_starts()
 
@@ -1825,7 +1859,8 @@ def test_hybrid_partial_hit_cow_target_starts_uncached():
     assert partial_mamba_block[0].block_hash_num_tokens == 6
 
 
-def test_hybrid_partial_hash_truncates_full_attention_hit_length():
+@pytest.mark.parametrize("enable_snapshot_cache", [True, False])
+def test_hybrid_partial_hash_truncates_full_attention_hit_length(enable_snapshot_cache):
     hash_block_size = 2
     block_size = 2 * hash_block_size
     kv_cache_config = KVCacheConfig(
@@ -1856,6 +1891,8 @@ def test_hybrid_partial_hash_truncates_full_attention_hit_length():
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
+        enable_kv_cache_events=True,
+        enable_snapshot_cache=enable_snapshot_cache,
         hash_block_size=hash_block_size,
     )
     pool = manager.block_pool
@@ -1892,9 +1929,22 @@ def test_hybrid_partial_hash_truncates_full_attention_hit_length():
         block_size=block_size,
     )
 
+    if enable_snapshot_cache:
+        # Block hashes alone do not make a resumable snapshot.
+        assert manager.get_computed_blocks(req)[1:] == (0, 10)
+        assert manager.allocate_slots(req, 6, delay_cache_blocks=True)
+        manager.cache_blocks(req, 6)
+    manager.take_events()
+    req.kv_cache_report_mode = "full"
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req)
     assert num_computed == 6
     assert [len(group) for group in computed_blocks.blocks] == [2, 2]
+    if enable_snapshot_cache:
+        # The second attention block is cached at 8, with no alias at 6.
+        attention, mamba = manager.take_events()
+        assert isinstance(attention, BlockStored)
+        assert attention.token_ids == req.all_token_ids[:4]
+        assert isinstance(mamba, BlockStored) and mamba.token_ids == [2, 2]
 
 
 def test_cow_retained_blocks_returned_for_release():
@@ -1936,7 +1986,7 @@ def test_cow_retained_blocks_returned_for_release():
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req0)
     assert manager.allocate_slots(req0, 6, num_computed, computed_blocks) is not None
 
-    # The owner's move queues a copy and retains both endpoints.
+    # Continuing queues a copy and retains both endpoints.
     req0.num_computed_tokens = 6
     req0.append_output_token_ids([3])
     assert manager.allocate_slots(req0, 1) is not None
@@ -2385,12 +2435,15 @@ def test_opted_out_scratch_group_keeps_partial_hash_hits():
     req0 = make_request("0", [0, 0, 1, 1, 2, 2, 3], hash_block_size, sha256)
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req0)
     assert manager.allocate_slots(req0, 6, num_computed, computed_blocks) is not None
+    req0.num_computed_tokens = 6
     manager.free(req0)
     manager.new_step_starts()
 
     req1 = make_request("1", [0, 0, 1, 1, 2, 2, 3, 3], hash_block_size, sha256)
     _, num_computed, _ = manager.get_computed_blocks(req1)
     assert num_computed == 6
+    # An uncached circular buffer cannot cause divergent hits.
+    assert manager.get_computed_blocks_for_connector(req1)[1:] == (6, 0, False)
 
 
 def test_kpool_tail_supports_128_token_partial_hash_hits():
@@ -2451,6 +2504,7 @@ def test_kpool_tail_supports_128_token_partial_hash_hits():
         manager.allocate_slots(req0, len(shared_prefix), num_computed, computed_blocks)
         is not None
     )
+    req0.num_computed_tokens = len(shared_prefix)
     manager.free(req0)
     manager.new_step_starts()
 
@@ -2474,6 +2528,7 @@ def test_hybrid_partial_hash_hit_uses_cow_under_dcp(dcp_world_size: int):
     req0 = make_request("dcp-owner", [0, 0, 1, 1, 2, 2, 3], 2, sha256)
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req0)
     assert manager.allocate_slots(req0, 6, num_computed, computed_blocks) is not None
+    req0.num_computed_tokens = 6
     manager.free(req0)
     manager.new_step_starts()
 
@@ -2959,7 +3014,10 @@ def test_dcp_truncated_partial_hit_reuses_materialized_block_without_chained_cow
     manager.block_pool.free_blocks(retained)
 
 
-def test_partial_hit_defers_when_only_unmaterialized_full_attention_block_exists():
+@pytest.mark.parametrize("enable_snapshot_cache", [True, False])
+def test_partial_hit_defers_when_only_unmaterialized_full_attention_block_exists(
+    enable_snapshot_cache,
+):
     """A partial hit whose only full-attention block was cached in the current
     step must be deferred until next step instead of CoW-copying uncomputed KV."""
     manager = make_full_mamba_manager(
@@ -2969,8 +3027,9 @@ def test_partial_hit_defers_when_only_unmaterialized_full_attention_block_exists
         mamba_block_size=896,
         num_blocks=64,
         num_prefill_checkpoint_blocks=1,
+        retention_interval=0,
+        enable_snapshot_cache=enable_snapshot_cache,
     )
-    manager.coordinator.retention_interval = 0
 
     prefix_1024 = list(range(1024))
     req0 = make_request("req0", prefix_1024 + [9999], 128, sha256)
@@ -2987,18 +3046,19 @@ def test_partial_hit_defers_when_only_unmaterialized_full_attention_block_exists
     assert b1 is not None
     manager.evict_blocks({b1[0].block_id})
 
-    # Step 2: req1 starts from 0 and caches fresh block B3 at 7168.
+    # Recompute the shared boundary at 1024 using a fresh block B3 at 7168.
     shared_7500 = prefix_1024 + list(range(10000, 10000 + 6476))
     req1 = make_request("req1", shared_7500 + list(range(20000, 20500)), 128, sha256)
     req2 = make_request("req2", shared_7500 + list(range(30000, 30500)), 128, sha256)
 
     cb1, nc1, _ = manager.get_computed_blocks(req1)
     assert nc1 == 0
+    if enable_snapshot_cache:
+        req1.shared_prefix_boundary = 1024
     assert manager.allocate_slots(req1, len(req1.all_token_ids), nc1, cb1) is not None
     b3 = manager.get_blocks("req1").blocks[0][0]
 
-    # req2 hits B3 in full-attn, truncated to Mamba's 1024; no materialized
-    # partial full-attn block exists at 1024, so req2 must defer.
+    # The new snapshot uses B3, which is not materialized yet.
     cb2, nc2, _ = manager.get_computed_blocks(req2)
     assert nc2 == 1024
     assert cb2.blocks[0] == [b3]
@@ -3084,8 +3144,9 @@ def test_same_step_duplicate_block_does_not_defer_materialized_hit():
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
 @pytest.mark.parametrize("resume_from_hit", [False, True])
+@pytest.mark.parametrize("enable_snapshot_cache", [True, False])
 def test_resumed_prefill_never_caches_skipped_block_as_decode_boundary(
-    async_scheduling: bool, resume_from_hit: bool
+    async_scheduling: bool, resume_from_hit: bool, enable_snapshot_cache: bool
 ):
     """Regression test for #70066: a preempted request resuming past its
     original prompt length (prompt=50, resumed to 95, block_size=64,
@@ -3103,10 +3164,9 @@ def test_resumed_prefill_never_caches_skipped_block_as_decode_boundary(
         mamba_block_size=mamba_block_size,
         num_blocks=64,
         num_prefill_checkpoint_blocks=1,
+        retention_interval=0,
+        enable_snapshot_cache=enable_snapshot_cache,
     )
-    manager.coordinator.retention_interval = 0
-    mamba_manager = manager.coordinator.single_type_managers[1]
-    mamba_manager.keep_decode_resume_state = True
 
     tokens = list(range(200))
     if resume_from_hit:
@@ -3185,6 +3245,7 @@ def test_resumed_prefill_never_caches_skipped_block_as_decode_boundary(
         request2.append_output_token_ids([tokens[pos]])
         assert manager.allocate_slots(request2, 1) is not None
         request2.num_computed_tokens = pos + 1
+        manager.cache_blocks(request2, request2.num_computed_tokens)
         manager.new_step_starts()
 
     manager.free(request2)
@@ -3195,7 +3256,10 @@ def test_resumed_prefill_never_caches_skipped_block_as_decode_boundary(
     assert hit_128 is not None and hit_128[0].block_hash_num_tokens == 128
 
 
-def test_two_token_resumed_prefill_crossing_block_boundary_never_caches_skipped_block():
+@pytest.mark.parametrize("enable_snapshot_cache", [True, False])
+def test_two_token_resumed_prefill_crossing_block_boundary_never_caches_skipped_block(
+    enable_snapshot_cache,
+):
     """A 2-token resumed prefill `[63, 65)` (`prompt=50, num_tokens=65,
     block_size=64`) has `start + 1 == prefill_end` yet runs as prefill and
     skips block 0's end state at 64. Freeing it must not cache block 0 as
@@ -3209,10 +3273,9 @@ def test_two_token_resumed_prefill_crossing_block_boundary_never_caches_skipped_
         mamba_block_size=mamba_block_size,
         num_blocks=32,
         num_prefill_checkpoint_blocks=1,
+        retention_interval=0,
+        enable_snapshot_cache=enable_snapshot_cache,
     )
-    manager.coordinator.retention_interval = 0
-    mamba_manager = manager.coordinator.single_type_managers[1]
-    mamba_manager.keep_decode_resume_state = True
 
     tokens = list(range(80))
     request = make_request("resumed_2tok", tokens[:50], hash_block_size, sha256)

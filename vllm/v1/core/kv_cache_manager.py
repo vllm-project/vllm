@@ -29,6 +29,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     get_kv_cache_kind,
 )
+from vllm.v1.core.snapshot_coordinator import SnapshotKVCacheCoordinator
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -198,6 +199,8 @@ class KVCacheManager:
         metrics_collector: KVCacheMetricsCollector | None = None,
         watermark: float = 0.0,
         enable_mamba_shared_prefix_checkpoint: bool = False,
+        enable_snapshot_cache: bool = True,
+        cache_kv_only_after_remote_prefill: bool = False,
     ) -> None:
         self.max_model_len = max_model_len
         # When unset, fall back to `max_model_len` so the recycling-aware cap
@@ -226,7 +229,13 @@ class KVCacheManager:
             scheduler_block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
             metrics_collector=self.metrics_collector,
+            enable_snapshot_cache=enable_snapshot_cache,
         )
+        self.coordinator.cache_kv_only_after_remote_prefill = (
+            cache_kv_only_after_remote_prefill
+        )
+        # Evicting one cached prefix can free many blocks in the same step.
+        self.evicts_whole_prefixes = self.coordinator.snapshot_cache is not None
         # One predicate, read by both sides of the feature, so the scheduler
         # cannot end a chunk at a junction the manager would refuse -- a refused
         # junction costs a forward pass and displaces the block-boundary stop.
@@ -374,13 +383,9 @@ class KVCacheManager:
 
     def iter_free_block_hashes(self, max_blocks: int) -> Iterator[BlockHashInfo]:
         """Yield hash metadata for up to `max_blocks` free blocks in eviction order."""
-        if max_blocks <= 0:
-            return
         pool = self.block_pool
         aliases = pool.cached_block_hashes_by_block
-        for block in itertools.islice(
-            pool.free_block_queue.iter_blocks_after(None), max_blocks
-        ):
+        for block in pool.get_blocks_near_eviction(max(max_blocks, 0)):
             bid = block.block_id
             secondary = aliases.get(bid) if aliases else None
             yield BlockHashInfo(
@@ -389,6 +394,12 @@ class KVCacheManager:
                 secondary_hashes=tuple(secondary) if secondary else (),
                 num_tokens=block.block_hash_num_tokens,
             )
+
+    def iter_eviction_candidates(self, min_blocks: int) -> Iterator[BlockHashInfo]:
+        """Yield the next blocks to evict, at least the longest prefix's worth."""
+        if (cache := self.coordinator.snapshot_cache) is not None:
+            min_blocks = max(min_blocks, cache.max_eviction_blocks)
+        return self.iter_free_block_hashes(min_blocks)
 
     def make_prefix_cache_stats(self) -> PrefixCacheStats | None:
         """Get (and reset) the prefix cache stats.
@@ -525,7 +536,9 @@ class KVCacheManager:
             and self.enable_kv_cache_events
             and getattr(request, "kv_cache_report_mode", "incremental") == "full"
         ):
-            self.coordinator.emit_cached_block_events(request, computed_blocks)
+            self.coordinator.emit_cached_block_events(
+                request, computed_blocks, num_new_computed_tokens
+            )
 
         # The junction to pin is where the lagging sparse-retention group stops
         # (``num_new_computed_tokens``) plus the uncached shared prefix -- i.e.
@@ -534,6 +547,11 @@ class KVCacheManager:
         shared_prefix_boundary = (
             num_new_computed_tokens + num_uncached if num_uncached else 0
         )
+
+        if self.retained_hit_group_ids and isinstance(
+            self.coordinator, SnapshotKVCacheCoordinator
+        ):
+            self.coordinator.extend_retained_hits(request, computed_blocks)
 
         blocks = self.create_kv_cache_blocks(computed_blocks)
         return blocks, num_new_computed_tokens, shared_prefix_boundary
@@ -590,6 +608,14 @@ class KVCacheManager:
             return *self.get_computed_blocks(request, max_cache_hit_length), False
 
         num_local = per_group_hits[fa_group_id]
+        groups = self.kv_cache_config.kv_cache_groups
+        if coordinator.snapshot_cache is not None and all(
+            hit == num_local or not group.prefix_cacheable
+            for hit, group in zip(per_group_hits, groups, strict=True)
+        ):
+            # Snapshot lookup also finds the shared prefix.
+            return *self.get_computed_blocks(request, max_cache_hit_length), False
+
         blocks = self.create_kv_cache_blocks(computed)
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local
@@ -840,6 +866,9 @@ class KVCacheManager:
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
             or num_external_computed_tokens > 0
         ):
+            if num_new_computed_tokens and self.coordinator.snapshot_cache is not None:
+                end = num_local_computed_tokens // self.block_pool.hash_block_size
+                self.coordinator.snapshot_cache.touch(request.block_hashes[end - 1])
             # Append the new computed blocks to the request blocks until now to
             # avoid the case where the new blocks cannot be allocated.
             self.coordinator.allocate_new_computed_blocks(
@@ -887,6 +916,14 @@ class KVCacheManager:
         self.coordinator.cache_blocks(request, num_tokens_to_cache)
 
         return self.create_kv_cache_blocks(new_blocks)
+
+    def keep_decode_states(self) -> None:
+        """Hold the latest decode states for connectors that store them at finish."""
+        for manager in self.coordinator.single_type_managers:
+            if isinstance(manager, MambaManager):
+                manager.keep_decode_states()
+                if manager.keep_decode_resume_state:
+                    self.coordinator.holds_decode_states = True
 
     def cache_retained_blocks(self, request: Request) -> None:
         """Publish retained checkpoint keys before a connector stores them."""
@@ -1135,6 +1172,11 @@ class KVCacheManager:
         if self.enable_caching:
             self.coordinator.cache_blocks(request, num_computed_tokens)
 
+    def on_host_blocks_cached(self, request: Request, start: int, end: int) -> None:
+        """HiSparse finished copying these tokens of the request to the host."""
+        if isinstance(self.coordinator, SnapshotKVCacheCoordinator):
+            self.coordinator.cache_snapshots(request, start, end)
+
     def create_kv_cache_blocks(
         self, blocks: tuple[list[KVCacheBlock], ...]
     ) -> KVCacheBlocks:
@@ -1283,11 +1325,7 @@ class KVCacheManager:
         """
         offloads: list[tuple[int, int, int]] = []
         for mgr in self.coordinator.single_type_managers:
-            finalized = mgr.finalize_partial_tail_offload(
-                request.request_id,
-                request.num_computed_tokens,
-                request.num_in_flight_tokens,
-            )
+            finalized = mgr.finalize_partial_tail_offload(request)
             if finalized is None:
                 continue
             group_id, block, boundary_tokens = finalized

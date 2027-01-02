@@ -7,6 +7,7 @@ from collections.abc import Iterator
 import pytest
 
 from tests.v1.kv_offload.conftest import positions_for
+from vllm.v1.core.eviction_index import EvictionIndex
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     OffloadKey,
@@ -17,13 +18,12 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.policies.arc import ARCCachePolicy
 from vllm.v1.kv_offload.cpu.policies.base import ChunkStatus
-from vllm.v1.kv_offload.cpu.policies.eviction_index import EvictionIndex
 
 
 class _CountingIndex:
     """Wrapper counting entries yielded during an eviction scan."""
 
-    def __init__(self, wrapped: EvictionIndex[int]) -> None:
+    def __init__(self, wrapped: EvictionIndex[OffloadKey, int]) -> None:
         self._wrapped = wrapped
         self.yielded = 0
 
