@@ -6,6 +6,7 @@ import json
 from collections.abc import Generator
 
 import pytest
+import regex as re
 
 from vllm.entrypoints.generate.base.protocol import (
     DeltaMessage,
@@ -360,3 +361,39 @@ def test_extract_tool_calls_streaming_incremental(
     assert len(actual_tool_calls) > 0
     # check tool call format
     assert_tool_calls(actual_tool_calls, expected_tool_calls)
+
+
+@pytest.mark.parametrize(
+    "argument",
+    [
+        "a </tool_call> b",
+        'say "hi" </tool_call>',
+        '<tool_call>{"name": "f", "arguments": {}}</tool_call>',
+    ],
+    ids=["end_tag", "end_tag_after_escaped_quotes", "whole_tool_call"],
+)
+def test_tool_call_tags_inside_argument(ernie45_tool_parser, argument):
+    """Tags inside a string argument must not end the call or lose the next one."""
+    expected = [("first", {"x": argument}), ("second", {"x": "c"})]
+    model_output = "".join(
+        f"<tool_call>\n{json.dumps({'name': name, 'arguments': args})}\n</tool_call>\n"
+        for name, args in expected
+    )
+    request = ChatCompletionRequest(model=MODEL, messages=[])
+
+    complete = ernie45_tool_parser.extract_tool_calls(model_output, request).tool_calls
+    streamed = []
+    # Each tag is a single token, so it always arrives whole. Split the text here
+    # because decoding token by token adds spaces around the tags.
+    for delta_text in re.split(r"(</?tool_call>)", model_output):
+        delta = ernie45_tool_parser.extract_tool_calls_streaming(
+            "", "", delta_text, [], [], [], request
+        )
+        if delta is not None:
+            streamed.extend(delta.tool_calls)
+
+    for tool_calls in (complete, streamed):
+        assert [
+            (call.function.name, json.loads(call.function.arguments))
+            for call in tool_calls
+        ] == expected
