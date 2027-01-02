@@ -24,6 +24,7 @@ the hashes of the blocks after the last null page, without tokens. A chunk with
 no captured store keeps the placeholder payload.
 """
 
+import weakref
 from collections import OrderedDict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
@@ -139,7 +140,7 @@ class _RequestEventContext:
     all_token_ids: Sequence[int]
     lora_request: "LoRARequest | None"
     extra_keys_by_block_size: dict[int, _BlockExtraKeys]
-    kv_transfer_params: dict[str, Any] | None
+    request_ref: weakref.ReferenceType[Request]
     group_configs: dict[int, "GroupOffloadConfig"]
     # Captured stores that wait for their stored event.
     pending_stores: dict[OffloadKey, _OffloadEventMetadata] = field(
@@ -174,12 +175,6 @@ def _is_recurrent_group(group_config: "GroupOffloadConfig") -> bool:
 def _has_meta_prompt_embeds(request: Request) -> bool:
     # Meta tensors have a shape but no data to hash for event extra keys.
     return request.prompt_embeds is not None and request.prompt_embeds.is_meta
-
-
-def _is_p_side_truncated(kv_transfer_params: dict[str, Any] | None) -> bool:
-    return kv_transfer_params is not None and bool(
-        kv_transfer_params.get("_p_side_truncated")
-    )
 
 
 def _as_state_checkpoint(meta: _OffloadEventMetadata) -> _OffloadEventMetadata:
@@ -330,7 +325,7 @@ class OffloadingEventsTracker:
         groups = {}
         if (
             not request.resumable
-            and not _is_p_side_truncated(request.kv_transfer_params)
+            and not request.prefill_truncated
             and not _has_meta_prompt_embeds(request)
         ):
             groups = {g.group_idx: g for g in group_configs if describes_group(g)}
@@ -346,13 +341,22 @@ class OffloadingEventsTracker:
                 )
                 for size in sizes
             },
-            kv_transfer_params=request.kv_transfer_params,
+            request_ref=weakref.ref(request),
             group_configs=groups,
         )
 
+    def _request_context(self, req_id: str) -> _RequestEventContext | None:
+        # A later connector may truncate the prompt after on_new_request.
+        state = self._request_contexts.get(req_id)
+        if state is not None and state.group_configs:
+            request = state.request_ref()
+            if request is not None and request.prefill_truncated:
+                state.group_configs.clear()
+        return state
+
     def on_request_removed(self, req_id: str) -> None:
         """Mark a removed request's event context eligible for pruning."""
-        if req_id not in self._request_contexts:
+        if self._request_context(req_id) is None:
             return
         self._retired_request_contexts[req_id] = None
         self._retired_request_contexts.move_to_end(req_id)
@@ -376,9 +380,6 @@ class OffloadingEventsTracker:
             or boundary <= 0
             or boundary % group_config.tokens_per_chunk != 0
         ):
-            return None
-        # A connector may truncate the request after registration.
-        if _is_p_side_truncated(state.kv_transfer_params):
             return None
         chunk_idx = boundary // group_config.tokens_per_chunk - 1
         last_hash_idx = (chunk_idx + 1) * group_config.hashes_per_chunk
@@ -754,7 +755,7 @@ class OffloadingEventsTracker:
                 (event.medium, event.ownership), 1 << len(self._residency_bits)
             )
         req_state = (
-            self._request_contexts.get(event.req_id)
+            self._request_context(event.req_id)
             if self.self_describing_enabled and event.req_id is not None
             else None
         )

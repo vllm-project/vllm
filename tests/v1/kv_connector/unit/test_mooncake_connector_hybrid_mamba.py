@@ -276,7 +276,7 @@ def test_hybrid_gdn_remote_decode_truncates_prefill_before_cache_lookup():
     assert request.num_prompt_tokens == len(original_tokens) - 1
     assert request.max_tokens == 1
     assert request.kv_transfer_params is not None
-    assert request.kv_transfer_params["_p_side_truncated"] is True
+    assert request.prefill_truncated is True
 
     # Prefix-cache matching must not mutate the request after its local lookup.
     assert connector.get_num_new_matched_tokens(request, 0) == (0, False)

@@ -1580,7 +1580,6 @@ def test_mamba_n1_p_side_truncation():
         prompt_embeds=embeds,
         prompt_is_token_ids=[True, False, True],
     )
-    # OffloadingConnector can retain this reference before NIXL sees the request.
     observed_params = req.kv_transfer_params
 
     sched.on_new_request(req)
@@ -1591,8 +1590,10 @@ def test_mamba_n1_p_side_truncation():
     assert list(req.all_token_ids) == [11, 0]
     assert req.num_prompt_tokens == 2
     assert req.max_tokens == 1
-    assert observed_params is not None
-    assert observed_params["_p_side_truncated"] is True
+    assert req.prefill_truncated is True
+    assert observed_params is req.kv_transfer_params
+    assert observed_params is not params
+    assert observed_params == params
     assert params == {"do_remote_decode": True}  # Shared by parallel samples.
 
     assert sched.get_num_new_matched_tokens(req, 0) == (0, False)

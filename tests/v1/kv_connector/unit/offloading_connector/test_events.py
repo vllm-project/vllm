@@ -529,7 +529,7 @@ def test_placeholder_store_omits_prompt_embedding_keys(resumable):
         resumable=resumable,
     )
     if not resumable:
-        request.kv_transfer_params = {"_p_side_truncated": True}
+        request.prefill_truncated = True
     tracker = _tracker()
     tracker.on_new_request(request, (_group_config(),))
     key = make_offload_key(request.block_hashes[0], 0)
@@ -745,7 +745,8 @@ def _real_request(
     )
 
 
-def test_direct_fs_releases_event_metadata(tmp_path):
+@pytest.mark.parametrize("truncated", [False, True])
+def test_direct_fs_releases_event_metadata(tmp_path, truncated):
     spec = FSOffloadingSpec(
         replace(
             make_offloading_config(
@@ -762,6 +763,7 @@ def test_direct_fs_releases_event_metadata(tmp_path):
     tracker = OffloadingEventsTracker(spec.kv_events_config)
     group = _group_config()
     req = _real_request("req", list(range(12)), [_hash(i) for i in range(3)])
+    req.prefill_truncated = truncated
     tracker.on_new_request(req, (group,))
     keys = _record_chunks(tracker, req, group, 2)
     tracker.record_lookup(req, group, 2, make_offload_key(req.block_hashes[2], 0))
@@ -776,6 +778,26 @@ def test_direct_fs_releases_event_metadata(tmp_path):
         [_stored_event(keys[1:], Medium.STORAGE, req_id=req.request_id, positions=[8])]
     )
     assert not placeholder.token_ids
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+@pytest.mark.parametrize("retired", [False, True])
+def test_store_uses_request_truncation_state(truncated, retired):
+    request = _real_request("req", [1, 2, 3, 4], [_hash(0)])
+    request.kv_transfer_params = {"_p_side_truncated": not truncated}
+    group = _group_config()
+    key = make_offload_key(_hash(0), group.group_idx)
+    tracker = _tracker()
+    tracker.on_new_request(request, (group,))
+    # A later connector in MultiConnector can still truncate the prompt.
+    request.prefill_truncated = truncated
+    if retired:
+        tracker.on_request_removed("req")
+        del request
+
+    [stored] = tracker.take_events([_stored_event([key], req_id="req", positions=[4])])
+    assert isinstance(stored, BlockStored)
+    assert stored.token_ids == ([] if truncated else [1, 2, 3, 4])
 
 
 def test_retired_request_context_survives_until_pruned():

@@ -253,15 +253,14 @@ def truncate_prompt_for_prefill(
     request: "Request", stop: int, hash_block_size: int | None, hash_lookahead: int
 ) -> None:
     """Shorten P's prompt once, before its local cache lookup."""
-    params = request.kv_transfer_params
-    assert params is not None
-    if params.get("_p_side_truncated") or not 0 < stop < request.num_prompt_tokens:
+    assert request.kv_transfer_params is not None
+    if request.prefill_truncated or not 0 < stop < request.num_prompt_tokens:
         return
 
     assert hash_block_size is not None
     request.truncate_prompt(stop, hash_block_size, hash_lookahead)
     request.max_tokens = 1
-    params["_p_side_truncated"] = True
+    request.prefill_truncated = True
 
 
 def clip_ssm_state_blocks(blocks: list[int], num_spec_blocks: int) -> list[int]:
