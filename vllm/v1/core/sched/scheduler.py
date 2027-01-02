@@ -543,11 +543,17 @@ class Scheduler(SchedulerInterface):
         self._parked_reserved_blocks = 0
 
         # Requests with an async KV load, by stage (KV_FETCH_STAGES).
-        # None when not tracked (no KV connector, or no stats or load cap).
         self._kv_fetch_stages: dict[Request, str] | None = (
             {}
             if self.connector is not None
-            and (self.collect_stats or self.scheduler_config.max_num_inflight_kv_loads)
+            and (
+                self.collect_stats
+                or self.scheduler_config.max_num_inflight_kv_loads
+                or (
+                    self.scheduler_config.enable_chunked_prefill
+                    and self.scheduler_config.long_prefill_token_threshold > 0
+                )
+            )
             else None
         )
         self._kv_fetch_counts: dict[str, int] = dict.fromkeys(KV_FETCH_STAGES, 0)
@@ -3601,10 +3607,14 @@ class Scheduler(SchedulerInterface):
 
     def _effective_long_prefill_threshold(self, num_eligible_reqs: int) -> int:
         scheduler_config = self.scheduler_config
-        if not scheduler_config.enable_chunked_prefill or num_eligible_reqs <= 1:
-            return 0
         threshold = scheduler_config.long_prefill_token_threshold
-        if threshold <= 0 or not self.adaptive_long_prefill_threshold:
+        if not scheduler_config.enable_chunked_prefill or threshold <= 0:
+            return 0
+        # Pending KV loads cannot use this step's budget. Completed loads can.
+        num_eligible_reqs -= self._kv_fetch_counts[KV_FETCH_IN_PROGRESS]
+        if num_eligible_reqs <= 1:
+            return 0
+        if not self.adaptive_long_prefill_threshold:
             return threshold
         # Floor the cap at a fair share of the input budget so it never
         # cuts a request below max_num_batched_tokens / num requests.

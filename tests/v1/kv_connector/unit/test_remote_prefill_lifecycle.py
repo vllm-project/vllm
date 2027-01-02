@@ -89,6 +89,46 @@ def test_max_async_kv_loads_per_step(max_num_seqs, max_inflight, expected_loadin
         assert _kv_fetch_stages(scheduler)[1] == num_loading
 
 
+@pytest.mark.parametrize(
+    "adaptive, num_loads, completed, expected_local",
+    [
+        (False, 1, False, [96]),
+        (False, 1, False, [16, 16]),
+        (False, 1, True, [16]),
+        (True, 1, False, [96]),
+        (True, 1, False, [48, 48]),
+        (True, 1, True, [32, 32]),
+        (True, 2, False, []),
+    ],
+)
+def test_long_prefill_threshold_during_kv_load(
+    adaptive, num_loads, completed, expected_local
+):
+    """Only pending loads are excluded, even when stats and load limits are off."""
+    config = create_vllm_config(max_num_batched_tokens=96)
+    config.scheduler_config.long_prefill_token_threshold = 16
+    config.scheduler_config.long_prefill_token_threshold_adaptive = adaptive
+    scheduler = create_scheduler(config, collect_stats=False)
+    remote = [
+        create_request(num_tokens=48, do_remote_prefill=True) for _ in range(num_loads)
+    ]
+    for request in remote:
+        scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert all(r.status == RequestStatus.WAITING_FOR_REMOTE_KVS for r in remote)
+    received = {r.request_id for r in remote} if completed else None
+    scheduler.update_from_output(
+        output, create_model_runner_output([], finished_recving=received)
+    )
+
+    local = [create_request(num_tokens=128) for _ in expected_local]
+    for request in local:
+        scheduler.add_request(request)
+    scheduled = scheduler.schedule().num_scheduled_tokens
+    assert all((r.request_id in scheduled) == completed for r in remote)
+    assert [scheduled[r.request_id] for r in local] == expected_local
+
+
 def _remote_scheduler(max_num_seqs: int, max_num_inflight_kv_loads: int):
     vllm_config = create_vllm_config(max_num_seqs=max_num_seqs)
     vllm_config.scheduler_config.max_num_inflight_kv_loads = max_num_inflight_kv_loads

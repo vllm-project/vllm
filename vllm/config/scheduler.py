@@ -108,7 +108,8 @@ class SchedulerConfig:
     Ignored when chunked prefill is disabled.
 
     The cap is not applied when the request is the only one in the batch,
-    since there is no other request for it to starve."""
+    since there is no other request for it to starve. Requests with an async
+    KV load in progress do not count toward this check."""
 
     enable_prefill_progress: bool = False
     """Report per-request prefill progress to the frontend, so a router can
@@ -118,8 +119,8 @@ class SchedulerConfig:
     long_prefill_token_threshold_adaptive: bool = Field(default=False)
     """Floor the effective long prefill token threshold at a fair share of
     the token budget: max_num_batched_tokens divided by the number of
-    queued and running requests. Only applies when
-    long_prefill_token_threshold is nonzero."""
+    queued and running requests, excluding async KV loads in progress.
+    Only applies when long_prefill_token_threshold is nonzero."""
 
     pp_microbatch_min_tokens: int = Field(default=4096, ge=0)
     """Lower bound on the per-step prefill token limit for pipeline parallelism.
