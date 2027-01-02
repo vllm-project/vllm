@@ -860,6 +860,66 @@ class ChatResponseTemplateParserTest(unittest.TestCase):
         )
         self.assertEqual(spec["defaults"]["tool_calls"], [])
 
+    def test_repeats_field_replaces_none_default(self):
+        spec: dict[str, Any] = {
+            "defaults": {"role": "assistant", "tool_calls": None},
+            "start_anchor": "<|assistant|>",
+            "fields": {
+                "tool_calls": {
+                    "open": "<t>",
+                    "close": "</t>",
+                    "repeats": True,
+                    "content": "json",
+                },
+                "content": {"content": "text"},
+            },
+        }
+        template = load_response_template(spec)
+        self.assertEqual(
+            parse_response("hello", template, prefix=""),
+            {"role": "assistant", "tool_calls": None, "content": "hello"},
+        )
+        self.assertEqual(
+            parse_response('<t>{"a": 1}</t><t>{"b": 2}</t>', template, prefix=""),
+            {"role": "assistant", "tool_calls": [{"a": 1}, {"b": 2}]},
+        )
+        parser = ResponseParser(template, prefix="")
+        events = parser.feed('<t>{bad}</t><t>{"ok": 1}</t>')
+        message, final_events = parser.finalize()
+        self.assertEqual(
+            [e["type"] for e in events + final_events if e["type"] in ("region_malformed", "region_close")],
+            ["region_malformed", "region_close"],
+        )
+        self.assertEqual(message, {"role": "assistant", "tool_calls": [{"ok": 1}]})
+
+    def test_join_field_replaces_default_without_leading_separator(self):
+        for default_val in ("", "fallback"):
+            spec: dict[str, Any] = {
+                "defaults": {"role": "assistant", "content": default_val},
+                "start_anchor": "<|assistant|>",
+                "fields": {
+                    "content": {
+                        "open": "<p>",
+                        "close": "</p>",
+                        "repeats": True,
+                        "join": "\n",
+                    },
+                },
+            }
+            template = load_response_template(spec)
+            self.assertEqual(
+                parse_response("", template, prefix=""),
+                {"role": "assistant", "content": default_val},
+            )
+            self.assertEqual(
+                parse_response("<p>first</p>", template, prefix=""),
+                {"role": "assistant", "content": "first"},
+            )
+            self.assertEqual(
+                parse_response("<p>first</p><p>second</p>", template, prefix=""),
+                {"role": "assistant", "content": "first\nsecond"},
+            )
+
 
 # Fixtures shared by the streaming tests: one representative input per template,
 # re-used for both the correctness invariant (any chunking → same dict) and the
