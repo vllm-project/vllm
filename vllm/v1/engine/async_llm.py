@@ -1011,7 +1011,16 @@ class AsyncLLM(EngineClient):
         request_ids = (
             (request_id,) if isinstance(request_id, str) else as_list(request_id)
         )
-        all_request_ids = self.output_processor.abort_requests(request_ids, internal)
+        step_request_ids: list[str] = []
+        if not internal:
+            for search in self.beam_searches:
+                if search.request_id in request_ids:
+                    # Its step requests may all be over, so mark the search too.
+                    search.aborted = True
+                    step_request_ids += search.step_request_ids
+        all_request_ids = self.output_processor.abort_requests(
+            [*request_ids, *step_request_ids], internal
+        )
         await self.engine_core.abort_requests_async(all_request_ids)
 
         if self.log_requests:

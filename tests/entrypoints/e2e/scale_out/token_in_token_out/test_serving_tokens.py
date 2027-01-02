@@ -1056,6 +1056,30 @@ async def test_stream_delivers_abort_finish_chunk(
 
 
 @pytest.mark.asyncio
+async def test_abort_stops_beam_search(client):
+    """An abort by the ID in the response ends the whole beam search."""
+    payload = {
+        "model": MODEL_NAME,
+        "prompt": "Hello",
+        "n": 2,
+        "use_beam_search": True,
+        "max_tokens": 900,
+        "ignore_eos": True,
+    }
+    headers = {"X-Request-Id": "beam-abort-e2e"}
+    search = asyncio.create_task(
+        client.post("/v1/completions", json=payload, headers=headers)
+    )
+    # The first aborts can arrive before the search has started.
+    while not search.done():
+        abort = {"request_ids": ["cmpl-beam-abort-e2e"]}
+        (await client.post(ABORT_ENDPOINT, json=abort)).raise_for_status()
+
+    choices = (await search).json()["choices"]
+    assert {choice["finish_reason"] for choice in choices} == {"abort"}
+
+
+@pytest.mark.asyncio
 async def test_abort_requests_is_served_without_tokens_only(client):
     resp = await client.post(
         ABORT_ENDPOINT, json={"request_ids": ["generate-tokens-unknown"]}

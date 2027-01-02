@@ -17,6 +17,7 @@ from vllm import PoolingParams, SamplingParams
 from vllm.assets.image import ImageAsset, ImageAssetName
 from vllm.config import LoggingConfig, ProfilerConfig, VllmConfig
 from vllm.engine.arg_utils import AsyncEngineArgs
+from vllm.entrypoints.generate.beam_search.online import BeamSearchOnlineMixin
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -29,14 +30,14 @@ from vllm.exceptions import (
     RetryableRequestError,
     VLLMValidationError,
 )
-from vllm.inputs import PromptType
+from vllm.inputs import PromptType, tokens_input
 from vllm.outputs import RequestOutput
 from vllm.platforms import current_platform
 from vllm.profiler.wrapper import (
     _DEFAULT_TORCH_PROFILER_ACTIVITIES,
     WorkerProfiler,
 )
-from vllm.sampling_params import RequestOutputKind
+from vllm.sampling_params import BeamSearchParams, RequestOutputKind
 from vllm.utils.torch_utils import set_default_torch_num_threads
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.metrics.loggers import (
@@ -1217,6 +1218,32 @@ async def test_pause_abort():
         assert final_output is not None
         assert final_output.finished
         assert final_output.outputs[0].finish_reason == "abort"
+
+
+@pytest.mark.asyncio
+async def test_abort_beam_search_between_steps():
+    """An abort that finds no live step request still ends the beam search."""
+
+    class AbortAfterStep(AsyncLLM):
+        async def generate(self, *args, **kwargs):
+            async for output in super().generate(*args, **kwargs):
+                yield output
+            # A step of one beam is one request, and it is over now.
+            await self.abort("beam")
+
+    with ExitStack() as after:
+        with set_default_torch_num_threads(1):
+            engine = AbortAfterStep.from_engine_args(TEXT_ENGINE_ARGS)
+        after.callback(engine.shutdown)
+
+        serving = BeamSearchOnlineMixin()
+        serving.engine_client, serving.renderer = engine, engine.renderer
+        params = BeamSearchParams(beam_width=1, max_tokens=5, ignore_eos=True)
+        output = await anext(
+            serving.beam_search(tokens_input([1, 2, 3]), "beam", params)
+        )
+
+        assert output.outputs[0].finish_reason == "abort"
 
 
 @pytest.mark.asyncio

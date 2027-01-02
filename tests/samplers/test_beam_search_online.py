@@ -82,6 +82,7 @@ class _InputProcessor:
 
 class _EngineClient:
     input_processor = _InputProcessor()
+    beam_searches: set[Any] = set()
 
     async def generate(self, prompt, *args, **kwargs):
         assert args[0].watermarking is False
