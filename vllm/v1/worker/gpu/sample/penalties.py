@@ -224,6 +224,7 @@ def _bincount_kernel(
     prompt_bin_mask_stride,
     output_bin_counts_ptr,
     output_bin_counts_stride,
+    vocab_size,
     BLOCK_SIZE: tl.constexpr,
 ):
     token_idx = tl.program_id(0)
@@ -241,6 +242,9 @@ def _bincount_kernel(
         prompt_tokens = tl.load(
             all_token_ids_ptr + req_state_idx * all_token_ids_stride + block, mask=mask
         )
+        # Multimodal placeholder ids can lie outside the model vocab. Skip them:
+        # their bits would land in another request's row or past the buffer.
+        mask &= prompt_tokens < vocab_size
         idx = prompt_tokens // 32
         bit_idx = prompt_tokens % 32
         bit = tl.full((BLOCK_SIZE,), 1, tl.int32) << bit_idx
@@ -291,6 +295,7 @@ def bincount(
         prompt_bin_mask.stride(0),
         output_bin_counts,
         output_bin_counts.stride(0),
+        output_bin_counts.shape[1],
         BLOCK_SIZE=BLOCK_SIZE,
     )
 
