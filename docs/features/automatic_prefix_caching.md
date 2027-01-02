@@ -74,6 +74,8 @@ FlashInfer ReplaySSM has these limits:
 
 With `--mamba-backend triton` (for example on ROCm), ReplaySSM also supports speculative decoding with or without prefix caching. It has the same speculative-decoding buffer requirement and parallelism limits, has no 16-token buffer cap, and does not support stochastic rounding.
 
+For Falcon-H1, use `--mamba-backend triton --use-replayssm` to enable ReplaySSM for its Mamba2 layers.
+
 Prefix reuse still requires a shared prefix with a saved Mamba checkpoint. The matching rules for hybrid Mamba models above also apply.
 
 ### 8-bit SSM state

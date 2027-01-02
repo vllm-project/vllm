@@ -250,6 +250,7 @@ steps:
     - vllm/engine/arg_utils.py
     - vllm/model_executor/layers/mamba/
     - vllm/model_executor/models/config.py
+    - vllm/model_executor/models/falcon_h1.py
     - vllm/model_executor/models/interfaces.py
     - vllm/models/nemotron_h/
     - vllm/model_executor/models/qwen3_5.py

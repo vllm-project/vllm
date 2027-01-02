@@ -7,8 +7,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from transformers import PreTrainedConfig
+from transformers import FalconH1Config, PreTrainedConfig
 
+from tests.config_utils import create_test_vllm_config
+from vllm.config import SpeculativeConfig
+from vllm.config.mamba import MambaBackendEnum
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.linear.bailing_linear_attn import (
     BailingMoELinearAttention,
@@ -86,7 +89,9 @@ def test_mamba2_config_state_shape_includes_speculative_tokens(
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=hf_config),
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
-        cache_config=SimpleNamespace(mamba_ssm_cache_dtype=mamba_ssm_cache_dtype),
+        cache_config=SimpleNamespace(
+            mamba_ssm_cache_dtype=mamba_ssm_cache_dtype, use_replayssm=False
+        ),
         num_speculative_tokens=2,
     )
 
@@ -103,6 +108,57 @@ def test_mamba2_config_state_shape_includes_speculative_tokens(
         num_spec=2,
         mamba_ssm_cache_dtype=mamba_ssm_cache_dtype,
     )
+
+
+@pytest.mark.parametrize("tp", [1, 2])
+@pytest.mark.parametrize(
+    "backend, num_spec, ring_len",
+    [
+        (MambaBackendEnum.TRITON, 0, 8),
+        (MambaBackendEnum.TRITON, 3, 12),
+        (MambaBackendEnum.FLASHINFER, 0, 9),
+    ],
+)
+def test_falcon_h1_replayssm_state_layout(tp, backend, num_spec, ring_len):
+    config = create_test_vllm_config(
+        FalconH1Config(
+            architectures=["FalconH1ForCausalLM"],
+            mamba_d_ssm=512,
+            mamba_n_heads=8,
+            mamba_n_groups=1,
+            mamba_d_state=128,
+        ),
+        model_config_kwargs={"dtype": "bfloat16"},
+    )
+    assert config.model_config.supports_replayssm
+    config.parallel_config.tensor_parallel_size = tp
+    config.mamba_config.backend = backend
+    config.cache_config.use_replayssm = True
+    config.cache_config.replayssm_buffer_len = 8
+    if num_spec:
+        config.speculative_config = SpeculativeConfig(
+            method="ngram", num_speculative_tokens=num_spec
+        )
+    if backend == MambaBackendEnum.FLASHINFER:
+        config.cache_config.mamba_ssm_cache_dtype = "int8"
+
+    heads = 8 // tp
+    shapes = FalconH1ForCausalLM.get_mamba_state_shape_from_config(config)
+    dtypes = FalconH1ForCausalLM.get_mamba_state_dtype_from_config(config)
+    bf16 = torch.bfloat16
+    if backend == MambaBackendEnum.FLASHINFER:
+        assert shapes[1:-4] == ((heads, 64, 128), (heads, 64))
+        assert dtypes[:-4] == (bf16, torch.int8, torch.float32)
+    else:
+        assert shapes[1:-4] == ((heads, 64, 128),)
+        assert dtypes[:-4] == (bf16, bf16)
+    assert shapes[-4:] == (
+        (heads, ring_len, 64),
+        (1, ring_len, 128),
+        (heads, ring_len),
+        (2,),
+    )
+    assert dtypes[-4:] == (bf16, bf16, torch.float32, torch.int32)
 
 
 @pytest.mark.parametrize(
