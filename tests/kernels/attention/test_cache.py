@@ -1113,6 +1113,68 @@ def test_concat_and_cache_mla(
 
 
 @pytest.mark.parametrize("device", CUDA_DEVICES)
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8", "fp8_ds_mla"])
+@torch.inference_mode()
+def test_concat_and_cache_mla_empty_batch(
+    device: str,
+    kv_cache_dtype: str,
+) -> None:
+    if kv_cache_dtype == "fp8_ds_mla":
+        kv_lora_rank, pe_dim, entry_size = 512, 64, 656
+        cache_dtype = torch.uint8
+    elif kv_cache_dtype == "fp8":
+        kv_lora_rank, pe_dim, entry_size = 64, 32, 96
+        cache_dtype = torch.uint8
+    else:
+        kv_lora_rank, pe_dim, entry_size = 64, 32, 96
+        cache_dtype = torch.bfloat16
+
+    torch.accelerator.set_device_index(device)
+    kv_c = torch.empty((0, kv_lora_rank), device=device, dtype=torch.bfloat16)
+    k_pe = torch.empty((0, pe_dim), device=device, dtype=torch.bfloat16)
+    kv_cache = torch.zeros((4, 16, entry_size), device=device, dtype=cache_dtype)
+    slot_mapping = torch.empty((0,), device=device, dtype=torch.long)
+    scale = torch.tensor(1.0, device=device, dtype=torch.float32)
+
+    ops.concat_and_cache_mla(
+        kv_c, k_pe, kv_cache, slot_mapping, kv_cache_dtype, scale
+    )
+    # Verify the CUDA stream is not poisoned by a zero-grid launch.
+    torch.randn((4, 4), device=device)
+    torch.accelerator.synchronize()
+    assert torch.equal(kv_cache, torch.zeros_like(kv_cache))
+
+
+@pytest.mark.parametrize("device", CUDA_DEVICES)
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
+@pytest.mark.parametrize("shape", [(0, 16, 96), (4, 0, 96)])
+@torch.inference_mode()
+def test_convert_fp8_empty_cache(
+    device: str,
+    kv_cache_dtype: str,
+    shape: tuple[int, int, int],
+) -> None:
+    torch.accelerator.set_device_index(device)
+    src_cache = torch.empty(shape, device=device, dtype=torch.bfloat16)
+    dst_cache = torch.empty(shape, device=device, dtype=torch.uint8)
+
+    ops.convert_fp8(dst_cache, src_cache, 1.0, kv_cache_dtype)
+    # Verify the CUDA stream is not poisoned by a zero-grid or zero-block launch.
+    torch.randn((4, 4), device=device)
+    torch.accelerator.synchronize()
+
+
+@pytest.mark.parametrize("device", CUDA_DEVICES)
+@torch.inference_mode()
+def test_convert_fp8_empty_cache_rejects_invalid_dtype(device: str) -> None:
+    src_cache = torch.empty((0, 16, 96), device=device, dtype=torch.bfloat16)
+    dst_cache = torch.empty((0, 16, 96), device=device, dtype=torch.uint8)
+
+    with pytest.raises(RuntimeError, match="Unsupported data type"):
+        ops.convert_fp8(dst_cache, src_cache, 1.0, "invalid")
+
+
+@pytest.mark.parametrize("device", CUDA_DEVICES)
 @pytest.mark.parametrize("shared_slot_mapping", [False, True])
 @pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8", "fp8_e5m2"])
 @torch.inference_mode()
