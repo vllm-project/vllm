@@ -83,8 +83,9 @@ does not query any secondary tier.
 
 The unit of operation is a **chunk** — a fixed-size piece of KV data covering a group of tokens. By default, a chunk maps to a single accelerator block. A configurable `blocks_per_chunk` parameter allows larger chunks, yielding larger I/Os to the host and secondary tiers.
 
-For a CPU-only tier with mixed TP-replicated and split groups on one node using
-`mp`, slots hold the largest single group copy, including alignment padding.
+For a CPU-only tier with mixed TP-replicated and split groups using `mp` with
+node-local TP, slots hold the largest single group copy, including alignment
+padding.
 A replicated key uses one shared slot. Rank slices of a split key pack into
 each slot when they fit; larger slices use one slot per rank.
 All groups share the byte budget and eviction policy. Each key releases all its
@@ -129,7 +130,7 @@ vllm serve <model> \
   }'
 ```
 
-With tensor parallelism on one node and the `mp` backend, the CPU tier stores KV cache groups that are the same on every rank (for example, attention with a single KV head) once in host memory. Groups split across ranks keep one slice per rank. This applies to layer-outer and block-outer GPU caches, including several recurrent states packed into one block. Multi-tier setups use this layout only when every group is replicated.
+With node-local tensor parallelism (`local_world_size` divisible by `tp_size`, including `PP > 1`) and the `mp` backend, the CPU tier stores KV cache groups that are the same on every TP rank (for example, MLA or attention with a single KV head) once per pipeline stage in host memory. Groups split across ranks keep one slice per TP rank in each stage's region. This applies to layer-outer and block-outer GPU caches, including several recurrent states packed into one block. Multi-tier setups use this layout only at `PP = 1` when every group is replicated.
 
 ## Multi-Tier Setup
 
@@ -229,7 +230,7 @@ Use a separate `root_dir` for each weight version or give each version a distinc
 | Key | Required | Default | Scope | Notes |
 | --- | --- | --- | --- | --- |
 | `spec_name` | no | `CPUOffloadingSpec` | both | Set to `TieringOffloadingSpec` for multi-tier, or `FSOffloadingSpec` for direct storage. |
-| `cpu_bytes_to_use` | yes | — | both | Total bytes of host memory reserved for the CPU tier across all workers (not per-worker). Not used by `FSOffloadingSpec`. When set, it must fit at least one aligned chunk (one per host with a replicated layout). |
+| `cpu_bytes_to_use` | yes | — | both | Total bytes of host memory reserved for the CPU tier across all workers (not per-worker). Not used by `FSOffloadingSpec`. When set, it must fit at least one aligned chunk (one per host, or one per pipeline stage at `PP > 1`, with a replicated layout). |
 | `fs_index_size` | no | `100000` | direct storage | Number of known file keys `FSOffloadingSpec` remembers in memory. |
 | `enable_kv_events` | no | `false` | direct storage | Publish `BlockStored` KV events (medium `STORAGE`) for successfully stored blocks. Requires KV cache events to be enabled globally. |
 | `locality` | no | unspecified | direct storage | `LOCAL` or `REMOTE` relative to the publishing vLLM instance. Included in the KV events only when explicitly configured. |

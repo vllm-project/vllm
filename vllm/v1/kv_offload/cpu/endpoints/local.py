@@ -283,9 +283,13 @@ class LocalCPUEndpoint(CPUEndpoint):
                 assert slot_layouts is not None
                 cpu_refs = []
                 for group, refs in zip(groups, kv_caches.group_data_refs):
-                    assert (
-                        sum(r.page_size_bytes for r in refs) == group.kv_bytes_per_block
-                    )
+                    # Under PP > 1, group.kv_bytes_per_block is the max across
+                    # stages, so smaller or empty stages use fewer bytes.
+                    group_bytes = sum(r.page_size_bytes for r in refs)
+                    if group.stage_layer_names:
+                        assert group_bytes <= group.kv_bytes_per_block
+                    else:
+                        assert group_bytes == group.kv_bytes_per_block
                     offset = slot_layouts[group.group_id].rank_offsets[rank]
                     group_refs = []
                     for ref in refs:

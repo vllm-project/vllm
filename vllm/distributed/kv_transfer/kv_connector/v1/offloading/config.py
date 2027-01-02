@@ -117,27 +117,35 @@ def use_replicated_offload_layout(
 def use_per_group_offload_layout(
     vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"
 ) -> bool:
-    """Whether the TP ranks, all on one host, can share one CPU copy of each
-    group that is replicated across TP, while split groups keep a copy per
-    rank."""
+    """Whether TP ranks within each node-local TP group can share one CPU copy
+    of each group that is replicated across TP, while split groups keep a copy
+    per TP rank."""
     parallel_config = vllm_config.parallel_config
     tp_size = parallel_config.tensor_parallel_size
+    groups = (
+        kv_cache_config.global_kv_cache_groups
+        if len(kv_cache_config.pipeline_stages) > 1
+        else kv_cache_config.kv_cache_groups
+    )
     return (
         tp_size > 1
-        and parallel_config.pipeline_parallel_size == 1
         and parallel_config.prefill_context_parallel_size == 1
         and parallel_config.max_dcp_size == 1
-        and parallel_config.world_size == tp_size
-        and parallel_config.local_world_size == tp_size
+        and parallel_config.world_size
+        == tp_size * parallel_config.pipeline_parallel_size
+        and parallel_config.local_world_size >= tp_size
+        and parallel_config.local_world_size % tp_size == 0
+        and (
+            parallel_config.local_world_size * parallel_config.nnodes_within_dp
+            == parallel_config.world_size
+        )
         and parallel_config.distributed_executor_backend == "mp"
         and kv_cache_config.hisparse_host_num_blocks is None
         and all(not t.host_resident for t in kv_cache_config.kv_cache_tensors)
         and all(
             isinstance(spec, (AttentionSpec, MambaSpec))
             for group_id in get_offloading_group_ids(kv_cache_config)
-            for spec in kv_cache_config.kv_cache_groups[
-                group_id
-            ].kv_cache_specs.values()
+            for spec in groups[group_id].kv_cache_specs.values()
         )
     )
 
@@ -285,22 +293,38 @@ def build_offloading_config(
         and use_per_group_offload_layout(vllm_config, kv_cache_config)
         and OffloadingSpecFactory.get_spec_cls(extra_config).supports_per_group_layout
     ):
+        spec_groups = global_groups if stage_groups else kv_cache_config.kv_cache_groups
         group_replicated = tuple(
-            kv_cache_groups_tp_replicas([group], tp_size) == tp_size
-            for _, group in selected_groups
+            kv_cache_groups_tp_replicas([spec_groups[group_id]], tp_size) == tp_size
+            for group_id, _ in selected_groups
         )
         if any(group_replicated):
-            replicated_layout = all(group_replicated)
+            # Top-level replicated_layout means one copy across the entire
+            # engine (PP=1); PP > 1 keeps one shared copy per pipeline stage
+            # via per-group flags so file/tier mappers stay stage-scoped.
+            replicated_layout = (
+                all(group_replicated) and parallel_config.pipeline_parallel_size == 1
+            )
             groups = tuple(
                 replace(
                     group,
-                    kv_bytes_per_block=sum(
-                        spec.unpadded_page_size_bytes
-                        for spec in kv_group.kv_cache_specs.values()
+                    kv_bytes_per_block=(
+                        max(
+                            sum(
+                                spec.unpadded_page_size_bytes
+                                for spec in stage[group_id].kv_cache_specs.values()
+                            )
+                            for stage in stage_groups
+                        )
+                        if stage_groups
+                        else sum(
+                            spec.unpadded_page_size_bytes
+                            for spec in kv_group.kv_cache_specs.values()
+                        )
                     ),
                     replicated_layout=replicated,
                 )
-                for group, (_, kv_group), replicated in zip(
+                for group, (group_id, kv_group), replicated in zip(
                     groups, selected_groups, group_replicated
                 )
             )

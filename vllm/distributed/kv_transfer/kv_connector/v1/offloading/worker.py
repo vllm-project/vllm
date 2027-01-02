@@ -101,20 +101,31 @@ class OffloadingConnectorWorker:
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         self.worker: OffloadingWorker | None = None
-        # In the direct replicated layout the first mp rank on each host writes
-        # its shared copy. Other ranks still ack since pending_count is world_size.
+        # In the direct replicated layout the first mp rank of each shared copy
+        # writes it (one per host at PP=1, or one per PP stage when TP is
+        # node-local). Other ranks still ack since pending_count is world_size.
         parallel = self.spec.config.parallel
+        groups = self.spec.config.groups
+        has_replicated_group = any(g.replicated_layout for g in groups)
+        self._mixed_layout = (
+            self.spec.replicated_layout
+            and not self.spec.config.replicated_layout
+            and has_replicated_group
+            and any(not g.replicated_layout for g in groups)
+        )
         self._is_store_writer = (
             not self.spec.replicated_layout
-            or (
-                not self.spec.config.replicated_layout
-                and any(g.replicated_layout for g in self.spec.config.groups)
-            )
+            or self._mixed_layout
             or self.spec.config.canonical_layout
             or parallel.rank == 0
             or (
                 self.spec.config.replicated_layout
                 and parallel.rank % parallel.local_world_size == 0
+            )
+            or (
+                not self.spec.config.replicated_layout
+                and has_replicated_group
+                and parallel.rank % parallel.tp_size == 0
             )
         )
 
@@ -177,9 +188,7 @@ class OffloadingConnectorWorker:
         # canonical mode keeps per-layer refs so each layer maps into its own
         # canonical page.
         canonical_layout = self.spec.config.canonical_layout
-        per_group_layout = (
-            self.spec.replicated_layout and not self.spec.config.replicated_layout
-        )
+        per_group_layout = self._mixed_layout
         pages = {s for n in tensors_per_block for s in memory.layer_spans[n]}
         segments = memory.segments
         is_packed = len(segments) == 1 and len(pages) > 1
@@ -192,7 +201,12 @@ class OffloadingConnectorWorker:
             self._init_worker(
                 CanonicalKVCaches(
                     [CanonicalKVCacheTensor(packed, stride)],
-                    [[CanonicalKVCacheRef(0, stride)] for _ in selected_group_ids],
+                    [
+                        [CanonicalKVCacheRef(0, stride)]
+                        if kv_cache_config.kv_cache_groups[group_id].layer_names
+                        else []
+                        for group_id in selected_group_ids
+                    ],
                 )
             )
             return
@@ -205,7 +219,7 @@ class OffloadingConnectorWorker:
         if per_group_layout:
             for group_id in selected_group_ids:
                 names = kv_cache_config.kv_cache_groups[group_id].layer_names
-                if any(len(memory.layer_spans[n]) != 1 for n in names):
+                if not names or any(len(memory.layer_spans[n]) != 1 for n in names):
                     continue
                 span = _joined_span(
                     [memory.layer_spans[n][0] for n in names],

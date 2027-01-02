@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from typing_extensions import override
@@ -267,22 +267,31 @@ class CPUOffloadingSpec(OffloadingSpec):
         self.num_chunks = 0
         self.kv_bytes_per_chunk = 0
         self.cpu_page_size_per_worker = 0
-        mixed_layout = not config.replicated_layout and any(
-            g.replicated_layout for g in config.groups
+        has_replicated_group = any(g.replicated_layout for g in config.groups)
+        mixed_layout = (
+            not config.replicated_layout
+            and has_replicated_group
+            and any(not g.replicated_layout for g in config.groups)
         )
         self.replicated_layout = (
-            config.replicated_layout or mixed_layout
+            config.replicated_layout or has_replicated_group
         ) and self._uses_shared_region()
+        use_mixed_layout = self.replicated_layout and mixed_layout
         region_copies = 1
         if config.worker_kv_bytes_per_block > 0 and world_size > 0:
-            # Replicated workers share one row per host. The configured budget
-            # covers every host in the engine, including each row's padding.
+            # Replicated workers share one row per host at PP=1, or one per PP
+            # stage when TP is node-local. The configured budget covers every
+            # shared region in the engine, including each row's padding.
             if self.replicated_layout:
-                region_copies = world_size // config.parallel.local_world_size
+                region_copies = (
+                    config.parallel.pp_size
+                    if config.parallel.pp_size > 1
+                    else world_size // config.parallel.local_world_size
+                )
             region_budget = cpu_bytes_to_use // region_copies
             num_copies = self._num_kv_copies()
             kv_bytes_per_block = config.worker_kv_bytes_per_block * num_copies
-            if self.replicated_layout and not config.replicated_layout:
+            if use_mixed_layout:
                 kv_bytes_per_block = max(g.kv_bytes_per_block for g in config.groups)
             kv_bytes_per_chunk = kv_bytes_per_block * self.blocks_per_chunk
 
@@ -327,18 +336,18 @@ class CPUOffloadingSpec(OffloadingSpec):
             # |--- W0-C0---|---- W1-C0---| ... |---- Wn-C0---| *** maybe-pad *** |
             # or |--- C0 (single copy) ---| *** maybe-pad *** |
             self.kv_bytes_per_chunk = aligned_kv_bytes_per_chunk
-            if self.replicated_layout and not config.replicated_layout:
+            if use_mixed_layout:
                 # Split slices can use the padding of the aligned slot.
                 self.cpu_page_size_per_worker = self.kv_bytes_per_chunk
 
         self._group_slot_layouts = (
             get_group_slot_layouts(
                 config.groups,
-                world_size,
+                config.parallel.tp_size,
                 self.kv_bytes_per_chunk,
                 self.blocks_per_chunk,
             )
-            if self.replicated_layout and not config.replicated_layout
+            if use_mixed_layout
             else {}
         )
         self.cpu_info = CPUOffloadingInfo.from_config(
@@ -434,9 +443,12 @@ class CPUOffloadingSpec(OffloadingSpec):
             self._num_kv_copies() != 1
         ):
             return None
-        local_size = min(
-            self.config.parallel.local_world_size, self._workers_per_engine
+        region_workers = (
+            self.config.parallel.tp_size
+            if self.replicated_layout and self.config.parallel.pp_size > 1
+            else self._workers_per_engine
         )
+        local_size = min(self.config.parallel.local_world_size, region_workers)
         if local_size <= 1:
             return None
         return self.worker_rank % local_size, local_size
@@ -451,6 +463,7 @@ class CPUOffloadingSpec(OffloadingSpec):
             engine_id = self.config.engine_id
             row_bytes = self.kv_bytes_per_chunk
             prefault_shard = self._replicated_prefault_shard
+            creator_memory_check: Callable[[int], None] | None = None
             if not self.replicated_layout:
                 engine_id += f"_{self.worker_rank}"
                 row_bytes = round_up(
@@ -466,6 +479,26 @@ class CPUOffloadingSpec(OffloadingSpec):
                     )
                 finally:
                     self._shared_region_barrier()
+            elif self.config.parallel.pp_size > 1:
+                pp_rank = self.config.parallel.rank // self.config.parallel.tp_size
+                engine_id += f"_pp{pp_rank}"
+                local_regions = (
+                    min(
+                        self.config.parallel.local_world_size,
+                        self._workers_per_engine,
+                    )
+                    // self.config.parallel.tp_size
+                )
+                if local_regions > 1:
+                    # Run inside SharedOffloadRegion so a node capacity failure
+                    # unlinks its stub and releases peers at the mmap barriers.
+                    def _check_local_regions_shm(region_bytes: int) -> None:
+                        check_shm_free_space(
+                            region_bytes * local_regions,
+                            allocation_name="CPU KV offload regions in /dev/shm",
+                        )
+
+                    creator_memory_check = _check_local_regions_shm
 
             mmap_region = SharedOffloadRegion(
                 engine_id=engine_id,
@@ -477,6 +510,7 @@ class CPUOffloadingSpec(OffloadingSpec):
                 num_segments=REGION_SEGMENTS,
                 private=not self.replicated_layout,
                 unlink_owner=prefault_shard is None or prefault_shard[0] == 0,
+                creator_memory_check=creator_memory_check,
                 populate_shard=None if self.async_init else prefault_shard,
                 populate=not self.async_init,
                 registrar=runtime,
@@ -499,7 +533,11 @@ class CPUOffloadingSpec(OffloadingSpec):
             groups=self.config.groups
             if self._group_slot_layouts and mmap_region is not None
             else (),
-            rank=self.config.parallel.rank,
+            rank=(
+                self.config.parallel.rank % self.config.parallel.tp_size
+                if self._group_slot_layouts
+                else self.config.parallel.rank
+            ),
             slot_layouts=self._group_slot_layouts,
         )
         try:
