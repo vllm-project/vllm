@@ -61,6 +61,7 @@ from vllm.tokenizers.detokenizer_utils import (
     detokenize_incrementally,
     get_leading_space_marker,
 )
+from vllm.tokenizers.hf import ThreadSafeHFTokenizerMixin
 from vllm.utils.async_utils import make_async
 from vllm.v1.engine.detokenizer import check_stop_strings, uses_fast_detokenizer
 
@@ -879,18 +880,18 @@ class OnlineDerenderer:
             tokenizer, prompt_token_ids, skip_special_tokens=skip_special
         )
 
-        def _replay(token_ids: list[int], chunk_lens: list[int]) -> None:
+        def _replay(local: TokenizerLike) -> None:
             """Replay prior chunks through `parse_delta` to rebuild parser
             state, discarding the result. Never `finished` since that only
             applies to the current chunk.
             """
             nonlocal detok_state
             start = 0
-            for chunk_len in chunk_lens:
-                chunk = token_ids[start : start + chunk_len]
+            for chunk_len in state.output_chunk_lens:
+                chunk = state.output_token_ids[start : start + chunk_len]
                 start += chunk_len
                 text, detok_state = self._detokenize_delta(
-                    tokenizer,
+                    local,
                     chunk,
                     detok_state,
                     skip_special_tokens=skip_special,
@@ -898,9 +899,14 @@ class OnlineDerenderer:
                 )
                 processor.step(text, chunk, None, prompt_token_ids)
 
-        # Replay history to reconstruct parser state. The result is thrown
-        # away and only the current chunk's emission goes to the client.
-        _replay(state.output_token_ids, state.output_chunk_lens)
+        # Avoid checking out a tokenizer for each conversion during replay.
+        if state.output_chunk_lens and isinstance(
+            tokenizer, ThreadSafeHFTokenizerMixin
+        ):
+            with tokenizer.borrow_tokenizer() as local:
+                _replay(local)
+        else:
+            _replay(tokenizer)
         # Replay rebuilds the same flag. The carried one stays authoritative.
         processor.tools_streamed = state.tools_streamed
 
