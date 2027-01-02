@@ -87,6 +87,31 @@ def test_require_uint8_pixels_with_device_normalize(vllm_runner):
         )
 
 
+def test_chat_rejects_unencoded_mm_embeds(vllm_runner):
+    with (
+        vllm_runner(
+            "llava-hf/llava-1.5-7b-hf",
+            enforce_eager=True,
+            enable_mm_embeds=True,
+        ) as runner,
+        pytest.raises(VLLMValidationError, match="`image_embeds` must be"),
+    ):
+        runner.llm.chat(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_embeds",
+                            "image_embeds": torch.randn(576, 4096),
+                        },
+                        {"type": "text", "text": "What is in this image?"},
+                    ],
+                }
+            ]
+        )
+
+
 @pytest.mark.parametrize("seed", [-1, 2**32])
 def test_model_seed_out_of_numpy_range_fails_during_initialization(tmp_path, seed):
     GPT2Config(
