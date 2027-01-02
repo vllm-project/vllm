@@ -877,6 +877,16 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     To convert only the fused gate and up projections, use
     `model.layers.*.mlp.gate_up_proj` as the target pattern.
 
+    On ROCm, load `meta-models/Muse-Glimmer-1.5-30B-INT4` with `--dtype bfloat16`.
+    The target and its DFlash assistant, `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant`,
+    both use fractional INT4 weights. By default, the target quantizes activations
+    to INT8 (W4A8) and the assistant keeps BF16 activations (W4A16).
+
+    With FlyDSL installed, vLLM automatically uses it for supported
+    `fractional_q4` linear layers on `gfx1100`, `gfx1151` and `gfx1201`.
+    If FlyDSL is unavailable or a GPU or layer shape is unsupported, vLLM
+    uses the reference implementation.
+
 !!! note
     For Muse Spark text attention on NVIDIA GPUs, use `--lora-target-modules qkv_proj o_proj`.
     The packed `qkv_proj` includes the attention output gate. Routed expert LoRA is unsupported.

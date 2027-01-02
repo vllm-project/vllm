@@ -16,6 +16,7 @@ QuantizationMethods = Literal[
     "awq",
     "auto_awq",
     "fp8",
+    "fractional_q4",
     "w4afp8",
     "fbgemm_fp8",
     "modelopt",
@@ -151,6 +152,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
     from .experts_int8 import ExpertsInt8Config
     from .fbgemm_fp8 import FBGEMMFp8Config
     from .fp8 import Fp8Config
+    from .fractional_q4 import FractionalQ4Config
     from .humming import HummingConfig
     from .inc import INCConfig
     from .modelopt import (
@@ -171,6 +173,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
         "awq_marlin": AutoAWQConfig,
         "auto_awq": AutoAWQConfig,
         "fp8": Fp8Config,
+        "fractional_q4": FractionalQ4Config,
         "w4afp8": W4AFP8Config,
         "fbgemm_fp8": FBGEMMFp8Config,
         "modelopt": ModelOptFp8Config,
@@ -199,6 +202,13 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
         # below only applies to the `--quantization mxfp8` CLI path.
         "mxfp8": ModelOptMxFp8Config,
     }
+
+    if quantization == "fractional_q4" and current_platform.is_rocm():
+        from vllm.model_executor.kernels.linear.fractional_q4.rocm import (
+            RocmFractionalQ4Config,
+        )
+
+        method_to_config["fractional_q4"] = RocmFractionalQ4Config
 
     # Register online shorthands (e.g. "fp8_per_tensor") as quant methods.
     # setdefault so a shorthand that is also a checkpoint method (e.g. "mxfp8")
