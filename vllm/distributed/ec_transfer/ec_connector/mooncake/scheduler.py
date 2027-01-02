@@ -66,8 +66,10 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.transfer import (
 from vllm.distributed.ec_transfer.ec_connector.utils import (
     PlaceholderMetadataResolver,
     collect_ec_item_metadata,
+    make_ec_unavailable_error,
 )
 from vllm.logger import init_logger
+from vllm.outputs import RequestError
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import ECConnectorOutput
 from vllm.v1.request import RequestStatus
@@ -94,6 +96,7 @@ class ECMooncakeScheduler:
 
     # Default off for unit-test stubs constructed via `__new__` without `__init__`.
     _collect_stats: bool = False
+    _missing_unavailable: dict[str, list[str]] | None = None
 
     def __init__(self, vllm_config: VllmConfig) -> None:
         ensure_mooncake_available()
@@ -139,6 +142,7 @@ class ECMooncakeScheduler:
         # keeps `ensure_cache_available` on the upstream two-argument shape.
         self._local_cache: set[str] = set()
         self._failed_saves: set[str] = set()
+        self._missing_unavailable = {}
         # Embeddings load as they arrive, before scheduling, and the engine
         # frees only what it scheduled. Track requests that have checked
         # each input so we can drop unallocated loads on finish.
@@ -232,12 +236,33 @@ class ECMooncakeScheduler:
 
     def take_unavailable_requests(self) -> set[str]:
         failed, self._failed_saves = self._failed_saves, set()
-        unavailable = failed | self._transfers.take_unavailable_requests()
+        missing = self._missing_unavailable
+        self._missing_unavailable = {}
+        unavailable = (
+            failed | set(missing or ()) | self._transfers.take_unavailable_requests()
+        )
         if self._collect_stats and unavailable:
             self._stats.increase_counter(
                 ECMooncakeMetricName.UNAVAILABLE_REQUESTS, len(unavailable)
             )
         return unavailable
+
+    def take_unavailable_request_errors(self) -> dict[str, RequestError]:
+        failed, self._failed_saves = self._failed_saves, set()
+        missing = self._missing_unavailable or {}
+        self._missing_unavailable = {}
+        transfer_hashes = self._transfers.take_unavailable_request_hashes()
+        errors = {
+            req_id: make_ec_unavailable_error(
+                (*missing.get(req_id, ()), *transfer_hashes.get(req_id, ()))
+            )
+            for req_id in failed | set(missing) | set(transfer_hashes)
+        }
+        if self._collect_stats and errors:
+            self._stats.increase_counter(
+                ECMooncakeMetricName.UNAVAILABLE_REQUESTS, len(errors)
+            )
+        return errors
 
     def _poll_pending_cancels(self) -> None:
         pending = {}
@@ -448,29 +473,39 @@ class ECMooncakeScheduler:
         params = getattr(request, "ec_transfer_params", None) or {}
         items = params.get("ec_items") or []
         mm_hash = request.mm_features[index].identifier
-        if media_index is None:
-            # Single-feature allocation/free callbacks only know the full index.
-            media_index = index
-            if items and len(items) != len(request.mm_features):
-                media_index = sum(
-                    request.mm_features[i].modality != "prompt_embeds"
+        if items:
+            matches = [
+                str(item["transfer_id"])
+                for item in items
+                if item.get("mm_hash") == mm_hash and item.get("transfer_id")
+            ]
+            if matches:
+                occurrence = sum(
+                    getattr(request.mm_features[i], "modality", None) != "prompt_embeds"
+                    and request.mm_features[i].identifier == mm_hash
                     for i in range(index)
                 )
-        if media_index < len(items):
-            item = items[media_index]
-            if item.get("mm_hash") in (None, mm_hash) and item.get("transfer_id"):
-                return str(item["transfer_id"])
-        for item in items:
-            if item.get("mm_hash") == mm_hash and item.get("transfer_id"):
-                return str(item["transfer_id"])
+                return matches[occurrence] if occurrence < len(matches) else matches[0]
+            if media_index is None:
+                # Single-feature allocation/free callbacks only know the full index.
+                media_index = index
+                if len(items) != len(request.mm_features):
+                    media_index = sum(
+                        request.mm_features[i].modality != "prompt_embeds"
+                        for i in range(index)
+                    )
+            if media_index < len(items):
+                item = items[media_index]
+                if item.get("mm_hash") is None and item.get("transfer_id"):
+                    return str(item["transfer_id"])
         prefix = params.get("transfer_id_prefix")
         if params.get("consumer_zmq") and isinstance(prefix, str) and prefix:
             # Token-level EPD numbers the actual processed features.
             return f"{prefix}:{index}"
         return None
 
-    def _uses_unlisted_local_input(self, request: Any, index: int) -> bool:
-        """A hash-addressed transfer list may omit locally supplied inputs."""
+    def _is_omitted_from_ec_items(self, request: Any, index: int) -> bool:
+        """Whether a hash-addressed `ec_items` list intentionally omits `index`."""
         feature = request.mm_features[index]
         params = getattr(request, "ec_transfer_params", None) or {}
         items = params.get("ec_items") or []
@@ -483,7 +518,7 @@ class ECMooncakeScheduler:
         media_hashes.discard(feature.identifier)
         return all(
             item.get("mm_hash") and item["mm_hash"] in media_hashes for item in items
-        ) and self._metadata_resolver.has_encoder_input(feature)
+        )
 
     def get_async_load_scheduler(self) -> StoreLoadScheduler | None:
         return self._store_loading
@@ -557,6 +592,51 @@ class ECMooncakeScheduler:
             return True
 
         self._drain_push_notifications()
+        # Check for unannounced/omitted layout-only misses before mutating
+        # `_needed_by` / `_transfers` so healthy warm siblings are never dropped.
+        if not outbound_push:
+            missing_hashes: list[str] = []
+            local_hashes: set[str] = set()
+            for index, media_index in self._media_indices(request):
+                feature = request.mm_features[index]
+                if (
+                    feature.mm_position.offset + feature.mm_position.length
+                    <= num_computed_tokens
+                ):
+                    continue
+                mm_hash = feature.identifier
+                if mm_hash in self._local_cache or self._transfers.has_state(
+                    mm_hash,
+                    (
+                        SchedulerTransferState.READY,
+                        SchedulerTransferState.LOADING,
+                        SchedulerTransferState.RESIDENT,
+                        SchedulerTransferState.AVAILABLE,
+                    ),
+                ):
+                    continue
+                transfer_id = self._request_transfer_id(request, index, media_index)
+                omitted = transfer_id is None and self._is_omitted_from_ec_items(
+                    request, index
+                )
+                if getattr(request, "ec_transfer_params", None) and not omitted:
+                    continue
+                if self._metadata_resolver.has_encoder_input(feature):
+                    local_hashes.add(mm_hash)
+                    continue
+                if mm_hash in local_hashes:
+                    continue
+                if mm_hash not in missing_hashes:
+                    missing_hashes.append(mm_hash)
+            if missing_hashes:
+                if self._missing_unavailable is None:
+                    self._missing_unavailable = {}
+                recorded = self._missing_unavailable.setdefault(request.request_id, [])
+                for mm_hash in missing_hashes:
+                    if mm_hash not in recorded:
+                        recorded.append(mm_hash)
+                return False
+
         # One timestamp for the whole decision, so the deadlines it hands out
         # cannot disagree between features.
         now = time.monotonic()
@@ -605,10 +685,9 @@ class ECMooncakeScheduler:
                 all_ready = False
             elif not outbound_push and getattr(request, "ec_transfer_params", None):
                 # Only requests with inbound EC params expect a push.
-                if transfer_id is None and self._uses_unlisted_local_input(
+                if transfer_id is None and self._is_omitted_from_ec_items(
                     request, index
                 ):
-                    # Reuse transfers by hash, but never wait for a new push.
                     continue
                 waiting_id = transfer_id or f"{request.request_id}:{index}"
                 self._note_awaiting_push(mm_hash, waiting_id, request.request_id, now)
@@ -725,7 +804,7 @@ class ECMooncakeScheduler:
             return
         transfer_id = self._request_transfer_id(request, index)
         if transfer_id is None:
-            if not self._uses_unlisted_local_input(request, index):
+            if not self._is_omitted_from_ec_items(request, index):
                 self._warn_unresolved_transfer_id(request, index, "encoder-cache free")
             return
         mm_hash = feature.identifier
@@ -843,7 +922,7 @@ class ECMooncakeScheduler:
             for index, media_index in self._media_indices(request):
                 transfer_id = self._request_transfer_id(request, index, media_index)
                 if transfer_id is None:
-                    if not self._uses_unlisted_local_input(request, index):
+                    if not self._is_omitted_from_ec_items(request, index):
                         self._warn_unresolved_transfer_id(
                             request, index, "request finish"
                         )
@@ -901,6 +980,7 @@ class ECMooncakeScheduler:
         dispatch and drain worker I/O before resetting scheduling state.
         """
         self._local_cache.clear()
+        self._missing_unavailable = {}
         if self._store_loading is not None:
             self._store_loading.reset()
         self._released.clear()

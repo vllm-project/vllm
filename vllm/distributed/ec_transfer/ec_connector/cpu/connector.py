@@ -38,6 +38,7 @@ if TYPE_CHECKING:
         PromMetricT,
     )
     from vllm.distributed.ec_transfer.ec_events import ECCacheEvent
+    from vllm.outputs import RequestError
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import ECConnectorOutput
     from vllm.v1.request import Request
@@ -184,6 +185,10 @@ class ECCPUConnector(ECConnectorBase):
     def take_unavailable_requests(self) -> set[str]:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.take_unavailable_requests()
+
+    def take_unavailable_request_errors(self) -> "dict[str, RequestError]":
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.take_unavailable_request_errors()
 
     def update_state_after_alloc(self, request: "Request", index: int) -> None:
         assert self.connector_scheduler is not None

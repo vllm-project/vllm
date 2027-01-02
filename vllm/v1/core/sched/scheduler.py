@@ -2496,7 +2496,7 @@ class Scheduler(SchedulerInterface):
         cached_inputs = set()
         if (
             self.ec_connector is not None
-            and request.ec_transfer_params
+            and request.ec_transfer_params is not None
             and not self.is_encoder_decoder
         ):
             cached_inputs = {
@@ -3097,7 +3097,9 @@ class Scheduler(SchedulerInterface):
         if self.ec_connector is not None:
             # An encoder input the connector can no longer obtain. Failing is
             # retryable: re-issuing the request re-runs the encode.
-            error_req_ids.update(self.ec_connector.take_unavailable_requests())
+            ec_errors = self.ec_connector.take_unavailable_request_errors()
+            error_req_ids.update(ec_errors)
+            request_errors.update(ec_errors)
 
         if error_req_ids:
             error_reqs = self.finish_requests(

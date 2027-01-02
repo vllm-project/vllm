@@ -306,10 +306,26 @@ in input order. Mixed media and per-item option lists use a single E.
 The proxy falls back to raw media at P/PD when no E publishes a usable NIXL
 encoding. It attempts to cancel known Mooncake reservations for discarded fragments.
 
-`--decode-retries` can rerun the worker stages after a decode HTTP 500 before
-streaming starts, using fresh transfer handles. It applies to requests without
-externally prepared features or handles. `--no-rewrite` forwards raw media to
-P/PD for debugging.
+`--decode-retries` can rerun the worker stages after a retryable decode HTTP
+500 or 503 `ec_unavailable` before streaming starts, using fresh transfer
+handles. It applies to requests without externally prepared features or
+handles. `--no-rewrite` forwards raw media to P/PD for debugging.
+
+Pass `--enable-demand-ec` (together with `--<modality>-fanout-token-id` and
+optional `--layout-cache-size`, default `4096`) to skip E on repeated media.
+Cold items use the E-first path and populate the proxy's layout cache for
+content-addressed inline media (`data:` URIs and `input_audio`) or parts carrying
+an explicit `uuid`; plain external URLs without a `uuid` stay on E-first. On a
+layout hit, the proxy forwards expanded `token_ids` and layout-only `features`
+directly to P/PD without calling E. If an uncovered item is missing from P/PD's
+KV, local encoder, and connector caches, P/PD returns a retryable
+`ec_unavailable` error listing `missing_hashes`. Before the first token streams,
+the proxy encodes only those missing items on E (for both pull and Mooncake push
+routes) and resubmits at most once, falling back to full E-first on a second
+failure or any other pre-token error. As a known limitation, if a request is
+preempted after decoding has started and a skipped item's local encoder cache
+entry has been evicted, it has no E handle to re-pull and fails as an
+unavailable request.
 
 ## ECCPUConnector
 

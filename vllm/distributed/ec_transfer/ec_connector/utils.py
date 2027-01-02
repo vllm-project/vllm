@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """EC connector helper utilities."""
 
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
 import torch
 
 from vllm.logger import init_logger
+from vllm.outputs import RequestError
 from vllm.utils.collection_utils import is_list_of
 from vllm.v1.outputs import ECConnectorOutput, ModelRunnerOutput
 
@@ -15,6 +17,17 @@ if TYPE_CHECKING:
     from vllm.multimodal.inputs import MultiModalFeatureSpec
 
 logger = init_logger(__name__)
+
+
+def make_ec_unavailable_error(missing_hashes: Iterable[str] = ()) -> RequestError:
+    """Build a structured retryable error for unavailable encoder cache items."""
+    hashes = tuple(dict.fromkeys(h for h in missing_hashes if h))
+    return RequestError(
+        code="ec_unavailable",
+        message="Encoder cache item unavailable",
+        retryable=True,
+        missing_hashes=hashes or None,
+    )
 
 
 class PlaceholderMetadataResolver:

@@ -81,6 +81,9 @@ class ErrorInfo(OpenAIBaseModel):
     type: str
     param: str | None = None
     code: int
+    missing_hashes: list[str] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class ErrorResponse(OpenAIBaseModel):

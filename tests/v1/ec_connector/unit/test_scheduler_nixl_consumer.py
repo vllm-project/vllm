@@ -542,7 +542,9 @@ def test_in_flight_read_settles_without_requests_after_shutdown(monkeypatch):
 @pytest.mark.parametrize("params", [None, {"x": 123}])
 def test_no_remote_announcement_is_ready(monkeypatch, params):
     s = _consumer_sched(monkeypatch)
-    assert s.ensure_cache_available(_Request([_feature("x")], params=params), 0)
+    assert s.ensure_cache_available(
+        _Request([_feature("x", data=_pixels())], params=params), 0
+    )
     assert s.take_unavailable_requests() == set()
     s.shutdown()
 
@@ -569,7 +571,7 @@ def test_runner_cache_hit_skips_remote_read(
             )
         }
     )
-    features = [_feature("cached", data=data), _feature("local", data=data)]
+    features = [_feature("cached", data=data), _feature("local", data=_pixels())]
     params = _params("cached", 1)
     if missing_remote_item:
         features.append(_feature("missing", data=data))
@@ -903,7 +905,7 @@ def test_metadata_only_entry_admits_without_transfer(monkeypatch):
     # mismatch.
     s = _consumer_sched(monkeypatch)
     metadata_only = {"h1": {"image_grid_thw": [1, 2, 3]}}
-    req = _Request([_feature("h1")], params=metadata_only)
+    req = _Request([_feature("h1", data=_pixels())], params=metadata_only)
     assert s.ensure_cache_available(req, 0) is True
     assert "h1" not in s._in_flight
     assert s._cache.get("h1") is None

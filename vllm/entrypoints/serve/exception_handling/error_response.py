@@ -2,7 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from http import HTTPStatus
 
-from vllm.exceptions import GenerationError, RetryableRequestError
+from vllm.exceptions import (
+    ECUnavailableError,
+    GenerationError,
+    RetryableRequestError,
+)
 from vllm.logger import init_logger
 
 from ..engine.protocol import ErrorInfo, ErrorResponse
@@ -18,6 +22,7 @@ def create_error_response(
     param: str | None = None,
 ) -> ErrorResponse:
     exc: Exception | None = None
+    missing_hashes: list[str] | None = None
 
     if isinstance(message, Exception):
         exc = message
@@ -57,6 +62,11 @@ def create_error_response(
             err_type = "BadRequestError"
             status_code = HTTPStatus.BAD_REQUEST
             param = None
+        elif isinstance(exc, ECUnavailableError):
+            err_type = "ec_unavailable"
+            status_code = exc.status_code
+            param = None
+            missing_hashes = list(exc.missing_hashes) if exc.missing_hashes else None
         elif isinstance(exc, GenerationError):
             err_type = (
                 "ServiceUnavailableError"
@@ -101,5 +111,6 @@ def create_error_response(
             type=err_type,
             code=status_code.value,
             param=param,
+            missing_hashes=missing_hashes,
         )
     )

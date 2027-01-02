@@ -7982,7 +7982,7 @@ def test_scheduler_ec_connector_stats():
             GenericECConnectorStats(data=scheduler_data) if scheduler_data else None
         )
         scheduler.ec_connector = Mock()
-        scheduler.ec_connector.take_unavailable_requests.return_value = set()
+        scheduler.ec_connector.take_unavailable_request_errors.return_value = {}
         scheduler.ec_connector.take_events.return_value = ()
         scheduler.ec_connector.get_ec_connector_stats.return_value = (
             scheduler_stats if worker_stats is None else None
@@ -8516,8 +8516,16 @@ def test_unavailable_encoder_input_fails_the_request_as_retryable():
         mm_positions=[[PlaceholderRange(offset=50, length=100)]],
     )[0]
     scheduler.add_request(request)
+    ec_err = RequestError(
+        code="ec_unavailable",
+        message="Encoder cache item unavailable",
+        retryable=True,
+        missing_hashes=("h0",),
+    )
     scheduler.ec_connector = Mock()
-    scheduler.ec_connector.take_unavailable_requests.return_value = {request.request_id}
+    scheduler.ec_connector.take_unavailable_request_errors.return_value = {
+        request.request_id: ec_err
+    }
     # `request_finished` reports (delay_free, params) for the request teardown.
     scheduler.ec_connector.request_finished.return_value = (False, None)
     scheduler.ec_connector.take_events.return_value = ()
@@ -8538,6 +8546,7 @@ def test_unavailable_encoder_input_fails_the_request_as_retryable():
     assert request.status == RequestStatus.FINISHED_ERROR
     engine_outputs = outputs[0].outputs
     assert [o.finish_reason for o in engine_outputs] == [FinishReason.ERROR]
+    assert [o.error for o in engine_outputs] == [ec_err]
 
 
 def _create_mm_request_with_embedding_positions(

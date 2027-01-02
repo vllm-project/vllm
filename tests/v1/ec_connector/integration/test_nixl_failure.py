@@ -211,8 +211,9 @@ async def test_missing_remote_encoding_is_request_scoped(
             assert status == 200, result
             assert result["choices"][0]["message"]["content"], result
         else:
-            assert status == 500, result
-            assert result["error"]["type"] == "InternalServerError", result
+            assert status == 503, result
+            assert result["error"]["type"] == "ec_unavailable", result
+            assert result["error"]["missing_hashes"] == [mm_hash], result
 
         async with session.get(consumer.url_for("health")) as health:
             assert health.status == 200, "The failed read killed EngineCore"

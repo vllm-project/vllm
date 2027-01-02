@@ -31,6 +31,8 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm.distributed.ec_transfer.ec_connector.utils import make_ec_unavailable_error
+from vllm.outputs import RequestError
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import ECConnectorOutput
 
@@ -432,6 +434,14 @@ class ECConnectorBase(ABC):
         The Scheduler fails these; re-issuing the request re-runs the encode.
         """
         return set()
+
+    def take_unavailable_request_errors(self) -> dict[str, RequestError]:
+        """Request IDs whose encoder inputs are unavailable, with structured
+        retryable errors."""
+        return {
+            req_id: make_ec_unavailable_error()
+            for req_id in self.take_unavailable_requests()
+        }
 
     def take_evictable_items(self) -> Iterable[str]:
         """Cached items to evict in this step unless a request references them."""
