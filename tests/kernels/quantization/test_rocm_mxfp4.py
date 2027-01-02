@@ -15,6 +15,7 @@ Generic MXFP4 wrapper/reference checks already live in
 
 import importlib
 import warnings
+from functools import partial
 
 import pytest
 import torch
@@ -22,7 +23,7 @@ import torch
 from tests.kernels.utils import _assert_accurate, _assert_deterministic
 from tests.quantization.reference_mxfp4 import dq_mxfp4_torch, qdq_mxfp4_torch
 from vllm.platforms import current_platform
-from vllm.platforms.rocm import on_gfx950, on_rdna4
+from vllm.platforms.rocm import on_gfx942, on_gfx950, on_rdna4
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_rocm(), reason="ROCm-specific tests"
@@ -735,6 +736,105 @@ def test_aiter_mxfp4_asm_layout_follows_aiter_tuned_configs(
         # Triton path stores the transposed, contiguous scale.
         assert tuple(layer.weight_scale.shape) == scale_shape[::-1]
         assert layer.weight_scale.is_contiguous()
+
+
+# MXFP4 shared experts on gfx942 -------------------------------------
+
+
+@pytest.mark.skipif(not on_gfx942(), reason="gfx942 ROCm only")
+@pytest.mark.parametrize("m", [1, 17, 1000])
+@pytest.mark.parametrize("n, k", [(256, 4096), (4096, 1024)])
+def test_mxfp4_shared_expert_matches_dequantized_weights(m, n, k):
+    from vllm.model_executor.kernels.linear import (
+        DequantizedMxfp4LinearKernel,
+        init_mxfp4_linear_kernel,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp4Dynamic,
+    )
+
+    kernel = init_mxfp4_linear_kernel(
+        kMxfp4Dynamic, is_shared_expert=True, weight_shape=(n, k)
+    )
+    assert type(kernel) is DequantizedMxfp4LinearKernel
+
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    x = torch.randn(1, m, k, generator=generator, device="cuda", dtype=torch.bfloat16)
+    bias = torch.randn(n, generator=generator, device="cuda", dtype=torch.bfloat16)
+    randint = partial(
+        torch.randint, generator=generator, device="cuda", dtype=torch.uint8
+    )
+    packed = randint(0, 256, (n, k // 2))
+    # Each row and each group of 32 has its own scale: a misplaced one fails.
+    scale = randint(113, 123, (n, k // 32))
+
+    def relative_error(scale: torch.Tensor, reference_scale: torch.Tensor) -> float:
+        layer = torch.nn.Module()
+        layer.weight = torch.nn.Parameter(packed.clone(), requires_grad=False)
+        layer.weight_scale = torch.nn.Parameter(scale.clone(), requires_grad=False)
+        kernel.process_weights_after_loading(layer)
+        weight = dq_mxfp4_torch(packed, reference_scale, torch.bfloat16).float()
+        reference = x.float() @ weight.T
+        errors = []
+        for b, expected in ((None, reference), (bias, reference + bias.float())):
+            out = kernel.apply_weights(layer, x, b)
+            assert out.shape == (1, m, n) and out.dtype == x.dtype
+            errors.append((out.float() - expected).norm() / expected.norm())
+        return max(errors).item()
+
+    assert relative_error(scale, scale) < 0.005
+    assert relative_error(scale.flip(0), scale) > 0.3
+
+
+@pytest.mark.skipif(not on_gfx942(), reason="gfx942 ROCm only")
+@pytest.mark.parametrize(
+    ("prefix", "output_size", "input_size", "shared"),
+    [
+        ("model.layers.3.mlp.shared_experts.down_proj", 4096, 512, True),
+        ("model.layers.3.mlp.shared_expert.gate_up_proj", 1024, 4096, True),
+        ("model.layers.3.mlp.shared_experts.gate_up_proj", 3072, 5120, True),
+        # Not timed.
+        ("model.layers.3.mlp.shared_expert.gate_up_proj", 1024, 5120, False),
+        ("model.layers.3.mlp.shared_expert.gate_up_proj", 1152, 4096, False),
+        ("model.layers.0.mlp.down_proj", 4096, 512, False),
+        ("model.layers.3.mlp.shared_expert_gate", 1024, 4096, False),
+        ("model.layers.3.self_attn.o_proj", 4096, 4096, False),
+        ("", 1024, 4096, False),
+    ],
+)
+@pytest.mark.parametrize("strict", [False, True])
+def test_quark_mxfp4_shared_experts_skip_emulation(
+    monkeypatch, dist_init, prefix, output_size, input_size, shared, strict
+):
+    from vllm.model_executor.kernels.linear import (
+        DequantizedMxfp4LinearKernel,
+        EmulationMxfp4LinearKernel,
+    )
+    from vllm.model_executor.layers.quantization.quark.schemes import QuarkOCP_MX
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp4Dynamic,
+        kMxfp4Static,
+    )
+    from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+
+    if strict:
+        monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
+    layer = torch.nn.Module()
+    layer.prefix = prefix
+    scheme = QuarkOCP_MX(kMxfp4Static, kMxfp4Dynamic)
+    scheme.create_weights(
+        layer=layer,
+        output_partition_sizes=[output_size // 2] * 2,
+        input_size_per_partition=input_size,
+        params_dtype=torch.bfloat16,
+        weight_loader=default_weight_loader,
+    )
+    expected = (
+        DequantizedMxfp4LinearKernel
+        if shared and not strict
+        else EmulationMxfp4LinearKernel
+    )
+    assert type(scheme.ocp_mx_linear) is expected
 
 
 # RDNA4 FP8 activations / MXFP4 weights -----------------------------
