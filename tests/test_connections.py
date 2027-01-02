@@ -34,6 +34,14 @@ _CHUNK_SIZE = 64 * 1024
 
 class _MediaHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
+        if self.path.startswith("/echo"):
+            body = self.path.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/drip":
             self.send_response(200)
             self.send_header("Content-Length", "100")
@@ -420,3 +428,86 @@ async def test_get_bytes_retries_incomplete_response(
             await connection._async_client.close()
         if connection._sync_client is not None:
             connection._sync_client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_suffix", "expected_target"),
+    [
+        (
+            "/echo/img.jpg?X-Amz-Signature=abc%2Fdef%3D&foo=bar",
+            "/echo/img.jpg?X-Amz-Signature=abc%2Fdef%3D&foo=bar",
+        ),
+        (
+            "/echo/dir%2Fsub/img.jpg?sig=abc%2Fdef%3D",
+            "/echo/dir%2Fsub/img.jpg?sig=abc%2Fdef%3D",
+        ),
+        (
+            "/echo/img.jpg?a=1+2&b=1%2B2",
+            "/echo/img.jpg?a=1+2&b=1%2B2",
+        ),
+        (
+            "/echo/my image.jpg?q=hello world",
+            "/echo/my%20image.jpg?q=hello%20world",
+        ),
+        (
+            "/echo/图片.jpg?name=测试",
+            "/echo/%E5%9B%BE%E7%89%87.jpg?name=%E6%B5%8B%E8%AF%95",
+        ),
+        (
+            "/echo/图片/a b.jpg?sig=abc%2Fdef%3D",
+            "/echo/%E5%9B%BE%E7%89%87/a%20b.jpg?sig=abc%2Fdef%3D",
+        ),
+        (
+            "/echo/100%real.jpg?x=50%off",
+            "/echo/100%25real.jpg?x=50%25off",
+        ),
+        (
+            "/echo/a~b.jpeg?rk3s=7fde&x-signature=mIRP%2F6z8%3D",
+            "/echo/a~b.jpeg?rk3s=7fde&x-signature=mIRP%2F6z8%3D",
+        ),
+        (
+            "/echo/a%2Fb?sig=1%2F2#sec%2F1",
+            "/echo/a%2Fb?sig=1%2F2",
+        ),
+    ],
+)
+async def test_async_get_preserves_encoded_url_and_encodes_raw_chars(
+    local_media_server: str,
+    raw_suffix: str,
+    expected_target: str,
+) -> None:
+    connection = HTTPConnection()
+    try:
+        data = await connection.async_get_bytes(f"{local_media_server}{raw_suffix}")
+        assert data.decode("utf-8") == expected_target
+    finally:
+        if connection._async_client is not None:
+            await connection._async_client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw_suffix",
+    [
+        "/echo/img.jpg?X-Amz-Signature=abc%2Fdef%3D&foo=bar",
+        "/echo/dir%2Fsub/img.jpg?sig=abc%2Fdef%3D",
+        "/echo/img.jpg?a=1+2&b=1%2B2",
+        "/echo/my image.jpg?q=hello world",
+    ],
+)
+async def test_sync_and_async_send_identical_request_target(
+    local_media_server: str,
+    raw_suffix: str,
+) -> None:
+    connection = HTTPConnection()
+    url = f"{local_media_server}{raw_suffix}"
+    try:
+        sync_target = connection.get_bytes(url).decode("utf-8")
+        async_target = (await connection.async_get_bytes(url)).decode("utf-8")
+        assert async_target == sync_target
+    finally:
+        if connection._sync_client is not None:
+            connection._sync_client.close()
+        if connection._async_client is not None:
+            await connection._async_client.close()

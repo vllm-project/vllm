@@ -13,6 +13,7 @@ from typing import Any, ParamSpec, TypeVar
 
 import aiohttp
 import requests
+import yarl
 from urllib3.util import parse_url
 from urllib3.util.ssltransport import SSLTransport
 
@@ -523,13 +524,15 @@ class HTTPConnection:
 
         return self._async_client
 
-    def _validate_http_url(self, url: str):
+    def _validate_http_url(self, url: str) -> str:
         parsed_url = parse_url(url)
 
         if parsed_url.scheme not in ("http", "https"):
             raise ValueError(
                 "Invalid HTTP URL: A valid HTTP URL must have scheme 'http' or 'https'."
             )
+
+        return parsed_url.url
 
     def _headers(self, **extras: str) -> MutableMapping[str, str]:
         return {"User-Agent": f"vLLM/{VLLM_VERSION}", **extras}
@@ -598,13 +601,22 @@ class HTTPConnection:
         extra_headers: Mapping[str, str] | None = None,
         allow_redirects: bool = True,
     ):
-        self._validate_http_url(url)
+        normalized_url = self._validate_http_url(url)
 
         client = await self.get_async_client()
         extra_headers = extra_headers or {}
 
+        # Preserve percent-encoded characters (e.g. %2F, %3D in signed URLs)
+        # while relying on urllib3.util.parse_url above to percent-encode
+        # unencoded spaces, non-ASCII characters, and stray '%'.
+        request_url: str | yarl.URL
+        try:
+            request_url = yarl.URL(normalized_url, encoded=True)
+        except ValueError:
+            request_url = normalized_url
+
         return client.get(
-            url,
+            request_url,
             headers=self._headers(**extra_headers),
             timeout=timeout,
             allow_redirects=allow_redirects,
