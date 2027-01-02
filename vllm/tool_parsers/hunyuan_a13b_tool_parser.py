@@ -38,7 +38,9 @@ class HunyuanA13BToolParser(ToolParser):
         # Initialize state for streaming mode
         self.prev_tool_calls: list[dict] = []
         self.current_tool_id = -1
-        self.streamed_args: list[str] = []  # Track arguments sent for each tool
+        # Arguments sent for each tool. Share the base class's list so that
+        # get_remaining_unstreamed_args() does not send them again at the end.
+        self.streamed_args = self.streamed_args_for_tool
 
         # For backward compatibility with tests
         self.current_tools_sent: list[bool] = []
@@ -197,21 +199,34 @@ class HunyuanA13BToolParser(ToolParser):
         if tool_count == 0:
             return None
         self._ensure_state_arrays(tool_count)
-        current_idx = self.streaming_state["current_tool_index"]
 
-        name_delta = self._handle_tool_name_streaming(
-            current_idx, tool_count, name_matches
-        )
-        if name_delta:
-            return name_delta
+        # Each step sends one name or one piece of arguments. A delta can hold
+        # many tokens (speculative decoding, --stream-interval), so take every
+        # step it allows: the next delta may never come.
+        tool_calls: list[DeltaToolCall] = []
+        while True:
+            current_idx = self.streaming_state["current_tool_index"]
+            step = self._handle_tool_name_streaming(
+                current_idx, tool_count, name_matches
+            ) or self._handle_tool_args_streaming(current_text, current_idx, tool_count)
+            if step is None:
+                break
+            for tool_call in step.tool_calls:
+                last = tool_calls[-1] if tool_calls else None
+                if (
+                    last
+                    and last.index == tool_call.index
+                    and last.function
+                    and tool_call.function
+                ):
+                    # One entry per tool: append to the arguments sent so far.
+                    last.function.arguments = (last.function.arguments or "") + (
+                        tool_call.function.arguments or ""
+                    )
+                else:
+                    tool_calls.append(tool_call)
 
-        args_delta = self._handle_tool_args_streaming(
-            current_text, current_idx, tool_count
-        )
-        if args_delta:
-            return args_delta
-
-        return None
+        return DeltaMessage(tool_calls=tool_calls) if tool_calls else None
 
     def _try_parse_json_tools(self, current_text: str):
         try:
