@@ -66,6 +66,16 @@ from .sconv import K_STREAM, V_STREAM, Inkling2ShortConv, conv_metadata
 
 
 @dataclass
+class _AttentionPlan:
+    num_decodes: int
+    num_decode_tokens: int
+    decode_splits: int
+    prefill_splits: int = 0
+    use_scheduler: bool = False
+    prefill_starts: torch.Tensor | None = None
+
+
+@dataclass
 class Inkling2AttentionMetadata(FlashAttentionMetadata):
     # Host copies for planning FA4 splits (exact for prefill requests).
     query_lens_cpu: np.ndarray = field(default_factory=lambda: np.empty(0, np.int64))
@@ -395,47 +405,10 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         assert x_k is not None and x_v is not None
         q, r, gate, sinks, k, v = self._project(x_q, x_k, x_v)
         output = torch.empty(gate.shape, dtype=q.dtype, device=q.device)
-        self._attention(
-            positions,
-            q,
-            r,
-            gate,
-            sinks,
-            k,
-            v,
-            self.k_sconv.dynamic_taps(x_k),
-            self.v_sconv.dynamic_taps(x_v),
-            tau,
-            output,
-            pass_idx,
-        )
-        out = linear(output, self.wo_ud.weight, out)
-        add_linear_lora(self.wo_ud, out, output)
-        return out
-
-    @eager_break_during_capture
-    def _attention(
-        self,
-        positions: torch.Tensor,
-        q: torch.Tensor,
-        r: torch.Tensor,
-        gate: torch.Tensor,
-        sinks: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        k_dynamic: torch.Tensor | None,
-        v_dynamic: torch.Tensor | None,
-        tau: torch.Tensor | None,
-        output: torch.Tensor,
-        pass_idx: int = 0,
-    ) -> None:
-        """Write the gated attention output to `output`.
-
-        The kernel plan and the prologue's layout follow the batch's
-        decode/prefill split, so this runs eagerly in piecewise CUDA graphs,
-        which are captured on a dummy batch and replayed for any batch of the
-        same token count.
-        """
+        k_dynamic = self.k_sconv.dynamic_taps(x_k)
+        v_dynamic = self.v_sconv.dynamic_taps(x_v)
+        # The prologue reads persistent metadata buffers. Its grid and output
+        # shapes depend on the token bucket, so it can stay in the graph.
         num_tokens = q.shape[0]
         q = q.view(num_tokens, self.num_heads, self.head_dim)
         attn_metadata = get_forward_context().attn_metadata
@@ -444,11 +417,6 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         md = None
         if isinstance(attn_metadata, dict) and kv_cache.numel() > 0:
             md = cast(Inkling2AttentionMetadata, attn_metadata[layer_name])
-        num_decodes, num_decode_tokens, decode_splits = 0, 0, 0
-        if md is not None:
-            num_decodes, num_decode_tokens, decode_splits = self._plan_decode(
-                md, num_tokens
-            )
         clipped_q = q.new_empty(q.shape)
         # Sheared for tml_fa4 (see attention_prologue); the decode kernels
         # read the same layout.
@@ -489,54 +457,104 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 rel_threshold=self.rel_clip,
                 norm_eps=self.eps,
             )
-        if decode_splits:
-            assert md is not None
-            self._decode_attention(
-                md,
-                kv_cache,
-                clipped_q[:num_decode_tokens],
-                rel_logits,
-                gate[:num_decode_tokens],
-                sinks[:num_decode_tokens],
-                output[:num_decode_tokens],
-                decode_splits,
-                num_decodes,
-            )
-        if num_decode_tokens < num_tokens:
-            out = q.new_empty(
-                (num_tokens - num_decode_tokens, self.num_heads, self.head_dim),
-                dtype=torch.float32,
-            )
-            lse = q.new_empty((self.num_heads, out.shape[0]), dtype=torch.float32)
-            if md is not None:
-                num_splits, use_scheduler = plan_attention(
+            self._attention(clipped_q, rel_logits, gate, sinks, output, pass_idx)
+        else:
+            # Memory profiling without a KV cache still needs the FP32 workspace.
+            zeros = q.new_zeros(q.shape, dtype=torch.float32)
+            lse = q.new_zeros((self.num_heads, num_tokens), dtype=torch.float32)
+            gate_sink(zeros, gate, lse.t(), sinks, output)
+        out = linear(output, self.wo_ud.weight, out)
+        add_linear_lora(self.wo_ud, out, output)
+        return out
+
+    def _plan_attention(
+        self, md: Inkling2AttentionMetadata, num_tokens: int
+    ) -> _AttentionPlan:
+        # Warmup and capture may reuse metadata. Keep derived offsets local
+        # to this forward and share them only within the same attention group.
+        kwargs = get_forward_context().additional_kwargs
+        plans: dict[tuple[int, ...], _AttentionPlan] = kwargs.setdefault(
+            "inkling2_attention_plans", {}
+        )
+        key = (
+            id(md),
+            self.is_local,
+            self.num_heads,
+            self.num_kv_heads,
+            self.rel_extent,
+            self.max_decode_query_len,
+            num_tokens,
+        )
+        plan = plans.get(key)
+        if plan is None:
+            plan = _AttentionPlan(*self._plan_decode(md, num_tokens))
+            if plan.num_decode_tokens < md.num_actual_tokens:
+                n = plan.num_decodes
+                plan.prefill_splits, plan.use_scheduler = plan_attention(
                     self.is_local,
-                    md.query_lens_cpu[num_decodes:],
-                    md.seq_lens_cpu[num_decodes:],
+                    md.query_lens_cpu[n:],
+                    md.seq_lens_cpu[n:],
                     self.num_heads,
                     self.num_kv_heads,
                 )
-                self._fa4_attention(
-                    md,
-                    kv_cache,
-                    clipped_q[num_decode_tokens:],
-                    rel_logits[num_decode_tokens:],
-                    out,
-                    lse,
-                    num_splits,
-                    use_scheduler,
-                    num_decodes,
-                )
-            else:
-                out.zero_()
-                lse.zero_()
-            gate_sink(
-                out,
-                gate[num_decode_tokens:],
-                lse.t(),
-                sinks[num_decode_tokens:],
-                output[num_decode_tokens:],
+                starts = md.query_start_loc[n:]
+                plan.prefill_starts = starts - plan.num_decode_tokens if n else starts
+            plans[key] = plan
+        return plan
+
+    @eager_break_during_capture
+    def _attention(
+        self,
+        clipped_q: torch.Tensor,
+        rel_logits: torch.Tensor,
+        gate: torch.Tensor,
+        sinks: torch.Tensor,
+        output: torch.Tensor,
+        pass_idx: int,
+    ) -> None:
+        # Re-read the batch split on replay. Derive both views from the live
+        # backing tensor: the decode kernel addresses K and V as a single row.
+        metadata = get_forward_context().attn_metadata
+        assert isinstance(metadata, dict)
+        layer_name, kv_cache = self._pass_cache(pass_idx)
+        md = cast(Inkling2AttentionMetadata, metadata[layer_name])
+        key_cache, value_cache = self._split_kv_cache(kv_cache)
+        num_tokens = clipped_q.shape[0]
+        plan = self._plan_attention(md, num_tokens)
+        start, end = plan.num_decode_tokens, md.num_actual_tokens
+        if plan.decode_splits:
+            self._decode_attention(
+                md,
+                key_cache,
+                value_cache,
+                clipped_q[:start],
+                rel_logits,
+                gate[:start],
+                sinks[:start],
+                output[:start],
+                plan.decode_splits,
+                plan.num_decodes,
             )
+        if start < end:
+            q = clipped_q[start:end]
+            out = q.new_empty(q.shape, dtype=torch.float32)
+            lse = q.new_empty((self.num_heads, end - start), dtype=torch.float32)
+            self._fa4_attention(
+                md,
+                key_cache,
+                value_cache,
+                q,
+                rel_logits[start : end + 128],
+                out,
+                lse,
+                plan,
+            )
+            gate_sink(
+                out, gate[start:end], lse.t(), sinks[start:end], output[start:end]
+            )
+        # A whole-batch decode kernel already clears its own padding.
+        if start < num_tokens and end < num_tokens:
+            output[end:].zero_()
 
     def _plan_decode(
         self, md: FlashAttentionMetadata, num_tokens: int
@@ -569,7 +587,8 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
     def _decode_attention(
         self,
         md: FlashAttentionMetadata,
-        kv_cache: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
         q: torch.Tensor,
         rel_logits: torch.Tensor,
         gate: torch.Tensor,
@@ -578,7 +597,6 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         num_splits: int,
         num_reqs: int,
     ) -> None:
-        key_cache, value_cache = self._split_kv_cache(kv_cache)
         mixed = num_reqs < md.seq_lens.shape[0]
         num_tokens = md.num_decode_tokens if mixed else md.num_actual_tokens
         max_query_len = md.max_query_len
@@ -605,25 +623,21 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
     def _fa4_attention(
         self,
         md: FlashAttentionMetadata,
-        kv_cache: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
         q: torch.Tensor,
         rel_logits: torch.Tensor,
         out: torch.Tensor,
         lse: torch.Tensor,
-        num_splits: int,
-        use_scheduler: bool,
-        num_decodes: int,
+        plan: _AttentionPlan,
     ) -> None:
-        """FA4 for the requests after the first `num_decodes`."""
-        num_decode_tokens = md.num_decode_tokens if num_decodes else 0
-        nt = md.num_actual_tokens - num_decode_tokens
-        cu_seqlens_q = md.query_start_loc[num_decodes:]
-        if num_decodes:
-            cu_seqlens_q = cu_seqlens_q - num_decode_tokens
-        key_cache, value_cache = self._split_kv_cache(kv_cache)
+        """Run prefill on just the live rows after the decode prefix."""
+        num_decodes = plan.num_decodes
+        cu_seqlens_q = plan.prefill_starts
+        assert cu_seqlens_q is not None
         if not use_sm100_kernels():
             rel_attention(
-                q[:nt],
+                q,
                 key_cache,
                 value_cache,
                 out,
@@ -638,11 +652,9 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 num_splits=1,
                 mode=MODE_OUT_LSE,
             )
-            out[nt:].zero_()
-            lse[:, nt:].zero_()
             return
         _INKLING2_FA4_REL_ATTENTION_KERNEL(
-            q[:nt],
+            q,
             key_cache,
             value_cache,
             block_table=md.block_table[num_decodes:],
@@ -651,11 +663,9 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             max_seqlen_q=bucket_max_seqlen_q(md.max_query_len),
             softmax_scale=self.scaling,
             window_size=self.window_size,
-            sheared_bias=rel_logits[: nt + 128],
-            num_splits=num_splits,
-            use_scheduler=use_scheduler,
-            out=out[:nt],
-            lse=lse[:, :nt],
+            sheared_bias=rel_logits,
+            num_splits=plan.prefill_splits,
+            use_scheduler=plan.use_scheduler,
+            out=out,
+            lse=lse,
         )
-        out[nt:].zero_()
-        lse[:, nt:].zero_()

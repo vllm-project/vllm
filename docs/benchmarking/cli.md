@@ -9,6 +9,12 @@ It's a living document, updated as new features and datasets become available.
 
     For benchmarking production vLLM servers, we recommend [GuideLLM](https://github.com/vllm-project/guidellm), an established performance benchmarking framework with live progress updates and automatic report generation. It is also more flexible than `vllm bench serve` in terms of dataset loading, request formatting, and workload patterns.
 
+## Latency Benchmark
+
+`vllm bench latency` measures a batch using synthetic token prompts. Prompt token
+IDs are sampled below both 10,000 and the model's vocabulary size, including when
+`--skip-tokenizer-init` is enabled.
+
 ## Model Forward Benchmark
 
 For exact-batch model timing, including steady-state pipeline-parallel forwards,
