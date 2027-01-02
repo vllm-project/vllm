@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from itertools import chain
 from operator import itemgetter
 
+from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
@@ -30,11 +31,15 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.request import Request
 
+logger = init_logger(__name__)
+
 
 def _validate_prefix_cache_retention_interval(
     retention_interval: int | None,
     scheduler_block_size: int,
     kv_cache_config: KVCacheConfig,
+    dcp_world_size: int = 1,
+    enable_caching: bool = True,
 ) -> None:
     if retention_interval is None or retention_interval == 0:
         return
@@ -69,6 +74,48 @@ def _validate_prefix_cache_retention_interval(
             f"prefix_cache_retention_interval ({retention_interval}) "
             "must be non-negative and a multiple of scheduler_block_size "
             f"({scheduler_block_size})."
+        )
+
+    if not enable_caching:
+        return
+
+    # Mirror SlidingWindowManager.reachable_block_mask: when a sliding-window
+    # group's required tail blocks >= blocks per retention segment, every block
+    # stays reachable and sparse retention silently falls back to dense caching.
+    dense_swa_groups: list[tuple[int, int, int, int]] = []
+    for i, g in enumerate(kv_cache_config.kv_cache_groups):
+        if not issubclass(g.manager_cls, SlidingWindowManager):
+            continue
+        if not SlidingWindowManager.prefix_cacheable(g.manager_config):
+            continue
+        group_dcp = dcp_world_size if g.dcp_sharded else 1
+        block_size = g.block_size * group_dcp
+        reach = SlidingWindowManager.sliding_window_reach(g.manager_config)
+        need = cdiv(reach, block_size)
+        per_segment = retention_interval // block_size
+        if need >= per_segment:
+            min_effective = (
+                cdiv((need + 1) * block_size, scheduler_block_size)
+                * scheduler_block_size
+            )
+            dense_swa_groups.append((i, reach, block_size, min_effective))
+
+    if dense_swa_groups:
+        recommended = max(m for _, _, _, m in dense_swa_groups)
+        group_details = ", ".join(
+            f"group {i} (reach={reach}, block_size={bs})"
+            for i, reach, bs, _ in dense_swa_groups
+        )
+        logger.warning(
+            "prefix_cache_retention_interval (%d) is too small to sparsify "
+            "sliding-window KV cache %s; SlidingWindowManager will fall back "
+            "to dense caching for every block in %s. Use "
+            "prefix_cache_retention_interval >= %d (or 0 for "
+            "semantic-boundary retention only) to enable sparse retention.",
+            retention_interval,
+            group_details,
+            "this group" if len(dense_swa_groups) == 1 else "these groups",
+            recommended,
         )
 
 
@@ -126,7 +173,11 @@ class KVCacheCoordinator(ABC):
         # multiple of `scheduler_block_size`.
         self.retention_interval = kv_cache_config.prefix_cache_retention_interval
         _validate_prefix_cache_retention_interval(
-            self.retention_interval, self.scheduler_block_size, kv_cache_config
+            self.retention_interval,
+            self.scheduler_block_size,
+            kv_cache_config,
+            dcp_world_size=dcp_world_size,
+            enable_caching=enable_caching,
         )
 
         self.block_pool = BlockPool(
