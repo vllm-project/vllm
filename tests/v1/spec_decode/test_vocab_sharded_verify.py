@@ -388,7 +388,7 @@ def test_rows_with_many_equal_logits(tp_size, rule):
 @pytest.mark.parametrize("tp_size", [2, 3])
 def test_masked_tokens_and_nan_counts(tp_size):
     """masked_token_ids (-inf before verification) match the gathered path,
-    and the records' NaN counts sum to the full rows' counts after masking."""
+    and the records' NaN counts sum to the requests' counts after masking."""
     gen = torch.Generator(device=DEVICE)
     agree, trials = 0, 10
     for trial in range(trials):
@@ -411,8 +411,8 @@ def test_masked_tokens_and_nan_counts(tp_size):
     reference = c["target"].clone()
     reference[:, masked] = float("-inf")
     assert torch.equal(
-        vsv.num_nans_from_records(gathered, tp_size, vsv.records_k(64)),
-        get_num_nans(reference),
+        vsv.num_nans_from_records(gathered, tp_size, vsv.records_k(64), c["cu"]),
+        get_num_nans(reference, c["cu"]),
     )
 
 

@@ -373,6 +373,15 @@ def _argmax_token(score, token, mask):
     return _key_token(tl.max(tl.where(mask, _pack_key(score, token), 0), axis=0))
 
 
+@triton.jit
+def _residual_sample(residual, noise, tokens, mask, target_sample):
+    """The token drawn from the residual, or the target's own draw if the
+    residual is empty, as in the rejection sampler."""
+    mask &= residual > float("-inf")
+    token = _argmax_token(residual + noise, tokens, mask)
+    return tl.where(tl.max(mask.to(tl.int32), axis=0) > 0, token, target_sample)
+
+
 @triton.jit(do_not_specialize=["num_logits"])
 def _verify_rows_kernel(
     # [num_logits] outputs per row
@@ -456,7 +465,8 @@ def _verify_rows_kernel(
     else:
         noise = tl.zeros([TP_PADDED * K], dtype=tl.float32)
     # Bonus token, or the row after a placeholder draft: the target itself.
-    tl.store(target_sample_ptr + r, _argmax_token(values + noise, tokens, kept))
+    target_sample = _argmax_token(values + noise, tokens, kept)
+    tl.store(target_sample_ptr + r, target_sample)
 
     if temp != 0.0 and not _is_bonus_logit(expanded_local_pos_ptr, r, num_logits):
         x = tl.load(draft_sampled_ptr + r + 1)
@@ -501,9 +511,7 @@ def _verify_rows_kernel(
             else:
                 # One-hot draft: the target without the rejected token.
                 residual = tl.where(tokens != x, values, float("-inf"))
-            resampled = _argmax_token(
-                residual + noise, tokens, kept & (residual > float("-inf"))
-            )
+            resampled = _residual_sample(residual, noise, tokens, kept, target_sample)
             tl.store(residual_sample_ptr + r, resampled)
 
 
@@ -649,8 +657,12 @@ def _verify_accept_kernel(
             row = cand_logprobs_ptr + (resample_idx * TP_PADDED * K + n) * 2
             residual = _residual_logits(tl.load(row) + log_p_accepted, tl.load(row + 1))
             noise = _gumbel_noise(seed, tl.load(pos_ptr + resample_idx), tokens)
-            token = _argmax_token(
-                residual + noise, tokens, (keys != 0) & (residual > float("-inf"))
+            token = _residual_sample(
+                residual,
+                noise,
+                tokens,
+                keys != 0,
+                tl.load(target_sample_ptr + resample_idx),
             )
         else:
             token = tl.load(residual_sample_ptr + resample_idx)
@@ -889,11 +901,15 @@ def verify_from_records(
     return sampled, num_sampled
 
 
-def num_nans_from_records(gathered: torch.Tensor, tp_size: int, k: int) -> torch.Tensor:
-    """[num_logits] int32 NaN logits per row, from records built with
-    `count_nans`."""
+def num_nans_from_records(
+    gathered: torch.Tensor, tp_size: int, k: int, cu_num_logits: torch.Tensor
+) -> torch.Tensor:
+    """[num_reqs] int32 NaN logits per request (`get_num_nans`), from records
+    built with `count_nans`."""
     counts = gathered.view(tp_size, -1, record_width(k))[..., 3 * k + 4]
-    return counts.sum(dim=0).to(torch.int32)
+    # Row counts as integers: their running sum would round in FP32.
+    ends = counts.sum(dim=0).to(torch.int32).cumsum(0, dtype=torch.int32)
+    return torch.nn.functional.pad(ends, (1, 0))[cu_num_logits].diff()
 
 
 def shard_columns(
@@ -1171,7 +1187,9 @@ class VocabShardedVerifier:
             sampled_token_ids=sampled,
             logprobs_tensors=None,
             num_nans=(
-                num_nans_from_records(gathered, self.tp_size, k)
+                num_nans_from_records(
+                    gathered, self.tp_size, k, input_batch.cu_num_logits
+                )
                 if self.sampler.compute_nans
                 else None
             ),
