@@ -32,16 +32,24 @@ pub trait StreamChoice {
     /// The text this choice adds if it carries a generated token, which can be
     /// empty, or `None` if it carries no token.
     fn streamed_text(&self) -> Option<&str>;
+
+    /// Whether the server aborted this choice under the API's finish-reason rules.
+    fn is_aborted(&self) -> bool;
 }
 
 #[derive(Deserialize)]
 pub struct CompletionChoice {
+    pub finish_reason: Option<String>,
     pub text: Option<String>,
 }
 
 impl StreamChoice for CompletionChoice {
     fn streamed_text(&self) -> Option<&str> {
         Some(self.text.as_deref().unwrap_or(""))
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.finish_reason.as_deref() == Some("abort")
     }
 }
 
@@ -88,6 +96,7 @@ pub fn finish_stream(
 
 #[derive(Deserialize)]
 pub struct ChatChoice {
+    pub finish_reason: Option<String>,
     pub delta: Option<ChatDelta>,
 }
 
@@ -96,6 +105,13 @@ impl StreamChoice for ChatChoice {
     fn streamed_text(&self) -> Option<&str> {
         let delta = self.delta.as_ref().filter(|d| d.has_streamed_output())?;
         Some(delta.content.as_deref().unwrap_or(""))
+    }
+
+    fn is_aborted(&self) -> bool {
+        matches!(
+            self.finish_reason.as_deref(),
+            Some("abort" | "server_interrupted")
+        )
     }
 }
 

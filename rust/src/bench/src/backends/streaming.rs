@@ -163,6 +163,11 @@ pub(super) async fn read_stream<C, S, B, E>(
                 continue;
             }
 
+            // Text comes from the first choice, but any choice can abort the request.
+            if error.is_none() && data.choices.iter().any(C::is_aborted) {
+                error = Some("Server aborted the request.".to_string());
+            }
+
             update_server_metrics(output, data.metrics.as_ref());
 
             if let Some(text) = data.choices.first().and_then(C::streamed_text) {
