@@ -240,6 +240,12 @@ for output in response.json()["data"]:
 
 ## vLLM Pooling Options
 
+### Chat template config
+
+[`add_generation_prompt`](../../serving/online_serving/README.md#add_generation_prompt)
+defaults to `false` for pooling models and `true` for generative models.
+`continue_final_message` defaults to `false` for both.
+
 ### Multimodal options
 
 The offline `LLM.encode`, `LLM.embed`, `LLM.classify`, and `LLM.score` methods

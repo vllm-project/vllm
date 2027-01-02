@@ -33,7 +33,12 @@ from vllm.tokenizers import get_tokenizer
 from vllm.utils.serial_utils import EMBED_DTYPES, ENDIANNESS, binary2tensor
 
 MODEL_NAME = "vllm/multilingual-e5-small"
-DUMMY_CHAT_TEMPLATE = """{% for message in messages %}{{message['role'] + ': ' + message['content'] + '\\n'}}{% endfor %}"""  # noqa: E501
+DUMMY_CHAT_TEMPLATE = (
+    "{% for message in messages %}"
+    "{{ message['role'] + ': ' + message['content'] + '\\n' }}"
+    "{% endfor %}"
+    "{% if add_generation_prompt %}assistant: {% endif %}"
+)
 DTYPE = "bfloat16"
 input_text = "The best thing about vLLM is that it supports many different models"
 input_tokens = [
@@ -186,6 +191,86 @@ async def client(server):
 def hf_model(hf_runner):
     with hf_runner(MODEL_NAME, dtype=DTYPE, is_sentence_transformer=True) as hf_model:
         yield hf_model
+
+
+def test_tokenize_reports_invalid_flag_before_conflict(server: RemoteOpenAIServer):
+    response = requests.post(
+        server.url_for("tokenize"),
+        json={
+            "model": MODEL_NAME,
+            "messages": [{"role": "user", "content": "Hello"}],
+            "add_generation_prompt": True,
+            "continue_final_message": "false",
+        },
+        timeout=10,
+    )
+    assert response.status_code == 400, response.text
+    message = response.json()["error"]["message"]
+    assert "continue_final_message" in message and "bool_type" in message
+
+
+def test_cohere_rejects_string_generation_flag(server: RemoteOpenAIServer):
+    response = requests.post(
+        server.url_for("v2/embed"),
+        json={
+            "model": MODEL_NAME,
+            "texts": ["Hello"],
+            "add_generation_prompt": "false",
+        },
+        timeout=10,
+    )
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == "body.add_generation_prompt"
+
+
+_COHERE_INPUTS = [{"content": [{"type": "text", "text": "Hello"}]}]
+
+
+def test_cohere_chat_generation_prompt(server: RemoteOpenAIServer):
+    def input_tokens(**kwargs):
+        response = requests.post(
+            server.url_for("v2/embed"),
+            json={"model": MODEL_NAME, "inputs": _COHERE_INPUTS, **kwargs},
+            timeout=10,
+        )
+        response.raise_for_status()
+        return response.json()["meta"]["billed_units"]["input_tokens"]
+
+    nested = {"add_generation_prompt": True}
+    default = input_tokens(add_generation_prompt=False)
+    prompted = input_tokens(add_generation_prompt=True)
+    assert default < prompted
+    assert input_tokens(add_generation_prompt=None) == default
+    assert input_tokens(chat_template_kwargs=nested) == prompted
+    override = input_tokens(add_generation_prompt=False, chat_template_kwargs=nested)
+    assert override == default
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"texts": ["Hello"], "continue_final_message": True},
+        {"inputs": _COHERE_INPUTS, "continue_final_message": True},
+        {
+            "inputs": _COHERE_INPUTS,
+            "chat_template_kwargs": {"continue_final_message": True},
+        },
+    ],
+)
+def test_cohere_rejects_conflicting_generation_flags(
+    server: RemoteOpenAIServer, payload
+):
+    response = requests.post(
+        server.url_for("v2/embed"),
+        json={
+            "model": MODEL_NAME,
+            **payload,
+            "add_generation_prompt": True,
+        },
+        timeout=10,
+    )
+    assert response.status_code == 400, response.text
+    assert "Cannot set both" in response.json()["error"]["message"]
 
 
 @pytest.mark.asyncio
@@ -455,11 +540,23 @@ async def test_chat_request(
     chat_response.raise_for_status()
     chat_embeddings = EmbeddingResponse.model_validate(chat_response.json())
 
+    def tokenize_count(**flags):
+        response = requests.post(
+            server.url_for("tokenize"),
+            json={"model": model_name, "messages": messages, **flags},
+        )
+        response.raise_for_status()
+        return response.json()["count"]
+
+    default_count = chat_embeddings.usage.prompt_tokens
+    assert tokenize_count() == default_count
+    assert tokenize_count(add_generation_prompt=None) == default_count
+
     tokenizer = get_tokenizer(tokenizer_name=model_name)
     prompt = tokenizer.apply_chat_template(
         messages,
         chat_template=DUMMY_CHAT_TEMPLATE,
-        add_generation_prompt=True,
+        add_generation_prompt=False,
         continue_final_message=False,
         tokenize=False,
     )
@@ -500,7 +597,21 @@ async def test_chat_request(
     assert output.object == "list"
     assert len(output.data) == 1
     assert output.model == MODEL_NAME
-    assert output.usage.prompt_tokens == 33
+    prompt_count = output.usage.prompt_tokens
+    assert prompt_count > default_count
+    assert tokenize_count(add_generation_prompt=True) == prompt_count
+    assert (
+        tokenize_count(chat_template_kwargs={"add_generation_prompt": True})
+        == prompt_count
+    )
+    assert prompt_count == len(
+        tokenizer.apply_chat_template(
+            messages,
+            chat_template=DUMMY_CHAT_TEMPLATE,
+            add_generation_prompt=True,
+            return_dict=False,
+        )
+    )
 
     # test continue_final_message
     response = requests.post(

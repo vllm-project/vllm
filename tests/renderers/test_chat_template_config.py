@@ -10,7 +10,7 @@ from vllm.renderers.types import ChatTemplateConfig
 
 
 class TestChatTemplateConfigToChatParams:
-    """`to_chat_params` forwards exactly the three chat-only fields."""
+    """`to_chat_params` resolves chat defaults without a request."""
 
     def test_explicit_values_forwarded(self) -> None:
         config = ChatTemplateConfig(
@@ -21,12 +21,19 @@ class TestChatTemplateConfigToChatParams:
         params = config.to_chat_params()
         assert params.chat_template == "template.jinja"
         assert params.chat_template_content_format == "string"
-        assert params.chat_template_kwargs == {"foo": "bar"}
+        assert params.chat_template_kwargs == {
+            "foo": "bar",
+            "add_generation_prompt": True,
+            "continue_final_message": False,
+        }
 
     def test_default_params(self) -> None:
         params = ChatTemplateConfig().to_chat_params()
         assert params.chat_template is None
-        assert params.chat_template_kwargs == {}
+        assert params.chat_template_kwargs == {
+            "add_generation_prompt": True,
+            "continue_final_message": False,
+        }
 
 
 class TestChatTemplateConfigSource:

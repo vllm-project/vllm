@@ -21,7 +21,7 @@ from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EngineInput
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
-from vllm.renderers import BaseRenderer, ChatParams, RawChatParams, merge_kwargs
+from vllm.renderers import BaseRenderer, ChatParams, RawChatParams
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ChatTemplateContentFormatOption,
@@ -174,27 +174,23 @@ class OfflineInferenceMixin:
         chat_template: str | None = None,
         chat_template_content_format: ChatTemplateContentFormatOption = "auto",
         chat_template_kwargs: dict[str, Any] | None = None,
-        add_generation_prompt: bool = True,
-        continue_final_message: bool = False,
+        add_generation_prompt: bool | None = None,
+        continue_final_message: bool | None = None,
         tools: list[dict[str, Any]] | None = None,
         mm_processor_kwargs: dict[str, Any] | None = None,
     ) -> ChatParams:
-        kwargs = merge_kwargs(
-            chat_template_kwargs,
-            dict(
-                add_generation_prompt=add_generation_prompt,
-                continue_final_message=continue_final_message,
-            ),
-        )
-        if tools is not None:
+        if tools is not None and chat_template_kwargs:
             # Explicit offline tools override tools in chat_template_kwargs.
-            kwargs.pop("tools", None)
+            chat_template_kwargs = chat_template_kwargs.copy()
+            chat_template_kwargs.pop("tools", None)
 
         return self.renderer.resolve_chat_params(
             RawChatParams(
                 chat_template=chat_template,
                 chat_template_content_format=chat_template_content_format,
-                chat_template_kwargs=kwargs,
+                chat_template_kwargs=chat_template_kwargs,
+                add_generation_prompt=add_generation_prompt,
+                continue_final_message=continue_final_message,
                 tools=tools,
                 mm_processor_kwargs=mm_processor_kwargs,
             )
@@ -340,8 +336,8 @@ class OfflineInferenceMixin:
         priority: int | Sequence[int] | None = None,
         chat_template: str | None = None,
         chat_template_content_format: ChatTemplateContentFormatOption = "auto",
-        add_generation_prompt: bool = True,
-        continue_final_message: bool = False,
+        add_generation_prompt: bool | None = None,
+        continue_final_message: bool | None = None,
         tools: list[dict[str, Any]] | None = None,
         chat_template_kwargs: dict[str, Any] | None = None,
         tokenization_kwargs: dict[str, Any] | None = None,
@@ -377,8 +373,8 @@ class OfflineInferenceMixin:
         priority: int | Sequence[int] | None = None,
         chat_template: str | None = None,
         chat_template_content_format: ChatTemplateContentFormatOption = "auto",
-        add_generation_prompt: bool = True,
-        continue_final_message: bool = False,
+        add_generation_prompt: bool | None = None,
+        continue_final_message: bool | None = None,
         tools: list[dict[str, Any]] | None = None,
         chat_template_kwargs: dict[str, Any] | None = None,
         tokenization_kwargs: dict[str, Any] | None = None,

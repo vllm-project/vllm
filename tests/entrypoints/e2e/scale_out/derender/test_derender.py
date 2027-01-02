@@ -430,6 +430,23 @@ async def test_derender_chat_metrics_passthrough(client):
 
 
 @pytest.mark.asyncio
+async def test_derender_chat_validates_flags_with_empty_messages(client):
+    response = await client.post(
+        "/v1/chat/completions/derender",
+        json={
+            "generate_response": _make_generate_response([42]),
+            "chat_request": {
+                "messages": [],
+                "add_generation_prompt": True,
+                "chat_template_kwargs": {"continue_final_message": True},
+            },
+        },
+    )
+    assert response.status_code == 400, response.text
+    assert "Cannot set both" in response.json()["error"]["message"]
+
+
+@pytest.mark.asyncio
 async def test_derender_chat_empty_token_ids(client):
     """Empty token_ids list returns 400."""
     response = await client.post(
@@ -1716,10 +1733,17 @@ def _harmony_extract_assistant_ids(
 
 
 @pytest.mark.asyncio
-async def test_e2e_harmony_plain_roundtrip(harmony_client, harmony_tokenizer):
-    """GPT-OSS content-only roundtrip."""
-    messages = [{"role": "user", "content": "What is 2+2?"}]
-    gen_req = await _e2e_render_chat(harmony_client, HARMONY_MODEL, messages)
+@pytest.mark.parametrize(
+    "extra", [{}, {"chat_template_kwargs": {"chat_template": 123}}]
+)
+async def test_e2e_harmony_plain_roundtrip(harmony_client, harmony_tokenizer, extra):
+    """Harmony ignores unused chat templates during both render and derender."""
+    chat_request = {
+        "model": HARMONY_MODEL,
+        "messages": [{"role": "user", "content": "What is 2+2?"}],
+        **extra,
+    }
+    gen_req = await _e2e_render_chat(harmony_client, **chat_request)
 
     assistant_msg = {"role": "assistant", "content": "Four."}
     output_ids = _harmony_extract_assistant_ids(harmony_tokenizer, assistant_msg)
@@ -1730,16 +1754,36 @@ async def test_e2e_harmony_plain_roundtrip(harmony_client, harmony_tokenizer):
             "model": HARMONY_MODEL,
             "generate_response": _e2e_generate_response(output_ids),
             "prompt_tokens": len(gen_req["token_ids"]),
-            "chat_request": {
-                "model": HARMONY_MODEL,
-                "messages": messages,
-            },
+            "chat_request": chat_request,
         },
     )
     assert resp.status_code == 200, resp.text
     content = resp.json()["choices"][0]["message"]["content"]
     assert content is not None and len(content) > 0
     assert "Four" in content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_harmony_derender_rejects_conflicting_generation_flags(
+    harmony_client, stream
+):
+    field = "generate_chunk" if stream else "generate_response"
+    resp = await harmony_client.post(
+        "/v1/chat/completions/derender",
+        json={
+            "stream": stream,
+            field: _e2e_generate_response([42]),
+            "prompt_token_ids": [42],
+            "chat_request": {
+                "messages": [{"role": "assistant", "content": "Hello"}],
+                "add_generation_prompt": True,
+                "chat_template_kwargs": {"continue_final_message": True},
+            },
+        },
+    )
+    assert resp.status_code == 400, resp.text
+    assert "Cannot set both" in resp.json()["error"]["message"]
 
 
 @pytest.mark.asyncio

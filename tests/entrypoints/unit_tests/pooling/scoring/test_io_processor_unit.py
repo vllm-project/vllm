@@ -565,6 +565,7 @@ def multimodal_reranker_processor(tmp_path, request, scoring_tokenizer):
         "sentence_bert_config.json": {
             "transformer_task": "sequence-classification",
             "modality_config": {"message": {"format": "flat"}},
+            "processing_kwargs": {"chat_template": {"add_generation_prompt": True}},
         },
     }.items():
         (tmp_path / filename).write_text(json.dumps(data))
@@ -764,6 +765,13 @@ def test_scoring_auto_uses_configured_content_format(llm_reranker_processor):
         chat_template_content_format="auto",
     )
     assert prompt == "openai"
+
+
+def test_scoring_inherits_saved_generation_prompt(multimodal_reranker_processor):
+    with pytest.raises(VLLMValidationError, match="Cannot set both"):
+        multimodal_reranker_processor.get_score_prompt(
+            "a", "bc", {}, chat_template_kwargs={"continue_final_message": True}
+        )
 
 
 def test_scoring_detects_structured_content_with_saved_template(

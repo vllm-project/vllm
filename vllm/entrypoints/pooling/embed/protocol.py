@@ -23,6 +23,7 @@ from pydantic import (
 )
 
 from vllm import PoolingParams
+from vllm.entrypoints.generate.base.protocol import ChatGenerationFlagsMixin
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
 from vllm.outputs import PoolingRequestOutput
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
@@ -258,7 +259,7 @@ class CohereEmbedInput(BaseModel):
     content: list[CohereEmbedContent]
 
 
-class CohereEmbedRequest(MultimodalRequestMixin):
+class CohereEmbedRequest(MultimodalRequestMixin, ChatGenerationFlagsMixin):
     model: str | None = None
     user: str | None = None
     request_id: str = Field(
@@ -284,6 +285,7 @@ class CohereEmbedRequest(MultimodalRequestMixin):
     texts: list[str] | None = None
     images: list[str] | None = None
     inputs: list[CohereEmbedInput] | None = None
+    chat_template_kwargs: dict[str, Any] | None = None
     output_dimension: int | None = None
     embedding_types: list[CohereEmbeddingType] | None = None
     truncate: CohereTruncate = "END"

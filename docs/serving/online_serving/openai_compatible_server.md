@@ -258,6 +258,7 @@ The following extra parameters are supported:
 ??? code
 
     ```python
+    --8<-- "vllm/entrypoints/generate/base/protocol.py:chat-generation-flags"
     --8<-- "vllm/entrypoints/openai/chat_completion/protocol.py:chat-completion-extra-params"
     ```
 

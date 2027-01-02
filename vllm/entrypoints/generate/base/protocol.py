@@ -10,7 +10,9 @@ from pydantic import (
     BaseModel,
     BeforeValidator,
     Field,
+    StrictBool,
     model_serializer,
+    model_validator,
 )
 
 import vllm.envs as envs
@@ -18,6 +20,7 @@ from vllm.config.utils import replace
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers.chat_utils import make_tool_call_id
+from vllm.renderers.params import validate_generation_flags
 from vllm.sampling_params import StructuredOutputsParams
 
 StopParam: TypeAlias = (
@@ -47,6 +50,36 @@ PRIORITY_MAX = 2**31 - 1
 
 _CACHE_SALT_FORBIDDEN_CHARS = frozenset("@/\\\x00")
 _MAX_CACHE_SALT_LENGTH = 128
+
+
+class ChatGenerationFlagsMixin(OpenAIBaseModel):
+    # --8<-- [start:chat-generation-flags]
+    add_generation_prompt: StrictBool | None = Field(
+        default=None,
+        description=(
+            "If true, add a generation prompt to start a new assistant message. "
+            "If omitted or null, inherit the template setting. "
+            "Defaults to false for pooling and true for generation unless "
+            "continuing the final message."
+        ),
+    )
+    continue_final_message: StrictBool | None = Field(
+        default=None,
+        description=(
+            "If true, leave the final message open without an EOS token, "
+            "allowing the model to continue a prefilled response. "
+            "If omitted or null, inherit the template setting. "
+            "Defaults to false. Cannot be true when `add_generation_prompt` is true."
+        ),
+    )
+    # --8<-- [end:chat-generation-flags]
+
+    @model_validator(mode="after")
+    def check_generation_prompt(self):
+        validate_generation_flags(
+            self.add_generation_prompt, self.continue_final_message
+        )
+        return self
 
 
 def validate_cache_salt(cache_salt: object) -> None:

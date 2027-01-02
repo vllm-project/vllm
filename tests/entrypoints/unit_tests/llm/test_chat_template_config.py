@@ -10,13 +10,17 @@ def test_chat_uses_constructor_template_config(vllm_runner, tmp_path):
     template = tmp_path / "chat.jinja"
     template.write_text(
         "{{ messages[-1].content[0].text }} {{ suffix | join(' ') }}"
+        "{% if add_generation_prompt %} assistant:{% endif %}"
         "{% if custom is defined %} unexpected{% endif %}",
         encoding="utf-8",
     )
     config = ChatTemplateConfig(
         chat_template=template,
         chat_template_content_format="openai",
-        default_chat_template_kwargs={"suffix": ["default"]},
+        default_chat_template_kwargs={
+            "suffix": ["default"],
+            "add_generation_prompt": False,
+        },
     )
     with vllm_runner(
         "Qwen/Qwen3-0.6B", enforce_eager=True, chat_template_config=config
@@ -46,10 +50,12 @@ def test_chat_uses_constructor_template_config(vllm_runner, tmp_path):
             assert output.prompt_token_ids == default_output.prompt_token_ids
         runner.llm.chat_template = (
             "{{ suffix | join(' ') }} {{ messages[-1].content[0].text }}"
+            "{% if add_generation_prompt %} assistant:{% endif %}"
         )
         runner.llm.enqueue_chat(
             messages,
             params,
+            add_generation_prompt=True,
             chat_template_kwargs={"suffix": ["explicit", "override"]},
         )
         (override_output,) = runner.llm.wait_for_completion()
@@ -58,5 +64,5 @@ def test_chat_uses_constructor_template_config(vllm_runner, tmp_path):
             "Hi default", add_special_tokens=False
         )
         assert override_output.prompt_token_ids == tokenizer.encode(
-            "explicit override Hi", add_special_tokens=False
+            "explicit override Hi assistant:", add_special_tokens=False
         )

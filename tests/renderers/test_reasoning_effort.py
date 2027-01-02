@@ -42,7 +42,10 @@ def _call_resolve(
     kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     params = RawChatParams(reasoning_effort=effort, chat_template_kwargs=kwargs)
-    return renderer.resolve_chat_params(params).chat_template_kwargs
+    resolved = renderer.resolve_chat_params(params).chat_template_kwargs.copy()
+    resolved.pop("add_generation_prompt", None)
+    resolved.pop("continue_final_message", None)
+    return resolved
 
 
 # === Request protocols =======================================================
@@ -127,7 +130,7 @@ class TestChatRequestValidation:
 class TestDefaults:
     """An omitted request effort inherits defaults without deriving thinking."""
 
-    def test_no_effort_or_defaults_leaves_template_kwargs_empty(self, renderer):
+    def test_no_effort_or_defaults_leaves_reasoning_unset(self, renderer):
         assert _call_resolve(renderer) == {}
 
     def test_no_effort_inherits_unmapped_server_defaults(self, renderer):

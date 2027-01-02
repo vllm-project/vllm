@@ -132,6 +132,7 @@ class OnlineDerenderer:
         """Returns the choices, the resolved `prompt_logprobs`, and
         `completion_tokens_details` (reasoning tokens summed over the
         choices; None without a reasoning parser)."""
+        self.online_renderer.validate_harmony_generation_flags(chat_request)
         return await self._derender_chat_async(
             generate_response, chat_request, prompt_token_ids
         )
@@ -283,8 +284,8 @@ class OnlineDerenderer:
         )
 
         chat_params = (
-            self.online_renderer.effective_chat_params(chat_request)
-            if has_parser and chat_request is not None
+            self.online_renderer.parser_chat_params(chat_request)
+            if chat_request is not None
             else None
         )
         role = self.online_renderer.get_chat_response_role(
@@ -709,6 +710,7 @@ class OnlineDerenderer:
                 "derender_chat_stream expects at most one choice per chunk"
             )
 
+        self.online_renderer.validate_harmony_generation_flags(chat_request)
         if self.parser is not None:
             # Fail (mirrors ServingDerender's pre-check) because a parser
             # configured model must never fall through to plain detok or
@@ -727,6 +729,12 @@ class OnlineDerenderer:
                 prompt_token_ids,
             )
 
+        # Validate each chunk even when it won't emit a role.
+        chat_params = (
+            self.online_renderer.parser_chat_params(chat_request)
+            if chat_request is not None
+            else None
+        )
         tokenizer = self.renderer.get_tokenizer()
         skip_special, spaces_between = _decode_params(tokenizer, chat_request)
         # Seed on the first chunk only. A carried state already has the prompt.
@@ -780,7 +788,7 @@ class OnlineDerenderer:
             role: str | None = None
             if include_role:
                 role = self.online_renderer.get_chat_response_role(
-                    chat_request, self.response_role
+                    chat_request, self.response_role, chat_params
                 )
                 new_text = self._echo_content(chat_request, role) + new_text
             delta = DeltaMessage(

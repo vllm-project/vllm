@@ -4,12 +4,15 @@
 import numpy as np
 import pytest
 
+from tests.config_utils import create_test_vllm_config
 from vllm.entrypoints.common.offline import OfflineInferenceMixin
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers.base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.params import ChatParams, RawChatParams
 from vllm.renderers.types import ChatTemplateConfig
+
+_DEFAULT_FLAGS = {"add_generation_prompt": True, "continue_final_message": False}
 
 
 class TestValidateChatTemplateUntrusted:
@@ -131,7 +134,7 @@ class TestResolveChatParamsTemplate:
         params = request.resolve(config)
         assert params.chat_template == expected
         assert params.get_apply_chat_template_kwargs()["chat_template"] == expected
-        assert params.chat_template_kwargs == {"foo": "bar"}
+        assert params.chat_template_kwargs == {"foo": "bar", **_DEFAULT_FLAGS}
         assert kwargs == {"chat_template": nested, "foo": "bar", "mode": "auto"}
 
     @pytest.mark.parametrize("template", [None, "", "server"])
@@ -144,7 +147,7 @@ class TestResolveChatParamsTemplate:
         assert config.default_chat_template_kwargs == {"foo": "bar"}
         params = config.to_chat_params()
         assert params.chat_template == config.chat_template
-        assert params.chat_template_kwargs == {"foo": "bar"}
+        assert params.chat_template_kwargs == {"foo": "bar", **_DEFAULT_FLAGS}
         assert defaults == {"chat_template": "nested", "foo": "bar"}
 
     @pytest.mark.parametrize("template", [None, "{{ messages }}"])
@@ -180,34 +183,99 @@ class TestResolveChatParamsContentFormat:
             params.resolve(ChatTemplateConfig())
 
 
-class TestResolveChatParamsTemplateKwargs:
-    """Request kwargs take precedence over caller-provided tools and server defaults."""
+class TestResolveChatParamsGenerationFlags:
+    def test_only_explicit_flags_are_resolved(self):
+        raw = RawChatParams(continue_final_message=False)
+        assert raw.resolve_generation_flags(ChatTemplateConfig()) == {
+            "continue_final_message": False
+        }
 
-    def test_implicit_flags_do_not_change_template_kwargs(self) -> None:
-        resolved = RawChatParams().resolve(ChatTemplateConfig())
+    @pytest.mark.parametrize(
+        "runner, default", [("generate", True), ("pooling", False)]
+    )
+    def test_generation_prompt_follows_runner(self, runner, default, request) -> None:
+        config = create_test_vllm_config(model_config_kwargs={"runner": runner})
+        renderer = HfRenderer(config, tokenizer=None)
+        request.addfinalizer(renderer.shutdown)
+        params = renderer.resolve_chat_params(RawChatParams())
+        assert params.add_generation_prompt is default
+        assert params.continue_final_message is False
 
+        override = RawChatParams(
+            chat_template_kwargs={"add_generation_prompt": not default}
+        )
+        params = renderer.resolve_chat_params(override)
+        assert params.add_generation_prompt is (not default)
+
+    @pytest.mark.parametrize(
+        "top_level, nested, defaults, expected",
+        [
+            ({}, None, None, (True, False)),
+            ({"continue_final_message": True}, None, None, (False, True)),
+            ({}, {"continue_final_message": True}, None, (False, True)),
+            (_DEFAULT_FLAGS, {"continue_final_message": True}, None, (True, False)),
+            ({"add_generation_prompt": False}, _DEFAULT_FLAGS, None, (False, False)),
+            (
+                {},
+                {"add_generation_prompt": False, "continue_final_message": None},
+                {"add_generation_prompt": True, "continue_final_message": True},
+                (False, True),
+            ),
+            (
+                {},
+                None,
+                {"add_generation_prompt": None, "continue_final_message": None},
+                (True, False),
+            ),
+        ],
+    )
+    def test_generation_flag_precedence(self, top_level, nested, defaults, expected):
+        config = ChatTemplateConfig(default_chat_template_kwargs=defaults)
+        overrides = nested.copy() if nested is not None else None
+        raw = RawChatParams(chat_template_kwargs=overrides, **top_level)
+        resolved = raw.resolve(config)
+
+        add_prompt, continue_final = expected
         assert isinstance(resolved, ChatParams)
-        assert resolved.chat_template_kwargs == {}
-        assert resolved.add_generation_prompt is True
-        assert resolved.continue_final_message is False
+        assert resolved.add_generation_prompt is add_prompt
+        assert resolved.continue_final_message is continue_final
         kwargs = resolved.get_apply_chat_template_kwargs()
         assert "chat_template" not in kwargs
-        assert "add_generation_prompt" not in kwargs
-        assert "continue_final_message" not in kwargs
+        assert kwargs["add_generation_prompt"] is add_prompt
+        assert kwargs["continue_final_message"] is continue_final
+        assert overrides == nested
 
-    def test_flags_use_merged_kwargs(self) -> None:
-        defaults = {"add_generation_prompt": True, "continue_final_message": True}
-        config = ChatTemplateConfig(default_chat_template_kwargs=defaults)
-        overrides = {"add_generation_prompt": False, "continue_final_message": None}
-        request = RawChatParams(chat_template_kwargs=overrides)
-        resolved = request.resolve(config)
+    @pytest.mark.parametrize(
+        "name", ["add_generation_prompt", "continue_final_message"]
+    )
+    @pytest.mark.parametrize("value", [1, "false", "auto", []])
+    @pytest.mark.parametrize("source", ["request", "template", "default"])
+    def test_invalid_generation_flag(self, name, value, source) -> None:
+        flags = {name: value}
+        config = ChatTemplateConfig(
+            default_chat_template_kwargs=flags if source == "default" else None
+        )
+        request = RawChatParams(
+            chat_template_kwargs=flags if source == "template" else None,
+            **(flags if source == "request" else {}),
+        )
+        error = f"{name} must be a boolean or null"
+        with pytest.raises(VLLMValidationError, match=error) as exc_info:
+            request.resolve(config)
+        expected = f"chat_template_kwargs.{name}" if source == "template" else name
+        assert exc_info.value.parameter == expected
 
-        assert resolved.add_generation_prompt is False
-        assert resolved.continue_final_message is True
-        kwargs = resolved.get_apply_chat_template_kwargs()
-        assert kwargs["add_generation_prompt"] is False
-        assert kwargs["continue_final_message"] is True
-        assert overrides["continue_final_message"] is None
+    def test_continuation_conflicts_with_server_prompt(self) -> None:
+        config = ChatTemplateConfig(
+            default_chat_template_kwargs={"add_generation_prompt": True}
+        )
+        request = RawChatParams(continue_final_message=True)
+        with pytest.raises(VLLMValidationError, match="Cannot set both"):
+            request.resolve(config)
+
+
+class TestResolveChatParamsTemplateKwargs:
+    """Request kwargs take precedence over caller-provided tools and server defaults."""
 
     @pytest.mark.parametrize(
         "requested, tools, expected",
@@ -225,7 +293,7 @@ class TestResolveChatParamsTemplateKwargs:
         )
         raw = RawChatParams(chat_template_kwargs={"tools": requested}, tools=tools)
         resolved = raw.resolve(config)
-        assert resolved.chat_template_kwargs == {"tools": expected}
+        assert resolved.chat_template_kwargs == {"tools": expected, **_DEFAULT_FLAGS}
         assert resolved.has_tools is bool(expected)
 
     def test_explicit_offline_tools_override_template_kwargs(self, make_renderer):
@@ -268,4 +336,4 @@ class TestResolveChatParamsTemplateKwargs:
         resolved = RawChatParams(chat_template_kwargs={"mode": value}).resolve(
             ChatTemplateConfig()
         )
-        assert resolved.chat_template_kwargs == {}
+        assert resolved.chat_template_kwargs == _DEFAULT_FLAGS

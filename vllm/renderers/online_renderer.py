@@ -310,14 +310,20 @@ class OnlineRenderer:
             return {}
         return chat_params.chat_template_kwargs
 
+    def parser_chat_params(
+        self, request: ChatCompletionRequest | ResponsesRequest
+    ) -> ChatParams:
+        """Harmony validates generation flags separately and ignores template kwargs."""
+        return ChatParams() if self.use_harmony else self.effective_chat_params(request)
+
     def prepare_parser(
         self, request: ChatCompletionRequest | ResponsesRequest
     ) -> tuple[Parser | None, ChatParams | None]:
         """Return the parser and the resolved chat parameters used to build it."""
         if self.parser is None:
             return None, None
-        chat_params = self.effective_chat_params(request)
-        return self.make_parser(request, self.parser_kwargs(chat_params)), chat_params
+        chat_params = self.parser_chat_params(request)
+        return self.make_parser(request, chat_params.chat_template_kwargs), chat_params
 
     def make_parser(
         self,
@@ -641,10 +647,18 @@ class OnlineRenderer:
             engine_input=engine_inputs[0],
         )
 
+    def validate_harmony_generation_flags(
+        self, request: ChatCompletionRequest | ResponsesRequest | None
+    ) -> None:
+        if self.use_harmony and request is not None:
+            params = request.build_chat_params()
+            params.resolve_generation_flags(self.chat_template_config)
+
     def adjust_harmony_request(
         self, request: ChatCompletionRequest | ResponsesRequest
     ) -> None:
-        """Apply Harmony adjustments before rendering and building sampling params."""
+        """Validate generation flags before applying Harmony adjustments."""
+        self.validate_harmony_generation_flags(request)
         if self.parser is not None:
             self.make_parser(request, {}).adjust_request(request=request)
 

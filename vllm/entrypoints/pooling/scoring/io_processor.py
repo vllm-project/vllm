@@ -824,6 +824,20 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         model_config = self.model_config
         tokenizer = self.tokenizer
 
+        # Apply saved flags before the renderer fills in pooling defaults.
+        if (
+            self.saved_chat_template_kwargs
+            and self.chat_template_config.chat_template is None
+            and not chat_template
+            and (chat_template_kwargs or {}).get("chat_template") in (None, "", "auto")
+        ):
+            defaults = self.chat_template_config.default_chat_template_kwargs or {}
+            kwargs = dict(chat_template_kwargs or {})
+            for name in ("add_generation_prompt", "continue_final_message"):
+                if kwargs.get(name) is None and defaults.get(name) is None:
+                    kwargs[name] = self.saved_chat_template_kwargs.get(name)
+            chat_template_kwargs = kwargs
+
         chat_params = self.renderer.resolve_chat_params(
             RawChatParams(
                 chat_template=chat_template,

@@ -1360,7 +1360,7 @@ def _chat_request(**kwargs):
 @pytest.mark.parametrize("derenderer_fixture", ["derenderer", "parsed_derenderer"])
 @pytest.mark.parametrize(
     ("add_generation_prompt", "role", "echoed"),
-    [(True, "bot", ""), (False, "assistant", "1, 2,")],
+    [(None, "bot", ""), (True, "bot", ""), (False, "assistant", "1, 2,")],
 )
 async def test_stream_role_and_echo_match_chat_completion(
     request, monkeypatch, derenderer_fixture, add_generation_prompt, role, echoed
@@ -1375,7 +1375,7 @@ async def test_stream_role_and_echo_match_chat_completion(
             {"role": "assistant", "content": "1, 2,"},
         ],
         add_generation_prompt=add_generation_prompt,
-        continue_final_message=not add_generation_prompt,
+        continue_final_message=add_generation_prompt is False,
         echo=True,
     )
 

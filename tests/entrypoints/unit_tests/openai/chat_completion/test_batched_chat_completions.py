@@ -89,21 +89,40 @@ def serving() -> OpenAIServingChatBatch:
     )
 
 
+_NO_PROMPT = {"add_generation_prompt": False}
+_CONTINUE = {"add_generation_prompt": False, "continue_final_message": True}
+_INHERIT = {"add_generation_prompt": None, "continue_final_message": None}
+_NEW_TURN = {"add_generation_prompt": True, "continue_final_message": False}
+
+
 @pytest.mark.asyncio
 @pytest.mark.skip_global_cleanup
-async def test_batched_echo_does_not_prepend_user_prompt(serving) -> None:
-    """Echo must only echo the assistant turn, never the user's prompt.
-
-    With `add_generation_prompt` (the default) the response role is `assistant`
-    while the last conversation message is the user's, so there is nothing to
-    echo; without the role check the user prompt leaks into the answer.
-    """
+@pytest.mark.parametrize(
+    "template, flags, expected, role",
+    [
+        (None, {}, (True, False), "assistant"),
+        (_NO_PROMPT, {}, (False, False), "user"),
+        (_NO_PROMPT, {"add_generation_prompt": True}, (True, False), "assistant"),
+        (_CONTINUE, {}, (False, True), "user"),
+        (_CONTINUE, _INHERIT, (False, True), "user"),
+        (_CONTINUE, _NEW_TURN, (True, False), "assistant"),
+    ],
+)
+async def test_batched_echo_uses_effective_role(
+    serving, template, flags, expected, role
+):
+    """A new assistant turn must never echo the user's prompt."""
     conversations = [[{"role": "user", "content": "USER PROMPT"}]]
-    request = ChatCompletionRequest(
+    batch = BatchChatCompletionRequest(
         model="test-model",
-        messages=conversations[0],
+        messages=conversations,
         echo=True,
+        chat_template_kwargs=template,
+        **flags,
     )
+    request = batch.to_chat_completion_request(batch.messages[0])
+    params = serving.online_renderer.effective_chat_params(request)
+    assert (params.add_generation_prompt, params.continue_final_message) == expected
 
     response = await serving.chat_completion_full_generator_batch(
         single_requests=[request],
@@ -116,7 +135,10 @@ async def test_batched_echo_does_not_prepend_user_prompt(serving) -> None:
     )
 
     assert not isinstance(response, ErrorResponse)
-    assert response.choices[0].message.content == "ASSISTANT ANSWER"
+    message = response.choices[0].message
+    assert message.role == role
+    prefix = "USER PROMPT" if role == "user" else ""
+    assert message.content == prefix + "ASSISTANT ANSWER"
 
 
 @pytest.mark.asyncio

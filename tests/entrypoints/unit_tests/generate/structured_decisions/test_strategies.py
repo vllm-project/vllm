@@ -24,6 +24,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from starlette.datastructures import State
 
+from tests.config_utils import create_test_model_config
 from tests.multimodal.utils import create_long_gop_video
 from vllm.config import DeviceConfig, ModelConfig, ParallelConfig, VllmConfig
 from vllm.engine.protocol import EngineClient
@@ -104,7 +105,6 @@ from vllm.outputs import (
     PoolingRequestOutput,
     RequestOutput,
 )
-from vllm.renderers import BaseRenderer
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.types import ChatTemplateConfig
@@ -231,13 +231,15 @@ def qwen():
     return tokenizer, prompt_ids
 
 
-def test_decisions_state_initializes(qwen):
+def test_decisions_state_initializes(qwen, request):
     tokenizer, _ = qwen
     engine = SimpleNamespace(
         model_config=model("Qwen3ForCausalLM"), renderer=None, input_processor=None
     )
     state = State()
-    state.online_renderer = SimpleNamespace(renderer=_prompt_renderer(tokenizer))
+    state.online_renderer = make_online_renderer(
+        create_test_model_config(), tokenizer, request
+    )
     state.openai_serving_models = OpenAIServingModels(
         engine, [BaseModelPath(name="test-model", model_path="test-model")]
     )
@@ -248,22 +250,14 @@ def test_decisions_state_initializes(qwen):
 
 
 @pytest.mark.parametrize("multimodal", [True, False])
-def test_next_token_takes_images_when_the_model_does(qwen, multimodal):
+def test_next_token_takes_images_when_the_model_does(qwen, multimodal, request):
     tokenizer, _ = qwen
     engine = SimpleNamespace(
         model_config=model("Qwen3_5ForConditionalGeneration", multimodal=multimodal)
     )
-    renderer = SimpleNamespace(renderer=_prompt_renderer(tokenizer))
+    renderer = make_online_renderer(create_test_model_config(), tokenizer, request)
     strategy = NextTokenStrategy(ReadContext(engine, renderer))
     assert strategy.modalities == (frozenset({"image"}) if multimodal else frozenset())
-
-
-def _prompt_renderer(tokenizer):
-    renderer = SimpleNamespace(
-        chat_template_config=ChatTemplateConfig(), get_tokenizer=lambda: tokenizer
-    )
-    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
-    return renderer
 
 
 def test_unsupported_decisions_state_does_not_block_startup():
@@ -298,15 +292,15 @@ def test_labels_start_the_reply(qwen):
         ("google/gemma-4-12B-it", "<|turn>model\n<|channel>thought\n<channel|>"),
     ],
 )
-def test_gemma4_labels_start_the_reply(model_name, reply_start):
+def test_gemma4_labels_start_the_reply(model_name, reply_start, request):
     from vllm.tokenizers import get_tokenizer
 
     tokenizer = get_tokenizer(model_name)
     engine = SimpleNamespace(
         model_config=SimpleNamespace(supports_multimodal_inputs=True)
     )
-    renderer = _prompt_renderer(tokenizer)
-    context = ReadContext(engine, SimpleNamespace(renderer=renderer))
+    renderer = make_online_renderer(create_test_model_config(), tokenizer, request)
+    context = ReadContext(engine, renderer)
     # Construction fails unless every label is one token at the reply's start.
     strategy = NextTokenStrategy(context)
     assert tokenizer.decode(strategy._generation_prompt()).endswith(reply_start)

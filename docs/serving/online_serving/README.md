@@ -309,6 +309,53 @@ the detected format, which can be one of:
 If the result is not what you expect, you can set the `--chat-template-content-format` CLI argument
 to override which format to use.
 
+### Chat template config
+
+These rules apply to the [Python frontend](openai_compatible_server.md#frontend-selection)
+(`VLLM_USE_RUST_FRONTEND=0`) and [offline inference](../../models/generative_models.md#chat-template-defaults).
+The Rust frontend does not yet support these precedence rules.
+
+#### Argument precedence
+
+`add_generation_prompt` and `continue_final_message` each accept `true`, `false`,
+or `null`. Omitting a flag or setting it to `null` inherits the next setting.
+An explicit `false` overrides lower-priority values. For each flag, vLLM uses
+the first non-null value in the following order.
+
+1. Top-level request field or offline chat argument, where supported
+2. Request `chat_template_kwargs`
+3. [`--default-chat-template-kwargs`](../../features/reasoning_outputs.md#server-level-default-chat-template-kwargs) or `ChatTemplateConfig.default_chat_template_kwargs`
+4. Model defaults, if loaded
+5. Task defaults
+
+#### `add_generation_prompt`
+
+`add_generation_prompt` adds a generation prompt to start a new assistant message.
+For example, a ChatML template can append `<|im_start|>assistant` followed by a newline.
+
+For generative models, the default is `true`. It changes to `false` when
+`continue_final_message=true`.
+
+The Responses API infers `continue_final_message` from the input and sets
+`add_generation_prompt` to its inverse.
+
+The default is `false` for [pooling models](../../models/pooling_models/README.md#chat-template-config).
+
+#### `continue_final_message`
+
+When supported by the model's chat template and renderer, `continue_final_message=true`
+leaves the final message open without an end-of-sequence (EOS) token so the model
+can continue a prefilled response. For example, the native DeepSeek V4 renderer
+still closes the assistant turn, and the native Qwen4 renderer rejects this option.
+
+The default is `false`.
+`add_generation_prompt` and `continue_final_message` cannot both be `true`.
+
+If the server enables `add_generation_prompt`, explicitly set it to `false` to continue a message.
+
+The Responses API sets `continue_final_message` to `true` only when the last input
+item is a `message` or `reasoning` item with status `in_progress` or `incomplete`.
+
 ## Ray Serve LLM
 
 Ray Serve LLM enables scalable, production-grade serving of the vLLM engine. It integrates tightly with vLLM and extends it with features such as auto-scaling, load balancing, and back-pressure.

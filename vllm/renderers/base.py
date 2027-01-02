@@ -223,6 +223,7 @@ class BaseRenderer(ABC, Generic[_T]):
 
         self.config = config
         self.model_config = config.model_config
+        self.default_add_generation_prompt = self.model_config.runner_type != "pooling"
         self.api_process_rank = config.parallel_config._api_process_rank
 
         self._resources = ExitStack()
@@ -581,7 +582,7 @@ class BaseRenderer(ABC, Generic[_T]):
         from vllm.exceptions import ChatTemplateResolutionError
 
         if chat_params is None:
-            chat_params = self.chat_template_config.to_chat_params()
+            chat_params = self.resolve_chat_params(RawChatParams())
 
         # prevent MM processor hangs
         with set_default_torch_num_threads(1):
@@ -773,8 +774,11 @@ class BaseRenderer(ABC, Generic[_T]):
         *,
         template_config: "ChatTemplateConfig | None" = None,
     ) -> ChatParams:
-        """Apply the template config and model-specific media I/O defaults."""
-        params = chat_params.resolve(template_config or self.chat_template_config)
+        """Apply the template config, runner defaults and media I/O defaults."""
+        params = chat_params.resolve(
+            template_config or self.chat_template_config,
+            default_add_generation_prompt=self.default_add_generation_prompt,
+        )
         if not params.media_io_kwargs:
             return params
         return replace(

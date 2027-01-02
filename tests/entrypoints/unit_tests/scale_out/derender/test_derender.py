@@ -349,6 +349,7 @@ def role_derenderer(request, tokenizer):
 @pytest.mark.parametrize(
     ("add_generation_prompt", "echo", "role", "echoed"),
     [
+        (None, True, "bot", ""),
         (True, True, "bot", ""),
         (False, False, "assistant", ""),
         (False, True, "assistant", "1, 2,"),
@@ -365,7 +366,7 @@ def test_derender_chat_role_and_echo_match_chat_completion(
             {"role": "assistant", "content": "1, 2,"},
         ],
         add_generation_prompt=add_generation_prompt,
-        continue_final_message=not add_generation_prompt,
+        continue_final_message=add_generation_prompt is False,
         echo=echo,
     )
     response = GenerateTokensResponse.model_validate(

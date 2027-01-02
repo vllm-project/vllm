@@ -26,6 +26,7 @@ from vllm.entrypoints.generate.base.protocol import (
     PRIORITY_MIN,
     AnyResponseFormat,
     BadWordsParam,
+    ChatGenerationFlagsMixin,
     DeltaMessage,
     FunctionCall,
     FunctionDefinition,
@@ -259,7 +260,7 @@ class ChatCompletionNamedToolChoiceParam(OpenAIBaseModel):
     type: Literal["function"] = "function"
 
 
-class ChatCompletionRequest(OpenAIBaseModel):
+class ChatCompletionRequest(ChatGenerationFlagsMixin):
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/chat/create
     messages: list[ChatCompletionMessageParam]
@@ -357,24 +358,6 @@ class ChatCompletionRequest(OpenAIBaseModel):
         description=(
             "If true, the new message will be prepended with the last message "
             "if they belong to the same role."
-        ),
-    )
-    add_generation_prompt: bool = Field(
-        default=True,
-        description=(
-            "If true, the generation prompt will be added to the chat template. "
-            "This is a parameter used by chat template in tokenizer config of the "
-            "model."
-        ),
-    )
-    continue_final_message: bool = Field(
-        default=False,
-        description=(
-            "If this is set, the chat will be formatted so that the final "
-            "message in the chat is open-ended, without any EOS tokens. The "
-            "model will continue this message rather than starting a new one. "
-            'This allows you to "prefill" part of the model\'s response for it. '
-            "Cannot be used at the same time as `add_generation_prompt`."
         ),
     )
     add_special_tokens: bool = Field(
@@ -675,17 +658,12 @@ class ChatCompletionRequest(OpenAIBaseModel):
     def build_chat_params(
         self, *, tools: list[dict[str, Any]] | None = None
     ) -> RawChatParams:
-        extra_kwargs: dict[str, Any] = dict(
-            add_generation_prompt=self.add_generation_prompt,
-            continue_final_message=self.continue_final_message,
-            documents=self.documents,
-        )
-
         return RawChatParams(
             chat_template=self.chat_template,
+            add_generation_prompt=self.add_generation_prompt,
+            continue_final_message=self.continue_final_message,
             chat_template_kwargs=merge_kwargs(
-                self.chat_template_kwargs,
-                extra_kwargs,
+                self.chat_template_kwargs, {"documents": self.documents}
             ),
             tools=tools,
             media_io_kwargs=self.media_io_kwargs,
@@ -1060,18 +1038,6 @@ class ChatCompletionRequest(OpenAIBaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def check_generation_prompt(cls, data):
-        if not isinstance(data, dict):
-            return data
-        if data.get("continue_final_message") and data.get("add_generation_prompt"):
-            raise VLLMValidationError(
-                "Cannot set both `continue_final_message` and "
-                "`add_generation_prompt` to True.",
-            )
-        return data
-
-    @model_validator(mode="before")
-    @classmethod
     def drop_prompt_token_ids_with_media(cls, data):
         # The forwarded ids would drop media in ``messages``, so ignore them. Runs
         # before validation, which can turn content into a one-shot iterator.
@@ -1140,7 +1106,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
         return data
 
 
-class BatchChatCompletionRequest(OpenAIBaseModel):
+class BatchChatCompletionRequest(ChatGenerationFlagsMixin):
     """Request model for the /v1/chat/completions/batch endpoint.
 
     Accepts the same fields as ChatCompletionRequest except that `messages`
@@ -1198,8 +1164,6 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
     early_stopping: bool = False
     structured_outputs: StructuredOutputsParams | None = None
     request_id: str | None = None
-    add_generation_prompt: bool = True
-    continue_final_message: bool = False
     chat_template: str | None = None
     chat_template_kwargs: dict[str, Any] | None = None
     media_io_kwargs: dict[str, dict[str, Any]] | None = None

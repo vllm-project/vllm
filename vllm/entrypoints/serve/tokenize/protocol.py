@@ -7,13 +7,15 @@ from typing import Annotated, Any, TypeAlias
 from pydantic import ConfigDict, Field, model_validator
 
 from vllm.config import ModelConfig
-from vllm.entrypoints.generate.base.protocol import AnyResponseFormat
+from vllm.entrypoints.generate.base.protocol import (
+    AnyResponseFormat,
+    ChatGenerationFlagsMixin,
+)
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
     ChatCompletionToolsParam,
 )
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
-from vllm.exceptions import VLLMValidationError
 from vllm.renderers import (
     RawChatParams,
     ReasoningEffort,
@@ -49,32 +51,14 @@ class TokenizeCompletionRequest(OpenAIBaseModel):
         )
 
 
-class TokenizeChatRequest(OpenAIBaseModel):
+class TokenizeChatRequest(ChatGenerationFlagsMixin):
     model: str | None = None
     messages: list[ChatCompletionMessageParam]
 
-    add_generation_prompt: bool = Field(
-        default=True,
-        description=(
-            "If true, the generation prompt will be added to the chat template. "
-            "This is a parameter used by chat template in tokenizer config of the "
-            "model."
-        ),
-    )
     return_token_strs: bool | None = Field(
         default=False,
         description=(
             "If true, also return the token strings corresponding to the token ids."
-        ),
-    )
-    continue_final_message: bool = Field(
-        default=False,
-        description=(
-            "If this is set, the chat will be formatted so that the final "
-            "message in the chat is open-ended, without any EOS tokens. The "
-            "model will continue this message rather than starting a new one. "
-            'This allows you to "prefill" part of the model\'s response for it. '
-            "Cannot be used at the same time as `add_generation_prompt`."
         ),
     )
     add_special_tokens: bool = Field(
@@ -144,11 +128,6 @@ class TokenizeChatRequest(OpenAIBaseModel):
     def _normalize_messages_before(cls, data: Any) -> Any:
         if not isinstance(data, dict):
             return data
-        if data.get("continue_final_message") and data.get("add_generation_prompt"):
-            raise VLLMValidationError(
-                "Cannot set both `continue_final_message` and "
-                "`add_generation_prompt` to True.",
-            )
         messages = data.get("messages")
         if not isinstance(messages, list):
             return data
@@ -192,17 +171,12 @@ class TokenizeChatRequest(OpenAIBaseModel):
     def build_chat_params(
         self, *, tools: list[dict[str, Any]] | None = None
     ) -> RawChatParams:
-        extra_kwargs: dict[str, Any] = dict(
-            add_generation_prompt=self.add_generation_prompt,
-            continue_final_message=self.continue_final_message,
-            documents=self.documents,
-        )
-
         return RawChatParams(
             chat_template=self.chat_template,
+            add_generation_prompt=self.add_generation_prompt,
+            continue_final_message=self.continue_final_message,
             chat_template_kwargs=merge_kwargs(
-                self.chat_template_kwargs,
-                extra_kwargs,
+                self.chat_template_kwargs, {"documents": self.documents}
             ),
             tools=tools,
             media_io_kwargs=self.media_io_kwargs,
