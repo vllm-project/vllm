@@ -3,6 +3,7 @@
 
 import glob
 import sys
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -11,7 +12,7 @@ import torch
 from safetensors.torch import save_file
 
 from vllm.config import EngramConfig, LoadConfig
-from vllm.model_executor.model_loader import DefaultModelLoader
+from vllm.model_executor.model_loader import DefaultModelLoader, weight_utils
 from vllm.model_executor.model_loader.weight_utils import (
     download_weights_from_hf,
     instanttensor_weights_iterator,
@@ -24,8 +25,6 @@ _ENGRAM_PREFIX = "model.language_model.layers.1.ple.ple_embedding.ngram_embeddin
 
 @pytest.fixture
 def mock_instanttensor(monkeypatch):
-    from vllm.model_executor.model_loader import weight_utils
-
     native_open = MagicMock()
     reader = native_open.return_value.__enter__.return_value
     reader.total_tensor_size = 0
@@ -33,11 +32,61 @@ def mock_instanttensor(monkeypatch):
     monkeypatch.setitem(
         sys.modules, "instanttensor", SimpleNamespace(safe_open=native_open)
     )
-    group = SimpleNamespace(world_size=2, device_group=object())
-    monkeypatch.setattr(weight_utils, "get_world_group", lambda: group)
+    loader_group = object()
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(weight_utils, "in_single_pp_stage", lambda: False)
+    monkeypatch.setattr(
+        torch.distributed, "new_group", MagicMock(return_value=loader_group)
+    )
+    monkeypatch.setattr(torch.distributed, "destroy_process_group", MagicMock())
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(current_platform, "current_device", lambda: 0)
-    return native_open, group
+    return native_open, loader_group
+
+
+@pytest.mark.parametrize("early_close", [False, True])
+def test_instanttensor_releases_distributed_group(
+    mock_instanttensor, monkeypatch, tmp_path, early_close
+):
+    native_open, loader_group = mock_instanttensor
+    events = []
+    configured_timeout = timedelta(seconds=17)
+
+    reader = native_open.return_value.__enter__.return_value
+    reader.tensors.return_value = iter([("weight", torch.tensor(0))])
+    native_open.return_value.__exit__.side_effect = lambda *_: events.append("exit")
+    monkeypatch.setattr(
+        weight_utils, "get_distributed_timeout_or_none", lambda: configured_timeout
+    )
+
+    def create_group(*args, **kwargs):
+        events.append("create")
+        return loader_group
+
+    torch.distributed.new_group.side_effect = create_group
+    torch.distributed.destroy_process_group.side_effect = lambda *_: events.append(
+        "destroy"
+    )
+
+    path = tmp_path / "model.safetensors"
+    save_file({"weight": torch.ones(1)}, str(path))
+
+    weights = instanttensor_weights_iterator([str(path)], False)
+    if early_close:
+        next(weights)
+        weights.close()
+    else:
+        list(weights)
+
+    torch.distributed.new_group.assert_called_once_with(
+        ranks=[0, 1],
+        timeout=configured_timeout,
+        group_desc="instanttensor_load",
+    )
+    torch.distributed.destroy_process_group.assert_called_once_with(loader_group)
+    assert native_open.call_args.kwargs["process_group"] is loader_group
+    assert events == ["create", "exit", "destroy"]
 
 
 @pytest.mark.parametrize(
@@ -62,7 +111,7 @@ def test_instanttensor_ep_collective_loading(
     collective,
 ):
     """Keep fused checkpoints collective and expert decisions rank-independent."""
-    native_open, group = mock_instanttensor
+    native_open, loader_group = mock_instanttensor
     path = tmp_path / "model.safetensors"
     save_file({weight_name: torch.ones(1)}, str(path))
 
@@ -75,7 +124,8 @@ def test_instanttensor_ep_collective_loading(
         )
     )
     kwargs = native_open.call_args.kwargs
-    assert kwargs["process_group"] is (group.device_group if collective else None)
+    assert kwargs["process_group"] is (loader_group if collective else None)
+    assert torch.distributed.new_group.call_count == int(collective)
 
 
 @pytest.mark.parametrize("local_ids", [None, {0}])
@@ -92,7 +142,7 @@ def test_instanttensor_embedding_table_routing(
     cpu_offload,
 ):
     """Route both embedding formats according to CPU offload before GPU sizing."""
-    native_open, group = mock_instanttensor
+    native_open, loader_group = mock_instanttensor
     table_weights = {
         "layers.1.engram.embed.weight": torch.arange(16)
         .reshape(4, 4)
@@ -149,7 +199,8 @@ def test_instanttensor_embedding_table_routing(
     loaded = list(loader.get_all_weights(model_config, torch.nn.Module()))
     kwargs = native_open.call_args.kwargs
     filtered = bool(cpu_weights) or local_ids is not None
-    assert kwargs["process_group"] is (None if filtered else group.device_group)
+    assert kwargs["process_group"] is (None if filtered else loader_group)
+    assert torch.distributed.new_group.call_count == int(not filtered)
     assert kwargs["tensor_name_match_mode"] == "exact"
     if filtered:
         assert set(kwargs["tensor_filter"]) == expected_gpu.keys()
@@ -182,6 +233,7 @@ def test_instanttensor_cpu_table_only_checkpoint(
         instanttensor_weights_iterator([str(path)], False, load_engram_on_cpu=True)
     )
     native_open.assert_not_called()
+    torch.distributed.new_group.assert_not_called()
     assert loaded.keys() == weights.keys()
     torch.testing.assert_close(loaded[weight_name], weights[weight_name])
 
