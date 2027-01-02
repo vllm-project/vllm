@@ -99,11 +99,14 @@ def test_finished_request_keeps_the_upstream_release_path():
     assert_scheduler_empty(scheduler)
 
 
-def test_bidirectional_kv_xfer_is_rejected():
-    """D->P pulls land in a producer's blocks: not validated yet."""
+def test_bidirectional_kv_xfer_is_fenced():
+    """D->P pulls land in a producer's blocks: bidirectional transfers turn on
+    has_unordered_loads, so the scheduler fence covers the producer too."""
     vllm_config = create_vllm_config(
-        kv_role="kv_both", kv_connector_extra_config={"bidirectional_kv_xfer": True}
+        kv_role="kv_producer",
+        kv_connector_extra_config={"bidirectional_kv_xfer": True},
     )
     vllm_config.cache_config.kv_cache_host_pinned = True
-    with pytest.raises(ValueError, match="bidirectional_kv_xfer"):
-        create_scheduler(vllm_config)
+    scheduler = create_scheduler(vllm_config)
+    assert scheduler.connector is not None
+    assert scheduler.connector.has_unordered_loads
