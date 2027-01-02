@@ -295,8 +295,11 @@ class FusedMoEQuantConfig:
     deferred_activation_key: QuantKey | None = None
 
     def __post_init__(self):
-        assert not self.per_act_token_quant or self.block_shape is None, (
-            "illegal quantization"
+        assert not self.per_act_token_quant or (
+            self.block_shape is None and self.w2_block_shape is None
+        ), "illegal quantization"
+        assert (self.block_shape is None) == (self.w2_block_shape is None), (
+            "block_shape and w2_block_shape must either both be set or both be None"
         )
 
     #
@@ -341,6 +344,16 @@ class FusedMoEQuantConfig:
             return [self._a1.shape.row, self._a1.shape.col]
         else:
             return None
+
+    @property
+    def w2_block_shape(self) -> list[int] | None:
+        shape = self._a2.shape
+        if shape is not None and shape not in (
+            GroupShape.PER_TENSOR,
+            GroupShape.PER_TOKEN,
+        ):
+            return [shape.row, shape.col]
+        return None
 
     @property
     def is_block_quantized(self) -> bool:
@@ -546,6 +559,7 @@ class FusedMoEQuantConfig:
         per_act_token_quant: bool = False,
         per_out_ch_quant: bool = False,
         block_shape: list[int] | None = None,
+        w2_block_shape: list[int] | None = None,
         w1_scale: Union[torch.Tensor, "PrecisionConfig", None] = None,
         w2_scale: Union[torch.Tensor, "PrecisionConfig", None] = None,
         a1_scale: torch.Tensor | None = None,
@@ -576,6 +590,9 @@ class FusedMoEQuantConfig:
           independently of the activation scale layout.
         - block_shape: Optional block size for block-wise quantization.
           Incompatible with per_act_token and per_out_ch quant.
+        - w2_block_shape: Optional block size for w2 / a2 when different from
+          block_shape (e.g., asymmetric TP-refined FP8 MoE blocks). Defaults
+          to block_shape.
         - w1_scale: Optional scale to be used for w1.
         - w2_scale: Optional scale to be used for w2.
         - a1_scale: Optional scale to be used for a1.
@@ -625,14 +642,20 @@ class FusedMoEQuantConfig:
         a_shape, w_shape = _quant_flags_to_group_shape(
             quant_dtype, per_act_token_quant, per_out_ch_quant, block_shape
         )
+        if w2_block_shape is not None:
+            a2_shape, w2_shape = _quant_flags_to_group_shape(
+                quant_dtype, per_act_token_quant, per_out_ch_quant, w2_block_shape
+            )
+        else:
+            a2_shape, w2_shape = a_shape, w_shape
         quant_config = FusedMoEQuantConfig(
             _a1=FusedMoEQuantDesc(quant_dtype, a_shape, a1_scale, a1_gscale),
-            _a2=FusedMoEQuantDesc(quant_dtype, a_shape, a2_scale, a2_gscale),
+            _a2=FusedMoEQuantDesc(quant_dtype, a2_shape, a2_scale, a2_gscale),
             _w1=FusedMoEQuantDesc(
                 weight_dtype, w_shape, w1_scale, g1_alphas, w1_zp, w1_bias
             ),
             _w2=FusedMoEQuantDesc(
-                weight_dtype, w_shape, w2_scale, g2_alphas, w2_zp, w2_bias
+                weight_dtype, w2_shape, w2_scale, g2_alphas, w2_zp, w2_bias
             ),
             is_scale_swizzled=is_scale_swizzled,
             is_scale_transposed=is_scale_transposed,
@@ -656,6 +679,7 @@ def fp8_w8a8_moe_quant_config(
     per_act_token_quant: bool = False,
     per_out_ch_quant: bool = False,
     block_shape: list[int] | None = None,
+    w2_block_shape: list[int] | None = None,
     a1_gscale: torch.Tensor | None = None,
     a2_gscale: torch.Tensor | None = None,
     g1_alphas: torch.Tensor | None = None,
@@ -681,6 +705,7 @@ def fp8_w8a8_moe_quant_config(
         per_act_token_quant=per_act_token_quant,
         per_out_ch_quant=per_out_ch_quant,
         block_shape=block_shape,
+        w2_block_shape=w2_block_shape,
         is_scale_transposed=is_scale_transposed,
         gemm1_alpha=gemm1_alpha,
         gemm1_beta=gemm1_beta,
