@@ -237,10 +237,13 @@ class ForwardBench:
             for view, saved in snapshots:
                 view.copy_(saved)
 
-        # A rendezvous and the timing events live inside the graph, after the
-        # restore: neither rank skew, the restore nor host launch gaps reach
-        # the timed interval.
+        # On platforms with in-graph timing events, the restore, rendezvous and
+        # timing events live inside the graph: neither rank skew, the restore
+        # nor host launch gaps reach the timed interval. Other platforms capture
+        # a separate reset graph and time the forward graph with events on the
+        # launch stream.
         flag = torch.zeros(1, device=self.device)
+        in_graph_events = current_platform.supports_graph_capture_events()
         # TODO(woosuk): Support ROCm. The bench hangs there, likely on these
         # in-graph events.
         # `external=True` lets the event be queried outside the graph without
@@ -268,21 +271,36 @@ class ForwardBench:
             self._run_model()
             stream.synchronize()
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
-                restore()
-                if world.world_size > 1:
-                    torch.distributed.all_reduce(flag, group=world.device_group)
-                self._events[0].record()
-                output = self._run_model()
-                self._events[1].record()
+            reset_graph: torch.cuda.CUDAGraph | None = None
+            if in_graph_events:
+                with torch.cuda.graph(graph, stream=stream):
+                    restore()
+                    if world.world_size > 1:
+                        torch.distributed.all_reduce(flag, group=world.device_group)
+                    self._events[0].record()
+                    output = self._run_model()
+                    self._events[1].record()
+            else:
+                reset_graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(reset_graph, stream=stream):
+                    restore()
+                    if world.world_size > 1:
+                        torch.distributed.all_reduce(flag, group=world.device_group)
+                with torch.cuda.graph(graph, stream=stream):
+                    output = self._run_model()
         hidden = _first_tensor(output)
 
+        def replay() -> None:
+            if reset_graph is not None:
+                reset_graph.replay()
+            graph.replay()
+
         sampled = self.sampled
-        graph.replay()
+        replay()
         torch.accelerator.synchronize()
         first = hidden.clone()
         first_sampled = sampled.clone() if sampled is not None else None
-        graph.replay()
+        replay()
         torch.accelerator.synchronize()
         if sampled is not None:
             assert first_sampled is not None
@@ -302,13 +320,15 @@ class ForwardBench:
         )
         if self.drafter is not None:
             self.result["drafter"] = self.drafter.check(draft_reference)
-        self.result["latency_us"] = self._time(graph)
+        self.result["latency_us"] = self._time(graph, reset_graph)
         from vllm.benchmarks.forward.profile import profile_graph
 
         # Each replay restores the state views, then (multi-rank) rendezvouses,
         # before the timed forward.
         skip = len(self.state_views) + (world.world_size > 1)
-        summary = profile_graph(graph, self.name, self.profile_prefix, skip)
+        summary = profile_graph(
+            graph, self.name, self.profile_prefix, skip, reset_graph=reset_graph
+        )
         if summary is not None:
             self.result["profile"] = {
                 "summary": f"{self.profile_prefix}.kernels.json",
@@ -320,14 +340,24 @@ class ForwardBench:
         del graph
         return output
 
-    def _time(self, graph: torch.cuda.CUDAGraph) -> dict[str, Any]:
-        """Per-replay forward time between in-graph events, MAX across ranks."""
+    def _time(
+        self,
+        graph: torch.cuda.CUDAGraph,
+        reset_graph: torch.cuda.CUDAGraph | None = None,
+    ) -> dict[str, Any]:
+        """Per-replay forward time between timing events, MAX across ranks."""
         world = get_world_group()
         start, end = self._events
-        self._warmup(graph)
+        self._warmup(graph, reset_graph)
         times = []
         for _ in range(self.iters * self.samples):
-            graph.replay()
+            if reset_graph is not None:
+                reset_graph.replay()
+                start.record()
+                graph.replay()
+                end.record()
+            else:
+                graph.replay()
             end.synchronize()
             times.append(start.elapsed_time(end) * 1000)
         arr = torch.tensor(times, device=self.device)
@@ -353,13 +383,24 @@ class ForwardBench:
             "samples_us": [round(float(t), 2) for t in arr],
         }
 
-    def _warmup(self, graph: torch.cuda.CUDAGraph, seconds: float = 1.0) -> None:
+    def _warmup(
+        self,
+        graph: torch.cuda.CUDAGraph,
+        reset_graph: torch.cuda.CUDAGraph | None = None,
+        seconds: float = 1.0,
+    ) -> None:
         """Replay until clocks and caches reach a steady state."""
         world = get_world_group()
-        graph.replay()
+
+        def replay() -> None:
+            if reset_graph is not None:
+                reset_graph.replay()
+            graph.replay()
+
+        replay()
         torch.accelerator.synchronize()
         begin = time.perf_counter()
-        graph.replay()
+        replay()
         torch.accelerator.synchronize()
         per_replay = max(time.perf_counter() - begin, 1e-6)
         # Same count on every rank: the graph may contain collectives.
@@ -368,5 +409,5 @@ class ForwardBench:
             count, op=torch.distributed.ReduceOp.MAX, group=world.cpu_group
         )
         for _ in range(int(count.item())):
-            graph.replay()
+            replay()
         torch.accelerator.synchronize()

@@ -304,6 +304,54 @@ def test_zipf_expert_selection():
     assert np.array_equal(ids[:6], zipf_topk_ids(6, 384, 6, np.random.default_rng(0)))
 
 
+def test_forward_bench_reset_graph_not_timed(monkeypatch):
+    from vllm.benchmarks.forward import capture
+
+    log = []
+
+    class FakeGraph:
+        def __init__(self, name):
+            self.name = name
+
+        def replay(self):
+            log.append(f"replay:{self.name}")
+
+    class FakeEvent:
+        def __init__(self, name):
+            self.name = name
+
+        def record(self):
+            log.append(f"record:{self.name}")
+
+        def synchronize(self):
+            log.append(f"sync:{self.name}")
+
+        def elapsed_time(self, end):
+            log.append("elapsed")
+            return 1.0
+
+    bench = capture.ForwardBench.__new__(capture.ForwardBench)
+    bench.iters = 1
+    bench.samples = 1
+    bench.device = torch.device("cpu")
+    bench._events = (FakeEvent("start"), FakeEvent("end"))
+    bench._warmup = lambda *args, **kwargs: None
+    monkeypatch.setattr(
+        capture, "get_world_group", lambda: SimpleNamespace(world_size=1)
+    )
+
+    bench._time(FakeGraph("forward"), FakeGraph("reset"))
+
+    assert log == [
+        "replay:reset",
+        "record:start",
+        "replay:forward",
+        "record:end",
+        "sync:end",
+        "elapsed",
+    ]
+
+
 @pytest.mark.benchmark
 @pytest.mark.skipif(
     not current_platform.is_cuda(), reason="Forward graph timing requires CUDA."
