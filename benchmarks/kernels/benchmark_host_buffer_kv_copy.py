@@ -2,11 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Benchmark the NIXL host-buffer KV copies across KV cache groups.
 
-`NixlBaseConnectorWorker.sync_recved_kv_to_device` / `save_kv_to_host` move a
-request's blocks between the CPU transfer buffer and the device KV cache. Block
-ids are unique across KV cache groups, so the per-group copies can be issued as
-one. This measures what that coalescing saves: the copied bytes are identical,
-only the number of launches changes.
+Compare per-group and coalesced copies of the same blocks over a single set of
+layer tensors. This models the cost of separate launches. The NIXL worker also
+has to account for layer aliasing when copying to the device.
 """
 
 import time
@@ -14,10 +12,8 @@ import time
 import torch
 from tabulate import tabulate
 
-from vllm.distributed.kv_transfer.kv_connector.utils import copy_kv_blocks
 from vllm.logger import init_logger
 from vllm.utils.argparse_utils import FlexibleArgumentParser
-from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
 
 logger = init_logger(__name__)
 
@@ -45,9 +41,12 @@ def _make_caches(
 
 
 def _split_into_groups(block_ids: list[int], num_groups: int) -> list[list[int]]:
-    """Partition block ids into groups, mirroring the global BlockPool id space."""
-    per_group = len(block_ids) // num_groups
-    return [block_ids[i * per_group : (i + 1) * per_group] for i in range(num_groups)]
+    """Split all block IDs in order into groups differing in size by at most one."""
+    n = len(block_ids)
+    return [
+        block_ids[i * n // num_groups : (i + 1) * n // num_groups]
+        for i in range(num_groups)
+    ]
 
 
 def _percentile(sorted_values: list[float], q: float) -> float:
@@ -67,6 +66,8 @@ def _time_paired(
     Interleaving the two variants keeps drift in machine state from landing on
     one of them: each iteration times both, back to back.
     """
+    from vllm.distributed.kv_transfer.kv_connector.utils import copy_kv_blocks
+
     src, dst = (host, device_caches) if direction == "h2d" else (device_caches, host)
     merged = [[b for group in group_block_ids for b in group]]
 
@@ -108,6 +109,8 @@ def _count_device_ops(
     the comparison that reproduces exactly.
     """
     from torch.profiler import ProfilerActivity, profile
+
+    from vllm.distributed.kv_transfer.kv_connector.utils import copy_kv_blocks
 
     src, dst = (host, device_caches) if direction == "h2d" else (device_caches, host)
     batches = (
@@ -157,6 +160,8 @@ def _report_op_counts(host, device_caches, block_ids, groups):
 
 
 def main(args):
+    from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+
     dtype = STR_DTYPE_TO_TORCH_DTYPE[args.dtype]
     torch.manual_seed(args.seed)
 
@@ -183,7 +188,7 @@ def main(args):
                 num_iters=args.iters,
             )
             # Interference only ever adds time, so the minimum is the most
-            # stable estimator here; the p10 spread above it says how noisy
+            # stable estimator here. The p50 spread above it says how noisy
             # the machine was while sampling.
             best_before = per_group[0]
             best_after = coalesced[0]
@@ -224,7 +229,7 @@ def main(args):
         _report_op_counts(host, device_caches, block_ids, args.groups)
 
 
-if __name__ == "__main__":
+def _parse_args(argv: list[str] | None = None):
     parser = FlexibleArgumentParser()
     parser.add_argument("--num-layers", type=int, default=48)
     parser.add_argument("--num-blocks", type=int, default=2048)
@@ -237,7 +242,7 @@ if __name__ == "__main__":
         type=int,
         nargs="+",
         default=[1, 2, 3, 6],
-        help="KV cache group counts to sweep (1 = non-hybrid model).",
+        help="Group counts to sweep, each from 1 to --blocks-per-request.",
     )
     parser.add_argument(
         "--dtype",
@@ -253,4 +258,22 @@ if __name__ == "__main__":
     )
     parser.add_argument("--seed", type=int, default=0)
 
-    main(parser.parse_args())
+    args = parser.parse_args(argv)
+    if args.num_blocks < 1:
+        parser.error(f"--num-blocks must be positive, got {args.num_blocks}")
+    if not 1 <= args.blocks_per_request <= args.num_blocks:
+        parser.error(
+            "--blocks-per-request must be between 1 and --num-blocks "
+            f"({args.num_blocks}), got {args.blocks_per_request}"
+        )
+    for count in args.groups:
+        if not 1 <= count <= args.blocks_per_request:
+            parser.error(
+                f"cannot split {args.blocks_per_request} blocks into {count} groups. "
+                f"Pass --groups values between 1 and {args.blocks_per_request}."
+            )
+    return args
+
+
+if __name__ == "__main__":
+    main(_parse_args())
