@@ -718,6 +718,34 @@ class CutlassExpertsFp4(mk.FusedMoEExpertsModular):
         return True
 
     @staticmethod
+    def is_supported_config(
+        cls: type[mk.FusedMoEExperts],
+        moe_config: FusedMoEConfig,
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+        activation_format: mk.FusedMoEActivationFormat,
+    ) -> tuple[bool, str | None]:
+        if (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+            and moe_config.in_dtype != torch.bfloat16
+        ):
+            return (
+                False,
+                (
+                    "kernel does not support non-bfloat16 input dtype "
+                    f"{moe_config.in_dtype} on sm_12x"
+                ),
+            )
+        return mk.FusedMoEExperts.is_supported_config(
+            cls,
+            moe_config,
+            weight_key,
+            activation_key,
+            activation_format,
+        )
+
+    @staticmethod
     def _supports_current_device() -> bool:
         p = current_platform
         return p.is_cuda() and (
