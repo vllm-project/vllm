@@ -10,8 +10,13 @@ to its last query. Decode and verify batches split those keys over several
 programs (split-KV) and merge the partial outputs in a second launch.
 """
 
+import functools
+import math
+
 import torch
 
+from vllm._aiter_ops import rocm_aiter_ops
+from vllm.platforms.rocm import on_gfx942
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.platform_utils import num_compute_units
 
@@ -186,6 +191,256 @@ def _rel_attention_kernel(
         tl.store(Lse + head * stride_lh + out_token, lse, row_valid)
 
 
+# Prefill launches (query tiles): key-block width per layer kind and query
+# rows per program, fitted on MI300X (gfx942) for 2k-16k-token chunks over
+# 5k-59k keys.
+_PREFILL_BLOCK_N = 64
+_PREFILL_LOCAL_BLOCK_N = 32
+_PREFILL_BLOCK_M = 128
+# Full-layer prefill splits each query tile's keys into up to
+# `_PREFILL_MAX_SPLITS` chunks of at least `_PREFILL_MIN_SPLIT_KEYS` keys, so
+# that the launch fills the `_PREFILL_RESIDENT_PER_CU` programs a compute
+# unit holds (4 warps, `waves_per_eu` 2) in whole waves: a 4,096-token chunk
+# has 98 tiles x 8 KV heads, 1.3 waves unsplit on 304 compute units. Each
+# split costs about `_PREFILL_SPLIT_COST` of the launch (its partials, the
+# merge). Fitted on MI300X (gfx942) for 106-16,384-token chunks over
+# 20k-163k keys.
+_PREFILL_RESIDENT_PER_CU = 2
+_PREFILL_MAX_SPLITS = 16
+_PREFILL_MIN_SPLIT_KEYS = 1024
+_PREFILL_SPLIT_COST = 0.03
+
+
+# Not specialized: the LSE's head stride (the launch's token count), the
+# per-request metadata (slices at the batch's decode count) and the split
+# count and partial row stride, or each %16 (or == 1) variant would compile
+# its own kernel mid-serving.
+@triton.jit(
+    do_not_specialize=[
+        "BlockTable",
+        "SeqLens",
+        "CuSeqlensQ",
+        "num_reqs",
+        "num_splits",
+        "num_tokens",
+        "stride_lh",
+    ]
+)
+def _rel_prefill_kernel(
+    Q,
+    K,
+    V,
+    Bias,
+    Out,
+    Lse,
+    BlockTable,
+    SeqLens,
+    CuSeqlensQ,
+    scale_log2,
+    num_reqs,
+    num_splits,
+    num_tokens,
+    stride_qt,
+    stride_qh,
+    stride_kb,
+    stride_kp,
+    stride_kh,
+    stride_vb,
+    stride_vp,
+    stride_vh,
+    stride_bt,
+    stride_bh,
+    stride_ot,
+    stride_oh,
+    stride_lh,
+    stride_table,
+    GROUP: tl.constexpr,
+    D: tl.constexpr,
+    PAGE: tl.constexpr,
+    E_PAD: tl.constexpr,
+    WINDOW: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BAND: tl.constexpr = False,
+):
+    # Query tiles of `_rel_attention_kernel` for prefill chunks: the output
+    # and natural-log LSE, or with `num_splits` > 1 program `tile *
+    # num_splits + s` takes chunk `s` of the tile's key blocks and writes row
+    # `s * num_tokens + token` of the fp32 partials and their log2 LSE (-inf
+    # without keys), merged by `_split_combine_kernel`. Rows pack the GQA group without
+    # padding: row `r` is query `q0 + r // GROUP` of head `r % GROUP` of the
+    # KV head. The sheared table's padding is the mask: -inf right of the
+    # diagonal and (window layers) past the extent. Keys before a row's
+    # table start are out of the window, or visible without a relative
+    # logit (full layers); keys after it are right of the diagonal. Full
+    # layers run the key blocks that every row sees before the first row's
+    # table start without masks or bias loads. `BAND`: a full layer's table
+    # read as a window (`far_band_attention`): keys past the window are
+    # masked here, the table holds 0 for them.
+    BLOCK_Q: tl.constexpr = BLOCK_M // GROUP
+    PAGED_SCALAR: tl.constexpr = PAGE % BLOCK_N == 0
+    kv_head = tl.program_id(1)
+    req = tl.program_id(2)
+    split = tl.program_id(0) % num_splits
+    q_start = tl.load(CuSeqlensQ + req)
+    q_len = tl.load(CuSeqlensQ + req + 1) - q_start
+    q0 = (tl.program_id(0) // num_splits) * BLOCK_Q
+    if q0 >= q_len:
+        return
+    seq_len = tl.load(SeqLens + req)
+    past = seq_len - q_len
+    tok0 = (q_start + q0).to(tl.int64)
+
+    rows = tl.arange(0, BLOCK_M)
+    r_tok = rows // GROUP
+    q_idx = q0 + r_tok
+    head = kv_head * GROUP + rows % GROUP
+    row_valid = (rows < BLOCK_Q * GROUP) & (q_idx < q_len)
+    d = tl.arange(0, D)
+    # 64-bit tile bases, 32-bit offsets within the tile.
+    q = tl.load(
+        Q
+        + tok0 * stride_qt
+        + (r_tok * stride_qt + head * stride_qh)[:, None]
+        + d[None, :],
+        row_valid[:, None],
+        other=0.0,
+    )
+    first_pos = past + q0
+    hi = tl.minimum(past + q0 + BLOCK_Q, seq_len)
+    # Sheared column of key j is j - key0 (see `_rel_attention_kernel`).
+    tile_end = tl.minimum((q_idx // 128 + 1) * 128, q_len)
+    key0 = tl.cdiv(past + tile_end, 128) * 128 - E_PAD
+    bias_base = Bias + tok0 * stride_bt
+    bias_off = r_tok * stride_bt + head * stride_bh - key0
+    lo = 0
+    if WINDOW >= 0:
+        lo = tl.maximum(first_pos - WINDOW, 0)
+    table = BlockTable + req * stride_table
+    k_head = K + kv_head * stride_kh
+    v_head = V + kv_head * stride_vh
+    m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
+    l_i = tl.zeros([BLOCK_M], tl.float32)
+    acc = tl.zeros([BLOCK_M, D], tl.float32)
+    n_lo = lo // BLOCK_N
+    n_hi = tl.cdiv(hi, BLOCK_N)
+    n_inner = n_lo
+    if WINDOW < 0:
+        first_end = tl.minimum((q0 // 128 + 1) * 128, q_len)
+        inner_end = tl.minimum(
+            tl.cdiv(past + first_end, 128) * 128 - E_PAD, first_pos + 1
+        )
+        n_inner = tl.maximum(tl.minimum(inner_end // BLOCK_N, n_hi), n_lo)
+    # This program's chunk of the key blocks.
+    chunk = tl.cdiv(n_hi - n_lo, num_splits)
+    n_a = n_lo + split * chunk
+    n_b = tl.minimum(n_a + chunk, n_hi)
+    for n in range(n_a, tl.minimum(n_inner, n_b)):
+        if PAGED_SCALAR:
+            page = tl.load(table + (n * BLOCK_N) // PAGE).to(tl.int64)
+            slot = (n * BLOCK_N) % PAGE + tl.arange(0, BLOCK_N)
+            kv_off = slot[:, None] * stride_kp + d[None, :]
+            k = tl.load(k_head + page * stride_kb + kv_off)
+        else:
+            keys = n * BLOCK_N + tl.arange(0, BLOCK_N)
+            page = tl.load(table + keys // PAGE).to(tl.int64)
+            slot = keys % PAGE
+            k = tl.load(
+                k_head
+                + page[:, None] * stride_kb
+                + slot[:, None] * stride_kp
+                + d[None, :]
+            )
+        s = tl.dot(q, tl.trans(k)) * scale_log2
+        m_new = tl.maximum(m_i, tl.max(s, 1))
+        alpha = tl.math.exp2(m_i - m_new)
+        p = tl.math.exp2(s - m_new[:, None])
+        l_i = l_i * alpha + tl.sum(p, 1)
+        if PAGED_SCALAR:
+            v = tl.load(v_head + page * stride_vb + kv_off)
+        else:
+            v = tl.load(
+                v_head
+                + page[:, None] * stride_vb
+                + slot[:, None] * stride_vp
+                + d[None, :]
+            )
+        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+        m_i = m_new
+    for n in range(tl.maximum(n_inner, n_a), n_b):
+        keys = n * BLOCK_N + tl.arange(0, BLOCK_N)
+        # Unwritten or freed slots must not be read: a zero weight times a
+        # NaN value is NaN.
+        key_valid = (keys >= lo) & (keys < hi)
+        if PAGED_SCALAR:
+            page = tl.load(table + (n * BLOCK_N) // PAGE).to(tl.int64)
+            slot = (n * BLOCK_N) % PAGE + tl.arange(0, BLOCK_N)
+            kv_off = slot[:, None] * stride_kp + d[None, :]
+            k = tl.load(
+                k_head + page * stride_kb + kv_off, key_valid[:, None], other=0.0
+            )
+        else:
+            page = tl.load(table + keys // PAGE, key_valid, other=0).to(tl.int64)
+            slot = keys % PAGE
+            k = tl.load(
+                k_head
+                + page[:, None] * stride_kb
+                + slot[:, None] * stride_kp
+                + d[None, :],
+                key_valid[:, None],
+                other=0.0,
+            )
+        s = tl.dot(q, tl.trans(k)) * scale_log2
+        col = keys[None, :] - key0[:, None]
+        bias = tl.load(
+            bias_base + (bias_off[:, None] + keys[None, :]),
+            (col >= 0) & (col < E_PAD),
+            other=float("-inf"),
+        ).to(tl.float32)
+        if WINDOW < 0:
+            bias = tl.where(col < 0, 0.0, bias)
+        if BAND:
+            dist = (past + q_idx)[:, None] - keys[None, :]
+            bias = tl.where(dist > WINDOW, float("-inf"), bias)
+        s = s + bias * 1.4426950408889634
+        m_new = tl.maximum(m_i, tl.max(s, 1))
+        # Rows without a live key so far keep m = -inf: no -inf - -inf.
+        m_ref = tl.where(m_new == float("-inf"), 0.0, m_new)
+        alpha = tl.math.exp2(m_i - m_ref)
+        p = tl.math.exp2(s - m_ref[:, None])
+        l_i = l_i * alpha + tl.sum(p, 1)
+        if PAGED_SCALAR:
+            v = tl.load(
+                v_head + page * stride_vb + kv_off, key_valid[:, None], other=0.0
+            )
+        else:
+            v = tl.load(
+                v_head
+                + page[:, None] * stride_vb
+                + slot[:, None] * stride_vp
+                + d[None, :],
+                key_valid[:, None],
+                other=0.0,
+            )
+        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+        m_i = m_new
+
+    has_keys = l_i > 0.0
+    out = acc / tl.where(has_keys, l_i, 1.0)[:, None]
+    row0 = tok0 + split * num_tokens
+    tl.store(
+        Out
+        + row0 * stride_ot
+        + (r_tok * stride_ot + head * stride_oh)[:, None]
+        + d[None, :],
+        out.to(Out.dtype.element_ty),
+        row_valid[:, None],
+    )
+    lse = tl.where(has_keys, m_i + tl.math.log2(l_i), float("-inf"))
+    lse_scale = tl.where(num_splits > 1, 1.0, 0.6931471805599453)
+    tl.store(Lse + row0 + (head * stride_lh + r_tok), lse * lse_scale, row_valid)
+
+
 def rel_attention(
     q: torch.Tensor,
     key_cache: torch.Tensor,
@@ -244,12 +499,87 @@ def gated_rel_attention(
     num_actual_tokens: int,
     softmax_scale: float,
     window: int,
+    max_seqlen_k: int = 0,
+    max_split_tokens: int = 0,
+    far_keys: int = 0,
 ) -> None:
     """Write the gated bf16 `(T, H * D)` attention output (`gate_sink` of
     `rel_attention`) to `result`. Tokens after the last request's are
-    zeroed: `gate_sink` reads their count from `cu_seqlens_q`."""
+    zeroed: `gate_sink` reads their count from `cu_seqlens_q`.
+
+    Full layers given the longest request `max_seqlen_k` split each query
+    tile's keys (`plan_prefill_splits`) into fp32 partials of at most
+    `max_split_tokens` rows in all, merged with the gate and sink. With
+    `far_keys` (see `far_band_attention`) they run as far and band parts."""
     num_tokens, num_heads = q.shape[:2]
     nt = num_actual_tokens
+    if window < 0 and far_keys > 0 and nt > 0:
+        far_band_attention(
+            q,
+            key_cache,
+            value_cache,
+            sheared_bias,
+            gate,
+            sinks,
+            result,
+            block_table=block_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            far_keys=far_keys,
+            num_actual_tokens=nt,
+            softmax_scale=softmax_scale,
+            extent=sheared_bias.shape[2] - 256,
+        )
+        return
+    num_splits = 1
+    if window < 0 and max_seqlen_k > 0 and num_tokens > 0:
+        num_splits = plan_prefill_splits(
+            cache_seqlens.shape[0],
+            max_seqlen_q,
+            max_seqlen_k,
+            num_heads,
+            key_cache.shape[2],
+            max_split_tokens // num_tokens,
+        )
+    if num_splits > 1:
+        _check_sheared_bias(sheared_bias, q)
+        o_part = q.new_empty(
+            (num_splits * num_tokens, *q.shape[1:]), dtype=torch.float32
+        )
+        lse_part = q.new_empty(
+            (num_heads, num_splits * num_tokens), dtype=torch.float32
+        )
+        if nt:
+            _launch_prefill(
+                q[:nt],
+                key_cache,
+                value_cache,
+                sheared_bias[: nt + 128],
+                o_part,
+                lse_part,
+                block_table,
+                cache_seqlens,
+                cu_seqlens_q,
+                max_seqlen_q,
+                softmax_scale,
+                window,
+                num_splits=num_splits,
+                num_tokens=num_tokens,
+            )
+        _combine(
+            o_part,
+            lse_part,
+            gate,
+            sinks,
+            result,
+            cu_seqlens_q,
+            num_splits,
+            True,
+            block_s=_PREFILL_MAX_SPLITS,
+        )
+        return
     out = q.new_empty(q.shape, dtype=torch.float32)
     lse = q.new_empty((num_heads, num_tokens), dtype=torch.float32)
     rel_attention(
@@ -267,6 +597,283 @@ def gated_rel_attention(
         lse=lse[:, :nt],
     )
     gate_sink(out, gate, lse.t(), sinks, result, cu_seqlens_q=cu_seqlens_q)
+
+
+def plan_prefill_splits(
+    num_reqs: int,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    num_heads: int,
+    num_kv_heads: int,
+    max_splits: int,
+) -> int:
+    """Return the key splits of a full-layer prefill launch (see
+    `_PREFILL_RESIDENT_PER_CU`): the count, at most `max_splits`, whose
+    programs fill the resident slots in the fewest waves for the least
+    split cost, from the batch's longest query and key lengths."""
+    group = num_heads // num_kv_heads
+    units = (
+        triton.cdiv(max_seqlen_q, _PREFILL_BLOCK_M // group) * num_kv_heads * num_reqs
+    )
+    slots = _PREFILL_RESIDENT_PER_CU * num_compute_units()
+    cap = min(_PREFILL_MAX_SPLITS, max_splits, max_seqlen_k // _PREFILL_MIN_SPLIT_KEYS)
+    best, best_cost = 1, math.inf
+    for splits in range(1, max(cap, 1) + 1):
+        waves = units * splits / slots
+        cost = math.ceil(waves) / waves * (1 + _PREFILL_SPLIT_COST * splits)
+        if cost < best_cost:
+            best, best_cost = splits, cost
+    return best
+
+
+# Full-layer prefill of long chunks splits each query's keys at the relative
+# extent: the keys at least `extent` positions back carry no
+# relative logit and run in AITER's asm flash attention (gfx942
+# `fwd_hd128_bf16_causal_rtna_group`, 62-65% of the BF16 peak on 4,096-token
+# chunks on MI300X, against `_rel_prefill_kernel`'s 51%) over a bf16 copy of them, the
+# last `extent` keys of each query as a window of `_rel_prefill_kernel`
+# (`BAND`), and `_far_band_combine_kernel` merges both with the gate and
+# sink. Queries less than `extent` into their request have no far keys: the
+# asm kernel writes them 0 with LSE -inf, which the merge weighs 0. Without
+# key splits the asm kernel fills the GPU only from about
+# `FAR_MIN_QUERY_LEN` query tokens of one request.
+FAR_MIN_QUERY_LEN = 3584
+_FAR_GATHER_KEYS = 16
+
+
+@functools.cache
+def far_band_supported() -> bool:
+    """gfx942 with AITER's flash attention enabled (`VLLM_ROCM_USE_AITER=1`,
+    `VLLM_ROCM_USE_AITER_MHA` on)."""
+    if not (on_gfx942() and rocm_aiter_ops.is_mha_enabled()):
+        return False
+    # Build (AITER JIT, ~35 s on a fresh cache) and load the asm kernel now,
+    # not in the first long prefill.
+    q = torch.zeros((128, 3, 128), dtype=torch.bfloat16, device="cuda")
+    k = torch.zeros((256, 1, 128), dtype=torch.bfloat16, device="cuda")
+    cu_q = torch.tensor([0, 128], dtype=torch.int32, device="cuda")
+    cu_k = torch.tensor([0, 256], dtype=torch.int32, device="cuda")
+    rocm_aiter_ops.flash_attn_varlen_func(
+        q,
+        k,
+        k,
+        cu_q,
+        cu_k,
+        128,
+        256,
+        min_seqlen_q=0,
+        causal=True,
+        window_size=(-1, -1),
+        return_lse=True,
+    )
+    return True
+
+
+# Not specialized: the per-request metadata (slices at the batch's decode
+# count) and the extent.
+@triton.jit(do_not_specialize=["BlockTable", "SeqLens", "extent"])
+def _gather_far_kv_kernel(
+    K,
+    V,
+    BlockTable,
+    SeqLens,
+    CuFar,
+    KOut,
+    VOut,
+    extent,
+    stride_kb,
+    stride_kp,
+    stride_kh,
+    stride_vb,
+    stride_vp,
+    stride_vh,
+    stride_table,
+    HKV: tl.constexpr,
+    D: tl.constexpr,
+    PAGE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Copy keys `[0, seq_len - extent)` (if any) of request `program_id(1)`
+    from the paged cache to rows `CuFar[req] + key` of the bf16 `(keys, HKV, D)`
+    `KOut` and `VOut`."""
+    req = tl.program_id(1)
+    keys = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    far = tl.load(SeqLens + req) - extent
+    if tl.program_id(0) * BLOCK_N >= far:
+        return
+    valid = keys < far
+    page = tl.load(BlockTable + req * stride_table + keys // PAGE, valid, other=0)
+    page = page.to(tl.int64)
+    slot = (keys % PAGE)[:, None]
+    hd = tl.arange(0, HKV * D)[None, :]
+    head = hd // D
+    d = hd % D
+    k = tl.load(
+        K + page[:, None] * stride_kb + slot * stride_kp + head * stride_kh + d,
+        valid[:, None],
+    )
+    v = tl.load(
+        V + page[:, None] * stride_vb + slot * stride_vp + head * stride_vh + d,
+        valid[:, None],
+    )
+    row = (tl.load(CuFar + req) + keys).to(tl.int64)[:, None] * (HKV * D) + hd
+    tl.store(KOut + row, k.to(KOut.dtype.element_ty), valid[:, None])
+    tl.store(VOut + row, v.to(VOut.dtype.element_ty), valid[:, None])
+
+
+# Not specialized: the LSE head strides (the launch's token count).
+@triton.jit(do_not_specialize=["num_reqs", "stride_lf", "stride_lb"])
+def _far_band_combine_kernel(
+    OFar,
+    LseFar,
+    OBand,
+    LseBand,
+    Gate,
+    Sink,
+    Y,
+    CuSeqlensQ,
+    num_reqs,
+    stride_lf,
+    stride_lb,
+    stride_gate,
+    stride_sink,
+    H: tl.constexpr,
+    D: tl.constexpr,
+):
+    """Merge the far part (bf16 output, natural-log LSE, -inf without keys)
+    and the band part (fp32, natural-log LSE; it always has the diagonal
+    key) of one token and head, then apply the output gate and attention
+    sink."""
+    row = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1)
+    offs_d = tl.arange(0, D)
+    y_ptrs = Y + row * H * D + head * D + offs_d
+    # Tokens of no request (padding) have no partials.
+    if row >= tl.load(CuSeqlensQ + num_reqs):
+        tl.store(y_ptrs, tl.zeros([D], Y.dtype.element_ty))
+        return
+    lf = tl.load(LseFar + head * stride_lf + row)
+    lb = tl.load(LseBand + head * stride_lb + row)
+    m = tl.maximum(lf, lb)
+    wf = tl.math.exp2((lf - m) * 1.4426950408889634)
+    wb = tl.math.exp2((lb - m) * 1.4426950408889634)
+    of = tl.load(OFar + (row * H + head) * D + offs_d).to(tl.float32)
+    ob = tl.load(OBand + (row * H + head) * D + offs_d)
+    l_sum = wf + wb
+    y = (of * wf + ob * wb) / l_sum
+    lse = m + tl.math.log2(l_sum) * 0.6931471805599453
+    gate = tl.load(Gate + row * stride_gate + head * D + offs_d).to(tl.float32)
+    sink = tl.load(Sink + row * stride_sink + head).to(tl.float32)
+    y = y * _sigmoid(gate)
+    y = y * _sigmoid(lse - sink)
+    tl.store(y_ptrs, y.to(Y.dtype.element_ty))
+
+
+def far_band_attention(
+    q: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    sheared_bias: torch.Tensor,
+    gate: torch.Tensor,
+    sinks: torch.Tensor,
+    result: torch.Tensor,
+    *,
+    block_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    far_keys: int,
+    num_actual_tokens: int,
+    softmax_scale: float,
+    extent: int,
+) -> None:
+    """`gated_rel_attention` of a full layer as far and band parts (see
+    `FAR_MIN_QUERY_LEN`): `far_keys` is the sum over the requests of
+    `max(seq_len - extent, 0)`, at least 1."""
+    num_tokens, num_heads, head_dim = q.shape
+    nt = num_actual_tokens
+    page, num_kv_heads = key_cache.shape[1:3]
+    num_reqs = cache_seqlens.shape[0]
+    _check_sheared_bias(sheared_bias, q)
+    far_lens = (cache_seqlens - extent).clamp_(min=0)
+    cu_far = torch.zeros(num_reqs + 1, dtype=torch.int32, device=q.device)
+    torch.cumsum(far_lens, 0, dtype=torch.int32, out=cu_far[1:])
+    k_far = q.new_empty((far_keys, num_kv_heads, head_dim))
+    v_far = q.new_empty((far_keys, num_kv_heads, head_dim))
+    max_far = max_seqlen_k - extent
+    _gather_far_kv_kernel[(triton.cdiv(max_far, _FAR_GATHER_KEYS), num_reqs)](
+        key_cache,
+        value_cache,
+        block_table,
+        cache_seqlens,
+        cu_far,
+        k_far,
+        v_far,
+        extent,
+        key_cache.stride(0),
+        key_cache.stride(1),
+        key_cache.stride(2),
+        value_cache.stride(0),
+        value_cache.stride(1),
+        value_cache.stride(2),
+        block_table.stride(0),
+        HKV=num_kv_heads,
+        D=head_dim,
+        PAGE=page,
+        BLOCK_N=_FAR_GATHER_KEYS,
+        num_warps=4,
+    )
+    out_far, lse_far = rocm_aiter_ops.flash_attn_varlen_func(
+        q[:nt],
+        k_far,
+        v_far,
+        cu_seqlens_q,
+        cu_far,
+        max_seqlen_q,
+        max_far,
+        min_seqlen_q=0,
+        softmax_scale=softmax_scale,
+        causal=True,
+        window_size=(-1, -1),
+        return_lse=True,
+    )[:2]
+    out_band = q.new_empty((nt, num_heads, head_dim), dtype=torch.float32)
+    lse_band = q.new_empty((num_heads, nt), dtype=torch.float32)
+    _launch_prefill(
+        q[:nt],
+        key_cache,
+        value_cache,
+        sheared_bias[: nt + 128],
+        out_band,
+        lse_band,
+        block_table,
+        cache_seqlens,
+        cu_seqlens_q,
+        max_seqlen_q,
+        softmax_scale,
+        extent - 1,
+        band=True,
+    )
+    _far_band_combine_kernel[(num_tokens, num_heads)](
+        out_far,
+        lse_far,
+        out_band,
+        lse_band,
+        gate,
+        sinks,
+        result,
+        cu_seqlens_q,
+        num_reqs,
+        lse_far.stride(0),
+        lse_band.stride(0),
+        gate.stride(0),
+        sinks.stride(0),
+        H=num_heads,
+        D=head_dim,
+        num_warps=1,
+        enable_fp_fusion=False,
+    )
 
 
 def max_split_query_len(num_heads: int, num_kv_heads: int) -> int:
@@ -452,6 +1059,22 @@ def _launch(
     assert out.stride(2) == 1
     if num_tokens == 0:
         return out, lse
+    if not split and not draft:
+        _launch_prefill(
+            q,
+            key_cache,
+            value_cache,
+            bias,
+            out,
+            lse,
+            block_table,
+            cache_seqlens,
+            cu_seqlens_q,
+            max_seqlen_q,
+            softmax_scale,
+            window,
+        )
+        return out, lse
     _rel_attention_kernel[grid](
         q,
         key_cache,
@@ -495,7 +1118,83 @@ def _launch(
     return out, lse
 
 
-@triton.jit(do_not_specialize=["num_reqs", "num_splits", "num_tokens"])
+def _launch_prefill(
+    q: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    bias: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    block_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    max_seqlen_q: int,
+    softmax_scale: float,
+    window: int,
+    num_splits: int = 1,
+    num_tokens: int = 0,
+    band: bool = False,
+) -> None:
+    """Launch `_rel_prefill_kernel` over query tiles of `BLOCK_M // group`
+    tokens, each with `num_splits` programs over chunks of its keys (the
+    partials' rows per split: `num_tokens`). One tile size for every query
+    length: a shorter one for short queries would be a kernel variant first
+    compiled mid-serving."""
+    num_heads, head_dim = q.shape[1:]
+    page, num_kv_heads = key_cache.shape[1:3]
+    group = num_heads // num_kv_heads
+    block_m = _PREFILL_BLOCK_M
+    block_n = _PREFILL_LOCAL_BLOCK_N if window >= 0 else _PREFILL_BLOCK_N
+    grid = (
+        triton.cdiv(max_seqlen_q, block_m // group) * num_splits,
+        num_kv_heads,
+        cache_seqlens.shape[0],
+    )
+    _rel_prefill_kernel[grid](
+        q,
+        key_cache,
+        value_cache,
+        bias,
+        out,
+        lse,
+        block_table,
+        cache_seqlens,
+        cu_seqlens_q,
+        softmax_scale * _LOG2E,
+        cache_seqlens.shape[0],
+        num_splits,
+        num_tokens,
+        q.stride(0),
+        q.stride(1),
+        key_cache.stride(0),
+        key_cache.stride(1),
+        key_cache.stride(2),
+        value_cache.stride(0),
+        value_cache.stride(1),
+        value_cache.stride(2),
+        bias.stride(0),
+        bias.stride(1),
+        out.stride(0),
+        out.stride(1),
+        lse.stride(0),
+        block_table.stride(0),
+        GROUP=group,
+        D=head_dim,
+        PAGE=page,
+        E_PAD=bias.shape[2],
+        WINDOW=window,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BAND=band,
+        num_warps=4,
+        num_stages=1,
+        waves_per_eu=2,
+    )
+
+
+# Not specialized: the partials' LSE head stride (a prefill launch's split
+# count x token count) is any number.
+@triton.jit(do_not_specialize=["num_reqs", "num_splits", "num_tokens", "stride_lh"])
 def _split_combine_kernel(
     OPart,
     LsePart,
@@ -569,6 +1268,7 @@ def _combine(
     cu_seqlens_q: torch.Tensor,
     num_splits: int,
     gated: bool,
+    block_s: int = 0,
 ) -> None:
     num_heads, head_dim = o_part.shape[1:]
     num_tokens = o_part.shape[0] // num_splits
@@ -592,7 +1292,8 @@ def _combine(
         D=head_dim,
         GATED=gated,
         # Splits merged per iteration: few splits come with large batches.
-        BLOCK_S=4 if num_splits <= 4 else 64,
+        # Prefill passes its most splits: one variant for every count.
+        BLOCK_S=block_s or (4 if num_splits <= 4 else 64),
         num_warps=1,
         enable_fp_fusion=False,
     )
