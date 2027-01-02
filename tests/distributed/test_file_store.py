@@ -7,6 +7,7 @@ import torch
 
 import vllm.config
 import vllm.distributed.parallel_state as parallel_state
+from vllm.config.parallel import ParallelConfig
 from vllm.distributed.parallel_state import (
     destroy_distributed_environment,
     init_distributed_environment,
@@ -113,4 +114,73 @@ def test_multinode_overrides_file_store_rendezvous(monkeypatch):
             "rank": 0,
             "timeout": None,
         }
+    ]
+
+
+def test_external_launcher_multinode_single_dp_sets_inner_dp_world(monkeypatch):
+    monkeypatch.setenv("VLLM_DISTRIBUTED_USE_SPLIT_GROUP", "0")
+    parallel_config = ParallelConfig(
+        distributed_executor_backend="external_launcher",
+        nnodes=2,
+        data_parallel_size=1,
+        tensor_parallel_size=2,
+    )
+    assert parallel_config.nnodes_within_dp == 2
+    config = SimpleNamespace(parallel_config=parallel_config)
+    fake_world = SimpleNamespace(world_size=2, local_rank=0, cpu_group=None)
+
+    monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: config)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(parallel_state, "_WORLD", fake_world)
+    monkeypatch.setattr(parallel_state, "_INNER_DP_WORLD", None)
+
+    init_distributed_environment(world_size=2, rank=0, local_rank=0, backend="gloo")
+
+    assert parallel_state._INNER_DP_WORLD is fake_world
+
+
+def test_external_launcher_multinode_multi_dp_creates_inner_dp_group(monkeypatch):
+    monkeypatch.setenv("VLLM_DISTRIBUTED_USE_SPLIT_GROUP", "0")
+    monkeypatch.setenv("RANK", "1")
+    parallel_config = ParallelConfig(
+        distributed_executor_backend="external_launcher",
+        nnodes=4,
+        data_parallel_size=2,
+        data_parallel_size_local=1,
+        tensor_parallel_size=2,
+    )
+    assert parallel_config.nnodes_within_dp == 2
+    config = SimpleNamespace(parallel_config=parallel_config)
+    fake_world = SimpleNamespace(world_size=4, local_rank=1, cpu_group=None)
+    fake_inner_dp = SimpleNamespace(group_name="inner_dp_world")
+    group_calls = []
+
+    def _fake_init_mp_group(group_ranks, local_rank, backend, **kwargs):
+        group_calls.append((group_ranks, local_rank, backend, kwargs))
+        return fake_inner_dp
+
+    monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: config)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 4)
+    monkeypatch.setattr(parallel_state, "_WORLD", fake_world)
+    monkeypatch.setattr(parallel_state, "_INNER_DP_WORLD", None)
+    monkeypatch.setattr(
+        parallel_state, "init_model_parallel_group", _fake_init_mp_group
+    )
+
+    init_distributed_environment(world_size=4, rank=1, local_rank=1, backend="gloo")
+
+    assert parallel_state._INNER_DP_WORLD is fake_inner_dp
+    assert group_calls == [
+        (
+            [[0, 1], [2, 3]],
+            1,
+            "gloo",
+            {
+                "use_message_queue_broadcaster": True,
+                "group_name": "inner_dp_world",
+                "use_device_communicator": False,
+            },
+        )
     ]
