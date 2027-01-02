@@ -647,7 +647,10 @@ class AnthropicServingMessages(OpenAIServingChat):
             "type": "function",
             "function": {
                 "name": block.name or "",
-                "arguments": json.dumps(block.input or {}),
+                # UTF-8 cannot encode a lone surrogate, so keep it escaped.
+                "arguments": json.dumps(block.input or {}, ensure_ascii=False)
+                .encode("utf-8", "backslashreplace")
+                .decode(),
             },
         }
         tool_calls.append(tool_call)

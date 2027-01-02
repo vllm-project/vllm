@@ -1801,6 +1801,33 @@ async def test_e2e_harmony_tool_choice_none_drops_tool_calls(
     )
 
 
+@pytest.mark.asyncio
+async def test_e2e_harmony_non_ascii_tool_args(harmony_client, harmony_tokenizer):
+    """GPT-OSS tool arguments keep the characters the model wrote."""
+    tool_args = '{"city": "กรุงเทพ"}'
+    output_ids = _encode(
+        harmony_tokenizer,
+        "<|channel|>commentary to=functions.get_weather <|constrain|>json"
+        f"<|message|>{tool_args}<|call|>",
+    )
+
+    resp = await harmony_client.post(
+        "/v1/chat/completions/derender",
+        json={
+            "model": HARMONY_MODEL,
+            "generate_response": _e2e_generate_response(output_ids),
+            "chat_request": {
+                "model": HARMONY_MODEL,
+                "messages": [{"role": "user", "content": "Weather in Bangkok?"}],
+                "tools": _E2E_TOOLS,
+            },
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    tool_calls = resp.json()["choices"][0]["message"]["tool_calls"]
+    assert [call["function"]["arguments"] for call in tool_calls] == [tool_args]
+
+
 @pytest.fixture(scope="module")
 def harmony_default_server():
     """gpt-oss render server with NO parser flags.
