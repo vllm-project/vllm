@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Hashable, Iterable, Mapping
 from functools import cached_property, partial
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import torch
 from torch import nn
@@ -58,12 +58,24 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.worker.encoder_cudagraph_defs import (
+    EncoderCudaGraphCaptureInputs,
+    EncoderCudaGraphConfig,
+    EncoderCudaGraphPathConfig,
+    EncoderCudaGraphReplayBuffers,
+    EncoderItemSpec,
+)
 
 from ..layers.fusion.mm_input_norm import IdentityInputNorm, build_mm_input_norm
 from .clip import dual_encoder_has_text_tokens, merge_dual_encoder_text_and_vision
-from .interfaces import MultiModalEmbeddings, SupportsMultiModal, SupportsQuant
+from .interfaces import (
+    MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
+    SupportsMultiModal,
+    SupportsQuant,
+)
 from .interfaces_base import default_pooling_type
-from .utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
+from .utils import AutoWeightsLoader, StageMissingLayer, WeightsMapper, maybe_prefix
 from .vision import (
     VisionEncoderInfo,
     VisionFeatureSelectStrategy,
@@ -900,7 +912,9 @@ class SiglipTextEmbeddings(nn.Module):
     info=SiglipProcessingInfo,
     dummy_inputs=SiglipDummyInputsBuilder,
 )
-class SiglipEmbeddingModel(nn.Module, SupportsMultiModal, SupportsQuant):
+class SiglipEmbeddingModel(
+    nn.Module, SupportsMultiModal, SupportsQuant, SupportsEncoderCudaGraph
+):
     is_pooling_model = True
     supports_mm_device_do_normalize = True
 
@@ -1169,3 +1183,171 @@ class SiglipEmbeddingModel(nn.Module, SupportsMultiModal, SupportsQuant):
         )
 
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+
+    @property
+    def _tokens_per_image(self) -> int:
+        if getattr(self.vision_model, "head", None) is not None:
+            return 1
+        pooling_type = self.pooler_config.seq_pooling_type
+        assert pooling_type is not None
+        if _get_vision_feature_select_strategy(pooling_type) == "class":
+            return 1
+        vision_config = self.config.vision_config
+        grid = vision_config.image_size // vision_config.patch_size
+        return grid * grid
+
+    @staticmethod
+    def _get_pixel_items(
+        pixel_values: torch.Tensor | list[torch.Tensor],
+    ) -> list[torch.Tensor]:
+        if isinstance(pixel_values, torch.Tensor):
+            return list(pixel_values.unbind(0))
+        return list(pixel_values)
+
+    def _stack_pixel_values(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> torch.Tensor:
+        pixel_items = self._get_pixel_items(mm_kwargs["pixel_values"])
+        if pixel_items:
+            return torch.stack(pixel_items, dim=0)
+        vision_config = self.config.vision_config
+        image_size = vision_config.image_size
+        input_norm = getattr(self.vision_model, "input_norm", None)
+        input_dtype = getattr(input_norm, "input_dtype", None)
+        return torch.empty(
+            (0, getattr(vision_config, "num_channels", 3), image_size, image_size),
+            device=self.vision_model.device,
+            dtype=input_dtype or self.vision_model.dtype,
+        )
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        out_hidden_size = self.vision_embed_dim
+        if isinstance(self.vision_model, StageMissingLayer):
+            return EncoderCudaGraphConfig(
+                modalities=[],
+                buffer_keys=[],
+                out_hidden_size=out_hidden_size,
+            )
+
+        weights_on_accelerator = all(
+            p.device.type != "cpu" for p in self.vision_model.parameters()
+        )
+        has_dynamic_fp8 = any(
+            bool(getattr(module, "_fp8_dynamic_scale", False))
+            for module in self.vision_model.modules()
+        )
+        if not weights_on_accelerator or has_dynamic_fp8:
+            return EncoderCudaGraphConfig(
+                modalities=[],
+                buffer_keys=[],
+                out_hidden_size=out_hidden_size,
+            )
+
+        return EncoderCudaGraphConfig(
+            modalities=["image"],
+            buffer_keys=["pixel_values"],
+            out_hidden_size=out_hidden_size,
+            paths={
+                "default": EncoderCudaGraphPathConfig(
+                    min_token_budget=self._tokens_per_image,
+                ),
+            },
+        )
+
+    def get_encoder_cudagraph_budget_range(
+        self,
+        vllm_config: VllmConfig,
+    ) -> tuple[int, int]:
+        min_budget = self._tokens_per_image
+        max_budget = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+        return (min_budget, max(min_budget, max_budget))
+
+    def get_encoder_cudagraph_item_specs(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> list[EncoderItemSpec]:
+        pixel_items = self._get_pixel_items(mm_kwargs["pixel_values"])
+        tokens_per_image = self._tokens_per_image
+        return [
+            EncoderItemSpec(
+                input_size=1,
+                output_tokens=tokens_per_image,
+                path_output_tokens={"default": tokens_per_image},
+            )
+            for _ in pixel_items
+        ]
+
+    def select_encoder_cudagraph_items(
+        self,
+        mm_kwargs: dict[str, Any],
+        indices: list[int],
+    ) -> dict[str, Any]:
+        pixel_items = self._get_pixel_items(mm_kwargs["pixel_values"])
+        return {"pixel_values": [pixel_items[i] for i in indices]}
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> EncoderCudaGraphCaptureInputs:
+        del max_batch_size, max_frames_per_batch, axis_keys
+        assert path == "default"
+        num_images = max(token_budget // self._tokens_per_image, 1)
+        vision_config = self.config.vision_config
+        input_norm = getattr(self.vision_model, "input_norm", None)
+        input_dtype = getattr(input_norm, "input_dtype", None)
+        dummy_pixel_values = torch.zeros(
+            (
+                num_images,
+                getattr(vision_config, "num_channels", 3),
+                vision_config.image_size,
+                vision_config.image_size,
+            ),
+            device=device,
+            dtype=input_dtype or dtype,
+        )
+        return EncoderCudaGraphCaptureInputs(
+            values={"pixel_values": dummy_pixel_values}
+        )
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> EncoderCudaGraphReplayBuffers:
+        del max_batch_size, max_frames_per_batch
+        assert path == "default"
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values": self._stack_pixel_values(mm_kwargs)}
+        )
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        assert path == "default"
+        return self.get_image_features(values["pixel_values"]).reshape(
+            -1, self.vision_embed_dim
+        )
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        assert path == "default"
+        return self.get_image_features(self._stack_pixel_values(mm_kwargs)).reshape(
+            -1, self.vision_embed_dim
+        )
