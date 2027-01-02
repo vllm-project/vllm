@@ -53,31 +53,35 @@ pub fn decoded_logprobs_to_openai(
 /// Convert decoded prompt logprobs into the OpenAI completions `logprobs`
 /// shape.
 ///
-/// The first prompt token is included with `None` logprob metadata, matching
-/// Python vLLM's echoed completions behavior.
+/// The first prompt token has no logprob. Skip positions the tokenizer
+/// inserted when rebuilding a truncated text prompt.
 pub fn decoded_prompt_logprobs_to_openai(
     prompt_logprobs: &DecodedPromptLogprobs,
-    initial_text_offset: u32,
+    special_tokens_mask: &[bool],
     return_tokens_as_token_ids: bool,
 ) -> Result<LogProbs, ApiError> {
     let mut text_offset = Vec::with_capacity(prompt_logprobs.scored_positions.len() + 1);
     let mut token_logprobs = Vec::with_capacity(prompt_logprobs.scored_positions.len() + 1);
     let mut tokens = Vec::with_capacity(prompt_logprobs.scored_positions.len() + 1);
     let mut top_logprobs = Vec::with_capacity(prompt_logprobs.scored_positions.len() + 1);
-    let mut current_offset = initial_text_offset;
+    let mut current_offset = 0_u32;
 
-    let first_token_str = if return_tokens_as_token_ids {
-        format!("token_id:{}", prompt_logprobs.first_token_id)
-    } else {
-        prompt_logprobs.first_token.clone()
-    };
-    text_offset.push(current_offset);
-    token_logprobs.push(None);
-    current_offset = current_offset.saturating_add(text_len(&first_token_str));
-    tokens.push(first_token_str);
-    top_logprobs.push(None);
-
-    for position in &prompt_logprobs.scored_positions {
+    if special_tokens_mask.first() != Some(&true) {
+        let first_token_str = if return_tokens_as_token_ids {
+            format!("token_id:{}", prompt_logprobs.first_token_id)
+        } else {
+            prompt_logprobs.first_token.clone()
+        };
+        text_offset.push(current_offset);
+        token_logprobs.push(None);
+        current_offset = current_offset.saturating_add(text_len(&first_token_str));
+        tokens.push(first_token_str);
+        top_logprobs.push(None);
+    }
+    for (index, position) in prompt_logprobs.scored_positions.iter().enumerate() {
+        if special_tokens_mask.get(index + 1) == Some(&true) {
+            continue;
+        }
         let chosen = position.entries.first().ok_or_else(|| {
             server_error!("decoded prompt logprobs position unexpectedly had no token candidates")
         })?;
@@ -185,9 +189,9 @@ pub fn append_openai_logprobs(mut prefix: LogProbs, suffix: LogProbs) -> LogProb
 pub fn collected_logprobs_to_openai(
     collected: &CollectedTextOutput,
     echoed_prompt_logprobs: Option<LogProbs>,
+    completion_start: u32,
     return_tokens_as_token_ids: bool,
 ) -> Result<LogProbs, ApiError> {
-    let completion_start = echoed_prompt_logprobs.as_ref().and_then(text_end_offset).unwrap_or(0);
     let completion_logprobs = match collected.logprobs.as_ref() {
         Some(completion_logprobs) => decoded_logprobs_to_openai(
             completion_logprobs,
@@ -426,7 +430,7 @@ mod tests {
             scored_positions: colliding_logprobs().positions,
         };
 
-        let logprobs = decoded_prompt_logprobs_to_openai(&prompt_logprobs, 0, false).unwrap();
+        let logprobs = decoded_prompt_logprobs_to_openai(&prompt_logprobs, &[], false).unwrap();
         expect_test::expect![[r#"[null,{"":-0.10000000149011612,"D":-3.0}]"#]]
             .assert_eq(&serde_json::to_string(&logprobs.top_logprobs).unwrap());
     }

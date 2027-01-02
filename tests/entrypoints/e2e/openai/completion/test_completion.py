@@ -8,12 +8,14 @@ import pytest
 import pytest_asyncio
 import regex as re
 from openai import BadRequestError
+from transformers import AutoConfig, AutoTokenizer
 
 from tests.utils import RemoteOpenAIServer
-from vllm.tokenizers import get_tokenizer
+from vllm.tokenizers import cached_get_tokenizer, get_tokenizer
 
 # any model with a chat template should work here
 MODEL_NAME = "Qwen/Qwen3-0.6B"
+OPT_MODEL = "facebook/opt-125m"
 
 
 @pytest.fixture(scope="module")
@@ -32,11 +34,16 @@ def default_server_args():
 
 
 @pytest.fixture(scope="module")
-def server(default_server_args, request):
+def server(default_server_args, request, tmp_path_factory):
     model_name, env_dict = getattr(request, "param", (MODEL_NAME, None))
-    with RemoteOpenAIServer(
-        model_name, default_server_args, env_dict=env_dict
-    ) as remote_server:
+    args = default_server_args
+    if model_name == OPT_MODEL:
+        # OPT ships vocab.json and merges.txt, but Rust needs tokenizer.json.
+        tokenizer_dir = tmp_path_factory.mktemp("opt-tokenizer")
+        AutoConfig.from_pretrained(model_name).save_pretrained(tokenizer_dir)
+        AutoTokenizer.from_pretrained(model_name).save_pretrained(tokenizer_dir)
+        args = [*args, "--tokenizer", str(tokenizer_dir)]
+    with RemoteOpenAIServer(model_name, args, env_dict=env_dict) as remote_server:
         yield remote_server
 
 
@@ -118,13 +125,7 @@ async def test_completion_truncation_side_controls_prompt_truncation(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "server",
-    # Exercise the Python renderer even when this module runs in Rust frontend CI.
-    [("facebook/opt-125m", {"VLLM_USE_RUST_FRONTEND": "0"})],
-    indirect=True,
-    ids=["python-opt"],
-)
+@pytest.mark.parametrize("server", [(OPT_MODEL, None)], indirect=True, ids=["opt"])
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("max_tokens", [0, 3])
 @pytest.mark.parametrize(
@@ -133,6 +134,7 @@ async def test_completion_truncation_side_controls_prompt_truncation(
         ("Hello, my name is", 4, "right", "Hello, my"),
         ("</s>Hello, my name is", 4, "right", "</s>Hello,"),
         ("Hello, my name is", 1, "right", ""),
+        ("Hello, my name is", 4, "left", " my name is"),
         # Unset leaves truncation to the tokenizer, which defaults to the left.
         ("Hello, my name is", 4, None, " my name is"),
         ("Hello, my name is", 1, None, ""),
@@ -149,23 +151,21 @@ async def test_truncated_echo_excludes_only_added_special_tokens(
 ) -> None:
     extra_body = {"truncate_prompt_tokens": keep, "truncation_side": truncation_side}
     generated = await client.completions.create(
-        model="facebook/opt-125m",
+        model=OPT_MODEL,
         prompt=prompt,
         max_tokens=max(1, max_tokens),
         temperature=0.0,
         extra_body={**extra_body, "return_token_ids": True},
     )
-    tokenizer = get_tokenizer("facebook/opt-125m")
-    expected_ids = (
-        tokenizer.encode(prompt)[:keep]
-        if truncation_side
-        else tokenizer.encode(prompt, truncation=True, max_length=keep)
+    tokenizer = cached_get_tokenizer(
+        OPT_MODEL, truncation_side=truncation_side or "left"
     )
+    expected_ids = tokenizer.encode(prompt, truncation=True, max_length=keep)
     assert generated.choices[0].prompt_token_ids == expected_ids
     assert generated.usage is not None
     assert generated.usage.prompt_tokens == keep
     response = await client.completions.create(
-        model="facebook/opt-125m",
+        model=OPT_MODEL,
         prompt=prompt,
         echo=True,
         max_tokens=max_tokens,
@@ -183,6 +183,12 @@ async def test_truncated_echo_excludes_only_added_special_tokens(
     text = "".join(choice.text for choice in choices)
     generated_text = generated.choices[0].text if max_tokens else ""
     assert text == expected + generated_text
+    if stream and choices[-1].logprobs is None:
+        # Rust sends the finish reason in a separate chunk without tokens.
+        final = choices.pop()
+        assert final.finish_reason is not None
+        assert final.text == ""
+    assert choices
     offset = 0
     for choice in choices:
         assert choice.logprobs is not None
@@ -195,6 +201,47 @@ async def test_truncated_echo_excludes_only_added_special_tokens(
             assert text[text_offset : text_offset + len(token)] == token
             offset += len(token)
     assert offset == len(text)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("server", [(OPT_MODEL, None)], indirect=True, ids=["opt"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "prompt,limit,expected_offsets",
+    [
+        ("Hello, my name is", None, [0, 0, 5, 6, 9, 14, 17]),
+        # The prompt fits exactly. Only the inserted </s> has zero width.
+        ("</s>Hello, my name is", 7, [0, 0, 4, 9, 10, 13, 18, 21]),
+    ],
+)
+async def test_untruncated_echo_offsets(
+    client: openai.AsyncOpenAI,
+    stream: bool,
+    prompt: str,
+    limit: int | None,
+    expected_offsets: list[int],
+) -> None:
+    response = await client.completions.create(
+        model=OPT_MODEL,
+        prompt=prompt,
+        echo=True,
+        logprobs=0,
+        max_tokens=1,
+        temperature=0.0,
+        stream=stream,
+        extra_body={"truncate_prompt_tokens": limit},
+    )
+    choices = (
+        [chunk.choices[0] async for chunk in response] if stream else response.choices
+    )
+    assert "".join(choice.text for choice in choices).startswith(prompt)
+    offsets = [
+        offset
+        for choice in choices
+        if choice.logprobs is not None
+        for offset in choice.logprobs.text_offset
+    ]
+    assert offsets == expected_offsets
 
 
 @pytest.mark.asyncio

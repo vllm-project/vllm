@@ -50,6 +50,25 @@ trait_set! {
     pub trait TextOutputStream = Stream<Item = Result<DecodedTextEvent>> + Send + 'static;
 }
 
+/// The visible prompt text and any tokenizer-added positions omitted from it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PromptEcho {
+    pub text: String,
+    pub special_tokens_mask: Vec<bool>,
+    /// Truncated echoes omit added tokens. Original prompts keep their
+    /// logprob entries at zero width.
+    pub truncated: bool,
+}
+
+impl From<&str> for PromptEcho {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            ..Self::default()
+        }
+    }
+}
+
 /// Text request preparation shared by inference and render-only frontends.
 pub struct TextRequestProcessor {
     /// Tokenizer/model metadata backend responsible for prompt encode/decode
@@ -116,26 +135,78 @@ impl TextRequestProcessor {
         add_special_tokens: bool,
         prompt_truncation: Option<PromptTruncation>,
     ) -> Result<Vec<u32>> {
-        let tokenizer = self.backend.tokenizer();
-        let (mut prompt_token_ids, special_tokens_mask) = match prompt {
-            // Truncation keeps the special tokens the tokenizer adds.
-            Prompt::Text(text) if add_special_tokens && prompt_truncation.is_some() => {
-                let encoding = tokenizer.encode_with_special_tokens_mask(&text)?;
-                (encoding.token_ids, Some(encoding.special_tokens_mask))
+        match (prompt, prompt_truncation) {
+            (Prompt::Text(text), Some(truncation)) => {
+                let (ids, ..) =
+                    self.tokenize_text_with_mask(&text, add_special_tokens, Some(truncation))?;
+                Ok(ids)
             }
-            Prompt::Text(text) => (tokenizer.encode(&text, add_special_tokens)?, None),
+            (Prompt::Text(text), None) => Ok(self.tokenizer().encode(&text, add_special_tokens)?),
             // Pre-tokenized prompts are the main completions-side escape hatch that lets benchmark
             // and infra workloads bypass chat rendering and tokenizer overhead entirely.
-            Prompt::TokenIds(token_ids) => (token_ids, None),
-        };
-        if let Some(prompt_truncation) = prompt_truncation {
-            prompt_truncation.apply(
-                &mut prompt_token_ids,
-                special_tokens_mask.as_deref(),
-                self.max_model_len,
-            )?;
+            (Prompt::TokenIds(mut ids), truncation) => {
+                if let Some(truncation) = truncation {
+                    truncation.apply(&mut ids, None, self.max_model_len)?;
+                }
+                Ok(ids)
+            }
         }
-        Ok(prompt_token_ids)
+    }
+
+    /// Keep the mask aligned with the retained IDs even when the prompt fits.
+    fn tokenize_text_with_mask(
+        &self,
+        text: &str,
+        add_special_tokens: bool,
+        truncation: Option<PromptTruncation>,
+    ) -> Result<(Vec<u32>, Vec<bool>, bool)> {
+        let tokenizer = self.tokenizer();
+        let (mut ids, mut mask) = if add_special_tokens {
+            let encoding = tokenizer.encode_with_special_tokens_mask(text)?;
+            (encoding.token_ids, Some(encoding.special_tokens_mask))
+        } else {
+            (tokenizer.encode(text, false)?, None)
+        };
+        let original_len = ids.len();
+        if let Some(truncation) = truncation {
+            truncation.apply(&mut ids, mask.as_mut(), self.max_model_len)?;
+        }
+        let truncated = ids.len() < original_len;
+        Ok((ids, mask.unwrap_or_default(), truncated))
+    }
+
+    /// Echo the original spelling if it fits, otherwise decode just the retained text.
+    pub fn tokenize_for_echo(
+        &self,
+        text: &str,
+        add_special_tokens: bool,
+        truncation: Option<PromptTruncation>,
+    ) -> Result<(Vec<u32>, PromptEcho)> {
+        let (ids, mask, truncated) =
+            self.tokenize_text_with_mask(text, add_special_tokens, truncation)?;
+        let special_tokens_mask = if mask.contains(&true) {
+            mask
+        } else {
+            Vec::new()
+        };
+        let text = if !truncated {
+            text.to_owned()
+        } else if special_tokens_mask.is_empty() {
+            self.tokenizer().decode(&ids, false)?
+        } else {
+            let visible: Vec<_> = ids
+                .iter()
+                .zip(&special_tokens_mask)
+                .filter_map(|(&id, &added)| (!added).then_some(id))
+                .collect();
+            self.tokenizer().decode(&visible, false)?
+        };
+        let echo = PromptEcho {
+            text,
+            special_tokens_mask,
+            truncated,
+        };
+        Ok((ids, echo))
     }
 
     /// Tokenize and truncate the prompt in place, so that later preparation
