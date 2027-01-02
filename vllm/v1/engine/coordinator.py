@@ -5,6 +5,7 @@ import multiprocessing
 import multiprocessing.connection
 import time
 import weakref
+from typing import TYPE_CHECKING
 
 import msgspec.msgpack
 import zmq
@@ -14,10 +15,71 @@ from vllm.logger import configure_logging, init_logger
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.utils.system_utils import get_mp_context, set_process_title
 from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequestType
+from vllm.v1.metrics.stats import SchedulerStats
 from vllm.v1.serial_utils import MsgpackDecoder
 from vllm.v1.utils import get_engine_client_zmq_addr, shutdown
 
+if TYPE_CHECKING:
+    from vllm.v1.core.sched.interface import SchedulerInterface
+
 logger = init_logger(__name__)
+
+DP_STATS_UPDATE_INTERVAL_MS = 100
+KV_CACHE_PENALTY_THRESHOLD = 0.5
+
+
+class DPLoadStats:
+    """Decide when a data-parallel rank needs a new load report.
+
+    Changes in running or waiting request counts trigger an immediate report.
+    KV cache usage can also change while those counts stay the same. In that
+    case, report only when requests are waiting, the minimum interval since the
+    last report has elapsed, and the new usage changes the router's penalty.
+    """
+
+    def __init__(self) -> None:
+        self._last = SchedulerStats()
+        self._last_sent_at = float("-inf")
+
+    def make_update(
+        self,
+        scheduler: "SchedulerInterface",
+        *,
+        step_counter: int = 0,
+        current_wave: int = 0,
+    ) -> SchedulerStats | None:
+        running, waiting = scheduler.get_request_counts()
+        last = self._last
+        counts_unchanged = (
+            running == last.num_running_reqs and waiting == last.num_waiting_reqs
+        )
+        if counts_unchanged and waiting == 0:
+            return None
+
+        now = time.monotonic()
+        if (
+            counts_unchanged
+            and now - self._last_sent_at < DP_STATS_UPDATE_INTERVAL_MS / 1000
+        ):
+            return None
+
+        kv_usage = scheduler.get_kv_cache_usage()
+        # Both readings at or below the threshold carry zero penalty.
+        if counts_unchanged and (
+            kv_usage == last.kv_cache_usage
+            or max(kv_usage, last.kv_cache_usage) <= KV_CACHE_PENALTY_THRESHOLD
+        ):
+            return None
+
+        self._last = SchedulerStats(
+            num_running_reqs=running,
+            num_waiting_reqs=waiting,
+            kv_cache_usage=kv_usage,
+            step_counter=step_counter,
+            current_wave=current_wave,
+        )
+        self._last_sent_at = now
+        return self._last
 
 
 class DPCoordinator:
@@ -26,9 +88,8 @@ class DPCoordinator:
     Intermediates between multiple DP engine rank processes and one or more
     front-end API server processes.
 
-    * Collects stats from each DP engine (currently just waiting and running
-      queue lengths), and publishes these to all front-ends for use in
-      load-balancing decisions.
+    * Collects request counts and KV cache usage from each DP engine and
+      publishes them to all front-ends for load balancing.
 
     * Keeps track of the current DP "request wave" number and running state
       of the engines. This is received from the DP rank 0 engine and published
@@ -154,7 +215,7 @@ class DPCoordinatorProc:
     def __init__(
         self,
         engine_count: int,
-        min_stats_update_interval_ms: int = 100,
+        min_stats_update_interval_ms: int = DP_STATS_UPDATE_INTERVAL_MS,
         enable_wave_coordination: bool = True,
     ):
         set_process_title("DPCoordinator")
@@ -172,7 +233,7 @@ class DPCoordinatorProc:
         back_output_address: str,
         back_publish_address: str,
         zmq_addr_pipe=None,
-        min_stats_update_interval_ms: int = 100,
+        min_stats_update_interval_ms: int = DP_STATS_UPDATE_INTERVAL_MS,
         enable_wave_coordination: bool = True,
         logging_config: LoggingConfig | None = None,
     ):
