@@ -525,7 +525,7 @@ exported when NixlConnector is active:
 | `vllm:nixl_xfer_time_seconds` | Histogram | Time from submission to observed completion, including post time (seconds). |
 | `vllm:nixl_post_time_seconds` | Histogram | Time to submit the transfer request to the RDMA backend (seconds). |
 | `vllm:nixl_bytes_transferred` | Histogram | Bytes moved per transfer. |
-| `vllm:nixl_num_descriptors` | Histogram | Descriptor count per transfer. |
+| `vllm:nixl_num_descriptors` | Histogram | Descriptor count per transfer. The highest finite bucket covers up to 200,000 descriptors. |
 | `vllm:nixl_num_failed_transfers` | Counter | Cumulative count of failed NIXL KV-block transfers, including handshake and notification (`send_notif`) failures. These are grouped because all are sporadic lower-transport-layer events. |
 | `vllm:nixl_num_failed_notifications` | Counter | Cumulative count of failed notifications (`send_notif`), retained for compatibility. These failures are also included in `vllm:nixl_num_failed_transfers`; do not sum the two counters. |
 | `vllm:nixl_num_kv_expired_reqs` | Counter | Requests whose KV blocks expired on the prefiller before the decoder read them (tracked on the P instance). Kept separate from the failure counters above: KV expiry is an autoscaler/lease-tuning signal, not a transport issue. |

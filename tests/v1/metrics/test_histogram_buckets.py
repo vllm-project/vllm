@@ -9,7 +9,8 @@ any change to a default bucket boundary must show up as a failing test here.
 import prometheus_client
 import pytest
 
-from vllm.config import ModelConfig, VllmConfig
+from tests.config_utils import create_test_vllm_config
+from vllm.config import KVTransferConfig, ModelConfig, VllmConfig
 from vllm.config.observability import ObservabilityConfig
 from vllm.config.watermarking import WatermarkConfig
 from vllm.v1.metrics.buckets import (
@@ -271,6 +272,20 @@ def test_prometheus_logger_default_buckets():
             else:
                 expected = DEFAULT_BUCKET_SNAPSHOTS[family]
             assert found[metric_name] == [float(b) for b in expected], metric_name
+    finally:
+        unregister_vllm_metrics()
+
+
+@pytest.mark.parametrize("connector", ["Nixl", "Mooncake"])
+def test_kv_transfer_descriptor_buckets(connector):
+    transfer = KVTransferConfig(kv_connector=f"{connector}Connector", kv_role="kv_both")
+    config = create_test_vllm_config(kv_transfer_config=transfer)
+    expected = [10, 20, 30, 50, 75, 100, 200, 400, 1000, 2000, 4000]
+    expected += [10_000, 20_000, 50_000, 75_000, 100_000, 150_000, 200_000]
+    try:
+        PrometheusStatLogger(config)
+        name = f"vllm:{connector.lower()}_num_descriptors"
+        assert collect_histogram_buckets()[name] == expected
     finally:
         unregister_vllm_metrics()
 

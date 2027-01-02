@@ -10,6 +10,7 @@ import numpy as np
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
+    NUM_DESCRIPTORS_BUCKETS,
     KVConnectorPromMetrics,
     KVConnectorStats,
     PromMetric,
@@ -20,7 +21,7 @@ from vllm.v1.metrics.utils import create_metric_per_engine
 # Bucket edges for the per-transfer series, named after the series each feeds.
 # Timing covers 5ms to 5s; post time is not measured, so there is no
 # sub-millisecond edge. Payload sizes run 2KiB to 8GiB, doubling every other
-# power of two, and descriptor counts run 10 to 50k.
+# power of two.
 _XFER_TIME_BUCKETS = (
     0.005,
     0.01,
@@ -36,22 +37,6 @@ _XFER_TIME_BUCKETS = (
     5.0,
 )
 _BYTES_BUCKETS = tuple(2 ** (10 + i) for i in range(1, 25, 2))
-_DESCRIPTOR_BUCKETS = (
-    10,
-    20,
-    30,
-    50,
-    75,
-    100,
-    200,
-    400,
-    1000,
-    2000,
-    4000,
-    10000,
-    20000,
-    50000,
-)
 
 
 @dataclass
@@ -225,7 +210,7 @@ class MooncakePromMetrics(KVConnectorPromMetrics):
             name="vllm:mooncake_num_descriptors",
             documentation="Histogram of number of descriptors per Mooncake"
             " KV Cache transfer.",
-            buckets=_DESCRIPTOR_BUCKETS,
+            buckets=NUM_DESCRIPTORS_BUCKETS,
             labelnames=labelnames,
         )
         self.mooncake_histogram_num_descriptors = create_metric_per_engine(

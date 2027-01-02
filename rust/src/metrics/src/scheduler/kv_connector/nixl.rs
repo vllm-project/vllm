@@ -65,9 +65,9 @@ const BYTES_TRANSFERRED_BUCKETS: [f64; 12] = [
     2147483648.0,
     8589934592.0,
 ];
-const NUM_DESCRIPTORS_BUCKETS: [f64; 14] = [
+const NUM_DESCRIPTORS_BUCKETS: [f64; 18] = [
     10.0, 20.0, 30.0, 50.0, 75.0, 100.0, 200.0, 400.0, 1000.0, 2000.0, 4000.0, 10000.0, 20000.0,
-    50000.0,
+    50000.0, 75000.0, 100000.0, 150000.0, 200000.0,
 ];
 
 fn prepare_time_histogram() -> Histogram {

@@ -10,6 +10,7 @@ import numpy as np
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
+    NUM_DESCRIPTORS_BUCKETS,
     KVConnectorPromMetrics,
     KVConnectorStats,
     PromMetric,
@@ -252,27 +253,11 @@ class NixlPromMetrics(KVConnectorPromMetrics):
         self.nixl_histogram_bytes_transferred = create_metric_per_engine(
             nixl_histogram_bytes_transferred, self.per_engine_labelvalues
         )
-        buckets = [
-            10,
-            20,
-            30,
-            50,
-            75,
-            100,
-            200,
-            400,
-            1000,
-            2000,
-            4000,
-            10000,
-            20000,
-            50000,
-        ]
         nixl_histogram_num_descriptors = self._histogram_cls(
             name="vllm:nixl_num_descriptors",
             documentation="Histogram of number of descriptors per NIXL"
             "  KV Cache transfers.",
-            buckets=buckets,
+            buckets=NUM_DESCRIPTORS_BUCKETS,
             labelnames=labelnames,
         )
         self.nixl_histogram_num_descriptors = create_metric_per_engine(

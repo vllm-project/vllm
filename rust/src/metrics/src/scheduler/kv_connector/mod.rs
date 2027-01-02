@@ -496,6 +496,33 @@ mod tests {
             .assert_eq(&failed_recvs());
     }
 
+    #[test]
+    fn kv_transfer_descriptor_buckets() {
+        let metrics = Metrics::new();
+        let handles = metrics.scheduler.resolve_handles("model", 0, Default::default());
+        handles.kv_connector.record(&KvConnectorStats::Nixl(NixlStats::default()));
+        handles.kv_connector.record(&KvConnectorStats::MooncakeTransfer(
+            MooncakeTransferStats::default(),
+        ));
+
+        let rendered = metrics.render().unwrap();
+        let [nixl, mooncake] = ["nixl", "mooncake"].map(|connector| {
+            let prefix = format!("vllm:{connector}_num_descriptors_bucket");
+            rendered
+                .lines()
+                .filter(|line| line.starts_with(&prefix))
+                .filter_map(|line| line.split_once("le=\"")?.1.split_once('"'))
+                .map(|(bound, _)| bound)
+                .join(" ")
+        });
+        assert_eq!(nixl, mooncake);
+        expect![
+            "10.0 20.0 30.0 50.0 75.0 100.0 200.0 400.0 1000.0 2000.0 4000.0 \
+                 10000.0 20000.0 50000.0 75000.0 100000.0 150000.0 200000.0 +Inf"
+        ]
+        .assert_eq(&nixl);
+    }
+
     /// Records one MultiConnector payload into Mooncake and NIXL metrics.
     #[test]
     fn kv_connector_stats_are_recorded_into_mooncake_and_nixl_metrics() {
