@@ -187,3 +187,54 @@ def test_whitespace_argument_state_resets_between_calls(suffix, chunking):
         suffix,
         chunking,
     )
+
+
+@pytest.mark.parametrize(
+    ("api", "name"),
+    [
+        ("chat_completions", "record"),
+        ("responses", "record"),
+        ("responses_namespace", "crm__record"),
+    ],
+)
+def test_responses_function_tools_reach_the_extractor(api, name):
+    """Responses tools carry `name`/`parameters` at the top level, not under
+    `.function`; the extractor must see the same schemas the model is shown
+    for both APIs, including flattened namespace tools (#76736)."""
+    from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+
+    parameters = {"type": "object", "properties": {"count": {"type": "integer"}}}
+    function = {"type": "function", "name": "record", "parameters": parameters}
+    if api == "chat_completions":
+        request = ChatCompletionRequest(
+            model="test-model",
+            messages=[],
+            tools=[
+                {
+                    "type": "function",
+                    "function": {"name": "record", "parameters": parameters},
+                }
+            ],
+        )
+    else:
+        tool = (
+            function
+            if api == "responses"
+            else {
+                "type": "namespace",
+                "name": "crm",
+                "description": "",
+                "tools": [function],
+            }
+        )
+        # web_search is never shown to the model and must be skipped.
+        request = ResponsesRequest(
+            model="test-model", input="hi", tools=[{"type": "web_search"}, tool]
+        )
+    parser = HYV4ToolParser(_StubTokenizer(""), tools=request.tools)
+    call = _tool_call([("count", "7")], "").replace("record", name, 1)
+    result = parser.extract_tool_calls(f"<tool_calls>{call}</tool_calls>", request)
+    assert result.tools_called
+    assert [tc.function.name for tc in result.tool_calls] == [name]
+    # The integer type only applies if the schema reached the extractor.
+    assert json.loads(result.tool_calls[0].function.arguments) == {"count": 7}

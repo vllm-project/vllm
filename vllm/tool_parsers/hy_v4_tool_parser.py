@@ -21,14 +21,17 @@ from vllm.entrypoints.generate.base.protocol import (
     FunctionCall,
     ToolCall,
 )
-from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    ChatCompletionRequest,
+    ChatCompletionToolsParam,
+)
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.logger import init_logger
 from vllm.renderers.chat_utils import make_tool_call_id
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.abstract_tool_parser import ToolParser
 from vllm.tool_parsers.tool_strict_level import ToolStrictLevel
-from vllm.tool_parsers.utils import partial_tag_overlap
+from vllm.tool_parsers.utils import get_function_tools, partial_tag_overlap
 
 if TYPE_CHECKING:
     from xgrammar import StructuralTag
@@ -1187,13 +1190,20 @@ def build_tool_extractor(
 
 
 def _tools_to_plain(tools) -> list[ToolSchema] | None:
-    """Convert tool-schema objects into plain dicts for the extractor."""
+    """Convert tool-schema objects into plain dicts for the extractor.
+
+    Uses `get_function_tools`, the same list the model is shown: Chat
+    Completions tools keep their schema under `tool.function`, while the
+    Responses API's function, namespace, custom and tool-search tools become
+    top-level `FunctionTool`s. Tools the model never sees are dropped.
+    """
     if not tools:
         return None
-    return [
-        ToolSchema(name=t.function.name, parameters=t.function.parameters)
-        for t in tools
-    ]
+    plain: list[ToolSchema] = []
+    for t in get_function_tools(tools):
+        fn = t.function if isinstance(t, ChatCompletionToolsParam) else t
+        plain.append(ToolSchema(name=fn.name, parameters=fn.parameters))
+    return plain or None
 
 
 class HYV4ToolParser(ToolParser):
