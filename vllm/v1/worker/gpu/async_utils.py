@@ -177,13 +177,13 @@ class AsyncOutput(AsyncModelRunnerOutput):
             self.num_nans: np.ndarray | None = None
             if sampler_output.num_nans is not None:
                 self.num_nans = async_copy_to_np(sampler_output.num_nans)
-            self._all_single_token = bool(
+            all_single_token = bool(
                 sampler_output.all_single_token
                 and num_sampled_tokens is sampler_output.num_sampled
                 and sampler_output.sampled_token_ids.shape[1] == 1
             )
             self.num_sampled_tokens_np: np.ndarray | None = (
-                None if self._all_single_token else async_copy_to_np(num_sampled_tokens)
+                None if all_single_token else async_copy_to_np(num_sampled_tokens)
             )
             self.num_drafted_tokens_per_req_np = (
                 async_copy_to_np(num_drafted_tokens_per_req)
@@ -209,12 +209,11 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 k: v.to("cpu", non_blocking=True) for k, v in token_id_logprobs.items()
             }
             if self.pending_aux_output is not None:
-                num_reqs = num_sampled_tokens.shape[0]
-                if self._all_single_token:
+                if self.num_sampled_tokens_np is None:
+                    num_reqs = num_sampled_tokens.shape[0]
                     aux_num_sampled = np.ones(num_reqs, dtype=np.int32)
                     aux_num_rejected = np.zeros(num_reqs, dtype=np.int32)
                 else:
-                    assert self.num_sampled_tokens_np is not None
                     aux_num_sampled = self.num_sampled_tokens_np
                     aux_num_rejected = async_copy_to_np(sampler_output.num_rejected)
                 self.pending_aux_output.enqueue_cpu_copy(
@@ -244,8 +243,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         # Going forward, we should keep the data structures as NumPy arrays
         # rather than Python lists.
         sampled_token_ids: list[list[int]] = self.sampled_token_ids.tolist()
-        if not self._all_single_token:
-            assert self.num_sampled_tokens_np is not None
+        if self.num_sampled_tokens_np is not None:
             num_sampled_tokens: list[int] = self.num_sampled_tokens_np.tolist()
             for token_ids, num_tokens in zip(sampled_token_ids, num_sampled_tokens):
                 del token_ids[num_tokens:]
