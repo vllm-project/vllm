@@ -25,6 +25,7 @@ from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_fp8 as qsa_fp8_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer as qsa_indexer_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_nvfp4 as qsa_nvfp4_ops
+from vllm.models.qwen4_exp.nvidia.ops import qsa_nvfp4_triton as qsa_nvfp4_triton_ops
 from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton import qsa_nvfp4_triton
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
@@ -756,6 +757,83 @@ def test_qsa_nvfp4_triton_correctness(num_rows):
     )
     expected = (expected.float() * torch.sigmoid(gate.float())).to(expected.dtype)
     torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
+
+
+@requires_qsa_kernels
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(120),
+    reason="The key-major Triton NVFP4 kernel runs on SM120 only",
+)
+@pytest.mark.parametrize("num_rows, max_position", [(288, 1024), (2048, 8192)])
+def test_qsa_nvfp4_kv_major_matches_splitk(monkeypatch, num_rows, max_position):
+    """Single-split SM120 launches use the key-major kernel. It matches the
+    split-K kernel up to the FP32 summation order of the softmax normalizer,
+    including padded selections and padding rows."""
+    gen = torch.Generator(device="cuda").manual_seed(31)
+    num_kv_heads, block_topk, compress_ratio = 2, 256, 4
+    pages_per_req = max_position // 16
+    num_pages = 2 * pages_per_req
+    backing = torch.empty(
+        num_pages, num_kv_heads, 16, 288, device="cuda", dtype=torch.uint8
+    )
+    k, v = backing.transpose(1, 2).split(144, dim=-1)
+    slots = torch.arange(num_pages * 16, device="cuda")
+    for cache in (k, v):
+        rows = torch.randn(
+            slots.numel(),
+            num_kv_heads,
+            256,
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=gen,
+        )
+        qsa_nvfp4_ops.qsa_store_nvfp4_cache(cache, slots, rows)
+    table = (
+        torch.randperm(num_pages, device="cuda", generator=gen)
+        .int()
+        .view(2, pages_per_req)
+    )
+    token_to_req = torch.arange(num_rows, device="cuda", dtype=torch.int32) % 2
+    positions = torch.randint(
+        0, max_position, (num_rows,), device="cuda", generator=gen
+    )
+    num_blocks = max_position // compress_ratio
+    scores = torch.rand(num_rows, num_blocks, device="cuda", generator=gen)
+    visible = (
+        torch.arange(num_blocks, device="cuda")
+        < ((positions + 1) // compress_ratio)[:, None]
+    )
+    blocks = scores.masked_fill(~visible, -1).topk(block_topk).indices.int()
+    blocks[~visible.gather(1, blocks.long())] = -1
+    # Row 0 is half padding; rows 1 and 2 are padding rows.
+    blocks[0, block_topk // 2 :] = -1
+    token_to_req[1] = -1
+    positions[2] = -1
+    q, gate = torch.randn(
+        2, num_rows, 16, 256, device="cuda", dtype=torch.bfloat16, generator=gen
+    )
+    selection_width = qsa_indexer_ops.qsa_selection_width(block_topk, compress_ratio)
+    assert qsa_nvfp4_triton_ops._launch_config(
+        num_rows, num_kv_heads, selection_width
+    ) == (32, 1)
+    assert qsa_nvfp4_triton_ops._use_kv_major_kernel(8)
+
+    def run() -> torch.Tensor:
+        out = torch.full_like(q, float("nan"))
+        qsa_nvfp4_triton(
+            q, k, v, blocks, table, token_to_req, positions, compress_ratio, out, gate
+        )
+        return out
+
+    kv_major = run()
+    monkeypatch.setattr(
+        qsa_nvfp4_triton_ops, "_use_kv_major_kernel", lambda group_size: False
+    )
+    split_k = run()
+
+    assert torch.equal(kv_major[1:3], torch.zeros_like(kv_major[1:3]))
+    torch.testing.assert_close(kv_major, split_k)
+    assert (kv_major != split_k).float().mean().item() < 1e-3
 
 
 def _make_nvfp4_mtp(tmp_path, share_topk):
