@@ -1533,6 +1533,59 @@ def test_aiter_fused_moe_mi350_mxfp4_w4a16_determinism():
     _assert_deterministic(run_mxfp4_moe, n_runs=4)
 
 
+@pytest.mark.skipif(
+    not (on_gfx942() or on_gfx950()), reason="gfx942 or gfx950 ROCm only"
+)
+def test_aiter_w4a16_precomputed_routing_skips_padding_rows():
+    """Under DP, rows with topk_id -1 reach no expert and leave the others alone."""
+    from dataclasses import replace
+
+    from tests.kernels.moe.test_ocp_mx_moe import (
+        _mxfp4_moe_kernel_weights,
+        _random_mxfp4_moe_layer,
+    )
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_moe import (
+        AiterW4A16ExpertsMonolithic,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+
+    _assert_aiter_supported()
+    set_random_seed(0)
+    num_tokens, num_experts, topk, hidden_dim = 24, 32, 4, 2048
+    device = torch.device("cuda")
+    w13, w2, quant_config = _mxfp4_moe_kernel_weights(
+        Mxfp4MoeBackend.TRITON,
+        False,
+        _random_mxfp4_moe_layer(num_experts, hidden_dim, 512, device),
+    )
+    config = make_dummy_moe_config(
+        num_experts=num_experts,
+        experts_per_token=topk,
+        hidden_dim=hidden_dim,
+        intermediate_size=512,
+        activation=MoEActivation.SWIGLUOAI,
+    )
+    config = replace(
+        config, moe_parallel_config=replace(config.moe_parallel_config, dp_size=2)
+    )
+    experts = AiterW4A16ExpertsMonolithic(config, quant_config)
+    x = torch.randn(num_tokens, hidden_dim, dtype=torch.bfloat16, device=device)
+    topk_weights = torch.full((num_tokens, topk), 1 / topk, device=device)
+    topk_ids = _make_topk_ids(num_tokens, num_experts, topk).to(device, torch.int32)
+
+    def run(ids: torch.Tensor) -> torch.Tensor:
+        return experts.apply_precomputed_routing(
+            x, w13, w2, topk_weights, ids, config.activation, num_experts, None
+        )
+
+    is_padding = torch.arange(num_tokens, device=device) % 4 == 0
+    out = run(topk_ids.masked_fill(is_padding.unsqueeze(1), -1))
+    assert torch.all(out[is_padding] == 0)
+    torch.testing.assert_close(out[~is_padding], run(topk_ids)[~is_padding])
+
+
 # FP8 group-quant tests ---------------------------------------------------
 
 

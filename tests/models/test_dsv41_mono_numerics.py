@@ -1496,16 +1496,13 @@ def _check_largestep_hook(rank: int, tp: int, device, rows: int, image: bool) ->
 
     Routing: the block runs the layer's router (`select_experts`) and the
     reference routes in float64, so the test checks that both pick the same
-    experts. Stock routes inside AITER's fused kernel and does not expose its
-    ids; it gets the same logits and bias, and its output error says whether it
-    routed alike. Rows whose 6th and 7th biased scores are closer than
-    LS_TIE_MARGIN are ties that any implementation may break either way, and are
-    left out of the id check.
+    experts. Stock does not expose its ids; it gets the same logits and bias,
+    and its output error says whether it routed alike. Rows whose 6th and 7th
+    biased scores are closer than LS_TIE_MARGIN are ties that any implementation
+    may break either way, and are left out of the id check.
 
     With `image`, the layer has the image routing bias (`bias_vl`) and every
-    LS_IMAGE_EVERY-th token is an image sentinel id, which routes with it in
-    the block (vLLM's router). Stock's AITER routing has no bias_vl and is
-    compared with the text-bias routing instead.
+    LS_IMAGE_EVERY-th token is an image sentinel id, which routes with it.
 
     Pass: stock's error against ref is below LS_STOCK_RTOL and the block's
     below LS_BLOCK_RTOL. The block quantizes x and the intermediate to MXFP8 (as the
@@ -1558,7 +1555,6 @@ def _check_largestep_hook(rank: int, tp: int, device, rows: int, image: bool) ->
     scale = float(moe.routed_scaling_factor)
     lo = 0
     if image:
-        # As the model does when the checkpoint has vision layers.
         from vllm.models.deepseek_v41.common.mm_preprocess import (
             IMAGE_SENTINEL_BASE_ID,
         )
@@ -1566,10 +1562,7 @@ def _check_largestep_hook(rank: int, tp: int, device, rows: int, image: bool) ->
         lo = IMAGE_SENTINEL_BASE_ID
         g_vl = torch.Generator(device=device).manual_seed(2002)
         vl = torch.rand(moe.n_routed_experts, generator=g_vl, device=device)
-        moe.gate.bias_vl = torch.nn.Parameter(vl.float(), requires_grad=False)
-        moe.image_sentinel_lo = lo
-        moe.experts.router.bias_vl = moe.gate.bias_vl
-        moe.experts.router.image_sentinel_lo = lo
+        moe.gate.bias_vl.data.copy_(vl)
     process_weights_after_loading(moe, vc.model_config, device)
     # The decoder layer is only read by `takes`, which this test does not call
     # (it calls `forward` directly), so a bare module whose weak reference
@@ -1609,17 +1602,6 @@ def _check_largestep_hook(rank: int, tp: int, device, rows: int, image: bool) ->
     ref = tensor_model_parallel_all_reduce(part.float()).double()
     assert torch.isfinite(block).all() and torch.isfinite(stock).all()
     err_block, err_stock = _rel(block, ref), _rel(stock, ref)
-    if image:
-        # Stock's monolithic a16w4 MoE routes inside AITER with the text bias
-        # only (`aiter_triton_kernel_w4a16_moe_forward` takes no bias_vl), so
-        # image rows go to other experts there: measured 0.54 against this
-        # reference, 3.9e-3 against the text-bias one. Stock is checked
-        # against the text-bias routing, the block against bias_vl's.
-        t_ids, t_w, _ = R.route_fp64(x, gate_w, bias.expand(rows, -1), scale)
-        part_t = R.routed_fp64(x, w13, w13_s, w2, w2_s, t_ids, t_w, inter)
-        part_t = part_t + R.shared_fp64(x, s_gu, s_dn)
-        ref_t = tensor_model_parallel_all_reduce(part_t.float()).double()
-        err_stock = _rel(stock, ref_t)
     print(
         f"TP{tp} rank {rank}, {rows} rows, image {image}: block {err_block:.3e}, "
         f"stock {err_stock:.3e} (relative L2 against float64), "
