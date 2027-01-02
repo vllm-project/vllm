@@ -28,6 +28,12 @@ changes that size, but not the audio the API accepts.
 
 The Transformers modeling backend needs Transformers 5.23 or later for transcription.
 
+### Audio Preprocessing Threads
+
+`--max-audio-preprocess-workers` sets how many threads decode and chunk audio in the
+API server, separately for the transcription and translation endpoints. The default is
+2, or 1 on a single-core machine.
+
 ### Uploading Audio Files
 
 The Transcriptions API supports uploading audio files in various formats including FLAC, MP3, MP4, MPEG, MPGA, M4A, OGG, WAV, and WEBM.

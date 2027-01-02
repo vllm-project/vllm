@@ -40,6 +40,7 @@ class OpenAIServingTranscription(SpeechToTextBaseServing):
         models: OpenAIServingModels,
         *,
         request_logger: RequestLogger | None,
+        max_audio_preprocess_workers: int,
         return_tokens_as_token_ids: bool = False,
         enable_force_include_usage: bool = False,
     ):
@@ -47,6 +48,7 @@ class OpenAIServingTranscription(SpeechToTextBaseServing):
             engine_client=engine_client,
             models=models,
             request_logger=request_logger,
+            max_audio_preprocess_workers=max_audio_preprocess_workers,
             return_tokens_as_token_ids=return_tokens_as_token_ids,
             task_type="transcribe",
             enable_force_include_usage=enable_force_include_usage,

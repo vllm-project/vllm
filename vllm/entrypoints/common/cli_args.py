@@ -236,6 +236,11 @@ class BaseFrontendArgs:
     by the base model unless it names a loaded LoRA adapter. Useful behind
     proxies and gateways that send other names. Replaces the deprecated
     `VLLM_SKIP_MODEL_NAME_VALIDATION` environment variable."""
+    max_audio_preprocess_workers: int | None = None
+    """Maximum number of threads that decode and chunk audio, for each of the
+    transcription and translation endpoints. Defaults to 2, or 1 on a single-core
+    machine. Replaces the deprecated `VLLM_MAX_AUDIO_PREPROCESS_WORKERS`
+    environment variable."""
     fingerprint_mode: Literal["full", "hash", "custom", "none"] = "full"
     """Controls the `system_fingerprint` field on responses.
 
@@ -485,6 +490,22 @@ def resolve_keep_alive_on_engine_death(value: bool) -> bool:
     return value
 
 
+def resolve_max_audio_preprocess_workers(value: int | None) -> int:
+    """Resolve `--max-audio-preprocess-workers`, including the deprecated env.
+
+    The flag takes precedence over the env var.
+    """
+    get_from_deprecated_env_if_set(
+        "VLLM_MAX_AUDIO_PREPROCESS_WORKERS",
+        removal_version="v0.39.0",
+        field_name="--max-audio-preprocess-workers",
+    )
+    workers = envs.VLLM_MAX_AUDIO_PREPROCESS_WORKERS if value is None else value
+    if workers < 1:
+        raise ValueError("Error: --max-audio-preprocess-workers must be at least 1.")
+    return workers
+
+
 def resolve_default_chat_template_kwargs(
     args: argparse.Namespace,
     tokenizer_mode: str | None = None,
@@ -641,6 +662,10 @@ def validate_parsed_serve_args(args: argparse.Namespace):
             "Error: --sse-keep-alive-interval must be a non-negative integer "
             "(0 disables keep-alive comments)."
         )
+
+    resolve_max_audio_preprocess_workers(
+        getattr(args, "max_audio_preprocess_workers", None)
+    )
 
     if getattr(args, "endpoint_plugin_stop_timeout", 1) <= 0:
         raise ValueError("Error: --endpoint-plugin-stop-timeout must be positive.")

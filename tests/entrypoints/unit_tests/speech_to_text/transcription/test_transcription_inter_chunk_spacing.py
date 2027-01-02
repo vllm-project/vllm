@@ -360,7 +360,12 @@ async def test_create_transcription_non_streaming_joins_chunks_by_language():
             SpeechToTextBaseServing, "_preprocess_speech_to_text", preprocess_mock
         ),
     ):
-        serving = OpenAIServingTranscription(engine_client, models, request_logger=None)
+        serving = OpenAIServingTranscription(
+            engine_client,
+            models,
+            request_logger=None,
+            max_audio_preprocess_workers=1,
+        )
 
         req_en = TranscriptionRequest.model_construct(
             file=MagicMock(),

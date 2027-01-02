@@ -1097,6 +1097,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MAX_EMBED_DECODE_BYTES": lambda: int(
         os.getenv("VLLM_MAX_EMBED_DECODE_BYTES", "2147483648")
     ),
+    # Deprecated: use --max-audio-preprocess-workers instead.
+    # This environment variable will be removed in v0.39.0.
     # Maximum number of worker threads used for STT preprocessing. The default
     # intentionally caps at 2 because that performed best in profiling.
     # https://github.com/vllm-project/vllm/pull/44612#issuecomment-4662757781
