@@ -8,6 +8,10 @@ Supported Blackwell and Hopper deployments use specialized decode by default.
 
 from dataclasses import dataclass
 
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+
 
 @dataclass(frozen=True, slots=True)
 class DecodeConfig:
@@ -37,6 +41,16 @@ def specialized_decode_config(vllm_config) -> DecodeConfig | None:
     reasons = _unsupported_deployment(vllm_config) + unsupported_platform(
         vllm_config, policy
     )
+    # Checked only when everything else is supported, since it is a collective
+    # over the TP group: every rank reaches the same decision.
+    if not reasons and not _tp_group_has_multicast_support():
+        reasons.append("TP groups where a rank has no NVLink multicast")
+        if backend == "auto":
+            logger.warning_once(
+                "GLM-5.3-Flash specialized decode needs NVLink multicast on "
+                "every TP rank, which is unavailable. Falling back to the "
+                "stock decode."
+            )
     if reasons:
         if backend == "auto":
             return None
@@ -142,3 +156,25 @@ def _unsupported_deployment(vllm_config) -> list[str]:
         ),
     )
     return [reason for failed, reason in checks if failed]
+
+
+def _tp_group_has_multicast_support() -> bool:
+    """Whether every TP rank can map NVLink multicast memory, which the
+    specialized decode's mailboxes need (the fused all-reduce + norm, the
+    all-reduce + mHC boundary and the logits gather). Collective over the TP
+    group's CPU group, so every rank must call it."""
+    import torch
+
+    from vllm.distributed import get_tp_group
+    from vllm.distributed.device_communicators.custom_all_reduce import (
+        _all_ranks_true,
+        _has_local_multicast_support,
+    )
+    from vllm.platforms import current_platform
+
+    device = torch.device(
+        current_platform.device_type, torch.accelerator.current_device_index()
+    )
+    return _all_ranks_true(
+        get_tp_group().cpu_group, _has_local_multicast_support(device)
+    )
