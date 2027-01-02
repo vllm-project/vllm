@@ -1119,7 +1119,7 @@ class CoreEngineActorManager:
                     continue
                 try:
                     ray.get(actor_ref)
-                except ray.exceptions.RayActorError:
+                except ray.exceptions.RayError:
                     self.failed_proc_name = f"Actor {actor_ref}"
                     unexpected_failure = True
 
