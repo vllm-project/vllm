@@ -4,6 +4,7 @@ import functools
 
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
+from torch.fx.experimental.symbolic_shapes import guard_or_false, statically_known_true
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -18,6 +19,8 @@ def moe_fused_mul_sum_kernel(
     expert_map_ptr,
     num_valid_tokens_ptr,
     stride_m,
+    out_stride_m,
+    num_experts,
     has_topk_ids: tl.constexpr,
     has_expert_map: tl.constexpr,
     has_num_valid: tl.constexpr,
@@ -28,13 +31,13 @@ def moe_fused_mul_sum_kernel(
     # One CTA owns one token's output row. Resolve which slots to sum once per
     # row (the decision is invariant over hidden tiles); the `if take` branch is
     # block-uniform, so padding slots are skipped rather than masked-and-loaded.
-    pid_m = tl.program_id(0)
+    pid_m = tl.program_id(0).to(tl.int64)
     # Bound to the real recv rows [0, num_recv). Under cudagraph decode the grid
     # is the static padded token count, and padding rows past num_recv carry
     # stale ids and stale NaN in `inputs`; returning before any load leaves their
     # output rows untouched instead of summing that garbage. The constexpr guard
     # short-circuits, so num_valid_tokens_ptr is only read when it is provided.
-    if has_num_valid and pid_m >= tl.load(num_valid_tokens_ptr).to(tl.int32):
+    if has_num_valid and pid_m >= tl.load(num_valid_tokens_ptr).to(tl.int64):
         return
     w_row = topk_weights_ptr + pid_m * top_k
 
@@ -43,13 +46,18 @@ def moe_fused_mul_sum_kernel(
     if has_topk_ids:
         any_valid = 0
         for n in tl.static_range(top_k):
-            id_val = tl.load(top_ids_ptr + pid_m * top_k + n)
+            id_val = tl.load(top_ids_ptr + pid_m * top_k + n).to(tl.int64)
             valid = id_val >= 0
             any_valid += valid.to(tl.int32)
             take = valid
             if has_expert_map:
-                local_id = tl.load(expert_map_ptr + tl.where(valid, id_val, 0))
-                take = valid & (local_id >= 0)
+                in_bounds = valid & (id_val < num_experts)
+                local_id = tl.load(
+                    expert_map_ptr + tl.where(in_bounds, id_val, 0),
+                    mask=in_bounds,
+                    other=-1,
+                )
+                take = in_bounds & (local_id >= 0)
             takes += (take,)  # type: ignore[assignment]
             weights += (tl.load(w_row + n).to(tl.float32),)  # type: ignore[assignment]
         # All-padding rows early-return untouched (decode contract past num_recv).
@@ -61,8 +69,8 @@ def moe_fused_mul_sum_kernel(
             weights += (tl.load(w_row + n).to(tl.float32),)  # type: ignore[assignment]
 
     n_tiles: tl.constexpr = (hidden_size + BLOCK_K - 1) // BLOCK_K
-    a_row = inputs_ptr + pid_m.to(tl.int64) * stride_m
-    out_row = outputs_ptr + pid_m * hidden_size
+    a_row = inputs_ptr + pid_m * stride_m
+    out_row = outputs_ptr + pid_m * out_stride_m
 
     for t in tl.range(0, n_tiles):
         offs_k = t * BLOCK_K + tl.arange(0, BLOCK_K)
@@ -147,16 +155,40 @@ def moe_fused_mul_sum(
         outputs = torch.empty(output_shape, dtype=inputs.dtype, device=inputs.device)
 
     assert outputs.shape == output_shape
+    if (
+        not statically_known_true(outputs.stride(-1) == 1)
+        and not statically_known_true(hidden_size <= 1)
+        and not statically_known_true(num_tokens == 0)
+    ):
+        torch._assert_scalar(
+            (outputs.stride(-1) == 1) | (hidden_size <= 1) | (num_tokens == 0),
+            "outputs must be contiguous in its last dimension",
+        )
+    if (
+        not statically_known_true(outputs.stride(0) >= hidden_size)
+        and not statically_known_true(num_tokens <= 1)
+        and not statically_known_true(hidden_size == 0)
+    ):
+        torch._assert_scalar(
+            (outputs.stride(0) >= hidden_size) | (num_tokens <= 1) | (hidden_size == 0),
+            "outputs rows must not overlap",
+        )
     assert topk_weights.shape == (num_tokens, top_k)
     assert expert_map is None or topk_ids is not None, (
         "topk_ids is required to interpret expert_map"
     )
+    num_experts = 0
+    if expert_map is not None:
+        assert expert_map.is_contiguous()
+        num_experts = expert_map.numel()
     if topk_ids is not None:
         assert topk_ids.shape == (num_tokens, top_k)
         assert topk_ids.is_contiguous()
         assert topk_ids.dtype in (torch.int32, torch.int64)
 
     if not isinstance(inputs, FakeTensor):
+        if guard_or_false(num_tokens == 0) or guard_or_false(hidden_size == 0):
+            return outputs
         BLOCK_K, num_warps, num_stages = _heuristic_config(
             hidden_size,
             inputs.element_size(),
@@ -170,7 +202,9 @@ def moe_fused_mul_sum(
             topk_ids,
             expert_map,
             num_valid_tokens,
-            top_k * hidden_size,
+            inputs.stride(0),
+            outputs.stride(0),
+            num_experts,
             topk_ids is not None,
             expert_map is not None,
             num_valid_tokens is not None,
