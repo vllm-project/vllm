@@ -381,21 +381,30 @@ class ServingGenerativeScoring(BaseServing):
         )
         engine_inputs: list[EngineInput] = []
         prompt_token_counts: list[int] = []
+        special_ids = set(tokenizer.all_special_ids) if tokenizer is not None else set()
 
-        for item in request.items:
+        for i, item in enumerate(request.items):
             # Don't add special tokens for items to avoid duplicate BOS/EOS.
             item_token_ids = tokenize(item, add_special_tokens=False)
 
             # Concatenate based on item_first setting
             if request.item_first:
-                prompt_token_ids = item_token_ids + query_token_ids
+                head, tail = item_token_ids, query_token_ids
             else:
-                prompt_token_ids = query_token_ids + item_token_ids
+                head, tail = query_token_ids, item_token_ids
 
-            # Truncate to max_model_len - 1 to leave room for 1 output token
+            # Truncate to max_model_len - 1 to leave room for 1 output token.
+            # The start is kept, so the first part must leave room for the
+            # other. Special tokens alone, such as a BOS, do not count.
             max_prompt_len = max_model_len - 1
-            if len(prompt_token_ids) > max_prompt_len:
-                prompt_token_ids = prompt_token_ids[:max_prompt_len]
+            kept_tail = tail[: max(max_prompt_len - len(head), 0)]
+            if len(kept_tail) < len(tail) and special_ids.issuperset(kept_tail):
+                cut = "query" if request.item_first else "item"
+                raise VLLMValidationError(
+                    f"request.items[{i}] is truncated to "
+                    f"{max_prompt_len} tokens, which leaves no room for the {cut}."
+                )
+            prompt_token_ids = (head + tail)[:max_prompt_len]
 
             engine_inputs.append(
                 tokens_input(prompt_token_ids, cache_salt=request.cache_salt)
