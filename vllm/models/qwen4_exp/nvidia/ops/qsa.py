@@ -803,6 +803,7 @@ def qsa_sparse_paged_attention(
     output_gate: torch.Tensor,
     positions: torch.Tensor,
     compress_ratio: int,
+    paired_sm80: bool = False,
 ) -> torch.Tensor:
     """Run sparse GQA directly over paged BF16 or FP8-e4m3 K/V caches.
 
@@ -818,6 +819,12 @@ def qsa_sparse_paged_attention(
     kernels attend those blocks' tokens plus the open group's causal tail (see
     qsa_indexer.qsa_selected_tokens). Blackwell FP8 batches use the kernel in
     qsa_fp8.
+
+    paired_sm80 opts into single-request BF16 prefill. Each row must select
+    512 distinct complete blocks of four tokens with no padding. Request IDs
+    must be zero and positions must fit the page table. Eager calls
+    synchronize to reject invalid selections. During CUDA graph replay,
+    invalid pairs produce zero output for both rows.
     """
     if q.ndim != 3 or k_cache.ndim != 4 or v_cache.shape != k_cache.shape:
         raise ValueError("QSA sparse attention received invalid Q/K/V shapes")
@@ -880,6 +887,23 @@ def qsa_sparse_paged_attention(
     output_gate_view = output_gate.view_as(q)
     if not q.shape[0]:
         return out
+
+    if paired_sm80:
+        from vllm.models.qwen4_exp.nvidia.ops.qsa_paired import paired_prefill
+
+        if not use_prefill_config or compress_ratio != 4:
+            raise ValueError("Paired QSA requires prefill with four-token blocks")
+        return paired_prefill(
+            q,
+            k_cache,
+            v_cache,
+            indices,
+            block_table,
+            token_to_req,
+            output_gate_view,
+            out,
+            positions,
+        )
 
     if qsa_fp8.use_fp8_decode_kernel(q.shape[0] * k_cache.shape[2], k_cache.dtype):
         return qsa_fp8.qsa_sparse_paged_decode(
