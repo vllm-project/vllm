@@ -257,6 +257,7 @@ class Cohere2MoeAttention(nn.Module):
         if (
             layer_types is not None
             and layer_types[self.layer_idx] == "sliding_attention"
+            and config.sliding_window
         ):
             self.sliding_window = config.sliding_window + 1
 
