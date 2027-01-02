@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Muse Spark ROCm decode MoE under expert parallelism: the layer output with
-and without it, all-reduced and on a token-sharded stream."""
+and without it, all-reduced and on a token-sharded stream, with and without Ulysses."""
 
 import json
 
@@ -112,6 +112,7 @@ def decode_moe_matches_the_per_route_path(
     world_size: int,
     checkpoint: str,
     sizes: list[int],
+    ulysses_sizes: list[int],
     config_kind: str | None = None,
 ) -> None:
     set_env_vars_and_device(env)
@@ -120,8 +121,8 @@ def decode_moe_matches_the_per_route_path(
     from vllm.config import set_current_vllm_config
     from vllm.distributed.parallel_state import ensure_model_parallel_initialized
     from vllm.forward_context import set_forward_context
-    from vllm.models.muse_spark.amd.decode_moe import MAX_TOKENS
-    from vllm.models.muse_spark.amd.model import TokenShard
+    from vllm.models.muse_spark.amd.decode_moe import MAX_TOKENS, ULYSSES_MAX_TOKENS
+    from vllm.models.muse_spark.amd.model import TokenShard, UlyssesShard
     from vllm.v1.worker.workspace import init_workspace_manager
 
     config = _vllm_config(checkpoint, world_size)
@@ -132,32 +133,53 @@ def decode_moe_matches_the_per_route_path(
     assert moe.decode_moe is not None
     assert moe.decode_moe.kernels(moe, MAX_TOKENS + 1) is None
 
+    class CountingUlyssesShard(UlyssesShard):
+        """Counts the bytes this rank gathers."""
+
+        gathered = 0
+
+        def gather(self, x):
+            self.gathered += x.numel() * x.element_size()
+            return super().gather(x)
+
     def run(x, shard=None):
         with set_forward_context(None, config):
             return moe(x, shard)
 
+    def sample(num_tokens):
+        x = torch.randn(
+            MAX_TOKENS + 1, TEXT["hidden_size"], device="cuda", generator=generator
+        ).to(torch.bfloat16)
+        # A call over MAX_TOKENS runs the per-route path; each token's MoE
+        # output depends only on its own row.
+        return x[:num_tokens], run(x)[:num_tokens]
+
     generator = torch.Generator(device="cuda").manual_seed(0)
     outputs = []
+    ulysses_row_bytes = {}
     with torch.inference_mode():
         for num_tokens in sizes:
             if config_kind is None:
                 assert moe.decode_moe.kernels(moe, num_tokens) is not None
-            x = torch.randn(
-                MAX_TOKENS + 1, TEXT["hidden_size"], device="cuda", generator=generator
-            ).to(torch.bfloat16)
-            # A call over MAX_TOKENS runs the per-route path; each token's MoE
-            # output depends only on its own row.
-            expected = run(x)[:num_tokens]
-            x = x[:num_tokens]
+            x, expected = sample(num_tokens)
             shard = TokenShard(num_tokens)
             outputs.append((run(x), expected))
             outputs.append((run(shard.local(x), shard), shard.local(expected)))
+        for num_tokens in ulysses_sizes:
+            x, expected = sample(num_tokens)
+            shard = CountingUlyssesShard(num_tokens)
+            outputs.append((run(shard.local(x), shard), shard.local(expected)))
+            ulysses_row_bytes[num_tokens] = shard.gathered / shard.rows
     # After the collectives: a rank that fails does not leave the other waiting.
     # The reference's expert kernels run another tile config, so the MXFP4
     # requantization of a row's stage-1 output can round a block differently.
     for output, expected in outputs:
         error = (output.float() - expected.float()).norm()
         assert error <= 1e-2 * expected.float().norm()
+    # Larger Ulysses steps keep their own MoE input, gathered as MXFP4 rows.
+    bf16_row_bytes = 2 * TEXT["moe_hidden_size"]
+    for num_tokens, row_bytes in ulysses_row_bytes.items():
+        assert (row_bytes < bf16_row_bytes) == (num_tokens > ULYSSES_MAX_TOKENS)
 
 
 @multi_gpu_test(num_gpus=2)
@@ -167,7 +189,7 @@ def test_muse_spark_decode_moe_matches_the_per_route_path(
 ) -> None:
     """All-reduced and token-sharded (reduce-scattered) MoE outputs of the decode
     MoE equal the per-route path's, also when AITER offers it stages it cannot
-    launch."""
+    launch. So do the outputs of Ulysses steps on both sides of their limit."""
     from vllm.platforms.rocm import on_gfx950
 
     if not on_gfx950():
@@ -178,6 +200,9 @@ def test_muse_spark_decode_moe_matches_the_per_route_path(
         decode_moe_matches_the_per_route_path,
         2,
         str(tmp_path),
-        [1, 8, 37, 512, 513, 2048] if config_kind is None else [8, 513],
+        [1, 8, 37, 512, 513, 2048, 4096, 8192, 12345, 16384]
+        if config_kind is None
+        else [8, 513],
+        [3072, 3073, 16384] if config_kind is None else [],
         config_kind,
     )
