@@ -130,8 +130,9 @@ class Request:
                 # Parallel samples can share SamplingParams. Each request owns
                 # one dict so all its connectors observe the same updates.
                 params = sampling_params.extra_args.get("kv_transfer_params")
-                if params is not None:
-                    self.kv_transfer_params = params.copy()
+                self.kv_transfer_params = (
+                    params.copy() if isinstance(params, dict) else params
+                )
                 self.ec_transfer_params = sampling_params.extra_args.get(
                     "ec_transfer_params"
                 )
