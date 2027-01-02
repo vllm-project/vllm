@@ -1793,6 +1793,20 @@ def test_modelopt_nvfp4_moe_activation_override(quantization, per_token):
     assert "_online_quantization_args" not in hf_config
 
 
+@pytest.mark.parametrize("quant_algo", ["NVFP4", "W4A16_NVFP4"])
+def test_modelopt_nvfp4_ignores_online_requant_moe_activation(quant_algo):
+    """Online MoE requantization (`moe.weight` set) must not populate
+    `moe_activation_override` on the checkpoint `requantization_source`."""
+    args = QuantizationConfigArgs(moe={"weight": "mxfp4", "activation": "mxfp8"})
+    cfg = ModelOptNvFp4Config.from_config(
+        {
+            "quant_algo": quant_algo,
+            "_online_quantization_args": args,
+        }
+    )
+    assert cfg.moe_activation_override is None
+
+
 @pytest.mark.parametrize(
     "quant_method,activation,backend,error",
     [

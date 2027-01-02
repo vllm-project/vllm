@@ -826,7 +826,9 @@ class ModelOptNvFp4Config(ModelOptQuantConfigBase):
         self.is_checkpoint_nvfp4_serialized = is_checkpoint_nvfp4_serialized
         moe_spec = quantization_args.moe if quantization_args is not None else None
         self.moe_activation_override: QuantKey | None = (
-            moe_spec.activation if moe_spec is not None else None
+            moe_spec.activation
+            if moe_spec is not None and moe_spec.weight is None
+            else None
         )
         if weight_scale_encoding is not None and (
             weight_scale_encoding not in CSF_SCALE_ENCODINGS
