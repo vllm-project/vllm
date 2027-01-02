@@ -381,7 +381,7 @@ def test_compressed_indexer_without_tokens_returns_dead_rows(
     assert not harness.pool.any() and not harness.tail.any()
 
 
-@requires_rocm_gfx950
+@requires_rocm_indexpool
 def test_compressed_indexer_selects_groups_in_triton(
     dist_init, default_vllm_config, workspace_init
 ):
