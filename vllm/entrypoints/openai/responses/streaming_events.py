@@ -1325,12 +1325,22 @@ class SimpleStreamingEventProcessor:
         self,
         state: SimpleStreamingState | None = None,
         tools: list[Tool] | None = None,
+        parallel_tool_calls: bool | None = True,
     ) -> None:
         self.state = state or SimpleStreamingState()
         self.tool_call_name_map = build_responses_tool_call_name_map(tools)
         self.custom_tool_names = custom_tool_names(tools)
         self.tool_search_names = tool_search_names(tools)
+        self.parallel_tool_calls = parallel_tool_calls is not False
         self.output_items: list[ResponseOutputItem] = []
+
+    def _is_suppressed_tool_call(self, tool_call: Any) -> bool:
+        return (
+            not self.parallel_tool_calls
+            and tool_call is not None
+            and tool_call.index is not None
+            and tool_call.index >= 1
+        )
 
     def resolve_target_state(
         self, delta_message: DeltaMessage
@@ -1341,11 +1351,12 @@ class SimpleStreamingEventProcessor:
         For TOOL_CALL the first tool_call object is also returned so
         callers can detect a switch between consecutive tools.
         """
-        if (
-            delta_message.tool_calls
-            and delta_message.tool_calls[0].function is not None
-        ):
-            return _StateType.TOOL_CALL, delta_message.tool_calls[0]
+        if delta_message.tool_calls:
+            tool_call = delta_message.tool_calls[0]
+            if tool_call.function is not None or self._is_suppressed_tool_call(
+                tool_call
+            ):
+                return _StateType.TOOL_CALL, tool_call
         if delta_message.reasoning is not None:
             return _StateType.REASONING, None
         if delta_message.content:
@@ -1361,6 +1372,10 @@ class SimpleStreamingEventProcessor:
           2. We are already in TOOL_CALL but the next tool_call has a
              different index (multiple consecutive tool calls).
         """
+        if target_state == _StateType.TOOL_CALL and self._is_suppressed_tool_call(
+            tool_call
+        ):
+            return self.state.current_state != _StateType.NONE
         if self.state.current_state != target_state:
             return True
         return (
@@ -1390,6 +1405,10 @@ class SimpleStreamingEventProcessor:
         self, target_state: _StateType, tool_call: Any = None
     ) -> list[StreamingResponsesResponse]:
         """Open a new state and emit its 'added' / 'open' event sequence."""
+        if target_state == _StateType.TOOL_CALL and self._is_suppressed_tool_call(
+            tool_call
+        ):
+            return []
         handlers = self._STATE_HANDLERS[target_state]
         if target_state == _StateType.TOOL_CALL:
             assert tool_call is not None
@@ -1416,13 +1435,19 @@ class SimpleStreamingEventProcessor:
         | None = None,
     ) -> list[StreamingResponsesResponse]:
         """Emit incremental events for the current state from the delta."""
-        handlers = self._STATE_HANDLERS[self.state.current_state]
+        handlers = self._STATE_HANDLERS.get(self.state.current_state)
+        if handlers is None:
+            return []
 
         if self.state.current_state == _StateType.TOOL_CALL:
             assert delta_message.tool_calls is not None
             combined_args = ""
             for tc in delta_message.tool_calls:
-                if tc.function is not None and tc.function.arguments:
+                if (
+                    not self._is_suppressed_tool_call(tc)
+                    and tc.function is not None
+                    and tc.function.arguments
+                ):
                     combined_args += tc.function.arguments
             if combined_args:
                 return handlers.delta_fn(self.state, combined_args)

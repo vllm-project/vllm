@@ -221,6 +221,81 @@ class TestSimpleToolCallShapes:
             "response.output_item.done",
         ]
 
+    def test_parallel_tool_calls_false_closes_first_call_on_next_index(self):
+        processor = SimpleStreamingEventProcessor(parallel_tool_calls=False)
+
+        events = _run_through_processor(processor, DeltaMessage(content="Checking."))
+        events += _run_through_processor(
+            processor,
+            DeltaMessage(
+                tool_calls=[_make_tool_call(0, name="f1", arguments='{"a": ')]
+            ),
+        )
+        events += _run_through_processor(
+            processor,
+            DeltaMessage(tool_calls=[_make_tool_call(0, arguments="1}")]),
+        )
+        done_before_next_call = [
+            e.item for e in events if e.type == "response.output_item.done"
+        ]
+        assert [item.type for item in done_before_next_call] == ["message"]
+
+        # First signal of index=1 must close index=0 immediately before EOS.
+        boundary_events = _run_through_processor(
+            processor,
+            DeltaMessage(
+                tool_calls=[_make_tool_call(1, name="f2", arguments='{"b": ')]
+            ),
+        )
+        assert [e.type for e in boundary_events] == [
+            "response.function_call_arguments.done",
+            "response.output_item.done",
+        ]
+        assert boundary_events[0].arguments == '{"a": 1}'
+        assert boundary_events[1].item.name == "f1"
+        assert boundary_events[1].item.arguments == '{"a": 1}'
+        assert boundary_events[1].item.status == "completed"
+
+        # Subsequent chunks for index>=1 emit nothing and do not reopen/reclose f1.
+        assert (
+            _run_through_processor(
+                processor,
+                DeltaMessage(tool_calls=[_make_tool_call(1, arguments="2}")]),
+            )
+            == []
+        )
+        assert (
+            _run_through_processor(
+                processor,
+                DeltaMessage(
+                    tool_calls=[_make_tool_call(2, name="f3", arguments='{"c": ')]
+                ),
+            )
+            == []
+        )
+
+        # Truncation during a suppressed tool call must keep f1 completed.
+        assert processor.close_current("incomplete") == []
+        assert [(item.type, item.status) for item in processor.output_items] == [
+            ("message", "completed"),
+            ("function_call", "completed"),
+        ]
+
+    def test_parallel_tool_calls_false_marks_truncated_first_call_incomplete(self):
+        processor = SimpleStreamingEventProcessor(parallel_tool_calls=False)
+        events = _run_through_processor(
+            processor,
+            DeltaMessage(
+                tool_calls=[_make_tool_call(0, name="f1", arguments='{"a": ')]
+            ),
+        )
+        events += processor.close_current("incomplete")
+
+        done_items = [e.item for e in events if e.type == "response.output_item.done"]
+        assert len(done_items) == 1
+        assert done_items[0].name == "f1"
+        assert done_items[0].status == "incomplete"
+
 
 class TestCustomToolStreaming:
     def test_custom_tool_input_events(self):

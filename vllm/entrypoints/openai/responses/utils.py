@@ -272,6 +272,7 @@ def build_response_output_items(
     logprobs: list[Logprob] | None = None,
     tools: list[Tool] | None = None,
     finish_reason: str | None = None,
+    parallel_tool_calls: bool | None = True,
 ) -> list[ResponseOutputItem]:
     """Build the output items of one generation.
 
@@ -316,7 +317,10 @@ def build_response_output_items(
         )
 
     if tool_calls:
-        for idx, tool_call in enumerate(tool_calls):
+        emitted_tool_calls = (
+            tool_calls[:1] if parallel_tool_calls is False else tool_calls
+        )
+        for idx, tool_call in enumerate(emitted_tool_calls):
             is_last = idx == len(tool_calls) - 1
             call_id = tool_call.id or make_tool_call_id(
                 func_name=tool_call.name, idx=idx
