@@ -64,14 +64,17 @@ def _quantize_and_setup_dispatch(
     return a1q, scales, a1q_scale
 
 
-def _localize_shared_expert_ids(topk_ids: torch.Tensor) -> torch.Tensor:
+def _localize_shared_expert_ids(
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor | None = None,
+) -> torch.Tensor:
     if not current_platform.is_rocm():
         return topk_ids
     from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
         localize_fused_shared_expert_ids,
     )
 
-    return localize_fused_shared_expert_ids(topk_ids)
+    return localize_fused_shared_expert_ids(topk_ids, topk_weights)
 
 
 def _unwrap_scale_and_prepare_for_moe(
@@ -88,6 +91,7 @@ def _unwrap_scale_and_prepare_for_moe(
 
 
 class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular):
+    filters_negative_padding_ids = False
     """Naive Prepare/Finalize for Dp/Ep case for Modular Kernels.
 
     Uses Torch AR/RS or AR for dispatch/combine operations, applied
@@ -252,7 +256,7 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             else:
                 a1q_scale = a1q_scale_orig
 
-        topk_ids = _localize_shared_expert_ids(topk_ids)
+        topk_ids = _localize_shared_expert_ids(topk_ids, topk_weights)
         return a1q, a1q_scale, None, topk_ids, topk_weights
 
     def finalize(
@@ -383,12 +387,17 @@ class MoEPrepareAndFinalizeNaiveDPEPMonolithic(mk.FusedMoEPrepareAndFinalizeMono
         if scales is None:
             assert len(res) == 3
             a1q, topk_weights, topk_ids = res
-            topk_ids = _localize_shared_expert_ids(topk_ids)
+            topk_ids = _localize_shared_expert_ids(topk_ids, topk_weights)
             return a1q, a1q_scale_orig, topk_weights, topk_ids
         assert len(res) == 4
         a1q, topk_weights, topk_ids, gathered_scales = res
         a1q_scale = _unwrap_scale_and_prepare_for_moe(gathered_scales, quant_config)
-        return a1q, a1q_scale, topk_weights, _localize_shared_expert_ids(topk_ids)
+        return (
+            a1q,
+            a1q_scale,
+            topk_weights,
+            _localize_shared_expert_ids(topk_ids, topk_weights),
+        )
 
     def finalize(
         self,

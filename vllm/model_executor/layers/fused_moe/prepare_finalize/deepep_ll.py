@@ -13,6 +13,7 @@ from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceDelegate,
 )
 from vllm.model_executor.layers.fused_moe.utils import (
+    map_global_to_physical_ids,
     masked_amax_scale,
     moe_kernel_quantize_input,
     normalize_batched_scales_shape,
@@ -150,9 +151,7 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         return torch.int64
 
     def _map_global_to_physical_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
-        if self.global_to_physical is None:
-            return topk_ids
-        return self.global_to_physical[topk_ids]
+        return map_global_to_physical_ids(topk_ids, self.global_to_physical)
 
     def _do_quant(
         self,

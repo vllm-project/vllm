@@ -469,7 +469,9 @@ class FusedTopKBiasRouter(BaseRouter):
 
     @property
     def masks_padding(self) -> bool:
-        return not rocm_aiter_ops.is_fused_moe_enabled()
+        return (
+            self.scoring_func == "sqrtsoftplus" and self.num_fused_shared_experts == 0
+        ) or not rocm_aiter_ops.is_fused_moe_enabled()
 
     @property
     def routing_method_type(self) -> RoutingMethodType:

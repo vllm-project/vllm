@@ -25,6 +25,9 @@ from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsSink,
 )
+from vllm.model_executor.layers.fused_moe.router.base_router import (
+    get_moe_padding_mask,
+)
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExperts,
     SharedExpertsOrder,
@@ -352,6 +355,8 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
     described above for the Modular case.
     """
 
+    filters_negative_padding_ids: bool = True
+
     @abstractmethod
     def prepare(
         self,
@@ -580,6 +585,7 @@ class FusedMoEExperts(ABC):
     # expert_map. RoutedExperts.expert_map reads this flag to pick which to hand
     # the active experts kernel.
     consumes_expert_mask: bool = False
+    supports_negative_padding_ids: bool = True
 
     # Called with the unweighted GEMM2 rows and the output to weight and reduce
     # into, replacing the experts' own top-k reduction.
@@ -1307,6 +1313,10 @@ class FusedMoEKernelModularImpl:
             and moe_parallel_config.dp_size > 1
             and moe_parallel_config.use_ep
         )
+        self.needs_non_negative_padding_ids = (
+            not prepare_finalize.filters_negative_padding_ids
+            and not fused_experts.supports_negative_padding_ids
+        )
 
     def _allocate_buffers(
         self,
@@ -1678,6 +1688,54 @@ class FusedMoEKernelModularImpl:
 
         return output
 
+    def _mask_padded_routes(
+        self,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        is_padding: torch.Tensor,
+        global_num_experts: int,
+        expert_map: torch.Tensor | None,
+        expert_placement_strategy: str,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+            mask_aiter_padded_routes,
+        )
+
+        par = self.moe_parallel_config
+        ep_size = max(par.ep_size, 1) if par is not None else 1
+        ep_rank = par.ep_rank if par is not None else 0
+        base, rem = divmod(global_num_experts, ep_size)
+        if expert_placement_strategy == "round_robin" and ep_size > 1:
+            fallback_offset = ep_rank
+            fallback_stride = ep_size
+            fallback_span = max(base + (1 if ep_rank < rem else 0), 1)
+        else:
+            fallback_offset = ep_rank * base + min(ep_rank, rem)
+            fallback_stride = 1
+            fallback_span = global_num_experts
+        routed_k = self.fused_experts.moe_config.experts_per_token
+        shared_pad_id = (
+            expert_map.shape[0] - 1
+            if (
+                self.fused_experts.consumes_expert_mask
+                and expert_map is not None
+                and topk_ids.shape[1] > routed_k
+                and expert_map.shape[0] > global_num_experts + 1
+            )
+            else -1
+        )
+        return mask_aiter_padded_routes(
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            is_padding=is_padding,
+            routed_k=routed_k,
+            num_experts=global_num_experts,
+            fallback_offset=fallback_offset,
+            fallback_stride=fallback_stride,
+            fallback_span=fallback_span,
+            shared_pad_id=shared_pad_id,
+        )
+
     def apply(
         self,
         hidden_states: torch.Tensor,
@@ -1691,6 +1749,7 @@ class FusedMoEKernelModularImpl:
         apply_router_weight_on_input: bool = False,
         shared_experts: SharedExperts | None = None,
         shared_experts_input: torch.Tensor | None = None,
+        expert_placement_strategy: str = "linear",
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         """This function computes a Mixture of Experts (MoE) layer using two sets
         of weights, w1 and w2, and top-k gating mechanism.
@@ -1716,6 +1775,8 @@ class FusedMoEKernelModularImpl:
             shared_experts_input (Optional[torch.Tensor]): Optional separate
                 input for shared experts. For latent MoE, this is the original
                 hidden_states before latent projection.
+            expert_placement_strategy (str): Placement strategy (`"linear"` or
+                `"round_robin"`) used for all-padded fallback expert IDs.
 
         Returns:
             torch.Tensor: The output tensor after applying the MoE layer, or
@@ -1733,6 +1794,19 @@ class FusedMoEKernelModularImpl:
         local_num_experts = w1.shape[0]
         if global_num_experts == -1:
             global_num_experts = local_num_experts
+
+        if (
+            self.needs_non_negative_padding_ids
+            and (is_padding := get_moe_padding_mask(topk_ids.shape[0])) is not None
+        ):
+            topk_weights, topk_ids = self._mask_padded_routes(
+                topk_weights,
+                topk_ids,
+                is_padding,
+                global_num_experts,
+                expert_map,
+                expert_placement_strategy,
+            )
 
         apply_router_weight_in_prepare = (
             apply_router_weight_on_input
@@ -1980,6 +2054,13 @@ class FusedMoEKernel:
         return isinstance(self.impl, FusedMoEKernelMonolithicImpl)
 
     @property
+    def needs_non_negative_padding_ids(self) -> bool:
+        return (
+            isinstance(self.impl, FusedMoEKernelModularImpl)
+            and self.impl.needs_non_negative_padding_ids
+        )
+
+    @property
     def prepare_finalize(self) -> FusedMoEPrepareAndFinalize:
         return self.impl.prepare_finalize
 
@@ -2097,6 +2178,7 @@ class FusedMoEKernel:
         apply_router_weight_on_input: bool,
         shared_experts: SharedExperts | None = None,
         shared_experts_input: torch.Tensor | None = None,
+        expert_placement_strategy: str = "linear",
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert isinstance(self.impl, FusedMoEKernelModularImpl)
         return self.impl.apply(
@@ -2111,4 +2193,5 @@ class FusedMoEKernel:
             apply_router_weight_on_input=apply_router_weight_on_input,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+            expert_placement_strategy=expert_placement_strategy,
         )

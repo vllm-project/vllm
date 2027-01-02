@@ -1453,10 +1453,12 @@ def compute_identity_kernel(
     top_k: int,
     hidden_states_ptr: tl.tensor,
     expert_scales_ptr: tl.tensor,
+    is_padding_ptr: tl.tensor,
     num_tokens: int,
     output_ptr: tl.tensor,
     hidden_dim: int,
     scales_stride: int,
+    HAS_PADDING: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ) -> None:
     pid = tl.program_id(0)
@@ -1465,6 +1467,8 @@ def compute_identity_kernel(
     dim_offset = pid % (hidden_dim // BLOCK_SIZE) * BLOCK_SIZE
 
     if batch_id >= num_tokens or dim_offset >= hidden_dim:
+        return
+    if HAS_PADDING and tl.load(is_padding_ptr + batch_id).to(tl.int1):
         return
 
     h = tl.load(
@@ -1493,6 +1497,7 @@ def zero_experts_compute_triton(
     num_experts: int,
     zero_expert_type: str,
     hidden_states: torch.Tensor,
+    is_padding: torch.Tensor | None = None,
 ) -> torch.Tensor:
     N = expert_indices.numel()
     top_k = expert_indices.size(-1)
@@ -1516,10 +1521,12 @@ def zero_experts_compute_triton(
         top_k,
         hidden_states,
         zero_expert_scales,
+        is_padding,
         num_tokens,
         output,
         hidden_dim,
         zero_expert_scales.stride(0),
+        HAS_PADDING=is_padding is not None,
         BLOCK_SIZE=256,
     )
 

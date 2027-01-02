@@ -10,6 +10,7 @@ from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceDelegate,
 )
+from vllm.model_executor.layers.fused_moe.utils import map_global_to_physical_ids
 from vllm.v1.worker.ubatching import (
     dbo_current_ubatch_id,
     dbo_enabled,
@@ -65,9 +66,9 @@ class MooncakeEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         return True
 
     def _map_global_to_physical_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
-        if self.global_to_physical is None:
-            return topk_ids.to(torch.int64)
-        return self.global_to_physical[topk_ids]
+        return map_global_to_physical_ids(
+            topk_ids, self.global_to_physical, dtype=torch.int64
+        )
 
     def _check_supported(self, a1: torch.Tensor, quant_config: FusedMoEQuantConfig):
         if a1.dtype != torch.bfloat16:

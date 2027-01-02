@@ -126,4 +126,5 @@ class FusedMoEModularMethod(FusedMoEMethodBase, CustomOp):
             expert_map=layer.expert_map,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+            expert_placement_strategy=layer.expert_placement_strategy,
         )

@@ -678,6 +678,7 @@ class AiterW4A16ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
 
 
 class AiterW4A16Experts(mk.FusedMoEExpertsModular):
+    supports_negative_padding_ids = False
     """MXFP4 W4A16 experts on aiter's Triton `moe_gemm_a16w4`, on the
     checkpoint's MXFP4 layout, with the activation run between the two GEMMs.
 

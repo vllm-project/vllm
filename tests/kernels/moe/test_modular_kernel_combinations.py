@@ -851,6 +851,239 @@ def test_aiter_fp8_channel_experts_owns_tkw1_dispatch(topk: int):
     )
 
 
+def _ref_mask_aiter_padded_routes(
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    is_padding: torch.Tensor,
+    routed_k: int,
+    num_experts: int,
+    fallback_offset: int = 0,
+    fallback_stride: int = 1,
+    fallback_span: int | None = None,
+    shared_pad_id: int = -1,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    num_rows, total_k = topk_ids.shape
+    span = num_experts if fallback_span is None else max(fallback_span, 1)
+    fallback_offset = fallback_offset % num_experts
+    routed_k = min(routed_k, total_k)
+    if num_rows == 0 or total_k == 0 or routed_k <= 0:
+        return topk_weights.contiguous(), topk_ids.contiguous()
+    pad_1d = is_padding[:num_rows].to(torch.bool)
+    cols = torch.arange(routed_k, device=topk_ids.device, dtype=torch.int64)
+    fallback = (
+        (
+            (fallback_offset + (cols // span) + (cols % span) * fallback_stride)
+            % num_experts
+        )
+        .to(topk_ids.dtype)
+        .unsqueeze(0)
+    )
+    valid_rows = (~pad_1d).nonzero(as_tuple=False)
+    if valid_rows.numel() > 0:
+        ref_row = topk_ids[valid_rows[0, 0], :routed_k].unsqueeze(0)
+        pad_routed_ids = torch.where(
+            (ref_row < 0).any(dim=1, keepdim=True), fallback, ref_row
+        )
+    else:
+        pad_routed_ids = fallback
+    pad_mask = pad_1d.unsqueeze(1)
+    masked_routed_ids = torch.where(pad_mask, pad_routed_ids, topk_ids[:, :routed_k])
+    if routed_k < total_k:
+        trailing = topk_ids[:, routed_k:]
+        if shared_pad_id >= 0:
+            trailing = trailing.masked_fill(pad_mask, shared_pad_id)
+        out_ids = torch.cat([masked_routed_ids, trailing], dim=1)
+    else:
+        out_ids = masked_routed_ids
+    return topk_weights.masked_fill(pad_mask, 0.0).contiguous(), out_ids.contiguous()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA or ROCm GPU")
+def test_mask_aiter_padded_routes_parity_and_sync_free_cudagraph():
+    """Verify Triton padding-mask kernel parity, in-place fast path, and CUDA graphs."""
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        mask_aiter_padded_routes,
+    )
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(42)
+
+    cases = [
+        (0, 2, 2, 16, 0, 1, None, -1, torch.int32, torch.float32),
+        (1, 1, 1, 8, 3, 1, None, -1, torch.int32, torch.float32),
+        (4, 6, 7, 16, 2, 4, 4, 17, torch.int32, torch.float32),
+        (8, 6, 6, 16, 2, 4, 4, -1, torch.int32, torch.float32),
+        (65, 8, 9, 64, 61, 1, None, 65, torch.int32, torch.float32),
+        (131, 4, 4, 16, 12, 1, None, -1, torch.int64, torch.bfloat16),
+    ]
+    for (
+        num_rows,
+        routed_k,
+        total_k,
+        num_experts,
+        offset,
+        stride,
+        span,
+        shared_pad,
+        id_dtype,
+        w_dtype,
+    ) in cases:
+        raw_ids = torch.randint(
+            0, num_experts, (max(num_rows, 1), total_k), device=device, dtype=id_dtype
+        )[:num_rows]
+        raw_w = torch.rand((max(num_rows, 1), total_k), device=device, dtype=w_dtype)[
+            :num_rows
+        ]
+        masks = [
+            torch.zeros(num_rows, dtype=torch.bool, device=device),
+            torch.ones(num_rows, dtype=torch.bool, device=device),
+        ]
+        if num_rows >= 4:
+            non_prefix = torch.ones(num_rows, dtype=torch.bool, device=device)
+            non_prefix[min(66, num_rows - 2)] = False
+            masks.append(non_prefix)
+        for pad_mask in masks:
+            in_w, in_ids = raw_w.clone(), raw_ids.clone()
+            w_gpu, ids_gpu = mask_aiter_padded_routes(
+                in_w,
+                in_ids,
+                pad_mask,
+                routed_k=routed_k,
+                num_experts=num_experts,
+                fallback_offset=offset,
+                fallback_stride=stride,
+                fallback_span=span,
+                shared_pad_id=shared_pad,
+            )
+            w_ref, ids_ref = _ref_mask_aiter_padded_routes(
+                raw_w.cpu(),
+                raw_ids.cpu(),
+                pad_mask.cpu(),
+                routed_k=routed_k,
+                num_experts=num_experts,
+                fallback_offset=offset,
+                fallback_stride=stride,
+                fallback_span=span,
+                shared_pad_id=shared_pad,
+            )
+            if num_rows > 0:
+                assert (w_gpu.data_ptr() == in_w.data_ptr()) == (routed_k == total_k)
+                assert (ids_gpu.data_ptr() == in_ids.data_ptr()) == (
+                    routed_k == total_k
+                )
+            assert torch.equal(ids_gpu.cpu(), ids_ref)
+            assert torch.equal(w_gpu.cpu(), w_ref)
+
+    big_ids = torch.randint(0, 16, (32, 3), device=device, dtype=torch.int32)
+    big_ids[0, 1] = -1
+    big_w = torch.ones((32, 3), dtype=torch.float32, device=device)
+    big_pad_buf = torch.zeros(32, dtype=torch.bool, device=device)
+    mask_aiter_padded_routes(
+        big_w[:16], big_ids[:16], big_pad_buf[:16], routed_k=2, num_experts=16
+    )
+    torch.accelerator.synchronize()
+    prev_sync_mode = torch.cuda.get_sync_debug_mode()
+    graph = torch.cuda.CUDAGraph()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        for m in (16, 8, 1):
+            mask_aiter_padded_routes(
+                big_w[1 : 1 + m],
+                big_ids[1 : 1 + m],
+                big_pad_buf[5 : 5 + m],
+                routed_k=2,
+                num_experts=16,
+                fallback_offset=8,
+            )
+        unaligned_cg_pad = big_pad_buf[7:15]
+        unaligned_cg_pad.fill_(True)
+        with torch.cuda.graph(graph):
+            cg_w, cg_ids = mask_aiter_padded_routes(
+                big_w[:8],
+                big_ids[:8],
+                unaligned_cg_pad,
+                routed_k=2,
+                num_experts=16,
+                fallback_offset=10,
+            )
+        unaligned_cg_pad[:2].fill_(False)
+        graph.replay()
+    finally:
+        torch.cuda.set_sync_debug_mode(prev_sync_mode)
+    torch.accelerator.synchronize()
+    assert torch.all(cg_w[2:] == 0.0)
+    assert torch.equal(
+        cg_ids[2:, :2], torch.tensor([[10, 11]] * 6, dtype=torch.int32, device=device)
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA or ROCm GPU")
+def test_padding_sentinels_in_physical_map_shared_experts_and_zero_experts():
+    """Verify `-1` physical-ID mapping, EP shared localization, and zero experts."""
+    from vllm.model_executor.layers.fused_moe.experts import (
+        rocm_aiter_moe as aiter_moe_mod,
+    )
+    from vllm.model_executor.layers.fused_moe.fused_moe import (
+        zero_experts_compute_triton,
+    )
+    from vllm.model_executor.layers.fused_moe.utils import map_global_to_physical_ids
+
+    device = torch.device("cuda:0")
+    g2p = torch.tensor([0, 2, 1, 3], dtype=torch.int64, device=device)
+    raw = torch.tensor([[1, 2], [-1, -1]], dtype=torch.int32, device=device)
+    assert map_global_to_physical_ids(raw, g2p, dtype=torch.int64).tolist() == [
+        [2, 1],
+        [-1, -1],
+    ]
+    assert map_global_to_physical_ids(raw, None, dtype=torch.int64).dtype == torch.int64
+
+    # Padded rows with NaN hidden states must stay exact 0.0.
+    hidden = torch.ones((2, 256), dtype=torch.bfloat16, device=device)
+    hidden[1].fill_(float("nan"))
+    zero_out = zero_experts_compute_triton(
+        expert_indices=torch.tensor([[4, 0], [4, 0]], dtype=torch.int32, device=device),
+        expert_scales=torch.tensor([[0.5, 0.5], [0.5, 0.5]], device=device),
+        num_experts=4,
+        zero_expert_type="identity",
+        hidden_states=hidden,
+        is_padding=torch.tensor([False, True], device=device),
+    )
+    assert not torch.isnan(zero_out).any()
+    assert torch.all(zero_out[0] == 0.5) and torch.all(zero_out[1] == 0.0)
+
+    aiter_moe_mod.init_aiter_topK_meta_data.cache_clear()
+    aiter_moe_mod.aiter_topK_meta_data = None
+    aiter_moe_mod.aiter_topK_ep_shared_cols = 0
+    try:
+        aiter_moe_mod.init_aiter_topK_meta_data(
+            n_routed_experts=16,
+            n_shared_experts=1,
+            top_k=2,
+            tp_rank=0,
+            tp_size=2,
+            max_num_tokens=16,
+            is_EP=True,
+        )
+        gathered_ids = torch.tensor(
+            [[5, 11, 17, 17], [0, 1, 16, 17], [5, 11, 17, 17]],
+            dtype=torch.int32,
+            device=device,
+        )
+        gathered_w = torch.tensor(
+            [[0.5, 0.5, 1.0, 1.0], [0.5, 0.5, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0]],
+            dtype=torch.float32,
+            device=device,
+        )
+        localized = aiter_moe_mod.localize_fused_shared_expert_ids(
+            gathered_ids.clone(), gathered_w
+        )
+        assert localized[:, -2:].tolist() == [[16, 17], [17, 17], [17, 17]]
+    finally:
+        aiter_moe_mod.init_aiter_topK_meta_data.cache_clear()
+        aiter_moe_mod.aiter_topK_meta_data = None
+        aiter_moe_mod.aiter_topK_ep_shared_cols = 0
+
+
 # --- 3b: AITER_MOE_SORT_BACKEND (MXFP4 adaptive-vs-Opus aux sort) ------------
 #
 # Only matters when aiter's internal `output_aux` flag is set. aiter sets it
